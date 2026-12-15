@@ -154,6 +154,14 @@ jobs:
         env:
           BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}
         run: |
+          if [[ "$RUNNER_OS" == Linux && -n "$RELEASE_TAG" ]]; then
+            # The live driver sets TMPDIR to its deployment tree. Chrome needs a shorter Unix socket path.
+            chrome_tmp=$(mktemp -d "$RUNNER_TEMP/vai.XXXXXXXX")
+            trap 'rm -rf -- "$chrome_tmp"' EXIT
+            printf '#!/bin/bash\nexport TMPDIR=%q\nexec %q "$@"\n' "$chrome_tmp" "$CHROME_BIN" > "$chrome_tmp/chrome"
+            chmod 700 "$chrome_tmp/chrome"
+            export CHROME_BIN="$chrome_tmp/chrome"
+          fi
           "$PROJECT_PYTHON" -I -B scripts/verify-ci-package.py
 
       - name: Store this attempt's verified package and its manifest

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +75,29 @@ def test_ci_uses_generic_amd64_zstd_even_with_shadowing_binary(tmp_path):
     assert hashlib.sha256((tools / "zstd").read_bytes()).hexdigest() in LINUX_SHA256
     env["PATH"] = str(tools) + ":" + env["PATH"]
     assert b"v1.5.7," in subprocess.check_output(["zstd", "--version"], env=env, stderr=subprocess.STDOUT)
+
+
+@LINUX
+@pytest.mark.parametrize("exit_code", [0, 13])
+def test_release_browser_keeps_its_own_temporary_directory(tmp_path, exit_code):
+    workflow = (ROOT / ".github/workflows/vastarmorai.yml").read_text(encoding="utf-8")
+    script = textwrap.dedent(workflow.split("id: verify\n", 1)[1].split("run: |\n", 1)[1].split("\n\n", 1)[0])
+    browser = tmp_path / "Chrome with spaces"
+    browser.write_text(
+        '#!/bin/bash\nset -eu\n'
+        '[[ "$TMPDIR" == "$RUNNER_TEMP"/vai.* && -d "$TMPDIR" && "$1" == "a b" ]] || exit 99\n'
+        f'touch "$TMPDIR/SingletonSocket"\nexit {exit_code}\n',
+        encoding="utf-8",
+    )
+    driver = tmp_path / "driver"
+    driver.write_text('#!/bin/bash\nexport TMPDIR="$PWD/long/deployment/path"\nexec "$CHROME_BIN" "a b"\n')
+    for tool in (browser, driver):
+        tool.chmod(0o700)
+    env = dict(os.environ, RUNNER_OS="Linux", RELEASE_TAG=TAG, RUNNER_TEMP=str(tmp_path),
+               CHROME_BIN=str(browser), PROJECT_PYTHON=str(driver))
+    result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=tmp_path, env=env)
+    assert result.returncode == exit_code
+    assert not list(tmp_path.glob("vai.*"))
 
 
 @pytest.mark.parametrize("bad_tag", [
