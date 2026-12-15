@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Large session tree navigation regression</title></head>
+  <body>
+    <img src="./layout-complete" alt="" hidden>
+    <main id="host" style="max-width: 650px"></main><output id="result">pending</output>
+    <script type="module">
+      import {mount, tick, unmount} from 'svelte';
+      import SessionTree from '../src/SessionTree.svelte';
+      import {buildSessionTree} from '../src/session-tree.ts';
+      import {checkLongNodePrefetch} from './node-label-prefetch.js';
+      import '../src/app.css';
+
+      const host = document.getElementById('host');
+      const outcome = document.getElementById('result');
+      const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const count = 25000, last = String(count - 1);
+      const expect = (condition, error) => { if (!condition) throw Error(error); };
+      const button = id => host.querySelector('[data-node-id="' + id + '"]');
+      function inView(id) {
+        const node = button(id)?.getBoundingClientRect(), scroller = host.querySelector('[role=tree]').getBoundingClientRect();
+        return !!node && node.left >= scroller.left - 1 && node.right <= scroller.right + 1;
+      }
+      async function until(test, description) {
+        for (let i = 0; i < 150 && !test(); i++) await wait(20);
+        expect(test(), description);
+      }
+      let tree;
+      try {
+        expect(!matchMedia('(prefers-reduced-motion: reduce)').matches, 'Tree fixture requires normal motion');
+        const records = Array.from({length: count}, (_, i) => ({
+          id: String(i), role: 'user', parent: i ? String(i - 1) : null, preview: 'Message ' + i, labelTruncated: false,
+        }));
+        tree = mount(SessionTree, {target: host, props: {
+          model: buildSessionTree(records), selectedId: last, currNode: last, t: (zh, en) => en,
+          select() {}, readLabel() { throw Error('Unexpected label request'); }, focusReader() {},
+        }});
+        await until(() => inView(last), 'Initial graph did not expose the current node');
+        const scroller = host.querySelector('[role=tree]');
+        expect(scroller.scrollWidth <= 4_000_001, 'Canvas exceeded the browser-safe layout range');
+        expect(host.querySelectorAll('[data-node-id]').length < 25, 'The complete archive was mounted');
+        await tree.focusSelected();
+        expect(document.activeElement === button(last), 'Could not focus selected node');
+        button(last).dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}));
+        await until(() => inView('0') && document.activeElement === button('0'), 'Home did not reach the graph start');
+        button('0').dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
+        await until(() => inView(last) && document.activeElement === button(last), 'End did not reach the last node');
+        expect(document.documentElement.scrollWidth <= window.innerWidth, 'The graph enlarged the page');
+        const expected = parseFloat(getComputedStyle(document.documentElement).fontSize) * 14;
+        expect(Math.abs(button(last).getBoundingClientRect().width - expected) < 1, 'Node size changed on the compressed range');
+        await unmount(tree);
+        tree = null;
+
+        const message = (id, parent, role, toolOwner) => ({id, parent, role, toolOwner, preview: id, labelTruncated: false});
+        const grouped = buildSessionTree([
+          message('mixed', null, 'assistant'), message('ordinary', 'mixed', 'assistant'),
+          message('tool-child', 'mixed', 'tool', 'mixed'), message('foreign', 'ordinary', 'tool', 'mixed'),
+          message('leaf-owner', null, 'assistant'), message('foreign-leaf', 'ordinary', 'tool', 'leaf-owner'),
+        ]);
+        let chosen = null;
+        tree = mount(SessionTree, {target: host, props: {
+          model: grouped, selectedId: 'mixed', currNode: null, t: (zh, en) => en, select(id) { chosen = id; },
+          readLabel() { throw Error('Unexpected label request'); }, focusReader() {},
+        }});
+        await tree.focusSelected();
+        const mixedTools = host.querySelector('[data-tools-for="mixed"]');
+        const branches = host.querySelector('[data-children-for="mixed"]');
+        expect(mixedTools.tabIndex === 0 && branches.tabIndex === 0, 'Focused node actions cannot be tabbed to');
+        expect(mixedTools.textContent.includes('(2)'), 'Ownership count omitted an external result');
+        button('mixed').dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+        await until(() => button('tool-child') && host.querySelector('[data-tool-reference="foreign"]'), 'Could not open all tool results using keyboard');
+        button('mixed').dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}));
+        await until(() => !button('tool-child') && button('ordinary') && branches.getAttribute('aria-expanded') === 'true',
+          'Closing the tool group collapsed ordinary branches');
+        const onlyReference = host.querySelector('[data-tools-for="leaf-owner"]');
+        expect(onlyReference?.textContent.includes('(1)'), 'Leaf call did not expose its linked result');
+        onlyReference.click();
+        const jump = () => host.querySelector('[data-tool-reference="foreign-leaf"]');
+        await until(jump, 'Leaf call has no accessible jump to its tool result');
+        jump().click();
+        await until(() => document.activeElement === button('foreign-leaf'), 'External reference failed to reach its actual node');
+        expect(chosen === 'foreign-leaf' && host.querySelectorAll('[data-node-id="foreign-leaf"]').length === 1 &&
+          grouped.path(chosen).map(n => n.id).join() === 'mixed,ordinary,foreign-leaf', 'Reference changed parentage or duplicated a node');
+        await unmount(tree);
+        tree = null;
+        await checkLongNodePrefetch(host);
+        outcome.textContent = 'passed';
+      } catch (error) {
+        outcome.textContent = String(error);
+      } finally {
+        if (tree) await unmount(tree);
+        await tick();
+        await fetch('./layout-complete', {method: 'POST'});
+      }
+    </script>
+  </body>
+</html>

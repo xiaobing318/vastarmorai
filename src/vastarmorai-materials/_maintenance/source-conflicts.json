@@ -1,0 +1,1232 @@
+{
+  "schema_version": 1,
+  "checked_at": "2026-11-16",
+  "items": [
+    {
+      "issue": "页面标题为隐私条款，正文主要为使用条款",
+      "source_url": "https://www.vastarmor.com/privacyclause/"
+    },
+    {
+      "issue": "页面标题为使用条款，正文主要为隐私政策",
+      "source_url": "https://www.vastarmor.com/useclause/"
+    },
+    {
+      "issue": "两个拼多多入口 mall_id 为空，不能推断店铺编号",
+      "source_url": "https://www.vastarmor.com/network/"
+    },
+    {
+      "issue": "官网标签为瀚铠旗舰店，目标页标题为瀚铠韵博专卖店",
+      "source_url": "https://mall.jd.com/index-19168075.html"
+    },
+    {
+      "issue": "产品参数下载 href 为空，解析后仍为本页，不是参数附件。页面通用驱动区出现AMD显卡驱动，应按网页原样记录但不解释为拓展坞专用驱动。",
+      "source_url": "https://www.vastarmor.com/eGPU-Dock/VST3D01.html"
+    },
+    {
+      "id": "rma_upload_size",
+      "source_url": "https://partner.wpgcnc.com/Disty/Portal/B2CRMARecord/VARMARecord_edit",
+      "document_path": "ServiceSupport/WarrantyPolicy/index.md",
+      "last_checked_at": "2026-11-16",
+      "observed": [
+        "5个图片上传位置提示：图片档案最大限制为2MB",
+        "个人送保注意事项第4条：图片档案最大限制为10MB"
+      ],
+      "resolution": "保留两处页面原始说明。未上传图片或提交表单，没有判定实际执行限制。",
+      "source_sha256": "ca499acbacc8bb1b81c01df8e55c1319768e6a190a5296778d3bec04bef1d5b0"
+    },
+    {
+      "id": "hypr-r-source-label",
+      "type": "literal_source_wording",
+      "topic": "AMD HYPR-R源图末尾缺X",
+      "description": "一张源图写AMD HYPR-R，其他相同主题资料写AMD HYPR-RX。",
+      "handling": "保留该图片原文，不静默增补X，避免把源图缺字当成新的软件名称。",
+      "sources": [
+        {
+          "sha256": "fdfa9c8207156e01266e5c14e07b7320ed24b1858e291671079dbc116f2fb9d9",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250401/1743487518948749.jpg"
+          ],
+          "verified_text": "极速性能，招招领先\n借助功能强大的 AMD 软件，AMD Radeon 显卡的极速性能得到进一步提升。一键启用 AMD HYPR-R，并结合使用 AMD Radeon Super Resolution、AMD 帧生成技术、AMD Radeon Anti-Lag（抗延迟）和 AMD Radeon Boost 等强大技术，充分释放 Radeon GPU 潜能。通过发布可靠驱动程序以及在游戏发布当天提供即时支持，可确保游戏得到优化，从而提供更高的帧率、更清晰的画面和更低的延迟，助您畅玩数千款游戏大作。",
+          "notes": "该图原文写 AMD HYPR-R，其他同主题图为 AMD HYPR-RX。保留原文字，记录官网文案缺字疑点，不自行补 X。",
+          "references": [
+            {
+              "alt": "详情页-RX-7090-XT-超合金白_08.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product35.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金 白色",
+              "model": "AH-9070XT16TC5BRW7R",
+              "kind": "product_description",
+              "position": 8,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250401/1743487518948749.jpg"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "absent-image-footnote-context",
+      "type": "missing_source_context",
+      "topic": "图片脚注正文缺失",
+      "description": "R9700的最多2倍AI性能声明标脚注1，SAM图标脚注2，但对应图片中没有脚注正文。",
+      "handling": "保留原图可见文字，明确脚注上下文缺失，不把条件性性能或兼容声明扩大为一般结论。",
+      "sources": [
+        {
+          "sha256": "c955eb0e32f1536af2a0c9a20fc18c042a9f6e26f442434628f0bb0809c0f68e",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260115/1768467784185686.jpg"
+          ],
+          "verified_text": "全面加速工作流程\nAMD Radeon AI PRO R9700 可助您转变 AI 开发方式。先进的 RDNA 4 架构和第二代 AI 加速器可提供比上一代产品最多高 2 倍的 AI 性能。¹ 它配备 32 GB 专用显存，让您能够不受限制地处理更大、更复杂的项目。Radeon AI PRO R9700 专为在本地加速 AI 工作负载而设计，其出色的性能和容量能够满足您的工作流程需求，助您将愿景变为现实。",
+          "notes": "图片文字经逐图视觉核对，宣传效果描述仅归属于来源图片。",
+          "references": [
+            {
+              "alt": "详情页-AI-PRO-R9700_07.jpg",
+              "page_url": "https://www.vastarmor.com/Radeon-AI-PRO/AI-PRO-R9700.html",
+              "page_title": "VASTARMOR Radeon™ AI PRO R9700",
+              "model": "AH-R970032SVCSBR",
+              "kind": "product_description",
+              "position": 7,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260115/1768467784185686.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "07a0458cd8aef70ae9c9832c5e47aefb9afbbe03c751f6802494122354eab611",
+          "source_urls": [
+            "https://www.vastarmor.com/uploadfiles/image/pro_info23.png"
+          ],
+          "verified_text": "AMD Smart Access Memory²\nAMD RYZEN\n5000 SERIES\nDesktop Processors\nAMD RADEON\nRX 6000 SERIES\nGraphics Cards",
+          "notes": "文字右上角有脚注2，但该图本身没有脚注正文。不据图扩大处理器或显卡兼容范围。",
+          "references": [
+            {
+              "alt": "",
+              "page_url": "https://www.vastarmor.com/Explorer/product2.html",
+              "page_title": "VASTARMOR Radeon™ RX 6400 探索",
+              "model": "AH-64XL4SSNR",
+              "kind": "product_description",
+              "position": 5,
+              "image_url": "https://www.vastarmor.com/uploadfiles/image/pro_info23.png"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "r9700-mistral-source-label",
+      "type": "literal_source_wording",
+      "topic": "R9700显存图模型名称末尾08",
+      "description": "原图Mistral Small 3.1 24B Instruct 2503 08末尾为08，与同图Qwen/Q6的Q字形不同。",
+      "handling": "源图逐字保留08，不凭模型常识改成Q8。28GB、27GB、24GB、17GB为图中显存示例值，非所有任务的固定需求。",
+      "sources": [
+        {
+          "sha256": "f8adb4975e2018e134207ba84c6e9e4bc6bab4bf2ab6c43a141764077c4564be",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260115/1768467769273392.jpg"
+          ],
+          "verified_text": "常用模型的常规显存使用量。大语言模型：DeepSeek R1 Distill Qwen 32B Q6：28GB；Mistral Small 3.1 24B Instruct 2503 08：27GB。文生图模型：Flux.1 Schnell：24GB；SD 3.5 Medium：17GB。32GB 显存 更适用于大型 AI 模型。瀚铠使用配备 32GB 显存的 AMD Radeon™ AI PRO R9700 显卡，满足您台式机上现代 LLM 和文本到图像模型的内存需求。",
+          "notes": "原图逐像素放大并对比同图Qwen和Q6字形，Mistral行末实际写2503 08，末尾首字符没有Q的下伸笔画。按官网图片保留08，不按模型量化常识改成Q8。显存用量是官网示例图数值，图内未给出完整运行环境。",
+          "references": [
+            {
+              "alt": "详情页-AI-PRO-R9700_02.jpg",
+              "page_url": "https://www.vastarmor.com/Radeon-AI-PRO/AI-PRO-R9700.html",
+              "page_title": "VASTARMOR Radeon™ AI PRO R9700",
+              "model": "AH-R970032SVCSBR",
+              "kind": "product_description",
+              "position": 2,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260115/1768467769273392.jpg"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lp-fan-count",
+      "type": "source_conflict",
+      "topic": "RX 9060 XT LP 风扇数量",
+      "description": "同页第1张标题写双风扇强劲散热，第3张写三风扇及3*55mm，第7张拆解图写三风扇。",
+      "handling": "保留每张原图表述和冲突提示，不自行选择风扇数量作为确定规格。",
+      "sources": [
+        {
+          "sha256": "4d89234b35f670ad90b78d87ea553e6ad315d0844a2ecad76cfeb1ba816c4320",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773727756369009.png"
+          ],
+          "verified_text": "双风扇强劲散热。长背板。短背板。注：仅背板长度区别，其余参数一致。AMD RADEON。VASTARMOR。",
+          "notes": "风扇标题与同页内部拆解图的三风扇标注不一致。此项仅确认官网图中文字，不能确认实际风扇数量。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-LP-16GB_01.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product49.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT LP",
+              "model": "AH-9060XTLP16TSSB3N",
+              "kind": "product_description",
+              "position": 1,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773727756369009.png"
+            }
+          ]
+        },
+        {
+          "sha256": "ce8ddf824c54792d87310d00b51b0c1e9d40050c0db60303614d3a4438cd3115",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773727768568684.png"
+          ],
+          "verified_text": "三风扇强劲散热\n采用了3*55mm直径风扇，三折鲨鱼鳍扇叶结构设计，搭配2.0槽宽的超大散热器，有效降低系统噪音和温度，提高产品的性能和稳定性。",
+          "notes": "",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-LP-16GB_03.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product49.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT LP",
+              "model": "AH-9060XTLP16TSSB3N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773727768568684.png"
+            }
+          ]
+        },
+        {
+          "sha256": "544c130f3d0ed2ed3d0ed2c8ab16578ac77d8c0ab8c92bcaff3dbe1154778e22",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773727779952881.png"
+          ],
+          "verified_text": "内部拆解图。强化金属背板。高品质 PCB 板。1*8 PIN 供电接口。强化金属中框。HDMI*1、DP*2。3根镀镍热导管。三风扇设计 智能温控启停。",
+          "notes": "同一RX 9060 XT LP页面另一张图标题为双风扇强劲散热，本图写三风扇并显示三风扇，须保留官网图文冲突，不自行统一。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-LP-16GB_07.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product49.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT LP",
+              "model": "AH-9060XTLP16TSSB3N",
+              "kind": "product_description",
+              "position": 7,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773727779952881.png"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "thermal-resistance-unit",
+      "type": "source_anomaly",
+      "topic": "霍尼韦尔7950图片热阻单位",
+      "description": "多图热阻写为0.04°cm³/W，导热系数写为8.5W/m·k。单位排版疑点仅依据原图记录。",
+      "handling": "不自行修正单位，不用该表述推算热阻或其他数值。图内声称数据来自霍尼韦尔官网不等于本轮独立核验过该外部数据。",
+      "sources": [
+        {
+          "sha256": "76be72e5f31ace51706f8ae71cdc404b1711e07373c7c0ab2898a55d6ed503ed",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773727770128595.png"
+          ],
+          "verified_text": "霍尼韦尔7950相变片。先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。GPU覆盖相变导热贴。导热系数：8.5W/m·k。热阻：0.04°cm³/W。*数据来源于霍尼韦尔官网。",
+          "notes": "图中热阻单位疑似官网排版或单位错误，按图保留，不作单位修正。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-LP-16GB_04.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product49.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT LP",
+              "model": "AH-9060XTLP16TSSB3N",
+              "kind": "product_description",
+              "position": 4,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773727770128595.png"
+            }
+          ]
+        },
+        {
+          "sha256": "2587cc025117ca055508893d9bd70825e6efd0d19b5ebe4c89980597c38c562d",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260402/1775114568111666.jpg"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网\nHoneywell PTM 7950",
+          "notes": "热阻单位按图保留，不将疑似不规范单位擅自改为其他单位。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-合金16GB白色新_03.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product48.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金 白色",
+              "model": "AH-9060XT16DCBRW3N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260402/1775114568111666.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "ebfff8324ded4e4ba50d7e8f48276124f6336fc502927ba1855dc57e0094be98",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260320/1773996131154077.jpg"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网",
+          "notes": "局部放大核验热阻原图确实写0.04°cm³/W，单位可能有误，仅逐字记录，不改为惯用单位。数据源声明为霍尼韦尔官网，未独立验证。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-合金16GB黑色新_03.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product47.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金",
+              "model": "AH-9060XT16DCBR3N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260320/1773996131154077.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "80b4d9bf63cd4c59fd83f10f0b39dc0d8a33fc2baa41a7121b9d87ee43986920",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751878679719453.jpg"
+          ],
+          "verified_text": "霍尼韦尔 7950 相变片。先进填料技术，高导热性能相变导热贴，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。GPU覆盖相变导热贴。导热系数：8.5W/m·k。热阻：0.04°cm³/W。*数据来源于霍尼韦尔官网。Honeywell PTM7950。",
+          "notes": "热阻单位按源图保留为°cm³/W，单位本身可能存在排版或来源问题，本轮未以材料厂商数据纠正。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金16GB白色_03.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product46.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金 白色",
+              "model": "AH-9060XT16DCBRW4N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751878679719453.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "4775a1d23399621073afb70b5c7b794b4a2c1065fb086b513fd51cecb48b382e",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751878506760420.jpg"
+          ],
+          "verified_text": "霍尼韦尔 7950 相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU 覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网",
+          "notes": "图片热阻单位视觉为 0.04°cm³/W，可能为官网图示单位错误，按原图记录，不自行改成其他单位。导热帖为原图用字。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金16GB黑色_03.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product45.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金",
+              "model": "AH-9060XT16DCBR4N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751878506760420.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "618f27d49bc1b88bf3db517f0f5e291b368142e9bc674c277f91021d08c9ea4c",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751878044123133.jpg"
+          ],
+          "verified_text": "霍尼韦尔7950相变片。先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。GPU覆盖相变导热贴。导热系数：8.5W/m·k。热阻：0.04°cm³/W。*数据来源于霍尼韦尔官网。",
+          "notes": "图中热阻单位疑似官网排版或单位错误，按图保留，不作单位修正。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金8GB白色_03.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product43.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 8GB 合金 白色",
+              "model": "AH-9060XT8DCBRW4N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751878044123133.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "248d2a8f148cfb8696e44dc5c1e6b9a235c810cd25745cdc7ebdb01f5e068f87",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751877711131671.jpg"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网\nHoneywell PTM 7950",
+          "notes": "热阻单位按图保留，不将疑似不规范单位擅自改为其他单位。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金8GB黑色_03.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product42.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 8GB 合金",
+              "model": "AH-9060XT8DCBR4N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751877711131671.jpg"
+            },
+            {
+              "alt": "RX-9060-XT-合金8GB黑色_03.jpg",
+              "page_url": "https://www.vastarmor.com/StarrySky/product41.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 8GB 星空",
+              "model": "AH-9060XT8DSBR4N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751877711131671.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "531647aed8a2b724b1a95e5ca54093ad6376e101e6ec9731c1c19aad343f0688",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20261106/1793949822853731.png"
+          ],
+          "verified_text": "霍尼韦尔 7950 相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU 覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网",
+          "notes": "图片热阻单位视觉为 0.04°cm³/W，可能为官网图示单位错误，按原图记录，不自行改成其他单位。导热帖为原图用字。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE合金PRO白_04.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product40-2.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 合金PRO 白色",
+              "model": "AH-9070GRE12TCPRW3RJ",
+              "kind": "product_description",
+              "position": 4,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20261106/1793949822853731.png"
+            }
+          ]
+        },
+        {
+          "sha256": "ebbb86c4d167d41d87beedc238802ac5f7ec46d4c321a2b2080e5470bf8f446b",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20261106/1793949654139933.png"
+          ],
+          "verified_text": "霍尼韦尔 7950 相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU 覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网",
+          "notes": "图片热阻单位视觉为 0.04°cm³/W，可能为官网图示单位错误，按原图记录，不自行改成其他单位。导热帖为原图用字。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE合金PRO黑_04.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product40-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 合金PRO",
+              "model": "AH-9070GRE12TCPR3RJ",
+              "kind": "product_description",
+              "position": 4,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20261106/1793949654139933.png"
+            }
+          ]
+        },
+        {
+          "sha256": "bfb302844b65f1d405beafb24df10371194146f283851799779d7f5c93f3d931",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773729041209372.png"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网",
+          "notes": "局部放大核验热阻原图确实写0.04°cm³/W，单位可能有误，仅逐字记录，不改为惯用单位。数据源声明为霍尼韦尔官网，未独立验证。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金ULTRA-升级版_03.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product37-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金ULTRA 升级版",
+              "model": "AH-9070XT16TVCCBRG8R",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773729041209372.png"
+            }
+          ]
+        },
+        {
+          "sha256": "5ca8e9353c67b1c684eb2f7d35344fd2ff13f3b7fc04a55a12ba700184284366",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250512/1747033609115701.jpg"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网\nHoneywell PTM 7950",
+          "notes": "热阻单位按图保留，不将疑似不规范单位擅自改为其他单位。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金ULTRA_03.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product37.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金ULTRA",
+              "model": "AH-9070XT16TVCCBR8R",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250512/1747033609115701.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "a572641d884216a2084eeef8c3acfd69f7ac8f20cd61935294c17feb8dd372dd",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250908/1757312063355360.png"
+          ],
+          "verified_text": "霍尼韦尔7950相变片。先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。GPU覆盖相变导热贴。导热系数：8.5W/m·k。热阻：0.04°cm³/W。*数据来源于霍尼韦尔官网。",
+          "notes": "图中热阻单位疑似官网排版或单位错误，按图保留，不作单位修正。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-星空黑_03.png",
+              "page_url": "https://www.vastarmor.com/StarrySky/product36-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 星空",
+              "model": "AH-9070XT16TSPR5N",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250908/1757312063355360.png"
+            }
+          ]
+        },
+        {
+          "sha256": "944d518657cb1fbefe646452122c9a39a596d2b946a0f9c5d2a996235b6279b4",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20261105/1793870579893507.png"
+          ],
+          "verified_text": "霍尼韦尔7950相变片。先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。GPU覆盖相变导热贴。导热系数：8.5W/m·k。热阻：0.04°cm³/W。*数据来源于霍尼韦尔官网。",
+          "notes": "图中热阻单位疑似官网排版或单位错误，按图保留，不作单位修正。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金PRO红_02.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product35-2.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金PRO 红色",
+              "model": "AH-9070XT16TVCC5BR8NJ",
+              "kind": "product_description",
+              "position": 2,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20261105/1793870579893507.png"
+            }
+          ]
+        },
+        {
+          "sha256": "f357dd2c595b88709dc5ab6b494a5ccad003c8b32aa86eb55cc054ba94b50e5b",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250901/1756717945451698.png"
+          ],
+          "verified_text": "霍尼韦尔 7950 相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU 覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网",
+          "notes": "图片热阻单位视觉为 0.04°cm³/W，可能为官网图示单位错误，按原图记录，不自行改成其他单位。导热帖为原图用字。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金PRO黑_03.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product35-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金PRO",
+              "model": "AH-9070XT16TVCC5BR8R",
+              "kind": "product_description",
+              "position": 3,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250901/1756717945451698.png"
+            }
+          ]
+        },
+        {
+          "sha256": "30b5438c12c4892af70753f2cc0fdc23dd72489a9effc4762a53e7ae59b94ad3",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250903/1756889723347648.png"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网\nHoneywell PTM 7950",
+          "notes": "热阻单位按图保留，不将疑似不规范单位擅自改为其他单位。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-超合金PRO-白_04.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product32-2.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 超合金PRO 白色",
+              "model": "AH-907016TCPRW3R",
+              "kind": "product_description",
+              "position": 4,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250903/1756889723347648.png"
+            }
+          ]
+        },
+        {
+          "sha256": "0b2cd979a38bc0401ff1d42dc5e618289f3c2e41a9128c027c1a82dbb1eb469d",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250903/1756888999889425.png"
+          ],
+          "verified_text": "霍尼韦尔7950相变片\n先进填料技术，高导热性能相变导热帖，固态相变结构，耐高温不流失，持久更耐用，拥有更高的导热系数和更低的热阻。\nGPU覆盖相变导热贴\n导热系数：8.5W/m·k\n热阻：0.04°cm³/W\n*数据来源于霍尼韦尔官网\nHoneywell PTM 7950",
+          "notes": "热阻单位按图保留，不将疑似不规范单位擅自改为其他单位。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-超合金PRO-黑_04.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product32-3.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 超合金PRO",
+              "model": "AH-907016TCPR3R",
+              "kind": "product_description",
+              "position": 4,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250903/1756888999889425.png"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "series-memory-scope",
+      "type": "scope_boundary",
+      "topic": "系列最高16GB宣传与具体SKU容量",
+      "description": "RX 9060 XT 8GB和RX9070 GRE的部分页面使用最高/高达16GB系列宣传图片。",
+      "handling": "系列上限不能覆盖SKU参数表，不将12GB或8GB产品回答为16GB。",
+      "sources": [
+        {
+          "sha256": "6af6cd334ce241638ffa8d1d97dfbb9cead0aba7e24004ae43fc789c50bfa244",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773727790186071.png"
+          ],
+          "verified_text": "面向未来的先进技术\nAMD Radeon RX 9060 XT 显卡经过精心设计，使用寿命持久，不仅可配备最高 16 GB 显存，还采用了 PCI Express® Gen 5 技术、AMD 显存智取技术以及多项 AI 技术，能够与 AMD 锐龙 9000 系列处理器无缝搭配使用，助您充分释放 AM5 平台的巨大潜能。焕新升级的 Radiance Display 显示引擎支持 DisplayPort™ 2.1a 和 HDMI 2.1b，已准备好为新一代超高刷新率显示器赋能助力。\nAMD FidelityFX Super Resolution",
+          "notes": "图片文字经逐图视觉核对，宣传效果描述仅归属于来源图片。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-LP-16GB_11.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product49.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT LP",
+              "model": "AH-9060XTLP16TSSB3N",
+              "kind": "product_description",
+              "position": 11,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773727790186071.png"
+            }
+          ]
+        },
+        {
+          "sha256": "4e60809078eeb7f4e13a4a6fcc8f6d71321f142af66f18946a528f7f675e71ec",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260402/1775114584375810.jpg"
+          ],
+          "verified_text": "面向未来的先进技术。AMD Radeon RX 9060 XT显卡经过精心设计，使用寿命持久，不仅可配备最高16GB显存，还采用了PCI Express® Gen 5技术、AMD显存智取技术以及多项AI技术，能够与AMD锐龙9000系列处理器无缝搭配使用，助您充分释放AM5平台的巨大潜能。焕新升级的Radiance Display显示引擎支持DisplayPort™ 2.1a和HDMI 2.1b，已准备好为新一代超高刷新率显示器赋能助力。AMD FidelityFX Super Resolution。",
+          "notes": "",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-合金16GB白色新_10.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product48.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金 白色",
+              "model": "AH-9060XT16DCBRW3N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260402/1775114584375810.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "0a2da30a592f400c1e1937a4f1caa44f17a2f710108be7fa8709ae85c3b69033",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260320/1773996156138417.jpg"
+          ],
+          "verified_text": "面向未来的先进技术\nAMD Radeon RX 9060 XT显卡经过精心设计，使用寿命持久，不仅可配备最高16 GB显存，还采用了PCI Express® Gen 5技术、AMD显存智取技术以及多项AI技术，能够与AMD锐龙9000系列处理器无缝搭配使用，助您充分释放AM5平台的巨大潜能。焕新升级的Radiance Display显示引擎支持DisplayPort™ 2.1a和HDMI 2.1b，已准备好为新一代超高刷新率显示器赋能助力。\nAMD FidelityFX Super Resolution",
+          "notes": "最高16GB是系列描述，不能覆盖具体8GB SKU。",
+          "references": [
+            {
+              "alt": "详情页-RX-9060-XT-合金16GB黑色新_10.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product47.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金",
+              "model": "AH-9060XT16DCBR3N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260320/1773996156138417.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "dcb8b69bb2cd903db1f77b82ef3f041ab35475bbd5c1c95ff839e84732f3026d",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751878703121316.jpg"
+          ],
+          "verified_text": "面向未来的先进技术\nAMD Radeon RX 9060 XT显卡经过精心设计，使用寿命持久，不仅可配备最高16GB显存，还采用了PCI Express® Gen 5技术、AMD显存智取技术以及多项AI技术，能够与AMD锐龙9000系列处理器无缝搭配使用，助您充分释放AM5平台的巨大潜能。焕新升级的Radiance Display显示引擎支持DisplayPort™ 2.1a和HDMI 2.1b，已准备好为新一代超高刷新率显示器赋能助力。",
+          "notes": "系列技术描述，不能据此推断任一SKU实际显存或接口数量。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金16GB白色_10.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product46.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金 白色",
+              "model": "AH-9060XT16DCBRW4N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751878703121316.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "3dc4ccff932b3c296d9b7c421bd529f245a8cc99cc4258e78f363348225ad667",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751878530211322.jpg"
+          ],
+          "verified_text": "面向未来的先进技术。AMD Radeon RX 9060 XT 显卡经过精心设计，使用寿命持久，不仅可配备最高16GB显存，还采用了PCI Express® Gen5技术、AMD显存智取技术以及多项AI技术，能够与AMD锐龙9000系列处理器无缝搭配使用，助您充分释放AM5平台的巨大潜能。焕新升级的Radiance Display显示引擎支持DisplayPort™2.1a和HDMI2.1b，已准备好为新一代超高刷新率显示器赋能助力。AMD FidelityFX Super Resolution。",
+          "notes": "最高16GB为系列描述，不可据此把8GB SKU容量改为16GB。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金16GB黑色_10.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product45.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 16GB 合金",
+              "model": "AH-9060XT16DCBR4N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751878530211322.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "ec9b9ef6593525141c94093b5377e3b48ab5e2ea0712c618b808465ba6aabe10",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751878069188724.jpg"
+          ],
+          "verified_text": "面向未来的先进技术\nAMD Radeon RX 9060 XT 显卡经过精心设计，使用寿命持久，不仅可配备最高 16 GB 显存，还采用了 PCI Express® Gen 5 技术、AMD 显存智取技术以及多项 AI 技术，能够与 AMD 锐龙 9000 系列处理器无缝搭配使用，助您充分释放 AM5 平台的巨大潜能。焕新升级的 Radiance Display 显示引擎支持 DisplayPort™ 2.1a 和 HDMI 2.1b，已准备好为新一代超高刷新率显示器赋能助力。\nAMD FidelityFX Super Resolution",
+          "notes": "图片文字经逐图视觉核对，宣传效果描述仅归属于来源图片。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金8GB白色_10.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product43.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 8GB 合金 白色",
+              "model": "AH-9060XT8DCBRW4N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751878069188724.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "baefbe03eaf757d76f31b952f35013eb7ee2b5f1fddb1f0953f369887134ab12",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250707/1751877738211763.jpg"
+          ],
+          "verified_text": "面向未来的先进技术。AMD Radeon RX 9060 XT显卡经过精心设计，使用寿命持久，不仅可配备最高16GB显存，还采用了PCI Express® Gen 5技术、AMD显存智取技术以及多项AI技术，能够与AMD锐龙9000系列处理器无缝搭配使用，助您充分释放AM5平台的巨大潜能。焕新升级的Radiance Display显示引擎支持DisplayPort™ 2.1a和HDMI 2.1b，已准备好为新一代超高刷新率显示器赋能助力。AMD FidelityFX Super Resolution。",
+          "notes": "页面对应8GB型号，图中文字是RX9060XT系列最高16GB的通用宣传，不能将该SKU容量改为16GB。",
+          "references": [
+            {
+              "alt": "RX-9060-XT-合金8GB黑色_10.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product42.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 8GB 合金",
+              "model": "AH-9060XT8DCBR4N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751877738211763.jpg"
+            },
+            {
+              "alt": "RX-9060-XT-合金8GB黑色_10.jpg",
+              "page_url": "https://www.vastarmor.com/StarrySky/product41.html",
+              "page_title": "VASTARMOR Radeon™ RX 9060 XT 8GB 星空",
+              "model": "AH-9060XT8DSBR4N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250707/1751877738211763.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "85347df738784dcee5bea79177d7f1925c04b6495bba4f08ec4e4a2f35b8c316",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20261106/1793949836124391.png"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "此图出现在RX9070 GRE页面，但属于系列通用文案。“高达16GB”不能用作该SKU独立容量证据，须以产品参数表核对。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE合金PRO白_11.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product40-2.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 合金PRO 白色",
+              "model": "AH-9070GRE12TCPRW3RJ",
+              "kind": "product_description",
+              "position": 11,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20261106/1793949836124391.png"
+            }
+          ]
+        },
+        {
+          "sha256": "ca9b9499560adcf36de7b46917385904345e854eb4d225cc4e21c1255c6ba5ee",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20261106/1793949669826197.png"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "此图出现在RX9070 GRE页面，但属于系列通用文案。“高达16GB”不能用作该SKU独立容量证据，须以产品参数表核对。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE合金PRO黑_11.png",
+              "page_url": "https://www.vastarmor.com/Alloy/product40-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 合金PRO",
+              "model": "AH-9070GRE12TCPR3RJ",
+              "kind": "product_description",
+              "position": 11,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20261106/1793949669826197.png"
+            }
+          ]
+        },
+        {
+          "sha256": "c58749cbb08ac4986c82f0aa422028e5c09682bbf5ab4e42bf2ad56eeb648711",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250428/1745815691155859.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "通用系列营销图，不能把高达16GB当成RX9070GRE具体SKU显存。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE合金白_09.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product40.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 合金 白色",
+              "model": "AH-9070GRE12DCPRW4N",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250428/1745815691155859.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "93d791a2fe5898dd80bb1ee6ac80660aca292e8538f683c3f191534b9e442bde",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250428/1745814989636227.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "此图出现在RX9070 GRE页面，但属于系列通用文案。“高达16GB”不能用作该SKU独立容量证据，须以产品参数表核对。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE合金黑_09.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product39.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 合金",
+              "model": "AH-9070GRE12DCPR4N",
+              "kind": "product_description",
+              "position": 8,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250428/1745814989636227.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "55326b2782a106ba880f8926839317ed2fca0a412fabc54de58cbf02699047c1",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250428/1745817516158104.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "通用系列营销图，不能把高达16GB当成RX9070GRE具体SKU显存。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-GRE星空黑_09.jpg",
+              "page_url": "https://www.vastarmor.com/StarrySky/product38.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 GRE 星空",
+              "model": "AH-9070GRE12DSPR4N",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250428/1745817516158104.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "88acaee19ec3e6c3a86bef1376a19a6daddc42d99c6d140801ab85aeaf8b9b89",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260317/1773729066168586.jpg"
+          ],
+          "verified_text": "AI 赋能，面向未来\nAMD Radeon 显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与 AMD 锐龙 9000 系列处理器（支持 PCI Express® Gen 5 和全新推出的 AMD 显存智取技术）搭配使用，可充分释放 AM5 平台性能。结合 Radeon 和 Ryzen AI 技术，升级到支持 DisplayPort™ 2.1 的新一代显示器，并利用高达 16 GB 的显存，在当下和未来几年尽享 AAA 大作的视觉震撼。\nAMD FidelityFX Super Resolution",
+          "notes": "图片文字经逐图视觉核对，宣传效果描述仅归属于来源图片。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金ULTRA-升级版_12.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product37-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金ULTRA 升级版",
+              "model": "AH-9070XT16TVCCBRG8R",
+              "kind": "product_description",
+              "position": 12,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260317/1773729066168586.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "93fe719bfc511b721ae200be15d22c4ac1da8e40ca0a0a4f8550c66b171dcc4c",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250512/1747033648108966.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "系列通用宣传的显存上限，具体SKU仍应结合产品参数表。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金ULTRA_12.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product37.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金ULTRA",
+              "model": "AH-9070XT16TVCCBR8R",
+              "kind": "product_description",
+              "position": 12,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250512/1747033648108966.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "f98d01b6bedc4e9a941139e1437efea74ff83ed66bc033cc916101588c5c2d20",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250908/1757312085163874.png"
+          ],
+          "verified_text": "AI 赋能，面向未来\nAMD Radeon 显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与 AMD 锐龙 9000 系列处理器（支持 PCI Express® Gen 5 和全新推出的 AMD 显存智取技术）搭配使用，可充分释放 AM5 平台性能。结合 Radeon 和 Ryzen AI 技术，升级到支持 DisplayPort™ 2.1 的新一代显示器，并利用高达 16 GB 的显存，在当下和未来几年尽享 AAA 大作的视觉震撼。\nAMD FidelityFX Super Resolution",
+          "notes": "图片文字经逐图视觉核对，宣传效果描述仅归属于来源图片。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-星空黑_10.png",
+              "page_url": "https://www.vastarmor.com/StarrySky/product36-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 星空",
+              "model": "AH-9070XT16TSPR5N",
+              "kind": "product_description",
+              "position": 10,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250908/1757312085163874.png"
+            }
+          ]
+        },
+        {
+          "sha256": "d6415f2cc80daa0d2a6e6d3d71044f7687fa5a054f39eb8a5850db78981777c7",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250415/1744704911887751.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来\nAMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。",
+          "notes": "系列宣传描述，不据此推断任一SKU的实际接口数量或显存配置。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-合金黑_08.jpg",
+              "page_url": "https://www.vastarmor.com/Alloy/product36.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 合金",
+              "model": "AH-9070XT16TC1BR7N",
+              "kind": "product_description",
+              "position": 8,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250415/1744704911887751.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "12be35744f1d12891ed378db37db280fa739241fed5ba22182fa9c8a325d7d02",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20261105/1793870601119698.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来\nAMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。",
+          "notes": "系列宣传描述，不据此推断任一SKU的实际接口数量或显存配置。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金PRO红_11.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product35-2.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金PRO 红色",
+              "model": "AH-9070XT16TVCC5BR8NJ",
+              "kind": "product_description",
+              "position": 11,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20261105/1793870601119698.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "dd981036802429e722b64daaf0ea70fd1173d53719a12102f195a933c1bef5be",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250901/1756717977156166.png"
+          ],
+          "verified_text": "AI赋能，面向未来\nAMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16 GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。\nAMD FidelityFX Super Resolution",
+          "notes": "高达16GB为官网该系列宣传文案，容量仍按具体SKU核对。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-XT-超合金PRO黑_12.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product35-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金PRO",
+              "model": "AH-9070XT16TVCC5BR8R",
+              "kind": "product_description",
+              "position": 12,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250901/1756717977156166.png"
+            }
+          ]
+        },
+        {
+          "sha256": "ce46604c41ae5d58b074634cc82ad710c71eb95d2ed38e9f441538457d193d71",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250401/1743487521211711.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "系列通用宣传的显存上限，具体SKU仍应结合产品参数表。",
+          "references": [
+            {
+              "alt": "详情页-RX-7090-XT-超合金白_09.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product35.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金 白色",
+              "model": "AH-9070XT16TC5BRW7R",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250401/1743487521211711.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "141585dff344ad916259f533193ebe66dd162af3da88566b3a21cb617f7d0c68",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250331/1743413118139410.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "通用系列营销图，不应替代SKU参数表。",
+          "references": [
+            {
+              "alt": "详情页-RX-7090-XT-超合金黑_09.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product34.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 XT 超合金",
+              "model": "AH-9070XT16TC5BR7R",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250331/1743413118139410.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "c5901b0f8f3d5736b2e9068e62e7317ed26055bda574680a1f817005f2a5d5e3",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250903/1756889744804375.png"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "通用系列营销图，不应替代SKU参数表。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-超合金PRO-白_11.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product32-2.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 超合金PRO 白色",
+              "model": "AH-907016TCPRW3R",
+              "kind": "product_description",
+              "position": 11,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250903/1756889744804375.png"
+            }
+          ]
+        },
+        {
+          "sha256": "6eb92ea84dd0253b525129f81482b6b47efe2bf6458e6de25bfcdcb03f589c8a",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250903/1756889050212228.png"
+          ],
+          "verified_text": "AI赋能，面向未来。AMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。AMD FidelityFX Super Resolution。",
+          "notes": "通用系列营销图，不应替代SKU参数表。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-超合金PRO-黑_11.png",
+              "page_url": "https://www.vastarmor.com/superAlloy/product32-3.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 超合金PRO",
+              "model": "AH-907016TCPR3R",
+              "kind": "product_description",
+              "position": 11,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250903/1756889050212228.png"
+            }
+          ]
+        },
+        {
+          "sha256": "9f7db45087b04b1988c8c91332e14db241534628384eae50d973a7a87059c781",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250416/1744787261103886.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来\nAMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。",
+          "notes": "系列宣传描述，不据此推断任一SKU的实际接口数量或显存配置。",
+          "references": [
+            {
+              "alt": "详情页-RX-9070-星空黑_09.jpg",
+              "page_url": "https://www.vastarmor.com/StarrySky/product32-1.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 星空",
+              "model": "AH-907016DSBR4N",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250416/1744787261103886.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "8c0116e4e0be744d009618e74b04f127f762459c07c68848636bc209406fad58",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250401/1743490895138457.jpg"
+          ],
+          "verified_text": "AI 赋能，面向未来\nAMD Radeon 显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与 AMD 锐龙 9000 系列处理器（支持 PCI Express® Gen 5 和全新推出的 AMD 显存智取技术）搭配使用，可充分释放 AM5 平台性能。结合 Radeon 和 Ryzen AI 技术，升级到支持 DisplayPort™ 2.1 的新一代显示器，并利用高达 16 GB 的显存，在当下和未来几年尽享 AAA 大作的视觉震撼。\nAMD FidelityFX Super Resolution",
+          "notes": "图片文字经逐图视觉核对，宣传效果描述仅归属于来源图片。",
+          "references": [
+            {
+              "alt": "详情页-RX-7090-超合金白_09.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product33.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 超合金 白色",
+              "model": "AH-907016DC5BRW4R/AH-907016DC5PRW4R",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250401/1743490895138457.jpg"
+            }
+          ]
+        },
+        {
+          "sha256": "ce2384754d97553de99564b034ee070be1efa249bef066f46767c2f3430be23a",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250401/1743490949569711.jpg"
+          ],
+          "verified_text": "AI赋能，面向未来\nAMD Radeon显卡可满足您的各种需求，确保您的系统在未来几年依然保持高速运行。通过将该系列显卡与AMD锐龙9000系列处理器（支持PCI Express® Gen 5和全新推出的AMD显存智取技术）搭配使用，可充分释放AM5平台性能。结合Radeon和Ryzen AI技术，升级到支持DisplayPort™ 2.1的新一代显示器，并利用高达16 GB的显存，在当下和未来几年尽享AAA大作的视觉震撼。\nAMD FidelityFX Super Resolution",
+          "notes": "高达16GB为官网该系列宣传文案，容量仍按具体SKU核对。",
+          "references": [
+            {
+              "alt": "详情页-RX-7090-超合金黑_09.jpg",
+              "page_url": "https://www.vastarmor.com/superAlloy/product32.html",
+              "page_title": "VASTARMOR Radeon™ RX 9070 超合金",
+              "model": "AH-907016DC5BR4R/AH-907016DC5PR4R",
+              "kind": "product_description",
+              "position": 9,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250401/1743490949569711.jpg"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dock-os-wording",
+      "type": "source_claim_boundary",
+      "topic": "VST3D01操作系统位数表述",
+      "description": "兼容图片原文列Windows 10/11（32位与64位）。",
+      "handling": "忠实记录图文，但不将其扩展为每个版本与位数组合均受硬件/驱动支持的独立保证。",
+      "sources": [
+        {
+          "sha256": "97682da1effb3ed3b6618083ba77519676f1a6054f3fdc927c6bc48352c69a11",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250513/1747119582211805.png"
+          ],
+          "verified_text": "广泛兼容，适配多元\n支持多种主流操作系统和设备类型，无论是 Windows 系统的笔记本电脑，迷你主机，掌上型主机，都能完美适配。让您无需担心兼容性问题，尽情享受外接式显卡拓展坞带来的强大功能。\n支持 Windows 10 / 11（32位 & 64位）操作系统\n支持 Intel 系列笔记本 & NUC & 掌机，带有雷电支持（包含雷电3/4/5）等装置\n支持带有 USB4.0 接口的 AMD & ARM 系列笔记本 & 迷你主机 & 掌机",
+          "notes": "这里只核验图片原文，Windows版本与位数的组合沿用原图，不据此扩大实际兼容承诺。",
+          "references": [
+            {
+              "alt": "基站-VST3D01_07.png",
+              "page_url": "https://www.vastarmor.com/eGPU-Dock/VST3D01.html",
+              "page_title": "VASTARMOR eGPU Dock VST3D01",
+              "model": "VST3D01",
+              "kind": "product_description",
+              "position": 7,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250513/1747119582211805.png"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dock-tungsten-wording",
+      "type": "literal_source_wording",
+      "topic": "VST3D01钨制组件原文",
+      "description": "散热介绍原图使用钨制组件一词。",
+      "handling": "未以工程常识改写成铜制组件。",
+      "sources": [
+        {
+          "sha256": "ce57772e00789d7d6bce8ad45ebe224a9f9670bf94822f57bb07514f3b3e1da2",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20250513/1747119578343879.png"
+          ],
+          "verified_text": "优质选材，稳定可靠\n采用高品质的材料制造，确保在长时间使用过程中的稳定性和可靠性。特别是内部的钨制组件，有效提升了信号传输的速度和稳定性，减少数据丢失和延迟。\n高效散热\n最佳工作状态\n延长使用寿命",
+          "notes": "原图写作钨制组件，未依据工程常识改成铜制。",
+          "references": [
+            {
+              "alt": "基站-VST3D01_06.png",
+              "page_url": "https://www.vastarmor.com/eGPU-Dock/VST3D01.html",
+              "page_title": "VASTARMOR eGPU Dock VST3D01",
+              "model": "VST3D01",
+              "kind": "product_description",
+              "position": 6,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20250513/1747119578343879.png"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rx6900-shared-rx6800-photo",
+      "type": "source_conflict",
+      "topic": "RX6900XT页面复用RX6800XT标识图",
+      "description": "Powerful.png显卡顶面明确印RX6800XT，但同时被RX6900XT超合金和RX6900XT合金详情页复用。",
+      "handling": "图片标签不改变页面SKU身份，分别保留型号不一致。RX6800XT合金页面使用同图与其标题一致，不列为冲突。",
+      "sources": [
+        {
+          "sha256": "1e89f189b3f312a5a2b6ef9d08c79c33a4757af9d58d01a49410ceed8f5bb706",
+          "source_urls": [
+            "https://www.vastarmor.com/uploadfiles/image/Powerful.png"
+          ],
+          "verified_text": "RX 6800 XT。RADEON。",
+          "notes": "此图片实际印RX6800XT，被RX6900XT超合金(product11)及合金(product10)页面复用时型号不一致。RX6800XT合金(product9)使用该图与其标题一致。",
+          "references": [
+            {
+              "alt": "",
+              "page_url": "https://www.vastarmor.com/superAlloy/product11.html",
+              "page_title": "VASTARMOR Radeon™ RX 6900 XT 超合金",
+              "model": "AH-69XTATCBR",
+              "kind": "product_description",
+              "position": 6,
+              "image_url": "https://www.vastarmor.com/uploadfiles/image/Powerful.png"
+            },
+            {
+              "alt": "",
+              "page_url": "https://www.vastarmor.com/Alloy/product10.html",
+              "page_title": "VASTARMOR Radeon™ RX 6900 XT 合金",
+              "model": "AH-69XTALCBR",
+              "kind": "product_description",
+              "position": 6,
+              "image_url": "https://www.vastarmor.com/uploadfiles/image/Powerful.png"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "manual-language-differences",
+      "type": "source_language_difference",
+      "topic": "说明书中英文措辞差异",
+      "description": "中英面板在视频播放/recording、卸载完成、卡扣动作、操作系统译词及联系方式存在差异或信息互补。",
+      "handling": "中文正文依中文原图，英文差异单列，不将翻译错误变成新的功能或操作要求。",
+      "differences": [
+        {
+          "id": "video_recording_vs_playback",
+          "panel": "en-1 / zh-1",
+          "kind": "semantic_difference",
+          "english": "high-quality video recording",
+          "chinese": "高质量的视频播放",
+          "handling": "保留双方原文差异，中文知识不增加录制功能推断。"
+        },
+        {
+          "id": "uninstall_driver_ambiguous",
+          "panel": "en-2 / zh-2",
+          "kind": "translation_omission",
+          "english": "After the driver is completed",
+          "chinese": "驱动卸载完成后",
+          "handling": "中文步骤使用明确的卸载完成含义。"
+        },
+        {
+          "id": "uninstall_latch_ambiguous",
+          "panel": "en-2 / zh-2",
+          "kind": "translation_ambiguity",
+          "english": "Press the motherboard PCI-E slot to secure the tab.",
+          "chinese": "按下主板 PCI-E 插槽固定卡扣",
+          "handling": "中文步骤按下卡扣，不把英文表述改写为按压插槽本体或固定显卡的新动作。"
+        },
+        {
+          "id": "operating_system_mistranslation",
+          "panel": "en-4 / zh-4",
+          "kind": "translation_error",
+          "english": "current exploration system",
+          "chinese": "当前的操作系统",
+          "handling": "中文资料保留操作系统。"
+        },
+        {
+          "id": "localized_contacts",
+          "panel": "en-1 / zh-1",
+          "kind": "complementary_details",
+          "english": "Service@vastarmor.com, website and 1 QR code",
+          "chinese": "400-966-3588, website, WeChat/Weibo notice and 2 QR codes",
+          "handling": "各自来源清楚标注，不能声称所有联系方式同时印于两种语言面板。"
+        }
+      ],
+      "sources": [
+        {
+          "sha256": "8833efbdf1836bdb2be58cc7387b3c3b7a093c9072ceae21d17109236a5fa39a",
+          "source_urls": [
+            "https://www.vastarmor.com/static/upload/image/20260319/1773901867323861.jpg"
+          ],
+          "verified_text": "前言\n感谢您使用瀚铠显卡，您所选购的瀚铠显卡是由 AMD 高效能 3D 处理器芯片制成。该显卡兼具高质量的视频播放，高品质的 3D 渲染质量，提供了更好的显示及 3D 处理效果。此显卡使用优质散热片和风扇，有效降低了显卡在高速运算时产生的热量，从而确保显卡在正常温度下工作，提高系统稳定性。本显卡适用于日常使用、3D 游戏和专业设计，为您的 PC 电脑带来高性能 3D 效果。为台式电脑用户以及专业使用者提供了更好的解决方案，是一款全方位超高品质的显示卡。\n这是说明书中的通用产品介绍和宣传措辞，不能作为具体型号的量化性能保证。\n\n产品包装\n完整的瀚铠显卡，包装盒内应有以下的配件：\n原图对“其它”没有进一步列举，不得据此推断具体配件。\n\n技术支持与官方渠道\n在您使用瀚铠显卡过程中如有任何疑问，可随时致电我们的技术支持热线 400-966-3588。或登录我们的官方网站 www.vastarmor.com，了解更多详情，同时您也可以关注我们的微信公众号和微博。\n\n显卡安装：安装须知\n关闭计算机的电源，并且拔除电源插头。\n确保机箱有足够的位置安装您的显卡。\n安装时佩戴防静电手套，若没有静电手套，请先将手触摸一下金属导电物，确保您的身体不带静电。\n使用时若发现显卡有明显损坏，请勿接通电源。\n\n卸载现有显卡\n如果您安装的是一台新机器，可以跳过这一步。如果您是要替代您之前的显示卡，那么在安装新的显卡前，您需要卸载现有的驱动程序和显示卡。\n在 Windows 操作系统中，右键“我的电脑 / 此电脑”，选择“管理”，再选择“设备管理器”。在“显示适配器”中选择您现有的显卡驱动程序，右键选择“卸载设备”。\n驱动卸载完成后，关闭计算机并断开电源，打开主机面板。\n取掉显卡与显示器之间的连接线。\n拔掉显卡供电线（若无外接供电，可忽略）。\n取掉显卡与机箱之间的档片固定螺丝。\n按下主板 PCI-E 插槽固定卡扣。\n一手按住卡扣，一手垂直向上提出显卡。\n\n安装显卡\n打开主机外壳并卸载掉旧显卡后，从包装中取出新的显卡，去掉显卡金手指保护套。\n将显卡插入主板的 PCI-E-X16 插槽中。选择欲安装显卡的显卡插槽，并移除机箱自带扩展槽位挡板。\n将主板 PCI-E 插槽的回弹卡扣按下或向后滑动（不同主板插槽锁扣样式不一样，具体可查看主板的安装使用说明）。\n将显卡垂直向下对准 PCI-E-X16 插槽并小心插入，确保显卡的 PCI-E 接口与主板的 PCI-E-X16 插槽紧密接触在一起，滑回固定扣（按压式卡扣会自动回弹，可忽略）。\n轻轻调整显卡螺丝固定孔与机箱固定孔的孔位，齐整后将显卡金属挡板与机箱扩展槽用螺丝固定。\n若显卡带有外接电源接口（6pin / 8pin / 12pin / 16pin），则需将电源中对应的供电线插在显卡的外接电源接口上（需将显卡供电接口全部接满）。\n重新装上机器外壳、锁好螺丝，并将显示器接口传输用的显示设备通过传输线连接至显卡的对应接口（VGA / DVI / HDMI / DP / Type-C / MINI-DP，接口说明请看下图显卡接口说明）。\n将其它设备正确连接至计算机（恢复原状）。\n接通电源并启动计算机。\n\n显卡接口说明\nVGA\nDVI\nHDMI\nDP\nType-C\nMINI-DP\n原图为通用接口外观示意，不意味着任意瀚铠型号同时配备全部六种接口。具体接口以对应产品参数为准。\n\nHDMI 商标说明\nHDMI、HDMI High-Definition Multimedia Interface 等词汇、HDMI 商业外观及 HDMI 标识均为 HDMI Licensing Administrator, Inc. 的商标或注册商标。\n\n驱动软件安装：瀚铠官方显卡驱动下载\n打开网页浏览器访问 http://www.vastarmor.com/。\n点击“驱动下载”。\n根据显卡类型选择显卡驱动或型号搜索点击进入显卡下载界面。\n根据电脑系统选择对应驱动点击下载，等待下载完成后进行安装。\n这里保留说明书印刷地址与操作描述，不代表已经重新验证当前网站的完整交互。\n\nAMD 官网显卡驱动下载\n打开浏览器访问 https://www.amd.com/zh-hans/support。\n跳转后，在“搜索您的产品”处，根据您的显卡型号进行搜索，或在“列表中选中您的产品”处根据您选购的显卡系列、型号进行选择，选择完毕后，点击“提交”进入显卡驱动下载页面。\n选择您当前的操作系统，点击“下载”进行下载，等待下载完成后进行安装。\n这里核验说明书内容，不是对当前 AMD 网页交互的独立验收。\n\nAMD 显卡驱动安装\n驱动下载完成后打开驱动安装程序，点击“Install”开始安装。\n当出现 AMD Radeon Software 安装程序安装界面时，单击“安装”按钮，等待安装完毕后，点击“完成”并重启系统。",
+          "notes": "中文4/4面完整转录，英文4/4面完整视觉阅读并逐节语义比对。中英差异、二维码及封底范围见manual-visual.json。二维码只核验有效载荷，目标正文另见qr-targets.json。",
+          "references": [
+            {
+              "alt": "说明书.jpg",
+              "page_url": "https://www.vastarmor.com/Manual/",
+              "page_title": "瀚铠显卡使用说明书-瀚铠 VASTARMOR",
+              "kind": "manual",
+              "position": 1,
+              "image_url": "https://www.vastarmor.com/static/upload/image/20260319/1773901867323861.jpg"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source_url": "https://www.vastarmor.com/superAlloy/product37-1.html",
+      "issue": "页面所列完整 SKU 未全部出现在参数附件对应列中。附件只适用于精确匹配的 SKU。",
+      "model": "AH-9070XT16TVCCBRG8R",
+      "attachment_url": "https://www.vastarmor.com/static/upload/file/20260317/1773729084708121.xlsx",
+      "matched_models": [],
+      "unmatched_models": [
+        "AH-9070XT16TVCCBRG8R"
+      ]
+    },
+    {
+      "source_url": "https://www.vastarmor.com/superAlloy/product33.html",
+      "issue": "页面所列完整 SKU 未全部出现在参数附件对应列中。附件只适用于精确匹配的 SKU。",
+      "model": "AH-907016DC5BRW4R/AH-907016DC5PRW4R",
+      "attachment_url": "https://www.vastarmor.com/static/upload/file/20250226/1740557153382069.xlsx",
+      "matched_models": [
+        "AH-907016DC5BRW4R"
+      ],
+      "unmatched_models": [
+        "AH-907016DC5PRW4R"
+      ]
+    },
+    {
+      "source_url": "https://www.vastarmor.com/superAlloy/product32.html",
+      "issue": "页面所列完整 SKU 未全部出现在参数附件对应列中。附件只适用于精确匹配的 SKU。",
+      "model": "AH-907016DC5BR4R/AH-907016DC5PR4R",
+      "attachment_url": "https://www.vastarmor.com/static/upload/file/20250226/1740557153382069.xlsx",
+      "matched_models": [
+        "AH-907016DC5BR4R"
+      ],
+      "unmatched_models": [
+        "AH-907016DC5PR4R"
+      ]
+    },
+    {
+      "source_url": "https://www.vastarmor.com/static/upload/other/20230515/1684143569897429.zip",
+      "model": "AH-79XT20TCBR",
+      "os": "Win11 64",
+      "issue": "官网驱动下载链接返回 HTTP 200，但响应类型和内容是官网 HTML 页面而非驱动 ZIP。",
+      "document_path": "ServiceSupport/DriverDownload/046-AH-79XT20TCBR.md"
+    },
+    {
+      "id": "wallpaper-download-dimensions",
+      "issue": "14 套壁纸的第二档、第三档按钮尺寸与下载文件尺寸不一致。",
+      "source_url": "https://www.vastarmor.com/wallpaper/",
+      "checked_at": "2026-11-20",
+      "handling": "保留官网按钮标注，以每个 JPEG 文件头的实际像素说明下载尺寸。逐项对应见来源清单 wallpapers 的 resolution 与 file_pixels。"
+    }
+  ]
+}

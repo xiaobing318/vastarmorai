@@ -1,0 +1,165 @@
+"""Publish the supervisor's verified MCP endpoints only after retiring old requests."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import anyio
+import httpx
+import psutil
+from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from . import state
+
+
+class RouteRegistry:
+    def __init__(self, source: Path, acknowledgement: Path, upstreams: dict[str, str],
+                 validate: Callable[[dict], dict[str, str]]):
+        self.source = source
+        self.acknowledgement = acknowledgement
+        self.upstreams = upstreams
+        self.validate = validate
+        self.generation = -1
+        self.active: dict[str, set[asyncio.Task]] = {}
+        self.owners: dict[str, tuple[int, float]] = {}
+
+    async def update(self) -> None:
+        snapshot = await asyncio.to_thread(state.read_json, self.source)
+        if not isinstance(snapshot, dict) or type(snapshot.get("generation")) is not int:
+            raise ValueError("Invalid gateway route snapshot")
+        generation = snapshot["generation"]
+        if generation == self.generation:
+            return
+        if generation < self.generation or generation < 0:
+            raise ValueError("Gateway route generation regressed")
+        next_routes = self.validate(snapshot.get("mcpUrls"))
+        owners = snapshot.get("mcpOwners")
+        if not isinstance(owners, dict) or set(owners) != set(snapshot["mcpUrls"]):
+            raise ValueError("Missing MCP listener identities")
+        next_owners = {}
+        for service_id, owner in owners.items():
+            if (not isinstance(owner, dict) or type(owner.get("pid")) is not int or owner["pid"] <= 0
+                    or type(owner.get("createTime")) not in (int, float)
+                    or not math.isfinite(owner["createTime"])):
+                raise ValueError("Invalid MCP listener identity")
+            next_owners[f"/{service_id}/mcp"] = (owner["pid"], owner["createTime"])
+        withdrawing = [route for route, url in self.upstreams.items()
+                       if next_routes.get(route) != url or self.owners.get(route) != next_owners.get(route)]
+        draining: list[asyncio.Task] = []
+        for route in withdrawing:
+            del self.upstreams[route]
+            draining.extend(self.active.get(route, ()))
+        for task in draining:
+            task.cancel("MCP endpoint withdrawn")
+        if draining:
+            await asyncio.gather(*draining, return_exceptions=True)
+        self.upstreams.update(next_routes)
+        self.owners = next_owners
+        await asyncio.to_thread(state.write_json, self.acknowledgement, {"generation": generation})
+        self.generation = generation
+
+    @asynccontextmanager
+    async def watching(self):
+        await self.update()
+
+        async def poll() -> None:
+            last_error = None
+            while True:
+                await asyncio.sleep(0.1)
+                try:
+                    await self.update()
+                    last_error = None
+                except (OSError, ValueError) as exc:
+                    if type(exc) != last_error:
+                        logging.getLogger("vastarmorai.gateway").error("Cannot apply MCP route snapshot: %s", exc)
+                    last_error = type(exc)
+
+        watcher = asyncio.create_task(poll())
+        try:
+            yield
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+    def connection_trace(self, route: str):
+        pid, created = self.owners[route]
+
+        def accepted_by_owner(server: tuple, client: tuple) -> bool:
+            try:
+                proc = psutil.Process(pid)
+                return abs(proc.create_time() - created) < 0.001 and any(
+                    conn.laddr == server[:2] and conn.raddr == client[:2]
+                    for conn in proc.net_connections("tcp")
+                )
+            except (psutil.Error, OSError):
+                return False
+
+        async def trace(event: str, info: dict[str, Any]) -> None:
+            if event != "connection.connect_tcp.complete":
+                return
+            stream = info["return_value"]
+            try:
+                server = stream.get_extra_info("server_addr")
+                client = stream.get_extra_info("client_addr")
+                if server and client:
+                    for _ in range(5):
+                        if await asyncio.to_thread(accepted_by_owner, server, client):
+                            return
+                        # The accept loop can run just after the TCP handshake.
+                        await asyncio.sleep(0.02)
+                raise httpx.ConnectError("MCP connection owner could not be verified")
+            except BaseException:
+                with anyio.CancelScope(shield=True):
+                    await stream.aclose()
+                raise
+
+        return trace
+
+
+class LeasedRoutes:
+    """Keep ownership until the entire downstream response (including SSE) is closed."""
+
+    def __init__(self, app: ASGIApp, registry: RouteRegistry, managed: frozenset[str]):
+        self.app = app
+        self.registry = registry
+        self.managed = managed
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        route = scope.get("path")
+        if scope["type"] != "http" or route not in self.managed:
+            await self.app(scope, receive, send)
+            return
+        offline = JSONResponse({"error": "mcp_service_unavailable"}, status_code=503)
+        if route not in self.registry.upstreams:
+            await offline(scope, receive, send)
+            return
+        started = False
+
+        async def observe(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        active = self.registry.active.setdefault(route, set())
+        task = asyncio.create_task(self.app(scope, receive, observe))
+        active.add(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            if started:
+                # An active downstream stream cannot change status retroactively.
+                raise ClientDisconnect from None
+            await offline(scope, receive, send)
+        finally:
+            active.discard(task)

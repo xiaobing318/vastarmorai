@@ -1,0 +1,11 @@
+diff --git a/tools/ui/svelte.config.js b/tools/ui/svelte.config.js
+--- a/tools/ui/svelte.config.js
++++ b/tools/ui/svelte.config.js
+@@ -12,6 +12,7 @@ const config = {
+ 	extensions: ['.svelte', '.svx'],
+ 
+ 	kit: {
++		version: { name: process.env.VASTARMOR_WEBUI_VERSION },
+ 		adapter: adapter({
+ 			assets: outDir,
+ 			fallback: 'index.html',

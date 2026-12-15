@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "作用：指定搜索主题。候选值：1 至 2048 个字符且至少含一个非空白字符，可填中文型号、版本或关键词。影响：合并多余空白后检索。Brave 最多接受 600 个字符且不超过 75 个以空白分隔的词，DeepSeek 最多接受 128 个字符。限定站点时另填 domains。",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "limit": {
+      "type": "integer",
+      "description": "作用：限制返回结果数。候选值：1 至 20 的整数，默认 10。影响：较小的值减少返回条数，去重和站点过滤后实际结果可能更少。",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 20
+    },
+    "language": {
+      "type": "string",
+      "description": "作用：向搜索来源提供语言偏好。候选值：all（默认），或 2 至 3 个英文字母的语言代码，可用连字符附加 2 至 4 个字母，如 en、zh-CN、zh-Hant。影响：all 不限语言，其他值由来源按支持情况采用，结果仍可能包含其他语言。",
+      "default": "all",
+      "pattern": "^(all|[A-Za-z]{2,3}(-[A-Za-z]{2,4})?)$"
+    },
+    "time_range": {
+      "type": "string",
+      "description": "作用：请求一段时间内的结果。候选值：any（默认）、day、week、month 或 year。影响：any 不限时间，其余值依次请求最近一天、一周、一个月或一年。来源可能忽略时间偏好，发布日期以原文为准。",
+      "enum": [
+        "any",
+        "day",
+        "week",
+        "month",
+        "year"
+      ],
+      "default": "any"
+    },
+    "domains": {
+      "type": "array",
+      "description": "作用：限定结果所属的站点。候选值：省略、空数组，或最多 10 个不重复的主机名，不含协议、端口和路径。影响：省略或空数组时不限站点，填写后只保留所列主机或其子域名的结果。",
+      "items": {
+        "type": "string",
+        "description": "作用：指定一个允许的站点。候选值：长度为 1 至 253 个字符的 Unicode 或 ASCII 主机名。影响：服务将主机名转为 IDNA 形式后，与结果域名及其子域匹配。",
+        "minLength": 1,
+        "maxLength": 253
+      },
+      "maxItems": 10,
+      "uniqueItems": true,
+      "default": []
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "additionalProperties": false,
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "web_search",
+  "description": "作用：搜索公开网页并查找出处。候选值：含 query 的对象，可附 limit、language、time_range 和 domains。影响：返回适用来源的标题、网址和摘要，结果数量受命中情况、过滤条件与上限影响。"
+}

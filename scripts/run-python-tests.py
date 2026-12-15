@@ -1,0 +1,146 @@
+"""Run native regression tests with isolated, automatically removed artifacts."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+
+def run_worker(command: list[str], env: dict[str, str]) -> int:
+    """Keep pytest and its descendants under the same owner as their scratch directory."""
+    from vastarmorai_service_manager import processes
+
+    job = processes.WindowsJob()
+    try:
+        worker = processes.spawn_owned(
+            command, name="pytest", cwd=ROOT, job=job, env=env,
+            on_created=lambda _: None,
+            on_output=lambda source, line: print(line, file=sys.stderr if source == "stderr" else sys.stdout, flush=True),
+        )
+        try:
+            return worker.process.wait()
+        except (KeyboardInterrupt, SystemExit):
+            # Let pytest run fixture finalizers first, including detached service cleanup.
+            processes.refresh_owned(worker.record)
+            if os.name != "nt" and worker.process.poll() is None:
+                worker.process.send_signal(signal.SIGINT)
+                try:
+                    worker.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        finally:
+            try:
+                if os.name == "nt":
+                    job.terminate()
+                if not processes.terminate_owned(worker.record):
+                    raise RuntimeError("Failed to stop a test process")
+            finally:
+                worker.join_output()
+    finally:
+        job.close()
+
+
+def main(arguments: list[str] | None = None) -> int:
+    python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not python.is_file():
+        print("Run vastarmorai-dev --Setup with dev and build dependency groups first.", file=sys.stderr)
+        return 1
+    from scripts.temporary_workspace import temporary_workspace
+
+    build_root = ROOT / "build"
+    environment = os.environ.copy()
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTHONUTF8"] = "1"
+    print("Tests use simulated services and temporary directories under vastarmorai/build.", flush=True)
+    with temporary_workspace(build_root, "verification-") as temporary:
+        isolated = Path(temporary)
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            environment[name] = temporary
+        environment["VASTARMORAI_STATE_DIR"] = str(isolated / "state")
+        environment["PYINSTALLER_CONFIG_DIR"] = str(isolated / "pyinstaller-cache")
+        environment["UV_CACHE_DIR"] = str(isolated / "uv-cache")
+        environment["UV_PROJECT_ENVIRONMENT"] = str(ROOT / ".venv")
+        environment["UV_PYTHON_DOWNLOADS"] = "never"
+        environment.pop("PYTEST_ADDOPTS", None)
+        environment.pop("PYTEST_PLUGINS", None)
+        environment.pop("PYTHONPATH", None)
+        result = run_worker(
+            [str(python), "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()), "--run-suite",
+             *(sys.argv[1:] if arguments is None else arguments), "--basetemp", str(isolated / "pytest")],
+            env=environment,
+        )
+    return 130 if result in (-2, 130) else int(bool(result))
+
+
+class RequiredTests:
+    """In Actions, fail on a missing prerequisite or a new unexplained skip."""
+
+    def __init__(self):
+        self.skipped = []
+        self.required = {
+            "tests/test_session_large_record.py::test_large_saved_and_original_attachments_and_export[97-MiB]",
+            "tests/test_lifecycle.py::test_detached_lifecycle_keeps_argv_and_logs",
+            "tests/test_dev_commands.py::test_native_service_arguments_and_callers_directory",
+            "tests/test_archive_validation.py::test_deploy_is_static_and_never_replaces_output",
+            "tests/test_build_config_powershell.py::test_powershell_help_needs_no_configuration_or_python"
+            if os.name == "nt" else "tests/test_build_config_shell.py::test_help_is_readonly_from_another_directory",
+        }
+        self.suites = {"tests", "src/vastarmorai-mcp-materials/tests", "src/vastarmorai-mcp-websearch/tests"}
+
+    def pytest_collection_finish(self, session):
+        import pytest
+
+        collected = {item.nodeid for item in session.items}
+        missing = self.required - collected
+        for suite in self.suites:
+            if not any(node.startswith(suite + "/") for node in collected):
+                missing.add(suite)
+        if missing:
+            raise pytest.UsageError("Missing required CI tests: " + ", ".join(sorted(missing)))
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and report.passed:
+            self.required.discard(report.nodeid)
+            for suite in self.suites.copy():
+                if report.nodeid.startswith(suite + "/"):
+                    self.suites.remove(suite)
+        if not report.skipped:
+            return
+        reason = str(report.longrepr[2]).removeprefix("Skipped: ")
+        # Availability of file links and case-sensitive paths varies on hosted Windows.
+        expected = (
+            ("Requires native Linux", "Requires POSIX", "Requires native POSIX", "Exercises the POSIX",
+             "POSIX rejects", "Native Linux release", "Release job runs on Ubuntu", "Creating Windows file symlinks",
+             "Creating symlinks is", "Symlink creation", "Windows symlink creation", "Requires a case-sensitive")
+            if os.name == "nt" else
+            ("Requires native Windows PowerShell", "Tests Windows ", "Win32 extended-length",
+             "Windows shared-file", "Tests the non-Linux platform guard")
+        )
+        if not reason.startswith(expected):
+            self.skipped.append(f"{report.nodeid} ({reason})")
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        if self.required or self.suites:
+            print("Required tests did not pass", *sorted(self.required | self.suites), sep="\n", file=sys.stderr)
+            session.exitstatus = 1
+        if self.skipped:
+            print("Required tests skipped", *self.skipped, sep="\n", file=sys.stderr)
+            session.exitstatus = 1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--run-suite"]:
+        import pytest
+
+        plugins = [RequiredTests()] if os.environ.get("GITHUB_ACTIONS") == "true" else []
+        raise SystemExit(pytest.main(sys.argv[2:], plugins=plugins))
+    signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
+    raise SystemExit(main())

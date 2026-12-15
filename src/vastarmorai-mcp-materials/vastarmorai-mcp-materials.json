@@ -1,0 +1,25 @@
+{
+  "$schema": "./vastarmorai-mcp-materials.schema.json",
+  "protocolVersion": "2025-06-18",
+  "server": {
+    "name": "vastarmorai-mcp-materials",
+    "sessionIdleTimeoutSeconds": 1800,
+    "host": "127.0.0.1",
+    "preferredPort": 31813,
+    "portSearchLimit": 100,
+    "mcpPath": "/mcp",
+    "healthPath": "/health",
+    "allowedOrigins": [
+      "http://127.0.0.1:31810",
+      "http://localhost:31810",
+      "https://chat.vastarmorai.com"
+    ]
+  },
+  "materials": {
+    "root": "../vastarmorai-materials",
+    "defaultLimit": 5,
+    "maxLimit": 10,
+    "perResultCharacterLimit": 6000,
+    "totalCharacterLimit": 24000
+  }
+}

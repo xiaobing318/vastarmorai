@@ -1,0 +1,184 @@
+name: VastarmorAI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['vastarmorai-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vastarmorai-vX.Y.Z tag to rebuild and release from main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vastarmorai-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  resolve:
+    name: Resolve source and release tooling
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      object: ${{ steps.target.outputs.object }}
+      commit: ${{ steps.target.outputs.commit }}
+      trusted: ${{ steps.target.outputs.trusted }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && 'refs/heads/main' || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve the existing tag and check its project version
+        id: target
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && github.token || '' }}
+        run: python3 -I -B scripts/release-target.py
+
+  build:
+    needs: resolve
+    name: Build and verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-2025
+            python: ./.venv/Scripts/python.exe
+          - platform: linux
+            runner: ubuntu-26.04
+            python: ./.venv/bin/python
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      PROJECT_PYTHON: ${{ matrix.python }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+      RUN_LARGE_ARCHIVE_TEST: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Prepare and check the project-local environment
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Setup
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Check
+          else
+            bash ./vastarmorai-dev.sh --Setup
+            bash ./vastarmorai-dev.sh --Check
+          fi
+
+      - name: Locate Chromium for both Web UI test suites
+        run: |
+          "$PROJECT_PYTHON" - <<'PY'
+          import os, shutil
+          from pathlib import Path
+
+          candidates = [os.environ.get("CHROME_BIN")]
+          if os.name == "nt":
+              candidates.extend(Path(os.environ[key]) / relative
+                                for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(key)
+                                for relative in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"))
+          else:
+              candidates.extend(shutil.which(name) for name in ("google-chrome", "chromium", "chromium-browser"))
+          browser = next((Path(p).absolute() for p in candidates if p and Path(p).is_file() and os.access(p, os.X_OK)), None)
+          if not browser:
+              raise SystemExit("The Web UI tests require Chromium. Install it or set CHROME_BIN.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"CHROME_BIN={browser}", file=env)
+          PY
+
+      - name: Test both UIs, render Mermaid diagrams and run all suites
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --BuildUi
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Test
+          else
+            bash ./vastarmorai-dev.sh --BuildUi
+            bash ./vastarmorai-dev.sh --Test
+          fi
+
+      - name: Build and record the staged archive digest
+        id: package
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Build --SkipSync
+          else
+            bash ./vastarmorai-dev.sh --Build --SkipSync
+          fi
+
+      - name: Verify the native archive and exercise live sessions on release builds
+        id: verify
+        env:
+          BUILT_ARCHIVE_SHA256: ${{ steps.package.outputs.archive_sha256 }}
+        run: |
+          "$PROJECT_PYTHON" -I -B scripts/verify-ci-package.py
+
+      - name: Store this attempt's verified archive and its manifest
+        if: needs.resolve.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: |
+            dist/${{ steps.verify.outputs.archive }}
+            dist/verification.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish both verified archives
+    needs: [resolve, build]
+    if: >-
+      needs.resolve.outputs.tag != '' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # Run only the publishing code pinned from main by the read-only resolver.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.trusted }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ github.run_id }}-${{ github.run_attempt }}-windows
+          path: ${{ runner.temp }}/verified/windows
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ github.run_id }}-${{ github.run_attempt }}-linux
+          path: ${{ runner.temp }}/verified/linux
+
+      - name: Recheck the tag, commit and archive digests before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          TAG_OBJECT: ${{ needs.resolve.outputs.object }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: bash scripts/publish-github-release.sh "$RELEASE_TAG" "$TAG_OBJECT" "$SOURCE_COMMIT" "$RUNNER_TEMP/verified"

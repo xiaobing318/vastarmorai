@@ -1,0 +1,76 @@
+{
+  "$schema": "./vastarmorai.schema.json",
+  "configurationVersion": 4,
+  "publicUrl": "https://chat.vastarmorai.com/",
+  "llamaServer": {
+    "installDirectory": "../llama.cpp-bin",
+    "modelsRoot": "../ModelsData/TransformerModels",
+    "modelsDirectory": "SmartXH",
+    "modelsPreset": "./configure/SmartXH.ini",
+    "preferredPort": 31812,
+    "arguments": [
+      "--models-max",
+      "3",
+      "--sleep-idle-seconds",
+      "-1",
+      "--ui-mcp-proxy"
+    ]
+  },
+  "mcpServers": [
+    {
+      "id": "vastarmorai-mcp-materials",
+      "type": "materials",
+      "enabled": true,
+      "preferredPort": 31813,
+      "portSearchLimit": 100,
+      "sessionIdleTimeoutSeconds": 1800,
+      "settings": {
+        "root": "./src/vastarmorai-materials",
+        "defaultLimit": 5,
+        "maxLimit": 10,
+        "perResultCharacterLimit": 6000,
+        "totalCharacterLimit": 24000
+      }
+    },
+    {
+      "id": "vastarmorai-mcp-websearch",
+      "type": "websearch",
+      "enabled": true,
+      "preferredPort": 31814,
+      "portSearchLimit": 100,
+      "sessionIdleTimeoutSeconds": 1800,
+      "settings": {
+        "provider": "auto",
+        "referencesFile": "./configure/websearch-references.json"
+      }
+    }
+  ],
+  "admin": {
+    "host": "127.0.0.1",
+    "port": 31811
+  },
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 31810,
+    "healthPath": "/vastarmorai/health",
+    "maxRequestBodyBytes": 4194304,
+    "maxConcurrentMcpRequests": 16,
+    "maxConcurrentMcpStreams": 16,
+    "requestBodyTimeoutSeconds": 30,
+    "upstreamTimeoutSeconds": 600
+  },
+  "startup": {
+    "llamaPortSearchLimit": 100,
+    "mcpReadyTimeoutSeconds": 30,
+    "llamaReadyTimeoutSeconds": 600,
+    "gatewayReadyTimeoutSeconds": 30,
+    "pollIntervalMilliseconds": 250
+  },
+  "logging": {
+    "directory": "./logs",
+    "level": "INFO",
+    "maxBytes": 10485760,
+    "backupCount": 5,
+    "retentionDays": 30
+  }
+}

@@ -1,0 +1,279 @@
+# vastarmorai-mcp-materials 资料服务
+
+## 0. 运行方式
+
+资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。部署时编辑根 `vastarmorai.json`，启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
+
+开发机器可使用完整的 `vastarmorai.local.json`，每条启动或管理命令都必须显式指定 `--RuntimeConfig vastarmorai.local.json`。该文件不会自动加载，也不会与默认配置合并。默认发行包只带便携配置，不附带本地配置原件。
+
+公开 MCP 路径为 `/vastarmorai-mcp-materials/mcp`。浏览器从 [https://chat.vastarmorai.com/](https://chat.vastarmorai.com/) 访问时，托管 MCP 自动使用同源地址，不会请求浏览者自己的 localhost。
+
+`vastarmorai` 源码根目录的开发环境统一使用 `.venv`，Python 为 3.14 系列。MCP 子项目位于 `src/vastarmorai-mcp-materials`，内部 Python 包名为 `vastarmorai_mcp_materials`。安装、运行和打包命令见 [开发指南](../../docs/development.md)。服务启动过程中不安装第三方依赖。
+
+## 1. 工具与回答约束
+
+### 1.1 工具与路由
+
+五个工具分别检索资料的五个一级分类。表中“改用”一列与各工具 description 的【不要使用】段落一致。
+
+| MCP 工具 | 中文 title | 资料目录 | 适合的问题 | 不要使用时改用 |
+| --- | --- | --- | --- | --- |
+| `get_products_info` | 瀚铠产品资料查询 | `Products`：`GraphicsCards` 下的 SuperAlloy、Alloy、StarrySky、Explorer、Radeon-AI-PRO、eGPU-Dock 系列目录和产品页 | 型号与系列目录、参数规格、尺寸、接口、电源、显存与颜色版本、型号对比、eGPU Dock 扩展坞 VST3D01 | 驱动、说明书、质保、故障、壁纸、智能问答改用 `get_service_support_info`。新闻、评测、视频、微信微博、服务热线改用 `get_social_media_info`。购买渠道改用 `get_sales_network_info`。品牌与条款改用 `get_about_vastarmor_info` |
+| `get_service_support_info` | 瀚铠服务支持查询（驱动、说明书、质保、故障） | `ServiceSupport`：DriverDownload、UserManual、WarrantyPolicy、TechnicalSupport、Wallpapers、SmartQA | 驱动下载与版本、安装卸载、说明书、质保送修、掉驱动黑屏花屏等故障、支架安装、壁纸、智能问答入口“智能小瀚” | 只问参数改用 `get_products_info`。新闻、评测、视频、微信微博改用 `get_social_media_info`。购买渠道改用 `get_sales_network_info`。品牌与条款改用 `get_about_vastarmor_info` |
+| `get_social_media_info` | 瀚铠新闻评测与官方渠道查询 | `SocialMedia`：ProductNews、ProductReviews、ProductVideos、CommunityService 和 `OfficialChannels.md` | 产品新闻与新品发布、评测和视频链接、社群入口、官方微信微博、服务热线 | 驱动、安装、质保、故障改用 `get_service_support_info`。参数以 `get_products_info` 为准，不用新闻或评测标题代替规格。购买渠道改用 `get_sales_network_info`。品牌与条款改用 `get_about_vastarmor_info` |
+| `get_sales_network_info` | 瀚铠购买渠道与经销商查询 | `SalesNetwork`：PartnerStores、DistributorService | 京东、天猫、拼多多、抖音店铺链接，各省市经销商联系方式 | 参数改用 `get_products_info`。售后质保改用 `get_service_support_info`。官方热线和微信微博改用 `get_social_media_info`。品牌与条款改用 `get_about_vastarmor_info` |
+| `get_about_vastarmor_info` | 瀚铠品牌与官网条款查询 | `AboutVASTARMOR`：About、BrandVision、Terms | 品牌介绍、愿景与使命、官网隐私条款与使用条款 | 参数改用 `get_products_info`。驱动售后改用 `get_service_support_info`。新闻、评测和微信微博改用 `get_social_media_info`。购买渠道改用 `get_sales_network_info` |
+
+路由时还要注意以下资料特性，工具描述也向模型说明了这些内容：
+
+- 资料不含实时价格、库存和促销信息。被问到价格时只能说明资料没有该信息，并提供店铺链接。新闻中的起售价只代表发布当时的官网说法。
+- VST3D01 是外置显卡扩展坞，不是显卡，资料中没有它的驱动卡片。
+- 驱动卡片是带日期的官网页面快照，回答时写明版本号和 `collectedAt`，并引导用户到 AMD 官方页面确认当前版本。
+- 正文未核验的技术文章、微信评测和社群条目可提供标题、日期和原始链接。纯视频还可提供来源页标注的发布账号和播放器时长。
+- 官网“隐私条款”页面正文实际是使用条款，“使用条款”页面正文实际是隐私政策。“关于瀚铠”与“品牌愿景”两页正文相同。资料按官网原状保留，详见 官方资料库的 `README.md`。
+
+### 1.2 工具元数据
+
+工具 title、description、参数描述、server instructions，以及结果中的 `answerGuidance`、`message` 和 `recoveryHints` 都是中文。字段名、枚举值以及 `RESPONSE CONTRACT`、`SAFE_ANSWER` 标记保留英文。
+
+- description：开头一句说明用途，随后是【覆盖内容】【适合使用】【不要使用】【query 写法】段落。服务支持工具另有【驱动版本】段落，社交媒体、销售网络和品牌工具另有【注意】段落。末尾统一附加共享的【回答规则】。
+- server instructions：说明瀚铠是 VASTARMOR 的中文品牌名，包含按问题类型选择工具的路由表、价格提示和七条回答规则。
+- annotations：`readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`，`annotations.title` 与工具 `title` 相同。
+- `query`：字符串，默认空字符串，inputSchema 中 `maxLength` 为 4096。中文参数描述带有本工具的 query 示例。
+- `limit`：取 1 到 `maxLimit` 的整数或 null，默认 null，即使用 `defaultLimit`。上下限写在 inputSchema 中，描述里的上限和默认值也按当前配置生成。默认配置下 `limit: 0` 或 `limit: 11` 在执行检索前就被拒绝，返回 `isError=true` 的工具错误。
+- outputSchema：由 `src/vastarmorai_mcp_materials/contract.py` 中的 `SearchResponse`、`SearchResultItem` 和 `EvidenceScope` 模型生成，三者都允许额外字段。调用时 SDK 用 `SearchResponse` 校验 `structuredContent`，不符合时整次调用变为工具错误。修改 `materials.py` 的返回字段时必须同步修改 `contract.py`。
+
+### 1.3 查询与检索
+
+五个工具都接受 `query` 和可选 `limit`。query 为空，或只请求资料目录（例如“产品目录”）时返回分类概览，结果按目录顺序排列，不代表相关度。默认返回 5 条，最多 10 条，单条正文默认限制 6000 字符，合计默认限制 24000 字符。资料服务项的 `settings` 中的四个限制字段可调整这些值，截断结果通过 `truncated` 标记。
+
+查询最多包含 4096 个字符、1024 个不同检索词和 16 个去重后的子问题或型号分组。超出字符上限的请求由 inputSchema 拒绝。检索词或分组超限时返回中文错误，括号内保留 `tokens` 或 `segments` 关键词，调用方应精简或拆分 query。五个工具共用最多 4 个后台检索任务，磁盘扫描和评分不在协议事件循环中同步执行。长文优先返回与问题相关的段落，不能把截断片段视为完整原文。
+
+完整产品编号和显卡型号作为身份约束，支持空格、紧凑和连字符等价写法。型号不存在时不把其他型号作为对应产品返回。检索前统一别名：使用说明书、使用手册、说明书、手册都按“使用说明”处理，保修按“质保”处理。支持问题按驱动、手册、安装、质保和故障主题选择资料，来源地址、资产文件名和采集日期不作为型号匹配依据。
+
+多主题支持查询同时命中已核验和未核验的必要主题时，在应用 `limit` 和正文字符预算前，先安排已核验主题的最佳匹配，再安排未核验主题的最佳匹配。各组保留原有顺序，单主题相关度排序和 `evidenceScopes` 的主题顺序不变。
+
+比较多个产品时，型号、显存容量和颜色按各自对象关联。模型占用的显存与显卡自身容量分开处理，GB/s 等带宽单位不作为容量。驱动记录缺少身份属性时，仅通过唯一的完整 SKU 从对应产品资料补充，`identitySourceUrls` 返回该属性的产品页来源。这种关联不表示已核验驱动安装包。
+
+### 1.4 返回字段
+
+`structuredContent` 始终是完整的检索结果对象。顶层字段如下：
+
+| 字段 | 出现条件 | 说明 |
+| --- | --- | --- |
+| `answerGuidance` | 始终 | 中文回答指引。有可用正文时先简答，再展开细节并附来源。说明概览目录顺序、混合支持查询的已核验证据优先顺序或其他查询的首条匹配。按需提示驱动快照、`identitySourceUrls`、`sourceStatus`、正文限制、省略章节和工作负载显存 |
+| `status` | 始终 | `ok`、`partial` 或 `no_results`。资料库存在扫描或解析失败的文档时为 `partial`，即使有结果也是如此。没有结果且没有资料错误时为 `no_results` |
+| `category` | 始终 | 工具对应的一级分类，例如 `Products` |
+| `query` | 始终 | 调用时传入的原始 query |
+| `results` | 始终 | 结果数组，可能为空 |
+| `truncated` | 始终 | 有匹配结果因 `limit` 未返回，或正文因单条或合计字符预算被截断时为 `true` |
+| `responseMode` | 只有元数据或正文证据不完整且有结果时 | `metadata_only`、`partial_evidence` 或 `source_unverified`，见 1.6 |
+| `safeAnswer` | `responseMode=source_unverified` 时 | 唯一允许的完整回答，先列可参考的资料和可用来源链接，再用一句话说明正文限制 |
+| `evidenceScopes` | 必要主题存在 `metadata_only`、`unverified` 或 `no_results` 时 | 按主题列出的证据状态，字段见下文 |
+| `message` | `results` 为空时 | 中文说明。query 指定了型号或产品编号时提示资料中没有匹配内容、不要用其他型号替代，否则提示本分类没有找到匹配资料 |
+| `recoveryHints` | `status=no_results` 时 | 字符串数组，依次给出：换用中文关键词和标准型号写法，非空 query 时建议传空 query 查看目录，query 含其他分类关键词时建议改用对应工具，含价格类词语时说明资料不含实时价格，最后提示仍无结果时如实说明 |
+| `warnings` | 存在资料错误时 | 最多 10 条诊断摘要，不含内部堆栈 |
+
+`results` 中每条结果的字段如下：
+
+| 字段 | 出现条件 | 说明 |
+| --- | --- | --- |
+| `title` | 始终 | front matter 的 `title`，缺失时取第一个一级标题或文件名 |
+| `sourceUrl` | 始终 | front matter 的 `source_url` |
+| `relativePath` | 始终 | 相对资料根目录的路径 |
+| `pageType` | 始终 | `page_type`，缺失时为 `unknown` |
+| `collectedAt`、`verifiedAt` | 始终 | `collected_at`、`verified_at`，缺失时为 `unknown` |
+| `transcriptionStatus` | 始终 | `transcription_status`，缺失时为 `unknown` |
+| `bodyStatus`、`publishedDate`、`publisher`、`durationSeconds` | 视频仅收录元数据时 | `bodyStatus=metadata_only`，此时 `content` 和 `excerpt` 为空。按来源页记录返回发布日期、发布账号及播放器标示的秒数，缺少的字段省略 |
+| `excerpt` | 始终 | 约 360 字符的片段，优先定位 query 原文，其次是规范化后的 query 和检索词 |
+| `content` | 始终 | 返回正文，受单条和合计字符预算限制。长文截取与问题最相关的连续段落，截断处带省略号。产品页使用 1.7 的内容视图 |
+| `score` | 始终 | 相关度分数，保留 3 位小数。概览结果为 0 |
+| `relatedUrls` | 始终 | `related_urls` 数组，可能为空 |
+| `identitySourceUrls` | 驱动卡片从产品页补充属性时 | 通过唯一完整 SKU 补充显存容量、颜色或 GPU 属性的产品页链接，不能证明驱动安装包 |
+| `lastCheckedAt`、`sourceStatus`、`imageTranscriptionStatus` | front matter 有对应字段时 | `last_checked_at`、`source_status`、`image_transcription_status` 原值 |
+| `coverageNotes` | front matter 有 `coverage_notes` 时 | 恒为字符串数组。资料中写成单个字符串时转为单元素数组 |
+| `omittedSections` | 产品页内容视图省略了章节时 | 被省略的 `##` 章节标题数组，这些章节不能作为回答依据 |
+
+`evidenceScopes` 中每项的字段如下：
+
+| 字段 | 出现条件 | 说明 |
+| --- | --- | --- |
+| `topic` | 始终 | 主题标识，例如 `driver`、`warranty`、`manual`、`install`、`uninstall`、`bracket_install`、`drop_driver`、`artifacts`、`no_display`、`stutter`、`lighting`。多个主题用逗号连接，没有支持主题时为 `requested_source` |
+| `query` | 始终 | 该主题对应的规范化查询文本，最长 256 字符 |
+| `status` | 始终 | `verified`、`unverified`、`metadata_only` 或 `no_results` |
+| `returned` | 始终 | 该主题的最佳匹配资料是否出现在本次 `results` 中 |
+| `title`、`sourceUrl`、`relativePath`、`relatedUrls` | 找到匹配资料时 | 该主题最佳匹配资料的信息 |
+| `publishedDate`、`publisher`、`durationSeconds` | 最佳匹配是仅收录元数据的视频且相应信息已记录时 | 视频发布日期、发布账号和播放器标示的秒数 |
+
+服务支持类查询按驱动、质保、使用说明、安装和故障等主题逐项评估，其他查询只评估第一个检索主题。所有必要主题都是 `verified` 时不返回 `evidenceScopes`。没有任何结果时，只有两个以上必要主题才返回该字段，每项都是 `no_results`。
+
+### 1.5 RESPONSE CONTRACT 文本格式
+
+工具结果的 `content` 只有一段文本，格式由 `responseMode` 决定：
+
+| 情况 | 文本内容 |
+| --- | --- |
+| 没有 `responseMode`，无论 `status` 取何值 | 只有结果对象的 JSON |
+| `partial_evidence` | 第一行 `RESPONSE CONTRACT: partial_evidence`，第二行要求先简答有依据的主题，再给细节、来源和未覆盖主题的限制，空一行后是完整 JSON |
+| `metadata_only` | 第一行 `RESPONSE CONTRACT: metadata_only`，第二行限定回答只能使用视频元数据，空一行后是完整 JSON |
+| `source_unverified` | 第一行 `RESPONSE CONTRACT: source_unverified`，第二行是中文回答约束，空一行后是 `SAFE_ANSWER:` 和 `safeAnswer` 原文，不附 JSON |
+
+`source_unverified` 的文本示例：
+
+```text
+RESPONSE CONTRACT: source_unverified
+回答约束：下方 SAFE_ANSWER 是本次唯一允许的完整回答。请原样输出，不得补充事实、参数、步骤、其他工具结果或常识。
+
+SAFE_ANSWER:
+可先参考《显卡故障排查文章》：[原始页面](https://example.com/article)。
+
+这些资料的正文尚未核验，暂不能引用其中的具体事实、参数或处理步骤。
+```
+
+所有情况下 `structuredContent` 都包含完整字段，仅 `source_unverified` 的文本不附 JSON。
+
+### 1.6 核验规则与回答约束
+
+有可用的已核验正文时，先简短回答问题，再展开细节，并附上实际使用的精确来源链接。例如，用户报告屏幕出现色块或游戏画面有彩条时，可检索花屏专文，先给可尝试的排查步骤，再说明适用条件。驱动版本属于带日期的页面记录，需另外引导用户到资料中的官方 AMD 链接核对当前版本。
+
+资料满足以下任一条件即视为未核验：
+
+- `transcription_status = "unverified"`。
+- `source_status` 为 `unavailable` 或 `changed_unverified`。
+
+`metadata_unchanged` 只表示本轮没有重新核验正文，沿用此前的核验结果，不按未核验处理，例如 SmartQA 入口页仍可作为回答依据。结果中出现 `metadata_unchanged`、`unavailable` 或 `changed_unverified` 时，answerGuidance 会提醒区分 `lastCheckedAt` 与 `verifiedAt`，并遵循 `sourceStatus` 和 `coverageNotes`。`image_transcription_status` 只原样返回，不参与这项判定。
+
+评测以同题原创原刊补录且已核验正文时，若资料页标有 HTTPS 的 `content_source_url`，MCP 在 `sourceUrl` 返回实际引用的原刊，并在 `relatedUrls` 保留微信地址。原刊的复核不代表微信转载版已核对。
+
+独立产品视频、视频教程和确认仅为视频的评测，可从 front matter 的 `source_only`、`metadata_unchanged`、`not_required` 三项状态识别为 `bodyStatus=metadata_only`。这不影响使用 `source_only` 的壁纸。仅有视频元数据时使用 `responseMode=metadata_only`。查询来源、发布账号或播放时长时可按返回字段直接回答，并给出精确链接。资料可在 front matter 中设置 `published_date`、`publisher`、`duration_seconds`，已有条目也可从正文的发布日期、发布署名和播放器时长记录读取。询问视频步骤、评测数据或讲解时，先给来源，再说明不收录视频内容。不以其他视频或通用手册替代指定教程。未指定视频的一般步骤问题仍可用对应且已核验的正文。
+
+有随文活动说明或图文的产品视频页可以返回已核对的网页正文，供回答截止时间、奖品等问题。若用户询问片中帧率、画面或讲解，而该页文字没有给出相应信息，回答引用该视频链接并说明这一点。其他评测中的帧率只能归属于相应评测。
+
+如果结果为 `responseMode=source_unverified`，原样输出 `safeAnswer`。它先提供可参考的来源，再说明正文限制。没有来源链接时如实说明，不编造链接，也不拼接其他资料或常识推断步骤。技术支持问题优先使用支持工具，只有用户另行要求产品规格或媒体内容时才追加对应工具。
+
+`responseMode=partial_evidence` 表示本次只有部分主题取得可引用的正文。原因包括资料状态不同，或结果数量与长度上限使部分已核验正文未能返回。`evidenceScopes` 分别记录主题、来源、证据状态及匹配资料是否已返回。先回答 `status=verified` 且 `returned=true` 的主题。针对视频发布信息或时长，可以直接引用对应主题实际返回的元数据。对已核验但未返回的其他主题，可以单独检索。其余主题按实际情况说明限制及可用来源。必要主题中没有 `verified`、但有未核验资料时，使用 `source_unverified` 回答约束。
+
+核验限制针对问题实际需要的证据。无关的未核验候选不会否决独立已核验的手册或政策，但不能借通用手册推断尚未核验的故障专文内容。
+
+`status=no_results` 时，模型应参考 `message` 和 `recoveryHints` 换用中文关键词、标准型号写法或其他工具再试一次，仍无结果就如实告知，不用其他型号替代。
+
+### 1.7 产品页内容视图
+
+`page_type = "product_detail"` 的产品页末尾有较长的核验记录。为了把字符预算留给规格和介绍，返回的 `content` 和 `excerpt` 使用内容视图：
+
+- 省略三个 `##` 章节：参数附件核验、介绍图片与核验范围、来源与检查状态。其中的 `### 网页与附件的差异` 和 `### 概览字段的记法差异` 小节保留，它们记录了尺寸轴序等真实注意事项。
+- 删除以“原图 SHA-256：”开头的行、只有“官网原图”或“核验附件”图片链接的行，以及句中附带的原图 SHA-256 片段。
+- 页面上的每个产品编号都有 `driver_entry` 驱动卡片时，才省略 `## 驱动下载`。VST3D01 没有驱动卡片，因此保留该章节。
+- 被省略的 `##` 章节标题列入 `omittedSections`，answerGuidance 同时说明省略情况。省略了驱动下载时，answerGuidance 提示改用 `get_service_support_info` 查询驱动版本。
+- query 中含有“附件”“核验”“校验”或“sha”（不区分大小写）时返回完整正文，不带 `omittedSections`。
+- 评分、型号识别和规格字段提取仍使用完整正文，内容视图只影响返回的 `content` 和 `excerpt`。
+
+## 2. 资料格式与热更新
+
+资料根目录由根配置中资料服务项的 `settings.root` 指定，默认是根部署目录下的 `src/vastarmorai-materials`。子项目附带的独立配置使用相对于本目录的 `../vastarmorai-materials`。文件必须放在上表的五个一级分类下。
+
+MCP 只索引五个一级分类目录及其子目录中的 `*.md` 文件。资料根目录的 `README.md`、`_maintenance` 目录，以及分类目录中的 xlsx 参数表、图片等非 Markdown 文件都不参与检索。目录与工具的对应关系、字段含义、`page_type` 清单和已知来源特性见 官方资料库的 `README.md`。
+
+Markdown 按 UTF-8 读取，允许带 BOM。front matter 从文件第一行的 `+++` 开始，到下一个单独的 `+++` 行结束，内容按 TOML 解析：
+
+```markdown
++++
+title = "示例标题"
+source_url = "https://www.vastarmor.com/example/"
+section = "Products"
+page_type = "product_detail"
+collected_at = "2026-11-16"
+verified_at = "2026-11-16"
+last_checked_at = "2026-11-16"
+source_status = "body_verified"
+language = "zh-CN"
+related_urls = []
+asset_urls = []
+transcription_status = "not_required"
+image_transcription_status = "verified"
+coverage_notes = ["已核验本页 HTML 正文。", "介绍图片已完成视觉核验。"]
++++
+
+# 示例标题
+
+正文内容。
+```
+
+资料测试 `tests/test_material_corpus.py` 对正式资料执行以下检查，MCP 服务本身不校验这些字段：
+
+- 必填字段：`title`、`source_url`、`section`、`page_type`、`collected_at`、`verified_at`、`language`、`related_urls`、`asset_urls`、`transcription_status`、`last_checked_at`、`source_status`、`coverage_notes`。
+- `source_status` 只能是 `body_verified`、`metadata_unchanged`、`unavailable` 或 `changed_unverified`。
+- `transcription_status` 只能是 `not_required`、`verified`、`unverified` 或 `source_only`。
+- `section` 必须与所在一级目录相同，`language` 必须为 `zh-CN`，`coverage_notes` 不能为空。
+- `image_transcription_status` 为可选字段，测试不检查取值。当前资料使用 `verified`、`partial`、`unverified`、`not_required` 和 `no_knowledge`。
+
+不含 front matter 的 Markdown 也能被 MCP 检索，标题取第一个一级标题或文件名，但不能通过资料测试。为了让回答具有可点击的来源，正式资料应填写可核验的 `source_url`。采集日期与核验日期应反映实际行为，不把历史记录当成当前版本事实。
+
+索引在检索和健康检查时比较文件变化，新增、修改和移除资料无需重启服务。修改资料后重新调用对应工具，核对返回的来源、正文和日期，不仅观察文件保存成功。
+
+扫描或解析失败的文档会跳过，MCP 日志记录相对路径、原始错误消息和格式化异常链堆栈，仅在诊断变化时重新记录。工具结果的 `warnings` 返回诊断摘要，不包含内部堆栈。权限和 I/O 故障使健康状态降级，恢复后重新索引。正常删除和越出资料根目录的链接文件不作为解析错误。
+
+| 资料状态 | MCP 健康响应 | 启动器判断 |
+| --- | --- | --- |
+| 至少一份有效文档，无解析错误 | HTTP 200，`ok` | 可继续启动 |
+| 有有效文档，也有解析失败 | HTTP 200，`degraded` | 可用，需排查资料错误 |
+| 没有任何有效文档 | HTTP 503，`unavailable` | 该实例未就绪，监管器记录启动失败并继续启动其他组件 |
+
+## 3. 传输、网关与来源校验
+
+资料 MCP 的内部监听端口默认从 31813 开始，在配置允许的范围内向上寻找可用端口。它使用带会话的 Streamable HTTP，支持 SSE 响应。客户端可通过默认网关的稳定地址 `http://127.0.0.1:31810/vastarmorai-mcp-materials/mcp` 连接。
+
+启动器从 `publicUrl` 派生允许来源，并加入本机网关地址。网关和 MCP 均校验来源，不要通过放开全部 Origin 解决配置错误。请求体大小、并发 MCP 请求数和上游超时由根配置 `gateway` 管理。
+
+`maxConcurrentMcpRequests` 限制 POST 调用，`maxConcurrentMcpStreams` 独立限制 GET/SSE，二者默认均为 16。DELETE 使用独立的 4 个关闭请求额度，事件流不会挤占工具调用和会话关闭通道。`requestBodyTimeoutSeconds` 默认 30 秒，限制客户端正文总读取时间，超时返回 408 并释放额度。会话在 `mcpServers[].sessionIdleTimeoutSeconds` 指定时间内没有新请求时回收，默认 1800 秒，客户端之后需要重新初始化。
+
+GET、POST、DELETE 各有与额度对应的有限 HTTP 连接池，llama 转发使用独立连接池。正常 DELETE 后还会清除锁定 SDK 1.29 遗留的已终止会话记录。此兼容适配集中在服务端一处，未来升级 SDK 时需复核 DELETE、活动会话、SSE 和空闲回收测试。
+
+网关在根 HTML 中注入托管 MCP 设置，支持 gzip HTML，修正注入后的编码和长度信息。根 HTML 不透传条件缓存头，避免上游 304 使页面绕过注入。网关提供已构建的聊天静态资源，并向模型服务转发聊天请求。
+
+网关 `/sw.js` 用于迁移当前作用域已确认的旧 UI 预缓存。导航请求使用网络，必要时自动重新加载页面一次。它不主动删除聊天 IndexedDB、用户 localStorage 或其他缓存。已有浏览器在完成 worker 更新前可能短暂显示旧页面，不应把首次响应仍旧视为迁移必然失败。
+
+## 4. 版本与日志
+
+MCP 握手、健康响应和运行信息都包含服务版本。资料 MCP 独立维护自身版本，根项目统一生成发行包和冻结包元数据。依赖变动后请核对锁文件、测试和打包结果。
+
+Windows 在便携程序目录执行以下命令查看 MCP 日志。
+
+```powershell
+.\vastarmorai-cli.exe --Logs --Role vastarmorai-mcp-materials
+.\vastarmorai-cli.exe --Logs --Role vastarmorai-mcp-materials --Follow
+```
+
+Linux 便携程序使用 `./vastarmorai-cli` 加相同参数。从源码查看时，Windows 使用 `.\vastarmorai-dev.ps1`，Linux 使用 `./vastarmorai-dev.sh`，参数同上。
+
+若实例由本地配置启动，以上命令也要增加 `--RuntimeConfig vastarmorai.local.json`，否则会查询默认配置对应的另一份运行记录。
+
+MCP 诊断包含工具名、耗时、结果数量、索引状态和资料解析错误。MCP 和网关异常事件保留错误码、阶段、原始 `errorMessage` 和完整异常链堆栈，网关中关联请求的事件还保留请求 ID。同一异常传播经过多层时只记录一份完整堆栈。正常断连、取消和停止不新增故障堆栈。
+
+日志不做脱敏。应用不主动采集工具查询原文、完整返回正文、聊天正文、请求头或局部变量，异常消息中已有的信息原样保留。HTTP 错误响应与 MCP 对外诊断摘要保持独立，不将日志堆栈返回给调用者。`supervisor` 日志用于定位启动和就绪失败，`gateway` 日志用于定位 Origin、代理、请求限制及上游连接错误。
+
+日志轮转、保留时间和目录统一使用根 `logging` 配置。默认每文件 10 MiB、5 份备份、历史运行保留 30 天，停止服务不会立即清除日志。
+
+子进程 stdout/stderr 原样转存，不再次受到父进程事件日志等级过滤。将 `logging.level` 调为 WARNING 或 ERROR 后，已经由子进程输出的错误与多行堆栈仍会保留。
+
+## 5. 测试与排错
+
+按 [开发指南](../../docs/development.md) 在源码根目录完成初始化和双前端构建后，Windows 运行以下命令。
+
+```powershell
+.\vastarmorai-dev.ps1 --Test
+```
+
+Ubuntu 使用 `./vastarmorai-dev.sh --Test`。验证入口使用根 `.venv`，一并运行启动器与 MCP 测试，并在结束后清理隔离的临时测试目录，不启动真实模型。测试覆盖五个工具、资料检索和热更新、响应限制、来源引用、空资料库、错误资料、协议和网关行为。真实浏览器中的模型工具调用仍需在完整服务启动后验证。
+
+排错时按以下顺序检查。
+
+1. 运行 `--Doctor`，确认资料目录存在、配置合法，查看路径检查与网关监听信息。端口已有监听时会显示 `INFO`，需进一步确认占用程序。
+2. 运行 `--Status`，确认各个已启用的 MCP 和网关运行状态。
+3. 查看 `vastarmorai-mcp-materials` 日志，检查有效文档数量、工具调用错误及 front matter 解析错误。
+4. 若浏览器 MCP 连接失败，再查看 `gateway` 日志和请求的 `Origin`。
+5. 若工具结果正常但模型没有调用工具，检查页面的托管 MCP 是否启用、当前模型是否支持工具调用，并区分资料结果与模型生成行为。
+
+测试启动的服务必须在结束后停止，临时资料和运行目录必须清理。排错所需日志与真实资料分开保存，避免删除尚未确认退出的实例归属记录。
+
+更新资料前保留需要恢复的原文件。工具结果异常时先回退对应资料，再重新调用工具确认索引已更新。若升级程序后异常，按 [主程序使用指南](../../README.md) 停止实例并恢复同一版本的程序和配置，不用删除聊天数据库或整份资料目录排错。

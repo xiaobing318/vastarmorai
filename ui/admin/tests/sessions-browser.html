@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head><meta charset="utf-8"><title>Session ledger regression</title></head>
+  <body>
+    <img src="./layout-complete" alt="" hidden>
+    <div id="app"></div><output id="result">pending</output>
+    <script type="module">
+      import { mount, tick } from 'svelte';
+      import App from '../src/App.svelte';
+      import '../src/app.css';
+      import { checkSessionTitle } from './session-title-checks.js';
+      import { reviewArchive } from './session-tree-fixture.js';
+      import { checkNodeHover } from './session-node-hover.js';
+      import { checkActiveArchive, checkLiveSubscriptions } from './session-live-client-checks.js';
+
+      const output = document.querySelector('#result');
+      const api = '/vastarmorai/admin/api';
+      const csrf = 'fixture-csrf';
+      const date = Date.UTC(2026, 11, 4, 5);
+      const row = (id, title) => ({ id, title, updatedAt: date, questionCount: 1, models: ['Fixture model'] });
+      const firstFullTitle = '显示器连接排查：请核对当前输入接口、显卡输出方式和驱动版本。'.repeat(80) + ' GPU 🚀 END';
+      const first = row('first', firstFullTitle.slice(0, 2048));
+      first.models = ['SmartXH'];
+      first.syncState = 'pending';
+      first.titleMayBeTruncated = true;
+      first.titleTruncated = true;
+      const review = row('review', 'Review session');
+      // The known-truncated prefix has zero visual width, but the full title overflows.
+      const other = row('other', '\u200b'.repeat(2048));
+      const otherFullTitle = other.title + ' Title with a visible ending'.repeat(12) + ' 终点';
+      other.titleMayBeTruncated = true;
+      other.titleTruncated = true;
+      let table = [first, review, other];
+      let unsupported = false;
+      const deleted = [];
+      const archive = reviewArchive(date, csrf, expect);
+      const probes = [], downloads = [];
+      let titleReads = 0;
+      let otherTitleReads = 0;
+      const unexpectedTitleReads = [];
+      const respond = (body, status = 200) => Promise.resolve(
+        new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }),
+      );
+
+      const originalFetch = window.fetch.bind(window);
+      const nativeClick = HTMLAnchorElement.prototype.click;
+      // Capture the programmatic handoff to the browser's download manager.
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.hasAttribute('download') && !this.isConnected) {
+          downloads.push(this.href);
+          return;
+        }
+        return nativeClick.call(this);
+      };
+      window.fetch = (input, options) => {
+        const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+        if (!url.pathname.startsWith(api + '/')) return originalFetch(input, options);
+        const endpoint = url.pathname.slice(api.length);
+        if (endpoint === '/session') return respond({ authenticated: true, csrfToken: csrf });
+        if (endpoint === '/services') return respond({ services: [], revision: '1',
+          autoEngineCatalog: [], defaultAutoEngineOrder: [], configuredKeys: {} });
+        if (endpoint.endsWith('/live')) {
+          if (url.searchParams.has('cursor')) {
+            return new Promise((_, reject) => options.signal.addEventListener('abort',
+              () => reject(new DOMException('Aborted', 'AbortError')), { once: true }));
+          }
+          return respond(endpoint === '/sessions/live' ? { cursor:'idle', sessions:[] } :
+            { cursor:'idle', reset:true, nodes:[], body:null, currNode:null, more:false });
+        }
+        if (options?.method === 'HEAD' && endpoint.startsWith('/sessions/review/')) {
+          probes.push(url.href);
+          const status = url.searchParams.get('revision') === String(archive.revision) ? 204 : 409;
+          return Promise.resolve(new Response(null, { status }));
+        }
+        if (endpoint === '/sessions') {
+          if (unsupported) return respond({ error: 'archive_format_unsupported' }, 409);
+          const pageTwo = url.searchParams.get('cursor') === 'second-list-page';
+          return respond({ revision: 3, sessions: pageTwo ? table.slice(1) : table.slice(0, 1),
+            nextCursor: !pageTwo && table.length > 1 ? 'second-list-page' : null });
+        }
+        if (['/sessions/review/tree', '/sessions/review/messages/read', '/sessions/review/label',
+            '/sessions/review/view', '/sessions/review/state'].includes(endpoint)) {
+          return archive.fetch(endpoint, url, options, respond);
+        }
+        if (endpoint === '/sessions/first/title') {
+          expect((options?.method ?? 'GET') === 'GET', 'Full title must be requested with GET');
+          titleReads++;
+          return respond({ title: firstFullTitle });
+        }
+        if (endpoint === '/sessions/other/title') {
+          otherTitleReads++;
+          return respond({ title: otherFullTitle });
+        }
+        if (endpoint.endsWith('/title')) unexpectedTitleReads.push(endpoint);
+        if (['/sessions/first/tree', '/sessions/first/view', '/sessions/first/state'].includes(endpoint)) {
+          return respond({ id: first.id, revision: 1, currNode: null, coverage: null, syncState: 'committed',
+            epoch: 1, manifestDigest: 'first', selectedId:null, messages:[], originals:[], consumed:0,
+            nodes: [], nextCursor: null });
+        }
+        if (endpoint === '/sessions/delete' && options.method === 'POST') {
+          expect(new Headers(options.headers).get('X-CSRF-Token') === csrf, 'Missing deletion CSRF token');
+          const { ids } = JSON.parse(options.body);
+          deleted.push([...ids].sort());
+          table = table.filter(session => !ids.includes(session.id));
+          return respond({ deleted: ids.length });
+        }
+        return respond({ error: 'unknown_fixture_endpoint' }, 404);
+      };
+
+      const main = () => document.querySelector('main');
+      const buttons = (container = main()) => Array.from(container.querySelectorAll('button'));
+      const button = (label, container) => buttons(container).find(item =>
+        item.textContent.trim().replace(/^←\s*/, '') === label);
+      const openRow = id => document.getElementById('session-view-' + id);
+      const node = id => main().querySelector('[data-node-id="' + id + '"]');
+      const article = id => main().querySelector('article[data-message-id="' + id + '"]');
+      const pathIds = () => Array.from(main().querySelectorAll('article[data-message-id]'), item => item.dataset.messageId);
+      const selected = name => main().querySelector('input[aria-label="选择 ' + name + '"]');
+      const frame = () => new Promise(resolve => setTimeout(resolve, 5));
+      async function until(check, error) {
+        for (let attempt = 0; attempt < 400; attempt++) {
+          if (check()) return;
+          await frame();
+        }
+        throw Error(error);
+      }
+      async function graphNode(id) {
+        if (node(id)) return node(id);
+        // A narrow viewport only mounts nearby graph columns. Walk the published
+        // keyboard navigation, which also pans the diagram to the focused item.
+        let active = main().querySelector('[role=treeitem][tabindex="0"]');
+        expect(active, 'No focusable node in the graph');
+        active.focus();
+        const key = value => document.activeElement.dispatchEvent(
+          new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+        key('Home');
+        await frame();
+        for (let turn = 0; turn < 12; turn++) {
+          if (node(id)) return node(id);
+          key('ArrowDown');
+          await frame();
+        }
+        throw Error('Cannot reach node ' + id + ' from the keyboard');
+      }
+      function expect(condition, error) { if (!condition) throw Error(error); }
+      function downloadLinks(version) {
+        return ['attachments/file-a', 'attachments/preview-a', 'messages/export-u1/export'].map(part => {
+          const href = api + '/sessions/review/' + part + '?revision=' + version;
+          const link = main().querySelector('a[download][href="' + href + '"]');
+          expect(link, 'Missing version-bound download: ' + href);
+          return link;
+        });
+      }
+      async function press(label, context) {
+        const target = button(label, context);
+        expect(target && !target.disabled, 'Control unavailable: ' + label);
+        target.click();
+        await frame();
+      }
+      try {
+        await checkLiveSubscriptions(expect);
+        await checkActiveArchive(expect);
+        localStorage.setItem('vastarmorai.admin.language', 'zh');
+        mount(App, { target: document.querySelector('#app') });
+        const sessionTab = () => [...document.querySelectorAll('nav [role=tab]')]
+          .find(item => item.textContent.trim() === '会话数据');
+        await until(sessionTab, 'Session Data tab missing');
+        sessionTab().click();
+        await until(() => openRow(first.id), 'Ledger did not render first page');
+        expect(main().querySelector('table thead').textContent.includes('用户提问数'), 'Ledger missing question count');
+        const compact = new URLSearchParams(location.search).has('compact');
+        const firstRow = openRow(first.id).closest('tr');
+        expect(matchMedia('(max-width:43.75em)').matches === compact, 'Wrong fixture viewport');
+        expect(matchMedia('(prefers-reduced-motion:reduce)').matches === compact, 'Wrong fixture motion preference');
+        expect(getComputedStyle(firstRow).display === (compact ? 'grid' : 'table-row'), 'Wrong responsive ledger layout');
+        expect(firstRow.querySelector('th[scope=row] > small')?.textContent.includes('正在同步'),
+          'The synchronization label must remain outside the title viewport');
+        expect(titleReads === 0 && !archive.treeReads.length && !archive.bodyReads.length, 'The ledger eagerly loaded titles or transcripts');
+        await checkSessionTitle(firstRow, first.title + '…', { long: true, full: firstFullTitle, reduced: compact, expect });
+        expect(titleReads === (compact ? 0 : 1), 'Unexpected full-title fetches');
+        if (!compact) {
+          const cells = firstRow.cells;
+          const tableWidth = firstRow.closest('table').getBoundingClientRect().width;
+          expect(Math.abs(cells[1].getBoundingClientRect().width - tableWidth * 0.32) <= 2, 'Unexpected title column width');
+          for (const language of ['EN', '中文']) {
+            await press(language, document.querySelector('header.masthead'));
+            const headerCells = firstRow.closest('table').tHead.rows[0].cells;
+            for (const index of [2, 3, 4]) {
+              for (const cell of [headerCells[index], cells[index]]) {
+                const range = document.createRange();
+                range.selectNodeContents(cell);
+                expect(range.getClientRects().length === 1, 'Wrapped metadata in column ' + index + ': ' + cell.textContent);
+              }
+            }
+          }
+        }
+        firstRow.querySelector('.session-title-button').click();
+        await until(() => main().querySelector('.session-full-title[open]')?.textContent.includes(firstFullTitle),
+          'The keyboard/touch title action did not expose the complete title');
+        const fullTitleDialog = main().querySelector('.session-full-title[open]');
+        buttons(fullTitleDialog)[0].click();
+        await until(() => !fullTitleDialog.open, 'Full title dialog did not close');
+        expect(!archive.treeReads.length && !archive.bodyReads.length, 'Reading a ledger title fetched a transcript');
+        await press('下一页');
+        await until(() => openRow(review.id), 'Second ledger page unavailable');
+        await checkSessionTitle(openRow(review.id).closest('tr'), review.title, { long: false, reduced: compact, expect });
+        expect(!unexpectedTitleReads.length, 'A complete summary requested an unnecessary title');
+        expect(otherTitleReads === 0, 'Hovering another row fetched an unrelated title');
+        await checkSessionTitle(openRow(other.id).closest('tr'), other.title + '…', {
+          long: true, longPreview: false, full: otherFullTitle, reduced: compact, expect
+        });
+        expect(otherTitleReads === (compact ? 0 : 1), 'Incorrect full-title fetch count for the visually short summary');
+        selected(review.title).click();
+        openRow(review.id).focus();
+        openRow(review.id).click();
+        await until(() => article('t1')?.textContent.includes('Alpha result') && article('a1')?.textContent.includes('Fixture answer'),
+          'Default selection did not expose the current tool and its calling assistant');
+        expect(!main().querySelector('table'), 'Ledger still visible in detail view');
+        expect(main().querySelector('h1')?.textContent !== review.title && !main().querySelector('details.session-record'),
+          'The duplicate heading or raw session header is still in the transcript');
+        expect(archive.treeReads.length === 2 && archive.treeReads[1].cursor === 'next-tree-page' &&
+          archive.treeReads[1].revision === '7', 'All tree pages must be read automatically at a single revision');
+        expect(pathIds().join() === 'root,u1,a1,t1', 'Default transcript does not follow the physical parent chain');
+        expect(node('t1')?.getAttribute('aria-selected') === 'true', 'Current WebUI tool is not selected on the graph');
+        node('t1').focus();
+        node('t1').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+        await until(() => document.activeElement === node('root'), 'Keyboard Home did not reveal the root of the graph');
+        expect(pathIds().at(-1) === 't1', 'Moving keyboard focus changed the selected reading path');
+        expect(!archive.bodyReads.some(batch => batch.ids.some(id => ['edited', 'alternative', 'follow', 't2', 't3', 't4'].includes(id))),
+          'Opening the archive eagerly read a sibling branch or a non-selected tool result');
+        expect(article('u1').textContent.includes(archive.inertText) && !document.querySelector('[data-unsafe-archive]'), 'Unsafe message rendering');
+        const reasoning = Array.from(main().querySelectorAll('details')).find(item =>
+          item.textContent.includes('Fixture reasoning') && item.querySelector('summary')?.textContent.includes('推理'));
+        expect(reasoning && !reasoning.open, 'Reasoning missing or expanded by default');
+        const oldLinks = downloadLinks(7);
+        expect([...main().querySelectorAll('[role=status]')].some(item => item.textContent.includes('之前未同步的内容可能缺失')),
+          'No warning for incomplete historical coverage');
+        expect(main().textContent.includes('仅有 WebUI 保存的版本'), 'Missing legacy attachment provenance');
+        archive.revision++;
+        const originalHref = oldLinks[0].href;
+        oldLinks[0].click();
+        await until(() => main().textContent.includes('下载未开始') || main().textContent.includes('重新点击'),
+          'A stale download did not provide local feedback');
+        expect(!!article('t1') && !button('重新载入'), 'A stale download cleared the reading position');
+        expect(probes.length === 1 && probes[0] === originalHref && downloads.length === 0,
+          'A stale link handed off a download or probed the wrong version');
+        await until(() => main().querySelector('a[href$="attachments/file-a?revision=8"]'), 'Updated download links did not load');
+        const newLinks = downloadLinks(8);
+        for (const link of newLinks) {
+          link.click();
+          await until(() => downloads.at(-1) === link.href, 'Verified download was not opened: ' + link.href);
+        }
+        expect(probes.slice(1).join() === downloads.join(), 'Download was handed off without checking its version');
+        const tools = article('a1').querySelector('.session-tools');
+        expect(tools && !tools.open, 'Missing collapsed assistant tool calls');
+        await until(() => article('t1')?.textContent.includes('Alpha result'), 'The selected tool body did not load after the revision changed').catch(error => {
+          const reader = main().querySelector('.session-transcript');
+          const data = { scroll: reader?.scrollTop, client: reader?.clientHeight, height: reader?.scrollHeight,
+            selected: node('t1')?.getAttribute('aria-selected'), path: pathIds(), batch: archive.bodyReads.slice(-5),
+            article: article('t1')?.textContent };
+          throw Error(error.message + ' ' + JSON.stringify(data));
+        });
+        expect(!article('t2'), 'A parallel tool result appeared as an ancestor');
+        tools.open = true;
+        await until(() => tools.querySelectorAll('.session-result-link').length === 4, 'Parallel tool references did not open');
+        const toolRefs = [...tools.querySelectorAll('.session-result-link')];
+        const [alphaGroup, betaGroup] = tools.querySelectorAll('section');
+        const betaLink = betaGroup.querySelector('.session-result-link');
+        expect(alphaGroup.querySelector('h3').textContent === 'alpha_lookup' && betaGroup.querySelector('h3').textContent === 'beta_lookup' &&
+          alphaGroup.querySelector('.session-result-link').dataset.resultId === 't1' && betaLink.dataset.resultId === 't2' &&
+          toolRefs[0].textContent === toolRefs[1].textContent, 'Identical tool previews must retain their distinct calling ordinals');
+        betaLink.focus();
+        // The browser dispatches a zero-detail click on native button keyboard activation.
+        betaLink.click();
+        await until(() => article('t2')?.textContent.includes('Beta result'), 'The second tool reference is unreachable');
+        expect(pathIds().join() === 'root,u1,a1,t2' && !article('t1'), 'A parallel result changed the tool parent chain');
+        await until(() => document.activeElement === article('t2'), 'A focused tool reference lost focus after opening its result');
+        for (const [id, value] of [['t3', '0'], ['t4', 'false']]) {
+          const calls = article('a1').querySelector('.session-tools');
+          calls.open = true;
+          const reference = () => calls.querySelector('[data-result-id="' + id + '"]');
+          await until(reference, 'Missing reference for tool with body ' + value);
+          reference().click();
+          await until(() => article(id)?.querySelector('.session-text')?.textContent === value,
+            'The selected tool must render its JSON body verbatim: ' + value);
+          expect(pathIds().join() === 'root,u1,a1,' + id, 'JSON tool result attached to the wrong path');
+        }
+        const releaseLabel = archive.delayLabel();
+        await checkNodeHover({ treeItem: await graphNode('alternative'), shortItem: await graphNode('a1'), reduced: compact, expect,
+          labelRequests: archive.labelReads, releaseLabel, lastGlyph: '点', fullLabel: archive.longLabel });
+        const touchTarget = await graphNode('alternative');
+        const labelCount = archive.labelReads.length;
+        touchTarget.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'touch' }));
+        await new Promise(resolve => setTimeout(resolve, 330));
+        expect(archive.labelReads.length === labelCount, 'Touching a graph node started a hover-only full-label request');
+        touchTarget.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'touch' }));
+        const releaseRead = archive.delayRead('alternative');
+        (await graphNode('alternative')).click();
+        await until(() => archive.bodyReads.some(batch => batch.ids.includes('alternative')), 'Selecting a node did not request its body');
+        (await graphNode('edited')).click();
+        await until(() => article('edited')?.textContent.includes('Edited question'), 'A pending read blocked a new selection');
+        releaseRead();
+        await frame();
+        expect(pathIds().join() === 'root,edited' && node('edited').getAttribute('aria-selected') === 'true',
+          'A late answer replaced the edited-question path');
+        (await graphNode('alternative')).click();
+        await until(() => article('alternative')?.textContent.includes(archive.longLabel), 'Could not read the entire regenerated answer');
+        expect(pathIds().join() === 'root,u1,alternative', 'Sibling answer mixed into the selected path');
+        (await graphNode('t1')).click();
+        await until(() => article('t1')?.textContent.includes('Alpha result'), 'Cannot return to WebUI current node');
+        const fold = main().querySelector('[data-children-for="t1"]');
+        if (fold?.getAttribute('aria-expanded') === 'false') fold.click();
+        await until(() => node('follow'), 'A reply descended from a tool was lost');
+        node('follow').click();
+        await until(() => article('follow')?.textContent.includes('Follow-up after alpha'), 'Tool follow-up body unavailable');
+        expect(pathIds().join() === 'root,u1,a1,t1,follow', 'Tool follow-up was moved to a different parent');
+        main().querySelector('.graph-toolbar button').click();
+        await until(() => document.activeElement === article('follow'), 'The graph did not move focus to its selected message');
+        const readerReturn = main().querySelector('.session-reader-return');
+        expect(readerReturn, 'Reader has no way to return to its selected graph node');
+        readerReturn.click();
+        await until(() => document.activeElement === node('follow'), 'Reader did not restore focus to the selected graph node');
+        const scope = main().querySelector('.session-branch select');
+        scope.value = 'current';
+        scope.dispatchEvent(new Event('change', { bubbles: true }));
+        await until(() => !node('follow') && pathIds().at(-1) === 't1' && article('t1')?.textContent.includes('Alpha result'),
+          'Could not return to the current WebUI branch');
+        expect(pathIds().join() === 'root,u1,a1,t1', 'Current WebUI branch contains a different path');
+        scope.value = 'all';
+        scope.dispatchEvent(new Event('change', { bubbles: true }));
+        await until(() => node('follow')?.getAttribute('aria-selected') === 'true', 'The all-branches view lost its previous selection');
+
+        await press('EN', document.querySelector('header.masthead'));
+        expect(document.documentElement.lang === 'en' && button('Back to sessions'), 'Detail did not switch language');
+        expect(main().textContent.includes('Earlier unsynced content may be missing.'), 'Missing English coverage warning');
+        await press('Back to sessions');
+        expect(openRow(review.id) && document.activeElement === openRow(review.id), 'Return did not restore page/focus');
+        await press('中文', document.querySelector('header.masthead'));
+        expect(selected(review.title).checked && !selected(other.title + '…').checked, 'Return lost selection');
+        const all = main().querySelector('input[aria-label="选择本页全部会话"]');
+        expect(all.indeterminate, 'Header checkbox does not indicate a partial selection');
+        all.click(); await frame();
+        const deleteSelection = () => buttons().find(item => item.textContent.includes('删除所选'));
+        deleteSelection().click();
+        await until(() => document.querySelector('dialog[open]'), 'Missing bulk confirmation');
+        const confirmation = () => document.querySelector('dialog[open]');
+        expect(confirmation().textContent.includes('2'), 'Confirmation does not identify selection count');
+        const oldDialog = confirmation();
+        button('取消', oldDialog).click();
+        expect(!confirmation() && deleted.length === 0, 'Cancel sent a deletion');
+        // Reproduce the browser's queued close notification arriving after a reopen.
+        // Headless Chromium can defer its native animation-frame queue until after DOM capture.
+        deleteSelection().click();
+        await tick();
+        oldDialog.dispatchEvent(new Event('close'));
+        await tick();
+        expect(confirmation()?.querySelector('h2').textContent.includes('2'), 'Late close cleared the reopened selection');
+        await press('删除', confirmation());
+        await until(() => deleted.length === 1 && !confirmation(), 'Selected sessions were not deleted');
+        expect(deleted[0].join(',') === 'other,review' && table.length === 1, 'Deletion included an off-page session');
+        await until(() => openRow(first.id), 'Ledger did not refresh after deletion');
+        openRow(first.id).click();
+        await until(() => button('删除会话'), 'Missing individual delete action in detail');
+        expect(!main().textContent.includes(firstFullTitle), 'Detail repeats the full session title');
+        await press('删除会话');
+        expect(confirmation().querySelector('h2').textContent.includes('1'), 'Wrong individual deletion count');
+        await press('删除', confirmation());
+        await until(() => main().textContent.includes('尚无已归档的会话。'), 'Last deletion did not show empty ledger');
+        expect(deleted.length === 2 && deleted[1].join(',') === 'first', 'Wrong individual session deleted');
+
+        if (!compact) await press('EN', document.querySelector('header.masthead'));
+        for (const name of ['\u3000', '\u00a0', '\u3000显卡\u00a0对话\u3000\u00a0']) {
+          const display = name.includes('显卡') ? name : compact ? '无标题会话' : 'Untitled session';
+          table = [row(review.id, name)];
+          await press(compact ? '刷新' : 'Refresh');
+          const record = openRow(review.id).closest('tr');
+          expect(record.querySelector('.session-title-text').textContent === display, 'Incorrect Unicode title in the ledger');
+          expect(record.querySelector('input').getAttribute('aria-label') === (compact ? '选择 ' : 'Select ') + display,
+            'Incorrect Unicode title on the selection checkbox');
+          openRow(review.id).click();
+          await until(() => main().querySelector('.session-transcript'), 'No transcript after opening the Unicode title');
+          expect(!main().querySelector('.session-record') && main().querySelector('h1').textContent !== display,
+            'Detail repeats a ledger title');
+          await press(compact ? '返回会话台账' : 'Back to sessions');
+        }
+        unsupported = true;
+        await press(compact ? '刷新' : 'Refresh');
+        await until(() => main().querySelector('[role=alert]')?.textContent.includes(compact ? '状态目录' : 'state directory'),
+          'An unsupported archive was not distinguished from a temporary database failure');
+        expect(!button(compact ? '重新载入' : 'Reload', main().querySelector('[role=alert]')),
+          'An incompatible archive incorrectly offered a transient retry');
+        output.textContent = 'passed';
+      } catch (error) {
+        output.textContent = String(error);
+      } finally {
+        HTMLAnchorElement.prototype.click = nativeClick;
+        navigator.sendBeacon('/tests/layout-complete');
+      }
+    </script>
+  </body>
+</html>

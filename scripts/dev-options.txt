@@ -1,0 +1,16 @@
+--Help
+--Setup [--BuildConfig FILE] [--RecreateVenv]
+--Check [--BuildConfig FILE]
+--Dev [--BuildConfig FILE] [--SkipBrowser]
+--BuildUi [--SkipBrowser]
+--Test
+--Build [--BuildConfig FILE] [--RuntimeConfig FILE] [--SkipSync] [--Replace] [--SkipBrowser]
+--VerifyArchive --Archive FILE --Sha256 HASH [--Tag TAG]
+--Deploy --Archive FILE --Sha256 HASH --Destination DIR
+--Version [--InstallDir DIR]
+--Doctor [--RuntimeConfig FILE] [--InstallDir DIR]
+--Start [--RuntimeConfig FILE] [--InstallDir DIR] [--Detach]
+--Restart [--RuntimeConfig FILE] [--InstallDir DIR] [--Detach]
+--Stop [--RuntimeConfig FILE] [--InstallDir DIR] [--RunId ID]
+--Status [--RuntimeConfig FILE] [--InstallDir DIR] [--Json]
+--Logs [--RuntimeConfig FILE] [--InstallDir DIR] [--Role ROLE] [--Lines N] [--Follow]

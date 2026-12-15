@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Long session path regression</title></head>
+  <body>
+    <img src="./layout-complete" alt="" hidden>
+    <main id="app"></main><output id="result">pending</output>
+    <script type="module">
+      import { mount } from 'svelte';
+      import SessionData from '../src/SessionData.svelte';
+      import '../src/app.css';
+
+      const count = 600, pageSize = 200;
+      const pinnedRevision = 11;
+      const id = index => 'msg-' + index;
+      const bodies = new Set();
+      const pages = [];
+      const releaseLastPage = Promise.withResolvers();
+      const releaseLongParent = Promise.withResolvers();
+      let parentRequested = false;
+      const row = { id: 'long-session', title: 'Long archive', updatedAt: 1, questionCount: 300, models: [] };
+      const parent = id(count - 2), leaf = id(count - 1);
+      const reasoning = 'First line of the reasoning\n' + 'A line of archived reasoning\n'.repeat(240);
+      const body = item => item === parent ? 'Late parent paragraph. '.repeat(1800)
+        : item === leaf ? 'Short selected answer' : 'Full message for ' + item + ' ' + 'content '.repeat(24);
+      const node = index => ({ id: id(index), parent: index ? id(index - 1) : null,
+        type: 'text', role: index % 2 ? 'assistant' : 'user', preview: 'Node ' + index,
+        labelTruncated: true, timestamp: index, toolOwner: null });
+      const expect = (condition, reason) => { if (!condition) throw Error(reason); };
+      const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+      async function until(check, reason) {
+        for (let attempt = 0; attempt < 450; attempt++) {
+          if (check()) return;
+          await wait(10);
+        }
+        throw Error(reason);
+      }
+      async function request(path, method = 'GET', input, signal) {
+        const url = new URL(path, location.origin);
+        if (url.pathname.endsWith('/live')) {
+          if (url.searchParams.has('cursor')) return new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once:true }));
+          return url.pathname === '/sessions/live' ? { cursor:'idle', sessions:[] } :
+            { cursor:'idle', reset:true, nodes:[], body:null, currNode:null, more:false };
+        }
+        if (url.pathname === '/sessions') return { sessions: [row], revision: 1, nextCursor: null };
+        if (url.pathname.endsWith('/state') || url.pathname.endsWith('/view')) {
+          const state = { id:row.id, epoch:1, revision:pinnedRevision, currNode:leaf, syncState:'committed',
+            coverage:null, manifestDigest:'archive' };
+          if (url.pathname.endsWith('/state')) return state;
+          return { ...state, selectedId:leaf, nodes:Array.from({length:20}, (_, i) => node(count-20+i)),
+            nextCursor:null, messages:[{ ...node(count-1), content:body(leaf) }], originals:[], consumed:1 };
+        }
+        if (url.pathname === '/sessions/long-session/tree') {
+          const offset = Number(url.searchParams.get('cursor') || '0');
+          expect(offset === pages.length * pageSize, 'Tree did not automatically consume its next page');
+          if (offset) expect(url.searchParams.get('revision') === String(pinnedRevision), 'Unpinned tree page');
+          pages.push(offset);
+          if (offset + pageSize === count) {
+            await releaseLastPage.promise;
+          }
+          return { id: row.id, revision: pinnedRevision, currNode: id(count - 1), syncState: 'committed',
+            coverage: null, nodes: Array.from({ length: pageSize }, (_, item) => node(offset + item)),
+            nextCursor: offset + pageSize < count ? String(offset + pageSize) : null };
+        }
+        if (url.pathname === '/sessions/long-session/messages/read') {
+          expect(method === 'POST' && input.revision === pinnedRevision && input.ids.length <= 20,
+            'Unexpected batch method, revision or size');
+          const ids = input.ids.slice(0, 3);
+          ids.forEach(item => bodies.add(item));
+          if (ids.includes(parent)) {
+            parentRequested = true;
+            await releaseLongParent.promise;
+          }
+          return { consumed: ids.length, originals: [], messages: ids.map(item => ({
+            ...node(Number(item.slice(4))), content: body(item),
+            ...(item === id(1) ? { reasoningContent: reasoning } : {}) })) };
+        }
+        throw Error('Unexpected fixture request ' + path);
+      }
+
+      try {
+        mount(SessionData, { target: document.querySelector('#app'), props: { language: 'en',
+          t: (_, en) => en, request } });
+        await until(() => document.querySelector('#session-view-long-session'), 'Missing large archive in ledger');
+        document.querySelector('#session-view-long-session').click();
+        await until(() => pages.length === 3, 'Did not automatically request final tree page');
+        await until(() => document.querySelector('article[data-message-id="' + leaf + '"]')?.textContent.includes(body(leaf)),
+          'The selected answer must be readable while the final tree page is pending');
+        releaseLastPage.resolve();
+        await until(() => parentRequested, 'A nearby parent body was not loaded on initial selection');
+        await wait(120);
+        expect(bodies.size < count / 3, 'Selecting a long path eagerly requested every body');
+        const first = id(0);
+        const loadedArticle = key => [...document.querySelectorAll('article[data-message-id]')]
+          .find(el => el.dataset.messageId === key && el.textContent.includes(body(key)));
+        const reader = document.querySelector('.session-transcript');
+        expect(reader.scrollHeight > reader.clientHeight, 'The long transcript has no scrollable reader');
+        releaseLongParent.resolve();
+        function endpointInView() {
+          const paragraph = loadedArticle(leaf)?.querySelector('.session-text');
+          if (!paragraph) return false;
+          const viewport = reader.getBoundingClientRect(), text = paragraph.getBoundingClientRect();
+          return text.top >= viewport.top - 2 && text.bottom <= viewport.bottom + 2;
+        }
+        await until(endpointInView, 'The late oversized parent pushed the selected answer outside the reader viewport');
+        await wait(160);
+        expect(endpointInView(), 'The selected answer did not remain anchored after layout settled');
+        const beforeResize = reader.clientHeight;
+        const width = reader.clientWidth;
+        reader.style.width = reader.getBoundingClientRect().width + 'px';
+        reader.style.maxHeight = Math.floor(beforeResize / 2) + 'px';
+        expect(reader.clientHeight < beforeResize * .6 && reader.clientWidth === width,
+          'The resize fixture must change only the reader height');
+        await until(endpointInView, 'Reducing only the reader height hid the selected short answer');
+        await wait(100);
+        expect(endpointInView(), 'The reader lost its endpoint after resizing settled');
+        reader.dispatchEvent(new WheelEvent('wheel', {deltaY: -600, bubbles: true}));
+        reader.scrollTop = 0;
+        await until(() => loadedArticle(first), 'The start of a long selected path was not readable');
+        expect(bodies.size < count / 3, 'Reading both ends fetched all intermediate bodies');
+
+        const selected = document.querySelector('[role=treeitem][aria-selected="true"]');
+        selected.focus();
+        selected.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+        await until(() => document.activeElement.dataset.nodeId === first, 'Could not reach the beginning of the graph');
+        async function selectEarly(index) {
+          const item = document.querySelector('[data-node-id="' + id(index) + '"]');
+          expect(item, 'Missing early node in the graph: ' + index);
+          item.click();
+          await until(() => loadedArticle(id(index))?.classList.contains('selected-message'), 'Small reading path did not load');
+        }
+        for (const input of ['mouse', 'keyboard']) {
+          // Re-select a fresh path so the endpoint is initially followed for each activation.
+          if (input === 'keyboard') await selectEarly(3);
+          await selectEarly(2);
+          await until(() => loadedArticle(id(1))?.querySelector('pre')?.textContent === reasoning,
+            'The ancestor did not provide its long reasoning');
+          const currentReader = document.querySelector('.session-transcript');
+          const details = loadedArticle(id(1)).querySelector('details');
+          const summary = details.querySelector('summary');
+          expect(!details.open, 'Ancestor reasoning should initially be collapsed');
+          const beforeTop = summary.getBoundingClientRect().top;
+          const clip = currentReader.getBoundingClientRect();
+          expect(beforeTop >= clip.top && beforeTop < clip.bottom, 'The ancestor disclosure must be in view before activation');
+          if (input === 'mouse') {
+            summary.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true, view: window }));
+          } else {
+            summary.focus({ preventScroll: true });
+            summary.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+            // Synthetic key events do not activate native elements. Emulate the zero-detail click
+            // the browser sends when a focused disclosure is activated from the keyboard.
+            summary.click();
+          }
+          await until(() => details.open && details.querySelector('pre').clientHeight > currentReader.clientHeight * 3,
+            'The archived reasoning did not expand to multiple screenfuls');
+          await wait(150);
+          const firstLine = document.createRange();
+          firstLine.setStart(details.querySelector('pre').firstChild, 0);
+          firstLine.setEnd(details.querySelector('pre').firstChild, 'First line'.length);
+          expect(summary.isConnected && Math.abs(summary.getBoundingClientRect().top - beforeTop) < 3 &&
+            firstLine.getBoundingClientRect().top < currentReader.getBoundingClientRect().bottom,
+            input + ' activation returned to the selected endpoint instead of keeping the opened reasoning readable');
+          if (input === 'keyboard') expect(document.activeElement === summary, 'Opening reasoning discarded keyboard focus');
+        }
+        document.querySelector('#result').textContent = 'passed';
+      } catch (error) {
+        document.querySelector('#result').textContent = error.message;
+      } finally {
+        releaseLastPage.resolve();
+        releaseLongParent.resolve();
+        navigator.sendBeacon('/tests/layout-complete');
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,409 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://www.vastarmor.com.cn/schemas/vastarmorai.schema.json",
+  "title": "vastarmorai configuration v4",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "作用：配置启动器管理的 llama-server、MCP 实例、网关和本机管理后台。候选值：V4 对象必须包含 configurationVersion、publicUrl、llamaServer、mcpServers、gateway、startup 和 logging，另外可填 admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
+  "required": [
+    "configurationVersion",
+    "publicUrl",
+    "llamaServer",
+    "mcpServers",
+    "gateway",
+    "startup",
+    "logging"
+  ],
+  "properties": {
+    "configurationVersion": {
+      "const": 4,
+      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 4，4.0 与 4 数值相等。影响：启动器按 V4 格式读取配置，缺失版本、填写数字 3、字符串 \"4\" 或其他值均会被拒绝，旧配置文件和端口不会被自动改写。"
+    },
+    "publicUrl": {
+      "type": "string",
+      "minLength": 1,
+      "description": "作用：指定对外使用的 WebUI 根地址及允许访问网关和 MCP 实例的浏览器来源。候选值：带明确主机的 HTTP 或 HTTPS 根 URL，可指定端口，路径留空或为 /，例如 https://chat.example.com:443/。影响：域名按 IDNA 转为 ASCII，IPv6 地址采用压缩形式，默认端口省略，非默认端口区分不同来源。示例与 https://chat.example.com/ 等价。本机网关来源仍可访问。含空白、凭据、通配符、非根路径、查询或片段的地址会被拒绝。",
+      "format": "iri"
+    },
+    "llamaServer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "作用：配置启动器要运行的 llama-server。候选值：包含以下六个必填字段的对象，分别指定安装目录、模型根目录、扫描目录、预设、首选端口和附加参数。影响：启动器使用指定的 llama.cpp 安装，按所选模型配置与参数生成命令行。",
+      "required": [
+        "installDirectory",
+        "modelsRoot",
+        "modelsDirectory",
+        "modelsPreset",
+        "preferredPort",
+        "arguments"
+      ],
+      "properties": {
+        "installDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "作用：指定已安装的 llama.cpp 根目录。候选值：非空的本平台绝对路径，或相对部署配置文件所在目录的路径，例如 ../llama.cpp-bin。影响：启动器在其 bin 子目录查找 Windows 的 llama-server.exe 或其他支持平台的 llama-server，缺少文件或在非 Windows 平台没有执行权限时启动失败。"
+        },
+        "modelsRoot": {
+          "type": "string",
+          "minLength": 1,
+          "description": "作用：指定模型文件的根目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ../ModelsData/TransformerModels。影响：modelsDirectory 和预设中以相对路径指定的模型文件均从此目录解析，启动检查要求该目录存在。"
+        },
+        "modelsDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "作用：选择 llama-server 扫描模型的目录。候选值：非空的本机绝对路径，或相对 modelsRoot 的路径，模板值为 SmartXH。影响：绝对路径直接指定扫描位置，SmartXH 会扫描 modelsRoot 下的 SmartXH 子目录。启动器将选定目录传给 --models-dir，目录不存在时启动失败。"
+        },
+        "modelsPreset": {
+          "type": "string",
+          "minLength": 1,
+          "description": "作用：选择 llama.cpp 的模型预设 INI 文件。候选值：非空的本机绝对路径，或相对部署配置文件所在目录的路径，模板值为 ./configure/SmartXH.ini。影响：模板加载 SmartXH 的主模型和配套投影，其他预设按各自的模型和参数运行。启动器将预设中的相对模型路径按 modelsRoot 展开后，把运行副本传给 --models-preset，预设或引用的模型文件缺失时启动失败。"
+        },
+        "preferredPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "作用：指定内部 llama-server 首先尝试监听的回环端口。候选值：必填 1 至 65535 的整数，模板值为 31812。影响：首选端口可用时使用它，已占用时按 startup.llamaPortSearchLimit 向更高端口查找（最高 65535），范围内无可用端口时整套服务启动失败。"
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "作用：传递一个命令行参数。候选值：llama-server 支持的选项字符串或参数值，选项和值通常各占一项，例如 \"--models-max\" 和 \"3\"。影响：每项完整传递并保留其中的空格，含 NUL、单独的 -- 或与启动器托管设置冲突的选项（如 --port=31812、--models-dir）会被拒绝。"
+          },
+          "description": "作用：追加传给 llama-server 的命令行参数。候选值：按传递顺序填写字符串数组，可以填 [] 或例如 [\"--models-max\", \"3\"]。影响：空数组仅使用启动器生成的参数，示例将同时加载的模型数上限设为 3，重复的 --metrics 只传一次，--ui-mcp-proxy 可启用网关的 /cors-proxy，--no-ui-mcp-proxy 可关闭它，同类开关以最后一项为准。"
+        }
+      }
+    },
+    "mcpServers": {
+      "type": "array",
+      "minItems": 1,
+      "description": "作用：列出本次运行托管的 MCP 服务。候选值：至少含一个实例对象的数组，各项的 id 必须唯一。影响：启动器按数组顺序尝试启动已启用的实例，然后启动 llama-server 和网关。单个 MCP 启动失败会记录在该实例下，其他服务仍可继续启动。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "type",
+          "preferredPort",
+          "portSearchLimit",
+          "settings"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^vastarmorai-mcp-[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "maxLength": 64,
+            "description": "作用：指定实例的唯一标识。候选值：以 vastarmorai-mcp- 开头，后续由一段或多段小写 ASCII 字母或数字组成，段间用单个连字符，总长至多 64 个字符，例如 vastarmorai-mcp-materials。影响：该值用作管理页名称、协议握手名和日志角色，网关路由为 /<id>/mcp，重复或格式无效的 ID 会被拒绝。"
+          },
+          "type": {
+            "type": "string",
+            "minLength": 1,
+            "description": "作用：选择实例运行的服务及其配置格式。候选值：内置类型为 materials 和 websearch。影响：materials 提供本地资料检索工具，websearch 提供公开网页搜索、打开和查找工具。填入未注册的类型会导致配置校验失败。"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "作用：决定整套服务启动时是否拉起此实例。候选值：true 或 false，省略时为 true。影响：true 会尝试启动，false 会跳过该实例并保留其管理入口和设置。通过后台启动或停止实例会保存相应状态，供下次启动使用。"
+          },
+          "preferredPort": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "作用：指定实例首先尝试监听的内部回环端口。候选值：取 1 至 65535 的整数，默认配置对资料服务使用 31813，对联网搜索使用 31814。影响：所填端口可用时直接使用，被占用时在 portSearchLimit 允许的范围内向上尝试。网关使用实例实际监听的端口转发。"
+          },
+          "portSearchLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "作用：限定实例可搜索的端口号范围。候选值：1 至 1000 的整数，含 preferredPort 在内计数，例如从 31814 开始填 3，范围为 31814 至 31816。影响：填 1 只试首选端口，填更大值可向更高端口查找（最高 65535），跳过占用端口以及 llama-server 和其他已启用实例的不同首选端口。共用同一首选端口时先启动的实例可使用它，整个范围都不可用时该实例启动失败。"
+          },
+          "sessionIdleTimeoutSeconds": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 1800,
+            "description": "作用：设置 MCP 会话允许空闲的秒数。候选值：可填有限正数，支持小数，省略时为 1800 秒。影响：较小值会更快回收空闲会话，较大值允许客户端停顿更久。已回收的会话需要重新初始化。"
+          },
+          "settings": {
+            "type": "object",
+            "description": "作用：为选定的服务类型提供专属设置。候选值：materials 要求资料目录和四个检索限额，websearch 可填空对象或指定搜索来源、免密引擎顺序、推荐清单。影响：前者决定检索哪些本地资料及返回多少正文，后者控制联网搜索来源、尝试次序及工具说明展示的参考网址。"
+          }
+        },
+        "if": {
+          "properties": {
+            "type": {
+              "const": "materials",
+              "description": "作用：匹配资料服务的类型名。候选值：本条件仅匹配 materials。影响：匹配时校验下方 settings 对象中的资料目录和检索限额。"
+            }
+          },
+          "description": "作用：判定是否校验资料服务的专属设置。候选值：将实例的必填 type 与固定字符串 materials 比较。影响：匹配时进入 then 检查资料设置，其余类型进入 else 的联网搜索类型判断。"
+        },
+        "then": {
+          "properties": {
+            "settings": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "作用：配置资料服务的检索目录、结果数量和正文长度。候选值：含 root、defaultLimit、maxLimit、perResultCharacterLimit 和 totalCharacterLimit 五个字段的对象。影响：root 选择语料，两个条数限制控制默认和最大结果数，两个字符上限共同限制返回的正文。缺少字段或增加额外字段会导致校验失败。",
+              "required": [
+                "root",
+                "defaultLimit",
+                "maxLimit",
+                "perResultCharacterLimit",
+                "totalCharacterLimit"
+              ],
+              "properties": {
+                "root": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "作用：选择资料服务检索的本地目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ./src/vastarmorai-materials。影响：每个实例检索自己目录中的资料，启动该实例或从管理后台保存设置时，指定目录不存在会报错。"
+                },
+                "defaultLimit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "description": "作用：设置工具调用省略 limit 或传入 null 时最多返回的结果条数。候选值：必填 1 至 100 的整数，且不得大于 maxLimit，模板值为 5 条。影响：模板下省略 limit 最多返回 5 条，显式传入有效 limit 则使用调用方的值，配置的 defaultLimit 大于 maxLimit 时校验失败。"
+                },
+                "maxLimit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "description": "作用：限制单次检索可请求的最大结果条数。候选值：必填 1 至 100 的整数，且不得小于 defaultLimit，模板值为 10 条。影响：模板下显式请求 1 至 10 条均有效，超过 10 或小于 1 会使工具调用失败，省略 limit 或传入 null 则使用 defaultLimit。"
+                },
+                "perResultCharacterLimit": {
+                  "type": "integer",
+                  "minimum": 256,
+                  "description": "作用：限制单条检索结果的 content 正文长度。候选值：必填 256 至 100000 的整数，单位是字符，模板值为 6000。影响：每条正文最多取该值与剩余 totalCharacterLimit 预算中较小的一项，超出可用字符数时裁剪正文。",
+                  "maximum": 100000
+                },
+                "totalCharacterLimit": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "description": "作用：限制一次检索中所有 content 正文的字符总数。候选值：必填 1024 至 1000000 的整数，单位是字符，模板值为 24000。影响：各条正文依次消耗预算，余额不足可截短当前正文或减少返回条数，标题和来源等元数据不消耗这部分预算。",
+                  "maximum": 1000000
+                }
+              }
+            }
+          },
+          "description": "作用：定义 materials 类型需要满足的配置约束。候选值：包含资料服务 settings 的实例对象。影响：type 为 materials 时必须提供规定的资料目录及检索限额，否则配置校验失败。"
+        },
+        "description": "作用：定义一个受管 MCP 实例。候选值：填写实例标识、服务类型、首选端口、搜索范围和专属设置，可另设启用状态及会话空闲时限。影响：同一类型可配置多个不同 ID 的实例，每个运行中的实例有独立进程和公开路由。",
+        "else": {
+          "description": "作用：为 materials 以外的实例选择配置规则。候选值：内置服务中此处分支适用于 websearch。影响：匹配 websearch 时校验联网搜索设置，未注册的类型由启动器拒绝。",
+          "if": {
+            "description": "作用：判定非资料实例是否使用联网搜索设置。候选值：将实例的 type 与固定字符串 websearch 比较。影响：匹配时进入 then 检查联网搜索设置，其他值仍须通过启动器的服务类型注册检查。",
+            "properties": {
+              "type": {
+                "const": "websearch",
+                "description": "作用：匹配联网搜索类型名。候选值：固定为 websearch。影响：该类型使用搜索来源和推荐清单设置。"
+              }
+            }
+          },
+          "then": {
+            "description": "作用：限定 websearch 的实例设置。候选值：settings 可填空对象，也可包含 provider、autoEngineOrder、referencesFile 中的任意字段。影响：匹配时校验这些设置，传入资料目录等其他字段会导致校验失败。",
+            "properties": {
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "作用：配置联网搜索来源、免密引擎顺序和可选参考网址。候选值：空对象 {}，或含 provider、autoEngineOrder、referencesFile 中任意字段的对象。影响：空对象使用发行版默认免密搜索顺序且不附加参考网址，三个字段分别控制来源、引擎尝试次序和工具说明中的参考网址。",
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "brave",
+                      "tavily",
+                      "exa",
+                      "perplexity",
+                      "deepseek"
+                    ],
+                    "default": "auto",
+                    "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，使用安装目录 vastarmorai-secrets.json 中的同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
+                  },
+                  "autoEngineOrder": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "description": "作用：设置本实例在 auto 模式启用的免密引擎及尝试顺序。候选值：当前发行版的免密引擎目录为空，请省略。目录含合格通用引擎时，可按优先级填写不重复的目录 ID，至少包含一个通用引擎。影响：省略时使用发行默认顺序。显式数组按顺序尝试所列适用引擎，升级新增引擎时保留该顺序，切换到商业 API 时保留此设置。",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "作用：指定一个参与搜索的免密引擎。候选值：管理后台当前引擎目录中的一个稳定 ID。影响：数组位置决定其优先级，专业引擎只处理适用的限定查询。"
+                    }
+                  },
+                  "referencesFile": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "作用：为 web_search 工具说明附加推荐网址。候选值：可省略，或填写不超过 16 KiB 的 UTF-8 JSON 清单路径，绝对路径直接定位，相对路径从部署配置所在目录解析，例如 ./configure/websearch-references.json。影响：省略时无推荐网址，填写后按 groups 中各组的 name 和 references 读取 description、url。清单无法读取、超限或结构错误时，后台拒绝保存，已配置的实例启动时会忽略整份清单并继续搜索。结构正确但网址字符串无效、规范化后重复或超出显示预算时只跳过该条，重启实例并重新连接后可见更新后的说明。"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "admin": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "作用：配置本机管理后台的独立监听地址。候选值：可省略、填空对象 {}，或填写 host、port 中的一项或两项。影响：缺省 host 为 127.0.0.1，缺省 port 为 31811，两项均省略时入口为 http://127.0.0.1:31811/，改用其他可用端口后应从新端口访问。",
+      "properties": {
+        "host": {
+          "const": "127.0.0.1",
+          "description": "作用：设置管理后台监听地址。候选值：仅允许 127.0.0.1，省略时也使用此地址。影响：管理后台仅在本机 IPv4 回环接口接收连接。"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 31811,
+          "description": "作用：指定管理后台的固定端口。候选值：1 至 65535 的整数，省略时为 31811，须与 gateway.port 不同。影响：改端口后按新端口访问管理后台，与网关端口相同会导致配置校验失败，端口已被占用会导致启动失败。"
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "作用：配置浏览器与 MCP 客户端共用的同源 HTTP 入口。候选值：必须提供 host、port、healthPath、maxRequestBodyBytes、maxConcurrentMcpRequests 和 upstreamTimeoutSeconds，另外可填 maxConcurrentMcpStreams 和 requestBodyTimeoutSeconds。影响：host 和 port 决定连接位置，healthPath 用于检查就绪状态，其余字段分别控制正文大小、并发和等待时限。",
+      "required": [
+        "host",
+        "port",
+        "healthPath",
+        "maxRequestBodyBytes",
+        "maxConcurrentMcpRequests",
+        "upstreamTimeoutSeconds"
+      ],
+      "properties": {
+        "host": {
+          "const": "127.0.0.1",
+          "description": "作用：设置网关监听地址。候选值：仅允许 127.0.0.1。影响：网关在本机 IPv4 回环接口接收访问。"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "作用：指定 WebUI 与公开 MCP 路由共用的固定端口。候选值：必填 1 至 65535 的整数，须与 admin.port 不同，模板值为 31810。影响：模板对应本机入口 http://127.0.0.1:31810/，改端口后从新端口访问，与管理端口相同会导致配置校验失败，已被占用则启动失败。"
+        },
+        "healthPath": {
+          "const": "/vastarmorai/health",
+          "description": "作用：指定网关健康检查的路径。候选值：仅允许 /vastarmorai/health。影响：启动器向该路径请求健康状态以确认网关就绪。"
+        },
+        "maxRequestBodyBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "description": "作用：限制托管 MCP 路由和已启用的 /cors-proxy 转发入口读取的单个请求正文大小。候选值：必填至少 1024 的整数，单位是字节，模板值为 4194304（4 MiB）。影响：超过上限会返回 HTTP 413，增大此值允许网关接收更大的正文，上游服务仍可执行自己的限制。"
+        },
+        "maxConcurrentMcpRequests": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "作用：限制所有 MCP 实例通过网关同时处理的 POST 请求数。候选值：必填 1 至 256 的整数，模板值为 16。影响：各实例共享额度，额满时新增 POST 返回 HTTP 429，响应结束后释放名额，GET 事件流和 DELETE 会话关闭请求各用独立额度。"
+        },
+        "maxConcurrentMcpStreams": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 16,
+          "description": "作用：限制通过网关同时保持的 MCP GET 事件流数。候选值：取 1 至 256 的整数，省略时为 16。影响：所有实例共用此额度，额满时新 GET 请求返回 HTTP 429，已有事件流关闭后释放名额。"
+        },
+        "requestBodyTimeoutSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 30,
+          "description": "作用：限制托管 MCP 路由和已启用的 /cors-proxy 转发入口读完单个请求正文的总时间。候选值：可填有限正数，单位是秒，支持小数，省略时为 30。影响：较大值允许上传更慢，超时返回 HTTP 408 并释放已占用的请求额度。"
+        },
+        "upstreamTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "作用：设置网关等待读取或写入上游下一批数据的时限。候选值：必填至少 1 的整数，单位是秒，模板值为 600（10 分钟），须能表示为有限双精度数。影响：llama-server、MCP 上游和已启用的 /cors-proxy 外部转发均使用此值，超时会使转发失败或中断已开始的响应，连续有数据的响应总时长可以超过所填秒数。"
+        }
+      }
+    },
+    "startup": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "作用：配置启动器的端口重试、就绪等待和进程监控。候选值：填写以下五个整数字段，分别控制端口候选数量、各服务启动阶段的时限和轮询间隔。影响：各时限及按实例数量和重试次数计算的总等待时间须能表示为有限双精度数，超出范围会在启动或重启前拒绝配置。必需服务未能在时限内就绪时，启动器会回收本次已启动的进程。",
+      "required": [
+        "llamaPortSearchLimit",
+        "mcpReadyTimeoutSeconds",
+        "llamaReadyTimeoutSeconds",
+        "gatewayReadyTimeoutSeconds",
+        "pollIntervalMilliseconds"
+      ],
+      "properties": {
+        "llamaPortSearchLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "作用：限定 llama-server 可搜索的端口号范围。候选值：必填 1 至 1000 的整数，含 llamaServer.preferredPort 在内计数，模板值为 100。影响：填 1 只试首选端口，更大值允许向更高端口查找（最高 65535），跳过占用端口和已启用 MCP 实例的其他首选端口，范围内无可用端口时整套服务启动失败。"
+        },
+        "mcpReadyTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "作用：设置单个 MCP 实例启动就绪的等待时限。候选值：必填至少 1 的整数，单位是秒，模板值为 30。影响：该实例的端口重试、等待运行信息和健康检查共用这段时间，超时会记录该实例启动失败，其他服务仍可继续启动。"
+        },
+        "llamaReadyTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "作用：设置启动器等待 llama-server 通过健康检查的时限。候选值：必填至少 1 的整数，单位是秒，模板值为 600（10 分钟）。影响：较大值给预加载模型更多时间，就绪检查超时会使整套服务启动失败并回收本次启动的进程。"
+        },
+        "gatewayReadyTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483,
+          "description": "作用：设置网关健康检查、根页面就绪检查、路由变更确认及管理后台启动的等待时限。候选值：必填 1 至 2147483 的整数，单位是秒，模板值为 30。上限确保根页面检查的套接字超时可用有符号 32 位毫秒数表示。影响：较大值允许上述操作等候更久，必需的启动检查超时会使整套服务启动失败，运行中网关未及时确认路由变更则报告该操作失败。"
+        },
+        "pollIntervalMilliseconds": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 5000,
+          "description": "作用：设置启动和运行监控检查状态的轮询间隔。候选值：必填 50 至 5000 的整数，单位是毫秒，模板值为 250（0.25 秒）。影响：较短间隔能更快发现就绪、退出或停止请求，较长间隔减少轮询次数。"
+        }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "作用：配置每次运行的日志存储。候选值：填写可写目录、日志级别、按角色轮转的文件大小和备份数，以及过期运行目录的保留天数。影响：各角色在同一运行目录中分别写日志。",
+      "required": [
+        "directory",
+        "level",
+        "maxBytes",
+        "backupCount",
+        "retentionDays"
+      ],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "作用：指定日志根目录。候选值：非空的本机绝对路径或相对部署配置文件所在目录的路径，例如 ./logs。Windows 路径各段须使用有效且非保留的名称，每段最多 255 个 UTF-16 码元。影响：启动器按需创建目录，在每次运行的 runId 子目录中按角色写日志。整套重启会先验证能否创建子目录并写入文件，失败时保留当前运行实例。"
+        },
+        "level": {
+          "enum": [
+            "INFO",
+            "DEBUG"
+          ],
+          "description": "作用：选择应用日志的最低记录级别。候选值：INFO 或 DEBUG，模板值为 INFO。影响：INFO 记录常规运行信息、警告和错误，DEBUG 额外记录组件发出的调试信息，两个级别都保留子进程写到标准输出和标准错误的诊断内容。"
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "description": "作用：设置每个角色日志文件的轮转阈值。候选值：必填至少 1024 的整数，单位是字节，模板值为 10485760（10 MiB）。影响：较小值会更频繁轮转，较大值能在当前文件中积累更多日志，旧文件的保留份数由 backupCount 控制。"
+        },
+        "backupCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "作用：设置每个角色在当前日志之外最多保留多少份轮转备份。候选值：必填 1 至 100 的整数，单位是份，模板值为 5。影响：填 1 只保留最近一份备份，较大值保留更多旧文件，继续轮转时淘汰最早的备份。"
+        },
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "作用：设置历史运行日志的保留天数。候选值：必填至少 1 的整数，单位是天，模板值为 30。影响：启动时检查旧运行目录，目录及文件最近一次更新超过保留期后才有资格清理，仍在使用或无法确认归属的目录会保留。"
+        }
+      }
+    },
+    "$schema": {
+      "type": "string",
+      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V4 Schema 校验。"
+    }
+  }
+}

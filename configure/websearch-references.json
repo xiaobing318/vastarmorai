@@ -1,0 +1,125 @@
+{
+  "groups": [
+    {
+      "name": "瀚铠产品与服务",
+      "references": [
+        {
+          "description": "查瀚铠官网各业务入口",
+          "url": "https://www.vastarmor.com/"
+        },
+        {
+          "description": "按系列查瀚铠显卡型号与规格",
+          "url": "https://www.vastarmor.com/vga/"
+        },
+        {
+          "description": "按瀚铠型号和操作系统查驱动",
+          "url": "https://www.vastarmor.com/download/"
+        },
+        {
+          "description": "核对瀚铠显卡保修与送修政策",
+          "url": "https://www.vastarmor.com/policy/"
+        },
+        {
+          "description": "查瀚铠官方产品新闻",
+          "url": "https://www.vastarmor.com/news/"
+        },
+        {
+          "description": "查瀚铠合作店铺与区域经销商",
+          "url": "https://www.vastarmor.com/network/"
+        },
+        {
+          "description": "查瀚铠品牌与公司介绍",
+          "url": "https://www.vastarmor.com/about/"
+        }
+      ]
+    },
+    {
+      "name": "AMD 官网与个人用户",
+      "references": [
+        {
+          "description": "从 AMD 英文官网查产品与技术入口",
+          "url": "https://www.amd.com/en.html"
+        },
+        {
+          "description": "比较 Radeon RX 台式显卡系列与游戏功能",
+          "url": "https://www.amd.com/zh-cn/products/graphics/desktops/radeon.html"
+        },
+        {
+          "description": "查 Ryzen 台式处理器与平台特性",
+          "url": "https://www.amd.com/zh-cn/products/processors/desktops/ryzen.html"
+        },
+        {
+          "description": "查 Radeon RX 零售商及板卡合作伙伴",
+          "url": "https://www.amd.com/zh-cn/where-to-buy/graphics/radeon.html"
+        },
+        {
+          "description": "按产品与系统查 AMD 驱动和安装帮助",
+          "url": "https://www.amd.com/zh-cn/support/download/drivers.html"
+        },
+        {
+          "description": "查 Adrenalin 显示、游戏与录制设置",
+          "url": "https://www.amd.com/zh-cn/support/graphics/software.html"
+        }
+      ]
+    },
+    {
+      "name": "AMD 销售与渠道",
+      "references": [
+        {
+          "description": "查 AMD 合作伙伴培训与营销资源入口",
+          "url": "https://www.amd.com/zh-cn/partner.html"
+        },
+        {
+          "description": "查 Radeon 售前资料，部分内容需合作伙伴账号",
+          "url": "https://www.amd.com/zh-cn/partner/browse-by-product/radeon-resources.html"
+        },
+        {
+          "description": "按地区筛选 AMD 授权经销商，报价与库存请向经销商核实",
+          "url": "https://www.amd.com/zh-cn/partner/about-partners/authorized-distributors.html"
+        }
+      ]
+    },
+    {
+      "name": "AMD 开发与兼容性",
+      "references": [
+        {
+          "description": "查 AMD 开发平台、SDK 与工具",
+          "url": "https://www.amd.com/zh-cn/developer.html"
+        },
+        {
+          "description": "查 ROCm 安装、编程库与 AI 框架文档（英文）",
+          "url": "https://rocm.docs.amd.com/en/latest/"
+        },
+        {
+          "description": "按 ROCm 版本核对硬件与操作系统支持（英文）",
+          "url": "https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html"
+        },
+        {
+          "description": "查 GPUOpen 图形 SDK、示例和性能分析工具（英文）",
+          "url": "https://gpuopen.com/"
+        }
+      ]
+    },
+    {
+      "name": "AMD 企业采购与部署",
+      "references": [
+        {
+          "description": "查 Radeon PRO 与 Radeon AI PRO 工作站显卡系列",
+          "url": "https://www.amd.com/zh-cn/products/graphics/workstations.html"
+        },
+        {
+          "description": "查专业显卡驱动功能、企业支持和认证说明",
+          "url": "https://www.amd.com/zh-cn/products/software/pro-edition.html"
+        },
+        {
+          "description": "查 Ryzen AI PRO 商用台式机平台与管理特性",
+          "url": "https://www.amd.com/zh-cn/products/processors/ryzen-for-professionals.html"
+        },
+        {
+          "description": "查 EPYC、Instinct 及数据中心部署方案",
+          "url": "https://www.amd.com/zh-cn/solutions/data-center.html"
+        }
+      ]
+    }
+  ]
+}

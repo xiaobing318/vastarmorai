@@ -1,0 +1,100 @@
+.session-heading h1, .session-message, .session-ledger th, .session-ledger td {
+  overflow-wrap: anywhere;
+}
+.session-heading h1:focus {
+  outline: none;
+}
+.session-ledger {
+  border-radius: 9px;
+  overflow: hidden;
+}
+.session-ledger table { table-layout: fixed; }
+.session-col-select { width: clamp(2.25rem, 4.1vw, 2.625rem); }
+.session-col-title { width: 32%; }
+.session-col-time { width: clamp(8.25rem, 18.25vw, 12.5rem); }
+.session-col-questions { width: clamp(4.75rem, 11vw, 7rem); }
+.session-col-action { width: clamp(7.125rem, 14.1vw, 9rem); }
+.session-ledger th, .session-ledger td { padding-inline: 8px; }
+.session-ledger tbody th { font-weight: 630; }
+.session-ledger thead th { background: #edf3ef; white-space: nowrap; }
+.session-ledger tbody tr:hover, .session-ledger tbody tr.chosen { background: var(--wash); }
+.session-ledger .session-select { padding-inline: 12px 0; }
+.session-title-viewport { display: block; width: min(100%, 24rem); overflow: hidden; }
+.session-title-text { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.session-title-text.measure-title { width: max-content; }
+.session-select input { width: 16px; height: 16px; accent-color: var(--green); cursor: pointer; }
+.session-row-action { text-align: right; white-space: nowrap; }
+.session-row-action button { display: inline-flex; align-items: center; gap: 9px; font-weight: 650; padding-inline: 4px; }
+.session-pager {
+  display: flex; justify-content: flex-end; align-items: center;
+  gap: 8px; border-top: 1px solid var(--line); padding: 16px 22px;
+}
+.session-pager span { color: var(--muted); font-size: 13px; margin-inline-end: auto; }
+.session-pending { padding: 12px 18px; color: var(--muted); font-size: 14px; }
+.session-loading { color: var(--muted); margin: 16px 0; }
+.session-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.session-danger { color: #902d25; }
+.session-danger-fill, .session-danger-fill:hover:not(:disabled) { background: #982e27; color: white; border-color: #982e27; }
+.session-delete p { margin-top: 14px; line-height: 1.65; }
+.session-delete .actions { justify-content: flex-end; }
+.session-detail-actions, .session-path-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.session-detail-actions { margin-bottom: 18px; }
+.session-workspace { min-width: 0; }
+.session-path-toolbar { margin: 20px 0 10px; }
+.session-path-toolbar h2 { font-size: 17px; margin: 0; }
+.session-transcript { max-height: min(70vh, 52rem); overflow-y: auto; scrollbar-gutter: stable; }
+.session-transcript.follow-selection { overflow-anchor: none; }
+.session-placeholder { color: var(--muted); font-size: 14px; }
+.session-message.selected-message { border-inline-start: 3px solid var(--green); }
+.session-message:focus-visible { outline: 2px solid var(--green); outline-offset: -3px; }
+.session-branch { display: flex; align-items: center; gap: 12px; font-size: 14px; margin-bottom: 16px; }
+.session-message {
+  border: 1px solid var(--line); background: white; border-radius: 9px;
+  padding: clamp(14px, 2vw, 26px); margin-bottom: 14px; line-height: 1.6;
+}
+.session-message.user-message { background: var(--wash); }
+.session-message header { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; margin-bottom: 9px; }
+.session-message h2 { font-size: 16px; }
+.session-message header span, .session-message time, .session-message small, .session-files small {
+  color: var(--muted); font-size: 13px;
+}
+.session-message time { margin-left: auto; }
+.session-message summary { color: var(--green); font-weight: 570; font-size: 14px; overflow-wrap: anywhere; }
+.session-message details { margin-block: 8px; }
+.session-message pre, .session-text {
+  white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0;
+}
+.session-message pre { font: 13px/1.6 'Cascadia Mono', Consolas, monospace; }
+.session-result, .session-tools section { margin: 10px 0; padding-left: 14px; border-left: 2px solid var(--line); }
+.session-files { display: grid; gap: 5px; padding-block: 8px; }
+.session-files small, .session-files a { display: block; }
+.session-transcript a { color: var(--green); }
+.session-metadata dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; }
+.session-metadata dt { color: var(--muted); }
+.session-metadata dd { margin: 0; }
+.session-metadata { font-size: 13px; }
+.session-message .session-metadata summary { color: var(--muted); font-size: 12px; }
+.session-result-link { display: block; max-width: 100%; text-align: start; overflow-wrap: anywhere; }
+@media (max-width: 43.75em) {
+  .session-heading { align-items: center; flex-wrap: wrap; gap: 12px; }
+  .session-ledger colgroup { display: none; }
+  .session-ledger thead .session-select { width: 42px; }
+  .session-ledger table, .session-ledger thead, .session-ledger tbody { display: block; }
+  .session-ledger thead tr { display: flex; align-items: center; background: #edf3ef; }
+  .session-ledger thead th { border: 0; }
+  .session-ledger thead th:nth-child(n+3) { clip-path: inset(50%); width: 1px; position: absolute; }
+  .session-ledger tbody tr { display: grid; grid-template-columns: 34px minmax(0, 1fr); padding: 12px 15px; border-top: 1px solid var(--line); }
+  .session-ledger tbody th, .session-ledger tbody td { padding: 3px 0; border: 0; grid-column: 2; }
+  .session-ledger tbody .session-select { grid-column: 1; grid-row: 1; padding: 0; width: auto; align-self: center; }
+  .session-ledger tbody td[data-label]::before { content: attr(data-label); margin-right: 8px; color: var(--muted); }
+  .session-row-action { text-align: left; }
+  .session-row-action button { padding: 5px 0; }
+  .session-ledger .empty { grid-column: 1 / -1; padding: 22px; }
+  .session-pager { padding: 12px; }
+}
+

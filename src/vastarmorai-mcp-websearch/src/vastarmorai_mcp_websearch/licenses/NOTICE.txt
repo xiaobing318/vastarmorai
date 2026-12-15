@@ -1,0 +1,1 @@
+The Python web search implementation adapts the search behavior and tool contracts of QCopilots-WebSearch (revision d9d699f). Its free search provider and result URL parsing incorporate work by Niko1221 and the Strata contributors. The original notices and license texts are included here.

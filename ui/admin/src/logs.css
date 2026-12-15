@@ -1,0 +1,153 @@
+.logs-layout {
+  display: grid;
+  grid-template-columns: minmax(13rem, 24%) minmax(0, 1fr);
+  gap: 14px;
+  height: clamp(28rem, calc(100dvh - 18rem), 56rem);
+}
+
+.log-tree {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px 10px;
+}
+.log-tree h2 {
+  margin: 0 0 8px;
+  padding: 0 9px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 17px;
+}
+.log-group {
+  margin: 9px 0 3px;
+  padding: 12px 9px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.log-tree button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  text-align: start;
+  line-height: 1.45;
+  font-size: 14px;
+}
+.log-tree button:focus-visible { outline-offset: -2px; }
+.log-folder, .log-file-icon { flex: none; width: 1em; height: 1em; }
+.log-name { min-width: 0; overflow-wrap: anywhere; }
+.log-children { margin-inline-start: 22px; }
+.log-tree .log-file { font-weight: 450; }
+.log-tree .log-file[aria-current='page'] {
+  background: #e1f1e6;
+  color: #0d5736;
+  font-weight: 650;
+}
+.log-live {
+  margin-inline-start: auto;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--green);
+  color: white;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.log-empty { padding: 6px 10px; color: var(--muted); font-size: 13px; }
+
+.log-reader {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.log-header, .log-footer, .log-controls, .log-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.log-header, .log-footer {
+  justify-content: space-between;
+  padding: 16px 20px;
+}
+.log-header { border-bottom: 1px solid var(--line); }
+.log-header > div, .log-header h2, .log-breadcrumb {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.log-header h2 { font-size: clamp(19px, 2vw, 26px); }
+.log-breadcrumb { margin-bottom: 5px; color: var(--muted); font-size: 13px; }
+.log-controls button, .log-pager button { font-size: 13px; padding: 6px 12px; }
+.log-controls button { color: var(--green); border-color: #9db6a6; }
+.log-notice { padding: 8px 16px; background: #fff5df; color: #664c1b; font-size: 14px; }
+
+.log-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  background: #f9faf7;
+}
+.log-viewport:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.log-sheet {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+}
+.log-sheet pre {
+  margin: 0;
+  padding: 12px 16px;
+  font: 14px/23px 'Cascadia Mono', Consolas, monospace;
+  font-variant-ligatures: none;
+  white-space: pre;
+  tab-size: 4;
+}
+.log-sheet .log-numbers {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 3.4em;
+  padding-inline: 10px;
+  border-inline-end: 1px solid var(--line);
+  background: #f1f3ee;
+  color: var(--muted);
+  text-align: end;
+  user-select: none;
+}
+.log-reader > .quiet, .log-viewport > .quiet { padding: 14px 18px; }
+.log-footer {
+  gap: 6px;
+  padding-block: 9px;
+  border-top: 1px solid var(--line);
+  background: #f2f6f1;
+  color: var(--muted);
+  font-size: 13px;
+}
+.log-pager { gap: 6px; }
+
+@media (max-width: 680px) {
+  .logs-layout {
+    grid-template-columns: minmax(0, 32%) minmax(0, 1fr);
+    gap: 7px;
+    min-height: 30rem;
+  }
+  .log-tree { padding: 12px 4px; }
+  .log-tree h2 { padding-inline: 4px; font-size: 15px; }
+  .log-tree button { gap: 5px; padding: 8px 4px; font-size: 13px; }
+  .log-children { margin-inline-start: 5px; border-inline-start: 1px solid var(--line); }
+  .log-live, .log-folder, .log-file-icon { display: none; }
+  .log-header, .log-footer { gap: 7px; padding: 9px; }
+  .log-controls, .log-pager { gap: 5px; }
+  .log-controls button, .log-pager button { padding: 6px 7px; }
+  .log-sheet pre { padding: 8px; font-size: 13px; line-height: 21px; }
+  .log-sheet .log-numbers { min-width: 2em; padding-inline: 4px; }
+}

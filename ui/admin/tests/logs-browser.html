@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Logs workspace regression</title></head>
+  <body>
+    <img src="./layout-complete" alt="" hidden>
+    <output id="result">pending</output>
+    <script>
+      // Desktop Chromium enforces a platform-dependent minimum window size.
+      // Give the application a real, independently sized layout viewport.
+      const compact = new URLSearchParams(location.search).has('compact');
+      const frame = document.createElement('iframe');
+      frame.width = compact ? '390' : '1360';
+      frame.height = compact ? '844' : '900';
+      frame.srcdoc = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body><div id="app"></div><script type="module" src="./logs-browser-checks.js"><\/script></body></html>';
+      document.body.append(frame);
+    </script>
+  </body>
+</html>

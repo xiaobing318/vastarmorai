@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vastarmorai-mcp-websearch"
+version = "0.2.1"
+description = "Public web search and page reading for VASTARMOR"
+readme = "vastarmorai-mcp-websearch.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+  "vastarmorai-mcp-materials>=0.1.3,<1",
+  "httpcore>=1,<2",
+  "idna>=3,<4",
+  "lxml>=6,<7",
+  "anyio>=4,<5",
+  "httpx>=0.28,<1",
+  "jsonschema>=4.25,<5",
+  "mcp>=1.29,<2",
+  "starlette>=0.47,<1",
+  "uvicorn>=0.35,<1",
+]
+
+[project.scripts]
+vastarmorai-mcp-websearch = "vastarmorai_mcp_websearch.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4,<10",
+  "pytest-asyncio>=1.1,<2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vastarmorai_mcp_websearch"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"vastarmorai-mcp-websearch.schema.json" = "vastarmorai_mcp_websearch/vastarmorai-mcp-websearch.schema.json"
+
+[tool.pytest.ini_options]
+addopts = "-p no:cacheprovider"
+asyncio_mode = "auto"
+testpaths = ["tests"]
+

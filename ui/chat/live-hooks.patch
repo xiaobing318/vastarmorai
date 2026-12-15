@@ -1,0 +1,247 @@
+diff --git a/tools/ui/src/lib/services/database.service.ts b/tools/ui/src/lib/services/database.service.ts
+index a7fe309..2754eaa 100644
+--- a/tools/ui/src/lib/services/database.service.ts
++++ b/tools/ui/src/lib/services/database.service.ts
+@@ -8,6 +8,7 @@
+ 
+ import { IDXDB_STORES, IDXDB_TABLES, STORAGE_APP_NAME } from '$lib/constants';
+ import { MessageRole } from '$lib/enums';
++import { removeLiveConversations, removeLiveMessages } from '$lib/services/session-live-binding';
+ import type { McpServerOverride } from '$lib/types/database';
+ import type { ExportedConversation } from '$lib/types/database';
+ import { filterByLeafNodeId, findDescendantMessages, uuid } from '$lib/utils';
+@@ -95,6 +96,7 @@ export class DatabaseService {
+ 				await db[IDXDB_TABLES.messages].where('convId').anyOf(cleanIds).delete();
+ 			}
+ 		);
++		removeLiveConversations(cleanIds);
+ 	}
+ 
+ 	/**
+@@ -289,12 +291,12 @@ export class DatabaseService {
+ 		id: string,
+ 		options?: { deleteWithForks?: boolean }
+ 	): Promise<void> {
+-		await writeChat(
++		const deleted = await writeChat(
+ 			[db[IDXDB_TABLES.conversations], db[IDXDB_TABLES.messages]],
+ 			async () => {
++				const idsToDelete: string[] = [];
+ 				if (options?.deleteWithForks) {
+ 					// Recursively collect all descendant IDs
+-					const idsToDelete: string[] = [];
+ 					const queue = [id];
+ 
+ 					while (queue.length > 0) {
+@@ -319,8 +321,10 @@ export class DatabaseService {
+ 
+ 				await db[IDXDB_TABLES.conversations].delete(id);
+ 				await db[IDXDB_TABLES.messages].where('convId').equals(id).delete();
++				return [id, ...idsToDelete];
+ 			}
+ 		);
++		removeLiveConversations(deleted);
+ 	}
+ 
+ 	/**
+@@ -329,7 +333,7 @@ export class DatabaseService {
+ 	 * @param messageId - ID of the message to delete
+ 	 */
+ 	static async deleteMessage(messageId: string): Promise<void> {
+-		await writeChat(db[IDXDB_TABLES.messages], async () => {
++		const convId = await writeChat(db[IDXDB_TABLES.messages], async () => {
+ 			const message = await db[IDXDB_TABLES.messages].get(messageId);
+ 
+ 			if (!message) return;
+@@ -337,7 +341,9 @@ export class DatabaseService {
+ 			await this.removeChildFromParent(messageId);
+ 
+ 			await db[IDXDB_TABLES.messages].delete(messageId);
++			return message.convId;
+ 		});
++		if (convId) removeLiveMessages(convId, [messageId]);
+ 	}
+ 
+ 	/**
+@@ -352,7 +358,7 @@ export class DatabaseService {
+ 		conversationId: string,
+ 		messageId: string
+ 	): Promise<string[]> {
+-		return await writeChat(db[IDXDB_TABLES.messages], async () => {
++		const deleted = await writeChat(db[IDXDB_TABLES.messages], async () => {
+ 			// Get all messages in the conversation to find descendants
+ 			const allMessages = await db[IDXDB_TABLES.messages]
+ 				.where('convId')
+@@ -368,6 +374,8 @@ export class DatabaseService {
+ 
+ 			return allToDelete;
+ 		});
++		removeLiveMessages(conversationId, deleted);
++		return deleted;
+ 	}
+ 
+ 	/**
+@@ -476,6 +484,10 @@ export class DatabaseService {
+ 		return await db[IDXDB_TABLES.conversations].get(id);
+ 	}
+ 
++	static async getMessage(id: string): Promise<DatabaseMessage | undefined> {
++		return db[IDXDB_TABLES.messages].get(id);
++	}
++
+ 	/**
+ 	 * Gets all messages in a conversation, sorted by timestamp (oldest first).
+ 	 *
+diff --git a/tools/ui/src/lib/stores/chat/flows.svelte.ts b/tools/ui/src/lib/stores/chat/flows.svelte.ts
+index 8625a1b..cf0a639 100644
+--- a/tools/ui/src/lib/stores/chat/flows.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/flows.svelte.ts
+@@ -16,6 +16,7 @@ import {
+ } from '$lib/enums';
+ import { ChatService } from '$lib/services/chat.service';
+ import { archiveStream } from '$lib/services/session-archive-stream';
++import { publishLiveMessage } from '$lib/services/session-live-binding';
+ import { finishTask, openIntent, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { DatabaseService } from '$lib/services/database.service';
+ import type { ChatProcessingStore } from '$lib/stores/chat/processing.svelte';
+@@ -341,9 +342,11 @@ export class ChatMessageFlows {
+ 					msg.parent!
+ 				);
+ 
++				publishLiveMessage(newMessage);
+ 				await conversationsStore.updateCurrentNode(newMessage.id);
+ 			} else {
+ 				await DatabaseService.updateMessage(msg.id, { content: newContent });
++				publishLiveMessage({ ...msg, content: newContent });
+ 				conversationsStore.updateMessageAtIndex(idx, { content: newContent });
+ 			}
+ 
+@@ -400,6 +403,7 @@ export class ChatMessageFlows {
+ 				await DatabaseService.updateMessage(msg.id, updates, {
+ 					convId: msg.convId, extras: newExtras, previous: msg
+ 				});
++				publishLiveMessage({ ...msg, ...updates });
+ 				conversationsStore.updateMessageAtIndex(idx, updates);
+ 				messageIdForResponse = msg.id;
+ 			} else {
+@@ -423,6 +427,7 @@ export class ChatMessageFlows {
+ 					parentId, { extras: newExtras, previous: msg }
+ 				);
+ 
++				publishLiveMessage(newMessage);
+ 				await conversationsStore.updateCurrentNode(newMessage.id);
+ 				messageIdForResponse = newMessage.id;
+ 			}
+@@ -466,6 +471,7 @@ export class ChatMessageFlows {
+ 				convId: msg.convId, extras: newExtras, previous: msg
+ 			});
+ 
++			publishLiveMessage({ ...msg, ...updateData });
+ 			conversationsStore.updateMessageAtIndex(idx, updateData);
+ 
+ 			const allMessages = await conversationsStore.getConversationMessages(activeConv.id);
+@@ -663,6 +669,7 @@ export class ChatMessageFlows {
+ 
+ 			conversationsStore.updateMessageAtIndex(messageIndex, { content: newContent });
+ 			await DatabaseService.updateMessage(messageId, { content: newContent });
++			publishLiveMessage({ ...messageToUpdate, content: newContent });
+ 
+ 			if (isFirstUserMessage && newContent.trim())
+ 				await conversationsStore.applyTitleFromContent(activeConv.id, newContent);
+diff --git a/tools/ui/src/lib/stores/chat/index.svelte.ts b/tools/ui/src/lib/stores/chat/index.svelte.ts
+index cb885e0..032f82c 100644
+--- a/tools/ui/src/lib/stores/chat/index.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/index.svelte.ts
+@@ -19,6 +19,7 @@ import {
+ } from '$lib/enums';
+ import { ChatService } from '$lib/services/chat.service';
+ import { archiveStream } from '$lib/services/session-archive-stream';
++import { publishLiveMessage } from '$lib/services/session-live-binding';
+ import { DatabaseService } from '$lib/services/database.service';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+ import { openIntent, finishTask, type TaskTrace } from '$lib/services/vastarmor-task';
+@@ -107,7 +108,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 	 * Stop button already does through stopGenerationForChat.
+ 	 */
+ 	async abortCurrentFlow(convId: string): Promise<void> {
+-		await this.savePartialResponseIfNeeded(convId);
++		await this.savePartialResponseIfNeeded(convId, true);
+ 		const c = this.abortControllers.get(convId);
+ 
+ 		if (c) {
+@@ -702,7 +703,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				allExtras
+ 			);
+ 
+-			void completeArchiveSubmission(allExtras, userMessage.convId);
++			const receipt = completeArchiveSubmission(allExtras, userMessage.convId);
++			publishLiveMessage(userMessage, true, receipt);
+ 
+ 			if (isNewConversation && content)
+ 				await conversationsStore.applyTitleFromContent(currentConv.id, content);
+@@ -794,7 +796,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 	}
+ 
+ 	async stopGenerationForChat(convId: string): Promise<void> {
+-		await this.savePartialResponseIfNeeded(convId);
++		await this.savePartialResponseIfNeeded(convId, true);
+ 		// tell the server to stop the generation, not just drop the HTTP socket. without this the
+ 		// detached drain keeps producing tokens until eos or max_tokens. use the frozen identity
+ 		// captured when the session started, not the live dropdown
+@@ -978,6 +980,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 					await DatabaseService.updateCurrentNode(convId, msg.id);
+ 				}
+ 
++				publishLiveMessage(msg);
+ 				lastCreatedInFlow = msg.id;
+ 
+ 				return msg;
+@@ -1375,7 +1378,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 		return this.chatStreamingStates.get(convId);
+ 	}
+ 
+-	private async savePartialResponseIfNeeded(convId?: string): Promise<void> {
++	private async savePartialResponseIfNeeded(convId?: string, explicitlyStopped = false): Promise<void> {
+ 		const conversationId = convId || conversationsStore.activeConversation?.id;
+ 
+ 		if (!conversationId) return;
+@@ -1384,16 +1387,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 
+ 		if (!streamingState) return;
+ 
+-		const messages =
+-			conversationId === conversationsStore.activeConversation?.id
+-				? conversationsStore.activeMessages
+-				: await conversationsStore.getConversationMessages(conversationId);
+-
+-		if (!messages.length) return;
+-
+-		const lastMessage = messages[messages.length - 1];
+-
+-		if (lastMessage?.role !== MessageRole.ASSISTANT) return;
++		const lastMessage = conversationsStore.activeMessages.find(message => message.id === streamingState.messageId)
++			?? await DatabaseService.getMessage(streamingState.messageId);
++		if (lastMessage?.convId !== conversationId || lastMessage.role !== MessageRole.ASSISTANT) return;
+ 
+ 		const partialContent = streamingState.response;
+ 		const partialReasoning = lastMessage.reasoningContent || '';
+@@ -1405,7 +1401,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 		// (e.g. stop before any token). otherwise drop the partial tool call and write whatever
+ 		// was streamed: incomplete arguments (truncated JSON, missing closing quote) would
+ 		// otherwise be re-sent to the server on the next turn and rejected.
+-		if (!partialContent.trim() && !partialReasoning.trim() && !hadPartialToolCalls) return;
++		if (!partialContent.trim() && !partialReasoning.trim() && !hadPartialToolCalls) {
++			if (explicitlyStopped) publishLiveMessage(lastMessage);
++			return;
++		}
+ 
+ 		try {
+ 			const updateData: {
+@@ -1437,6 +1436,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 			}
+ 
+ 			await DatabaseService.updateMessage(lastMessage.id, updateData);
++			if (explicitlyStopped) publishLiveMessage({ ...lastMessage, ...updateData });
+ 			lastMessage.content = partialContent;
+ 			// mirror the drop into the in-memory message so the next request sent via
+ 			// sendMessage (queued pending, Send immediately, or manual follow-up) reads

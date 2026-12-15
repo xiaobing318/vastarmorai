@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://www.vastarmor.com.cn/schemas/vastarmorai-mcp-websearch.schema.json",
+  "title": "vastarmorai-mcp-websearch MCP Server configuration",
+  "description": "作用：配置一个联网搜索 MCP 实例。候选值：包含 protocolVersion、server 和 websearch 的对象，可附编辑器使用的 $schema。影响：三项分别决定协议标识、HTTP 监听和搜索选项。独立运行时通过 --config 读取，托管时由主程序按实例生成。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocolVersion",
+    "server",
+    "websearch"
+  ],
+  "properties": {
+    "$schema": {
+      "description": "作用：为编辑器指定 Schema。候选值：省略或填写字符串，如 ./vastarmorai-mcp-websearch.schema.json。影响：编辑器可用所填位置提供提示。运行时优先读取包内资源，再从冻结程序的内部资源目录或服务源码根目录查找。",
+      "type": "string"
+    },
+    "protocolVersion": {
+      "description": "作用：声明健康响应及运行发现文件报告的 MCP 协议版本。候选值：字符串 2025-06-18。影响：使用该版本标记运行信息，其他值会导致配置校验失败。",
+      "const": "2025-06-18"
+    },
+    "server": {
+      "description": "作用：设置此 MCP 实例的 HTTP 服务。候选值：含 name、host、preferredPort、portSearchLimit、mcpPath、healthPath、allowedOrigins 的对象，可另设 sessionIdleTimeoutSeconds。影响：名称、主机、端口和路径决定如何发现与访问实例，来源和超时设置控制请求接入与会话回收。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "host",
+        "preferredPort",
+        "portSearchLimit",
+        "mcpPath",
+        "healthPath",
+        "allowedOrigins"
+      ],
+      "properties": {
+        "sessionIdleTimeoutSeconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1800,
+          "description": "作用：设置空闲会话的回收时限。候选值：大于零的有限秒数，可用小数，省略时为 1800。影响：较小的值更快释放空闲会话，较大的值允许客户端停顿更久。会话过期后需要重新初始化。"
+        },
+        "name": {
+          "description": "作用：标识对外提供服务的实例。候选值：独立启动时可填任意非空字符串，统一托管时取该实例的服务 ID，例如 vastarmorai-mcp-websearch。影响：握手、健康响应和运行发现记录都报告所填名称。",
+          "type": "string",
+          "minLength": 1
+        },
+        "host": {
+          "description": "作用：选择服务的回环监听地址。候选值：127.0.0.1、localhost 或 ::1。影响：127.0.0.1 直接绑定 IPv4 回环，localhost 按本机名称解析绑定 IPv4，::1 绑定 IPv6 回环。",
+          "enum": [
+            "127.0.0.1",
+            "localhost",
+            "::1"
+          ]
+        },
+        "preferredPort": {
+          "description": "作用：指定首次尝试绑定的 TCP 端口。候选值：必填 1 至 65535 的整数，31814 与 31814.0 等价。影响：服务从该端口开始绑定，占用时按 portSearchLimit 向上尝试，就绪信息报告实际端口。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "portSearchLimit": {
+          "description": "作用：限制连续尝试的端口数量。候选值：1 至 1000 的整数，1、1.0 和 1e0 等价。影响：1 只试首选端口，更大的值允许继续尝试后续端口，最大到 65535。候选端口均无法绑定时启动失败。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "mcpPath": {
+          "description": "作用：指定接收 MCP 请求的内部 HTTP 路径。候选值：以 / 开头的静态路径，如 /mcp，不含空白、控制字符、反斜杠、?、#、%、花括号或单独的 . 和 .. 路径段。影响：合并开头的斜杠并去掉末尾斜杠，根路径保留 /。与 healthPath 规范化后相同会导致配置校验失败。服务在该路径接收协议请求，运行发现文件给出相应 MCP URL。",
+          "type": "string",
+          "pattern": "^/(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[^\\s\\x00-\\x1f\\x7f\\\\?#%{}]*$"
+        },
+        "healthPath": {
+          "description": "作用：指定就绪状态的内部 HTTP 路径。候选值：以 / 开头的静态路径，如 /health，不含空白、控制字符、反斜杠、?、#、%、花括号或单独的 . 和 .. 路径段。影响：合并开头的斜杠并去掉末尾斜杠，根路径保留 /。与 mcpPath 规范化后相同会导致配置校验失败。服务在该路径返回健康状态，运行发现文件给出相应健康检查 URL。",
+          "type": "string",
+          "pattern": "^/(?!\\.{1,2}(?:/|$))(?!.*\\/\\.{1,2}(?:/|$))[^\\s\\x00-\\x1f\\x7f\\\\?#%{}]*$"
+        },
+        "allowedOrigins": {
+          "description": "作用：配置允许访问 MCP 的浏览器来源。候选值：空数组，或规范化后互不重复的明确 HTTP(S) 来源数组。影响：Origin 非空时，空数组拒绝所有来源，非空数组只放行匹配的来源。Origin 缺失或为空时，请求继续执行其他检查。",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[hH][tT][tT][pP][sS]?://(?:\\[[0-9A-Fa-f:.]+\\]|[^\\s\\x00-\\x1f\\x7f/\\\\:?#%*@\\[\\]]+)(?::[0-9]+)?/?$",
+            "description": "作用：允许一个浏览器来源。候选值：含域名、点分十进制 IPv4 或方括号 IPv6 的 HTTP(S) 地址，可带数字端口和根路径 /，例如 http://127.0.0.1:31810。不能含通配符、凭据、其他路径、查询或片段。影响：域名按 IDNA 编码，IPv6 采用浏览器的压缩写法，省略默认端口和末尾斜杠。仅匹配此来源的 Origin 可以通过。"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "websearch": {
+      "description": "作用：设置 web_search 的搜索来源、免密引擎顺序和工具说明中的推荐网址。候选值：空对象，或含 provider、autoEngineOrder、referencesFile 中任意字段的对象。影响：空对象使用发行版默认的免密搜索顺序和基础工具说明，三个字段分别控制来源、尝试次序和参考网址。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "brave",
+            "tavily",
+            "exa",
+            "perplexity",
+            "deepseek"
+          ],
+          "default": "auto",
+          "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，使用安装目录 vastarmorai-secrets.json 中的同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
+        },
+        "autoEngineOrder": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "作用：设置本实例在 auto 模式启用的免密引擎及尝试顺序。候选值：当前发行版的免密引擎目录为空，请省略。目录含合格通用引擎时，可按优先级填写不重复的目录 ID，至少包含一个通用引擎。影响：省略时使用发行默认顺序。显式数组按顺序尝试所列适用引擎，升级新增引擎时保留该顺序，切换到商业 API 时保留此设置。",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "作用：指定一个参与搜索的免密引擎。候选值：管理后台当前引擎目录中的一个稳定 ID。影响：数组位置决定其优先级，专业引擎只处理适用的限定查询。"
+          }
+        },
+        "referencesFile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "作用：指定附在 web_search 工具说明后的推荐网址清单。候选值：省略或填写非空文件路径，文件为不超过 16 KiB 的 UTF-8 JSON。groups 按顺序列出 name 和 references，每条参考项含 description 和公开 HTTP(S) 网址 url。影响：托管时主程序传入绝对路径，独立运行时相对当前配置文件解析。启动时按顺序展示有效条目，跳过无效、重复或超出展示限额的条目。省略路径、文件超限、不可读或结构无效时仅发布基础说明，搜索仍可调用。"
+        }
+      }
+    }
+  }
+}

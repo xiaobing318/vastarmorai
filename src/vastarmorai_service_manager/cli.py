@@ -1,0 +1,509 @@
+"""Portable user commands and private frozen-executable service roles."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from . import processes, state
+from .supervisor import live_records, role_command, run_supervisor, stop_orphaned
+
+
+_MODIFIERS = {
+    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs"},
+    "--Detach": {"start", "restart"},
+    "--RunId": {"stop"},
+    "--Json": {"status"},
+    "--Role": {"logs"},
+    "--Lines": {"logs"},
+    "--Follow": {"logs"},
+}
+
+
+def _check_log_role(value: str) -> None:
+    from .providers import is_service_id
+
+    if value not in {"supervisor", "llama", "gateway", "launcher"} and not is_service_id(value):
+        raise ValueError("--Role 必须是启动器角色或有效的 MCP 服务 ID")
+
+
+def _line_count(value: str) -> int:
+    if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= sys.maxsize:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return int(value)
+
+
+def _check_run_id(value: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ValueError("--RunId 必须是 32 位小写十六进制运行标识")
+
+
+class CommandParser(argparse.ArgumentParser):
+    """Accept only exact switch names and separate argument values."""
+
+    def parse_args(self, args=None, namespace=None):
+        arguments = list(sys.argv[1:] if args is None else args)
+        switches = set()
+        for token in arguments:
+            if not token.strip():
+                self.error("参数不能为空")
+            if token.startswith("-"):
+                if not re.fullmatch(r"--[A-Z][A-Za-z]*", token):
+                    self.error("请使用 --ParameterCamel 参数名，参数值以空格分隔")
+                if token in switches:
+                    self.error(f"{token} 不可重复")
+                switches.add(token)
+        result = super().parse_args(arguments or ["--Start"], namespace)
+        for option, commands in _MODIFIERS.items():
+            if option in switches and result.command not in commands:
+                self.error(f"{option} 不能与 --{result.command.title()} 一起使用")
+        try:
+            if result.role is not None:
+                _check_log_role(result.role)
+            if result.run_id is not None:
+                _check_run_id(result.run_id)
+        except ValueError as exc:
+            self.error(str(exc))
+        return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = CommandParser(
+        prog="vastarmorai-cli", description="vastarmorai 本地服务与公网同源网关。无参数时前台启动。",
+        add_help=False, allow_abbrev=False,
+    )
+    commands = parser.add_mutually_exclusive_group(required=True)
+    for name, help_text in (
+        ("Help", "显示帮助，须单独使用"),
+        ("Version", "显示版本"),
+        ("Start", "启动服务，默认前台，Ctrl+C 停止"),
+        ("Stop", "停止此配置对应的服务"),
+        ("Status", "读取服务状态，不重新验证业务配置"),
+        ("Restart", "停止并重新启动服务"),
+        ("Doctor", "只读检查配置、路径和端口"),
+        ("Logs", "显示本次或最近一次运行的日志"),
+    ):
+        commands.add_argument("--" + name, action="store_const", const=name.lower(), dest="command", help=help_text)
+    parser.add_argument("--RuntimeConfig", dest="config", metavar="FILE", default=str(state.default_config_path()),
+                        help="指定运行配置，默认使用程序目录下的 vastarmorai.json")
+    parser.add_argument("--Detach", action="store_true", dest="detach", help="--Start 或 --Restart 在后台启动")
+    parser.add_argument("--Json", action="store_true", dest="json_output", help="--Status 输出 JSON")
+    parser.add_argument("--RunId", dest="run_id", metavar="ID", help="--Stop 仅停止指定运行实例")
+    parser.add_argument("--Lines", type=_line_count, dest="lines", metavar="N", default=100,
+                        help="--Logs 显示末尾行数，默认 100")
+    parser.add_argument("--Role", dest="role", metavar="ROLE",
+                        help="--Logs 指定服务 ID 或 supervisor、llama、gateway、launcher")
+    parser.add_argument("--Follow", action="store_true", dest="follow", help="--Logs 持续查看，Ctrl+C 仅退出查看")
+    return parser
+
+
+def _private_role(argv: list[str]) -> int | None:
+    if not argv or argv[0] not in {"_supervisor", "_mcp", "_gateway"}:
+        return None
+    level = os.environ.get("VASTARMORAI_LOG_LEVEL", "INFO").upper()
+    logging.basicConfig(level=getattr(logging, level, logging.INFO))
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    logging.getLogger("mcp").setLevel(logging.CRITICAL)
+    if argv[0] == "_mcp":
+        from .providers import is_service_id, run_service
+
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--type", required=True)
+        parser.add_argument("--service-id", required=True)
+        parser.add_argument("--run-directory", type=Path, required=True)
+        args = parser.parse_args(argv[1:])
+        if not is_service_id(args.service_id):
+            raise ValueError("非法 MCP 服务 ID")
+        run_service(args.type, [
+            "--config", str(args.run_directory / f"{args.service_id}.config.json"),
+            "--runtime-file", str(args.run_directory / f"{args.service_id}.runtime.json"),
+        ])
+        return 0
+    if argv[0] == "_gateway":
+        import uvicorn
+        from .gateway import running_gateway
+        from .ui_assets import ui_read_lock
+
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--config", required=True)
+        parser.add_argument("--llama-url", required=True)
+        args = parser.parse_args(argv[1:])
+        raw = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        with ui_read_lock():
+            app = running_gateway(raw, args.llama_url)
+            uvicorn.run(app, host=raw["gateway"]["host"], port=raw["gateway"]["port"],
+                        log_level=level.lower(), access_log=False)
+        return 0
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--startup-deadline", type=float)
+    args = parser.parse_args(argv[1:])
+    _check_run_id(args.run_id)
+    if args.startup_deadline is not None and not math.isfinite(args.startup_deadline):
+        raise ValueError("非法启动截止时间")
+    return run_supervisor(args.config, args.run_id, startup_deadline=args.startup_deadline)
+
+
+def _wait_supervisor_exit(child: subprocess.Popen, log_directory: Path) -> None:
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"监控器尚未确认退出，运行记录和日志已保留。日志：{log_directory}") from exc
+
+
+def start(config_path: Path, *, detach: bool = False, restart: bool = False) -> int:
+    from .ui_assets import ui_read_lock
+
+    # Hold the checked batch across restart and until the child reports readiness.
+    with ui_read_lock():
+        return _start_with_assets(config_path, detach=detach, restart=restart)
+
+
+def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int:
+    from .config import load_config, startup_timeout
+    from .logging_utils import check_log_directory, close_logger, create_role_logger
+
+    config = load_config(config_path, validate_mcp_files=restart)
+    if restart:
+        check_log_directory(config.log_dir, verify_write=True)
+        stop(config.path)
+    root = state.state_dir(config.path)
+    old = state.read_state(root)
+    if old and not processes.is_alive(old.get("supervisor")) and live_records(old):
+        raise RuntimeError("发现失去监控的旧实例，请先执行 --Stop 清理已登记的进程")
+    if not detach:
+        return run_supervisor(config.path)
+    run_id = uuid.uuid4().hex
+    with state.LauncherLock(root):
+        old = state.read_state(root)
+        if old and live_records(old):
+            raise RuntimeError("vastarmorai 已经运行，请使用 --Status 或 --Restart")
+        if old and not stop_orphaned(root, old, locked=True):
+            raise RuntimeError("无法退役上次运行记录，请先执行 --Stop")
+        log_directory = config.log_dir / run_id
+        launcher_log = create_role_logger(config.log_dir, run_id, "launcher", config.raw["logging"])
+        launcher_log.info("启动后台监控器")
+        close_logger(launcher_log)
+        options: dict[str, Any] = {}
+        if os.name == "nt":
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            options["start_new_session"] = True
+        with (state.io_directory(log_directory) / "launcher.log").open("ab", buffering=0) as bootstrap:
+            environment = os.environ.copy()
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            environment["PYTHONUTF8"] = "1"
+            if "VASTARMORAI_STATE_DIR" in environment:
+                # The detached process changes working directory before it reads state.
+                base = Path(environment["VASTARMORAI_STATE_DIR"]).expanduser().resolve()
+                environment["VASTARMORAI_STATE_DIR"] = str(base)
+            if getattr(sys, "frozen", False):
+                environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+            deadline = time.monotonic() + startup_timeout(config.raw)
+            child = subprocess.Popen(
+                role_command(
+                    "_supervisor", "--config", str(config.path), "--run-id", run_id,
+                    "--startup-deadline", str(deadline),
+                ),
+                cwd=state.application_root(), stdin=subprocess.DEVNULL,
+                stdout=bootstrap, stderr=bootstrap, env=environment, shell=False, **options,
+            )
+        try:
+            record = processes.identity(child.pid, "supervisor")
+            state.write_state(root, {
+                "runId": run_id, "status": "launching", "configPath": str(config.path),
+                "logDirectory": str(log_directory), "supervisor": record, "processes": {},
+            })
+        except BaseException:
+            child.terminate()
+            child.wait(timeout=5)
+            raise
+    startup = config.raw["startup"]
+    try:
+        while time.monotonic() < deadline:
+            current = state.read_state(root)
+            if current and current.get("runId") == run_id and current.get("status") == "running":
+                print(f"服务已启动：{config.raw['publicUrl']}\n"
+                      f"本机管理：http://127.0.0.1:{config.raw['admin']['port']}/\n日志：{log_directory}")
+                return 0
+            previous = state.read_json(root / "last-run.json")
+            if previous and previous.get("runId") == run_id and previous.get("status") in {
+                "failed", "stopped", "cleanup_failed"
+            }:
+                _wait_supervisor_exit(child, log_directory)
+                raise RuntimeError(f"后台启动失败：{previous.get('error', previous['status'])}。日志：{log_directory}")
+            if child.poll() is not None:
+                if current and current.get("runId") == run_id:
+                    stop_orphaned(root, current)
+                raise RuntimeError(f"后台监控器提前退出，退出码 {child.returncode}。日志：{log_directory}")
+            time.sleep(min(0.25, startup["pollIntervalMilliseconds"] / 1000))
+        try:
+            stop(config.path, expected_run_id=run_id)
+            _wait_supervisor_exit(child, log_directory)
+        except (RuntimeError, OSError, processes.psutil.Error) as exc:
+            raise RuntimeError(
+                f"等待后台启动超时，无法确认本次实例清理完成：{exc}。日志：{log_directory}"
+            ) from exc
+        raise RuntimeError(f"等待后台启动超时，本次实例及所属进程已停止。日志：{log_directory}")
+    except KeyboardInterrupt:
+        stop(config.path, expected_run_id=run_id)
+        _wait_supervisor_exit(child, log_directory)
+        return 130
+
+
+def stop(
+    config_path: Path, *, timeout: float | None = None, expected_run_id: str | None = None,
+) -> int:
+    root = state.state_dir(config_path)
+    if not root.exists():
+        print("服务未运行")
+        return 0
+    with state.LauncherLock(root):
+        current = state.read_state(root)
+        if current is None:
+            print("服务未运行")
+            return 0
+        run_id = current["runId"]
+        if expected_run_id is not None and run_id != expected_run_id:
+            return 0
+        state.request_stop(root, run_id)
+        supervisor = current.get("supervisor")
+        if timeout is None:
+            # Each tree can need 5s to terminate, 3s to kill and 11s to drain
+            # its output and join. Allow for an in-flight spawn and Job cleanup.
+            timeout = 45.0 + 20.0 * len(current.get("processes", {}))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        latest = state.read_state(root)
+        if latest is None or latest.get("runId") != run_id:
+            if processes.identity_state(supervisor) == "dead":
+                print("服务已停止")
+                return 0
+            time.sleep(0.1)
+            continue
+        if not processes.is_alive(latest.get("supervisor")):
+            if stop_orphaned(root, latest):
+                print("服务已停止")
+                return 0
+            raise RuntimeError("部分已登记进程无法停止，运行记录和日志已保留")
+        time.sleep(0.1)
+    raise RuntimeError("等待停止超时，停止请求和进程记录已保留，请查看日志后重试")
+
+
+def status(config_path: Path, *, json_output: bool = False) -> int:
+    current = state.read_state(state.state_dir(config_path))
+    if current is None:
+        value: dict[str, Any] = {"status": "stopped", "configPath": str(config_path)}
+    else:
+        value = dict(current)
+        value["supervisorAlive"] = processes.is_alive(current.get("supervisor"))
+        value["supervisorState"] = processes.identity_state(current.get("supervisor"))
+        value["processStates"] = {
+            role: {"alive": "running", "dead": "stopped", "unknown": "unknown"}[
+                processes.identity_state(record)
+            ]
+            for role, record in current.get("processes", {}).items()
+        }
+        if current.get("status") == "running" and (
+            not value["supervisorAlive"]
+            or any(status != "running" for status in value["processStates"].values())
+        ):
+            value["status"] = "degraded"
+    if json_output:
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+    else:
+        print(f"状态：{value['status']}")
+        instances = value.get("services", {})
+        for role, process_state in value.get("processStates", {}).items():
+            if role not in instances:
+                print(f"{role}：{process_state}")
+        for name, service in instances.items():
+            port = f"，端口 {service['port']}" if service.get("port") else ""
+            print(f"{name}：{service.get('status', 'unknown')}{port}")
+        for name, endpoint in value.get("endpoints", {}).items():
+            print(f"{name}：{endpoint}")
+        if value.get("logDirectory"):
+            print(f"日志：{value['logDirectory']}")
+    return 0
+
+
+def doctor(config_path: Path) -> int:
+    from .config import load_config
+    from .logging_utils import check_log_directory
+    from .ui_assets import require_ui_assets
+
+    config = load_config(config_path, validate_files=False)
+    failed = False
+    try:
+        require_ui_assets()
+        print("OK 管理与聊天前端入口")
+    except ValueError as exc:
+        failed = True
+        print(f"FAIL {exc}")
+    for name, path, kind in (
+        ("llama-server", config.executable, "file"),
+        ("模型根目录", config.models_root, "directory"),
+        ("模型目录", config.models_dir, "directory"),
+        ("模型预设", config.preset, "file"),
+    ):
+        valid = path.is_file() if kind == "file" else path.is_dir()
+        if name == "llama-server" and os.name != "nt":
+            valid = valid and os.access(path, os.X_OK)
+        failed = failed or not valid
+        print(f"{'OK' if valid else 'FAIL'} {name}：{path}")
+    for service in config.raw["mcpServers"]:
+        if not service.get("enabled", True):
+            print(f"INFO {service['id']} 已停用，启动时将检查资源")
+            continue
+        try:
+            config.mcp_config(service, validate_files=True)
+            print(f"OK {service['id']} 服务配置和资源")
+        except (OSError, ValueError) as exc:
+            failed = True
+            print(f"FAIL {service['id']}：{exc}")
+    try:
+        config.render_preset()
+        print("OK 模型预设中的文件路径")
+    except (ValueError, OSError) as exc:
+        failed = True
+        print(f"FAIL 模型预设：{exc}")
+    gateway = config.raw["gateway"]
+    # Only inspect listeners. Do not bind a socket during the read-only doctor.
+    listeners = [item.laddr for item in processes.psutil.net_connections(kind="tcp")
+                 if item.status == processes.psutil.CONN_LISTEN]
+    for name, host, port in (("网关", gateway["host"], gateway["port"]),
+                             ("本机管理", "127.0.0.1", config.raw["admin"]["port"])):
+        occupied = any(addr.port == port and addr.ip in (host, "0.0.0.0", "::") for addr in listeners)
+        print(f"{'INFO 已监听' if occupied else 'OK 未监听'} {name}端口：{port}")
+    print(f"公网入口：{config.raw['publicUrl']}\n日志目录：{config.log_dir}")
+    try:
+        check_log_directory(config.log_dir)
+        print(f"OK 日志目录写入权限预检查：{config.log_dir}（未执行写入）")
+    except (OSError, ValueError) as exc:
+        failed = True
+        print(f"FAIL {exc}")
+    print("Cloudflare 隧道和 GPU 驱动由外部维护，此检查不会启动服务或验证模型推理")
+    return 1 if failed else 0
+
+
+def logs(config_path: Path, *, role: str | None = None, lines: int = 100, follow: bool = False) -> int:
+    if lines < 1:
+        raise ValueError("--Lines 必须大于 0")
+    if role is not None:
+        _check_log_role(role)
+    root = state.state_dir(config_path)
+    current = state.read_state(root) or state.read_json(root / "last-run.json")
+    if current is None or not current.get("logDirectory"):
+        print("没有运行日志记录")
+        return 0
+    print(f"日志目录：{current['logDirectory']}")
+    directory = state.io_directory(Path(current["logDirectory"]))
+    offsets: dict[Path, tuple[int, int]] = {}
+    first = True
+    while True:
+        paths = [directory / f"{role}.log"] if role else sorted(directory.glob("*.log"))
+        for path in paths:
+            try:
+                if not path.is_file():
+                    continue
+                with path.open("rb") as stream:
+                    # Use the actual descriptor and read offset. Rotation or an append
+                    # during the initial tail must not skip data on the next poll.
+                    info = os.fstat(stream.fileno())
+                    if first:
+                        print(f"\n[{path.name}]")
+                        for line in deque(stream, maxlen=lines):
+                            print(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+                    else:
+                        inode, offset = offsets.get(path, (info.st_ino, 0))
+                        if info.st_ino == inode and info.st_size >= offset:
+                            stream.seek(offset)
+                        for line in stream:
+                            print(line.decode("utf-8", errors="replace"), end="")
+                    offsets[path] = (info.st_ino, stream.tell())
+            except FileNotFoundError:
+                continue
+        if not follow:
+            break
+        first = False
+        sys.stdout.flush()
+        time.sleep(0.25)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        private = _private_role(arguments)
+        if private is not None:
+            return private
+        parser = build_parser()
+        try:
+            args = parser.parse_args(arguments)
+        except SystemExit as exc:
+            return int(exc.code)
+        command = args.command
+        if command == "help":
+            parser.print_help()
+            return 0
+        if command == "version":
+            from . import __version__
+
+            print(f"vastarmorai-cli {__version__}")
+            return 0
+        config_path = state.canonical_config(args.config)
+        if command in {"start", "restart"}:
+            result = start(config_path, detach=args.detach, restart=command == "restart")
+            if result == 1:
+                _pause_after_failure(arguments)
+            return result
+        if command == "stop":
+            return stop(config_path, expected_run_id=args.run_id)
+        if command == "status":
+            return status(config_path, json_output=args.json_output)
+        if command == "doctor":
+            return doctor(config_path)
+        return logs(config_path, role=args.role, lines=args.lines, follow=args.follow)
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, RuntimeError, OSError, processes.psutil.Error) as exc:
+        print(f"vastarmorai: {exc}", file=sys.stderr)
+        _pause_after_failure(arguments)
+        return 1
+
+
+def _pause_after_failure(arguments: list[str]) -> None:
+    if _double_clicked(arguments):
+        try:
+            input("启动失败，请查看以上信息。按 Enter 关闭窗口…")
+        except (EOFError, OSError, KeyboardInterrupt):
+            pass
+
+
+def _double_clicked(arguments: list[str]) -> bool:
+    if arguments or os.name != "nt" or not getattr(sys, "frozen", False):
+        return False
+    import ctypes
+
+    ids = (ctypes.c_uint32 * 8)()
+    return ctypes.windll.kernel32.GetConsoleProcessList(ids, len(ids)) == 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

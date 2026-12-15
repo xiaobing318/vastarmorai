@@ -1,0 +1,43 @@
+{
+  "type": "object",
+  "properties": {
+    "url": {
+      "type": "string",
+      "description": "作用：指定首次打开的网页。候选值：1 至 8192 个字符的公开 HTTP(S) 完整网址，不含用户名和密码，与 page_id 二选一。影响：重新抓取页面并返回快照标识，可使用用户提供、搜索所得或参考清单中的网址。",
+      "minLength": 1,
+      "maxLength": 8192
+    },
+    "page_id": {
+      "type": "string",
+      "description": "作用：选择续读的页面。候选值：本会话 web_open 返回的标识，长度为 1 至 64 个字符，与 url 二选一。影响：读取缓存快照，标识失效时返回 page_unavailable，须用原网址重新打开。",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "start_line": {
+      "type": "integer",
+      "description": "作用：指定返回正文的起始行号。候选值：1 至 10000 的整数，默认 1。影响：从所填行开始返回。续读时配合同一 page_id，填上次的 next_start_line。",
+      "default": 1,
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "max_lines": {
+      "type": "integer",
+      "description": "作用：限制每次返回的正文行数。候选值：1 至 500 的整数，默认 200。影响：较大的值可一次读取更多行，实际行数仍受快照长度和响应大小限制。next_start_line 为 null 表示已到末尾。",
+      "default": 200,
+      "minimum": 1,
+      "maximum": 500
+    }
+  },
+  "allOf": [
+    {
+      "oneOf": [
+        { "required": ["url"] },
+        { "required": ["page_id"] }
+      ]
+    }
+  ],
+  "additionalProperties": false,
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "web_open",
+  "description": "作用：抓取公开网页或续读已有快照。候选值：含 url 或 page_id 其中一项的对象，可附 start_line 和 max_lines。影响：url 触发抓取，page_id 读取本会话快照，两者同时填写或都省略会返回参数错误。"
+}

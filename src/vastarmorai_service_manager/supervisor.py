@@ -1,0 +1,915 @@
+"""Long-lived supervisor shared by foreground and detached launches."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import os
+import platform
+import queue
+import secrets
+import signal
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import Future
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import processes, state
+from .logging_utils import capture_child_output
+
+
+class StopRequested(Exception):
+    pass
+
+
+@dataclass
+class Retirement:
+    generation: int
+    record: dict[str, Any] | None
+    status: str
+    error: str | None
+
+
+def role_command(role: str, *arguments: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, role, *arguments]
+    return [sys.executable, "-m", "vastarmorai_service_manager", role, *arguments]
+
+
+def logged_llama_arguments(argv: list[str]) -> list[str]:
+    display = argv.copy()
+    for index, argument in enumerate(argv):
+        flag, sep, _ = argument.partition("=")
+        if flag.replace("_", "-") == "--api-key":
+            if sep:
+                display[index] = flag + "=<redacted>"
+            elif index + 1 < len(display):
+                display[index + 1] = "<redacted>"
+    return display
+
+
+def port_available(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif os.name != "nt":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
+def reserve_listener(host: str, port: int, label: str) -> socket.socket:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
+        listener.listen()
+        return listener
+    except OSError as exc:
+        listener.close()
+        raise RuntimeError(f"{label}固定端口 {host}:{port} 已被占用") from exc
+
+
+def read_http(url: str, timeout: float = 2.0) -> tuple[int, bytes]:
+    # Loopback readiness must not inherit a machine's internet proxy settings.
+    request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+        request, timeout=timeout
+    ) as response:
+        return response.status, response.read(16 * 1024 * 1024)
+
+
+def live_records(runtime: dict[str, Any]) -> list[dict[str, Any]]:
+    alive: list[dict[str, Any]] = []
+    for record in runtime.get("processes", {}).values():
+        alive.extend(processes.all_alive(record))
+        if record.get("identityUncertain") or record.get("unverifiedGroupPids"):
+            alive.append(record)
+    supervisor = runtime.get("supervisor")
+    if supervisor and processes.identity_state(supervisor) != "dead":
+        alive.append(supervisor)
+    return alive
+
+
+def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
+    run_id = str(runtime.get("runId", ""))
+    if len(run_id) != 32 or any(char not in "0123456789abcdef" for char in run_id):
+        return
+    directory = root / run_id
+    if directory.resolve().parent != root.resolve():
+        return
+    from .providers import is_service_id
+
+    for name in ("models.ini", "gateway.json", "mcp-routes.json", "mcp-routes.ack.json"):
+        (directory / name).unlink(missing_ok=True)
+    for suffix in (".config.json", ".runtime.json"):
+        for path in directory.glob(f"*{suffix}"):
+            if is_service_id(path.name.removesuffix(suffix)):
+                path.unlink(missing_ok=True)
+    try:
+        directory.rmdir()
+    except (FileNotFoundError, OSError):
+        pass
+
+
+def tree_stopped(record: dict[str, Any]) -> bool:
+    return (not processes.all_alive(record) and not record.get("identityUncertain")
+            and not record.get("unverifiedGroupPids"))
+
+
+def stop_orphaned(root: Path, runtime: dict[str, Any], *, locked: bool = False) -> bool:
+    """Called only when the recorded supervisor is no longer alive."""
+    if not locked:
+        with state.LauncherLock(root):
+            current = state.read_state(root)
+            if current is None or current.get("runId") != runtime.get("runId"):
+                return True
+            return stop_orphaned(root, current, locked=True)
+    if processes.identity_state(runtime.get("supervisor")) != "dead":
+        return False
+    records = list(runtime.get("processes", {}).values())
+    for record in reversed(records):
+        processes.terminate_owned(record)
+    if not all(tree_stopped(record) for record in records):
+        runtime["status"] = "cleanup_failed"
+        state.write_state(root, runtime)
+        return False
+    if runtime.get("exitCode") and runtime.get("status") == "cleanup_failed":
+        runtime["supervisorExitCode"] = runtime["exitCode"]
+    runtime["status"] = "failed" if runtime.get("error") else "stopped"
+    runtime["exitCode"] = int(runtime["status"] == "failed")
+    runtime["stoppedAt"] = datetime.now(timezone.utc).isoformat()
+    cleanup_runtime_files(root, runtime)
+    state.finish_state(root, runtime, locked=True)
+    return True
+
+
+class Supervisor:
+    def __init__(
+        self, config: Any, run_id: str | None = None, *, startup_deadline: float | None = None,
+    ):
+        from .config import startup_timeout
+        from .logging_utils import create_role_logger
+
+        self.config = config
+        self.root = state.state_dir(config.path)
+        self.run_id = run_id or uuid.uuid4().hex
+        self._live_key = secrets.token_hex(32)
+        self.directory = self.root / self.run_id
+        self.stop_event = threading.Event()
+        self.children: list[processes.ManagedProcess] = []
+        self.jobs: dict[str, processes.WindowsJob] = {}
+        self.gateway_reservation: socket.socket | None = None
+        self.admin_reservation: socket.socket | None = None
+        self.admin = None
+        self.sampler = None
+        self.store = None
+        self.route_generation = 0
+        self.retirements: dict[str, Retirement] = {}
+        self.next_reconcile = 0.0
+        self.mcp_owners: dict[str, dict[str, Any]] = {}
+        self.routes_file = self.directory / "mcp-routes.json"
+        self.ack_file = self.directory / "mcp-routes.ack.json"
+        self.commands: queue.Queue = queue.Queue(maxsize=32)
+        self.commands_lock = threading.Lock()
+        self.accepting_commands = False
+        self.instance_states = {
+            service["id"]: {
+                "status": "stopped", "port": None, "effectiveSettings": None,
+                "lastAction": None, "error": None,
+            }
+            for service in config.raw["mcpServers"]
+        }
+        self.snapshot = copy.deepcopy(self.instance_states)
+        self.loggers: dict[str, logging.Logger] = {}
+        self.runtime: dict[str, Any] = {
+            "runId": self.run_id,
+            "status": "starting",
+            "configPath": str(config.path),
+            "startedAt": datetime.now(timezone.utc).isoformat(),
+            "logDirectory": str(config.log_dir / self.run_id),
+            "supervisor": processes.identity(os.getpid(), "supervisor"),
+            "processes": {},
+            "endpoints": {},
+            "services": self.instance_states,
+        }
+        self.poll = config.raw["startup"]["pollIntervalMilliseconds"] / 1000
+        self.logger_factory = create_role_logger
+        self.last_persist = 0.0
+        self.startup_deadline = (
+            startup_deadline if startup_deadline is not None
+            else time.monotonic() + startup_timeout(config.raw)
+        )
+
+    def log(self, role: str) -> logging.Logger:
+        if role not in self.loggers:
+            self.loggers[role] = self.logger_factory(
+                self.config.log_dir, self.run_id, role, self.config.raw["logging"]
+            )
+        return self.loggers[role]
+
+    def persist(self, force: bool = False) -> None:
+        if not force and time.monotonic() - self.last_persist < 0.5:
+            return
+        self.refresh_snapshot()
+        for role, record in self.runtime["processes"].items():
+            processes.refresh_owned(record)
+            job = self.jobs.get(role)
+            if os.name != "nt" or job is None:
+                continue
+            known = {item["pid"] for item in [record, *record.get("ownedProcesses", [])]
+                     if processes.is_alive(item)}
+            for pid in set(job.pids()) - known:
+                try:
+                    item = processes.identity(pid, role + "-job-child")
+                except (processes.psutil.Error, OSError):
+                    continue
+                if pid in job.pids():
+                    record.setdefault("ownedProcesses", []).append(item)
+        state.write_state(self.root, self.runtime)
+        self.last_persist = time.monotonic()
+
+    def checkpoint(self) -> None:
+        if self.stop_event.is_set() or state.stop_requested(self.root, self.run_id):
+            raise StopRequested
+        if self.runtime["status"] == "starting" and time.monotonic() >= self.startup_deadline:
+            raise RuntimeError("服务启动总等待时间已耗尽")
+        for child in self.children.copy():
+            role = child.record["name"]
+            if role in self.runtime["endpoints"] and child.process.poll() is not None:
+                message = f"{role} 意外退出，退出码 {child.process.returncode}"
+                if role not in self.instance_states:
+                    raise RuntimeError(message)
+                try:
+                    self.stop_instance(role, final_status="failed", error=message)
+                except (OSError, RuntimeError) as exc:
+                    self.instance_states[role].update(status="failed", error=f"{message}，{exc}")
+                self.log("supervisor").error(message)
+        self.reconcile_retirements()
+        self.persist()
+
+    def stage_deadline(self, timeout: float) -> float:
+        deadline = time.monotonic() + timeout
+        return min(deadline, self.startup_deadline) if self.runtime["status"] == "starting" else deadline
+
+    def spawn(self, role: str, argv: list[str], cwd: Path) -> processes.ManagedProcess:
+        self.checkpoint()
+        logger = self.log(role)
+        logger.info("启动 argv=%s cwd=%s", logged_llama_arguments(argv) if role == "llama" else argv, cwd)
+
+        child_pid = 0
+
+        def record_created(record: dict[str, Any]) -> None:
+            nonlocal child_pid
+            child_pid = record["pid"]
+            self.runtime["processes"][role] = record
+            self.persist(force=True)
+
+        if role in self.jobs:
+            raise RuntimeError(f"{role} 的上一进程仍待回收")
+        job = self.jobs[role] = processes.WindowsJob()
+        environment = os.environ.copy()
+        if role == "gateway":
+            environment["VASTARMORAI_SESSION_LIVE_KEY"] = self._live_key
+        else:
+            environment.pop("VASTARMORAI_SESSION_LIVE_KEY", None)
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONUTF8"] = "1"
+        environment["VASTARMORAI_LOG_LEVEL"] = self.config.raw["logging"]["level"]
+        if role == "llama":
+            for key in (
+                "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO",
+                "LLAMA_ARG_DOCKER_REPO", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT",
+                "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET", "LLAMA_ARG_API_PREFIX",
+                "LLAMA_ARG_STATIC_PATH", "LLAMA_ARG_UI", "LLAMA_ARG_NO_UI",
+            ):
+                environment.pop(key, None)
+        if getattr(sys, "frozen", False):
+            environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        dll_directory: str | None = None
+        if role == "llama" and getattr(sys, "frozen", False):
+            bundled_root = Path(sys._MEIPASS).resolve()
+            kept_paths = []
+            for item in environment.get("PATH", "").split(os.pathsep):
+                try:
+                    if item and Path(item).resolve().is_relative_to(bundled_root):
+                        continue
+                except (ValueError, OSError):
+                    pass
+                kept_paths.append(item)
+            environment["PATH"] = os.pathsep.join(kept_paths)
+            if os.name == "nt":
+                import ctypes
+
+                buffer = ctypes.create_unicode_buffer(32768)
+                ctypes.windll.kernel32.GetDllDirectoryW(len(buffer), buffer)
+                dll_directory = buffer.value
+                ctypes.windll.kernel32.SetDllDirectoryW(None)
+            else:
+                original = environment.get("LD_LIBRARY_PATH_ORIG")
+                if original is None:
+                    environment.pop("LD_LIBRARY_PATH", None)
+                else:
+                    environment["LD_LIBRARY_PATH"] = original
+        try:
+            child = processes.spawn_owned(
+                argv, name=role, cwd=cwd, job=job, on_created=record_created,
+                on_output=lambda stream, line: capture_child_output(
+                    logger, child_pid, role, stream, line,
+                ),
+                env=environment,
+            )
+        finally:
+            if dll_directory is not None:
+                import ctypes
+
+                ctypes.windll.kernel32.SetDllDirectoryW(dll_directory or None)
+        self.children.append(child)
+        self.persist(force=True)
+        return child
+
+    def wait_health(
+        self, child: processes.ManagedProcess, url: str, port: int, timeout: float,
+        *, allow_port_retry: bool = False, expected_pid: int | None = None,
+    ) -> bool:
+        deadline = self.stage_deadline(timeout)
+        while time.monotonic() < deadline:
+            self.checkpoint()
+            ownership = processes.listener_ownership("127.0.0.1", port, child.record, expected_pid=expected_pid)
+            if ownership == "foreign":
+                if allow_port_retry:
+                    return False
+                raise RuntimeError(f"端口 {port} 被其他进程占用")
+            if child.process.poll() is not None:
+                raise RuntimeError(f"{child.record['name']} 在就绪前退出，退出码 {child.process.returncode}")
+            if ownership == "owned":
+                try:
+                    status, _ = read_http(url, min(2.0, max(0.1, deadline - time.monotonic())))
+                    if 200 <= status < 300 and processes.listener_ownership(
+                        "127.0.0.1", port, child.record, expected_pid=expected_pid
+                    ) == "owned" and processes.is_alive(child.record):
+                        return True
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    pass
+            self.stop_event.wait(self.poll)
+        raise RuntimeError(f"等待服务就绪超时：{url}")
+
+    def candidate_ports(self, preferred: int, limit: int):
+        protected = {self.config.raw["llamaServer"]["preferredPort"]}
+        protected.update(service["preferredPort"] for service in self.config.raw["mcpServers"]
+                         if service.get("enabled", True))
+        protected.discard(preferred)
+        for port in range(preferred, min(65536, preferred + limit)):
+            if port not in protected and port_available("127.0.0.1", port):
+                yield port
+
+    def start_mcp(self, service: dict[str, Any]) -> str:
+        service_id = service["id"]
+        child_config = self.config.mcp_config(service, validate_files=True)
+        config_path = self.directory / f"{service_id}.config.json"
+        runtime_path = self.directory / f"{service_id}.runtime.json"
+        timeout = self.config.raw["startup"]["mcpReadyTimeoutSeconds"]
+        deadline = self.stage_deadline(timeout)
+        for candidate in self.candidate_ports(service["preferredPort"], service["portSearchLimit"]):
+            if time.monotonic() >= deadline:
+                break
+            child_config["server"].update(preferredPort=candidate, portSearchLimit=1)
+            state.write_json(config_path, child_config)
+            runtime_path.unlink(missing_ok=True)
+            child = self.spawn(service_id, role_command(
+                "_mcp", "--service-id", service_id, "--type", service["type"],
+                "--run-directory", str(self.directory),
+            ), state.application_root())
+            try:
+                return self.wait_mcp(service_id, child, runtime_path, candidate, deadline)
+            except RuntimeError:
+                if processes.listener_ownership("127.0.0.1", candidate, child.record) != "foreign":
+                    raise
+                self.release_child(service_id)
+        raise RuntimeError(f"{service_id} 内部端口搜索范围已用尽")
+
+    def wait_mcp(self, service_id: str, child: processes.ManagedProcess,
+                 runtime_path: Path, candidate: int, deadline: float) -> str:
+        while time.monotonic() < deadline:
+            self.checkpoint()
+            if child.process.poll() is not None:
+                raise RuntimeError(f"{service_id} 在生成运行信息前退出，退出码 {child.process.returncode}")
+            discovery = state.read_json(runtime_path)
+            if discovery is not None:
+                break
+            self.stop_event.wait(self.poll)
+        else:
+            raise RuntimeError(f"等待 {service_id} 运行信息超时")
+        port = discovery.get("port")
+        pid = discovery.get("pid")
+        if (discovery.get("serviceId") != service_id or type(pid) is not int
+                or type(port) is not int or port != candidate):
+            raise RuntimeError(f"{service_id} 的运行信息与配置不匹配")
+        # On Windows a venv launcher can own a separate interpreter process.
+        # Require that this exact listener belongs to the verified child tree.
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            owner = processes.identity(pid)
+        except (processes.psutil.Error, OSError) as exc:
+            raise RuntimeError(f"{service_id} 的监听进程无法验证") from exc
+        self.wait_health(child, base_url + "/health", port, max(0, deadline - time.monotonic()), expected_pid=pid)
+        if not processes.is_alive(owner):
+            raise RuntimeError(f"{service_id} 的监听进程在就绪检查期间退出")
+        self.mcp_owners[service_id] = {"pid": pid, "createTime": owner["createTime"]}
+        return base_url + "/mcp"
+
+    def release_child(self, role: str) -> None:
+        record = self.runtime["processes"].get(role)
+        if record:
+            processes.terminate_owned(record)
+        job = self.jobs.get(role)
+        if job:
+            if job.pids():
+                job.terminate()
+                deadline = time.monotonic() + 5
+                while job.pids() and time.monotonic() < deadline:
+                    self.stop_event.wait(0.05)
+                if job.pids():
+                    raise RuntimeError(f"{role} 的进程树未完全停止")
+        if record and not tree_stopped(record):
+            raise RuntimeError(f"{role} 的进程树未完全停止，保留归属记录")
+        if job:
+            job.close()
+            self.jobs.pop(role)
+        for child in self.children.copy():
+            if child.record["name"] == role:
+                child.join_output()
+                self.children.remove(child)
+        self.runtime["processes"].pop(role, None)
+
+    def write_routes(self) -> None:
+        urls = {name: url for name, url in self.runtime["endpoints"].items()
+                if name in self.instance_states}
+        owners = {name: self.mcp_owners[name] for name in urls}
+        state.write_json(self.routes_file, {"generation": self.route_generation, "mcpUrls": urls,
+                                           "mcpOwners": owners})
+
+    def publish_routes(self) -> None:
+        self.route_generation += 1
+        self.write_routes()
+        if "gateway" not in self.runtime["processes"]:
+            return
+        deadline = self.stage_deadline(self.config.raw["startup"]["gatewayReadyTimeoutSeconds"])
+        while time.monotonic() < deadline:
+            if self.stop_event.is_set() or state.stop_requested(self.root, self.run_id):
+                raise StopRequested
+            if not processes.is_alive(self.runtime["processes"]["gateway"]):
+                raise RuntimeError("网关意外退出")
+            ack = state.read_json(self.ack_file)
+            if ack and ack.get("generation") == self.route_generation:
+                return
+            self.stop_event.wait(min(self.poll, 0.05))
+        raise RuntimeError("网关未确认路由变更")
+
+    def start_instance(self, service: dict[str, Any]) -> None:
+        name = service["id"]
+        status = self.instance_states[name]
+        status.update(status="starting", error=None)
+        self.refresh_snapshot()
+        try:
+            url = self.start_mcp(service)
+        except (OSError, ValueError, RuntimeError) as exc:
+            status.update(status="failed", error=str(exc), port=None, effectiveSettings=None)
+            self.release_child(name)
+            raise
+        self.runtime["endpoints"][name] = url
+        try:
+            self.publish_routes()
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Publication can have reached the gateway before its acknowledgement.
+            # Withdraw a newer generation and wait for it before killing this process.
+            self.stop_instance(name, final_status="failed", error=str(exc))
+            raise
+        status.update(status="running", port=urllib.parse.urlsplit(url).port,
+                      effectiveSettings=copy.deepcopy(service["settings"]))
+
+    def stop_instance(self, name: str, *, final_status: str = "stopped", error: str | None = None) -> None:
+        status = self.instance_states[name]
+        status["status"] = "stopping"
+        self.refresh_snapshot()
+        self.runtime["endpoints"].pop(name, None)
+        self.retirements[name] = Retirement(self.route_generation + 1,
+                                            self.runtime["processes"].get(name), final_status, error)
+        self.publish_routes()
+        self.finish_retirement(name)
+
+    def finish_retirement(self, name: str) -> None:
+        retirement = self.retirements[name]
+        if (name not in self.runtime["endpoints"]
+                and self.runtime["processes"].get(name) is retirement.record):
+            self.release_child(name)
+            self.instance_states[name].update(status=retirement.status, port=None,
+                                              error=retirement.error, effectiveSettings=None)
+        del self.retirements[name]
+
+    def reconcile_retirements(self) -> None:
+        if not self.retirements or time.monotonic() < self.next_reconcile:
+            return
+        self.next_reconcile = time.monotonic() + 0.5
+        try:
+            snapshot = state.read_json(self.routes_file)
+            if not snapshot or snapshot.get("generation") != self.route_generation:
+                self.write_routes()
+            ack = state.read_json(self.ack_file)
+            generation = ack.get("generation") if ack else None
+            if type(generation) is not int or generation > self.route_generation:
+                return
+            for name, item in self.retirements.copy().items():
+                if generation >= item.generation:
+                    try:
+                        self.finish_retirement(name)
+                    except (OSError, RuntimeError) as exc:
+                        self.instance_states[name].update(status="failed", error=str(exc))
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.log("supervisor").warning("等候网关撤回确认或进程回收：%s", exc)
+
+    def admin_snapshot(self) -> dict[str, dict[str, Any]]:
+        with self.commands_lock:
+            return copy.deepcopy(self.snapshot)
+
+    def refresh_snapshot(self) -> None:
+        with self.commands_lock:
+            self.snapshot = {
+                service["id"]: copy.deepcopy({
+                    **{key: service[key] for key in ("id", "type", "preferredPort", "settings")},
+                    "enabled": service.get("enabled", True),
+                    **self.instance_states[service["id"]],
+                })
+                for service in self.config.raw["mcpServers"]
+            }
+
+    def admin_command(self, action: str, service_id: str, payload: dict[str, Any]) -> None:
+        future: Future[None] = Future()
+        with self.commands_lock:
+            if not self.accepting_commands:
+                raise RuntimeError("管理服务尚未就绪或正在停止")
+            try:
+                self.commands.put_nowait((future, action, service_id, payload))
+            except queue.Full as exc:
+                raise RuntimeError("管理操作队列已满") from exc
+        try:
+            return future.result(timeout=30)
+        except TimeoutError:
+            # Never execute a stale, timed-out command. Once started, report its actual outcome.
+            if future.cancel():
+                raise RuntimeError("等待管理操作超时") from None
+            return future.result()
+
+    def process_command(self) -> None:
+        try:
+            future, action, service_id, payload = self.commands.get(timeout=min(self.poll, 0.25))
+        except queue.Empty:
+            return
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            result = self.change_instance(action, service_id, payload)
+        except StopRequested:
+            future.set_exception(RuntimeError("服务正在停止"))
+            raise
+        except Exception as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+
+    def change_instance(self, action: str, name: str, payload: dict) -> None:
+        from .config import load_config, validate_configuration
+
+        if name not in self.instance_states:
+            if any(item["id"] == name for item in validate_configuration(self.config.path)["mcpServers"]):
+                raise RuntimeError("新增实例在整套服务重启后可用")
+            raise KeyError("未知服务")
+        running_config = {item["id"]: item for item in self.config.raw["mcpServers"]}
+        expected_type = running_config[name]["type"]
+        if action == "settings":
+            affected = self.store.apply(name, payload["revision"], payload["settings"],
+                                        payload.get("key", ""), expected_type=expected_type)
+        elif action in {"start", "stop", "restart"}:
+            try:
+                self.store.set_enabled(name, action != "stop", expected_type=expected_type)
+            except ValueError:
+                # A deleted instance is already disabled on disk and may still own a live tree.
+                if action != "stop" or any(item["id"] == name for item in
+                                           validate_configuration(self.config.path)["mcpServers"]):
+                    raise
+            affected = [name]
+        else:
+            raise ValueError("未知管理操作")
+        updated = load_config(self.config.path, validate_files=False, validate_mcp_files=False)
+        new_services = {item["id"]: item for item in updated.raw["mcpServers"]}
+        replaced = {identity for identity in running_config.keys() & new_services.keys()
+                    if running_config[identity]["type"] != new_services[identity]["type"]}
+        if name not in new_services and action != "stop":
+            raise RuntimeError("实例已从配置移除")
+        if name in replaced and action != "stop":
+            raise RuntimeError("实例类型已修改，请重启整套服务")
+        if action != "stop":
+            affected = [identity for identity in affected if identity in new_services and identity not in replaced]
+        if (action == "settings" and name not in affected and name in self.runtime["endpoints"]
+                and name in new_services
+                and self.instance_states[name]["effectiveSettings"] != new_services[name]["settings"]):
+            # The operator can edit the file directly while this child keeps its launch settings.
+            affected.append(name)
+        # The launch-time topology stays fixed; edits of instance settings and enabled
+        # are the only hot-reloadable fields.
+        for identity in set(affected) | {name}:
+            if identity in running_config and identity in new_services and identity not in replaced:
+                desired = new_services[identity]
+                running_config[identity].update(enabled=desired["enabled"], settings=desired["settings"])
+        if action == "stop" and (name not in new_services or name in replaced):
+            running_config[name]["enabled"] = False
+        failures = []
+        for identity in affected:
+            if identity not in self.instance_states:
+                continue
+            status = self.instance_states[identity]
+            was_running = identity in self.runtime["endpoints"]
+            status["lastAction"] = action
+            if action == "settings" and not was_running:
+                continue
+            try:
+                if action == "start" and was_running and status["status"] == "running":
+                    continue
+                if identity in self.jobs or was_running or action == "stop":
+                    self.stop_instance(identity)
+                if action != "stop":
+                    self.start_instance(running_config[identity])
+            except (RuntimeError, OSError, ValueError) as exc:
+                status.update(status="stopping" if identity in self.retirements else "failed", error=str(exc))
+                if identity in self.retirements and action != "stop":
+                    self.retirements[identity].status = "failed"
+                    self.retirements[identity].error = str(exc)
+                failures.append(identity)
+        self.persist(force=True)
+        if failures:
+            raise RuntimeError("以下服务操作失败：" + "、".join(failures))
+
+    def start_services(self) -> None:
+        from .admin import create_admin_app
+        from .admin_listener import AdminListener
+        from .admin_logs import RunLogs
+        from .admin_settings import AdminSettings
+        from .analytics import UsageSampler
+        from .session_live_ipc import LivePeer
+
+        raw = self.config.raw
+        startup = raw["startup"]
+        gateway = raw["gateway"]
+        admin_port = raw["admin"]["port"]
+        self.gateway_reservation = reserve_listener(gateway["host"], gateway["port"], "网关")
+        self.admin_reservation = reserve_listener("127.0.0.1", admin_port, "管理服务")
+        self.directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+        preset = self.directory / "models.ini"
+        preset.write_text(self.config.render_preset(), encoding="utf-8", newline="\n")
+        gateway_config = self.directory / "gateway.json"
+        self.store = AdminSettings(self.config.path)
+        for service in raw["mcpServers"]:
+            if service.get("enabled", True):
+                try:
+                    self.start_instance(service)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    self.log("supervisor").error("%s 启动失败：%s", service["id"], exc)
+        self.publish_routes()
+        usage_path = self.root / "analytics.sqlite3"
+        state.write_json(gateway_config, {
+            **self.config.gateway_config(), "mcpUrls": dict(self.runtime["endpoints"]),
+            "routeFile": str(self.routes_file), "routeAckFile": str(self.ack_file),
+            "usageDb": str(usage_path), "adminPort": admin_port,
+        })
+        llama_url = None
+        first_port = raw["llamaServer"]["preferredPort"]
+        for port in self.candidate_ports(first_port, startup["llamaPortSearchLimit"]):
+            self.checkpoint()
+            child = self.spawn("llama", self.config.llama_argv(port, preset),
+                               self.config.executable.parent)
+            candidate = f"http://127.0.0.1:{port}"
+            try:
+                ready = self.wait_health(child, candidate + "/health", port,
+                                         startup["llamaReadyTimeoutSeconds"], allow_port_retry=True)
+            except RuntimeError:
+                if processes.listener_ownership("127.0.0.1", port, child.record) != "foreign":
+                    raise
+                ready = False
+            if ready:
+                llama_url = candidate
+                break
+            self.release_child("llama")
+            self.persist(force=True)
+            self.log("supervisor").warning("llama 端口 %s 被抢占，尝试下一端口", port)
+        if llama_url is None:
+            raise RuntimeError("llama 内部端口搜索范围已用尽")
+        self.runtime["endpoints"]["llama"] = llama_url
+        self.sampler = UsageSampler.for_path(
+            usage_path, llama_url, self.runtime["processes"]["llama"], self.run_id,
+            llama_args=raw["llamaServer"]["arguments"], llama_cwd=self.config.executable.parent,
+        )
+        self.sampler.start()
+        gateway_url = f"http://{gateway['host']}:{gateway['port']}"
+        self.gateway_reservation.close()
+        self.gateway_reservation = None
+        gateway_child = self.spawn("gateway", role_command(
+            "_gateway", "--config", str(gateway_config), "--llama-url", llama_url,
+        ), state.application_root())
+        self.wait_health(gateway_child, gateway_url + gateway["healthPath"], gateway["port"],
+                         startup["gatewayReadyTimeoutSeconds"])
+        self.checkpoint()
+        root_timeout = min(
+            startup["gatewayReadyTimeoutSeconds"], self.startup_deadline - time.monotonic(),
+        )
+        status, body = read_http(gateway_url + "/?vastarmorai-readiness=" + self.run_id,
+                                 max(0.001, root_timeout))
+        self.checkpoint()
+        if not 200 <= status < 300 or body.count(b'id="vastarmorai-bootstrap"') != 1:
+            raise RuntimeError("网关根页面未就绪，必须包含且仅包含一个 bootstrap 标记")
+        self.runtime["endpoints"]["gateway"] = gateway_url
+        self.runtime["endpoints"]["public"] = raw["publicUrl"]
+        self.publish_routes()
+        run_logs = RunLogs(self.config.log_dir, self.run_id, self.instance_states, raw["logging"]["backupCount"])
+        peer = LivePeer(gateway["host"], gateway["port"], gateway_child.record, self._live_key)
+        app = create_admin_app(self, self.config.path, self.root, admin_port, logs=run_logs, live_peer=peer)
+        self.admin = AdminListener(app, self.admin_reservation)
+        self.admin.start(startup["gatewayReadyTimeoutSeconds"])
+        self.runtime["endpoints"]["admin"] = f"http://127.0.0.1:{admin_port}"
+        self.runtime["status"] = "running"
+        with self.commands_lock:
+            self.accepting_commands = True
+        self.persist(force=True)
+        message = f"服务已启动：{raw['publicUrl']}（本机 {gateway_url}/）"
+        self.log("supervisor").info(message)
+        print(message, flush=True)
+
+    def shutdown(self) -> bool:
+        with self.commands_lock:
+            self.accepting_commands = False
+            while not self.commands.empty():
+                future, *_ = self.commands.get_nowait()
+                if future.set_running_or_notify_cancel():
+                    future.set_exception(RuntimeError("服务正在停止"))
+        self.runtime["status"] = "stopping"
+        for label, component in (("admin", self.admin), ("analytics", self.sampler)):
+            if component is not None:
+                try:
+                    component.stop()
+                except Exception:
+                    self.log("supervisor").exception("%s 停止失败，继续回收子进程", label)
+        if self.admin_reservation is not None:
+            self.admin_reservation.close()
+        if self.gateway_reservation is not None:
+            self.gateway_reservation.close()
+            self.gateway_reservation = None
+        try:
+            self.persist(force=True)
+        except (OSError, ValueError) as exc:
+            self.log("supervisor").error("无法更新停止记录，继续清理已知进程：%s", exc)
+        for record in reversed(list(self.runtime["processes"].values())):
+            try:
+                processes.terminate_owned(record)
+            except (OSError, RuntimeError, processes.psutil.Error):
+                self.log("supervisor").exception("回收 %s 失败", record["name"])
+        for job in self.jobs.values():
+            if os.name != "nt":
+                continue
+            job.terminate()
+            deadline = time.monotonic() + 5
+            while job.pids() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        for child in self.children:
+            child.join_output()
+        # A kill can time out just before exit. Decide from final process identities and
+        # kernel Job membership, including descendants retired by TerminateJobObject.
+        cleaned = (all(tree_stopped(record) for record in self.runtime["processes"].values())
+                   and all(not job.pids() for job in self.jobs.values()))
+        if cleaned and self.sampler is not None:
+            try:
+                self.sampler.confirm_stopped()
+            except Exception:
+                self.log("supervisor").exception("无法记录用量采集终止状态")
+        return cleaned
+
+    def run(self) -> int:
+        from .logging_utils import close_logger, prune_logs
+
+        # Fail before starting processes if persistent diagnostics cannot be opened.
+        self.log("supervisor")
+        with state.LauncherLock(self.root):
+            existing = state.read_state(self.root)
+            if existing and live_records(existing):
+                launcher_record = existing.get("supervisor")
+                launcher_ids = (
+                    {item["pid"] for item in processes.all_alive(launcher_record)}
+                    if launcher_record else set()
+                )
+                reserved = existing.get("runId") == self.run_id and (
+                    not launcher_record or os.getpid() in launcher_ids
+                )
+                if not reserved:
+                    raise RuntimeError("vastarmorai 已经运行，请使用 --Status 或 --Restart")
+            elif existing:
+                if not stop_orphaned(self.root, existing, locked=True):
+                    raise RuntimeError("无法退役上次运行记录，请先执行 --Stop")
+            self.persist(force=True)
+        interrupted = False
+
+        def stop_on_signal(signum, _frame):
+            nonlocal interrupted
+            if signum in (signal.SIGINT, getattr(signal, "SIGBREAK", None)):
+                interrupted = True
+            self.stop_event.set()
+
+        old_signals = {}
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            signum = getattr(signal, name, None)
+            if signum is not None:
+                old_signals[signum] = signal.signal(signum, stop_on_signal)
+        code = 0
+        try:
+            from . import __version__
+
+            self.log("supervisor").info(
+                "运行实例 %s，配置 %s，vastarmorai=%s Python=%s platform=%s",
+                self.run_id, self.config.path, __version__, platform.python_version(), platform.platform(),
+            )
+            active_ids = [self.run_id]
+            for runtime_path in self.root.parent.glob("*/runtime.json"):
+                try:
+                    saved = state.read_json(runtime_path)
+                    if saved and processes.is_alive(saved.get("supervisor")):
+                        active_ids.append(saved["runId"])
+                except (ValueError, OSError, KeyError):
+                    continue
+            prune_logs(self.config.log_dir, self.config.raw["logging"]["retentionDays"],
+                       active_run_ids=active_ids)
+            self.start_services()
+            while True:
+                self.checkpoint()
+                self.process_command()
+        except (StopRequested, KeyboardInterrupt) as exc:
+            if interrupted or isinstance(exc, KeyboardInterrupt):
+                code = 130
+            self.log("supervisor").info("收到停止请求")
+        except BaseException as exc:
+            code = 1
+            self.runtime["error"] = str(exc)
+            self.log("supervisor").exception("运行失败：%s", exc)
+            print(f"vastarmorai: {exc}", file=sys.stderr, flush=True)
+        finally:
+            cleaned = False
+            try:
+                cleaned = self.shutdown()
+            except BaseException as exc:
+                code = 1
+                self.runtime["cleanupError"] = str(exc)
+                self.log("supervisor").exception("清理失败：%s", exc)
+            for job in self.jobs.values():
+                job.close()
+            self.runtime["exitCode"] = code if cleaned else 1
+            self.runtime["stoppedAt"] = datetime.now(timezone.utc).isoformat()
+            if cleaned:
+                self.runtime["status"] = "failed" if code == 1 else "stopped"
+                state.finish_state(self.root, self.runtime)
+                cleanup_runtime_files(self.root, self.runtime)
+            else:
+                code = 1
+                self.runtime["status"] = "cleanup_failed"
+                state.write_state(self.root, self.runtime)
+                state.write_json(self.root / "last-run.json", self.runtime)
+                print("部分进程未确认停止，运行记录和日志已保留", file=sys.stderr, flush=True)
+            for signum, handler in old_signals.items():
+                signal.signal(signum, handler)
+            for logger in self.loggers.values():
+                close_logger(logger)
+        return code
+
+
+def run_supervisor(
+    config_path: str | Path, run_id: str | None = None, *, startup_deadline: float | None = None,
+) -> int:
+    from .admin_settings import AdminSettings
+    from .config import load_config
+    from .ui_assets import ui_read_lock
+
+    with ui_read_lock():
+        AdminSettings(Path(config_path)).recover_pending()
+        return Supervisor(load_config(config_path, validate_mcp_files=False),
+                          run_id=run_id, startup_deadline=startup_deadline).run()

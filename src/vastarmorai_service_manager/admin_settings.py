@@ -1,0 +1,178 @@
+"""Persist manager edits to the launch configuration and installation-wide provider keys."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+from pathlib import Path
+from typing import Any
+
+from vastarmorai_mcp_websearch.config import installation_key_file, valid_provider_key
+from vastarmorai_mcp_websearch.references import load_reference_template
+
+from . import state
+from .config import read_json, resolve_path, validate_configuration_data
+from .providers import get_provider
+
+
+PAID_PROVIDERS = ("brave", "tavily", "exa", "perplexity", "deepseek")
+_REVISION_KEY = secrets.token_bytes(32)
+
+
+class RevisionConflict(ValueError):
+    """An administrator or file editor has changed the displayed configuration."""
+
+
+def _encode(document: object) -> bytes:
+    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _digest(document: object) -> str:
+    return hashlib.sha256(_encode(document)).hexdigest()
+
+
+def _revision(config: dict, secrets_file: dict) -> str:
+    # An opaque token avoids exposing an offline verifier for short operator keys.
+    return hmac.digest(_REVISION_KEY, _encode([config, secrets_file]), "sha256").hex()
+
+
+class AdminSettings:
+    def __init__(self, config_path: Path, *, install_root: Path | None = None):
+        self.path = state.canonical_config(config_path)
+        keys_path = installation_key_file() if install_root is None else Path(install_root) / "vastarmorai-secrets.json"
+        self.secrets_path = keys_path.resolve()
+        # All writers to this key file share a lock and recovery journal even when their
+        # supervisors store per-configuration runtime records in different locations.
+        self.lock_dir = state.state_dir(self.secrets_path, base=self.secrets_path.parent / ".runtime") / "settings"
+        self.pending = self.lock_dir / "pending.json"
+
+    def _secrets(self) -> dict:
+        try:
+            document = json.loads(self.secrets_path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return {"keys": {}}
+        except (OSError, ValueError, UnicodeError):
+            raise ValueError("Cannot read the installation provider key file") from None
+        if not isinstance(document, dict) or not isinstance(document.get("keys"), dict):
+            raise ValueError("Invalid installation provider key file")
+        return document
+
+    def _recover(self) -> None:
+        # The journal contains only the public config and hashes. It is written before
+        # changing keys. If the process stopped after that change, finish the config write.
+        pending = state.read_json(self.pending)
+        if pending is None:
+            return
+        if _digest(self._secrets()) == pending["keysDigest"]:
+            destination = Path(pending["configPath"])
+            current = _digest(read_json(destination))
+            if current == pending["before"]:
+                state.write_json(destination, pending["after"])
+            elif current != _digest(pending["after"]):
+                # Never overwrite an operator's intervening edit.
+                self.pending.unlink()
+                raise RevisionConflict("The configuration changed while applying the previous update")
+        self.pending.unlink()
+
+    def recover_pending(self) -> None:
+        """Complete an interrupted edit before the supervisor reads its launch config."""
+        if self.pending.is_file():
+            with state.LauncherLock(self.lock_dir):
+                self._recover()
+
+    def snapshot(self) -> dict[str, Any]:
+        with state.LauncherLock(self.lock_dir):
+            self._recover()
+            document = read_json(self.path)
+            config = validate_configuration_data(document)
+            keys = self._secrets()
+            instances = []
+            for service in config["mcpServers"]:
+                instance = {field: service[field] for field in ("id", "type", "enabled", "preferredPort")}
+                instance["settings"] = service["settings"] if service["type"] in ("materials", "websearch") else {}
+                instances.append(instance)
+            return {
+                "revision": _revision(document, keys),
+                "instances": instances,
+                "configuredKeys": {provider: valid_provider_key(keys["keys"].get(provider)) for provider in PAID_PROVIDERS},
+            }
+
+    @staticmethod
+    def _find(config: dict, service_id: str) -> dict:
+        for service in config["mcpServers"]:
+            if service["id"] == service_id:
+                return service
+        raise ValueError("Unknown MCP instance")
+
+    def set_enabled(self, service_id: str, enabled: bool, *, expected_type: str | None = None) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        with state.LauncherLock(self.lock_dir):
+            self._recover()
+            config = validate_configuration_data(read_json(self.path))
+            service = self._find(config, service_id)
+            if expected_type is not None and service["type"] != expected_type:
+                if enabled:
+                    raise RuntimeError("实例类型已修改，请重启整套服务")
+                # Stopping the old process must preserve the replacement's saved intent.
+                return
+            if service["enabled"] != enabled:
+                service["enabled"] = enabled
+                state.write_json(self.path, config)
+
+    def apply(self, service_id: str, revision: str, settings: dict, key: str = "",
+              *, expected_type: str | None = None) -> list[str]:
+        with state.LauncherLock(self.lock_dir):
+            self._recover()
+            document = read_json(self.path)
+            old_keys = self._secrets()
+            if _revision(document, old_keys) != revision:
+                raise RevisionConflict("Settings changed. Refresh before saving.")
+            config = validate_configuration_data(document)
+            service = self._find(config, service_id)
+            if expected_type is not None and service["type"] != expected_type:
+                raise RuntimeError("实例类型已修改，请重启整套服务")
+            if service["type"] not in ("materials", "websearch") or not isinstance(settings, dict):
+                raise ValueError("Unsupported MCP settings")
+            settings = dict(settings)
+            if service["type"] == "websearch" and settings.get("referencesFile") == "":
+                settings.pop("referencesFile")
+            original_settings = service["settings"]
+            service["settings"] = settings
+            validate_configuration_data(config)
+            provider = settings.get("provider", "auto") if service["type"] == "websearch" else None
+            if not isinstance(key, str) or (key and (provider not in PAID_PROVIDERS or not valid_provider_key(key))):
+                raise ValueError("Invalid provider key")
+            child = get_provider(service["type"]).child_settings(
+                settings, lambda value: resolve_path(value, self.path.parent), True,
+            )
+            if service["type"] == "websearch" and "referencesFile" in child["websearch"]:
+                load_reference_template(Path(child["websearch"]["referencesFile"]))
+
+            changed_key = bool(key) and old_keys["keys"].get(provider) != key
+            changed_config = settings != original_settings
+            if changed_key:
+                new_keys = {**old_keys, "keys": {**old_keys["keys"], provider: key}}
+                if changed_config:
+                    state.write_json(self.pending, {
+                        "configPath": str(self.path), "before": _digest(document),
+                        "after": config, "keysDigest": _digest(new_keys),
+                    })
+                state.write_json(self.secrets_path, new_keys)
+            if changed_config:
+                try:
+                    state.write_json(self.path, config)
+                except OSError:
+                    if changed_key:
+                        state.write_json(self.secrets_path, old_keys)
+                        self.pending.unlink(missing_ok=True)
+                    raise
+            if changed_config and changed_key:
+                self.pending.unlink()
+            return [
+                item["id"] for item in config["mcpServers"]
+                if (item["id"] == service_id and changed_config) or (
+                    changed_key and item["type"] == "websearch" and item["settings"].get("provider") == provider
+                )
+            ]

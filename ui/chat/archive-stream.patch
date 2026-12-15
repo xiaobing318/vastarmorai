@@ -1,0 +1,279 @@
+diff --git a/tools/ui/src/lib/stores/chat/flows.svelte.ts b/tools/ui/src/lib/stores/chat/flows.svelte.ts
+index febb971..e202024 100644
+--- a/tools/ui/src/lib/stores/chat/flows.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/flows.svelte.ts
+@@ -15,6 +15,7 @@ import {
+ 	StreamConnectionState
+ } from '$lib/enums';
+ import { ChatService } from '$lib/services/chat.service';
++import { archiveStream } from '$lib/services/session-archive-stream';
+ import { finishTask, openIntent, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { DatabaseService } from '$lib/services/database.service';
+ import type { ChatProcessingStore } from '$lib/stores/chat/processing.svelte';
+@@ -115,6 +116,7 @@ export class ChatMessageFlows {
+ 
+ 			const originalContent = dbMessage.content;
+ 			const originalReasoning = dbMessage.reasoningContent || '';
++			const progress = archiveStream(dbMessage);
+ 			// Hand the persisted DatabaseMessage straight to sendMessage so its
+ 			// internal converter preserves tool_calls and extras when present.
+ 			// Reconstructing a bare {role, content} here would drop those fields
+@@ -142,6 +144,7 @@ export class ChatMessageFlows {
+ 					continueFinalMessage: true,
+ 					onChunk: (chunk: string) => {
+ 						appendedContent += chunk;
++						progress.update(originalContent + appendedContent, originalReasoning + appendedReasoning);
+ 						hasReceivedContent = true;
+ 						updateStreamingContent(originalContent + appendedContent);
+ 						this.host.setChatReasoning(msg.convId, false);
+@@ -164,6 +167,7 @@ export class ChatMessageFlows {
+ 							timestamp: Date.now(),
+ 							timings
+ 						});
++						progress.finish();
+ 
+ 						conversationsStore.updateMessageAtIndex(conversationsStore.findMessageIndex(msg.id), {
+ 							content: fullContent,
+@@ -178,6 +182,7 @@ export class ChatMessageFlows {
+ 					},
+ 					onCompletionId: (id: string) => {
+ 						if (!id) return;
++						progress.identify(id);
+ 
+ 						// refresh the message id so a later skip targets the live slot after a continue
+ 						conversationsStore.updateMessageAtIndex(conversationsStore.findMessageIndex(msg.id), {
+@@ -191,13 +196,15 @@ export class ChatMessageFlows {
+ 						}
+ 					},
+ 					onError: async (error: Error) => {
++						progress.interrupt();
+ 						if (isAbortError(error)) {
+-							if (hasReceivedContent && appendedContent) {
++							if (appendedContent || appendedReasoning) {
+ 								await DatabaseService.updateMessage(msg.id, {
+ 									content: originalContent + appendedContent,
+ 									reasoningContent: originalReasoning + appendedReasoning || undefined,
+ 									timestamp: Date.now()
+ 								});
++								progress.finish();
+ 
+ 								conversationsStore.updateMessageAtIndex(
+ 									conversationsStore.findMessageIndex(msg.id),
+@@ -221,6 +228,7 @@ export class ChatMessageFlows {
+ 							reasoningContent: originalReasoning + appendedReasoning || undefined,
+ 							timestamp: Date.now()
+ 						});
++						progress.finish();
+ 						conversationsStore.updateMessageAtIndex(conversationsStore.findMessageIndex(msg.id), {
+ 							content: originalContent + appendedContent,
+ 							reasoningContent: originalReasoning + appendedReasoning || undefined,
+@@ -235,6 +243,7 @@ export class ChatMessageFlows {
+ 					},
+ 					onReasoningChunk: (chunk: string) => {
+ 						appendedReasoning += chunk;
++						progress.update(originalContent + appendedContent, originalReasoning + appendedReasoning);
+ 						hasReceivedContent = true;
+ 						// mark streaming state so a stop mid-thinking can persist the partial reasoning
+ 						this.host.setChatStreaming(msg.convId, originalContent + appendedContent, msg.id);
+@@ -251,6 +260,7 @@ export class ChatMessageFlows {
+ 				msg.convId,
+ 				abortController.signal
+ 			);
++			progress.interrupt();
+ 		} catch (error) {
+ 			if (!isAbortError(error)) console.error('Failed to continue message:', error);
+ 
+diff --git a/tools/ui/src/lib/stores/chat/index.svelte.ts b/tools/ui/src/lib/stores/chat/index.svelte.ts
+index 22d80d4..90ab076 100644
+--- a/tools/ui/src/lib/stores/chat/index.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/index.svelte.ts
+@@ -18,6 +18,7 @@ import {
+ 	StreamConnectionState
+ } from '$lib/enums';
+ import { ChatService } from '$lib/services/chat.service';
++import { archiveStream } from '$lib/services/session-archive-stream';
+ import { DatabaseService } from '$lib/services/database.service';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+ import { openIntent, finishTask, type TaskTrace } from '$lib/services/vastarmor-task';
+@@ -840,6 +841,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 
+ 		// Mutable state for the current message being streamed
+ 		let currentMessageId = assistantMessage.id;
++		let progress = archiveStream(assistantMessage);
++		let streamedTools: string | undefined;
+ 		if (task) task.messageId = currentMessageId;
+ 		let streamedContent = '';
+ 		let streamedReasoningContent = '';
+@@ -882,6 +885,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 		let completionIdRecorded = false;
+ 
+ 		const recordCompletionId = (id: string): void => {
++			if (id) progress.identify(id);
+ 			if (!id || completionIdRecorded) return;
+ 
+ 			completionIdRecorded = true;
+@@ -930,6 +934,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				}
+ 
+ 				currentMessageId = msg.id;
++				progress = archiveStream(msg);
++				streamedTools = undefined;
++				completionIdRecorded = false;
+ 				if (task) task.messageId = msg.id;
+ 				lastCreatedInFlow = msg.id;
+ 
+@@ -987,6 +994,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				if (resolvedModel && !modelPersisted) updateData.model = resolvedModel;
+ 
+ 				await DatabaseService.updateMessage(currentMessageId, updateData);
++				progress.finish();
+ 				const idx = conversationsStore.findMessageIndex(currentMessageId);
+ 				const uiUpdate: Partial<DatabaseMessage> = {
+ 					content,
+@@ -1023,11 +1031,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 			},
+ 			onChunk: (chunk: string) => {
+ 				streamedContent += chunk;
++				progress.update(streamedContent, streamedReasoningContent, streamedTools);
+ 				updateStreamingUI();
+ 				this.setChatReasoning(convId, false);
+ 			},
+ 			onCompletionId: (id: string) => recordCompletionId(id),
+ 			onError: async (error: Error) => {
++				progress.interrupt();
+ 				finishTask(task, isAbortError(error) ? 'cancelled' : 'failed');
+ 				if (isAbortError(error)) {
+ 					cleanupStreamingState();
+@@ -1089,6 +1099,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 			onModel: (modelName: string) => recordModel(modelName),
+ 			onReasoningChunk: (chunk: string) => {
+ 				streamedReasoningContent += chunk;
++				progress.update(streamedContent, streamedReasoningContent, streamedTools);
+ 				// mark streaming state so a stop mid-thinking can persist the partial reasoning
+ 				this.setChatStreaming(convId, streamedContent, currentMessageId, effectiveModel);
+ 				const idx = conversationsStore.findMessageIndex(currentMessageId);
+@@ -1102,10 +1113,12 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				this.processing.applyStreamTimings(timings, promptProgress, convId);
+ 			},
+ 			onToolCallsStreaming: (toolCalls) => {
++				streamedTools = JSON.stringify(toolCalls);
++				progress.update(streamedContent, streamedReasoningContent, streamedTools);
+ 				const idx = conversationsStore.findMessageIndex(currentMessageId);
+ 
+ 				conversationsStore.updateMessageAtIndex(idx, {
+-					toolCalls: JSON.stringify(toolCalls)
++					toolCalls: streamedTools
+ 				});
+ 			},
+ 			onTurnComplete: (intermediateTimings: ChatMessageTimings) => {
+@@ -1163,6 +1176,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 			});
+ 
+ 			if (agenticResult.handled) {
++				progress.interrupt();
+ 				// Generate LLM based title for new conversations after agentic flow completes
+ 				if (firstUserMessageContent) {
+ 					await this.generateTitleWithLLM(firstUserMessageContent, streamedContent, convId);
+@@ -1207,6 +1221,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 					if (resolvedModel && !modelPersisted) updateData.model = resolvedModel;
+ 
+ 					await DatabaseService.updateMessage(currentMessageId, updateData);
++					progress.finish();
+ 					const idx = conversationsStore.findMessageIndex(currentMessageId);
+ 					const uiUpdate: Partial<DatabaseMessage> = {
+ 						content,
+@@ -1248,6 +1263,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				onError: streamCallbacks.onError,
+ 				onModel: streamCallbacks.onModel,
+ 				onReasoningChunk: streamCallbacks.onReasoningChunk,
++				onToolCallChunk: (calls: string) => {
++					streamedTools = calls;
++					progress.update(streamedContent, streamedReasoningContent, calls);
++				},
+ 				onTimings: streamCallbacks.onTimings,
+ 				stream: true
+ 			},
+@@ -1256,6 +1275,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 			task
+ 		);
+ 		// The native client can resolve normally after AbortError or a missing final frame.
++		progress.interrupt();
+ 		finishTask(task, abortController.signal.aborted ? 'cancelled' : 'incomplete');
+ 	}
+ 
+diff --git a/tools/ui/src/lib/stores/chat/streams.svelte.ts b/tools/ui/src/lib/stores/chat/streams.svelte.ts
+index db466d4..53ff041 100644
+--- a/tools/ui/src/lib/stores/chat/streams.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/streams.svelte.ts
+@@ -11,6 +11,7 @@
+ import { CONVERSATION_ID_SEPARATOR, STREAM_RESUME_RETRY_MS } from '$lib/constants';
+ import { MessageRole, MessageType, StreamConnectionState } from '$lib/enums';
+ import { ChatService } from '$lib/services/chat.service';
++import { archiveStream } from '$lib/services/session-archive-stream';
+ import { finishTask, restoreTask } from '$lib/services/vastarmor-task';
+ import { DatabaseService } from '$lib/services/database.service';
+ import type { ChatActivityStore } from '$lib/stores/chat/activity.svelte';
+@@ -334,6 +335,7 @@ export class ChatStreamManager {
+ 
+ 		const targetMessage = messages[targetIdx];
+ 		const targetMessageId = targetMessage.id;
++		const progress = archiveStream(targetMessage, true);
+ 		// when the assistant slot already has content, the running session is a continue or
+ 		// another append flow and its buffer holds only the appended deltas. preserve the prefix
+ 		// and let the replay add to it. when the slot is empty the session buffer holds the whole
+@@ -370,6 +372,11 @@ export class ChatStreamManager {
+ 
+ 		let streamedContent = '';
+ 		let streamedReasoningContent = '';
++		let streamedTools: string | undefined;
++		const checkpoint = () => progress.update(
++			(isAppendMode ? existingContent : '') + streamedContent,
++			(isAppendMode ? existingReasoning : '') + streamedReasoningContent, streamedTools
++		);
+ 
+ 		const cleanup = () => {
+ 			unlock();
+@@ -381,6 +388,7 @@ export class ChatStreamManager {
+ 				response,
+ 				(chunk: string) => {
+ 					streamedContent += chunk;
++					checkpoint();
+ 					const displayed = isAppendMode ? existingContent + streamedContent : streamedContent;
+ 
+ 					writeActive({ content: displayed });
+@@ -408,6 +416,7 @@ export class ChatStreamManager {
+ 						timings,
+ 						toolCalls: toolCalls || ''
+ 					});
++					progress.finish();
+ 					writeActive({
+ 						content,
+ 						reasoningContent: reasoning || undefined,
+@@ -422,15 +431,16 @@ export class ChatStreamManager {
+ 				},
+ 				(chunk: string) => {
+ 					streamedReasoningContent += chunk;
++					checkpoint();
+ 					const displayed = isAppendMode
+ 						? existingReasoning + streamedReasoningContent
+ 						: streamedReasoningContent;
+ 
+ 					writeActive({ reasoningContent: displayed });
+ 				},
++				(calls: string) => { streamedTools = calls; checkpoint(); },
+ 				undefined,
+-				undefined,
+-				undefined,
++				(completionId: string) => progress.identify(completionId),
+ 				undefined,
+ 				convId,
+ 				abortController.signal,
+@@ -446,6 +456,8 @@ export class ChatStreamManager {
+ 		} catch (e) {
+ 			console.error('attachServerStream pipe crashed:', e);
+ 			cleanup();
++		} finally {
++			progress.interrupt();
+ 		}
+ 	}
+ 

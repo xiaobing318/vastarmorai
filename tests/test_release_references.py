@@ -1,0 +1,285 @@
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from tests import frozen_smoke
+
+
+TEMPLATE = Path("configure/websearch-references.json")
+
+
+def test_two_zero_argument_launches_use_per_install_state(tmp_path, monkeypatch):
+    version = frozen_smoke.source_version(frozen_smoke.PROJECT)
+    root = tmp_path / frozen_smoke.version_directory(version)
+    (root / "_internal").mkdir(parents=True)
+    executable = root / ("vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli")
+    executable.touch()
+    (root / "models.ini").write_text("[smoke]\n", encoding="utf-8")
+    raw = json.loads((frozen_smoke.PROJECT / "vastarmorai.json").read_bytes())
+    expected = json.dumps(raw)
+    active = {}
+    state_bases = set()
+    events = []
+
+    class Foreground:
+        def __init__(self, argv, *, cwd, env, **kwargs):
+            assert len(argv) == 1 and cwd == tmp_path
+            self.path = Path(argv[0])
+            assert self.path.name == executable.name
+            config = self.path.with_name("vastarmorai.json")
+            assert config.is_file()
+            base = Path(env["VASTARMORAI_STATE_DIR"])
+            state_bases.add(base)
+            self.directory = frozen_smoke.state.state_dir(config, base=base)
+            self.pid = 100 + len(active)
+            self.running = True
+            frozen_smoke.state.write_state(self.directory, {
+                "status": "running", "runId": f"{self.pid:032x}", "configPath": str(config),
+                "supervisor": {"pid": self.pid}, "supervisorAlive": True,
+                "processStates": {"llama": "running", "gateway": "running"},
+            })
+            active[self.path] = self
+            events.append(("start", self.pid))
+
+        def poll(self):
+            return None if self.running else 0
+
+        def wait(self, timeout):
+            assert not self.running
+            return 0
+
+        def terminate(self):
+            self.running = False
+
+    def command(path, argv, cwd, env, **kwargs):
+        child = active[path]
+        snapshot = frozen_smoke.state.read_state(child.directory)
+        if argv == ["--Status", "--Json"]:
+            return json.dumps(snapshot or {"status": "stopped"})
+        assert argv == ["--Stop", "--RunId", snapshot["runId"]]
+        events.append(("stop", child.pid))
+        child.running = False
+        (child.directory / "runtime.json").unlink()
+        return ""
+
+    monkeypatch.setattr(frozen_smoke.subprocess, "Popen", Foreground)
+    monkeypatch.setattr(frozen_smoke, "command", command)
+    monkeypatch.setattr(frozen_smoke.processes, "refresh_owned", lambda _: None)
+    monkeypatch.setattr(frozen_smoke.processes, "all_alive", lambda _: [])
+    monkeypatch.setattr(frozen_smoke.processes, "terminate_owned", lambda _: True)
+    frozen_smoke.verify_foreground_pair(executable, raw, {})
+    assert json.dumps(raw) == expected
+    assert len(state_bases) == 1
+    assert len({child.directory for child in active.values()}) == 2
+    assert events == [("start", 100), ("start", 101), ("stop", 101), ("stop", 100)]
+
+
+def test_foreground_timeout_terminates_unregistered_launcher(tmp_path, monkeypatch):
+    calls = []
+
+    class Stuck:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            calls.append("terminate")
+
+        def wait(self, timeout):
+            calls.append("wait")
+            return 1
+
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    monkeypatch.setattr(frozen_smoke.subprocess, "Popen", lambda *args, **kwargs: Stuck())
+    with pytest.raises(TimeoutError, match="never became ready"):
+        with frozen_smoke.foreground_instance(
+            folder / "launcher", tmp_path, {"VASTARMORAI_STATE_DIR": str(tmp_path / "state")}, timeout=0,
+        ):
+            pytest.fail("An unregistered launcher must not signal readiness")
+    assert calls == ["terminate", "wait"]
+
+
+def test_release_requires_matching_smartxh_before_simulation(tmp_path):
+    relative = Path("configure/SmartXH.ini")
+    packaged = tmp_path / relative
+    packaged.parent.mkdir()
+    source = frozen_smoke.PROJECT / relative
+    packaged.write_bytes(frozen_smoke.portable_preset(source).encode("utf-8"))
+    settings = {
+        "installDirectory": "../llama.cpp-bin", "modelsRoot": "../ModelsData/TransformerModels",
+        "modelsDirectory": "SmartXH", "modelsPreset": "./configure/SmartXH.ini",
+    }
+    frozen_smoke.verify_default_model(tmp_path, settings)
+    for key in settings:
+        with pytest.raises(ValueError, match=key):
+            frozen_smoke.verify_default_model(tmp_path, {**settings, key: "other"})
+    packaged.write_bytes(b"[other]\n")
+    with pytest.raises(ValueError, match="differs"):
+        frozen_smoke.verify_default_model(tmp_path, settings)
+
+
+def test_interrupted_stack_reclaims_recorded_processes_if_stop_fails(tmp_path, monkeypatch):
+    config = tmp_path / "vastarmorai.json"
+    directory = frozen_smoke.state.state_dir(config, base=tmp_path / "state")
+    frozen_smoke.state.write_state(directory, {
+        "runId": "a" * 32, "configPath": str(config), "supervisor": {"pid": 100},
+        "processes": {"llama": {"pid": 101}},
+    })
+    calls = []
+
+    def stop(run_id):
+        calls.append(run_id)
+        raise TimeoutError("stop timeout")
+
+    def terminate(record):
+        calls.append(record["pid"])
+        return True
+
+    monkeypatch.setattr(frozen_smoke.processes, "refresh_owned", lambda _: None)
+    monkeypatch.setattr(frozen_smoke.processes, "terminate_owned", terminate)
+    monkeypatch.setattr(frozen_smoke.processes, "all_alive", lambda _: [])
+    with pytest.raises(RuntimeError, match="stop timeout"):
+        frozen_smoke.cleanup_stack(config, {}, stop)
+    assert calls == ["a" * 32, 100, 101]
+
+
+def test_smoke_launcher_uses_a_fresh_installation(tmp_path):
+    bundle = tmp_path / "installed"
+    root = tmp_path / "smoke"
+    root.mkdir()
+    (bundle / "_internal").mkdir(parents=True)
+    lock = bundle / ".runtime" / "settings" / "launcher.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_bytes(b"existing operator state")
+    executable_name = "vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"
+    (bundle / executable_name).write_bytes(b"test launcher")
+    (bundle / "_internal" / "resource").write_bytes(b"test resource")
+    (bundle / "vastarmorai-secrets.json").write_bytes(b"existing operator credentials")
+    isolated = frozen_smoke.isolated_launcher(bundle, root)
+    assert isolated.parent == root
+    assert isolated.read_bytes() == b"test launcher"
+    assert (root / "_internal" / "resource").read_bytes() == b"test resource"
+    assert not (root / ".runtime").exists()
+    assert json.loads((root / "vastarmorai-secrets.json").read_bytes()) == {"keys": {}}
+    assert lock.read_bytes() == b"existing operator state"
+    assert (bundle / "vastarmorai-secrets.json").read_bytes() == b"existing operator credentials"
+
+
+def stage_template(tmp_path, monkeypatch, data):
+    project = tmp_path / "project"
+    bundle = tmp_path / "bundle"
+    monkeypatch.setattr(frozen_smoke, "PROJECT", project)
+    for tree in (project, bundle):
+        (tree / TEMPLATE).parent.mkdir(parents=True)
+        (tree / TEMPLATE).write_bytes(data)
+    return bundle
+
+
+@pytest.mark.parametrize("configuration,flags,approved", [
+    (None, [], False), (None, ["--approved-references"], True),
+    ("portable-template", [], True), ("local", [], False),
+])
+def test_frozen_smoke_release_mode(monkeypatch, tmp_path, configuration, flags, approved):
+    if configuration is not None:
+        (tmp_path / "manifest.json").write_text(json.dumps({"configuration": configuration}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(frozen_smoke, "smoke_bundle",
+                        lambda bundle, *, approved_references: calls.append((bundle, approved_references)))
+    frozen_smoke.main([str(tmp_path), *flags])
+    assert calls == [(tmp_path, approved)]
+
+
+@pytest.mark.parametrize("obsolete", ["WebSearch-References.INI", "WEBSEARCH-REFERENCES.Txt"])
+@pytest.mark.parametrize("folder", ["configure/nested", "src/materials/Products/prior"])
+def test_release_rejects_nested_obsolete_templates(tmp_path, obsolete, folder):
+    references = Path("configure/websearch-references.json")
+    nested = tmp_path / folder
+    nested.mkdir(parents=True)
+    (tmp_path / "configure").mkdir(exist_ok=True)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / references, tmp_path / references)
+    model_dir = nested / "websearch-references.ini" / "presets"
+    model_dir.mkdir(parents=True)
+    (model_dir / "models.INI").write_text("[model]\nctx-size = 64\n", encoding="utf-8")
+    frozen_smoke.verify_default_references(tmp_path, str(references))
+
+    (model_dir / obsolete).touch()
+    with pytest.raises(ValueError, match="JSON references template"):
+        frozen_smoke.verify_default_references(tmp_path, str(references))
+
+
+def test_release_expectation_tracks_the_current_source(tmp_path, monkeypatch):
+    def entry(label, url):
+        return {"description": label, "url": url}
+
+    template = {"groups": [
+        {"name": "First", "references": [
+            entry("Mixed", "HTTPS://EXAMPLE.ORG:443/first?#anchor"),
+            entry("Repeated", "https://example.org/first?#anchor"),
+            entry("Missing host", "https:///"),
+        ]},
+        {"name": "Skipped", "references": [
+            entry("x" * 4096, "https://example.org/long-label"),
+            entry("Too long", "https://example.org/" + "x" * 2048),
+        ]},
+        {"name": "Last", "references": [
+            entry("Duplicate of skipped", "https://example.org/long-label"),
+            entry("Small", "https://example.org/fits"),
+        ]},
+        {"name": "Empty", "references": []},
+    ]}
+    bundle = stage_template(tmp_path, monkeypatch, json.dumps(template).encode("utf-8-sig"))
+    assert frozen_smoke.verify_default_references(bundle, str(TEMPLATE)) == (
+        frozen_smoke.REFERENCE_HEADING + "[First]\nMixed = https://example.org/first?#anchor"
+        "\n\n[Last]\nSmall = https://example.org/fits"
+    )
+
+
+def test_edited_release_and_empty_template(tmp_path, monkeypatch):
+    bundle = stage_template(tmp_path, monkeypatch, b'{"groups":[]}')
+    assert frozen_smoke.verify_default_references(bundle, str(TEMPLATE)) == ""
+    # Equal length makes the byte comparison essential.
+    (bundle / TEMPLATE).write_bytes(b'{"Groups":[]}')
+    with pytest.raises(ValueError, match="differ from the source"):
+        frozen_smoke.verify_default_references(bundle, str(TEMPLATE))
+
+
+@pytest.mark.parametrize("damaged", [b'{"groups":[],"groups":[]}', b'{"groups":{}}', b"\xff"])
+def test_damaged_release_template_does_not_pass_as_empty(tmp_path, monkeypatch, damaged):
+    bundle = stage_template(tmp_path, monkeypatch, damaged)
+    with pytest.raises(ValueError):
+        frozen_smoke.verify_default_references(bundle, str(TEMPLATE))
+
+
+@pytest.fixture
+def protocol_metadata():
+    contracts = frozen_smoke.PROJECT / "src/vastarmorai-mcp-websearch/src/vastarmorai_mcp_websearch/contracts"
+    registry = json.loads((contracts / "tools.json").read_text(encoding="utf-8"))
+    tools = registry["tools"]
+    for tool in tools:
+        tool["inputSchema"] = json.loads((contracts / (tool["name"] + ".schema.json")).read_text(encoding="utf-8"))
+    return registry["instructions"], tools
+
+
+@pytest.mark.parametrize("rows", [
+    "B = https://example.org/b",
+    "B = https://example.org/b\nA = https://example.org/a",
+    "A = https://example.org/a\nB = https://example.org/b\nOld = https://example.org/old",
+])
+def test_frozen_contract_rejects_missing_reordered_or_stale_rows(protocol_metadata, rows):
+    instructions, tools = protocol_metadata
+    search = next(tool for tool in tools if tool["name"] == "web_search")
+    search["description"] += frozen_smoke.REFERENCE_HEADING + "[Sites]\n" + rows
+    expected = frozen_smoke.REFERENCE_HEADING + "[Sites]\nA = https://example.org/a\nB = https://example.org/b"
+    with pytest.raises(RuntimeError, match="expected description and references"):
+        frozen_smoke.verify_websearch_metadata(instructions, tools, expected)
+
+
+@pytest.mark.parametrize("field,value", [("title", "Old title"), ("annotations", {"readOnlyHint": False})])
+def test_frozen_contract_rejects_stale_tool_metadata(protocol_metadata, field, value):
+    instructions, tools = protocol_metadata
+    tools[0][field] = value
+    with pytest.raises(RuntimeError, match="title or annotations"):
+        frozen_smoke.verify_websearch_metadata(instructions, tools, "")

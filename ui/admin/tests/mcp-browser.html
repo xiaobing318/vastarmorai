@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>MCP workspace regression</title></head>
+  <body>
+    <div id="app"></div><output id="result">pending</output>
+    <script type="module">
+      import { mount } from 'svelte';
+      import App from '../src/App.svelte';
+
+      const result = document.querySelector('#result');
+      const search = (id) => ({
+        id, type: 'websearch', status: 'running', enabled: true, port: 31814, preferredPort: 31814,
+        configurationStatus: 'current', settings: { provider: 'brave' }, effectiveSettings: { provider: 'brave' },
+      });
+      let items = [search('first'), search('second')];
+      let revision = 1;
+      const autoEngineCatalog = [
+        { id: 'a', label: 'Fixture A', scope: 'general' },
+        { id: 'b', label: 'Fixture B', scope: 'general' },
+        { id: 'reference', label: 'Fixture Reference', scope: 'encyclopedia' },
+      ];
+      const defaultAutoEngineOrder = ['a', 'b'];
+      const saves = [];
+      const originalFetch = window.fetch.bind(window);
+      const json = data => Promise.resolve({ ok: true, status: 200, json: async () => structuredClone(data) });
+      window.fetch = (url, options) => {
+        if (url === '/vastarmorai/admin/api/session') return json({ authenticated: true });
+        if (url === '/vastarmorai/admin/api/services') {
+          return json({ services: items, revision: String(revision), configuredKeys: { brave: true },
+            autoEngineCatalog, defaultAutoEngineOrder });
+        }
+        if (url === '/vastarmorai/admin/api/services/auto-instance/settings' && options?.method === 'PUT') {
+          const body = JSON.parse(options.body);
+          expect(body.revision === String(revision), 'Stale save');
+          expect(!('key' in body), 'Blank installation key should be preserved');
+          saves.push(body.settings);
+          items[0] = { ...items[0], settings: body.settings, effectiveSettings: structuredClone(body.settings) };
+          revision++;
+          return json({ ok: true });
+        }
+        return originalFetch(url, options);
+      };
+      // Drive the application's polling callback after each change to the mock server.
+      let poll;
+      const interval = window.setInterval.bind(window);
+      window.setInterval = (callback, ms, ...args) => {
+        if (ms === 5000) poll = callback;
+        return interval(callback, ms, ...args);
+      };
+      const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+      async function publish() { poll(); await settle(); }
+      const pick = id => document.getElementById('mcp-instance-' + id).click();
+      const detail = () => document.querySelector('#mcp-detail-title')?.textContent;
+      const key = () => document.querySelector('main input[type=password]');
+      function setInput(input, value) {
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      function expect(condition, note) { if (!condition) throw Error(note); }
+      try {
+        localStorage.setItem('vastarmorai.admin.language', 'en');
+        mount(App, { target: document.querySelector('#app') });
+        await settle();
+        document.querySelectorAll('nav [role=tab]')[2].click();
+        await settle();
+        expect(detail() === 'first', 'Initial selection');
+        setInput(key(), 'test-only');
+        const reference = document.querySelector('main input.path');
+        setInput(reference, 'fixture.json');
+        await publish();
+        expect(key().value === 'test-only' && reference.isConnected && reference.value === 'fixture.json', 'Draft lost on poll');
+
+        pick('second'); await settle();
+        expect(detail() === 'second' && key().value === '', 'Same-type instances shared a key');
+        pick('first'); await settle();
+        expect(key().value === '' && document.querySelector('main input.path').value === '', 'Previous draft survived a switch');
+
+        pick('second'); await settle();
+        setInput(key(), 'test-only');
+        items[1].configurationStatus = 'removed'; revision++; await publish();
+        expect(detail() === 'second' && !document.querySelector('main form'), 'Read-only transition did not remove editor');
+        items[1].configurationStatus = 'current'; revision++; await publish();
+        expect(key().value === '', 'Key survived read-only transition');
+        items[1].configurationStatus = 'removed'; revision++; await publish();
+        pick('first'); await settle();
+        document.querySelector('nav [role=tab]').click(); await settle();
+        Array.from(document.querySelectorAll('button.instance-toggle'))
+          .find(button => button.textContent.trim() === 'second').click(); await settle();
+        document.querySelector('button.text-action').click(); await settle();
+        expect(detail() === 'second' && !document.querySelector('main form'), 'Read-only link failed to open selected instance');
+
+        pick('first'); await settle();
+        setInput(key(), 'test-only');
+        items[0] = { ...items[0], type: 'materials', settings: { root: './corpus', defaultLimit: 5, maxLimit: 10,
+          perResultCharacterLimit: 6000, totalCharacterLimit: 24000 } };
+        revision++; await publish();
+        expect(detail() === 'first' && !key() && document.querySelector('main input.path').value === './corpus', 'Type change retained old editor');
+        items[0] = search('first'); revision++; await publish();
+        expect(key().value === '', 'Key survived a type change');
+        items = [items[1]]; revision++; await publish();
+        expect(detail() === 'second', 'Removed selection did not fall back');
+
+        items = [{ ...search('auto-instance'), settings: {provider: 'auto'}, effectiveSettings: {provider: 'auto'} },
+          search('sibling')];
+        revision++; await publish();
+        const editor = () => document.querySelector('fieldset.engine-order');
+        const enabled = () => Array.from(editor().querySelectorAll('ol li'));
+        const labels = () => enabled().map(row => row.querySelector('input').getAttribute('aria-label')).join(',');
+        const control = label => editor().querySelector('[aria-label="' + label + '"]');
+        const save = () => document.querySelector('button.primary');
+        const defaults = () => editor().querySelector('.defaults input');
+        expect(defaults().checked && labels() === 'Enable Fixture A,Enable Fixture B', 'Release defaults not displayed');
+        const rows = enabled();
+        const transfer = new DataTransfer();
+        for (const [target, type] of [[rows[0], 'dragstart'], [rows[1], 'dragover'], [rows[1], 'drop']]) {
+          target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        }
+        await settle();
+        expect(!defaults().checked && labels() === 'Enable Fixture B,Enable Fixture A', 'Drag failed');
+        await publish();
+        expect(labels() === 'Enable Fixture B,Enable Fixture A' && !save().disabled, 'Poll lost reordered draft');
+        control('Move Fixture A up').click(); await settle();
+        expect(labels() === 'Enable Fixture A,Enable Fixture B', 'Move up failed');
+        control('Move Fixture A down').click(); await settle();
+        control('Enable Fixture B').click(); await settle();
+        expect(labels() === 'Enable Fixture A' && control('Enable Fixture A').disabled, 'Last general engine can be removed');
+        control('Enable Fixture Reference').click(); await settle();
+        expect(control('Enable Fixture A').disabled, 'A specialized engine can replace the last general engine');
+        control('Enable Fixture B').click(); await settle();
+        expect(labels() === 'Enable Fixture A,Enable Fixture Reference,Enable Fixture B', 'Enabling did not append');
+        save().click(); await settle(); await settle();
+        expect(saves.length === 1 && saves[0].autoEngineOrder.join(',') === 'a,reference,b', 'Save changed order');
+        expect(save().disabled && !document.querySelector('.feedback.warning'), 'Saved order appears dirty');
+        autoEngineCatalog.push({ id: 'new', label: 'Later Engine', scope: 'general' });
+        await publish();
+        expect(!control('Enable Later Engine').checked && save().disabled, 'New engine silently enabled');
+        control('Move Fixture B up').click(); await settle();
+        pick('sibling'); await settle(); pick('auto-instance'); await settle();
+        expect(labels() === 'Enable Fixture A,Enable Fixture Reference,Enable Fixture B' && save().disabled,
+          'Draft survived instance switch or saved order was lost');
+        defaults().click(); await settle(); save().click(); await settle(); await settle();
+        expect(saves.length === 2 && !('autoEngineOrder' in saves[1]) && defaults().checked,
+          'Restoring defaults did not remove the explicit order');
+
+        autoEngineCatalog.length = 0;
+        defaultAutoEngineOrder.length = 0;
+        pick('sibling'); await settle();
+        items[0] = { ...items[0], settings: {}, effectiveSettings: {} };
+        revision++; await publish();
+        pick('auto-instance'); await settle();
+        expect(editor().textContent.includes('No general-purpose engine passed') &&
+          defaults().checked && defaults().disabled && enabled().length === 0 && save().disabled,
+          'Legacy configuration with an empty catalog should be clean and usable');
+        const selectProvider = name => Array.from(document.querySelectorAll('input[name=provider]'))
+          .find(radio => radio.parentElement.textContent.trim() === name).click();
+        selectProvider('Brave'); await settle();
+        expect(!editor() && key() && key().placeholder.includes('Leave blank'), 'Paid key settings missing');
+        save().click(); await settle(); await settle();
+        expect(saves.length === 3 && saves[2].provider === 'brave' && !('autoEngineOrder' in saves[2]) && save().disabled,
+          'Empty catalog prevented saving a paid provider');
+        selectProvider('auto'); await settle(); save().click(); await settle(); await settle();
+        expect(saves.length === 4 && saves[3].provider === 'auto' && !('autoEngineOrder' in saves[3]) &&
+          defaults().checked && save().disabled, 'Could not restore auto with no qualified engines');
+        result.textContent = 'passed';
+      } catch (error) {
+        result.textContent = String(error);
+      }
+    </script>
+  </body>
+</html>

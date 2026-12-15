@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>资料档案</title>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path d="M6 12h22l7 7v23H6z" fill="#E7A652" stroke="#FFF1CB" stroke-width="5"/>
+    <path d="M6 12h22l7 7v23H6z" fill="none" stroke="#453040" stroke-width="3"/>
+    <path d="M13 5h18l10 10v20H13z" fill="#FFF1CB" stroke="#FFF1CB" stroke-width="5"/>
+    <path d="M13 5h18l10 10v20H13z" fill="none" stroke="#453040" stroke-width="3"/>
+    <path d="M31 5v10h10" fill="#E7A652" stroke="#453040" stroke-width="3"/>
+    <path d="M19 21h14m-14 7h9" fill="none" stroke="#8D4C2D" stroke-width="3"/>
+  </g>
+</svg>

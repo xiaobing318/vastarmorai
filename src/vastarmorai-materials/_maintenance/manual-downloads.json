@@ -1,0 +1,481 @@
+{
+  "schema_version": 1,
+  "checked_at": "2026-11-16",
+  "counts": {
+    "total": 0,
+    "new_or_changed": 0,
+    "other_resources": 22
+  },
+  "items": [],
+  "resources": [
+    {
+      "kind": "official_shop_destination",
+      "source_url": "https://mobile.yangkeduo.com/mall_page.html?mall_id=",
+      "source_catalog_url": "https://www.vastarmor.com/network/",
+      "latest_visible_labels": [
+        "瀚铠官方旗舰店",
+        "瀚铠DIY电脑官网旗舰店"
+      ],
+      "previous_document": "SalesNetwork/PartnerStores/index.md",
+      "previous_visible_excerpt": [],
+      "missing": "目标店铺页面当前可读正文与店铺身份核验",
+      "failure_reason": "missing_shop_id",
+      "http_status": 200,
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "官网给两家店同一空编号链接。原始目标页面显示“未找到对应的店铺”，浏览器随后进入拼多多登录页。"
+    },
+    {
+      "kind": "product_parameters",
+      "source_url": "https://www.vastarmor.com/eGPU-Dock/VST3D01.html",
+      "model": "VST3D01",
+      "missing": "有效官方参数附件",
+      "failure_reason": "empty_href_returns_product_page",
+      "checked_at": "2026-11-20"
+    },
+    {
+      "kind": "product_parameters",
+      "source_url": "https://www.vastarmor.com/superAlloy/product37-1.html",
+      "model": "AH-9070XT16TVCCBRG8R",
+      "attachment_url": "https://www.vastarmor.com/static/upload/file/20260317/1773729084708121.xlsx",
+      "missing": "对应未匹配 SKU 的官方参数附件",
+      "failure_reason": "sku_column_not_unique",
+      "latest_visible_information": "页面所列完整 SKU 未全部出现在参数附件对应列中。附件只适用于精确匹配的 SKU。",
+      "unmatched_models": [
+        "AH-9070XT16TVCCBRG8R"
+      ],
+      "checked_at": "2026-11-20"
+    },
+    {
+      "kind": "product_parameters",
+      "source_url": "https://www.vastarmor.com/superAlloy/product33.html",
+      "model": "AH-907016DC5BRW4R/AH-907016DC5PRW4R",
+      "attachment_url": "https://www.vastarmor.com/static/upload/file/20250226/1740557153382069.xlsx",
+      "missing": "对应未匹配 SKU 的官方参数附件",
+      "failure_reason": "compared_with_partial_sku_coverage",
+      "latest_visible_information": "页面所列完整 SKU 未全部出现在参数附件对应列中。附件只适用于精确匹配的 SKU。",
+      "unmatched_models": [
+        "AH-907016DC5PRW4R"
+      ],
+      "checked_at": "2026-11-20"
+    },
+    {
+      "kind": "product_parameters",
+      "source_url": "https://www.vastarmor.com/superAlloy/product32.html",
+      "model": "AH-907016DC5BR4R/AH-907016DC5PR4R",
+      "attachment_url": "https://www.vastarmor.com/static/upload/file/20250226/1740557153382069.xlsx",
+      "missing": "对应未匹配 SKU 的官方参数附件",
+      "failure_reason": "compared_with_partial_sku_coverage",
+      "latest_visible_information": "页面所列完整 SKU 未全部出现在参数附件对应列中。附件只适用于精确匹配的 SKU。",
+      "unmatched_models": [
+        "AH-907016DC5PR4R"
+      ],
+      "checked_at": "2026-11-20"
+    },
+    {
+      "kind": "driver_download",
+      "source_url": "https://www.vastarmor.com/static/upload/other/20230515/1684143569897429.zip",
+      "model": "AH-79XT20TCBR",
+      "os": "Win11 64",
+      "missing": "有效的官方驱动安装包来源",
+      "failure_reason": "html_instead_of_driver_archive",
+      "latest_visible_information": {
+        "os": "Win11 64",
+        "date": "2024-05",
+        "version": "Adrenalin 24.5.1 (WHQL)",
+        "description": "Adrenalin 24.5.1 (WHQL)",
+        "size": "711MB",
+        "url": "https://www.vastarmor.com/static/upload/other/20230515/1684143569897429.zip",
+        "download_status": "unavailable"
+      },
+      "checked_at": "2026-11-20"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684330340181482.png"
+      ],
+      "sha256": "9a3ffc6649c969d1a80ba792de1015ad83cde0ed19e60e8d55ee5c4abce619c0",
+      "references": [
+        {
+          "alt": "蒙版组 31.png",
+          "page_url": "https://www.vastarmor.com/news/News1.html",
+          "page_title": "AMD新AIB伙伴瀚铠发布全新AMD Radeon™ RX 6600 XT显卡",
+          "kind": "news_illustration",
+          "position": 1,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684330340181482.png"
+        }
+      ],
+      "missing": [
+        "包装底部极小字号及550 MILLION后续说明无法可靠辨认，未完整转录。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "包装照片中的主要型号与规格已核验。550 MILLION后续说明和底部极小字号未可靠识别，不推断含义。 已从原图独立裁切包装小字并放大3倍复查，残余缺口来自原图像素不足、压缩及遮挡，非仅条带缩小显示。",
+      "verified_text": "VASTARMOR ALLOY\nAMD RADEON RX 6600 XT\n1080 FHD\n8GB MEMORY\nPCIe 4.0\n550 MILLION\nAMD RDNA 2 ARCHITECTURE"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684330358711641.png"
+      ],
+      "sha256": "723716708e7030367cb87d990d48e692ab9d94773c08156f755a3250d8fcd120",
+      "references": [
+        {
+          "alt": "蒙版组 32.png",
+          "page_url": "https://www.vastarmor.com/news/News1.html",
+          "page_title": "AMD新AIB伙伴瀚铠发布全新AMD Radeon™ RX 6600 XT显卡",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684330358711641.png"
+        }
+      ],
+      "missing": [
+        "包装中550 MILLION对应的说明及下方细小文字无法从源图可靠辨认",
+        "三项参数徽标下方小字无法可靠辨认"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "已查看原图并局部放大。原图仅1200×400，包装小字像素不足，未将550 MILLION解释为具体统计结论。",
+      "verified_text": "VASTARMOR\nSTARRY SKY\nAMD RADEON RX 6600 XT\n1080 FHD\n8GB MEMORY\nPCIe 4.0\nAMD RDNA 2 ARCHITECTURE\n550 MILLION"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230905/1693883919103761.png"
+      ],
+      "sha256": "e2753cd9adc05b45e1b948a5efa1b3a6ce5c8ce329e28931c8f44fa56013a1b3",
+      "references": [
+        {
+          "alt": "1.png",
+          "page_url": "https://www.vastarmor.com/news/News10.html",
+          "page_title": "瀚铠VASTARMOR发布全新AMD Radeon™ RX 7800 XT和RX 7700 XT显卡",
+          "kind": "news_illustration",
+          "position": 1,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230905/1693883919103761.png"
+        }
+      ],
+      "missing": [
+        "包装具体 RX 型号被显卡遮挡，无法从这张图片确定。",
+        "顶部及底部包装细字在原图分辨率下模糊，放大后仍不可可靠逐字辨认。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "原图1080×576，已原图查看并放大到2400×1280检查。新闻标题同时涉及 RX 7800 XT 和 RX 7700 XT，不能仅凭标题与16GB机械拼接。",
+      "verified_text": "VASTARMOR\nALLOY\nRADEON\n16GB"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230905/1693884089685588.png"
+      ],
+      "sha256": "5c65bc5817bfae35c10d522fe68df6227f159ccca8c683071aecdef674efcdd8",
+      "references": [
+        {
+          "alt": "1.png",
+          "page_url": "https://www.vastarmor.com/news/News10.html",
+          "page_title": "瀚铠VASTARMOR发布全新AMD Radeon™ RX 7800 XT和RX 7700 XT显卡",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230905/1693884089685588.png"
+        }
+      ],
+      "missing": [
+        "包装侧面及底边小字无法可靠辨认。",
+        "具体RX型号被遮挡，本图不独立确定型号。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "图中具体RX型号被显卡遮挡，不能仅凭新闻标题将12GB套到RX 7800 XT。 已从原图独立裁切包装小字并放大3倍复查，残余缺口来自原图像素不足、压缩及遮挡，非仅条带缩小显示。",
+      "verified_text": "VASTARMOR\nALLOY\nRADEON\n12GB"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20250214/1739502711485486.png"
+      ],
+      "sha256": "4430ca85e4e6bf347e4441c0de6c644304b898d68715c9e56f9e22bd640cbbf6",
+      "references": [
+        {
+          "alt": "1.png",
+          "page_url": "https://www.vastarmor.com/news/News11-8.html",
+          "page_title": "瀚铠AMD Radeon™ RX 7650 GRE合金显卡震撼发布：黑白双色，畅玩直播，制霸游戏",
+          "kind": "news_illustration",
+          "position": 1,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20250214/1739502711485486.png"
+        }
+      ],
+      "missing": [
+        "包装顶面及侧面小字在原图中模糊或受透视遮挡，无法可靠转录"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "已查看原图及放大图。保留可辨品牌文字，没有从新闻标题或其他SKU补造包装上的具体型号和参数。",
+      "verified_text": "VASTARMOR\nRADEON"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20250214/1739502302150109.png"
+      ],
+      "sha256": "1f9e43ba0fdcf76b0758910af2d489a92ff33c4e9116fb75ed59a3cec58fce2b",
+      "references": [
+        {
+          "alt": "1.png",
+          "page_url": "https://www.vastarmor.com/news/News11-8.html",
+          "page_title": "瀚铠AMD Radeon™ RX 7650 GRE合金显卡震撼发布：黑白双色，畅玩直播，制霸游戏",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20250214/1739502302150109.png"
+        }
+      ],
+      "missing": [
+        "包装底部功能小字、侧面型号及顶部透视小字不能可靠完整辨认，未据此补充规格。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "原图1080×568，已放大查看。",
+      "verified_text": "VASTARMOR。ALLOY。RADEON。8GB。"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20240423/1713853146821279.png"
+      ],
+      "sha256": "aadd413d50fdfef581e0bf49ba2a2952e3f5d4c7fbb0f8868d7d5bdfefb64095",
+      "references": [
+        {
+          "alt": "6750GRE合金.png",
+          "page_url": "https://www.vastarmor.com/news/News11.html",
+          "page_title": "瀚铠发布AMD Radeon™ RX 6750 GRE 10GB合金显卡：酷玩直播 制霸游戏",
+          "kind": "news_illustration",
+          "position": 1,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20240423/1713853146821279.png"
+        }
+      ],
+      "missing": [
+        "包装盒侧面有低分辨率小字，原图540×288，不能可靠辨认，不转写为产品参数。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "新闻中的包装与双风扇显卡照片。",
+      "verified_text": "VASTARMOR。RADEON。"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684329033578563.png"
+      ],
+      "sha256": "66998b51de06a10a7ee439488363fe6cd5ffba28a6c2b9fb9349055b12da28c4",
+      "references": [
+        {
+          "alt": "蒙版组 30.png",
+          "page_url": "https://www.vastarmor.com/news/News2.html",
+          "page_title": "再起征程，瀚铠发布RX 6600 星空显卡，持续开拓显卡市场",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684329033578563.png"
+        }
+      ],
+      "missing": [
+        "包装底部极小字号及550 MILLION后续说明无法可靠辨认，未完整转录。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "包装照片中的主要型号与规格已核验。550 MILLION后续说明和底部极小字号未可靠识别。 已从原图独立裁切包装小字并放大3倍复查，残余缺口来自原图像素不足、压缩及遮挡，非仅条带缩小显示。",
+      "verified_text": "VASTARMOR STARRY SKY\n瀚铠\nAMD RADEON RX 6600\n1080 FHD\n8GB MEMORY\nPCIe 4.0\n550 MILLION\nAMD RDNA 2 ARCHITECTURE"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684328529212585.png"
+      ],
+      "sha256": "9df3d20d2eb8d9366ac5bb80e7f4ced168c97d7e77cc46afa28523a77147cd53",
+      "references": [
+        {
+          "alt": "蒙版组 28.png",
+          "page_url": "https://www.vastarmor.com/news/News3.html",
+          "page_title": "瀚铠 AMD Radeon™ RX 6500 XT EXPLORER 探索新品首发",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684328529212585.png"
+        }
+      ],
+      "missing": [
+        "550 MILLION宣传贴纸的完整限定正文及底部小字无法全部可靠辨认，因此不形成用户数量事实。",
+        "包装顶部及侧面透视小字未完全辨认。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "已放大检查，保留清晰可读部分。",
+      "verified_text": "VASTARMOR EXPLORER。AMD RADEON RX 6500 XT。AMD RDNA 2 ARCHITECTURE。1080 FHD。4GB MEMORY。PCIe 4.0。550 MILLION。"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684328253118001.png"
+      ],
+      "sha256": "8d1513f078aa0f70cb340fd3af6f55eb35bd5034f7d9a1773a78b954e958af16",
+      "references": [
+        {
+          "alt": "蒙版组 26.png",
+          "page_url": "https://www.vastarmor.com/news/News4.html",
+          "page_title": "瀚铠 Radeon™ RX 550 EXPLORER：单风扇入门级显卡",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684328253118001.png"
+        }
+      ],
+      "missing": [
+        "包装角落550 MILLION下方及其它微小英文说明原图像素不足，放大后仍不能完整可靠辨认。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "已原图1200×400及2倍放大查看。550 MILLION只是可辨文字，缺少可核验上下文，不将其作为性能或用户规模事实。",
+      "verified_text": "VASTARMOR\nEXPLORER\nRADEON\nRX 550\n4GB\nMEMORY\n550 MILLION"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684327266125118.png"
+      ],
+      "sha256": "e46aed5acfe216ab3570e1b183f5ea511e8f1b2511912f9d6cd5619a29f7577c",
+      "references": [
+        {
+          "alt": "蒙版组 7.png",
+          "page_url": "https://www.vastarmor.com/news/News6.html",
+          "page_title": "瀚铠首款半高刀卡：RX 6400 EXPLORER 探索显卡发布",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684327266125118.png"
+        }
+      ],
+      "missing": [
+        "包装底部极小字号及550 MILLION后续说明无法可靠辨认，未完整转录。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "包装照片中的主要型号与规格已核验。550 MILLION后续说明和底部极小字号未可靠识别。 已从原图独立裁切包装小字并放大3倍复查，残余缺口来自原图像素不足、压缩及遮挡，非仅条带缩小显示。",
+      "verified_text": "VASTARMOR EXPLORER\nAMD RADEON RX 6400\n1080 FHD\n4GB MEMORY\nPCIe 4.0\n550 MILLION\nAMD RDNA 2 ARCHITECTURE"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684325642124705.png"
+      ],
+      "sha256": "3028bfcdd2b1b260720edfc15d9f02e8880e38c1b07d5d2113e45bb76503fdc8",
+      "references": [
+        {
+          "alt": "蒙版组 6.png",
+          "page_url": "https://www.vastarmor.com/news/News7.html",
+          "page_title": "瀚铠全球同步首发AMD新款RX 6X50 XT系列显卡",
+          "kind": "news_illustration",
+          "position": 1,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684325642124705.png"
+        }
+      ],
+      "missing": [
+        "包装顶面、侧面和参数徽标下方的细小文字无法可靠辨认"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "已查看原图并局部放大。原图仅1200×400，未依据商品常识填补不可辨文字。",
+      "verified_text": "VASTARMOR\nAMD RADEON RX 6950 XT\n4K UHD\n16GB MEMORY\nPCIe 4.0"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684325676103479.png"
+      ],
+      "sha256": "731778ca5952c97b720386eea7cb51564096b5559a6bd2aadce52fd92f1ea900",
+      "references": [
+        {
+          "alt": "蒙版组 7.png",
+          "page_url": "https://www.vastarmor.com/news/News7.html",
+          "page_title": "瀚铠全球同步首发AMD新款RX 6X50 XT系列显卡",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684325676103479.png"
+        }
+      ],
+      "missing": [
+        "包装底部接口图标被显卡遮挡，其他细小字不能完整辨认，未推断被遮挡参数。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "新闻标题泛指RX6X50XT系列，图片具体为RX6750XT。",
+      "verified_text": "VASTARMOR ALLOY。AMD RADEON RX 6750 XT。1440 QHD。12GB MEMORY。RADEON。"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230517/1684325715150922.png"
+      ],
+      "sha256": "a4312c618ad52371ae862a64a975a12ea475c9bf6a48dbc80fb593930b615ec1",
+      "references": [
+        {
+          "alt": "蒙版组 8.png",
+          "page_url": "https://www.vastarmor.com/news/News7.html",
+          "page_title": "瀚铠全球同步首发AMD新款RX 6X50 XT系列显卡",
+          "kind": "news_illustration",
+          "position": 3,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230517/1684325715150922.png"
+        }
+      ],
+      "missing": [
+        "包装底部三个图标最下方细小字及顶部透视小字无法完全辨认，未据此补充规格。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "仅转写照片中可清晰辨认部分，新闻主题是RX6X50XT系列，照片具体包装为RX6650XT。",
+      "verified_text": "VASTARMOR ALLOY。AMD RADEON RX 6650 XT。1080 FHD。8GB MEMORY。PCIe 4.0。RADEON。"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/uploadfiles/news-info2.png"
+      ],
+      "sha256": "454c5e7b0133fb18b613aec03659154cc10df3c6d2365727b08449c9b6eea945",
+      "references": [
+        {
+          "alt": "",
+          "page_url": "https://www.vastarmor.com/news/News8.html",
+          "page_title": "瀚铠 AMD Radeon RX 7900 XT STARRY SKY 星空显卡发布",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/uploadfiles/news-info2.png"
+        }
+      ],
+      "missing": [
+        "包装底边极小字号无法可靠辨认，未完整转录。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "包装照片中的主要型号与容量已核验，底边小字未可靠识别。 已从原图独立裁切包装小字并放大3倍复查，残余缺口来自原图像素不足、压缩及遮挡，非仅条带缩小显示。",
+      "verified_text": "VASTARMOR\nAMD RADEON RX 7900 XT\n20GB"
+    },
+    {
+      "kind": "image_transcription",
+      "source_urls": [
+        "https://www.vastarmor.com/static/upload/image/20230609/1686283641179663.png"
+      ],
+      "sha256": "4ba8332a6b161914d902bd870a78bb4aa3348b927b989b071d6feb6e58ff3a5f",
+      "references": [
+        {
+          "alt": "640.png",
+          "page_url": "https://www.vastarmor.com/news/News9.html",
+          "page_title": "瀚铠VASTARMOR发布全新AMD Radeon™ RX 7600显卡",
+          "kind": "news_illustration",
+          "position": 2,
+          "image_url": "https://www.vastarmor.com/static/upload/image/20230609/1686283641179663.png"
+        }
+      ],
+      "missing": [
+        "包装底部功能小字、侧面型号及顶部透视小字不能可靠完整辨认，未据此补充规格。"
+      ],
+      "failure_reason": "source_pixels_or_occlusion",
+      "checked_at": "2026-11-20",
+      "latest_visible_information": "三风扇显卡与包装新闻照片，原图1080×576。",
+      "verified_text": "VASTARMOR。ALLOY。8GB。"
+    }
+  ]
+}

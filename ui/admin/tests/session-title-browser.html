@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Session title hover regression</title></head>
+  <body>
+    <img src="./layout-complete" alt="" hidden>
+    <div id="host" style="width: 260px"></div><output id="result">pending</output>
+    <script type="module">
+      import { mount, tick, unmount } from 'svelte';
+      import { fromStore, writable } from 'svelte/store';
+      import { untilTitle } from './session-title-checks.js';
+      import SessionTitle from '../src/SessionTitle.svelte';
+      import '../src/session-data.css';
+
+      const host = document.querySelector('#host');
+      const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const expect = (value, why) => { if (!value) throw Error(why); };
+      const text = () => host.querySelector('.session-title-text');
+      const viewport = () => host.querySelector('.session-title-viewport');
+      const animation = () => text().getAnimations()[0];
+      const bounds = () => {
+        const range = document.createRange();
+        range.selectNodeContents(text());
+        return range.getBoundingClientRect();
+      };
+      const distance = () => viewport().getBoundingClientRect().left - bounds().left;
+      async function point(type) {
+        viewport().dispatchEvent(new PointerEvent(type, { pointerType: 'mouse' }));
+        await tick();
+      }
+      const requests = [];
+      const nativeMatchMedia = window.matchMedia.bind(window);
+      const motion = nativeMatchMedia('(prefers-reduced-motion: reduce)');
+      window.matchMedia = query => query === motion.media ? motion : nativeMatchMedia(query);
+      function setReducedMotion(matches) {
+        Object.defineProperty(motion, 'matches', { configurable: true, value: matches });
+        motion.dispatchEvent(new MediaQueryListEvent('change', { matches, media: motion.media }));
+      }
+      function show(preview, flags = {}) {
+        return mount(SessionTitle, { target: host, props: {
+          row: { id: 'fixture', title: preview, ...flags }, preview: preview + (flags.titleTruncated ? '…' : ''),
+          readFullTitle: () => new Promise((resolve, reject) => requests.push({ resolve, reject }))
+        } });
+      }
+      async function checkDialogRefresh() {
+        const initial = { id: 'stable', revision: 1, title: 'First', titleTruncated: true, titleMayBeTruncated: true };
+        const rows = writable(initial);
+        const row = fromStore(rows);
+        const reads = [];
+        const component = mount(SessionTitle, { target: host, props: {
+          get row() { return row.current; },
+          get preview() { return row.current.title + '…'; },
+          readFullTitle: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
+        } });
+        const value = () => host.querySelector('dialog[open] .session-full-title-value')?.textContent;
+        const close = async () => {
+          host.querySelector('dialog[open]').close();
+          await untilTitle(() => !host.querySelector('dialog'), 'The title dialog did not close');
+        };
+        try {
+          await tick();
+          viewport().click();
+          await untilTitle(() => reads.length === 1, 'No pending dialog request');
+          rows.set({ ...initial, questionCount: 2 });
+          await tick();
+          reads[0].resolve('First title');
+          await untilTitle(() => value() === 'First title', 'Replacing a row lost the pending title');
+          expect(reads.length === 1, 'An unchanged title was fetched twice');
+          rows.set({ ...initial, title: 'Second' });
+          await untilTitle(() => reads.length === 2, 'A changed title was not reloaded');
+          rows.set({ ...initial, title: 'Second', questionCount: 3 });
+          await tick();
+          reads[1].reject(Error('Offline'));
+          await untilTitle(() => host.querySelector('dialog[open] [role=alert]'), 'Replacing a row lost the title error');
+          host.querySelector('dialog [role=alert] button').click();
+          await untilTitle(() => reads.length === 3, 'Retry did not load the title');
+          await close();
+          viewport().click();
+          await untilTitle(() => reads.length === 4, 'Reopening reused a closed dialog request');
+          reads[3].resolve('Second title');
+          await untilTitle(() => value() === 'Second title', 'The reopened title did not load');
+          reads[2].resolve('Stale title');
+          await wait(0);
+          expect(value() === 'Second title', 'A closed dialog replaced the reopened title');
+          await close();
+
+          const prefix = '字'.repeat(2048);
+          rows.set({ ...initial, title: prefix, revision: 2 });
+          await tick();
+          viewport().click();
+          await untilTitle(() => reads.length === 5, 'Missing the initial truncated title request');
+          rows.set({ ...initial, title: prefix, revision: 3 });
+          await tick();
+          reads[4].resolve(prefix + '旧');
+          await wait(0);
+          expect(!value(), 'A stale suffix replaced the title from the new archive revision');
+          await untilTitle(() => reads.length === 6, 'A suffix-only change did not reload the title');
+          rows.set({ ...initial, title: prefix, revision: 3, questionCount: 4 });
+          await tick();
+          reads[5].resolve(prefix + '新');
+          await untilTitle(() => value() === prefix + '新', 'The new suffix was lost after a same-revision refresh');
+          expect(reads.length === 6, 'A same-revision refresh repeated the title request');
+          await close();
+        } finally {
+          await unmount(component);
+        }
+      }
+      try {
+        expect(!motion.matches, 'Title fixture requires normal motion');
+        const complete = 'Display 驱动程序 123 🚀 '.repeat(8);
+        const healthy = show(complete);
+        await tick();
+        // Check the requested delay independently of when a busy runner delivers the timer.
+        const nativeTimeout = window.setTimeout;
+        const delays = [];
+        try {
+          window.setTimeout = (callback, delay, ...args) => {
+            delays.push(delay);
+            return nativeTimeout(callback, delay, ...args);
+          };
+          await point('pointerenter');
+        } finally {
+          window.setTimeout = nativeTimeout;
+        }
+        expect(delays.includes(300), 'Hover must schedule a 300ms delay');
+        await wait(100);
+        expect(!animation() && distance() === 0, 'Animation began before the hover delay');
+        await untilTitle(animation, 'A complete, overflowing title did not start scrolling');
+        expect(!requests.length, 'A complete, overflowing title should scroll without a request');
+        animation().currentTime = 500;
+        expect(distance() > 20, 'The title must be moving when reduced motion is enabled');
+        setReducedMotion(true);
+        expect(!animation() && Math.abs(distance()) < 1, 'Enabling reduced motion must cancel the active scroll immediately');
+        await wait(320);
+        expect(!animation(), 'The title restarted despite reduced motion');
+        setReducedMotion(false);
+        await untilTitle(animation, 'Removing the motion preference should restore hover scrolling');
+
+        // Change only glyph metrics. The viewport stays 260px wide.
+        const originalWidth = bounds().width;
+        const oldDuration = animation().effect.getComputedTiming().duration;
+        const viewportWidth = viewport().getBoundingClientRect().width;
+        text().style.letterSpacing = '4px';
+        await untilTitle(() => animation()?.effect.getComputedTiming().duration > oldDuration,
+          'A change in glyph width did not update the scroll distance');
+        expect(bounds().width > originalWidth + 20 && viewport().getBoundingClientRect().width === viewportWidth,
+          'The font fixture must grow the text without changing the viewport');
+        animation().finish();
+        expect(Math.abs(bounds().right - viewport().getBoundingClientRect().right) < 2,
+          'After a font change the final glyph must be visible');
+        text().style.letterSpacing = '7px';
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        expect(Math.abs(bounds().right - viewport().getBoundingClientRect().right) < 2,
+          'A font change moved the last glyph out of view after scrolling finished');
+        await unmount(healthy);
+
+        const preview = '显卡连接记录 '.repeat(350).slice(0, 2048);
+        // Layouts this wide lose several pixels if the width is read from a rounded CSS string.
+        const full = preview + 'W'.repeat(160037) + '🌕';
+        const flags = { titleMayBeTruncated: true, titleTruncated: true };
+        const progressive = show(preview, flags);
+        await tick();
+        await point('pointerenter');
+        await untilTitle(() => requests.length === 1 && animation(), 'A slow title request prevented the preview from scrolling');
+        await point('pointerleave');
+        expect(!animation() && Math.abs(distance()) < 1, 'Leaving a pending title should reset immediately');
+        await point('pointerenter');
+        await untilTitle(animation, 'Re-entering did not resume the preview');
+        expect(requests.length === 1, 'Re-entering duplicated the pending request');
+        requests[0].reject(Error('Unavailable'));
+        await tick();
+        await wait(30);
+        expect(animation() && text().textContent === preview + '…', 'A failed request stopped the available preview');
+        await point('pointerleave');
+        await point('pointerenter');
+        await untilTitle(() => requests.length === 2 && animation(), 'The next hover failed to retry');
+        // Move the preview far enough to detect even a one-frame reset to the start.
+        animation().pause();
+        animation().currentTime = 1600;
+        const traveled = distance();
+        expect(traveled > 70, 'The preview must have advanced before the full title arrives');
+        requests[1].resolve(full);
+        await untilTitle(() => text().textContent === full, 'The late full title did not load');
+        expect(Math.abs(distance() - traveled) < 4,
+          'The late full title restarted the scroll or failed to display');
+        animation().finish();
+        const finalGlyph = document.createRange();
+        finalGlyph.setStart(text().firstChild, full.length - '🌕'.length);
+        finalGlyph.setEnd(text().firstChild, full.length);
+        const glyph = finalGlyph.getBoundingClientRect();
+        const clip = viewport().getBoundingClientRect();
+        expect(glyph.width > 0 && glyph.left >= clip.left && Math.abs(glyph.right - clip.right) < 1,
+          'The final emoji was clipped on an exceptionally wide title');
+        await unmount(progressive);
+
+        const finishedPreview = show(preview, flags);
+        await tick();
+        await point('pointerenter');
+        await untilTitle(() => requests.length === 3 && animation(), 'Missing the preview before completion');
+        animation().finish();
+        const previewEnd = distance();
+        requests[2].resolve(full);
+        await untilTitle(() => text().textContent === full, 'The suffix did not load');
+        expect(Math.abs(distance() - previewEnd) < 5 && bounds().right > clip.right + 100,
+          'Completing the preview must not skip the newly fetched suffix');
+        await unmount(finishedPreview);
+
+        const leaving = show(preview, flags);
+        await tick();
+        await point('pointerenter');
+        await untilTitle(() => requests.length === 4 && animation(), 'Missing pending request before leaving');
+        await point('pointerleave');
+        requests[3].resolve(full);
+        await wait(30);
+        expect(text().textContent === preview + '…' && !animation() && Math.abs(distance()) < 1,
+          'The previous hover changed the idle title after its request completed');
+        await unmount(leaving);
+        await checkDialogRefresh();
+        document.querySelector('#result').textContent = 'passed';
+      } catch (error) {
+        document.querySelector('#result').textContent = error.message;
+      } finally {
+        window.matchMedia = nativeMatchMedia;
+        navigator.sendBeacon('/tests/layout-complete');
+      }
+    </script>
+  </body>
+</html>

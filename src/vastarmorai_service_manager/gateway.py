@@ -1,0 +1,1176 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import posixpath
+import sqlite3
+import sys
+import time
+import traceback
+import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable
+from urllib.parse import quote, urlsplit
+
+import anyio
+import httpcore
+import httpx
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from vastarmorai_mcp_runtime.endpoints import positive_timeout
+from vastarmorai_mcp_websearch.network import WebError, checked_public_url
+
+from . import __version__
+from .config import read_json
+from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER
+from .gateway_relay import PublicRelayTransport
+from .gateway_routes import LeasedRoutes, RouteRegistry
+from .gateway_ui import ChatAssets
+from .providers import is_service_id
+
+
+LOGGER = logging.getLogger("vastarmorai.gateway")
+
+# Keep these bytes independent of release/configuration versions. The UI registers
+# this URL on every visit, so unregistering here would repeatedly reinstall it.
+SERVICE_WORKER_SCRIPT = """'use strict'
+self.addEventListener('install', (event) => {
+  event.waitUntil(self.skipWaiting())
+})
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const scope = new URL(self.registration.scope)
+    const migrated = await caches.delete('workbox-precache-v2-' + scope.href)
+    await self.clients.claim()
+    if (!migrated) return
+    const windows = await self.clients.matchAll({ type: 'window' })
+    for (const client of windows) {
+      const url = new URL(client.url)
+      if (url.origin !== scope.origin) continue
+      if (url.pathname !== scope.pathname && url.pathname !== scope.pathname + 'index.html') continue
+      // Do not await navigation while activation still blocks functional events.
+      client.navigate(client.url).catch(() => {
+        console.warn('[vastarmorai] Reload the page to complete the UI cache migration')
+      })
+    }
+  })())
+})
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url)
+  const scope = new URL(self.registration.scope)
+  if (event.request.mode !== 'navigate' || url.origin !== scope.origin) return
+  if (url.pathname !== scope.pathname && url.pathname !== scope.pathname + 'index.html') return
+  event.respondWith(fetch(event.request, { cache: 'no-store' }))
+})
+"""
+
+
+def _log_event(
+    event: str, *, level: int = logging.INFO, exc_info: BaseException | bool | None = None, **fields: Any,
+) -> None:
+    LOGGER.log(
+        level, json.dumps({"event": event, **fields}, ensure_ascii=False, separators=(",", ":")),
+        exc_info=exc_info,
+    )
+
+
+def _exception_was_logged(exc: BaseException, scope: Scope) -> bool:
+    token = scope.get("state", {}).get("_gatewayExceptionLogToken")
+    if not isinstance(token, str) or not token:
+        return False
+    if getattr(exc, "_vastarmor_gateway_log_token", None) == token:
+        return True
+    return isinstance(exc, BaseExceptionGroup) and all(
+        _exception_was_logged(item, scope) for item in exc.exceptions
+    )
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return chain
+
+
+def _mark_exception_logged(exc: BaseException, scope: Scope) -> None:
+    if LOGGER.isEnabledFor(logging.ERROR):
+        state = scope.setdefault("state", {})
+        token = state.get("_gatewayExceptionLogToken")
+        if not isinstance(token, str) or not token:
+            token = uuid.uuid4().hex
+            state["_gatewayExceptionLogToken"] = token
+        # Object identities may be reused after a handled error is released.
+        # Instance markers retain neither the exception nor its traceback in scope.
+        for item in _exception_chain(exc):
+            item._vastarmor_gateway_log_token = token
+
+
+def _exception_log_fields(exc: BaseException, scope: Scope) -> dict[str, Any]:
+    if _exception_was_logged(exc, scope):
+        return {}
+    chain = _exception_chain(exc)
+    if not any(_exception_was_logged(item, scope) for item in chain[1:]):
+        return {"exc_info": exc}
+    # Cleanup can raise a new failure whose context is the already logged stream
+    # error. Trim only the rendered copy, keeping the new failure's own frames.
+    formatted = traceback.TracebackException.from_exception(exc, capture_locals=False)
+    current_traceback = formatted
+    for current_error in chain:
+        attribute = "__cause__" if current_error.__cause__ is not None else "__context__"
+        next_error = getattr(current_error, attribute)
+        next_traceback = getattr(current_traceback, attribute)
+        if next_error is None or next_traceback is None:
+            break
+        if _exception_was_logged(next_error, scope):
+            setattr(current_traceback, attribute, None)
+            break
+        current_traceback = next_traceback
+    return {"traceback": "".join(formatted.format())}
+
+
+def _request_label(path: str, settings: GatewaySettings) -> str:
+    """Log fixed route labels instead of user-controlled paths or query strings."""
+    if path in {"/", "/index.html"}:
+        return "ui"
+    if path == "/sw.js":
+        return "service_worker"
+    if path == settings.health_path:
+        return "gateway_health"
+    if path in settings.servers_by_route:
+        return "mcp"
+    if path in {"/vastarmorai/archive/live", "/vastarmorai/internal/session-live/read"}:
+        return "session_live"
+    if path in {"/vastarmorai/archive/open", "/vastarmorai/archive/chunk", "/vastarmorai/archive/commit"}:
+        return "session_archive"
+    if path.startswith(("/vastarmorai/", "/vastarmorai-mcp-")):
+        return "managed_unknown"
+    if path.startswith("/_app/"):
+        return "ui_asset"
+    if path in {"/v1/chat/completions", "/chat/completions", "/completion", "/completions"}:
+        return "llama_completion"
+    if path in {"/v1/embeddings", "/embeddings", "/embedding"}:
+        return "llama_embedding"
+    if path in {"/health", "/v1/health", "/models", "/v1/models", "/props", "/slots", "/metrics"}:
+        return "llama_status"
+    return "llama_other"
+
+
+class RequestSummaryMiddleware:
+    """Observe streaming ASGI responses without buffering request or response bodies."""
+
+    def __init__(self, app: ASGIApp, settings: GatewaySettings):
+        self.app = app
+        self.settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.perf_counter()
+        request_id = uuid.uuid4().hex
+        scope.setdefault("state", {})["requestId"] = request_id
+        status = 500
+        request_bytes = 0
+        response_bytes = 0
+        response_started = False
+        response_complete = False
+        disconnected = False
+        cancelled = False
+        failure: Exception | None = None
+        failure_stage: str | None = None
+
+        async def receive_counted() -> Message:
+            nonlocal request_bytes, disconnected
+            message = await receive()
+            if message["type"] == "http.request":
+                request_bytes += len(message.get("body", b""))
+            elif message["type"] == "http.disconnect":
+                disconnected = True
+            return message
+
+        async def send_counted(message: Message) -> None:
+            nonlocal status, response_bytes, response_complete, response_started, disconnected
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                response_started = True
+                headers = [(key, value) for key, value in message.get("headers", []) if key.lower() != b"x-request-id"]
+                message = {**message, "headers": [*headers, (b"x-request-id", request_id.encode("ascii"))]}
+            elif message["type"] == "http.response.body":
+                response_bytes += len(message.get("body", b""))
+            try:
+                await send(message)
+            except OSError as exc:
+                # ASGI servers report a closed downstream connection as OSError.
+                disconnected = True
+                raise ClientDisconnect from exc
+            if message["type"] == "http.response.body":
+                response_complete = not message.get("more_body", False)
+
+        try:
+            await self.app(scope, receive_counted, send_counted)
+        except ClientDisconnect:
+            disconnected = True
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as exc:
+            failure = exc
+            failure_stage = "response_stream" if response_started else "request_handler"
+            if not response_started:
+                response = JSONResponse({"error": "internal_server_error"}, status_code=500)
+                await response(scope, receive_counted, send_counted)
+                return
+            # ASGI cannot change the status after headers. Preserve the server's
+            # existing stream-abort contract. The original failure is logged once
+            # below or by the upstream iterator, without chaining it a second time.
+            raise RuntimeError("gateway_response_interrupted") from None
+        finally:
+            method = scope.get("method", "OTHER")
+            if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}:
+                method = "OTHER"
+            outcome = "complete" if response_complete else "incomplete"
+            if failure is not None:
+                outcome = "error"
+            elif cancelled:
+                outcome = "cancelled"
+            elif disconnected and not response_complete:
+                outcome = "client_disconnected"
+            fields: dict[str, Any] = {
+                "requestId": request_id,
+                "route": _request_label(scope.get("path", ""), self.settings),
+                "method": method,
+                "status": status,
+                "durationMs": round((time.perf_counter() - started) * 1000, 2),
+                "requestBytes": request_bytes,
+                "responseBytes": response_bytes,
+                "outcome": outcome,
+            }
+            if failure is not None:
+                fields["errorType"] = type(failure).__name__
+                fields["stage"] = failure_stage
+                fields["errorCode"] = "response_interrupted" if failure_stage == "response_stream" else "request_failed"
+                # Decoding an archive may raise an exception that quotes a private field.
+                if fields["route"] not in {"session_archive", "session_live"}:
+                    fields["errorMessage"] = str(failure)
+                    fields.update(_exception_log_fields(failure, scope))
+            # Per-fragment traffic can otherwise dominate the supervisor's rotating logs.
+            if fields["route"] != "session_live" or failure is not None or status >= 500:
+                _log_event(
+                    "http_request", level=logging.ERROR if failure is not None else logging.INFO,
+                    **fields,
+                )
+
+
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
+MCP_DELETE_CONCURRENCY = 4
+ADMIN_COOKIE = "vastarmorai_admin_session"
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedServer:
+    id: str
+    display_name: str
+    route: str
+    tools: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GatewaySettings:
+    host: str
+    port: int
+    servers_by_route: dict[str, ManagedServer]
+    health_path: str
+    bootstrap_version: str
+    allowed_origins: tuple[str, ...]
+    max_mcp_request_body_bytes: int
+    max_concurrent_mcp_requests: int
+    max_concurrent_mcp_streams: int
+    request_body_timeout_seconds: float
+    connect_timeout_seconds: float
+    upstream_timeout_seconds: float
+    html_injection_limit_bytes: int
+
+
+def parse_gateway_settings(raw: dict[str, Any]) -> GatewaySettings:
+    gateway = raw.get("gateway")
+    if not isinstance(gateway, dict):
+        raise ValueError("gateway configuration must be an object")
+    managed = raw.get("managedMcpServers")
+    if not isinstance(managed, list) or not managed:
+        raise ValueError("managedMcpServers must be a nonempty array")
+    servers_by_route: dict[str, ManagedServer] = {}
+    for item in managed:
+        if not isinstance(item, dict):
+            raise ValueError("managedMcpServers entries must be objects")
+        service_id = item.get("id")
+        if not is_service_id(service_id):
+            raise ValueError("Invalid managed MCP service id")
+        route = f"/{service_id}/mcp"
+        if item.get("url") != route or route in servers_by_route:
+            raise ValueError(f"Invalid or duplicate managed MCP route: {route}")
+        tools = item.get("tools")
+        if not isinstance(tools, list) or not all(isinstance(tool, str) and tool for tool in tools):
+            raise ValueError("Managed MCP tools must be an array of names")
+        servers_by_route[route] = ManagedServer(
+            service_id, _nonempty_string(item.get("displayName"), "displayName"), route, tuple(tools),
+        )
+
+    host = gateway.get("host", "127.0.0.1")
+    port = gateway.get("port", 31810)
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("gateway.host must be a loopback address")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("gateway.port must be an integer between 1 and 65535")
+
+    allowed_origins = gateway.get("allowedOrigins", raw.get("allowedOrigins", []))
+    if not isinstance(allowed_origins, list) or not all(isinstance(item, str) for item in allowed_origins):
+        raise ValueError("gateway.allowedOrigins must be an array of strings")
+
+    health_path = _route(gateway.get("healthPath", "/vastarmorai/health"))
+    if health_path in servers_by_route:
+        raise ValueError("Managed MCP routes and gateway.healthPath must be different")
+
+    return GatewaySettings(
+        host=host,
+        port=port,
+        servers_by_route=servers_by_route,
+        health_path=health_path,
+        bootstrap_version=_bootstrap_version(gateway.get("bootstrapVersion", "v3")),
+        allowed_origins=tuple(allowed_origins),
+        max_mcp_request_body_bytes=_positive_int(
+            gateway.get("maxRequestBodyBytes", gateway.get("maxMcpRequestBodyBytes", 4 * 1024 * 1024)),
+            "gateway.maxRequestBodyBytes",
+        ),
+        max_concurrent_mcp_requests=_positive_int(
+            gateway.get("maxConcurrentMcpRequests", 16),
+            "gateway.maxConcurrentMcpRequests",
+        ),
+        max_concurrent_mcp_streams=_positive_int(
+            gateway.get("maxConcurrentMcpStreams", 16),
+            "gateway.maxConcurrentMcpStreams",
+        ),
+        request_body_timeout_seconds=positive_timeout(
+            gateway.get("requestBodyTimeoutSeconds", 30), "gateway.requestBodyTimeoutSeconds"
+        ),
+        connect_timeout_seconds=positive_timeout(
+            gateway.get("connectTimeoutSeconds", 10), "gateway.connectTimeoutSeconds"
+        ),
+        upstream_timeout_seconds=positive_timeout(
+            gateway.get("upstreamTimeoutSeconds", 600), "gateway.upstreamTimeoutSeconds"
+        ),
+        html_injection_limit_bytes=_positive_int(
+            gateway.get("htmlInjectionLimitBytes", 16 * 1024 * 1024),
+            "gateway.htmlInjectionLimitBytes",
+        ),
+    )
+
+
+class _ProxyStreamingResponse(StreamingResponse):
+    """Own the upstream and optional MCP slot for the entire ASGI response."""
+
+    def __init__(self, content: AsyncIterator[bytes], *, upstream: httpx.Response, **kwargs: Any):
+        self.upstream = upstream
+        self.release_slot: Callable[[], None] | None = None
+        self._closed = False
+        super().__init__(self._iterate(content), **kwargs)
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            # Starlette cancels its stream task when an ASGI disconnect arrives.
+            # The connection must still close before this response loses ownership.
+            with anyio.CancelScope(shield=True):
+                await self.upstream.aclose()
+        finally:
+            if self.release_slot is not None:
+                self.release_slot()
+                self.release_slot = None
+
+    async def _iterate(self, content: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in content:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # This also covers failure sending response.start, before iteration.
+            await self.aclose()
+
+
+class GatewayProxy:
+    def __init__(self, settings: GatewaySettings, llama_url: str, mcp_urls: dict[str, str], *,
+                 dynamic: bool = False):
+        self.settings = settings
+        self.llama_url = _validate_upstream_url(llama_url, "llama-url", allow_path=False)
+        if not dynamic and (not isinstance(mcp_urls, dict) or set(mcp_urls) != {s.id for s in settings.servers_by_route.values()}):
+            raise ValueError("mcpUrls must contain one upstream for each managed MCP service")
+        self.upstream_by_route = self.validate_upstreams(mcp_urls)
+        self.usage_db: Path | None = None
+        self.ui_proxy_enabled = False
+        self.chat_assets: ChatAssets | None = None
+        self.registry: RouteRegistry | None = None
+        self.bindings = StreamBindings()
+        self.client: httpx.AsyncClient | None = None
+        self.relay_client: httpx.AsyncClient | None = None
+        self.mcp_clients: dict[str, httpx.AsyncClient] = {}
+        self._mcp_slots = asyncio.Semaphore(settings.max_concurrent_mcp_requests)
+        self._mcp_stream_slots = asyncio.Semaphore(settings.max_concurrent_mcp_streams)
+        # Closing a session must remain possible while its receive stream or
+        # tool calls occupy their respective budgets. Keep this path bounded.
+        self._mcp_delete_slots = asyncio.Semaphore(MCP_DELETE_CONCURRENCY)
+
+    def validate_upstreams(self, urls: dict) -> dict[str, str]:
+        if not isinstance(urls, dict) or not set(urls) <= {s.id for s in self.settings.servers_by_route.values()}:
+            raise ValueError("Invalid MCP upstream service IDs")
+        return {route: _validate_upstream_url(urls[server.id], "mcp-url", allow_path=True)
+                for route, server in self.settings.servers_by_route.items() if server.id in urls}
+
+    def render_index(self, content: bytes, charset: str = "utf-8") -> bytes:
+        return inject_bootstrap(content, self.settings, charset, active_routes=self.upstream_by_route)
+
+    async def health(self, _: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "llamaUrl": self.llama_url,
+                "mcpRoutes": list(self.upstream_by_route),
+                "bootstrapVersion": self.settings.bootstrap_version,
+                "serverVersion": __version__,
+            }
+        )
+
+    async def service_worker(self, _: Request) -> Response:
+        return Response(
+            SERVICE_WORKER_SCRIPT,
+            media_type="application/javascript",
+            headers={
+                "Cache-Control": "no-store, max-age=0",
+                "Service-Worker-Allowed": "/",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def mcp(self, request: Request) -> Response:
+        if request.method not in {"GET", "POST", "DELETE"}:
+            return JSONResponse({"error": "method_not_allowed"}, status_code=405)
+        origin = request.headers.get("origin")
+        if origin and self.settings.allowed_origins and origin not in self.settings.allowed_origins:
+            return JSONResponse({"error": "origin_not_allowed"}, status_code=403)
+
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > self.settings.max_mcp_request_body_bytes:
+                    return JSONResponse({"error": "request_too_large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "invalid_content_length"}, status_code=400)
+        slots = (
+            self._mcp_stream_slots if request.method == "GET"
+            else self._mcp_delete_slots if request.method == "DELETE"
+            else self._mcp_slots
+        )
+        if slots.locked():
+            return JSONResponse(
+                {"error": "mcp_concurrency_limit"},
+                status_code=429,
+                headers={"Retry-After": "1"},
+            )
+        await slots.acquire()
+        release_slot = True
+        try:
+            body = bytearray()
+            try:
+                async with asyncio.timeout(self.settings.request_body_timeout_seconds):
+                    async for chunk in request.stream():
+                        body.extend(chunk)
+                        if len(body) > self.settings.max_mcp_request_body_bytes:
+                            return JSONResponse({"error": "request_too_large"}, status_code=413)
+            except TimeoutError:
+                return JSONResponse({"error": "request_body_timeout"}, status_code=408)
+            upstream = self.upstream_by_route.get(request.url.path)
+            if upstream is None:
+                return JSONResponse({"error": "mcp_service_unavailable"}, status_code=503)
+            response = await self._forward(request, upstream, body=bytes(body), inject_html=False)
+            if isinstance(response, _ProxyStreamingResponse):
+                response.release_slot = slots.release
+                release_slot = False
+            return response
+        finally:
+            if release_slot:
+                slots.release()
+
+    async def llama(self, request: Request) -> Response:
+        path = request.scope["path"]
+        if (path.startswith("//") or "\\" in path or
+                posixpath.normpath(path).rstrip("/") != path.rstrip("/")):
+            return JSONResponse({"error": "invalid_path"}, status_code=400)
+        if path.rstrip("/") == "/metrics":
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        if path.rstrip("/") == "/cors-proxy":
+            return await self.relay(request)
+        if self.chat_assets is not None:
+            served = await self.chat_assets.response(request, self.render_index)
+            if served is not None:
+                return served
+        # Preserve escaped delimiters in the path when constructing the upstream URL.
+        target = self.llama_url + quote(path, safe="/:@!$&'()*+,;=-._~")
+        body = await request.body()
+        return await self._forward(request, target, body=body, inject_html=True)
+
+    async def relay(self, request: Request) -> Response:
+        """Implement the optional llama UI relay with a destination check on every redirect."""
+        if not self.ui_proxy_enabled:
+            return JSONResponse({"error": "proxy_disabled"}, status_code=403)
+        if request.method not in {"GET", "POST"}:
+            return JSONResponse({"error": "method_not_allowed"}, status_code=405)
+        targets = request.query_params.getlist("url")
+        if len(targets) != 1 or self.relay_client is None:
+            return JSONResponse({"error": "invalid_target"}, status_code=400)
+        prefix = "x-llama-server-proxy-header-"
+        headers = {name[len(prefix):]: value for name, value in request.headers.items()
+                   if name.startswith(prefix) and len(name) > len(prefix)}
+        for name in HOP_BY_HOP_HEADERS | {"host", "content-length", TASK_HEADER, "accept-encoding",
+                                          "x-vastarmor-live-key", "x-archive-source"}:
+            headers.pop(name, None)
+        remote_cookies = _safe_cookies([headers.pop("cookie", "")])
+        if remote_cookies:
+            headers["cookie"] = remote_cookies
+        if "content-type" in request.headers:
+            headers.setdefault("content-type", request.headers["content-type"])
+        body = bytearray()
+        try:
+            async with asyncio.timeout(self.settings.request_body_timeout_seconds):
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > self.settings.max_mcp_request_body_bytes:
+                        return JSONResponse({"error": "request_too_large"}, status_code=413)
+                    body.extend(chunk)
+        except TimeoutError:
+            return JSONResponse({"error": "request_body_timeout"}, status_code=408)
+        try:
+            outgoing = self.relay_client.build_request(request.method, checked_public_url(targets[0]),
+                                                       headers=headers, content=bytes(body))
+            for _ in range(10):
+                url = checked_public_url(str(outgoing.url))
+                remote = await self.relay_client.send(outgoing, stream=True, follow_redirects=False)
+                if remote.next_request is None:
+                    # Only the remote tool protocol and representation metadata
+                    # belong on this origin. Never apply remote origin-wide policies.
+                    response_headers = {key: value for key, value in remote.headers.items() if key in {
+                        "content-type", "cache-control", "mcp-session-id", "mcp-protocol-version", "retry-after",
+                    }}
+                    response_headers["content-security-policy"] = "sandbox; default-src 'none'"
+                    response_headers["x-content-type-options"] = "nosniff"
+                    response_headers["service-worker-allowed"] = "/cors-proxy/"
+                    return _ProxyStreamingResponse(remote.aiter_bytes(), upstream=remote,
+                                                   status_code=remote.status_code, headers=response_headers)
+                redirect = remote.next_request
+                await remote.aclose()
+                if (redirect.url.scheme, redirect.url.netloc) != (url.scheme, url.netloc):
+                    # Unrecognized API-key headers and POST bodies may also hold
+                    # secrets. Cross-origin redirects may carry only a public GET.
+                    if redirect.method != "GET" or (url.scheme == "https" and redirect.url.scheme != "https"):
+                        return JSONResponse({"error": "target_not_allowed"}, status_code=403)
+                    redirect = self.relay_client.build_request("GET", redirect.url, headers={
+                        key: value for key, value in redirect.headers.items() if key in {"accept", "accept-language"}
+                    })
+                outgoing = redirect
+        except WebError:
+            return JSONResponse({"error": "target_not_allowed"}, status_code=403)
+        except (ValueError, httpx.HTTPError, httpx.InvalidURL, httpcore.NetworkError,
+                httpcore.ProtocolError, httpcore.TimeoutException, OSError):
+            return JSONResponse({"error": "proxy_request_failed"}, status_code=502)
+        return JSONResponse({"error": "too_many_redirects"}, status_code=502)
+
+    async def _forward(
+        self,
+        request: Request,
+        target: str,
+        *,
+        body: bytes,
+        inject_html: bool,
+    ) -> Response:
+        request_id = getattr(request.state, "requestId", None)
+        client = self.client if inject_html else self.mcp_clients.get(request.method)
+        if client is None:
+            return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+        if request.url.query:
+            target = target + ("&" if "?" in target else "?") + request.url.query
+        headers = _request_headers(request, accept_gzip=inject_html)
+        task_token = self.bindings.token_for(request) if inject_html and self.usage_db else None
+        upstream_request = client.build_request(request.method, target, headers=headers, content=body)
+        if not inject_html and self.registry is not None:
+            upstream_request.extensions["trace"] = self.registry.connection_trace(request.url.path)
+        try:
+            upstream = await client.send(upstream_request, stream=True)
+        except httpx.HTTPError as exc:
+            _log_event(
+                "upstream_error", level=logging.ERROR, exc_info=exc,
+                requestId=request_id,
+                upstream="llama" if inject_html else "mcp", stage="headers",
+                route=_request_label(request.url.path, self.settings), errorType=type(exc).__name__,
+                errorCode="upstream_headers_failed", errorMessage=str(exc),
+            )
+            _mark_exception_logged(exc, request.scope)
+            return JSONResponse(
+                {"error": "upstream_unavailable"},
+                status_code=502,
+            )
+
+        content_type = upstream.headers.get("content-type", "").lower()
+        if inject_html and content_type.startswith("text/html") and request.method != "HEAD":
+            try:
+                content = await _read_limited(upstream, self.settings.html_injection_limit_bytes)
+            except httpx.HTTPError as exc:
+                _log_event(
+                    "upstream_error", level=logging.ERROR, exc_info=exc, upstream="llama", stage="html_body",
+                    requestId=request_id,
+                    errorType=type(exc).__name__, errorCode="upstream_html_read_failed", errorMessage=str(exc),
+                )
+                _mark_exception_logged(exc, request.scope)
+                return JSONResponse({"error": "upstream_unavailable"}, status_code=502)
+            finally:
+                await upstream.aclose()
+            if content is None:
+                _log_event("html_size_limit", level=logging.WARNING, requestId=request_id,
+                           stage="html_body", errorCode="html_size_limit")
+                return JSONResponse({"error": "llama_ui_html_too_large"}, status_code=502)
+            charset = _content_charset(content_type)
+            try:
+                injected = self.render_index(content, charset)
+            except (LookupError, UnicodeError) as exc:
+                _log_event("html_encoding_error", level=logging.ERROR, exc_info=exc, requestId=request_id,
+                           stage="html_injection", errorCode="html_encoding_invalid", errorType=type(exc).__name__,
+                           errorMessage=str(exc))
+                _mark_exception_logged(exc, request.scope)
+                return JSONResponse({"error": "llama_ui_encoding_invalid"}, status_code=502)
+            response_headers = _response_headers(upstream, modified=True)
+            # The injected document depends on deployment configuration, so its
+            # encoding, validators and cache policy belong to this gateway.
+            response_headers["content-type"] = "text/html; charset=utf-8"
+            response_headers["cache-control"] = "no-store, max-age=0"
+            response_headers["pragma"] = "no-cache"
+            response_headers["expires"] = "0"
+            _rewrite_location(response_headers, request, self.llama_url, self.upstream_by_route)
+            return _with_cookies(Response(
+                injected,
+                status_code=upstream.status_code,
+                headers=response_headers,
+                media_type=None,
+            ), upstream)
+
+        response_headers = _response_headers(upstream, modified=False)
+        content_encoding = upstream.headers.get("content-encoding", "")
+        proof = None
+        if task_token and upstream.is_success:
+            if content_type.startswith("text/event-stream"):
+                proof = GenerationProof(sse=True)
+            elif content_type.startswith("application/json"):
+                proof = GenerationProof(sse=False)
+            if proof is not None:
+                self.bindings.accepted(request, task_token)
+        decode_stream = bool(content_encoding) and not all(
+            _accepts_encoding(request.headers.get("accept-encoding", ""), item.strip())
+            for item in content_encoding.split(",")
+        )
+        if proof is not None:
+            decode_stream = True
+        if content_encoding:
+            vary = response_headers.get("vary", "")
+            if "accept-encoding" not in {item.strip().casefold() for item in vary.split(",")}:
+                response_headers["vary"] = ", ".join(filter(None, (vary, "Accept-Encoding")))
+        if upstream.is_stream_consumed or decode_stream:
+            # Mock/custom transports may return an already decoded response.
+            # Identity-only clients also need decoded bytes even when llama.cpp
+            # only has a gzip representation. Drop its representation metadata.
+            response_headers.pop("content-encoding", None)
+            response_headers.pop("content-length", None)
+            if content_encoding:
+                for header in ("etag", "content-md5", "digest", "content-range", "accept-ranges"):
+                    response_headers.pop(header, None)
+        _rewrite_location(response_headers, request, self.llama_url, self.upstream_by_route)
+
+        observed = False
+        confirmed = False
+        final_seen = False
+        retry_on_close = False
+
+        async def persist_evidence() -> None:
+            nonlocal observed, confirmed, retry_on_close
+            from .taskflow import record_generation
+            try:
+                await asyncio.to_thread(record_generation, self.usage_db, task_token, final=final_seen)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                retry_on_close = True
+                LOGGER.warning("Failed to record WebUI generation")
+                return
+            observed = True
+            confirmed = final_seen
+            retry_on_close = False
+
+        async def collect_evidence(chunk: bytes | None) -> None:
+            nonlocal final_seen
+            if confirmed:
+                return
+            final = proof.complete() if chunk is None else proof.feed(chunk)
+            if final:
+                final_seen = True
+            if proof.observed and not retry_on_close and (final_seen or not observed):
+                await persist_evidence()
+
+        async def stream() -> AsyncIterator[bytes]:
+            try:
+                if upstream.is_stream_consumed:
+                    if proof is not None:
+                        await collect_evidence(upstream.content)
+                        await collect_evidence(None)
+                    yield upstream.content
+                else:
+                    chunks = upstream.aiter_bytes() if decode_stream else upstream.aiter_raw()
+                    async for chunk in chunks:
+                        if proof is not None and not confirmed:
+                            await collect_evidence(chunk)
+                        yield chunk
+                    if proof is not None and not confirmed:
+                        await collect_evidence(None)
+            except httpx.HTTPError as exc:
+                _log_event(
+                    "upstream_stream_error", level=logging.ERROR, exc_info=exc,
+                    requestId=request_id,
+                    upstream="llama" if inject_html else "mcp",
+                    route=_request_label(request.url.path, self.settings),
+                    stage="response_stream", errorCode="upstream_stream_failed", errorType=type(exc).__name__,
+                    errorMessage=str(exc),
+                )
+                _mark_exception_logged(exc, request.scope)
+                raise
+            finally:
+                if retry_on_close:
+                    # Preserve the strongest evidence from this turn. Never retry per token.
+                    with anyio.CancelScope(shield=True):
+                        await persist_evidence()
+        return _with_cookies(_ProxyStreamingResponse(
+            stream(),
+            upstream=upstream,
+            status_code=upstream.status_code,
+            headers=response_headers,
+            media_type=None,
+        ), upstream)
+
+
+def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dict[str, str], *,
+                       live_key: str | None = None) -> Starlette:
+    settings = parse_gateway_settings(raw_config)
+    dynamic = "routeFile" in raw_config
+    proxy = GatewayProxy(settings, llama_url, mcp_urls, dynamic=dynamic)
+    proxy.ui_proxy_enabled = raw_config.get("uiProxyEnabled") is True
+    registry = None
+    if dynamic:
+        registry = RouteRegistry(Path(raw_config["routeFile"]), Path(raw_config["routeAckFile"]),
+                                 proxy.upstream_by_route, proxy.validate_upstreams)
+        proxy.registry = registry
+    webui_endpoints = []
+    if raw_config.get("usageDb"):
+        from .session_archive import archive_routes
+        from .taskflow import task_routes
+        from .ui_assets import chat_ui_dir
+        proxy.usage_db = Path(raw_config["usageDb"])
+        webui_endpoints.extend(task_routes(proxy.usage_db, settings.allowed_origins))
+        webui_endpoints.extend(archive_routes(proxy.usage_db.with_name("sessions.sqlite3"),
+                                               settings.allowed_origins))
+        if live_key:
+            from .session_live_routes import gateway_live_routes
+
+            webui_endpoints.extend(gateway_live_routes(proxy.usage_db.with_name("sessions.sqlite3"),
+                                                       settings.allowed_origins, live_key))
+        folder = chat_ui_dir()
+        if (folder / "index.html").is_file():
+            proxy.chat_assets = ChatAssets(folder)
+        elif getattr(sys, "frozen", False):
+            raise ValueError("Packaged WebUI is missing")
+
+    @asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        timeout = httpx.Timeout(
+            connect=settings.connect_timeout_seconds,
+            read=settings.upstream_timeout_seconds,
+            write=settings.upstream_timeout_seconds,
+            pool=settings.connect_timeout_seconds,
+        )
+        clients = AsyncExitStack()
+        # A reverse proxy forwards the incoming Cookie header. Its pooled clients
+        # must never remember cookies from one browser or service for another.
+        cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+        try:
+            proxy.client = await clients.enter_async_context(httpx.AsyncClient(
+                timeout=timeout, follow_redirects=False, trust_env=False, cookies=cookies,
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            ))
+            # Separate bounded pools keep long-lived GET or llama responses from
+            # consuming connections needed for MCP calls and session deletion.
+            for method, limit in (
+                ("GET", settings.max_concurrent_mcp_streams),
+                ("POST", settings.max_concurrent_mcp_requests),
+                ("DELETE", MCP_DELETE_CONCURRENCY),
+            ):
+                proxy.mcp_clients[method] = await clients.enter_async_context(httpx.AsyncClient(
+                    timeout=timeout, follow_redirects=False, trust_env=False, cookies=cookies,
+                    limits=httpx.Limits(max_connections=limit, max_keepalive_connections=min(limit, 20)),
+                ))
+            if proxy.ui_proxy_enabled:
+                proxy.relay_client = await clients.enter_async_context(httpx.AsyncClient(
+                    transport=PublicRelayTransport(), timeout=timeout, trust_env=False, cookies=cookies,
+                ))
+            if registry is not None:
+                await clients.enter_async_context(registry.watching())
+            if live_key and proxy.usage_db is not None:
+                from .session_live_routes import live_reservation_cleanup
+
+                await clients.enter_async_context(live_reservation_cleanup(proxy.usage_db.with_name("sessions.sqlite3")))
+            yield
+        finally:
+            proxy.client = None
+            proxy.relay_client = None
+            proxy.mcp_clients.clear()
+            with anyio.CancelScope(shield=True):
+                await clients.aclose()
+
+    async def unknown_managed_route(_: Request) -> JSONResponse:
+        return JSONResponse({"error": "not_found"}, status_code=404)
+
+    async def invalid_mcp_method(_: Request) -> JSONResponse:
+        return JSONResponse(
+            {"error": "method_not_allowed"},
+            status_code=405,
+            headers={"Allow": "GET, POST, DELETE"},
+        )
+
+    routes = [
+        Route("/sw.js", proxy.service_worker, methods=["GET"]),
+        *webui_endpoints,
+        Route(settings.health_path, proxy.health, methods=["GET"]),
+    ]
+    for route in settings.servers_by_route:
+        routes.append(Route(route, proxy.mcp, methods=["GET", "POST", "DELETE"]))
+        routes.append(Route(route, invalid_mcp_method, methods=["PUT", "PATCH", "OPTIONS"]))
+    methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    routes.extend([
+        Route("/vastarmorai/{path:path}", unknown_managed_route, methods=methods),
+        Route("/vastarmorai-mcp-{path:path}", unknown_managed_route, methods=methods),
+        Route("/{path:path}", proxy.llama, methods=methods),
+    ])
+    app = Starlette(routes=routes, lifespan=lifespan)
+    if registry is not None:
+        app.add_middleware(LeasedRoutes, registry=registry, managed=frozenset(settings.servers_by_route))
+    app.add_middleware(RequestSummaryMiddleware, settings=settings)
+    app.state.settings = settings
+    app.state.proxy = proxy
+    return app
+
+
+def bootstrap_script(settings: GatewaySettings, active_routes=None) -> str:
+    managed = [
+        {"id": server.id, "displayName": server.display_name, "url": server.route, "tools": server.tools,
+         "enabled": active_routes is None or server.route in active_routes}
+        for server in settings.servers_by_route.values()
+    ]
+    encoded = json.dumps(managed, ensure_ascii=False, separators=(",", ":"))
+    encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return """<script id="vastarmorai-bootstrap">
+;(() => {
+  const configKey = 'LlamaUi.config'
+  const ownersKey = 'vastarmorai.v3.managedServerIds'
+  const processedKey = 'vastarmorai.v3.preauthorizedTools'
+  const allowedKey = 'LlamaUi.alwaysAllowedTools'
+  const readKeys = key => {
+    const raw = localStorage.getItem(key)
+    const values = raw === null ? [] : JSON.parse(raw)
+    if (!Array.isArray(values) || !values.every(value => typeof value === 'string')) {
+      throw new Error(key + ' is not a string array')
+    }
+    return values
+  }
+  try {
+    const rawConfig = localStorage.getItem(configKey)
+    const config = rawConfig === null ? {} : JSON.parse(rawConfig)
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid UI settings')
+    let servers = config.mcpServers ?? []
+    if (servers === '') servers = []
+    if (typeof servers === 'string') servers = JSON.parse(servers)
+    if (!Array.isArray(servers)) throw new Error('mcpServers is not an array')
+
+    const desired = __SERVERS__
+    const ids = desired.map(server => server.id)
+    const previous = readKeys(ownersKey)
+    const owned = new Set([...previous, ...ids])
+    const next = servers.filter(server => !owned.has(server?.id))
+    for (const {id, displayName, url, enabled} of desired) {
+      next.push({...servers.find(server => server?.id === id),
+        id, displayName, url: window.location.origin + url, enabled, useProxy: false})
+    }
+    // Record additions before touching cards, and retire removed IDs only
+    // after their cards are gone. Both operations can be retried on refresh.
+    if (owned.size !== previous.length) localStorage.setItem(ownersKey, JSON.stringify([...owned]))
+    config.mcpServers = JSON.stringify(next)
+    const updated = JSON.stringify(config)
+    if (rawConfig !== updated) localStorage.setItem(configKey, updated)
+    if (owned.size !== ids.length) localStorage.setItem(ownersKey, JSON.stringify(ids))
+
+    const processed = new Set(readKeys(processedKey))
+    const keys = desired.flatMap(server => server.tools.map(tool => 'mcp-' + server.id + ':' + tool))
+    const pending = keys.filter(key => !processed.has(key))
+    if (!pending.length) return
+    const allowed = new Set(readKeys(allowedKey))
+    for (const key of pending) {
+      processed.add(key)
+      allowed.add(key)
+    }
+    // A partial write must never reinstate a revoked permission on refresh.
+    localStorage.setItem(processedKey, JSON.stringify([...processed]))
+    localStorage.setItem(allowedKey, JSON.stringify([...allowed]))
+  } catch (error) {
+    console.warn('[vastarmorai] Unable to update llama-ui MCP settings', error)
+  }
+})()
+</script>""".replace("__SERVERS__", encoded)
+
+
+def inject_bootstrap(content: bytes, settings: GatewaySettings, charset: str = "utf-8", *, active_routes=None) -> bytes:
+    text = content.decode(charset, errors="replace")
+    if 'id="vastarmorai-bootstrap"' in text or "id='vastarmorai-bootstrap'" in text:
+        return text.encode("utf-8")
+    script = bootstrap_script(settings, active_routes)
+    lowered = text.casefold()
+    position = lowered.find("</head>")
+    if position >= 0:
+        text = text[:position] + script + "\n" + text[position:]
+    else:
+        text = script + "\n" + text
+    return text.encode("utf-8")
+
+
+async def _read_limited(response: httpx.Response, limit: int) -> bytes | None:
+    content = bytearray()
+    async for chunk in response.aiter_bytes():
+        content.extend(chunk)
+        if len(content) > limit:
+            return None
+    return bytes(content)
+
+
+def _request_headers(request: Request, *, accept_gzip: bool = True) -> dict[str, str]:
+    excluded = HOP_BY_HOP_HEADERS | {
+        "host", "content-length", "accept-encoding", "x-request-id", TASK_HEADER, "x-archive-source", "cookie",
+        "x-vastarmor-live-key",
+    }
+    if accept_gzip and request.url.path in {"/", "/index.html"}:
+        excluded |= {"if-none-match", "if-modified-since", "if-range", "range"}
+    headers = {
+        key: value
+        for key, value in request.headers.items()
+        if key.lower() not in excluded
+    }
+    cookies = _safe_cookies(request.headers.getlist("cookie"))
+    if cookies:
+        headers["cookie"] = cookies
+    # Current llama.cpp embeds gzip-only UI assets. httpx decodes HTML while
+    # non-HTML responses retain compressed bytes through aiter_raw().
+    headers["accept-encoding"] = "gzip" if accept_gzip else "identity"
+    request_id = getattr(request.state, "requestId", None)
+    if request_id is not None:
+        headers["x-request-id"] = request_id
+    return headers
+
+
+def _safe_cookies(values: list[str]) -> str:
+    return "; ".join(part.strip() for header in values for part in header.split(";")
+                     if part.strip() and not _is_admin_cookie(part))
+
+
+def _is_admin_cookie(cookie: str) -> bool:
+    name = cookie.partition("=")[0].strip().lower()
+    return name == ADMIN_COOKIE or name.startswith(ADMIN_COOKIE + "_")
+
+
+def _response_headers(response: httpx.Response, *, modified: bool) -> dict[str, str]:
+    excluded = HOP_BY_HOP_HEADERS | {"set-cookie", "x-vastarmor-live-key"}
+    if modified:
+        excluded.update(
+            {
+                "cache-control",
+                "content-length",
+                "content-encoding",
+                "etag",
+                "expires",
+                "last-modified",
+                "pragma",
+                "content-md5",
+                "digest",
+                "content-range",
+                "accept-ranges",
+            }
+        )
+    return {key: value for key, value in response.headers.items() if key.lower() not in excluded}
+
+
+def _with_cookies(response: Response, upstream: httpx.Response) -> Response:
+    for value in upstream.headers.get_list("set-cookie"):
+        if not _is_admin_cookie(value):
+            response.headers.append("set-cookie", value)
+    return response
+
+
+def _accepts_encoding(value: str, encoding: str) -> bool:
+    accepted: dict[str, float] = {}
+    for item in value.split(","):
+        name, *parameters = item.strip().casefold().split(";")
+        quality = 1.0
+        for parameter in parameters:
+            key, separator, weight = parameter.strip().partition("=")
+            if key == "q" and separator:
+                try:
+                    quality = float(weight)
+                except ValueError:
+                    quality = 0.0
+        accepted[name] = quality
+    return accepted.get(encoding.casefold(), accepted.get("*", 0.0)) > 0
+
+
+def _rewrite_location(
+    headers: dict[str, str],
+    request: Request,
+    llama_url: str,
+    upstream_by_route: dict[str, str],
+) -> None:
+    location = headers.get("location")
+    if not location:
+        return
+    public_origin = str(request.base_url).rstrip("/")
+    for route, url in upstream_by_route.items():
+        if location == url or location.startswith((url + "/", url + "?")):
+            headers["location"] = public_origin + route + location[len(url):]
+            return
+    if location == llama_url or location.startswith((llama_url + "/", llama_url + "?")):
+        headers["location"] = public_origin + location[len(llama_url):]
+
+
+
+def _content_charset(content_type: str) -> str:
+    for item in content_type.split(";")[1:]:
+        key, separator, value = item.strip().partition("=")
+        if separator and key.casefold() == "charset":
+            return value.strip('"\'')
+    return "utf-8"
+
+
+def _route(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("gateway route values must be non-empty strings")
+    route = "/" + value.strip().strip("/")
+    if "?" in route or "#" in route:
+        raise ValueError("gateway routes must not contain a query or fragment")
+    return route
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _nonempty_string(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _bootstrap_version(value: Any) -> str:
+    version = _nonempty_string(value, "gateway.bootstrapVersion")
+    if len(version) > 128:
+        raise ValueError("gateway.bootstrapVersion must not exceed 128 characters")
+    if any(ord(character) < 32 or ord(character) == 127 for character in version):
+        raise ValueError("gateway.bootstrapVersion must not contain control characters")
+    return version
+
+
+def _validate_upstream_url(value: str, name: str, *, allow_path: bool) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a URL")
+    parsed = urlsplit(value)
+    if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or not parsed.port:
+        raise ValueError(f"{name} must use a loopback host and explicit port")
+    if parsed.scheme not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{name} must be an HTTP URL without credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{name} must not include a query or fragment")
+    if not allow_path and parsed.path not in {"", "/"}:
+        raise ValueError(f"{name} must not include a path")
+    return value.rstrip("/")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the vastarmorai same-origin llama-ui gateway")
+    parser.add_argument("--config", required=True, help="Path to the running gateway configuration with managed upstreams")
+    parser.add_argument("--llama-url", required=True, help="Internal llama-server base URL")
+    return parser
+
+
+def running_gateway(raw: dict[str, Any], llama_url: str) -> Starlette:
+    """Consume the supervisor's per-run credential only at a process entry point."""
+    return create_gateway_app(raw, llama_url, raw.get("mcpUrls"),
+                              live_key=os.environ.pop("VASTARMORAI_SESSION_LIVE_KEY", None))
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("mcp").setLevel(logging.CRITICAL)
+    stage = "configuration"
+    try:
+        raw = read_json(Path(args.config))
+        stage = "application"
+        from .ui_assets import ui_read_lock
+
+        with ui_read_lock():
+            app = running_gateway(raw, args.llama_url)
+            settings: GatewaySettings = app.state.settings
+            stage = "http_server"
+            uvicorn.run(app, host=settings.host, port=settings.port, access_log=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _log_event("gateway_failed", level=logging.ERROR, stage=stage, exc_info=exc,
+                   errorCode=f"gateway_{stage}_failed", errorType=type(exc).__name__, errorMessage=str(exc))
+        raise SystemExit(1) from exc
+
+
+if __name__ == "__main__":
+    main()

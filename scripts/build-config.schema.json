@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vastarmorai 开发环境引导配置",
+  "description": "作用：配置项目开发环境。候选值：包含 configurationVersion、python 和 dependencyGroups 的对象，可另填 $schema。影响：Windows 和 Linux 引导脚本据此在项目根目录准备 .venv。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "configurationVersion",
+    "python",
+    "dependencyGroups"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "enum": ["./build-config.schema.json", "./buildConfig.schema.json", "./buildconfig.schema.json"],
+      "description": "作用：指定编辑器使用的 Schema。候选值：省略、./build-config.schema.json、./buildConfig.schema.json 或 ./buildconfig.schema.json。影响：新配置使用 ./build-config.schema.json，可在同目录定位校验文件。后两种拼写仅兼容旧配置输入，编辑器可能无法定位文件。省略时仍执行脚本校验。"
+    },
+    "configurationVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "作用：选择开发环境引导配置的格式。候选值：JSON 整数字面量 1。影响：1 启用本 Schema 的字段和路径规则。1.0、1e0 及其他值会使引导脚本停止。"
+    },
+    "python": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "installDirectory"
+      ],
+      "description": "作用：选择创建 .venv 所用的解释器。候选值：同时包含 version 和 installDirectory 的对象。影响：version 指定 CPython 版本，installDirectory 指定解释器的安装位置。",
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^3\\.14\\.(0|[1-9][0-9]*)(?![\\s\\S])",
+          "default": "3.14.6",
+          "description": "作用：固定 x86_64 CPython 的补丁版本。候选值：固定版本的 uv 能下载的 3.14.x 稳定版，例如 3.14.6，补丁号不带前导零。影响：引导脚本安装指定版本。已有 .venv 使用其他版本时，须显式重建。"
+        },
+        "installDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "default": "./.build-tools/python",
+          "allOf": [
+            {
+              "not": {
+                "pattern": "[^/][. ](?:/|$)|(?:^|/) (?:/|$)|\\u007f"
+              }
+            },
+            {
+              "not": {
+                "pattern": "(?:^|/)(?:[cC][oO][nN](?:(?:[iI][nN]|[oO][uU][tT])\\$)?|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|(?:[cC][oO][mM]|[lL][pP][tT])[1-9¹²³]) *(?:\\.|/|$)"
+              }
+            }
+          ],
+          "pattern": "^(?:\\./)?\\.build-tools/(?!(?:[uU][vV]|[jJ][qQ]|[tT][mM][pP]|[lL][oO][cC][kK][sS]|[uU][iI]|[cC][hH][aA][tT]-[uU][iI]|[sS][eE][tT][uU][pP]\\.[lL][oO][cC][kK])(?:/|$))(?!(?:\\.|\\.\\.)(?:/|$))[^\\\\<>:\"|?*\\u0000-\\u001f/]+(?:/(?!(?:\\.|\\.\\.)(?:/|$))[^\\\\<>:\"|?*\\u0000-\\u001f/]+)*$",
+          "description": "作用：指定托管 Python 的安装位置。候选值：项目内 .build-tools 下的子目录，例如 ./.build-tools/python。前导 ./ 可省略，使用 / 分隔，须避开链接、空段、点段、Windows 非法名称（含 CONIN$、CONOUT$、COM¹ 和 NUL .txt 等设备名）以及 uv、jq、tmp、locks、ui、chat-ui、setup.lock 保留子树。影响：解释器安装到指定子目录，.venv 仍建在项目根目录。若已有 .venv 使用旧目录中的解释器，普通同步会停止，需用 --Setup --RecreateVenv 重建。"
+        }
+      }
+    },
+    "dependencyGroups": {
+      "type": "array",
+      "uniqueItems": true,
+      "default": [
+        "dev",
+        "build"
+      ],
+      "description": "作用：选择随运行依赖一起安装的开发依赖组。候选值：空数组、仅 dev、仅 build 或两者都选，组名不能重复。影响：空数组只安装运行依赖。dev 增加测试工具，build 增加打包工具，两者都选则可测试和打包。排列顺序不影响安装结果。",
+      "items": {
+        "type": "string",
+        "enum": [
+          "dev",
+          "build"
+        ],
+        "description": "作用：选择一个额外依赖组。候选值：dev 或 build。影响：dev 安装 pytest 等测试工具，build 安装 PyInstaller 等打包工具，具体版本由 uv.lock 固定。"
+      }
+    }
+  }
+}

@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Reading an updating session</title></head>
+<body>
+  <img src="./layout-complete" alt="" hidden>
+  <main id="host"></main><output id="result">pending</output>
+  <script type="module">
+    import { mount, unmount } from 'svelte';
+    import { fromStore, writable } from 'svelte/store';
+    import SessionTranscript from '../src/SessionTranscript.svelte';
+    import '../src/app.css';
+    import '../src/session-data.css';
+
+    const host = document.querySelector('#host');
+    const expect = (condition, message) => { if (!condition) throw Error(message); };
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    async function until(condition, message) {
+      const limit = performance.now() + 4000;
+      while (!condition()) {
+        if (performance.now() > limit) throw Error(message);
+        await frame();
+      }
+    }
+    const node = (id, parent, role) => ({
+      id, parent, role, timestamp: 1, type: 'text', preview: id, labelTruncated: false,
+    });
+    const prompt = node('question', null, 'user');
+    const older = node('older', 'question', 'assistant');
+    const newer = node('newer', 'question', 'assistant');
+    const reasoning = 'Opening line\n' + 'Line of earlier reasoning\n'.repeat(150);
+    const bodies = new Map([
+      [prompt.id, {...prompt, content: 'Read these notes.'}],
+      [older.id, {...older, content: 'First answer', reasoningContent: reasoning}],
+      [newer.id, {...newer, content: 'Alternative answer'}],
+    ]);
+    const initial = {id: 'live', currNode: older.id, revision: 1, syncState: 'committed',
+      nodes: [prompt, older], nextCursor: null};
+    const details = writable(initial), snapshot = fromStore(details);
+    const seeds = writable(null), seed = fromStore(seeds);
+    const live = writable({nodes: [], bodies: new Map(), current: null}), preview = fromStore(live);
+    const treeItem = id => host.querySelector('[data-node-id="' + id + '"]');
+    const article = id => host.querySelector('[data-message-id="' + id + '"]');
+    const chosen = () => host.querySelector('[role=treeitem][aria-selected=true]')?.dataset.nodeId;
+    function mountReader(beforeRead = async () => {}) {
+      return mount(SessionTranscript, {target: host, props: {
+        get detail() { return snapshot.current; },
+        get seed() { return seed.current; },
+        get liveNodes() { return preview.current.nodes; },
+        get liveBodies() { return preview.current.bodies; },
+        get liveCurrent() { return preview.current.current; },
+        get removedLiveIds() { return preview.current.removed ?? new Set(); },
+        get treeComplete() { return snapshot.current.complete ?? true; },
+        language: 'en', t: (zh, en) => en, checkDownload: async () => true,
+        onError: error => { throw error; },
+        request: async (url, method, input) => {
+          expect(url.endsWith('/messages/read') && method === 'POST', 'Unexpected request ' + url);
+          await beforeRead(input);
+          return {consumed: input.ids.length, originals: [], messages: input.ids.map(id => bodies.get(id))};
+        },
+      }});
+    }
+    function selectStart(element, length) {
+      const range = document.createRange();
+      range.setStart(element.firstChild, 0);
+      range.setEnd(element.firstChild, length);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    let component;
+    try {
+      component = mountReader();
+      await until(() => chosen() === older.id && article(older.id)?.querySelector('summary'), 'Default selection or body was missing');
+      const answer = article(older.id);
+      const summary = [...answer.querySelectorAll('summary')].find(item => item.textContent.trim() === 'Reasoning');
+      summary.focus({preventScroll: true});
+      summary.click();
+      const viewport = host.querySelector('.session-transcript');
+      viewport.scrollTop = 145;
+      await frame();
+      const anchor = summary.getBoundingClientRect().top;
+      const viewportTop = viewport.getBoundingClientRect().top;
+      const selectionNode = treeItem(older.id);
+      const draft = {...newer, generation: 1, status: 'streaming', content: 'Alternative answer'};
+      live.set({nodes: [newer], bodies: new Map([[newer.id, draft]]), current: newer.id});
+      await until(() => treeItem(newer.id), 'New response never became selectable');
+      expect(chosen() === older.id && treeItem(older.id) === selectionNode, 'Arrival of a sibling replaced the selected graph node');
+      expect(article(older.id) === answer && summary.parentElement.open && document.activeElement === summary,
+        'Arrival of a sibling closed the reasoning or removed keyboard focus');
+      expect(Math.abs(summary.getBoundingClientRect().top - anchor) < 3,
+        'Arrival of a sibling moved the reading anchor from ' + anchor + ' to ' + summary.getBoundingClientRect().top +
+        ' (reader top ' + viewportTop + ' to ' + viewport.getBoundingClientRect().top + ')');
+      treeItem(newer.id).click();
+      await until(() => chosen() === newer.id && article(newer.id)?.textContent.includes('Alternative answer'),
+        'Manually choosing the new reply did not expose its existing text');
+      expect(!article(older.id), 'Manual branch change mixed siblings in the path');
+      const liveArticle = article(newer.id);
+      expect(!liveArticle.querySelector('a[download]'), 'The draft exposed a download before publication');
+      const end = 'Alternative answer · 尾字🌿é终';
+      selectStart(liveArticle.querySelector('.session-text'), 'Alternative'.length);
+      live.set({nodes: [newer], bodies: new Map([[newer.id, {...draft, content: end, reasoningContent: 'Trying'}]]), current: newer.id});
+      await until(() => liveArticle.textContent.includes(end), 'An update to the selected node did not render in place');
+      expect(getSelection().toString() === 'Alternative', 'Appending an answer reset its text selection');
+      liveArticle.querySelector('details').open = true;
+      selectStart(liveArticle.querySelector('details pre'), 'Try'.length);
+      live.set({nodes: [newer], bodies: new Map([[newer.id, {...draft, content: end, reasoningContent: 'Trying a second step'}]]), current: newer.id});
+      await until(() => liveArticle.textContent.includes('Trying a second step'), 'New reasoning did not arrive');
+      expect(getSelection().toString() === 'Try', 'Appending reasoning reset its text selection');
+      getSelection().removeAllRanges();
+      bodies.set(newer.id, {...newer, content: end, _archiveExportId: 'published', _archiveSHA256: 'a'.repeat(64)});
+      details.set({...initial, nodes: [prompt, older, newer], currNode: newer.id, revision: 2});
+      live.set({nodes: [], bodies: new Map(), current: null});
+      await until(() => liveArticle.querySelector('a[href*="export"]'), 'The final archived message was never made downloadable');
+      expect(article(newer.id) === liveArticle && liveArticle.textContent.includes(end),
+        'Handing off to the archive replaced the message element or lost its last characters');
+      details.set({...initial, revision: 3});
+      await until(() => !treeItem(newer.id), 'Removed node remained in the complete tree');
+      expect(!chosen(), 'Removing the selected node automatically selected a different reply');
+      treeItem(prompt.id).click();
+      await until(() => chosen() === prompt.id, 'The reader could not choose another node following deletion');
+      await unmount(component);
+      component = null;
+
+      // An early live response may already be buffered when the first /view response mounts the reader.
+      for (const published of [false, true]) {
+        details.set(published ? initial : {...initial, revision: 0, nodes: [], currNode: null});
+        live.set({nodes: [newer], bodies: new Map([[newer.id, draft]]), current: newer.id});
+        component = mountReader();
+        await until(() => treeItem(newer.id), 'An early live reply never became selectable');
+        expect(chosen() === (published ? older.id : undefined),
+          'Arrival order overrode the initial archived selection or auto-selected a reply in a new conversation');
+        if (!published) {
+          treeItem(newer.id).click();
+          await until(() => chosen() === newer.id && article(newer.id)?.textContent.includes(draft.content),
+            'The first response could not be read manually before publication');
+        }
+        await unmount(component);
+        component = null;
+      }
+      // The lane remains under the same focused control when an earlier sibling tree grows.
+      live.set({nodes: [], bodies: new Map(), current: null});
+      details.set({...initial, nodes:[prompt, older, newer], currNode:newer.id});
+      component = mountReader();
+      await until(() => chosen() === newer.id, 'Missing second graph branch');
+      const graph = host.querySelector('[role=tree]'), focused = treeItem(newer.id);
+      focused.focus();
+      await frame();
+      const relativeY = () => focused.getBoundingClientRect().top - graph.getBoundingClientRect().top;
+      const origin = relativeY();
+      const children = Array.from({length:15}, (_, i) => node('child' + i, older.id, 'assistant'));
+      live.set({nodes:children, bodies:new Map(), current:newer.id});
+      await frame(); await frame();
+      expect(document.activeElement === focused && Math.abs(relativeY() - origin) < 3,
+        'Insertion above the focused graph branch moved it from ' + origin + ' to ' + relativeY());
+      graph.scrollTop = 0;
+      await frame(); await frame();
+      expect(relativeY() > graph.clientHeight, 'Could not pan away from the focused graph node');
+      live.set({nodes:[...children, node('last', older.id, 'assistant')], bodies:new Map(), current:newer.id});
+      await frame(); await frame();
+      expect(graph.scrollTop < 3, 'A hidden focused node stole the graph viewport after manual scrolling');
+      await unmount(component); component = null;
+
+      // /view at r1 remains usable while /tree at r2 is waiting for fresh bodies.
+      live.set({nodes: [], bodies: new Map(), current: null});
+      details.set(initial);
+      seeds.set({revision:1, messages:[bodies.get(prompt.id), {...bodies.get(older.id),
+        _archiveExportId:'first'}], originals:[], consumed:2});
+      const delayed = Promise.withResolvers();
+      let requested = false;
+      component = mountReader(async input => {
+        if (input.revision === 2) { requested = true; await delayed.promise; }
+      });
+      await until(() => article(older.id)?.querySelector('.session-metadata summary'), 'Missing initial snapshot body');
+      const savedSummary = article(older.id).querySelector('.session-metadata summary');
+      savedSummary.focus();
+      savedSummary.click();
+      seeds.set(null);
+      details.set({...initial, revision:2});
+      await until(() => requested, 'New revision never fetched fresh visible bodies');
+      expect(document.activeElement === savedSummary && savedSummary.isConnected && savedSummary.parentElement.open &&
+        article(older.id).textContent.includes('First answer') &&
+        article(older.id).querySelector('a[href$="revision=1"]'), 'An in-flight revision erased the old viewport');
+      bodies.set(older.id, {...bodies.get(older.id), _archiveExportId:'next'});
+      delayed.resolve();
+      await until(() => article(older.id)?.querySelector('a[href$="revision=2"]'), 'New download metadata did not replace the prior revision');
+      expect(document.activeElement === savedSummary && savedSummary.parentElement.open, 'Updating a snapshot lost the open disclosure');
+      await unmount(component); component = null;
+
+      // A removed live projection is not a deletion from the archive. Exercise
+      // cold gateway delivery, an edited draft, and a draft with no archived row.
+      const empty = { nodes: [], bodies: new Map(), current: null };
+      details.set(initial);
+      live.set({ ...empty, current:older.id, removed:new Set([older.id]) });
+      component = mountReader();
+      await until(() => chosen() === older.id && article(older.id)?.querySelector('a[href$="revision=1"]'),
+        'A late live remove hid the archived default selection or its download');
+      const existing = article(older.id);
+      const archivedText = existing.querySelector('.session-text');
+      const edited = {...older, preview:'Draft version B', content:'Draft version B', generation:9};
+      live.set({nodes:[edited], bodies:new Map([[older.id, edited]]), current:older.id});
+      await until(() => archivedText.textContent === edited.content, 'Edit B did not overlay archived answer A');
+      live.set({nodes:[edited], bodies:new Map([[older.id, edited]]), current:older.id, removed:new Set([older.id])});
+      await until(() => archivedText.textContent === 'First answer', 'Withdrawing B failed to restore the published A');
+      expect(chosen() === older.id && existing === article(older.id) && existing.querySelector('a[href$="revision=1"]') &&
+        !treeItem(older.id).textContent.includes('Draft version B'), 'Withdrawing an edit removed the selection, original download or preview');
+      live.set({nodes:[newer], bodies:new Map([[newer.id, draft]]), current:newer.id});
+      await until(() => treeItem(newer.id), 'Missing live-only node');
+      treeItem(newer.id).click();
+      await until(() => chosen() === newer.id && article(newer.id)?.textContent.includes(draft.content), 'Could not read the live-only node');
+      details.set({...initial, complete:false});
+      live.set({...empty, removed:new Set([newer.id])});
+      await frame(); await frame();
+      expect(!host.textContent.includes('The selected message was removed'), 'A partial archive tree declared a message deleted');
+      details.set(initial);
+      await until(() => !chosen() && host.textContent.includes('The selected message was removed'),
+        'A withdrawn live-only node remained selected after the complete archive confirmed its absence');
+      document.querySelector('#result').textContent = 'passed';
+    } catch (error) {
+      document.querySelector('#result').textContent = error.message;
+    } finally {
+      if (component) await unmount(component);
+      await fetch('./layout-complete', {method: 'POST'});
+    }
+  </script>
+</body>
+</html>
