@@ -43,7 +43,9 @@ def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monk
         assert argv[-2:] == ["--RuntimeConfig", str(config)]
         if frozen:
             assert argv[0] == str(tmp_path / executable.name)
-            assert kwargs["env"]["LOCALAPPDATA"] == str(tmp_path / "user/Local")
+            for key, name in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
+                folder = Path(kwargs["env"][key])
+                assert folder == tmp_path / "user/AppData" / name and folder.is_dir()
             for area in ("CONFIG", "DATA", "STATE", "CACHE"):
                 assert kwargs["env"][f"XDG_{area}_HOME"] == str(tmp_path / "user" / area.lower())
         action = argv[1 if frozen else 4:-2]

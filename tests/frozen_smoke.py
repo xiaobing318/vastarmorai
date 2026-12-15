@@ -803,9 +803,14 @@ def isolated_launcher(bundle: Path, root: Path) -> Path:
 
 def profile_environment(profile: Path) -> dict[str, str]:
     """Keep the frozen launcher's automatically initialized user files inside the test workspace."""
+    # Windows checks that the known folders under USERPROFILE exist before CLI startup.
+    local = profile / "AppData/Local"
+    roaming = profile / "AppData/Roaming"
+    for folder in (local, roaming):
+        folder.mkdir(parents=True, exist_ok=True)
     return {
-        "HOME": str(profile), "USERPROFILE": str(profile), "LOCALAPPDATA": str(profile / "Local"),
-        "APPDATA": str(profile / "Roaming"),
+        "HOME": str(profile), "USERPROFILE": str(profile), "LOCALAPPDATA": str(local),
+        "APPDATA": str(roaming),
         **{f"XDG_{area}_HOME": str(profile / area.lower()) for area in ("CONFIG", "DATA", "STATE", "CACHE")},
     }
 

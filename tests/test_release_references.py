@@ -1,6 +1,8 @@
 import json
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,26 @@ from tests import frozen_smoke
 
 
 TEMPLATE = Path("configure/websearch-references.json")
+
+
+def test_smoke_profile_exists_before_first_launch(tmp_path):
+    root = tmp_path / "用户 C"
+    profile = frozen_smoke.profile_environment(root)
+    assert Path(profile["USERPROFILE"]) == root
+    for key, name in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
+        folder = Path(profile[key])
+        assert folder == root / "AppData" / name and folder.is_dir()
+    assert not frozen_smoke.profile_config(profile).exists()
+    if os.name == "nt":
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "from vastarmorai_service_manager.lifecycle_gate import local_app_data\n"
+             "from vastarmorai_mcp_runtime.paths import paths\n"
+             "from pathlib import Path\n"
+             "assert local_app_data().is_dir()\n"
+             "assert paths().config == Path.cwd() / '用户 C/AppData/Local/vastarmorai/config'"],
+            cwd=tmp_path, env=dict(os.environ, **profile), check=True, timeout=30,
+        )
 
 
 def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
