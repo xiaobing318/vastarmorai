@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+state=/var/lib/vastarmorai
+program=/usr/lib/vastarmorai/@version@/@program@
+
+launch() {
+  if ! /usr/bin/flock -sn 9 || [ -e "$state/maintenance" ] ||
+     ! [ "$state/generation" -ef /proc/self/fd/8 ] ||
+     ! /usr/bin/grep -Eq '^[0-9a-f]{32}$' "$state/generation" ||
+     ! read -r version <"$state/version" || [ "$version" != '@version@' ]; then
+    return 1
+  fi
+  # A failed exec exits a non-interactive shell before the notification branch.
+  [ -f "$program" ] && [ -x "$program" ] && [ ! -L "$program" ] || return 1
+  exec "$program" "$@"
+}
+
+# Open both descriptors on the function so a missing file cannot abort the shell before notification.
+launch "$@" 8<"$state/generation" 9<"$state/runtime.lock" || {
+  echo "vastarmorai: package maintenance in progress or incomplete" >&2
+  if [ '@program@' = vastarmorai-gui ]; then
+    /usr/bin/timeout -k 1 2 /usr/bin/notify-send --urgency=critical -- vastarmorai \
+      '暂时无法启动。请等待安装维护结束后重试。若仍失败，请管理员修复或重新安装当前版本。' </dev/null || :
+  fi
+  exit 1
+}

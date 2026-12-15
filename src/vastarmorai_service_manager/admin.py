@@ -23,6 +23,7 @@ from vastarmorai_mcp_websearch import engines
 from .admin_auth import API_PATH, COOKIE_NAME, SESSION_SECONDS, AdminAuth, AdminError
 from .admin_logs import RunLogs, log_routes
 from .providers import is_service_id
+from .request_gate import WriteGate, Writes
 
 
 class Controller(Protocol):
@@ -244,6 +245,7 @@ class AdminAPI:
         except ValueError as exc:
             raise AdminError(400, "invalid_settings", str(exc)) from None
         except (RuntimeError, OSError, TimeoutError) as exc:
+            request.scope.setdefault("state", {})["persistenceFailed"] = True
             raise AdminError(409, "operation_failed", str(exc)) from None
         return JSONResponse({"ok": True})
 
@@ -281,6 +283,10 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
             if live_peer is not None:
                 await live_peer.close()
 
-    return Starlette(routes=routes, lifespan=lifespan, middleware=[
+    writes = Writes()
+    app = Starlette(routes=routes, lifespan=lifespan, middleware=[
         Middleware(LocalAccess, auth=api.auth, port=port, cookie_name=api.cookie_name),
+        Middleware(WriteGate, writes=writes),
     ])
+    app.state.writes = writes
+    return app

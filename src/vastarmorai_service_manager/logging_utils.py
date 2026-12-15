@@ -42,6 +42,7 @@ class _RoleRotatingHandler(RotatingFileHandler):
         # a record that could itself have caused the formatting failure.
         import sys
 
+        self.write_failed = True
         error = sys.exc_info()[1]
         try:
             sys.stderr.write(f"vastarmorai 日志写入失败：{self.baseFilename}: {error}\n")

@@ -7,6 +7,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+from vastarmorai_mcp_runtime.paths import paths
 from vastarmorai_mcp_runtime.runtime import ServerSettings
 
 from . import engines
@@ -52,8 +53,8 @@ def valid_provider_key(value: object) -> bool:
 
 
 def installation_key_file() -> Path:
-    # The child config can be in any run directory. Keys belong to the installation.
-    root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[4]
+    # Frozen MCP processes share the current user's keys with the desktop and supervisor.
+    root = paths().config if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[4]
     return root / "vastarmorai-secrets.json"
 
 

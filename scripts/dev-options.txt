@@ -4,9 +4,8 @@
 --Dev [--BuildConfig FILE] [--SkipBrowser]
 --BuildUi [--SkipBrowser]
 --Test
---Build [--BuildConfig FILE] [--RuntimeConfig FILE] [--SkipSync] [--Replace] [--SkipBrowser]
---VerifyArchive --Archive FILE --Sha256 HASH [--Tag TAG]
---Deploy --Archive FILE --Sha256 HASH --Destination DIR
+--Build [--BuildConfig FILE] [--SkipSync] [--Replace] [--SkipBrowser]
+--VerifyPackage --Package FILE --Sha256 HASH [--Tag TAG]
 --Version [--InstallDir DIR]
 --Doctor [--RuntimeConfig FILE] [--InstallDir DIR]
 --Start [--RuntimeConfig FILE] [--InstallDir DIR] [--Detach]

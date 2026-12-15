@@ -1,0 +1,498 @@
+"""Exercise native startup without opening an external browser, deploying or loading a real model."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QUrl, Signal
+from PySide6.QtWidgets import QApplication, QWidget
+
+from vastarmorai_service_manager import admin_settings, desktop as entry, desktop_startup, diagnostics, processes, state
+from vastarmorai_service_manager import desktop_window as desktop
+from vastarmorai_service_manager.desktop_web import AdminPage, download_name, same_origin
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(admin_settings, "installation_key_file", lambda: tmp_path / "secrets.json")
+    monkeypatch.setattr(diagnostics.ui_assets, "require_ui_assets", lambda: None)
+    raw = json.loads((state.application_root() / "vastarmorai.json").read_text(encoding="utf-8"))
+    raw["llamaServer"].update(
+        installDirectory="./推理 服务", modelsRoot="./模型", modelsDirectory="scan", modelsPreset="models.ini",
+    )
+    raw["mcpServers"][0]["settings"]["root"] = "missing"
+    raw["mcpServers"][1]["enabled"] = False
+    path = tmp_path / "运行配置.json"
+    state.write_json(path, raw)
+    return path
+
+
+def test_preflight_reports_missing_files_and_non_blocking_mcp(config, monkeypatch):
+    monkeypatch.setattr(diagnostics.psutil, "net_connections", lambda kind: [])
+    root = config.parent
+    (root / "models.ini").write_text("[test]\nmodel=scan/demo.gguf\n", encoding="utf-8")
+    missing = diagnostics.inspect_config(config)
+    errors = {item.name: item.detail for item in missing.checks if item.level == "error"}
+    assert not missing.ready and "demo.gguf" in errors["模型文件"]
+    assert {"llama-server", "扫描目录", "模型根目录"} <= errors.keys()
+    (root / "模型/scan").mkdir(parents=True)
+    (root / "模型/scan/demo.gguf").touch()
+    executable = root / "推理 服务/bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
+    executable.parent.mkdir(parents=True)
+    executable.touch(mode=0o700)
+    complete = diagnostics.inspect_config(config)
+    assert complete.ready
+    assert any(item.name.endswith("materials") and item.level == "warning" for item in complete.checks)
+    assert any("31811" in item.detail for item in complete.checks)
+    assert complete.log_dir == root / "logs"
+    listener = SimpleNamespace(status="LISTEN", pid=123, laddr=SimpleNamespace(port=31811, ip="127.0.0.1"))
+    monkeypatch.setattr(diagnostics.psutil, "net_connections", lambda kind: [listener])
+    busy = diagnostics.inspect_config(config)
+    assert not busy.ready and any("PID 123" in check.detail and check.level == "error" for check in busy.checks)
+
+
+def test_service_command_uses_sibling_cli_and_exact_run_id(config, monkeypatch):
+    calls = []
+
+    def popen(args, **kwargs):
+        calls.append((args, kwargs))
+        kwargs["stdout"].write("启动失败".encode())
+        return SimpleNamespace(poll=lambda: 1, returncode=1)
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(state, "application_root", lambda: config.parent / "安装 目录")
+    monkeypatch.setattr(desktop_startup.subprocess, "Popen", popen)
+    monkeypatch.setenv("PATH", "")
+    assert desktop_startup.ServiceCommand(config).result() == "启动失败"
+    assert desktop_startup.ServiceCommand(config, stop_run_id="a" * 32).result() == "启动失败"
+    assert Path(calls[0][0][0]).stem == "vastarmorai-cli"
+    assert calls[0][0][1:] == ["--Start", "--Detach", "--RuntimeConfig", str(config)]
+    assert calls[1][0][1:] == ["--Stop", "--RunId", "a" * 32, "--RuntimeConfig", str(config)]
+    assert calls[0][1]["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert all(kwargs["stdout"].closed for _, kwargs in calls)
+
+
+def test_runtime_verifies_config_owner_session_and_run_id(config, monkeypatch):
+    class Session(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/vastarmorai/admin/api/session"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"authenticated":false}')
+
+        def log_message(self, *args):
+            pass
+
+    root = state.state_dir(config)
+    record = {
+        "runId": "b" * 32, "configPath": str(config), "status": "running",
+        "logDirectory": str(config.parent / "logs"), "supervisor": processes.identity(os.getpid(), "supervisor"),
+    }
+    with HTTPServer(("127.0.0.1", 0), Session) as server:
+        port = server.server_port
+        url = f"http://127.0.0.1:{port}"
+        record["endpoints"] = {"admin": url}
+        state.write_state(root, record)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            runtime = desktop_startup.inspect_runtime(config)
+            assert runtime.origin() == url + "/" and runtime.run_id == record["runId"]
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+        monkeypatch.setattr(processes, "listener_ownership", lambda *args, **kwargs: "foreign")
+        monkeypatch.setattr(desktop_startup, "_is_admin", lambda _: pytest.fail("Unverified endpoint probed"))
+        with pytest.raises(RuntimeError, match="端口"):
+            desktop_startup.inspect_runtime(config)
+    for invalid in ("http://localhost:31811", "http://127.0.0.1:31811@other", "http://127.0.0.1:65536"):
+        state.write_state(root, {**record, "endpoints": {"admin": invalid}})
+        with pytest.raises(RuntimeError, match="管理地址"):
+            desktop_startup.inspect_runtime(config)
+    for key, value in (("configPath", str(config.parent)), ("runId", "bad")):
+        state.write_state(root, {**record, key: value})
+        with pytest.raises(RuntimeError, match="不匹配"):
+            desktop_startup.inspect_runtime(config)
+
+
+def test_webview_allows_only_the_verified_origin_and_safe_names():
+    page = SimpleNamespace(port=32100)
+    for url in (
+        "http://localhost:32100/", "http://127.0.0.1:31811/", "https://127.0.0.1:32100/",
+        "http://name@127.0.0.1:32100/", "javascript:alert(1)", "file:///tmp/local",
+    ):
+        assert not same_origin(QUrl(url), page.port)
+    origin = "http://127.0.0.1:32100/"
+    assert AdminPage.acceptNavigationRequest(page, QUrl(origin), 0, True)
+    assert not AdminPage.acceptNavigationRequest(page, QUrl(origin), 0, False)
+    assert not AdminPage.acceptNavigationRequest(page, QUrl(origin + "other"), 0, True)
+    assert download_name("../../重要文档.txt") == "重要文档.txt"
+    assert download_name(r"..\..\NUL.txt") == "attachment"
+    assert download_name("..") == "attachment"
+    assert download_name("name\u202e.exe") == "name_.exe"
+
+
+@pytest.fixture
+def window(config, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(config.parent))
+    app = QApplication.instance() or QApplication([])
+    previous = app.quitOnLastWindowClosed()
+    app.setQuitOnLastWindowClosed(False)
+    shell = desktop.Window(config)
+    shell.show()
+    try:
+        yield shell
+    finally:
+        shell.shutdown()
+        shell.close()
+        shell.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.setQuitOnLastWindowClosed(previous)
+
+
+def until(predicate):
+    deadline = time.monotonic() + 10
+    while not predicate():
+        assert time.monotonic() < deadline, "Timeout waiting for Qt"
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+
+
+def test_single_instance_wakes_only_the_matching_profile(window, config, monkeypatch):
+    first = desktop.SingleInstance(config)
+    assert first.acquire()
+    try:
+        assert desktop.SingleInstance(config).acquire() is False
+        until(first.server.hasPendingConnections)
+        first.notify(window)
+        key = desktop_startup.instance_key(config)
+        monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(config.parent / "other state"))
+        assert desktop_startup.instance_key(config) != key
+    finally:
+        first.close()
+
+
+def test_configuration_conflict_cannot_overwrite_concurrent_admin_change(window, config):
+    window.begin()
+    until(lambda: window.job is None)
+    assert window.maintenance.isEnabled() and window.setup.start.isEnabled()
+    assert window.setup.fields["modelsRoot"].text() == "./模型"
+    document = state.read_json(config)
+    document["llamaServer"]["modelsRoot"] = "changed"
+    state.write_json(config, document)
+    window.setup.fields["modelsRoot"].setText("draft")
+    window.setup.start.click()
+    until(lambda: window.job is None)
+    assert "重新检查" in window.setup.table.item(0, 2).text()
+    assert state.read_json(config)["llamaServer"]["modelsRoot"] == "changed"
+    window.setup.retry.click()
+    until(lambda: window.job is None)
+    assert window.setup.fields["modelsRoot"].text() == "changed"
+    window.setup.fields["modelsRoot"].setText("changed-again")
+    window.setup.start.click()
+    until(lambda: window.job is None)
+    assert state.read_json(config)["llamaServer"]["modelsRoot"] == "changed-again"
+
+
+def test_existing_supervisor_and_restart_reuse_only_verified_admin_view(window, config, monkeypatch):
+    opened = []
+    stopped = []
+
+    class View(QWidget):
+        loadFinished = Signal(bool)
+        renderProcessTerminated = Signal(int, int)
+
+        def __init__(self, runtime, directory, parent):
+            super().__init__(parent)
+            self.runtime = runtime
+
+        def load(self, url):
+            opened.append(url.toString())
+            self.loadFinished.emit(True)
+
+        def shutdown(self):
+            self.deleteLater()
+
+    def command(path, *, stop_run_id):
+        assert path == config
+        stopped.append(stop_run_id)
+        return None
+
+    runtime = desktop.Runtime("1" * 32, {}, "starting", config.parent, None, ())
+    monkeypatch.setattr(desktop, "inspect_runtime", lambda path: runtime)
+    monkeypatch.setattr(desktop, "AdminView", View)
+    monkeypatch.setattr(desktop, "ServiceCommand", command)
+    window.begin()
+    until(lambda: window.job is None)
+    assert not opened and "等待" in window.setup.message.text()
+    runtime = desktop.Runtime("1" * 32, {}, "running", config.parent, 31811, ())
+    window.poll()
+    until(lambda: window.job is None)
+    assert opened == ["http://127.0.0.1:31811/"]
+    runtime = desktop.Runtime("2" * 32, {}, "running", config.parent, 32222, ())
+    window.poll()
+    until(lambda: window.job is None)
+    assert opened[-1] == "http://127.0.0.1:32222/"
+    window.close()
+    assert not stopped
+    window.stop_services()
+    assert stopped == ["2" * 32]
+
+
+def test_stop_while_starting_and_wait_for_maintenance_handoff(window, config, monkeypatch):
+    commands = []
+
+    class Pending:
+        def __init__(self, path, *, stop_run_id):
+            commands.append(stop_run_id)
+            self.stopping = stop_run_id is not None
+            self.output = SimpleNamespace(close=lambda: None)
+
+        def result(self):
+            return None
+
+    monkeypatch.setattr(desktop, "ServiceCommand", Pending)
+    window.prepared(diagnostics.Report({}, "revision"), automatic=True)
+    assert commands == [None]
+    runtime = desktop.Runtime("3" * 32, {}, "starting", config.parent, None, ())
+    window.connected(runtime)
+    assert window.stop_action.isEnabled()
+    window.stop_action.trigger()
+    assert commands == [None, runtime.run_id]
+    assert not window.stop_action.isEnabled()
+
+    requested = []
+    monkeypatch.setattr(desktop, "QApplication", SimpleNamespace(quit=lambda: requested.append(True)))
+    monkeypatch.setattr(desktop.lifecycle_gate, "maintenance_pending", lambda: True)
+    monkeypatch.setattr(desktop.lifecycle_gate, "windows_should_exit", lambda: False)
+    window.check_maintenance()
+    assert not requested
+    monkeypatch.setattr(desktop.lifecycle_gate, "windows_should_exit", lambda: True)
+    window.setProperty("maintenanceHandoff", True)
+    window.check_maintenance()
+    assert not requested
+    window.setProperty("maintenanceHandoff", False)
+    window.check_maintenance()
+    assert requested == [True]
+
+
+def test_installed_first_launch_offers_import_before_initialization(window, config, monkeypatch):
+    config.unlink()
+    window.installed = True
+    window.default = True
+    calls = []
+
+    def initialize():
+        calls.append(True)
+        state.write_json(config, {"configurationVersion": 4, "llamaServer": {}})
+
+    monkeypatch.setattr(desktop.installation, "prepare_config", lambda path: initialize())
+    window.begin()
+    until(lambda: window.job is None)
+    assert window.setup.welcome.isVisible() and not calls
+    checks = window.setup.table
+    assert checks.rowCount() == 4
+    paths = {checks.item(i, 1).text(): checks.item(i, 2).text() for i in range(checks.rowCount())}
+    assert paths == {
+        "配置目录": str(config.parent), "会话与统计": str(state.data_dir(config)),
+        "运行状态": str(state.state_dir(config)), "缓存与下载": str(desktop.installation.paths().cache),
+    }
+    assert paths["会话与统计"] == paths["运行状态"]  # An explicit state root controls both.
+    assert window.maintenance.isEnabled() and not window.setup.start.isVisible()
+    window.setup.initialize.click()
+    until(lambda: window.job is None)
+    assert not window.setup.welcome.isVisible() and calls == [True]
+    assert window.setup.form.isVisible() and window.maintenance.isEnabled()
+
+
+@pytest.mark.parametrize("content", [None, b"{", b"{}", b'{"groups": []}'])
+def test_websearch_references_missing_or_invalid_is_a_warning(config, monkeypatch, content):
+    monkeypatch.setattr(diagnostics.psutil, "net_connections", lambda kind: [])
+    document = state.read_json(config)
+    web = document["mcpServers"][1]
+    web["enabled"] = True
+    template = config.parent / "推荐清单.json"
+    web["settings"]["referencesFile"] = template.name
+    if content is not None:
+        template.write_bytes(content)
+    state.write_json(config, document)
+    report = diagnostics.inspect_config(config)
+    results = [item for item in report.checks if item.name == web["id"] and "端口" not in item.detail]
+    if content == b'{"groups": []}':
+        assert all(item.level == "ok" for item in results)
+    else:
+        assert any(item.level == "warning" and str(template) in item.detail for item in results)
+        assert all(item.level != "error" for item in results)
+
+
+def test_missing_pyside_explains_build_group(monkeypatch, capsys):
+    import builtins
+
+    original = builtins.__import__
+
+    def missing(name, *args, **kwargs):
+        if name == "desktop_window":
+            raise ModuleNotFoundError("No module named PySide6", name="PySide6")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing)
+    assert entry.main([]) == 1
+    message = capsys.readouterr().err
+    assert "PySide6" in message and "build" in message and "--Setup" in message
+
+
+def test_another_legacy_profile_opens_its_own_configuration(window, config, monkeypatch):
+    from vastarmorai_service_manager import migration
+
+    new = config.parent / "profiles/123/vastarmorai.json"
+    state.write_json(new, {})
+    active = desktop.Runtime("2" * 32, {}, "running", config.parent, 32222, ())
+    window.current = active
+    window.busy(False)
+    opened = []
+    notices = []
+    selected = SimpleNamespace(
+        exec=lambda: True, directory=SimpleNamespace(text=lambda: str(config.parent)),
+        config=SimpleNamespace(text=lambda: ""), state_root=SimpleNamespace(text=lambda: ""),
+    )
+    monkeypatch.setattr(desktop, "LegacyDialog", lambda parent: selected)
+    monkeypatch.setattr(desktop.QMessageBox, "information", lambda _, title, text: notices.append(text))
+    monkeypatch.setattr(migration, "import_legacy", lambda directory, **options: new)
+    monkeypatch.setattr(desktop, "open_profile", opened.append)
+    window.import_data()
+    until(lambda: window.job is None)
+    assert opened == [new] and str(new) in notices[0]
+    assert window.path == config and window.current is active
+    monkeypatch.setattr(desktop.installation, "imported_configs", lambda: [config, new])
+    monkeypatch.setattr(desktop.QInputDialog, "getItem", lambda *args: (str(new), True))
+    window.choose_profile()
+    assert opened == [new, new] and window.current is active
+
+
+def test_profile_marker_never_claims_existing_directory(config, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(config.parent))
+    monkeypatch.setenv("LOCALAPPDATA", str(config.parent))
+    profile = desktop_startup.profile_directory(config)
+    marker = profile / ".vastarmorai-webengine.json"
+    assert state.read_json(marker) == {"version": 1, "key": desktop_startup.instance_key(config)}
+    marker.unlink()
+    (profile / "personal").touch()
+    assert desktop_startup.profile_directory(config) == profile
+    assert not marker.exists()
+
+
+def test_missing_default_configuration_reuses_a_verified_service(window, config, monkeypatch):
+    config.unlink()
+    window.installed = window.default = True
+    runtime = desktop.Runtime("5" * 32, {}, "running", config.parent, 32111, ())
+    connected = []
+    monkeypatch.setattr(desktop, "inspect_runtime", lambda path: runtime)
+    monkeypatch.setattr(window, "connected", connected.append)
+    monkeypatch.setattr(desktop.installation, "prepare_config", lambda _: pytest.fail("unexpected initialization"))
+    window.begin()
+    until(lambda: window.job is None)
+    assert connected == [runtime]
+    assert not window.setup.welcome.isVisible() and not config.exists()
+
+
+def test_restored_window_neither_consumes_primary_result_nor_starts_stopped_services(window, monkeypatch):
+    from vastarmorai_service_manager import maintenance
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(maintenance, "result_message", lambda: pytest.fail("only the primary window reads this"))
+    monkeypatch.setattr(desktop, "inspect_runtime", lambda path: None)
+    monkeypatch.setattr(desktop, "inspect_config", lambda path: diagnostics.Report({}, "ready"))
+    monkeypatch.setattr(window, "start_command", lambda: pytest.fail("unexpected launch after maintenance"))
+    window.begin(resume=True)
+    until(lambda: window.job is None)
+    assert window.setup.start.isEnabled()
+
+
+@pytest.mark.parametrize("role", ["gui", "cli"])
+def test_gui_child_preserves_boot_lease_after_parent_closes(role, config, monkeypatch):
+    gate = desktop.lifecycle_gate
+    (config.parent / "runtime.lock").touch()
+    monkeypatch.setattr(gate, "_package", lambda: config.parent)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    children = []
+    launch = desktop_startup.subprocess.Popen
+    ready = config.parent / "ready"
+
+    def run_placeholder(argv, **options):
+        assert argv[-2:] == ["--RuntimeConfig", str(config)]
+        code = "import pathlib,sys,time\npathlib.Path(sys.argv[1]).touch()\ntime.sleep(20)"
+        child = launch([sys.executable, "-I", "-B", "-c", code, str(ready)], **options)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(desktop_startup.subprocess, "Popen", run_placeholder)
+    try:
+        with gate._lease(exclusive=False) as handle:
+            monkeypatch.setattr(gate, "_boot_handle", handle)
+            if role == "gui":
+                desktop_startup.open_profile(config)
+            else:
+                desktop_startup.ServiceCommand(config).output.close()
+        monkeypatch.setattr(gate, "_boot_handle", None)
+        until(lambda: ready.is_file() or children[0].poll() is not None)
+        assert ready.is_file()
+        with pytest.raises(BlockingIOError), gate._lease(exclusive=True):
+            pytest.fail("child lost the lease before its own bootstrap")
+    finally:
+        for child in children:
+            child.terminate()
+            child.wait(timeout=5)
+    with gate._lease(exclusive=True):
+        pass
+
+
+def test_resume_argument_registers_and_retires_exact_window(config):
+    # A fresh interpreter owns the event loop, avoiding shared QApplication state across tests.
+    import subprocess
+
+    source = """
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from vastarmorai_service_manager import desktop, desktop_window as shell
+
+expected = Path(sys.argv[1]).resolve()
+events = []
+
+@contextmanager
+def register(path):
+    events.append(("enter", path))
+    try:
+        yield
+    finally:
+        events.append(("leave", path))
+
+def begin(self, *, resume=False):
+    events.append(("resume" if resume else "start", self.path))
+    shell.QApplication.quit()
+
+shell.lifecycle_gate.register_window = register
+shell.Window.begin = begin
+assert desktop.main(["--RuntimeConfig", str(expected), "--ResumeWindow"]) == 0
+assert events == [(step, expected) for step in ("enter", "resume", "leave")], events
+"""
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"):
+        env[name] = str(config.parent)
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", source, str(config)], env=env,
+        cwd=config.parent, capture_output=True, timeout=25,
+    )
+    assert child.returncode == 0, child.stderr.decode("utf-8", "replace")

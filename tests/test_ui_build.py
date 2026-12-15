@@ -291,7 +291,7 @@ def test_interrupt_ui_entry_stops_npm_tree_before_cleanup(checkout, operation, s
     if operation == "--Build":
         # Reach the nested prepared builder with a minimal deployment template and no sync.
         args.append("--SkipSync")
-        for path in ("pyproject.toml", "scripts/build-portable-package.py", "vastarmorai.schema.json",
+        for path in ("pyproject.toml", "scripts/build-installer.py", "vastarmorai.schema.json",
                      "configure/SmartXH.ini", "configure/websearch-references.json",
                      "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.schema.json",
                      "src/vastarmorai-mcp-websearch/vastarmorai-mcp-websearch.schema.json"):

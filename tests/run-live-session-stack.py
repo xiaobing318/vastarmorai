@@ -15,13 +15,14 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.temporary_workspace import temporary_workspace
 from tests.frozen_smoke import (
-    PROJECT, build_fake_llama, cleanup_stack, deployment_ports, isolated_launcher, remember_runtime, write_json,
+    PROJECT, build_fake_llama, cleanup_stack, deployment_ports, isolated_launcher, profile_environment,
+    remember_runtime, write_json,
 )
 from tests.isolated_install import isolated_websearch_path
 from vastarmorai_service_manager import processes, state
@@ -88,6 +89,7 @@ def run(root: Path, browser: list[str], ready: Path | None, until: Path | None, 
         executable = executable.resolve(strict=True)
         if executable.name != ("vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"):
             raise ValueError("Expected the native vastarmorai-cli executable")
+        launcher_env.update(profile_environment(root / "user"))
         prefix = [str(isolated_launcher(executable.parent, root))]
     else:
         # Provider secrets and their lock live in the installation, outside the
@@ -153,7 +155,7 @@ def main() -> int:
         parser.error("provide a browser command after --, or both --ready and --until")
     if args.work and not args.work.is_dir():
         parser.error("--work must point to an existing directory")
-    with tempfile.TemporaryDirectory(prefix="live-session-", dir=args.work) as temporary:
+    with temporary_workspace(args.work or PROJECT / "build", "live-session-") as temporary:
         return run(Path(temporary), command, args.ready, args.until, args.timeout, args.launcher)
 
 

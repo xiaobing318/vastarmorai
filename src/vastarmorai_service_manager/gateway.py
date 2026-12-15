@@ -8,6 +8,7 @@ import os
 import posixpath
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -30,13 +31,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_runtime.endpoints import positive_timeout
 from vastarmorai_mcp_websearch.network import WebError, checked_public_url
 
-from . import __version__
+from . import __version__, lifecycle_gate, state
 from .config import read_json
 from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER
 from .gateway_relay import PublicRelayTransport
 from .gateway_routes import LeasedRoutes, RouteRegistry
 from .gateway_ui import ChatAssets
 from .providers import is_service_id
+from .request_gate import Preparation, WriteGate, Writes
 
 
 LOGGER = logging.getLogger("vastarmorai.gateway")
@@ -727,7 +729,9 @@ class GatewayProxy:
             nonlocal observed, confirmed, retry_on_close
             from .taskflow import record_generation
             try:
-                await asyncio.to_thread(record_generation, self.usage_db, task_token, final=final_seen)
+                identifier = await asyncio.to_thread(record_generation, self.usage_db, task_token, final=final_seen)
+                if identifier:
+                    request.scope.setdefault("state", {})["generationTask"] = identifier
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 retry_on_close = True
                 LOGGER.warning("Failed to record WebUI generation")
@@ -777,6 +781,8 @@ class GatewayProxy:
                     # Preserve the strongest evidence from this turn. Never retry per token.
                     with anyio.CancelScope(shield=True):
                         await persist_evidence()
+                    if retry_on_close:
+                        request.scope.setdefault("state", {})["persistenceFailed"] = True
         return _with_cookies(_ProxyStreamingResponse(
             stream(),
             upstream=upstream,
@@ -797,13 +803,14 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
         registry = RouteRegistry(Path(raw_config["routeFile"]), Path(raw_config["routeAckFile"]),
                                  proxy.upstream_by_route, proxy.validate_upstreams)
         proxy.registry = registry
+    writes = Writes()
     webui_endpoints = []
     if raw_config.get("usageDb"):
         from .session_archive import archive_routes
         from .taskflow import task_routes
         from .ui_assets import chat_ui_dir
         proxy.usage_db = Path(raw_config["usageDb"])
-        webui_endpoints.extend(task_routes(proxy.usage_db, settings.allowed_origins))
+        webui_endpoints.extend(task_routes(proxy.usage_db, settings.allowed_origins, writes=writes))
         webui_endpoints.extend(archive_routes(proxy.usage_db.with_name("sessions.sqlite3"),
                                                settings.allowed_origins))
         if live_key:
@@ -818,7 +825,7 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
             raise ValueError("Packaged WebUI is missing")
 
     @asynccontextmanager
-    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+    async def lifespan(application: Starlette) -> AsyncIterator[None]:
         timeout = httpx.Timeout(
             connect=settings.connect_timeout_seconds,
             read=settings.upstream_timeout_seconds,
@@ -862,6 +869,7 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
             proxy.mcp_clients.clear()
             with anyio.CancelScope(shield=True):
                 await clients.aclose()
+            application.state.shutdown_complete = True
 
     async def unknown_managed_route(_: Request) -> JSONResponse:
         return JSONResponse({"error": "not_found"}, status_code=404)
@@ -890,6 +898,10 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
     app = Starlette(routes=routes, lifespan=lifespan)
     if registry is not None:
         app.add_middleware(LeasedRoutes, registry=registry, managed=frozenset(settings.servers_by_route))
+    app.state.writes = writes
+    app.state.shutdown_complete = False
+    app.state.directory = Path(raw_config["routeFile"]).parent if dynamic else None
+    app.add_middleware(WriteGate, writes=app.state.writes)
     app.add_middleware(RequestSummaryMiddleware, settings=settings)
     app.state.settings = settings
     app.state.proxy = proxy
@@ -1149,6 +1161,63 @@ def running_gateway(raw: dict[str, Any], llama_url: str) -> Starlette:
                               live_key=os.environ.pop("VASTARMORAI_SESSION_LIVE_KEY", None))
 
 
+def serve_gateway(app: Starlette, **options: Any) -> None:
+    """Windows TerminateProcess cannot flush streaming requests. Cooperate before exit."""
+    directory = getattr(app.state, "directory", None)
+    if directory is None:
+        uvicorn.run(app, **options)
+        return
+    server = uvicorn.Server(uvicorn.Config(app, timeout_graceful_shutdown=3, **options))
+    finished = threading.Event()
+    preparation = Preparation(directory, app.state.writes, directory / "gateway.ready")
+    committed = None
+
+    def watch() -> None:
+        nonlocal committed
+        while not finished.wait(0.2):
+            try:
+                command = preparation.approved
+                if not command or state.read_json(directory / "gateway.stop") != command:
+                    preparation.poll()
+                    continue
+                # The supervisor owns this decision even if its maintenance helper exited.
+                # A reopened gate may have admitted a stream since the original approval.
+                failed = directory / "gateway.failed"
+                if state.read_json(failed) == command:
+                    preparation.approved = None
+                    preparation.writes.resume()
+                    continue
+                try:
+                    if not preparation.writes.drain():
+                        continue
+                    ready = True
+                except RuntimeError:
+                    ready = False
+                with state.LauncherLock(directory.parent, timeout=1):
+                    if state.read_json(failed) == command:
+                        continue
+                    if not ready:
+                        state.write_json(failed, command)
+                        continue
+                    state.write_json(directory / "gateway.accepted", command)
+                    committed = command
+                    server.should_exit = True
+                    return
+            except (OSError, RuntimeError, ValueError):
+                # A transient read failure must not kill the watcher or acknowledge a stop.
+                continue
+
+    watcher = threading.Thread(target=watch, name="gateway-stop", daemon=True)
+    watcher.start()
+    try:
+        server.run()
+        if committed and server.started and app.state.shutdown_complete:
+            state.write_json(directory / "gateway.closed", committed)
+    finally:
+        finished.set()
+        watcher.join(timeout=1)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
@@ -1161,11 +1230,11 @@ def main(argv: list[str] | None = None) -> None:
         stage = "application"
         from .ui_assets import ui_read_lock
 
-        with ui_read_lock():
+        with lifecycle_gate.runtime_lease(), ui_read_lock():
             app = running_gateway(raw, args.llama_url)
             settings: GatewaySettings = app.state.settings
             stage = "http_server"
-            uvicorn.run(app, host=settings.host, port=settings.port, access_log=False)
+            serve_gateway(app, host=settings.host, port=settings.port, access_log=False)
     except (OSError, RuntimeError, ValueError) as exc:
         _log_event("gateway_failed", level=logging.ERROR, stage=stage, exc_info=exc,
                    errorCode=f"gateway_{stage}_failed", errorType=type(exc).__name__, errorMessage=str(exc))

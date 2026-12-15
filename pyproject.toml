@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vastarmorai"
-version = "0.11.0"
-description = "Portable VASTARMOR llama-server supervisor and knowledge gateway"
+version = "0.12.0"
+description = "vastarmorai llama-server supervisor and knowledge gateway"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
-  "vastarmorai-mcp-materials>=0.1.3",
-  "vastarmorai-mcp-websearch>=0.2.1",
+  "vastarmorai-mcp-materials>=0.1.4",
+  "vastarmorai-mcp-websearch>=0.2.2",
   "psutil>=7.0,<8",
   "jsonschema>=4.25,<5",
   "httpx>=0.28,<1",
@@ -24,12 +24,15 @@ dependencies = [
 vastarmorai-cli = "vastarmorai_service_manager.cli:main"
 vastarmorai-gateway = "vastarmorai_service_manager.gateway:main"
 
+[project.gui-scripts]
+vastarmorai-gui = "vastarmorai_service_manager.desktop:main"
+
 [dependency-groups]
 dev = [
   "pytest>=8.4,<10",
   "pytest-asyncio>=1.1,<2",
 ]
-build = ["pyinstaller==6.21.0"]
+build = ["pyinstaller==6.21.0", "PySide6==6.12.1"]
 
 [tool.uv.workspace]
 members = ["src/vastarmorai-mcp-materials", "src/vastarmorai-mcp-websearch"]
@@ -43,6 +46,7 @@ packages = ["src/vastarmorai_service_manager"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "vastarmorai.schema.json" = "vastarmorai_service_manager/vastarmorai.schema.json"
+"scripts/update.schema.json" = "vastarmorai_service_manager/update.schema.json"
 
 [tool.pytest.ini_options]
 addopts = "-p no:cacheprovider --import-mode=importlib"

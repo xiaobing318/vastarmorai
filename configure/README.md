@@ -24,7 +24,7 @@
 
 ### 2.1 在终端 A 启动聊天模型
 
-以下示例使用 Linux Bash。在仓库或便携程序根目录打开终端，按实际位置调整 llama.cpp 和模型路径。这里使用与默认配置相同的相邻目录。直接调用第三方 `llama-server` 时使用该程序自身的参数格式。
+以下示例使用 Linux Bash。在仓库根目录，或安装版已初始化的用户配置目录打开终端，按实际位置调整 llama.cpp 和模型路径。这里使用与默认配置相同的相邻目录。直接调用第三方 `llama-server` 时使用该程序自身的参数格式。
 
 ```bash
 LLAMA_HOME="$PWD/../llama.cpp-bin"
@@ -69,7 +69,7 @@ wget -qO- --header='Content-Type: application/json' \
 
 ### 3.1 选择部署配置
 
-切换前先停止使用这份配置的服务，打开部署目录的 [vastarmorai.json](../vastarmorai.json) 文件，把下面四项合并到已有的 `llamaServer` 对象，保留端口、启动参数和其他字段，以下示例使用默认相对路径。
+切换前先停止使用这份配置的服务。可直接从桌面启动页选择路径，或打开实际运行的 `vastarmorai.json` 文件（[配置模板](../vastarmorai.json)），把下面四项合并到已有的 `llamaServer` 对象，保留端口、启动参数和其他字段，以下示例使用默认相对路径。
 
 ```json
 {
@@ -92,20 +92,20 @@ wget -qO- --header='Content-Type: application/json' \
 
 ### 3.2 检查、启动与停止
 
-在 Linux 便携程序目录运行以下命令。先检查配置，再后台启动并查看实际地址。
+Linux 安装版先检查配置，再后台启动并查看实际地址。
 
 ```bash
-./vastarmorai-cli --Doctor && ./vastarmorai-cli --Start --Detach
-./vastarmorai-cli --Status --Json
+vastarmorai-cli --Doctor && vastarmorai-cli --Start --Detach
+vastarmorai-cli --Status --Json
 ```
 
 通过网关访问时，在终端 B 将 `BASE` 设为实际网关地址，默认是 `BASE=http://127.0.0.1:31810`，再运行第 2 节的状态检查或嵌入请求。查看最近 80 行模型日志可运行以下命令。
 
 ```bash
-./vastarmorai-cli --Logs --Role llama --Lines 80
+vastarmorai-cli --Logs --Role llama --Lines 80
 ```
 
-切换预设前执行 `./vastarmorai-cli --Stop` 停止整套服务。修改部署配置后重新检查并启动。Windows PowerShell 使用 `.\vastarmorai-cli.exe` 加相同参数，每次执行一条命令。
+切换预设前执行 `vastarmorai-cli --Stop` 停止整套服务。修改配置后重新检查并启动。Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe` 加相同参数，每次执行一条命令。具体位置与受管模型参数见[使用指南](../README.md)和[环境变量手册](../docs/environment.md)。
 
 从源码运行时，先按 [开发指南](../docs/development.md) 准备虚拟环境和前端资源，再使用根目录的开发脚本。以下示例在前台运行，按 `Ctrl+C` 停止。
 

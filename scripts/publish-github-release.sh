@@ -15,19 +15,12 @@ check_tag() {
 }
 
 check_tag
-python3 -I -B "$scripts/release-packages.py" verify "$directory" "$tag" "$commit"
 version=${tag#vastarmorai-v}
 title="vastarmorai $version"
-windows="vastarmorai-$version-windows-x86_64.zip"
-linux="vastarmorai-$version-linux-x86_64.tar.gz"
-temporary=$(mktemp -d)
-trap 'rm -rf -- "$temporary"' EXIT
-# Use the original verified bytes and the release filenames at the upload boundary.
-ln -s -- "$(realpath -- "$directory/windows/$windows")" "$temporary/$windows"
-ln -s -- "$(realpath -- "$directory/linux/$linux")" "$temporary/$linux"
-cd -- "$temporary"
-sha256sum "$windows" "$linux" > SHA256SUMS
-expected=$({ cat SHA256SUMS; sha256sum SHA256SUMS; } | LC_ALL=C sort)
+notes="Windows x64 请选择 MSI，Linux x64 请选择 DEB。安装前请对照 SHA256SUMS 校验下载文件。增量更新由应用自动选择。未提供数字签名，同源摘要只能校验完整性，无法独立证明发布者身份。构建提交 $commit。"
+cd -- "$directory"
+local_assets=$(python3 -I -B "$scripts/release-packages.py" verify . "$tag" "$commit")
+expected=$(LC_ALL=C sort <<< "$local_assets")
 
 releases="repos/$repository/releases"
 find_release_id() {
@@ -41,7 +34,7 @@ release_id=$(find_release_id)
 if [[ -z $release_id ]]; then
   check_tag
   gh release create "$tag" --repo "$repository" --verify-tag --draft --title "$title" \
-    --notes "Windows x64 和 Linux x64 便携包。解压前请对照 SHA256SUMS 校验下载文件。构建提交 $commit。"
+    --notes "$notes"
   release_id=$(find_release_id)
 fi
 [[ $release_id =~ ^[0-9]+$ ]] || fail "Expected exactly one release for $tag"
@@ -72,15 +65,25 @@ case $release_state in
   *) fail "Unexpected release state for $tag" ;;
 esac
 
+# Validate every existing name before any write, and delete only by verified asset ID.
+while true; do
+  obsolete=$(python3 -I -B "$scripts/release-packages.py" obsolete . "$tag" "$release_id")
+  [[ -n $obsolete ]] || break
+  [[ $obsolete =~ ^[0-9]+$ ]] || fail "Invalid obsolete asset ID"
+  check_draft
+  gh api --method DELETE "$releases/assets/$obsolete"
+done
+
+# Upload the two indexes before deltas so an interrupted upload remains recoverable.
 while read -r digest name; do
   if grep -Fxq -- "$digest  $name" <<< "$remote"; then
     continue
   fi
   check_draft
   gh release upload "$tag" "$name" --repo "$repository" --clobber
-done <<< "$expected"
+done <<< "$local_assets"
 
 remote=$(asset_checksums)
-[[ $remote == "$expected" ]] || fail "Release assets did not match the three expected SHA-256 digests for $tag"
+[[ $remote == "$expected" ]] || fail "Release assets did not match the expected SHA-256 digests for $tag"
 check_draft
-gh release edit "$tag" --repo "$repository" --draft=false --prerelease=false --latest=false
+gh release edit "$tag" --repo "$repository" --title "$title" --notes "$notes" --draft=false --prerelease=false --latest=false

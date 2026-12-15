@@ -139,3 +139,42 @@ test('stopping while a start is in flight cancels the original intent', async ()
 	assert.equal(events[1][1].state, 'cancelled');
 });
 
+
+test('a live approval renews its task and a restored or finished task leaves no stale timer', async t => {
+	const events = browser();
+	const page = new EventTarget();
+	const timers = new Set();
+	globalThis.document = page;
+	t.after(() => { delete globalThis.document; });
+	t.mock.method(globalThis, 'setInterval', (callback, delay) => {
+		assert.equal(delay, 30_000);
+		timers.add(callback);
+		return callback;
+	});
+	t.mock.method(globalThis, 'clearInterval', callback => timers.delete(callback));
+	const task = await startTask();
+	task.messageId = 'assistant';
+	prepareTurn(task, 'approval');
+	observeCompletion(task, 'model-turn');
+	for (const tick of timers) tick();
+	assert.deepEqual(events.at(-1), ['heartbeat', { id: task.id, token: task.token }]);
+	page.hidden = true;
+	page.dispatchEvent(new Event('visibilitychange'));
+	assert.equal(events.length, 2);
+	page.hidden = false;
+	page.dispatchEvent(new Event('visibilitychange'));
+	const restored = restoreTask('approval');
+	assert.equal(timers.size, 1);
+	assert.equal(events.length, 4);
+	finishTask(restored, 'cancelled');
+	page.dispatchEvent(new Event('visibilitychange'));
+	assert.equal(timers.size, 0);
+	assert.equal(events.length, 5);
+	assert.equal(events.at(-1)[0], 'finish');
+	const retired = await startTask();
+	globalThis.fetch = async () => new Response(null, { status: 404 });
+	for (const tick of timers) tick();
+	await Promise.resolve();
+	assert.equal(timers.size, 0);
+	finishTask(retired, 'incomplete');
+});

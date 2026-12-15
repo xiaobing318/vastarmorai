@@ -1,0 +1,138 @@
+"""An isolated WebEngine profile restricted to the verified administration origin."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path, PureWindowsPath
+
+from PySide6.QtCore import QStandardPaths, Qt, QUrl
+from PySide6.QtWebEngineCore import (
+    QWebEngineDownloadRequest,
+    QWebEnginePage,
+    QWebEngineProfile,
+    QWebEngineSettings,
+    QWebEngineUrlRequestInterceptor,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+
+from . import processes
+from .admin_auth import API_PATH
+from .desktop_startup import Runtime
+
+_DOWNLOAD = re.compile(API_PATH + r"/sessions/[^/]+/(?:attachments/[^/]+|messages/[^/]+/export)")
+
+
+def same_origin(url: QUrl, port: int) -> bool:
+    return (
+        url.isValid() and url.scheme() == "http" and url.host() == "127.0.0.1"
+        and url.port(80) == port and not url.userInfo()
+    )
+
+
+def download_name(name: str) -> str:
+    name = PureWindowsPath(name).name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]', "_", name).strip(" .")
+    if not name or re.fullmatch(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", name, re.I):
+        return "attachment"
+    return name
+
+
+class OriginFilter(QWebEngineUrlRequestInterceptor):
+    def __init__(self, runtime: Runtime, profile: QWebEngineProfile):
+        super().__init__(profile)
+        self.runtime = runtime
+
+    def interceptRequest(self, info):
+        url = info.requestUrl()
+        if url.scheme() == "data" and info.resourceType() == info.ResourceType.ResourceTypeImage:
+            return
+        if not same_origin(url, self.runtime.port) or not processes.is_alive(self.runtime.supervisor):
+            info.block(True)
+
+
+class AdminPage(QWebEnginePage):
+    def __init__(self, profile, view, port):
+        super().__init__(profile, view)
+        self.port = port
+
+    def acceptNavigationRequest(self, url, navigation_type, main_frame):
+        return bool(
+            main_frame and same_origin(url, self.port)
+            and (url.path() == "/" or _DOWNLOAD.fullmatch(url.path()))
+        )
+
+    def createWindow(self, window_type):
+        return None
+
+
+class AdminView(QWebEngineView):
+    def __init__(self, runtime: Runtime, directory: Path, parent):
+        super().__init__(parent)
+        self.runtime = runtime
+        self.profile = QWebEngineProfile(directory.name, parent)
+        self.profile.setCachePath(str(directory / "cache"))
+        self.profile.setPersistentStoragePath(str(directory / "storage"))
+        self.profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+        self.filter = OriginFilter(runtime, self.profile)
+        self.profile.setUrlRequestInterceptor(self.filter)
+        self.profile.downloadRequested.connect(self.download)
+        self.setPage(AdminPage(self.profile, self, runtime.port))
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        for feature in (
+            "JavascriptCanOpenWindows", "LocalContentCanAccessFileUrls",
+            "LocalContentCanAccessRemoteUrls", "AllowRunningInsecureContent", "PluginsEnabled",
+            "ScreenCaptureEnabled", "FullScreenSupportEnabled",
+        ):
+            self.settings().setAttribute(getattr(QWebEngineSettings.WebAttribute, feature), False)
+        self.downloads = {}
+
+    def shutdown(self) -> None:
+        for request in list(self.downloads):
+            request.cancel()
+        self.stop()
+        self.deleteLater()
+        self.profile.deleteLater()
+
+    def download(self, request: QWebEngineDownloadRequest) -> None:
+        url = request.url()
+        if (
+            not same_origin(url, self.runtime.port) or not _DOWNLOAD.fullmatch(url.path())
+            or not processes.is_alive(self.runtime.supervisor)
+        ):
+            request.cancel()
+            return
+        folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        suggested = Path(folder) / download_name(request.suggestedFileName())
+        selected, _ = QFileDialog.getSaveFileName(self, "保存附件或消息", str(suggested))
+        if not selected:
+            request.cancel()
+            return
+        target = Path(selected)
+        request.setDownloadDirectory(str(target.parent))
+        request.setDownloadFileName(target.name)
+        progress = QProgressDialog("正在保存文件…", "取消", 0, 0, self)
+        self.downloads[request] = progress
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.canceled.connect(request.cancel)
+        request.receivedBytesChanged.connect(lambda: self.update_download(request))
+        request.isFinishedChanged.connect(lambda: self.update_download(request))
+        request.accept()
+
+    def update_download(self, request: QWebEngineDownloadRequest) -> None:
+        progress = self.downloads.get(request)
+        if progress is None:
+            return
+        if request.isFinished():
+            self.downloads.pop(request)
+            progress.hide()
+            progress.deleteLater()
+            if request.state() == request.DownloadState.DownloadInterrupted:
+                QMessageBox.warning(self, "文件保存失败", request.interruptReasonString())
+            request.deleteLater()
+        elif request.totalBytes() > 0:
+            progress.setRange(0, 100)
+            progress.setValue(request.receivedBytes() * 100 // request.totalBytes())
+        else:
+            progress.show()

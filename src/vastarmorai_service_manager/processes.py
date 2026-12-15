@@ -9,6 +9,8 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, IO
 
@@ -63,6 +65,27 @@ def identity_state(record: dict[str, Any] | None) -> str:
         if process is not None and _has_exited(process):
             return "dead"
         return "unknown"
+
+
+def windows_programs_idle(programs: Path) -> bool:
+    """Catch bootloaders and orphaned Qt processes that cannot hold a Python lease."""
+    candidates = {
+        "vastarmorai-gui.exe", "vastarmorai-cli.exe", "vastarmorai-maintenance.exe",
+        "qtwebengineprocess.exe", "zstd.exe",
+    }
+    programs = programs.resolve()
+    for process in psutil.process_iter(["name"]):
+        if (process.info["name"] or "").lower() not in candidates:
+            continue
+        try:
+            executable = process.exe()
+            if not executable or Path(executable).resolve().is_relative_to(programs):
+                return False
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except (psutil.Error, OSError):
+            return False
+    return True
 
 
 def is_alive(record: dict[str, Any] | None) -> bool:
@@ -284,6 +307,29 @@ class ManagedProcess:
             pass
 
 
+@contextmanager
+def startup_handoff(options: dict[str, Any]) -> Iterator[None]:
+    """Keep the boot lease alive if a parent dies before its frozen child imports Python."""
+    from .lifecycle_gate import boot_handle
+
+    handle = boot_handle()
+    if handle is None:
+        yield
+    elif os.name != "nt":
+        options["pass_fds"] = (handle,)
+        yield
+    else:
+        import _winapi
+
+        owner = _winapi.GetCurrentProcess()
+        inherited = _winapi.DuplicateHandle(owner, handle, owner, 0, True, _winapi.DUPLICATE_SAME_ACCESS)
+        try:
+            options["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [inherited]})
+            yield
+        finally:
+            _winapi.CloseHandle(inherited)
+
+
 def spawn_owned(
     argv: list[str],
     *,
@@ -302,10 +348,11 @@ def spawn_owned(
     child_environment = dict(os.environ if env is None else env)
     ownership_token = uuid.uuid4().hex
     child_environment["VASTARMORAI_PROCESS_TOKEN"] = ownership_token
-    child = subprocess.Popen(
-        argv, cwd=cwd, env=child_environment, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **options,
-    )
+    with startup_handoff(options) if name != "llama" else nullcontext():
+        child = subprocess.Popen(
+            argv, cwd=cwd, env=child_environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **options,
+        )
     # Retain group ownership even if the leader exits before identity is read.
     record: dict[str, Any] = {
         "name": name,

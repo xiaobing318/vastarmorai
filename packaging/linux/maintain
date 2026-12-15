@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -I
+"""Run via pkexec with fresh administrator authorization for each transaction."""
+import fcntl
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STATE = Path("/var/lib/vastarmorai")
+VERSION = "@version@"
+MAX_BYTES = 2 * 1024**3 - 1
+FORMAT = "--showformat=${Package} ${Version} ${Architecture}"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
+
+
+def run(*args):
+    subprocess.run(args, check=True, env=ENV, stdin=subprocess.DEVNULL)
+
+
+def query(*args):
+    return subprocess.check_output(args, text=True, env=ENV, stdin=subprocess.DEVNULL, timeout=30)
+
+
+def check_installed(version, expected=None):
+    status = query("/usr/bin/dpkg-query", "--show", FORMAT + " ${Status}", "vastarmorai")
+    generation = (STATE / "generation").read_text().strip()
+    if (not re.fullmatch("[0-9a-f]{32}", generation) or expected is not None and generation != expected
+            or status != f"vastarmorai {version} amd64 install ok installed"
+            or (STATE / "maintenance").exists()
+            or (STATE / "version").read_text().strip() != version):
+        raise ValueError("installed version changed, held or not configured")
+
+
+def stage(stream, package, version, digest):
+    # Root never follows a user-provided path, even after the GUI's initial checks.
+    hasher = hashlib.sha256()
+    with package.open("xb") as target:
+        while block := stream.read(1024**2):
+            if target.tell() + len(block) > MAX_BYTES:
+                raise ValueError("oversize package")
+            hasher.update(block)
+            target.write(block)
+    if not package.stat().st_size or hasher.hexdigest() != digest:
+        raise ValueError("package integrity check failed")
+    if query("/usr/bin/dpkg-deb", "--show", FORMAT, package) != f"vastarmorai {version} amd64":
+        raise ValueError("wrong package, version or architecture")
+
+
+def apply(command, generation, target):
+    with (STATE / "assistant.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_installed(VERSION, generation)
+        lock.truncate(0)
+        lock.write(f"{os.getpid()} {VERSION} {generation} {target}\n")
+        lock.flush()
+        run(*command)
+
+
+def maintain(args, stream):
+    if len(args) == 3 and args[:2] == ["remove", VERSION]:
+        apply(["/usr/bin/dpkg", "--remove", "vastarmorai"], args[2], "-")
+        return
+    if len(args) != 5 or args[:2] != ["upgrade", VERSION]:
+        raise ValueError("invalid maintenance request")
+    generation, version, digest = args[2:]
+    if (not re.fullmatch(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}", version)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("invalid version or digest")
+    run("/usr/bin/dpkg", "--compare-versions", VERSION, "lt", version)
+    with tempfile.TemporaryDirectory(dir=STATE, prefix="update-") as staging:
+        package = Path(staging) / f"vastarmorai_{version}_amd64.deb"
+        stage(stream, package, version, digest)
+        apply(["/usr/bin/apt-get", "--assume-yes", "--no-remove", "--only-upgrade",
+               "--no-install-recommends", "install", package], generation, version)
+        check_installed(version)
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        raise SystemExit("Administrator authorization required")
+    try:
+        maintain(sys.argv[1:], sys.stdin.buffer)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"vastarmorai: {error}") from None

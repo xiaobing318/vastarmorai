@@ -19,7 +19,9 @@ export interface TaskTrace {
 const prefix = 'vastarmorai.task.v1.';
 const clock = () => performance.timeOrigin + performance.now();
 
-async function post(event: string, fields: Record<string, string | number>): Promise<boolean> {
+async function post(
+	event: string, fields: Record<string, string | number>, onMissing?: () => void
+): Promise<boolean> {
 	try {
 		const response = await fetch('/vastarmorai/tasks/' + event, {
 			method: 'POST',
@@ -28,11 +30,34 @@ async function post(event: string, fields: Record<string, string | number>): Pro
 			signal: AbortSignal.timeout(1500),
 			redirect: 'error'
 		});
+		if (response.status === 404) onMissing?.();
 		return response.status === 204;
 	} catch {
 		// Chat still works when task measurement is unavailable.
 		return false;
 	}
+}
+
+// A tab waiting for tool approval is still active even between HTTP requests.
+// The timer belongs to the tab and must never be serialized into a replay record.
+const heartbeats = new Map<string, () => void>();
+
+function track(task: TaskTrace, replay = false): TaskTrace {
+	if (typeof document === 'undefined') return task;
+	const { id, token } = task;
+	heartbeats.get(id)?.();
+	const beat = () => { void post('heartbeat', { id, token }, stop); };
+	const visible = () => { if (!document.hidden) beat(); };
+	const timer = setInterval(beat, 30_000);
+	function stop() {
+		clearInterval(timer);
+		document.removeEventListener('visibilitychange', visible);
+		if (heartbeats.get(id) === stop) heartbeats.delete(id);
+	}
+	heartbeats.set(id, stop);
+	document.addEventListener('visibilitychange', visible);
+	if (replay) beat();
+	return task;
 }
 
 export async function startTask(): Promise<TaskTrace | undefined> {
@@ -50,7 +75,7 @@ export async function startTask(): Promise<TaskTrace | undefined> {
 			messageId: '', streamId: '', completionId: '', cleanStop: false,
 			replaying: false, matched: false, closed: false
 		};
-		if (await post('start', { id: task.id, token })) return task;
+		if (await post('start', { id: task.id, token })) return track(task);
 	} catch {
 		// Restricted browsing modes can disable crypto or storage.
 	}
@@ -90,7 +115,7 @@ export function restoreTask(streamId: string): TaskTrace | undefined {
 			!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(task.id) ||
 			!/^[0-9a-f]{64}$/.test(task.token) ||
 			!Number.isFinite(task.startWall) || !Number.isFinite(task.startClock)) return;
-		return { ...task, replaying: true, matched: false, cleanStop: false };
+		return track({ ...task, replaying: true, matched: false, cleanStop: false }, true);
 	} catch { return; }
 }
 
@@ -114,6 +139,7 @@ export function verifyEnd(task: TaskTrace | undefined, reason: string | undefine
 export function finishTask(task: TaskTrace | undefined, state: TaskState): void {
 	if (!task || task.closed) return;
 	task.closed = true;
+	heartbeats.get(task.id)?.();
 	let elapsedMs = Math.round(clock() - task.startClock);
 	const wallMs = Date.now() - task.startWall;
 	if (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0 || Math.abs(elapsedMs - wallMs) > 5000) {

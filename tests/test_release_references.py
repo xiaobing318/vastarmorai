@@ -11,7 +11,7 @@ from tests import frozen_smoke
 TEMPLATE = Path("configure/websearch-references.json")
 
 
-def test_two_zero_argument_launches_use_per_install_state(tmp_path, monkeypatch):
+def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
     version = frozen_smoke.source_version(frozen_smoke.PROJECT)
     root = tmp_path / frozen_smoke.version_directory(version)
     (root / "_internal").mkdir(parents=True)
@@ -29,7 +29,7 @@ def test_two_zero_argument_launches_use_per_install_state(tmp_path, monkeypatch)
             assert len(argv) == 1 and cwd == tmp_path
             self.path = Path(argv[0])
             assert self.path.name == executable.name
-            config = self.path.with_name("vastarmorai.json")
+            config = frozen_smoke.profile_config(env)
             assert config.is_file()
             base = Path(env["VASTARMORAI_STATE_DIR"])
             state_bases.add(base)
@@ -41,7 +41,7 @@ def test_two_zero_argument_launches_use_per_install_state(tmp_path, monkeypatch)
                 "supervisor": {"pid": self.pid}, "supervisorAlive": True,
                 "processStates": {"llama": "running", "gateway": "running"},
             })
-            active[self.path] = self
+            active[config] = self
             events.append(("start", self.pid))
 
         def poll(self):
@@ -55,7 +55,13 @@ def test_two_zero_argument_launches_use_per_install_state(tmp_path, monkeypatch)
             self.running = False
 
     def command(path, argv, cwd, env, **kwargs):
-        child = active[path]
+        config = frozen_smoke.profile_config(env)
+        if argv == ["--Initialize"]:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.touch()
+            config.with_name("vastarmorai-secrets.json").touch()
+            return ""
+        child = active[config]
         snapshot = frozen_smoke.state.read_state(child.directory)
         if argv == ["--Status", "--Json"]:
             return json.dumps(snapshot or {"status": "stopped"})
@@ -94,9 +100,11 @@ def test_foreground_timeout_terminates_unregistered_launcher(tmp_path, monkeypat
     folder = tmp_path / "bin"
     folder.mkdir()
     monkeypatch.setattr(frozen_smoke.subprocess, "Popen", lambda *args, **kwargs: Stuck())
+    profile = frozen_smoke.profile_environment(tmp_path / "user")
+    frozen_smoke.profile_config(profile).parent.mkdir(parents=True)
     with pytest.raises(TimeoutError, match="never became ready"):
         with frozen_smoke.foreground_instance(
-            folder / "launcher", tmp_path, {"VASTARMORAI_STATE_DIR": str(tmp_path / "state")}, timeout=0,
+            folder / "launcher", tmp_path, {**profile, "VASTARMORAI_STATE_DIR": str(tmp_path / "state")}, timeout=0,
         ):
             pytest.fail("An unregistered launcher must not signal readiness")
     assert calls == ["terminate", "wait"]
@@ -151,19 +159,25 @@ def test_smoke_launcher_uses_a_fresh_installation(tmp_path):
     root = tmp_path / "smoke"
     root.mkdir()
     (bundle / "_internal").mkdir(parents=True)
+    (bundle / "defaults").mkdir()
+    (bundle / "defaults/vastarmorai-secrets.json").write_bytes(b'{"keys":{}}')
     lock = bundle / ".runtime" / "settings" / "launcher.lock"
     lock.parent.mkdir(parents=True)
     lock.write_bytes(b"existing operator state")
-    executable_name = "vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"
-    (bundle / executable_name).write_bytes(b"test launcher")
+    suffix = ".exe" if os.name == "nt" else ""
+    for role in ("cli", "gui", "maintenance"):
+        (bundle / f"vastarmorai-{role}{suffix}").write_bytes(role.encode())
     (bundle / "_internal" / "resource").write_bytes(b"test resource")
     (bundle / "vastarmorai-secrets.json").write_bytes(b"existing operator credentials")
     isolated = frozen_smoke.isolated_launcher(bundle, root)
     assert isolated.parent == root
-    assert isolated.read_bytes() == b"test launcher"
+    assert isolated.read_bytes() == b"cli"
+    assert (root / f"vastarmorai-gui{suffix}").read_bytes() == b"gui"
+    assert (root / f"vastarmorai-maintenance{suffix}").read_bytes() == b"maintenance"
     assert (root / "_internal" / "resource").read_bytes() == b"test resource"
     assert not (root / ".runtime").exists()
-    assert json.loads((root / "vastarmorai-secrets.json").read_bytes()) == {"keys": {}}
+    assert not (root / "vastarmorai-secrets.json").exists()
+    assert json.loads((root / "defaults/vastarmorai-secrets.json").read_bytes()) == {"keys": {}}
     assert lock.read_bytes() == b"existing operator state"
     assert (bundle / "vastarmorai-secrets.json").read_bytes() == b"existing operator credentials"
 
@@ -180,7 +194,7 @@ def stage_template(tmp_path, monkeypatch, data):
 
 @pytest.mark.parametrize("configuration,flags,approved", [
     (None, [], False), (None, ["--approved-references"], True),
-    ("portable-template", [], True), ("local", [], False),
+    ("default", [], True), ("local", [], False),
 ])
 def test_frozen_smoke_release_mode(monkeypatch, tmp_path, configuration, flags, approved):
     if configuration is not None:

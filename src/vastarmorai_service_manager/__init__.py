@@ -1,4 +1,4 @@
-"""Portable VASTARMOR launcher."""
+"""vastarmorai launcher."""
 
 from importlib.metadata import version as distribution_version
 

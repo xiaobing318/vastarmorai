@@ -1,5 +1,5 @@
 # -*- mode: python -*-
-"""Native onedir bundle. Editable deployment files are added by build-portable-package.py."""
+"""Share one read-only tree between the console and the windowed entry points."""
 
 import sys
 from importlib.metadata import version
@@ -14,6 +14,8 @@ datas = collect_data_files("vastarmorai_mcp_materials")
 datas += collect_data_files("vastarmorai_mcp_websearch")
 datas += copy_metadata("vastarmorai", recursive=True)
 datas += [
+    (str(root / "assets/vastarmorai.ico"), "assets"),
+    (str(root / "scripts/update.schema.json"), "."),
     (str(root / "ui/admin/dist"), "admin-ui"),
     (str(root / "ui/chat/dist"), "chat-ui"),
     (str(root / "vastarmorai.schema.json"), "."),
@@ -24,42 +26,33 @@ datas += [
     ),
 ]
 
-a = Analysis(
-    [str(root / "scripts/portable-cli-entry.py")],
-    pathex=[str(root / "src"), str(root / "src/vastarmorai-mcp-materials/src"),
-            str(root / "src/vastarmorai-mcp-websearch/src")],
-    binaries=[],
-    datas=datas,
-    # tzdata's hook includes both the IANA database and its importable packages.
-    hiddenimports=["tzdata"],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=["pytest", "_pytest", "tkinter"],
-    noarchive=False,
-    optimize=0,
-)
-pyz = PYZ(a.pure)
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="vastarmorai-cli",
-    icon=str(root / "assets" / "vastarmorai.ico") if platform_name == "windows" else None,
-    contents_directory="_internal",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    console=True,
-    disable_windowed_traceback=False,
-)
+def freeze(entry, name, console):
+    graph = Analysis(
+        [str(root / "scripts" / entry)],
+        pathex=[str(root / "src"), str(root / "src/vastarmorai-mcp-materials/src"),
+                str(root / "src/vastarmorai-mcp-websearch/src")],
+        binaries=[],
+        datas=datas if console else [],
+        hiddenimports=["tzdata"],
+        excludes=["pytest", "_pytest", "tkinter"],
+    )
+    executable = EXE(
+        PYZ(graph.pure), graph.scripts, [],
+        exclude_binaries=True,
+        name=name,
+        icon=str(root / "assets/vastarmorai.ico") if platform_name == "windows" else None,
+        contents_directory="_internal",
+        upx=False,
+        console=console,
+    )
+    return executable, graph.binaries, graph.datas
+
+
+cli = freeze("cli-entry.py", "vastarmorai-cli", True)
+gui = freeze("desktop-entry.py", "vastarmorai-gui", False)
 coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
+    *cli,
+    *gui,
     upx=False,
     name=f"vastarmorai-{version('vastarmorai')}-{platform_name}-x86_64",
 )

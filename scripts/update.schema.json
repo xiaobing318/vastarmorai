@@ -1,0 +1,218 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vastarmorai 原生安装包更新清单",
+  "type": "object",
+  "description": "作用：记录一个稳定版本的更新资源。候选值：一个包含产品、版本和双平台安装信息的对象。影响：清单通过校验后，客户端仅下载本机适用的资源。",
+  "additionalProperties": false,
+  "required": [
+    "formatVersion",
+    "product",
+    "version",
+    "packages"
+  ],
+  "properties": {
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "作用：指定清单格式。候选值：整数 1。影响：按当前字段规则读取，未知版本停止处理。"
+    },
+    "product": {
+      "type": "string",
+      "description": "作用：绑定更新所属产品。候选值：vastarmorai。影响：防止安装其他产品的发布包。",
+      "const": "vastarmorai"
+    },
+    "version": {
+      "type": "string",
+      "description": "作用：指定当前发布的目标版本。候选值：长度不超过 32 个字符且无前导零的 X.Y.Z 正式版。影响：须与发布标签及包内版本相同，用户只能安装更新的版本。",
+      "maxLength": 32,
+      "pattern": "^(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}(?![\\s\\S])"
+    },
+    "packages": {
+      "type": "object",
+      "description": "作用：按平台索引原生安装包。候选值：同时包含 linux 和 windows 的对象。影响：Linux 读取 DEB，Windows 读取 MSI。",
+      "additionalProperties": false,
+      "required": [
+        "linux",
+        "windows"
+      ],
+      "properties": {
+        "linux": {
+          "type": "object",
+          "description": "作用：指定 Linux 的安装和差异信息。候选值：一个完整包对象，可含一个 delta 对象。影响：该平台核验完整包，存在适用的差异时优先下载差异。",
+          "additionalProperties": false,
+          "required": [
+            "architecture",
+            "filename",
+            "size",
+            "sha256"
+          ],
+          "properties": {
+            "architecture": {
+              "type": "string",
+              "description": "作用：约束安装处理器架构。候选值：x86_64。影响：仅支持该平台 64 位 x86 主机。",
+              "const": "x86_64"
+            },
+            "filename": {
+              "type": "string",
+              "description": "作用：定位 Linux 完整包。候选值：与目标版本一致的 vastarmorai-X.Y.Z-linux-x86_64.deb。影响：仅从对应标签下载同名文件，其他文件名无效。",
+              "pattern": "^vastarmorai-(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}-linux-x86_64\\.deb(?![\\s\\S])"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647,
+              "description": "作用：指定完整包的字节数。候选值：1 至 2147483647 的整数。影响：用于预留空间和限制读取量，实测长度不符则拒绝安装。"
+            },
+            "sha256": {
+              "type": "string",
+              "description": "作用：校验完整包的字节内容。候选值：64 位小写十六进制 SHA-256。影响：相同则通过内容校验，不同则拒绝安装。",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "delta": {
+              "type": "object",
+              "description": "作用：描述相邻版本的差异包。候选值：省略或提供一组基包和差异包信息。影响：省略则下载完整包，提供时仅在基包匹配且差异小于完整包的 80% 时尝试重建。",
+              "additionalProperties": false,
+              "required": [
+                "algorithm",
+                "baseVersion",
+                "baseSize",
+                "baseSha256",
+                "filename",
+                "size",
+                "sha256"
+              ],
+              "properties": {
+                "algorithm": {
+                  "type": "string",
+                  "description": "作用：指定差异重建算法。候选值：zstd-1.5.7。影响：使用 Zstandard 1.5.7 的 patch-from 模式，其他算法不适用。",
+                  "const": "zstd-1.5.7"
+                },
+                "baseVersion": {
+                  "type": "string",
+                  "description": "作用：指定生成差异的基包版本。候选值：长度不超过 32 个字符且无前导零的 X.Y.Z 正式版。影响：仅与已安装版本完全相同时尝试差异更新。",
+                  "maxLength": 32,
+                  "pattern": "^(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}(?![\\s\\S])"
+                },
+                "baseSize": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 536870912,
+                  "description": "作用：指定基包的字节数。候选值：1 至 536870912 的整数。影响：用于预留空间和限制读取量，实测长度不符则改用完整包。"
+                },
+                "baseSha256": {
+                  "type": "string",
+                  "description": "作用：校验基包的字节内容。候选值：64 位小写十六进制 SHA-256。影响：相同则通过内容校验，不同则改用完整包。",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                },
+                "filename": {
+                  "type": "string",
+                  "description": "作用：定位 Linux 差异包。候选值：vastarmorai-基包版本-to-目标版本-linux-x86_64.delta.zst。影响：文件名必须对应两个指定版本及平台，否则无法重建。",
+                  "pattern": "^vastarmorai-(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}-to-(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}-linux-x86_64\\.delta\\.zst(?![\\s\\S])"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 429496729,
+                  "description": "作用：指定差异包的字节数。候选值：1 至 429496729 的整数。影响：用于预留空间和限制读取量，实测长度不符则改用完整包。"
+                },
+                "sha256": {
+                  "type": "string",
+                  "description": "作用：校验差异包的字节内容。候选值：64 位小写十六进制 SHA-256。影响：相同则通过内容校验，不同则改用完整包。",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                }
+              }
+            }
+          }
+        },
+        "windows": {
+          "type": "object",
+          "description": "作用：指定 Windows 的安装和差异信息。候选值：一个完整包对象，可含一个 delta 对象。影响：该平台核验完整包，存在适用的差异时优先下载差异。",
+          "additionalProperties": false,
+          "required": [
+            "architecture",
+            "filename",
+            "size",
+            "sha256"
+          ],
+          "properties": {
+            "architecture": {
+              "type": "string",
+              "description": "作用：约束安装处理器架构。候选值：x86_64。影响：仅支持该平台 64 位 x86 主机。",
+              "const": "x86_64"
+            },
+            "filename": {
+              "type": "string",
+              "description": "作用：定位 Windows 完整包。候选值：与目标版本一致的 vastarmorai-X.Y.Z-windows-x86_64.msi。影响：仅从对应标签下载同名文件，其他文件名无效。",
+              "pattern": "^vastarmorai-(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}-windows-x86_64\\.msi(?![\\s\\S])"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647,
+              "description": "作用：指定完整包的字节数。候选值：1 至 2147483647 的整数。影响：用于预留空间和限制读取量，实测长度不符则拒绝安装。"
+            },
+            "sha256": {
+              "type": "string",
+              "description": "作用：校验完整包的字节内容。候选值：64 位小写十六进制 SHA-256。影响：相同则通过内容校验，不同则拒绝安装。",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "delta": {
+              "type": "object",
+              "description": "作用：描述相邻版本的差异包。候选值：省略或提供一组基包和差异包信息。影响：省略则下载完整包，提供时仅在基包匹配且差异小于完整包的 80% 时尝试重建。",
+              "additionalProperties": false,
+              "required": [
+                "algorithm",
+                "baseVersion",
+                "baseSize",
+                "baseSha256",
+                "filename",
+                "size",
+                "sha256"
+              ],
+              "properties": {
+                "algorithm": {
+                  "type": "string",
+                  "description": "作用：指定差异重建算法。候选值：zstd-1.5.7。影响：使用 Zstandard 1.5.7 的 patch-from 模式，其他算法不适用。",
+                  "const": "zstd-1.5.7"
+                },
+                "baseVersion": {
+                  "type": "string",
+                  "description": "作用：指定生成差异的基包版本。候选值：长度不超过 32 个字符且无前导零的 X.Y.Z 正式版。影响：仅与已安装版本完全相同时尝试差异更新。",
+                  "maxLength": 32,
+                  "pattern": "^(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}(?![\\s\\S])"
+                },
+                "baseSize": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 536870912,
+                  "description": "作用：指定基包的字节数。候选值：1 至 536870912 的整数。影响：用于预留空间和限制读取量，实测长度不符则改用完整包。"
+                },
+                "baseSha256": {
+                  "type": "string",
+                  "description": "作用：校验基包的字节内容。候选值：64 位小写十六进制 SHA-256。影响：相同则通过内容校验，不同则改用完整包。",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                },
+                "filename": {
+                  "type": "string",
+                  "description": "作用：定位 Windows 差异包。候选值：vastarmorai-基包版本-to-目标版本-windows-x86_64.delta.zst。影响：文件名必须对应两个指定版本及平台，否则无法重建。",
+                  "pattern": "^vastarmorai-(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}-to-(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}-windows-x86_64\\.delta\\.zst(?![\\s\\S])"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 429496729,
+                  "description": "作用：指定差异包的字节数。候选值：1 至 429496729 的整数。影响：用于预留空间和限制读取量，实测长度不符则改用完整包。"
+                },
+                "sha256": {
+                  "type": "string",
+                  "description": "作用：校验差异包的字节内容。候选值：64 位小写十六进制 SHA-256。影响：相同则通过内容校验，不同则改用完整包。",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

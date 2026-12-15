@@ -9,8 +9,6 @@ import re
 import signal
 import subprocess
 import sys
-import tarfile
-import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,12 +16,12 @@ sys.path.insert(0, str(ROOT))
 
 
 def path(value: str) -> Path:
-    # Keep lexical path components for archive link checks.
+    # Keep lexical path components for package link checks.
     return Path(value).expanduser().absolute()
 
 
 def invoke_build(arguments: list[str]) -> int:
-    command = [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "scripts/build-portable-package.py"), *arguments]
+    command = [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "scripts/build-installer.py"), *arguments]
     if os.name == "posix":
         # Keep the public PID and the inherited build lock until all writers finish.
         os.chdir(ROOT)
@@ -58,7 +56,7 @@ def main(operation: str, arguments: list[str]) -> int:
         from scripts.ui_build import validate_frontends
         from vastarmorai_service_manager.ui_assets import ui_read_lock
 
-        for dependency in ("pytest", "pytest-asyncio", "pyinstaller"):
+        for dependency in ("pytest", "pytest-asyncio", "pyinstaller", "PySide6"):
             try:
                 importlib.metadata.version(dependency)
             except importlib.metadata.PackageNotFoundError:
@@ -71,17 +69,16 @@ def main(operation: str, arguments: list[str]) -> int:
 
     if operation == "--Build":
         options = []
-        for flag, internal in (("--BuildConfig", "--build-config"), ("--RuntimeConfig", "--config")):
-            if flag in arguments:
-                options.extend([internal, str(path(arguments[arguments.index(flag) + 1]))])
+        if "--BuildConfig" in arguments:
+            options.extend(["--build-config", str(path(arguments[arguments.index("--BuildConfig") + 1]))])
         for flag, internal in (("--SkipSync", "--skip-sync"), ("--Replace", "--replace"),
                                ("--SkipBrowser", "--skip-browser")):
             if flag in arguments:
                 options.append(internal)
         return invoke_build(options)
 
-    if operation in {"--VerifyArchive", "--Deploy"}:
-        from scripts import archive_validation
+    if operation == "--VerifyPackage":
+        from scripts.package_validation import verify_package
 
         values = dict(zip(arguments[::2], arguments[1::2], strict=True))
         digest = values["--Sha256"]
@@ -91,11 +88,7 @@ def main(operation: str, arguments: list[str]) -> int:
         ):
             print("Invalid --Sha256 or --Tag.", file=sys.stderr)
             return 2
-        archive = path(values["--Archive"])
-        if operation == "--VerifyArchive":
-            archive_validation.verify_archive(archive, digest.lower(), tag)
-        else:
-            archive_validation.deploy(archive, digest.lower(), path(values["--Destination"]))
+        verify_package(path(values["--Package"]), digest.lower(), tag)
         return 0
 
     return 2
@@ -104,13 +97,12 @@ def main(operation: str, arguments: list[str]) -> int:
 if __name__ == "__main__":
     if sys.argv[1:2] in (["--Dev"], ["--BuildUi"]):
         signal.signal(signal.SIGINT, signal.default_int_handler)
-    if sys.argv[1:2] in (["--VerifyArchive"], ["--Deploy"], ["--Test"], ["--Dev"], ["--BuildUi"]):
+    if sys.argv[1:2] in (["--VerifyPackage"], ["--Test"], ["--Dev"], ["--BuildUi"]):
         signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
     try:
         raise SystemExit(main(sys.argv[1], sys.argv[2:]))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
-    except (OSError, ValueError, RuntimeError, ImportError, subprocess.CalledProcessError,
-            tarfile.TarError, zipfile.BadZipFile, EOFError) as error:
+    except (OSError, ValueError, RuntimeError, ImportError, subprocess.CalledProcessError, EOFError) as error:
         print(f"{sys.argv[1]} failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None

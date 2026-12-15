@@ -224,7 +224,7 @@ ZoneInfo("Asia/Singapore")
 if "dev" in config["dependencyGroups"]:
     modules += ["pytest", "pytest_asyncio"]
 if "build" in config["dependencyGroups"]:
-    modules += ["PyInstaller"]
+    modules += ["PyInstaller", "PySide6.QtWebEngineWidgets"]
 for name in modules:
     importlib.import_module(name)
 lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))

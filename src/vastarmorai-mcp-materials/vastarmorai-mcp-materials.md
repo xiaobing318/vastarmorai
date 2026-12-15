@@ -2,9 +2,9 @@
 
 ## 0. 运行方式
 
-资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。部署时编辑根 `vastarmorai.json`，启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
+资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。安装版编辑用户配置目录中的 `vastarmorai.json`，启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
 
-开发机器可使用完整的 `vastarmorai.local.json`，每条启动或管理命令都必须显式指定 `--RuntimeConfig vastarmorai.local.json`。该文件不会自动加载，也不会与默认配置合并。默认发行包只带便携配置，不附带本地配置原件。
+开发机器可使用完整的 `vastarmorai.local.json`，每条启动或管理命令都必须显式指定 `--RuntimeConfig vastarmorai.local.json`。该文件不会自动加载，也不会与默认配置合并。发行包只包含默认配置模板。用户目录与状态根的区别见[环境变量手册](../../docs/environment.md)。
 
 公开 MCP 路径为 `/vastarmorai-mcp-materials/mcp`。浏览器从 [https://chat.vastarmorai.com/](https://chat.vastarmorai.com/) 访问时，托管 MCP 自动使用同源地址，不会请求浏览者自己的 localhost。
 
@@ -170,7 +170,7 @@ SAFE_ANSWER:
 
 ## 2. 资料格式与热更新
 
-资料根目录由根配置中资料服务项的 `settings.root` 指定，默认是根部署目录下的 `src/vastarmorai-materials`。子项目附带的独立配置使用相对于本目录的 `../vastarmorai-materials`。文件必须放在上表的五个一级分类下。
+资料根目录由根配置中资料服务项的 `settings.root` 指定，默认是用户数据目录中的 `src/vastarmorai-materials`，源码版相对项目根目录。子项目附带的独立配置使用相对于本目录的 `../vastarmorai-materials`。文件必须放在上表的五个一级分类下。
 
 MCP 只索引五个一级分类目录及其子目录中的 `*.md` 文件。资料根目录的 `README.md`、`_maintenance` 目录，以及分类目录中的 xlsx 参数表、图片等非 Markdown 文件都不参与检索。目录与工具的对应关系、字段含义、`page_type` 清单和已知来源特性见 官方资料库的 `README.md`。
 
@@ -237,14 +237,14 @@ GET、POST、DELETE 各有与额度对应的有限 HTTP 连接池，llama 转发
 
 MCP 握手、健康响应和运行信息都包含服务版本。资料 MCP 独立维护自身版本，根项目统一生成发行包和冻结包元数据。依赖变动后请核对锁文件、测试和打包结果。
 
-Windows 在便携程序目录执行以下命令查看 MCP 日志。
+Windows 在当前版本的程序目录执行以下命令查看 MCP 日志。
 
 ```powershell
 .\vastarmorai-cli.exe --Logs --Role vastarmorai-mcp-materials
 .\vastarmorai-cli.exe --Logs --Role vastarmorai-mcp-materials --Follow
 ```
 
-Linux 便携程序使用 `./vastarmorai-cli` 加相同参数。从源码查看时，Windows 使用 `.\vastarmorai-dev.ps1`，Linux 使用 `./vastarmorai-dev.sh`，参数同上。
+Linux 安装版使用 `vastarmorai-cli` 加相同参数。从源码查看时，Windows 使用 `.\vastarmorai-dev.ps1`，Linux 使用 `./vastarmorai-dev.sh`，参数同上。
 
 若实例由本地配置启动，以上命令也要增加 `--RuntimeConfig vastarmorai.local.json`，否则会查询默认配置对应的另一份运行记录。
 

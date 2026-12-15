@@ -216,14 +216,13 @@ class UsageSampler:
         if self.thread.ident is not None:
             self.thread.join(timeout=2 * _SAMPLE_BUDGET + 6)
             if self.thread.is_alive():
-                _LOG.warning("Token sampler did not finish before the shutdown deadline")
+                raise RuntimeError("Token 统计采集器未能按时停止")
 
     def confirm_stopped(self) -> None:
+        if self.reopen:
+            raise RuntimeError("Token 统计数据尚未完成持久化")
         if self.store is not None and self.stopping.is_set() and not self.thread.is_alive():
-            try:
-                self.store.confirm_stopped(time.time(), self.router["createTime"])
-            except (sqlite3.Error, OSError):
-                _LOG.warning("Could not confirm stopped Token collection")
+            self.store.confirm_stopped(time.time(), self.router["createTime"])
 
     def _run(self) -> None:
         from .analytics import UsageStore
@@ -238,8 +237,10 @@ class UsageSampler:
                 self.reopen = False
                 asyncio.run(self._monitor())
             except (OSError, sqlite3.Error, ValueError, KeyError):
+                self.reopen = True
                 _LOG.exception("Could not initialize the Token sampler")
             except Exception:
+                self.reopen = True
                 _LOG.exception("Token sampler stopped")
                 break
             if self.stopping.is_set():

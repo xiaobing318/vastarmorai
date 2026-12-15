@@ -1,0 +1,113 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="vastarmorai" Manufacturer="vastarmorai" Version="$(var.AppVersion)"
+           UpgradeCode="{9027B0EB-41D9-4727-8D75-F94C873E134F}" ProductCode="$(var.AppCode)"
+           Scope="perUser" InstallerVersion="500" Language="1033" Codepage="65001" Compressed="yes">
+    <Media Id="1" Cabinet="vastarmorai.cab" EmbedCab="yes" CompressionLevel="mszip" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of vastarmorai is already installed." />
+    <Launch Condition="Installed OR VersionNT64" Message="vastarmorai requires 64-bit Windows." />
+    <Icon Id="AppIcon" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="DELETECONFIRMED" Secure="yes" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Feature Id="Application" Title="vastarmorai" Level="1">
+      <ComponentGroupRef Id="Payload" />
+      <ComponentRef Id="Registration" />
+    </Feature>
+
+    <!-- Run the independent helper from MSI storage, including during repair and uninstall.
+         The incoming major upgrade owns the gate while Windows removes the old package. -->
+    <Property Id="VASTARMORAIOLDGENERATION" Secure="yes" />
+    <Property Id="TransactionMode" Value="--install" />
+    <SetProperty Id="TransactionMode" Value="--remove" Sequence="execute" Before="MaintenanceBegin"
+                 Condition='Installed AND REMOVE ~= "ALL"' />
+    <SetProperty Id="RebootState" Value="--pending-reboot" Sequence="execute" After="InstallExecute"
+                 Condition="ReplacedInUseFiles" />
+    <Binary Id="Maintenance" SourceFile="$(var.Helper)" />
+    <CustomAction Id="MaintenanceBegin" BinaryRef="Maintenance"
+                  ExeCommand="--msi-begin [ProductCode] [ProductVersion] &quot;[CLIENTPROCESSID]&quot; [TransactionMode] [VASTARMORAIOLDGENERATION]" Execute="immediate" Return="check" />
+    <CustomAction Id="MaintenanceRollback" BinaryRef="Maintenance"
+                  ExeCommand="--msi-abort [ProductCode] [ProductVersion] &quot;[CLIENTPROCESSID]&quot; [TransactionMode]" Execute="rollback" Return="ignore" />
+    <CustomAction Id="MaintenanceCommit" BinaryRef="Maintenance"
+                  ExeCommand="--msi-end [ProductCode] [ProductVersion] &quot;[CLIENTPROCESSID]&quot; [TransactionMode] [RebootState]" Execute="commit" Return="check" />
+    <CustomAction Id="MaintenancePurge" BinaryRef="Maintenance"
+                  ExeCommand="--msi-end [ProductCode] [ProductVersion] &quot;[CLIENTPROCESSID]&quot; [TransactionMode] --purge-after-uninstall [RebootState]" Execute="commit" Return="ignore" />
+
+    <!-- A failed old-version uninstall can occur before the rollback action is queued. -->
+    <SetProperty Id="GateEntered" Value="1" Sequence="execute" After="MaintenanceBegin"
+                 Condition="NOT UPGRADINGPRODUCTCODE" />
+    <CustomAction Id="MaintenanceError" BinaryRef="Maintenance"
+                  ExeCommand="--msi-abort [ProductCode] [ProductVersion] &quot;[CLIENTPROCESSID]&quot; [TransactionMode]" Execute="immediate" Return="ignore" />
+    <CustomAction Id="MaintenanceCancel" BinaryRef="Maintenance"
+                  ExeCommand="--msi-abort [ProductCode] [ProductVersion] &quot;[CLIENTPROCESSID]&quot; [TransactionMode]" Execute="immediate" Return="ignore" />
+    <CustomAction Id="RequireRollback" Error="Windows Installer rollback is required to maintain vastarmorai." />
+    <InstallExecuteSequence>
+      <Custom Action="RequireRollback" Before="MaintenanceBegin" Condition="RollbackDisabled OR DISABLEROLLBACK" />
+      <Custom Action="MaintenanceBegin" Before="RemoveExistingProducts" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="MaintenanceError" OnExit="error" Condition="GateEntered" />
+      <Custom Action="MaintenanceCancel" OnExit="cancel" Condition="GateEntered" />
+      <Custom Action="MaintenanceRollback" After="RemoveExistingProducts" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <!-- Finish pending file operations before sampling ReplacedInUseFiles. -->
+      <InstallExecute Before="MaintenanceCommit" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="MaintenanceCommit" Before="InstallFinalize"
+              Condition='NOT UPGRADINGPRODUCTCODE AND NOT (Installed AND REMOVE ~= "ALL" AND UILevel = 5 AND DELETECONFIRMED = "1")' />
+      <Custom Action="MaintenancePurge" After="MaintenanceCommit"
+              Condition='NOT UPGRADINGPRODUCTCODE AND Installed AND REMOVE ~= "ALL" AND UILevel = 5 AND DELETECONFIRMED = "1"' />
+    </InstallExecuteSequence>
+
+    <UI>
+      <TextStyle Id="Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="Heading" FaceName="Segoe UI" Size="12" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="Normal" />
+      <Dialog Id="Install" Width="360" Height="145" Title="vastarmorai">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="324" Height="22"
+                 Text="{&amp;Heading}Install vastarmorai [ProductVersion]" />
+        <Control Id="Message" Type="Text" X="18" Y="48" Width="324" Height="46"
+                 Text="Install for the current user. Stop services and close vastarmorai before upgrading. Your settings and data will be kept." />
+        <Control Id="Next" Type="PushButton" X="194" Y="107" Width="70" Height="20" Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="272" Y="107" Width="70" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Maintain" Width="370" Height="192" Title="vastarmorai">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="22"
+                 Text="{&amp;Heading}Manage vastarmorai [ProductVersion]" />
+        <Control Id="Message" Type="Text" X="18" Y="47" Width="334" Height="41"
+                 Text="Stop services and close vastarmorai first. Uninstall keeps your settings and data by default (recommended)." />
+        <Control Id="Cleanup" Type="CheckBox" X="18" Y="90" Width="334" Height="20"
+                 Property="DeleteUserData" CheckBoxValue="1" Text="Also delete my settings and application data on uninstall" />
+        <Control Id="External" Type="Text" X="30" Y="113" Width="318" Height="26"
+                 Text="External models, materials and imported originals are kept." />
+        <Control Id="Repair" Type="PushButton" X="18" Y="154" Width="70" Height="20"
+                 DisableCondition="REMOVE OR DeleteUserData" EnableCondition="NOT REMOVE AND NOT DeleteUserData" Text="Repair">
+          <Publish Event="ReinstallMode" Value="amus" Order="1" />
+          <Publish Event="Reinstall" Value="ALL" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="Uninstall" Type="PushButton" X="204" Y="154" Width="70" Height="20" Text="Uninstall">
+          <Publish Property="DELETECONFIRMED" Value="1" Condition="DeleteUserData" Order="1" />
+          <Publish Property="DELETECONFIRMED" Value="0" Condition="NOT DeleteUserData" Order="2" />
+          <Publish Event="Remove" Value="ALL" Order="3" />
+          <Publish Event="EndDialog" Value="Return" Order="4" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="282" Y="154" Width="70" Height="20" Default="yes" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Working" Width="360" Height="98" Title="vastarmorai" Modeless="yes" NoMinimize="yes">
+        <Control Id="Status" Type="Text" TabSkip="no" X="18" Y="17" Width="324" Height="24" Text="Configuring vastarmorai..." />
+        <Control Id="Progress" Type="ProgressBar" X="18" Y="53" Width="324" Height="13" ProgressBlocks="yes">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+      </Dialog>
+    </UI>
+    <SetProperty Id="DELETECONFIRMED" Value="0" Sequence="ui" Before="CostFinalize" />
+    <InstallUISequence>
+      <Show Dialog="Install" After="CostFinalize" Condition="NOT Installed AND UILevel = 5" />
+      <Show Dialog="Maintain" After="Install" Condition="Installed AND NOT REINSTALL AND UILevel = 5" />
+      <Show Dialog="Working" Before="ExecuteAction" Condition="UILevel = 5" />
+    </InstallUISequence>
+  </Package>
+</Wix>

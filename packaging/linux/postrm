@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+# @guard@
+
+if ACTION in {"upgrade", "failed-upgrade", "abort-upgrade"}:
+    raise SystemExit(0)  # Only the matching postinst can release the upgrade fence.
+require(ACTION in {"remove", "purge", "disappear", "abort-install"}, "unsupported postrm operation")
+if not MARKER.exists() and active() == ("", ""):
+    raise SystemExit(0)
+with locked("postrm"):
+    tx = read_transaction()
+    own(tx, resume=ACTION in {"remove", "purge"})
+    if ACTION == "abort-install":
+        require(not tx["old"] and tx["new"] == VERSION and tx["phase"] == "unpack", "unrelated abort")
+    else:
+        require(tx["old"] == VERSION and tx["phase"] in {"remove", "retire"}, "unrelated removal")
+        registered, status = registration()
+        require((not registered or registered == VERSION) and status in {"half-installed", "config-files", "not-installed"}
+                and not (PROGRAMS / VERSION / "vastarmorai-cli").exists(), "removal not complete")
+    advance(tx, "retire")
+    for name in ("version", "generation"):
+        (STATE / name).unlink(missing_ok=True)
+    # Never unlink runtime.lock, including purge. The user cleanup helper reuses this inode.
+    finish(tx)

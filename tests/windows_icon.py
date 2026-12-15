@@ -14,7 +14,7 @@ def _resource_bytes(pe: pefile.PE, entry) -> bytes:
     return pe.get_data(location.OffsetToData, location.Size)
 
 
-def verify_windows_icon(executable: Path, source: Path) -> None:
+def verify_windows_icon(executable: Path, source: Path, *, console: bool = True) -> None:
     ico = source.read_bytes()
     required_sizes = {16, 20, 24, 32, 40, 48, 64, 256}
     reserved, kind, count = struct.unpack_from("<HHH", ico)
@@ -24,6 +24,8 @@ def verify_windows_icon(executable: Path, source: Path) -> None:
     with pefile.PE(str(executable), fast_load=True) as pe:
         if pe.FILE_HEADER.Machine != pefile.MACHINE_TYPE["IMAGE_FILE_MACHINE_AMD64"]:
             raise ValueError("Expected an x86_64 Windows launcher")
+        if pe.OPTIONAL_HEADER.Subsystem != (3 if console else 2):
+            raise ValueError(f"Wrong PE console or graphical subsystem for {executable.name}")
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
         root = getattr(pe, "DIRECTORY_ENTRY_RESOURCE", None)
         resources = {item.id: item.directory.entries for item in root.entries} if root else {}

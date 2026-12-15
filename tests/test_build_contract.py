@@ -7,8 +7,6 @@ import json
 import os
 import subprocess
 import sys
-import tarfile
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -18,7 +16,7 @@ from vastarmorai_service_manager.config import load_config
 
 
 _SPEC = importlib.util.spec_from_file_location(
-    "vastarmor_build_contract", Path(__file__).resolve().parents[1] / "scripts/build-portable-package.py"
+    "vastarmor_build_contract", Path(__file__).resolve().parents[1] / "scripts/build-installer.py"
 )
 assert _SPEC is not None and _SPEC.loader is not None
 build = importlib.util.module_from_spec(_SPEC)
@@ -73,6 +71,7 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     assert config["llamaServer"]["modelsRoot"] == "../ModelsData/TransformerModels"
     assert (bundle / "vastarmorai.schema.json").is_file()
     assert (bundle / "docs/development.md").is_file()
+    assert (bundle / "docs/environment.md").is_file()
     assert (bundle / "configure/README.md").is_file()
     assert config["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
     assert config["llamaServer"]["modelsDirectory"] == "SmartXH"
@@ -226,7 +225,7 @@ def test_portable_template_rejects_model_directory_outside_root(root: str, direc
     original = source_config()
     original["llamaServer"]["modelsRoot"] = root
     original["llamaServer"]["modelsDirectory"] = directory
-    with pytest.raises(ValueError, match="Use --RuntimeConfig"):
+    with pytest.raises(ValueError, match="after installation"):
         build.deployment_config(original, "linux")
 
 
@@ -317,6 +316,7 @@ def deployment_source(tmp_path: Path) -> Path:
     )
     (source / "docs").mkdir()
     (source / "configure/README.md").write_text("预设\n", encoding="utf-8")
+    (source / "docs/environment.md").write_text("环境变量说明\n", encoding="utf-8")
     (source / "docs/development.md").write_text("开发环境引导说明\n", encoding="utf-8")
     (source / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.md").write_text(
         "[主说明](../../README.md)\n", encoding="utf-8"
@@ -609,7 +609,7 @@ def test_portable_references_are_relocatable_and_do_not_publish_a_private_list(d
     portable = build.deployment_config(raw, "windows", source_file=source_file)
     assert portable["mcpServers"][1]["settings"]["referencesFile"] == "./configure/websearch-references.json"
     settings["referencesFile"] = "./configure/team-urls.json"
-    with pytest.raises(ValueError, match="Use --RuntimeConfig"):
+    with pytest.raises(ValueError, match="after installation"):
         build.deployment_config(raw, "windows", source_file=source_file)
 
 
@@ -795,72 +795,43 @@ def test_frozen_resource_check_rejects_incomplete_deployment(
         frozen_smoke.verify_bundle_resources(bundle)
 
 
-def test_replace_refuses_unmarked_directory(tmp_path: Path) -> None:
-    bundle = tmp_path / "dist/vastarmorai-1.12.34-windows-x86_64"
-    bundle.mkdir(parents=True)
-    sentinel = bundle / "unrelated.txt"
-    sentinel.write_text("keep", encoding="utf-8")
-    with pytest.raises(FileNotFoundError):
-        build.validate_output(bundle, tmp_path, True, "windows", "1.12.34")
-    assert sentinel.read_text(encoding="utf-8") == "keep"
-
-
-def test_replace_refuses_output_outside_dist(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="outside"):
-        build.validate_output(tmp_path / "vastarmorai-1.12.34-windows-x86_64", tmp_path, True, "windows", "1.12.34")
-
-
-@pytest.mark.parametrize("platform_name,extension", [("windows", ".zip"), ("linux", ".tar.gz")])
-def test_versioned_archives_and_directories_can_coexist(tmp_path: Path, platform_name: str, extension: str) -> None:
+@pytest.mark.parametrize("platform_name,extension", [("windows", ".msi"), ("linux", ".deb")])
+def test_versioned_packages_coexist(tmp_path, platform_name, extension):
     dist = tmp_path / "dist"
-    old = dist / f"vastarmorai-1.12.33-{platform_name}-x86_64"
-    old.mkdir(parents=True)
-    (old / "VERSION.txt").write_bytes(b"1.12.33\n")
-    previous_asset = build.create_archive(old, platform_name)
-    previous_bytes = previous_asset.read_bytes()
-
-    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.12.34"\n', encoding="utf-8")
-    version = build.project_version(tmp_path)
-    bundle = dist / build.bundle_name(version, platform_name)
-    bundle.mkdir()
-    marker = {"product": "vastarmorai", "bundleFormat": "onedir", "version": version, "platform": platform_name}
-    build.write_object(bundle / "manifest.json", marker)
-    asset = build.create_archive(bundle, platform_name)
-    assert asset.name == f"vastarmorai-1.12.34-{platform_name}-x86_64{extension}"
-    if platform_name == "windows":
-        with zipfile.ZipFile(asset) as archive:
-            members = archive.namelist()
-    else:
-        with tarfile.open(asset) as archive:
-            members = archive.getnames()
-    assert {member.split("/")[0] for member in members} == {bundle.name}
-    staged = tmp_path / "build" / bundle.name
-    build.write_object(staged / "manifest.json", marker)
-    (staged / "new.txt").write_bytes(b"updated")
-    new_archive = build.create_archive(staged, platform_name).read_bytes()
-    build.publish_output(staged, tmp_path, True, platform_name, version)
-    assert (bundle / "new.txt").read_bytes() == b"updated"
-    assert asset.read_bytes() == new_archive
-    assert not list(dist.glob(".backup-*"))
-    assert (old / "VERSION.txt").read_bytes() == b"1.12.33\n"
-    assert previous_asset.read_bytes() == previous_bytes
+    dist.mkdir()
+    old = dist / build.package_name("0.12.0", platform_name)
+    old.write_bytes(b"old")
+    package = tmp_path / build.package_name("0.12.1", platform_name)
+    assert package.name == f"vastarmorai-0.12.1-{platform_name}-x86_64{extension}"
+    package.write_bytes(b"new")
+    build.publish_output(package, tmp_path, False, platform_name, "0.12.1")
+    assert old.read_bytes() == b"old"
+    assert (dist / package.name).read_bytes() == b"new"
+    assert len(list(dist.iterdir())) == 2
 
 
-@pytest.mark.parametrize("field,wrong", [("version", "1.12.33"), ("platform", "linux")])
-def test_replace_refuses_another_build_identity(tmp_path: Path, field: str, wrong: str) -> None:
-    bundle = tmp_path / "dist/vastarmorai-1.12.34-windows-x86_64"
-    manifest = {"product": "vastarmorai", "bundleFormat": "onedir", "version": "1.12.34", "platform": "windows"}
-    manifest[field] = wrong
-    build.write_object(bundle / "manifest.json", manifest)
-    with pytest.raises(ValueError, match="manifest"):
-        build.validate_output(bundle, tmp_path, True, "windows", "1.12.34")
-    assert (bundle / "manifest.json").is_file()
+@pytest.mark.parametrize("version", ["256.0.0", "1.256.0", "1.0.65536", "01.1.0", "1.2.3-alpha"])
+def test_version_must_be_usable_on_both_platforms(tmp_path, version):
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n')
+    with pytest.raises(ValueError):
+        build.project_version(tmp_path)
+
+
+def test_replace_refuses_folder_or_outside_dist(tmp_path):
+    name = build.package_name("0.12.0", "linux")
+    output = tmp_path / "dist" / name
+    output.mkdir(parents=True)
+    with pytest.raises(ValueError, match="non-file"):
+        build.validate_output(output, tmp_path, True, "linux", "0.12.0")
+    with pytest.raises(ValueError, match="outside"):
+        build.validate_output(tmp_path / name, tmp_path, True, "linux", "0.12.0")
+    assert output.is_dir()
 
 
 def test_manifest_rejects_unsynchronized_installed_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(build, "run", lambda *args, **kwargs: '{"dependencies":{"vastarmorai":"1.12.33"}}')
     with pytest.raises(ValueError, match="Synchronize the build environment"):
-        build.build_manifest(Path(sys.executable), tmp_path, "windows", False, "1.12.34")
+        build.build_manifest(Path(sys.executable), tmp_path, "windows", "1.12.34")
 
 
 def test_build_child_environment_keeps_caches_in_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -930,10 +901,11 @@ def test_build_sync_missing_local_uv_has_bootstrap_guidance(tmp_path: Path) -> N
         build.synchronize_build_environment(tmp_path)
 
 
-def test_build_configuration_option_is_separate_from_deployment_config() -> None:
-    args = build.build_parser().parse_args(["--config", "service.json", "--build-config", "tools.json"])
-    assert args.config == Path("service.json")
-    assert args.build_config == Path("tools.json")
+def test_installer_cannot_embed_a_private_runtime_config():
+    parser = build.build_parser()
+    assert parser.parse_args(["--build-config", "tools.json"]).build_config == Path("tools.json")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--config", "service.json"])
 
 
 def test_build_failure_retains_child_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -985,66 +957,6 @@ def test_materials_reject_external_symlink(tmp_path: Path) -> None:
         build.validate_material_tree(materials)
 
 
-def test_linux_archive_preserves_file_mode(tmp_path: Path) -> None:
-    bundle = tmp_path / "vastarmorai-linux-x86_64"
-    bundle.mkdir()
-    executable = bundle / "vastarmorai-cli"
-    executable.write_bytes(b"launcher")
-    executable.chmod(0o755)
-    archive = build.create_archive(bundle, "linux")
-    with tarfile.open(archive) as stream:
-        info = stream.getmember(f"{bundle.name}/vastarmorai-cli")
-        assert info.isfile()
-        if sys.platform != "win32":
-            assert info.mode & 0o111 == 0o111
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Symlink creation requires separate Windows privileges")
-def test_linux_archive_preserves_symlinks(tmp_path: Path) -> None:
-    bundle = tmp_path / "vastarmorai-linux-x86_64"
-    bundle.mkdir()
-    (bundle / "library.so.1").write_bytes(b"library")
-    (bundle / "library.so").symlink_to("library.so.1")
-    with tarfile.open(build.create_archive(bundle, "linux")) as stream:
-        link = stream.getmember(f"{bundle.name}/library.so")
-        assert link.issym()
-        assert link.linkname == "library.so.1"
-
-
-@pytest.mark.parametrize("platform_name", ["linux", "windows"])
-def test_replace_rolls_back_both_outputs_when_archive_switch_fails(tmp_path, monkeypatch, platform_name):
-    version = "1.2.3"
-    name = build.bundle_name(version, platform_name)
-    output = tmp_path / "dist" / name
-    staged = tmp_path / "build" / name
-    archive = build.archive_path(output, platform_name)
-    staged_archive = build.archive_path(staged, platform_name)
-    for parent, content in ((output, "existing"), (staged, "updated")):
-        marker = {
-            "product": "vastarmorai", "bundleFormat": "onedir", "version": version,
-            "platform": platform_name, "builtAtUtc": content,
-        }
-        build.write_object(parent / "manifest.json", marker)
-        build.create_archive(parent, platform_name)
-    original = archive.read_bytes()
-    from scripts import archive_validation
-    replace = archive_validation.rename_no_replace
-
-    def fail_switch(source, target):
-        if source == staged_archive:
-            raise PermissionError("archive is busy")
-        replace(source, target)
-
-    monkeypatch.setattr(archive_validation, "rename_no_replace", fail_switch)
-    with pytest.raises(FileExistsError, match="--Replace"):
-        build.publish_output(staged, tmp_path, False, platform_name, version)
-    with pytest.raises(PermissionError, match="archive is busy"):
-        build.publish_output(staged, tmp_path, True, platform_name, version)
-    assert build.read_object(output / "manifest.json")["builtAtUtc"] == "existing"
-    assert archive.read_bytes() == original
-    assert set(output.parent.iterdir()) == {output, archive}
-
-
 def test_prepared_child_keeps_build_flags_and_isolated_entry(tmp_path, monkeypatch):
     monkeypatch.setattr(build, "ROOT", tmp_path)
     (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n', encoding="utf-8")
@@ -1053,11 +965,10 @@ def test_prepared_child_keeps_build_flags_and_isolated_entry(tmp_path, monkeypat
     interpreter.touch()
     calls = []
     monkeypatch.setattr(build, "run", lambda command, root: calls.append(command))
-    selected = tmp_path / "服务 设置.json"
-    assert build.main(["--config", str(selected), "--skip-sync", "--skip-browser", "--replace"]) == 0
+    assert build.main(["--skip-sync", "--skip-browser", "--replace"]) == 0
     assert calls[-1] == [
         str(interpreter), "-I", "-B", str(Path(build.__file__).resolve()), "--_prepared",
-        "--skip-sync", "--skip-browser", "--config", str(selected.resolve()), "--replace",
+        "--skip-sync", "--skip-browser", "--replace",
     ]
     assert not list((tmp_path / "build").glob("build-session-*"))
 
@@ -1103,48 +1014,20 @@ def test_freezing_holds_committed_ui_pair_read_lock(tmp_path, monkeypatch, deplo
     assert not list((root / "build").iterdir())
 
 
-@pytest.mark.parametrize("platform_name", ["linux", "windows"])
-@pytest.mark.parametrize("with_folder", [False, True])
-@pytest.mark.parametrize("failure", ["corrupt", "no-marker", "wrong-product", "wrong-version", "wrong-platform"])
-def test_replace_preserves_unrecognized_archive(tmp_path, platform_name, with_folder, failure):
-    version = "1.2.3"
-    name = build.bundle_name(version, platform_name)
-    output = tmp_path / "dist" / name
-    archive = build.archive_path(output, platform_name)
-    marker = {"product": "vastarmorai", "bundleFormat": "onedir", "version": version, "platform": platform_name}
-    if with_folder:
-        build.write_object(output / "manifest.json", marker)
-    archive.parent.mkdir(exist_ok=True)
-    if failure == "corrupt":
-        archive.write_bytes(b"not our archive")
-    else:
-        other = tmp_path / "other" / name
-        other.mkdir(parents=True)
-        if failure != "no-marker":
-            marker[failure.removeprefix("wrong-")] = "unrelated"
-            build.write_object(other / "manifest.json", marker)
-        build.create_archive(other, platform_name).replace(archive)
-    expected = archive.read_bytes()
-    with pytest.raises(ValueError, match="manifest"):
-        build.validate_output(output, tmp_path, True, platform_name, version)
-    assert archive.read_bytes() == expected
-    assert output.exists() == with_folder
-
-
 def test_ci_digest_identifies_original_staged_bytes_only(tmp_path, monkeypatch):
-    staged = tmp_path / "staged.tar.gz"
+    staged = tmp_path / "staged.deb"
     output = tmp_path / "output"
     staged.write_bytes(b"original")
     output.write_bytes(b"other=value\n")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    build.record_archive_digest(staged)
+    build.record_package_digest(staged)
     assert output.read_bytes() == b"other=value\n"
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    build.record_archive_digest(staged)
+    build.record_package_digest(staged)
     staged.write_bytes(b"after switch")
     digest = hashlib.sha256(b"original").hexdigest()
-    assert output.read_bytes() == f"other=value\narchive_sha256={digest}\n".encode()
+    assert output.read_bytes() == f"other=value\npackage_sha256={digest}\n".encode()
 
 
 @pytest.mark.parametrize("operation", ["--Build", "--Test"])
@@ -1205,60 +1088,36 @@ def test_build_sync_requires_exclusive_ui_access_and_unused_venv(tmp_path, monke
         assert (tmp_path / ".build-tools/locks/ui.lock").is_file()
 
 
-@pytest.mark.parametrize("platform_name", ["linux", "windows"])
-@pytest.mark.parametrize("collision", ["directory", "archive"])
-@pytest.mark.parametrize("replace", [False, True])
-def test_concurrent_output_creation_never_overwritten(tmp_path, monkeypatch, platform_name, collision, replace):
-    from scripts import archive_validation
-
-    version = "1.2.3"
-    name = build.bundle_name(version, platform_name)
-    output = tmp_path / "dist" / name
-    archive = build.archive_path(output, platform_name)
+@pytest.fixture
+def installer_pair(tmp_path):
+    target = build.native_platform()
+    name = build.package_name("0.12.0", target)
     staged = tmp_path / "build" / name
-    staged.mkdir(parents=True)
-    (staged / "app").write_bytes(b"ours")
-    staged_archive = build.create_archive(staged, platform_name)
-    rename = archive_validation.rename_no_replace
-    contested = output if collision == "directory" else archive
-
-    def race(source, target):
-        if target == contested:
-            if target == output:
-                target.mkdir()
-            else:
-                target.write_bytes(b"external content")
-        rename(source, target)
-
-    monkeypatch.setattr(archive_validation, "rename_no_replace", race)
-    with pytest.raises(FileExistsError):
-        build.publish_output(staged, tmp_path, replace, platform_name, version)
-    assert set(output.parent.iterdir()) == {contested}
-    if contested == output:
-        assert not list(contested.iterdir())
-    else:
-        assert contested.read_bytes() == b"external content"
-    assert staged_archive.is_file() and (staged / "app").read_bytes() == b"ours"
-
-
-@pytest.mark.parametrize("platform_name", ["windows", "linux"])
-@pytest.mark.parametrize("interrupt_after", [1, 2, 3, 4])
-def test_interrupt_immediately_after_move_restores_entire_previous_build(tmp_path, monkeypatch, platform_name, interrupt_after):
-    from scripts import archive_validation
-
-    version = "1.2.3"
-    name = build.bundle_name(version, platform_name)
     output = tmp_path / "dist" / name
-    staged = tmp_path / "build" / name
-    for directory in (output, staged):
-        build.write_object(directory / "manifest.json", {
-            "product": "vastarmorai", "bundleFormat": "onedir", "platform": platform_name,
-            "version": version, "builtAtUtc": directory.parent.name,
-        })
-        build.create_archive(directory, platform_name)
-    archive = build.archive_path(output, platform_name)
-    original = archive.read_bytes()
-    rename = archive_validation.rename_no_replace
+    staged.parent.mkdir()
+    output.parent.mkdir()
+    staged.write_bytes(b"new")
+    return target, staged, output
+
+
+def test_replace_preserves_unrecognized_package(tmp_path, installer_pair):
+    system, staged, output = installer_pair
+    output.write_bytes(b"not an installer")
+    with pytest.raises(RuntimeError):
+        build.publish_output(staged, tmp_path, True, system, "0.12.0")
+    assert output.read_bytes() == b"not an installer"
+
+
+@pytest.mark.parametrize("interrupt_after", [1, 2])
+def test_interrupted_publication_restores_previous_package(tmp_path, installer_pair, monkeypatch, interrupt_after):
+    from scripts import package_validation
+    from vastarmorai_service_manager import update_package
+
+    system, staged, output = installer_pair
+    output.write_bytes(b"previous")
+    monkeypatch.setattr(update_package, "inspect_package",
+                        lambda path: update_package.Package(path, "0.12.0", "a" * 64, 8))
+    rename = package_validation.rename_no_replace
     moves = []
 
     def interrupt(source, target):
@@ -1267,45 +1126,39 @@ def test_interrupt_immediately_after_move_restores_entire_previous_build(tmp_pat
         if len(moves) == interrupt_after:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(archive_validation, "rename_no_replace", interrupt)
+    monkeypatch.setattr(package_validation, "rename_no_replace", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        build.publish_output(staged, tmp_path, True, platform_name, version)
-    assert archive.read_bytes() == original
-    assert build.read_object(output / "manifest.json")["builtAtUtc"] == "dist"
-    assert set(output.parent.iterdir()) == {output, archive}
-    assert build.read_object(staged / "manifest.json")["builtAtUtc"] == "build"
-    assert build.archive_path(staged, platform_name).is_file()
+        build.publish_output(staged, tmp_path, True, system, "0.12.0")
+    assert output.read_bytes() == b"previous"
+    assert staged.read_bytes() == b"new"
+    assert list(output.parent.iterdir()) == [output]
 
 
-@pytest.mark.parametrize("collision", ["directory", "archive"])
-def test_interference_after_both_backups_preserves_originals_and_external_file(tmp_path, monkeypatch, collision):
-    from scripts import archive_validation
+@pytest.mark.parametrize("replace", [False, True])
+def test_concurrent_output_creation_never_overwritten(tmp_path, monkeypatch, installer_pair, replace):
+    from scripts import package_validation
 
-    version = "1.2.3"
-    name = build.bundle_name(version, "linux")
-    output, staged = tmp_path / "dist" / name, tmp_path / "build" / name
-    for directory in (output, staged):
-        build.write_object(directory / "manifest.json", {
-            "product": "vastarmorai", "bundleFormat": "onedir", "platform": "linux",
-            "version": version, "builtAtUtc": directory.parent.name,
-        })
-        build.create_archive(directory, "linux")
-    archive = build.archive_path(output, "linux")
-    original = archive.read_bytes()
-    contested = output if collision == "directory" else archive
-    rename = archive_validation.rename_no_replace
+    system, staged, output = installer_pair
+    rename = package_validation.rename_no_replace
 
     def race(source, target):
-        if target == contested and source.parent == staged.parent:
-            assert not target.exists()
-            target.write_bytes(b"external")
+        target.write_bytes(b"external writer")
         rename(source, target)
 
-    monkeypatch.setattr(archive_validation, "rename_no_replace", race)
-    with pytest.raises(RuntimeError, match="inspect"):
-        build.publish_output(staged, tmp_path, True, "linux", version)
-    assert contested.read_bytes() == b"external"
-    backup, = output.parent.glob(".backup-*")
-    assert build.read_object(backup / output.name / "manifest.json")["builtAtUtc"] == "dist"
-    prior = backup / archive.name if contested == archive else archive
-    assert prior.read_bytes() == original
+    monkeypatch.setattr(package_validation, "rename_no_replace", race)
+    with pytest.raises(FileExistsError):
+        build.publish_output(staged, tmp_path, replace, system, "0.12.0")
+    assert output.read_bytes() == b"external writer"
+    assert staged.read_bytes() == b"new"
+
+
+def test_linux_zstd_rejects_changed_binary_before_execution(tmp_path, monkeypatch):
+    from scripts import installer_tools
+
+    def copy(_source, target):
+        target.write_bytes(b"altered binary")
+
+    monkeypatch.setattr(installer_tools.shutil, "copy2", copy)
+    monkeypatch.setattr(installer_tools.subprocess, "check_output", lambda *a, **kw: pytest.fail("untrusted binary"))
+    with pytest.raises(ValueError, match="zstd digest"):
+        installer_tools.stage_tools(build.ROOT, tmp_path, "linux")

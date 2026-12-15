@@ -38,6 +38,7 @@ def cold(tmp_path: Path) -> Path:
     ("--Stop", "--InstallDir", "pkg", "--RuntimeConfig", "path"), ("--Status", "--InstallDir"),
     ("--Build", "--Replace", "--Replace"), ("--Setup", "--BuildConfig", "--Check"),
     ("--BuildUi", "--"), ("--BuildUi", "--Skip"), ("--setup",), ("--BuildConfig=other", "--Setup"),
+    ("--Build", "--RuntimeConfig", "config"), ("--VerifyPackage", "--Package", "file"),
     ("--VerifyArchive", "--Archive", "file"), ("--Deploy", "--Archive", "file", "--Sha256", "x"),
     ("--Setup", "--BuildConfig", "  "), ("--Logs", "--Lines", "--Role", "launcher"),
 ])
@@ -52,7 +53,7 @@ def test_root_zero_arguments_means_help_without_python(cold: Path) -> None:
     default, explicit = [subprocess.check_output(command(cold, *args), cwd=cold.parent, timeout=30)
                          for args in ([], ["--Help"])]
     assert default == explicit
-    assert all(op in default for op in (b"--Setup", b"--BuildUi", b"--VerifyArchive", b"--Deploy", b"--Start"))
+    assert all(op in default for op in (b"--Setup", b"--BuildUi", b"--VerifyPackage", b"--Start"))
     assert not (cold / ".build-tools").exists()
 
 
@@ -67,10 +68,10 @@ def test_native_service_arguments_and_callers_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("args", [
-    ("--Deploy", "--Archive", "missing", "--Destination", "none", "--Sha256", "0" * 63),
-    ("--VerifyArchive", "--Tag", "vastarmorai-v0.01.0", "--Sha256", "0" * 64, "--Archive", "missing"),
+    ("--VerifyPackage", "--Package", "missing", "--Sha256", "0" * 63),
+    ("--VerifyPackage", "--Tag", "vastarmorai-v0.01.0", "--Sha256", "0" * 64, "--Package", "missing"),
 ])
-def test_archive_syntax_before_opening_any_file(tmp_path: Path, args: tuple[str, ...]) -> None:
+def test_package_syntax_before_opening_any_file(tmp_path: Path, args: tuple[str, ...]) -> None:
     assert subprocess.run(command(ROOT, *args), cwd=tmp_path, timeout=30).returncode == 2
     assert not list(tmp_path.iterdir())
 

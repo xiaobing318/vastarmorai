@@ -2,33 +2,50 @@
 
 vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、资料检索和联网搜索。独立的本机管理后台可以配置 MCP 服务、查看日志、统计用量并管理会话。
 
-- **使用便携包**请先准备 llama.cpp 和模型。程序已包含 Python 运行环境和两套网页资源。
-- **从源码开发**请从 [开发指南](docs/development.md) 开始。Windows 使用 `vastarmorai-dev.ps1`，Linux 使用 `vastarmorai-dev.sh`。
+**首次使用**请安装对应平台的程序，双击 **vastarmorai** 图标，根据启动页提示配置 llama.cpp 和模型。程序内含 Python、桌面界面和两套网页资源。已有 0.11.0 数据的用户请先阅读下方的迁移步骤。
 
-## 1. 下载并解压
+**源码开发**请阅读[开发指南](docs/development.md)。需要自定义存储位置或查看构建变量时，参阅[环境变量手册](docs/environment.md)。
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 的同一版本下载对应平台的压缩包和 `SHA256SUMS`。以下以 `0.11.0` 为例，使用其他版本时请替换版本号。
+## 1. 安装与首次启动
 
-| 平台 | 压缩包 | 校验通过后的解压方式 |
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.12.0 为例。后续版本请替换示例中的版本号。
+
+| 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.11.0-windows-x86_64.zip` | 右键 ZIP，选择“全部解压缩” |
-| Ubuntu 26.04 x64 | `vastarmorai-0.11.0-linux-x86_64.tar.gz` | 在下载目录运行 `tar -xzf vastarmorai-0.11.0-linux-x86_64.tar.gz` |
+| Windows 11 x64 | `vastarmorai-0.12.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.12.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.12.0-linux-x86_64.deb`，在应用菜单启动 |
 
-解压前，在下载目录验证归档。Windows PowerShell 运行 `Get-FileHash .\vastarmorai-0.11.0-windows-x86_64.zip -Algorithm SHA256`，与校验清单中同名文件的摘要逐位核对。Ubuntu 运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认相应归档显示 `OK`。摘要不符时停止操作并重新获取文件。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.12.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
-完整保留解压后的程序目录，包括 `_internal/`。版本写在 `VERSION.txt` 中。在程序目录运行 Windows 的 `.\vastarmorai-cli.exe --Version` 或 Ubuntu 的 `./vastarmorai-cli --Version`，本例将显示 `vastarmorai-cli 0.11.0`。
+### 选择用户配置
+
+- **新用户**选择“新建配置”初始化用户目录，按第 2 节填写路径。即使尚未准备外部模型，也可以查看诊断或使用“维护”菜单。
+- **从 0.11.0 迁入**先正常停止旧版服务，保留原目录和备份。首次打开时选“导入旧版数据…”，选择同平台的旧版程序目录。自定义过配置文件或 `VASTARMORAI_STATE_DIR` 时，还要选择原配置和原状态根。状态根是含配置摘要子目录的父目录，默认为旧目录下的 `.runtime`。请保持旧目录和配置文件的原路径，避免摘要变化。新旧用户目录应分开，旧版状态和设置目录需能加锁。若希望在安装版中改回默认存储位置，请先取消环境变量，再在导入窗口指定旧状态根。
+- **已经使用安装版**更新后仍使用当前账户的原目录。无需重新导入。配置完整时自动启动，已有后台服务时直接连接。
+
+同一个旧版目录有多份配置时，先导入最常用的一份作为默认配置，再用“服务 → 导入旧版数据…”逐份导入。通过“服务 → 打开已导入配置…”切换。会话、统计和管理员凭据按配置隔离。搜索密钥等共享文件发生冲突时，程序会停止导入，避免覆盖已有内容。
+
+导入会核验版本和可用空间，复制运行配置、MCP 设置、搜索密钥、管理员凭据、会话和附件、统计、内置资料、推荐清单、预设与日志。SQLite 数据库通过备份接口读取，包含已提交到 WAL 的内容。外部模型、llama.cpp 和自定义外部文件继续使用原路径。保留旧目录作为恢复点，核对新版本数据后再自行安排备份。导入不会覆盖已使用的安装版数据。若提示格式冲突、损坏或空间不足，请保留原件和恢复记录，排除问题后用相同路径重试。
+
+### 文件存放位置
+
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.12.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.12.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+
+| 用途 | Windows（相对 `%LOCALAPPDATA%\vastarmorai\`） | Linux 默认位置 |
+| --- | --- | --- |
+| 配置、密钥、预设和推荐清单 | `config\` | `~/.config/vastarmorai/` |
+| 资料、会话、附件、统计和管理员凭据 | `data\` | `~/.local/share/vastarmorai/` |
+| 状态、默认日志、锁和迁移记录 | `state\` | `~/.local/state/vastarmorai/` |
+| 桌面缓存和更新下载 | `cache\` | `~/.cache/vastarmorai/` |
+
+Linux 优先使用 XDG 指定的绝对路径。安装版在配置目录的 `layout.json` 中记录应用版本和数据布局版本。已初始化后请保持这些目录设置一致。随包环境变量手册位于 `defaults/docs/environment.md`，Linux 还可直接查看 `/usr/share/doc/vastarmorai/docs/environment.md`。
 
 ## 2. 准备 llama.cpp 和模型
 
-默认预设 [SmartXH.ini](configure/SmartXH.ini) 使用 Qwen3.8-27B 的 UD-Q8_K_XL 主模型、F16 投影文件和内置 MTP。请单独准备兼容的 llama.cpp 构建、配套库及权重。默认布局如下。
+默认预设 [SmartXH.ini](configure/SmartXH.ini) 使用 Qwen3.8-27B 的 UD-Q8_K_XL 主模型、F16 投影文件和内置 MTP。请单独准备兼容的 llama.cpp 构建、配套库及权重。以下是典型的外部资源布局，Ubuntu 的模型服务文件名为 `llama-server`。
 
 ```text
-部署目录/
-├─ vastarmorai-0.11.0-windows-x86_64/
-│  ├─ vastarmorai-cli.exe
-│  ├─ vastarmorai.json
-│  ├─ vastarmorai.schema.json
-│  └─ configure/SmartXH.ini
+模型存储目录/
 ├─ llama.cpp-bin/
 │  └─ bin/llama-server.exe
 └─ ModelsData/TransformerModels/
@@ -37,9 +54,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
       └─ mmproj-F16.gguf
 ```
 
-Ubuntu 的程序目录是 `vastarmorai-0.11.0-linux-x86_64/`，两个可执行文件均无 `.exe` 后缀。
-
-如果安装位置不同，编辑 [vastarmorai.json](vastarmorai.json) 的 `llamaServer` 对象。
+在启动页选择实际路径，尤其是 llama.cpp 安装目录和模型根目录。也可以在停机后编辑用户配置 `vastarmorai.json` 中的 `llamaServer` 对象。下表是[配置模板](vastarmorai.json)中的相对路径示例。
 
 | 字段 | 默认值 | 路径基准 |
 | --- | --- | --- |
@@ -50,16 +65,13 @@ Ubuntu 的程序目录是 `vastarmorai-0.11.0-linux-x86_64/`，两个可执行�
 
 运行配置的 `configurationVersion` 为数值 `4`。更换模型前先停止服务，核对模型目录、主文件和投影文件，再执行检查并启动。其他预设与显存调整见 [模型预设指南](configure/README.md)。
 
-## 3. 启动并打开聊天页面
+## 3. 打开管理后台和聊天页面
 
-在程序目录打开终端，先运行检查。确认检查通过后，单独运行启动命令。
+点击“重新检查”查看配置文件、模型文件、MCP 资源、端口和日志的诊断。完成修改后点击“保存并启动”。如果其他窗口已修改配置，请重新加载后再编辑。必需服务就绪后，桌面窗口直接显示[管理后台](http://127.0.0.1:31811/)。单个 MCP 实例不可用时，可在后台查看警告并修复配置。
 
-| 平台 | 检查运行环境 | 前台启动 |
-| --- | --- | --- |
-| Windows PowerShell | `.\vastarmorai-cli.exe --Doctor` | `.\vastarmorai-cli.exe --Start` |
-| Ubuntu Bash | `./vastarmorai-cli --Doctor` | `./vastarmorai-cli --Start` |
-
-直接运行程序且不传参数，或在 Windows 双击 `vastarmorai-cli.exe`，都会使用默认配置前台启动。保持终端打开，按 `Ctrl+C` 停止前台服务。希望启动就绪后返回终端时，改用 `--Start --Detach`。
+- 再次双击图标可唤醒对应窗口。管理服务重启时，应用会重新核验本机服务和端口。
+- **关闭窗口会保留后台服务**。需要停机时，请在“服务”菜单选择“停止服务并退出”。
+- 启动失败时查看诊断详情，使用“打开日志目录”查找本次日志。请勿关闭 Qt WebEngine 沙箱或以管理员身份运行桌面程序。
 
 启动就绪后打开 [本机聊天页面](http://127.0.0.1:31810/)。管理页面只接受本机访问。网关与管理端口固定，其余进程在首选端口被占用时按配置顺延。修改端口后重启整套服务，用 `--Status --Json` 查看实际地址。
 
@@ -73,12 +85,15 @@ Ubuntu 的程序目录是 `vastarmorai-0.11.0-linux-x86_64/`，两个可执行�
 
 ### 常用命令
 
-在平台对应的程序名后加一行中的参数。参数区分大小写，每次选择一个主操作。
+Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linux 在任意目录使用 `vastarmorai-cli`。在程序名后加一行中的参数。参数区分大小写，每次选择一个主操作。
 
 | 参数 | 用途 |
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.12.0` 要求匹配指定标签，不解包或安装 |
+| `--Initialize` | 初始化安装版的用户文件并显示默认配置路径，已有配置会保留 |
+| `--ImportLegacy DIR` | 从指定的 0.11.0 目录导入，可加 `--RuntimeConfig FILE` 选旧配置、`--LegacyStateDir DIR` 选旧状态根 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
 | `--Start`、`--Restart` | 前台启动或重启，增加 `--Detach` 切换为后台运行 |
 | `--Status` | 查看运行状态，增加 `--Json` 输出 JSON |
@@ -88,31 +103,47 @@ Ubuntu 的程序目录是 `vastarmorai-0.11.0-linux-x86_64/`，两个可执行�
 
 日志行数 `--Lines` 接受正整数。`--Role` 可选 `launcher`、`supervisor`、`gateway`、`llama` 或具体的 MCP 实例 ID。
 
-除帮助和版本外，以上操作都可增加 `--RuntimeConfig` 和完整的配置文件路径。命令行相对路径以当前终端目录为准。每次操作需指向同一份配置，文件位置决定对应的运行记录。即使配置内容已损坏，也可以使用原路径查看状态、读日志或停止已登记的实例。
+CLI 不带参数时在前台启动，按 `Ctrl+C` 停止。除帮助、版本、初始化和验包外，以上操作都可增加 `--RuntimeConfig` 和完整的配置文件路径。命令行相对路径以当前终端目录为准。每次操作需指向同一份配置，文件位置决定对应的运行记录。即使配置内容已损坏，也可以使用原路径查看状态、读日志或停止已登记的实例。
+
+`--Sha256` 须填写从可信来源获得的 64 位十六进制值。需要进一步解包和模拟运行测试时，请使用[开发指南](docs/development.md)中的开发脚本。
 
 如需独立配置，先将完整的 `vastarmorai.json` 复制为同目录的 `vastarmorai.local.json`，调整设置后再按以下示例使用。
 
 ```bash
-./vastarmorai-cli --Start --Detach --RuntimeConfig ./vastarmorai.local.json
-./vastarmorai-cli --Status --Json --RuntimeConfig ./vastarmorai.local.json
-./vastarmorai-cli --Stop --RuntimeConfig ./vastarmorai.local.json
+vastarmorai-cli --Start --Detach --RuntimeConfig ./vastarmorai.local.json
+vastarmorai-cli --Status --Json --RuntimeConfig ./vastarmorai.local.json
+vastarmorai-cli --Stop --RuntimeConfig ./vastarmorai.local.json
 ```
 
 命令成功退出码为 `0`，操作失败为 `1`，参数错误为 `2`，用户中断为 `130`。检查提示缺少文件时按完整路径核对文件名。模型无法加载时运行 `--Logs --Role llama` 查看原因。服务尚未就绪时，检查 `--Logs --Role supervisor`。
+
+### 环境变量速查
+
+| 名称 | 何时使用 | 示例值 |
+| --- | --- | --- |
+| `VASTARMORAI_STATE_DIR` | 更换运行记录和关联数据库的根目录，运行配置和搜索密钥各自独立 | `/srv/vastarmorai/user1` |
+| `LLAMA_ARG_API_KEY_FILE` | 为模型服务及用量采集提供 API 密钥文件 | `/home/user/keys/llama.txt` |
+| `LLAMA_API_KEY` | 直接提供模型服务 API 密钥，避免向他人展示 | `<模型密钥>` |
+| `VASTARMORAI_LLAMA_SOURCE` | 构建聊天网页时复用本地 llama.cpp 源码仓库 | `/work/llama.cpp` |
+| `CHROME_BIN` | 前端测试找不到浏览器时指定可执行文件 | `/usr/bin/chromium` |
+| `VASTARMORAI_BROWSER_TMPDIR` | 管理端浏览器测试临时路径过长时指定短路径 | `/tmp` |
+
+终端临时设置只影响从该终端新启动的程序。桌面图标和已启动的后台通常不会读取它们。设置、查看、取消和长期生效方式，以及内部变量和监管器清除的参数，见[环境变量手册](docs/environment.md)。
 
 ### 服务如何协作
 
 ```mermaid
 flowchart TB
   DEV["vastarmorai-dev.ps1 / .sh"] --> SUP["服务监管器"]
-  CLI["vastarmorai-cli"] --> SUP
+  GUI["vastarmorai-gui"] --> CLI["vastarmorai-cli"] --> SUP
+  GUI --> MANAGER["管理页面"]
   SUP -.->|托管| ADMIN["本机管理服务 · 监管器内线程"]
   SUP -.->|启动与监控| GW["独立网关进程"]
   SUP -.->|启动与监控| LLAMA["llama-server"]
   SUP -.->|启动与监控| MATERIALS["MCP Materials"]
   SUP -.->|启动与监控| SEARCH["MCP WebSearch"]
   CHAT["聊天页面"] -->|聊天请求| GW
-  MANAGER["管理页面"] -->|本机鉴权访问| ADMIN
+  MANAGER -->|本机鉴权访问| ADMIN
   GW -->|模型请求| LLAMA
   GW -->|资料检索| MATERIALS
   GW -->|网络搜索| SEARCH
@@ -120,18 +151,18 @@ flowchart TB
   GW --> DATA
 ```
 
-虚线表示进程管理，实线表示调用和数据访问。源码和便携程序共用监管器，它启动模型、MCP 实例和独立网关进程，在自身线程中托管管理端。网关提供聊天页面并分发模型与 MCP 请求。管理页面直接连接本机管理端，管理接口和登录凭据不经聊天网关转发。
+虚线表示进程管理，实线表示调用和数据访问。源码和安装版共用监管器，它启动模型、MCP 实例和独立网关进程，在自身线程中托管管理端。网关提供聊天页面并分发模型与 MCP 请求。管理页面直接连接本机管理端，管理接口和登录凭据不经聊天网关转发。
 
 ## 4. 管理 MCP 实例
 
-在部署机器上打开 [本机管理后台](http://127.0.0.1:31811/)，首次登录密码为 `xbyang`。请登录后立即在顶栏更改密码。顶栏还可切换中英文和退出。改密成功后，用新密码重新登录。运行服务的账号需要能在安装目录的 `.runtime` 下写入配置锁，即使通过 `VASTARMORAI_STATE_DIR` 单独存放运行状态，共用安装密钥的实例仍在该处协调配置读写。
+在部署机器上打开 [本机管理后台](http://127.0.0.1:31811/)，首次登录密码为 `xbyang`。请登录后立即在顶栏更改密码。顶栏还可切换中英文和退出。改密成功后，用新密码重新登录。同一用户的多个配置共用搜索密钥，修改时由设置锁协调读写。
 
-“服务管理”显示每个实例的完整 ID、运行状态和实际端口，在这里停止实例，再在磁盘上更新资料、推荐清单，或在源码部署中更新该实例的 Python 实现。便携包中的 MCP 程序已编入共享可执行文件。切换版本时请停止整套服务，再从独立的版本目录启动。点击启动后，待实例就绪即可重新连接，停止的实例在整套服务重启后保持停用。临时刷新运行中的实例可直接选择重启，聊天客户端的 MCP 连接地址始终使用网关的 `/<实例 ID>/mcp` 路径。
+“服务管理”显示每个实例的完整 ID、运行状态和实际端口，在这里停止实例，再在磁盘上更新资料、推荐清单，或在源码部署中更新该实例的 Python 实现。安装版中的 MCP 实现随整套应用升级。点击启动后，待实例就绪即可重新连接，停止的实例在整套服务重启后保持停用。临时刷新运行中的实例可直接选择重启，聊天客户端的 MCP 连接地址始终使用网关的 `/<实例 ID>/mcp` 路径。
 
 打开 **MCP Servers**，在左侧按实例 ID、运行状态和实际端口选择服务，在右侧查看或修改配置。也可以从“服务管理”展开实例，点击“实例设置”直接进入。已从磁盘配置移除、类型已变更或新增后待重启的实例提供“实例详情”入口，点开可查看只读原因。
 
 - **vastarmorai-mcp-materials** 的设置页管理资料目录、默认与最大结果条数、单条和总字符上限。相对路径以部署配置文件为基准。[工具与资料目录说明](src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.md)
-- **vastarmorai-mcp-websearch** 的设置页管理搜索后端、安装级密钥和推荐清单路径。当前版本的 `auto` 目录为空，`web_search` 会返回 `provider_unavailable`。如需搜索，可手动配置下列说明中的商业 API。已有公开网址时可继续用 `web_open` 和 `web_find` 核对原文。更换付费后端的密钥会影响同一安装内使用该后端的实例，保存前请核对当前配置的实例列表。同一安装下用另一份配置启动的实例，会在下一次付费上游搜索时读取新密钥。密钥留空保留原值。可在磁盘编辑分组及网址，应用更改并在客户端重新连接 MCP 后读取新的工具说明。[推荐清单](configure/websearch-references.json) · [搜索后端说明](src/vastarmorai-mcp-websearch/vastarmorai-mcp-websearch.md)
+- **vastarmorai-mcp-websearch** 的设置页管理搜索后端、用户共享密钥和推荐清单路径。当前版本的 `auto` 目录为空，`web_search` 会返回 `provider_unavailable`。如需搜索，可手动配置下列说明中的商业 API。已有公开网址时可继续用 `web_open` 和 `web_find` 核对原文。更换付费后端的密钥会影响当前用户使用该后端的实例，保存前请核对当前配置的实例列表。当前用户用另一份配置启动的实例，会在下一次付费上游搜索时读取新密钥。密钥留空保留原值。可在磁盘编辑分组及网址，应用更改并在客户端重新连接 MCP 后读取新的工具说明。[推荐清单](configure/websearch-references.json) · [搜索后端说明](src/vastarmorai-mcp-websearch/vastarmorai-mcp-websearch.md)
 
 同一类型可以运行多个实例，在 `vastarmorai.json` 的 `mcpServers` 中为每个实例填写唯一 ID。排障时，`--Logs --Role <实例 ID>` 可查看对应进程的日志，`--Stop` 会关闭整套服务。
 
@@ -163,14 +194,42 @@ flowchart TB
 
 ### 会话库与备份
 
-首次部署时，请使用发行包随附的配置，从全新的状态目录启动。会话和附件默认保存在程序目录的 `.runtime/<配置路径摘要>/sessions.sqlite3` 文件中，设置 `VASTARMORAI_STATE_DIR` 可指定其他状态根。配置路径摘要来自部署配置文件的规范化绝对路径。若页面提示会话库格式不受支持，请停止本次运行，指定新的空状态目录并重新启动。
+安装版的会话和附件在用户数据目录的 `<配置路径摘要>/sessions.sqlite3`，同目录还有 `analytics.sqlite3` 和 `admin-auth.json`。源码模式默认使用 `.runtime/<配置路径摘要>/`。摘要来自配置文件的规范化绝对路径，移动或改名会切换到另一组记录。
 
-同时运行多个版本时，为每个实例选择不同且空闲的 `gateway.port` 和 `admin.port`。从不同工作目录管理同一实例时，始终指向相同的配置文件和状态根。如果设置了 `VASTARMORAI_STATE_DIR`，建议使用绝对路径，相对路径会随当前工作目录变化。
+兼容基线从 0.11.0 开始，运行配置 `configurationVersion = 4`，会话数据库 `user_version = 3`、`application_id = 0x56415349`，统计与任务表沿用 0.11.0 结构，管理员密码摘要为 PBKDF2-SHA256，安装版布局版本为 1。发现不支持的格式时，保留数据并核对来源版本，不要直接修改版本号。
 
-备份时先用 `--Stop` 停止该配置的整套服务，再复制会话库和同名的 `-wal`、`-shm`、`-journal` 文件（如存在）。在同一版本恢复时，将停机备份的全部文件一起放入目标配置的状态子目录，再启动服务。发行包和会话备份应分别保存。
+同时运行多份配置时，为每个实例选择不同且空闲的 `gateway.port` 和 `admin.port`。从不同工作目录管理同一实例时，始终指向相同的配置文件和状态根。如果设置了 `VASTARMORAI_STATE_DIR`，建议使用绝对路径，相对路径会随当前工作目录变化。
+
+备份时先用 `--Stop` 停止该配置的整套服务，再复制会话库和同名的 `-wal`、`-shm`、`-journal` 文件（如存在）。在同一版本恢复时，将停机备份的全部文件一起放入目标配置的数据子目录，再启动服务。发行包和会话备份应分别保存。
 
 ## 7. 查看本次启动的日志
 
 登录管理后台，打开 **日志 / Logs**。默认显示 `supervisor.log` 的末尾，左侧按启动器、监控器、网关、llama-server 和各 MCP 实例列出日志。展开来源并选择文件即可查看原文，前台启动可能没有 `launcher.log` 文件，尚未产生日志的来源会显示“尚无日志”。
 
 当前 `.log` 文件约每秒更新一次，向上滚动或暂停可留在当前阅读位置，选择“回到最新”继续跟随。需要回看时，可加载更早的行，也可展开同一来源选择轮转备份，例如 `gateway.log.1` 是最近一份备份。若轮转已替换或淘汰正在阅读的内容，页面会给出提示。行号指当前阅读窗口中的位置。这里只显示本次启动的文件，其他启动批次的日志可在配置的 `logging.directory` 下按运行 ID 查找。
+
+## 8. 更新、修复与卸载
+
+### 获取更新
+
+打开桌面窗口的“维护”菜单。检查和下载分开执行，确认安装前不会替换正在使用的程序。
+
+- **检查更新…** 从 GitHub Releases 查找适用于本机的稳定版本。阅读发行说明和大小，选择“下载更新”。
+- **缓存当前版本安装包…** 可提前选择安装本版本时使用的原始 MSI 或 DEB，便于下次增量更新。基包和目标完整包各不超过 512 MiB 且有匹配的差异包时，优先重建完整安装包。缺少基包、跨版本、资源不足或差异校验失败时改用完整下载。旧版 0.11.0 只能导入数据，不能用作增量基包。
+- **从本地安装包升级…** 适合离线更新。选择同平台、同架构且版本更高的完整安装包。不要直接选择差异文件。
+
+安装前请核对版本和可信来源提供的 SHA-256，保存正在编辑的内容。点击**安装更新**，按系统提示完成授权。维护程序暂停接收新业务，等各实例完成在途请求和任务后再停服。若等待超时，将取消本次维护，请先完成或取消待确认的工具请求。若聊天页已意外关闭，待最后一次推理或联络结束 3 分钟后再试。
+
+完成停服后，维护程序调用 Windows Installer 或 Linux 包管理器，核对新版本后重新打开应用，恢复此前运行的服务和窗口。查看“维护结果”通知。若提示上次维护中断，请核对版本与配置后再手动启动。
+
+完整安装包校验失败时停止安装。若有其他用户仍在使用、进程身份无法核实或数据未能写入，请先处理提示的问题再重试。若监管器在停机中途退出，请先确认系统维护已经结束，再用原配置执行 `--Status --Json` 核对实例，使用 `--Stop --RunId` 加上该实例的运行标识清理遗留进程，检查日志和数据后再重试。
+
+Linux 升级中断后，请所有用户关闭应用并停掉后台，请管理员检查软件包状态，必要时执行 `sudo dpkg --configure -a` 或重装同版本。不要手动删除维护锁或事务标记。Windows 可使用同版本 MSI 的修复功能。如系统提示需要重启，请先重启电脑，再打开应用并检查服务。
+
+### 卸载与数据保留
+
+选择“维护 → 卸载 vastarmorai…”，或在 Windows 的完整 MSI 维护界面卸载。默认**保留配置和应用数据**，重新安装后可继续使用。也可取消卸载。选择同时删除时，请先备份需要保留的会话、附件和密钥。只有确认卸载成功后才清理当前用户受管理的数据。
+
+通过系统设置的简化卸载、软件中心、`apt`、`dpkg` 或静默命令移除时，可能不会出现选择窗口，这些入口默认保留用户数据。需要清理时，请以原用户身份重新安装，再通过应用卸载向导选择删除。Linux 系统包移除会影响所有用户的程序入口。
+
+外部 llama.cpp、模型、自定义外部资料、旧版导入原件及其他用户的数据不在清理范围内。指定到应用目录之外的 `VASTARMORAI_STATE_DIR`、备份及浏览器历史由用户另行管理。清理只针对可确认归属的文件。若曾使用的外部配置已移动或损坏，应用会保留无法确认归属的关联文件。请先核对提示中的路径，再自行处理这些文件和备份。

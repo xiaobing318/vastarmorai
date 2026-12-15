@@ -1,4 +1,5 @@
 """Exercise the Linux publisher with a local fake gh, without network access."""
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -6,13 +7,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 
 import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-TAG = "vastarmorai-v0.11.0"
+TAG = "vastarmorai-v0.12.0"
 COMMIT = "c" * 40
 OBJECT = "a" * 40
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="Release job runs on Ubuntu")
@@ -31,10 +34,18 @@ def test_ci_uses_pinned_actions_and_both_developer_entries():
         if "uses:" in line:
             revision = line.partition("@")[2].split()[0]
             assert len(revision) == 40 and int(revision, 16)
+    assert workflow.startswith("name: vastarmorai\n")
+    assert "dotnet tool install wix --tool-path $tools --version 7.0.1" in workflow
+    assert "zstd=1.5.7+" in workflow
+    assert "dist/${{ steps.verify.outputs.package }}" in workflow
     assert "workflow_dispatch:" in workflow and "needs: [resolve, build]" in workflow
     assert "sparse-checkout" not in workflow and "working-directory: vastarmorai" not in workflow
     assert workflow.count("contents: write") == 1
-    assert "BUILT_ARCHIVE_SHA256: ${{ steps.package.outputs.archive_sha256 }}" in workflow
+    prepare, release = workflow.split("\n  release:\n")
+    assert "contents: write" not in prepare and "release-packages.py prepare" in prepare
+    assert "needs: [resolve, prepare]" in release and "needs.prepare.outputs.release_sha256" in release
+    assert "zstd" not in release and "verified/" not in release and "release-packages.py prepare" not in release
+    assert "BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}" in workflow
     assert workflow.index("id: package") < workflow.index("--Build --SkipSync") < workflow.index("id: verify")
     assert "needs.resolve.outputs.trusted" in workflow and "needs.resolve.outputs.commit" in workflow
     assert "RUN_LARGE_ARCHIVE_TEST: '1'" in workflow and "--SkipBrowser" not in workflow
@@ -44,8 +55,9 @@ def test_ci_uses_pinned_actions_and_both_developer_entries():
 
 
 @pytest.mark.parametrize("bad_tag", [
-    "", "v0.11.0", "vastarmorai-v00.11.0", "vastarmorai-v0.011.0", "vastarmorai-v0.11.0-rc1",
-    "vastarmorai-v0.11.01", "vastarmorai-v1.2.3\n", "vastarmorai-v1.2.3;echo bad", "refs/heads/main",
+    "vastarmorai-v0.11.0", "vastarmorai-v256.0.0", "vastarmorai-v0.256.0", "vastarmorai-v1.2.65536",
+    "", "v0.12.0", "vastarmorai-v00.12.0", "vastarmorai-v0.011.0", "vastarmorai-v0.12.0-rc1",
+    "vastarmorai-v0.12.01", "vastarmorai-v1.2.3\n", "vastarmorai-v1.2.3;echo bad", "refs/heads/main",
 ])
 def test_invalid_tags_do_not_contact_github(monkeypatch, bad_tag):
     target = load("release-target")
@@ -67,7 +79,7 @@ def event(monkeypatch, tmp_path):
     responses = {
         f"git/ref/tags/{TAG}": {"ref": f"refs/tags/{TAG}", "object": {"type": "tag", "sha": OBJECT}},
         f"git/tags/{OBJECT}": {"object": {"type": "commit", "sha": COMMIT}},
-        f"contents/pyproject.toml?ref={COMMIT}": b'[project]\nversion = "0.11.0"',
+        f"contents/pyproject.toml?ref={COMMIT}": b'[project]\nversion = "0.12.0"',
     }
     monkeypatch.setattr(target, "api", lambda path, raw=False: responses[path] if raw else json.dumps(responses[path]))
     return target, responses
@@ -104,24 +116,25 @@ def test_manual_release_rejects_branch_and_version_mismatch(tmp_path, event, mon
     with pytest.raises(SystemExit, match="only from main"):
         target.resolve_event()
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    responses[f"contents/pyproject.toml?ref={COMMIT}"] = b'[project]\nversion = "0.12.0"'
+    responses[f"contents/pyproject.toml?ref={COMMIT}"] = b'[project]\nversion = "0.12.1"'
     with pytest.raises(SystemExit, match="project version"):
         target.resolve_event()
     assert not (tmp_path / "output").exists()
 
 
 @pytest.fixture
-def artifacts(tmp_path, monkeypatch):
+def artifacts(tmp_path, monkeypatch, request):
     monkeypatch.setenv("GITHUB_RUN_ID", "42")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     packages = load("release-packages")
+    version = getattr(request, "param", "0.12.0")
     directory = tmp_path / "verified artifacts"
     for platform, suffix in packages.SUFFIX.items():
         bundle = directory / platform
         bundle.mkdir(parents=True)
-        archive = bundle / f"vastarmorai-0.11.0-{platform}-x86_64.{suffix}"
-        archive.write_bytes(platform.encode())
-        record = packages.manifest(bundle, platform, TAG, COMMIT)
+        package = bundle / f"vastarmorai-{version}-{platform}-x86_64.{suffix}"
+        package.write_bytes(platform.encode() * 4096 + version.encode())
+        record = packages.manifest(bundle, platform, "vastarmorai-v" + version, COMMIT)
         (bundle / "verification.json").write_text(json.dumps(record))
     return directory
 
@@ -141,6 +154,32 @@ def test_download_provenance_and_content_must_match(artifacts, invalid):
         packages.validate_downloads(artifacts, TAG, COMMIT)
 
 
+def test_package_cannot_change_during_release_staging(artifacts, tmp_path, monkeypatch):
+    packages = load("release-packages")
+    stage = tmp_path / "staged"
+    stage.mkdir()
+    monkeypatch.setattr(packages.shutil, "copyfileobj", lambda source, target, limit: target.write(b"changed"))
+    with pytest.raises(SystemExit, match="during staging"):
+        packages.validate_downloads(artifacts, TAG, COMMIT, stage)
+
+
+@LINUX
+def test_release_rejects_links_and_unverified_files(artifacts):
+    packages = load("release-packages")
+    folder = artifacts / "linux"
+    package, = folder.glob("*.deb")
+    source = artifacts.parent / "external.deb"
+    package.rename(source)
+    package.symlink_to(source)
+    with pytest.raises(SystemExit, match="invalid linux package"):
+        packages.validate_downloads(artifacts, TAG, COMMIT)
+    package.unlink()
+    source.rename(package)
+    (folder / "update.json").write_bytes(b"untrusted")
+    with pytest.raises(SystemExit, match="artifact contents"):
+        packages.validate_downloads(artifacts, TAG, COMMIT)
+
+
 FAKE_GH = '''#!/usr/bin/env python3
 import hashlib, json, os, sys
 from pathlib import Path
@@ -150,7 +189,7 @@ data = json.loads(state.read_bytes())
 args = sys.argv[1:]
 tag = data["tag"]
 if args[0] == "api":
-    endpoint = args[1] if args[1] != "--paginate" else args[2]
+    endpoint = next(value for value in args[1:] if value == "graphql" or value.startswith("repos/"))
     if "/git/ref/tags/" in endpoint:
         if data["missing"]:
             sys.exit(1)
@@ -160,9 +199,40 @@ if args[0] == "api":
     elif endpoint == "graphql":
         if data["draft"] is not None:
             print("123")
+    elif "/releases?" in endpoint:
+        assert "RELEASE_SHA256" not in os.environ
+        assert "--paginate" in args and "--slurp" in args
+        previous = []
+        for index, (platform, suffix) in enumerate((("linux", "deb"), ("windows", "msi"))):
+            payload = platform.encode() * 4096 + b"0.12.0"
+            previous.append({"id": index + 1, "name": f"vastarmorai-0.12.0-{platform}-x86_64.{suffix}",
+                             "state": "uploaded", "size": len(payload),
+                             "digest": "sha256:" + hashlib.sha256(payload).hexdigest()})
+        print(json.dumps([[{"tag_name": "vastarmorai-v0.12.0", "draft": False,
+                            "prerelease": False, "assets": previous}]]))
+    elif "/releases/assets/" in endpoint:
+        asset_id = int(endpoint.split("/")[-1])
+        if asset_id <= 2:
+            assert "RELEASE_SHA256" not in os.environ
+            platform = {1: b"linux", 2: b"windows"}[asset_id]
+            sys.stdout.buffer.write(b"corrupt" if data.get("corrupt") else platform * 4096 + b"0.12.0")
+        else:
+            name = sorted(data["assets"])[asset_id - 100]
+            if "DELETE" in args:
+                assert data["draft"] and name.endswith(".delta.zst")
+                del data["assets"][name]
+                data["writes"].append("delete")
+            else:
+                assert name in {"update.json", "SHA256SUMS"}
+                sys.stdout.buffer.write(data["metadata"][name].encode())
     elif "/assets?" in endpoint:
-        for name, digest in data["assets"].items():
-            print(digest, name, sep="  ")
+        if "--slurp" in args:
+            print(json.dumps([[{"name": name, "digest": "sha256:" + data["assets"][name], "id": i,
+                                "size": data["sizes"].get(name, 0), "state": "uploaded"}
+                               for i, name in enumerate(sorted(data["assets"]), 100)]]))
+        else:
+            for name, digest in data["assets"].items():
+                print(digest, name, sep="  ")
     elif endpoint.endswith("/releases/123"):
         draft = str(data["draft"]).lower()
         print(draft + ("/false/" if "prerelease" in args[-1] else "/") + tag)
@@ -170,17 +240,27 @@ if args[0] == "api":
         raise AssertionError(args)
 elif args[:2] == ["release", "create"]:
     assert args[2] == tag and "--verify-tag" in args and "--draft" in args
+    assert args[args.index("--title") + 1] == "vastarmorai " + tag.removeprefix("vastarmorai-v")
+    assert "同源摘要" in args[args.index("--notes") + 1]
     data["draft"] = True
     data["writes"].append("create")
 elif args[:2] == ["release", "upload"]:
     name = args[3]
     assert data["draft"] and args[2] == tag and "--clobber" in args
     data["assets"][name] = hashlib.sha256(Path(name).read_bytes()).hexdigest()
+    data["sizes"][name] = Path(name).stat().st_size
+    if name in {"SHA256SUMS", "update.json"}:
+        data["metadata"][name] = Path(name).read_text()
+    if name == "SHA256SUMS":
+        data["checksums"] = {file: digest for digest, file in
+                             (line.split("  ") for line in Path(name).read_text().splitlines())}
+    if name == "update.json":
+        data["manifest"] = json.loads(Path(name).read_bytes())
     data["writes"].append("upload")
     if data.get("move_during_upload"):
         data["object"] = "f" * 40
 elif args[:2] == ["release", "edit"]:
-    assert data["draft"] and args[2] == tag and "--draft=false" in args
+    assert data["draft"] and args[2] == tag and "--draft=false" in args and "--latest=false" in args
     data["draft"] = False
     data["writes"].append("edit")
 else:
@@ -191,6 +271,7 @@ state.write_text(json.dumps(data))
 
 @pytest.fixture
 def publish(artifacts, tmp_path):
+    tag = json.loads((artifacts / "linux" / "verification.json").read_bytes())["tag"]
     state = tmp_path / "state.json"
     gh = tmp_path / "gh"
     gh.write_text(FAKE_GH)
@@ -199,13 +280,23 @@ def publish(artifacts, tmp_path):
            "FAKE_GH_STATE": str(state), "GITHUB_REPOSITORY": "test/project",
            "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2", "PYTHONDONTWRITEBYTECODE": "1"}
 
-    def run(success=True, **changes):
-        initial = {"tag": TAG, "object": OBJECT, "commit": COMMIT, "missing": False,
-                   "draft": None, "assets": {}, "writes": []}
+    def run(success=True, *, tamper=None, **changes):
+        initial = {"tag": tag, "object": OBJECT, "commit": COMMIT, "missing": False,
+                   "draft": None, "assets": {}, "writes": [], "sizes": {}, "metadata": {}}
         state.write_text(json.dumps({**initial, **changes}))
         before = set(tmp_path.iterdir())
-        result = subprocess.run(["bash", SCRIPTS / "publish-github-release.sh", TAG, OBJECT, COMMIT, artifacts],
-                                env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory(dir=tmp_path) as temporary:
+            stage = Path(temporary) / "release"
+            output = Path(temporary) / "output"
+            subprocess.run([sys.executable, "-I", "-B", SCRIPTS / "release-packages.py", "prepare",
+                            artifacts, tag, COMMIT, stage], check=True, cwd=tmp_path,
+                           env={**env, "GITHUB_OUTPUT": str(output)}, timeout=60)
+            digest = output.read_text().strip().removeprefix("release_sha256=")
+            if tamper:
+                tamper(stage)
+            result = subprocess.run(["bash", SCRIPTS / "publish-github-release.sh", tag, OBJECT, COMMIT, stage],
+                                    env={**env, "RELEASE_SHA256": digest},
+                                    cwd=tmp_path, capture_output=True, text=True, timeout=60)
         assert (result.returncode == 0) == success, result.stderr
         assert set(tmp_path.iterdir()) == before
         return json.loads(state.read_bytes())
@@ -216,14 +307,72 @@ def publish(artifacts, tmp_path):
 @LINUX
 def test_publish_retry_and_conflict(publish):
     first = publish()
-    assert first["writes"] == ["create", "upload", "upload", "upload", "edit"]
+    assert first["writes"] == ["create", "upload", "upload", "upload", "upload", "edit"]
     assert first["draft"] is False
     assets = first["assets"]
-    assert len(assets) == 3 and "SHA256SUMS" in assets
+    assert set(assets) == {
+        "vastarmorai-0.12.0-windows-x86_64.msi", "vastarmorai-0.12.0-linux-x86_64.deb",
+        "SHA256SUMS", "update.json",
+    }
+    assert first["checksums"] == {k: v for k, v in assets.items() if k != "SHA256SUMS"}
     assert publish(draft=False, assets=assets)["writes"] == []
     assets["SHA256SUMS"] = hashlib.sha256(b"incomplete").hexdigest()
     assert publish(False, draft=False, assets=assets)["writes"] == []
     assert publish(draft=True, assets=assets)["writes"] == ["upload", "edit"]
+
+
+@LINUX
+@pytest.mark.parametrize("artifacts", ["0.12.1"], indirect=True)
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_incremental_release_covers_verified_assets_only(publish, corrupt):
+    result = publish(corrupt=corrupt)
+    assets = result["assets"]
+    assert result["checksums"] == {k: v for k, v in assets.items() if k != "SHA256SUMS"}
+    assert result["manifest"]["version"] == "0.12.1"
+    assert set(result["manifest"]["packages"]) == {"windows", "linux"}
+    assert len(assets) == (4 if corrupt else 6)
+    for platform, item in result["manifest"]["packages"].items():
+        assert assets[item["filename"]] == item["sha256"]
+        if corrupt:
+            assert "delta" not in item
+        else:
+            delta = item["delta"]
+            assert delta["filename"] == f"vastarmorai-0.12.0-to-0.12.1-{platform}-x86_64.delta.zst"
+            assert assets[delta["filename"]] == delta["sha256"]
+
+
+@LINUX
+@pytest.mark.parametrize("artifacts", ["0.12.1"], indirect=True)
+def test_draft_retry_removes_only_proven_obsolete_deltas(publish):
+    first = publish()
+    previous = {key: first[key] for key in ("assets", "sizes", "metadata")}
+    assert len(first["assets"]) == 6
+    retry = publish(draft=True, corrupt=True, **previous)
+    assert retry["writes"] == ["delete", "delete", "upload", "upload", "edit"]
+    assert len(retry["assets"]) == 4
+    assert not any(name.endswith(".delta.zst") for name in retry["assets"])
+
+    for changed in ("unknown.txt", "update.json", "SHA256SUMS", next(n for n in first["assets"] if n.endswith(".zst"))):
+        modified = {**previous, "assets": {**first["assets"], changed: "0" * 64}}
+        result = publish(False, draft=True, corrupt=True, **modified)
+        assert result["writes"] == [] and result["assets"] == modified["assets"]
+
+
+@LINUX
+def test_extra_asset_blocks_changes_to_incomplete_draft(publish):
+    assets = {"notes.md": "0" * 64}
+    result = publish(False, draft=True, assets=assets)
+    assert result["writes"] == [] and result["assets"] == assets
+
+
+@LINUX
+def test_tampered_read_only_job_artifact_blocks_all_writes(publish):
+    def tamper(stage):
+        file, = stage.glob("*.msi")
+        file.write_bytes(b"changed")
+        (stage / "SHA256SUMS").write_text(hashlib.sha256(b"changed").hexdigest() + "  " + file.name)
+
+    assert publish(False, tamper=tamper)["writes"] == []
 
 
 @LINUX
@@ -246,34 +395,50 @@ def test_native_verification_before_live_test_and_recording(tmp_path, monkeypatc
     monkeypatch.setenv("RELEASE_TAG", TAG if tagged else "")
     monkeypatch.setenv("SOURCE_COMMIT", COMMIT)
     monkeypatch.setattr(sys, "path", list(sys.path))
-    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.11.0"\n')
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.12.0"\n')
     (tmp_path / "dist").mkdir()
-    suffix = "windows-x86_64.zip" if windows else "linux-x86_64.tar.gz"
-    archive = tmp_path / "dist" / ("vastarmorai-0.11.0-" + suffix)
-    archive.write_bytes(b"artifact")
-    monkeypatch.setenv("BUILT_ARCHIVE_SHA256", hashlib.sha256(b"artifact").hexdigest())
+    suffix = "windows-x86_64.msi" if windows else "linux-x86_64.deb"
+    package = tmp_path / "dist" / ("vastarmorai-0.12.0-" + suffix)
+    package.write_bytes(b"artifact")
+    monkeypatch.setenv("BUILT_PACKAGE_SHA256", hashlib.sha256(b"artifact").hexdigest())
     calls = []
+
+    staging = tmp_path / "extracted"
+
+    @contextmanager
+    def verified_bundle(path, sha256, tag):
+        assert path == package and sha256 == hashlib.sha256(b"artifact").hexdigest() and tag == TAG
+        assert len(calls) == 1
+        staging.mkdir()
+        try:
+            yield staging
+        finally:
+            staging.rmdir()
+
+    monkeypatch.setitem(sys.modules, "scripts.package_validation", SimpleNamespace(verified_bundle=verified_bundle))
 
     def run(command, cwd, check):
         assert cwd == tmp_path and check
+        assert staging.is_dir() == ("tests/run-live-session-stack.py" in command)
         calls.append(command)
 
     monkeypatch.setattr(driver.subprocess, "run", run)
     driver.main()
     command = calls[0]
     assert command[0] == ("powershell.exe" if windows else "bash")
-    start = command.index("--VerifyArchive")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    assert command[start + 1:] == ["--Archive", str(archive), "--Sha256", digest] + (["--Tag", TAG] if tagged else [])
+    start = command.index("--VerifyPackage")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    assert command[start + 1:] == ["--Package", str(package), "--Sha256", digest] + (["--Tag", TAG] if tagged else [])
     if tagged:
         assert len(calls) == 3
         assert "tests/run-live-session-stack.py" in calls[1]
-        assert Path(calls[1][calls[1].index("--launcher") + 1]).name == (
+        assert not staging.exists()
+        assert Path(calls[1][calls[1].index("--launcher") + 1]) == staging / (
             "vastarmorai-cli.exe" if windows else "vastarmorai-cli"
         )
         assert calls[1][-1] == "tests/check-live-session-browser.py"
-        assert calls[2][-5:] == ["record", str(archive), TAG, COMMIT, digest]
-        assert (tmp_path / "output").read_text().strip() == f"archive={archive.name}"
+        assert calls[2][-5:] == ["record", str(package), TAG, COMMIT, digest]
+        assert (tmp_path / "output").read_text().strip() == f"package={package.name}"
     else:
         assert len(calls) == 1 and not (tmp_path / "output").exists()
 
@@ -286,12 +451,12 @@ def test_missing_digest_or_replaced_package_blocks_native_execution(tmp_path, mo
     monkeypatch.setenv("RELEASE_TAG", TAG)
     monkeypatch.setenv("SOURCE_COMMIT", COMMIT)
     if digest is None:
-        monkeypatch.delenv("BUILT_ARCHIVE_SHA256", raising=False)
+        monkeypatch.delenv("BUILT_PACKAGE_SHA256", raising=False)
     else:
-        monkeypatch.setenv("BUILT_ARCHIVE_SHA256", digest)
-    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.11.0"\n')
+        monkeypatch.setenv("BUILT_PACKAGE_SHA256", digest)
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.12.0"\n')
     (tmp_path / "dist").mkdir()
-    (tmp_path / "dist" / "vastarmorai-0.11.0-linux-x86_64.tar.gz").write_bytes(b"replaced")
+    (tmp_path / "dist" / "vastarmorai-0.12.0-linux-x86_64.deb").write_bytes(b"replaced")
     monkeypatch.setattr(driver.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected execution"))
-    with pytest.raises(SystemExit, match="archive digest|Archive changed"):
+    with pytest.raises(SystemExit, match="package digest|Package changed"):
         driver.main()

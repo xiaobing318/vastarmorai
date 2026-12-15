@@ -2,7 +2,7 @@
 
 默认网关地址为 `http://127.0.0.1:31810/vastarmorai-mcp-websearch/mcp`。联网搜索进程从内部首选端口 31814 开始监听，网关会将请求转发到实际选用的端口。
 
-在编辑器中打开程序旁的 `vastarmorai.json`，找到类型为 `websearch` 的服务。默认的 `settings.provider` 为 `auto`。**当前发行版未登记通用免密引擎，默认目录为空。** 使用此版本的 `auto` 调用 `web_search` 会返回 `provider_unavailable`。已有公开网址时，可直接用 `web_open` 打开，随后用 `web_find` 在正文中查找。需要通用搜索时，可手动配置商业 API。
+在编辑器中打开用户配置目录中的 `vastarmorai.json`，找到类型为 `websearch` 的服务。默认的 `settings.provider` 为 `auto`。**当前发行版未登记通用免密引擎，默认目录为空。** 使用此版本的 `auto` 调用 `web_search` 会返回 `provider_unavailable`。已有公开网址时，可直接用 `web_open` 打开，随后用 `web_find` 在正文中查找。需要通用搜索时，可手动配置商业 API。
 
 ## 选择工具
 
@@ -17,7 +17,7 @@
 
 ## 编辑参考网址
 
-打开程序目录中的 [configure/websearch-references.json](../../configure/websearch-references.json)。维护者可以按客户、业务或主题增删分组，也可以增删组内条目。每个分组用 `name` 命名，在 `references` 数组中为每条网址填写 `description` 和 `url`。模型在 `web_search` 说明末尾按这两个数组的顺序看到分组、用途与网址。移动分组或条目即可调整展示顺序。
+打开用户配置目录的 `configure/websearch-references.json`，格式见[推荐清单模板](../../configure/websearch-references.json)。维护者可以按客户、业务或主题增删分组，也可以增删组内条目。每个分组用 `name` 命名，在 `references` 数组中为每条网址填写 `description` 和 `url`。模型在 `web_search` 说明末尾按这两个数组的顺序看到分组、用途与网址。移动分组或条目即可调整展示顺序。
 
 从 0.3.2 的纯网址清单迁移时，将原来单独一行的网址填入 `url`，在 `description` 写上简短用途。已有 INI 草稿可将节名填入 `name`，将等号两侧的内容填入 `description` 和 `url`。下面以示例域名演示格式，维护时将其替换为所需网页的完整网址。
 
@@ -65,6 +65,6 @@
 
 每次尝试先去重、过滤站点并检查可用条目。普通查询命中不足时，`auto` 会继续尝试后续来源。限定站点、明确命中型号或只请求一条时，一条有效命中即可交付。若部分来源失败，已有可用条目仍可作为 `partial` 返回。手动选择商业 API 时仅查询该服务。同会话的完整非空结果缓存 30 分钟，部分非空结果缓存 30 秒。空结果和错误不缓存。来源要求等待时，请在冷却结束后重试。
 
-可将 `settings.provider` 改为 `brave`、`tavily`、`exa`、`perplexity` 或 `deepseek`。这五项均需手动选择并提供对应服务的 API 密钥。部署后请用自己的密钥确认连通性和实际结果。密钥保存在 `vastarmorai-cli`（Windows 为 `vastarmorai-cli.exe`）同目录的 `vastarmorai-secrets.json`，例如 `{"keys":{"brave":"填写你的密钥"}}`。源码运行时使用主项目目录下的同名文件。请将密钥文件保留在本机，避免将其提交或打包。在管理页更换密钥时，页面列出本配置下需要重启的运行实例。同一安装里由其他配置启动的实例也会在下一次付费搜索时读取新密钥，已有请求继续使用发起时的密钥。各实例按原有会话缓存规则复用结果，直接编辑文件轮换密钥后，也会按此方式生效。
+可将 `settings.provider` 改为 `brave`、`tavily`、`exa`、`perplexity` 或 `deepseek`。这五项均需手动选择并提供对应服务的 API 密钥。部署后请用自己的密钥确认连通性和实际结果。密钥保存在用户配置目录中的 `vastarmorai-secrets.json`，例如 `{"keys":{"brave":"填写你的密钥"}}`。源码运行时使用主项目目录下的同名文件。模型的 `LLAMA_API_KEY` 与搜索密钥分开管理，`VASTARMORAI_STATE_DIR` 不改变搜索密钥位置，详见[环境变量手册](../../docs/environment.md)。请将密钥文件保留在本机，避免将其提交或打包。在管理页更换密钥时，页面列出本配置下需要重启的运行实例。当前用户用其他配置启动的实例也会在下一次付费搜索时读取新密钥，已有请求继续使用发起时的密钥。各实例按原有会话缓存规则复用结果，直接编辑文件轮换密钥后，也会按此方式生效。
 
 在聊天页面的 MCP Servers 中可看到联网搜索和资料服务。新工具沿用现有的首次授权和撤销机制。公开搜索与网页读取直接连接互联网，正文支持 HTML 和文本。复用来源及许可保存在发布包 `_internal/vastarmorai_mcp_websearch/licenses/` 下。[主程序使用指南](../../README.md)

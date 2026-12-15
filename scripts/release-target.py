@@ -10,7 +10,7 @@ import tomllib
 from pathlib import Path
 
 
-STABLE = r"(?:0|[1-9][0-9]*)"
+STABLE = r"(?:0|[1-9][0-9]{0,4})"
 TAG = re.compile(rf"vastarmorai-v{STABLE}\.{STABLE}\.{STABLE}")
 SHA = re.compile("[0-9a-f]{40}")
 
@@ -29,6 +29,9 @@ def api(path: str, *, raw: bool = False) -> bytes:
 
 def resolve_tag(tag: str) -> tuple[str, str]:
     require(TAG.fullmatch(tag), "Expected vastarmorai-vX.Y.Z without leading zeros")
+    version = tuple(int(x) for x in tag.removeprefix("vastarmorai-v").split("."))
+    require(version >= (0, 12, 0) and all(n <= limit for n, limit in zip(version, (255, 255, 65535))),
+            "Release must be a native installer version supported by Windows Installer")
     ref = json.loads(api(f"git/ref/tags/{tag}"))
     require(ref["ref"] == f"refs/tags/{tag}", "Unexpected release ref")
     obj = ref["object"]

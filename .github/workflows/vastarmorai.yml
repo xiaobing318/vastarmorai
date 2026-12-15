@@ -1,4 +1,4 @@
-name: VastarmorAI
+name: vastarmorai
 
 on:
   pull_request:
@@ -78,6 +78,27 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
+      - name: Prepare WiX for the per-user MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'wix-tools'
+          dotnet tool install wix --tool-path $tools --version 7.0.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools >> $env:GITHUB_PATH
+
+      - name: Prepare Debian packaging tools and Qt WebEngine libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg 'zstd=1.5.7+*' util-linux \
+            libgl1 libegl1 libopengl0 libfontconfig1 libdbus-1-3 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-randr0 libxcb-shape0 libxcb-sync1 libxcb-xfixes0 libxcb-xkb1 libx11-xcb1 \
+            libxi6 libxrender1 libxext6 libxrandr2 libnss3 libasound2t64 libxcomposite1 \
+            libxdamage1 libxfixes3 libxtst6 libdrm2 libgbm1 libcups2t64 libatspi2.0-0t64 \
+            libxshmfence1 libpulse0 libxkbfile1 libxcb-dri3-0 libgssapi-krb5-2 libatomic1 libwayland-server0
+
       - name: Prepare and check the project-local environment
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
@@ -119,7 +140,7 @@ jobs:
             bash ./vastarmorai-dev.sh --Test
           fi
 
-      - name: Build and record the staged archive digest
+      - name: Build and record the staged package digest
         id: package
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -128,36 +149,38 @@ jobs:
             bash ./vastarmorai-dev.sh --Build --SkipSync
           fi
 
-      - name: Verify the native archive and exercise live sessions on release builds
+      - name: Verify the native package and exercise live sessions on release builds
         id: verify
         env:
-          BUILT_ARCHIVE_SHA256: ${{ steps.package.outputs.archive_sha256 }}
+          BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}
         run: |
           "$PROJECT_PYTHON" -I -B scripts/verify-ci-package.py
 
-      - name: Store this attempt's verified archive and its manifest
+      - name: Store this attempt's verified package and its manifest
         if: needs.resolve.outputs.tag != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
           path: |
-            dist/${{ steps.verify.outputs.archive }}
+            dist/${{ steps.verify.outputs.package }}
             dist/verification.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-  release:
-    name: Publish both verified archives
+  prepare:
+    name: Verify packages and generate update assets
     needs: [resolve, build]
     if: >-
       needs.resolve.outputs.tag != '' &&
       ((github.event_name == 'push' && github.ref_type == 'tag') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      release_sha256: ${{ steps.prepare.outputs.release_sha256 }}
     steps:
       # Run only the publishing code pinned from main by the read-only resolver.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -175,10 +198,55 @@ jobs:
           name: verified-${{ github.run_id }}-${{ github.run_attempt }}-linux
           path: ${{ runner.temp }}/verified/linux
 
-      - name: Recheck the tag, commit and archive digests before publication
+      - name: Prepare Zstandard for incremental updates
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends 'zstd=1.5.7+*'
+
+      - name: Generate and bind the complete release to this run
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          python3 -I -B scripts/release-packages.py prepare "$RUNNER_TEMP/verified" "$RELEASE_TAG" "$SOURCE_COMMIT" "$RUNNER_TEMP/release"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish the verified release
+    needs: [resolve, prepare]
+    if: >-
+      needs.resolve.outputs.tag != '' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.trusted }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+
+      - name: Recheck the tag, commit and release digests before publication
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           TAG_OBJECT: ${{ needs.resolve.outputs.object }}
+          RELEASE_SHA256: ${{ needs.prepare.outputs.release_sha256 }}
           SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
-        run: bash scripts/publish-github-release.sh "$RELEASE_TAG" "$TAG_OBJECT" "$SOURCE_COMMIT" "$RUNNER_TEMP/verified"
+        run: bash scripts/publish-github-release.sh "$RELEASE_TAG" "$TAG_OBJECT" "$SOURCE_COMMIT" "$RUNNER_TEMP/release"

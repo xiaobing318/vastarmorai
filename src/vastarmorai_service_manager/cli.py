@@ -1,4 +1,4 @@
-"""Portable user commands and private frozen-executable service roles."""
+"""User commands and private frozen-executable service roles."""
 
 from __future__ import annotations
 
@@ -21,7 +21,11 @@ from .supervisor import live_records, role_command, run_supervisor, stop_orphane
 
 
 _MODIFIERS = {
-    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs"},
+    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs", "importlegacy"},
+    "--LegacyStateDir": {"importlegacy"},
+    "--Package": {"verifypackage"},
+    "--Sha256": {"verifypackage"},
+    "--Tag": {"verifypackage"},
     "--Detach": {"start", "restart"},
     "--RunId": {"stop"},
     "--Json": {"status"},
@@ -59,15 +63,24 @@ class CommandParser(argparse.ArgumentParser):
             if not token.strip():
                 self.error("参数不能为空")
             if token.startswith("-"):
-                if not re.fullmatch(r"--[A-Z][A-Za-z]*", token):
+                if not re.fullmatch(r"--[A-Z][A-Za-z0-9]*", token):
                     self.error("请使用 --ParameterCamel 参数名，参数值以空格分隔")
                 if token in switches:
                     self.error(f"{token} 不可重复")
                 switches.add(token)
         result = super().parse_args(arguments or ["--Start"], namespace)
+        if result.legacy is not None:
+            result.command = "importlegacy"
+        elif result.config is None:
+            result.config = str(state.default_config_path())
         for option, commands in _MODIFIERS.items():
             if option in switches and result.command not in commands:
                 self.error(f"{option} 不能与 --{result.command.title()} 一起使用")
+        if result.command == "verifypackage":
+            if not result.package or not re.fullmatch(r"[a-fA-F0-9]{64}", result.sha256 or ""):
+                self.error("--VerifyPackage 需要 --Package FILE 和 64 位十六进制 --Sha256 HASH")
+            if result.tag is not None and not re.fullmatch(r"vastarmorai-v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", result.tag):
+                self.error("--Tag 必须使用 vastarmorai-vX.Y.Z 格式")
         try:
             if result.role is not None:
                 _check_log_role(result.role)
@@ -87,6 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (
         ("Help", "显示帮助，须单独使用"),
         ("Version", "显示版本"),
+        ("VerifyPackage", "只读核验安装包身份、版本、架构和摘要"),
+        ("Initialize", "初始化安装版用户目录，保留已有配置和数据"),
         ("Start", "启动服务，默认前台，Ctrl+C 停止"),
         ("Stop", "停止此配置对应的服务"),
         ("Status", "读取服务状态，不重新验证业务配置"),
@@ -95,8 +110,15 @@ def build_parser() -> argparse.ArgumentParser:
         ("Logs", "显示本次或最近一次运行的日志"),
     ):
         commands.add_argument("--" + name, action="store_const", const=name.lower(), dest="command", help=help_text)
-    parser.add_argument("--RuntimeConfig", dest="config", metavar="FILE", default=str(state.default_config_path()),
-                        help="指定运行配置，默认使用程序目录下的 vastarmorai.json")
+    commands.add_argument("--ImportLegacy", dest="legacy", type=Path, metavar="DIR",
+                          help="从 0.11.0 程序目录导入，保留原件")
+    parser.add_argument("--Package", dest="package", type=Path, metavar="FILE", help="本机 MSI 或 DEB 文件")
+    parser.add_argument("--Sha256", dest="sha256", metavar="HASH", help="预期安装包 SHA-256")
+    parser.add_argument("--Tag", dest="tag", metavar="TAG", help="预期发行标签 vastarmorai-vX.Y.Z")
+    parser.add_argument("--LegacyStateDir", dest="legacy_state", type=Path, metavar="DIR",
+                        help="使用旧版自定义状态根目录导入")
+    parser.add_argument("--RuntimeConfig", dest="config", metavar="FILE",
+                        help="指定运行配置，导入时指定旧版配置")
     parser.add_argument("--Detach", action="store_true", dest="detach", help="--Start 或 --Restart 在后台启动")
     parser.add_argument("--Json", action="store_true", dest="json_output", help="--Status 输出 JSON")
     parser.add_argument("--RunId", dest="run_id", metavar="ID", help="--Stop 仅停止指定运行实例")
@@ -108,9 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _private_role(argv: list[str]) -> int | None:
-    if not argv or argv[0] not in {"_supervisor", "_mcp", "_gateway"}:
-        return None
+def _private_role(argv: list[str]) -> int:
     level = os.environ.get("VASTARMORAI_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(level=getattr(logging, level, logging.INFO))
     for name in ("httpx", "httpcore"):
@@ -132,8 +152,7 @@ def _private_role(argv: list[str]) -> int | None:
         ])
         return 0
     if argv[0] == "_gateway":
-        import uvicorn
-        from .gateway import running_gateway
+        from .gateway import running_gateway, serve_gateway
         from .ui_assets import ui_read_lock
 
         parser = argparse.ArgumentParser(add_help=False)
@@ -143,8 +162,8 @@ def _private_role(argv: list[str]) -> int | None:
         raw = json.loads(Path(args.config).read_text(encoding="utf-8"))
         with ui_read_lock():
             app = running_gateway(raw, args.llama_url)
-            uvicorn.run(app, host=raw["gateway"]["host"], port=raw["gateway"]["port"],
-                        log_level=level.lower(), access_log=False)
+            serve_gateway(app, host=raw["gateway"]["host"], port=raw["gateway"]["port"],
+                          log_level=level.lower(), access_log=False)
         return 0
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config", required=True)
@@ -167,12 +186,23 @@ def _wait_supervisor_exit(child: subprocess.Popen, log_directory: Path) -> None:
 def start(config_path: Path, *, detach: bool = False, restart: bool = False) -> int:
     from .ui_assets import ui_read_lock
 
+    if getattr(sys, "frozen", False):
+        from .installation import prepare_config
+
+        prepare_config(config_path)
     # Hold the checked batch across restart and until the child reports readiness.
     with ui_read_lock():
         return _start_with_assets(config_path, detach=detach, restart=restart)
 
 
+def _normalize_state_override(environment: dict[str, str]) -> None:
+    # The detached child changes its working directory. Match state_dir's empty-value fallback.
+    if override := environment.pop("VASTARMORAI_STATE_DIR", None):
+        environment["VASTARMORAI_STATE_DIR"] = str(Path(override).expanduser().resolve())
+
+
 def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int:
+    from .lifecycle_gate import recover_retirement
     from .config import load_config, startup_timeout
     from .logging_utils import check_log_directory, close_logger, create_role_logger
 
@@ -193,6 +223,7 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
             raise RuntimeError("vastarmorai 已经运行，请使用 --Status 或 --Restart")
         if old and not stop_orphaned(root, old, locked=True):
             raise RuntimeError("无法退役上次运行记录，请先执行 --Stop")
+        recover_retirement(config.path, root)
         log_directory = config.log_dir / run_id
         launcher_log = create_role_logger(config.log_dir, run_id, "launcher", config.raw["logging"])
         launcher_log.info("启动后台监控器")
@@ -202,14 +233,14 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
             options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             options["start_new_session"] = True
-        with (state.io_directory(log_directory) / "launcher.log").open("ab", buffering=0) as bootstrap:
+        with (
+            (state.io_directory(log_directory) / "launcher.log").open("ab", buffering=0) as bootstrap,
+            processes.startup_handoff(options),
+        ):
             environment = os.environ.copy()
             environment["PYTHONDONTWRITEBYTECODE"] = "1"
             environment["PYTHONUTF8"] = "1"
-            if "VASTARMORAI_STATE_DIR" in environment:
-                # The detached process changes working directory before it reads state.
-                base = Path(environment["VASTARMORAI_STATE_DIR"]).expanduser().resolve()
-                environment["VASTARMORAI_STATE_DIR"] = str(base)
+            _normalize_state_override(environment)
             if getattr(sys, "frozen", False):
                 environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             deadline = time.monotonic() + startup_timeout(config.raw)
@@ -266,25 +297,55 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
 
 def stop(
     config_path: Path, *, timeout: float | None = None, expected_run_id: str | None = None,
+    maintenance_token: str | None = None,
 ) -> int:
+    from . import lifecycle_gate
+
     root = state.state_dir(config_path)
     if not root.exists():
+        if maintenance_token is not None:
+            raise RuntimeError("维护目标运行目录不存在")
         print("服务未运行")
         return 0
     with state.LauncherLock(root):
         current = state.read_state(root)
+        if maintenance_token is not None and (
+            not current or not expected_run_id or current.get("runId") != expected_run_id
+            or current.get("status") not in {"running", "degraded"}
+            or current.get("configPath") != str(config_path)
+            or processes.identity_state(current.get("supervisor")) != "alive"
+        ):
+            raise RuntimeError("维护目标实例已变化，未提交停机")
         if current is None:
             print("服务未运行")
             return 0
         run_id = current["runId"]
         if expected_run_id is not None and run_id != expected_run_id:
             return 0
-        state.request_stop(root, run_id)
+        if maintenance_token is not None:
+            state.request_maintenance_stop(root, run_id, maintenance_token)
+        else:
+            if lifecycle_gate.maintenance_pending():
+                raise RuntimeError("维护期间不能提交普通停机")
+            pending = state.stop_request(root, run_id)
+            if pending and pending.get("maintenance") is True:
+                # Keep a committed stop intact while its supervisor may still
+                # consume it. Only explicit post-transaction recovery may retire it.
+                supervisor = current.get("supervisor")
+                if (current.get("configPath") != str(config_path) or not supervisor
+                        or processes.identity_state(supervisor) != "dead"):
+                    raise RuntimeError("维护停机尚未完成或无法核验监管器身份，已保留运行记录")
+                if not stop_orphaned(root, current, locked=True):
+                    raise RuntimeError("维护后的进程清理未完成，运行记录和日志已保留")
+                print("已清理上次维护遗留的进程，请核对日志后重试维护")
+                return 0
+            state.request_stop(root, run_id)
         supervisor = current.get("supervisor")
         if timeout is None:
             # Each tree can need 5s to terminate, 3s to kill and 11s to drain
-            # its output and join. Allow for an in-flight spawn and Job cleanup.
-            timeout = 45.0 + 20.0 * len(current.get("processes", {}))
+            # its output and join. Maintenance also reserves 35s for gateway
+            # admission, 20s for its exit and time for the sampler and Job cleanup.
+            timeout = 90.0 + 20.0 * len(current.get("processes", {}))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         latest = state.read_state(root)
@@ -294,7 +355,16 @@ def stop(
                 return 0
             time.sleep(0.1)
             continue
+        if latest.get("stopError") and not state.stop_requested(root, run_id):
+            with state.LauncherLock(root):
+                # Another stop may already have superseded a failed attempt.
+                current = state.read_state(root)
+                if (current and current.get("runId") == run_id and current.get("stopError")
+                        and not state.stop_requested(root, run_id)):
+                    raise RuntimeError(current["stopError"])
         if not processes.is_alive(latest.get("supervisor")):
+            if maintenance_token is not None:
+                raise RuntimeError("维护停机未确认，保留运行记录以便恢复")
             if stop_orphaned(root, latest):
                 print("服务已停止")
                 return 0
@@ -400,6 +470,8 @@ def doctor(config_path: Path) -> int:
 
 
 def logs(config_path: Path, *, role: str | None = None, lines: int = 100, follow: bool = False) -> int:
+    from .lifecycle_gate import maintenance_pending
+
     if lines < 1:
         raise ValueError("--Lines 必须大于 0")
     if role is not None:
@@ -436,7 +508,7 @@ def logs(config_path: Path, *, role: str | None = None, lines: int = 100, follow
                     offsets[path] = (info.st_ino, stream.tell())
             except FileNotFoundError:
                 continue
-        if not follow:
+        if not follow or maintenance_pending():
             break
         first = False
         sys.stdout.flush()
@@ -450,9 +522,24 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
-        private = _private_role(arguments)
-        if private is not None:
-            return private
+        from .lifecycle_gate import runtime_lease
+
+        if arguments and arguments[0] == "_maintenance_stop":
+            if len(arguments) not in {3, 5} or arguments[1] != "--RunId" or (
+                len(arguments) == 5 and arguments[3] != "--RuntimeConfig"
+            ):
+                raise ValueError("维护停机参数无效")
+            _check_run_id(arguments[2])
+            stream = getattr(sys.stdin, "buffer", None)
+            token = stream.read(33) if stream else b""
+            if not re.fullmatch(rb"[0-9a-f]{32}", token):
+                raise ValueError("缺少有效的维护停机令牌")
+            config = state.canonical_config(arguments[4] if len(arguments) == 5 else None)
+            with runtime_lease(readonly=True):
+                return stop(config, expected_run_id=arguments[2], maintenance_token=token.decode("ascii"))
+        if arguments and arguments[0] in {"_supervisor", "_mcp", "_gateway"}:
+            with runtime_lease(readonly=False):
+                return _private_role(arguments)
         parser = build_parser()
         try:
             args = parser.parse_args(arguments)
@@ -462,24 +549,44 @@ def main(argv: list[str] | None = None) -> int:
         if command == "help":
             parser.print_help()
             return 0
-        if command == "version":
-            from . import __version__
+        with runtime_lease(readonly=command in {"version", "verifypackage", "stop", "status", "logs"}):
+            if command == "version":
+                from . import __version__
 
-            print(f"vastarmorai-cli {__version__}")
-            return 0
-        config_path = state.canonical_config(args.config)
-        if command in {"start", "restart"}:
-            result = start(config_path, detach=args.detach, restart=command == "restart")
-            if result == 1:
-                _pause_after_failure(arguments)
-            return result
-        if command == "stop":
-            return stop(config_path, expected_run_id=args.run_id)
-        if command == "status":
-            return status(config_path, json_output=args.json_output)
-        if command == "doctor":
-            return doctor(config_path)
-        return logs(config_path, role=args.role, lines=args.lines, follow=args.follow)
+                print(f"vastarmorai-cli {__version__}")
+                return 0
+            if command == "verifypackage":
+                from .update_package import inspect_package
+
+                package = inspect_package(args.package, expected_sha256=args.sha256.lower())
+                if args.tag and args.tag != f"vastarmorai-v{package.version}":
+                    raise ValueError("安装包版本与发行标签不匹配")
+                print(f"vastarmorai {package.version} x86_64  SHA-256 {package.sha256}")
+                return 0
+            if command == "initialize":
+                from .installation import initialize
+
+                print(initialize())
+                return 0
+            if command == "importlegacy":
+                from .migration import import_legacy
+
+                print(import_legacy(args.legacy, config_path=Path(args.config) if args.config else None,
+                                    state_root=args.legacy_state))
+                return 0
+            config_path = state.canonical_config(args.config)
+            if command in {"start", "restart"}:
+                result = start(config_path, detach=args.detach, restart=command == "restart")
+                if result == 1:
+                    _pause_after_failure(arguments)
+                return result
+            if command == "stop":
+                return stop(config_path, expected_run_id=args.run_id)
+            if command == "status":
+                return status(config_path, json_output=args.json_output)
+            if command == "doctor":
+                return doctor(config_path)
+            return logs(config_path, role=args.role, lines=args.lines, follow=args.follow)
     except KeyboardInterrupt:
         return 130
     except (ValueError, RuntimeError, OSError, processes.psutil.Error) as exc:

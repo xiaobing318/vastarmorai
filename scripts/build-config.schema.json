@@ -63,14 +63,14 @@
         "dev",
         "build"
       ],
-      "description": "作用：选择随运行依赖一起安装的开发依赖组。候选值：空数组、仅 dev、仅 build 或两者都选，组名不能重复。影响：空数组只安装运行依赖。dev 增加测试工具，build 增加打包工具，两者都选则可测试和打包。排列顺序不影响安装结果。",
+      "description": "作用：选择随运行依赖一起安装的开发依赖组。候选值：空数组、仅 dev、仅 build 或两者都选，组名不能重复。影响：空数组只安装运行依赖。dev 增加测试工具，build 增加桌面界面和打包依赖，两者都选则可运行完整测试和打包。排列顺序不影响安装结果。",
       "items": {
         "type": "string",
         "enum": [
           "dev",
           "build"
         ],
-        "description": "作用：选择一个额外依赖组。候选值：dev 或 build。影响：dev 安装 pytest 等测试工具，build 安装 PyInstaller 等打包工具，具体版本由 uv.lock 固定。"
+        "description": "作用：选择一个额外依赖组。候选值：dev 或 build。影响：dev 安装 pytest 等测试工具，build 安装 PyInstaller 和 PySide6，以支持程序冻结与桌面界面，具体版本由 uv.lock 固定。"
       }
     }
   }

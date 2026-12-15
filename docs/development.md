@@ -1,6 +1,6 @@
 # vastarmorai 开发指南
 
-在源码根目录使用 `vastarmorai-dev.ps1`（Windows）或 `vastarmorai-dev.sh`（Linux）。两者接受相同的参数。便携包附带本说明供参考，运行发行程序只需阅读 [主程序使用指南](../README.md)。
+在源码根目录使用 `vastarmorai-dev.ps1`（Windows）或 `vastarmorai-dev.sh`（Linux）。两者接受相同的参数。安装版附带本说明。使用桌面程序请阅读[主程序使用指南](../README.md)。开发、运行及 CI 的变量、默认值和设置方法见[环境变量手册](environment.md)。
 
 ## 1. 从检出到测试
 
@@ -14,6 +14,8 @@
 | --- | --- |
 | Windows x64 | 64 位 Windows PowerShell 5.1 或更高版本 |
 | Ubuntu x86_64 | Bash、flock、curl 或 wget、tar、gzip、sha256sum 和常用 coreutils 命令 |
+
+构建 MSI 还需能运行 WiX Toolset 7.0.1 的 .NET 环境。确认适用的 WiX 许可条款后，可用 `dotnet tool install wix --global --version 7.0.1` 安装并确保 `wix` 在 PATH 中。Windows 构建还会下载固定版本的 Zstandard 工具并核对 SHA-256。Linux 打包需要 `dpkg-deb`、`util-linux`、Zstandard 1.5.7 和 Qt WebEngine 系统依赖，打包前会核验 Ubuntu 26.04 amd64 的 zstd 二进制摘要。系统升级后若摘要不匹配，先用受信 APT 索引校验对应包、解包核对工具，再更新 scripts/installer_tools.py 中的摘要。依赖清单见仓库的 `.github/workflows/vastarmorai.yml`。
 
 按顺序执行本机对应的一组命令。每一步成功后再继续，首次运行时建议保留完整输出。
 
@@ -51,21 +53,18 @@ flowchart TD
   F -->|否| G["修复并重新验证"]
   G --> D
   F -->|是| H["--Build"]
-  H --> I["--VerifyArchive"]
-  I --> J["独立版本部署"]
-  J --> N["配置外部模型和依赖"]
-  N --> O["--Doctor"]
-  O --> P["--Start"]
+  H --> I["--VerifyPackage"]
+  I --> J["核对原生安装包与隔离运行结果"]
   I --> K["推送标签或从 main 手动选择已有标签"]
   K --> L["Windows 与 Linux 重新构建和验证"]
   L --> M["双平台通过后发布 GitHub Release"]
 ```
 
-开发入口先准备环境和两个前端，再测试、打包并验包。独立版本可在本机解压配置。正式发布走另一条路径，GitHub Actions 从目标标签重新构建两个平台的发行包。
+开发入口先准备环境和两个前端，再测试、打包并验包。验包不执行实际系统安装。正式发布时，GitHub Actions 从目标标签重新构建两个平台的发行包。
 
 ### 命令约定
 
-参数名区分大小写。每次传一个主操作，可按下表附加选项，路径含空格时使用双引号。开发脚本无参数显示帮助。便携程序无参数会直接前台启动。
+参数名区分大小写。每次传一个主操作，可按下表附加选项，路径含空格时使用双引号。开发脚本无参数显示帮助。`vastarmorai-cli` 无参数会直接前台启动。
 
 | 主操作 | 可用附加参数 | 效果 |
 | --- | --- | --- |
@@ -74,9 +73,8 @@ flowchart TD
 | `--Dev` | `--BuildConfig FILE`、`--SkipBrowser` | 检查开发环境并准备两个前端，完成后退出 |
 | `--BuildUi` | `--SkipBrowser` | 独立检查、测试和构建两个前端 |
 | `--Test` | 无 | 校验已准备的资源和测试记录，再执行三套 Python 测试与集成测试 |
-| `--Build` | `--BuildConfig FILE`、`--RuntimeConfig FILE`、`--SkipSync`、`--Replace`、`--SkipBrowser` | 制作当前平台的便携包 |
-| `--VerifyArchive` | 必填 `--Archive FILE` 和 `--Sha256 HASH`，可选 `--Tag TAG` | 校验标准包并运行隔离模拟测试 |
-| `--Deploy` | 必填 `--Archive FILE`、`--Sha256 HASH` 和 `--Destination DIR` | 在指定父目录下解压出独立版本，不执行包内程序 |
+| `--Build` | `--BuildConfig FILE`、`--SkipSync`、`--Replace`、`--SkipBrowser` | 制作当前平台的 MSI 或 DEB |
+| `--VerifyPackage` | 必填 `--Package FILE` 和 `--Sha256 HASH`，可选 `--Tag TAG` | 核验原生安装包并运行隔离模拟测试 |
 
 开发入口也支持 `--Help`、`--Version` 和 [主程序使用指南](../README.md) 中的六种服务操作。按需选配 `--RuntimeConfig FILE`。准备好外部模型和 llama.cpp 后再启动源码服务。
 
@@ -87,9 +85,11 @@ flowchart TD
 ./vastarmorai-dev.sh --Stop
 ```
 
-要操作已解压的版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir ../vastarmorai-0.11.0-linux-x86_64`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。默认编辑仓库中的运行配置，也可加 `--RuntimeConfig FILE`。安装版才提供系统升级与卸载。
 
-并行启动多个版本前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。每份配置文件的绝对路径决定状态子目录。若指定 `VASTARMORAI_STATE_DIR`，在不同工作目录查询、停止或重启同一实例时需使用同一个状态根，建议设置成绝对路径。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.12.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+
+并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。每份配置文件的绝对路径决定状态子目录。若指定 `VASTARMORAI_STATE_DIR`，在不同工作目录查询、停止或重启同一实例时需使用同一个状态根，建议设置成绝对路径。
 
 命令行相对路径从调用目录解析。服务配置内的文件和目录通常相对该配置所在目录解析，模型扫描目录和 INI 中的模型文件相对 `modelsRoot` 解析。构建配置中的解释器路径另有固定基准，见下节。
 
@@ -97,10 +97,11 @@ flowchart TD
 
 | 源码位置 | 职责 |
 | --- | --- |
-| `vastarmorai.json`、`vastarmorai.schema.json` | 项目及便携程序的运行配置和字段说明，均位于各自根目录 |
+| `vastarmorai.json`、`vastarmorai.schema.json` | 源码运行配置和字段说明，安装版使用用户配置目录下的副本 |
 | `configure/` | [模型预设](../configure/README.md) 和可编辑的联网搜索清单 |
-| `scripts/` | 环境引导、前端调度、测试、归档、发布和 PyInstaller 入口 |
-| `src/vastarmorai_service_manager/` | CLI、监管器、网关、管理端、会话及统计 |
+| `scripts/` | 环境引导、前端调度、测试、原生打包、发布和 PyInstaller 入口 |
+| `packaging/windows/`、`packaging/linux/` | 平台安装定义、维护脚本及桌面入口 |
+| `src/vastarmorai_service_manager/` | CLI、GUI、监管器、网关、管理端、会话、统计、迁移及更新 |
 | `src/vastarmorai-mcp-materials/`、`src/vastarmorai-mcp-websearch/` | 两个 MCP 子项目及各自的测试 |
 | `src/vastarmorai-materials/` | 资料、维护清单和附件 |
 | `ui/admin/`、`ui/chat/` | 管理端项目与聊天端上游补丁、扩展和测试 |
@@ -127,7 +128,7 @@ flowchart TD
 
 - `python.version` 使用固定 uv 能提供的稳定版 `3.14.x` 完整版本号。修改补丁版本或安装目录前先确认依赖兼容性。
 - `python.installDirectory` 始终相对仓库根目录，必须位于 `.build-tools/` 内。使用正斜杠，避开绝对路径、链接、点段、Windows 非法名称及保留位置 `uv`、`jq`、`tmp`、`locks`、`ui`、`chat-ui` 和 `setup.lock`。
-- `dependencyGroups` 仅选择 `dev` 和 `build`，不能重复。运行依赖总会安装。空数组仅含运行依赖，单选 `dev` 增加测试工具，单选 `build` 增加打包工具。完整 `--Test` 需要两组，打包、验包和独立部署需要 `build`。
+- `dependencyGroups` 仅选择 `dev` 和 `build`，不能重复。运行依赖总会安装。空数组仅含运行依赖，单选 `dev` 增加测试工具，单选 `build` 增加 PyInstaller 6.21.0 和 PySide6 6.12.1。完整 `--Test` 需要两组，桌面 GUI、打包和验包需要 `build`。
 - 包声明由主项目与两个工作区成员的 `pyproject.toml` 管理，根 `uv.lock` 固定依赖版本。安装使用锁定同步，锁文件过期时会报错。调整依赖后请维护并审查锁文件，再执行初始化。同步可能移除手工安装的包。
 
 可将默认文件复制为同目录的 `build-config.local.json` 后修改。此文件不自动加载。初始化、检查、开发与构建均应选用同一份配置。
@@ -152,7 +153,7 @@ flowchart TD
 | `build/cache/`、`build/logs/` | 可复用依赖缓存及初始化、构建诊断日志 |
 | `build/` 的临时子目录 | 下载、解压、环境备份和测试工作区，操作结束时回收本次临时文件 |
 | `ui/admin/dist/`、`ui/chat/dist/` | 源码服务加载的独立前端产物 |
-| `dist/` | 构建成功后保留的便携目录和压缩包 |
+| `dist/` | 构建成功后保留的 MSI 或 DEB |
 
 `--Check` 不写文件或下载工具。它检查配置、工具、解释器版本及位数、虚拟环境归属和所选依赖，不会启动模型或代替依赖同步。运行配置、日志目录和端口用 `--Doctor` 检查。
 
@@ -172,49 +173,53 @@ flowchart TD
 
 贡献代码时，请给变更添加回归测试，覆盖异常和清理路径。测试使用临时路径、动态端口及受控子进程。普通脚本和资源用小写连字符，Python 模块、pytest 测试、Svelte 组件和协议文件沿用生态命名。更新 Schema 时逐字段说明作用、候选值及各值的影响，再核对实际运行行为。
 
-## 4. 打包、验包与独立部署
+## 4. 打包、验包与增量更新
 
-`--Build` 使用开发环境配置同步依赖，准备两套前端并用 PyInstaller 生成便携目录，执行冻结模拟验证后打包。标准包从根运行模板生成，默认使用 [SmartXH.ini](../configure/SmartXH.ini)，外部 llama.cpp 与模型的相对位置见 [运行配置](../vastarmorai.json)。
+`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
 
-- `--BuildConfig FILE` 选择开发环境配置。若已经同步锁定依赖，可改用 `--SkipSync`，两项不能并用。
-- `--RuntimeConfig FILE` 制作本机定制包，可以和 `--BuildConfig FILE` 一起使用。模型根、llama.cpp 目录和实例的外部推荐清单可能保存为本机绝对路径。外部选中预设单独放在 `configure/_external/` 或带编号的同类目录。定制包只用于本机，不作为正式发行包。
-- `--Replace` 明确允许替换已有的同版本构建产物。它不用于覆盖已经部署的版本。
+- `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
+- `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
+- Windows 发布 `vastarmorai-0.12.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.12.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
-### 验包
+### 隔离验包
 
-在目标原生平台核对同版本标准包。将归档路径传给 `--Archive`，将从可信渠道单独取得的 64 位十六进制 SHA-256 值传给 `--Sha256`。校验已有发行包时可从经核实的发行清单读取相应值，不能仅把刚下载的未知文件算出的摘要作为可信依据。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.12.0，传入 `--Tag` 时标签须与项目版本匹配。
 
-以下示例在 Bash 中读取预期摘要，并校验对应标签。Windows 可将路径换为 ZIP，使用相同参数。
+```powershell
+$Expected = Read-Host "请输入可信 SHA-256 值"
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.12.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.12.0
+```
 
 ```bash
-ARCHIVE=./dist/vastarmorai-0.11.0-linux-x86_64.tar.gz
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyArchive --Archive "$ARCHIVE" \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.11.0
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.12.0-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.12.0
 ```
 
-验包会在私有副本上检查摘要、平台、版本、归档结构、可执行权限或图标、资源、资料附件、许可和文档，并运行隔离的冻结模拟测试。传入 `--Tag` 时，标签必须与当前项目版本完全匹配。
+验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
 
-### 部署独立版本
+### 维护与中断恢复
 
-`--Destination` 指定已存在的可写父目录，必须位于仓库外，不能经过链接。以下示例沿用上一步的变量，将在选定父目录中新建版本目录。
+安装器为每次成功安装或修复分配新的代际标识。启动器核对版本和标识，在运行期间持有共享锁。维护助手先核验各配置的 RunId 和进程身份，等待网关与管理端完成写入，再请求停服。系统安装脚本会再次检查占用情况。重装同一版本后，旧维护请求也会失效。
 
-```bash
-read -r -p "请输入部署父目录 " TARGET
-./vastarmorai-dev.sh --Deploy --Archive "$ARCHIVE" \
-  --Sha256 "$EXPECTED" --Destination "$TARGET"
-```
+聊天页每 30 秒向网关续报任务，恢复可见时也会立即发送。维护期间允许已登记任务凭原令牌续报和结束。没有在途请求且超过 180 秒失联的任务，先把未完成状态写入统计库，再解除等待。验包会在隔离目录模拟维护请求，确认网关、管理端和监管器已完成停机并释放锁，不调用系统安装器。
 
-部署只做静态校验和解压。程序在目标父目录中暂存，全部检查通过后才建立最终目录。已存在同名目录时停止操作。此命令不启动程序，不升级已有版本，也不复制旧配置、密钥或会话库。独立配置外部模型后，再按主程序指南运行 `--Doctor` 和 `--Start`。
+用户维护记录独立于可删除的数据目录。Linux 使用登录账户主目录下的 `.local/state/.vastarmorai-lifecycle`，系统事务标志位于 `/var/lib/vastarmorai/`。Windows 的用户维护记录位于 `%LOCALAPPDATA%\.vastarmorai-lifecycle`。不要手工清除锁文件。系统要求重启或安装被中断时，请按[恢复步骤](../README.md#8-更新修复与卸载)处理。
+
+### 更新清单和差异包
+
+`scripts/build-delta.py` 生成 `update.json`，字段定义见 `scripts/update.schema.json`。首个原生版本 0.12.0 只发布完整包和清单。后续版本可从上一稳定安装版生成 Zstandard 1.5.7 差异包。基包和目标包各自不超过 512 MiB，差异文件小于完整包的 80%，且重建结果须逐字节一致。
+
+桌面程序按稳定版本号选择更新。基包缺失、摘要不符、内存或空间不足、增量重建失败时，尝试完整包。安装前再次核对平台、产品、版本、大小和摘要。HTTPS 下载及同源 SHA-256 校验不能独立证明发布者身份，项目未增加数字签名校验。
 
 ## 5. GitHub Actions 与发行
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。任一端失败时停止发布。CI 要求浏览器验证，也会检查文档中的 Mermaid 图。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.11.0`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.12.0`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
-标签版本必须匹配 `pyproject.toml`，各数字段不得有多余的前导零。发布前再次检查标签和提交，校验同次运行的两份产物后发布 Windows ZIP、Linux TAR.GZ 和 `SHA256SUMS`。同一标签串行处理，草稿可继续处理。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。
+安装版标签版本必须匹配 `pyproject.toml`，版本不低于 `0.12.0`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。
 
 ## 6. 排错与恢复
 
@@ -227,8 +232,8 @@ read -r -p "请输入部署父目录 " TARGET
 | 缺少 pytest 或 PyInstaller | 启用 `dev`、`build` 两个组并重新初始化 |
 | 前端缺失、记录失效或验证模式变更 | 先确认工具和浏览器，再运行 `--BuildUi` |
 | 构建锁被占用 | 等待已有写入和子进程结束，不要删除锁文件或批量终止进程 |
-| 构建中断 | 下一次构建会检查未完成批次并尝试恢复。恢复记录或备份损坏时，保留现场和日志，核实归属后处理 |
-| 归档校验不通过 | 核对平台、版本、文件名、可信摘要和标准包类型，下载或重建后再试 |
+| 构建中断 | 检查构建日志和 `dist/` 中的同版本文件。替换中断后若有 `.backup-*`，先核实归属和完整性再恢复 |
+| 安装包校验不通过 | 核对平台、版本、文件名、可信摘要和安装包类型，下载或重建后再试 |
 
 测试结束后应回收本次临时目录、数据库和模拟服务。开发工具、缓存、构建日志及发行产物按各自用途保留。释放空间前先确认没有相关进程，避免连同有效备份一起清理。删除托管解释器会使依赖它的 `.venv` 失效。
 

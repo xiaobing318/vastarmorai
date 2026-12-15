@@ -1,4 +1,4 @@
-"""Structured output contract shared by every VastarmorAI MCP search tool."""
+"""Structured output contract shared by every vastarmorai MCP search tool."""
 from __future__ import annotations
 
 from typing import Literal

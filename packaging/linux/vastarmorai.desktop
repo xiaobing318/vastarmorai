@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=vastarmorai
+Exec=/usr/bin/vastarmorai-gui
+TryExec=/usr/bin/vastarmorai-gui
+Icon=vastarmorai
+Terminal=false
+Categories=Utility;

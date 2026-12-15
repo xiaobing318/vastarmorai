@@ -18,6 +18,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .request_gate import Writes
+
 
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 _MINUTE = 60_000
@@ -66,32 +68,63 @@ def _digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
-def record_generation(usage_db: Path, token: str, *, final: bool = True) -> None:
+def record_generation(usage_db: Path, token: str, *, final: bool = True) -> str | None:
     """Record evidence from a real model response. Only a final stop can verify completion."""
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         return
     now = _now_ms()
     with closing(sqlite3.connect(usage_db, timeout=1)) as db, db:
         if not final:
-            db.execute("""UPDATE webui_tasks SET inference_started=? WHERE token_hash=?
-                          AND inference_started IS NULL AND state IN ('running','finishing')""",
-                       (now, _digest(token)))
-            return
-        # A browser can consume the last bytes and send finish while the gateway
-        # is still finalizing its upstream response on another connection.
-        db.execute("""
-            UPDATE webui_tasks SET inference_started=coalesce(inference_started, ?), generated = ?,
-                state = CASE WHEN state = 'finishing' AND abs(ended - ?) <= 10000
-                             THEN 'completed' ELSE state END
-            WHERE token_hash = ? AND state IN ('running', 'finishing')
-        """, (now, now, now, _digest(token)))
+            result = db.execute("""UPDATE webui_tasks SET inference_started=? WHERE token_hash=?
+                                  AND inference_started IS NULL AND state IN ('running','finishing')
+                                  RETURNING id""", (now, _digest(token))).fetchone()
+        else:
+            # The browser may finish while the gateway is finalizing the upstream response.
+            result = db.execute("""
+                UPDATE webui_tasks SET inference_started=coalesce(inference_started, ?), generated = ?,
+                    state = CASE WHEN state = 'finishing' AND abs(ended - ?) <= 10000
+                                 THEN 'completed' ELSE state END
+                WHERE token_hash = ? AND state IN ('running', 'finishing')
+                RETURNING id
+            """, (now, now, now, _digest(token))).fetchone()
+        return result[0] if result else None
 
 
-def _store(path: Path, data: dict, starting: bool) -> int:
+def _expire_tasks(path: Path, writes: Writes) -> None:
+    """A queued finish or heartbeat cancels expiry. Retire leases only after commit."""
+    try:
+        with closing(sqlite3.connect(path, timeout=1)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            with writes.task_commit:
+                stale = writes.stale_tasks()
+                if not stale:
+                    return
+                now = _now_ms()
+                db.executemany("""UPDATE webui_tasks SET state='incomplete', ended=?, elapsed=max(0, ?-started)
+                                  WHERE id=? AND state='running'""", ((now, now, key) for key in stale))
+                db.commit()
+                with writes.condition:
+                    for key in stale:
+                        writes.tasks.pop(key, None)
+                    writes.condition.notify_all()
+    except sqlite3.Error as exc:
+        raise RuntimeError("失联任务尚未完成持久化") from exc
+
+
+def _store(path: Path, data: dict, starting: bool, writes: Writes | None = None,
+           heartbeat: bool = False) -> int:
     now = _now_ms()
     identifier, digest = data["id"], _digest(data["token"])
     with closing(sqlite3.connect(path, timeout=1)) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if heartbeat:
+            if not db.execute("""SELECT 1 FROM webui_tasks
+                                 WHERE id=? AND token_hash=? AND state='running'""",
+                              (identifier, digest)).fetchone():
+                return 404
+            if writes:
+                writes.commit_task(identifier, True, db.commit)
+            return 204
         if starting:
             match = db.execute("SELECT token_hash FROM webui_tasks WHERE id=?", (identifier,)).fetchone()
             if match:
@@ -102,19 +135,27 @@ def _store(path: Path, data: dict, starting: bool) -> int:
             cleanup = db.execute("""INSERT INTO webui_task_maintenance VALUES(1,?)
                 ON CONFLICT(singleton) DO UPDATE SET last_cleanup=excluded.last_cleanup
                 WHERE last_cleanup<=? OR last_cleanup>?""", (now, now - _MINUTE, now))
+            removed = ()
             if cleanup.rowcount:
                 # Tool approvals may stay pending indefinitely after the first visible model turn.
-                db.execute("DELETE FROM webui_tasks WHERE inference_started IS NULL AND started<?", (now - _DAY,))
+                removed = tuple(row[0] for row in db.execute(
+                    "DELETE FROM webui_tasks WHERE inference_started IS NULL AND started<? RETURNING id",
+                    (now - _DAY,),
+                ))
                 db.execute("""UPDATE webui_tasks SET state='incomplete'
                     WHERE state='finishing' AND ended<?""", (now - 10_000,))
             if db.execute("SELECT COUNT(*) FROM webui_tasks WHERE inference_started IS NULL").fetchone()[0] >= 4096:
-                return 429
-            try:
-                db.execute("INSERT INTO webui_tasks(id,token_hash,started) VALUES(?,?,?)",
-                           (identifier, digest, now))
-            except sqlite3.IntegrityError:
-                return 409
-            return 204
+                status = 429
+            else:
+                try:
+                    db.execute("INSERT INTO webui_tasks(id,token_hash,started) VALUES(?,?,?)",
+                               (identifier, digest, now))
+                    status = 204
+                except sqlite3.IntegrityError:
+                    status = 409
+            if writes:
+                writes.commit_task(identifier if status == 204 else None, True, db.commit, removed)
+            return status
         row = db.execute("SELECT started,generated,state FROM webui_tasks WHERE id=? AND token_hash=?",
                          (identifier, digest)).fetchone()
         if not row:
@@ -134,6 +175,8 @@ def _store(path: Path, data: dict, starting: bool) -> int:
                 status = "finishing"
         db.execute("UPDATE webui_tasks SET state=?,ended=?,elapsed=? WHERE id=?",
                    (status, now, max(0, duration), identifier))
+        if writes:
+            writes.commit_task(identifier, False, db.commit)
         return 204
 
 
@@ -167,8 +210,10 @@ def _valid(data: object, starting: bool) -> bool:
     )
 
 
-def task_routes(usage_db: Path, origins: Collection[str]) -> list[Route]:
-    """Only these two write routes are available to a browser on the chat origin."""
+def task_routes(usage_db: Path, origins: Collection[str], *, writes: Writes | None = None) -> list[Route]:
+    """Task capabilities are accepted only from the configured chat origins."""
+    if writes:
+        writes.expire = lambda: _expire_tasks(usage_db, writes)
     allowed = frozenset(origins)
     # Telemetry storage can be temporarily unavailable during startup. Retry
     # on an actual task without preventing the chat gateway from listening.
@@ -182,6 +227,7 @@ def task_routes(usage_db: Path, origins: Collection[str]) -> list[Route]:
         if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             return Response(status_code=415)
         starting = request.url.path.endswith("/start")
+        heartbeat = request.url.path.endswith("/heartbeat")
         try:
             content = bytearray()
             async with asyncio.timeout(5):
@@ -194,7 +240,7 @@ def task_routes(usage_db: Path, origins: Collection[str]) -> list[Route]:
             return Response(status_code=400)
         except TimeoutError:
             return Response(status_code=408)
-        if not _valid(data, starting):
+        if not _valid(data, starting or heartbeat):
             return Response(status_code=400)
         try:
             if not ready:
@@ -202,10 +248,10 @@ def task_routes(usage_db: Path, origins: Collection[str]) -> list[Route]:
                     if not ready:
                         await run_in_threadpool(_initialize, usage_db)
                         ready = True
-            status = await run_in_threadpool(_store, usage_db, data, starting)
+            status = await run_in_threadpool(_store, usage_db, data, starting, writes, heartbeat)
         except (sqlite3.Error, OSError):
             return JSONResponse({"error": "telemetry_unavailable"}, status_code=503)
         return Response(status_code=status, headers={"Cache-Control": "no-store"})
 
     return [Route("/vastarmorai/tasks/" + operation, handle, methods=["POST"])
-            for operation in ("start", "finish")]
+            for operation in ("start", "heartbeat", "finish")]

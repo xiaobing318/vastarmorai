@@ -1,0 +1,9 @@
+# Ubuntu restricts unprivileged namespaces used by Chromium's sandbox.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile vastarmorai /usr/lib/vastarmorai/@version@/{vastarmorai-gui,_internal/PySide6/Qt/libexec/QtWebEngineProcess} flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+  include if exists <local/vastarmorai>
+}

@@ -1,0 +1,28 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <!-- Mixed-case directory IDs keep the registered layout private to Windows Installer. -->
+      <Directory Id="dPrograms" Name="Programs">
+        <Directory Id="dProduct" Name="vastarmorai">
+          <Directory Id="dInstall" Name="$(var.AppVersion)">
+            <Component Id="Registration" Guid="$(var.RegistrationCode)" Bitness="always64">
+              <RegistryKey Root="HKCU" Key="Software\vastarmorai">
+                <RegistryValue Name="Version" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+                <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
+                <RegistryValue Name="InstallDir" Type="string" Value="[dInstall]" />
+              </RegistryKey>
+              <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="vastarmorai" Icon="AppIcon"
+                        Target="[#DesktopExecutable]" WorkingDirectory="dInstall" Advertise="no" />
+              <Shortcut Id="MenuShortcut" Directory="ProgramMenuFolder" Name="vastarmorai" Icon="AppIcon"
+                        Target="[#DesktopExecutable]" WorkingDirectory="dInstall" Advertise="no" />
+              <RemoveFolder Id="ProductFolder" Directory="dProduct" On="uninstall" />
+              <RemoveFolder Id="ProgramsFolder" Directory="dPrograms" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="ProgramMenuFolder" />
+  </Fragment>
+</Wix>

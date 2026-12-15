@@ -6,11 +6,14 @@ import hashlib
 from contextlib import nullcontext
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+from vastarmorai_mcp_runtime.paths import paths
 
 
 def application_root() -> Path:
@@ -20,7 +23,8 @@ def application_root() -> Path:
 
 
 def default_config_path() -> Path:
-    return application_root() / "vastarmorai.json"
+    root = paths().config if getattr(sys, "frozen", False) else application_root()
+    return root / "vastarmorai.json"
 
 
 def canonical_config(path: str | Path | None = None) -> Path:
@@ -43,8 +47,19 @@ def state_dir(config_path: str | Path, *, base: Path | None = None) -> Path:
     normalized = os.path.normcase(str(canonical_config(config_path)))
     key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
     if base is None:
-        base = Path(os.environ.get("VASTARMORAI_STATE_DIR", application_root() / ".runtime"))
+        override = os.environ.get("VASTARMORAI_STATE_DIR")
+        if override:
+            base = Path(override)
+        else:
+            base = paths().state if getattr(sys, "frozen", False) else application_root() / ".runtime"
     return io_directory(base.expanduser().resolve() / key)
+
+
+def data_dir(config_path: str | Path, *, base: Path | None = None) -> Path:
+    """Keep explicit roots and source checkouts compatible with the 0.11.0 layout."""
+    if base is None and getattr(sys, "frozen", False) and not os.environ.get("VASTARMORAI_STATE_DIR"):
+        base = paths().data
+    return state_dir(config_path, base=base)
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
@@ -106,8 +121,17 @@ class LauncherLock:
         self.stream = None
 
     def __enter__(self) -> "LauncherLock":
+        path = self.root / "launcher.lock"
+        if self.root.is_symlink() or self.root.is_junction() or path.is_symlink():
+            raise ValueError(f"运行锁不能使用链接：{path}")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.stream = (self.root / "launcher.lock").open("a+b")
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        self.stream = os.fdopen(os.open(path, flags, 0o600), "a+b")
+        info = os.fstat(self.stream.fileno())
+        if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+            self.stream.close()
+            self.stream = None
+            raise ValueError(f"运行锁不是独立的常规文件：{path}")
         if self.stream.seek(0, os.SEEK_END) == 0:
             self.stream.write(b"0")
             self.stream.flush()
@@ -147,13 +171,35 @@ class LauncherLock:
         self.stream = None
 
 
+def stop_request(root: Path, run_id: str) -> dict[str, Any] | None:
+    request = read_json(root / "stop-request.json")
+    return request if request and request.get("runId") == run_id else None
+
+
 def request_stop(root: Path, run_id: str) -> None:
+    existing = stop_request(root, run_id)
+    if existing and existing != {"runId": run_id}:
+        raise RuntimeError("维护停机已经提交，无法改为普通停机")
     write_json(root / "stop-request.json", {"runId": run_id})
 
 
+def request_maintenance_stop(root: Path, run_id: str, token: str) -> None:
+    """Publish under LauncherLock, serialized with release of the supervisor's write gate."""
+    from . import lifecycle_gate
+
+    request = {"runId": run_id, "token": token}
+    command = {**request, "maintenance": True}
+    existing = stop_request(root, run_id)
+    if (existing and existing != command
+            or read_json(root / "maintenance-request.json") != request
+            or read_json(root / "maintenance-response.json") != {**request, "status": "ready"}
+            or not lifecycle_gate.valid_transaction(token)):
+        raise RuntimeError("维护事务已失效或排空确认不匹配，未提交停机")
+    write_json(root / "stop-request.json", command)
+
+
 def stop_requested(root: Path, run_id: str) -> bool:
-    request = read_json(root / "stop-request.json")
-    return request is not None and request.get("runId") == run_id
+    return stop_request(root, run_id) is not None
 
 
 def _retire_file(path: Path) -> None:

@@ -89,7 +89,7 @@ class RequiredTests:
             "tests/test_session_large_record.py::test_large_saved_and_original_attachments_and_export[97-MiB]",
             "tests/test_lifecycle.py::test_detached_lifecycle_keeps_argv_and_logs",
             "tests/test_dev_commands.py::test_native_service_arguments_and_callers_directory",
-            "tests/test_archive_validation.py::test_deploy_is_static_and_never_replaces_output",
+            "tests/test_package_validation.py::test_verification_uses_private_snapshot_and_cleans_up",
             "tests/test_build_config_powershell.py::test_powershell_help_needs_no_configuration_or_python"
             if os.name == "nt" else "tests/test_build_config_shell.py::test_help_is_readonly_from_another_directory",
         }

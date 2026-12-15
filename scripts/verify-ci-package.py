@@ -18,39 +18,41 @@ def main() -> None:
     if tag and tag != f"vastarmorai-v{version}":
         raise SystemExit("Release tag and project version differ")
     platform = "windows" if WINDOWS else "linux"
-    bundle = ROOT / "dist" / f"vastarmorai-{version}-{platform}-x86_64"
-    archive = Path(str(bundle) + (".zip" if WINDOWS else ".tar.gz"))
+    suffix = "msi" if WINDOWS else "deb"
+    package = ROOT / "dist" / f"vastarmorai-{version}-{platform}-x86_64.{suffix}"
     # Trust the digest emitted by the build step before the file was moved into dist.
-    digest = os.environ.get("BUILT_ARCHIVE_SHA256", "")
+    digest = os.environ.get("BUILT_PACKAGE_SHA256", "")
     if not re.fullmatch("[0-9a-f]{64}", digest):
-        raise SystemExit("Missing or invalid archive digest from the build step")
-    if archive.is_symlink() or not archive.is_file():
-        raise SystemExit("Expected the native archive produced by the build step")
-    with archive.open("rb") as stream:
+        raise SystemExit("Missing or invalid package digest from the build step")
+    if package.is_symlink() or not package.is_file():
+        raise SystemExit("Expected the native package produced by the build step")
+    with package.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-            raise SystemExit("Archive changed between build and verification")
+            raise SystemExit("Package changed between build and verification")
     command = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./vastarmorai-dev.ps1"]
                if WINDOWS else ["bash", "./vastarmorai-dev.sh"])
-    subprocess.run([*command, "--VerifyArchive", "--Archive", str(archive), "--Sha256", digest,
+    subprocess.run([*command, "--VerifyPackage", "--Package", str(package), "--Sha256", digest,
                     *(["--Tag", tag] if tag else [])], cwd=ROOT, check=True)
     if not tag:
         return
 
     # Isolate the live browser driver from the project's dependency groups.
     sys.path.insert(0, str(ROOT))
+    from scripts.package_validation import verified_bundle
     from scripts.toolchain import UV_VERSION
 
     uv = ROOT / ".build-tools/uv" / UV_VERSION / ("uv.exe" if WINDOWS else "uv")
-    launcher = bundle / ("vastarmorai-cli.exe" if WINDOWS else "vastarmorai-cli")
-    subprocess.run([
-        sys.executable, "-B", "tests/run-live-session-stack.py", "--launcher", str(launcher),
-        "--", str(uv), "run", "--no-project", "--no-cache", "--python", sys.executable,
-        "tests/check-live-session-browser.py",
-    ], cwd=ROOT, check=True)
+    with verified_bundle(package, digest, tag) as bundle:
+        launcher = bundle / ("vastarmorai-cli.exe" if WINDOWS else "vastarmorai-cli")
+        subprocess.run([
+            sys.executable, "-B", "tests/run-live-session-stack.py", "--launcher", str(launcher),
+            "--", str(uv), "run", "--no-project", "--no-cache", "--python", sys.executable,
+            "tests/check-live-session-browser.py",
+        ], cwd=ROOT, check=True)
     subprocess.run([sys.executable, "-I", "-B", "scripts/release-packages.py", "record",
-                    str(archive), tag, commit, digest], cwd=ROOT, check=True)
+                    str(package), tag, commit, digest], cwd=ROOT, check=True)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
-        print(f"archive={archive.name}", file=out)
+        print(f"package={package.name}", file=out)
 
 
 if __name__ == "__main__":

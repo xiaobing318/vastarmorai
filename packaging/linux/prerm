@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+# @guard@
+
+require(ACTION in {"upgrade", "remove", "deconfigure"}, "previous package refused maintenance")
+with locked("prerm"):
+    if ACTION == "upgrade":
+        begin(VERSION, ARGS[0], "prepare")
+    else:
+        begin(VERSION, VERSION if ACTION == "deconfigure" else "", ACTION)
+        if ACTION == "remove" and PROFILE.is_file():
+            profile(remove=True)

@@ -16,12 +16,10 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import tomllib
 import traceback
 import uuid
-import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -58,6 +56,9 @@ def project_version(root: Path) -> str:
         version = tomllib.load(stream)["project"]["version"]
     if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", version):
         raise ValueError(f"Expected an X.Y.Z product version in pyproject.toml, got {version!r}")
+    major, minor, patch = map(int, version.split("."))
+    if major > 255 or minor > 255 or patch > 65535:
+        raise ValueError(f"Version exceeds Windows Installer limits: {version}")
     return version
 
 
@@ -65,9 +66,8 @@ def bundle_name(version: str, platform_name: str) -> str:
     return f"{PRODUCT}-{version}-{platform_name}-x86_64"
 
 
-def archive_path(bundle: Path, platform_name: str) -> Path:
-    extension = ".zip" if platform_name == "windows" else ".tar.gz"
-    return bundle.with_name(bundle.name + extension)
+def package_name(version: str, platform_name: str) -> str:
+    return bundle_name(version, platform_name) + (".msi" if platform_name == "windows" else ".deb")
 
 
 def read_object(path: Path) -> dict[str, Any]:
@@ -105,7 +105,7 @@ def portable_models_directory(models_root: str, models_directory: str, config_fi
     directory = path_type(models_directory)
     error = (
         "Portable modelsDirectory must be inside modelsRoot. "
-        "Use --RuntimeConfig to retain this machine's directory layout."
+        "Set up external paths after installation."
     )
     if windows and any(path.drive and not path.root for path in (root, directory)):
         raise ValueError(error)
@@ -145,7 +145,7 @@ def deployment_config(
         llama["modelsPreset"] = "./" + preset_relative.as_posix()
     for ordinal, service in enumerate(result["mcpServers"], 1):
         if service["type"] == "materials":
-            # Keep generated paths short for native Windows tools and ZIP extractors.
+            # Keep generated paths short for native Windows tools.
             service["settings"]["root"] = (
                 "./src/vastarmorai-materials" if service["id"] == "vastarmorai-mcp-materials"
                 else f"./src/data/{ordinal}"
@@ -160,8 +160,8 @@ def deployment_config(
             elif references == (source_config.parent / REFERENCES_TEMPLATE).resolve():
                 settings["referencesFile"] = "./" + REFERENCES_TEMPLATE.as_posix()
             else:
-                raise ValueError(f"The standard portable release ships {REFERENCES_TEMPLATE.as_posix()}. "
-                                 "Use --RuntimeConfig to preserve a deployment-specific referencesFile.")
+                raise ValueError(f"The installer ships {REFERENCES_TEMPLATE.as_posix()}. "
+                                 "Configure a private list after installation.")
     result["logging"]["directory"] = "./logs"
     result["$schema"] = "./vastarmorai.schema.json"
     return validate_configuration_data(result)
@@ -195,7 +195,7 @@ def validate_material_tree(materials: Path, excluded: frozenset[Path] = frozense
             if not target.is_relative_to(root):
                 raise ValueError(f"Materials link escapes the selected materials directory: {item}")
             if item.is_dir():
-                raise ValueError(f"Linked materials directories are not supported in portable bundles: {item}")
+                raise ValueError(f"Linked materials directories are not supported in installation templates: {item}")
 
 
 @dataclass(frozen=True)
@@ -446,7 +446,7 @@ def stage_deployment(
     def ignore_material_files(directory: str, names: list[str]) -> set[str]:
         folder = Path(directory)
         if folder.resolve() != folder or not folder.is_relative_to(material_root):
-            raise ValueError(f"Linked materials directories are not supported in portable bundles: {folder}")
+            raise ValueError(f"Linked materials directories are not supported in installation templates: {folder}")
         ignored = ignored_materials(directory, names)
         for name in names:
             if name in ignored:
@@ -456,7 +456,7 @@ def stage_deployment(
                     or (name.casefold() in LEGACY_REFERENCE_NAMES and path.is_file())):
                 ignored.add(name)
             elif path.is_junction() or (path.is_symlink() and path.is_dir()):
-                raise ValueError(f"Linked materials directories are not supported in portable bundles: {path}")
+                raise ValueError(f"Linked materials directories are not supported in installation templates: {path}")
             elif private_lists or private_ids or path.is_symlink():
                 target = path.resolve()
                 if (target in private_lists or (private_ids and file_identity(target) in private_ids)
@@ -480,7 +480,7 @@ def stage_deployment(
             continue
         material_root = io_directory(sources.materials[service["id"]])
         if bundle.resolve().is_relative_to(material_root):
-            raise ValueError("The generated bundle cannot be placed inside a materials source directory")
+            raise ValueError("The generated installer cannot be placed inside a materials source directory")
         shutil.copytree(
             material_root, bundle / service["settings"]["root"],
             symlinks=False, ignore=ignore_material_files, copy_function=copy_material_file,
@@ -494,7 +494,7 @@ def stage_deployment(
         destination.mkdir(parents=True, exist_ok=True)
         for suffix in (".schema.json", ".md"):
             shutil.copy2(root / "src" / name / (name + suffix), destination / (name + suffix))
-    for relative in ("README.md", "docs/development.md", "configure/README.md"):
+    for relative in ("README.md", "docs/development.md", "docs/environment.md", "configure/README.md"):
         destination = bundle / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / relative, destination)
@@ -612,7 +612,7 @@ def synchronize_build_environment(root: Path, config_file: Path | None = None) -
         run(sync_command(config, uv), root, extra_environment=environment(config))
 
 
-def build_manifest(python: Path, root: Path, platform_name: str, local_config: bool, version: str) -> dict[str, Any]:
+def build_manifest(python: Path, root: Path, platform_name: str, version: str) -> dict[str, Any]:
     probe = (
         "import importlib.metadata,json,platform;"
         "print(json.dumps({'pythonVersion':platform.python_version(),"
@@ -630,129 +630,54 @@ def build_manifest(python: Path, root: Path, platform_name: str, local_config: b
         "version": version,
         "platform": platform_name,
         "architecture": "x86_64",
-        "bundleFormat": "onedir",
+        "bundleFormat": "installer",
         "builtAtUtc": datetime.now(timezone.utc).isoformat(),
         "buildSystem": platform.platform(),
         "libc": list(platform.libc_ver()) if platform_name == "linux" else None,
-        "configuration": "local" if local_config else "portable-template",
+        "configuration": "default",
         **versions,
     }
 
 
-def create_archive(bundle: Path, platform_name: str) -> Path:
-    archive = archive_path(bundle, platform_name)
-    if archive.is_symlink() or archive.is_junction() or archive.resolve().parent != bundle.parent.resolve():
-        raise ValueError(f"Refusing to write a linked archive: {archive}")
-    if platform_name == "windows":
-        from vastarmorai_service_manager.state import io_directory
-
-        tree = io_directory(bundle)
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as stream:
-            for item in sorted(tree.rglob("*")):
-                stream.write(item, item.relative_to(tree.parent))
-    else:
-        with tarfile.open(archive, "w:gz", dereference=False) as stream:
-            stream.add(bundle, arcname=bundle.name)
-    return archive
-
-
-def record_archive_digest(archive: Path) -> None:
-    """Pin the CI input before the archive leaves the private staging directory."""
+def record_package_digest(package: Path) -> None:
+    """Pin the CI input before the package leaves the private staging directory."""
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
-    with archive.open("rb") as stream:
+    with package.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
-        output.write(f"archive_sha256={digest}\n")
+        output.write(f"package_sha256={digest}\n")
 
 
-def previous_archive_manifest(archive: Path, bundle: str, platform_name: str) -> dict:
-    """Read just the identity marker, without extracting the previous build."""
-    target = f"{bundle}/manifest.json"
-
-    def is_manifest(name: str) -> bool:
-        path = PurePosixPath(name)
-        if not path.is_relative_to(bundle) or ".." in path.parts:
-            raise ValueError("Unexpected archive root")
-        return name == target
-
-    try:
-        if platform_name == "windows":
-            with zipfile.ZipFile(archive) as stream:
-                marker, = (item for item in stream.infolist() if is_manifest(item.filename))
-                kind = stat.S_IFMT(marker.external_attr >> 16)
-                if kind not in (0, stat.S_IFREG) or marker.file_size > 1024 * 1024:
-                    raise ValueError("Invalid ZIP manifest")
-                data = stream.read(marker)
-        else:
-            data = None
-            with tarfile.open(archive, "r|gz") as stream:
-                for marker in stream:
-                    if not is_manifest(marker.name):
-                        continue
-                    if data is not None or not marker.isfile() or marker.size > 1024 * 1024:
-                        raise ValueError("Invalid or duplicate TAR manifest")
-                    with stream.extractfile(marker) as source:
-                        data = source.read()
-            if data is None:
-                raise ValueError("Missing TAR manifest")
-        manifest = json.loads(data)
-        if not isinstance(manifest, dict):
-            raise ValueError("Expected a JSON object")
-        return manifest
-    except (ValueError, OSError, RuntimeError, EOFError, zipfile.BadZipFile, tarfile.TarError) as exc:
-        raise ValueError(f"Refusing to replace archive without a readable build manifest: {archive}") from exc
-
-
-def validate_output(bundle: Path, root: Path, replace: bool, platform_name: str, version: str) -> None:
-    distribution_root = root / "dist"
-    if distribution_root.is_symlink() or distribution_root.is_junction():
-        raise ValueError(f"Refusing to use a linked dist directory: {distribution_root}")
-    if bundle.parent.resolve() != distribution_root.resolve() or bundle.name != bundle_name(version, platform_name):
-        raise ValueError(f"Refusing to replace output outside this project's dist directory: {bundle}")
-    if bundle.is_symlink() or bundle.is_junction():
-        raise ValueError(f"Refusing to replace a linked output directory: {bundle}")
-    if bundle.resolve().parent != (root / "dist").resolve():
-        raise ValueError(f"Refusing to replace an output that resolves outside dist: {bundle}")
-    archive = archive_path(bundle, platform_name)
-    if archive.is_symlink() or archive.is_junction() or (archive.exists() and not archive.is_file()):
-        raise ValueError(f"Refusing to overwrite a linked or non-file archive: {archive}")
-    if (bundle.exists() or archive.exists()) and not replace:
-        raise FileExistsError(f"Build output already exists in {distribution_root}. Use --Replace.")
-    expected = {"product": PRODUCT, "bundleFormat": "onedir", "platform": platform_name, "version": version}
-    archive_marker = None
-    if archive.exists():
-        archive_marker = marker = previous_archive_manifest(archive, bundle.name, platform_name)
-        if any(marker.get(key) != value for key, value in expected.items()):
-            raise ValueError(f"Refusing to replace an archive without a valid {PRODUCT} build manifest")
-    if not bundle.exists():
+def validate_output(output: Path, root: Path, replace: bool, platform_name: str, version: str) -> None:
+    dist = root / "dist"
+    if dist.is_symlink() or dist.is_junction():
+        raise ValueError(f"Refusing to use a linked dist directory: {dist}")
+    if output != dist / package_name(version, platform_name) or output.resolve().parent != dist.resolve():
+        raise ValueError(f"Refusing to replace output outside this project's dist directory: {output}")
+    if not output.exists(follow_symlinks=False):
         return
-    manifest = bundle / "manifest.json"
-    if manifest.is_symlink() or manifest.is_junction():
-        raise ValueError(f"Refusing a linked build manifest: {manifest}")
-    marker = read_object(manifest)
-    if archive_marker is not None and marker != archive_marker:
-        raise ValueError("Refusing to replace unrelated archive and directory manifests")
-    if any(marker.get(key) != value for key, value in expected.items()):
-        raise ValueError(f"Refusing to replace a directory without a valid {PRODUCT} build manifest")
+    if output.is_symlink() or output.is_junction() or not output.is_file():
+        raise ValueError(f"Refusing to overwrite a linked or non-file package: {output}")
+    if not replace:
+        raise FileExistsError(f"Build output already exists in {dist}. Use --Replace.")
+    from vastarmorai_service_manager.update_package import inspect_package
+
+    if platform_name != native_platform() or inspect_package(output).version != version:
+        raise ValueError(f"Refusing to replace a package for another platform or version: {output}")
 
 
 def publish_output(staged: Path, root: Path, replace: bool, platform_name: str, version: str) -> None:
-    """Replace only this version's validated outputs, rolling both back on failure."""
-    from scripts.archive_validation import rename_no_replace
-    from vastarmorai_service_manager.state import io_directory
+    """Switch the validated package without ever overwriting a competing writer."""
+    from scripts.package_validation import rename_no_replace
 
-    output = root / "dist" / bundle_name(version, platform_name)
-    archive = archive_path(output, platform_name)
-    staged_archive = archive_path(staged, platform_name)
-    originals = {p: p.lstat() for p in (output, archive) if p.exists(follow_symlinks=False)}
+    output = root / "dist" / package_name(version, platform_name)
+    original = output.lstat() if output.exists(follow_symlinks=False) else None
     validate_output(output, root, replace, platform_name, version)
     output.parent.mkdir(exist_ok=True)
-    if not staged.is_dir() or not staged_archive.is_file():
-        raise ValueError("Both a staged bundle and an archive are required")
-    # Same-filesystem renames avoid publishing a partially copied tree or archive.
+    if not staged.is_file() or staged.is_symlink() or staged.name != output.name:
+        raise ValueError("Expected a staged native package")
     backup = output.parent / f".backup-{uuid.uuid4().hex}"
-    backup.mkdir()
     # Record intent before each move. A signal can arrive immediately after the syscall.
     moves: list[tuple[Path, Path, os.stat_result]] = []
 
@@ -763,12 +688,9 @@ def publish_output(staged: Path, root: Path, replace: bool, platform_name: str, 
             raise FileExistsError(f"Output changed during validation: {source}")
 
     try:
-        for previous, original in originals.items():
-            if not replace:
-                raise FileExistsError(f"Output exists: {previous}. Use --Replace.")
-            move(previous, backup / previous.name, original)
-        for source, target in ((staged, output), (staged_archive, archive)):
-            move(source, target, source.lstat())
+        if original is not None:
+            move(output, backup, original)
+        move(staged, output, staged.lstat())
     except BaseException:
         # Only undo completed moves, never a competing writer's directory or file.
         try:
@@ -778,20 +700,19 @@ def publish_output(staged: Path, root: Path, replace: bool, platform_name: str, 
                 if not os.path.samestat(identity, target.lstat()):
                     raise FileExistsError(f"Published output changed: {target}")
                 rename_no_replace(target, source)
-            backup.rmdir()
         except OSError as rollback:
             raise RuntimeError(f"Could not restore previous build, inspect {backup}") from rollback
         raise
-    shutil.rmtree(io_directory(backup))
+    if original is not None:
+        backup.unlink()
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Build native vastarmorai onedir bundle and archive", allow_abbrev=False)
-    parser.add_argument("--config", type=Path, help="Use this machine's configuration instead of a portable template")
+    parser = argparse.ArgumentParser(description="Build the native vastarmorai installer", allow_abbrev=False)
     sync = parser.add_mutually_exclusive_group()
     sync.add_argument("--build-config", type=Path, help="Use this build configuration JSON for dependency synchronization")
     sync.add_argument("--skip-sync", action="store_true", help="Use an already synchronized project .venv")
-    parser.add_argument("--replace", action="store_true", help="Replace this project's previous generated bundle")
+    parser.add_argument("--replace", action="store_true", help="Replace this project's previous generated installer")
     parser.add_argument("--skip-browser", action="store_true", help="Skip browser checks for local builds")
     parser.add_argument("--_prepared", action="store_true", help=argparse.SUPPRESS)
     return parser
@@ -805,41 +726,53 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
     from vastarmorai_service_manager.state import io_directory
     from vastarmorai_service_manager.ui_assets import ui_read_lock
 
-    selected_config = args.config.resolve() if args.config else None
     output_name = bundle_name(version, platform_name)
-    output = ROOT / "dist" / output_name
-    archive = archive_path(output, platform_name)
-    sources = deployment_sources(ROOT, selected_config)
+    output = ROOT / "dist" / package_name(version, platform_name)
+    sources = deployment_sources(ROOT, None)
     deployment_config(
-        sources.source, platform_name, selected_config,
+        sources.source, platform_name,
         source_file=sources.config_file, preset_relative=sources.selected_preset, reference_targets=sources.reference_targets,
     )
     python = virtualenv_python(ROOT, platform_name)
-    manifest = build_manifest(python, ROOT, platform_name, selected_config is not None, version)
+    manifest = build_manifest(python, ROOT, platform_name, version)
     build_frontends(ROOT, skip_browser=args.skip_browser)
 
     build_root = ROOT / "build"
     with tempfile.TemporaryDirectory(prefix="pyinstaller-", dir=io_directory(build_root)) as temporary:
         # Keep ordinary paths in PyInstaller's arguments and extended paths for cleanup.
         staging = build_root / Path(temporary).name
-        with ui_read_lock(ROOT):
+
+        def freeze(spec: str) -> None:
             run(
                 [str(python), "-I", "-B", "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath",
-                 str(staging / "dist"), "--workpath", str(staging / "work"),
-                 str(ROOT / "scripts/vastarmorai-cli.spec")], ROOT,
+                 str(staging / "dist"), "--workpath", str(staging / "work"), str(ROOT / "scripts" / spec)], ROOT,
             )
+
+        with ui_read_lock(ROOT):
+            freeze("vastarmorai-cli.spec")
+        freeze("maintenance.spec")
+        from scripts.installer_tools import stage_tools
+        from vastarmorai_service_manager.update_package import inspect_package
+
+        if platform_name == "windows":
+            from scripts.windows_package import build_package
+        else:
+            from scripts.linux_package import build_package
         bundle = staging / "dist" / output_name
-        stage_deployment(ROOT, bundle, platform_name, selected_config, sources=sources)
+        helper = "vastarmorai-maintenance" + (".exe" if platform_name == "windows" else "")
+        (bundle.parent / helper).rename(bundle / helper)
+        stage_tools(ROOT, bundle, platform_name)
+        stage_deployment(ROOT, bundle / "defaults", platform_name, None, sources=sources)
         (bundle / "VERSION.txt").write_text(version + "\n", encoding="utf-8", newline="\n")
         write_object(bundle / "manifest.json", manifest)
-        smoke_command = [str(python), "-B", str(ROOT / "tests/frozen_smoke.py"), str(bundle)]
-        if selected_config is None:
-            smoke_command.append("--approved-references")
-        run(smoke_command, ROOT)
-        staged_archive = create_archive(bundle, platform_name)
-        record_archive_digest(staged_archive)
-        publish_output(bundle, ROOT, args.replace, platform_name, version)
-    print(f"Bundle: {output}\nArchive: {archive}", flush=True)
+        run([str(python), "-B", str(ROOT / "tests/frozen_smoke.py"), str(bundle), "--approved-references"], ROOT)
+        package = staging / output.name
+        build_package(bundle, package, version)
+        if inspect_package(package).version != version:
+            raise ValueError("Native installer version differs from pyproject.toml")
+        record_package_digest(package)
+        publish_output(package, ROOT, args.replace, platform_name, version)
+    print(f"Installer: {output}", flush=True)
     return 0
 
 
@@ -854,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
         version = project_version(ROOT)
         if args._prepared:
             return prepared_build(args, platform_name, version)
-        output = ROOT / "dist" / bundle_name(version, platform_name)
+        output = ROOT / "dist" / package_name(version, platform_name)
         validate_output(output, ROOT, args.replace, platform_name, version)
         print(
             f"Build writes {ROOT / '.venv'}, {ROOT / 'build'} and {ROOT / 'dist'}. "
@@ -875,13 +808,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"Project virtual environment is missing: {python}")
             run(
                 [str(python), "-I", "-B", "-c", "import sys; assert sys.version_info[:2] == (3, 14); "
-                 "assert sys.maxsize > 2**32, 'The build interpreter must be 64-bit'; import PyInstaller"], ROOT,
+                 "assert sys.maxsize > 2**32, 'The build interpreter must be 64-bit'; import PyInstaller, PySide6.QtWebEngineWidgets"], ROOT,
             )
             command = [str(python), "-I", "-B", str(Path(__file__).resolve()), "--_prepared", "--skip-sync"]
             if args.skip_browser:
                 command.append("--skip-browser")
-            if args.config:
-                command.extend(["--config", str(args.config.resolve())])
             if args.replace:
                 command.append("--replace")
             run(command, ROOT)

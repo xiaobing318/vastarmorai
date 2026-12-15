@@ -1,0 +1,33 @@
+#!/usr/bin/python3 -I
+# @guard@
+
+if ACTION == "triggered" or (ACTION.startswith("abort-") and not MARKER.exists()):
+    raise SystemExit(0)
+with locked("postinst"):
+    registered, status = registration()
+    require(registered == VERSION and status in MANAGED, "dpkg has not registered this version")
+    if ACTION == "configure" and not MARKER.exists():
+        # dpkg can retry after a crash between our final unlink and its status update.
+        version, generation = active()
+        require(version == VERSION and GENERATION.fullmatch(generation), "missing maintenance record")
+        verify_payload()
+        raise SystemExit(0)
+    tx = read_transaction()
+    rollback = ACTION != "configure"
+    if rollback:
+        own(tx)
+        expected = {"abort-upgrade": {"prepare", "unpack"}, "abort-remove": {"remove"},
+                    "abort-deconfigure": {"deconfigure"}}
+        require(tx["old"] == VERSION and tx["phase"] in expected.get(ACTION, set())
+                and (ACTION != "abort-upgrade" or tx["new"] == ARGS[0]), "unrelated rollback")
+    else:
+        own(tx, resume=True)
+        require(status in {"unpacked", "half-configured"} and tx["new"] == VERSION
+                and tx["phase"] in {"unpack", "activate", "deconfigure"}, "unrelated configuration")
+    verify_payload()
+    profile()
+    if not rollback:
+        advance(tx, "activate")
+        publish(STATE / "version", VERSION)
+        publish(STATE / "generation", tx["id"])
+    finish(tx)

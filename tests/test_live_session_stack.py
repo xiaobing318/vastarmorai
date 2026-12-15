@@ -19,9 +19,19 @@ def stack(monkeypatch):
     return runpy.run_path(str(Path(__file__).with_name("run-live-session-stack.py")))
 
 
+@pytest.mark.parametrize("frozen", [False, True])
 @pytest.mark.parametrize("failure", [None, TimeoutError, KeyboardInterrupt, FileExistsError])
-def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monkeypatch, failure):
+def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monkeypatch, failure, frozen):
     ready = tmp_path / "ready.json"
+    executable = None
+    if frozen:
+        bundle = tmp_path / "测试安装"
+        (bundle / "_internal").mkdir(parents=True)
+        (bundle / "defaults").mkdir()
+        suffix = ".exe" if os.name == "nt" else ""
+        for role in ("cli", "gui", "maintenance"):
+            (bundle / f"vastarmorai-{role}{suffix}").touch()
+        executable = bundle / f"vastarmorai-cli{suffix}"
     config = tmp_path / "vastarmorai.json"
     directory = state.state_dir(config, base=tmp_path / "state")
     runtime = {"runId": "f" * 32, "configPath": str(config), "status": "running"}
@@ -31,7 +41,12 @@ def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monk
 
     def launcher(argv, **kwargs):
         assert argv[-2:] == ["--RuntimeConfig", str(config)]
-        action = argv[4:-2]
+        if frozen:
+            assert argv[0] == str(tmp_path / executable.name)
+            assert kwargs["env"]["LOCALAPPDATA"] == str(tmp_path / "user/Local")
+            for area in ("CONFIG", "DATA", "STATE", "CACHE"):
+                assert kwargs["env"][f"XDG_{area}_HOME"] == str(tmp_path / "user" / area.lower())
+        action = argv[1 if frozen else 4:-2]
         seen.append(action)
         if action == ["--Start", "--Detach"]:
             state.write_state(directory, runtime)
@@ -52,9 +67,9 @@ def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monk
     monkeypatch.setattr(subprocess, "run", launcher)
     if failure:
         with pytest.raises(failure):
-            run(tmp_path, ["driver"], ready, None, 5, None)
+            run(tmp_path, ["driver"], ready, None, 5, executable)
     else:
-        assert run(tmp_path, ["driver"], ready, None, 5, None) == 0
+        assert run(tmp_path, ["driver"], ready, None, 5, executable) == 0
     assert seen == [["--Start", "--Detach"], ["--Status", "--Json"], ["--Stop", "--RunId", runtime["runId"]]]
     assert state.read_state(directory) is None
     if failure is FileExistsError:

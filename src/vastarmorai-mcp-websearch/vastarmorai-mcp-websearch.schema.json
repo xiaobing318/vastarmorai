@@ -102,7 +102,7 @@
             "deepseek"
           ],
           "default": "auto",
-          "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，使用安装目录 vastarmorai-secrets.json 中的同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
+          "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，从安装版用户配置目录或源码项目根目录的 vastarmorai-secrets.json 读取同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
         },
         "autoEngineOrder": {
           "type": "array",

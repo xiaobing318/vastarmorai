@@ -154,7 +154,7 @@
                 "root": {
                   "type": "string",
                   "minLength": 1,
-                  "description": "作用：选择资料服务检索的本地目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ./src/vastarmorai-materials。影响：每个实例检索自己目录中的资料，启动该实例或从管理后台保存设置时，指定目录不存在会报错。"
+                  "description": "作用：选择资料服务检索的本地目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ./src/vastarmorai-materials。影响：安装版初始化时将模板的内置资料路径指向用户数据目录。每个实例检索自己目录中的资料，启动该实例或从管理后台保存设置时，指定目录不存在会报错。"
                 },
                 "defaultLimit": {
                   "type": "integer",
@@ -216,7 +216,7 @@
                       "deepseek"
                     ],
                     "default": "auto",
-                    "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，使用安装目录 vastarmorai-secrets.json 中的同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
+                    "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，从安装版用户配置目录或源码项目根目录的 vastarmorai-secrets.json 读取同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
                   },
                   "autoEngineOrder": {
                     "type": "array",
@@ -374,7 +374,7 @@
         "directory": {
           "type": "string",
           "minLength": 1,
-          "description": "作用：指定日志根目录。候选值：非空的本机绝对路径或相对部署配置文件所在目录的路径，例如 ./logs。Windows 路径各段须使用有效且非保留的名称，每段最多 255 个 UTF-16 码元。影响：启动器按需创建目录，在每次运行的 runId 子目录中按角色写日志。整套重启会先验证能否创建子目录并写入文件，失败时保留当前运行实例。"
+          "description": "作用：指定日志根目录。候选值：非空的本机绝对路径或相对部署配置文件所在目录的路径，例如 ./logs。Windows 路径各段须使用有效且非保留的名称，每段最多 255 个 UTF-16 码元。影响：安装版初始化时将默认日志放在用户状态目录下的 logs。启动器按需创建目录，在每次运行的 runId 子目录中按角色写日志。整套重启会先验证能否创建子目录并写入文件，失败时保留当前运行实例。"
         },
         "level": {
           "enum": [

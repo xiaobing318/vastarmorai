@@ -242,11 +242,14 @@ def test_default_websearch_and_custom_instances_share_the_managed_gateway():
         validate_configuration_data(raw)
 
 
-def test_frozen_default_preserves_existing_package_filename(tmp_path, monkeypatch):
+def test_frozen_default_uses_per_user_configuration(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     executable = "vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"
     monkeypatch.setattr(sys, "executable", str(tmp_path / executable))
-    expected = tmp_path / "vastarmorai.json"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user"))
+    directory = tmp_path / "user" / "vastarmorai"
+    expected = (directory / "config" if os.name == "nt" else directory) / "vastarmorai.json"
     assert state.default_config_path() == expected
     assert state.canonical_config() == expected.resolve()
     assert Path(cli.build_parser().parse_args(["--Status"]).config) == expected

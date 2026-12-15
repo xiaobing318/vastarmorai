@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+# @guard@
+
+if ACTION != "abort-upgrade":
+    require(ACTION in {"install", "upgrade"}, "unsupported preinst operation")
+    require(len(ARGS) < 2 or ARGS[1] == VERSION, "unexpected target version")
+    with locked("preinst"):
+        begin(ARGS[0] if ACTION == "upgrade" else "", VERSION, "unpack")

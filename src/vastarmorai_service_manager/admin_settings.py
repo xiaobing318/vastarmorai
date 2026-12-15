@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,11 @@ class AdminSettings:
         self.secrets_path = keys_path.resolve()
         # All writers to this key file share a lock and recovery journal even when their
         # supervisors store per-configuration runtime records in different locations.
-        self.lock_dir = state.state_dir(self.secrets_path, base=self.secrets_path.parent / ".runtime") / "settings"
+        installed = install_root is None and getattr(sys, "frozen", False)
+        if installed:
+            self.lock_dir = state.io_directory(self.secrets_path.parent / ".settings")
+        else:
+            self.lock_dir = state.state_dir(self.secrets_path, base=self.secrets_path.parent / ".runtime") / "settings"
         self.pending = self.lock_dir / "pending.json"
 
     def _secrets(self) -> dict:
@@ -80,6 +85,28 @@ class AdminSettings:
         if self.pending.is_file():
             with state.LauncherLock(self.lock_dir):
                 self._recover()
+
+    def launch_snapshot(self) -> tuple[dict, str]:
+        """Allow the desktop to repair path values before a strict launcher preflight."""
+        with state.LauncherLock(self.lock_dir):
+            self._recover()
+            document = read_json(self.path)
+            return document, _revision(document, self._secrets())
+
+    def save_paths(self, revision: str, changes: dict[str, str]) -> None:
+        allowed = {"installDirectory", "modelsRoot", "modelsDirectory", "modelsPreset"}
+        if not changes.keys() <= allowed or not all(isinstance(value, str) for value in changes.values()):
+            raise ValueError("Invalid llamaServer path settings")
+        with state.LauncherLock(self.lock_dir):
+            self._recover()
+            document = read_json(self.path)
+            if _revision(document, self._secrets()) != revision:
+                raise RevisionConflict("Settings changed. Refresh before saving.")
+            if not isinstance(document.get("llamaServer"), dict):
+                raise ValueError("Invalid llamaServer configuration")
+            document["llamaServer"].update(changes)
+            validate_configuration_data(document)
+            state.write_json(self.path, document)
 
     def snapshot(self) -> dict[str, Any]:
         with state.LauncherLock(self.lock_dir):
