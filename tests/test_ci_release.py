@@ -36,7 +36,7 @@ def test_ci_uses_pinned_actions_and_both_developer_entries():
             assert len(revision) == 40 and int(revision, 16)
     assert workflow.startswith("name: vastarmorai\n")
     assert "dotnet tool install wix --tool-path $tools --version 7.0.1" in workflow
-    assert "zstd=1.5.7+" in workflow
+    assert workflow.count("bash scripts/prepare-ci-zstd.sh") == 2
     assert "dist/${{ steps.verify.outputs.package }}" in workflow
     assert "workflow_dispatch:" in workflow and "needs: [resolve, build]" in workflow
     assert "sparse-checkout" not in workflow and "working-directory: vastarmorai" not in workflow
@@ -52,6 +52,28 @@ def test_ci_uses_pinned_actions_and_both_developer_entries():
     for suffix in ("sh", "ps1"):
         for action in ("Setup", "Check", "BuildUi", "Test", "Build --SkipSync"):
             assert f"vastarmorai-dev.{suffix} --{action}" in workflow
+
+
+@LINUX
+def test_ci_uses_generic_amd64_zstd_even_with_shadowing_binary(tmp_path):
+    from scripts.installer_tools import LINUX_SHA256
+
+    for name, body in (("sudo", 'echo "$@" >> "$RUNNER_TEMP/apt.log"'), ("zstd", "exit 42")):
+        program = tmp_path / name
+        program.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        program.chmod(0o755)
+    path_file = tmp_path / "actions path"
+    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), GITHUB_PATH=str(path_file),
+               PATH=f"{tmp_path}:/usr/bin")
+    subprocess.run(["bash", SCRIPTS / "prepare-ci-zstd.sh"], env=env, check=True)
+    commands = (tmp_path / "apt.log").read_text().splitlines()
+    assert len(commands) == 2 and all("APT::Architecture-Variants=amd64v1" in cmd for cmd in commands)
+    assert "--reinstall zstd=1.5.7+*" in commands[1]
+    tools = Path(path_file.read_text().strip())
+    assert tools.is_relative_to(tmp_path)
+    assert hashlib.sha256((tools / "zstd").read_bytes()).hexdigest() in LINUX_SHA256
+    env["PATH"] = str(tools) + ":" + env["PATH"]
+    assert b"v1.5.7," in subprocess.check_output(["zstd", "--version"], env=env, stderr=subprocess.STDOUT)
 
 
 @pytest.mark.parametrize("bad_tag", [

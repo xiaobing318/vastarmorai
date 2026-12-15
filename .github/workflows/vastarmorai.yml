@@ -90,8 +90,8 @@ jobs:
       - name: Prepare Debian packaging tools and Qt WebEngine libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg 'zstd=1.5.7+*' util-linux \
+          bash scripts/prepare-ci-zstd.sh
+          sudo apt-get -o APT::Architecture-Variants=amd64v1 install -y --no-install-recommends dpkg util-linux \
             libgl1 libegl1 libopengl0 libfontconfig1 libdbus-1-3 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
             libxcb-randr0 libxcb-shape0 libxcb-sync1 libxcb-xfixes0 libxcb-xkb1 libx11-xcb1 \
@@ -199,9 +199,7 @@ jobs:
           path: ${{ runner.temp }}/verified/linux
 
       - name: Prepare Zstandard for incremental updates
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends 'zstd=1.5.7+*'
+        run: bash scripts/prepare-ci-zstd.sh
 
       - name: Generate and bind the complete release to this run
         id: prepare

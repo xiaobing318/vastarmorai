@@ -7,6 +7,7 @@ import io
 import re
 import shutil
 import subprocess
+import sys
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -40,3 +41,8 @@ def stage_tools(root: Path, bundle: Path, platform: str) -> None:
     result = subprocess.check_output([binary, "--version"], stderr=subprocess.STDOUT, timeout=10)
     if not re.search(rb"\bv1\.5\.7\b", result):
         raise ValueError("Installer builds require Zstandard 1.5.7")
+
+
+if __name__ == "__main__":
+    # Stage the same verified Linux tool for CI tests and the release job.
+    stage_tools(Path(__file__).resolve().parents[1], Path(sys.argv[1]), "linux")

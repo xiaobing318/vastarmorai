@@ -474,8 +474,10 @@ def test_uninstall_during_cache_registration(github, monkeypatch, stage):
         target.write_bytes(NEW_BYTES[:-1] + b"!")
     warnings = set()
     enrolled = maintenance_data._cache_files(cache, warnings)
-    assert (target in enrolled) == (stage == "published")
-    assert (directory in warnings) == (stage == "modified")
+    # Uninstall reports paths relative to the ordinary cache root passed above.
+    updates = cache / "updates"
+    assert ((updates / NEW_NAME) in enrolled) == (stage == "published")
+    assert (updates in warnings) == (stage == "modified")
     for path in enrolled:
         path.unlink()
     if stage == "modified":

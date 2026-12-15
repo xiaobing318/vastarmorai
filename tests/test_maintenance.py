@@ -626,5 +626,8 @@ def test_unreadable_external_profile_is_isolated_and_reported(tmp_path, isolated
     assert "apply" in trace.log and not trace.config.exists()
     assert not databases[0].exists() and databases[1].exists()
     assert protected.exists()
-    assert len(messages) == 1 and str(external) in messages[0]
-    assert str(databases[1].parent) in messages[0] and str(protected.parent) in messages[0]
+    assert len(messages) == 1
+    # The notice shows ordinary paths, without the Windows extended I/O prefix.
+    reported = messages[0].splitlines()
+    assert str(external) in reported and str(protected.parent) in reported
+    assert str(isolated.data / databases[1].parent.name) in reported

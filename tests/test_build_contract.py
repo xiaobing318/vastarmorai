@@ -1156,7 +1156,7 @@ def test_linux_zstd_rejects_changed_binary_before_execution(tmp_path, monkeypatc
     from scripts import installer_tools
 
     def copy(_source, target):
-        target.write_bytes(b"altered binary")
+        target.write_bytes(b'#!/bin/sh\necho "Zstandard CLI v1.5.7, untrusted build"\n')
 
     monkeypatch.setattr(installer_tools.shutil, "copy2", copy)
     monkeypatch.setattr(installer_tools.subprocess, "check_output", lambda *a, **kw: pytest.fail("untrusted binary"))
