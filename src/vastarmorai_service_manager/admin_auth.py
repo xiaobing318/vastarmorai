@@ -10,6 +10,8 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from vastarmorai_mcp_runtime.paths import checked_path
+
 from . import state
 
 
@@ -75,7 +77,7 @@ class Session:
 
 class AdminAuth:
     def __init__(self, directory: Path):
-        self.path = directory / "admin-auth.json"
+        self.path = checked_path(directory.absolute() / "admin-auth.json")
         self._lock = threading.Lock()
         self._sessions: dict[str, Session] = {}
         self._attempts: deque[tuple[float, object]] = deque()
@@ -144,6 +146,6 @@ class AdminAuth:
             session = self._sessions.get(token)
             if verified is not self._credential or not session or session.expires <= time.monotonic():
                 raise AdminError(401, "login_required")
-            state.write_json(self.path, updated.serialize())
+            state.write_json(checked_path(self.path), updated.serialize())
             self._credential = updated
             self._sessions.clear()

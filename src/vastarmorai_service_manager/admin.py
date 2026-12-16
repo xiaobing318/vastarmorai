@@ -172,7 +172,7 @@ class AdminAPI:
         try:
             await run_in_threadpool(self.auth.change_password, request.cookies[self.cookie_name],
                                     body["currentPassword"], body["newPassword"])
-        except OSError:
+        except (OSError, ValueError):
             raise AdminError(503, "credential_write_failed") from None
         return _end_session(self.cookie_name)
 
@@ -216,7 +216,7 @@ class AdminAPI:
             raise AdminError(400, "invalid_year")
         try:
             report = await run_in_threadpool(self.usage_report, int(text) if text else None)
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError, ValueError):
             raise AdminError(503, "analytics_unavailable") from None
         return JSONResponse(report)
 

@@ -85,6 +85,15 @@ test('the MCP workspace lists every instance in API order and renders editable o
   assert.match(editable, /Save and apply/);
   assert.match(editable, /No general-purpose engine passed.*without a proxy or an API key.*configured API key.*web_open.*web_find/s);
   assert.match(detail('disabled', services, 'zh'), /尚无通过直连质量验证的通用免密引擎.*已配置 API 密钥的后端.*web_open.*web_find/s);
+  assert.doesNotMatch(editable, /name="fallbackToFree"/);
+  const commercial = { ...base, settings: { provider: 'deepseek' } };
+  const defaultFallback = detail('disabled', [commercial]);
+  assert.match(defaultFallback, /name="fallbackToFree"[^>]*checked/);
+  assert.match(defaultFallback, /third-party free engines.*switches back automatically/s);
+  assert.match(detail('disabled', [commercial], 'zh'), /同一用户数据目录.*第三方免费来源.*自动切回/s);
+  const noFallback = detail('disabled', [{ ...base, settings: { provider: 'deepseek', fallbackToFree: false } }]);
+  assert.match(noFallback, /Search uses only the selected backend/);
+  assert.doesNotMatch(noFallback, /name="fallbackToFree"[^>]*checked|engine-order/);
   for (const [id, reason] of [
     ['removed', 'removed from the configuration'],
     ['pending', 'Restart the service manager to edit'],

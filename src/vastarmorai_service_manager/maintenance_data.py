@@ -8,8 +8,9 @@ import re
 import stat
 from pathlib import Path
 
+from vastarmorai_mcp_runtime.paths import UserPaths
+
 from . import __version__, state
-from .maintenance_runtime import window_key
 from .update_package import UpdateError, filename as package_filename, native_platform, pending_package, version_key
 
 _DATA_FILES = {"admin-auth.json"} | {
@@ -17,7 +18,10 @@ _DATA_FILES = {"admin-auth.json"} | {
 }
 _STATE_FILES = {"launcher.lock", "last-run.json", "stop-request.json"}
 _PACKAGE = re.compile(r"vastarmorai-\d+\.\d+\.\d+-(?:linux-x86_64\.deb|windows-x86_64\.msi)")
-_LOG = re.compile(r"[A-Za-z0-9_-]+\.log(?:\.\d{1,3})?")
+_LOG = re.compile(
+    r"(?:launcher|supervisor|gateway|llama|(?=.{1,64}\.)vastarmorai-mcp-[a-z0-9]+(?:-[a-z0-9]+)*)"
+    r"\.log(?:\.(?:[1-9][0-9]?|100))?"
+)
 
 
 def _ordinary(path: Path) -> Path:
@@ -38,13 +42,16 @@ def _safe(path: Path) -> None:
     except FileNotFoundError:
         return
     if ((os.name != "nt" and info.st_uid != os.getuid())
+            or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise RuntimeError(f"无法核验文件归属，已保留：{path}")
 
 
 def _relative(name: str) -> Path:
     path = Path(name)
-    if not path.name or path.anchor or ".." in path.parts or ":" in name or "\\" in name:
+    if (not path.name or path.anchor or ".." in path.parts or ":" in name or "\\" in name
+            or os.name == "nt" and os.path.isreserved(path)):
         raise RuntimeError("清理清单含有无效的相对路径")
     return path
 
@@ -54,16 +61,16 @@ def _document(path: Path) -> dict | None:
     return state.read_json(path)
 
 
-def _profile_files(entry: dict, user, keep: set[Path]) -> set[Path]:
+def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
     config = Path(entry["config"])
     known = set()
     for area, base in (("data", user.data), ("runtime", user.state), ("logs", user.state)):
         directory = _ordinary(Path(entry[area]))
-        if area == "logs":
-            if not directory.is_relative_to(base) or directory == base:
-                continue
-        elif directory != _ordinary(state.state_dir(config, base=base)):
-            continue  # Explicit VASTARMORAI_STATE_DIR remains user-managed.
+        expected = user.state / "logs" if area == "logs" else state.state_dir(config, base=base)
+        if directory != _ordinary(expected):
+            raise RuntimeError("配置登记目录与数据目录不一致，已保留用户数据")
+        # Keep the same path representation as the inventory, including long Windows roots.
+        directory = base / expected.name
         _safe(directory)
         original = entry["preexisting"][area]
         if not isinstance(original, list):
@@ -137,7 +144,7 @@ def _cache_files(cache: Path, residuals: set[Path] | None = None) -> set[Path]:
     return known
 
 
-def _configured_paths(config: Path, user) -> set[Path]:
+def _configured_paths(config: Path, user: UserPaths) -> set[Path]:
     current = state.read_json(config)
     if not current or current.get("configurationVersion") != 4:
         raise ValueError("无效的配置版本")
@@ -159,15 +166,11 @@ def _configured_paths(config: Path, user) -> set[Path]:
 
 
 def managed_roots(
-    configs: tuple[Path, ...] = (), *, residuals: set[Path] | None = None,
+    configs: tuple[Path, ...] = (), *, user: UserPaths | None = None, residuals: set[Path] | None = None,
 ) -> tuple[set[Path], set[Path]]:
     """Derive a file list from this account's layout. Never recursively delete a root."""
-    user = state.paths()
-    if os.name == "nt":
-        from .lifecycle_gate import local_app_data
-
-        if user.config.parent != local_app_data() / "vastarmorai":
-            raise RuntimeError("用户目录与 Windows 本地应用目录不一致")
+    user = user or state.paths()
+    _safe(user.home)
     roots = {name: getattr(user, name) for name in ("cache", "data", "state", "config")}
     areas = set(roots.values())
     for root in areas:
@@ -187,7 +190,7 @@ def managed_roots(
     known = _cache_files(user.cache, residuals)
     if layout is None and not (user.config / "vastarmorai.json").exists():
         # Uninstall from the first-run screen, before any configuration was created.
-        return areas, known
+        return _checked_inventory(areas, known)
     if (not layout or layout.get("layoutVersion") != 1 or not isinstance(layout.get("managedFiles"), list)
             or layout.get("managedPaths") != {k: str(v) for k, v in roots.items()}
             or version_key(layout.get("applicationVersion")) > version_key(__version__)):
@@ -222,10 +225,13 @@ def managed_roots(
         for key in ("directory", "config", "state"):
             if key in origin:
                 keep.add(Path(origin[key]).resolve())
-    unresolved = set()
     for config in documents:
-        if not config.is_absolute():
-            raise RuntimeError("用户配置登记无效")
+        try:
+            if not config.is_absolute() or state.require_managed_config(config, user) != config:
+                raise ValueError
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RuntimeError(f"用户配置登记无效，已保留用户数据：{config}") from exc
+        _safe(config)
         entries = profiles.get(config, [])
         history = {Path(value) for item in entries for value in item.get("protectedPaths", [])}
         if any(not path.is_absolute() for path in history):
@@ -233,42 +239,31 @@ def managed_roots(
         try:
             protected = _configured_paths(config, user)
         except (ValueError, OSError, RuntimeError, KeyError, TypeError):
-            if config in known or not entries:
-                raise RuntimeError(f"无法检查模型及外部资料目录：{config}") from None
-            # A retired external config may no longer exist. Isolate its data,
-            # including shared logs and any resources from its last known settings.
-            paths = set(history)
-            for item in entries:
-                paths.update(_ordinary(Path(item[k])) for k in ("data", "runtime", "logs"))
-                paths.add(user.cache / "webengine" / window_key(Path(item["runtime"])))
-                if "protectedPaths" not in item:
-                    paths.update((user.data / "src", user.config / "configure"))
-            unresolved.update(paths)
-            if residuals is not None:
-                residuals.add(config)
-                residuals.update(path for path in paths if any(path.is_relative_to(r) for r in areas)
-                                 and path.exists())
-            continue
+            raise RuntimeError(f"无法检查模型及外部资料目录：{config}") from None
         keep.update(history | protected)
         for entry in entries:
             known.update(_profile_files(entry, user, keep))
     if any(any(root.is_relative_to(path) for root in areas) for path in keep):
         raise RuntimeError("应用目录与受保护的资源重叠，无法安全清理")
-    keep.update(unresolved)
-    return areas, {item for item in known if not keep.intersection((item, *item.parents))}
+    return _checked_inventory(areas, {item for item in known if not keep.intersection((item, *item.parents))})
 
 
-def purge(configs: tuple[Path, ...] = ()) -> tuple[Path, ...]:
-    residuals = set()
-    roots, files = managed_roots(configs, residuals=residuals)
-    # Check the entire manifest before the first removal. Keep the catalog and
-    # layout marker until the end so an interrupted cleanup remains diagnosable.
+def _checked_inventory(roots: set[Path], files: set[Path]) -> tuple[set[Path], set[Path]]:
+    """Reject unsafe entries during preflight and again before the first deletion."""
     for file in files:
         if not any(root in file.parents for root in roots):
             raise RuntimeError("清理目标超出托管目录")
         _safe(file)
         if file.exists() and not file.is_file():
             raise RuntimeError(f"已登记文件被替换：{file}")
+    return roots, files
+
+
+def purge(configs: tuple[Path, ...] = (), *, user: UserPaths | None = None) -> tuple[Path, ...]:
+    """Remove enrolled files while the maintenance caller holds the exclusive HOME lease."""
+    residuals = set()
+    roots, files = managed_roots(configs, user=user, residuals=residuals)
+    # Leave the catalog and layout marker until the end for interrupted cleanups.
     directories = set()
     for file in sorted(files, key=lambda item: (item.name == "layout.json", item.name == "managed-configs.json")):
         _safe(file)
@@ -280,6 +275,7 @@ def purge(configs: tuple[Path, ...] = ()) -> tuple[Path, ...]:
                     break
     for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
         try:
+            _safe(directory)
             directory.rmdir()
         except OSError as exc:
             if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):

@@ -8,8 +8,8 @@ import pytest
 from jsonschema import Draft7Validator
 from vastarmorai_mcp_runtime.runtime import ServerSettings
 
-from vastarmorai_mcp_websearch import TOOL_NAMES, engines, pages
-from vastarmorai_mcp_websearch.config import WebConfig
+from vastarmorai_mcp_websearch import TOOL_NAMES, engines, pages, paid, search
+from vastarmorai_mcp_websearch.config import WebConfig, installation_key_file
 from vastarmorai_mcp_websearch.network import Response
 from vastarmorai_mcp_websearch.serp import Candidate
 from vastarmorai_mcp_websearch.server import create_app
@@ -119,3 +119,85 @@ async def test_two_real_mcp_sessions_share_contract_but_isolate_pages(monkeypatc
         expired = await client.post("/mcp", headers=owner, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         assert expired.status_code == 404
         (await client.delete("/mcp", headers=other)).raise_for_status()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow", [True, False])
+async def test_paid_fallback_and_live_key_repair_over_mcp(tmp_path, monkeypatch, allow):
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    keys = installation_key_file()
+    keys.parent.mkdir()
+    requests = []
+
+    async def commercial(url, *, headers, **options):
+        requests.append("deepseek")
+        if headers["Authorization"] == "Bearer expired-secret":
+            return Response(url, 402, {}, b"confidential error body")
+        assert headers["Authorization"] == "Bearer fresh-secret"
+        return Response(url, 200, {}, b'{"results":[{"url":"https://example.org","title":"Example"}]}')
+
+    async def free(name, args):
+        requests.append(name)
+        assert "secret" not in json.dumps(args)
+        return [Candidate("https://example.org/", "Example", "First line")], []
+
+    monkeypatch.setattr(paid, "fetch", commercial)
+    monkeypatch.setattr(engines, "ENGINE_CATALOG", {"fixture": {"scope": "general"}})
+    monkeypatch.setattr(engines, "search_variant", free)
+    monkeypatch.setattr(search, "_INTERVAL", 0)
+    config = WebConfig(ServerSettings(
+        "vastarmorai-mcp-websearch", "127.0.0.1", 8483, 10, "/mcp", "/health", (HEADERS["origin"],),
+    ), "2025-06-18", "deepseek", auto_engine_order=("fixture",), fallback_to_free=allow)
+    app = create_app(config)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8483",
+    ) as client:
+        owner = await _connect(client)
+
+        async def call(*, status=False, error=False):
+            name = "web_search_status" if status else "web_search"
+            args = {} if status else {"query": "example", "limit": 1}
+            result = (await _rpc(client, "tools/call", {"name": name, "arguments": args}, owner)).json()["result"]
+            assert "secret" not in json.dumps(result) and "confidential" not in json.dumps(result)
+            assert result["isError"] is error
+            return result["structuredContent"]
+
+        for document in ('{"keys":{}}', '{"keys":{"deepseek":"invalid secret"}}'):
+            keys.write_text(document, encoding="utf-8")
+            missing = await call(error=not allow)
+            if allow:
+                assert missing["provider"] == "fixture" and missing["cache"]["ttl_seconds"] == 0
+                assert missing["failures"][0]["skipped"] == "missing_key"
+            else:
+                assert missing["error"]["code"] == "provider_not_configured"
+        assert requests == (["fixture"] * 2 if allow else [])
+        requests.clear()
+        keys.write_text('{"keys":{"deepseek":"expired-secret"}}', encoding="utf-8")
+        for _ in range(2):
+            failed = await call(error=not allow)
+            if allow:
+                assert failed["cache"] == {"ttl_seconds": 0, "hit": False}
+                assert failed["failures"][0]["reason"] == "insufficient_balance"
+        status = await call(status=True)
+        assert status["settings"]["fallback_to_free"] is allow
+        assert status["settings"]["provider"] == "deepseek"
+        assert status["primary"]["state"] == "cooling_down"
+        assert status["primary"]["last_error"] == "insufficient_balance"
+        if allow:
+            assert status["provider"]["last_provider"] == "fixture"
+        assert requests == ["deepseek"] + (["fixture"] * 2 if allow else [])
+        requests.clear()
+
+        corrupt = b'{"keys":{"deepseek":"confidential'
+        keys.write_bytes(corrupt)
+        assert (await call(error=True))["error"]["code"] == "key_file_error"
+        assert (await call(status=True))["settings"]["readiness_reason"] == "key_file_error"
+        assert not requests and keys.read_bytes() == corrupt
+        keys.write_text('{"keys":{"deepseek":"fresh-secret"}}', encoding="utf-8")
+        assert (await call())["provider"] == "deepseek"
+        assert (await call())["cache"] == {"hit": True, "ttl_seconds": 1800}
+        assert (await call(status=True))["primary"]["state"] == "available"
+        keys.write_bytes(corrupt)
+        assert (await call(error=True))["error"]["code"] == "key_file_error"
+        assert requests == ["deepseek"]
+        (await client.delete("/mcp", headers=owner)).raise_for_status()

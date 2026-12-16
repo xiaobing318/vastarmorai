@@ -16,6 +16,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from vastarmorai_mcp_runtime.paths import checked_path, home_environment, home_lease
+
 from . import processes, state
 from .supervisor import live_records, role_command, run_supervisor, stop_orphaned
 
@@ -71,8 +73,6 @@ class CommandParser(argparse.ArgumentParser):
         result = super().parse_args(arguments or ["--Start"], namespace)
         if result.legacy is not None:
             result.command = "importlegacy"
-        elif result.config is None:
-            result.config = str(state.default_config_path())
         for option, commands in _MODIFIERS.items():
             if option in switches and result.command not in commands:
                 self.error(f"{option} 不能与 --{result.command.title()} 一起使用")
@@ -93,7 +93,7 @@ class CommandParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = CommandParser(
-        prog="vastarmorai-cli", description="vastarmorai 本地服务与公网同源网关。无参数时前台启动。",
+        prog="vastarmorai-cli", description="vastarmorai 本地服务与公网同源网关。无参数时前台启动。可用 VASTARMORAI_HOME 指定数据根目录。",
         add_help=False, allow_abbrev=False,
     )
     commands = parser.add_mutually_exclusive_group(required=True)
@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("Help", "显示帮助，须单独使用"),
         ("Version", "显示版本"),
         ("VerifyPackage", "只读核验安装包身份、版本、架构和摘要"),
-        ("Initialize", "初始化安装版用户目录，保留已有配置和数据"),
+        ("Initialize", "初始化用户目录，保留已有配置和数据"),
         ("Start", "启动服务，默认前台，Ctrl+C 停止"),
         ("Stop", "停止此配置对应的服务"),
         ("Status", "读取服务状态，不重新验证业务配置"),
@@ -118,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--LegacyStateDir", dest="legacy_state", type=Path, metavar="DIR",
                         help="使用旧版自定义状态根目录导入")
     parser.add_argument("--RuntimeConfig", dest="config", metavar="FILE",
-                        help="指定运行配置，导入时指定旧版配置")
+                        help="指定当前数据目录的默认配置或已登记配置，导入时指定旧版配置")
     parser.add_argument("--Detach", action="store_true", dest="detach", help="--Start 或 --Restart 在后台启动")
     parser.add_argument("--Json", action="store_true", dest="json_output", help="--Status 输出 JSON")
     parser.add_argument("--RunId", dest="run_id", metavar="ID", help="--Stop 仅停止指定运行实例")
@@ -128,6 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="--Logs 指定服务 ID 或 supervisor、llama、gateway、launcher")
     parser.add_argument("--Follow", action="store_true", dest="follow", help="--Logs 持续查看，Ctrl+C 仅退出查看")
     return parser
+
+
+def _managed_config(value: str | None) -> Path:
+    return state.require_managed_config(Path(value) if value is not None else state.default_config_path())
 
 
 def _private_role(argv: list[str]) -> int:
@@ -146,21 +150,24 @@ def _private_role(argv: list[str]) -> int:
         args = parser.parse_args(argv[1:])
         if not is_service_id(args.service_id):
             raise ValueError("非法 MCP 服务 ID")
-        run_service(args.type, [
-            "--config", str(args.run_directory / f"{args.service_id}.config.json"),
-            "--runtime-file", str(args.run_directory / f"{args.service_id}.runtime.json"),
-        ])
+        directory = state.require_run_directory(args.run_directory)
+        with home_lease():
+            run_service(args.type, [
+                "--config", str(checked_path(directory / f"{args.service_id}.config.json")),
+                "--runtime-file", str(checked_path(directory / f"{args.service_id}.runtime.json")),
+            ])
         return 0
     if argv[0] == "_gateway":
-        from .gateway import running_gateway, serve_gateway
+        from .gateway import read_gateway_config, running_gateway, serve_gateway
         from .ui_assets import ui_read_lock
 
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument("--config", required=True)
         parser.add_argument("--llama-url", required=True)
         args = parser.parse_args(argv[1:])
-        raw = json.loads(Path(args.config).read_text(encoding="utf-8"))
-        with ui_read_lock():
+        state.require_run_directory(Path(args.config).parent)
+        with home_lease(), ui_read_lock():
+            raw = read_gateway_config(Path(args.config), managed=True)
             app = running_gateway(raw, args.llama_url)
             serve_gateway(app, host=raw["gateway"]["host"], port=raw["gateway"]["port"],
                           log_level=level.lower(), access_log=False)
@@ -173,7 +180,9 @@ def _private_role(argv: list[str]) -> int:
     _check_run_id(args.run_id)
     if args.startup_deadline is not None and not math.isfinite(args.startup_deadline):
         raise ValueError("非法启动截止时间")
-    return run_supervisor(args.config, args.run_id, startup_deadline=args.startup_deadline)
+    config = _managed_config(args.config)
+    with home_lease():
+        return run_supervisor(config, args.run_id, startup_deadline=args.startup_deadline)
 
 
 def _wait_supervisor_exit(child: subprocess.Popen, log_directory: Path) -> None:
@@ -184,27 +193,20 @@ def _wait_supervisor_exit(child: subprocess.Popen, log_directory: Path) -> None:
 
 
 def start(config_path: Path, *, detach: bool = False, restart: bool = False) -> int:
+    from .installation import prepare_config
     from .ui_assets import ui_read_lock
 
-    if getattr(sys, "frozen", False):
-        from .installation import prepare_config
-
+    config_path = state.require_managed_config(config_path)
+    # Hold both leases through restart and until the child reports readiness.
+    with home_lease(), ui_read_lock():
         prepare_config(config_path)
-    # Hold the checked batch across restart and until the child reports readiness.
-    with ui_read_lock():
         return _start_with_assets(config_path, detach=detach, restart=restart)
-
-
-def _normalize_state_override(environment: dict[str, str]) -> None:
-    # The detached child changes its working directory. Match state_dir's empty-value fallback.
-    if override := environment.pop("VASTARMORAI_STATE_DIR", None):
-        environment["VASTARMORAI_STATE_DIR"] = str(Path(override).expanduser().resolve())
 
 
 def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int:
     from .lifecycle_gate import recover_retirement
     from .config import load_config, startup_timeout
-    from .logging_utils import check_log_directory, close_logger, create_role_logger
+    from .logging_utils import check_log_directory, close_logger, create_role_logger, log_opener
 
     config = load_config(config_path, validate_mcp_files=restart)
     if restart:
@@ -234,13 +236,12 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
         else:
             options["start_new_session"] = True
         with (
-            (state.io_directory(log_directory) / "launcher.log").open("ab", buffering=0) as bootstrap,
+            open(state.io_directory(log_directory) / "launcher.log", "ab", buffering=0, opener=log_opener) as bootstrap,
             processes.startup_handoff(options),
         ):
-            environment = os.environ.copy()
+            environment = home_environment(os.environ.copy())
             environment["PYTHONDONTWRITEBYTECODE"] = "1"
             environment["PYTHONUTF8"] = "1"
-            _normalize_state_override(environment)
             if getattr(sys, "frozen", False):
                 environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             deadline = time.monotonic() + startup_timeout(config.raw)
@@ -270,7 +271,7 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
                 print(f"服务已启动：{config.raw['publicUrl']}\n"
                       f"本机管理：http://127.0.0.1:{config.raw['admin']['port']}/\n日志：{log_directory}")
                 return 0
-            previous = state.read_json(root / "last-run.json")
+            previous = state.read_json(checked_path(root / "last-run.json"))
             if previous and previous.get("runId") == run_id and previous.get("status") in {
                 "failed", "stopped", "cleanup_failed"
             }:
@@ -299,14 +300,22 @@ def stop(
     config_path: Path, *, timeout: float | None = None, expected_run_id: str | None = None,
     maintenance_token: str | None = None,
 ) -> int:
-    from . import lifecycle_gate
-
+    config_path = state.require_managed_config(config_path)
     root = state.state_dir(config_path)
     if not root.exists():
         if maintenance_token is not None:
             raise RuntimeError("维护目标运行目录不存在")
         print("服务未运行")
         return 0
+    with home_lease():
+        return _stop(config_path, root, timeout, expected_run_id, maintenance_token)
+
+
+def _stop(
+    config_path: Path, root: Path, timeout: float | None, expected_run_id: str | None, maintenance_token: str | None,
+) -> int:
+    from . import lifecycle_gate
+
     with state.LauncherLock(root):
         current = state.read_state(root)
         if maintenance_token is not None and (
@@ -378,7 +387,11 @@ def status(config_path: Path, *, json_output: bool = False) -> int:
     if current is None:
         value: dict[str, Any] = {"status": "stopped", "configPath": str(config_path)}
     else:
+        from .logging_utils import recorded_log_directory
+
         value = dict(current)
+        if "logDirectory" in current:
+            value["logDirectory"] = str(recorded_log_directory(config_path, current))
         value["supervisorAlive"] = processes.is_alive(current.get("supervisor"))
         value["supervisorState"] = processes.identity_state(current.get("supervisor"))
         value["processStates"] = {
@@ -470,31 +483,33 @@ def doctor(config_path: Path) -> int:
 
 
 def logs(config_path: Path, *, role: str | None = None, lines: int = 100, follow: bool = False) -> int:
+    from .admin_logs import open_log_file
     from .lifecycle_gate import maintenance_pending
+    from .logging_utils import recorded_log_directory
 
     if lines < 1:
         raise ValueError("--Lines 必须大于 0")
     if role is not None:
         _check_log_role(role)
     root = state.state_dir(config_path)
-    current = state.read_state(root) or state.read_json(root / "last-run.json")
-    if current is None or not current.get("logDirectory"):
+    current = state.read_state(root)
+    if current is None:
+        current = state.read_json(checked_path(root / "last-run.json"))
+    if current is None:
         print("没有运行日志记录")
         return 0
-    print(f"日志目录：{current['logDirectory']}")
-    directory = state.io_directory(Path(current["logDirectory"]))
+    log_directory = recorded_log_directory(config_path, current)
+    print(f"日志目录：{log_directory}")
+    directory = state.io_directory(log_directory)
     offsets: dict[Path, tuple[int, int]] = {}
     first = True
     while True:
         paths = [directory / f"{role}.log"] if role else sorted(directory.glob("*.log"))
         for path in paths:
             try:
-                if not path.is_file():
-                    continue
-                with path.open("rb") as stream:
+                with open_log_file(checked_path(path)) as (stream, info):
                     # Use the actual descriptor and read offset. Rotation or an append
                     # during the initial tail must not skip data on the next poll.
-                    info = os.fstat(stream.fileno())
                     if first:
                         print(f"\n[{path.name}]")
                         for line in deque(stream, maxlen=lines):
@@ -534,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             token = stream.read(33) if stream else b""
             if not re.fullmatch(rb"[0-9a-f]{32}", token):
                 raise ValueError("缺少有效的维护停机令牌")
-            config = state.canonical_config(arguments[4] if len(arguments) == 5 else None)
+            config = _managed_config(arguments[4] if len(arguments) == 5 else None)
             with runtime_lease(readonly=True):
                 return stop(config, expected_run_id=arguments[2], maintenance_token=token.decode("ascii"))
         if arguments and arguments[0] in {"_supervisor", "_mcp", "_gateway"}:
@@ -549,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
         if command == "help":
             parser.print_help()
             return 0
-        with runtime_lease(readonly=command in {"version", "verifypackage", "stop", "status", "logs"}):
+        with runtime_lease(readonly=command in {"version", "verifypackage", "stop", "status", "logs", "doctor"}):
             if command == "version":
                 from . import __version__
 
@@ -574,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(import_legacy(args.legacy, config_path=Path(args.config) if args.config else None,
                                     state_root=args.legacy_state))
                 return 0
-            config_path = state.canonical_config(args.config)
+            config_path = _managed_config(args.config)
             if command in {"start", "restart"}:
                 result = start(config_path, detach=args.detach, restart=command == "restart")
                 if result == 1:

@@ -2,7 +2,9 @@
 
 默认网关地址为 `http://127.0.0.1:31810/vastarmorai-mcp-websearch/mcp`。联网搜索进程从内部首选端口 31814 开始监听，网关会将请求转发到实际选用的端口。
 
-在编辑器中打开用户配置目录中的 `vastarmorai.json`，找到类型为 `websearch` 的服务。默认的 `settings.provider` 为 `auto`。**当前发行版未登记通用免密引擎，默认目录为空。** 使用此版本的 `auto` 调用 `web_search` 会返回 `provider_unavailable`。已有公开网址时，可直接用 `web_open` 打开，随后用 `web_find` 在正文中查找。需要通用搜索时，可手动配置商业 API。
+在管理后台选择 `websearch` 实例，也可停机后编辑受管配置。源码版和安装版默认读取 `H/config/vastarmorai.json`，其中 `H` 是由 `VASTARMORAI_HOME` 或平台默认位置确定的[数据根目录](../../docs/environment.md)。独立启动 MCP 时，可选的 `--runtime-file` 只能指向 `H/state/standalone/` 下尚不存在的文件。
+
+默认 `settings.provider` 为 `auto`，无需密钥。`web_search` 先尝试 Bing 普通网页搜索（`bing-web`），来源不可用或有效结果不足时再尝试 Naver（`naver`）。如已知公开网址，可用 `web_open` 打开，再用 `web_find` 查找正文。
 
 ## 选择工具
 
@@ -17,7 +19,7 @@
 
 ## 编辑参考网址
 
-打开用户配置目录的 `configure/websearch-references.json`，格式见[推荐清单模板](../../configure/websearch-references.json)。维护者可以按客户、业务或主题增删分组，也可以增删组内条目。每个分组用 `name` 命名，在 `references` 数组中为每条网址填写 `description` 和 `url`。模型在 `web_search` 说明末尾按这两个数组的顺序看到分组、用途与网址。移动分组或条目即可调整展示顺序。
+默认清单位于 `H/config/configure/websearch-references.json`，格式见[推荐清单模板](../../configure/websearch-references.json)。维护者可以按客户、业务或主题增删分组，也可以增删组内条目。每个分组用 `name` 命名，在 `references` 数组中为每条网址填写 `description` 和 `url`。模型在 `web_search` 说明末尾按这两个数组的顺序看到分组、用途与网址。移动分组或条目即可调整展示顺序。
 
 从 0.3.2 的纯网址清单迁移时，将原来单独一行的网址填入 `url`，在 `description` 写上简短用途。已有 INI 草稿可将节名填入 `name`，将等号两侧的内容填入 `description` 和 `url`。下面以示例域名演示格式，维护时将其替换为所需网页的完整网址。
 
@@ -37,7 +39,7 @@
 }
 ```
 
-保存为标准 UTF-8 JSON，可带 BOM。分组名和简介各占一行文本并保留大小写。每个实例可用 `mcpServers[].settings.referencesFile` 指向自己的文件。托管时相对主配置所在目录，独立运行 MCP 时相对该实例子配置文件所在目录。省略该字段时只发布工具的基础说明。编辑后通过主程序执行 `--Restart`，然后在聊天页面重新连接 MCP。使用自定义运行配置时加上 `--RuntimeConfig` 和对应的 JSON 路径。
+保存为标准 UTF-8 JSON，可带 BOM。分组名和简介各占一行文本并保留大小写。每个实例可用 `mcpServers[].settings.referencesFile` 指向自己的文件。托管时相对主配置所在目录，独立运行 MCP 时相对该实例子配置文件所在目录。省略该字段时只发布工具的基础说明。编辑后通过主程序执行 `--Restart`，然后在聊天页面重新连接 MCP。使用已登记的其他配置时加上 `--RuntimeConfig FILE`，并使用与启动时相同的数据根目录。
 
 单文件上限为 16 KiB。展示条数由 JSON 内容和两项字符预算决定。规范化后的网址合计最多 2048 个字符，完整推荐段（含标题、分组、简介、网址及换行）最多 4096 个字符。相同网址按规范化结果保留首次出现的位置。遇到无效网址或超出剩余预算的条目时，服务跳过该条，继续检查后续条目。空组省略，空清单 `{"groups": []}` 只发布基础说明。文件无法读取或结构无效时，服务会在该实例的日志中记录原因，并继续提供搜索。常见结构问题包括字段拼错、缺少必填字段、重复组名、同组重复简介，以及使用旧 TXT 或 INI 格式。
 
@@ -45,26 +47,85 @@
 
 ## 搜索来源与密钥
 
-在管理后台打开目标实例的设置，选择 `auto`。当前发行版显示没有可用免密候选。有合格引擎时，列表从上到下表示尝试顺序。可拖拽或用上下移动按钮调整位置，停用某项会将它移出本实例的搜索顺序。保存并应用后，在聊天页重新连接 MCP，再用 `web_search_status` 查看生效顺序与最近的来源状态。
+在管理后台打开目标实例的设置，选择主后端并保存。也可编辑服务项的 `settings`。以下示例优先使用 DeepSeek，允许故障时依次尝试 Bing 和 Naver。
 
-手工编辑当前发行版的配置时，请省略 `settings.autoEngineOrder`，旧 v4 配置也会读取发行默认顺序。有合格来源的版本可填写有序的引擎 ID 数组，至少包含一个通用引擎，每个 ID 只能出现一次。显式数组只启用所列引擎。维护者添加通过实测的适配器时，在 `vastarmorai_mcp_websearch.engines.ENGINE_CATALOG` 按测评顺序登记稳定 ID、显示名、适用范围和实现。后台目录和发行默认顺序均取自该登记表，已有自定义顺序仍然生效。
+```json
+{
+  "provider": "deepseek",
+  "fallbackToFree": true,
+  "autoEngineOrder": ["bing-web", "naver"],
+  "referencesFile": "./configure/websearch-references.json"
+}
+```
 
-### 排查搜索状态
+- `provider` 选 `auto` 时只使用免费引擎，不读取商业密钥。商业后端可选 `brave`、`tavily`、`exa`、`perplexity` 或 `deepseek`。每个后端使用自己的密钥，不会切换到其他商业服务。
+- `fallbackToFree` 默认为 `true`。商业后端故障时允许向已启用的免费来源转交查询。若只允许所选商业服务处理查询，请设为 `false`，即使在冷却或恢复探测期间也不会访问免费来源。此开关不影响 `auto`。
+- `autoEngineOrder` 同时控制 `auto` 和故障回退的免费搜索顺序。省略时使用发行版默认顺序，本版与上例一致。可在后台启用、停用及调整顺序。数组只启用所列的引擎 ID，不允许重复，至少包含一个通用引擎。若只允许向 Naver 发送免费查询，填 `["naver"]`。Bing 普通网页使用 `bing-web`，未登记 `bing-cn` 和 `bing-intl` 两个地区变体。
 
-用 `web_search_status` 读取 `settings.readiness_reason`。如果配置需要调整，先使用已知完整网址调用 `web_open`，再用它返回的 `page_id` 调用 `web_find`。配置变更后再尝试搜索。
+**使用 `auto` 或触发商业故障回退时，搜索词和域名限制可能发送给 Bing、Naver 或两者。** 即便结果只显示一个来源，同一查询也可能已发送给另一个启用的引擎。商业密钥不会发送给免费来源。请避免在查询中包含敏感信息。
+
+| 引擎 | 查询去向 | 语言与时间偏好 |
+| --- | --- | --- |
+| `bing-web` | `www.bing.com`，允许重定向至 `cn.bing.com` | 指定语言时发送语言偏好，不应用时间范围 |
+| `naver` | `search.naver.com` | 不应用语言或时间偏好 |
+
+在后台填写所选后端的密钥，留空保留原值。密钥文件 `H/config/vastarmorai-secrets.json` 的格式例如 `{"keys":{"brave":"填写你的密钥"}}`。同一数据根目录中的配置共用该文件，请勿提交或打包。更换密钥前请确认页面列出的受影响实例。其他配置中的实例也会在下一次查询时检查密钥，更换后立即允许尝试新密钥，不会命中旧密钥的缓存。已发出的请求继续使用发起时的密钥。
+
+## 商业后端故障与恢复
+
+商业后端没有可用密钥或发生可回退的故障时，同一次请求会检查开关和免费来源。关闭回退或没有适用来源时，直接返回主后端错误。回退不修改管理员保存的 `provider`。每个 MCP 实例独立记录临时故障，只在需要实际搜索时尝试恢复，无后台轮询。
+
+| 情况 | 本次及后续查询 |
+| --- | --- |
+| 缺少密钥或所选密钥格式无效 | 可回退。每次实际查询重新检查密钥。 |
+| 认证失败（401、403）或余额不足（402） | 可回退。首次冷却 60 秒，重复失败逐步延长，最长 300 秒。 |
+| 限流（429）或附带等待要求的 503 | 可回退。优先遵守有效的 `Retry-After`，没有有效等待时间时按临时故障处理。 |
+| 网络故障、超时、408、其他 5xx 或响应结构损坏 | 可回退。首次失败后下一次查询立即重试，连续失败依次等待 5、10、20、40、60 秒，之后每次最多 60 秒。 |
+| 正常空结果或部分结果 | 直接返回主后端结果，不转交。 |
+| 参数错误、本地繁忙、取消、网络安全策略拒绝 | 不转交。请按原错误处理。例如 DeepSeek 查询最长 128 个字符。 |
+| 整份密钥文件损坏、无法安全读取或读取超时 | 不转交。保留原文件，检查文件内容、权限及本地存储状态。 |
+
+冷却结束后，只允许一个实际请求先探测主后端。其他并发请求按开关和候选可用性决定是否回退。主后端成功响应即清除故障状态。例如 DeepSeek 返回 402 后，即使管理员已充值，仍需等冷却结束后由下一次实际查询确认恢复。换用有效新密钥可立即重新尝试。
+
+搜索总预算为 15 秒。可以回退时，主后端阶段包括参数校验和最多 1 秒的密钥读取，合计最多 9 秒，给免费搜索预留 5.9 秒和 0.1 秒收尾时间。无法回退时，商业后端可用 14.9 秒，剩余 0.1 秒用于记录超时和返回结果。
+
+同一会话中，查询条件和密钥版本相同的并发搜索合并执行。主后端及直接 `auto` 搜索的完整非空结果缓存 30 分钟，部分非空结果缓存 30 秒。商业故障后的免费结果、空结果和错误均不缓存。
+
+## 排查搜索状态
+
+向 `web_search_status` 传入 `{}`，可查看本地配置与最近观测，不会主动联网。`settings.provider` 是配置的主后端，`settings.fallback_to_free` 是回退开关，`settings.auto_engine_order` 是启用的免费引擎顺序。先查看 `settings.readiness_reason`。
 
 | 就绪原因 | 含义与处理 |
 | --- | --- |
-| `no_qualified_engine` | 当前发行版的 `auto` 没有合格免密引擎。`settings.provider_ready` 为 `false`，`settings.auto_engine_order` 为空。需要搜索时在后台手动选择并配置商业 API。 |
-| `missing_key` | 所选商业 API 的密钥缺失或格式无效。在后台填入对应服务的有效密钥。 |
-| `ready` | 配置满足发起搜索的条件。联网效果见实际查询与最近观测。 |
+| `no_qualified_engine` | 运行中的服务未加载合格的免费引擎。检查版本和 `settings.auto_engine_order`，本版默认应包含 `bing-web` 和 `naver`。 |
+| `missing_key` | 所选商业密钥缺失或格式无效。可按设置回退，建议补充有效密钥。 |
+| `key_file_error` | 密钥文件读取失败。修复后重新查询，故障期间不会转交免费引擎。 |
+| `ready` | 配置满足发起搜索的条件，联网效果见实际查询与最近观测。 |
 
-`engine_states` 列出各引擎最近观测。`unknown` 表示尚无远端观测。`provider.last_outcome` 记录最近一次实际搜索的 `ok`、`partial` 或错误码，`last_provider` 和 `result_count` 分别给出可确认的来源和返回条数。缓存命中不会更新这次观测。
+`primary.state` 可区分 `unknown`（尚未观测）、`available`（可用）、`unavailable`（最近不可用）、`cooling_down`（冷却中）、`probe_ready`（等待下次查询尝试恢复）和 `probing`（正在探测）。同一对象中的 `last_checked`、`last_error`、`retry_after_seconds` 和 `probing` 分别表示上次检查、最近故障、剩余冷却秒数和是否正在探测。
+
+`engine_states` 列出免费引擎最近观测。`provider.last_outcome` 记录最近一次实际搜索的 `ok`、`partial` 或错误码，`last_provider` 和 `result_count` 分别给出可确认的来源和返回条数。缓存命中不会更新该观测。查看单次 `web_search` 返回的 `provider` 和各条结果的 `sources` 可核对实际来源，`failures` 记录脱敏后的来源故障。
+
+如果配置显示 `ready` 但搜索失败，请查看 `engine_states` 中 `bing-web` 和 `naver` 的 `state`。`destination_blocked` 表示网络安全检查拒绝了目标。例如，系统 DNS 只返回非公网地址时，应用会拒绝连接。请核对部署网络的解析结果和访问策略。程序不会替换用户的 DNS，也不会绕过地址检查。
 
 负载较高时，`queued_search_requests` 是等待同源队列或限速间隔的来源请求数，`active_search_requests` 是正在执行的来源调用数。`search_waiters` 统计正在等待搜索任务的调用者，多人可共用同一任务。`active_upstream` 合计占用容量的搜索和网页读取任务。
 
-每次尝试先去重、过滤站点并检查可用条目。普通查询命中不足时，`auto` 会继续尝试后续来源。限定站点、明确命中型号或只请求一条时，一条有效命中即可交付。若部分来源失败，已有可用条目仍可作为 `partial` 返回。手动选择商业 API 时仅查询该服务。同会话的完整非空结果缓存 30 分钟，部分非空结果缓存 30 秒。空结果和错误不缓存。来源要求等待时，请在冷却结束后重试。
+## 免费来源准入与结果质量
 
-可将 `settings.provider` 改为 `brave`、`tavily`、`exa`、`perplexity` 或 `deepseek`。这五项均需手动选择并提供对应服务的 API 密钥。部署后请用自己的密钥确认连通性和实际结果。密钥保存在用户配置目录中的 `vastarmorai-secrets.json`，例如 `{"keys":{"brave":"填写你的密钥"}}`。源码运行时使用主项目目录下的同名文件。模型的 `LLAMA_API_KEY` 与搜索密钥分开管理，`VASTARMORAI_STATE_DIR` 不改变搜索密钥位置，详见[环境变量手册](../../docs/environment.md)。请将密钥文件保留在本机，避免将其提交或打包。在管理页更换密钥时，页面列出本配置下需要重启的运行实例。当前用户用其他配置启动的实例也会在下一次付费搜索时读取新密钥，已有请求继续使用发起时的密钥。各实例按原有会话缓存规则复用结果，直接编辑文件轮换密钥后，也会按此方式生效。
+每次尝试先去重、过滤站点并检查可用条目。普通查询命中不足时，免费搜索会继续尝试后续来源。限定站点、明确命中型号或只请求一条时，一条有效命中即可交付。若部分来源失败，已有可用条目仍可作为 `partial` 返回。
+
+本版的 Bing 普通网页搜索和 Naver 各自在使用公网 DNS 的隔离环境中通过了两轮测试。每轮包含中文、英文、具体型号和指定域名四项查询。实测只反映当时的环境，第三方服务可能限流、拒绝请求或更改网页结构。免费引擎不保证持续可用，也不保证严格按 `language` 和 `time_range` 过滤，请打开原文核对日期与内容。
+
+维护者可在 Linux 源码根目录分别复核单个引擎和默认组合。以下命令使用临时数据根目录，**会向第三方免费来源真实发送公开测试查询并打开结果页**。
+
+```bash
+.venv/bin/python -I -B scripts/check-websearch-engines.py bing-web
+.venv/bin/python -I -B scripts/check-websearch-engines.py naver
+.venv/bin/python -I -B scripts/check-websearch-engines.py bing-web naver
+```
+
+脚本模拟 DeepSeek 返回 HTTP 402，检查剩余 5.9 秒内能否获得免费搜索结果。两轮之间等待 61 秒，让冷却结束，再模拟主后端恢复，用相同密钥和关键词确认已重新使用 DeepSeek。商业接口全程使用模拟响应。测试结束后清理临时文件，不会自动登记引擎。
+
+发布前还需核对结果相关性、空结果与拒绝页识别、响应时间和组合顺序。仅将通过实测的来源按测评顺序登记到 `vastarmorai_mcp_websearch.engines.ENGINE_CATALOG`。后台候选与默认顺序均来自该登记表。
 
 在聊天页面的 MCP Servers 中可看到联网搜索和资料服务。新工具沿用现有的首次授权和撤销机制。公开搜索与网页读取直接连接互联网，正文支持 HTML 和文本。复用来源及许可保存在发布包 `_internal/vastarmorai_mcp_websearch/licenses/` 下。[主程序使用指南](../../README.md)

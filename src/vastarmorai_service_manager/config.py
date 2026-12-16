@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from jsonschema import Draft202012Validator
+from vastarmorai_mcp_runtime.paths import checked_path, paths
 from vastarmorai_mcp_runtime.endpoints import http_origin, positive_timeout
 
 from .preset import render_preset
@@ -230,10 +231,6 @@ def load_config(path: str | Path, *, validate_files: bool = True, validate_mcp_f
     install_directory = resolve_path(llama["installDirectory"], base)
     executable = install_directory / "bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
     models_root = resolve_path(llama["modelsRoot"], base)
-    log_directory = raw["logging"]["directory"]
-    # Windows resolution can strip a trailing dot or reinterpret a component containing a colon.
-    if os.name == "nt" and os.path.isreserved(log_directory):
-        raise ValueError("Invalid Windows path in logging.directory")
     config = LauncherConfig(
         path=config_path,
         raw=raw,
@@ -241,7 +238,7 @@ def load_config(path: str | Path, *, validate_files: bool = True, validate_mcp_f
         models_root=models_root,
         models_dir=resolve_path(llama["modelsDirectory"], models_root),
         preset=resolve_path(llama["modelsPreset"], base),
-        log_dir=resolve_path(log_directory, base),
+        log_dir=checked_path(paths().state / "logs"),
         origins=_allowed_origins(raw),
     )
     for service in raw["mcpServers"]:

@@ -13,6 +13,21 @@ _CN = '<div id="est_cn" class="est_selected">国内版</div>'
 _CARD = '<li class="b_algo"><h2><a href="https://example.org/guide">请完成安全验证</a></h2></li>'
 
 
+@pytest.mark.parametrize(("mode", "empty", "challenge"), [
+    ("bing-cn", _CN + '<div id="b_no"></div>', '<div id="b_captcha"></div>'),
+    ("bing-intl", '<div id="est_en" class="est_selected"></div><div class="b_noResults"></div>',
+     '<div id="b_captchaContainer"></div>'),
+    ("html", '<div class="result--no-results"></div>', '<form id="challenge-form"></form>'),
+    ("lite", '<div id="no-results"></div>', '<form action="/anomaly.js"></form>'),
+])
+def test_challenge_wins_over_empty_marker_for_each_candidate(mode, empty, challenge):
+    url = _URL if mode.startswith("bing") else f"https://{mode}.duckduckgo.com/{mode}/"
+    assert parse_results(mode, empty.encode(), url) == []
+    with pytest.raises(WebError) as refused:
+        parse_results(mode, (empty + challenge).encode(), url)
+    assert refused.value.code == "rate_limited"
+
+
 @pytest.mark.parametrize(("tag", "prompt"), [
     ("title", "请验证您是真人"),
     ("h1", "请完成安全验证。"),

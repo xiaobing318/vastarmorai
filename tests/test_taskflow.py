@@ -120,3 +120,34 @@ def test_original_task_store_migrates_verified_generation_to_first_observation(t
     assert taskflow.task_summary(db)["longestTaskMs"] == 16
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT inference_started FROM webui_tasks").fetchone() == (115,)
+
+
+def test_task_operations_recheck_database_after_directory_replacement(tmp_path):
+    root, outside = tmp_path / "data", tmp_path / "outside"
+    database = root / "profile" / "analytics.sqlite3"
+    outside.mkdir()
+    origin = "http://127.0.0.1:31810"
+    headers = {"origin": origin}
+    app = Starlette(routes=taskflow.task_routes(database, [origin]))
+    with TestClient(app, base_url=origin, headers=headers) as client:
+        body = new_task(client)
+        root.rename(tmp_path / "original")
+        try:
+            root.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("Windows symlink creation requires privileges")
+        fresh = Starlette(routes=taskflow.task_routes(database, [origin]))
+        with TestClient(fresh, base_url=origin, headers=headers) as other:
+            response = other.post("/vastarmorai/tasks/start", json=body)
+            assert response.status_code == 503 and response.json() == {"error": "telemetry_unavailable"}
+        assert not list(outside.iterdir())
+        target = outside / "profile"
+        target.mkdir()
+        assert finish(client, body, 100).status_code == 503
+        with pytest.raises(sqlite3.OperationalError):
+            taskflow.record_generation(database, body["token"])
+        with pytest.raises(sqlite3.OperationalError):
+            taskflow.task_summary(database)
+        with pytest.raises(RuntimeError):
+            taskflow._expire_tasks(database, taskflow.Writes())
+        assert not list(target.iterdir())

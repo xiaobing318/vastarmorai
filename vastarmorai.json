@@ -41,6 +41,7 @@
       "sessionIdleTimeoutSeconds": 1800,
       "settings": {
         "provider": "auto",
+        "fallbackToFree": true,
         "referencesFile": "./configure/websearch-references.json"
       }
     }
@@ -67,7 +68,6 @@
     "pollIntervalMilliseconds": 250
   },
   "logging": {
-    "directory": "./logs",
     "level": "INFO",
     "maxBytes": 10485760,
     "backupCount": 5,

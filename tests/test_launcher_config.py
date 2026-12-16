@@ -13,7 +13,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
 
-from vastarmorai_service_manager import cli, providers, state
+from vastarmorai_service_manager import cli, installation, providers, state
 from vastarmorai_service_manager.config import gateway_configuration, load_config, validate_configuration_data
 from vastarmorai_service_manager.preset import portable_preset
 
@@ -41,6 +41,7 @@ def test_schema_inventory_includes_build_runtime_and_tool_contracts():
     contracts = "src/vastarmorai-mcp-websearch/src/vastarmorai_mcp_websearch/contracts"
     expected = {
         "scripts/build-config.schema.json",
+        "scripts/update.schema.json",
         "vastarmorai.schema.json",
         "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.schema.json",
         "src/vastarmorai-mcp-websearch/vastarmorai-mcp-websearch.schema.json",
@@ -84,26 +85,51 @@ def test_schema_descriptions_explain_purpose_choices_and_effects(schema_path: Pa
                                for i, child in enumerate(children))
 
 
-def test_source_default_uses_repository_config_and_sibling_resources(tmp_path, monkeypatch):
+def test_auto_engine_descriptions_match_release_catalog_and_order():
+    from vastarmorai_mcp_websearch import engines
+
+    main = json.loads((ROOT / "vastarmorai.schema.json").read_text(encoding="utf-8"))
+    web_path = ROOT / "src/vastarmorai-mcp-websearch/vastarmorai-mcp-websearch.schema.json"
+    web = json.loads(web_path.read_text(encoding="utf-8"))
+    servers = main["properties"]["mcpServers"]["items"]
+    managed = servers["else"]["then"]["properties"]["settings"]["properties"]["autoEngineOrder"]
+    standalone = web["properties"]["websearch"]["properties"]["autoEngineOrder"]
+    assert managed == standalone
+    assert "enum" not in managed["items"]
+    for field in (managed, managed["items"]):
+        choices, effects = field["description"].split("候选值：")[1].split("影响：")
+        assert set(re.findall(r"[a-z][a-z0-9-]*", choices)) == engines.ENGINE_CATALOG.keys()
+        assert " → ".join(engines.DEFAULT_AUTO_ORDER) in effects
+        assert all(host in effects for host in ("www.bing.com", "cn.bing.com", "search.naver.com"))
+        assert "不应用时间范围" in effects and "不应用语言或时间偏好" in effects
+
+
+def test_source_default_copies_template_and_keeps_sibling_model_paths(tmp_path, monkeypatch):
     monkeypatch.delattr(sys, "frozen", raising=False)
     monkeypatch.chdir(tmp_path)
-    names = {entry.name for entry in ROOT.iterdir()}
-    expected = ROOT / "vastarmorai.json"
-    assert expected.name in names
-    assert "vastarmorai.schema.json" in names
+    home = tmp_path / "用户 数据"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+    template = ROOT / "vastarmorai.json"
+    original = template.read_bytes()
+    expected = home / "config" / "vastarmorai.json"
     assert state.default_config_path() == expected
     assert state.canonical_config() == expected.resolve()
-    assert Path(cli.build_parser().parse_args(["--Doctor"]).config) == expected
+    assert cli.build_parser().parse_args(["--Doctor"]).config is None
+    assert not home.exists()
+    assert installation.initialize() == expected
+    assert template.read_bytes() == original
+    assert (expected.parent / "vastarmorai.schema.json").is_file()
     config = load_config(expected, validate_files=False)
-    assert config.raw["llamaServer"]["installDirectory"] == "../llama.cpp-bin"
-    assert config.raw["llamaServer"]["modelsRoot"] == "../ModelsData/TransformerModels"
+    assert json.loads(original)["llamaServer"]["installDirectory"] == "../llama.cpp-bin"
+    assert json.loads(original)["llamaServer"]["modelsRoot"] == "../ModelsData/TransformerModels"
     assert config.executable == (ROOT.parent / "llama.cpp-bin").resolve() / "bin" / SERVER_NAME
     assert config.models_root == (ROOT.parent / "ModelsData/TransformerModels").resolve()
     assert config.raw["llamaServer"]["modelsDirectory"] == "SmartXH"
     assert config.raw["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
     assert config.models_dir == (config.models_root / "SmartXH").resolve()
-    assert config.preset == ROOT / "configure/SmartXH.ini"
-    assert config.log_dir == (ROOT / "logs").resolve()
+    assert config.preset == expected.parent / "configure/SmartXH.ini"
+    assert config.preset.is_file()
+    assert config.log_dir == home / "state/logs"
     assert config.gateway_config()["gateway"]["port"] == 31810
     assert config.raw["admin"] == {"host": "127.0.0.1", "port": 31811}
     assert config.raw["llamaServer"]["preferredPort"] == 31812
@@ -148,8 +174,42 @@ def test_managed_defaults_match_mcp_contracts_from_arbitrary_run_directory(tmp_p
         else:
             web = load_websearch(child)
             assert web.provider == "auto"
+            assert web.fallback_to_free is True
             assert web.references_file == (ROOT / "configure/websearch-references.json").resolve()
             assert web.references_file.is_file()
+
+
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_websearch_fallback_round_trip_and_strict_type(tmp_path, enabled):
+    from vastarmorai_mcp_websearch.config import load_config as load_websearch
+
+    launcher = load_config(ROOT / "vastarmorai.json", validate_files=False)
+    service = next(item for item in launcher.raw["mcpServers"] if item["type"] == "websearch")
+    service["settings"] = {"provider": "deepseek"}
+    if enabled is not None:
+        service["settings"]["fallbackToFree"] = enabled
+    validate_configuration_data(launcher.raw)
+    child = launcher.mcp_config(service)
+    assert child["websearch"] == service["settings"]
+    path = tmp_path / "websearch.json"
+    path.write_text(json.dumps(child), encoding="utf-8")
+    assert load_websearch(path).fallback_to_free is (enabled is not False)
+
+    service["settings"]["fallbackToFree"] = child["websearch"]["fallbackToFree"] = str(enabled).lower()
+    with pytest.raises(ValueError, match="fallbackToFree"):
+        validate_configuration_data(launcher.raw)
+    path.write_text(json.dumps(child), encoding="utf-8")
+    with pytest.raises(ValueError, match="fallbackToFree"):
+        load_websearch(path)
+
+
+def test_custom_logging_directory_is_rejected(tmp_path):
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    assert "directory" not in raw["logging"]
+    raw["logging"]["directory"] = str(tmp_path / "external")
+    with pytest.raises(ValueError, match="logging"):
+        validate_configuration_data(raw)
+    assert not (tmp_path / "external").exists()
 
 
 def test_v4_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path) -> None:
@@ -246,16 +306,19 @@ def test_frozen_default_uses_per_user_configuration(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     executable = "vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"
     monkeypatch.setattr(sys, "executable", str(tmp_path / executable))
+    monkeypatch.delenv("VASTARMORAI_HOME", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user"))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "unused"))
     directory = tmp_path / "user" / "vastarmorai"
-    expected = (directory / "config" if os.name == "nt" else directory) / "vastarmorai.json"
+    expected = directory / "config" / "vastarmorai.json"
     assert state.default_config_path() == expected
     assert state.canonical_config() == expected.resolve()
-    assert Path(cli.build_parser().parse_args(["--Status"]).config) == expected
-    explicit = tmp_path / "custom.json"
-    assert state.canonical_config(explicit) == explicit.resolve()
-    assert Path(cli.build_parser().parse_args(["--Stop", "--RuntimeConfig", str(explicit)]).config) == explicit
+    assert cli.build_parser().parse_args(["--Status"]).config is None
+    assert Path(cli.build_parser().parse_args(["--Stop", "--RuntimeConfig", str(expected)]).config) == expected
+    with pytest.raises(ValueError):
+        state.require_managed_config(tmp_path / "custom.json")
+    assert not directory.exists()
 
 
 def configuration(tmp_path: Path) -> Path:
@@ -341,7 +404,8 @@ def test_resource_timeouts_reject_invalid_values(group, field, value):
     ("startup", "gatewayReadyTimeoutSeconds", 2_147_484),
 ], ids=["upstream", "mcp-budget", "gateway-socket"])
 def test_restart_rejects_timeout_overflow_before_stop(tmp_path, monkeypatch, group, field, value):
-    path = configuration(tmp_path)
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "home"))
+    path = installation.initialize()
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw[group][field] = value
     path.write_text(json.dumps(raw), encoding="utf-8")
@@ -568,7 +632,13 @@ def test_registered_type_controls_validation_child_settings_tools_and_dispatch(t
     assert ("validate", {"value": 7}) in calls
     assert config.mcp_config(config.raw["mcpServers"][0])["sample"] == {"value": 7}
     assert config.gateway_config()["managedMcpServers"][0]["tools"] == ["sample_info"]
-    run_dir = tmp_path / "run"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
+    config_path = state.default_config_path()
+    root = state.state_dir(config_path)
+    run_id = "b" * 32
+    state.write_state(root, {"runId": run_id, "configPath": str(config_path)})
+    run_dir = root / run_id
+    run_dir.mkdir()
     assert cli._private_role([
         "_mcp", "--service-id", service["id"], "--type", "sample", "--run-directory", str(run_dir),
     ]) == 0

@@ -18,7 +18,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .admin_auth import API_PATH, AdminError
-from .session_archive import TITLE_PREVIEW_LENGTH, readonly_archive_uri
+from .session_archive import TITLE_PREVIEW_LENGTH, existing_archive_path, readonly_archive_uri
 from .session_live_hub import MAX_LIVE_SESSIONS
 
 PAGE_SIZE = 20
@@ -591,12 +591,13 @@ def _download(path: Path, session_id: str, token: str, *, export: bool = False, 
     from .session_archive import is_current_archive
 
     keys = _unpack(token)
-    if not path.is_file():
-        raise AdminError(404, "attachment_not_found")
     try:
-        db = sqlite3.connect(readonly_archive_uri(path), uri=True, timeout=5,
+        archive = existing_archive_path(path)
+        if archive is None:
+            raise AdminError(404, "attachment_not_found")
+        db = sqlite3.connect(readonly_archive_uri(archive), uri=True, timeout=5,
                              isolation_level=None, check_same_thread=False)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         raise AdminError(503, "archive_unavailable") from None
     try:
         db.execute("BEGIN")

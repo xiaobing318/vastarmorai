@@ -13,9 +13,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
-from vastarmorai_mcp_runtime.paths import UserPaths, paths
+from vastarmorai_mcp_runtime.paths import UserPaths, checked_path, home_lease, paths
 
 from . import __version__, state
+from .state import require_managed_config
 from .config import read_json, resolve_path, validate_configuration_data
 
 LAYOUT_VERSION = 1
@@ -78,7 +79,10 @@ def default_root() -> Path:
 def templates(user: UserPaths) -> dict[str, bytes | Path]:
     root = default_root()
     config = validate_configuration_data(read_json(root / "vastarmorai.json"))
-    config["logging"]["directory"] = str(user.state / "logs")
+    if not getattr(sys, "frozen", False):
+        llama = config["llamaServer"]
+        for field in ("installDirectory", "modelsRoot"):
+            llama[field] = str(resolve_path(llama[field], root))
     for service in config["mcpServers"]:
         if service["type"] == "materials":
             settings = service["settings"]
@@ -132,6 +136,7 @@ class Layout:
     """Serialize initialization, resource refresh and legacy import with settings edits."""
 
     def __init__(self, user: UserPaths):
+        state.check_home(user)
         self.user = user
         self.managed = {key: str(getattr(user, key)) for key in ("config", "data", "state", "cache")}
         self.roots = {key: state.io_directory(Path(value)) for key, value in self.managed.items()}
@@ -151,11 +156,7 @@ class Layout:
         self.roots["profile"], self.runtime = self.locations(self.config)
 
     def locations(self, path: Path) -> tuple[Path, Path]:
-        override = os.environ.get("VASTARMORAI_STATE_DIR")
-        return (
-            state.state_dir(path, base=Path(override) if override else self.user.data),
-            state.state_dir(path, base=Path(override) if override else self.user.state),
-        )
+        return state.data_dir(path, base=self.user.data), state.state_dir(path, base=self.user.state)
 
     def relative(self, path: Path) -> str | None:
         for area in self.managed:
@@ -184,15 +185,21 @@ class Layout:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
+        with home_lease(self.user.home), self._settings_lock():
+            yield
+
+    @contextmanager
+    def _settings_lock(self) -> Iterator[None]:
         for area in self.managed:
             check_link(self.roots[area])
         for value in self.managed.values():
             Path(value).mkdir(parents=True, exist_ok=True, mode=0o700)
+        checked_path(self.pending_settings)
         self.note_lock(self.pending_settings.parent)
         with state.LauncherLock(self.pending_settings.parent):
             check_link(self.user.config / "vastarmorai-secrets.json")
-            check_link(self.journal)
-            check_link(self.marker)
+            checked_path(self.journal)
+            checked_path(self.marker)
             self.recover()
             self.select()
             document = state.read_json(self.marker)
@@ -413,11 +420,8 @@ class Layout:
                     or not all(isinstance(p, str) and Path(p).is_absolute() for p in record.get("protectedPaths", []))
                     or not all(isinstance(record["preexisting"].get(name), list) for name in ("data", "runtime", "logs"))):
                 raise ValueError("用户配置登记记录损坏")
-        raw = read_json(config)
-        logging = raw.get("logging")
-        if not isinstance(logging, dict) or not isinstance(logging.get("directory"), str):
-            raise ValueError("无效的日志目录")
-        logs = resolve_path(logging["directory"], config.parent)
+        raw = read_json(require_managed_config(config, self.user))
+        logs = checked_path(self.user.state / "logs")
         data, runtime = self.locations(config)
         locations = {"data": data, "runtime": runtime, "logs": state.io_directory(logs)}
         entry = {"config": str(config), **{name: str(directory) for name, directory in locations.items()}}
@@ -448,13 +452,14 @@ def _prepare(layout: Layout, config: Path, *, default: bool) -> None:
     from .migration import validate_data, validate_keys
 
     with layout.locked():
+        require_managed_config(config, layout.user)
         seeded = CONFIG in layout.previous.get("templates", {})
         if default and seeded:
             if read_json(layout.target(CONFIG)).get("configurationVersion") != DATA_FORMATS["configurationVersion"]:
                 raise ValueError("Unsupported configurationVersion (expected 4)")
         elif not default:
             validate_configuration_data(read_json(config))
-        validate_keys(layout.target(KEYS))
+        validate_keys(layout.target(KEYS), strict=False)
         refresh = layout.previous.get("applicationVersion") != __version__
         validate_data(layout.locations(config)[0], full=refresh)
         if refresh or (default and not seeded):
@@ -472,7 +477,7 @@ def initialize() -> Path:
 def prepare_config(config_path: Path) -> None:
     """Validate only the selected account and its shared resources before launch."""
     layout = Layout(paths())
-    config = state.canonical_config(config_path)
+    config = require_managed_config(config_path, layout.user)
     if config == state.canonical_config(layout.config):
         initialize()
     else:

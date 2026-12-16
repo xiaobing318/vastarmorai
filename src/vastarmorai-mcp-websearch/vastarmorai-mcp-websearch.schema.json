@@ -87,7 +87,7 @@
       }
     },
     "websearch": {
-      "description": "作用：设置 web_search 的搜索来源、免密引擎顺序和工具说明中的推荐网址。候选值：空对象，或含 provider、autoEngineOrder、referencesFile 中任意字段的对象。影响：空对象使用发行版默认的免密搜索顺序和基础工具说明，三个字段分别控制来源、尝试次序和参考网址。",
+      "description": "作用：配置联网搜索来源、故障回退和可选参考网址。候选值：空对象 {}，或含 provider、fallbackToFree、autoEngineOrder、referencesFile 中任意字段的对象。影响：空对象使用发行版默认免密搜索顺序且不附加参考网址，四个字段分别控制主后端、故障时是否转交免费来源、免密引擎顺序和工具说明中的参考网址。",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -102,17 +102,22 @@
             "deepseek"
           ],
           "default": "auto",
-          "description": "作用：选择 web_search 使用的搜索来源。候选值：auto（省略时使用）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 按 autoEngineOrder 或发行版默认顺序尝试适用的免密引擎。当前发行版的免密引擎目录为空，auto 搜索返回 provider_unavailable。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。这五项只访问所选服务，从安装版用户配置目录或源码项目根目录的 vastarmorai-secrets.json 读取同名密钥，缺少有效密钥时返回 provider_not_configured，供应商返回 HTTP 401 或 403 时返回 provider_unavailable。"
+          "description": "作用：选择 web_search 的主搜索后端。候选值：auto（默认）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 仅按顺序尝试适用的免密引擎，不读取商业密钥。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。商业后端从用户数据根目录下的 config/vastarmorai-secrets.json 读取同名密钥，故障时按 fallbackToFree 设置处理。"
+        },
+        "fallbackToFree": {
+          "type": "boolean",
+          "default": true,
+          "description": "作用：控制商业搜索后端不可用时是否自动使用免费来源。候选值：true 或 false，默认 true。影响：true 允许在缺少有效密钥、认证失败、余额不足、限流、网络或服务故障时将查询转交给已启用的第三方免费来源，原后端恢复后自动重新使用。false 仅访问所选商业后端。正常空结果、参数错误或密钥文件损坏均不转交。选择 auto 时此字段无效。"
         },
         "autoEngineOrder": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "description": "作用：设置本实例在 auto 模式启用的免密引擎及尝试顺序。候选值：当前发行版的免密引擎目录为空，请省略。目录含合格通用引擎时，可按优先级填写不重复的目录 ID，至少包含一个通用引擎。影响：省略时使用发行默认顺序。显式数组按顺序尝试所列适用引擎，升级新增引擎时保留该顺序，切换到商业 API 时保留此设置。",
+          "description": "作用：设置 auto 模式和商业搜索故障回退时启用的免密引擎及尝试顺序。候选值：省略或填写非空数组，本版可选 bing-web、naver，不得重复，至少包含一个通用引擎。影响：省略时使用本版默认顺序 bing-web → naver。填写后仅启用所列引擎并按顺序尝试。启用两者时，若首选不可用或有效结果不足，搜索词和域名限制还可能发送给第二个引擎。bing-web 将查询发往 Bing 普通网页搜索（www.bing.com，可重定向至 cn.bing.com），指定语言时发送语言偏好，不应用时间范围。naver 将查询发往 Naver（search.naver.com），不应用语言或时间偏好。",
           "items": {
             "type": "string",
             "minLength": 1,
-            "description": "作用：指定一个参与搜索的免密引擎。候选值：管理后台当前引擎目录中的一个稳定 ID。影响：数组位置决定其优先级，专业引擎只处理适用的限定查询。"
+            "description": "作用：指定一个参与搜索的免密引擎。候选值：bing-web 或 naver。影响：本版默认顺序为 bing-web → naver，显式指定时按数组位置决定优先级。bing-web 将查询发往 Bing 普通网页搜索（www.bing.com，可重定向至 cn.bing.com），指定语言时发送语言偏好，不应用时间范围。naver 将查询发往 Naver（search.naver.com），不应用语言或时间偏好。"
           }
         },
         "referencesFile": {

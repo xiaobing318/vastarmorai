@@ -5,10 +5,12 @@ import hashlib
 import hmac
 import json
 import secrets
-import sys
+from contextlib import contextmanager
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from vastarmorai_mcp_runtime.paths import checked_path, home_lease
 from vastarmorai_mcp_websearch.config import installation_key_file, valid_provider_key
 from vastarmorai_mcp_websearch.references import load_reference_template
 
@@ -39,18 +41,22 @@ def _revision(config: dict, secrets_file: dict) -> str:
 
 
 class AdminSettings:
-    def __init__(self, config_path: Path, *, install_root: Path | None = None):
-        self.path = state.canonical_config(config_path)
-        keys_path = installation_key_file() if install_root is None else Path(install_root) / "vastarmorai-secrets.json"
-        self.secrets_path = keys_path.resolve()
-        # All writers to this key file share a lock and recovery journal even when their
-        # supervisors store per-configuration runtime records in different locations.
-        installed = install_root is None and getattr(sys, "frozen", False)
-        if installed:
-            self.lock_dir = state.io_directory(self.secrets_path.parent / ".settings")
-        else:
-            self.lock_dir = state.state_dir(self.secrets_path, base=self.secrets_path.parent / ".runtime") / "settings"
-        self.pending = self.lock_dir / "pending.json"
+    def __init__(self, config_path: Path):
+        self.path = state.require_managed_config(config_path)
+        self.secrets_path = installation_key_file()
+        self.lock_dir = state.io_directory(self.secrets_path.parent / ".settings")
+        self.pending = checked_path(self.lock_dir / "pending.json")
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        # Use the same lock order for every profile and for installation refresh.
+        state.require_managed_config(self.path)
+        with home_lease(), state.LauncherLock(checked_path(self.lock_dir)):
+            state.require_managed_config(self.path)
+            checked_path(self.secrets_path)
+            checked_path(self.pending)
+            self._recover()
+            yield
 
     def _secrets(self) -> dict:
         try:
@@ -69,10 +75,13 @@ class AdminSettings:
         pending = state.read_json(self.pending)
         if pending is None:
             return
-        if _digest(self._secrets()) == pending["keysDigest"]:
-            destination = Path(pending["configPath"])
+        if not isinstance(pending.get("configPath"), str) or not isinstance(pending.get("after"), dict):
+            raise ValueError("设置恢复记录损坏")
+        destination = state.require_managed_config(Path(pending["configPath"]))
+        if _digest(self._secrets()) == pending.get("keysDigest"):
             current = _digest(read_json(destination))
             if current == pending["before"]:
+                validate_configuration_data(pending["after"])
                 state.write_json(destination, pending["after"])
             elif current != _digest(pending["after"]):
                 # Never overwrite an operator's intervening edit.
@@ -83,13 +92,12 @@ class AdminSettings:
     def recover_pending(self) -> None:
         """Complete an interrupted edit before the supervisor reads its launch config."""
         if self.pending.is_file():
-            with state.LauncherLock(self.lock_dir):
-                self._recover()
+            with self._locked():
+                pass
 
     def launch_snapshot(self) -> tuple[dict, str]:
         """Allow the desktop to repair path values before a strict launcher preflight."""
-        with state.LauncherLock(self.lock_dir):
-            self._recover()
+        with self._locked():
             document = read_json(self.path)
             return document, _revision(document, self._secrets())
 
@@ -97,8 +105,7 @@ class AdminSettings:
         allowed = {"installDirectory", "modelsRoot", "modelsDirectory", "modelsPreset"}
         if not changes.keys() <= allowed or not all(isinstance(value, str) for value in changes.values()):
             raise ValueError("Invalid llamaServer path settings")
-        with state.LauncherLock(self.lock_dir):
-            self._recover()
+        with self._locked():
             document = read_json(self.path)
             if _revision(document, self._secrets()) != revision:
                 raise RevisionConflict("Settings changed. Refresh before saving.")
@@ -109,8 +116,7 @@ class AdminSettings:
             state.write_json(self.path, document)
 
     def snapshot(self) -> dict[str, Any]:
-        with state.LauncherLock(self.lock_dir):
-            self._recover()
+        with self._locked():
             document = read_json(self.path)
             config = validate_configuration_data(document)
             keys = self._secrets()
@@ -135,8 +141,7 @@ class AdminSettings:
     def set_enabled(self, service_id: str, enabled: bool, *, expected_type: str | None = None) -> None:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
-        with state.LauncherLock(self.lock_dir):
-            self._recover()
+        with self._locked():
             config = validate_configuration_data(read_json(self.path))
             service = self._find(config, service_id)
             if expected_type is not None and service["type"] != expected_type:
@@ -150,8 +155,7 @@ class AdminSettings:
 
     def apply(self, service_id: str, revision: str, settings: dict, key: str = "",
               *, expected_type: str | None = None) -> list[str]:
-        with state.LauncherLock(self.lock_dir):
-            self._recover()
+        with self._locked():
             document = read_json(self.path)
             old_keys = self._secrets()
             if _revision(document, old_keys) != revision:

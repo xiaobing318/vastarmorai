@@ -407,6 +407,16 @@ def test_create_refuses_existing_unowned_or_linked_directory(tmp_path: Path) -> 
             create_role_logger(tmp_path, run_id, "gateway", {})
 
 
+def test_logger_rejects_existing_hardlink_without_writing(tmp_path):
+    close_logger(create_role_logger(tmp_path, "marked", "supervisor", {}))
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private")
+    (tmp_path / "marked/gateway.log").hardlink_to(outside)
+    with pytest.raises((ValueError, OSError)):
+        create_role_logger(tmp_path, "marked", "gateway", {})
+    assert outside.read_text() == "private"
+
+
 def test_log_path_error_is_explicit(tmp_path: Path) -> None:
     blocked = tmp_path / "not-a-directory"
     blocked.write_text("occupied", encoding="utf-8")
@@ -431,9 +441,9 @@ def test_handler_failure_reports_original_write_error_without_replaying_record(t
 
 
 def _make_supervisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Supervisor:
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
     raw = json.loads((Path(__file__).resolve().parents[1] / "vastarmorai.json").read_text(encoding="utf-8"))
-    config = SimpleNamespace(path=tmp_path / "vastarmorai.json", log_dir=tmp_path / "logs", raw=raw)
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=state.paths().state / "logs", raw=raw)
     return Supervisor(config)
 
 
@@ -506,5 +516,27 @@ def test_cli_preserves_original_error_message(
         raise ValueError("invalid token=synthetic-cli-value")
 
     monkeypatch.setattr(cli, "doctor", fail_doctor)
-    assert cli.main(["--Doctor", "--RuntimeConfig", str(tmp_path / "vastarmorai.json")]) == 1
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    assert cli.main(["--Doctor", "--RuntimeConfig", str(state.default_config_path())]) == 1
     assert "vastarmorai: invalid token=synthetic-cli-value" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Requires POSIX directory replacement with open logs")
+def test_rollover_rechecks_directory_before_renaming_logs(tmp_path):
+    logger = create_role_logger(tmp_path, "run", "gateway", {"maxBytes": 1, "backupCount": 1})
+    try:
+        logger.info("original")
+        directory = tmp_path / "run"
+        directory.rename(tmp_path / "saved")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        directory.symlink_to(outside, target_is_directory=True)
+        for name in ("gateway.log", "gateway.log.1"):
+            (outside / name).write_text(name)
+        logger.info("roll over")
+        assert logger.handlers[0].write_failed
+        assert {p.name: p.read_text() for p in outside.iterdir()} == {
+            "gateway.log": "gateway.log", "gateway.log.1": "gateway.log.1",
+        }
+    finally:
+        close_logger(logger)

@@ -26,6 +26,8 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .state import checked_database
+
 
 CHUNK = 256 * 1024
 SCHEMA_VERSION = 3
@@ -200,9 +202,31 @@ def _ensure_schema(db):
             time.sleep(0.02)
 
 
+def _checked_archive_path(path: Path) -> Path:
+    """Report a rejected archive or SQLite sidecar like a failed database open."""
+    try:
+        return checked_database(path)
+    except ValueError as exc:
+        raise sqlite3.OperationalError(str(exc)) from exc
+
+
+def existing_archive_path(path: Path) -> Path | None:
+    """Distinguish an absent archive from a rejected path before probing for a file."""
+    path = _checked_archive_path(path)
+    return path if path.is_file() else None
+
+
 @contextmanager
 def open_db(path: Path) -> Iterator[sqlite3.Connection]:
+    path = _checked_archive_path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _connect_archive(path) as db:
+        yield db
+
+
+@contextmanager
+def _connect_archive(path: Path) -> Iterator[sqlite3.Connection]:
+    """Open a path already validated by open_db or existing_archive_path."""
     with closing(sqlite3.connect(path, timeout=3, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         # Closing the last writable connection also checkpoints a pre-existing WAL.
@@ -339,9 +363,10 @@ def readonly_archive_uri(path: Path) -> str:
 
 def lookup_live_archive(path: Path, source: str, conv: str, epoch: int) -> str | None:
     """Resolve a native removal after a page reload without creating a new archive or lease."""
-    if not path.is_file():
+    archive = existing_archive_path(path)
+    if archive is None:
         return None
-    with closing(sqlite3.connect(readonly_archive_uri(path), uri=True)) as db:
+    with closing(sqlite3.connect(readonly_archive_uri(archive), uri=True)) as db:
         db.row_factory = sqlite3.Row
         state = _archive_format(db)
         if state == "empty":
@@ -378,9 +403,10 @@ def touch_live_archive(path: Path, source: str, conv: str, epoch: int, archive_i
 
 def live_archive_states(path: Path, ids: list[str]) -> dict[str, tuple[int, int]]:
     """Recheck the archive identities at delivery time, including unpublished live IDs."""
-    if not ids or not path.is_file():
+    archive = existing_archive_path(path) if ids else None
+    if archive is None:
         return {}
-    with open_db(path) as db:
+    with _connect_archive(archive) as db:
         rows = db.execute("""
             SELECT id,epoch,revision FROM archives WHERE id IN (SELECT value FROM json_each(?))
             AND deleted=0 AND (revision>0 OR received>0)
@@ -390,9 +416,10 @@ def live_archive_states(path: Path, ids: list[str]) -> dict[str, tuple[int, int]
 
 def published_message_hashes(path: Path, archive_id: str, epoch: int, message_ids: list[str]) -> dict[str, str]:
     """Read the digest of the currently published wire message, without opening its payload."""
-    if not message_ids or not path.is_file():
+    archive = existing_archive_path(path) if message_ids else None
+    if archive is None:
         return {}
-    with open_db(path) as db:
+    with _connect_archive(archive) as db:
         rows = db.execute("""
             SELECT m.id,p.sha256 FROM archives a JOIN archive_message_rows m ON m.archive_id=a.id
             JOIN archive_payloads p ON p.id=m.payload_id
@@ -411,9 +438,10 @@ def _expire_live(db, now):
 
 def expire_live_reservations(path: Path) -> int:
     """Collect only unclaimed first-generation reservations without an in-progress upload."""
-    if not path.is_file():
+    archive = existing_archive_path(path)
+    if archive is None:
         return 0
-    with open_db(path) as db:
+    with _connect_archive(archive) as db:
         with _write(db):
             return _expire_live(db, _now())
 

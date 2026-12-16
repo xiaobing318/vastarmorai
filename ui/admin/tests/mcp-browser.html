@@ -32,7 +32,7 @@
         if (url === '/vastarmorai/admin/api/services/auto-instance/settings' && options?.method === 'PUT') {
           const body = JSON.parse(options.body);
           expect(body.revision === String(revision), 'Stale save');
-          expect(!('key' in body), 'Blank installation key should be preserved');
+          expect(!('key' in body), 'Blank key should preserve the shared key');
           saves.push(body.settings);
           items[0] = { ...items[0], settings: body.settings, effectiveSettings: structuredClone(body.settings) };
           revision++;
@@ -142,6 +142,27 @@
         expect(saves.length === 2 && !('autoEngineOrder' in saves[1]) && defaults().checked,
           'Restoring defaults did not remove the explicit order');
 
+        const selectProvider = name => Array.from(document.querySelectorAll('input[name=provider]'))
+          .find(radio => radio.parentElement.textContent.trim() === name).click();
+        const fallback = () => document.querySelector('input[name=fallbackToFree]');
+        expect(!fallback(), 'Auto should not expose a commercial fallback setting');
+        selectProvider('DeepSeek'); await settle();
+        expect(fallback().checked && defaults().checked, 'Paid searches should allow fallback by default');
+        control('Move Fixture B up').click(); await settle();
+        fallback().click(); await settle();
+        expect(!editor(), 'Disabled fallback should hide the order editor');
+        selectProvider('auto'); await settle();
+        expect(!fallback() && labels() === 'Enable Fixture B,Enable Fixture A', 'Auto lost its order');
+        selectProvider('DeepSeek'); await settle();
+        expect(!fallback().checked && !editor(), 'Changing backend reset fallback');
+        save().click(); await settle(); await settle();
+        expect(saves.at(-1).fallbackToFree === false && saves.at(-1).autoEngineOrder.join(',') === 'b,a'
+          && !fallback().checked && save().disabled, 'Disabling fallback lost the saved order or setting');
+        fallback().click(); await settle();
+        expect(labels() === 'Enable Fixture B,Enable Fixture A', 'Paid fallback lost the saved order');
+        save().click(); await settle(); await settle();
+        expect(saves.at(-1).fallbackToFree === true && save().disabled, 'Could not re-enable fallback');
+
         autoEngineCatalog.length = 0;
         defaultAutoEngineOrder.length = 0;
         pick('sibling'); await settle();
@@ -151,15 +172,16 @@
         expect(editor().textContent.includes('No general-purpose engine passed') &&
           defaults().checked && defaults().disabled && enabled().length === 0 && save().disabled,
           'Legacy configuration with an empty catalog should be clean and usable');
-        const selectProvider = name => Array.from(document.querySelectorAll('input[name=provider]'))
-          .find(radio => radio.parentElement.textContent.trim() === name).click();
         selectProvider('Brave'); await settle();
-        expect(!editor() && key() && key().placeholder.includes('Leave blank'), 'Paid key settings missing');
+        expect(fallback().checked && defaults().disabled && key() && key().placeholder.includes('Leave blank'),
+          'Paid key or fallback settings missing');
         save().click(); await settle(); await settle();
-        expect(saves.length === 3 && saves[2].provider === 'brave' && !('autoEngineOrder' in saves[2]) && save().disabled,
+        expect(saves.at(-1).provider === 'brave' && !('autoEngineOrder' in saves.at(-1)) && save().disabled,
           'Empty catalog prevented saving a paid provider');
+        fallback().click(); await settle(); fallback().click(); await settle();
+        expect(save().disabled, 'Restoring the implicit default should keep the form clean');
         selectProvider('auto'); await settle(); save().click(); await settle(); await settle();
-        expect(saves.length === 4 && saves[3].provider === 'auto' && !('autoEngineOrder' in saves[3]) &&
+        expect(saves.at(-1).provider === 'auto' && !('autoEngineOrder' in saves.at(-1)) &&
           defaults().checked && save().disabled, 'Could not restore auto with no qualified engines');
         result.textContent = 'passed';
       } catch (error) {

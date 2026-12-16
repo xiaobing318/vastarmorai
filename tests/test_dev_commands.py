@@ -58,10 +58,10 @@ def test_root_zero_arguments_means_help_without_python(cold: Path) -> None:
 
 
 def test_native_service_arguments_and_callers_directory(tmp_path: Path) -> None:
-    relative = "中文 配置/instance.json"
+    relative = "中文 配置/config/vastarmorai.json"
     command_line = command(ROOT, "--Json", "--RuntimeConfig", relative, "--Status")
     result = subprocess.run(command_line, cwd=tmp_path, capture_output=True, timeout=30,
-                            env={**os.environ, "VASTARMORAI_STATE_DIR": "本地 state"})
+                            env={**os.environ, "VASTARMORAI_HOME": str(tmp_path / "中文 配置")})
     assert result.returncode == 0, result
     assert Path(json.loads(result.stdout)["configPath"]) == (tmp_path / relative).resolve()
     assert not list(tmp_path.iterdir())

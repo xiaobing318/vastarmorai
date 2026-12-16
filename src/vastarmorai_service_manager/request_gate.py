@@ -10,6 +10,7 @@ from pathlib import Path
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from vastarmorai_mcp_runtime.paths import checked_path
 
 from . import lifecycle_gate, state
 
@@ -81,11 +82,17 @@ class Preparation:
         self.ready = False
         self.replied = False
 
+    def check_paths(self) -> None:
+        """Distinguish a redirected control file from a transient read or write failure."""
+        checked_path(self.directory.parent / "maintenance-request.json")
+        checked_path(self.response)
+
     def poll(self, verify: Callable[[dict], bool] | None = None) -> None:
         path = self.directory.parent / "maintenance-request.json"
         try:
             request = state.read_json(path)
         except (OSError, ValueError):
+            self.check_paths()
             request = None
         if not request and not self.request and not self.writes.failed:
             return
@@ -121,8 +128,8 @@ class Preparation:
                 self.approved = request
             self.replied = True
         except (OSError, ValueError):
-            # A missing acknowledgement aborts the helper, never the service itself.
-            return
+            # Leave transient acknowledgement failures to the helper's timeout.
+            self.check_paths()
 
 
 class WriteGate:

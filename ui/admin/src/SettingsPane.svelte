@@ -37,6 +37,7 @@
   let awaitingSnapshot = $state.raw<ServiceList | null>(null);
   let stale = $derived(revision !== list.revision);
   let provider = $derived(String(draft.provider ?? 'auto'));
+  let fallbackToFree = $derived(draft.fallbackToFree ?? true);
   let shared = $derived(
     list.services.filter(
       (s) =>
@@ -168,17 +169,9 @@
               oninput={(e) => (draft.referencesFile = e.currentTarget.value)}
             /></label
           >
-          {#if provider === 'auto'}
-            <AutoEngineOrder catalog={list.autoEngineCatalog} defaults={list.defaultAutoEngineOrder}
-              value={draft.autoEngineOrder} {t} onchange={(order) => {
-                if (order === undefined) delete draft.autoEngineOrder;
-                else draft.autoEngineOrder = order;
-                saved = false;
-                error = '';
-              }} />
-          {:else}
+          {#if provider !== 'auto'}
             <div class="key-heading">
-              <strong>{t('安装级密钥', 'Installation key')}</strong><span
+              <strong>{t('共享 API 密钥', 'Shared API key')}</strong><span
                 class="status"
                 class:running={list.configuredKeys[provider]}
                 ><span></span>{list.configuredKeys[provider]
@@ -203,16 +196,41 @@
             >
             <p class="quiet">
               {t(
-                '同一安装中使用此后端的实例共用密钥。其他配置下的实例将在下次向搜索后端发起新请求时读取新密钥。',
-                'Instances in this installation share this key. Instances under other configurations read the new key on their next request to the search backend.',
+                '同一用户数据目录下使用此后端的实例共用密钥。更换后，下次搜索将读取新密钥。',
+                'Instances using this backend in the same data directory share this key. They read the new key on their next search.',
               )}
             </p>
-            {#if !list.configuredKeys[provider] && !key}<p class="quiet">
-                {t(
-                  '此后端需要有效密钥才能执行远端搜索。',
-                  'This backend requires a valid key to perform remote searches.',
+            <div>
+              <label class="fallback">
+                <input type="checkbox" name="fallbackToFree" checked={fallbackToFree}
+                  aria-describedby="fallback-note"
+                  onchange={(event) => {
+                    if (event.currentTarget.checked && base.fallbackToFree === undefined)
+                      delete draft.fallbackToFree;
+                    else draft.fallbackToFree = event.currentTarget.checked;
+                  }} />
+                {t('商业搜索不可用时自动使用免费来源', 'Use free search engines if this backend is unavailable')}
+              </label>
+              <p id="fallback-note" class="quiet">{fallbackToFree
+                ? t(
+                  '缺少有效密钥或后端故障时，搜索词可能发送给下方启用的第三方免费来源。后端恢复后会自动切回。',
+                  'If the key is missing or invalid, or the backend fails, queries may be sent to the third-party free engines enabled below. Search switches back automatically when the backend recovers.',
+                )
+                : t(
+                  '搜索仅使用所选商业后端。缺少有效密钥或后端故障时，搜索会返回错误。',
+                  'Search uses only the selected backend and returns an error if a valid key is missing or the backend fails.',
                 )}
-              </p>{/if}
+              </p>
+            </div>
+          {/if}
+          {#if provider === 'auto' || fallbackToFree}
+            <AutoEngineOrder catalog={list.autoEngineCatalog} defaults={list.defaultAutoEngineOrder}
+              value={draft.autoEngineOrder} {t} onchange={(order) => {
+                if (order === undefined) delete draft.autoEngineOrder;
+                else draft.autoEngineOrder = order;
+                saved = false;
+                error = '';
+              }} />
           {/if}
         </div>
       </section>
@@ -228,7 +246,7 @@
             <summary>{t('查看实际运行配置', 'Show effective configuration')}</summary>
             <dl class="effective">
               {#each Object.entries(service.effectiveSettings) as [k, v]}<dt>{k}</dt>
-                <dd>{Array.isArray(v) ? v.join(' → ') : v}</dd>{/each}
+                <dd>{Array.isArray(v) ? v.join(' → ') : String(v)}</dd>{/each}
             </dl>
           </details>{/if}
       </div>
@@ -257,3 +275,8 @@
     </div>
   </fieldset>
 </form>
+
+<style>
+  .fallback { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-size: 15px; font-weight: 650; }
+  .fallback input { accent-color: var(--green); }
+</style>

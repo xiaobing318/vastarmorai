@@ -5,5 +5,5 @@
   "additionalProperties": false,
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "web_search_status",
-  "description": "作用：查看搜索配置、最近上游观测和当前负载。候选值：空对象 {}。影响：在本地读取就绪原因、免密引擎顺序、实际搜索记录及排队数量，调用不会发起新的联网探测。"
+  "description": "作用：查看搜索配置、主后端恢复状态和当前负载。候选值：空对象 {}。影响：在本地读取就绪原因、回退开关、免密引擎顺序、主后端最近故障与冷却时间、实际搜索来源及排队数量，不发起联网探测。"
 }

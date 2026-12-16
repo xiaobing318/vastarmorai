@@ -3,6 +3,7 @@ export type Localize = (zh: string, en: string) => string;
 export type ServiceAction = 'start' | 'stop' | 'restart';
 export interface Settings {
   provider?: string;
+  fallbackToFree?: boolean;
   autoEngineOrder?: string[];
   referencesFile?: string;
   root?: string;

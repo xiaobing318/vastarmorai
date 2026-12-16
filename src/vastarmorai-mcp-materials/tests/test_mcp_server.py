@@ -402,8 +402,9 @@ def test_runtime_payload_exposes_discovered_urls() -> None:
 
 @pytest.mark.parametrize("failed_stage", ["configuration", "reserve_port"])
 def test_startup_failures_log_original_error_and_stage(
-    failed_stage: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failed_stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
     caplog.set_level(logging.INFO, logger="vastarmorai.mcp")
 
     def fail(*_: Any) -> Any:
@@ -448,6 +449,7 @@ def test_missing_icon_logs_original_path_and_resource_stage(
 def test_nested_startup_failure_logs_only_one_original_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
     caplog.set_level(logging.INFO, logger="vastarmorai.mcp")
     config = make_config(tmp_path, preferred_port=0)
     monkeypatch.setattr(mcp_cli, "load_server_config", lambda _: config)

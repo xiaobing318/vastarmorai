@@ -69,7 +69,9 @@ wget -qO- --header='Content-Type: application/json' \
 
 ### 3.1 选择部署配置
 
-切换前先停止使用这份配置的服务。可直接从桌面启动页选择路径，或打开实际运行的 `vastarmorai.json` 文件（[配置模板](../vastarmorai.json)），把下面四项合并到已有的 `llamaServer` 对象，保留端口、启动参数和其他字段，以下示例使用默认相对路径。
+源码版和安装版共用[数据根目录](../docs/environment.md)，下文用 `H` 表示。首次使用时，在桌面启动页新建配置或用 CLI 执行 `--Initialize`。默认配置位于 `H/config/vastarmorai.json`，模型预设位于 `H/config/configure/`。
+
+切换前先停止使用这份配置的服务。可从桌面启动页选择路径，或打开实际运行的配置，把下面四项合并到已有的 `llamaServer` 对象，保留端口、启动参数和其他字段。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
 
 ```json
 {
@@ -105,16 +107,15 @@ vastarmorai-cli --Status --Json
 vastarmorai-cli --Logs --Role llama --Lines 80
 ```
 
-切换预设前执行 `vastarmorai-cli --Stop` 停止整套服务。修改配置后重新检查并启动。Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe` 加相同参数，每次执行一条命令。具体位置与受管模型参数见[使用指南](../README.md)和[环境变量手册](../docs/environment.md)。
+切换预设前执行 `vastarmorai-cli --Stop` 停止整套服务。修改配置后重新检查并启动。Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe` 加相同参数，每次执行一条命令。程序位置及受管模型参数见[使用指南](../README.md)和[开发指南](../docs/development.md)。
 
-从源码运行时，先按 [开发指南](../docs/development.md) 准备虚拟环境和前端资源，再使用根目录的开发脚本。以下示例在前台运行，按 `Ctrl+C` 停止。
+从源码运行时，先按 [开发指南](../docs/development.md) 准备虚拟环境和前端资源，初始化用户配置，再使用根目录的开发脚本。以下示例在前台运行，按 `Ctrl+C` 停止。
 
 ```bash
-./vastarmorai-dev.sh --Doctor --RuntimeConfig vastarmorai.json &&
-  ./vastarmorai-dev.sh --Start --RuntimeConfig vastarmorai.json
+./vastarmorai-dev.sh --Doctor && ./vastarmorai-dev.sh --Start
 ```
 
-Windows 源码入口为 `.\vastarmorai-dev.ps1`。`--RuntimeConfig` 接收运行配置 JSON，具体 INI 由 `llamaServer.modelsPreset` 选择。
+Windows 源码入口为 `.\vastarmorai-dev.ps1`。`--RuntimeConfig FILE` 只能选择当前数据根目录下的默认配置或已登记配置。具体 INI 由所选配置中的 `llamaServer.modelsPreset` 指定。
 
 ## 4. 常见问题
 

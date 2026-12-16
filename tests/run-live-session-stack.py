@@ -22,18 +22,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.temporary_workspace import temporary_workspace
 from tests.frozen_smoke import (
     PROJECT, build_fake_llama, cleanup_stack, deployment_ports, isolated_launcher, profile_environment,
-    remember_runtime, write_json,
+    profile_config, remember_runtime, write_json,
 )
-from tests.isolated_install import isolated_websearch_path
 from vastarmorai_service_manager import processes, state
 
 
-def configure(root: Path) -> tuple[Path, dict[str, str]]:
+def configure(config: Path) -> dict[str, str]:
+    root = config.parent
     build_fake_llama(root, Path(__file__).with_name("fake-live-session-model.py"))
     (root / "models").mkdir()
     (root / "models.ini").write_text("[live-qa]\nctx-size = 8192\n", encoding="utf-8")
     chat, admin, model = deployment_ports(3)
-    raw = json.loads((PROJECT / "vastarmorai.json").read_text(encoding="utf-8"))
+    raw = json.loads(config.read_text(encoding="utf-8"))
     raw["publicUrl"] = f"http://127.0.0.1:{chat}/"
     raw["mcpServers"] = [service for service in raw["mcpServers"] if service["type"] == "materials"]
     (root / "materials" / "Products").mkdir(parents=True)
@@ -44,13 +44,11 @@ def configure(root: Path) -> tuple[Path, dict[str, str]]:
     raw["llamaServer"].update(installDirectory="./llama.cpp-bin", modelsRoot="./models", modelsDirectory=".",
                               modelsPreset="./models.ini", preferredPort=model, arguments=[])
     raw["startup"].update(llamaPortSearchLimit=1, pollIntervalMilliseconds=50)
-    raw["logging"]["directory"] = "./logs"
-    config = root / "vastarmorai.json"
     write_json(config, raw)
-    return config, {
+    return {
         "QA_CHAT_URL": f"http://127.0.0.1:{chat}", "QA_ADMIN_URL": f"http://127.0.0.1:{admin}",
         "QA_MODEL_URL": f"http://127.0.0.1:{model}",
-        "QA_ARCHIVE_DB": str(state.state_dir(config, base=root / "state") / "sessions.sqlite3"),
+        "QA_ARCHIVE_DB": str(state.data_dir(config, base=root.parent / "data") / "sessions.sqlite3"),
     }
 
 
@@ -78,33 +76,29 @@ def run_driver(command: list[str], environment: dict[str, str], timeout: float) 
 
 def run(root: Path, browser: list[str], ready: Path | None, until: Path | None, timeout: float,
         executable: Path | None) -> int:
-    config, urls = configure(root)
-    state_base = root / "state"
-    environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
-                       VASTARMORAI_STATE_DIR=str(state_base), UV_CACHE_DIR=str(root / "uv-cache"),
-                       TEMP=str(root), TMP=str(root), TMPDIR=str(root), **urls)
+    environment = dict(os.environ, **profile_environment(root / "user"))
+    environment.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", VASTARMORAI_HOME=str(root / "home"),
+                       UV_CACHE_DIR=str(root / "uv-cache"), TEMP=str(root), TMP=str(root), TMPDIR=str(root))
     quiet = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    launcher_env = environment.copy()
     if executable:
         executable = executable.resolve(strict=True)
         if executable.name != ("vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"):
             raise ValueError("Expected the native vastarmorai-cli executable")
-        launcher_env.update(profile_environment(root / "user"))
         prefix = [str(isolated_launcher(executable.parent, root))]
     else:
-        # Provider secrets and their lock live in the installation, outside the
-        # runtime state directory. Isolate the source package that locates them.
-        launcher_env["PYTHONPATH"] = isolated_websearch_path(root)
         prefix = [sys.executable, "-B", "-m", "vastarmorai_service_manager"]
 
     def launcher(*args: str) -> str:
-        result = subprocess.run([*prefix, *args, "--RuntimeConfig", str(config)], cwd=root, env=launcher_env,
+        result = subprocess.run([*prefix, *args], cwd=root, env=environment,
                                 text=True, encoding="utf-8",
                                 capture_output=True, timeout=180, creationflags=quiet)
         if result.returncode:
             raise RuntimeError(f"{args[0]} failed: {result.stdout}{result.stderr}")
         return result.stdout
 
+    launcher("--Initialize")
+    config = profile_config(environment)
+    urls = configure(config)
     tracked = {}
     ready_stat = None
     try:
@@ -118,7 +112,7 @@ def run(root: Path, browser: list[str], ready: Path | None, until: Path | None, 
                 ready_stat = os.fstat(stream.fileno())
                 json.dump({**urls, "runId": current["runId"]}, stream)
         if browser:
-            return run_driver(browser, environment, timeout)
+            return run_driver(browser, {**environment, **urls}, timeout)
         assert until is not None
         deadline = time.monotonic() + timeout
         while not until.is_file():

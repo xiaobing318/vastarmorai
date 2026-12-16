@@ -16,6 +16,8 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from vastarmorai_mcp_runtime.paths import checked_path
+
 from . import __version__, processes, state
 
 _LINUX_PACKAGE = Path("/var/lib/vastarmorai")
@@ -260,17 +262,19 @@ def runtime_lease(*, readonly: bool = False) -> Iterator[None]:
         yield
 
 
+def _check_context(home: Path, config: Path, directory: Path) -> None:
+    user = state.paths(home)
+    if (not config.is_absolute() or state.require_managed_config(config, user) != config
+            or directory != state.state_dir(config, base=user.state)):
+        raise RuntimeError("运行登记目录与配置不一致")
+
+
 def _launch_context(config: Path, directory: Path) -> dict[str, Any]:
-    roots = state.paths()
+    home = state.paths().home
+    _check_context(home, config, directory)
     return {
         "authVariables": [name for name in _AUTH if name in os.environ],
-        "runtimeConfig": str(state.canonical_config(config)),
-        "stateDir": str(directory),
-        "stateOverride": str(directory.parent) if os.environ.get("VASTARMORAI_STATE_DIR") else "",
-        "stateHome": str(roots.state.parent) if os.name != "nt" else "",
-        "dataHome": str(roots.data.parent) if os.name != "nt" else "",
-        "configHome": str(roots.config.parent) if os.name != "nt" else "",
-        "cacheHome": str(roots.cache.parent) if os.name != "nt" else "",
+        "runtimeConfig": str(config), "stateDir": str(directory), "home": str(home),
     }
 
 
@@ -284,20 +288,27 @@ def recover_retirement(config: Path, directory: Path) -> None:
     """Recover a crash between finish_state and retire before publishing a new run.
 
     The caller holds this profile's launcher lock, including for a detached reservation.
-    Only the matching last-run proof can authorize removal from the shared catalog.
+    A source launch can overwrite the installed run's only completion proof.
+    Do not create a native catalog or its lock when no matching registration exists.
     """
-    if not _installed():
-        return
-    last = state.read_json(directory / "last-run.json")
+    last = state.read_json(checked_path(directory / "last-run.json"))
     if not last or not _RUN_ID.fullmatch(str(last.get("runId", ""))):
         return
     run_id = last["runId"]
-    path = _catalog() / "runs" / f"{run_id}.json"
-    with state.LauncherLock(_catalog()):
-        entry = state.read_json(path)
+    catalog = _catalog()
+    path = catalog / "runs" / f"{run_id}.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    with state.LauncherLock(catalog):
+        entry = state.read_json(checked_path(path))
         if entry is None:
             return
-        if (entry.get("runId") != run_id or entry.get("stateDir") != str(directory)
+        home = state.paths().home
+        _check_context(home, config, directory)
+        if (entry.get("home") != str(home) or entry.get("runId") != run_id
+                or entry.get("stateDir") != str(directory)
                 or entry.get("runtimeConfig") != str(config) or not _completed(last, run_id, config)):
             raise RuntimeError(f"上次停机尚未确认，已保留运行登记和日志：{directory}")
         path.unlink()
@@ -328,7 +339,6 @@ def _registrations(folder: str, key: str) -> Iterator[tuple[Path, dict[str, Any]
         files = sorted((_catalog() / folder).iterdir())
     except FileNotFoundError:
         return
-    homes = ("stateHome", "dataHome", "configHome", "cacheHome")
     for path in files:
         if path.suffix != ".json":
             continue
@@ -337,21 +347,12 @@ def _registrations(folder: str, key: str) -> Iterator[tuple[Path, dict[str, Any]
                 or not isinstance(entry.get("authVariables"), list)
                 or any(name not in _AUTH for name in entry["authVariables"])
                 or not all(isinstance(entry.get(k), str) for k in
-                           ("runtimeConfig", "stateDir", "stateOverride", *homes))):
+                           ("runtimeConfig", "stateDir", "home"))):
             raise RuntimeError(f"运行登记损坏，请先核验 {path}")
-        config = Path(entry["runtimeConfig"])
-        root = Path(entry["stateDir"])
-        if os.name == "nt":
-            base = local_app_data() / "vastarmorai/state"
-        else:
-            if not all(Path(entry[k]).is_absolute() for k in homes):
-                raise RuntimeError(f"运行登记中的 XDG 路径无效，请核验 {path}")
-            base = Path(entry["stateHome"]) / "vastarmorai"
-        if entry["stateOverride"]:
-            base = Path(entry["stateOverride"])
-        if (not config.is_absolute() or not root.is_absolute() or not base.is_absolute()
-                or root != state.state_dir(config, base=base)):
-            raise RuntimeError(f"运行登记目录与配置不一致，请先核验 {path}")
+        try:
+            _check_context(Path(entry["home"]), Path(entry["runtimeConfig"]), Path(entry["stateDir"]))
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise RuntimeError(f"运行登记目录与配置不一致，请先核验 {path}") from exc
         yield path, entry
 
 
@@ -362,7 +363,7 @@ def _registered() -> list[dict[str, Any]]:
         root = Path(entry["stateDir"])
         record = state.read_state(root)
         if not record or record.get("runId") != path.stem:
-            if _completed(state.read_json(root / "last-run.json"), path.stem, config):
+            if _completed(state.read_json(checked_path(root / "last-run.json")), path.stem, config):
                 path.unlink()
                 continue
             raise RuntimeError(f"运行登记与实际运行记录不一致，请先核验 {root}")

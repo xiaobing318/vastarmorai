@@ -12,6 +12,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from vastarmorai_mcp_runtime.paths import home_environment, home_lease
+
 from . import __version__, lifecycle_gate, maintenance_data, maintenance_system as system, state
 from .maintenance_runtime import capture_auth, drained
 from .update_package import Package
@@ -57,7 +59,10 @@ def _start(
     command: list[Path | str], directory: Path, *, environment: dict[str, str] | None = None,
 ) -> subprocess.Popen:
     if environment is None:
-        environment = system.child_environment(preserve_auth=Path(command[0]).name.startswith("vastarmorai-"))
+        application = Path(command[0]).name.startswith("vastarmorai-")
+        environment = system.child_environment(preserve_auth=application)
+        if application:
+            environment = home_environment(environment)
     return subprocess.Popen(
         command, cwd=directory, env=environment, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -72,9 +77,11 @@ def launch(
     """Return only after the new process has verified the request and reserved the gate."""
     if not available():
         raise RuntimeError("仅原生安装版可执行维护操作")
+    user = state.paths()
+    config = state.require_managed_config(config_path, user)
     request = {
-        "operation": "remove" if package is None else "upgrade", "config": str(config_path.resolve()),
-        "purge": purge, "package": None,
+        "operation": "remove" if package is None else "upgrade", "config": str(config),
+        "home": str(user.home), "purge": purge, "package": None,
     }
     if package is None and any(value is not None for value in (version, size, sha256)):
         raise ValueError("未指定更新安装包")
@@ -122,16 +129,11 @@ def _handoff(folder: Path, error: str = "") -> bool:
 
 
 def _environment(record: dict, auth: dict[str, str] | None) -> dict[str, str]:
-    env = system.child_environment()
+    user = state.paths(Path(record["home"]))
+    state.require_managed_config(Path(record["runtimeConfig"]), user)
+    env = home_environment(system.child_environment(), user.home)
     if auth:
         env.update(auth)
-    for name, key in (("VASTARMORAI_STATE_DIR", "stateOverride"), ("XDG_STATE_HOME", "stateHome"),
-                      ("XDG_DATA_HOME", "dataHome"), ("XDG_CONFIG_HOME", "configHome"),
-                      ("XDG_CACHE_HOME", "cacheHome")):
-        if record.get(key):
-            env[name] = record[key]
-        else:
-            env.pop(name, None)
     return env
 
 
@@ -166,7 +168,7 @@ def _finish(
     for record in restore:
         try:
             _service(installation, record, stop=False, auth=credentials[record["runId"]])
-        except (RuntimeError, OSError) as exc:
+        except (RuntimeError, ValueError, OSError) as exc:
             messages.append(str(exc))
     for window, auth in windows:
         try:
@@ -174,8 +176,13 @@ def _finish(
                 [installation.command("gui"), "--RuntimeConfig", window["runtimeConfig"], "--ResumeWindow"],
                 installation.directory, environment=_environment(window, auth),
             )
-        except OSError:
+        except (RuntimeError, ValueError, OSError):
             messages.append(f"未能恢复窗口：{window['runtimeConfig']}")
+    try:
+        state.require_managed_config(config)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _report("\n".join([*messages, f"未能恢复窗口：{exc}"]))
+        return
     state.write_json(_journal(), {"message": "\n".join(messages)})
     _start([installation.command("gui"), "--RuntimeConfig", str(config)], installation.directory)
 
@@ -189,11 +196,13 @@ def _report(message: str) -> None:
 
 def _report_retained(paths: tuple[Path, ...]) -> None:
     if paths:
-        _report("卸载已完成。部分外部配置或更新缓存无法核验，已保留关联数据。请核查以下路径：\n"
+        _report("卸载已完成。部分更新缓存无法核验，已保留关联数据。请核查以下路径：\n"
                 + "\n".join(map(str, paths)))
 
 
 def _maintain(folder: Path, config: Path, package: Package | None, purge: bool) -> None:
+    user = state.paths()
+    config = state.require_managed_config(config, user)
     previous = system.verify_installation(__version__)
     if package:
         system.verify_package(package)
@@ -206,49 +215,59 @@ def _maintain(folder: Path, config: Path, package: Package | None, purge: bool) 
         target = package.version if package else None
         with lifecycle_gate.maintenance_intent(target_version=target) as records:
             snapshot = lifecycle_gate.registered_windows()
-            configs = (config, *(Path(record["runtimeConfig"]) for record in (*records, *snapshot)))
-            if purge:
-                maintenance_data.managed_roots(configs)
-            credentials = {
-                item["runId"]: capture_auth(previous, item)
-                for item in records if item["status"] != "stopping"
-            }
-            own_directory = state.state_dir(config)
-            other_windows = {
-                item["windowId"]: (item, capture_auth(previous, item))
-                for item in snapshot if Path(item["stateDir"]) != own_directory
-            }
-            with drained(records) as tokens:
-                state.write_json(_journal(), {
-                    "previous": previous.version, "target": package.version if package else None,
-                    "runtimeConfig": str(config),
-                    "runs": [{k: item[k] for k in ("runtimeConfig", "stateDir", "runId")} for item in records],
-                })
-                accepted = _handoff(folder)
-                if not accepted:
-                    _journal().unlink(missing_ok=True)
-                    return
-                # Closing independent windows is committed only after every drain
-                # and the initiating window's handshake both succeeded.
-                for item in lifecycle_gate.commit_windows():
-                    if item["windowId"] in other_windows:
-                        windows.append(other_windows[item["windowId"]])
-                for record in records:
-                    if record["status"] != "stopping":
-                        _service(previous, record, stop=True, token=tokens[record["runId"]])
+            instances = (*records, *snapshot)
+            configs = (config, *(Path(item["runtimeConfig"]) for item in instances if Path(item["home"]) == user.home))
+            # The drain protocol writes to each participating HOME. Release all
+            # shared leases before trying to acquire the exclusive cleanup lease.
+            with contextlib.ExitStack() as leases:
+                for home in {user.home, *(Path(item["home"]) for item in instances)}:
+                    leases.enter_context(home_lease(home))
+                if purge:
+                    maintenance_data.managed_roots(configs, user=user)
+                credentials = {
+                    item["runId"]: capture_auth(previous, item)
+                    for item in records if item["status"] != "stopping"
+                }
+                own_directory = state.state_dir(config)
+                other_windows = {
+                    item["windowId"]: (item, capture_auth(previous, item))
+                    for item in snapshot if Path(item["stateDir"]) != own_directory
+                }
+                with drained(records) as tokens:
+                    fields = ("runtimeConfig", "home", "stateDir", "runId")
+                    state.write_json(_journal(), {
+                        "previous": previous.version, "target": package.version if package else None,
+                        "runtimeConfig": str(config), "home": str(user.home),
+                        "runs": [{key: item[key] for key in fields} for item in records],
+                    })
+                    accepted = _handoff(folder)
+                    if not accepted:
+                        _journal().unlink(missing_ok=True)
+                        return
+                    # Closing independent windows is committed only after every drain
+                    # and the initiating window's handshake both succeeded.
+                    for item in lifecycle_gate.commit_windows():
+                        if item["windowId"] in other_windows:
+                            windows.append(other_windows[item["windowId"]])
+                    for record in records:
+                        if record["status"] != "stopping":
+                            _service(previous, record, stop=True, token=tokens[record["runId"]])
             lifecycle_gate.confirm_idle()
             restore = [record for record in records if record["status"] != "stopping"]
-            system.apply(previous, package)
-            if package:
-                current = system.verify_installation(package.version)
-            else:
-                system.verify_removed(previous)
-                removed = True
+            with home_lease(user.home, exclusive=True) if purge else contextlib.nullcontext():
                 if purge:
-                    with lifecycle_gate.purge_lease():
-                        system.verify_removed(previous)
-                        retained = maintenance_data.purge(configs)
-                _journal().unlink(missing_ok=True)
+                    maintenance_data.managed_roots(configs, user=user)
+                system.apply(previous, package)
+                if package:
+                    current = system.verify_installation(package.version)
+                else:
+                    system.verify_removed(previous)
+                    removed = True
+                    if purge:
+                        with lifecycle_gate.purge_lease():
+                            system.verify_removed(previous)
+                            retained = maintenance_data.purge(configs, user=user)
+                    _journal().unlink(missing_ok=True)
         if retained:
             _report_retained(retained)
         if package:
@@ -282,6 +301,8 @@ def _run(folder: Path) -> int:
         request = state.read_json(folder / "request.json")
         if not request or type(request.get("purge")) is not bool:
             raise ValueError("无效的维护请求")
+        if request.get("home") != str(state.paths().home):
+            raise ValueError("维护请求与当前数据目录不一致")
         config = Path(request["config"])
         data = request["package"]
         package = None
@@ -350,7 +371,12 @@ def _msi(arguments: list[str]) -> int:
         previous = system.Installation(version, owner)
         if system.registration() is not None or any(previous.command(role).exists() for role in ("cli", "gui")):
             raise RuntimeError("无法确认卸载完成")
-        retained = maintenance_data.purge()
+        # MSI can only authorize deletion at the OS-known location, irrespective
+        # of the installer process environment or the user's custom HOME.
+        user = state.paths(lifecycle_gate.local_app_data() / "vastarmorai")
+        if user.home.is_dir():
+            with home_lease(user.home, exclusive=True):
+                retained = maintenance_data.purge(user=user)
 
     try:
         if not lifecycle_gate.msi_leave(

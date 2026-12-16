@@ -20,18 +20,50 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / ".runtime"))
+    from vastarmorai_service_manager import installation
+
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    path = installation.initialize()
     config = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     config["mcpServers"][0]["settings"]["root"] = "corpus"
-    (tmp_path / "corpus").mkdir()
+    (path.parent / "corpus").mkdir()
     search = config["mcpServers"][1]
     search["settings"] = {"provider": "auto"}
     second = copy.deepcopy(search)
     second.update(id="vastarmorai-mcp-secondary", enabled=False, settings={"provider": "brave"})
     config["mcpServers"].append(second)
-    path = tmp_path / "custom.json"
     state.write_json(path, config)
-    return AdminSettings(path, install_root=tmp_path)
+    return AdminSettings(path)
+
+
+def _secondary_profile(store):
+    path = store.path.parent / "profiles" / ("b" * 24) / store.path.name
+    state.write_json(path, state.read_json(store.path))
+    marker = store.path.parent / "layout.json"
+    layout = state.read_json(marker)
+    origin = {"directory": str(store.path.parent / "legacy")}
+    layout.update(defaultProfile="a" * 24, importedFrom=origin, sharedFiles=[], profiles={
+        name: {"config": str(target), "source": origin, "files": [],
+               "data": str(state.data_dir(target)), "runtime": str(state.state_dir(target))}
+        for name, target in (("a" * 24, store.path), ("b" * 24, path))
+    })
+    state.write_json(marker, layout)
+    return path
+
+
+def test_pending_edit_cannot_overwrite_external_configuration(deployment, tmp_path):
+    store = deployment
+    external = tmp_path / "external.json"
+    original = {"keep": True}
+    state.write_json(external, original)
+    state.write_json(store.pending, {
+        "configPath": str(external), "after": state.read_json(store.path),
+        "before": admin_settings._digest(original), "keysDigest": admin_settings._digest(store._secrets()),
+    })
+    with pytest.raises(ValueError, match="受管配置"):
+        store.recover_pending()
+    assert state.read_json(external) == original
+    assert store.pending.exists()
 
 
 def test_shared_key_preserves_other_keys_and_disabled_service(deployment):
@@ -68,7 +100,7 @@ def test_validate_files_and_keys_before_saving(deployment):
     with pytest.raises(ValueError, match="Invalid provider key"):
         store.apply(web["id"], snapshot["revision"], {"provider": "auto"}, "private-input")
     assert store.snapshot() == snapshot
-    assert not store.secrets_path.exists()
+    assert store._secrets() == {"keys": {}}
 
 
 def test_instance_auto_order_reaches_child_config_and_preserves_legacy_defaults(deployment, monkeypatch):
@@ -140,17 +172,14 @@ async def test_separate_configurations_use_rotated_installation_key_without_rest
     snapshot = store.snapshot()
     service_id = snapshot["instances"][1]["id"]
     store.apply(service_id, snapshot["revision"], {"provider": "brave"}, "first-key")
-    other_dir = store.path.parent / "other-install-config"
-    other_dir.mkdir()
-    other_path = other_dir / "vastarmorai.json"
+    other_path = _secondary_profile(store)
     other_config = state.read_json(store.path)
     other_config["admin"]["port"] += 100
     other_config["gateway"]["port"] += 100
     state.write_json(other_path, other_config)
-    monkeypatch.setattr(web_config, "installation_key_file", lambda: store.secrets_path)
     upstream_keys = []
 
-    async def upstream(self, args, provider, credential):
+    async def upstream(self, args, provider, credential, **kwargs):
         upstream_keys.append(credential)
         return {"provider": provider, "status": "ok", "results": [{"url": "https://example.org/document"}]}
 
@@ -192,17 +221,17 @@ async def test_separate_configurations_use_rotated_installation_key_without_rest
             assert not (await tool(client, "web_search", {"query": "same-query"}))["cache"]["hit"]
         store.apply(service_id, store.snapshot()["revision"], {"provider": "brave"}, "rotated-key")
         for client in clients:
-            assert (await tool(client, "web_search", {"query": "same-query"}))["cache"]["hit"]
+            assert not (await tool(client, "web_search", {"query": "same-query"}))["cache"]["hit"]
             assert not (await tool(client, "web_search", {"query": "another-query"}))["cache"]["hit"]
             status = await tool(client, "web_search_status", {})
             assert status["settings"]["provider_ready"]
             assert "rotated-key" not in json.dumps(status)
-        assert upstream_keys == ["first-key", "first-key", "rotated-key", "rotated-key"]
+        assert upstream_keys == ["first-key"] * 2 + ["rotated-key"] * 4
 
 
 def test_multiple_settings_objects_detect_concurrent_writes(deployment):
     store = deployment
-    other = AdminSettings(store.path, install_root=store.secrets_path.parent)
+    other = AdminSettings(store.path)
     snapshot = store.snapshot()
     web = snapshot["instances"][1]["id"]
 
@@ -221,8 +250,8 @@ def test_multiple_settings_objects_detect_concurrent_writes(deployment):
 
 
 def _rotate_installation_key(config_path, install_root, provider, barrier, results):
-    os.environ["VASTARMORAI_STATE_DIR"] = str(install_root / (provider + "-state"))
-    writer = AdminSettings(config_path, install_root=install_root)
+    os.environ["VASTARMORAI_HOME"] = str(install_root.parent)
+    writer = AdminSettings(config_path)
     snapshot = writer.snapshot()
     barrier.wait(timeout=20)  # Both processes read the same initial key file.
     service_id = snapshot["instances"][1]["id"]
@@ -236,10 +265,9 @@ def _rotate_installation_key(config_path, install_root, provider, barrier, resul
     results.put((str(writer.pending), retried))
 
 
-def test_independent_processes_and_state_roots_serialize_installation_key_writes(deployment):
+def test_independent_processes_and_profiles_serialize_installation_key_writes(deployment):
     store = deployment
-    other_config = store.path.with_name("second-config.json")
-    state.write_json(other_config, state.read_json(store.path))
+    other_config = _secondary_profile(store)
     context = multiprocessing.get_context("spawn")
     barrier, results = context.Barrier(2), context.Queue()
     workers = [
@@ -281,8 +309,7 @@ def test_interrupted_two_file_save_recovers_and_never_journals_credentials(deplo
         with pytest.raises(SystemExit):
             store.apply(web, snapshot["revision"], {"provider": "tavily"}, "private-input")
     assert "private-input" not in store.pending.read_text(encoding="utf-8")
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(store.path.parent / "changed-supervisor-state"))
-    restarted = AdminSettings(store.path, install_root=store.secrets_path.parent)
+    restarted = AdminSettings(store.path)
     restarted.recover_pending()
     assert state.read_json(store.path)["mcpServers"][1]["settings"] == {"provider": "tavily"}
     restored = restarted.snapshot()
@@ -299,3 +326,12 @@ def test_corrupt_key_store_is_never_replaced(deployment):
     with pytest.raises(ValueError, match="^Invalid installation provider key file$"):
         store.apply(snapshot["instances"][1]["id"], snapshot["revision"], {"provider": "brave"}, "new")
     assert store.secrets_path.read_bytes() == content
+
+
+def test_bad_unicode_in_one_key_does_not_block_another_provider_update(deployment):
+    store = deployment
+    store.secrets_path.write_text(json.dumps({"keys": {"brave": "\ud800"}}), encoding="utf-8")
+    snapshot = store.snapshot()
+    assert not snapshot["configuredKeys"]["brave"]
+    store.apply(snapshot["instances"][1]["id"], snapshot["revision"], {"provider": "deepseek"}, "updated")
+    assert store._secrets()["keys"] == {"brave": "\ud800", "deepseek": "updated"}

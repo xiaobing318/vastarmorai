@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QApplication, QInputDialog, QMainWindow, QMessageBox, QProgressDialog, QStackedWidget,
 )
 
+from vastarmorai_mcp_runtime.paths import checked_path, home_lease
+
 from . import __version__, installation, lifecycle_gate, state
 from .admin_settings import AdminSettings, RevisionConflict
 from .desktop_setup import LegacyDialog, Setup
@@ -29,7 +31,7 @@ class SingleInstance:
     def __init__(self, path: Path):
         root = state.state_dir(path)
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
-        self.lock = QLockFile(str(root / "desktop.lock"))
+        self.lock = QLockFile(str(checked_path(root / "desktop.lock")))
         self.lock.setStaleLockTime(0)
         self.name = "vastarmorai-gui-" + instance_key(path)
         self.server = QLocalServer()
@@ -91,7 +93,6 @@ class Window(QMainWindow):
         self.setWindowTitle("vastarmorai")
         self.resize(1120, 820)
         self.path = path
-        self.installed = bool(getattr(sys, "frozen", False))
         self.default = path == state.canonical_config()
         self.setup = Setup(path)
         self.stack = QStackedWidget()
@@ -113,9 +114,7 @@ class Window(QMainWindow):
 
         menu = self.menuBar().addMenu("服务")
         self.migrate_action = menu.addAction("导入旧版数据…", self.import_data)
-        self.migrate_action.setVisible(self.installed)
         self.profiles_action = menu.addAction("打开已导入配置…", self.choose_profile)
-        self.profiles_action.setVisible(self.installed)
         self.log_action = menu.addAction("打开日志目录", self.open_logs)
         self.log_action.setEnabled(False)
         menu.addSeparator()
@@ -205,8 +204,17 @@ class Window(QMainWindow):
         self.setup.logs.setEnabled(bool(directory))
 
     def open_logs(self):
-        if not self.log_dir or not self.log_dir.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.log_dir))):
-            QMessageBox.information(self, "日志目录", f"目录尚未创建或无法打开。\n{self.log_dir}")
+        try:
+            directory = installation.paths().state / "logs"
+            if self.current:
+                directory /= self.current.run_id
+            if self.log_dir == directory and checked_path(directory).is_dir():
+                if QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+                    return
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "日志目录", str(exc))
+            return
+        QMessageBox.information(self, "日志目录", f"目录尚未创建或无法打开。\n{self.log_dir}")
 
     def prepare(self, *, automatic=True, initialize=False):
         self.watch.stop()
@@ -218,10 +226,9 @@ class Window(QMainWindow):
             existing = inspect_runtime(self.path)
             if existing:
                 return existing
-            if self.installed and self.default and not initialize and not self.path.exists():
+            if self.default and not initialize and not self.path.exists():
                 return None
-            if self.installed:
-                installation.prepare_config(self.path)
+            installation.prepare_config(self.path)
             report = inspect_config(self.path)
             # An independent CLI may have launched while we checked files and ports.
             return inspect_runtime(self.path) or report
@@ -293,7 +300,7 @@ class Window(QMainWindow):
         self.submit(migrate, finished)
 
     def open_config(self, path: Path):
-        if state.canonical_config(path) == self.path:
+        if path == self.path:
             if not self.current:
                 self.prepare()
             return
@@ -344,7 +351,7 @@ class Window(QMainWindow):
             self.drop_view()
             try:
                 self.start_command(stop=True)
-            except OSError as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 self.failure(exc)
 
     def poll(self):
@@ -448,10 +455,9 @@ class Window(QMainWindow):
 
 def run(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vastarmorai-gui", allow_abbrev=False)
-    parser.add_argument("--RuntimeConfig", metavar="FILE", help="指定运行配置")
+    parser.add_argument("--RuntimeConfig", metavar="FILE", help="指定当前数据目录的默认配置或已登记配置")
     parser.add_argument("--ResumeWindow", action="store_true", dest="resume", help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
-    path = state.canonical_config(arguments.RuntimeConfig)
     for name in ("QTWEBENGINE_DISABLE_SANDBOX", "QTWEBENGINE_CHROMIUM_FLAGS", "QTWEBENGINE_REMOTE_DEBUGGING"):
         os.environ.pop(name, None)
     QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
@@ -462,7 +468,10 @@ def run(argv: list[str] | None = None) -> int:
     assets = Path(getattr(sys, "_MEIPASS", state.application_root())) / "assets"
     app.setWindowIcon(QIcon(str(assets / "vastarmorai.ico")))
     try:
-        with lifecycle_gate.runtime_lease():
+        selected = (Path(arguments.RuntimeConfig) if arguments.RuntimeConfig is not None
+                    else state.default_config_path())
+        path = state.require_managed_config(selected)
+        with lifecycle_gate.runtime_lease(), home_lease():
             owner = SingleInstance(path)
             if not owner.acquire():
                 return 0

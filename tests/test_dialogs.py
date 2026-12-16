@@ -26,6 +26,7 @@ def _until(predicate) -> None:
 @pytest.fixture
 def ui(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "自选 数据目录"))
     for name in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"):
         monkeypatch.setenv(name, str(tmp_path))
     app = QApplication.instance() or QApplication([])
@@ -40,7 +41,7 @@ def ui(tmp_path, monkeypatch):
     window.show()
     try:
         yield SimpleNamespace(
-            window=window, config=tmp_path / "运行配置.json", closed=closed, launches=launches,
+            window=window, config=dialogs.state.default_config_path(), closed=closed, launches=launches,
             package=updater.Package(tmp_path / "缓存 安装包", "0.12.1", "f" * 64, 128 * 1024**2),
         )
     finally:
@@ -181,6 +182,7 @@ def test_uninstall_is_explicit_and_defaults_to_retain(ui, purge):
     dialog = _open(ui, "卸载")
     keep, delete = dialog.findChildren(QRadioButton)
     assert "所有已登记的服务实例" in dialog.text.text() and "关闭应用窗口" in dialog.text.text()
+    assert str(ui.config.parent.parent) in dialog.text.text()
     warning = dialog.findChild(QLabel, "note")
     assert "自定义文件" in warning.text() and "其他用户" in warning.text()
     assert keep.isChecked() and not delete.isChecked()

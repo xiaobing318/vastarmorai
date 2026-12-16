@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -72,7 +73,8 @@ def create_app(config: WebConfig) -> Starlette:
         schema = json.loads(contracts.joinpath(f"{name}.schema.json").read_text(encoding="utf-8"))
         tools.append(types.Tool(**definition, inputSchema=schema))
         validators[name] = Draft7Validator(schema)
-    service = WebService(config.provider, selected_key, auto_engine_order=config.auto_engine_order)
+    service = WebService(config.provider, selected_key, auto_engine_order=config.auto_engine_order,
+                         fallback_to_free=config.fallback_to_free)
 
     @asynccontextmanager
     async def session_lifespan(_: Server):
@@ -94,12 +96,13 @@ def create_app(config: WebConfig) -> Starlette:
         return tools
 
     async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
+        started_at = asyncio.get_running_loop().time()
         name = request.params.name
         if name not in validators:
             raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="Unknown tool."))
         try:
             args = _arguments(validators[name], request.params.arguments or {})
-            return _result(await service.call(mcp.request_context.lifespan_context, name, args))
+            return _result(await service.call(mcp.request_context.lifespan_context, name, args, started_at=started_at))
         except WebError as error:
             return _result({"error": {
                 "code": error.code, "message": error.message, "retryable": error.retryable,

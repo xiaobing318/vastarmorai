@@ -231,7 +231,9 @@ def test_static_release_checks_reject_local_packages_and_private_data(tmp_path):
     (tmp_path / "defaults/vastarmorai-secrets.json").write_text('{"keys":{}}')
     with pytest.raises(ValueError, match="default"):
         release._verify_bundle(tmp_path, "linux", "1.2.3")
-    for name in ("buildconfig.local.json", "build-config.local.json", "sessions.sqlite3-wal"):
+    for name in ("buildconfig.local.json", "build-config.local.json", "sessions.sqlite3-wal",
+                 ".home.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
+                 "config", "data", "state", "cache"):
         private = tmp_path / "defaults" / name
         private.touch()
         with pytest.raises(ValueError, match="Unexpected runtime"):

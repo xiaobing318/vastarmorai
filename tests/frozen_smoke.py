@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import copy
 import errno
 import hashlib
 import json
@@ -296,10 +295,9 @@ def require_stopped(snapshots: list[dict], *, timeout: float = 5) -> None:
         time.sleep(0.05)
 
 
-def cleanup_stack(config_path: Path, snapshots: dict[str, dict], stop: Callable[[str], None],
-                  *, state_base: Path | None = None) -> None:
+def cleanup_stack(config_path: Path, snapshots: dict[str, dict], stop: Callable[[str], None]) -> None:
     """Retire the private run, including descendants tracked before a failed CLI stop."""
-    directory = state.state_dir(config_path, base=state_base or config_path.parent / "state")
+    directory = state.state_dir(config_path, base=config_path.parent.parent / "state")
     errors = []
     try:
         current = state.read_state(directory)
@@ -327,8 +325,8 @@ def cleanup_stack(config_path: Path, snapshots: dict[str, dict], stop: Callable[
         raise RuntimeError("Test stack cleanup failed:\n" + "\n".join(errors))
 
 
-def service_diagnostics(root: Path) -> None:
-    for path in sorted((root / "logs").glob("*/*.log")):
+def service_diagnostics(config: Path) -> None:
+    for path in sorted((config.parent.parent / "state/logs").glob("*/*.log")):
         print(f"\nFrozen smoke diagnostics [{path.parent.name}/{path.name}]\n"
               + path.read_text(encoding="utf-8", errors="replace")[-12000:], flush=True)
 
@@ -742,6 +740,17 @@ def verify_lifecycle(
         first_offset = fake_records.stat().st_size if fake_records.exists() else 0
         command(executable, ["--Start", "--Detach", *config_arguments], working_directory, environment, timeout=150)
         current = running_status(first_offset)
+        if not packaged_materials:
+            # Local builds have both source UI assets. A standalone package check need not have them.
+            source = [sys.executable, "-I", "-B", "-m", "vastarmorai_service_manager"]
+            options = dict(cwd=working_directory, env=environment, capture_output=True, timeout=45, encoding="utf-8")
+            report = subprocess.run([*source, "--Status", "--Json"], check=True, **options)
+            peer = json.loads(report.stdout)
+            if peer.get("runId") != current["runId"] or not peer.get("supervisorAlive"):
+                raise RuntimeError("Source launcher cannot find the frozen supervisor in the same HOME")
+            duplicate = subprocess.run([*source, "--Start", "--Detach"], **options)
+            if duplicate.returncode != 1 or "已经运行" not in duplicate.stderr:
+                raise RuntimeError("Source launcher did not reject a duplicate start: " + duplicate.stderr)
         logs = command(executable, ["--Logs", "--Role", "supervisor", "--Lines", "10", *config_arguments],
                        working_directory, environment)
         if "[supervisor.log]" not in logs:
@@ -768,18 +777,18 @@ def verify_lifecycle(
             raise RuntimeError("Frozen stop did not report stopped state")
         require_stopped(list(snapshots.values()))
     except BaseException:
-        service_diagnostics(root)
+        service_diagnostics(config_path)
         raise
     finally:
         try:
             cleanup_stack(config_path, snapshots, stop)
         except Exception:
-            service_diagnostics(root)
+            service_diagnostics(config_path)
             raise
 
 
 def isolated_launcher(bundle: Path, root: Path) -> Path:
-    """Exercise installation-scoped locks and keys without touching the supplied bundle."""
+    """Exercise installation-scoped locks without touching the supplied bundle."""
     name = "vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli"
     for role in ("cli", "gui", "maintenance"):
         program = "vastarmorai-" + role + (".exe" if os.name == "nt" else "")
@@ -810,15 +819,16 @@ def profile_environment(profile: Path) -> dict[str, str]:
         folder.mkdir(parents=True, exist_ok=True)
     return {
         "HOME": str(profile), "USERPROFILE": str(profile), "LOCALAPPDATA": str(local),
-        "APPDATA": str(roaming),
+        "APPDATA": str(roaming), "VASTARMORAI_HOME": "",
         **{f"XDG_{area}_HOME": str(profile / area.lower()) for area in ("CONFIG", "DATA", "STATE", "CACHE")},
     }
 
 
 def profile_config(environment: dict[str, str]) -> Path:
-    if os.name == "nt":
-        return Path(environment["LOCALAPPDATA"]) / "vastarmorai/config/vastarmorai.json"
-    return Path(environment["XDG_CONFIG_HOME"]) / "vastarmorai/vastarmorai.json"
+    override = environment.get("VASTARMORAI_HOME")
+    key = "LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+    home = Path(override) if override else Path(environment[key]) / "vastarmorai"
+    return home / "config/vastarmorai.json"
 
 
 def verify_installation_gate(executable: Path, env: dict[str, str]) -> None:
@@ -845,7 +855,7 @@ def verify_desktop_entry(root: Path, environment: dict[str, str]) -> None:
     gui = root / ("vastarmorai-gui.exe" if os.name == "nt" else "bin/vastarmorai-gui")
     env = dict(environment, QT_QPA_PLATFORM="offscreen")
     config = profile_config(env)
-    lock = state.state_dir(config, base=Path(env["VASTARMORAI_STATE_DIR"])) / "desktop.lock"
+    lock = state.state_dir(config, base=config.parent.parent / "state") / "desktop.lock"
     with (root / "desktop-test.log").open("w+b") as log:
         options = dict(cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         first = subprocess.Popen([gui], **options)
@@ -879,8 +889,7 @@ def version_directory(version: str) -> str:
 def foreground_instance(executable: Path, cwd: Path, environment: dict[str, str], *, timeout: float = 90):
     """Exercise a real zero-argument launch, including the default configuration lookup."""
     config = profile_config(environment)
-    base = Path(environment["VASTARMORAI_STATE_DIR"])
-    directory = state.state_dir(config, base=base)
+    directory = state.state_dir(config, base=config.parent.parent / "state")
     snapshots = {}
 
     def stop(run_id: str) -> None:
@@ -919,7 +928,7 @@ def foreground_instance(executable: Path, cwd: Path, environment: dict[str, str]
         except BaseException:
             log.flush()
             print(config.with_name("foreground.log").read_text(encoding="utf-8", errors="replace")[-4000:], flush=True)
-            service_diagnostics(config.parent)
+            service_diagnostics(config)
             raise
         finally:
             try:
@@ -931,14 +940,14 @@ def foreground_instance(executable: Path, cwd: Path, environment: dict[str, str]
                         child.kill()
                         child.wait(timeout=5)
             finally:
-                cleanup_stack(config, snapshots, stop, state_base=base)
+                cleanup_stack(config, snapshots, stop)
 
 
-def verify_foreground_pair(executable: Path, raw: dict, environment: dict[str, str]) -> None:
-    """Two users of the same binary can share a state root without sharing their supervisor."""
+def verify_foreground_pair(executable: Path, environment: dict[str, str]) -> None:
+    """Two users of the same binary have independent default data roots and supervisors."""
     root = executable.parent
     cwd = root.parent
-    shared = dict(environment, VASTARMORAI_STATE_DIR=str(cwd / "shared-state"))
+    shared = environment.copy()
     shared.pop("VASTARMORAI_FAKE_RECORD_FILE", None)
     users = [dict(shared, **profile_environment(cwd / name)) for name in ("用户 A", "用户 B")]
     ports = iter(deployment_ports(6))
@@ -947,17 +956,16 @@ def verify_foreground_pair(executable: Path, raw: dict, environment: dict[str, s
         command(executable, ["--Initialize"], cwd, user)
         if not config.is_file() or not config.with_name("vastarmorai-secrets.json").is_file():
             raise RuntimeError("Frozen initialization did not create the per-user configuration and keys")
-        test = copy.deepcopy(raw)
+        test = json.loads(config.read_bytes())
         for service in test["mcpServers"]:
             service["enabled"] = False
-            if service["type"] == "materials":
-                service["settings"]["root"] = str(resolve_path(service["settings"]["root"], root))
         test["gateway"]["port"] = next(ports)
         test["publicUrl"] = f"http://127.0.0.1:{test['gateway']['port']}/"
         test["admin"]["port"] = next(ports)
         test["llamaServer"].update(
             preferredPort=next(ports), arguments=[], installDirectory=str(cwd / "llama.cpp-bin"),
-            modelsRoot=str(cwd / "ModelsData/TransformerModels"), modelsPreset=str(root / "models.ini"),
+            modelsRoot=str(cwd / "ModelsData/TransformerModels"), modelsDirectory="SmartXH",
+            modelsPreset=str(root / "models.ini"),
         )
         test["startup"]["llamaPortSearchLimit"] = 1
         write_json(config, test)
@@ -992,7 +1000,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
         environment.update({
             "PATH": str(Path(os.environ["SystemRoot"]) / "System32") if os.name == "nt" else "",
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1",
-            "PYINSTALLER_RESET_ENVIRONMENT": "1", "VASTARMORAI_STATE_DIR": str(root / "state"),
+            "PYINSTALLER_RESET_ENVIRONMENT": "1", "VASTARMORAI_HOME": str(deployment / "数据 C"),
             "PYINSTALLER_CONFIG_DIR": str(root / "runtime-cache"), "UV_CACHE_DIR": str(root / "uv-cache"),
             "TEMP": str(root), "TMP": str(root), "TMPDIR": str(root),
         })
@@ -1017,6 +1025,9 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
             expected_references[service_id] = verify_default_references(
                 defaults, default_service["settings"].get("referencesFile", ""),
             )
+        command(executable, ["--Initialize"], deployment, environment)
+        config_path = profile_config(environment)
+        raw = json.loads(config_path.read_bytes())
         build_fake_llama(deployment)
         (deployment / "ModelsData/TransformerModels/SmartXH").mkdir(parents=True)
         (root / "models.ini").write_text("[smoke]\nctx-size = 64\n", encoding="utf-8")
@@ -1027,9 +1038,9 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
                 if "referencesFile" not in settings:
                     expected_references.setdefault(service_id, "")
                 else:
-                    fixture = root / (service_id + "-references.json")
+                    fixture = config_path.parent / "configure" / (service_id + "-references.json")
                     if service_id in expected_references:
-                        fixture.write_bytes(resolve_path(settings["referencesFile"], defaults).read_bytes())
+                        fixture.write_bytes(resolve_path(settings["referencesFile"], config_path.parent).read_bytes())
                     else:
                         # Use a unique public fixture instead of copying a deployment's private list.
                         url = f"https://example.org/{service_id}"
@@ -1042,7 +1053,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
                 continue
             settings = service["settings"]
             if packaged_materials:
-                settings["root"] = str(resolve_path(settings["root"], defaults))
+                settings["root"] = str(resolve_path(settings["root"], config_path.parent))
             else:
                 service_id = service["id"]
                 materials = root / service_id / "Products"
@@ -1051,13 +1062,12 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
                     f'+++\ntitle = "Frozen smoke product"\nsource_url = "https://example.test/{service_id}"\n'
                     '+++\n\n# Frozen smoke product\n\nIsolated smoke material.\n', encoding="utf-8",
                 )
-                settings["root"] = f"./{service_id}"
+                settings["root"] = str(materials.parent)
         raw["llamaServer"].update({
-            "installDirectory": "../llama.cpp-bin", "modelsRoot": "../ModelsData/TransformerModels",
-            "modelsDirectory": "SmartXH",
-            "modelsPreset": "./models.ini", "arguments": ["--fake-spawn-child"],
+            "installDirectory": str(deployment / "llama.cpp-bin"),
+            "modelsRoot": str(deployment / "ModelsData/TransformerModels"), "modelsDirectory": "SmartXH",
+            "modelsPreset": str(root / "models.ini"), "arguments": ["--fake-spawn-child"],
         })
-        raw["logging"]["directory"] = "./logs"
         chat, admin, llama, *ports = deployment_ports(3 + len(raw["mcpServers"]))
         raw["gateway"]["port"] = chat
         raw["admin"]["port"] = admin
@@ -1071,8 +1081,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
             "llamaReadyTimeoutSeconds": 15, "gatewayReadyTimeoutSeconds": 15,
             "pollIntervalMilliseconds": 50,
         })
-        verify_foreground_pair(executable, raw, environment)
-        config_path = root / "vastarmorai.json"
+        verify_foreground_pair(executable, environment)
         write_json(config_path, raw)
         before = set(deployment.rglob("*"))
         command(executable, ["--Doctor", "--RuntimeConfig", str(config_path)], deployment, environment)
@@ -1080,7 +1089,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
             raise RuntimeError("Frozen doctor unexpectedly wrote files")
         verify_lifecycle(executable, config_path, raw, environment, packaged_materials=packaged_materials,
                          expected_references=expected_references)
-    print("Frozen smoke passed: zero-argument foreground and shared-state isolation, help, version, "
+    print("Frozen smoke passed: zero-argument foreground and per-user HOME isolation, help, version, "
           "read-only doctor, full-stack start/status/restart/stop, "
           "root injection, configured MCP tools, retrieval and complete owned-process cleanup", flush=True)
     return version

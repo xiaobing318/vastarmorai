@@ -2,9 +2,9 @@
 
 ## 0. 运行方式
 
-资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。安装版编辑用户配置目录中的 `vastarmorai.json`，启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
+资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。源码版和安装版默认使用同一份 `H/config/vastarmorai.json`，其中 `H` 表示由 `VASTARMORAI_HOME` 或平台默认位置确定的数据根目录。启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
 
-开发机器可使用完整的 `vastarmorai.local.json`，每条启动或管理命令都必须显式指定 `--RuntimeConfig vastarmorai.local.json`。该文件不会自动加载，也不会与默认配置合并。发行包只包含默认配置模板。用户目录与状态根的区别见[环境变量手册](../../docs/environment.md)。
+如需使用其他配置，启动和管理命令均加 `--RuntimeConfig FILE`，选择当前根目录中已登记的配置。外部或未登记的文件不能直接使用。要将开发数据与日常数据分开，请先按[环境变量手册](../../docs/environment.md)设置独立的根目录，再初始化配置。
 
 公开 MCP 路径为 `/vastarmorai-mcp-materials/mcp`。浏览器从 [https://chat.vastarmorai.com/](https://chat.vastarmorai.com/) 访问时，托管 MCP 自动使用同源地址，不会请求浏览者自己的 localhost。
 
@@ -170,7 +170,7 @@ SAFE_ANSWER:
 
 ## 2. 资料格式与热更新
 
-资料根目录由根配置中资料服务项的 `settings.root` 指定，默认是用户数据目录中的 `src/vastarmorai-materials`，源码版相对项目根目录。子项目附带的独立配置使用相对于本目录的 `../vastarmorai-materials`。文件必须放在上表的五个一级分类下。
+资料根目录由根配置中资料服务项的 `settings.root` 指定，源码版和安装版都默认使用 `H/data/src/vastarmorai-materials`。自选外部资料目录时，相对路径从受管配置所在目录解析。子项目附带的独立配置使用相对于本目录的 `../vastarmorai-materials`。文件必须放在上表的五个一级分类下。
 
 MCP 只索引五个一级分类目录及其子目录中的 `*.md` 文件。资料根目录的 `README.md`、`_maintenance` 目录，以及分类目录中的 xlsx 参数表、图片等非 Markdown 文件都不参与检索。目录与工具的对应关系、字段含义、`page_type` 清单和已知来源特性见 官方资料库的 `README.md`。
 
@@ -223,6 +223,8 @@ coverage_notes = ["已核验本页 HTML 正文。", "介绍图片已完成视觉
 
 资料 MCP 的内部监听端口默认从 31813 开始，在配置允许的范围内向上寻找可用端口。它使用带会话的 Streamable HTTP，支持 SSE 响应。客户端可通过默认网关的稳定地址 `http://127.0.0.1:31810/vastarmorai-mcp-materials/mcp` 连接。
 
+由启动器管理时，MCP 配置与运行发现文件保存在本次实例的 `H/state/<配置路径摘要>/<运行 ID>/` 中。独立启动 MCP 时，可选的 `--runtime-file` 只能指向 `H/state/standalone/` 内尚不存在的文件。同名文件已存在时启动会失败，请为每个实例选择不同文件名。
+
 启动器从 `publicUrl` 派生允许来源，并加入本机网关地址。网关和 MCP 均校验来源，不要通过放开全部 Origin 解决配置错误。请求体大小、并发 MCP 请求数和上游超时由根配置 `gateway` 管理。
 
 `maxConcurrentMcpRequests` 限制 POST 调用，`maxConcurrentMcpStreams` 独立限制 GET/SSE，二者默认均为 16。DELETE 使用独立的 4 个关闭请求额度，事件流不会挤占工具调用和会话关闭通道。`requestBodyTimeoutSeconds` 默认 30 秒，限制客户端正文总读取时间，超时返回 408 并释放额度。会话在 `mcpServers[].sessionIdleTimeoutSeconds` 指定时间内没有新请求时回收，默认 1800 秒，客户端之后需要重新初始化。
@@ -246,15 +248,15 @@ Windows 在当前版本的程序目录执行以下命令查看 MCP 日志。
 
 Linux 安装版使用 `vastarmorai-cli` 加相同参数。从源码查看时，Windows 使用 `.\vastarmorai-dev.ps1`，Linux 使用 `./vastarmorai-dev.sh`，参数同上。
 
-若实例由本地配置启动，以上命令也要增加 `--RuntimeConfig vastarmorai.local.json`，否则会查询默认配置对应的另一份运行记录。
+如需查看其他已登记配置的日志，请使用与启动时相同的 `VASTARMORAI_HOME` 和 `--RuntimeConfig FILE`。
 
 MCP 诊断包含工具名、耗时、结果数量、索引状态和资料解析错误。MCP 和网关异常事件保留错误码、阶段、原始 `errorMessage` 和完整异常链堆栈，网关中关联请求的事件还保留请求 ID。同一异常传播经过多层时只记录一份完整堆栈。正常断连、取消和停止不新增故障堆栈。
 
 日志不做脱敏。应用不主动采集工具查询原文、完整返回正文、聊天正文、请求头或局部变量，异常消息中已有的信息原样保留。HTTP 错误响应与 MCP 对外诊断摘要保持独立，不将日志堆栈返回给调用者。`supervisor` 日志用于定位启动和就绪失败，`gateway` 日志用于定位 Origin、代理、请求限制及上游连接错误。
 
-日志轮转、保留时间和目录统一使用根 `logging` 配置。默认每文件 10 MiB、5 份备份、历史运行保留 30 天，停止服务不会立即清除日志。
+日志固定写入 `H/state/logs/<运行 ID>/`。通过运行配置中的 `logging` 设置级别、轮转和保留时间。默认每文件 10 MiB、5 份备份、历史运行保留 30 天，停止服务不会立即清除日志。
 
-子进程 stdout/stderr 原样转存，不再次受到父进程事件日志等级过滤。将 `logging.level` 调为 WARNING 或 ERROR 后，已经由子进程输出的错误与多行堆栈仍会保留。
+`logging.level` 可选 `INFO` 或 `DEBUG`。子进程 stdout/stderr 原样转存，两种级别都会保留子进程输出的错误与多行堆栈。
 
 ## 5. 测试与排错
 

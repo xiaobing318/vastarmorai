@@ -11,8 +11,9 @@ from starlette.applications import Starlette
 
 from tests import test_session_archive as archive_fixture
 from tests.test_gateway import MCP_URLS, _root_config, _set_upstream_client
+from tests.test_gateway_paths import managed_gateway
 from tests.test_session_admin import ADMIN, CHAT, PREFIX, login
-from vastarmorai_service_manager import admin, cli, gateway, session_archive, session_live_routes
+from vastarmorai_service_manager import admin, cli, gateway, session_archive, session_live_routes, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_listener import AdminListener
 from vastarmorai_service_manager.processes import identity
@@ -34,12 +35,10 @@ def start(conv="first"):
 
 @pytest.mark.asyncio
 async def test_private_gateway_role_registers_both_live_endpoints_with_its_run_key(tmp_path, monkeypatch):
-    raw = {**_root_config(allowedOrigins=[CHAT]), "usageDb": str(tmp_path / "usage.sqlite3"), "mcpUrls": MCP_URLS}
-    config = tmp_path / "gateway.json"
-    config.write_text(json.dumps(raw), encoding="utf-8")
+    config, _ = managed_gateway(tmp_path, monkeypatch, allowedOrigins=[CHAT])
     apps = []
     monkeypatch.setenv("VASTARMORAI_SESSION_LIVE_KEY", KEY)
-    monkeypatch.setattr(gateway.uvicorn, "run", lambda app, **settings: apps.append(app))
+    monkeypatch.setattr(gateway, "serve_gateway", lambda app, **settings: apps.append(app))
     assert cli._private_role(["_gateway", "--config", str(config), "--llama-url", "http://127.0.0.1:12345"]) == 0
     assert "VASTARMORAI_SESSION_LIVE_KEY" not in os.environ
     async with httpx.AsyncClient(transport=httpx.ASGITransport(apps[0]), base_url=CHAT) as client:
@@ -120,7 +119,7 @@ async def test_managed_long_poll_rechecks_identity_and_login_at_delivery(tmp_pat
     result = ({"sessions": [{"id": archive_id, "epoch": 1, "title": "draft-secret"}], "cursor": "c"}
               if action == "delete-catalog" else {"epoch": 1, "body": {"content": "draft-secret"}})
     peer = GatedPeer(result)
-    app = admin.create_admin_app(object(), tmp_path / "cfg.json", tmp_path, 31811, tmp_path, live_peer=peer)
+    app = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path, live_peer=peer)
     url = PREFIX + ("/live" if action == "delete-catalog" else "/" + archive_id + "/live")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=ADMIN, headers={"origin": ADMIN}) as client:
         assert (await client.get(url)).status_code == 401
@@ -183,7 +182,7 @@ async def test_admin_reads_uncommitted_fields_over_the_verified_loopback_connect
     raw = {**_root_config(port=port, allowedOrigins=[chat]), "usageDb": str(tmp_path / "usage.sqlite3")}
     server = AdminListener(gateway.create_gateway_app(raw, "http://127.0.0.1:12345", MCP_URLS, live_key=KEY), sock)
     peer = LivePeer("127.0.0.1", port, identity(os.getpid()), KEY)
-    app = admin.create_admin_app(object(), tmp_path / "cfg.json", tmp_path, 31811, tmp_path, live_peer=peer)
+    app = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path, live_peer=peer)
     try:
         server.start(5)
         async with (httpx.AsyncClient(base_url=chat, trust_env=False, headers={"origin": chat, "x-archive-source": SOURCE}) as writer,
@@ -332,3 +331,71 @@ async def test_parallel_writer_confirmations_query_only_their_own_message(tmp_pa
         for mid in ids:
             assert (await write(mid, "ping", 1))["archived"]
         assert checked == []
+
+
+@pytest.mark.asyncio
+async def test_live_archive_access_recovers_after_rejected_path(tmp_path):
+    db = tmp_path / "sessions.sqlite3"
+    app = Starlette(routes=session_live_routes.gateway_live_routes(db, [CHAT], KEY))
+    peer = GatedPeer({"epoch": 1})
+    peer.resume.set()
+    manager = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path, live_peer=peer)
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=CHAT) as client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(manager), base_url=ADMIN, headers={"origin": ADMIN}) as reader,
+    ):
+        await login(reader)
+        origin = {"origin": CHAT, "x-archive-source": SOURCE}
+        private = {"x-vastarmor-live-key": KEY}
+        ack = (await client.post(WRITER, json=start(), headers=origin)).raise_for_status().json()
+        archive_id = ack["archiveId"]
+        finish = {**start(), "archiveId": archive_id, "run": ack["run"], "op": "finish", "seq": 1, "sha256": "ab" * 32}
+        (await client.post(WRITER, json=finish, headers=origin)).raise_for_status()
+        query = {"archiveId": archive_id, "messageId": "m1", "cursor": None, "wait": 0}
+        live = PREFIX + "/" + archive_id + "/live"
+        alias = tmp_path / "unexpected-link"
+        alias.hardlink_to(db)
+        try:
+            for response in (
+                await client.post(WRITER, json=start("other"), headers=origin),
+                await client.post(WRITER, json={**start("missing"), "op": "remove"}, headers=origin),
+                await client.post(PRIVATE, json=query, headers=private),
+                await reader.get(live),
+            ):
+                assert response.status_code == 503
+                assert response.json() == {"error": "live_unavailable"}
+        finally:
+            alias.unlink()
+        (await client.post(WRITER, json=start("other"), headers=origin)).raise_for_status()
+        (await client.post(PRIVATE, json=query, headers=private)).raise_for_status()
+        (await reader.get(live)).raise_for_status()
+
+
+@pytest.mark.asyncio
+async def test_reservation_cleanup_retries_after_rejected_path(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    db = tmp_path / "sessions.sqlite3"
+    identifier = session_archive.reserve_live_archive(db, SOURCE, "stale", 1)
+    later = session_archive._now() + session_archive.LIVE_RESERVATION_TTL + 1
+    monkeypatch.setattr(session_archive, "_now", lambda: later)
+    alias = tmp_path / "unexpected-link"
+    alias.hardlink_to(db)
+    delays = asyncio.Queue()
+    resume = asyncio.Event()
+
+    async def pause(delay):
+        delays.put_nowait(delay)
+        await resume.wait()
+        resume.clear()
+
+    monkeypatch.setattr(session_live_routes, "asyncio", SimpleNamespace(
+        create_task=asyncio.create_task, sleep=pause, gather=asyncio.gather,
+    ))
+    async with session_live_routes.live_reservation_cleanup(db):
+        assert await asyncio.wait_for(delays.get(), 3) == 60
+        alias.unlink()
+        assert session_archive.lookup_live_archive(db, SOURCE, "stale", 1) == identifier
+        resume.set()
+        assert await asyncio.wait_for(delays.get(), 3) == 60
+        assert session_archive.lookup_live_archive(db, SOURCE, "stale", 1) is None

@@ -26,7 +26,7 @@ class ServiceProvider:
 def _run_materials(argv: list[str]) -> None:
     from vastarmorai_mcp_materials.cli import main
 
-    main(argv)
+    main(argv, managed=True)
 
 
 def _materials_tools() -> Iterable[str]:
@@ -54,7 +54,7 @@ def _materials_child_settings(
 def _run_websearch(argv: list[str]) -> None:
     from vastarmorai_mcp_websearch.cli import main
 
-    main(argv)
+    main(argv, managed=True)
 
 
 def _websearch_tools() -> Iterable[str]:
@@ -74,6 +74,8 @@ def _websearch_child_settings(
     settings: dict[str, Any], resolve: Callable[[str], Path], validate_files: bool,
 ) -> dict[str, Any]:
     child = {"provider": settings.get("provider", "auto")}
+    if "fallbackToFree" in settings:
+        child["fallbackToFree"] = settings["fallbackToFree"]
     if "autoEngineOrder" in settings:
         child["autoEngineOrder"] = list(settings["autoEngineOrder"])
     if "referencesFile" in settings:

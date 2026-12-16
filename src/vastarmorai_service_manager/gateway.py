@@ -29,6 +29,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_runtime.endpoints import positive_timeout
+from vastarmorai_mcp_runtime.paths import checked_path, home_lease, paths
 from vastarmorai_mcp_websearch.network import WebError, checked_public_url
 
 from . import __version__, lifecycle_gate, state
@@ -1155,6 +1156,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def read_gateway_config(path: str | Path, *, managed: bool = False) -> dict[str, Any]:
+    """Only an enrolled instance may supply writable database and routing paths."""
+    config = checked_path(Path(path).expanduser().absolute())
+    raw = None if managed else read_json(config)
+    if raw is not None and not {"usageDb", "routeFile", "routeAckFile"}.intersection(raw):
+        return raw
+    directory = state.require_run_directory(config.parent)
+    if state.io_directory(config) != directory / "gateway.json":
+        raise ValueError(f"Invalid gateway configuration path: {config}")
+    if raw is None:
+        raw = read_json(config)
+    data = state.checked_data_directory(state.io_directory(paths().data) / directory.parent.name)
+    expected = {
+        "usageDb": data / "analytics.sqlite3",
+        "routeFile": directory / "mcp-routes.json",
+        "routeAckFile": directory / "mcp-routes.ack.json",
+    }
+    for field, target in expected.items():
+        if raw.get(field) != str(checked_path(target)):
+            raise ValueError(f"Invalid gateway path for {field}")
+    return raw
+
+
 def running_gateway(raw: dict[str, Any], llama_url: str) -> Starlette:
     """Consume the supervisor's per-run credential only at a process entry point."""
     return create_gateway_app(raw, llama_url, raw.get("mcpUrls"),
@@ -1171,9 +1195,10 @@ def serve_gateway(app: Starlette, **options: Any) -> None:
     finished = threading.Event()
     preparation = Preparation(directory, app.state.writes, directory / "gateway.ready")
     committed = None
+    path_error = None
 
     def watch() -> None:
-        nonlocal committed
+        nonlocal committed, path_error
         while not finished.wait(0.2):
             try:
                 command = preparation.approved
@@ -1204,13 +1229,25 @@ def serve_gateway(app: Starlette, **options: Any) -> None:
                     server.should_exit = True
                     return
             except (OSError, RuntimeError, ValueError):
-                # A transient read failure must not kill the watcher or acknowledge a stop.
-                continue
+                # Retry transient I/O errors, but never accept a redirected control path.
+                try:
+                    preparation.check_paths()
+                    checked_path(directory.parent / "launcher.lock")
+                    for name in ("gateway.stop", "gateway.failed", "gateway.accepted"):
+                        checked_path(directory / name)
+                except ValueError as exc:
+                    path_error = exc
+                    server.should_exit = True
+                    return
+                except OSError:
+                    continue
 
     watcher = threading.Thread(target=watch, name="gateway-stop", daemon=True)
     watcher.start()
     try:
         server.run()
+        if path_error is not None:
+            raise path_error
         if committed and server.started and app.state.shutdown_complete:
             state.write_json(directory / "gateway.closed", committed)
     finally:
@@ -1226,11 +1263,13 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
     stage = "configuration"
     try:
-        raw = read_json(Path(args.config))
-        stage = "application"
         from .ui_assets import ui_read_lock
 
-        with lifecycle_gate.runtime_lease(), ui_read_lock():
+        user = paths()
+        state.check_home(user)
+        with lifecycle_gate.runtime_lease(), home_lease(user.home), ui_read_lock():
+            raw = read_gateway_config(args.config)
+            stage = "application"
             app = running_gateway(raw, args.llama_url)
             settings: GatewaySettings = app.state.settings
             stage = "http_server"

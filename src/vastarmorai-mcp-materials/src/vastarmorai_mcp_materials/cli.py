@@ -14,8 +14,8 @@ from typing import Any
 import uvicorn
 
 from vastarmorai_mcp_runtime.runtime import (
-    remove_owned_runtime as _remove_owned_runtime, reserve_server_socket, runtime_payload,
-    write_runtime as _write_runtime,
+    discovery_path, remove_owned_runtime as _remove_owned_runtime, reserve_server_socket, runtime_payload,
+    server_lease, write_runtime as _write_runtime,
 )
 
 from . import __version__
@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"vastarmorai-mcp-materials {__version__}",
     )
     parser.add_argument("--config", required=True, help="Path to vastarmorai-mcp-materials.json")
-    parser.add_argument("--runtime-file", help="Optional path for atomic runtime discovery JSON")
+    parser.add_argument("--runtime-file", help="Optional discovery JSON under VASTARMORAI_HOME/state/standalone")
     return parser
 
 
@@ -52,6 +52,7 @@ async def _serve(config: AppConfig, runtime_file: Path | None) -> None:
     instance_id = uuid.uuid4().hex
     server: uvicorn.Server | None = None
     task: asyncio.Task[None] | None = None
+    published = None
     stage = "reserve_port"
     try:
         sock, port = reserve_server_socket(config)
@@ -76,7 +77,7 @@ async def _serve(config: AppConfig, runtime_file: Path | None) -> None:
             await asyncio.sleep(0.02)
         if runtime_file is not None:
             stage = "runtime_discovery"
-            _write_runtime(runtime_file, payload)
+            published = _write_runtime(runtime_file, payload)
         _log_event("mcp_started", pid=os.getpid(), port=port, serverVersion=__version__)
         print(json.dumps(payload, ensure_ascii=False), flush=True)
         stage = "http_serve"
@@ -92,12 +93,13 @@ async def _serve(config: AppConfig, runtime_file: Path | None) -> None:
         finally:
             if sock is not None:
                 sock.close()
-            _remove_owned_runtime(runtime_file, instance_id)
+            if published is not None:
+                _remove_owned_runtime(runtime_file, instance_id, published)
             if sock is not None:
                 _log_event("mcp_stopped", pid=os.getpid(), port=port)
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, *, managed: bool = False) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -105,11 +107,12 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     stage = "configuration"
     try:
-        config = load_server_config(args.config)
-        stage = "runtime_path"
-        runtime_file = Path(args.runtime_file).resolve() if args.runtime_file else None
-        stage = "service"
-        asyncio.run(_serve(config, runtime_file))
+        with server_lease(managed=managed):
+            config = load_server_config(args.config)
+            stage = "runtime_path"
+            runtime_file = discovery_path(args.runtime_file, managed=managed)
+            stage = "service"
+            asyncio.run(_serve(config, runtime_file))
     except KeyboardInterrupt:
         return
     except Exception as exc:

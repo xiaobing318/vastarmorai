@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from vastarmorai_mcp_websearch.config import load_config
+from vastarmorai_mcp_websearch.config import installation_key_file, load_config, selected_key
 
 
 def _load(tmp_path, **changes):
@@ -38,3 +38,44 @@ def test_standalone_integral_ports_and_explicit_origins(tmp_path):
 def test_standalone_rejects_invalid_endpoints(tmp_path, change):
     with pytest.raises(ValueError):
         _load(tmp_path, **change)
+
+
+def test_fallback_defaults_on_and_accepts_only_booleans(tmp_path):
+    _load(tmp_path)
+    path = tmp_path / "standalone.json"
+    assert load_config(path).fallback_to_free is True
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["websearch"] = {"provider": "deepseek", "fallbackToFree": False}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert load_config(path).fallback_to_free is False
+    config["websearch"]["fallbackToFree"] = "false"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="fallbackToFree"):
+        load_config(path)
+
+
+def test_only_selected_key_is_required_and_unsafe_files_fail_closed(tmp_path, monkeypatch):
+    home = tmp_path / "中文 home"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+    keys = installation_key_file()
+    assert keys == home / "config/vastarmorai-secrets.json"
+    assert selected_key("deepseek") is None and not home.exists()
+    keys.parent.mkdir(parents=True)
+    keys.write_text('{"keys":{"deepseek":"a b","brave":"example"}}', encoding="utf-8-sig")
+    assert selected_key("deepseek") is None and selected_key("brave") == "example"
+    for malformed in ('{"keys":', '{}', '{"keys":true}', '[]'):
+        keys.write_text(malformed, encoding="utf-8")
+        assert selected_key("auto") is None
+        with pytest.raises(ValueError):
+            selected_key("deepseek")
+    keys.write_text('{"keys":{"deepseek":"example"}}', encoding="utf-8")
+    (tmp_path / "duplicate").hardlink_to(keys)
+    with pytest.raises(ValueError):
+        selected_key("deepseek")
+    keys.unlink()
+    try:
+        keys.symlink_to(tmp_path / "missing")
+    except OSError:
+        pytest.skip("Symlink creation is unavailable")
+    with pytest.raises(ValueError):
+        selected_key("deepseek")

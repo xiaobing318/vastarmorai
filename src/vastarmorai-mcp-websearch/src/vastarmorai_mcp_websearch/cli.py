@@ -8,7 +8,9 @@ import uuid
 from pathlib import Path
 
 import uvicorn
-from vastarmorai_mcp_runtime.runtime import remove_owned_runtime, reserve_server_socket, runtime_payload, write_runtime
+from vastarmorai_mcp_runtime.runtime import (
+    discovery_path, remove_owned_runtime, reserve_server_socket, runtime_payload, server_lease, write_runtime,
+)
 
 from . import __version__
 from .config import WebConfig, load_config
@@ -24,6 +26,7 @@ async def serve(config: WebConfig, runtime_file: Path | None) -> None:
         server = uvicorn.Server(uvicorn.Config(
             app, host=config.server.host, port=port, access_log=False, log_level="info",
         ))
+        published = None
         task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
             while not server.started:
@@ -32,7 +35,7 @@ async def serve(config: WebConfig, runtime_file: Path | None) -> None:
                     raise RuntimeError("Web search MCP stopped before becoming ready")
                 await asyncio.sleep(0.02)
             if runtime_file is not None:
-                write_runtime(runtime_file, payload)
+                published = write_runtime(runtime_file, payload)
             print(json.dumps(payload, ensure_ascii=False), flush=True)
             await task
         finally:
@@ -41,21 +44,24 @@ async def serve(config: WebConfig, runtime_file: Path | None) -> None:
                     server.should_exit = True
                     await task
             finally:
-                remove_owned_runtime(runtime_file, instance)
+                if published is not None:
+                    remove_owned_runtime(runtime_file, instance, published)
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, *, managed: bool = False) -> None:
     parser = argparse.ArgumentParser(description="Run the VASTARMOR public web search MCP service")
     parser.add_argument("--version", action="version", version=f"vastarmorai-mcp-websearch {__version__}")
     parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--runtime-file", type=Path)
+    parser.add_argument("--runtime-file", type=Path, help="Optional discovery JSON under VASTARMORAI_HOME/state/standalone")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
     try:
-        asyncio.run(serve(load_config(args.config), args.runtime_file))
+        with server_lease(managed=managed):
+            runtime_file = discovery_path(args.runtime_file, managed=managed)
+            asyncio.run(serve(load_config(args.config), runtime_file))
     except KeyboardInterrupt:
         pass
 

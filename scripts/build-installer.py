@@ -22,6 +22,7 @@ import traceback
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -162,7 +163,6 @@ def deployment_config(
             else:
                 raise ValueError(f"The installer ships {REFERENCES_TEMPLATE.as_posix()}. "
                                  "Configure a private list after installation.")
-    result["logging"]["directory"] = "./logs"
     result["$schema"] = "./vastarmorai.schema.json"
     return validate_configuration_data(result)
 
@@ -208,6 +208,7 @@ class PresetResource:
 @dataclass(frozen=True)
 class DeploymentSources:
     config_file: Path
+    preset_file: Path
     source: dict[str, Any]
     materials: dict[str, Path]
     reference_targets: dict[str, Path]
@@ -263,12 +264,16 @@ def preset_resources(
         paths.append((source, relative))
 
     for directory, directories, files in os.walk(configure, followlinks=False):
-        directories[:] = sorted(name for name in directories if name not in {".git", ".codex", "__pycache__"})
+        directories[:] = sorted(
+            name for name in directories if name not in {".git", ".codex", "__pycache__"}
+            and not (Path(directory) / name).is_junction()
+        )
         for name in sorted(files):
             if Path(name).suffix.casefold() == ".ini" and name.casefold() not in LEGACY_REFERENCE_NAMES:
                 source = Path(directory) / name
                 target = source.resolve()
-                if (target not in reference_files and target.name.casefold() not in LEGACY_REFERENCE_NAMES
+                if (target.is_relative_to(configure) and target not in reference_files
+                        and target.name.casefold() not in LEGACY_REFERENCE_NAMES
                         and file_identity(target) not in reference_ids):
                     reserve(source, Path("configure") / source.relative_to(configure))
 
@@ -318,47 +323,103 @@ def preflight_materials(root: Path, settings: dict[str, Any], excluded: frozense
 
 MCP_PACKAGES = ("vastarmorai-mcp-materials", "vastarmorai-mcp-websearch")
 REFERENCES_TEMPLATE = Path("configure/websearch-references.json")
-PRIVATE_DIRECTORIES = {".runtime", ".run", ".build-tools", ".venv", "logs"}
+PRIVATE_DIRECTORIES = {".runtime", ".run", ".build-tools", ".venv", "logs", ".settings"}
 PRIVATE_FILENAMES = {
     "admin-auth.json", "vastarmorai-secrets.json", "vastarmorai.local.json",
+    ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
     "buildconfig.local.json", "build-config.local.json",
     "buildconfig.json", "buildconfig.schema.json", "build-config.json", "build-config.schema.json",
 }
 PRIVATE_SUFFIX = re.compile(r"(?:^(?:analytics|sessions)\.sqlite3(?:-(?:wal|shm|journal))?|\.log(?:\.\d+)?)$", re.IGNORECASE)
 
 
-def runtime_files(root: Path, config_file: Path, source: dict, materials: dict[str, Path]) -> set[Path]:
+def frozen_folders(root: Path) -> tuple[Path, ...]:
+    """Project trees collected recursively by PyInstaller and the native installer."""
+    return (
+        root / "ui/admin/dist", root / "ui/chat/dist", root / "packaging/licenses",
+        *(root / "src" / name / "src" / name.replace("-", "_") for name in MCP_PACKAGES),
+    )
+
+
+def runtime_files(root: Path, config_file: Path, materials: dict[str, Path], preset: Path) -> set[Path]:
     """Identify private files, including originals of renamed hard links inside the corpus."""
+    from vastarmorai_mcp_runtime.paths import paths
     from vastarmorai_service_manager.state import io_directory
 
-    private_dirs = {
-        io_directory(root / ".runtime").resolve(),
-        io_directory(config_file.parent / ".runtime").resolve(),
-        io_directory(configured_path(config_file, source["logging"]["directory"])).resolve(),
-        io_directory(Path(os.environ.get("VASTARMORAI_STATE_DIR", root / ".runtime"))).resolve(),
-    }
+    private_dirs: set[Path] = set()
     protected = {
         (parent / name).resolve()
         for parent in (root, root / "scripts", config_file.parent)
         for name in PRIVATE_FILENAMES | {"buildConfig.local.json"}
     }
-    trees = {io_directory(path).resolve() for path in materials.values()}
-    if any(tree.is_relative_to(private) for tree in trees for private in private_dirs):
-        raise ValueError("Materials directory is inside the configured log or runtime directory")
-    for tree in trees | private_dirs:
+
+    def protect_home(home: Path | None = None) -> None:
+        user = paths(home)
+        protected.add(io_directory(user.home / ".home.lock"))
+        private_dirs.update(io_directory(path) for path in (user.config, user.data, user.state, user.cache))
+
+    def marked(home: Path) -> bool:
+        return any((home / marker).is_file() for marker in (
+            ".home.lock", "config/layout.json", "config/managed-configs.json",
+        ))
+
+    protect_home()
+    for parent in (root, config_file.parent):
+        for name in (".runtime", "logs"):
+            directory = io_directory(parent / name)
+            if directory.is_symlink() or directory.is_junction():
+                raise ValueError(f"Linked runtime directory: {directory}")
+            private_dirs.add(directory.resolve())
+    corpora = {io_directory(path) for path in materials.values()}
+    configure = io_directory(root / "configure")
+    trees = corpora | {configure, *(io_directory(path) for path in frozen_folders(root))}
+    for tree in trees:
+        if tree.resolve() != tree:
+            raise ValueError(f"Linked deployment directory: {tree}")
+    # Only inspect the selected inputs and their ancestors. A different HOME may
+    # have been active when a corpus or preset was created.
+    inputs = trees | {io_directory(path).resolve() for path in (config_file, preset, root / REFERENCES_TEMPLATE)}
+    candidates = {part.parent for path in inputs for part in (path, *path.parents)
+                  if part.name.casefold() in {"config", "data", "state", "cache"}}
+    for home in candidates:
+        if marked(home):
+            protect_home(home)
+    if any(tree.is_relative_to(private) for tree in corpora for private in private_dirs):
+        raise ValueError("Materials directory is inside a private runtime directory")
+
+    def onerror(error: OSError) -> None:
+        # Refuse to publish if an unreadable subtree could hide private hard links.
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    # Discover nested homes first, then enumerate their managed trees for renamed hard links.
+    for tree in chain(trees, private_dirs):
         if not tree.is_dir():
             continue
-        for directory, children, filenames in os.walk(tree, followlinks=False):
+        ignored = {".git", ".codex", "__pycache__"} if tree in corpora or tree == configure else set()
+        if tree in corpora:
+            ignored.add("node_modules")
+        for directory, children, filenames in os.walk(tree, onerror=onerror, followlinks=False):
             folder = Path(directory)
-            children[:] = [name for name in children if name.casefold() not in {".git", ".codex", "__pycache__", "node_modules"}
-                           and not (folder / name).is_junction() and not (folder / name).is_symlink()]
-            private_folder = (tree in private_dirs or any(folder.is_relative_to(path) for path in private_dirs)
+            if tree not in private_dirs and (
+                any(name.casefold() == ".home.lock" for name in filenames)
+                or any(name.casefold() == "config" for name in children) and marked(folder)
+            ):
+                private_dirs.add(folder)
+                children.clear()
+                continue
+            private_folder = (tree in private_dirs
                               or any(part.casefold() in PRIVATE_DIRECTORIES for part in folder.relative_to(tree).parts))
+            children[:] = [
+                name for name in children
+                if (private_folder or name.casefold() not in ignored)
+                and folder / name not in private_dirs
+                and not (folder / name).is_junction() and not (folder / name).is_symlink()
+            ]
             for name in filenames:
-                if name.casefold() == "agents.md":
-                    continue
                 if private_folder or name.casefold() in PRIVATE_FILENAMES or PRIVATE_SUFFIX.search(name):
-                    protected.add((folder / name).resolve())
+                    protected.add(folder / name)
+    protected.update(private_dirs)
     return protected
 
 
@@ -388,13 +449,17 @@ def deployment_sources(root: Path, selected_config: Path | None) -> DeploymentSo
     reference_files = {template, *reference_targets.values()}
     if not preset.is_file():
         raise FileNotFoundError(f"Model preset does not exist: {preset}")
-    private_files = frozenset((reference_files - {template}) | runtime_files(root, config_file, source, materials))
+    private_lists = {path for path in reference_files - {template} if not path.is_dir()}
+    private_files = frozenset(private_lists | runtime_files(root, config_file, materials, preset))
     private_ids = {identity for path in private_files if (identity := file_identity(path)) is not None}
+    for path in (config_file, template):
+        if file_identity(path) in private_ids:
+            raise ValueError(f"Deployment template shares a private file identity: {path}")
     reference_ids = private_ids.copy()
     if (identity := file_identity(template)) is not None:
         reference_ids.add(identity)
     if preset in reference_files or file_identity(preset) in reference_ids:
-        raise ValueError(f"modelsPreset and a web search references file share the same path or file identity: {preset}")
+        raise ValueError(f"modelsPreset and a private or references file share the same path or file identity: {preset}")
     presets, selected_preset = preset_resources(root, preset, reference_files, reference_ids, portable=selected_config is None)
     for service in source["mcpServers"]:
         if service["type"] == "materials":
@@ -407,8 +472,30 @@ def deployment_sources(root: Path, selected_config: Path | None) -> DeploymentSo
         template_bytes, _ = load_reference_template(template)
     except (OSError, ValueError) as exc:
         raise ValueError(f"Invalid release template {REFERENCES_TEMPLATE}: {exc}") from exc
-    return DeploymentSources(config_file, source, materials, reference_targets, private_files,
+    return DeploymentSources(config_file, preset, source, materials, reference_targets, private_files,
                              frozenset(private_ids), template_bytes, presets, selected_preset)
+
+
+def validate_frozen_resources(root: Path, sources: DeploymentSources) -> None:
+    """Cover assets collected directly by PyInstaller or the native installer."""
+    private_ids = sources.private_file_ids | {
+        identity for path in runtime_files(root, sources.config_file, sources.materials, sources.preset_file)
+        if (identity := file_identity(path)) is not None
+    }
+
+    def check(path: Path) -> None:
+        if path.is_symlink() or path.is_junction() or file_identity(path) in private_ids:
+            raise ValueError(f"Linked or private installer resource: {path}")
+
+    check(root / "assets/vastarmorai.ico")
+    check(root / "scripts/update.schema.json")
+    check(root / "vastarmorai.schema.json")
+    for name in MCP_PACKAGES:
+        check(root / "src" / name / f"{name}.schema.json")
+    for folder in frozen_folders(root):
+        check(folder)
+        for path in folder.rglob("*"):
+            check(path)
 
 
 def stage_deployment(
@@ -435,7 +522,7 @@ def stage_deployment(
         if io_directory(original).resolve() != io_directory(original):
             raise ValueError(f"Linked materials directory replaced the preflight root: {original}")
     # copytree uses extended paths on Windows, so compare both sides in the same form.
-    protected = sources.private_files | runtime_files(root, sources.config_file, sources.source, sources.materials)
+    protected = sources.private_files | runtime_files(root, sources.config_file, sources.materials, sources.preset_file)
     private_lists = {io_directory(path).resolve() for path in protected if not io_directory(path).is_dir()}
     # A private list may have been atomically replaced while freezing the executable.
     private_ids = sources.private_file_ids | {
@@ -453,6 +540,7 @@ def stage_deployment(
                 continue
             path = folder / name
             if (name.casefold() in PRIVATE_DIRECTORIES | PRIVATE_FILENAMES or PRIVATE_SUFFIX.search(name)
+                    or path in protected
                     or (name.casefold() in LEGACY_REFERENCE_NAMES and path.is_file())):
                 ignored.add(name)
             elif path.is_junction() or (path.is_symlink() and path.is_dir()):
@@ -485,19 +573,24 @@ def stage_deployment(
             material_root, bundle / service["settings"]["root"],
             symlinks=False, ignore=ignore_material_files, copy_function=copy_material_file,
         )
+
+    def copy_resource(relative: Path) -> None:
+        source = root / relative
+        if file_identity(source) in private_ids:
+            raise ValueError(f"Deployment resource shares a private file identity: {source}")
+        destination = bundle / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
     write_object(bundle / "vastarmorai.json", config)
-    shutil.copy2(root / "vastarmorai.schema.json", bundle / "vastarmorai.schema.json")
+    copy_resource(Path("vastarmorai.schema.json"))
     # Generate a clean deployment template even if the build host has real keys.
     write_object(bundle / "vastarmorai-secrets.json", {"keys": {}})
     for name in MCP_PACKAGES:
-        destination = bundle / "src" / name
-        destination.mkdir(parents=True, exist_ok=True)
         for suffix in (".schema.json", ".md"):
-            shutil.copy2(root / "src" / name / (name + suffix), destination / (name + suffix))
+            copy_resource(Path("src") / name / (name + suffix))
     for relative in ("README.md", "docs/development.md", "docs/environment.md", "configure/README.md"):
-        destination = bundle / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(root / relative, destination)
+        copy_resource(Path(relative))
     validate_configuration(bundle / "vastarmorai.json")
 
 
@@ -749,6 +842,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
             )
 
         with ui_read_lock(ROOT):
+            validate_frozen_resources(ROOT, sources)
             freeze("vastarmorai-cli.spec")
         freeze("maintenance.spec")
         from scripts.installer_tools import stage_tools

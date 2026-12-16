@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from vastarmorai_service_manager import admin
+from vastarmorai_service_manager import admin, state
 from vastarmorai_service_manager.admin_auth import API_PATH, AdminAuth, AdminError
 
 
@@ -52,7 +52,7 @@ def server(tmp_path, monkeypatch):
     assets.mkdir()
     (assets / "index.html").write_text("<html>vastarmorai console</html>", encoding="utf-8")
     controller = Controller()
-    return controller, admin.create_admin_app(controller, tmp_path / "cfg.json", tmp_path / "state", 31811, assets)
+    return controller, admin.create_admin_app(controller, state.default_config_path(), tmp_path / "state", 31811, assets)
 
 
 def browser(app, *, host="127.0.0.1", port=31811, peer="127.0.0.1", cookies=None):
@@ -131,7 +131,7 @@ async def test_rejects_foreign_origin_host_peer_and_missing_csrf(server):
 
 
 async def test_default_http_port_origin_is_same_authority(tmp_path):
-    app = admin.create_admin_app(Controller(), tmp_path / "cfg.json", tmp_path / "state", 80, tmp_path)
+    app = admin.create_admin_app(Controller(), state.default_config_path(), tmp_path / "state", 80, tmp_path)
     async with browser(app, port=80) as client:
         for host, origin in [("127.0.0.1", "http://127.0.0.1"), ("localhost:80", "http://localhost"),
                              ("localhost", "http://localhost:80")]:
@@ -147,8 +147,8 @@ async def test_default_http_port_origin_is_same_authority(tmp_path):
 
 async def test_same_browser_can_manage_two_local_installations(tmp_path):
     jar = CookieJar()
-    a = admin.create_admin_app(Controller(), tmp_path / "one.json", tmp_path / "one", 31811, tmp_path)
-    b = admin.create_admin_app(Controller(), tmp_path / "two.json", tmp_path / "two", 31821, tmp_path)
+    a = admin.create_admin_app(Controller(), state.default_config_path(), tmp_path / "one", 31811, tmp_path)
+    b = admin.create_admin_app(Controller(), state.default_config_path(), tmp_path / "two", 31821, tmp_path)
     async with browser(a, port=31811, cookies=jar) as first, browser(b, port=31821, cookies=jar) as second:
         await sign_in(first)
         assert (await second.get(API_PATH + "/session")).json() == {"authenticated": False}
@@ -224,7 +224,6 @@ def test_login_attempt_limit_and_expiry(tmp_path, monkeypatch):
 
 async def test_admin_reads_real_configuration_and_empty_usage(tmp_path, monkeypatch):
     from vastarmorai_mcp_websearch import engines
-    from vastarmorai_service_manager import admin_settings, state
 
     catalog = {
         "sample": {"id": "sample", "label": "Sample", "scope": "general"},
@@ -234,12 +233,10 @@ async def test_admin_reads_real_configuration_and_empty_usage(tmp_path, monkeypa
     monkeypatch.setattr(engines, "DEFAULT_AUTO_ORDER", ("reference", "sample"))
     install = tmp_path / "installation"
     install.mkdir()
-    monkeypatch.setattr(state, "application_root", lambda: install)
-    monkeypatch.setattr(admin_settings, "installation_key_file", lambda: install / "vastarmorai-secrets.json")
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "state"))
-    config = install / "vastarmorai.json"
+    config = state.default_config_path()
+    config.parent.mkdir()
     config.write_bytes((Path(__file__).resolve().parents[1] / "vastarmorai.json").read_bytes())
-    app = admin.create_admin_app(Controller(), config, state.state_dir(config), 31811, install)
+    app = admin.create_admin_app(Controller(), config, state.data_dir(config), 31811, install)
     async with browser(app) as client:
         await sign_in(client)
         response = await client.get(API_PATH + "/services")

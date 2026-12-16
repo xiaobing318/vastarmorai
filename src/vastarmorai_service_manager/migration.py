@@ -127,7 +127,10 @@ def _check_distribution(directory: Path) -> None:
 
 def _configuration(directory: Path, config_path: Path, layout: Layout) -> dict:
     """Rebase shipped files, retaining absolute references to user-owned external resources."""
-    config = validate_configuration_data(read_json(config_path))
+    config = read_json(config_path)
+    if isinstance(config.get("logging"), dict):
+        config["logging"].pop("directory", None)
+    config = validate_configuration_data(config)
 
     def relocate(value: str, *resources: tuple[str, Path]) -> str:
         absolute = resolve_path(value, config_path.parent)
@@ -153,17 +156,18 @@ def _configuration(directory: Path, config_path: Path, layout: Layout) -> dict:
             )
         elif service["type"] == "websearch" and "referencesFile" in settings:
             settings["referencesFile"] = relocate(settings["referencesFile"], presets)
-    config["logging"]["directory"] = relocate(config["logging"]["directory"], ("logs", layout.user.state / "logs"))
     return validate_configuration_data(config)
 
 
-def validate_keys(path: Path) -> dict:
+def validate_keys(path: Path, *, strict: bool = True) -> dict:
     check_link(path)
     if not path.exists():
         return {"keys": {}}
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("搜索密钥文件必须是独立的常规文件")
     raw = read_json(path)
     if (not isinstance(raw.get("keys"), dict)
-            or any(value != "" and not valid_provider_key(value) for value in raw["keys"].values())):
+            or (strict and any(value != "" and not valid_provider_key(value) for value in raw["keys"].values()))):
         raise ValueError("搜索密钥文件格式不兼容")
     return raw
 

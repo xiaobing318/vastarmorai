@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vastarmorai_mcp_runtime.paths import UserPaths
+from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import (
     __version__, lifecycle_gate, maintenance, maintenance_data, maintenance_runtime, maintenance_system as system, state,
 )
@@ -21,8 +21,8 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(system.subprocess, "Popen", unexpected)
     monkeypatch.setattr(system.subprocess, "run", unexpected)
     root = tmp_path.resolve() / "vastarmorai"
-    paths = UserPaths(*(root / k for k in ("config", "data", "state", "cache")))
-    monkeypatch.setattr(state, "paths", lambda: paths)
+    monkeypatch.setenv("VASTARMORAI_HOME", str(root))
+    paths = state.paths()
     monkeypatch.setattr(lifecycle_gate, "result_path", lambda: tmp_path / "result.json", raising=False)
     monkeypatch.setattr(system, "notify", lambda message: None)
     monkeypatch.setattr(lifecycle_gate, "local_app_data", lambda: root.parent)
@@ -32,9 +32,11 @@ def isolated(tmp_path, monkeypatch):
         location.mkdir(parents=True)
         (location / "private").write_bytes(b"user data")
     state.write_json(paths.config / "managed-configs.json", {"version": 1, "profiles": []})
+    state.write_json(paths.config / "vastarmorai.schema.json", {})
     state.write_json(paths.config / "layout.json", {
         "layoutVersion": 1, "applicationVersion": __version__, "profiles": {},
-        "managedFiles": ["config/layout.json", "config/vastarmorai.json", "config/managed-configs.json"],
+        "managedFiles": ["config/layout.json", "config/vastarmorai.json", "config/managed-configs.json",
+                         "config/vastarmorai.schema.json"],
         "managedPaths": {key: str(getattr(paths, key)) for key in names},
         "importedFrom": {"directory": str(root.parent / "legacy")},
     })
@@ -59,14 +61,14 @@ def package(tmp_path):
 def trace(monkeypatch, isolated, tmp_path):
     log = []
     config = isolated.config / "vastarmorai.json"
-    records = [
-        {"runtimeConfig": str(config), "runId": letter * 32, "stateDir": str(isolated.state / letter),
-         "stateOverride": str(tmp_path / "external") if letter == "a" else "",
-         "stateHome": str(tmp_path / "xdg-state"), "dataHome": str(tmp_path / "xdg-data"),
-         "configHome": str(tmp_path / "xdg-config"), "cacheHome": str(tmp_path / "xdg-cache"),
-         "status": status, "authVariables": []}
-        for letter, status in (("a", "running"), ("b", "stopping"))
-    ]
+    records = []
+    other = state.paths(tmp_path / "另一数据目录")
+    for letter, status, user in (("a", "running", isolated), ("b", "stopping", other)):
+        path = user.config / "vastarmorai.json"
+        records.append({
+            "runtimeConfig": str(path), "runId": letter * 32, "home": str(user.home),
+            "stateDir": str(state.state_dir(path, base=user.state)), "status": status, "authVariables": [],
+        })
 
     @contextmanager
     def intent(*, target_version):
@@ -77,21 +79,17 @@ def trace(monkeypatch, isolated, tmp_path):
             log.append("unlock")
 
     def service(args, *, env, **kwargs):
-        assert args[-2:] == ["--RuntimeConfig", str(config)]
-        assert env["XDG_STATE_HOME"] == str(tmp_path / "xdg-state")
-        assert env["XDG_DATA_HOME"] == str(tmp_path / "xdg-data")
-        assert env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg-config")
-        assert env["XDG_CACHE_HOME"] == str(tmp_path / "xdg-cache")
+        record = next(record for record in records if args[-1] == record["runtimeConfig"])
+        assert args[-2] == "--RuntimeConfig"
+        assert env["VASTARMORAI_HOME"] == record["home"]
         if "_maintenance_stop" in args:
             assert args[2] == "--RunId"
             assert kwargs["input"] == b"e" * 32
             assert "e" * 32 not in args and "e" * 32 not in env.values()
-            record = next(r for r in records if r["runId"] == args[3])
-            assert env.get("VASTARMORAI_STATE_DIR", "") == record["stateOverride"]
+            assert record["runId"] == args[3]
             log.append("stop-" + args[3][0])
         else:
             assert args[1:3] == ["--Start", "--Detach"]
-            assert env["VASTARMORAI_STATE_DIR"] == str(tmp_path / "external")
             log.append("start")
         return SimpleNamespace(returncode=0)
 
@@ -215,10 +213,11 @@ def test_purge_refuses_unsafe_or_unenrolled_roots(isolated, reason, monkeypatch)
         layout = state.read_json(marker)
         layout["managedFiles"].append(path + "/keep")
         state.write_json(marker, layout)
-        maintenance_data.purge()
+        with home_lease(exclusive=True):
+            maintenance_data.purge()
         assert source.is_file() and not config.exists()
     else:
-        with pytest.raises(RuntimeError):
+        with home_lease(exclusive=True), pytest.raises(RuntimeError):
             maintenance_data.purge()
         assert config.is_file()
     assert (isolated.cache / "private").exists()
@@ -264,13 +263,26 @@ def test_windows_msi_protocol_and_purge_conditions(monkeypatch, tmp_path):
     monkeypatch.setattr(lifecycle_gate, "msi_leave", leave)
     monkeypatch.setattr(system, "registration", lambda: None)
     monkeypatch.setattr(system.Installation, "command", lambda self, role: tmp_path / role)
-    monkeypatch.setattr(maintenance_data, "purge", lambda: calls.append("purge"))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "do-not-purge"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "untrusted-default"))
+
+    def purge(*, user):
+        assert user.home == tmp_path / "vastarmorai"
+        with pytest.raises(RuntimeError), home_lease(user.home):
+            pytest.fail("MSI must hold the default HOME exclusively")
+        calls.append("purge")
+
+    monkeypatch.setattr(maintenance_data, "purge", purge)
     args = [code, __version__, "123", "--remove"]
     assert maintenance._msi(["--msi-begin", *args, "a" * 32]) == 0
     assert maintenance._msi(["--msi-abort", *args, "--purge-after-uninstall"]) == 2
     assert maintenance._msi(["--msi-end", *args]) == 0
     assert maintenance._msi(["--msi-end", *args, "--purge-after-uninstall"]) == 0
     assert calls == ["begin", "end", "end", "purge"]
+    assert not (tmp_path / "do-not-purge").exists()
+    with home_lease(tmp_path / "vastarmorai"):
+        assert maintenance._msi(["--msi-end", *args, "--purge-after-uninstall"]) == 1
+    assert calls[-1] == "end"
     assert maintenance._msi(["--msi-end", *args, "--purge-after-uninstall", "--pending-reboot"]) == 0
     assert calls[-1] == "end"
     args[0] = code.lower()
@@ -331,9 +343,13 @@ def test_gui_stages_private_copy_then_acknowledges_verified_package(tmp_path, tr
                        size=package.size, version=package.version)
     request = state.read_json(stage / "request.json")
     assert request["operation"] == "upgrade" and request["package"]["path"] == str(package.path)
+    assert request["home"] == str(state.paths().home)
     assert state.read_json(stage / "accepted.json") == {"accepted": True}
     monkeypatch.setattr(maintenance, "_start", start_gui)
     assert maintenance._run(stage) == 0
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "unconfirmed"))
+    assert maintenance._run(stage) == 1
+    assert trace.log.count("apply") == 1
     assert trace.log[-1] == "gui"
 
 
@@ -370,9 +386,11 @@ def test_package_changed_before_authorization_is_rejected(package):
         system._pkexec(system.Installation(__version__), package)
 
 
-def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated, tmp_path):
+def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated):
+    from tests.test_installation import _registered_profile
+
     first = isolated.config / "vastarmorai.json"
-    second = tmp_path / "stopped.json"
+    second = _registered_profile(isolated, first)
     raw = state.read_json(first)
     model = isolated.data / "src/models"
     model.mkdir(parents=True)
@@ -381,7 +399,7 @@ def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated, tm
     state.write_json(second, raw)
     marker = isolated.config / "layout.json"
     layout = state.read_json(marker)
-    layout["managedFiles"].append("data/src/models/external.gguf")
+    layout["managedFiles"].extend(["data/src/models/external.gguf", second.relative_to(isolated.home).as_posix()])
     state.write_json(marker, layout)
     entries = []
     for config in (first, second):
@@ -394,19 +412,27 @@ def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated, tm
             (data / name).touch()
         (runtime / "last-run.json").touch()
         entries.append({
-            "config": str(config), "data": str(data), "runtime": str(runtime), "logs": str(tmp_path / "external"),
+            "config": str(config), "data": str(data), "runtime": str(runtime), "logs": str(isolated.state / "logs"),
             "preexisting": {"runtime": [], "logs": [], "data": ["analytics.sqlite3"]},
         })
     state.write_json(isolated.config / "managed-configs.json", {"version": 1, "profiles": entries})
-    maintenance_data.purge()
+    run = isolated.state / "logs" / ("f" * 32)
+    state.write_json(run / ".vastarmorai-log-run.json", {
+        "application": "vastarmorai", "runId": run.name, "formatVersion": 1, "createdAt": 1,
+    })
+    for name in ("launcher.log", "vastarmorai-mcp-materials.log.2", "personal.log"):
+        (run / name).touch()
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
     for entry in entries:
         data, runtime = Path(entry["data"]), Path(entry["runtime"])
         assert (data / "sentinel").is_file() and (runtime / "sentinel").is_file()
         assert (data / "analytics.sqlite3").is_file()
         assert not (data / "sessions.sqlite3").exists()
         assert not (data / "admin-auth.json").exists() and not (runtime / "last-run.json").exists()
-    assert (model / "external.gguf").is_file() and second.exists()
+    assert (model / "external.gguf").is_file() and not second.exists()
     assert not first.exists()
+    assert {file.name for file in run.iterdir()} == {"personal.log"}
 
 
 def test_uncertain_reinstall_after_uninstall_cancels_cleanup(tmp_path, trace, monkeypatch):
@@ -440,7 +466,7 @@ def test_preflight_auth_isolation_and_no_serialized_secrets(tmp_path, trace, pac
 
     def call(command, *, env, **kwargs):
         actual = {key: env[key] for key in maintenance_runtime.AUTH_NAMES if key in env}
-        if "--Start" in command and env.get("VASTARMORAI_STATE_DIR"):
+        if "--Start" in command and env["VASTARMORAI_HOME"] == first["home"]:
             assert actual == expected
         else:
             assert not actual
@@ -506,7 +532,8 @@ def test_unclaimed_update_and_webengine_cache_sentinels_survive(isolated):
     (app / "storage").mkdir()
     (app / "storage/Cookies").touch()
     (app / "storage/personal").touch()
-    maintenance_data.purge()
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
     assert not (updates / name).exists() and not (app / "storage/Cookies").exists()
     assert (updates / "vastarmorai-0.13.0-linux-x86_64.deb").exists()
     assert (app / "storage/personal").exists()
@@ -517,7 +544,6 @@ def test_installer_layout_round_trip_removes_only_owned_paths(tmp_path, monkeypa
     from vastarmorai_service_manager import installation
 
     user = sandbox(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "paths", lambda: user)
     monkeypatch.setattr(lifecycle_gate, "local_app_data", lambda: user.config.parent.parent)
     sentinel = user.data / "src/vastarmorai-materials/operator.md"
     sentinel.parent.mkdir(parents=True)
@@ -526,7 +552,8 @@ def test_installer_layout_round_trip_removes_only_owned_paths(tmp_path, monkeypa
     sessions = state.data_dir(config) / "sessions.sqlite3"
     sessions.parent.mkdir(parents=True, exist_ok=True)
     sessions.touch()
-    maintenance_data.purge()
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
     assert sentinel.read_bytes() == b"preexisting"
     assert not config.exists() and not sessions.exists()
     assert not (user.data / "src/vastarmorai-materials/index.md").exists()
@@ -539,12 +566,7 @@ def test_windows_reopen_only_after_commit_and_preserve_separate_environments(
     primary = {
         **trace.records[0], "stateDir": str(state.state_dir(trace.config)), "windowId": "1" * 32,
     }
-    secondary = {
-        **trace.records[1], "windowId": "2" * 32, "runtimeConfig": str(tmp_path / "second.json"),
-        "stateHome": str(tmp_path / "secondary-state"), "cacheHome": str(tmp_path / "secondary-cache"),
-        "configHome": str(tmp_path / "secondary-config"), "dataHome": str(tmp_path / "secondary-data"),
-        "stateOverride": str(tmp_path / "override"), "authVariables": ["LLAMA_API_KEY"],
-    }
+    secondary = {**trace.records[1], "windowId": "2" * 32, "authVariables": ["LLAMA_API_KEY"]}
     closed_manually = {**secondary, "windowId": "3" * 32, "runtimeConfig": str(tmp_path / "third.json")}
     monkeypatch.setattr(lifecycle_gate, "registered_windows", lambda: [primary, secondary, closed_manually])
     monkeypatch.setattr(lifecycle_gate, "commit_windows", lambda: trace.log.append("commit") or [primary, secondary])
@@ -584,50 +606,83 @@ def test_windows_reopen_only_after_commit_and_preserve_separate_environments(
     assert command[1:] == ["--RuntimeConfig", secondary["runtimeConfig"], "--ResumeWindow"]
     assert main[1:] == ["--RuntimeConfig", str(trace.config)]
     assert directory.name == (package.version if outcome == "upgrade" else __version__)
-    assert env["VASTARMORAI_STATE_DIR"] == secondary["stateOverride"]
-    for key in ("state", "cache", "config", "data"):
-        assert env[f"XDG_{key.upper()}_HOME"] == secondary[key + "Home"]
+    assert env["VASTARMORAI_HOME"] == secondary["home"]
     assert env["LLAMA_API_KEY"] == "window-credential-placeholder"
     assert env["LLAMA_API_KEY"] not in maintenance._journal().read_text()
 
 
-@pytest.mark.parametrize("damage", ["missing", "json", "invalid"])
-def test_unreadable_external_profile_is_isolated_and_reported(tmp_path, isolated, trace, damage, monkeypatch):
-    external = tmp_path / "old-profile.json"
-    if damage == "json":
-        external.write_bytes(b"{")
-    elif damage == "invalid":
-        state.write_json(external, {"configurationVersion": 4, "llamaServer": {}})
-    databases = []
-    entries = []
-    for config in (trace.config, external):
-        data = state.state_dir(config, base=isolated.data)
-        runtime = state.state_dir(config, base=isolated.state)
-        data.mkdir(parents=True)
-        databases.append(data / "sessions.sqlite3")
-        databases[-1].touch()
-        entries.append({
-            "config": str(config), "data": str(data), "runtime": str(runtime),
-            "logs": str(isolated.state / "logs"),
-            "protectedPaths": [str(isolated.config / "configure")] if config == external else [],
-            "preexisting": {"runtime": [], "logs": [], "data": []},
-        })
-    state.write_json(isolated.config / "managed-configs.json", {"version": 1, "profiles": entries})
-    protected = isolated.config / "configure/models.ini"
-    protected.parent.mkdir()
-    protected.touch()
-    marker = isolated.config / "layout.json"
-    layout = state.read_json(marker)
-    layout["managedFiles"].append("config/configure/models.ini")
-    state.write_json(marker, layout)
-    messages = []
-    monkeypatch.setattr(system, "notify", messages.append)
+@pytest.mark.parametrize("damage", ["external", "unregistered", "logs", "database"])
+def test_invalid_catalog_cancels_cleanup_before_handoff(tmp_path, isolated, trace, damage):
+    entry = {
+        "config": str(trace.config), "data": str(state.data_dir(trace.config)),
+        "runtime": str(state.state_dir(trace.config)), "logs": str(isolated.state / "logs"),
+        "preexisting": {"runtime": [], "logs": [], "data": []},
+    }
+    if damage == "external":
+        entry["config"] = str(tmp_path / "external.json")
+    elif damage == "unregistered":
+        entry["config"] = str(isolated.config / "unregistered.json")
+    elif damage == "logs":
+        entry["logs"] = str(isolated.state / "alternate")
+    else:
+        entry["data"] = str(state.paths(tmp_path / "other").data)
+    state.write_json(isolated.config / "managed-configs.json", {"version": 1, "profiles": [entry]})
+    with pytest.raises(RuntimeError, match="登记"):
+        maintenance._maintain(tmp_path, trace.config, None, True)
+    assert "stop-a" not in trace.log and "apply" not in trace.log
+    assert trace.config.is_file()
+
+
+def test_source_process_using_home_blocks_uninstall_and_restores_services(tmp_path, isolated, trace):
+    with home_lease(isolated.home):
+        maintenance._maintain(tmp_path, trace.config, None, True)
+    assert "stop-a" in trace.log and "idle" in trace.log
+    assert "apply" not in trace.log and trace.log[-2:] == ["start", "gui"]
+    assert trace.config.exists() and "锁定" in maintenance.result_message()
+
+
+def test_shared_drain_then_exclusive_purge_only_for_origin(tmp_path, isolated, trace, monkeypatch):
+    secondary = trace.records[1]
+    secondary["status"] = "running"
+    other = Path(secondary["home"])
+    state.write_json(Path(secondary["runtimeConfig"]), {"user": "another"})
+    assert other != isolated.home
+
+    @contextmanager
+    def drain(records):
+        for home in (isolated.home, other):
+            with pytest.raises(RuntimeError), home_lease(home, exclusive=True):
+                pytest.fail("all participating homes must be locked during drain")
+        yield {record["runId"]: "e" * 32 for record in records}
+
+    def apply(*_):
+        with pytest.raises(RuntimeError), home_lease(isolated.home):
+            pytest.fail("the initiating home must be fenced before native uninstall")
+        with home_lease(other, exclusive=True):
+            trace.log.append("apply")
+
+    monkeypatch.setattr(maintenance, "drained", drain)
+    monkeypatch.setattr(system, "apply", apply)
     maintenance._maintain(tmp_path, trace.config, None, True)
-    assert "apply" in trace.log and not trace.config.exists()
-    assert not databases[0].exists() and databases[1].exists()
-    assert protected.exists()
-    assert len(messages) == 1
-    # The notice shows ordinary paths, without the Windows extended I/O prefix.
-    reported = messages[0].splitlines()
-    assert str(external) in reported and str(protected.parent) in reported
-    assert str(isolated.data / databases[1].parent.name) in reported
+    assert "stop-b" in trace.log and "apply" in trace.log and not trace.config.exists()
+    assert state.read_json(Path(secondary["runtimeConfig"])) == {"user": "another"}
+    assert (isolated.home / ".home.lock").is_file()
+
+
+@pytest.mark.parametrize("change", ["layout", "hardlink", "config"])
+def test_purge_rechecks_layout_after_drain(tmp_path, isolated, trace, monkeypatch, change):
+    def alter():
+        if change == "layout":
+            state.write_json(isolated.config / "layout.json", {"managedPaths": {}})
+        else:
+            target = trace.config if change == "config" else isolated.config / "vastarmorai.schema.json"
+            (tmp_path / "foreign-link").hardlink_to(target)
+
+    monkeypatch.setattr(lifecycle_gate, "confirm_idle", alter)
+    maintenance._maintain(tmp_path, trace.config, None, True)
+    assert "apply" not in trace.log and trace.config.exists()
+    if change == "config":
+        assert "start" not in trace.log and "gui" not in trace.log
+        assert "未能恢复窗口" in maintenance.result_message()
+    else:
+        assert trace.log[-2:] == ["start", "gui"]

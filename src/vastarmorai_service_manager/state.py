@@ -6,6 +6,7 @@ import hashlib
 from contextlib import nullcontext
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -13,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from vastarmorai_mcp_runtime.paths import paths
+from vastarmorai_mcp_runtime.paths import UserPaths, check_home as check_template_paths, checked_path, ordinary_path, paths
 
 
 def application_root() -> Path:
@@ -23,8 +24,7 @@ def application_root() -> Path:
 
 
 def default_config_path() -> Path:
-    root = paths().config if getattr(sys, "frozen", False) else application_root()
-    return root / "vastarmorai.json"
+    return paths().config / "vastarmorai.json"
 
 
 def canonical_config(path: str | Path | None = None) -> Path:
@@ -46,27 +46,87 @@ def io_directory(path: Path) -> Path:
 def state_dir(config_path: str | Path, *, base: Path | None = None) -> Path:
     normalized = os.path.normcase(str(canonical_config(config_path)))
     key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
-    if base is None:
-        override = os.environ.get("VASTARMORAI_STATE_DIR")
-        if override:
-            base = Path(override)
-        else:
-            base = paths().state if getattr(sys, "frozen", False) else application_root() / ".runtime"
-    return io_directory(base.expanduser().resolve() / key)
+    root = base.expanduser().absolute() if base is not None else paths().state
+    return checked_path(io_directory(root / key))
+
+
+def checked_database(path: Path) -> Path:
+    """SQLite can open its own journal and shared-memory sidecars on each connection."""
+    path = checked_path(path.absolute())
+    for suffix in ("-wal", "-shm", "-journal"):
+        checked_path(path.with_name(path.name + suffix))
+    return path
+
+
+def checked_data_directory(directory: Path) -> Path:
+    checked_path(directory / "admin-auth.json")
+    for database in ("analytics.sqlite3", "sessions.sqlite3"):
+        checked_database(directory / database)
+    return directory
 
 
 def data_dir(config_path: str | Path, *, base: Path | None = None) -> Path:
-    """Keep explicit roots and source checkouts compatible with the 0.11.0 layout."""
-    if base is None and getattr(sys, "frozen", False) and not os.environ.get("VASTARMORAI_STATE_DIR"):
-        base = paths().data
-    return state_dir(config_path, base=base)
+    return checked_data_directory(state_dir(config_path, base=base if base is not None else paths().data))
+
+
+def check_home(user: UserPaths) -> None:
+    root = application_root()
+    check_template_paths(user, root / "defaults" if getattr(sys, "frozen", False) else root)
+
+
+def require_managed_config(config: Path, user: UserPaths | None = None) -> Path:
+    """Read the committed enrollment without initializing a home or recovering transactions."""
+    user = user or paths()
+    check_home(user)
+    config = Path(config).expanduser().absolute()
+    if os.name == "nt":
+        candidate = ordinary_path(config)
+        root = ordinary_path(user.config)
+        if candidate.is_relative_to(root):
+            config = user.config / candidate.relative_to(root)
+    checked_path(config)
+    if config == user.config / "vastarmorai.json":
+        return config
+    identifier = config.parent.name
+    if (re.fullmatch("[0-9a-f]{24}", identifier)
+            and config == user.config / "profiles" / identifier / "vastarmorai.json"):
+        marker = read_json(checked_path(user.config / "layout.json")) or {}
+        profiles = marker.get("profiles")
+        expected = {name: str(getattr(user, name)) for name in ("config", "data", "state", "cache")}
+        if (type(marker.get("layoutVersion")) is int and marker["layoutVersion"] == 1
+                and marker.get("managedPaths") == expected and isinstance(profiles, dict)
+                and isinstance(marker.get("defaultProfile"), str) and marker["defaultProfile"] in profiles
+                and identifier != marker["defaultProfile"]):
+            record = profiles.get(identifier)
+            if (isinstance(record, dict) and record.get("config") == str(config)
+                    and record.get("data") == str(data_dir(config, base=user.data))
+                    and record.get("runtime") == str(state_dir(config, base=user.state))):
+                return config
+    raise ValueError(f"仅允许当前 VASTARMORAI_HOME 的默认配置或已登记的受管配置：{config}")
+
+
+def require_run_directory(path: Path) -> Path:
+    """Bind private service inputs to the current supervisor and its enrolled configuration."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("运行目录必须是绝对路径")
+    directory = checked_path(io_directory(path))
+    user = paths()
+    if (directory.parent.parent != io_directory(user.state)
+            or not re.fullmatch("[a-f0-9]{24}", directory.parent.name)
+            or not re.fullmatch("[a-f0-9]{32}", directory.name)):
+        raise ValueError("运行目录不属于当前 VASTARMORAI_HOME")
+    record = read_json(checked_path(directory.parent / "runtime.json")) or {}
+    if (record.get("runId") != directory.name or not isinstance(record.get("configPath"), str)
+            or state_dir(require_managed_config(Path(record["configPath"]), user)) != directory.parent):
+        raise ValueError("运行目录与当前实例不匹配")
+    return directory
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
     deadline = time.monotonic() + 2
     while True:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(checked_path(path.absolute()).read_text(encoding="utf-8"))
             break
         except FileNotFoundError:
             return None
@@ -80,13 +140,17 @@ def read_json(path: Path) -> dict[str, Any] | None:
 
 
 def write_json(path: Path, value: dict[str, Any]) -> None:
+    path = checked_path(path.absolute())
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     stream = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", newline="\n", prefix=".", suffix=".tmp", dir=path.parent, delete=False,
+        mode="w", encoding="utf-8", errors="backslashreplace", newline="\n",
+        prefix=".", suffix=".tmp", dir=path.parent, delete=False,
     )
     temporary = Path(stream.name)
+    identity = None
     try:
         with stream:
+            identity = os.fstat(stream.fileno())
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
             stream.flush()
@@ -94,14 +158,21 @@ def write_json(path: Path, value: dict[str, Any]) -> None:
         deadline = time.monotonic() + 2
         while True:
             try:
-                os.replace(temporary, path)
-                break
+                if not os.path.samestat(identity, checked_path(temporary).lstat()):
+                    raise ValueError("运行记录暂存文件已被替换")
+                os.replace(temporary, checked_path(path))
+                return
             except PermissionError:
                 if os.name != "nt" or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.01)
-    finally:
-        temporary.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            if identity is not None and os.path.samestat(identity, checked_path(temporary).lstat()):
+                temporary.unlink()
+        except (OSError, ValueError):
+            pass  # Never clean up an unverified replacement.
+        raise
 
 
 def read_state(root: Path) -> dict[str, Any] | None:
@@ -121,9 +192,7 @@ class LauncherLock:
         self.stream = None
 
     def __enter__(self) -> "LauncherLock":
-        path = self.root / "launcher.lock"
-        if self.root.is_symlink() or self.root.is_junction() or path.is_symlink():
-            raise ValueError(f"运行锁不能使用链接：{path}")
+        path = checked_path(self.root.absolute() / "launcher.lock")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         self.stream = os.fdopen(os.open(path, flags, 0o600), "a+b")
@@ -147,13 +216,21 @@ class LauncherLock:
                     import fcntl
 
                     fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
+                break
             except OSError:
                 if time.monotonic() >= deadline:
                     self.stream.close()
                     self.stream = None
                     raise RuntimeError("另一个 vastarmorai 启停操作仍在进行") from None
                 time.sleep(0.05)
+        try:
+            if not os.path.samestat(info, checked_path(path).lstat()):
+                raise RuntimeError(f"运行锁已被替换：{path}")
+            return self
+        except BaseException:
+            self.stream.close()
+            self.stream = None
+            raise
 
     def __exit__(self, *_: object) -> None:
         if self.stream is None:
@@ -207,7 +284,7 @@ def _retire_file(path: Path) -> None:
     deadline = time.monotonic() + 2
     while True:
         try:
-            path.unlink(missing_ok=True)
+            checked_path(path.absolute()).unlink(missing_ok=True)
             return
         except PermissionError as exc:
             if getattr(exc, "winerror", None) not in (32, 33) or time.monotonic() >= deadline:

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QVBoxLayout,
 )
 
-from . import __version__, maintenance, updater
+from . import __version__, maintenance, state, updater
 from .desktop_setup import STYLE, label
 
 
@@ -243,7 +243,7 @@ class _MaintenanceDialog(QDialog):
     def uninstall(self) -> None:
         self.heading.setText("卸载 vastarmorai")
         scope = "系统将移除所有用户共享的程序。\n" if os.name != "nt" else ""
-        self.text.setText(f"{scope}{STOP_NOTICE}\n\n是否同时删除当前用户的配置和应用数据？")
+        self.text.setText(f"{scope}{STOP_NOTICE}\n\n是否同时删除以下目录中的受管配置和应用数据？\n{state.paths().home}")
         keep = QRadioButton("保留配置和应用数据（推荐）")
         purge = QRadioButton("同时删除配置和应用数据")
         keep.setChecked(True)
@@ -259,7 +259,7 @@ class _MaintenanceDialog(QDialog):
         def describe(checked: bool) -> None:
             self.submit.setText("确认卸载并删除数据" if checked else "确认卸载")
             risk = "卸载成功后将删除受管理的会话、附件、密钥和设置，无法恢复。\n" if checked else ""
-            warning.setText(f"{risk}应用管理目录外的自定义文件、外部模型和资料、llama.cpp、旧版原件及其他用户的数据均会保留。")
+            warning.setText(f"{risk}其他数据目录、自定义文件、外部模型和资料、llama.cpp、旧版原件及其他用户的数据均会保留。")
             self.adjustSize()
 
         purge.toggled.connect(describe)

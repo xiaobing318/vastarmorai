@@ -77,9 +77,9 @@
         <Control Id="Message" Type="Text" X="18" Y="47" Width="334" Height="41"
                  Text="Stop services and close vastarmorai first. Uninstall keeps your settings and data by default (recommended)." />
         <Control Id="Cleanup" Type="CheckBox" X="18" Y="90" Width="334" Height="20"
-                 Property="DeleteUserData" CheckBoxValue="1" Text="Also delete my settings and application data on uninstall" />
+                 Property="DeleteUserData" CheckBoxValue="1" Text="Also delete managed data in %LOCALAPPDATA%\vastarmorai" />
         <Control Id="External" Type="Text" X="30" Y="113" Width="318" Height="26"
-                 Text="External models, materials and imported originals are kept." />
+                 Text="Custom data directories, external models, materials and imported originals are kept." />
         <Control Id="Repair" Type="PushButton" X="18" Y="154" Width="70" Height="20"
                  DisableCondition="REMOVE OR DeleteUserData" EnableCondition="NOT REMOVE AND NOT DeleteUserData" Text="Repair">
           <Publish Event="ReinstallMode" Value="amus" Order="1" />

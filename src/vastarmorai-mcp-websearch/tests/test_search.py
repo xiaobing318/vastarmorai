@@ -177,3 +177,33 @@ def test_visible_challenge_overrides_organic_cards_and_topic_mentions_are_harmle
         parse_results("html", page + b'<form id="challenge-form"></form></body></html>', url)
     assert challenged.value.code == "rate_limited"
     assert parse_results("html", page + b'<div id="captcha" hidden></div></body></html>', url)[0].url.endswith("/guide")
+
+
+async def test_bing_web_uses_standard_endpoint_and_existing_bing_rate_group(monkeypatch):
+    seen = []
+
+    async def fetch(url, **options):
+        seen.append((url, options))
+        return Response(url, 200, {}, _fixture("bing"))
+
+    monkeypatch.setattr(search, "fetch", fetch)
+    engine = search.SearchEngine(("bing-web",))
+    result = await engine.search({"query": "QGIS", "language": "zh-CN", "limit": 1}, "auto", None)
+    assert result["provider"] == "bing-web"
+    assert result["results"][0]["sources"] == ["bing-web"]
+    (url, options), = seen
+    assert url.partition("?")[0] == "https://www.bing.com/search"
+    assert parse_qs(urlsplit(url).query) == {"q": ["QGIS"], "setlang": ["zh-cn"]}
+    assert options["redirect_hosts"] == {"www.bing.com", "cn.bing.com"}
+    assert "headers" not in options and "body" not in options
+    assert engines.rate_group("bing-web") == engines.rate_group("bing-cn")
+
+
+@pytest.mark.parametrize("marker", ["b_no", "b_noResults"])
+def test_bing_web_recognizes_empty_pages_but_rejects_challenges(marker):
+    url = "https://www.bing.com/search"
+    empty = f'<li class="{marker}">No results</li>'
+    assert parse_results("bing", empty.encode(), url) == []
+    with pytest.raises(WebError) as refused:
+        parse_results("bing", (empty + '<form id="captcha"></form>').encode(), url)
+    assert refused.value.code == "rate_limited"

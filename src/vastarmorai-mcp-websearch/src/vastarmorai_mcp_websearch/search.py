@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import re
 import time
 from collections import deque
@@ -15,14 +16,16 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 import idna
 
 from . import engines
-from .network import WebError, checked_public_url, fetch
-from .paid import query_with_domains, search_paid
+from .config import valid_provider_key
+from .network import WebError, checked_public_url, checked_url, fetch
+from .paid import AccountError, query_with_domains, search_paid, validate_query
 from .serp import Candidate, parse_results
 
 
 _URLS = {"html": "https://html.duckduckgo.com/html/", "lite": "https://lite.duckduckgo.com/lite/"}
 _INTERVAL = 2.5
 _DEADLINE = 15.0
+_PRIMARY_BUDGET = 9.0
 _FINISH_RESERVE = 0.1
 _MODEL_NUMBER = r"\d{3,4}(?:[\s_-]*(?:xtx|xt|gre|ti(?:[\s_-]*super)?|super))?"
 _MODEL = re.compile(rf"(?<![a-z0-9])(?:(?:amd(?:\s+radeon)?|radeon)\s+(?=rx)"
@@ -56,7 +59,10 @@ _RUNTIME_FAMILIES = {
     "deno": "deno", "bun": "bun", "ruby": "ruby", "php": "php",
 }
 _COMPARABLE = {"model": _GPU_FAMILIES, "version": _RUNTIME_FAMILIES}
-_LEGACY_MODES = {"duckduckgo": ("html", "lite"), "bing-cn": ("bing-cn",), "bing-intl": ("bing-intl",)}
+_SEARCH_MODES = {
+    "bing-web": ("bing",), "naver": ("naver",),
+    "duckduckgo": ("html", "lite"), "bing-cn": ("bing-cn",), "bing-intl": ("bing-intl",),
+}
 _DDG_REGIONS = frozenset("""
 ar-es au-en at-de be-fr be-nl br-pt bg-bg ca-en ca-fr ct-ca cl-es cn-zh co-es hr-hr cz-cs dk-da ee-et
 fi-fi fr-fr de-de gr-el hk-tzh hu-hu is-is id-en in-en ie-en il-en it-it jp-jp kr-kr lv-lv lt-lt
@@ -323,6 +329,14 @@ def _results(candidates: list[Candidate], provider: str, args: dict) -> list[dic
 
 def _free_request(mode: str, args: dict) -> tuple[str, dict]:
     params = {"q": query_with_domains(args["query"], args["domains"])}
+    if mode == "bing":
+        if args["language"] != "all":
+            params["setlang"] = args["language"]
+        return "https://www.bing.com/search?" + urlencode(params), {"redirect_hosts": {"www.bing.com", "cn.bing.com"}}
+    if mode == "naver":
+        return "https://search.naver.com/search.naver?" + urlencode({"query": params["q"]}), {
+            "headers": {"Accept": "text/html"}, "redirect_hosts": {"search.naver.com"},
+        }
     language, _, region = args["language"].lower().partition("-")
     if language == "all":
         language = ""
@@ -358,7 +372,8 @@ def _free_request(mode: str, args: dict) -> tuple[str, dict]:
 def _retry_after(value: str) -> float:
     value = value.strip()
     if value.isascii() and value.isdecimal():
-        return float(value)
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) and seconds < 2**63 else 0.0
     # HTTP-date permits IMF-fixdate and the two obsolete HTTP forms.
     # The more permissive publication-date parser also accepts unrelated ISO dates.
     weekday = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
@@ -420,8 +435,10 @@ async def legacy_variant(mode: str, args: dict) -> tuple[list[Candidate], list[s
             exc.retry_after = retry_after
         raise
     warnings = []
-    if mode in {"bing-cn", "bing-intl"} and args["time_range"] != "any":
+    if mode in {"bing", "bing-cn", "bing-intl"} and args["time_range"] != "any":
         warnings.append("Bing did not apply the requested time range.")
+    if mode == "naver" and (args["language"] != "all" or args["time_range"] != "any"):
+        warnings.append("Naver did not apply language or time range preferences.")
     return candidates, warnings
 
 
@@ -496,14 +513,117 @@ def _all_failed(failures: list[dict]) -> WebError:
                  any(detail["retryable"] for detail in failures))
 
 
+@dataclass(slots=True)
+class _Primary:
+    """One provider and credential generation. Only completed, ordered observations count."""
+
+    issued: int = 0
+    observed: int = 0
+    last_checked: str | None = None
+    reason: str | None = None
+    code: str | None = None
+    retryable: bool = False
+    strikes: int = 0
+    resume: float = 0.0
+    probing: bool = False
+
+    def observe(self, sequence: int, error: WebError | None) -> None:
+        if sequence <= self.observed or (self.probing and sequence < self.issued):
+            return
+        self.observed = sequence
+        self.last_checked = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        if error is None:
+            self.reason = self.code = None
+            self.retryable = False
+            self.strikes = 0
+            self.resume = 0.0
+            return
+
+        # Only keep controlled codes and delays. Exceptions can reference request credentials.
+        reason = error.reason if isinstance(error, AccountError) else error.code
+        account = isinstance(error, AccountError)
+        if account != (self.reason in {"authentication_failed", "insufficient_balance"}):
+            self.strikes = 0
+        self.reason, self.code, self.retryable = reason, error.code, error.retryable
+        self.strikes = min(self.strikes + 1, 6)
+        delay = _retry_after(error.retry_after)
+        if account:
+            delay = max(delay, min(300, 60 << (self.strikes - 1)))
+        elif not delay and self.strikes >= 2:
+            delay = min(60, 5 << (self.strikes - 2))
+        # A failure from an overlapping request must not shorten an active Retry-After.
+        now = time.monotonic()
+        self.resume = max(self.resume if self.resume > now else 0.0, now + delay if delay else 0.0)
+
+    def status(self) -> dict:
+        remaining = max(0, math.ceil(self.resume - time.monotonic()))
+        if self.probing:
+            state = "probing"
+        elif remaining:
+            state = "cooling_down"
+        elif self.resume:
+            state = "probe_ready"
+        elif self.reason:
+            state = "unavailable"
+        else:
+            state = "available" if self.last_checked else "unknown"
+        return {"state": state, "last_checked": self.last_checked, "last_error": self.reason,
+                "retry_after_seconds": remaining, "probing": self.probing}
+
+
+def _check_cancelled() -> None:
+    # A provider may finish cleanup and return a value after catching cancellation.
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+
+
 class SearchEngine:
-    def __init__(self, auto_engine_order: tuple[str, ...] | None = None):
+    def __init__(self, auto_engine_order: tuple[str, ...] | None = None, *, fallback_to_free: bool = True):
         self.auto_engine_order = tuple(engines.DEFAULT_AUTO_ORDER if auto_engine_order is None else auto_engine_order)
         self._pacers = {engines.rate_group(name): _Pacer() for name in self.auto_engine_order}
         self.engine_states = {name: {"state": "unknown", "last_checked": None} for name in engines.ENGINE_CATALOG}
-        self._paid_resume: dict[str, float] = {}
+        self.fallback_to_free = fallback_to_free
+        self._generation = 0
+        self._primaries: dict[str, _Primary] = {}
+        self._primary = _Primary()
         self.queued_requests = 0
         self.active_requests = 0
+        self._closing: dict[asyncio.Task, asyncio.Task] = {}
+
+    def closing_transport(self) -> asyncio.Task | None:
+        """Keep the current search's capacity slot until its cancelled transport closes."""
+        return self._closing.get(asyncio.current_task())
+
+    async def _paid_request(self, provider: str, args: dict, key: str, warnings: list[str], stop: float):
+        # Cancelling the network task can take longer than the remaining fallback budget.
+        # Only this caller can commit a result or update the primary's recovery state.
+        request = asyncio.create_task(search_paid(provider, args, key, warnings))
+        try:
+            async with asyncio.timeout_at(stop):
+                return await asyncio.shield(request)
+        finally:
+            if not request.done():
+                owner = asyncio.current_task()
+                self._closing[owner] = request
+
+                def closed(task):
+                    if self._closing.get(owner) is task:
+                        del self._closing[owner]
+                    if not task.cancelled():
+                        task.exception()
+
+                request.add_done_callback(closed)
+                request.cancel()
+
+    def set_generation(self, generation: int) -> None:
+        # In-flight requests retain only detached objects, never the newly selected key's state.
+        if generation > self._generation:
+            self._generation = generation
+            self._primaries.clear()
+            self._primary = _Primary()
+
+    def primary_status(self) -> dict:
+        return self._primary.status()
 
     def _checked(self, name: str, state: str) -> None:
         self.engine_states[name] = {
@@ -528,12 +648,15 @@ class SearchEngine:
                         else:
                             response = await legacy_variant(mode, args)
                     except WebError as exc:
+                        _check_cancelled()
                         if exc.code == "rate_limited":
                             pacer.refuse(exc.retry_after)
                         raise
+                    _check_cancelled()
                     pacer.strikes = 0
                     return response
             except TimeoutError:
+                _check_cancelled()
                 if not on_wire:
                     raise WebError("busy", "The local search queue did not clear in time.", True) from None
                 raise WebError("timeout", "The search source did not respond in time.", True) from None
@@ -549,8 +672,25 @@ class SearchEngine:
                     self.queued_requests -= 1
         raise AssertionError("search retry loop exhausted")
 
-    async def _auto(self, args: dict, stop: float) -> dict:
-        order = [name for name in self.auto_engine_order if engines.applies_to(name, args)]
+    def _eligible(self, args: dict, *, direct: bool) -> list[str]:
+        order = []
+        invalid = False
+        for name in self.auto_engine_order:
+            if not engines.applies_to(name, args):
+                continue
+            if name in _SEARCH_MODES and engines.ENGINE_CATALOG[name].get("search") is None:
+                # GET query expansion can exceed the network URL limit before any I/O.
+                try:
+                    checked_url(_free_request(_SEARCH_MODES[name][0], args)[0])
+                except WebError:
+                    invalid = True
+                    continue
+            order.append(name)
+        if direct and invalid and not order:
+            raise WebError("invalid_argument", "The encoded query is too long for the selected search sources.")
+        return order
+
+    async def _auto(self, args: dict, stop: float, order: list[str]) -> dict:
         if not order:
             raise LocalSearchError(
                 "provider_unavailable", "No qualified anonymous engine applies. Open a known public URL "
@@ -567,7 +707,7 @@ class SearchEngine:
             source_stop = now + max(0.0, stop - now) / (len(order) - index)
             # A registered adapter owns the entire logical source, including formerly built-in IDs.
             registered = engines.ENGINE_CATALOG[name].get("search") is not None
-            modes = (None,) if registered else _LEGACY_MODES.get(name, (None,))
+            modes = (None,) if registered else _SEARCH_MODES.get(name, (None,))
             for position, mode in enumerate(modes):
                 now = loop.time()
                 attempt_stop = now + max(0.0, source_stop - now) / (len(modes) - position)
@@ -597,27 +737,84 @@ class SearchEngine:
             raise _all_failed(failures)
         return best.payload("partial" if failures else "ok", failures)
 
-    async def search(self, arguments: dict, provider: str, key: str | None) -> dict:
-        args = normalize_search(arguments)
-        stop = asyncio.get_running_loop().time() + _DEADLINE
-        if provider == "auto":
-            return await self._auto(args, stop - _FINISH_RESERVE)
-        if self._paid_resume.get(provider, 0.0) > time.monotonic():
-            raise LocalSearchError("rate_limited", "The selected provider's Retry-After interval is still active.", True)
+    async def _paid(self, args: dict, provider: str, key: str | None, primary: _Primary, stop: float) -> dict:
+        if not valid_provider_key(key):
+            primary.reason = "provider_not_configured"
+            raise LocalSearchError("provider_not_configured", "The selected provider needs a valid key.")
+        if primary.probing or primary.resume > time.monotonic():
+            raise LocalSearchError(primary.code, "The selected provider is cooling down or being probed.",
+                                   primary.retryable)
+        # No await separates eligibility and ownership of the single recovery probe.
+        probe = bool(primary.resume)
+        primary.probing = probe
+        primary.issued += 1
+        sequence = primary.issued
         warnings: list[str] = []
         self.active_requests += 1
         try:
-            async with asyncio.timeout_at(stop):
-                candidates = await search_paid(provider, args, key, warnings)
+            if asyncio.get_running_loop().time() >= stop:
+                raise TimeoutError
+            candidates = await self._paid_request(provider, args, key, warnings, stop)
+            _check_cancelled()
         except TimeoutError:
-            raise WebError("timeout", "Search deadline expired.", True) from None
+            _check_cancelled()
+            failure = WebError("timeout", "Search deadline expired.", True)
+            primary.observe(sequence, failure)
+            raise failure from None
         except WebError as exc:
-            if exc.code == "rate_limited" and (delay := _retry_after(exc.retry_after)) > 0:
-                self._paid_resume[provider] = max(self._paid_resume.get(provider, 0), time.monotonic() + delay)
+            _check_cancelled()
+            if exc.code in {"provider_unavailable", "timeout", "rate_limited"}:
+                primary.observe(sequence, exc)
             raise
         finally:
+            if probe:
+                primary.probing = False
             self.active_requests -= 1
         reply, outcome = _Reply.assess(provider, candidates, args, warnings)
+        primary.observe(sequence, None)
         if outcome in {"available", "empty"}:
             return reply.payload("ok", [])
         return reply.payload("partial", [{"provider": provider, "code": outcome, "retryable": True}])
+
+    async def search(self, arguments: dict, provider: str, key: str | None, *,
+                     generation: int | None = None, started_at: float | None = None) -> dict:
+        start = asyncio.get_running_loop().time() if started_at is None else started_at
+        args = normalize_search(arguments)
+        stop = start + _DEADLINE - _FINISH_RESERVE
+        if provider == "auto":
+            return await self._auto(args, stop, self._eligible(args, direct=True))
+        validate_query(provider, args)
+        if generation is None:
+            generation = self._generation
+        if generation < self._generation:
+            raise LocalSearchError("provider_unavailable", "The selected credential changed. Retry the search.", True)
+        self.set_generation(generation)
+        primary = self._primary = self._primaries.setdefault(provider, _Primary())
+        fallback = self._eligible(args, direct=False) if self.fallback_to_free else []
+        try:
+            return await self._paid(args, provider, key, primary,
+                                    min(stop, start + _PRIMARY_BUDGET) if fallback else stop)
+        except WebError as exc:
+            if not fallback or exc.code not in {"provider_not_configured", "provider_unavailable",
+                                                "timeout", "rate_limited"}:
+                raise
+            reason = exc.reason if isinstance(exc, AccountError) else exc.code
+            detail = {"provider": provider, "code": exc.code, "retryable": exc.retryable}
+            if isinstance(exc, LocalSearchError):
+                if exc.code != "provider_not_configured":
+                    reason = primary.reason
+                detail["skipped"] = ("missing_key" if exc.code == "provider_not_configured"
+                                     else "probing" if primary.probing else "cooldown")
+            if reason != exc.code:
+                detail["reason"] = reason
+
+        try:
+            result = await self._auto(args, stop, fallback)
+        except WebError as exc:
+            error = LocalSearchError if "skipped" in detail and isinstance(exc, LocalSearchError) else WebError
+            failure = error("provider_unavailable", f"Selected provider failed ({reason}). "
+                            f"Free search failed ({exc.code}).", detail["retryable"] or exc.retryable)
+            failure.fallback_failed = True
+            raise failure from None
+        result["failures"].insert(0, detail)
+        return result

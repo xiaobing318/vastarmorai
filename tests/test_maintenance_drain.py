@@ -27,15 +27,15 @@ ORIGIN = "http://localhost:31810"
 @pytest.fixture
 def intent(monkeypatch, tmp_path):
     flag = SimpleNamespace(active=True)
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
     monkeypatch.setattr(lifecycle_gate, "maintenance_pending", lambda: flag.active)
     monkeypatch.setattr(lifecycle_gate, "maintenance_transaction", lambda: "e" * 32)
     monkeypatch.setattr(lifecycle_gate, "valid_transaction", lambda token: flag.active)
     return flag
 
 
-def instance(tmp_path: Path, name: str) -> SimpleNamespace:
-    config = SimpleNamespace(path=tmp_path / name, log_dir=tmp_path / "logs",
+def instance() -> SimpleNamespace:
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=state.paths().state / "logs",
                              raw=json.loads((ROOT / "vastarmorai.json").read_bytes()))
     manager = Supervisor(config)
     manager.runtime["status"] = "running"
@@ -57,7 +57,7 @@ def request(run) -> dict:
 
 
 async def test_accepted_task_requires_authenticated_finish_during_drain(tmp_path, intent):
-    run = instance(tmp_path, "config.json")
+    run = instance()
     writes = run.gateway.writes
     db = tmp_path / "tasks.sqlite3"
     app = Starlette(routes=taskflow.task_routes(db, [ORIGIN], writes=writes))
@@ -87,7 +87,7 @@ async def test_accepted_task_requires_authenticated_finish_during_drain(tmp_path
 
 
 async def test_task_finish_storage_failure_aborts_and_allows_retry(tmp_path, intent, monkeypatch):
-    run = instance(tmp_path, "config.json")
+    run = instance()
     db = tmp_path / "tasks.sqlite3"
     app = Starlette(routes=taskflow.task_routes(db, [ORIGIN], writes=run.gateway.writes))
     app.add_middleware(WriteGate, writes=run.gateway.writes)
@@ -120,8 +120,11 @@ async def test_task_finish_storage_failure_aborts_and_allows_retry(tmp_path, int
 
 
 @pytest.mark.parametrize("failure", ["timeout", "storage"])
-async def test_multiple_instances_keep_running_if_any_drain_fails(tmp_path, intent, failure):
-    first, busy = instance(tmp_path, "first"), instance(tmp_path, "second")
+async def test_multiple_instances_keep_running_if_any_drain_fails(tmp_path, intent, failure, monkeypatch):
+    first = instance()
+    with monkeypatch.context() as patch:
+        patch.setenv("VASTARMORAI_HOME", str(tmp_path / "second"))
+        busy = instance()
     intent.active = False
     entered, finish = asyncio.Event(), asyncio.Event()
     stopped = []
@@ -175,8 +178,8 @@ async def test_multiple_instances_keep_running_if_any_drain_fails(tmp_path, inte
             assert (await stream).status_code == 200
 
 
-def test_stale_ack_or_deferred_admin_write_never_authorizes_shutdown(tmp_path, intent):
-    run = instance(tmp_path, "config")
+def test_stale_ack_or_deferred_admin_write_never_authorizes_shutdown(intent):
+    run = instance()
     manager = run.manager
     stale = request(run)
     run.gateway.poll()
@@ -200,8 +203,8 @@ def test_stale_ack_or_deferred_admin_write_never_authorizes_shutdown(tmp_path, i
 
 
 @pytest.mark.parametrize("failure", ["sampler", "logs", "runtime"])
-def test_preflight_rejects_unflushed_state_and_recovers_from_cancel(tmp_path, intent, monkeypatch, failure):
-    run = instance(tmp_path, "config")
+def test_preflight_rejects_unflushed_state_and_recovers_from_cancel(intent, monkeypatch, failure):
+    run = instance()
     token = request(run)
     manager = run.manager
     if failure == "sampler":
@@ -225,7 +228,7 @@ def test_preflight_rejects_unflushed_state_and_recovers_from_cancel(tmp_path, in
 
 
 async def test_authenticated_heartbeats_keep_approval_waits_alive_while_draining(tmp_path, intent):
-    run = instance(tmp_path, "config")
+    run = instance()
     writes = run.gateway.writes
     db = tmp_path / "tasks.sqlite3"
     app = Starlette(routes=taskflow.task_routes(db, [ORIGIN], writes=writes))
@@ -258,7 +261,7 @@ async def test_authenticated_heartbeats_keep_approval_waits_alive_while_draining
 def test_abandoned_task_expiry_waits_for_streams_and_survives_write_failure(tmp_path, intent):
     from contextlib import closing
 
-    run = instance(tmp_path, "config")
+    run = instance()
     writes = run.gateway.writes
     db = tmp_path / "tasks.sqlite3"
     taskflow.task_routes(db, [ORIGIN], writes=writes)
@@ -303,8 +306,8 @@ def test_anonymous_task_cleanup_releases_corresponding_leases(tmp_path, monkeypa
     assert set(writes.tasks) == {current["id"]}
 
 
-def test_missing_gateway_ack_withdraws_only_the_failed_stop_and_allows_retry(tmp_path, intent):
-    run = instance(tmp_path, "config")
+def test_missing_gateway_ack_withdraws_only_the_failed_stop_and_allows_retry(intent):
+    run = instance()
     command = request(run)
     run.poll()
     manager = run.manager
@@ -324,11 +327,11 @@ def test_missing_gateway_ack_withdraws_only_the_failed_stop_and_allows_retry(tmp
     assert manager.gateway_commit == new_command and new_command != command
 
 
-def test_gateway_finishes_committed_stop_after_helper_disappears(tmp_path, intent, monkeypatch):
+def test_gateway_finishes_committed_stop_after_helper_disappears(intent, monkeypatch):
     import time
     from vastarmorai_service_manager import gateway
 
-    run = instance(tmp_path, "config")
+    run = instance()
     directory = run.manager.directory
     command = request(run)
     writes = Writes()
@@ -369,10 +372,10 @@ def test_gateway_finishes_committed_stop_after_helper_disappears(tmp_path, inten
     assert state.read_json(directory / "gateway.closed") == command
 
 
-def test_exit_timeout_is_bounded_after_irreversible_gateway_acceptance(tmp_path, intent):
+def test_exit_timeout_is_bounded_after_irreversible_gateway_acceptance(intent):
     import subprocess
 
-    manager = instance(tmp_path, "config").manager
+    manager = instance().manager
     manager.gateway_commit = {"runId": manager.run_id, "token": uuid.uuid4().hex}
 
     def wait(*, timeout):
@@ -397,8 +400,8 @@ def private_stop(run, token: bytes, monkeypatch) -> int:
 
 @pytest.mark.parametrize("case", ["helper-exited", "released", "wrong-token", "wrong-generation",
                                    "missing-token", "malformed-token", "wrong-run", "missing-ack"])
-async def test_delayed_maintenance_cli_never_becomes_an_ordinary_stop(tmp_path, intent, monkeypatch, case):
-    run = instance(tmp_path, "config")
+async def test_delayed_maintenance_cli_never_becomes_an_ordinary_stop(intent, monkeypatch, case):
+    run = instance()
     command = request(run)
     run.poll()
     manager = run.manager
@@ -436,8 +439,8 @@ async def test_delayed_maintenance_cli_never_becomes_an_ordinary_stop(tmp_path, 
         assert (await client.post("/new")).status_code == 204
 
 
-def test_submitted_stop_survives_helper_loss_and_cannot_be_overwritten(tmp_path, intent, monkeypatch):
-    run = instance(tmp_path, "config")
+def test_submitted_stop_survives_helper_loss_and_cannot_be_overwritten(intent, monkeypatch):
+    run = instance()
     command = request(run)
     run.poll()
     manager = run.manager
@@ -466,8 +469,8 @@ def test_submitted_stop_survives_helper_loss_and_cannot_be_overwritten(tmp_path,
 
 
 @pytest.mark.parametrize("released", [False, True])
-def test_supervisor_withdraws_stale_request_and_accepts_fresh_transaction(tmp_path, intent, released):
-    run = instance(tmp_path, "config")
+def test_supervisor_withdraws_stale_request_and_accepts_fresh_transaction(intent, released):
+    run = instance()
     manager = run.manager
     stale = request(run)
     run.poll()

@@ -16,6 +16,7 @@ import psutil
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from vastarmorai_mcp_runtime.paths import checked_path
 
 from . import state
 
@@ -31,8 +32,17 @@ class RouteRegistry:
         self.active: dict[str, set[asyncio.Task]] = {}
         self.owners: dict[str, tuple[int, float]] = {}
 
+    def _read_snapshot(self) -> dict | None:
+        snapshot = state.read_json(self.source)
+        if snapshot and snapshot.get("generation") != self.generation:
+            checked_path(self.acknowledgement)
+        return snapshot
+
+    def _acknowledge(self, generation: int) -> None:
+        state.write_json(self.acknowledgement, {"generation": generation})
+
     async def update(self) -> None:
-        snapshot = await asyncio.to_thread(state.read_json, self.source)
+        snapshot = await asyncio.to_thread(self._read_snapshot)
         if not isinstance(snapshot, dict) or type(snapshot.get("generation")) is not int:
             raise ValueError("Invalid gateway route snapshot")
         generation = snapshot["generation"]
@@ -51,6 +61,7 @@ class RouteRegistry:
                     or not math.isfinite(owner["createTime"])):
                 raise ValueError("Invalid MCP listener identity")
             next_owners[f"/{service_id}/mcp"] = (owner["pid"], owner["createTime"])
+        previous_routes = self.upstreams.copy()
         withdrawing = [route for route, url in self.upstreams.items()
                        if next_routes.get(route) != url or self.owners.get(route) != next_owners.get(route)]
         draining: list[asyncio.Task] = []
@@ -61,9 +72,17 @@ class RouteRegistry:
             task.cancel("MCP endpoint withdrawn")
         if draining:
             await asyncio.gather(*draining, return_exceptions=True)
+        try:
+            await asyncio.to_thread(self._acknowledge, generation)
+        except (OSError, ValueError):
+            # Keep the last acknowledged routing table until publication can be retried.
+            self.upstreams.clear()
+            self.upstreams.update(previous_routes)
+            raise
+        # Admit requests only once the acknowledgement succeeds. Publish the route and
+        # its verified owner together without yielding to another request.
         self.upstreams.update(next_routes)
         self.owners = next_owners
-        await asyncio.to_thread(state.write_json, self.acknowledgement, {"generation": generation})
         self.generation = generation
 
     @asynccontextmanager

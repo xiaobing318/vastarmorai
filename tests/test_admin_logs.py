@@ -7,7 +7,7 @@ from threading import Event
 import httpx
 import pytest
 
-from vastarmorai_service_manager import admin, admin_auth, admin_logs
+from vastarmorai_service_manager import admin, admin_auth, admin_logs, installation, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_logs import RunLogs
 from vastarmorai_service_manager.logging_utils import close_logger, create_role_logger
@@ -23,11 +23,13 @@ PAGE_BYTES = 64 * 1024
 @pytest.fixture
 async def reader(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 20)
-    root = tmp_path / "logs"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
+    config = installation.initialize()
+    root = state.paths().state / "logs"
     logger = create_role_logger(root, RUN, "supervisor", {})
     logger.info("manager started")
     close_logger(logger)
-    app = admin.create_admin_app(object(), tmp_path / "vastarmorai.json", tmp_path / "state", 31811,
+    app = admin.create_admin_app(object(), config, state.data_dir(config), 31811,
                                  tmp_path, logs=RunLogs(root, RUN, INSTANCES, 3))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
                                  headers={"Origin": ORIGIN}) as client:

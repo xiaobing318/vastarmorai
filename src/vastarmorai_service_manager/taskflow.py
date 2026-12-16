@@ -19,6 +19,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .request_gate import Writes
+from .state import checked_database
 
 
 _TOKEN = re.compile(r"[0-9a-f]{64}")
@@ -30,9 +31,16 @@ def _now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def _database_path(path: Path) -> Path:
+    try:
+        return checked_database(path)
+    except (ValueError, OSError) as exc:
+        raise sqlite3.OperationalError("Task database unavailable") from exc
+
+
 def _initialize(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with closing(sqlite3.connect(path)) as db, db:
+    _database_path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with closing(sqlite3.connect(_database_path(path))) as db, db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS webui_tasks (
                 id TEXT PRIMARY KEY,
@@ -73,7 +81,7 @@ def record_generation(usage_db: Path, token: str, *, final: bool = True) -> str 
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         return
     now = _now_ms()
-    with closing(sqlite3.connect(usage_db, timeout=1)) as db, db:
+    with closing(sqlite3.connect(_database_path(usage_db), timeout=1)) as db, db:
         if not final:
             result = db.execute("""UPDATE webui_tasks SET inference_started=? WHERE token_hash=?
                                   AND inference_started IS NULL AND state IN ('running','finishing')
@@ -93,7 +101,7 @@ def record_generation(usage_db: Path, token: str, *, final: bool = True) -> str 
 def _expire_tasks(path: Path, writes: Writes) -> None:
     """A queued finish or heartbeat cancels expiry. Retire leases only after commit."""
     try:
-        with closing(sqlite3.connect(path, timeout=1)) as db, db:
+        with closing(sqlite3.connect(_database_path(path), timeout=1)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             with writes.task_commit:
                 stale = writes.stale_tasks()
@@ -115,7 +123,7 @@ def _store(path: Path, data: dict, starting: bool, writes: Writes | None = None,
            heartbeat: bool = False) -> int:
     now = _now_ms()
     identifier, digest = data["id"], _digest(data["token"])
-    with closing(sqlite3.connect(path, timeout=1)) as db, db:
+    with closing(sqlite3.connect(_database_path(path), timeout=1)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if heartbeat:
             if not db.execute("""SELECT 1 FROM webui_tasks
@@ -182,7 +190,7 @@ def _store(path: Path, data: dict, starting: bool, writes: Writes | None = None,
 
 def task_summary(usage_db: Path) -> dict:
     _initialize(usage_db)
-    with closing(sqlite3.connect(usage_db, timeout=1)) as db:
+    with closing(sqlite3.connect(_database_path(usage_db), timeout=1)) as db:
         row = db.execute("""
             SELECT MAX(CASE WHEN state='completed' THEN elapsed END),
                    COUNT(CASE WHEN state='completed' THEN 1 END),

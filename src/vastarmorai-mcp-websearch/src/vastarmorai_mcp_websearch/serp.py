@@ -83,6 +83,35 @@ def _candidate(anchor, snippet, date, base: str, mode: str) -> Candidate | None:
     return Candidate(link, title, _text(snippet, 2048), date.get("datetime", "") if date is not None else "")
 
 
+def _naver_results(root) -> list[Candidate]:
+    # The date, headline and snippet use the same link marker. Read the text
+    # spans to exclude the extra screen-reader label on every anchor.
+    cards = root.xpath(f"//*[{_class('fds-web-doc-root')} and {_class('fds-web-normal-doc-root')}]")
+    links = ".//a[@href and @data-heatmap-target='.link']"
+    rows = []
+    for card in cards[:100]:
+        headline = _first(card, f"{links}/span[{_class('sds-comps-text-type-headline1')}]")
+        if headline is None or headline.xpath(
+            f"ancestor::*[{_class('ad')} or @data-result='ad' or @data-type='ad']"
+        ):
+            continue
+        link = headline.getparent().get("href")
+        try:
+            url = urlsplit(link)
+            host = (url.hostname or "").rstrip(".")
+        except ValueError:
+            continue
+        # Keep only direct external links from organic web cards.
+        if (url.scheme not in {"http", "https"} or url.username is not None or not host
+                or host == "naver.com" or host.endswith(".naver.com")):
+            continue
+        title = _text(headline, 512)
+        if title:
+            snippets = card.xpath(f"{links}[@href=$url]/span[{_class('sds-comps-text-type-body1')}]", url=link)
+            rows.append(Candidate(link, title, _text(snippets[0], 2048) if snippets else ""))
+    return rows
+
+
 def parse_results(mode: str, body: bytes, base: str, content_type: str = "") -> list[Candidate]:
     invalid = "Search source returned an unrecognized results page."
     if not body or len(body) > 1024 * 1024:
@@ -107,6 +136,12 @@ def parse_results(mode: str, body: bytes, base: str, content_type: str = "") -> 
                 raise WebError("provider_unavailable", invalid, True)
             node.drop_tree()
     _check_challenge_markup(root)
+    if mode == "naver":
+        _check_refusal_heading(root)
+        rows = _naver_results(root)
+        if rows or root.xpath(f"//*[@id='notfound' and {_class('api_noresult_wrap')}]"):
+            return rows
+        raise WebError("provider_unavailable", invalid, True)
     rows = []
     mode_confirmed = True
     bing = mode in {"bing", "bing-cn", "bing-intl"}

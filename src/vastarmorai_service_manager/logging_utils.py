@@ -17,6 +17,8 @@ from pathlib import Path
 
 import psutil
 
+from vastarmorai_mcp_runtime.paths import checked_path, paths
+
 from .providers import is_service_id
 from .state import io_directory
 
@@ -36,7 +38,45 @@ class _RoleFormatter(logging.Formatter):
         return datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="milliseconds")
 
 
+def recorded_log_directory(config: Path, record: dict) -> Path:
+    """A runtime record may identify a run, but cannot select where to read files."""
+    run_id = record.get("runId")
+    if (record.get("configPath") != str(config) or not isinstance(run_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", run_id)):
+        raise RuntimeError("日志运行记录与当前配置不匹配")
+    expected = paths().state / "logs" / run_id
+    if record.get("logDirectory") != str(expected):
+        raise RuntimeError("日志目录与当前运行实例不匹配")
+    return checked_path(expected)
+
+
+def log_opener(name: str, flags: int) -> int:
+    """Check the opened file on every append, including opens after rotation."""
+    checked_path(Path(name))
+    fd = os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"日志必须是独立的常规文件：{name}")
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class _RoleRotatingHandler(RotatingFileHandler):
+    def _open(self):
+        return open(self.baseFilename, self.mode, encoding=self.encoding, errors=self.errors, opener=log_opener)
+
+    def doRollover(self) -> None:
+        # The standard handler renames and deletes backups before reopening the log.
+        checked_path(Path(self.baseFilename))
+        for index in range(1, self.backupCount + 1):
+            checked_path(Path(f"{self.baseFilename}.{index}"))
+        super().doRollover()
+
     def handleError(self, record: logging.LogRecord) -> None:
         # Keep the write failure visible without recursively logging or replaying
         # a record that could itself have caused the formatting failure.
@@ -68,7 +108,7 @@ def check_log_directory(directory: Path, *, verify_write: bool = False) -> None:
     """Inspect the configured log root. Restart also verifies an actual log write."""
     root = io_directory(directory)
     if os.name == "nt" and any(len(part.encode("utf-16-le", "surrogatepass")) > 2 * 255 for part in root.parts[1:]):
-        raise ValueError("Windows path component exceeds 255 UTF-16 code units in logging.directory")
+        raise ValueError("Windows 日志路径的单个名称不能超过 255 个 UTF-16 代码单元")
     parent = root
     while True:
         try:
@@ -119,7 +159,8 @@ def _read_marker(directory: Path) -> dict | None:
     if _is_linklike(marker):
         return None
     try:
-        if marker.stat().st_size > 4096:
+        info = marker.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
             return None
         value = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
@@ -249,8 +290,6 @@ def create_role_logger(
         handler = _RoleRotatingHandler(
             logfile, maxBytes=max_bytes, backupCount=backups, encoding="utf-8", errors="backslashreplace"
         )
-        if os.name != "nt":
-            os.chmod(logfile, 0o600)
         handler.setFormatter(_RoleFormatter(run_id, role))
         logger = logging.Logger(f"vastarmorai.{run_id}.{role}", level=level)
         logger.propagate = False
@@ -324,6 +363,8 @@ def prune_logs(log_dir: Path, retention_days: int, active_run_ids: Iterable[str]
             if any(not _owned_log_name(entry.name) or _is_linklike(entry) or not entry.is_file() for entry in entries):
                 continue
             snapshots = [(entry, entry.stat()) for entry in entries]
+            if any(info.st_nlink != 1 for _, info in snapshots):
+                continue
             newest = max(
                 float(marker["createdAt"]), directory_info.st_mtime,
                 *(info.st_mtime for _, info in snapshots),

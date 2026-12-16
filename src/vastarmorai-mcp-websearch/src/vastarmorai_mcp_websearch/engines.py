@@ -16,7 +16,10 @@ class EngineInfo(TypedDict):
 
 
 # Keep this list in qualification order. Explicit instance settings opt in by ID.
-ENGINE_CATALOG: dict[str, EngineInfo] = {}
+ENGINE_CATALOG: dict[str, EngineInfo] = {
+    "bing-web": {"id": "bing-web", "label": "Bing Web", "scope": "general"},
+    "naver": {"id": "naver", "label": "Naver", "scope": "general"},
+}
 DEFAULT_AUTO_ORDER: tuple[str, ...] = tuple(ENGINE_CATALOG)
 
 
@@ -39,7 +42,7 @@ def applies_to(engine_id: str, args: dict) -> bool:
 
 
 def rate_group(engine_id: str) -> str:
-    if engine_id in {"bing-cn", "bing-intl"}:
+    if engine_id in {"bing-web", "bing-cn", "bing-intl"}:
         return "bing"
     return engine_id
 

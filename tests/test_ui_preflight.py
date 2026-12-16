@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from tests.test_gateway import MCP_URLS, _root_config, _set_upstream_client
-from vastarmorai_service_manager import cli, config, gateway, supervisor, ui_assets
+from vastarmorai_service_manager import cli, config, gateway, state, supervisor, ui_assets
 
 
 @pytest.fixture
@@ -18,7 +18,7 @@ def checkout(tmp_path, monkeypatch):
     root = tmp_path / "开发 checkout"
     root.mkdir()
     monkeypatch.setattr(ui_assets, "ROOT", root)
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(root / ".state"))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
     return root
 
 
@@ -46,7 +46,7 @@ def _assert_write_denied(root):
 
 def test_missing_compiled_ui_is_reported_before_start(checkout):
     with pytest.raises(ValueError, match="--BuildUi"):
-        cli.start(checkout / "config.json")
+        cli.start(state.default_config_path())
     assert not list(checkout.iterdir())
 
 
@@ -65,7 +65,7 @@ def test_frozen_preflight_uses_only_packaged_assets(checkout, monkeypatch):
 
 def test_readers_pin_one_batch_and_damaged_resources_prevent_restart(built, monkeypatch):
     calls = []
-    path = built / "config.json"
+    path = state.default_config_path()
 
     def assert_held(*_):
         _assert_write_denied(built)
@@ -143,7 +143,7 @@ def test_gateway_holds_lease_before_constructing_chat_assets_until_exit(built, m
         _assert_write_denied(built)
         raise RuntimeError("simulated startup failure")
 
-    monkeypatch.setattr(gateway, "read_json", lambda *_: {})
+    monkeypatch.setattr(gateway, "read_gateway_config", lambda *_: {})
     monkeypatch.setattr(gateway, "running_gateway", create_app)
     monkeypatch.setattr(gateway.uvicorn, "run", run)
     with pytest.raises(SystemExit) as error:
@@ -170,7 +170,7 @@ async def test_gateway_serves_only_chat_resources(built):
 
 def test_supervisor_interrupt_releases_batch_after_shutdown(built, monkeypatch):
     template = Path(__file__).resolve().parents[1] / "vastarmorai.json"
-    instance = SimpleNamespace(path=built / "config.json", log_dir=built / "logs", raw=json.loads(template.read_bytes()))
+    instance = SimpleNamespace(path=state.default_config_path(), log_dir=built / "logs", raw=json.loads(template.read_bytes()))
     monkeypatch.setattr(config, "load_config", lambda *args, **kw: instance)
     monkeypatch.setattr("vastarmorai_service_manager.admin_settings.AdminSettings.recover_pending", lambda self: None)
 

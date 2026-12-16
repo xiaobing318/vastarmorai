@@ -26,6 +26,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 MATERIALS = Path("src/vastarmorai-materials")
 PRIVATE_NAMES = {
     ".runtime", ".run", ".venv", ".build-tools", ".git", "node_modules", "logs", "admin-auth.json",
+    ".settings", ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
     "vastarmorai-secrets.json", "vastarmorai.local.json", "buildconfig.local.json", "build-config.local.json",
     "build-config.json", "build-config.schema.json", "buildconfig.json", "buildconfig.schema.json",
 }
@@ -97,7 +98,8 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
     for path in bundle.rglob("*"):
         if path == defaults / "vastarmorai-secrets.json":
             continue
-        if path.name.casefold() in PRIVATE_NAMES or PRIVATE_SUFFIX.search(path.name.casefold()):
+        if (path.name.casefold() in PRIVATE_NAMES or PRIVATE_SUFFIX.search(path.name.casefold())
+                or path.parent == defaults and path.name.casefold() in {"config", "data", "state", "cache"}):
             raise ValueError(f"Unexpected runtime or development data in package: {path.relative_to(bundle)}")
     if json.loads((defaults / "vastarmorai-secrets.json").read_text(encoding="utf-8")) != {"keys": {}}:
         raise ValueError("Expected an empty web search credentials template")
@@ -162,8 +164,8 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
     if ports != [31810, 31811, 31812, 31813, 31814]:
         raise ValueError(f"Unexpected default release ports: {ports}")
     verify_default_model(defaults, llama)
-    if services[0]["settings"]["root"] != "./src/vastarmorai-materials" or raw["logging"]["directory"] != "./logs":
-        raise ValueError("Expected the standard template materials and log paths")
+    if services[0]["settings"]["root"] != "./src/vastarmorai-materials" or "directory" in raw["logging"]:
+        raise ValueError("Expected the standard materials path and HOME-managed logging")
     verify_default_references(defaults, services[1]["settings"].get("referencesFile", ""))
     for source in (PROJECT / "configure").glob("*.ini"):
         if source.name.casefold() == "websearch-references.ini":

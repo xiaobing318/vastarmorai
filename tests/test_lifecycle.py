@@ -17,12 +17,12 @@ import httpx
 import psutil
 import pytest
 
-from vastarmorai_service_manager import cli, processes, state
+from vastarmorai_mcp_runtime.paths import home_lease
+from vastarmorai_service_manager import cli, installation, processes, state
 from vastarmorai_service_manager.cli import build_parser
 from vastarmorai_service_manager.config import startup_timeout
 from vastarmorai_service_manager.supervisor import port_available, stop_orphaned
 from tests.frozen_smoke import deployment_ports, fake_process_kinds, install_posix_fake_llama, rpc_payload
-from tests.isolated_install import isolated_websearch_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,33 +143,36 @@ class Deployment:
         return state.read_json(state.state_dir(self.config) / "last-run.json")
 
 
-def test_source_process_uses_temporary_installation_for_keys_and_recovery(tmp_path):
-    install = tmp_path / "test installation 中文"
-    environment = dict(os.environ, PYTHONPATH=isolated_websearch_path(install))
+def test_source_process_uses_temporary_home_for_keys_and_recovery(tmp_path):
+    home = tmp_path / "test home 中文"
+    environment = dict(os.environ, VASTARMORAI_HOME=str(home))
     probe = """
 from pathlib import Path
 import sys
-from vastarmorai_service_manager import state
+from vastarmorai_service_manager import installation, state
 from vastarmorai_service_manager.admin_settings import AdminSettings
 from vastarmorai_mcp_websearch.config import installation_key_file
 
-root = Path(sys.argv[1]).resolve()
-settings = AdminSettings(root / 'vastarmorai.json')
+root = Path(sys.argv[1]).resolve() / 'config'
+config = installation.initialize()
+assert config == state.default_config_path() == root / 'vastarmorai.json'
+settings = AdminSettings(config)
 assert installation_key_file() == settings.secrets_path == root / 'vastarmorai-secrets.json'
-assert settings.pending.is_relative_to(state.io_directory(root / '.runtime'))
+assert settings.pending == state.io_directory(root / '.settings/pending.json')
 """
-    subprocess.run([sys.executable, "-B", "-c", probe, install], env=environment, check=True, timeout=30)
+    subprocess.run([sys.executable, "-B", "-c", probe, home], cwd=tmp_path, env=environment, check=True, timeout=30)
 
 
 @pytest.fixture
 def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_executable: Path):
-    monkeypatch.setenv("PYTHONPATH", isolated_websearch_path(tmp_path))
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "state"))
+    home = tmp_path / "deployment with spaces 中文"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(home))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.setenv("PYTHONUTF8", "1")
     monkeypatch.setenv("VASTARMORAI_FAKE_RECORD_FILE", str(tmp_path / "fake-records.jsonl"))
-    directory = tmp_path / "deployment with spaces 中文"
-    directory.mkdir()
+    config = installation.initialize()
+    assert config == home / "config/vastarmorai.json"
+    directory = config.parent
     models = directory / "models"
     models.mkdir()
     (directory / "models.ini").write_text("[test-model]\nctx-size = 64\n", encoding="utf-8")
@@ -181,7 +184,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_executable:
         'language = "zh-CN"\nrelated_urls = []\ntranscription_status = "not_required"\n'
         '+++\n\n# Test\n\nA test product.\n', encoding="utf-8",
     )
-    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    raw = json.loads(config.read_text(encoding="utf-8"))
     gateway, llama, materials_port, _spare, admin = deployment_ports(5)
     raw["llamaServer"].update({
         "installDirectory": str(fake_executable.parent.parent), "modelsRoot": "./models", "modelsDirectory": ".",
@@ -197,7 +200,6 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_executable:
         "llamaReadyTimeoutSeconds": 15, "gatewayReadyTimeoutSeconds": 15,
         "pollIntervalMilliseconds": 50,
     })
-    config = directory / "vastarmorai.json"
     config.write_text(json.dumps(raw), encoding="utf-8")
     instance = Deployment(config)
     try:
@@ -226,7 +228,7 @@ def require_ok(result) -> None:
     diagnostics = ""
     if result.returncode:
         config = Path(result.args[-1])
-        for path in (config.parent / "logs").glob("*/*.log"):
+        for path in (config.parent.parent / "state/logs").glob("*/*.log"):
             diagnostics += f"\n{path.name}\n{path.read_text(encoding='utf-8', errors='replace')[-12000:]}"
     assert result.returncode == 0, result.stdout + result.stderr + diagnostics
 
@@ -268,12 +270,20 @@ def test_detached_lifecycle_keeps_argv_and_logs(deployment: Deployment, monkeypa
         "--future-quote", 'value"quoted', "--future-trailing", "C:\\future path\\",
         "--fake-spawn-child",
     ])
-    # The detached supervisor starts in the application directory. It must
-    # keep using the state path selected relative to the caller's directory.
-    environment = {**os.environ, "VASTARMORAI_STATE_DIR": str(Path("..") / "state")}
-    require_ok(deployment.command("--Start", "--Detach", env=environment))
+    require_ok(deployment.command("--Start", "--Detach"))
     runtime = deployment.runtime()
     assert runtime and runtime["status"] == "running"
+    home = deployment.config.parent.parent
+    assert Path(runtime["logDirectory"]).resolve() == (home / "state/logs" / runtime["runId"]).resolve()
+    directory = state.state_dir(deployment.config)
+    assert directory.parent == state.io_directory(home / "state")
+    gateway = runtime["endpoints"]["gateway"]
+    httpx.post(gateway + "/vastarmorai/archive/open", json={"convId": "test-home"}, trust_env=False,
+               headers={"Origin": gateway, "X-Archive-Source": "ab" * 32}).raise_for_status()
+    assert (state.io_directory(home / "data") / directory.name / "sessions.sqlite3").is_file()
+    assert not (directory / "sessions.sqlite3").exists()
+    with pytest.raises(RuntimeError), home_lease(exclusive=True):
+        pytest.fail("An active supervisor must prevent deletion of its HOME")
     assert processes.is_alive(runtime["supervisor"])
     deadline = time.monotonic() + 5
     records_path = Path(os.environ["VASTARMORAI_FAKE_RECORD_FILE"])
@@ -330,25 +340,16 @@ def test_invalid_restart_preserves_the_running_instance_and_cleanup_commands(dep
     assert processes.is_alive(deployment.runtime()["supervisor"])
     assert not list(Path(deployment.runtime()["logDirectory"]).parent.glob(".vastarmorai-log-check-*"))
     missing_preset = {**raw["llamaServer"], "modelsPreset": "./absent.ini"}
-    invalid_logging = {**raw["logging"], "directory": "./models.ini"}
+    invalid_logging = {**raw["logging"], "directory": "./logs"}
     drive_relative = {**materials, "settings": {**materials["settings"], "root": "C:materials"}}
     invalid_configs = [
         (json.dumps({**raw, "configurationVersion": 3}), "Unsupported configurationVersion"),
         (json.dumps({**raw, "llamaServer": missing_preset}), "Missing models preset"),
         (json.dumps({**raw, "mcpServers": [materials, {**offline, "enabled": True}]}), "Missing materials.root"),
         (json.dumps({**raw, "mcpServers": [drive_relative]}), "Drive-relative paths"),
-        (json.dumps({**raw, "logging": invalid_logging}), "日志目录不可写"),
+        (json.dumps({**raw, "logging": invalid_logging}), "logging (additionalProperties)"),
+        ("not valid JSON", "Cannot read configuration"),
     ]
-    if os.name == "nt":
-        for path, error in [
-            ("./logs?/run", "Invalid Windows path"),
-            ("./logs/2026-12-02 16:30", "Invalid Windows path"),
-            ("./absent/CON.log", "Invalid Windows path"),
-            ("./logs/" + "x" * 256, "exceeds 255"),
-            ("./absent/" + "\U0001f600" * 128 + "/logs", "exceeds 255"),
-        ]:
-            invalid_configs.append((json.dumps({**raw, "logging": {**raw["logging"], "directory": path}}), error))
-    invalid_configs.append(("not valid JSON", "Cannot read configuration"))
     for content, message in invalid_configs:
         original = content.encode()
         deployment.config.write_bytes(original)
@@ -520,17 +521,15 @@ def test_save_applies_disk_edits_to_running_instance(deployment: Deployment):
     assert second["services"][names[0]]["effectiveSettings"]["defaultLimit"] == 2
 
 
-def test_corrupt_usage_store_does_not_stop_chat_or_admin(deployment: Deployment):
-    from vastarmorai_service_manager.admin_auth import API_PATH
-
-    directory = state.state_dir(deployment.config)
-    directory.mkdir(parents=True)
-    (directory / "analytics.sqlite3").write_bytes(b"corrupt test store")
-    require_ok(deployment.command("--Start", "--Detach"))
-    endpoints = deployment.runtime()["endpoints"]
-    with httpx.Client(trust_env=False) as client:
-        client.get(endpoints["gateway"] + "/").raise_for_status()
-        assert client.get(endpoints["admin"] + API_PATH + "/session").json() == {"authenticated": False}
+def test_corrupt_usage_store_blocks_start_without_overwriting_data(deployment: Deployment):
+    directory = state.data_dir(deployment.config)
+    directory.mkdir(parents=True, exist_ok=True)
+    store = directory / "analytics.sqlite3"
+    store.write_bytes(b"corrupt test store")
+    result = deployment.command("--Start", "--Detach")
+    assert result.returncode != 0 and "analytics.sqlite3" in result.stderr
+    assert store.read_bytes() == b"corrupt test store"
+    assert deployment.runtime() is None
 
 
 def test_occupied_admin_listener_fails_before_any_children_start(deployment: Deployment):
@@ -569,8 +568,8 @@ def test_delayed_route_ack_retires_only_the_previous_owned_generation(tmp_path, 
     from vastarmorai_service_manager.supervisor import Retirement, Supervisor
 
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
-    config = SimpleNamespace(path=tmp_path / "test.json", log_dir=tmp_path, raw=raw)
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=tmp_path / "state/logs", raw=raw)
     manager = Supervisor(config)
     name = raw["mcpServers"][0]["id"]
     old = {"pid": 12345}
@@ -609,8 +608,8 @@ def test_unconfirmed_start_publishes_new_withdrawal_and_reclaims_after_ack(tmp_p
     from vastarmorai_service_manager.supervisor import Supervisor
 
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
-    config = SimpleNamespace(path=tmp_path / "test.json", log_dir=tmp_path, raw=raw)
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=tmp_path / "state/logs", raw=raw)
     manager = Supervisor(config)
     service = raw["mcpServers"][0]
     name = service["id"]
@@ -665,8 +664,8 @@ def test_normal_stop_checks_final_ownership_after_termination_timeout(tmp_path, 
     from vastarmorai_service_manager.supervisor import Supervisor
 
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
-    config = SimpleNamespace(path=tmp_path / "test.json", log_dir=tmp_path, raw=raw)
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=tmp_path / "state/logs", raw=raw)
     manager = Supervisor(config)
     manager.runtime["processes"]["llama"] = {"name": "llama", "identityUncertain": uncertain}
     monkeypatch.setattr(manager, "persist", lambda **_: None)
@@ -767,8 +766,8 @@ def test_total_startup_timeout_waits_for_process_tree_cleanup(
 
 
 def test_timeout_cleanup_never_stops_a_newer_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "state"))
-    config = tmp_path / "config.json"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    config = state.default_config_path()
     root = state.state_dir(config)
     current = {"runId": "b" * 32, "status": "running", "processes": {}}
     state.write_state(root, current)
@@ -781,8 +780,8 @@ def test_timeout_cleanup_never_stops_a_newer_run(tmp_path: Path, monkeypatch: py
 def test_default_stop_budget_scales_with_registered_trees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_timeout: float | None,
 ):
-    config = tmp_path / "config.json"
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    config = state.default_config_path()
     root = state.state_dir(config)
     record = {"runId": "a" * 32, "supervisor": {"pid": 1}, "processes": {str(i): {} for i in range(6)}}
     state.write_state(root, record)
@@ -1004,11 +1003,11 @@ def test_doctor_is_readonly_and_handles_non_utf8_parent(deployment: Deployment):
     environment = os.environ.copy()
     environment["PYTHONUTF8"] = "0"
     environment["PYTHONIOENCODING"] = "cp1252"
-    before = set(deployment.config.parent.rglob("*"))
+    before = set(deployment.config.parent.parent.rglob("*"))
     result = deployment.command("--Doctor", env=environment)
     require_ok(result)
     assert "模型预设" in result.stdout
-    assert set(deployment.config.parent.rglob("*")) == before
+    assert set(deployment.config.parent.parent.rglob("*")) == before
     assert not state.state_dir(deployment.config).exists()
 
 

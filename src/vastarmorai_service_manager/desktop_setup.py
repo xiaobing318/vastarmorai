@@ -82,7 +82,7 @@ class Setup(QWidget):
         self.logs.setEnabled(False)
         header.addWidget(self.logs)
         body.addLayout(header)
-        location = label(f"程序目录   {state.application_root()}\n运行配置   {path}", "note")
+        location = label(f"程序目录   {state.application_root()}\n数据目录   {state.paths().home}\n运行配置   {path}", "note")
         location.setWordWrap(True)
         body.addWidget(location)
         self.progress = QProgressBar()

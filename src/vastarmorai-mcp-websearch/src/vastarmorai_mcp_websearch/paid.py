@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import calendar
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
-from .network import WebError, fetch
+import idna
+
+from .config import valid_provider_key
+from .network import WebError, checked_url, fetch
 from .serp import Candidate
 
 
 _HTTP_ERRORS = frozenset(range(400, 600))
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 ENDPOINTS = {
     "brave": "https://api.search.brave.com/res/v1/web/search",
     "tavily": "https://api.tavily.com/search",
@@ -18,6 +23,25 @@ ENDPOINTS = {
     "perplexity": "https://api.perplexity.ai/search",
     "deepseek": "https://api.deepseek.com/v1/tools/search",
 }
+
+
+class AccountError(WebError):
+    """Keep the v1 public error code while distinguishing account recovery delays."""
+
+    def __init__(self, reason: str, message: str, retry_after: str):
+        super().__init__("provider_unavailable", message, retry_after=retry_after)
+        self.reason = reason
+
+
+def validate_query(provider: str, args: dict) -> None:
+    """Check provider limits even when no credentials or no live primary are available."""
+    query = args["query"]
+    if provider != "auto" and provider not in ENDPOINTS:
+        raise WebError("invalid_argument", "Unknown search provider.")
+    if provider == "brave" and (len(query) > 600 or len(query.split()) > 75):
+        raise WebError("invalid_argument", "Brave accepts queries up to 600 characters and 75 words.")
+    if provider == "deepseek" and len(query) > 128:
+        raise WebError("invalid_argument", "DeepSeek accepts queries up to 128 Unicode characters.")
 
 
 def query_with_domains(query: str, domains: list[str]) -> str:
@@ -45,8 +69,6 @@ def _parameters(provider: str, args: dict, warnings: list[str]) -> dict:
     language = args["language"].lower() if args["language"] != "all" else ""
     lang = language.partition("-")[0]
     if provider == "brave":
-        if len(query) > 600 or len(query.split()) > 75:
-            raise WebError("invalid_argument", "Brave accepts queries up to 600 characters and 75 words.")
         combined = query_with_domains(query, domains)
         if len(combined) <= 600 and len(combined.split()) <= 75:
             query = combined
@@ -84,8 +106,6 @@ def _parameters(provider: str, args: dict, warnings: list[str]) -> dict:
         if len(lang) == 2:
             params["search_language_filter"] = [lang]
         return params
-    if len(query) > 128:
-        raise WebError("invalid_argument", "DeepSeek accepts queries up to 128 Unicode characters.")
     hints = []
     if domains:
         hints.append(" OR ".join("site:" + domain for domain in domains))
@@ -102,9 +122,10 @@ def _parameters(provider: str, args: dict, warnings: list[str]) -> dict:
 
 
 async def search_paid(provider: str, args: dict, key: str | None, warnings: list[str]) -> list[Candidate]:
-    if provider not in ENDPOINTS:
-        raise WebError("invalid_argument", "Unknown search provider.")
-    if not key or not key.isascii() or any(not 33 <= ord(c) <= 126 for c in key):
+    validate_query(provider, args)
+    if provider == "auto":
+        raise WebError("invalid_argument", "Select a commercial search provider.")
+    if not valid_provider_key(key):
         raise WebError("provider_not_configured", "The selected provider needs a valid key.")
     headers = {"Accept": "application/json"}
     params = _parameters(provider, args, warnings)
@@ -123,7 +144,7 @@ async def search_paid(provider: str, args: dict, key: str | None, warnings: list
             response = await fetch(url, method="POST", body=json.dumps(params).encode(),
                                    headers=headers, max_redirects=0, skip_body_statuses=_HTTP_ERRORS)
     except WebError as exc:
-        if exc.code in {"timeout", "cancelled"}:
+        if exc.code in {"timeout", "cancelled", "busy", "invalid_argument", "destination_blocked"}:
             raise
         raise WebError("provider_unavailable", "The selected search provider could not be reached.",
                        exc.retryable) from None
@@ -132,12 +153,17 @@ async def search_paid(provider: str, args: dict, key: str | None, warnings: list
         raise WebError("rate_limited", "The selected search provider has requested a pause.", True,
                        retry_after=retry_after)
     if response.status == 408:
-        raise WebError("timeout", "The selected search provider timed out.", True)
+        raise WebError("timeout", "The selected search provider timed out.", True, retry_after=retry_after)
+    if response.status in (400, 413, 414, 422):
+        raise WebError("invalid_argument", "The selected search provider rejected the request parameters.")
     if response.status in (401, 403):
-        raise WebError("provider_unavailable", "The selected search provider rejected its credentials.")
+        raise AccountError("authentication_failed", "The selected search provider rejected its credentials.",
+                           retry_after)
+    if response.status == 402:
+        raise AccountError("insufficient_balance", "The selected search provider requires payment.", retry_after)
     if response.status != 200:
         raise WebError("provider_unavailable", "The selected search provider failed.",
-                       response.status >= 500)
+                       response.status >= 500, retry_after=retry_after)
     try:
         data = json.loads(response.body)
     except (ValueError, UnicodeError, RecursionError):
@@ -164,7 +190,19 @@ async def search_paid(provider: str, args: dict, key: str | None, warnings: list
         if provider == "deepseek" and not snippet:
             snippet = item.get("summary")
         title, date = item.get("title"), item.get(date_key)
-        rows.append(Candidate(item["url"], title if isinstance(title, str) else "",
+        if not isinstance(title, str) or not title.strip():
+            continue
+        # JSON combines valid pairs but also accepts isolated surrogates that cannot be sent as UTF-8.
+        if any(isinstance(value, str) and _SURROGATE.search(value) for value in (item["url"], title, snippet, date)):
+            continue
+        # Only validate structure here. Public address, domain and relevance filters run during ranking.
+        try:
+            host = checked_url(item["url"]).host
+            if ":" not in host:
+                idna.encode(host.removesuffix("."), uts46=True, std3_rules=True)
+        except (WebError, UnicodeError):
+            continue
+        rows.append(Candidate(item["url"], title,
                               snippet if isinstance(snippet, str) else "", date if isinstance(date, str) else ""))
     if data["results"] and not rows:
         raise WebError("provider_unavailable", "Search provider returned unrecognizable result records.", True)

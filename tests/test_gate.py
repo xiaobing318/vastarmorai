@@ -40,15 +40,13 @@ def installed(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "_package", lambda: package)
     monkeypatch.setattr(gate, "_catalog", lambda: tmp_path / "catalog")
     monkeypatch.setattr(gate, "local_app_data", lambda: tmp_path)
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "显式目录"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "显式目录"))
     monkeypatch.setattr(gate, "_check_windows_processes", lambda: None)
     return package
 
 
-def running(directory: Path) -> Path:
-    config = directory / "vastarmorai.json"
+def running() -> Path:
+    config = state.default_config_path()
     root = state.state_dir(config)
     state.write_state(root, {
         "runId": RUN, "configPath": str(config), "status": "running",
@@ -86,19 +84,20 @@ def test_native_gate_checks_dpkg_after_postinst(installed, monkeypatch, status, 
 
 
 def test_other_windows_remain_open_until_commit_and_restore_their_profiles(installed, monkeypatch):
-    first, second = installed / "first.json", installed / "second.json"
+    first = state.default_config_path()
     monkeypatch.setenv("LLAMA_API_KEY", "never-write-this-value")
     with gate.register_window(first), ExitStack() as closing:
-        monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(installed / "other-state"))
+        monkeypatch.setenv("VASTARMORAI_HOME", str(installed.parent / "other-home"))
+        second = state.default_config_path()
         closing.enter_context(gate.register_window(second))
         with gate.maintenance_intent(target_version="0.12.1"):
             snapshot = gate.registered_windows()
             assert len(snapshot) == 2
             assert "never-write-this-value" not in json.dumps(snapshot)
             assert all(item["gui"]["name"] == "gui" for item in snapshot)
-            assert len({item["stateOverride"] for item in snapshot}) == 2
+            assert len({item["home"] for item in snapshot}) == 2
             assert gate.maintenance_pending() and not gate.windows_should_exit()
-            with pytest.raises(RuntimeError, match="维护"), gate.register_window(installed / "third.json"):
+            with pytest.raises(RuntimeError, match="维护"), gate.register_window(second):
                 pytest.fail("new main window during maintenance")
             closing.close()
             remaining = gate.commit_windows()
@@ -109,7 +108,7 @@ def test_other_windows_remain_open_until_commit_and_restore_their_profiles(insta
 
 
 def test_preflight_failure_never_commits_window_exit(installed):
-    with gate.register_window(installed / "profile.json"):
+    with gate.register_window(state.default_config_path()):
         with pytest.raises(TimeoutError), gate.maintenance_intent():
             assert gate.registered_windows()
             assert not gate.windows_should_exit()
@@ -118,7 +117,7 @@ def test_preflight_failure_never_commits_window_exit(installed):
 
 
 def test_changed_window_rejects_the_entire_handoff(installed):
-    with gate.register_window(installed / "profile.json"), gate.maintenance_intent():
+    with gate.register_window(state.default_config_path()), gate.maintenance_intent():
         original, = gate.registered_windows()
         path = gate._catalog() / "windows" / f"{original['windowId']}.json"
         changed = [] if original["authVariables"] else ["LLAMA_API_KEY"]
@@ -129,18 +128,18 @@ def test_changed_window_rejects_the_entire_handoff(installed):
 
 
 def test_intent_allows_stop_but_no_start_or_early_install(installed):
-    root = running(installed)
+    root = running()
     with gate.maintenance_intent() as records:
         assert len(records) == 1 and records[0]["status"] == "running"
         assert Path(records[0]["stateDir"]) == root
-        assert Path(records[0]["stateOverride"]) == root.parent
+        assert Path(records[0]["home"]) == state.paths().home
         assert gate.maintenance_pending()
         with pytest.raises(RuntimeError, match="另一个维护助手"), gate.maintenance_intent():
             pytest.fail("concurrent helpers")
         with pytest.raises(RuntimeError, match="维护"), gate.runtime_lease():
             pytest.fail("new startup during update")
         with pytest.raises(RuntimeError, match="维护"):
-            gate.register(installed / "other.json", root, "b" * 32)
+            gate.register(state.default_config_path(), root, "b" * 32)
         with gate.runtime_lease(readonly=True):
             with pytest.raises(RuntimeError, match="仍有用户"):
                 gate.confirm_idle(timeout=0)
@@ -313,7 +312,7 @@ def test_mismatched_transaction_cannot_confirm_or_release_another_intent(install
 def test_only_authentication_source_names_are_registered(installed, monkeypatch):
     for variable in ("LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE"):
         monkeypatch.setenv(variable, "synthetic-secret-never-persist")
-    running(installed)
+    running()
     with gate.maintenance_intent() as records:
         assert records[0]["authVariables"] == ["LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE"]
         assert records[0]["supervisor"]["pid"] == os.getpid()
@@ -321,12 +320,19 @@ def test_only_authentication_source_names_are_registered(installed, monkeypatch)
         assert "synthetic-secret" not in (gate._catalog() / "runs" / f"{RUN}.json").read_text()
 
 
-@pytest.mark.parametrize("problem", ["state", "mismatched-run", "identity", "corrupt"])
+@pytest.mark.parametrize("problem", ["state", "home", "config", "mismatched-run", "identity", "corrupt"])
 def test_unverified_registration_prevents_maintenance(installed, monkeypatch, problem):
-    root = running(installed)
+    root = running()
     registrant = gate._catalog() / "runs" / f"{RUN}.json"
     if problem == "state":
         state.write_json(registrant, {**state.read_json(registrant), "stateDir": str(root.parent)})
+    elif problem == "home":
+        state.write_json(registrant, {**state.read_json(registrant), "home": str(installed / "other")})
+    elif problem == "config":
+        external = installed / "other.json"
+        state.write_json(registrant, {
+            **state.read_json(registrant), "runtimeConfig": str(external), "stateDir": str(state.state_dir(external)),
+        })
     elif problem == "mismatched-run":
         state.write_state(root, {**state.read_state(root), "runId": "b" * 32})
     elif problem == "identity":
@@ -357,7 +363,7 @@ def test_drain_transaction_requires_live_owner_and_same_generation(installed):
 
 
 def _interrupted_retirement(installed):
-    root = running(installed)
+    root = running()
     last = state.read_state(root)
     # The PID has been reused. The old supervisor no longer exists.
     last["supervisor"]["createTime"] -= 60
@@ -366,11 +372,12 @@ def _interrupted_retirement(installed):
     return root, gate._catalog() / "runs" / f"{RUN}.json"
 
 
-def test_restart_after_interrupted_retirement_preserves_upgrade_path(installed, monkeypatch):
+@pytest.mark.parametrize("source", [False, True], ids=["installed", "source"])
+def test_restart_after_interrupted_retirement_preserves_upgrade_path(installed, monkeypatch, source):
     from vastarmorai_service_manager.supervisor import StopRequested
 
     root, prior = _interrupted_retirement(installed)
-    config = SimpleNamespace(path=installed / "vastarmorai.json", log_dir=installed / "logs",
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=state.paths().state / "logs",
                              raw=json.loads((ROOT / "vastarmorai.json").read_bytes()))
     supervisor = Supervisor(config, run_id="c" * 32)
     publish = supervisor.persist
@@ -383,25 +390,31 @@ def test_restart_after_interrupted_retirement_preserves_upgrade_path(installed, 
     def start_and_stop():
         supervisor.runtime["status"] = "running"
         supervisor.persist(force=True)
-        with gate.maintenance_intent() as records:
-            observed.extend(record["runId"] for record in records)
+        if not source:
+            with gate.maintenance_intent() as records:
+                observed.extend(record["runId"] for record in records)
+        else:
+            assert not list((gate._catalog() / "runs").iterdir())
         raise StopRequested
 
     monkeypatch.setattr(supervisor, "persist", checked_persist)
     monkeypatch.setattr(supervisor, "start_services", start_and_stop)
-    assert supervisor.run() == 0
-    assert observed == [supervisor.run_id]
+    with monkeypatch.context() as launch:
+        launch.setattr(gate, "_installed", lambda: not source)
+        assert supervisor.run() == 0
+    assert observed == ([] if source else [supervisor.run_id])
     assert state.read_json(root / "last-run.json")["runId"] == supervisor.run_id
     with gate.maintenance_intent(target_version="0.12.1") as records:
         assert not records
         gate.confirm_idle(timeout=0)
 
 
-def test_detached_launch_recovers_before_reserving_a_new_run(installed, monkeypatch):
+@pytest.mark.parametrize("source", [False, True], ids=["installed", "source"])
+def test_detached_launch_recovers_before_reserving_a_new_run(installed, monkeypatch, source):
     from vastarmorai_service_manager import cli, config
 
     root, prior = _interrupted_retirement(installed)
-    profile = SimpleNamespace(path=installed / "vastarmorai.json", log_dir=installed / "logs",
+    profile = SimpleNamespace(path=state.default_config_path(), log_dir=state.paths().state / "logs",
                               raw=json.loads((ROOT / "vastarmorai.json").read_bytes()))
     monkeypatch.setattr(config, "load_config", lambda *args, **kwargs: profile)
 
@@ -410,31 +423,53 @@ def test_detached_launch_recovers_before_reserving_a_new_run(installed, monkeypa
         raise OSError("simulated launch interruption")
 
     monkeypatch.setattr(cli.subprocess, "Popen", interrupted_launch)
-    with pytest.raises(OSError, match="launch interruption"):
+    with monkeypatch.context() as launch, pytest.raises(OSError, match="launch interruption"):
+        launch.setattr(gate, "_installed", lambda: not source)
         cli._start_with_assets(profile.path, detach=True, restart=False)
     with gate.maintenance_intent() as records:
         assert not records
 
 
-@pytest.mark.parametrize("problem", ["owner", "config", "cleanup"])
-def test_restart_preserves_unverified_retirement(installed, problem):
+@pytest.mark.parametrize("unrelated", [False, True])
+def test_source_only_does_not_create_native_catalog(installed, monkeypatch, unrelated):
+    monkeypatch.setattr(gate, "_installed", lambda: False)
+    other = gate._catalog() / "runs" / ("e" * 32 + ".json")
+    if unrelated:
+        state.write_json(other, {"runId": "e" * 32})
+    config = state.default_config_path()
+    root = state.state_dir(config)
+    state.write_json(root / "last-run.json", {"runId": RUN})
+    with state.LauncherLock(root):
+        gate.recover_retirement(config, root)
+        gate.register(config, root, RUN)
+        gate.retire(RUN)
+    assert not (gate._catalog() / "launcher.lock").exists()
+    assert gate._catalog().exists() == other.exists() == unrelated
+
+
+@pytest.mark.parametrize("source", [False, True], ids=["installed", "source"])
+@pytest.mark.parametrize("problem", ["owner", "config", "cleanup", "home"])
+def test_restart_preserves_unverified_retirement(installed, monkeypatch, problem, source):
     root, prior = _interrupted_retirement(installed)
+    monkeypatch.setattr(gate, "_installed", lambda: not source)
     path = root / "last-run.json"
     last = state.read_json(path)
     if problem == "owner":
         last["supervisor"] = processes.identity(os.getpid())
+    elif problem == "home":
+        state.write_json(prior, {**state.read_json(prior), "home": str(installed / "other")})
     elif problem == "config":
         last["configPath"] = str(installed / "unrelated.json")
     else:
         last["cleanupError"] = "synthetic persistence error"
     state.write_json(path, last)
     with state.LauncherLock(root), pytest.raises(RuntimeError, match="停机尚未确认"):
-        gate.recover_retirement(installed / "vastarmorai.json", root)
+        gate.recover_retirement(state.default_config_path(), root)
     assert prior.is_file() and state.read_json(path) == last
 
 
 def test_recover_interrupted_retirement(installed, monkeypatch):
-    root = running(installed)
+    root = running()
     state.finish_state(root, {**state.read_state(root), "status": "stopped"})
     monkeypatch.setattr(processes, "identity_state", lambda record: "dead")
     with gate.maintenance_intent() as records:
@@ -443,7 +478,7 @@ def test_recover_interrupted_retirement(installed, monkeypatch):
 
 
 def test_orphan_recovery_is_not_evidence_of_successful_maintenance(installed):
-    root = running(installed)
+    root = running()
     with gate.maintenance_intent():
         record = {**state.read_state(root), "supervisor": None, "status": "cleanup_failed"}
         state.write_state(root, record)
@@ -503,7 +538,7 @@ def test_sampler_and_stop_propagate_failed_writes(installed, monkeypatch):
     with pytest.raises(RuntimeError, match="持久化"):
         sampler.confirm_stopped()
     raw = json.loads((ROOT / "vastarmorai.json").read_bytes())
-    manager = Supervisor(SimpleNamespace(path=installed / "run.json", log_dir=installed / "logs", raw=raw))
+    manager = Supervisor(SimpleNamespace(path=state.default_config_path(), log_dir=state.paths().state / "logs", raw=raw))
     manager.sampler = sampler
     monkeypatch.setattr(manager, "log", lambda _: SimpleNamespace(exception=lambda *args: None))
     with gate.maintenance_intent():
@@ -512,8 +547,9 @@ def test_sampler_and_stop_propagate_failed_writes(installed, monkeypatch):
 
 
 def test_config_changed_during_preflight_aborts_before_start(tmp_path, monkeypatch):
-    config = tmp_path / "vastarmorai.json"
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
+    config = tmp_path / "config/vastarmorai.json"
+    config.parent.mkdir(exist_ok=True)
     raw = json.loads((ROOT / "vastarmorai.json").read_bytes())
     config.write_text(json.dumps(raw), encoding="utf-8")
     manager = Supervisor(load_config(config, validate_files=False, validate_mcp_files=False))
@@ -557,8 +593,8 @@ def test_cooperative_gateway_shutdown_records_ack_before_maintenance(tmp_path, m
 def test_explicit_stop_recovers_committed_maintenance_after_supervisor_crash(installed, monkeypatch):
     from vastarmorai_service_manager import cli
 
-    config = installed / "vastarmorai.json"
-    root = running(installed)
+    config = state.default_config_path()
+    root = running()
     process = subprocess.Popen(
         [sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"], cwd=installed,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

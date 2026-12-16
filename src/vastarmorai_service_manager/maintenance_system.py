@@ -53,8 +53,6 @@ def child_environment(*, preserve_auth: bool = False) -> dict[str, str]:
     if not preserve_auth:
         env.pop("LLAMA_API_KEY", None)
         env.pop("LLAMA_ARG_API_KEY_FILE", None)
-    if override := env.get("VASTARMORAI_STATE_DIR"):
-        env["VASTARMORAI_STATE_DIR"] = str(Path(override).expanduser().resolve())
     if not WINDOWS:
         env.pop("LD_LIBRARY_PATH", None)
         if original := env.pop("LD_LIBRARY_PATH_ORIG", None):

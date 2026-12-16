@@ -12,6 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .analytics_sampler import UsageSampler
+from .state import checked_database
 
 __all__ = ["SampleBatch", "UsageSampler", "UsageStore", "WorkerReading"]
 
@@ -74,7 +75,7 @@ def _mark(db: sqlite3.Connection, day: str, *, sampled: bool = False, gap: bool 
 
 class UsageStore:
     def __init__(self, path: Path, timezone: str = "Asia/Singapore"):
-        self.path = Path(path)
+        self.path = checked_database(Path(path))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connection()) as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -97,7 +98,7 @@ class UsageStore:
             self.zone = ZoneInfo(db.execute("SELECT timezone FROM usage_config").fetchone()[0])
 
     def _connection(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=5)
+        db = sqlite3.connect(checked_database(self.path), timeout=5)
         db.row_factory = sqlite3.Row
         return db
 

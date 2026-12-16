@@ -20,6 +20,9 @@ def test_smoke_profile_exists_before_first_launch(tmp_path):
     for key, name in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
         folder = Path(profile[key])
         assert folder == root / "AppData" / name and folder.is_dir()
+    assert profile["VASTARMORAI_HOME"] == ""
+    data = Path(profile["LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"])
+    assert frozen_smoke.profile_config(profile) == data / "vastarmorai/config/vastarmorai.json"
     assert not frozen_smoke.profile_config(profile).exists()
     if os.name == "nt":
         subprocess.run(
@@ -40,8 +43,6 @@ def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
     executable = root / ("vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli")
     executable.touch()
     (root / "models.ini").write_text("[smoke]\n", encoding="utf-8")
-    raw = json.loads((frozen_smoke.PROJECT / "vastarmorai.json").read_bytes())
-    expected = json.dumps(raw)
     active = {}
     state_bases = set()
     events = []
@@ -53,7 +54,8 @@ def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
             assert self.path.name == executable.name
             config = frozen_smoke.profile_config(env)
             assert config.is_file()
-            base = Path(env["VASTARMORAI_STATE_DIR"])
+            assert env["VASTARMORAI_HOME"] == ""
+            base = config.parent.parent / "state"
             state_bases.add(base)
             self.directory = frozen_smoke.state.state_dir(config, base=base)
             self.pid = 100 + len(active)
@@ -80,8 +82,9 @@ def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
         config = frozen_smoke.profile_config(env)
         if argv == ["--Initialize"]:
             config.parent.mkdir(parents=True, exist_ok=True)
-            config.touch()
-            config.with_name("vastarmorai-secrets.json").touch()
+            if not config.exists():
+                config.write_bytes((frozen_smoke.PROJECT / "vastarmorai.json").read_bytes())
+                config.with_name("vastarmorai-secrets.json").touch()
             return ""
         child = active[config]
         snapshot = frozen_smoke.state.read_state(child.directory)
@@ -98,9 +101,9 @@ def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
     monkeypatch.setattr(frozen_smoke.processes, "refresh_owned", lambda _: None)
     monkeypatch.setattr(frozen_smoke.processes, "all_alive", lambda _: [])
     monkeypatch.setattr(frozen_smoke.processes, "terminate_owned", lambda _: True)
-    frozen_smoke.verify_foreground_pair(executable, raw, {})
-    assert json.dumps(raw) == expected
-    assert len(state_bases) == 1
+    frozen_smoke.verify_foreground_pair(executable, {"VASTARMORAI_HOME": str(tmp_path / "operator")})
+    assert len(state_bases) == 2
+    assert not (tmp_path / "operator").exists()
     assert len({child.directory for child in active.values()}) == 2
     assert events == [("start", 100), ("start", 101), ("stop", 101), ("stop", 100)]
 
@@ -125,9 +128,7 @@ def test_foreground_timeout_terminates_unregistered_launcher(tmp_path, monkeypat
     profile = frozen_smoke.profile_environment(tmp_path / "user")
     frozen_smoke.profile_config(profile).parent.mkdir(parents=True)
     with pytest.raises(TimeoutError, match="never became ready"):
-        with frozen_smoke.foreground_instance(
-            folder / "launcher", tmp_path, {**profile, "VASTARMORAI_STATE_DIR": str(tmp_path / "state")}, timeout=0,
-        ):
+        with frozen_smoke.foreground_instance(folder / "launcher", tmp_path, profile, timeout=0):
             pytest.fail("An unregistered launcher must not signal readiness")
     assert calls == ["terminate", "wait"]
 
@@ -152,7 +153,7 @@ def test_release_requires_matching_smartxh_before_simulation(tmp_path):
 
 
 def test_interrupted_stack_reclaims_recorded_processes_if_stop_fails(tmp_path, monkeypatch):
-    config = tmp_path / "vastarmorai.json"
+    config = tmp_path / "config/vastarmorai.json"
     directory = frozen_smoke.state.state_dir(config, base=tmp_path / "state")
     frozen_smoke.state.write_state(directory, {
         "runId": "a" * 32, "configPath": str(config), "supervisor": {"pid": 100},
@@ -183,25 +184,24 @@ def test_smoke_launcher_uses_a_fresh_installation(tmp_path):
     (bundle / "_internal").mkdir(parents=True)
     (bundle / "defaults").mkdir()
     (bundle / "defaults/vastarmorai-secrets.json").write_bytes(b'{"keys":{}}')
-    lock = bundle / ".runtime" / "settings" / "launcher.lock"
+    lock = bundle / "config/.settings/launcher.lock"
     lock.parent.mkdir(parents=True)
     lock.write_bytes(b"existing operator state")
     suffix = ".exe" if os.name == "nt" else ""
     for role in ("cli", "gui", "maintenance"):
         (bundle / f"vastarmorai-{role}{suffix}").write_bytes(role.encode())
     (bundle / "_internal" / "resource").write_bytes(b"test resource")
-    (bundle / "vastarmorai-secrets.json").write_bytes(b"existing operator credentials")
+    (bundle / "config/vastarmorai-secrets.json").write_bytes(b"existing operator credentials")
     isolated = frozen_smoke.isolated_launcher(bundle, root)
     assert isolated.parent == root
     assert isolated.read_bytes() == b"cli"
     assert (root / f"vastarmorai-gui{suffix}").read_bytes() == b"gui"
     assert (root / f"vastarmorai-maintenance{suffix}").read_bytes() == b"maintenance"
     assert (root / "_internal" / "resource").read_bytes() == b"test resource"
-    assert not (root / ".runtime").exists()
-    assert not (root / "vastarmorai-secrets.json").exists()
+    assert not (root / "config").exists()
     assert json.loads((root / "defaults/vastarmorai-secrets.json").read_bytes()) == {"keys": {}}
     assert lock.read_bytes() == b"existing operator state"
-    assert (bundle / "vastarmorai-secrets.json").read_bytes() == b"existing operator credentials"
+    assert (bundle / "config/vastarmorai-secrets.json").read_bytes() == b"existing operator credentials"
 
 
 def stage_template(tmp_path, monkeypatch, data):

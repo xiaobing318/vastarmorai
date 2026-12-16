@@ -66,6 +66,8 @@ def test_shortcuts_full_ui_uninstall_and_upgrade_guards() -> None:
     assert purge.get("Execute") == "commit" and "--purge-after-uninstall" in purge.get("ExeCommand")
     controls = {control.get("Id"): control for control in package.iter(WIX + "Control")}
     assert controls["Cleanup"].get("Property") == "DeleteUserData"
+    assert r"%LOCALAPPDATA%\vastarmorai" in controls["Cleanup"].get("Text")
+    assert "Custom data directories" in controls["External"].get("Text")
     assert controls["Cancel"].get("Default") == "yes"
     events = {event.get("Condition"): event.get("Value") for event in controls["Uninstall"]
               if event.get("Property") == "DELETECONFIRMED"}

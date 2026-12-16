@@ -32,15 +32,16 @@ def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monk
         for role in ("cli", "gui", "maintenance"):
             (bundle / f"vastarmorai-{role}{suffix}").touch()
         executable = bundle / f"vastarmorai-cli{suffix}"
-    config = tmp_path / "vastarmorai.json"
-    directory = state.state_dir(config, base=tmp_path / "state")
+    home = tmp_path / "home"
+    config = home / "config/vastarmorai.json"
+    directory = state.state_dir(config, base=home / "state")
     runtime = {"runId": "f" * 32, "configPath": str(config), "status": "running"}
     seen = []
     if failure is FileExistsError:
         ready.write_text("operator file", encoding="utf-8")
 
     def launcher(argv, **kwargs):
-        assert argv[-2:] == ["--RuntimeConfig", str(config)]
+        assert kwargs["env"]["VASTARMORAI_HOME"] == str(home)
         if frozen:
             assert argv[0] == str(tmp_path / executable.name)
             for key, name in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
@@ -48,15 +49,22 @@ def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monk
                 assert folder == tmp_path / "user/AppData" / name and folder.is_dir()
             for area in ("CONFIG", "DATA", "STATE", "CACHE"):
                 assert kwargs["env"][f"XDG_{area}_HOME"] == str(tmp_path / "user" / area.lower())
-        action = argv[1 if frozen else 4:-2]
+        action = argv[1 if frozen else 4:]
         seen.append(action)
-        if action == ["--Start", "--Detach"]:
+        if action == ["--Initialize"]:
+            config.parent.mkdir(parents=True)
+            config.write_bytes((stack["PROJECT"] / "vastarmorai.json").read_bytes())
+        elif action == ["--Start", "--Detach"]:
+            assert json.loads(config.read_bytes())["llamaServer"]["modelsPreset"] == "./models.ini"
+            assert config.with_name("models.ini").is_file()
             state.write_state(directory, runtime)
         elif action == ["--Stop", "--RunId", runtime["runId"]]:
             (directory / "runtime.json").unlink()
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(runtime))
 
     def driver(command, env, timeout):
+        assert env["VASTARMORAI_HOME"] == str(home)
+        assert Path(env["QA_ARCHIVE_DB"]) == state.io_directory(home / "data" / directory.name / "sessions.sqlite3")
         assert json.loads(ready.read_bytes())["runId"] == runtime["runId"]
         if failure:
             raise failure()
@@ -72,7 +80,9 @@ def test_stack_retires_its_exact_run_and_cleans_ready_file(stack, tmp_path, monk
             run(tmp_path, ["driver"], ready, None, 5, executable)
     else:
         assert run(tmp_path, ["driver"], ready, None, 5, executable) == 0
-    assert seen == [["--Start", "--Detach"], ["--Status", "--Json"], ["--Stop", "--RunId", runtime["runId"]]]
+    assert seen == [
+        ["--Initialize"], ["--Start", "--Detach"], ["--Status", "--Json"], ["--Stop", "--RunId", runtime["runId"]],
+    ]
     assert state.read_state(directory) is None
     if failure is FileExistsError:
         assert ready.read_text(encoding="utf-8") == "operator file"

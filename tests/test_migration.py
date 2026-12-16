@@ -19,6 +19,10 @@ def legacy(tmp_path, monkeypatch):
     user = sandbox(tmp_path, monkeypatch)
     source = tmp_path / "旧版 0.11.0"
     shutil.copytree(installation.default_root(), source)
+    config = source / "vastarmorai.json"
+    raw = read_json(config)
+    raw["logging"]["directory"] = "./logs"
+    state.write_json(config, raw)
     state.write_json(source / "manifest.json", {
         "product": "vastarmorai", "version": "0.11.0", "architecture": "x86_64",
         "bundleFormat": "onedir", "platform": "windows" if os.name == "nt" else "linux",
@@ -65,6 +69,7 @@ def test_import_wal_sessions_tasks_credentials_resources_and_idempotence(legacy)
     assert read_json(data / "admin-auth.json") == credentials
     assert not (data / "stop-request.json").exists()
     raw = read_json(path)
+    assert "directory" not in raw["logging"]
     assert Path(raw["llamaServer"]["modelsRoot"]) == source.parent / "ModelsData/TransformerModels"
     assert Path(raw["llamaServer"]["modelsPreset"]) == user.config / "configure/SmartXH.ini"
     assert (user.data / material).read_bytes() == b"operator material"
@@ -80,14 +85,14 @@ def test_import_wal_sessions_tasks_credentials_resources_and_idempotence(legacy)
     assert read_json(path)["admin"]["port"] == 4242
 
 
-def test_external_config_state_root_and_material_path(legacy, tmp_path, monkeypatch):
+def test_external_config_state_root_and_material_path(legacy, tmp_path):
     source, _, user = legacy
     raw = read_json(source / "vastarmorai.json")
     raw["mcpServers"][0]["settings"]["root"] = "./资料"
     external = tmp_path / "配置" / "local.json"
     state.write_json(external, raw)
     shared = tmp_path / "runtime"
-    monkeypatch.setenv("VASTARMORAI_STATE_DIR", str(shared))
+    before = external.read_bytes()
     with pytest.raises(ValueError, match="不含此配置"):
         migration.import_legacy(source, config_path=external, state_root=shared)
     old = state.state_dir(external, base=shared)
@@ -95,13 +100,18 @@ def test_external_config_state_root_and_material_path(legacy, tmp_path, monkeypa
     path = migration.import_legacy(source, config_path=external, state_root=shared)
     assert path == user.config / "vastarmorai.json"
     assert Path(read_json(path)["mcpServers"][0]["settings"]["root"]) == external.parent / "资料"
-    assert state.data_dir(path) == state.state_dir(path)
+    assert state.data_dir(path).parent == state.io_directory(user.data)
+    assert state.state_dir(path).parent == state.io_directory(user.state)
+    assert state.data_dir(path).name == state.state_dir(path).name
+    with pytest.raises(ValueError):
+        installation.prepare_config(external)
+    assert external.read_bytes() == before
     assert (state.data_dir(path) / "analytics.sqlite3").is_file()
     assert (old / "analytics.sqlite3").is_file()
     assert old != state.data_dir(path)
 
 
-@pytest.mark.parametrize("kind", ["manifest", "credential", "config", "sessions", "analytics", "active", "space"])
+@pytest.mark.parametrize("kind", ["manifest", "credential", "config", "keys", "sessions", "analytics", "active", "space"])
 def test_unsupported_or_busy_profile_stops_without_publishing(legacy, monkeypatch, kind):
     source, old, user = legacy
     if kind == "manifest":
@@ -110,6 +120,8 @@ def test_unsupported_or_busy_profile_stops_without_publishing(legacy, monkeypatc
         state.write_json(old / "admin-auth.json", {"algorithm": "other"})
     elif kind == "config":
         state.write_json(source / "vastarmorai.json", {"configurationVersion": 5})
+    elif kind == "keys":
+        state.write_json(source / "vastarmorai-secrets.json", {"keys": {"brave": "invalid key"}})
     elif kind == "sessions":
         with session_archive.open_db(old / "sessions.sqlite3") as db:
             db.execute("PRAGMA user_version=4")
@@ -282,12 +294,23 @@ def test_separate_portable_profiles_preserve_independent_credentials_and_databas
     assert migration.import_legacy(source, config_path=one) == first_path
     assert migration.import_legacy(source, config_path=two) == second_path
     assert state.data_dir(first_path) != state.data_dir(second_path)
+    assert state.state_dir(first_path) != state.state_dir(second_path)
     for path, old in ((first_path, first), (second_path, second)):
+        assert installation.require_managed_config(path) == path
+        installation.prepare_config(path)
+        assert "directory" not in read_json(path)["logging"]
         assert read_json(state.data_dir(path) / "admin-auth.json") == read_json(old / "admin-auth.json")
         assert (state.data_dir(path) / "analytics.sqlite3").is_file()
         assert (old / "analytics.sqlite3").is_file()
     marker = read_json(user.config / "layout.json")
     assert set(marker["profiles"]) == {first.name, second.name}
+    for field in ("config", "data", "runtime"):
+        changed = read_json(user.config / "layout.json")
+        changed["profiles"][second.name][field] = marker["profiles"][first.name][field]
+        state.write_json(user.config / "layout.json", changed)
+        with pytest.raises(ValueError):
+            installation.require_managed_config(second_path)
+    state.write_json(user.config / "layout.json", marker)
     for path in (user.config / "layout.json", user.config / "managed-configs.json",
                  user.state / "migration.json", user.state / "migrations" / f"{second.name}.json"):
         assert "placeholder" not in path.read_text(encoding="utf-8")
@@ -324,14 +347,18 @@ def test_second_account_cannot_replace_shared_resources(legacy, resource):
     assert (user.data / "src/vastarmorai-materials/index.md").read_bytes() == b"original"
 
 
-def test_reimport_detects_changed_destination_root_and_missing_database(legacy, tmp_path, monkeypatch):
-    source, old, _ = legacy
+def test_reimport_detects_changed_destination_root_and_missing_database(legacy, tmp_path):
+    source, old, user = legacy
     UsageStore(old / "analytics.sqlite3")
     path = migration.import_legacy(source)
-    with monkeypatch.context() as patch:
-        patch.setenv("VASTARMORAI_STATE_DIR", str(tmp_path / "elsewhere"))
-        with pytest.raises(ValueError, match="状态根已更改"):
-            migration.import_legacy(source)
+    marker = user.config / "layout.json"
+    previous = read_json(marker)
+    changed = read_json(marker)
+    changed["profiles"][old.name]["runtime"] = str(tmp_path / "elsewhere")
+    state.write_json(marker, changed)
+    with pytest.raises(ValueError, match="状态根已更改"):
+        migration.import_legacy(source)
+    state.write_json(marker, previous)
     (state.data_dir(path) / "analytics.sqlite3").unlink()
     with pytest.raises(ValueError, match="不完整"):
         migration.import_legacy(source)

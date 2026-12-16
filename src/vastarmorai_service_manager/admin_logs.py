@@ -5,6 +5,7 @@ import codecs
 import errno
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -127,6 +128,18 @@ def _regular_file(directory: Path, parent_fd: int | None, name: str) -> Iterator
             yield stream, info
     finally:
         os.close(fd)
+
+
+@contextmanager
+def open_log_file(path: Path) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    """Give CLI tails the same directory and regular-file checks as admin reads."""
+    try:
+        with _directory_handle(path.parent) as parent_fd:
+            with _regular_file(path.parent, parent_fd, path.name) as (raw, info):
+                with io.BufferedReader(raw) as stream:
+                    yield stream, info
+    except AdminError as exc:
+        raise OSError("日志文件已被替换") from exc
 
 
 def _identity(info: os.stat_result, run_id: str, name: str, backup: bool) -> str:

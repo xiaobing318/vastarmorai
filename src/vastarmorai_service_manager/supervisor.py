@@ -24,6 +24,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from vastarmorai_mcp_runtime.paths import checked_path, home_environment
+from vastarmorai_mcp_runtime.runtime import published_runtime_path
+
 from . import lifecycle_gate, processes, state
 from .logging_utils import capture_child_output
 
@@ -111,23 +114,22 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
     run_id = str(runtime.get("runId", ""))
     if len(run_id) != 32 or any(char not in "0123456789abcdef" for char in run_id):
         return
-    directory = root / run_id
-    if directory.resolve().parent != root.resolve():
-        return
+    # A previously valid state root can be redirected while a service is running.
+    directory = checked_path(root / run_id)
     from .providers import is_service_id
 
     for name in ("models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
                  "gateway.accepted", "gateway.failed",
                  "mcp-routes.json", "mcp-routes.ack.json"):
-        (directory / name).unlink(missing_ok=True)
+        checked_path(directory / name).unlink(missing_ok=True)
     for suffix in (".config.json", ".runtime.json"):
-        for path in directory.glob(f"*{suffix}"):
+        for path in checked_path(directory).glob(f"*{suffix}"):
             if is_service_id(path.name.removesuffix(suffix)):
-                path.unlink(missing_ok=True)
+                checked_path(path).unlink(missing_ok=True)
     try:
-        directory.rmdir()
-    except (FileNotFoundError, OSError):
-        pass
+        checked_path(directory).rmdir()
+    except OSError:
+        pass  # Unknown files remain in their run directory.
 
 
 def tree_stopped(record: dict[str, Any]) -> bool:
@@ -278,7 +280,7 @@ class Supervisor:
                 if state.stop_request(self.root, self.run_id) == request:
                     self.runtime["stopError"] = "维护停机与已确认的排空事务不匹配，未停止服务"
                     self.persist(force=True)
-                    (self.root / "stop-request.json").unlink(missing_ok=True)
+                    checked_path(self.root / "stop-request.json").unlink(missing_ok=True)
             return
         if request or self.stop_event.is_set():
             if not self.preparation or not lifecycle_gate.maintenance_pending():
@@ -322,8 +324,8 @@ class Supervisor:
 
         if role in self.jobs:
             raise RuntimeError(f"{role} 的上一进程仍待回收")
+        environment = home_environment(os.environ.copy())
         job = self.jobs[role] = processes.WindowsJob()
-        environment = os.environ.copy()
         if role == "gateway":
             environment["VASTARMORAI_SESSION_LIVE_KEY"] = self._live_key
         else:
@@ -431,7 +433,7 @@ class Supervisor:
                 break
             child_config["server"].update(preferredPort=candidate, portSearchLimit=1)
             state.write_json(config_path, child_config)
-            runtime_path.unlink(missing_ok=True)
+            checked_path(runtime_path).unlink(missing_ok=True)
             child = self.spawn(service_id, role_command(
                 "_mcp", "--service-id", service_id, "--type", service["type"],
                 "--run-directory", str(self.directory),
@@ -450,10 +452,12 @@ class Supervisor:
             self.checkpoint()
             if child.process.poll() is not None:
                 raise RuntimeError(f"{service_id} 在生成运行信息前退出，退出码 {child.process.returncode}")
-            discovery = state.read_json(runtime_path)
-            if discovery is not None:
-                break
-            self.stop_event.wait(self.poll)
+            published = published_runtime_path(runtime_path)
+            if published is not None:
+                discovery = state.read_json(published)
+                if discovery is not None:
+                    break
+            self.stop_event.wait(min(self.poll, max(0, deadline - time.monotonic())))
         else:
             raise RuntimeError(f"等待 {service_id} 运行信息超时")
         port = discovery.get("port")
@@ -502,8 +506,9 @@ class Supervisor:
         urls = {name: url for name, url in self.runtime["endpoints"].items()
                 if name in self.instance_states}
         owners = {name: self.mcp_owners[name] for name in urls}
-        state.write_json(self.routes_file, {"generation": self.route_generation, "mcpUrls": urls,
-                                           "mcpOwners": owners})
+        state.write_json(self.routes_file, {
+            "generation": self.route_generation, "mcpUrls": urls, "mcpOwners": owners,
+        })
 
     def publish_routes(self) -> None:
         self.route_generation += 1
@@ -718,9 +723,10 @@ class Supervisor:
         admin_port = raw["admin"]["port"]
         self.gateway_reservation = reserve_listener(gateway["host"], gateway["port"], "网关")
         self.admin_reservation = reserve_listener("127.0.0.1", admin_port, "管理服务")
-        self.directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+        checked_path(self.directory).mkdir(parents=True, exist_ok=False, mode=0o700)
         preset = self.directory / "models.ini"
-        preset.write_text(self.config.render_preset(), encoding="utf-8", newline="\n")
+        with checked_path(preset).open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(self.config.render_preset())
         gateway_config = self.directory / "gateway.json"
         self.store = AdminSettings(self.config.path)
         for service in raw["mcpServers"]:
@@ -844,7 +850,7 @@ class Supervisor:
             self.runtime["stopError"] = "网关未确认排空，已取消停机，服务仍在运行"
             self.persist(force=True)
             if state.stop_requested(self.root, self.run_id):
-                (self.root / "stop-request.json").unlink(missing_ok=True)
+                checked_path(self.root / "stop-request.json").unlink(missing_ok=True)
         return False
 
     def drain_gateway(self) -> None:
@@ -985,10 +991,11 @@ class Supervisor:
                 self.run_id, self.config.path, __version__, platform.python_version(), platform.platform(),
             )
             active_ids = [self.run_id]
-            for runtime_path in self.root.parent.glob("*/runtime.json"):
+            for runtime_path in checked_path(self.root.parent).glob("*/runtime.json"):
                 try:
                     saved = state.read_json(runtime_path)
-                    if saved and processes.is_alive(saved.get("supervisor")):
+                    if (saved and isinstance(saved.get("runId"), str)
+                            and processes.is_alive(saved.get("supervisor"))):
                         active_ids.append(saved["runId"])
                 except (ValueError, OSError, KeyError):
                     continue
@@ -1026,20 +1033,27 @@ class Supervisor:
                     cleaned = False
             self.runtime["exitCode"] = code if cleaned else 1
             self.runtime["stoppedAt"] = datetime.now(timezone.utc).isoformat()
-            if cleaned:
-                self.runtime["status"] = "failed" if code == 1 else "stopped"
-                cleanup_runtime_files(self.root, self.runtime)
-                with state.LauncherLock(self.root):
-                    state.finish_state(self.root, self.runtime, locked=True)
-                    lifecycle_gate.retire(self.run_id)
-            else:
+            try:
+                if cleaned:
+                    self.runtime["status"] = "failed" if code == 1 else "stopped"
+                    cleanup_runtime_files(self.root, self.runtime)
+                    with state.LauncherLock(self.root):
+                        state.finish_state(self.root, self.runtime, locked=True)
+                        lifecycle_gate.retire(self.run_id)
+                else:
+                    code = 1
+                    self.runtime["status"] = "cleanup_failed"
+                    state.write_state(self.root, self.runtime)
+                    state.write_json(self.root / "last-run.json", self.runtime)
+                    print("停止或数据持久化未完成，运行记录和日志已保留", file=sys.stderr, flush=True)
+            except (OSError, ValueError) as exc:
+                # Never try a fallback path or retire an unconfirmed instance.
                 code = 1
-                self.runtime["status"] = "cleanup_failed"
-                state.write_state(self.root, self.runtime)
-                state.write_json(self.root / "last-run.json", self.runtime)
-                print("停止或数据持久化未完成，运行记录和日志已保留", file=sys.stderr, flush=True)
-            for signum, handler in old_signals.items():
-                signal.signal(signum, handler)
+                self.runtime.update(status="cleanup_failed", exitCode=code, cleanupError=str(exc))
+                print(f"无法安全清理或保存运行记录：{exc}", file=sys.stderr, flush=True)
+            finally:
+                for signum, handler in old_signals.items():
+                    signal.signal(signum, handler)
         return code
 
 
@@ -1050,7 +1064,8 @@ def run_supervisor(
     from .config import load_config
     from .ui_assets import ui_read_lock
 
+    config_path = state.require_managed_config(Path(config_path))
     with ui_read_lock():
-        AdminSettings(Path(config_path)).recover_pending()
+        AdminSettings(config_path).recover_pending()
         return Supervisor(load_config(config_path, validate_mcp_files=False),
                           run_id=run_id, startup_deadline=startup_deadline).run()

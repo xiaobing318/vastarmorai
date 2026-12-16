@@ -12,7 +12,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from vastarmorai_service_manager import admin, session_admin, session_archive
+from vastarmorai_service_manager import admin, state, session_admin, session_archive
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.session_archive import archive_routes
 
@@ -24,7 +24,7 @@ PREFIX = API_PATH + "/sessions"
 
 @asynccontextmanager
 async def clients(root: Path):
-    manager_app = admin.create_admin_app(object(), root / "vastarmorai.json", root, 31811, root)
+    manager_app = admin.create_admin_app(object(), state.default_config_path(), root, 31811, root)
     writer_app = Starlette(routes=archive_routes(root / "sessions.sqlite3", [CHAT]))
     async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=manager_app), base_url=ADMIN,
                                   headers={"Origin": ADMIN}) as manager,
@@ -425,3 +425,45 @@ async def test_existing_archive_format_error_is_actionable_and_leaves_the_databa
             if method != "HEAD":
                 assert received.json()["error"] == "archive_format_unsupported"
     assert path.read_bytes() == previous
+
+
+def test_download_rechecks_session_database_before_readonly_open(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sessions.sqlite3"
+    sentinel.write_bytes(b"untouched")
+    try:
+        root.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Windows symlink creation requires privileges")
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("attachment download opened the redirected archive")
+
+    monkeypatch.setattr(sqlite3, "connect", unexpected_open)
+    with pytest.raises(session_admin.AdminError) as error:
+        session_admin._download(root / sentinel.name, "session", session_admin._token("message"), export=True)
+    assert (error.value.status, error.value.code) == (503, "archive_unavailable")
+    assert sentinel.read_bytes() == b"untouched"
+
+
+async def test_archive_rejects_unsafe_journal_then_recovers_without_restart(tmp_path):
+    async with clients(tmp_path) as (manager, writer):
+        await login(manager)
+        await publish(writer, "preserve", [message("preserve", "m", "user", 1)])
+        journal = tmp_path / "sessions.sqlite3-journal"
+        other = tmp_path / "other"
+        other.write_bytes(b"untouched")
+        journal.hardlink_to(other)
+        try:
+            for response in (await manager.get(PREFIX),
+                             await writer.post("/vastarmorai/archive/open", json={"convId": "preserve"})):
+                assert response.status_code == 503
+                assert response.json() == {"error": "archive_unavailable"}
+        finally:
+            journal.unlink()
+        assert other.read_bytes() == b"untouched"
+        assert (await manager.get(PREFIX)).json()["sessions"][0]["title"] == "屏幕 preserve"
+        opened = await writer.post("/vastarmorai/archive/open", json={"convId": "preserve"})
+        assert opened.json()["revision"] == 1

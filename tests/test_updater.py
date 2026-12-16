@@ -92,7 +92,7 @@ def github(tmp_path, monkeypatch):
     github = Releases()
     monkeypatch.setattr(updater, "__version__", CURRENT)
     monkeypatch.setattr(updater, "_client", lambda: httpx.Client(transport=httpx.MockTransport(github.respond)))
-    monkeypatch.setattr(updater.installation, "paths", lambda: SimpleNamespace(cache=tmp_path / "缓存 目录"))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "缓存 目录"))
     monkeypatch.setattr(updater.psutil, "virtual_memory", lambda: SimpleNamespace(available=4 * 1024**3))
 
     def metadata(path: Path):
@@ -102,6 +102,14 @@ def github(tmp_path, monkeypatch):
     monkeypatch.setattr(update_package, "_deb_version", metadata)
     monkeypatch.setattr(update_package, "_msi_version", metadata)
     return github
+
+
+def test_update_cache_follows_selected_home(github, tmp_path, monkeypatch):
+    first = updater._cache()
+    assert first == updater.state.io_directory(tmp_path / "缓存 目录/cache/updates")
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "另一个目录"))
+    assert updater._cache() == updater.state.io_directory(tmp_path / "另一个目录/cache/updates")
+    assert first.is_dir()
 
 
 def remember_current(tmp_path: Path):

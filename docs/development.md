@@ -1,6 +1,6 @@
 # vastarmorai 开发指南
 
-在源码根目录使用 `vastarmorai-dev.ps1`（Windows）或 `vastarmorai-dev.sh`（Linux）。两者接受相同的参数。安装版附带本说明。使用桌面程序请阅读[主程序使用指南](../README.md)。开发、运行及 CI 的变量、默认值和设置方法见[环境变量手册](environment.md)。
+在源码根目录使用 `vastarmorai-dev.ps1`（Windows）或 `vastarmorai-dev.sh`（Linux）。两者接受相同的参数。安装版附带本说明。使用桌面程序请阅读[主程序使用指南](../README.md)。用户数据目录的默认位置和设置方法见[环境变量手册](environment.md)。
 
 ## 1. 从检出到测试
 
@@ -76,7 +76,9 @@ flowchart TD
 | `--Build` | `--BuildConfig FILE`、`--SkipSync`、`--Replace`、`--SkipBrowser` | 制作当前平台的 MSI 或 DEB |
 | `--VerifyPackage` | 必填 `--Package FILE` 和 `--Sha256 HASH`，可选 `--Tag TAG` | 核验原生安装包并运行隔离模拟测试 |
 
-开发入口也支持 `--Help`、`--Version` 和 [主程序使用指南](../README.md) 中的六种服务操作。按需选配 `--RuntimeConfig FILE`。准备好外部模型和 llama.cpp 后再启动源码服务。
+开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。如需隔离开发数据，可先在终端将 `VASTARMORAI_HOME` 设为独立的绝对路径，在同一终端完成初始化和后续操作。
+
+首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
 ```bash
 ./vastarmorai-dev.sh --Doctor
@@ -85,20 +87,22 @@ flowchart TD
 ./vastarmorai-dev.sh --Stop
 ```
 
-从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。默认编辑仓库中的运行配置，也可加 `--RuntimeConfig FILE`。安装版才提供系统升级与卸载。
+从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
 要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.12.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
-并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。每份配置文件的绝对路径决定状态子目录。若指定 `VASTARMORAI_STATE_DIR`，在不同工作目录查询、停止或重启同一实例时需使用同一个状态根，建议设置成绝对路径。
+同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
 命令行相对路径从调用目录解析。服务配置内的文件和目录通常相对该配置所在目录解析，模型扫描目录和 INI 中的模型文件相对 `modelsRoot` 解析。构建配置中的解释器路径另有固定基准，见下节。
+
+监管器启动 llama-server 时会清除可能改写模型来源、目录、预设、监听地址、端口、接口前缀、静态资源和 UI 开关的环境设置，并显式传入 `--ui`。如需模型服务鉴权，建议使用 `LLAMA_ARG_API_KEY_FILE` 指向密钥文件，使用绝对路径可避免相对于 llama-server 所在目录解析。`LLAMA_API_KEY` 可直接提供密钥。统计采集也会读取模型凭据。联网搜索的密钥独立保存在 `H/config/vastarmorai-secrets.json`。
 
 ## 2. 环境、依赖和文件组织
 
 | 源码位置 | 职责 |
 | --- | --- |
-| `vastarmorai.json`、`vastarmorai.schema.json` | 源码运行配置和字段说明，安装版使用用户配置目录下的副本 |
-| `configure/` | [模型预设](../configure/README.md) 和可编辑的联网搜索清单 |
+| `vastarmorai.json`、`vastarmorai.schema.json` | 初始化和打包用的配置模板及字段说明，运行时编辑用户配置目录中的副本 |
+| `configure/` | [模型预设](../configure/README.md) 和联网搜索清单的初始模板 |
 | `scripts/` | 环境引导、前端调度、测试、原生打包、发布和 PyInstaller 入口 |
 | `packaging/windows/`、`packaging/linux/` | 平台安装定义、维护脚本及桌面入口 |
 | `src/vastarmorai_service_manager/` | CLI、GUI、监管器、网关、管理端、会话、统计、迁移及更新 |
@@ -169,13 +173,13 @@ flowchart TD
 
 构建按源文件、测试、锁文件、平台、工具版本、验证模式和输出摘要判断缓存是否可用。只重建失效的一端，两个产物通过校验后才一起登记为新批次。源码服务、测试和打包读取时持有共享锁，切换产物需独占访问。使用中的资源不会被覆盖，停止相关源码实例后重试即可。冻结包直接使用自身 `_internal/admin-ui` 和 `_internal/chat-ui`。
 
-`--Test` 要求先准备两个前端。它核验资源和测试记录，运行主项目及两个 MCP 的 pytest 测试，使用模拟模型和隔离目录。切勿提供真实密钥或生产状态目录。要覆盖 97 MiB 大记录，在 Bash 运行 `RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test`。正式发布另有跨界面会话验证，检查聊天页面产生的会话是否可在管理端正确阅读和更新。
+`--Test` 要求先准备两个前端。它核验资源和测试记录，运行主项目及两个 MCP 的 pytest 测试，使用模拟模型及独立的临时 `VASTARMORAI_HOME`。测试脚本在退出前回收子进程和临时文件。切勿提供真实密钥或生产数据目录。要覆盖 97 MiB 大记录，在 Bash 运行 `RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test`。正式发布另有跨界面会话验证，检查聊天页面产生的会话是否可在管理端正确阅读和更新。
 
 贡献代码时，请给变更添加回归测试，覆盖异常和清理路径。测试使用临时路径、动态端口及受控子进程。普通脚本和资源用小写连字符，Python 模块、pytest 测试、Svelte 组件和协议文件沿用生态命名。更新 Schema 时逐字段说明作用、候选值及各值的影响，再核对实际运行行为。
 
 ## 4. 打包、验包与增量更新
 
-`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
+`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。构建时排除用户数据目录及其中各文件的硬链接。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
@@ -203,6 +207,8 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 安装器为每次成功安装或修复分配新的代际标识。启动器核对版本和标识，在运行期间持有共享锁。维护助手先核验各配置的 RunId 和进程身份，等待网关与管理端完成写入，再请求停服。系统安装脚本会再次检查占用情况。重装同一版本后，旧维护请求也会失效。
 
 聊天页每 30 秒向网关续报任务，恢复可见时也会立即发送。维护期间允许已登记任务凭原令牌续报和结束。没有在途请求且超过 180 秒失联的任务，先把未完成状态写入统计库，再解除等待。验包会在隔离目录模拟维护请求，确认网关、管理端和监管器已完成停机并释放锁，不调用系统安装器。
+
+应用运行期间持有 `H/.home.lock` 共享锁，多个受管配置可以并行使用同一根目录。升级时按每个已登记实例原有的根目录恢复。卸载时如需清理数据，必须先释放临时共享锁，取得目标根目录的独占锁并核对清单。不能独占时保留数据。
 
 用户维护记录独立于可删除的数据目录。Linux 使用登录账户主目录下的 `.local/state/.vastarmorai-lifecycle`，系统事务标志位于 `/var/lib/vastarmorai/`。Windows 的用户维护记录位于 `%LOCALAPPDATA%\.vastarmorai-lifecycle`。不要手工清除锁文件。系统要求重启或安装被中断时，请按[恢复步骤](../README.md#8-更新修复与卸载)处理。
 

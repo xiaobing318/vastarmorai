@@ -43,7 +43,6 @@ def source_config() -> dict:
         "preferredPort": 8283, "arguments": ["--models-max", "3"],
     })
     result["mcpServers"][0]["settings"]["root"] = "./src/vastarmorai-materials"
-    result["logging"]["directory"] = "./private-logs"
     return result
 
 
@@ -60,7 +59,9 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     source = build.read_object(build.ROOT / "vastarmorai.json")
     selected = build.ROOT / source["llamaServer"]["modelsPreset"]
     bundle = tmp_path / "bundle"
-    build.stage_deployment(build.ROOT, bundle, "linux", None)
+    sources = build.deployment_sources(build.ROOT, None)
+    build.validate_frozen_resources(build.ROOT, sources)
+    build.stage_deployment(build.ROOT, bundle, "linux", None, sources=sources)
     config = build.read_object(bundle / "vastarmorai.json")
     staged = (bundle / config["llamaServer"]["modelsPreset"]).resolve()
     assert staged.is_relative_to(bundle.resolve())
@@ -95,14 +96,14 @@ def test_native_platform_rejects_unsupported_targets(system: str, machine: str) 
 def test_portable_config_removes_local_paths_but_preserves_tuning(platform_name: str) -> None:
     original = source_config()
     original["llamaServer"].update(installDirectory="C:/private-build", modelsRoot="E:/private-models")
-    original["logging"]["directory"] = "C:/private-logs"
     result = build.deployment_config(original, platform_name)
     assert result["llamaServer"]["installDirectory"] == "../llama.cpp-bin"
     assert result["llamaServer"]["modelsRoot"] == "../ModelsData/TransformerModels"
     assert result["llamaServer"]["arguments"] == original["llamaServer"]["arguments"]
     assert result["llamaServer"]["modelsDirectory"] == "MainModels"
     assert result["mcpServers"][0]["settings"]["root"] == "./src/vastarmorai-materials"
-    assert result["logging"]["directory"] == "./logs"
+    assert result["logging"] == original["logging"]
+    assert "directory" not in result["logging"]
     assert "private-" not in json.dumps(result)
     assert original["llamaServer"]["modelsRoot"] == "E:/private-models"
 
@@ -263,7 +264,7 @@ def test_portable_preset_rejects_nonportable_relative_paths(tmp_path: Path, mode
         build.assert_portable_preset(preset)
 
 
-@pytest.mark.parametrize("change", ["missing-mcp", "invalid-url", "managed-argument", "invalid-logging"])
+@pytest.mark.parametrize("change", ["missing-mcp", "invalid-url", "managed-argument", "invalid-logging", "log-path"])
 def test_packaging_rejects_invalid_configuration_before_resources(tmp_path: Path, change: str) -> None:
     raw = source_config()
     if change == "missing-mcp":
@@ -272,6 +273,8 @@ def test_packaging_rejects_invalid_configuration_before_resources(tmp_path: Path
         raw["publicUrl"] = "not-a-url"
     elif change == "managed-argument":
         raw["llamaServer"]["arguments"] = ["--port", "9999"]
+    elif change == "log-path":
+        raw["logging"]["directory"] = "./logs"
     else:
         raw["logging"]["maxBytes"] = 0
     build.write_object(tmp_path / "vastarmorai.json", raw)
@@ -366,7 +369,6 @@ def test_custom_websearch_references_stay_relative_to_selected_config(tmp_path, 
     cfg_dir.mkdir()
     raw["llamaServer"].update(installDirectory="./llama", modelsRoot="./models",
                               modelsPreset=str(deployment_source / "configure/models.ini"))
-    raw["logging"]["directory"] = "./logs"
     for service, name in zip(raw["mcpServers"], ("first", "second"), strict=True):
         path = Path(name) / "sites.json"
         (cfg_dir / name).mkdir()
@@ -520,6 +522,177 @@ def test_materials_exclude_runtime_state_keys_and_their_aliases(tmp_path, deploy
         "index.md", "manual.txt", "manual-copy.txt",
     }
     assert build.read_object(bundle / "vastarmorai-secrets.json") == {"keys": {}}
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["default", "custom"])
+def test_build_excludes_home_trees_and_renamed_links(tmp_path, deployment_source, monkeypatch, custom):
+    root = deployment_source
+    products = root / "src/vastarmorai-materials/Products"
+    home = products / "实例 目录" / "vastarmorai"
+    if custom:
+        monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+    else:
+        monkeypatch.delenv("VASTARMORAI_HOME", raising=False)
+        monkeypatch.setenv("LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME", str(home.parent))
+    for i, name in enumerate((".home.lock", "data/content", "config/.settings/change", "state/run/gateway.json",
+                              "cache/webengine/entry", "cache/node_modules/ignored")):
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("private data", encoding="utf-8")
+        (products / f"renamed-{i}.txt").hardlink_to(path)
+        (root / f"configure/unselected-{i}.ini").hardlink_to(path)
+    sources = build.deployment_sources(root, None)
+    # Preserve both identities when an atomic write occurs during freezing.
+    updated = tmp_path / "updated"
+    updated.write_text("replacement", encoding="utf-8")
+    updated.replace(home / "data/content")
+    (products / "updated.txt").hardlink_to(home / "data/content")
+    bundle = tmp_path / "bundle"
+    build.stage_deployment(root, bundle, "linux", None, sources=sources)
+    shipped = bundle / products.relative_to(root)
+    assert {item.name for item in shipped.rglob("*") if item.is_file()} == {"index.md"}
+    assert not any((bundle / home.relative_to(root) / folder).exists() for folder in ("config", "data", "state", "cache"))
+    assert not list((bundle / "configure").glob("unselected-*.ini"))
+
+
+@pytest.mark.parametrize("location,marker", [
+    ("materials", ".home.lock"), ("configure", "config/layout.json"),
+    ("configure", "config/managed-configs.json"),
+])
+def test_staging_excludes_other_homes_in_inputs(tmp_path, deployment_source, monkeypatch, location, marker):
+    root = deployment_source
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "current"))
+    corpus = tmp_path / "external"
+    (corpus / "Products").mkdir(parents=True)
+    (corpus / "Products/index.md").write_text("# public\n", encoding="utf-8")
+    config = root / "vastarmorai.json"
+    raw = build.read_object(config)
+    raw["mcpServers"][0]["settings"]["root"] = str(corpus)
+    build.write_object(config, raw)
+    old = (corpus if location == "materials" else root / "configure") / "previous"
+    (old / marker).parent.mkdir(parents=True)
+    (old / marker).touch()
+    (old / "loose.ini").write_text("[private]\nparallel = 4\n", encoding="utf-8")
+    (corpus / "otherwise-public.txt").hardlink_to(old / "loose.ini")
+    for name in ("config", "data", "state", "cache"):
+        private = old / name / "confidential.ini"
+        private.parent.mkdir(exist_ok=True)
+        private.write_text("[sensitive]\nparallel = 8\n", encoding="utf-8")
+        (corpus / f"copy-{name}.txt").hardlink_to(private)
+        (root / "configure" / f"copy-{name}.ini").hardlink_to(private)
+    bundle = tmp_path / "bundle"
+    build.stage_deployment(root, bundle, "linux", None)
+    assert {p.name for p in (bundle / "src/vastarmorai-materials").rglob("*") if p.is_file()} == {"index.md"}
+    assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini"}
+
+
+@pytest.mark.parametrize("resource", ["materials", "preset"])
+def test_selected_resources_must_not_be_inside_another_home(tmp_path, deployment_source, monkeypatch, resource):
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "current"))
+    home = tmp_path / "old"
+    selected = home / "data/users/old"
+    selected.mkdir(parents=True)
+    (home / ".home.lock").touch()
+    raw = build.read_object(deployment_source / "vastarmorai.json")
+    if resource == "materials":
+        (selected / "Products").mkdir()
+        (selected / "Products/index.md").write_text("# private\n", encoding="utf-8")
+        raw["mcpServers"][0]["settings"]["root"] = str(selected)
+    else:
+        preset = selected / "custom.ini"
+        preset.write_text("[model]\nparallel = 2\n", encoding="utf-8")
+        raw["llamaServer"]["modelsPreset"] = str(preset)
+    build.write_object(deployment_source / "vastarmorai.json", raw)
+    with pytest.raises(ValueError, match="private"):
+        build.deployment_sources(deployment_source, None)
+
+
+def test_freeze_rechecks_other_homes_added_in_packaged_assets(tmp_path, deployment_source, monkeypatch):
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "active"))
+    sources = build.deployment_sources(deployment_source, None)
+    home = deployment_source / "packaging/licenses/old"
+    (home / "state").mkdir(parents=True)
+    (home / ".home.lock").touch()
+    private = home / "state/data"
+    private.write_text("private text", encoding="utf-8")
+    alias = deployment_source / "ui/admin/dist/renamed.js"
+    alias.parent.mkdir(parents=True)
+    alias.hardlink_to(private)
+    with pytest.raises(ValueError, match="private installer resource"):
+        build.validate_frozen_resources(deployment_source, sources)
+
+
+def test_home_detection_skips_unrelated_and_linked_trees(tmp_path, deployment_source, monkeypatch):
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / ".home.lock").touch()
+    walk = os.walk
+
+    def guard(folder, *args, **kwargs):
+        assert not Path(folder).resolve().is_relative_to(unrelated)
+        return walk(folder, *args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", guard)
+    build.deployment_sources(deployment_source, None)
+    link = deployment_source / "packaging/licenses"
+    link.parent.mkdir()
+    directory_link(link, unrelated)
+    with pytest.raises(ValueError, match="Linked"):
+        build.deployment_sources(deployment_source, None)
+
+
+def test_unselected_presets_do_not_follow_links_to_other_homes(tmp_path, deployment_source):
+    old = tmp_path / "old"
+    (old / "config").mkdir(parents=True)
+    (old / ".home.lock").touch()
+    private = old / "config/team.ini"
+    private.write_text("[private]\nparallel = 4\n", encoding="utf-8")
+    directory_link(deployment_source / "configure/team", old / "config")
+    if os.name != "nt":
+        (deployment_source / "configure/alias.ini").symlink_to(private)
+    sources = build.deployment_sources(deployment_source, None)
+    assert [item.relative for item in sources.presets] == [Path("configure/models.ini")]
+
+
+@pytest.mark.parametrize("name", ["configure/models.ini", "configure/websearch-references.json",
+                                  "vastarmorai.json", "vastarmorai.schema.json", "docs/environment.md"])
+def test_build_rejects_required_files_aliasing_home(tmp_path, deployment_source, monkeypatch, name):
+    home = tmp_path / "home"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+    (home / "config").mkdir(parents=True)
+    (home / "config/private").hardlink_to(deployment_source / name)
+    with pytest.raises(ValueError, match="private"):
+        build.stage_deployment(deployment_source, tmp_path / "bundle", "linux", None)
+
+
+def test_materials_root_cannot_point_into_home(tmp_path, deployment_source, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+    config = deployment_source / "vastarmorai.json"
+    raw = build.read_object(config)
+    raw["mcpServers"][0]["settings"]["root"] = str(home / "data/src/vastarmorai-materials")
+    build.write_object(config, raw)
+    with pytest.raises(ValueError, match="private runtime directory"):
+        build.deployment_sources(deployment_source, None)
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("asset", [
+    "scripts/update.schema.json", "ui/admin/dist/renamed.js", "packaging/licenses/extra.txt",
+    "src/vastarmorai-mcp-websearch/src/vastarmorai_mcp_websearch/assets/renamed.svg",
+])
+def test_freeze_rechecks_assets_added_after_preflight(tmp_path, deployment_source, monkeypatch, asset):
+    home = tmp_path / "home"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+    sources = build.deployment_sources(deployment_source, None)
+    (home / "cache").mkdir(parents=True)
+    private = home / "cache/entry"
+    private.write_text("private data", encoding="utf-8")
+    alias = deployment_source / asset
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.hardlink_to(private)
+    with pytest.raises(ValueError, match="private installer resource"):
+        build.validate_frozen_resources(deployment_source, sources)
 
 
 def directory_link(link: Path, target: Path) -> None:
@@ -937,6 +1110,7 @@ def test_verify_isolates_and_removes_only_its_temporary_directory(tmp_path: Path
         (isolated / "test-output").write_text("temporary", encoding="utf-8")
         assert env["TMP"] == env["TMPDIR"] == str(isolated)
         assert Path(env["PYINSTALLER_CONFIG_DIR"]).is_relative_to(isolated)
+        assert Path(env["VASTARMORAI_HOME"]).is_relative_to(isolated)
         assert command[-2] == "--basetemp"
         return 0
 

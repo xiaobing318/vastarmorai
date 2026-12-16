@@ -13,8 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import processes, state
+from vastarmorai_mcp_runtime.paths import checked_path, home_environment
+
+from . import installation, processes, state
 from .admin_auth import API_PATH
+from .logging_utils import recorded_log_directory
 from .maintenance_runtime import window_key
 
 
@@ -35,9 +38,11 @@ class ServiceCommand:
     """Keep CLI output bounded in memory, including while the GUI has been closed."""
 
     def __init__(self, path: Path, *, stop_run_id: str | None = None) -> None:
+        path = state.require_managed_config(path)
         self.stopping = stop_run_id is not None
         args = ["--Stop", "--RunId", stop_run_id] if self.stopping else ["--Start", "--Detach"]
-        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        env = home_environment(os.environ.copy())
+        env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
         if getattr(sys, "frozen", False):
             env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         self.output = tempfile.TemporaryFile()
@@ -110,6 +115,7 @@ def inspect_runtime(path: Path) -> Runtime | None:
         or supervisor.get("name") != "supervisor"
     ):
         raise RuntimeError(f"运行记录与当前配置不匹配，请检查 {root}")
+    log_directory = recorded_log_directory(path, record)
     executable = Path(supervisor["executablePath"])
     expected = {Path(cli_command()[0]).resolve()}
     if not getattr(sys, "frozen", False):
@@ -147,18 +153,22 @@ def inspect_runtime(path: Path) -> Runtime | None:
         f"{name}：{item.get('error') or '启动失败'}"
         for name, item in record.get("services", {}).items() if item.get("status") == "failed"
     )
-    return Runtime(run_id, supervisor, status, Path(record["logDirectory"]), port, warnings)
+    return Runtime(run_id, supervisor, status, log_directory, port, warnings)
 
 
 def open_profile(path: Path) -> None:
     """Open an imported profile independently, preserving the original window and its service."""
-    if not getattr(sys, "frozen", False):
-        raise RuntimeError("请在安装版中打开已导入配置")
+    path = state.require_managed_config(path)
+    env = home_environment(os.environ.copy())
+    command = [sys.executable]
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    else:
+        command.extend(["-m", "vastarmorai_service_manager.desktop"])
     options = {}
     with processes.startup_handoff(options):
         subprocess.Popen(
-            [sys.executable, "--RuntimeConfig", str(state.canonical_config(path))],
-            env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+            [*command, "--RuntimeConfig", str(path)], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt",
             **options,
@@ -167,12 +177,10 @@ def open_profile(path: Path) -> None:
 
 def profile_directory(path: Path) -> Path:
     """Only directories created by this launcher may be purged as managed WebEngine data."""
-    from . import installation
-
     cache = installation.paths().cache
-    directory = cache / "webengine" / instance_key(path)
-    for root in (cache, directory.parent, directory):
-        installation.check_link(root)
+    directory = checked_path(cache / "webengine" / instance_key(path))
+    for name in ("cache", "storage"):
+        checked_path(directory / name)
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     except FileExistsError:

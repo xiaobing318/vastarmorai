@@ -344,7 +344,7 @@ async def test_empty_release_order_is_diagnostic_and_does_not_read_a_key_or_call
 
 async def test_paid_missing_key_and_inactive_qualified_engines_are_distinct(monkeypatch):
     monkeypatch.setattr(engines, "ENGINE_CATALOG", {name: {"scope": "general"} for name in ("first", "second")})
-    web = WebService("brave", None, ("second",))
+    web = WebService("brave", None, ("second",), fallback_to_free=False)
     assert web.status()["settings"]["readiness_reason"] == "missing_key"
     assert web.status()["settings"]["auto_engine_order"] == ["second"]
     assert set(web.status()["engine_states"]) == {"first", "second"}
@@ -440,8 +440,9 @@ async def test_fixed_paid_provider_honors_only_valid_retry_after_without_refresh
             await web.call(owner, "web_search", {"query": "test"})
         assert again.value.code == "rate_limited"
     if retry_after == "malformed":
-        assert len(calls) == 3
+        assert len(calls) == 2
+        assert 0 < web.engine.primary_status()["retry_after_seconds"] <= 5
         assert web.status()["provider"]["last_checked"] != original["last_checked"]
     else:
         assert len(calls) == 1 and web.status()["provider"] == original
-        assert web.engine._paid_resume["brave"] - search.time.monotonic() > 172795
+        assert web.engine.primary_status()["retry_after_seconds"] > 172795

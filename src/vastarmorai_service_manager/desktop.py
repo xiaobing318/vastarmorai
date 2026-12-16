@@ -26,3 +26,7 @@ def main(argv: list[str] | None = None) -> int:
             ctypes.windll.user32.MessageBoxW(None, message, "vastarmorai", 0x10)
         return 1
     return run(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
