@@ -61,7 +61,7 @@ H/
 ```powershell
 $env:VASTARMORAI_HOME = "D:\AI\vastarmorai"
 $env:VASTARMORAI_HOME
-& "$env:LOCALAPPDATA\Programs\vastarmorai\0.13.0\vastarmorai-gui.exe"
+& "$env:LOCALAPPDATA\Programs\vastarmorai\0.13.1\vastarmorai-gui.exe"
 Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 ```
 
@@ -71,7 +71,7 @@ Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 
 ### 桌面和终端共用一个目录
 
-**已发布的 0.13.0 安装包不读取 `vastarmorai.conf`，请使用包含此功能的版本。** 新用户可以在安装前或首次启动前设置。已有数据的用户请先看[切换目录与备份](#7-切换目录与备份)。
+**从 0.13.1 开始，Linux 版支持 `vastarmorai.conf`。原版 0.13.0 不读取此文件。** 新用户可以在安装前或首次启动前设置。已有数据的用户请先看[切换目录与备份](#7-切换目录与备份)。
 
 用当前用户在 Bash 中复制执行整个命令块。它会创建 `$HOME/Data/VASTARMORAI_HOME`，并替换已有的同名配置文件。无需 `sudo`、修改 `~/.bashrc`、注销或重启。
 
