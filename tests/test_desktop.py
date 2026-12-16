@@ -185,9 +185,11 @@ def until(predicate):
 
 @pytest.fixture
 def measured_rows(window, monkeypatch):
-    window.resize(1400, 1200)
     check = diagnostics.Check("模型目录", "找不到文件 / 模型目录 / example.gguf " * 25, "error")
     window.prepared(diagnostics.Report({"modelsRoot": "./模型"}, "revision", [check]), automatic=False)
+    # A long configuration path can raise the minimum width on Windows runners.
+    narrow = max(800, window.minimumWidth(), window.minimumSizeHint().width())
+    window.resize(narrow * 2, 1200)
     table = window.setup.table
     timer = window.setup._row_timer
     until(lambda: not timer.isActive())
@@ -217,7 +219,7 @@ def test_setup_coalesces_width_changes_and_preserves_draft(window, measured_rows
     edit.setText("正在编辑的路径")
     edit.setCursorPosition(2)
     wide_height = table.rowHeight(0)
-    for width in range(1390, 799, -10):
+    for width in range(window.width() - 10, window.width() // 2 - 1, -10):
         window.resize(width, window.height())
     assert not widths and timer.isActive() and timer.isSingleShot()
     assert [t for t in window.setup.findChildren(QTimer) if t.interval() == 80] == [timer]
@@ -243,7 +245,7 @@ def test_setup_corrects_for_scrollbar_at_most_once(window, measured_rows):
     table.setFixedHeight(table.rowHeight(0) + 12)
     QCoreApplication.processEvents()
     assert not table.verticalScrollBar().isVisible()
-    for width in range(1380, 799, -20):
+    for width in range(window.width() - 20, window.width() // 2 - 1, -20):
         window.resize(width, window.height())
     until(lambda: table.verticalScrollBar().isVisible() and not timer.isActive())
     assert 1 <= len(widths) <= 2 and widths[-1] == table.columnWidth(2)
@@ -274,10 +276,10 @@ def test_setup_pauses_hidden_measurement_and_destroys_pending_timer(window, meas
     table, timer, widths = measured_rows
     other = QWidget()
     window.stack.addWidget(other)
-    window.resize(1000, window.height())
+    window.resize(window.width() - 200, window.height())
     assert timer.isActive()
     window.stack.setCurrentWidget(other)
-    window.resize(900, window.height())
+    window.resize(window.width() - 100, window.height())
     detail = "新诊断 <示例> & 模型文件 " * 40
     window.setup.show_checks([diagnostics.Check("检查", detail)])
     QCoreApplication.processEvents()
@@ -291,7 +293,7 @@ def test_setup_pauses_hidden_measurement_and_destroys_pending_timer(window, meas
     widths.clear()
     destroyed = []
     timer.destroyed.connect(lambda: destroyed.append(True))
-    window.resize(1100, window.height())
+    window.resize(window.width() + 200, window.height())
     assert timer.isActive()
     window.setup.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
