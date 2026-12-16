@@ -61,7 +61,7 @@ H/
 ```powershell
 $env:VASTARMORAI_HOME = "D:\AI\vastarmorai"
 $env:VASTARMORAI_HOME
-& "$env:LOCALAPPDATA\Programs\vastarmorai\0.12.0\vastarmorai-gui.exe"
+& "$env:LOCALAPPDATA\Programs\vastarmorai\0.13.0\vastarmorai-gui.exe"
 Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 ```
 

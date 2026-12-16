@@ -73,7 +73,7 @@ def test_temporary_examples(shell, tmp_path):
         assert commands == [
             r'$env:VASTARMORAI_HOME = "D:\AI\vastarmorai"',
             "$env:VASTARMORAI_HOME",
-            r'& "$env:LOCALAPPDATA\Programs\vastarmorai\0.12.0\vastarmorai-gui.exe"',
+            r'& "$env:LOCALAPPDATA\Programs\vastarmorai\0.13.0\vastarmorai-gui.exe"',
             "Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue",
         ]
         if os.name != "nt":

@@ -16,6 +16,8 @@ from vastarmorai_service_manager.admin_settings import AdminSettings, RevisionCo
 from vastarmorai_service_manager.config import load_config, read_json
 
 PROJECT = Path(__file__).resolve().parents[1]
+_version_prefix, _patch = installation.__version__.rsplit(".", 1)
+NEXT_VERSION = f"{_version_prefix}.{int(_patch) + 1}"
 
 
 def sandbox(tmp_path, monkeypatch):
@@ -279,7 +281,7 @@ def test_upgrade_refreshes_only_unmodified_resources(user, monkeypatch):
     defaults = installation.default_root()
     for file in ("configure/SmartXH.ini", "src/vastarmorai-materials/index.md", "configure/extra.ini"):
         (defaults / file).write_bytes(b"changed")
-    monkeypatch.setattr(installation, "__version__", "0.12.1")
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
     assert installation.initialize() == config
     assert config.read_bytes() == original
     assert preset.read_bytes() == b"operator"
@@ -287,7 +289,7 @@ def test_upgrade_refreshes_only_unmodified_resources(user, monkeypatch):
     assert (user.config / "configure/extra.ini").read_bytes() == b"changed"
     assert (user.data / "src/vastarmorai-materials/index.md").read_bytes() == b"changed"
     assert read_json(installation_key_file())["keys"]["tavily"] == "example"
-    assert read_json(user.config / "layout.json")["applicationVersion"] == "0.12.1"
+    assert read_json(user.config / "layout.json")["applicationVersion"] == NEXT_VERSION
 
 
 def test_damaged_or_future_layout_refuses_writes(user):
@@ -510,8 +512,8 @@ def test_uninstall_inventory_preserves_unrelated_and_existing_profile_files(user
     assert installation.initialize() == path
     assert "config/configure/SmartXH.ini" not in read_json(user.config / "layout.json")["managedFiles"]
     (installation.default_root() / "configure/SmartXH.ini").write_bytes(b"new template")
-    monkeypatch.setattr(installation, "__version__", "0.12.1")
-    monkeypatch.setattr(maintenance_data, "__version__", "0.12.1")
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    monkeypatch.setattr(maintenance_data, "__version__", NEXT_VERSION)
     installation.initialize()
     assert preset.read_bytes() == original
     with home_lease(exclusive=True):

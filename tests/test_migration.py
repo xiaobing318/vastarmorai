@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_installation import sandbox
+from tests.test_installation import NEXT_VERSION, sandbox
 from vastarmorai_service_manager import installation, migration, session_archive, state, taskflow
 from vastarmorai_service_manager.analytics import UsageStore
 from vastarmorai_service_manager.config import read_json
@@ -324,7 +324,7 @@ def test_deleted_resources_never_reappear(legacy, monkeypatch, initialize):
     for relative in ("configure/websearch-references.json", "src/vastarmorai-materials/index.md"):
         (source / relative).unlink()
     migration.import_legacy(source)
-    monkeypatch.setattr(installation, "__version__", "0.12.1")
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
     installation.initialize()
     assert not (user.config / "configure/websearch-references.json").exists()
     assert not (user.data / "src/vastarmorai-materials/index.md").exists()

@@ -810,7 +810,7 @@ wheels = [
 
 [[package]]
 name = "vastarmorai"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -859,7 +859,7 @@ dev = [
 
 [[package]]
 name = "vastarmorai-mcp-materials"
-version = "0.1.4"
+version = "0.1.5"
 source = { editable = "src/vastarmorai-mcp-materials" }
 dependencies = [
     { name = "anyio" },
@@ -896,7 +896,7 @@ dev = [
 
 [[package]]
 name = "vastarmorai-mcp-websearch"
-version = "0.2.2"
+version = "0.2.3"
 source = { editable = "src/vastarmorai-mcp-websearch" }
 dependencies = [
     { name = "anyio" },

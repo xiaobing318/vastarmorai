@@ -8,16 +8,18 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.12.0 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.13.0 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.12.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.12.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.12.0-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.13.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.13.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.13.0-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.12.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.13.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
+
+**从 0.12.0 升级**请先停服并备份。0.13.0 统一使用 `VASTARMORAI_HOME`，不会自动搬迁旧数据。旧状态目录变量已移除，运行配置只接受当前数据目录内的默认或已登记配置。旧配置中的 `logging.directory` 需要移除。商业搜索故障时默认允许将查询转交给已启用的免费来源，可在管理后台关闭。
 
 - **新用户**选择“新建配置”初始化用户目录，按第 2 节填写路径。即使尚未准备外部模型，也可以查看诊断或使用“维护”菜单。
 - **从 0.11.0 迁入**先正常停止旧版服务，保留原目录和备份。首次打开时选“导入旧版数据…”，选择同平台的旧版程序目录。自定义过配置文件或状态根时，还要选择原配置和原状态根。状态根是含配置摘要子目录的父目录，默认为旧目录下的 `.runtime`。请保持旧目录和配置文件的原路径，避免摘要变化。新旧用户目录应分开，旧版状态和设置目录需能加锁。导入只读取旧配置，生成的新配置去掉旧日志目录设置。
@@ -29,7 +31,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.12.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.12.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.13.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.13.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。
 
@@ -93,7 +95,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.12.0` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.13.0` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有配置会保留 |
 | `--ImportLegacy DIR` | 从指定的 0.11.0 目录导入，可加 `--RuntimeConfig FILE` 选旧配置、`--LegacyStateDir DIR` 选旧状态根 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
