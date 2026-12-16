@@ -76,7 +76,7 @@ flowchart TD
 | `--Build` | `--BuildConfig FILE`、`--SkipSync`、`--Replace`、`--SkipBrowser` | 制作当前平台的 MSI 或 DEB |
 | `--VerifyPackage` | 必填 `--Package FILE` 和 `--Sha256 HASH`，可选 `--Tag TAG` | 核验原生安装包并运行隔离模拟测试 |
 
-开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。如需隔离开发数据，可先在终端将 `VASTARMORAI_HOME` 设为独立的绝对路径，在同一终端完成初始化和后续操作。
+开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
@@ -179,7 +179,7 @@ flowchart TD
 
 ## 4. 打包、验包与增量更新
 
-`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。构建时排除用户数据目录及其中各文件的硬链接。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
+`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。构建时排除用户级 `vastarmorai.conf`、用户数据目录及相关文件的硬链接。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。

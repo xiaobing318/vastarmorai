@@ -28,6 +28,7 @@ PRIVATE_NAMES = {
     ".runtime", ".run", ".venv", ".build-tools", ".git", "node_modules", "logs", "admin-auth.json",
     ".settings", ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
     "vastarmorai-secrets.json", "vastarmorai.local.json", "buildconfig.local.json", "build-config.local.json",
+    "vastarmorai.conf", "vastarmorai.conf.bak",
     "build-config.json", "build-config.schema.json", "buildconfig.json", "buildconfig.schema.json",
 }
 PRIVATE_SUFFIX = re.compile(r"(?:^(?:analytics|sessions)\.sqlite3(?:-(?:wal|shm|journal))?|\.log(?:\.\d+)?)$")

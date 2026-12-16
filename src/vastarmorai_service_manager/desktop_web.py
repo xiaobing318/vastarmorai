@@ -6,6 +6,7 @@ import re
 from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QStandardPaths, Qt, QUrl
+from PySide6.QtGui import QColor
 from PySide6.QtWebEngineCore import (
     QWebEngineDownloadRequest,
     QWebEnginePage,
@@ -18,9 +19,18 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
 
 from . import processes
 from .admin_auth import API_PATH
+from .desktop import BACKGROUND
 from .desktop_startup import Runtime
 
 _DOWNLOAD = re.compile(API_PATH + r"/sessions/[^/]+/(?:attachments/[^/]+|messages/[^/]+/export)")
+
+
+def fill_background(widget):
+    """Cover newly exposed client areas while the renderer catches up."""
+    palette = widget.palette()
+    palette.setColor(widget.backgroundRole(), QColor(BACKGROUND))
+    widget.setPalette(palette)
+    widget.setAutoFillBackground(True)
 
 
 def same_origin(url: QUrl, port: int) -> bool:
@@ -55,6 +65,7 @@ class AdminPage(QWebEnginePage):
     def __init__(self, profile, view, port):
         super().__init__(profile, view)
         self.port = port
+        self.setBackgroundColor(QColor(BACKGROUND))
 
     def acceptNavigationRequest(self, url, navigation_type, main_frame):
         return bool(
@@ -69,6 +80,7 @@ class AdminPage(QWebEnginePage):
 class AdminView(QWebEngineView):
     def __init__(self, runtime: Runtime, directory: Path, parent):
         super().__init__(parent)
+        fill_background(self)
         self.runtime = runtime
         self.profile = QWebEngineProfile(directory.name, parent)
         self.profile.setCachePath(str(directory / "cache"))

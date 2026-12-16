@@ -44,7 +44,8 @@ def main() -> int:
             subprocess.Popen(command("--fake-grandchild"), stdin=subprocess.DEVNULL)
         while True:
             time.sleep(0.1)
-    record("server", arguments=sys.argv[1:], noUiEnvironment=os.environ.get("LLAMA_ARG_NO_UI"))
+    record("server", arguments=sys.argv[1:], noUiEnvironment=os.environ.get("LLAMA_ARG_NO_UI"),
+           homeHandoff=os.environ.get("_VASTARMORAI_HOME_HANDOFF"))
     print("fake llama stdout", flush=True)
     print("fake llama stderr", file=sys.stderr, flush=True)
     if args.fake_fail:

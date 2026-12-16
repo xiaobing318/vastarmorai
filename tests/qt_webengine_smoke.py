@@ -9,11 +9,14 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent, QUrl
-from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
+from PySide6.QtCore import QEvent, Qt, QUrl
+from PySide6.QtGui import QColor
+from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QApplication, QFileDialog
 
+from vastarmorai_service_manager import desktop_window
 from vastarmorai_service_manager.desktop_startup import Runtime
-from vastarmorai_service_manager.desktop_web import AdminView, same_origin
+from vastarmorai_service_manager.desktop_web import same_origin
 
 
 def wait_for(condition, message: str) -> None:
@@ -32,6 +35,34 @@ def script(view, source: str):
     return results[0]
 
 
+def verify_resize(window, view) -> None:
+    stack = window.stack
+    background = QColor("#f8faf8")
+    for widget in (window, stack, view):
+        if not widget.autoFillBackground() or widget.palette().color(widget.backgroundRole()) != background:
+            raise RuntimeError(f"Missing resize background on {type(widget).__name__}")
+    if view.page().backgroundColor() != background:
+        raise RuntimeError("Administration page has a different background")
+    reloads = QSignalSpy(view.loadStarted)
+    for _ in range(10):
+        window.showMaximized()
+        QApplication.processEvents()
+        window.showNormal()
+        QApplication.processEvents()
+    for width, height in ((900, 760), (1360, 900), (980, 820), (1210, 860)):
+        window.resize(width, height)
+        QApplication.processEvents()
+    # Chromium can round the viewport up by one CSS pixel at fractional display scales.
+    tolerance = 0 if view.devicePixelRatioF().is_integer() else 1
+    wait_for(lambda: stack.currentWidget() is view and view.geometry() == stack.contentsRect()
+             and script(view, f"""Math.abs(innerWidth - {view.width()}) <= {tolerance}
+                               && Math.abs(innerHeight - {view.height()}) <= {tolerance}"""),
+             "WebEngine viewport did not follow the final stack size")
+    if reloads.count() or not script(view, """document.querySelectorAll('[role=tab]').length >= 5
+            && getComputedStyle(document.documentElement).backgroundColor === 'rgb(248, 250, 248)'"""):
+        raise RuntimeError("Resizing reloaded the page or changed the signed-in administration site")
+
+
 def main() -> None:
     case = json.load(sys.stdin)
     root = Path.cwd()
@@ -39,12 +70,16 @@ def main() -> None:
     export = QUrl(case["url"])
     if not same_origin(export, runtime.port):
         raise ValueError("Expected a local export from the isolated gateway")
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(["vastarmorai-gui"])
-    parent = QWidget()
-    view = AdminView(runtime, root / "profile", parent)
+    window = desktop_window.Window(root / "vastarmorai.json")
     try:
-        parent.show()
-        view.setUrl(QUrl(runtime.origin()))
+        window.gate.stop()
+        window.show()
+        with patch.object(desktop_window, "profile_directory", return_value=root / "profile"):
+            window.connected(runtime)
+        window.watch.stop()  # The verified runtime belongs to the separate frozen installation.
+        view = window.view
         wait_for(lambda: script(view, "!!document.querySelector('.login-panel input')"), "Missing login form")
         script(view, """(() => {
             const input = document.querySelector('.login-panel input')
@@ -54,6 +89,7 @@ def main() -> None:
         })()""")
         wait_for(lambda: script(view, "document.querySelectorAll('[role=tab]').length >= 5"),
                  "WebEngine did not sign in to the administration site")
+        verify_resize(window, view)
         output = root / "导出消息.txt"
         with patch.object(QFileDialog, "getSaveFileName", side_effect=[("", ""), (str(output), "")]) as choose:
             view.page().download(export)
@@ -66,7 +102,9 @@ def main() -> None:
             if hashlib.sha256(output.read_bytes()).hexdigest() != case["sha256"]:
                 raise RuntimeError("WebEngine did not download the authenticated message")
     finally:
-        view.shutdown()
+        window.shutdown()
+        window.close()
+        window.deleteLater()
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 

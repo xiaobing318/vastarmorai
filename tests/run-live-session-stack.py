@@ -77,6 +77,7 @@ def run_driver(command: list[str], environment: dict[str, str], timeout: float) 
 def run(root: Path, browser: list[str], ready: Path | None, until: Path | None, timeout: float,
         executable: Path | None) -> int:
     environment = dict(os.environ, **profile_environment(root / "user"))
+    environment.pop("_VASTARMORAI_HOME_HANDOFF", None)
     environment.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", VASTARMORAI_HOME=str(root / "home"),
                        UV_CACHE_DIR=str(root / "uv-cache"), TEMP=str(root), TMP=str(root), TMPDIR=str(root))
     quiet = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0

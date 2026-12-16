@@ -324,7 +324,7 @@ class Supervisor:
 
         if role in self.jobs:
             raise RuntimeError(f"{role} 的上一进程仍待回收")
-        environment = home_environment(os.environ.copy())
+        environment = home_environment(os.environ.copy(), internal=role != "llama")
         job = self.jobs[role] = processes.WindowsJob()
         if role == "gateway":
             environment["VASTARMORAI_SESSION_LIVE_KEY"] = self._live_key

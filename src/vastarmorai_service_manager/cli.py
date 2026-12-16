@@ -16,7 +16,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from vastarmorai_mcp_runtime.paths import checked_path, home_environment, home_lease
+from vastarmorai_mcp_runtime.paths import bind_home, checked_path, home_environment, home_lease
 
 from . import processes, state
 from .supervisor import live_records, role_command, run_supervisor, stop_orphaned
@@ -93,7 +93,8 @@ class CommandParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = CommandParser(
-        prog="vastarmorai-cli", description="vastarmorai 本地服务与公网同源网关。无参数时前台启动。可用 VASTARMORAI_HOME 指定数据根目录。",
+        prog="vastarmorai-cli", description="vastarmorai 本地服务与公网同源网关。无参数时前台启动。"
+        "可用 VASTARMORAI_HOME 指定数据根目录。Linux 优先读取 ~/.config/vastarmorai/vastarmorai.conf。",
         add_help=False, allow_abbrev=False,
     )
     commands = parser.add_mutually_exclusive_group(required=True)
@@ -239,7 +240,7 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
             open(state.io_directory(log_directory) / "launcher.log", "ab", buffering=0, opener=log_opener) as bootstrap,
             processes.startup_handoff(options),
         ):
-            environment = home_environment(os.environ.copy())
+            environment = home_environment(os.environ.copy(), internal=True)
             environment["PYTHONDONTWRITEBYTECODE"] = "1"
             environment["PYTHONUTF8"] = "1"
             if getattr(sys, "frozen", False):
@@ -549,11 +550,11 @@ def main(argv: list[str] | None = None) -> int:
             token = stream.read(33) if stream else b""
             if not re.fullmatch(rb"[0-9a-f]{32}", token):
                 raise ValueError("缺少有效的维护停机令牌")
-            config = _managed_config(arguments[4] if len(arguments) == 5 else None)
-            with runtime_lease(readonly=True):
+            with bind_home(internal=True), runtime_lease(readonly=True):
+                config = _managed_config(arguments[4] if len(arguments) == 5 else None)
                 return stop(config, expected_run_id=arguments[2], maintenance_token=token.decode("ascii"))
         if arguments and arguments[0] in {"_supervisor", "_mcp", "_gateway"}:
-            with runtime_lease(readonly=False):
+            with bind_home(internal=True), runtime_lease(readonly=False):
                 return _private_role(arguments)
         parser = build_parser()
         try:
@@ -578,30 +579,32 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("安装包版本与发行标签不匹配")
                 print(f"vastarmorai {package.version} x86_64  SHA-256 {package.sha256}")
                 return 0
-            if command == "initialize":
-                from .installation import initialize
+            internal = command in {"start", "stop"} and args.config is not None
+            with bind_home(internal=internal):
+                if command == "initialize":
+                    from .installation import initialize
 
-                print(initialize())
-                return 0
-            if command == "importlegacy":
-                from .migration import import_legacy
+                    print(initialize())
+                    return 0
+                if command == "importlegacy":
+                    from .migration import import_legacy
 
-                print(import_legacy(args.legacy, config_path=Path(args.config) if args.config else None,
-                                    state_root=args.legacy_state))
-                return 0
-            config_path = _managed_config(args.config)
-            if command in {"start", "restart"}:
-                result = start(config_path, detach=args.detach, restart=command == "restart")
-                if result == 1:
-                    _pause_after_failure(arguments)
-                return result
-            if command == "stop":
-                return stop(config_path, expected_run_id=args.run_id)
-            if command == "status":
-                return status(config_path, json_output=args.json_output)
-            if command == "doctor":
-                return doctor(config_path)
-            return logs(config_path, role=args.role, lines=args.lines, follow=args.follow)
+                    print(import_legacy(args.legacy, config_path=Path(args.config) if args.config else None,
+                                        state_root=args.legacy_state))
+                    return 0
+                config_path = _managed_config(args.config)
+                if command in {"start", "restart"}:
+                    result = start(config_path, detach=args.detach, restart=command == "restart")
+                    if result == 1:
+                        _pause_after_failure(arguments)
+                    return result
+                if command == "stop":
+                    return stop(config_path, expected_run_id=args.run_id)
+                if command == "status":
+                    return status(config_path, json_output=args.json_output)
+                if command == "doctor":
+                    return doctor(config_path)
+                return logs(config_path, role=args.role, lines=args.lines, follow=args.follow)
     except KeyboardInterrupt:
         return 130
     except (ValueError, RuntimeError, OSError, processes.psutil.Error) as exc:

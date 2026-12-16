@@ -36,11 +36,69 @@ def test_smoke_profile_exists_before_first_launch(tmp_path):
         )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires native Linux public launchers and persistent setting")
+def test_smoke_first_launch_checks_independent_home_and_public_entries(tmp_path, monkeypatch):
+    root = tmp_path / "installation"
+    root.mkdir()
+    monkeypatch.setenv("_VASTARMORAI_HOME_HANDOFF", "stale")
+    profile = tmp_path / "profile"
+    terminal = frozen_smoke.isolated_environment(profile)
+    assert "_VASTARMORAI_HOME_HANDOFF" not in terminal
+    expected = tmp_path / "数据 C"
+    override = tmp_path / "旧目录"
+    terminal["VASTARMORAI_HOME"] = str(override)
+    setting = profile / ".config/vastarmorai/vastarmorai.conf"
+    cli = root / "bin/vastarmorai-cli"
+    gui = root / "bin/vastarmorai-gui"
+    config = expected / "config/vastarmorai.json"
+    events = []
+
+    def status(path, argv, cwd, env):
+        assert path == cli and cwd == root and argv == ["--Status", "--Json"]
+        events.append(("status", env.get("VASTARMORAI_HOME")))
+        if setting.exists():
+            assert setting.read_text(encoding="utf-8") == f"VASTARMORAI_HOME={expected}\n"
+            return json.dumps({"status": "stopped", "configPath": str(config)})
+        return json.dumps({"status": "stopped", "configPath": str(override / "config/vastarmorai.json")})
+
+    class First:
+        def __init__(self, argv, *, env, **kwargs):
+            assert argv == [gui] and env["XDG_CONFIG_HOME"] != terminal["XDG_CONFIG_HOME"]
+            events.append(("gui", env.get("VASTARMORAI_HOME")))
+            directory = frozen_smoke.state.state_dir(config, base=expected / "state")
+            directory.mkdir(parents=True)
+            (directory / "desktop.lock").touch()
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            events.append(("terminate", None))
+
+        def wait(self, timeout):
+            return 0
+
+    def second(argv, *, env, **kwargs):
+        assert argv == [gui]
+        events.append(("gui", env.get("VASTARMORAI_HOME")))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(frozen_smoke, "command", status)
+    monkeypatch.setattr(frozen_smoke.subprocess, "Popen", First)
+    monkeypatch.setattr(frozen_smoke.subprocess, "run", second)
+    frozen_smoke.verify_first_launch(root, cli, terminal, expected)
+    assert events == [
+        ("status", str(override)), ("status", None), ("status", str(override)),
+        ("gui", None), ("gui", str(override)), ("terminate", None),
+    ]
+
+
 def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
     version = frozen_smoke.source_version(frozen_smoke.PROJECT)
     root = tmp_path / frozen_smoke.version_directory(version)
     (root / "_internal").mkdir(parents=True)
-    executable = root / ("vastarmorai-cli.exe" if os.name == "nt" else "vastarmorai-cli")
+    executable = root / ("vastarmorai-cli.exe" if os.name == "nt" else "bin/vastarmorai-cli")
+    executable.parent.mkdir(exist_ok=True)
     executable.touch()
     (root / "models.ini").write_text("[smoke]\n", encoding="utf-8")
     active = {}
@@ -51,7 +109,7 @@ def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
         def __init__(self, argv, *, cwd, env, **kwargs):
             assert len(argv) == 1 and cwd == tmp_path
             self.path = Path(argv[0])
-            assert self.path.name == executable.name
+            assert self.path == executable
             config = frozen_smoke.profile_config(env)
             assert config.is_file()
             assert env["VASTARMORAI_HOME"] == ""
@@ -101,7 +159,7 @@ def test_two_zero_argument_launches_use_per_user_state(tmp_path, monkeypatch):
     monkeypatch.setattr(frozen_smoke.processes, "refresh_owned", lambda _: None)
     monkeypatch.setattr(frozen_smoke.processes, "all_alive", lambda _: [])
     monkeypatch.setattr(frozen_smoke.processes, "terminate_owned", lambda _: True)
-    frozen_smoke.verify_foreground_pair(executable, {"VASTARMORAI_HOME": str(tmp_path / "operator")})
+    frozen_smoke.verify_foreground_pair(executable, {"VASTARMORAI_HOME": str(tmp_path / "operator")}, root=root)
     assert len(state_bases) == 2
     assert not (tmp_path / "operator").exists()
     assert len({child.directory for child in active.values()}) == 2

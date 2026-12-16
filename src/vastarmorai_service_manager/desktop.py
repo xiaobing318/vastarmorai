@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sys
 
+BACKGROUND = "#f8faf8"
+
 
 def main(argv: list[str] | None = None) -> int:
     try:

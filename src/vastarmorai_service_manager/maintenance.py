@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from vastarmorai_mcp_runtime.paths import home_environment, home_lease
+from vastarmorai_mcp_runtime.paths import bind_home, home_environment, home_lease
 
 from . import __version__, lifecycle_gate, maintenance_data, maintenance_system as system, state
 from .maintenance_runtime import capture_auth, drained
@@ -62,7 +62,7 @@ def _start(
         application = Path(command[0]).name.startswith("vastarmorai-")
         environment = system.child_environment(preserve_auth=application)
         if application:
-            environment = home_environment(environment)
+            environment = home_environment(environment, internal=True)
     return subprocess.Popen(
         command, cwd=directory, env=environment, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -131,7 +131,7 @@ def _handoff(folder: Path, error: str = "") -> bool:
 def _environment(record: dict, auth: dict[str, str] | None) -> dict[str, str]:
     user = state.paths(Path(record["home"]))
     state.require_managed_config(Path(record["runtimeConfig"]), user)
-    env = home_environment(system.child_environment(), user.home)
+    env = home_environment(system.child_environment(), user.home, internal=True)
     if auth:
         env.update(auth)
     return env
@@ -301,21 +301,22 @@ def _run(folder: Path) -> int:
         request = state.read_json(folder / "request.json")
         if not request or type(request.get("purge")) is not bool:
             raise ValueError("无效的维护请求")
-        if request.get("home") != str(state.paths().home):
-            raise ValueError("维护请求与当前数据目录不一致")
-        config = Path(request["config"])
-        data = request["package"]
-        package = None
-        if request["operation"] != ("remove" if data is None else "upgrade"):
-            raise ValueError("维护操作与安装包不匹配")
-        if data is not None:
-            package = Package(Path(data["path"]), data["version"], data["sha256"], data["size"])
-            if request["purge"] or not package.path.is_absolute():
-                raise ValueError("更新不能与卸载合并")
-        if not config.is_absolute():
-            raise ValueError("需要运行配置的绝对路径")
-        _maintain(folder, config, package, request["purge"])
-        return 0
+        with bind_home(internal=True) as user:
+            if request.get("home") != str(user.home):
+                raise ValueError("维护请求与当前数据目录不一致")
+            config = Path(request["config"])
+            data = request["package"]
+            package = None
+            if request["operation"] != ("remove" if data is None else "upgrade"):
+                raise ValueError("维护操作与安装包不匹配")
+            if data is not None:
+                package = Package(Path(data["path"]), data["version"], data["sha256"], data["size"])
+                if request["purge"] or not package.path.is_absolute():
+                    raise ValueError("更新不能与卸载合并")
+            if not config.is_absolute():
+                raise ValueError("需要运行配置的绝对路径")
+            _maintain(folder, config, package, request["purge"])
+            return 0
     except Exception as exc:
         if not (folder / "ready.json").exists():
             _handoff(folder, str(exc) or "无法启动维护助手")

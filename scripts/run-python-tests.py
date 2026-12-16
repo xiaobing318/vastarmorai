@@ -64,7 +64,11 @@ def main(arguments: list[str] | None = None) -> int:
         isolated = Path(temporary)
         for name in ("TEMP", "TMP", "TMPDIR"):
             environment[name] = temporary
+        environment.pop("_VASTARMORAI_HOME_HANDOFF", None)
         environment["VASTARMORAI_HOME"] = str(isolated / "user")
+        environment["HOME"] = str(isolated / "profile")
+        for area in ("CONFIG", "DATA", "STATE", "CACHE"):
+            environment[f"XDG_{area}_HOME"] = str(isolated / "profile" / area.lower())
         environment["PYINSTALLER_CONFIG_DIR"] = str(isolated / "pyinstaller-cache")
         environment["UV_CACHE_DIR"] = str(isolated / "uv-cache")
         environment["UV_PROJECT_ENVIRONMENT"] = str(ROOT / ".venv")

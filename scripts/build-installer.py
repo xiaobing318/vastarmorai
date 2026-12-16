@@ -326,6 +326,7 @@ REFERENCES_TEMPLATE = Path("configure/websearch-references.json")
 PRIVATE_DIRECTORIES = {".runtime", ".run", ".build-tools", ".venv", "logs", ".settings"}
 PRIVATE_FILENAMES = {
     "admin-auth.json", "vastarmorai-secrets.json", "vastarmorai.local.json",
+    "vastarmorai.conf", "vastarmorai.conf.bak",
     ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
     "buildconfig.local.json", "build-config.local.json",
     "buildconfig.json", "buildconfig.schema.json", "build-config.json", "build-config.schema.json",
@@ -343,7 +344,7 @@ def frozen_folders(root: Path) -> tuple[Path, ...]:
 
 def runtime_files(root: Path, config_file: Path, materials: dict[str, Path], preset: Path) -> set[Path]:
     """Identify private files, including originals of renamed hard links inside the corpus."""
-    from vastarmorai_mcp_runtime.paths import paths
+    from vastarmorai_mcp_runtime.paths import configured_home, default_home, environment_home, linux_home_file, paths
     from vastarmorai_service_manager.state import io_directory
 
     private_dirs: set[Path] = set()
@@ -353,7 +354,7 @@ def runtime_files(root: Path, config_file: Path, materials: dict[str, Path], pre
         for name in PRIVATE_FILENAMES | {"buildConfig.local.json"}
     }
 
-    def protect_home(home: Path | None = None) -> None:
+    def protect_home(home: Path) -> None:
         user = paths(home)
         protected.add(io_directory(user.home / ".home.lock"))
         private_dirs.update(io_directory(path) for path in (user.config, user.data, user.state, user.cache))
@@ -363,7 +364,14 @@ def runtime_files(root: Path, config_file: Path, materials: dict[str, Path], pre
             ".home.lock", "config/layout.json", "config/managed-configs.json",
         ))
 
-    protect_home()
+    # A persistent choice can shadow a different, previously used data directory.
+    protect_home(environment_home())
+    if sys.platform == "linux":
+        protect_home(default_home())
+        setting = linux_home_file()
+        protected.update((setting, setting.with_suffix(".conf.bak")))
+        if (configured := configured_home()) is not None:
+            protect_home(configured)
     for parent in (root, config_file.parent):
         for name in (".runtime", "logs"):
             directory = io_directory(parent / name)

@@ -2,7 +2,9 @@
 
 vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、资料检索和联网搜索。独立的本机管理后台可以配置 MCP 服务、查看日志、统计用量并管理会话。
 
-**首次使用**请安装对应平台的程序，双击 **vastarmorai** 图标，根据启动页提示配置 llama.cpp 和模型。程序内含 Python、桌面界面和两套网页资源。已有 0.11.0 数据的用户请先阅读下方的迁移步骤。
+**首次使用**时，如需让 Linux 桌面和终端共用自定义数据目录，可在安装前或首次启动前复制执行[持久设置命令](docs/environment.md#5-linux-设置方法)。已发布的 0.13.0 安装包不支持此文件，请使用包含该功能的版本。
+
+安装对应平台的程序后，双击 **vastarmorai** 图标，根据启动页提示配置 llama.cpp 和模型。程序内含 Python、桌面界面和两套网页资源。已有 0.11.0 数据的用户请先阅读下方的迁移步骤。
 
 **源码开发**请阅读[开发指南](docs/development.md)。需要自定义数据目录时，参阅[环境变量手册](docs/environment.md)。
 
@@ -33,7 +35,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.13.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.13.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
-源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。
+源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
 | 相对 H 的位置 | 用途 |
 | --- | --- |
@@ -113,10 +115,11 @@ CLI 不带参数时在前台启动，按 `Ctrl+C` 停止。默认读取 `H/confi
 
 `--Sha256` 须填写从可信来源获得的 64 位十六进制值。需要进一步解包和模拟运行测试时，请使用[开发指南](docs/development.md)中的开发脚本。
 
-如需完全独立的开发环境，可在新终端中指定另一数据根目录。以下为 Linux 示例。初始化后先编辑命令返回的配置文件，核对模型和端口，再继续执行。
+以下 Linux 示例仅适用于没有 `vastarmorai.conf` 的用户。在新终端中指定开发目录，先用 `--Status --Json` 核对 `configPath`。初始化后先编辑命令返回的配置文件，核对模型和端口，再继续执行。
 
 ```bash
 export VASTARMORAI_HOME="$HOME/vastarmorai-dev"
+vastarmorai-cli --Status --Json
 vastarmorai-cli --Initialize
 vastarmorai-cli --Doctor
 vastarmorai-cli --Start --Detach
@@ -126,7 +129,7 @@ vastarmorai-cli --Stop
 
 命令成功退出码为 `0`，操作失败为 `1`，参数错误为 `2`，用户中断为 `130`。检查提示缺少文件时按完整路径核对文件名。模型无法加载时运行 `--Logs --Role llama` 查看原因。服务尚未就绪时，检查 `--Logs --Role supervisor`。
 
-终端临时设置只影响从该终端新启动的程序。需要让桌面图标也使用同一目录时，按[环境变量手册](docs/environment.md)设置并重新登录。
+终端临时设置只影响从该终端新启动的程序。Linux 桌面图标不会主动读取 `~/.bashrc`。使用[用户级配置文件](docs/environment.md#5-linux-设置方法)后，下次启动即可生效，无需重新登录。
 
 ### 服务如何协作
 
@@ -215,6 +218,8 @@ flowchart TB
 ## 8. 更新、修复与卸载
 
 ### 获取更新
+
+从 Linux 0.13.0 升级时请保持原数据目录，完成恢复后再[停服、备份和切换目录](docs/environment.md#7-切换目录与备份)。旧版维护助手可能不显示恢复错误。若新设置和旧目录冲突，请恢复原设置后重新启动原实例。
 
 打开桌面窗口的“维护”菜单。检查和下载分开执行，确认安装前不会替换正在使用的程序。
 

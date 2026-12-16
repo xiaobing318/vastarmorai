@@ -41,7 +41,7 @@ class ServiceCommand:
         path = state.require_managed_config(path)
         self.stopping = stop_run_id is not None
         args = ["--Stop", "--RunId", stop_run_id] if self.stopping else ["--Start", "--Detach"]
-        env = home_environment(os.environ.copy())
+        env = home_environment(os.environ.copy(), internal=True)
         env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
         if getattr(sys, "frozen", False):
             env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
@@ -159,7 +159,7 @@ def inspect_runtime(path: Path) -> Runtime | None:
 def open_profile(path: Path) -> None:
     """Open an imported profile independently, preserving the original window and its service."""
     path = state.require_managed_config(path)
-    env = home_environment(os.environ.copy())
+    env = home_environment(os.environ.copy(), internal=True)
     command = [sys.executable]
     if getattr(sys, "frozen", False):
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"

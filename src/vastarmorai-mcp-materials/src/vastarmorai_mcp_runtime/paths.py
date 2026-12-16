@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
+
+_HANDOFF = "_VASTARMORAI_HOME_HANDOFF"
+_MAX_CONFIG = 8192
+_entry_lock = RLock()
+_bound_home: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,18 +56,81 @@ def ordinary_path(path: Path) -> Path:
     return path
 
 
+def linux_home_file() -> Path:
+    """Use a fixed location even when the desktop and shell disagree on XDG_CONFIG_HOME."""
+    return Path.home() / ".config/vastarmorai/vastarmorai.conf"
+
+
+def _check_config_file(file: Path, info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"{file} 必须是独立的普通文件，不能使用链接或特殊文件")
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError(f"{file} 必须属于当前用户，且不能允许用户组或其他用户写入")
+    if info.st_size > _MAX_CONFIG:
+        raise ValueError(f"{file} 不能超过 8 KiB")
+
+
+def configured_home() -> Path | None:
+    """Read a single literal assignment. Only an absent Linux setting permits fallback."""
+    if sys.platform != "linux":
+        return None
+    file = linux_home_file()
+    for _ in range(3):
+        checked_path(file.parent)
+        try:
+            before = file.lstat()
+        except FileNotFoundError:
+            return None
+        if not before.st_nlink:
+            continue  # An atomic rename retired this inode during the lookup.
+        _check_config_file(file, before)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(file, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened) or not opened.st_nlink:
+                continue  # An atomic replacement raced the open.
+            _check_config_file(file, opened)
+            raw = stream.read(_MAX_CONFIG + 1)
+            after = os.fstat(stream.fileno())
+            checked_path(file.parent)
+            current = file.lstat()
+            if (not current.st_nlink or not os.path.samestat(after, current)
+                    or len(raw) != opened.st_size or opened.st_ctime_ns != current.st_ctime_ns):
+                continue
+            _check_config_file(file, current)
+            break
+    else:
+        raise ValueError(f"{file} 在读取期间发生变化，请重试")
+    try:
+        line = raw.decode("utf-8").removesuffix("\n").removesuffix("\r")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{file} 必须采用 UTF-8 编码") from exc
+    key, _, value = line.partition("=")
+    home = Path(value)
+    if (key != "VASTARMORAI_HOME" or any(c in value for c in "\r\n\0")
+            or not home.is_absolute() or not home.name or ".." in home.parts):
+        raise ValueError(f"{file} 应仅包含一行 VASTARMORAI_HOME=绝对路径，不能使用根目录或 ..")
+    return home
+
+
+def environment_home() -> Path:
+    override = os.environ.get("VASTARMORAI_HOME")
+    return Path(override).expanduser() if override else default_home()
+
+
+def default_home() -> Path:
+    """The platform default can contain data even when a new override hides it."""
+    windows = os.name == "nt"
+    base = Path(os.environ.get("LOCALAPPDATA" if windows else "XDG_DATA_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ("AppData/Local" if windows else ".local/share")
+    return base / "vastarmorai"
+
+
 def paths(home: Path | None = None) -> UserPaths:
     """Derive the same four directories in source and frozen builds without writing."""
     if home is None:
-        override = os.environ.get("VASTARMORAI_HOME")
-        if override:
-            home = Path(override).expanduser()
-        else:
-            windows = os.name == "nt"
-            base = Path(os.environ.get("LOCALAPPDATA" if windows else "XDG_DATA_HOME", ""))
-            if not base.is_absolute():
-                base = Path.home() / ("AppData/Local" if windows else ".local/share")
-            home = base / "vastarmorai"
+        home = _bound_home or configured_home() or environment_home()
     if os.name == "nt":
         drive = home.drive.removeprefix("\\\\?\\")
         if len(drive) != 2 or drive[1] != ":" or not drive[0].isascii() or not drive[0].isalpha():
@@ -97,9 +167,34 @@ def check_home(user: UserPaths, root: Path) -> None:
             raise ValueError(f"VASTARMORAI_HOME 与模板路径重叠：{source}")
 
 
-def home_environment(env: dict[str, str], home: Path | None = None) -> dict[str, str]:
+@contextmanager
+def bind_home(*, internal: bool = False) -> Iterator[UserPaths]:
+    """Select once at process entry. Worker threads share the root, never cached file checks."""
+    global _bound_home
+    with _entry_lock:
+        previous = _bound_home
+        handoff = os.environ.pop(_HANDOFF, None)
+        if internal and sys.platform == "linux" and handoff is not None:
+            user = paths(Path(handoff))
+            if handoff != os.environ.get("VASTARMORAI_HOME") or handoff != str(user.home):
+                raise ValueError("内部进程交接的数据目录与 VASTARMORAI_HOME 不一致")
+        else:
+            user = paths()
+        _bound_home = user.home
+        try:
+            yield user
+        finally:
+            _bound_home = previous
+
+
+def home_environment(env: dict[str, str], home: Path | None = None, *, internal: bool = False) -> dict[str, str]:
     """Pin the selected root before changing working directory or launching a child."""
-    return {**env, "VASTARMORAI_HOME": str(paths(home).home)}
+    root = str(paths(home).home)
+    result = {**env, "VASTARMORAI_HOME": root}
+    result.pop(_HANDOFF, None)
+    if internal and sys.platform == "linux":
+        result[_HANDOFF] = root
+    return result
 
 
 @contextmanager

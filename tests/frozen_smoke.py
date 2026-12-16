@@ -225,7 +225,7 @@ def build_fake_llama(root: Path, source: Path | None = None) -> None:
     build_directory.mkdir()
     temporary = build_directory / "temporary"
     temporary.mkdir()
-    environment = dict(os.environ)
+    environment = isolated_environment(build_directory / "profile")
     environment.update({
         "PYINSTALLER_CONFIG_DIR": str(build_directory / "cache"),
         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1",
@@ -418,9 +418,10 @@ def verify_webengine(runtime: dict, port: int, url: str, digest: str, bundle: Pa
 
     with temporary_workspace(bundle, "qt-smoke-") as temporary:
         root = Path(temporary)
-        env = dict(os.environ, **profile_environment(root), QT_QPA_PLATFORM="offscreen",
+        env = dict(isolated_environment(root), QT_QPA_PLATFORM="offscreen",
                    TMPDIR=str(root), TEMP=str(root), TMP=str(root), XDG_RUNTIME_DIR=str(root))
-        for name in ("QTWEBENGINE_DISABLE_SANDBOX", "QTWEBENGINE_CHROMIUM_FLAGS", "QTWEBENGINE_REMOTE_DEBUGGING"):
+        for name in ("QTWEBENGINE_DISABLE_SANDBOX", "QTWEBENGINE_CHROMIUM_FLAGS", "QTWEBENGINE_REMOTE_DEBUGGING",
+                     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"):
             env.pop(name, None)
         case = {
             "runId": runtime["runId"], "port": port, "url": url, "sha256": digest,
@@ -664,19 +665,19 @@ def toggle_reference_fixtures(raw: dict, expected: dict[str, str]) -> None:
             expected[service_id] = REFERENCE_HEADING + "\n\n".join(sections)
 
 
-def verify_maintenance_stop(executable: Path, run_id: str, stop: Callable[[str, str], None]) -> None:
+def verify_maintenance_stop(installation: Path, run_id: str, stop: Callable[[str, str], None]) -> None:
     """Exercise the actual helper handshake against the frozen stack, stopping before native installation."""
     from vastarmorai_service_manager import lifecycle_gate as gate
     from vastarmorai_service_manager.maintenance_runtime import drained
 
-    stage = executable.parent / ".vastarmorai-test-gate"
+    stage = installation / ".vastarmorai-test-gate"
     if not stage.is_dir() or not stage.resolve().is_relative_to((PROJECT / "build").resolve()):
         raise RuntimeError("Maintenance smoke requires a staged installation")
     idle = processes.windows_programs_idle
     with (
         patch.object(gate, "_staged", return_value=stage),
         patch.object(gate, "_catalog", return_value=stage / "catalog"),
-        patch.object(processes, "windows_programs_idle", lambda _: idle(executable.parent)),
+        patch.object(processes, "windows_programs_idle", lambda _: idle(installation)),
     ):
         with gate.maintenance_intent() as records:
             if [entry["runId"] for entry in records] != [run_id] or gate.registered_windows():
@@ -702,7 +703,7 @@ def verify_maintenance_stop(executable: Path, run_id: str, stop: Callable[[str, 
 
 def verify_lifecycle(
     executable: Path, config_path: Path, raw: dict, environment: dict[str, str], *,
-    packaged_materials: bool, expected_references: dict[str, str],
+    installation: Path, packaged_materials: bool, expected_references: dict[str, str],
 ) -> None:
     root = config_path.parent
     working_directory = root / "other working directory"
@@ -716,6 +717,8 @@ def verify_lifecycle(
         remember_runtime(runtime, snapshots)
         if runtime.get("status") != "running" or not runtime.get("supervisorAlive"):
             raise RuntimeError("Frozen supervisor is not running")
+        if Path(runtime["configPath"]).resolve() != config_path.resolve():
+            raise RuntimeError("Frozen supervisor selected the wrong data directory")
         if runtime.get("processStates") != dict.fromkeys(
             ["llama", "gateway", *(service["id"] for service in raw["mcpServers"])], "running",
         ):
@@ -755,7 +758,7 @@ def verify_lifecycle(
                        working_directory, environment)
         if "[supervisor.log]" not in logs:
             raise RuntimeError("Frozen launcher did not locate supervisor logs")
-        verify_endpoints(current, raw, packaged_materials, executable.parent, expected_references)
+        verify_endpoints(current, raw, packaged_materials, installation, expected_references)
         has_fixtures = any(service["type"] == "websearch" and "referencesFile" in service["settings"]
                            for service in raw["mcpServers"])
         for _ in range(2 if has_fixtures else 1):
@@ -767,9 +770,9 @@ def verify_lifecycle(
             if current["runId"] == previous_id:
                 raise RuntimeError("Frozen restart did not create a new supervisor instance")
             require_stopped([snapshots[previous_id]])
-            verify_endpoints(current, raw, packaged_materials, executable.parent, expected_references)
+            verify_endpoints(current, raw, packaged_materials, installation, expected_references)
         if packaged_materials:
-            verify_maintenance_stop(executable, current["runId"], stop)
+            verify_maintenance_stop(installation, current["runId"], stop)
         else:
             stop(current["runId"])
         final = json.loads(command(executable, ["--Status", "--Json", *config_arguments], working_directory, environment))
@@ -817,21 +820,31 @@ def profile_environment(profile: Path) -> dict[str, str]:
     roaming = profile / "AppData/Roaming"
     for folder in (local, roaming):
         folder.mkdir(parents=True, exist_ok=True)
+    (profile / "runtime").mkdir(mode=0o700, exist_ok=True)
     return {
         "HOME": str(profile), "USERPROFILE": str(profile), "LOCALAPPDATA": str(local),
-        "APPDATA": str(roaming), "VASTARMORAI_HOME": "",
+        "APPDATA": str(roaming), "XDG_RUNTIME_DIR": str(profile / "runtime"), "VASTARMORAI_HOME": "",
         **{f"XDG_{area}_HOME": str(profile / area.lower()) for area in ("CONFIG", "DATA", "STATE", "CACHE")},
     }
 
 
 def profile_config(environment: dict[str, str]) -> Path:
+    """Expected path for the profiles without a persistent setting."""
     override = environment.get("VASTARMORAI_HOME")
     key = "LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"
     home = Path(override) if override else Path(environment[key]) / "vastarmorai"
     return home / "config/vastarmorai.json"
 
 
-def verify_installation_gate(executable: Path, env: dict[str, str]) -> None:
+def isolated_environment(profile: Path) -> dict[str, str]:
+    env = dict(os.environ, **profile_environment(profile))
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "_VASTARMORAI_HOME_HANDOFF",
+                 "LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE"):
+        env.pop(name, None)
+    return env
+
+
+def verify_installation_gate(executable: Path, env: dict[str, str]) -> Path:
     """Exercise the public wrapper and the binary in a disposable installation."""
     root = executable.parent
     gate = root / ".vastarmorai-test-gate"
@@ -848,23 +861,22 @@ def verify_installation_gate(executable: Path, env: dict[str, str]) -> None:
                 raise RuntimeError(f"Launcher ignored active package maintenance: {binary}")
     finally:
         marker.unlink()
+    return public
 
 
-def verify_desktop_entry(root: Path, environment: dict[str, str]) -> None:
+def verify_desktop_entry(root: Path, config: Path, desktop: dict[str, str], terminal: dict[str, str]) -> None:
     """A second first-run launch should activate the first window and exit cleanly."""
     gui = root / ("vastarmorai-gui.exe" if os.name == "nt" else "bin/vastarmorai-gui")
-    env = dict(environment, QT_QPA_PLATFORM="offscreen")
-    config = profile_config(env)
     lock = state.state_dir(config, base=config.parent.parent / "state") / "desktop.lock"
     with (root / "desktop-test.log").open("w+b") as log:
-        options = dict(cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        first = subprocess.Popen([gui], **options)
+        options = dict(cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        first = subprocess.Popen([gui], env=dict(desktop, QT_QPA_PLATFORM="offscreen"), **options)
         try:
             deadline = time.monotonic() + 40
             while not lock.is_file() and first.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.1)
             if lock.is_file():
-                second = subprocess.run([gui], **options, timeout=40)
+                second = subprocess.run([gui], env=dict(terminal, QT_QPA_PLATFORM="offscreen"), **options, timeout=40)
                 if second.returncode == 0 and first.poll() is None and not config.exists():
                     print("Frozen GUI: first-run window and single-instance activation passed", flush=True)
                     return
@@ -878,6 +890,30 @@ def verify_desktop_entry(root: Path, environment: dict[str, str]) -> None:
                 except subprocess.TimeoutExpired:
                     first.kill()
                     first.wait()
+
+
+def verify_first_launch(root: Path, executable: Path, terminal: dict[str, str], expected_home: Path) -> None:
+    """Compare independent CLI and GUI observations with the chosen directory."""
+    def check_status(env: dict[str, str], home: Path) -> None:
+        status = json.loads(command(executable, ["--Status", "--Json"], root, env))
+        if (status.get("status") != "stopped"
+                or Path(status["configPath"]).resolve() != (home / "config/vastarmorai.json").resolve()
+                or home.exists()):
+            raise RuntimeError(f"Frozen read-only status selected or initialized an unexpected directory: {status}")
+
+    desktop = terminal.copy()
+    if sys.platform == "linux":
+        check_status(terminal, Path(terminal["VASTARMORAI_HOME"]))
+        profile = Path(terminal["HOME"])
+        setting = profile / ".config/vastarmorai/vastarmorai.conf"
+        setting.parent.mkdir(parents=True)
+        setting.write_text(f"VASTARMORAI_HOME={expected_home}\n", encoding="utf-8")
+        setting.chmod(0o600)
+        desktop.pop("VASTARMORAI_HOME")
+        desktop.update(XDG_CONFIG_HOME=str(profile / "desktop-config"), XDG_DATA_HOME=str(profile / "desktop-data"))
+        check_status(desktop, expected_home)
+    check_status(terminal, expected_home)
+    verify_desktop_entry(root, expected_home / "config/vastarmorai.json", desktop, terminal)
 
 
 def version_directory(version: str) -> str:
@@ -943,9 +979,8 @@ def foreground_instance(executable: Path, cwd: Path, environment: dict[str, str]
                 cleanup_stack(config, snapshots, stop)
 
 
-def verify_foreground_pair(executable: Path, environment: dict[str, str]) -> None:
+def verify_foreground_pair(executable: Path, environment: dict[str, str], *, root: Path) -> None:
     """Two users of the same binary have independent default data roots and supervisors."""
-    root = executable.parent
     cwd = root.parent
     shared = environment.copy()
     shared.pop("VASTARMORAI_FAKE_RECORD_FILE", None)
@@ -995,20 +1030,20 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
         deployment = build_root / Path(temporary).name / "部署 with spaces"
         root = deployment / version_directory(source_version(PROJECT))
         root.mkdir(parents=True)
-        executable = isolated_launcher(bundle, root)
-        environment = dict(os.environ, **profile_environment(deployment / "用户 C"))
+        binary = isolated_launcher(bundle, root)
+        expected_home = deployment / "数据 C"
+        override = deployment / "旧目录" if sys.platform == "linux" else expected_home
+        environment = isolated_environment(deployment / "用户 C")
         environment.update({
             "PATH": str(Path(os.environ["SystemRoot"]) / "System32") if os.name == "nt" else "",
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1",
-            "PYINSTALLER_RESET_ENVIRONMENT": "1", "VASTARMORAI_HOME": str(deployment / "数据 C"),
+            "PYINSTALLER_RESET_ENVIRONMENT": "1", "VASTARMORAI_HOME": str(override),
             "PYINSTALLER_CONFIG_DIR": str(root / "runtime-cache"), "UV_CACHE_DIR": str(root / "uv-cache"),
             "TEMP": str(root), "TMP": str(root), "TMPDIR": str(root),
         })
-        for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
-            environment.pop(name, None)
         environment["VASTARMORAI_FAKE_RECORD_FILE"] = str(root / "fake-records.jsonl")
-        verify_installation_gate(executable, environment)
-        verify_desktop_entry(root, environment)
+        executable = verify_installation_gate(binary, environment)
+        verify_first_launch(root, executable, environment, expected_home)
         command(executable, ["--Help"], root, environment)
         version = command(executable, ["--Version"], root, environment).strip()
         if version != f"vastarmorai-cli {source_version(PROJECT)}":
@@ -1026,7 +1061,9 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
                 defaults, default_service["settings"].get("referencesFile", ""),
             )
         command(executable, ["--Initialize"], deployment, environment)
-        config_path = profile_config(environment)
+        config_path = expected_home / "config/vastarmorai.json"
+        if not config_path.is_file() or not config_path.with_name("vastarmorai-secrets.json").is_file():
+            raise RuntimeError("Frozen initialization did not create configuration and keys at the expected home")
         raw = json.loads(config_path.read_bytes())
         build_fake_llama(deployment)
         (deployment / "ModelsData/TransformerModels/SmartXH").mkdir(parents=True)
@@ -1081,14 +1118,20 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
             "llamaReadyTimeoutSeconds": 15, "gatewayReadyTimeoutSeconds": 15,
             "pollIntervalMilliseconds": 50,
         })
-        verify_foreground_pair(executable, environment)
+        verify_foreground_pair(executable, environment, root=root)
         write_json(config_path, raw)
         before = set(deployment.rglob("*"))
         command(executable, ["--Doctor", "--RuntimeConfig", str(config_path)], deployment, environment)
         if before != set(deployment.rglob("*")):
             raise RuntimeError("Frozen doctor unexpectedly wrote files")
-        verify_lifecycle(executable, config_path, raw, environment, packaged_materials=packaged_materials,
-                         expected_references=expected_references)
+        verify_lifecycle(executable, config_path, raw, environment, installation=root,
+                         packaged_materials=packaged_materials, expected_references=expected_references)
+        if sys.platform == "linux":
+            profile = Path(environment["HOME"])
+            for other in (override, profile / "data/vastarmorai", profile / "desktop-data/vastarmorai",
+                          profile / ".local/share/vastarmorai"):
+                if any((other / item).exists() for item in (".home.lock", "config", "data", "cache", "state")):
+                    raise RuntimeError(f"Frozen launcher wrote managed data outside the chosen directory: {other}")
     print("Frozen smoke passed: zero-argument foreground and per-user HOME isolation, help, version, "
           "read-only doctor, full-stack start/status/restart/stop, "
           "root injection, configured MCP tools, retrieval and complete owned-process cleanup", flush=True)

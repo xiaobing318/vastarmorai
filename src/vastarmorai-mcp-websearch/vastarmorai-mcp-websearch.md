@@ -2,7 +2,9 @@
 
 默认网关地址为 `http://127.0.0.1:31810/vastarmorai-mcp-websearch/mcp`。联网搜索进程从内部首选端口 31814 开始监听，网关会将请求转发到实际选用的端口。
 
-在管理后台选择 `websearch` 实例，也可停机后编辑受管配置。源码版和安装版默认读取 `H/config/vastarmorai.json`，其中 `H` 是由 `VASTARMORAI_HOME` 或平台默认位置确定的[数据根目录](../../docs/environment.md)。独立启动 MCP 时，可选的 `--runtime-file` 只能指向 `H/state/standalone/` 下尚不存在的文件。
+在管理后台选择 `websearch` 实例，也可停机后编辑受管配置。源码版和安装版默认读取 `H/config/vastarmorai.json`，其中 `H` 表示[数据根目录](../../docs/environment.md)。独立启动 MCP 时，可选的 `--runtime-file` 只能指向 `H/state/standalone/` 下尚不存在的文件。
+
+受管 MCP 沿用启动器选定的目录。Linux 独立启动时优先读取 `~/.config/vastarmorai/vastarmorai.conf`，仅在文件不存在时使用环境变量 `VASTARMORAI_HOME` 或平台默认目录。Windows 仍使用环境变量或平台默认目录。
 
 默认 `settings.provider` 为 `auto`，无需密钥。`web_search` 先尝试 Bing 普通网页搜索（`bing-web`），来源不可用或有效结果不足时再尝试 Naver（`naver`）。如已知公开网址，可用 `web_open` 打开，再用 `web_find` 查找正文。
 

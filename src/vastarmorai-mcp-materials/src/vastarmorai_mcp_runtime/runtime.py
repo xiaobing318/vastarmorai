@@ -6,13 +6,14 @@ import socket
 import stat
 import sys
 import tempfile
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from .endpoints import http_origin, positive_timeout, static_route
-from .paths import check_home, checked_path, home_lease, ordinary_path, paths
+from .paths import bind_home, check_home, checked_path, home_lease, ordinary_path, paths
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,17 +97,20 @@ def runtime_payload(config: RuntimeConfig, port: int, instance_id: str, version:
     }
 
 
-def server_lease(*, managed: bool) -> AbstractContextManager[None]:
+@contextmanager
+def server_lease(*, managed: bool) -> Iterator[None]:
     if managed:
-        return nullcontext()  # The launcher owns the lease for the entire private role.
-    user = paths()
-    if getattr(sys, "frozen", False):
-        check_home(user, Path(sys.executable).resolve().parent / "defaults")
-    else:
-        package = Path(__file__).resolve().parents[2]
-        if package.name == "vastarmorai-mcp-materials" and package.parent.name == "src":
-            check_home(user, package.parent.parent)
-    return home_lease(user.home)
+        yield  # The launcher owns the lease for the entire private role.
+        return
+    with bind_home() as user:
+        if getattr(sys, "frozen", False):
+            check_home(user, Path(sys.executable).resolve().parent / "defaults")
+        else:
+            package = Path(__file__).resolve().parents[2]
+            if package.name == "vastarmorai-mcp-materials" and package.parent.name == "src":
+                check_home(user, package.parent.parent)
+        with home_lease(user.home):
+            yield
 
 
 def discovery_path(value: Path | str | None, *, managed: bool) -> Path | None:

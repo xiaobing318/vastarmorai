@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -63,12 +65,17 @@ def test_llama_environment_filters_managed_options_and_keeps_credentials(monkeyp
     ]
 
 
+def guide_example(heading, shell="bash"):
+    section = GUIDE.split(f" {heading}\n", 1)[1].split("\n##", 1)[0]
+    snippet, = re.findall(rf"^```{shell}\n(.*?)\n```$", section, re.DOTALL | re.MULTILINE)
+    return snippet
+
+
 @pytest.mark.parametrize("shell", ["powershell", "bash"])
 def test_temporary_examples(shell, tmp_path):
     # Execute only the reviewed variable commands. Do not launch the installed GUI.
-    snippet = re.search(rf"```{shell}\n(.*?)\n```", GUIDE, re.DOTALL)
-    assert snippet
-    commands = snippet.group(1).splitlines()
+    heading = "4. Windows 设置方法" if shell == "powershell" else "仅在当前终端临时设置"
+    commands = guide_example(heading, shell).splitlines()
     if shell == "powershell":
         assert commands == [
             r'$env:VASTARMORAI_HOME = "D:\AI\vastarmorai"',
@@ -82,6 +89,7 @@ def test_temporary_examples(shell, tmp_path):
         commands.append("if (Test-Path Env:VASTARMORAI_HOME) { exit 1 }")
         executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         args = [str(executable), "-NoProfile", "-NonInteractive", "-Command"]
+        env = {**os.environ, "HOME": str(tmp_path)}
     else:
         assert commands == [
             'export VASTARMORAI_HOME="$HOME/vastarmorai"',
@@ -94,5 +102,105 @@ def test_temporary_examples(shell, tmp_path):
         commands[2] = '[[ $VASTARMORAI_HOME == "$HOME/vastarmorai" ]]'
         commands.append("[[ ! -v VASTARMORAI_HOME ]]")
         args = ["/bin/bash", "-eu", "-c"]
-    subprocess.run([*args, "\n".join(commands)], env={**os.environ, "HOME": str(tmp_path)},
+        env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    subprocess.run([*args, "\n".join(commands)], env=env,
                    cwd=tmp_path, capture_output=True, timeout=20, check=True)
+
+
+@pytest.fixture
+def linux_home(tmp_path):
+    if sys.platform != "linux":
+        pytest.skip("Requires native Linux Bash and GNU coreutils")
+    home = tmp_path / "用户 home=1"
+    home.mkdir()
+    return home
+
+
+def run_example(home, heading, expected, *, check=True):
+    command = guide_example(heading)
+    assert command == expected
+    return subprocess.run(
+        ["/bin/bash", "-c", command], env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        cwd=home.parent, capture_output=True, timeout=20, check=check,
+    )
+
+
+def set_home(home, *, check=True):
+    return run_example(home, "桌面和终端共用一个目录", r"""(
+  set -eu
+  umask 077
+  dir="$HOME/.config/vastarmorai"
+  data="$HOME/Data/VASTARMORAI_HOME"
+
+  for path in "$HOME" "$HOME/.config" "$dir" "$dir/vastarmorai.conf" "$HOME/Data" "$data"
+  do
+    if [[ -L "$path" ]]
+    then
+      echo "请改用非链接路径 $path" >&2
+      exit 1
+    fi
+  done
+
+  mkdir -p -- "$dir" "$data"
+  tmp=$(mktemp "$dir/.vastarmorai.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf 'VASTARMORAI_HOME=%s\n' "$data" > "$tmp"
+  mv -fT -- "$tmp" "$dir/vastarmorai.conf"
+)""", check=check)
+
+
+def test_linux_persistent_examples(linux_home, monkeypatch, capsys):
+    from vastarmorai_service_manager import cli
+
+    config = linux_home / ".config/vastarmorai/vastarmorai.conf"
+    data = linux_home / "Data/VASTARMORAI_HOME"
+    expected = f"VASTARMORAI_HOME={data}\n".encode()
+    set_home(linux_home)
+    assert data.is_dir() and config.read_bytes() == expected
+    assert config.stat().st_mode & 0o777 == 0o600
+    # A reader with the old file open must still see the original content.
+    config.write_bytes(b"old")
+    with config.open("rb") as old:
+        set_home(linux_home)
+        assert old.read() == b"old"
+    assert list(config.parent.iterdir()) == [config]
+    output = run_example(linux_home, "查看 Linux 持久设置", 'cat "$HOME/.config/vastarmorai/vastarmorai.conf"')
+    assert output.stdout == expected
+    status = guide_example("核对程序实际使用的目录").split()
+    assert status == ["vastarmorai-cli", "--Status", "--Json"]
+    monkeypatch.setenv("HOME", str(linux_home))
+    monkeypatch.setenv("VASTARMORAI_HOME", str(linux_home / "temporary"))
+    assert cli.main(status[1:]) == 0
+    assert json.loads(capsys.readouterr().out)["configPath"] == str(data / "config/vastarmorai.json")
+    assert not list(data.iterdir())
+    run_example(linux_home, "取消 Linux 持久设置", r'''mv "$HOME/.config/vastarmorai/vastarmorai.conf" \
+   "$HOME/.config/vastarmorai/vastarmorai.conf.bak"''')
+    assert not config.exists() and config.with_suffix(".conf.bak").read_bytes() == expected
+    assert data.is_dir()
+    assert cli.main(status[1:]) == 0
+    assert json.loads(capsys.readouterr().out)["configPath"] == str(linux_home / "temporary/config/vastarmorai.json")
+    assert not (linux_home / "temporary").exists()
+
+
+def test_linux_failed_publish_removes_temporary_file(linux_home):
+    config = linux_home / ".config/vastarmorai/vastarmorai.conf"
+    config.mkdir(parents=True)
+    assert set_home(linux_home, check=False).returncode != 0
+    assert list(config.parent.iterdir()) == [config] and not list(config.iterdir())
+
+
+@pytest.mark.parametrize("relative", [
+    ".", ".config", ".config/vastarmorai", ".config/vastarmorai/vastarmorai.conf",
+    "Data", "Data/VASTARMORAI_HOME",
+])
+def test_linux_example_rejects_links(linux_home, relative):
+    link = linux_home / relative
+    if link == linux_home:
+        linux_home.rmdir()
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = linux_home.parent / "target"
+    target.mkdir()
+    link.symlink_to(target)
+    result = set_home(linux_home, check=False)
+    assert result.returncode != 0 and "请改用非链接路径".encode() in result.stderr
+    assert link.is_symlink() and not list(target.iterdir())

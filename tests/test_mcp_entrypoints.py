@@ -1,11 +1,12 @@
 """Both packaged MCP providers must respect the same standalone and managed boundaries."""
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from vastarmorai_mcp_materials import cli as materials
-from vastarmorai_mcp_runtime.paths import home_lease, paths
+from vastarmorai_mcp_runtime.paths import home_lease, linux_home_file, paths
 from vastarmorai_mcp_websearch import cli as websearch
 from vastarmorai_service_manager import cli, state, supervisor
 
@@ -19,8 +20,16 @@ def test_mcp_entrypoints_hold_home_lease_and_isolate_discovery_files(
 ):
     monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
     calls = []
+    setting = linux_home_file() if sys.platform == "linux" else None
+    if setting:
+        setting.parent.mkdir(parents=True)
+        setting.write_text(f"VASTARMORAI_HOME={tmp_path / 'selected'}\n", encoding="utf-8")
+        setting.chmod(0o600)
 
     async def serve(config, runtime):
+        if setting and not calls:
+            setting.unlink()
+            assert paths().home == tmp_path / "selected"
         with pytest.raises(RuntimeError), home_lease(exclusive=True):
             pytest.fail("cannot purge while MCP is active")
         calls.append(runtime)
@@ -30,6 +39,10 @@ def test_mcp_entrypoints_hold_home_lease_and_isolate_discovery_files(
     standalone = paths().state / "standalone" / "service.json"
     module.main(["--config", "unused", "--runtime-file", str(standalone)])
     assert calls == [standalone]
+    if setting:
+        assert paths().home == tmp_path / "user"
+        setting.write_text(f"VASTARMORAI_HOME={tmp_path / 'selected'}\n", encoding="utf-8")
+        setting.chmod(0o600)
     state.write_json(standalone, {"instanceId": "active"})
     for target in (standalone, paths().state / "runtime.json", tmp_path / "outside.json"):
         with pytest.raises((SystemExit, FileExistsError, ValueError)):

@@ -17,7 +17,7 @@ import httpx
 import psutil
 import pytest
 
-from vastarmorai_mcp_runtime.paths import home_lease
+from vastarmorai_mcp_runtime.paths import bind_home, home_environment, home_lease, linux_home_file
 from vastarmorai_service_manager import cli, installation, processes, state
 from vastarmorai_service_manager.cli import build_parser
 from vastarmorai_service_manager.config import startup_timeout
@@ -311,6 +311,34 @@ def test_detached_lifecycle_keeps_argv_and_logs(deployment: Deployment, monkeypa
     require_ok(logged)
     assert "fake llama stdout" in logged.stdout and "fake llama stderr" in logged.stdout
     assert "child_pid=" in logged.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires native Linux persistent setting")
+def test_running_instance_keeps_home_across_reconfiguration(deployment, tmp_path, monkeypatch):
+    original = deployment.config.parent.parent
+    new = tmp_path / "next"
+    with monkeypatch.context() as env:
+        env.setenv("HOME", str(tmp_path / "profile"))
+        setting = linux_home_file()
+        setting.parent.mkdir(parents=True)
+        setting.write_text(f"VASTARMORAI_HOME={original}\n", encoding="utf-8")
+        setting.chmod(0o600)
+        with bind_home():
+            # A window opened before the edit still needs to start and stop its own stack.
+            setting.write_text(f"VASTARMORAI_HOME={new}\n", encoding="utf-8")
+            assert deployment.command("--Start", "--Detach").returncode == 1
+            require_ok(deployment.command("--Start", "--Detach", env=home_environment(os.environ, internal=True)))
+            runtime = deployment.runtime()
+            assert runtime["status"] == "running"
+            assert Path(runtime["configPath"]) == deployment.config
+            assert Path(runtime["logDirectory"]).is_relative_to(original)
+            records = Path(os.environ["VASTARMORAI_FAKE_RECORD_FILE"]).read_text(encoding="utf-8").splitlines()
+            assert next(r["homeHandoff"] for r in map(json.loads, records) if r["kind"] == "server") is None
+            require_ok(deployment.command("--Stop", "--RunId", runtime["runId"],
+                                          env=home_environment(os.environ, internal=True)))
+            assert deployment.runtime() is None
+        assert state.paths().home == new
+        assert not new.exists()
 
 
 def test_invalid_restart_preserves_the_running_instance_and_cleanup_commands(deployment: Deployment, monkeypatch):

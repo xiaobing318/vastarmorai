@@ -9,7 +9,7 @@ description = "Public web search and page reading for VASTARMOR"
 readme = "vastarmorai-mcp-websearch.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
-  "vastarmorai-mcp-materials>=0.1.5,<1",
+  "vastarmorai-mcp-materials>=0.1.6,<1",
   "httpcore>=1,<2",
   "idna>=3,<4",
   "lxml>=6,<7",
@@ -36,8 +36,5 @@ packages = ["src/vastarmorai_mcp_websearch"]
 [tool.hatch.build.targets.wheel.force-include]
 "vastarmorai-mcp-websearch.schema.json" = "vastarmorai_mcp_websearch/vastarmorai-mcp-websearch.schema.json"
 
-[tool.pytest.ini_options]
-addopts = "-p no:cacheprovider"
-asyncio_mode = "auto"
-testpaths = ["tests"]
+# Inherit workspace pytest settings and the isolated user profile in the root conftest.py.
 

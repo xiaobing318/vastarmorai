@@ -4,7 +4,7 @@
 
 `VASTARMORAI_HOME` 是项目唯一对用户开放的运行环境变量。它指定存放配置、密钥、资料、数据库、日志和缓存的根目录，下文用 `H` 表示。源码版与安装版采用相同的规则。使用同一个根目录时，两者共享配置和数据，同一份配置只能启动一套服务。
 
-未设置或值为空时使用平台默认位置。设置后直接使用指定目录，不再追加 `vastarmorai`。请选用自己有读写权限的专用目录，避免与其他人共享密钥和会话。其他运行选项在启动页、管理后台或受管配置中修改。
+Linux 新启动的桌面程序、命令行、网关和独立 MCP 优先读取[用户级配置文件](#5-linux-设置方法)。只有文件不存在时才读取环境变量。Windows 仍读取环境变量。使用环境变量时，变量未设置或值为空才会采用平台默认位置。指定目录后直接使用该路径，不再追加 `vastarmorai`。请选用自己有读写权限的专用目录，避免与其他人共享密钥和会话。
 
 ## 2. 默认数据目录
 
@@ -13,7 +13,7 @@
 | Windows | `%LOCALAPPDATA%\vastarmorai` | 在当前用户主目录下使用 `AppData\Local\vastarmorai` |
 | Linux | `$XDG_DATA_HOME/vastarmorai` | 系统数据目录未设置或不是绝对路径时使用 `~/.local/share/vastarmorai` |
 
-自定义值应为本机绝对路径，或展开 `~` 后得到的绝对路径。支持中文和空格，在终端请给路径加引号。请直接指定实际路径，避免使用 `..`、符号链接或 Windows 目录联接。显式指定的目录无效或无法写入时，程序会报错，请修正路径或权限后再试。
+环境变量应为本机绝对路径，或展开 `~` 后得到的绝对路径。支持中文和空格，在终端请给路径加引号。请直接指定实际路径，避免使用 `..`、符号链接或 Windows 目录联接。显式指定的目录无效或无法写入时，程序会报错，请修正路径或权限后再试。
 
 ## 3. 数据目录结构
 
@@ -69,7 +69,47 @@ Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 
 ## 5. Linux 设置方法
 
-在 Bash 中逐行执行，停止服务并退出窗口后再执行最后一行。
+### 桌面和终端共用一个目录
+
+**已发布的 0.13.0 安装包不读取 `vastarmorai.conf`，请使用包含此功能的版本。** 新用户可以在安装前或首次启动前设置。已有数据的用户请先看[切换目录与备份](#7-切换目录与备份)。
+
+用当前用户在 Bash 中复制执行整个命令块。它会创建 `$HOME/Data/VASTARMORAI_HOME`，并替换已有的同名配置文件。无需 `sudo`、修改 `~/.bashrc`、注销或重启。
+
+```bash
+(
+  set -eu
+  umask 077
+  dir="$HOME/.config/vastarmorai"
+  data="$HOME/Data/VASTARMORAI_HOME"
+
+  for path in "$HOME" "$HOME/.config" "$dir" "$dir/vastarmorai.conf" "$HOME/Data" "$data"
+  do
+    if [[ -L "$path" ]]
+    then
+      echo "请改用非链接路径 $path" >&2
+      exit 1
+    fi
+  done
+
+  mkdir -p -- "$dir" "$data"
+  tmp=$(mktemp "$dir/.vastarmorai.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf 'VASTARMORAI_HOME=%s\n' "$data" > "$tmp"
+  mv -fT -- "$tmp" "$dir/vastarmorai.conf"
+)
+```
+
+文件位置固定为 `~/.config/vastarmorai/vastarmorai.conf`，不随 `XDG_CONFIG_HOME` 变化。以用户 `ethanyang` 为例，文件内容如下。
+
+```ini
+VASTARMORAI_HOME=/home/ethanyang/Data/VASTARMORAI_HOME
+```
+
+手动编辑时使用 UTF-8，只写一行，整个文件最多 8 KiB。第一个等号之后填写绝对路径，可含中文、空格和等号。请勿加引号或 `export`，程序不会执行命令或展开 `~`、`$HOME`。文件须为当前用户所有的普通文件，组和其他用户不可写。路径各层不能使用符号链接，文件不能有其他硬链接。文件存在但无法读取、格式错误或路径无效时，程序会报错，请先修正文件，不会改用其他目录。
+
+### 仅在当前终端临时设置
+
+**仅在没有 `vastarmorai.conf` 时生效。** 在 Bash 中逐行执行，停止服务并退出窗口后再执行最后一行。
 
 ```bash
 export VASTARMORAI_HOME="$HOME/vastarmorai"
@@ -78,15 +118,42 @@ vastarmorai-gui
 unset VASTARMORAI_HOME
 ```
 
-要让登录时读取 `~/.profile` 的会话长期使用该路径，可把第一行写入此文件，再重新登录。桌面菜单能否读到该设置取决于桌面会话的启动方式。可先从同一终端启动程序核对路径。
+`printenv` 只显示当前终端的环境变量。`source ~/.bashrc` 更新当前终端及其后续子进程的环境。桌面图标直接启动 `vastarmorai-gui`，不会主动读取 `~/.bashrc`。即使旧脚本导出了其他目录，桌面和终端也都优先使用 `vastarmorai.conf`。
 
 ## 6. 查看和取消设置
 
-以上示例第二行查看当前终端的设置，最后一行只取消当前终端中的设置。长期设置还需删除 Windows 用户变量，或移除 Linux 登录脚本中的设置行，再重新登录。已经启动的窗口和后台服务继续使用各自启动时的目录。
+### 查看 Linux 持久设置
+
+```bash
+cat "$HOME/.config/vastarmorai/vastarmorai.conf"
+```
+
+### 核对程序实际使用的目录
+
+安装后运行以下命令，查看 `configPath`。上例应显示 `/home/ethanyang/Data/VASTARMORAI_HOME/config/vastarmorai.json`，请按实际用户主目录核对。首次从桌面图标启动时，启动页应显示相同的数据根目录。
+
+```bash
+vastarmorai-cli --Status --Json
+```
 
 `--Status`、`--Doctor` 和 `--Logs` 不会为了查询而初始化目录。`--Help`、`--Version` 和 `--VerifyPackage` 可在数据目录无效时使用。
 
+### 取消 Linux 持久设置
+
+停止服务，退出所有窗口和独立 MCP，确认没有需要保留的同名 `.bak` 文件，再执行以下命令。原数据会保留，下次启动使用环境变量或默认目录。
+
+```bash
+mv "$HOME/.config/vastarmorai/vastarmorai.conf" \
+   "$HOME/.config/vastarmorai/vastarmorai.conf.bak"
+```
+
+终端示例的 `unset` 和 `Remove-Item` 只取消当前终端的设置。要永久取消环境变量，请移除 Linux 登录脚本或 `~/.bashrc` 中对应的设置，或删除 Windows 用户变量，再重新登录。
+
 ## 7. 切换目录与备份
+
+修改设置只影响之后独立启动的进程。已运行的窗口、监管器及其后续启动的受管服务继续使用原目录。维护助手按各实例登记的目录恢复。
+
+**从 0.13.0 升级**时先保持原数据目录不变，完成升级和恢复后再按下列步骤切换。旧版维护助手无法传递新版本的目录信息，可能不显示子进程错误。若新文件与原目录冲突，程序会拒绝跨目录恢复。请恢复原配置文件或撤销新设置，核对原目录后手动重启原实例。
 
 1. 记下正在使用的根目录和配置路径。在原环境中停止相关服务，退出桌面窗口和独立 MCP。
 2. 将原目录备份到另一位置，妥善保护配置、密钥、数据库和随附文件。不要在数据库仍有写入时复制。

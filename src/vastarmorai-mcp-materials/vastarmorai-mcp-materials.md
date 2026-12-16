@@ -2,7 +2,9 @@
 
 ## 0. 运行方式
 
-资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。源码版和安装版默认使用同一份 `H/config/vastarmorai.json`，其中 `H` 表示由 `VASTARMORAI_HOME` 或平台默认位置确定的数据根目录。启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
+资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。源码版和安装版默认使用同一份 `H/config/vastarmorai.json`，其中 `H` 表示数据根目录。启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
+
+受管 MCP 沿用启动器选定的目录。Linux 独立启动时优先读取 `~/.config/vastarmorai/vastarmorai.conf`，仅在文件不存在时使用环境变量 `VASTARMORAI_HOME` 或平台默认目录。Windows 仍使用环境变量或平台默认目录。
 
 如需使用其他配置，启动和管理命令均加 `--RuntimeConfig FILE`，选择当前根目录中已登记的配置。外部或未登记的文件不能直接使用。要将开发数据与日常数据分开，请先按[环境变量手册](../../docs/environment.md)设置独立的根目录，再初始化配置。
 
@@ -248,7 +250,7 @@ Windows 在当前版本的程序目录执行以下命令查看 MCP 日志。
 
 Linux 安装版使用 `vastarmorai-cli` 加相同参数。从源码查看时，Windows 使用 `.\vastarmorai-dev.ps1`，Linux 使用 `./vastarmorai-dev.sh`，参数同上。
 
-如需查看其他已登记配置的日志，请使用与启动时相同的 `VASTARMORAI_HOME` 和 `--RuntimeConfig FILE`。
+如需查看其他已登记配置的日志，请使用与启动时相同的数据根目录和 `--RuntimeConfig FILE`。
 
 MCP 诊断包含工具名、耗时、结果数量、索引状态和资料解析错误。MCP 和网关异常事件保留错误码、阶段、原始 `errorMessage` 和完整异常链堆栈，网关中关联请求的事件还保留请求 ID。同一异常传播经过多层时只记录一份完整堆栈。正常断连、取消和停止不新增故障堆栈。
 

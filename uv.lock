@@ -859,7 +859,7 @@ dev = [
 
 [[package]]
 name = "vastarmorai-mcp-materials"
-version = "0.1.5"
+version = "0.1.6"
 source = { editable = "src/vastarmorai-mcp-materials" }
 dependencies = [
     { name = "anyio" },

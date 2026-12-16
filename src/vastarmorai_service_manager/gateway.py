@@ -29,7 +29,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_runtime.endpoints import positive_timeout
-from vastarmorai_mcp_runtime.paths import checked_path, home_lease, paths
+from vastarmorai_mcp_runtime.paths import bind_home, checked_path, home_lease, paths
 from vastarmorai_mcp_websearch.network import WebError, checked_public_url
 
 from . import __version__, lifecycle_gate, state
@@ -1265,15 +1265,15 @@ def main(argv: list[str] | None = None) -> None:
     try:
         from .ui_assets import ui_read_lock
 
-        user = paths()
-        state.check_home(user)
-        with lifecycle_gate.runtime_lease(), home_lease(user.home), ui_read_lock():
-            raw = read_gateway_config(args.config)
-            stage = "application"
-            app = running_gateway(raw, args.llama_url)
-            settings: GatewaySettings = app.state.settings
-            stage = "http_server"
-            serve_gateway(app, host=settings.host, port=settings.port, access_log=False)
+        with bind_home() as user:
+            state.check_home(user)
+            with lifecycle_gate.runtime_lease(), home_lease(user.home), ui_read_lock():
+                raw = read_gateway_config(args.config)
+                stage = "application"
+                app = running_gateway(raw, args.llama_url)
+                settings: GatewaySettings = app.state.settings
+                stage = "http_server"
+                serve_gateway(app, host=settings.host, port=settings.port, access_log=False)
     except (OSError, RuntimeError, ValueError) as exc:
         _log_event("gateway_failed", level=logging.ERROR, stage=stage, exc_info=exc,
                    errorCode=f"gateway_{stage}_failed", errorType=type(exc).__name__, errorMessage=str(exc))

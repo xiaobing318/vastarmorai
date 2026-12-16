@@ -150,9 +150,12 @@ def main() -> int:
     candidates = {name: {"id": name, "label": name, "scope": "general"}
                   for name in order if name not in engines.ENGINE_CATALOG}
     # 6.0 s including the normal 0.1 s reserve leaves 5.9 s for the real free chain.
-    with (TemporaryDirectory(prefix="websearch-check-") as root, patch.dict(os.environ, VASTARMORAI_HOME=root),
+    with (TemporaryDirectory(prefix="websearch-check-") as root, patch.dict(os.environ, HOME=root, VASTARMORAI_HOME=root),
           patch.dict(engines.ENGINE_CATALOG, candidates), patch.object(paid, "fetch", payment_required),
           patch.object(search, "_DEADLINE", 6.0)):
+        os.environ.pop("_VASTARMORAI_HOME_HANDOFF", None)
+        for area in ("CONFIG", "DATA", "STATE", "CACHE"):
+            os.environ[f"XDG_{area}_HOME"] = str(Path(root) / area.lower())
         return int(not asyncio.run(run(Path(root), order)))
 
 

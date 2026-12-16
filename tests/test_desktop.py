@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 
 from vastarmorai_service_manager import desktop as entry, desktop_startup, diagnostics, installation, processes, state
@@ -183,6 +183,121 @@ def until(predicate):
         time.sleep(0.01)
 
 
+@pytest.fixture
+def measured_rows(window, monkeypatch):
+    window.resize(1400, 1200)
+    check = diagnostics.Check("模型目录", "找不到文件 / 模型目录 / example.gguf " * 25, "error")
+    window.prepared(diagnostics.Report({"modelsRoot": "./模型"}, "revision", [check]), automatic=False)
+    table = window.setup.table
+    timer = window.setup._row_timer
+    until(lambda: not timer.isActive())
+    assert table.rowHeight(0) == table.sizeHintForRow(0)
+    widths = []
+    resize = table.resizeRowsToContents
+
+    def measure():
+        widths.append(table.columnWidth(2))
+        resize()
+
+    monkeypatch.setattr(table, "resizeRowsToContents", measure)
+    return table, timer, widths
+
+
+def test_window_fills_client_area_without_recoloring_menu(window):
+    for widget in (window, window.stack):
+        assert widget.autoFillBackground()
+        assert widget.palette().window().color().name() == "#f8faf8"
+    assert window.menuBar().palette().window() == QApplication.palette(window.menuBar()).window()
+
+
+def test_setup_coalesces_width_changes_and_preserves_draft(window, measured_rows):
+    table, timer, widths = measured_rows
+    edit = window.setup.fields["modelsRoot"]
+    edit.setFocus()
+    edit.setText("正在编辑的路径")
+    edit.setCursorPosition(2)
+    wide_height = table.rowHeight(0)
+    for width in range(1390, 799, -10):
+        window.resize(width, window.height())
+    assert not widths and timer.isActive() and timer.isSingleShot()
+    assert [t for t in window.setup.findChildren(QTimer) if t.interval() == 80] == [timer]
+    until(lambda: not timer.isActive())
+    assert widths == [table.columnWidth(2)]
+    assert table.rowHeight(0) == table.sizeHintForRow(0) > wide_height
+    assert edit.hasFocus() and edit.text() == "正在编辑的路径" and edit.cursorPosition() == 2
+
+    for height in range(1210, 1400, 10):
+        window.resize(window.width(), height)
+    QCoreApplication.processEvents()
+    assert widths == [table.columnWidth(2)] and not timer.isActive()
+
+    # The stretched detail column can change without a window resize.
+    table.item(0, 1).setText("模型目录及预设文件检查")
+    until(lambda: len(widths) > 1 and not timer.isActive())
+    assert len(widths) == 2 and widths[0] > widths[1] == table.columnWidth(2)
+    assert table.rowHeight(0) == table.sizeHintForRow(0)
+
+
+def test_setup_corrects_for_scrollbar_at_most_once(window, measured_rows):
+    table, timer, widths = measured_rows
+    table.setFixedHeight(table.rowHeight(0) + 12)
+    QCoreApplication.processEvents()
+    assert not table.verticalScrollBar().isVisible()
+    for width in range(1380, 799, -20):
+        window.resize(width, window.height())
+    until(lambda: table.verticalScrollBar().isVisible() and not timer.isActive())
+    assert 1 <= len(widths) <= 2 and widths[-1] == table.columnWidth(2)
+    assert table.rowHeight(0) == table.sizeHintForRow(0)
+
+
+def test_setup_remeasures_font_and_dpi_without_losing_selection(window, measured_rows):
+    table, timer, widths = measured_rows
+    checks = [diagnostics.Check("检查", f"{i} " + "long path 目录 " * 32, "error") for i in range(40)]
+    window.setup.show_checks(checks)
+    until(lambda: table.verticalScrollBar().isVisible() and not timer.isActive())
+    table.setCurrentCell(6, 2)
+    table.verticalScrollBar().setValue(250)
+    widths.clear()
+    for widget, kind in ((table, QEvent.Type.FontChange), (window, QEvent.Type.DevicePixelRatioChange)):
+        QCoreApplication.sendEvent(widget, QEvent(kind))
+        until(lambda: not timer.isActive())
+        assert widths == [table.columnWidth(2)]
+        widths.clear()
+    window.resize(window.width() - 300, window.height())
+    until(lambda: widths and not timer.isActive())
+    assert table.rowHeight(6) == table.sizeHintForRow(6)
+    assert table.currentRow() == 6 and table.item(6, 2).isSelected()
+    assert table.verticalScrollBar().value() == 250
+
+
+def test_setup_pauses_hidden_measurement_and_destroys_pending_timer(window, measured_rows):
+    table, timer, widths = measured_rows
+    other = QWidget()
+    window.stack.addWidget(other)
+    window.resize(1000, window.height())
+    assert timer.isActive()
+    window.stack.setCurrentWidget(other)
+    window.resize(900, window.height())
+    detail = "新诊断 <示例> & 模型文件 " * 40
+    window.setup.show_checks([diagnostics.Check("检查", detail)])
+    QCoreApplication.processEvents()
+    assert not widths and not timer.isActive()
+    window.stack.setCurrentWidget(window.setup)
+    until(lambda: widths and not timer.isActive())
+    assert widths[-1] == table.columnWidth(2)
+    assert table.rowHeight(0) == table.sizeHintForRow(0)
+    assert table.item(0, 2).text() == detail and "&lt;示例&gt; &amp;" in table.item(0, 2).toolTip()
+
+    widths.clear()
+    destroyed = []
+    timer.destroyed.connect(lambda: destroyed.append(True))
+    window.resize(1100, window.height())
+    assert timer.isActive()
+    window.setup.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert destroyed and not widths
+
+
 def test_single_instance_wakes_only_the_matching_profile(window, config, monkeypatch):
     first = desktop.SingleInstance(config)
     assert first.acquire()
@@ -255,6 +370,15 @@ def test_existing_supervisor_and_restart_reuse_only_verified_admin_view(window, 
     runtime = desktop.Runtime("1" * 32, {}, "running", config.parent, 31811, ())
     window.poll()
     until(lambda: window.job is None)
+    assert opened == ["http://127.0.0.1:31811/"]
+    view = window.view
+    for width in (920, 1280, 1024):
+        window.resize(width, 900)
+    runtime = desktop.Runtime("1" * 32, {}, "running", config.parent, 31811, ())
+    window.poll()
+    until(lambda: window.job is None)
+    assert window.view is window.stack.currentWidget() is view
+    assert view.geometry() == window.stack.contentsRect()
     assert opened == ["http://127.0.0.1:31811/"]
     runtime = desktop.Runtime("2" * 32, {}, "running", config.parent, 32222, ())
     window.poll()

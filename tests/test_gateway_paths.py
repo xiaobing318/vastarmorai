@@ -1,12 +1,13 @@
 """The gateway may only open the databases and route records for its own run."""
 import asyncio
+import sys
 import threading
 from pathlib import Path
 
 import pytest
 
 from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config
-from vastarmorai_mcp_runtime.paths import home_lease
+from vastarmorai_mcp_runtime.paths import home_lease, linux_home_file
 from vastarmorai_service_manager import gateway, state
 from vastarmorai_service_manager.gateway_routes import LeasedRoutes, RouteRegistry
 
@@ -70,11 +71,19 @@ def test_gateway_rejects_wrong_run_and_unsupported_database_links(tmp_path, monk
 
 def test_static_gateway_holds_home_lease_until_shutdown(tmp_path, monkeypatch):
     monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
+    if sys.platform == "linux":
+        setting = linux_home_file()
+        setting.parent.mkdir(parents=True)
+        setting.write_text(f"VASTARMORAI_HOME={tmp_path / 'selected'}\n", encoding="utf-8")
+        setting.chmod(0o600)
     config = tmp_path / "static.json"
     state.write_json(config, {**_root_config(), "mcpUrls": MCP_URLS})
     calls = []
 
     def serve(app, **kwargs):
+        if sys.platform == "linux":
+            setting.unlink()
+            assert state.paths().home == tmp_path / "selected"
         with pytest.raises(RuntimeError), home_lease(exclusive=True):
             pytest.fail("cannot purge while a gateway is active")
         calls.append(app)
@@ -82,6 +91,7 @@ def test_static_gateway_holds_home_lease_until_shutdown(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "serve_gateway", serve)
     gateway.main(["--config", str(config), "--llama-url", "http://127.0.0.1:12345"])
     assert len(calls) == 1
+    assert state.paths().home == tmp_path / "user"
     with home_lease(exclusive=True):
         pass
 

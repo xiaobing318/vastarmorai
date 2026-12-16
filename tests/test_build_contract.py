@@ -555,6 +555,41 @@ def test_build_excludes_home_trees_and_renamed_links(tmp_path, deployment_source
     assert not list((bundle / "configure").glob("unselected-*.ini"))
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires native Linux per-user setting")
+def test_staging_excludes_persistent_setting_and_shadowed_homes(tmp_path, deployment_source, monkeypatch):
+    root = deployment_source
+    products = root / "src/vastarmorai-materials/Products"
+    profile = tmp_path / "user"
+    monkeypatch.setenv("HOME", str(profile))
+    configured, previous = tmp_path / "目录 = A", tmp_path / "directory B"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(previous))
+    monkeypatch.setenv("XDG_DATA_HOME", str(profile / "data"))
+    setting = profile / ".config/vastarmorai/vastarmorai.conf"
+    setting.parent.mkdir(parents=True)
+    setting.write_text(f"VASTARMORAI_HOME={configured}\n", encoding="utf-8")
+    setting.chmod(0o600)
+    backup = setting.with_suffix(".conf.bak")
+    backup.write_bytes(setting.read_bytes())
+    (products / setting.name).write_bytes(setting.read_bytes())
+    (products / "alias.txt").symlink_to(setting)
+    (products / "backup.txt").hardlink_to(backup)
+    for index, home in enumerate((configured, previous, profile / "data/vastarmorai")):
+        private = home / "data/entry"
+        private.parent.mkdir(parents=True)
+        private.write_text("private", encoding="utf-8")
+        (products / f"copy-{index}.txt").hardlink_to(private)
+        (root / "configure" / f"copy-{index}.ini").hardlink_to(private)
+    sources = build.deployment_sources(root, None)
+    bundle = tmp_path / "bundle"
+    build.stage_deployment(root, bundle, "linux", None, sources=sources)
+    assert {p.name for p in (bundle / products.relative_to(root)).rglob("*") if p.is_file()} == {"index.md"}
+    assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini"}
+    # A hard link added to the live setting invalidates it, even after preflight.
+    (products / "renamed.txt").hardlink_to(setting)
+    with pytest.raises(ValueError, match="vastarmorai.conf"):
+        build.validate_frozen_resources(root, sources)
+
+
 @pytest.mark.parametrize("location,marker", [
     ("materials", ".home.lock"), ("configure", "config/layout.json"),
     ("configure", "config/managed-configs.json"),

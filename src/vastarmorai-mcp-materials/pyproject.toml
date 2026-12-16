@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vastarmorai-mcp-materials"
-version = "0.1.5"
+version = "0.1.6"
 description = "VASTARMOR website knowledge materials MCP server"
 readme = "vastarmorai-mcp-materials.md"
 requires-python = ">=3.14,<3.15"
@@ -33,8 +33,5 @@ packages = ["src/vastarmorai_mcp_materials", "src/vastarmorai_mcp_runtime"]
 [tool.hatch.build.targets.wheel.force-include]
 "vastarmorai-mcp-materials.schema.json" = "vastarmorai_mcp_materials/vastarmorai-mcp-materials.schema.json"
 
-[tool.pytest.ini_options]
-addopts = "-p no:cacheprovider"
-asyncio_mode = "auto"
-testpaths = ["tests"]
+# Inherit workspace pytest settings and the isolated user profile in the root conftest.py.
 

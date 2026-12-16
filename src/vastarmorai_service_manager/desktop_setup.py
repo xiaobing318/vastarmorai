@@ -5,7 +5,7 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout,
@@ -15,10 +15,10 @@ from PySide6.QtWidgets import (
 
 from . import __version__, state
 from .config import resolve_path
+from .desktop import BACKGROUND
 from .diagnostics import PATH_LABELS, Check, Report
 
-STYLE = """
-QWidget#setup { background: #f8faf8; }
+STYLE = f"QWidget#setup {{ background: {BACKGROUND}; }}\n" + """
 QWidget#setup QLabel { color: #1b2822; font-size: 14px; }
 QWidget#setup QLabel#brand { font-size: 24px; font-weight: 750; color: #132f22; }
 QWidget#setup QLabel#heading { font-size: 17px; font-weight: 650; }
@@ -145,6 +145,13 @@ class Setup(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self._measured_width = None
+        self._correcting = False
+        self._row_timer = QTimer(self)
+        self._row_timer.setSingleShot(True)
+        self._row_timer.timeout.connect(self._fit_rows)
+        self.table.installEventFilter(self)
+        header.sectionResized.connect(self._column_resized)
         results.addWidget(self.table)
         body.addWidget(panel(results), 1)
 
@@ -172,6 +179,7 @@ class Setup(QWidget):
         self.table.verticalHeader().setMinimumSectionSize(55 if active else 26)
         self.form.setVisible(not active)
         self.start.setVisible(not active)
+        self._invalidate_rows()
 
     def show_report(self, report: Report):
         self.revision = report.revision
@@ -194,12 +202,51 @@ class Setup(QWidget):
                     item.setForeground(QColor(color))
                 item.setToolTip("<pre>" + escape(text) + "</pre>")
                 self.table.setItem(index, column, item)
-        self.table.resizeRowsToContents()
+        self._invalidate_rows()
         self.table.scrollToTop()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.table.resizeRowsToContents()
+    def _invalidate_rows(self):
+        self._measured_width = None
+        self._correcting = False
+        if self.isVisible():
+            self._row_timer.start(0)
+
+    def _column_resized(self, column, old, width):
+        if column != 2 or self._correcting or not self.isVisible():
+            return
+        if width == self._measured_width:
+            self._row_timer.stop()
+        else:
+            self._row_timer.start(0 if self._measured_width is None else 80)
+
+    def _fit_rows(self):
+        correction = self._correcting
+        width = self.table.columnWidth(2)
+        if self.isVisible() and width > 0 and width != self._measured_width:
+            # Row heights can change scrollbar visibility. Check the settled width once.
+            self._correcting = True
+            self._measured_width = width
+            self.table.resizeRowsToContents()
+            if not correction:
+                self._row_timer.start(0)
+                return
+        self._correcting = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.window().installEventFilter(self)
+        self._row_timer.start(0)
+
+    def hideEvent(self, event):
+        self._row_timer.stop()
+        self._correcting = False
+        super().hideEvent(event)
+
+    def eventFilter(self, source, event):
+        # Font changes can be local to the table. Screen changes reach the window.
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange, QEvent.Type.DevicePixelRatioChange):
+            self._invalidate_rows()
+        return super().eventFilter(source, event)
 
     def browse(self, key: str):
         edit = self.fields[key]

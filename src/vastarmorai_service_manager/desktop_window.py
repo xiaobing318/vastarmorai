@@ -9,19 +9,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QThread, QTimer, QUrl, Qt, Slot
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtGui import QDesktopServices, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QInputDialog, QMainWindow, QMessageBox, QProgressDialog, QStackedWidget,
 )
 
-from vastarmorai_mcp_runtime.paths import checked_path, home_lease
+from vastarmorai_mcp_runtime.paths import bind_home, checked_path, home_lease
 
 from . import __version__, installation, lifecycle_gate, state
 from .admin_settings import AdminSettings, RevisionConflict
 from .desktop_setup import LegacyDialog, Setup
 from .desktop_startup import Runtime, ServiceCommand, inspect_runtime, instance_key, open_profile, profile_directory
-from .desktop_web import AdminView
+from .desktop_web import AdminView, fill_background
 from .diagnostics import Check, Report, inspect_config
 
 
@@ -94,8 +94,15 @@ class Window(QMainWindow):
         self.resize(1120, 820)
         self.path = path
         self.default = path == state.canonical_config()
+        # Keep the native menu's background independent of the client area.
+        bar = self.menuBar()
+        palette = bar.palette()
+        palette.setBrush(QPalette.ColorRole.Window, palette.window())
+        bar.setPalette(palette)
+        fill_background(self)
         self.setup = Setup(path)
         self.stack = QStackedWidget()
+        fill_background(self.stack)
         self.stack.addWidget(self.setup)
         self.setCentralWidget(self.stack)
         self.job: Worker | None = None
@@ -112,7 +119,7 @@ class Window(QMainWindow):
         self.gate.timeout.connect(self.check_maintenance)
         self.gate.start(1000)
 
-        menu = self.menuBar().addMenu("服务")
+        menu = bar.addMenu("服务")
         self.migrate_action = menu.addAction("导入旧版数据…", self.import_data)
         self.profiles_action = menu.addAction("打开已导入配置…", self.choose_profile)
         self.log_action = menu.addAction("打开日志目录", self.open_logs)
@@ -468,24 +475,25 @@ def run(argv: list[str] | None = None) -> int:
     assets = Path(getattr(sys, "_MEIPASS", state.application_root())) / "assets"
     app.setWindowIcon(QIcon(str(assets / "vastarmorai.ico")))
     try:
-        selected = (Path(arguments.RuntimeConfig) if arguments.RuntimeConfig is not None
-                    else state.default_config_path())
-        path = state.require_managed_config(selected)
-        with lifecycle_gate.runtime_lease(), home_lease():
-            owner = SingleInstance(path)
-            if not owner.acquire():
-                return 0
-            try:
-                with lifecycle_gate.register_window(path):
-                    window = Window(path)
-                    owner.server.newConnection.connect(lambda: owner.notify(window))
-                    window.show()
-                    QTimer.singleShot(0, lambda: window.begin(resume=arguments.resume))
-                    result = app.exec()
-                    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-                    return result
-            finally:
-                owner.close()
+        with bind_home(internal=arguments.RuntimeConfig is not None):
+            selected = (Path(arguments.RuntimeConfig) if arguments.RuntimeConfig is not None
+                        else state.default_config_path())
+            path = state.require_managed_config(selected)
+            with lifecycle_gate.runtime_lease(), home_lease():
+                owner = SingleInstance(path)
+                if not owner.acquire():
+                    return 0
+                try:
+                    with lifecycle_gate.register_window(path):
+                        window = Window(path)
+                        owner.server.newConnection.connect(lambda: owner.notify(window))
+                        window.show()
+                        QTimer.singleShot(0, lambda: window.begin(resume=arguments.resume))
+                        result = app.exec()
+                        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                        return result
+                finally:
+                    owner.close()
     except (OSError, RuntimeError, ValueError) as exc:
         QMessageBox.critical(None, "vastarmorai", str(exc))
         return 1
