@@ -281,7 +281,9 @@ async def test_probe_verifies_tcp_owner_before_request_bytes(tmp_path):
     (json.dumps({**OK, "materialErrors": 1}).encode(), "degraded"),
     (b'invalid', "unavailable"), (b'[]', "unavailable"), (b'{"status":[]}', "unavailable"),
     (b'{"status":"ok"}', "unavailable"),
-    (b" " * gateway_health.MAX_REPLY_BYTES + json.dumps(OK).encode(), "unavailable"),
+    # Keep PYTEST_CURRENT_TEST within the Windows environment variable limit.
+    pytest.param(b" " * gateway_health.MAX_REPLY_BYTES + json.dumps(OK).encode(), "unavailable",
+                 id="oversized-health-response"),
 ])
 async def test_static_gateway_includes_custom_materials_and_retains_top_level_status(payload, expected):
     raw = _root_config()
