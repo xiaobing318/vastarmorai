@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import stat
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,28 @@ def test_runtime_read_rechecks_only_retired_inodes(tmp_path, monkeypatch, sequen
         with pytest.raises(ValueError, match="硬链接"):
             state.read_state(tmp_path)
     assert not list(links)
+
+
+def test_runtime_read_rejects_retired_reparse_point_without_retry(tmp_path, monkeypatch):
+    target = tmp_path / "runtime.json"
+    target.write_text('{"status":"running"}', encoding="utf-8")
+    original = Path.lstat
+    lookups = 0
+
+    def lookup(item):
+        nonlocal lookups
+        info = original(item)
+        if item == target:
+            lookups += 1
+            if lookups == 1:
+                return SimpleNamespace(st_mode=info.st_mode, st_nlink=0,
+                                       st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", lookup)
+    with pytest.raises(ValueError, match="链接或联接"):
+        state.read_state(tmp_path)
+    assert lookups == 1
 
 
 @pytest.fixture

@@ -36,21 +36,20 @@ def checked_path(path: Path) -> Path:
         raise ValueError(f"无效的应用路径：{path}")
     for item in (*reversed(path.parents), path):
         try:
-            info = item.lstat()
             # Consecutive atomic replacements can retire more than one inode
             # during startup. Retry only unlinked regular files. A hard link,
             # redirect or special file must still fail on the first sighting.
-            for delay in (0, 0.001, 0.005):
-                if item != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 0:
-                    break
+            for delay in (0, 0, 0.001, 0.005):
                 if delay:
                     time.sleep(delay)
                 info = item.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise ValueError(f"应用路径不能包含链接或联接：{item}")
+                if item != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 0:
+                    break
         except FileNotFoundError:
             break
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            raise ValueError(f"应用路径不能包含链接或联接：{item}")
         if item == path and not stat.S_ISDIR(info.st_mode) and (
                 not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             raise ValueError(f"应用文件不能使用特殊文件或硬链接：{item}")
