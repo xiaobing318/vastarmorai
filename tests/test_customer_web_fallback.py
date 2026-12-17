@@ -8,7 +8,6 @@ import httpx
 import pytest
 
 from vastarmorai_mcp_materials.config import AppConfig, MaterialSettings
-from vastarmorai_mcp_materials.safety import STOP_NOTICE
 from vastarmorai_mcp_materials.server import create_mcp
 from vastarmorai_mcp_runtime.runtime import ServerSettings
 from vastarmorai_mcp_websearch import engines, pages
@@ -39,22 +38,14 @@ def materials():
     return create_mcp(config)[0]
 
 
-async def test_without_web_tools_missing_evidence_and_danger_stay_distinct(materials):
+async def test_without_web_tools_missing_evidence_identifies_official_fallback(materials):
     for tool in await materials.list_tools():
         fallback(tool.description)
-        assert STOP_NOTICE in tool.description
-        assert "safetyStop=true" in tool.description and "不联网" in tool.description
     missing = await materials.call_tool("get_products_info", {"query": "RX 9999 XT 规格"})
     output = json.loads(missing.content[0].text)
     assert output == missing.structuredContent and output["status"] == "no_results"
     fallback(output["nextStep"])
     assert "人工" in output["nextStep"]
-    hazard = await materials.call_tool("get_products_info", {"query": "RX 9999 XT 正在冒烟，还能试吗"})
-    result = hazard.structuredContent
-    assert result["safetyStop"] and not result["results"] and "停止试机" in result["safeAnswer"]
-    assert result["safeAnswer"] in hazard.content[0].text
-    for text in (hazard.content[0].text, json.dumps(result)):
-        assert "web_search" not in text and "web_open" not in text
 
 
 @pytest.mark.parametrize("readable", [True, False])
@@ -101,9 +92,7 @@ async def test_open_official_source_for_missing_comparison_target(materials, mon
         await rpc(None, "notifications/initialized")
         descriptions = {t["name"]: t["description"] for t in (await rpc(2, "tools/list"))["tools"]}
         fallback(descriptions["web_search"])
-        assert all(STOP_NOTICE in desc and "safetyStop=true" in desc and "safeAnswer" in desc
-                   for desc in descriptions.values())
-        assert "资料服务不可用" in descriptions["web_search"] and "本轮禁止全部联网，不回答并列问题" in descriptions["web_open"]
+        assert "资料服务不可用" in descriptions["web_search"] and "正文" in descriptions["web_open"]
         search = await rpc(3, "tools/call", name="web_search",
                            arguments={"query": missing["query"], "domains": ["vastarmor.com.cn"]})
         row, = json.loads(search["content"][0]["text"])["results"]

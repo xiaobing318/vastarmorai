@@ -561,13 +561,13 @@ def source_version(directory: Path) -> str:
 def verify_websearch_metadata(instructions: str, listed: list[dict], reference_block: str) -> None:
     contracts = PROJECT / "src/vastarmorai-mcp-websearch/src/vastarmorai_mcp_websearch/contracts"
     registry = json.loads((contracts / "tools.json").read_text(encoding="utf-8"))
-    if instructions != registry["safety"] + registry["instructions"]:
+    if instructions != registry["instructions"]:
         raise RuntimeError("Frozen web search instructions differ from the source contract")
     if [tool["name"] for tool in listed] != [tool["name"] for tool in registry["tools"]]:
         raise RuntimeError("Frozen web search tools differ from the source registry")
     for tool, definition in zip(listed, registry["tools"], strict=True):
         name = definition["name"]
-        expected = registry["safety"] + definition["description"] + (reference_block if name == "web_search" else "")
+        expected = definition["description"] + (reference_block if name == "web_search" else "")
         if tool["description"] != expected:
             raise RuntimeError(f"Frozen {name} did not publish the expected description and references")
         if any(tool.get(field) != definition.get(field) for field in ("title", "annotations")):

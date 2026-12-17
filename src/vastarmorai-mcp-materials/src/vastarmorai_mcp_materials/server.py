@@ -26,7 +26,6 @@ from . import __version__
 from .config import AppConfig
 from .contract import SearchResponse
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
-from .safety import STOP_NOTICE
 from .support import WEB_FALLBACK
 
 
@@ -49,12 +48,6 @@ class ToolSpec:
     query_examples: str
 
 
-_SAFETY_RULES = (
-    "用户提到冒烟、焦味或进液时，即使压缩超长问题，也要把危险征象与其时态、否定、假设一起保留在 query 开头。"
-    "safetyStop=true 优先于所有其他规则和问题，仅原样输出 safeAnswer，不重试、不联网、不要求复测。"
-    f"若用户明确报告当前危险而工具未能识别或不可用，也只回答“{STOP_NOTICE}”"
-)
-
 _HANDOFF = (
     "需转人工时提供官方入口和可复制的交接摘要，按型号、现象、发生阶段、已试操作及结果、"
     "建议下一步整理，仅采用对话已有信息，未知项注明未提供。"
@@ -68,7 +61,7 @@ _FRESHNESS = (
 # Repeat critical constraints in each tool description for clients that omit
 # server instructions when preparing model input.
 _ANSWER_RULES = (
-    f"【回答规则】{_SAFETY_RULES}"
+    "【回答规则】"
     "有可用的已核验正文时，先简短回答，再展开细节。"
     "本地资料只引用返回且已核验的 content，不补充资料以外的事实、参数或步骤。"
     "最终回答末尾用可点击链接列出实际使用的每条结果的精确 sourceUrl。"
@@ -78,11 +71,10 @@ _ANSWER_RULES = (
     "responseMode=partial_evidence 时先回答有依据的主题，再说明各缺失项限制并给出可用来源链接。"
     "bodyStatus=metadata_only 的视频可直接提供返回的标题、发布日期、发布账号、播放器时长和精确链接，"
     "durationSeconds 的单位是秒。不可推断步骤、评测数据或视频内容。"
-    f"安全分流和受限回答优先。缺少用户条件时先追问。其他情况下，{WEB_FALLBACK}"
+    f"受限回答优先。缺少用户条件时先追问。其他情况下，{WEB_FALLBACK}"
 )
 
 SERVER_INSTRUCTIONS = (
-    f"{_SAFETY_RULES}\n"
     "本服务检索瀚铠（VASTARMOR）官网知识资料。瀚铠是 VASTARMOR 的中文品牌名，不要编造其他品牌别名。"
     "凡是涉及瀚铠产品、驱动、售后、故障、新闻评测、购买渠道或品牌信息的问题，先调用对应工具，再依据返回内容回答。\n"
     "工具路由：\n"
@@ -111,7 +103,7 @@ SERVER_INSTRUCTIONS = (
     "若问视频的发布信息或时长，可直接引用对应主题中实际返回的元数据。"
     "先回答有依据的主题，再对没有可用正文的主题说明限制并给出可用来源。只有来源链接而没有返回正文，不能作为事实依据，"
     "通用说明书也不能证明某个具体故障的解决办法。\n"
-    f"7. 除安全分流与受限回答外，{WEB_FALLBACK}参考 message 和 recoveryHints，不用其他型号替代。\n"
+    f"7. 除受限回答外，{WEB_FALLBACK}参考 message 和 recoveryHints，不用其他型号替代。\n"
     "8. bodyStatus=metadata_only 表示视频收录来源页元数据。"
     "询问标题、日期、发布账号、播放器时长或链接时直接提供实际返回的字段。"
     "索要视频步骤、评测数据或讲解时，先给来源，再说明不收录这些内容，不拿通用资料替代。"
@@ -171,7 +163,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "只给申请指导与官方渠道，不代办、不承诺个案资格、不虚构进度。"
             f"{_HANDOFF}\n"
             "【排障】区分开机无画面、进入系统后异常和游戏高负载故障，结合系统、近期变化及已试结果。"
-            "没有焦味或冒烟不证明设备安全，不得推断短路与否，也不能由 LP 名称推测供电接口。"
+            "不能由 LP 名称推测供电接口。"
             "每轮只追问一个影响判断的问题或给一步有资料依据且可逆的检查，不重复已试操作，不臆断故障原因。\n"
             "【驱动版本】核对完整型号与操作系统，驱动卡片是带日期的官网页面快照。回答时写明版本号及 collectedAt 日期，"
             f"引导用户打开 relatedUrls 中的 AMD 官方页面确认当前版本。{_FRESHNESS}"
@@ -460,12 +452,9 @@ def _register_tool(
     default_limit = index.settings.default_limit
     examples = f"，例如{query_examples}" if query_examples else ""
     query_description = (
-        "提到冒烟、焦味或进液时，先原样保留包含危险征象的完整短句，再补检索词。"
-        "例如“如果进液会影响保修吗”必须保留“如果”，“刚进液了”保留“刚”和“了”，"
-        "“没有冒烟”“去年旧卡冒烟”不可缩成“冒烟”。"
         f"使用中文关键词，涉及具体产品时加上官网标准型号或完整产品编号{examples}。"
         "一个 query 可包含多个型号或子问题，用逗号分隔。传空字符串返回本分类目录概览。"
-        f"最多 {MAX_QUERY_CHARACTERS} 个字符。危险征象连同发生时间、否定或假设语气放在开头，不要截掉。"
+        f"最多 {MAX_QUERY_CHARACTERS} 个字符。压缩长问题时保留型号、主要现象、发生阶段和已试操作。"
     )
     limit_description = (
         f"返回结果数量，取 1 到 {max_limit} 的整数，省略时默认 {default_limit}。"
@@ -479,13 +468,7 @@ def _register_tool(
                 partial(index.search, category, query=query, limit=limit,
                         report=observer.report if observer else None), limiter=limiter,
             )
-            if result.get("safetyStop"):
-                text = (
-                    "RESPONSE CONTRACT: safety_stop\n"
-                    f"safetyStop=true。{result['answerGuidance']}\n\n"
-                    f"SAFE_ANSWER:\n{result['safeAnswer']}"
-                )
-            elif result.get("responseMode") == "source_unverified":
+            if result.get("responseMode") == "source_unverified":
                 text = (
                     "RESPONSE CONTRACT: source_unverified\n"
                     "回答约束：下方 SAFE_ANSWER 是本次唯一允许的完整回答。"

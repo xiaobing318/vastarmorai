@@ -15,7 +15,6 @@ from threading import RLock
 from typing import Any
 
 from .config import MaterialSettings, material_io_path
-from .safety import safety_response
 from .support import (
     DOCK, FAULT_TERMS, ROLLBACK_OUTCOME, WARRANTY_TERMS, WEB_FALLBACK,
     apply_customer_guidance, driver_system_labels, driver_systems, needs_driver_symptom, support_intents,
@@ -470,9 +469,6 @@ class MaterialIndex:
         if not 1 <= requested_limit <= self.settings.max_limit:
             raise ValueError(f"limit must be between 1 and {self.settings.max_limit}")
 
-        stop = safety_response(category, query)
-        if stop is not None:
-            return stop
         snapshot = self._current_snapshot()
         if report is not None:
             report((len(snapshot.documents), snapshot.diagnostics))

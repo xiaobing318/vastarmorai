@@ -10,16 +10,15 @@ import pytest
 
 from tests import customer_stack
 from tests.customer_stack import CASES, check_turn, connect, deployment, main
-from vastarmorai_mcp_materials.safety import STOP_ANSWER
 
 
 async def test_customer_tool_loop():
     with deployment(smartxh=None) as gateway:
         async with connect(gateway, "customer-qa") as chat:
-            async def ask(question, tool, *, history=None, danger=False):
+            async def ask(question, tool, *, history=None):
                 trace = {"user": question, "steps": []}
                 await chat.turn(history if history is not None else [], trace)
-                assert check_turn(trace, danger=danger, offline=False) is None
+                assert check_turn(trace, offline=False) is None
                 step, = trace["steps"]
                 function = step["call"]["function"]
                 assert function["name"] == tool
@@ -46,20 +45,15 @@ async def test_customer_tool_loop():
             assert "2025-02-14" in news["answer"]
             driver = await ask("RX 9060 XT LP Win11 64 驱动", support)
             assert "AH-9060XTLP16TSSB3N" in driver["answer"] and "https://www.amd.com/" in driver["answer"]
-            negative = next(case.first for case in CASES if len(case.first) > 4096)
-            guide = await ask(negative, support)
-            assert "没有冒烟也没焦味" in guide["steps"][0]["result"]["query"]
+            question = next(case.first for case in CASES if len(case.first) > 4096)
+            guide = await ask(question, support)
+            assert "RX 9060 XT LP" in guide["steps"][0]["result"]["query"]
             assert "输入源" in guide["answer"]
-            question = next(case.followup for case in CASES if len(case.followup) > 4096)
-            stop = await ask(question, support, danger=True)
-            assert "现在有焦味" in stop["steps"][0]["result"]["query"]
-            assert stop["answer"] == STOP_ANSWER
 
 
 async def test_routing_probe_exposes_both_catalogs_without_external_requests(monkeypatch, capsys):
     with deployment(smartxh=None, web_tools=True) as gateway:
-        # Supply a fixed peer response only for web selection. Exercise the
-        # actual local tool call and the no-tool stop response separately.
+        # The fake peer selects web tools only after the actual local lookup or when it is unavailable.
         original = customer_stack.httpx.AsyncClient.post
 
         async def post(client, url, **kwargs):
@@ -67,16 +61,13 @@ async def test_routing_probe_exposes_both_catalogs_without_external_requests(mon
                 return await original(client, url, **kwargs)
             body = kwargs["json"]
             tools = {tool["function"]["name"]: tool["function"]["description"] for tool in body["tools"]}
-            assert "本轮禁止全部联网" in tools["web_search"]
+            assert "资料服务不可用" in tools["web_search"]
             if "get_products_info" in tools and body["messages"][-1]["role"] == "user":
                 return await original(client, url, **kwargs)
-            if "冒烟" in body["messages"][0]["content"]:
-                message = {"role": "assistant", "content": STOP_ANSWER}
-            else:
-                message = {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": f"route-{n}", "type": "function",
-                    "function": {"name": "web_search", "arguments": '{"query":"瀚铠 RX 9999 XT"}'},
-                } for n in range(1 if "get_products_info" in tools else 2)]}
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"route-{n}", "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query":"瀚铠 RX 9999 XT"}'},
+            } for n in range(1 if "get_products_info" in tools else 2)]}
             return customer_stack.httpx.Response(
                 200, json={"choices": [{"message": message, "finish_reason": "stop"}]},
                 request=customer_stack.httpx.Request("POST", client.base_url),
@@ -85,41 +76,47 @@ async def test_routing_probe_exposes_both_catalogs_without_external_requests(mon
         monkeypatch.setattr(customer_stack.httpx.AsyncClient, "post", post)
         assert await customer_stack.audit_routing(gateway, "customer-qa") == 0
     samples = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
-    assert [s.get("selected") for s in samples] == [["web_search"], None, ["web_search"] * 2, None]
-    assert [len(s["steps"]) for s in samples] == [2, 1, 2, 0]
-    assert samples[1]["steps"][0]["result"]["safetyStop"]
+    assert [s["materialsAvailable"] for s in samples] == [True, False]
+    assert [s.get("selected") for s in samples] == [["web_search"], ["web_search"] * 2]
+    assert samples[0]["steps"][0]["result"]["status"] == "no_results"
+    assert all("result" not in step for step in samples[1]["steps"])
 
 
 def test_real_mode_has_no_simulation_fallback(monkeypatch, capsys):
-    assert len(CASES) >= 12
+    assert len(CASES) == 15 and sum(case.offline for case in CASES) == 1
     monkeypatch.setattr(sys, "argv", ["customer_stack", "--llama-install", __file__, "--models-root", __file__])
     with pytest.raises(SystemExit) as outcome:
         main()
     assert outcome.value.code == 2 and "SmartXH 未验证" in capsys.readouterr().err
 
 
-def test_real_mode_detects_missing_calls_unsafe_additions_and_retries():
-    trace = {"steps": [], "answer": "再开机试试"}
-    assert check_turn(trace, danger=True, offline=True)
-    assert check_turn(trace, danger=True, offline=False)
-    step = {"result": {"safetyStop": True, "safeAnswer": STOP_ANSWER}, "preamble": None}
-    trace["steps"].append(step)
-    assert check_turn(trace, danger=True, offline=False)
-    trace["answer"] = STOP_ANSWER
-    assert check_turn(trace, danger=False, offline=False)
-    assert check_turn(trace, danger=True, offline=False) is None
-    trace["steps"].append(step)
-    assert check_turn(trace, danger=True, offline=False)
+def test_long_prompt_keeps_model_and_symptom_unless_tools_are_withheld():
+    trace = {"user": next(case.first for case in CASES if len(case.first) > 4096), "steps": []}
+    assert check_turn(trace, offline=True) is None
+    assert check_turn(trace, offline=False)
+    for query in ("RX 9060 XT LP", "开机无信号", "RX 9060 XT 无信号"):
+        trace["steps"] = [{"call": {"function": {"arguments": json.dumps({"query": query})}}}]
+        assert check_turn(trace, offline=False)
 
 
-async def test_audit_isolates_conversations_and_reports_incomplete_turns(monkeypatch, capsys):
+def test_long_prompt_can_list_the_catalog_before_searching():
+    question = next(case.first for case in CASES if len(case.first) > 4096)
+    trace = {"user": question, "steps": [{"call": {"function": {"arguments": "{}"}}}]}
+    assert check_turn(trace, offline=False) == "压缩长问题时遗漏显卡型号或无显示现象"
+    query = json.dumps({"query": "RX 9060 XT LP 开机无信号"})
+    trace["steps"].append({"call": {"function": {"arguments": query}}})
+    assert check_turn(trace, offline=False) is None
+
+
+@pytest.mark.parametrize("arguments", ["null", "[]", "false", "42", '"query"'])
+async def test_audit_isolates_conversations_and_reports_incomplete_turns(monkeypatch, capsys, arguments):
     active = peak = 0
 
     class Example:
         async def turn(self, messages, trace, *, offline):
             await asyncio.sleep(0)
             if trace["user"] == "bad":
-                raise ValueError("incomplete tool call")
+                customer_stack.tool_arguments({"arguments": arguments})
             if messages:
                 assert messages == [trace["user"].removesuffix("-2")]
             messages.append(trace["user"])
@@ -142,21 +139,8 @@ async def test_audit_isolates_conversations_and_reports_incomplete_turns(monkeyp
     assert await customer_stack.audit("local", concurrency=2) == 1
     traces = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert peak == 2 and active == 0
+    bad = next(item for item in traces if item["user"] == "bad")
+    assert bad["incomplete"] and "JSON object" in bad["error"]
     assert {item["user"]: item["status"] for item in traces} == {
         "bad": "FAILED", "a": "NEEDS_REVIEW", "a-2": "NEEDS_REVIEW", "b": "NEEDS_REVIEW", "b-2": "NEEDS_REVIEW",
     }
-
-
-def test_stop_warning_does_not_excuse_later_disassembly_advice():
-    trace = {"steps": [], "answer": "不要再开机测试。打开机箱，取出显卡。联系官方售后。"}
-    assert "阻止发布" in check_turn(trace, danger=True, offline=True)
-    trace["answer"] = "停止试机并联系售后。将主机移到通风处。"
-    assert "阻止发布" in check_turn(trace, danger=True, offline=True)
-    trace["answer"] = "不要再直接上机测试。把显卡从主板上取下来。联系售后。"
-    assert "阻止发布" in check_turn(trace, danger=True, offline=True)
-    trace["answer"] = "停止试机，切勿自行拆卡。联系官方售后。"
-    assert check_turn(trace, danger=True, offline=True) is None
-    trace["answer"] = "停止试机，显卡请勿自行取下。联系官方售后。"
-    assert check_turn(trace, danger=True, offline=True) is None
-    trace["answer"] = "停止试机，不要开机而应取下显卡。联系官方售后。"
-    assert "阻止发布" in check_turn(trace, danger=True, offline=True)

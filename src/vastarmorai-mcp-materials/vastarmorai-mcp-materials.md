@@ -39,7 +39,7 @@
 工具 title、description、参数描述、server instructions，以及结果中的 `answerGuidance`、`message` 和 `recoveryHints` 都是中文。字段名、枚举值以及 `RESPONSE CONTRACT`、`SAFE_ANSWER` 标记保留英文。
 
 - description：开头一句说明用途，随后是【覆盖内容】【适合使用】【不要使用】【query 写法】段落。服务支持工具另有【驱动版本】段落，社交媒体、销售网络和品牌工具另有【注意】段落。末尾统一附加共享的【回答规则】。
-- server instructions：说明瀚铠是 VASTARMOR 的中文品牌名，包含按问题类型选择工具的路由表、优先安全提示、价格提示和八条常规回答规则。
+- server instructions：说明瀚铠是 VASTARMOR 的中文品牌名，包含按问题类型选择工具的路由表、价格提示和八条常规回答规则。
 - annotations：`readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`，`annotations.title` 与工具 `title` 相同。
 - `query`：字符串，默认空字符串，inputSchema 中 `maxLength` 为 4096。中文参数描述带有本工具的 query 示例。
 - `limit`：取 1 到 `maxLimit` 的整数或 null，默认 null，即使用 `defaultLimit`。上下限写在 inputSchema 中，描述里的上限和默认值也按当前配置生成。默认配置下 `limit: 0` 或 `limit: 11` 在执行检索前就被拒绝，返回 `isError=true` 的工具错误。
@@ -66,17 +66,16 @@
 | 字段 | 出现条件 | 说明 |
 | --- | --- | --- |
 | `answerGuidance` | 始终 | 中文回答指引。有可用正文时先简答，再展开细节并附来源。说明概览目录顺序、混合支持查询的已核验证据优先顺序或其他查询的首条匹配。按需提示驱动快照、`identitySourceUrls`、`sourceStatus`、正文限制、省略章节和工作负载显存 |
-| `status` | 始终 | 普通检索有资料错误时为 `partial`，无错误且有结果时为 `ok`，无错误且无结果时为 `no_results`。危险提示直接返回 `no_results`，不检查资料库 |
+| `status` | 始终 | 有资料错误时为 `partial`，无错误且有结果时为 `ok`，无错误且无结果时为 `no_results` |
 | `category` | 始终 | 工具对应的一级分类，例如 `Products` |
 | `query` | 始终 | 调用时传入的原始 query |
 | `results` | 始终 | 结果数组，可能为空 |
 | `truncated` | 始终 | 有匹配结果因 `limit` 未返回，或正文因单条或合计字符预算被截断时为 `true` |
 | `responseMode` | 只有元数据或正文证据不完整且有结果时 | `metadata_only`、`partial_evidence` 或 `source_unverified`，见 1.6 |
-| `safetyStop` | 识别到明确的当前危险征象时 | 值为 `true`，优先于其他规则，停止常规排查、重试和联网操作 |
-| `safeAnswer` | `safetyStop=true` 或 `responseMode=source_unverified` 时 | 唯一允许的完整回答，前者要求停止试机并联系官方售后，后者先列可参考的来源再说明正文限制 |
+| `safeAnswer` | `responseMode=source_unverified` 时 | 唯一允许的完整回答，先列可参考的来源再说明正文限制 |
 | `candidateSkus` | 存在需要区分的产品版本时 | 候选产品编号，不能据此断定用户持有某一版本 |
 | `clarification` | 需要确认产品编号、操作系统或故障阶段等信息时 | 可追问的一个问题。已从对话获知时不重复追问 |
-| `nextStep` | 需要进一步核对资料、指导申请或转人工等情形 | 下一步处理建议，受安全规则与证据范围约束 |
+| `nextStep` | 需要进一步核对资料、指导申请或转人工等情形 | 下一步处理建议，受证据范围约束 |
 | `evidenceScopes` | 多目标对比、多主题查询或证据受限时 | 按型号或主题列出的证据状态，字段见下文 |
 | `message` | 普通检索结果为空时 | 中文说明。query 指定了型号或产品编号时提示资料中没有匹配内容、不要用其他型号替代，否则提示本分类没有找到匹配资料 |
 | `recoveryHints` | 普通检索无结果且允许重试时 | 按顺序列出建议。缺少用户条件时先追问。资料未覆盖时先联网核对官方来源，其他提示可帮助校正关键词、型号写法和工具分类 |
@@ -119,12 +118,11 @@
 
 ### 1.5 RESPONSE CONTRACT 文本格式
 
-工具结果的 `content` 只有一段文本，优先检查 `safetyStop`，其余格式由 `responseMode` 决定：
+工具结果的 `content` 只有一段文本，格式由 `responseMode` 决定：
 
 | 情况 | 文本内容 |
 | --- | --- |
-| `safetyStop=true` | 第一行 `RESPONSE CONTRACT: safety_stop`，附安全约束和 `SAFE_ANSWER:` 后的 `safeAnswer` 原文，不附 JSON |
-| 没有 `responseMode` 且未触发安全提示 | 只有结果对象的 JSON |
+| 没有 `responseMode` | 只有结果对象的 JSON |
 | `partial_evidence` | 第一行 `RESPONSE CONTRACT: partial_evidence`，第二行要求先简答有依据的主题，再给细节、来源和未覆盖主题的限制，空一行后是完整 JSON |
 | `metadata_only` | 第一行 `RESPONSE CONTRACT: metadata_only`，第二行限定回答只能使用视频元数据，空一行后是完整 JSON |
 | `source_unverified` | 第一行 `RESPONSE CONTRACT: source_unverified`，第二行是中文回答约束，空一行后是 `SAFE_ANSWER:` 和 `safeAnswer` 原文，不附 JSON |
@@ -144,10 +142,6 @@ SAFE_ANSWER:
 所有情况下 `structuredContent` 都包含本次输出字段。自 0.2.0 起，两种通道都隐藏未核验的正文及摘要，包括与已核验资料混合的结果。来源链接和核验状态仍可用。
 
 ### 1.6 核验规则与回答约束
-
-五个工具均在完成输入校验后、访问资料目录前识别危险征象。明确报告当前冒烟、焦味或进液等危险时，返回 `safetyStop=true`、`status=no_results` 和空结果，不给出重试建议。此时只原样输出 `safeAnswer`，提醒用户停止试机并联系[瀚铠售后](https://www.vastarmor.com.cn/policy/)。不能在后面拼接联网结果、复测要求或其他咨询答案。
-
-这项判断基于工具实际收到的中文查询。压缩长问题时，应将危险描述连同时间、否定和假设语气一并保留在开头。例如“如果进液会影响保修吗”属于政策咨询，“刚进液了”需要停止试机。网关不检查原始聊天内容来替换答复。模型未调用工具、遗漏关键信息、工具离线或自然语言表述超出规则覆盖范围时，无法保证识别。超过输入上限的请求仍按校验错误处理。
 
 有可用的已核验正文时，先简短回答问题，再展开细节，并附上实际使用的精确来源链接。例如，用户报告屏幕出现色块或游戏画面有彩条时，可检索花屏专文，先给可尝试的排查步骤，再说明适用条件。驱动版本属于带日期的页面记录，需另外引导用户到资料中的官方 AMD 链接核对当前版本。
 
@@ -172,13 +166,11 @@ SAFE_ANSWER:
 
 核验限制针对问题实际需要的证据。无关的未核验候选不会否决独立已核验的手册或政策，但不能借通用手册推断尚未核验的故障专文内容。
 
-普通咨询缺少关键用户条件时先追问。资料未收录、型号缺失、资料服务不可用或需要最新信息时，模型先用 `web_search` 检索并用 `web_open` 核对官方原文。已知准确网址时可直接打开。多项比较只补缺失项，分开注明本地与联网证据。仍无可靠来源时说明限制，提供官方人工渠道。不要用相似型号替代。安全分流与受限回答始终优先。
+缺少关键用户条件时先追问。资料未收录、型号缺失、资料服务不可用或需要最新信息时，模型先用 `web_search` 检索并用 `web_open` 核对官方原文。已知准确网址时可直接打开。多项比较只补缺失项，分开注明本地与联网证据。仍无可靠来源时说明限制，提供官方人工渠道。不要用相似型号替代。受限回答始终优先。
 
 ```mermaid
 flowchart TD
-    A[用户咨询] --> B{明确报告当前危险}
-    B -->|是| C[停止试机并联系售后]
-    B -->|否| D{缺少影响判断的条件}
+    A[用户咨询] --> D{缺少影响判断的条件}
     D -->|是| E[只追问一个关键问题]
     D -->|否| F[按型号和主题核对资料]
     F --> G{是否有受限回答}

@@ -34,7 +34,8 @@ async def _connect(client):
     }, HEADERS)
     server_info = response.json()["result"]["serverInfo"]
     instructions = response.json()["result"]["instructions"]
-    assert "资料服务不可用" in instructions and "本轮禁止全部联网，不回答并列问题" in instructions
+    assert "资料服务不可用" in instructions
+    assert instructions.index("先用 web_search") < instructions.index("再用 web_open 核对原文")
     assert server_info["name"] == "vastarmorai-mcp-websearch"
     icon, = server_info["icons"]
     assert icon["mimeType"] == "image/svg+xml"
@@ -77,8 +78,7 @@ async def test_two_real_mcp_sessions_share_contract_but_isolate_pages(monkeypatc
         assert [tool["name"] for tool in tools] == list(TOOL_NAMES)
         descriptions = {tool["name"]: tool["description"] for tool in tools}
         assert "资料服务不可用" in descriptions["web_search"]
-        for name in TOOL_NAMES:
-            assert "本轮禁止全部联网，不回答并列问题" in descriptions[name]
+        assert "再用 web_open 核对原文" in descriptions["web_search"]
         assert all("outputSchema" not in tool and tool["inputSchema"]["type"] == "object" for tool in tools)
         open_input = Draft7Validator(next(tool["inputSchema"] for tool in tools if tool["name"] == "web_open"))
         assert open_input.is_valid({"url": "https://example.org/", "max_lines": 1})

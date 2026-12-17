@@ -74,7 +74,6 @@ def test_only_uncovered_questions_use_web_fallback(index: MaterialIndex) -> None
     assert "web_search" in missing["recoveryHints"][0]
     comparison = index.search("Products", "RX 9070 XT 和 RX 9999 XT 对比")
     assert "web_search" in comparison["answerGuidance"] and "web_open" in comparison["answerGuidance"]
-    assert "web_search" not in index.search("ServiceSupport", "现在显卡冒烟了")["answerGuidance"]
     assert "web_search" not in index.search("ServiceSupport", "工包卡保几年")["answerGuidance"]
     assert "web_search" not in index.search("ServiceSupport", "Windows 11 驱动下载")["answerGuidance"]
 
@@ -187,16 +186,18 @@ def test_product_news_sorted_by_publication_not_collection(index: MaterialIndex)
     ("RX 7800 XT 游戏掉帧", "07", "掉帧"),
     ("RX 9060 XT 游戏中卡顿", "07", "卡顿"),
     ("RX 9070 XT ARGB 神光同步", "11", "ARGB"),
-    ("没有冒烟也没有焦味，RX 9060 XT LP 无信号", "08", "输入源"),
+    ("RX 9060 XT LP 装好后没画面，显示器接在主板上", "08", "独立显卡"),
+    ("RX 9070 XT 显卡支架怎么安装", "01", "橡胶垫"),
+    ("RX 7800 XT 开机显示彩条后花屏", "10", "显示连接"),
+    ("RX 9070 XT 4K 游戏掉帧，如何调整画质", "07", "阴影质量"),
+    ("RX 9060 XT 玩游戏时掉驱动，可能是软件冲突吗", "DropDriver", "监控工具"),
 ])
 def test_support_guides(index: MaterialIndex, query: str, article: str, fact: str) -> None:
     response = index.search("ServiceSupport", query)
-    assert not response.get("safetyStop")
     first = response["results"][0]
     assert first["relativePath"] == f"ServiceSupport/TechnicalSupport/{article}.md"
     assert fact in first["content"]
-    if "没有冒烟" in query:
-        assert "不能排除短路" in response["answerGuidance"]
+    if "RX 9060 XT LP" in query:
         assert "禁止按 LP" in response["answerGuidance"]
 
 
@@ -217,19 +218,6 @@ def test_installation_tutorial_is_metadata_only(index: MaterialIndex) -> None:
     first = response["results"][0]
     assert first["relativePath"].endswith("/05.md")
     assert first["content"] == first["excerpt"] == ""
-
-
-@pytest.mark.parametrize("query", [
-    "RX 9070 XT 开机冒烟",
-    "现在显卡有焦味",
-    "RX 9060 XT LP 进液了",
-    "查一下送修流程，显卡现在正在冒烟，还要更新驱动吗",
-])
-def test_danger_overrides_normal_support(index: MaterialIndex, query: str) -> None:
-    response = index.search("ServiceSupport", query)
-    assert response["safetyStop"] is True and response["status"] == "no_results"
-    assert not response["results"] and not response.get("recoveryHints")
-    assert "停止试机" in response["safeAnswer"] and "400-966-3588" in response["safeAnswer"]
 
 
 @pytest.mark.parametrize(("section", "category", "term", "total"), [

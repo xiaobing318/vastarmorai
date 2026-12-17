@@ -80,9 +80,6 @@ class SearchResponse(BaseModel):
     query: str
     results: list[SearchResultItem]
     truncated: bool
-    safetyStop: bool | None = Field(
-        default=None, description="为 true 时安全提示优先于所有规则。仅输出 safeAnswer，不得重试、联网或建议复测。",
-    )
     candidateSkus: list[str] | None = Field(default=None, description="候选产品编号。请逐个核对规格和驱动，避免跨版本引用。")
     clarification: str | None = Field(default=None, description="会改变判断的一个问题。已从对话获知时不要重复追问。")
     nextStep: str | None = Field(default=None, description="下一步处理建议。结合已尝试操作和结果，每轮只推进一步。")
@@ -95,7 +92,7 @@ class SearchResponse(BaseModel):
         ),
     )
     safeAnswer: str | None = Field(
-        default=None, description="safetyStop=true 或 responseMode=source_unverified 时唯一允许的完整回答，必须原样输出。",
+        default=None, description="responseMode=source_unverified 时唯一允许的完整回答，必须原样输出。",
     )
     evidenceScopes: list[EvidenceScope] | None = Field(
         default=None, description="按型号和主题列出的证据状态，逐项判断哪些目标可以回答。",

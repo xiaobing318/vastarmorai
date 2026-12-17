@@ -163,7 +163,6 @@ def apply_customer_guidance(
     if any(intent in FAULT_TERMS for intent in intents):
         response["answerGuidance"] = (
             "【排障本轮限制】先核对整段会话中用户已说明的现象、发生阶段、最近变化、已试操作及结果。"
-            "没有冒烟或焦味不能排除短路、烧损或其他风险，不得据此断定安全或给出故障结论。"
             "通用文章不能证明具体供电条件。禁止按 LP 或芯片名推断是否需要外接供电，"
             "只有 get_products_info 已返回该具体型号的参数才可提及供电规格。"
             "本次排障回复只能追问一个尚未说明且影响判断的关键问题，或仅给一个有依据、可逆且未试过的步骤并附来源。"

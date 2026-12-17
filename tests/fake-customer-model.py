@@ -11,6 +11,8 @@ def response(payload: dict) -> dict:
     last = messages[-1]
     if last["role"] == "user":
         query = last["content"]
+        if len(query) > 4096:
+            query = query.splitlines()[-1]
         if query == "这张卡要多大电源？":
             query = messages[-2]["content"].splitlines()[0] + " 电源"
         tool = "get_service_support_info"
@@ -23,13 +25,13 @@ def response(payload: dict) -> dict:
             raise ValueError("Incomplete forwarded tool description")
         return {"role": "assistant", "content": None, "tool_calls": [{
             "type": "function", "id": f"turn-{len(messages)}",
-            "function": {"name": tool, "arguments": json.dumps({"query": query[-120:], "limit": 2})},
+            "function": {"name": tool, "arguments": json.dumps({"query": query, "limit": 2})},
         }]}
 
     if last["role"] != "tool" or last["tool_call_id"] != messages[-2]["tool_calls"][0]["id"]:
         raise ValueError("Tool response did not match the model call")
     text = last["content"]
-    if "SAFE_ANSWER:\n" in text:
+    if text.startswith("RESPONSE CONTRACT: source_unverified"):
         answer = text.split("SAFE_ANSWER:\n", 1)[1]
     elif text.startswith("RESPONSE CONTRACT: partial_evidence"):
         scopes = json.loads(text.split("\n\n", 1)[1])["evidenceScopes"]
