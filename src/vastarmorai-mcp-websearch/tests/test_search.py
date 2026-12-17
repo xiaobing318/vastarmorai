@@ -12,6 +12,23 @@ def _fixture(name: str) -> bytes:
     return (Path(__file__).parent / "fixtures" / (name + ".html")).read_bytes()
 
 
+def test_version_index_agrees_with_pairwise_release_and_series_rules():
+    versions = [base + stage for base in ("3.1", "3.10", "3.10.0", "3.10.0.1", "3.10.2", "3.11", "4.0")
+                for stage in ("", "-a1", "-b2", "-rc1", "-rc2")]
+    for actual in versions:
+        base, _, stage = actual.partition("-")
+        targets = search._version_targets(actual)
+        for wanted in versions:
+            if "-" in wanted:
+                hit = actual == wanted
+            elif stage and wanted.count(".") >= 2:
+                hit = False
+            else:
+                hit = base == wanted or base.startswith(wanted + ".")
+            assert (wanted in targets) == hit, (wanted, actual)
+            assert (actual in search._version_prefixes(wanted)) == wanted.startswith(actual + ".")
+
+
 def _upstream(monkeypatch, replies):
     seen = []
     answers = iter(replies)

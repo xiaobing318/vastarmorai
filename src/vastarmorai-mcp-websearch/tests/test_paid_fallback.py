@@ -80,7 +80,23 @@ async def test_local_policy_and_invalid_arguments_are_never_forwarded(sources, s
     assert not sources.free and len(sources.paid) == 1
 
 
-@pytest.mark.parametrize("provider,query", [("deepseek", "x" * 129), ("brave", "q " * 76)])
+@pytest.mark.parametrize("provider", ["exa", "tavily"])
+@pytest.mark.parametrize("status", [400, 413, 414, 422])
+async def test_upstream_query_rejection_does_not_disclose_long_query(sources, provider, status):
+    sources.status = status
+    with pytest.raises(WebError) as error:
+        await search.SearchEngine().search({"query": "x" * 2049}, provider, _KEY)
+    assert error.value.code == "invalid_argument" and not error.value.retryable
+    assert "sensitive" not in error.value.message and "xxx" not in error.value.message
+    assert sources.paid == [paid.ENDPOINTS[provider]] and not sources.free
+
+
+@pytest.mark.parametrize("provider,query", [
+    pytest.param("deepseek", "x" * 10_001, id="deepseek"),
+    pytest.param("brave", "q " * 76, id="brave-words"),
+    pytest.param("brave", "汉" * 601, id="brave-chars"),
+    pytest.param("perplexity", "🔍" * 2048 + "a", id="perplexity-bytes"),
+])
 async def test_query_limits_also_checked_before_missing_key_and_cooldown(sources, provider, query):
     engine = search.SearchEngine()
     for key in [None, _KEY]:
@@ -90,6 +106,21 @@ async def test_query_limits_also_checked_before_missing_key_and_cooldown(sources
             await engine.search({"query": query}, provider, key)
         assert error.value.code == "invalid_argument"
     assert len(sources.free) == len(sources.paid) == 1
+
+
+@pytest.mark.parametrize("provider,query", [
+    pytest.param("brave", "q " * 75, id="brave-words"),
+    pytest.param("brave", "汉" * 600, id="brave-chars"),
+    pytest.param("perplexity", "🔍" * 2048, id="perplexity-bytes"),
+    pytest.param("tavily", "x" * 10_000, id="tavily"),
+    pytest.param("exa", "x" * 10_000, id="exa"),
+])
+async def test_full_provider_budget_is_usable(sources, provider, query):
+    sources.status = 200
+    sources.body = b'{"type":"search"}' if provider == "brave" else b'{"results":[]}'
+    result = await search.SearchEngine().search({"query": query}, provider, _KEY)
+    assert result["provider"] == provider and not result["warnings"]
+    assert len(sources.paid) == 1 and not sources.free
 
 
 @pytest.mark.parametrize("status", [408, 429, 500, 503, 200, WebError("upstream_http_error", "offline", True)])
@@ -326,7 +357,27 @@ async def test_stalled_primary_without_fallback_records_consecutive_timeouts(mon
     assert web.status()["primary"]["state"] == "available"
 
 
-async def test_url_expansion_rejected_before_rate_accounting_or_fallback(monkeypatch):
+async def test_free_url_limit_filters_only_engines_that_cannot_fit_the_whole_query(monkeypatch):
+    prefix = "https://www.bing.com/search?q="
+    query = "x" * (8192 - len(prefix))
+    requests = []
+
+    async def fetch(url, **kwargs):
+        requests.append(url)
+        return Response(url, 200, {}, b'<div id="b_no"></div>')
+
+    monkeypatch.setattr(search, "fetch", fetch)
+    engine = search.SearchEngine(("naver", "bing-web"))
+    result = await engine.search({"query": query}, "auto", None)
+    assert result["provider"] == "bing-web" and result["status"] == "ok"
+    with pytest.raises(WebError) as error:
+        await engine.search({"query": query + "x"}, "auto", None)
+    assert error.value.code == "invalid_argument"
+    assert requests == [prefix + query]
+
+
+@pytest.mark.parametrize("provider,length", [("tavily", 1000), ("deepseek", 10_000)])
+async def test_url_expansion_rejected_before_rate_accounting_or_fallback(monkeypatch, provider, length):
     async def unexpected(*args, **kwargs):
         pytest.fail("oversize query sent to a free engine")
 
@@ -336,12 +387,12 @@ async def test_url_expansion_rejected_before_rate_accounting_or_fallback(monkeyp
     monkeypatch.setattr(search, "fetch", unexpected)
     monkeypatch.setattr(search, "search_paid", balance)
     engine = search.SearchEngine(("bing-web", "naver"))
-    query = {"query": "汉" * 1000}
+    query = {"query": "汉" * length}
     with pytest.raises(WebError) as caught:
         await engine.search(query, "auto", None)
     assert caught.value.code == "invalid_argument"
     with pytest.raises(paid.AccountError):
-        await engine.search(query, "tavily", _KEY)
+        await engine.search(query, provider, _KEY)
     assert all(not pacer.starts for pacer in engine._pacers.values())
     assert all(record["state"] == "unknown" for record in engine.engine_states.values())
 

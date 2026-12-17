@@ -216,7 +216,7 @@
                       "deepseek"
                     ],
                     "default": "auto",
-                    "description": "作用：选择 web_search 的主搜索后端。候选值：auto（默认）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 仅按顺序尝试适用的免密引擎，不读取商业密钥。brave 使用 Brave 网页搜索，tavily 获取 Tavily 搜索摘要，exa 请求 Exa 高亮摘录，perplexity 使用 Perplexity Search，deepseek 使用 DeepSeek 搜索且查询最长 128 个字符。商业后端从用户数据根目录下的 config/vastarmorai-secrets.json 读取同名密钥，故障时按 fallbackToFree 设置处理。"
+                    "description": "作用：选择 web_search 的主搜索后端。候选值：auto（默认）、brave、tavily、exa、perplexity 或 deepseek。影响：auto 仅按顺序尝试适用的免密引擎，不读取商业密钥。brave 查询最多 600 个字符和 75 个词，tavily 返回搜索摘要，exa 返回高亮摘录，perplexity 查询最多 8192 个 UTF-8 字节，deepseek 的查询连同附加条件最多 10000 个 Unicode 码点。商业后端从用户数据根目录下的 config/vastarmorai-secrets.json 读取同名密钥，故障时按 fallbackToFree 设置处理。"
                   },
                   "fallbackToFree": {
                     "type": "boolean",

@@ -1,6 +1,6 @@
 import json
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpcore
 import pytest
@@ -10,13 +10,30 @@ from vastarmorai_mcp_websearch.search import SearchEngine, _retry_after, normali
 from vastarmorai_mcp_websearch.serp import Candidate
 
 
-@pytest.mark.parametrize("provider", list(paid.ENDPOINTS))
-async def test_offline_paid_contract(monkeypatch, provider):
-    snippets = {"brave": ("description", "reference"), "tavily": ("content", "reference"),
-                "exa": ("highlights", ["reference"]), "perplexity": ("snippet", "reference"),
-                "deepseek": ("summary", "reference")}
-    field, value = snippets[provider]
-    item = {"url": "https://example.org/doc", "title": "Documentation", field: value}
+@pytest.mark.parametrize("provider,endpoint,params,fields", [
+    ("brave", "https://api.search.brave.com/res/v1/web/search",
+     {"q": ["驱动 (site:example.org)"], "count": ["1"], "search_lang": ["zh-hans"], "freshness": ["pw"],
+      "result_filter": ["web"], "text_decorations": ["false"]},
+     {"description": "reference", "page_age": "2026-10-06"}),
+    ("tavily", "https://api.tavily.com/search",
+     {"query": "驱动", "max_results": 1, "language": "zh-cn", "include_domains": ["example.org"],
+      "time_range": "week", "include_answer": False, "include_images": False, "include_raw_content": False,
+      "include_published_date": True},
+     {"content": "reference", "published_date": "2026-10-06", "raw_content": "not a snippet"}),
+    ("exa", "https://api.exa.ai/search",
+     {"query": "驱动", "numResults": 1, "includeDomains": ["example.org"], "contents": {"highlights": True},
+      "startPublishedDate": "2026-10-05T00:00:00Z"},
+     {"highlights": ["", "reference", "other"], "publishedDate": "2026-10-06"}),
+    ("perplexity", "https://api.perplexity.ai/search",
+     {"query": "驱动", "max_results": 1, "search_domain_filter": ["example.org"],
+      "search_language_filter": ["zh"], "search_recency_filter": "week"},
+     {"snippet": "reference", "date": "2026-10-06"}),
+    ("deepseek", "https://api.deepseek.com/v1/tools/search",
+     {"query": "驱动 site:example.org lang:zh after:2026-10-05", "count": 1, "need_content": False},
+     {"snippet": "reference", "summary": "other", "date": "2026-10-06"}),
+], ids=["brave", "tavily", "exa", "perplexity", "deepseek"])
+async def test_offline_paid_contract(monkeypatch, provider, endpoint, params, fields):
+    item = {"url": "https://example.org/doc", "title": "Documentation", **fields}
     document = {"results": [item]}
     if provider == "brave":
         document = {"web": document}
@@ -29,13 +46,85 @@ async def test_offline_paid_contract(monkeypatch, provider):
             headers = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
             return httpcore.AsyncMockStream([headers, payload])
 
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 10, 12, tzinfo=tz)
+
+    async def inspect_request(url, *, headers, method="GET", body=None, **options):
+        assert url.partition("?")[0] == endpoint and options["max_redirects"] == 0
+        auth = {"brave": {"X-Subscription-Token": "offline-key"}, "exa": {"x-api-key": "offline-key"}}
+        expected = {"Accept": "application/json", **auth.get(provider, {"Authorization": "Bearer offline-key"})}
+        if provider == "brave":
+            assert method == "GET" and body is None and parse_qs(urlsplit(url).query) == params
+        else:
+            expected["Content-Type"] = "application/json"
+            assert method == "POST" and url == endpoint and json.loads(body) == params
+        assert headers == expected
+        return await network.fetch(url, headers=headers, method=method, body=body, **options)
+
+    monkeypatch.setattr(paid, "datetime", Clock)
+    monkeypatch.setattr(paid, "fetch", inspect_request)
     monkeypatch.setattr(network, "_PublicBackend", Backend)
-    args = normalize_search({"query": "reference", "domains": ["example.org"], "limit": 1})
-    rows = await paid.search_paid(provider, args, "offline-fixture-key", [])
-    assert destinations == [(urlsplit(paid.ENDPOINTS[provider]).hostname, 443)]
-    assert [(row.url, row.title, row.snippet) for row in rows] == [
-        ("https://example.org/doc", "Documentation", "reference")
-    ]
+    args = {"query": "驱动", "domains": ["example.org"], "limit": 1, "language": "zh-CN", "time_range": "week"}
+    result = await SearchEngine(()).search(args, provider, "offline-key")
+    assert destinations == [(urlsplit(endpoint).hostname, 443)]
+    assert result["results"] == [{"url": item["url"], "title": item["title"], "snippet": "reference",
+                                  "published_at": "2026-10-06T00:00:00Z", "sources": [provider]}]
+    if provider == "exa":
+        assert "language" in " ".join(result["warnings"]).lower()
+    else:
+        assert not result["warnings"]
+
+
+@pytest.mark.parametrize("length", [128, 129, 2048, 2049, 10_000])
+async def test_deepseek_single_request_and_summary_fallback(monkeypatch, length):
+    requests = []
+
+    async def fetch(url, *, body, **kwargs):
+        requests.append(json.loads(body))
+        item = {"url": "https://example.org", "title": "Docs", "snippet": "", "summary": "reference"}
+        return network.Response(url, 200, {}, json.dumps({"results": [item]}).encode())
+
+    monkeypatch.setattr(paid, "fetch", fetch)
+    query = "🔍" * length
+    result = await SearchEngine(()).search({"query": query, "limit": 1}, "deepseek", "offline-key")
+    assert requests == [{"query": query, "count": 1, "need_content": False}]
+    assert result["results"][0]["snippet"] == "reference" and not result["warnings"]
+
+
+@pytest.mark.parametrize("provider,length,suffix,omitted", [
+    ("brave", 600, "", ["domain"]),
+    ("deepseek", 10_000, "", ["domain", "language", "time range"]),
+    ("deepseek", 9992, " lang:zh", ["domain", "time range"]),
+    ("deepseek", 9983, " site:example.org", ["language", "time range"]),
+], ids=["brave-full", "deepseek-full", "language-fits", "site-fits"])
+async def test_preserve_query_and_domain_filter_when_hints_do_not_fit(monkeypatch, provider, length, suffix, omitted):
+    requests = []
+
+    async def fetch(url, *, body=None, **kwargs):
+        requests.append(parse_qs(urlsplit(url).query)["q"][0] if body is None else json.loads(body)["query"])
+        data = {"results": [{"url": "https://notexample.org", "title": "Outside"},
+                            {"url": "https://docs.example.org/doc", "title": "Inside"}]}
+        return network.Response(url, 200, {}, json.dumps({"web": data} if provider == "brave" else data).encode())
+
+    monkeypatch.setattr(paid, "fetch", fetch)
+    args = {"query": "测" * length, "domains": ["example.org"], "language": "zh", "time_range": "day"}
+    result = await SearchEngine(()).search(args, provider, "offline-key")
+    assert requests == [args["query"] + suffix]
+    assert [row["title"] for row in result["results"]] == ["Inside"]
+    warnings = result["warnings"]
+    assert len(warnings) == len(omitted)
+    assert all(any(topic in warning.lower() for warning in warnings) for topic in omitted)
+    assert all(value not in str(warnings) for value in ("example.org", "测", "offline-key"))
+
+
+@pytest.mark.parametrize("provider", ["tavily", "exa", "perplexity", "deepseek"])
+def test_unsupported_language_preference_is_reported(provider):
+    warnings = []
+    params = paid._parameters(provider, normalize_search({"query": "docs", "language": "eng"}), warnings)
+    assert "language" in " ".join(warnings).lower()
+    assert "eng" not in str(params)
 
 
 @pytest.mark.parametrize(("status", "code", "retryable"), [

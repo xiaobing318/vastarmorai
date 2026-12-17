@@ -3,9 +3,9 @@
   "properties": {
     "query": {
       "type": "string",
-      "description": "作用：指定搜索主题。候选值：1 至 2048 个字符且至少含一个非空白字符，可填中文型号、版本或关键词。影响：合并多余空白后检索。Brave 最多接受 600 个字符且不超过 75 个以空白分隔的词，DeepSeek 最多接受 128 个字符。限定站点时另填 domains。",
+      "description": "作用：指定搜索主题。候选值：1 至 10000 个 Unicode 码点，至少含一个非空白字符，可填型号、版本或关键词。影响：先检查原始长度，再合并多余空白。Brave 最多接受 600 个字符且不超过 75 个词，Perplexity 最多接受 8192 个 UTF-8 字节。DeepSeek 优先保留查询，放不下的附加条件见 warnings。免费引擎的完整编码网址最多 8192 个字符。超限请缩短查询，限定站点另填 domains。",
       "minLength": 1,
-      "maxLength": 2048
+      "maxLength": 10000
     },
     "limit": {
       "type": "integer",

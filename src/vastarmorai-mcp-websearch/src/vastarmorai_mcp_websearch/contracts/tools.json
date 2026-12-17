@@ -4,7 +4,7 @@
     {
       "name": "web_search",
       "title": "Web Search",
-      "description": "查找公开信息和原始出处，返回标题、网址、摘要及可用的日期。auto 仅用免密引擎。商业后端缺少有效密钥或发生故障时，若允许回退，查询可能转交给启用的第三方免费来源。正常空结果和参数错误不触发回退。provider 和 sources 表示实际来源，failures 记录来源故障。查询瀚铠已收录的型号或售后信息时，可用的本地资料工具优先。本地资料未收录、型号缺失、资料服务不可用或需要最新信息时，先用 web_search 查瀚铠或 AMD 等官方来源，再用 web_open 核对原文。未核实就说明限制，不猜测。将具体型号、版本或关键词填入 query，默认返回 10 条，最多 20 条。language 和 time_range 提供语言和时间偏好。用户指定站点时，将主机名填入 domains，普通全网查询省略 domains。若本说明末尾的清单已有切题页面，可将完整网址交给 web_open 直接核对，也可取其主机名检索站内其他资料。引用搜索结果前请打开原文。",
+      "description": "查找公开信息和原始出处，返回标题、网址、摘要及可用的日期。auto 仅用免密引擎。商业后端缺少有效密钥或发生故障时，若允许回退，查询可能转交给启用的第三方免费来源。正常空结果和参数错误不触发回退。provider 和 sources 表示实际来源，failures 记录来源故障。查询瀚铠已收录的型号或售后信息时，可用的本地资料工具优先。本地资料未收录、型号缺失、资料服务不可用或需要最新信息时，先用 web_search 查瀚铠或 AMD 等官方来源，再用 web_open 核对原文。未核实就说明限制，不猜测。将具体型号、版本或关键词填入 query，最多 10000 个 Unicode 码点。尽量简短，来源另有限制，超限时请缩短。默认返回 10 条，最多 20 条。language 和 time_range 提供语言和时间偏好。查看 warnings 了解未发送的条件。用户指定站点时，将主机名填入 domains，普通全网查询省略 domains。若本说明末尾的清单已有切题页面，可将完整网址交给 web_open 直接核对，也可取其主机名检索站内其他资料。引用搜索结果前请打开原文。",
       "annotations": {
         "readOnlyHint": true,
         "openWorldHint": true
@@ -13,7 +13,7 @@
     {
       "name": "web_open",
       "title": "Open Web Page",
-      "description": "打开公开 HTML 或纯文本网页，核对公告、规格或引文，返回带行号的正文、链接和当前会话的 page_id。首次将用户提供、搜索所得或从参考清单选出的完整网址填入 url。续读时用同一 page_id 代替 url，将上次返回的非空 next_start_line 填入 start_line。会话重建或收到 page_unavailable 后，用原网址重新打开。只有脚本、缺少可读正文和链接的页面会返回 unsupported_content。可改用来源提供的静态正文页。图片、PDF 需另行核对。",
+      "description": "打开公开 HTML 或纯文本网页，核对公告、规格或引文，返回带行号的正文、链接和当前会话的 page_id。首次将用户提供、搜索所得或从参考清单选出的完整网址填入 url。续读时用同一 page_id 代替 url，将上次返回的非空 next_start_line 填入 start_line。会话重建或收到 page_unavailable 后，用原网址重新打开。若页面只有加载提示或明确的人机验证表单，缺少可读正文和有效链接，会返回 unsupported_content。可改用来源提供的静态正文页。图片、PDF 需另行核对。",
       "annotations": {
         "readOnlyHint": true,
         "openWorldHint": true

@@ -252,7 +252,9 @@ class WebService:
         if loop.time() >= deadline:
             raise TimeoutError
         credential = None
-        if self.provider != "auto":
+        if self.provider == "auto":
+            self.engine.eligible_free_engines(args, direct=True)
+        else:
             paid.validate_query(self.provider, args)
             credential = await self._credential(started_at)
         generation = self._generation

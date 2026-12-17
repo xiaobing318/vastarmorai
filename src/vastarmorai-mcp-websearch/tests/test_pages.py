@@ -198,6 +198,143 @@ def test_empty_main_falls_back_to_the_readable_body(article):
     assert not snapshot.truncated
 
 
+@pytest.mark.parametrize("placeholder", [
+    "<h1> LoAdInG ... </h1>", "<ol><li>加载中…</li></ol>", "<span>加载</span>中。。。",
+])
+def test_loading_main_keeps_tail_and_renumbers_article(placeholder):
+    snap = page(f'''<title>Loading…</title><body><main>{placeholder}</main>型号
+        <article><h1>驱动下载</h1><p><a href="/drivers">RX 9070 XT</a></p></article></body>''')
+    assert snap.title == "驱动下载"
+    assert snap.lines == ("型号", "# 驱动下载", "RX 9070 XT")
+    assert snap.read("id", 1, 2)["next_start_line"] == 3
+    assert snap.read("id", 3)["links"] == [{"line": 3, "url": "https://example.org/drivers", "text": "RX 9070 XT"}]
+    assert snap.find("id", "9070")["matches"] == [{"line": 3, "text": "RX 9070 XT"}]
+
+
+@pytest.mark.parametrize("start", ["<title>Loading…</title>", "<script>ignored()</script>"])
+@pytest.mark.parametrize("suffix", ["", "<div>附录</div>"])
+def test_loading_main_before_article_without_explicit_body(start, suffix):
+    snap = page(start + '<main>Loading...</main><article><h1>驱动</h1><a href="/more">详情</a></article>' + suffix)
+    assert snap.title == "驱动"
+    assert snap.lines == ("# 驱动", "详情") + (("附录",) if suffix else ())
+    assert snap.links == ({"line": 2, "url": "https://example.org/more", "text": "详情"},)
+
+
+@pytest.mark.parametrize("attribute", ['aria-hidden=" TRUE "', 'style="visibility:collapse"'])
+def test_hidden_document_does_not_expose_body_or_links(attribute):
+    with pytest.raises(WebError) as error:
+        page(f'<html {attribute}><body><main>隐藏</main><a href="/hidden">链接</a></body></html>')
+    assert error.value.code == "unsupported_content"
+
+
+@pytest.mark.parametrize("placeholder", ["", "Loading..."])
+def test_placeholder_keeps_separate_blocks_and_link_positions(placeholder):
+    snap = page(f'<body><a href="/a">RX 90</a><main>{placeholder}</main><a href="/b">70 XT</a></body>')
+    assert snap.lines == ("RX 90", "70 XT")
+    assert snap.find("id", "RX 9070 XT")["matches"] == []
+    assert [link["line"] for link in snap.links] == [1, 2]
+    assert snap.read("id", 1, 1)["next_start_line"] == 2
+
+
+@pytest.mark.parametrize("prompt", ["Loading...", "加载中…", "加载中。。。", "加 载 中…", "Lo ad ing..."])
+def test_loading_prompt_can_wrap_before_or_within_punctuation(prompt):
+    for index in range(1, len(prompt)):
+        main = f"<main>{prompt[:index]}<br>{prompt[index:]}</main>"
+        snap = page(main + '<article><a href="/guide">指南</a></article>')
+        assert snap.lines == ("指南",) and snap.links[0]["line"] == 1
+        with pytest.raises(WebError) as error:
+            page(main)
+        assert error.value.code == "unsupported_content"
+    assert page(f"<main>{prompt}<br>驱动</main>").lines == (prompt, "驱动")
+
+
+def test_verification_matches_complete_wrapped_prompts_only():
+    for prompt in pages._VERIFICATION_PROMPTS:
+        for index in range(1, len(prompt)):
+            content = f'{prompt[:index]}<br>{prompt[index:]}'
+            form = f'<form id="challenge-form">{content}</form>'
+            with pytest.raises(WebError) as error:
+                page(form)
+            assert error.value.code == "unsupported_content"
+            assert page(content).lines
+            assert page(form + "<p>FAQ</p>").lines[-1] == "FAQ"
+            assert page(form + '<a href="/help">Help</a>').links
+    hidden = '<main>CAPTCHA</main><form id="challenge-form" style="visibility: collapse ! important"></form>'
+    assert page(hidden).lines == ("CAPTCHA",)
+
+
+@pytest.mark.parametrize("container", ["figure", "details open", "dialog open", "support-card"])
+def test_implicit_head_and_body_render_the_same_content(container):
+    title = '<title>Loading</title><meta name="description" content="ignored"><script>ignored()</script>'
+    body = (f'<main>Loading...</main><{container}><article><h1>正文</h1>'
+            f'<a href="/guide">详情</a></article></{container.split()[0]}>')
+    explicit = page(title + "<body>" + body + "</body>")
+    implicit = page(title + body)
+    assert implicit.lines == explicit.lines == ("# 正文", "详情")
+    assert implicit.links == explicit.links and implicit.links[0]["line"] == 2
+
+
+def test_verification_checks_visible_form_and_remaining_document_together():
+    prompt = "<main><h1>CAPTCHA</h1></main>"
+    form = '<form id="challenge-form"></form>'
+    snap = page(prompt + form + '<article><a href="/guide">Guide</a></article>')
+    assert snap.lines == ("# CAPTCHA", "Guide") and snap.links[0]["line"] == 2
+    assert page(prompt + f"<dialog>{form}</dialog>").lines == ("# CAPTCHA",)
+    assert page('<main><form id="challenge-form" hidden></form>Loading</main><p>CAPTCHA</p>').lines == ("CAPTCHA",)
+    assert page(f"<details><summary>CAPTCHA</summary>{form}</details>").lines == ("CAPTCHA",)
+    assert page(prompt + f'<div hidden="until-found">{form}</div>').lines == ("# CAPTCHA",)
+    assert page(prompt + form + "<p>Loading...</p><p>FAQ</p>").lines == ("# CAPTCHA", "Loading...", "FAQ")
+
+
+@pytest.mark.parametrize("source", [
+    "<main>加载中...</main>", "<div>Loading</div>",
+    '<h1>Verify you are human!</h1><form id="challenge-form"></form>',
+    '<title>Verify you are human</title><form id="challenge-form"><p>请完成安全验证。</p></form>',
+    '<h1>Verify you are human</h1><main><form id="challenge-form">Loading...</form></main>',
+    '<main>CAPTCHA</main><dialog open><form id="challenge-form"></form></dialog>',
+    '<form id="captcha">Verify you are human</form>',
+    '<form id="challenge-form"><p>请完成安全验证</p><button>继续</button></form>',
+    '<form id="challenge-form"><h1>Verify you are human</h1><p>Loading...</p><button>Continue</button></form>',
+    '<main>Verify you are human</main><form id="challenge-form">Loading...</form>',
+    '<form id="challenge-form">Verify<br>you are human</form>',
+    '<details open><summary>CAPTCHA</summary><form id="challenge-form"></form></details>',
+    '<details><summary>CAPTCHA<form id="challenge-form"></form></summary></details>',
+])
+def test_unreadable_placeholder_or_visible_challenge(source):
+    with pytest.raises(WebError) as error:
+        page(source)
+    assert error.value.code == "unsupported_content" and not error.value.retryable
+
+
+def test_short_articles_links_and_hidden_challenges_remain_readable():
+    assert page("Loading...", "text/plain").lines == ("Loading...",)
+    assert page("<pre># Loading</pre>").lines == ("# Loading",)
+    assert page("<main>Loading drivers</main>").lines == ("Loading drivers",)
+    assert page("<main><h1>Loading...</h1><h1>驱动列表</h1></main>").title == "驱动列表"
+    assert page('<main><a href="/next">加载中</a></main>').links[0]["url"] == "https://example.org/next"
+    assert page("<h1>CAPTCHA</h1>").lines == ("# CAPTCHA",)
+    assert page('<div aria-hidden=" TRUE "><form id="challenge-form"></form></div><p>CAPTCHA</p>').lines == ("CAPTCHA",)
+    article = page('<article><h1>CAPTCHA</h1><form id="challenge-form"></form><p>如何验证</p></article>')
+    assert article.lines == ("# CAPTCHA", "如何验证")
+    snap = page('<div aria-hidden=" true "><main>隐藏</main></div><p style="visibility: collapse !important">旧</p>'
+                '<p>新</p>')
+    assert snap.lines == ("新",)
+
+
+def test_challenge_form_without_content_type():
+    with pytest.raises(WebError) as error:
+        page('<form id="challenge-form">Verify you are human</form>', "")
+    assert error.value.code == "unsupported_content"
+
+
+@pytest.mark.parametrize(("limit", "value"), [("_LINE_LIMIT", 2), ("_TEXT_LIMIT", 5), ("_NODE_LIMIT", 4)])
+def test_loading_fallback_does_not_replenish_extraction_budget(monkeypatch, limit, value):
+    monkeypatch.setattr(pages, limit, value)
+    body = "<p>甲乙</p>" if limit == "_TEXT_LIMIT" else "<p>甲</p><p>乙</p>"
+    snap = page(f"<body><main>加载中</main>{body}</body>")
+    assert snap.truncated and snap.lines == ("甲",)
+
+
 def test_no_visible_content_in_bounded_html_prefix_is_reported(monkeypatch):
     monkeypatch.setattr(pages, "_INPUT_LIMIT", 64)
     with pytest.raises(WebError, match="within the extraction limits") as error:

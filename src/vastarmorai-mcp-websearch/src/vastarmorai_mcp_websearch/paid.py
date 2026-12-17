@@ -16,6 +16,7 @@ from .serp import Candidate
 
 _HTTP_ERRORS = frozenset(range(400, 600))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+QUERY_LIMIT = 10_000
 ENDPOINTS = {
     "brave": "https://api.search.brave.com/res/v1/web/search",
     "tavily": "https://api.tavily.com/search",
@@ -33,15 +34,27 @@ class AccountError(WebError):
         self.reason = reason
 
 
+def validate_query_text(query: str) -> None:
+    if not isinstance(query, str) or not query.strip() or _SURROGATE.search(query):
+        raise WebError("invalid_argument", "Query must contain valid Unicode text.")
+    if len(query) > QUERY_LIMIT:
+        raise WebError("invalid_argument", f"Shorten the query to {QUERY_LIMIT} Unicode characters or fewer.")
+
+
+def _fits_brave(query: str) -> bool:
+    return len(query) <= 600 and len(query.split()) <= 75
+
+
 def validate_query(provider: str, args: dict) -> None:
     """Check provider limits even when no credentials or no live primary are available."""
     query = args["query"]
+    validate_query_text(query)
     if provider != "auto" and provider not in ENDPOINTS:
         raise WebError("invalid_argument", "Unknown search provider.")
-    if provider == "brave" and (len(query) > 600 or len(query.split()) > 75):
-        raise WebError("invalid_argument", "Brave accepts queries up to 600 characters and 75 words.")
-    if provider == "deepseek" and len(query) > 128:
-        raise WebError("invalid_argument", "DeepSeek accepts queries up to 128 Unicode characters.")
+    if provider == "brave" and not _fits_brave(query):
+        raise WebError("invalid_argument", "Shorten the Brave query to at most 600 characters and 75 words.")
+    if provider == "perplexity" and len(query.encode("utf-8")) > 8192:
+        raise WebError("invalid_argument", "Shorten the Perplexity query to at most 8192 UTF-8 bytes.")
 
 
 def query_with_domains(query: str, domains: list[str]) -> str:
@@ -70,8 +83,10 @@ def _parameters(provider: str, args: dict, warnings: list[str]) -> dict:
     lang = language.partition("-")[0]
     if provider == "brave":
         combined = query_with_domains(query, domains)
-        if len(combined) <= 600 and len(combined.split()) <= 75:
+        if _fits_brave(combined):
             query = combined
+        else:
+            warnings.append("The domain filter was applied locally only to fit Brave's query limit.")
         params = {"q": query, "count": count, "result_filter": "web", "text_decorations": "false"}
         if lang:
             if lang == "zh":
@@ -80,6 +95,8 @@ def _parameters(provider: str, args: dict, warnings: list[str]) -> dict:
         if interval != "any":
             params["freshness"] = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}[interval]
         return params
+    if language and (provider == "exa" or len(lang) != 2):
+        warnings.append("The requested language preference was not sent to the search provider.")
     if provider == "tavily":
         params = {"query": query, "max_results": count, "include_answer": False, "include_images": False,
                   "include_raw_content": False, "include_published_date": True}
@@ -108,16 +125,16 @@ def _parameters(provider: str, args: dict, warnings: list[str]) -> dict:
         return params
     hints = []
     if domains:
-        hints.append(" OR ".join("site:" + domain for domain in domains))
+        hints.append(("domain filter", " OR ".join("site:" + domain for domain in domains)))
     if len(lang) == 2:
-        hints.append("lang:" + lang)
+        hints.append(("language preference", "lang:" + lang))
     if interval != "any":
-        hints.append("after:" + _start_time(interval).date().isoformat())
-    for hint in hints:
-        if len(query) + 1 + len(hint) <= 128:
+        hints.append(("time range", "after:" + _start_time(interval).date().isoformat()))
+    for label, hint in hints:
+        if len(query) + 1 + len(hint) <= QUERY_LIMIT:
             query += " " + hint
-        elif hint.startswith("after:"):
-            warnings.append("The time range was omitted to fit DeepSeek's query limit.")
+        else:
+            warnings.append(f"The {label} was not sent to fit DeepSeek's query limit.")
     return {"query": query, "count": count, "need_content": False}
 
 
@@ -155,7 +172,7 @@ async def search_paid(provider: str, args: dict, key: str | None, warnings: list
     if response.status == 408:
         raise WebError("timeout", "The selected search provider timed out.", True, retry_after=retry_after)
     if response.status in (400, 413, 414, 422):
-        raise WebError("invalid_argument", "The selected search provider rejected the request parameters.")
+        raise WebError("invalid_argument", "The search provider rejected the parameters. Shorten the query or check the filters.")
     if response.status in (401, 403):
         raise AccountError("authentication_failed", "The selected search provider rejected its credentials.",
                            retry_after)

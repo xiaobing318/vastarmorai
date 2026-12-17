@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
   "vastarmorai-mcp-materials>=0.2.0",
-  "vastarmorai-mcp-websearch>=0.2.3",
+  "vastarmorai-mcp-websearch>=0.2.4",
   "psutil>=7.0,<8",
   "jsonschema>=4.25,<5",
   "httpx>=0.28,<1",

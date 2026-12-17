@@ -34,6 +34,79 @@ def _sources(monkeypatch, answers):
     return WebService("auto", None, names), calls
 
 
+@pytest.mark.parametrize("status", [400, 413, 414, 422])
+async def test_free_http_errors_keep_configured_engine_order(monkeypatch, status):
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            return Response(url, status, {}, b"")
+        return Response(url, 200, {}, b'<div id="notfound" class="api_noresult_wrap"></div>')
+
+    monkeypatch.setattr(search, "fetch", fetch)
+    web = WebService("auto", None, ("bing-web", "naver"))
+    result = await web.call(object(), "web_search", {"query": "example"})
+    assert calls == ["https://www.bing.com/search?q=example", "https://search.naver.com/search.naver?query=example"]
+    assert result["provider"] == "naver" and result["failures"][0]["code"] == "provider_unavailable"
+
+
+@pytest.mark.parametrize(("query", "other", "target"), [
+    ("RX 9070 XT 驱动", "RX 7800 XT", "RX 9070 XT"),
+    ("Python 3.14", "Python 3.13", "Python 3.14.2"),
+    ("AH-9070XT16TVCC5BR8R", "AH-9070XT16TVCC5BR8S", "AH-9070XT16TVCC5BR8R"),
+    ("RX 9070 XT AH-9070XT16TVCC5BR8R", "RX 9070 XT AH-9070XT16TVCC5BR8S", "RX 9070 XT AH-9070XT16TVCC5BR8R"),
+])
+@pytest.mark.parametrize("limit", [1, 3, 10])
+async def test_single_target_ranks_title_then_snippet_then_context(monkeypatch, query, other, target, limit):
+    rows = [Candidate("https://example.org/other", other, target),
+            Candidate("https://example.org/catalog", "通用目录", ""),
+            Candidate("https://example.org/summary", "型号列表", target),
+            Candidate("https://example.org/first", target, "Details"),
+            Candidate("https://example.org/second", target, "More details")]
+    web, calls = _sources(monkeypatch, {"first": rows, "second": []})
+    result = await web.call(object(), "web_search", {"query": query, "limit": limit})
+    assert [row["url"] for row in result["results"]] == [rows[i].url for i in [3, 4, 2, 1, 0][:limit]]
+    assert calls == ["first"] and result["status"] == "ok"
+
+
+@pytest.mark.parametrize("index", [99, 100])
+async def test_single_target_considers_only_first_hundred_candidates(monkeypatch, index):
+    rows = _rows(index) + [Candidate("https://example.org/exact", "RX 9070 XT", "")]
+    web, calls = _sources(monkeypatch, {"first": rows, "second": []})
+    result = await web.call(object(), "web_search", {"query": "RX 9070 XT", "limit": 1})
+    assert result["results"][0]["url"] == (rows[index].url if index < 100 else rows[0].url)
+    assert calls == ["first"]
+
+
+async def test_better_description_replaces_whole_row_without_changing_routing(monkeypatch):
+    query = "RX 9070 XT"
+    rows = [Candidate("https://example.org/item?utm_source=old", "目录", ""),
+            Candidate("https://example.org/doc", "使用说明", ""),
+            Candidate("https://example.org/item", query, "first exact", "2026-05-01"),
+            Candidate("https://example.org/item/", query, "later exact")]
+    web, calls = _sources(monkeypatch, {"first": rows, "second": []})
+    result = await web.call(object(), "web_search", {"query": query})
+    # The first two unique records were generic, hence the second engine was already eligible.
+    assert calls == ["first", "second"] and result["status"] == "partial"
+    assert len(result["results"]) == 2 and result["cache"]["ttl_seconds"] == 30
+    assert result["results"][0] == {"title": query, "url": rows[2].url, "snippet": "first exact",
+                                    "published_at": "2026-05-01T00:00:00Z", "sources": ["first"]}
+    ranked = search._results([rows[0], Candidate(rows[1].url, query, ""), rows[2]], "first",
+                             search.normalize_search({"query": query}))
+    assert [row["url"] for row in ranked] == [rows[1].url, rows[2].url]
+
+
+@pytest.mark.parametrize("rows", [
+    _rows(3), [Candidate("https://example.org/other", "RX 7800 XT", "Related: RX 9070 XT")],
+])
+async def test_single_target_display_priority_cannot_expand_disclosure(monkeypatch, rows):
+    web, calls = _sources(monkeypatch, {"first": rows, "never": []})
+    result = await web.call(object(), "web_search", {"query": "RX 9070 XT"})
+    assert calls == ["first"] and result["status"] == "ok" and result["cache"]["ttl_seconds"] == 1800
+    assert web.status()["engine_states"]["first"]["state"] == "available"
+
+
 @pytest.mark.parametrize(("query", "wrong", "correct"), [
     ("RX 9070 XT 驱动", "AMD Radeon RX 7800 XT 驱动", "AMD Radeon RX 9070 XT 驱动"),
     ("RTX 4070 Ti Super", "RTX 4070 Ti", "RTX-4070-Ti-SUPER"),

@@ -80,6 +80,8 @@ async def test_two_real_mcp_sessions_share_contract_but_isolate_pages(monkeypatc
         assert "资料服务不可用" in descriptions["web_search"]
         assert "再用 web_open 核对原文" in descriptions["web_search"]
         assert all("outputSchema" not in tool and tool["inputSchema"]["type"] == "object" for tool in tools)
+        search_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "web_search")
+        assert search_schema["properties"]["query"]["maxLength"] == 10_000
         open_input = Draft7Validator(next(tool["inputSchema"] for tool in tools if tool["name"] == "web_open"))
         assert open_input.is_valid({"url": "https://example.org/", "max_lines": 1})
         assert open_input.is_valid({"page_id": "cached", "start_line": 2})
@@ -160,12 +162,13 @@ async def test_paid_fallback_and_live_key_repair_over_mcp(tmp_path, monkeypatch,
     ) as client:
         owner = await _connect(client)
 
-        async def call(*, status=False, error=False):
+        async def call(*, query="example", status=False, error=False):
             name = "web_search_status" if status else "web_search"
-            args = {} if status else {"query": "example", "limit": 1}
+            args = {} if status else {"query": query, "limit": 1}
             result = (await _rpc(client, "tools/call", {"name": name, "arguments": args}, owner)).json()["result"]
             assert "secret" not in json.dumps(result) and "confidential" not in json.dumps(result)
             assert result["isError"] is error
+            assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
             return result["structuredContent"]
 
         for document in ('{"keys":{}}', '{"keys":{"deepseek":"invalid secret"}}'):
@@ -206,4 +209,9 @@ async def test_paid_fallback_and_live_key_repair_over_mcp(tmp_path, monkeypatch,
         keys.write_bytes(corrupt)
         assert (await call(error=True))["error"]["code"] == "key_file_error"
         assert requests == ["deepseek"]
+        too_long = await call(query="x" + " " * 10_000, error=True)
+        assert too_long["error"]["code"] == "invalid_argument" and "10000" in too_long["error"]["message"]
+        keys.write_text('{"keys":{"deepseek":"fresh-secret"}}', encoding="utf-8")
+        assert (await call(query="🔍" * 10_000))["provider"] == "deepseek"
+        assert requests == ["deepseek", "deepseek"]
         (await client.delete("/mcp", headers=owner)).raise_for_status()

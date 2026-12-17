@@ -24,14 +24,15 @@ _LINE_WIDTH = 1000
 _LINK_LIMIT = 200
 _NODE_LIMIT = 100_000
 _DROP = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u200b\u2060\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
-_HTML_START = re.compile(br"<(?:!doctype html|html|head|script|iframe|h[1-6]|main|article|div|font|table|a|style|title|b|body|br|p)[\t\n\r\f >]", re.I)
+_HTML_START = re.compile(br"<(?:!doctype html|html|head|script|iframe|h[1-6]|main|article|div|font|form|table|a|style|title|b|body|br|p)[\t\n\r\f >]", re.I)
 _BINARY_BYTE = re.compile(br"[\x00-\x08\x0b\x0e-\x1a\x1c-\x1f]")
 _DECODE_ERROR = "vastarmorai_websearch_decode_replacement"
 # A strict text decoder cannot emit a lone surrogate for valid input, even if
 # the document contains legitimate U+FFFD characters.
 codecs.register_error(_DECODE_ERROR, lambda error: ("\udcff", error.end))
-_HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)", re.I)
-_SKIP = frozenset("head script style noscript template svg iframe object embed canvas video audio nav".split())
+_HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))"
+                           r"\s*(?:!\s*important\s*)?(?:;|$)", re.I)
+_SKIP = frozenset("title meta base link script style noscript template svg iframe object embed canvas video audio nav".split())
 _BLOCK = frozenset(("address article aside blockquote br dd details dialog div dl dt fieldset figcaption "
                     "figure footer form h1 h2 h3 h4 h5 h6 header hr li main ol p pre section table tr ul "
                     "textarea listing xmp").split())
@@ -42,6 +43,46 @@ _CHARSETS = {
     "gb2312", "gbk", "gb18030", "big5", "big5hkscs", "shift_jis", "euc_jp", "euc_kr",
     "iso2022_jp", "koi8-r", "koi8-u", "cp874", "mac-roman",
 }
+_VERIFICATION_PROMPTS = {
+    "captcha", "unusual traffic", "unusual traffic from your computer network",
+    "our systems have detected unusual traffic from your computer network",
+    "verify you are human", "verify you are a human", "verify that you are human",
+    "please verify you are human", "please verify that you are human", "are you a robot",
+    "请验证您是真人", "请验证你是真人", "请完成安全验证",
+    "請驗證您是真人", "請驗證你是真人", "請完成安全驗證",
+}
+_LOADING_PROMPTS = {"loading", "加载中"}
+_PROMPTS = _LOADING_PROMPTS | _VERIFICATION_PROMPTS
+_PROMPT_PREFIXES = {value[:i] for value in _PROMPTS for i in range(1, len(value))}
+
+
+def is_verification_prompt(value: str) -> bool:
+    return " ".join(value.split()).lower().rstrip(" .!?。！？") in _VERIFICATION_PROMPTS
+
+
+def _loading(value: str) -> bool:
+    return "".join(value.split()).lower().rstrip(".…。") in _LOADING_PROMPTS
+
+
+def _extend_prompt(previous: str, line: str) -> str | None:
+    """Keep only known prompts and their prefixes, even across a hard line break."""
+    part = " ".join(line.split()).lower()
+    # A break can split a word or separate words. A complete short prompt
+    # may still continue with punctuation or the rest of a longer prompt.
+    candidates = [previous + part, previous + " " + part] if previous else [part]
+    if previous in _PROMPTS:
+        candidates.append(part)
+    for phrase in candidates:
+        compact = "".join(phrase.split())
+        if compact.rstrip(".…。") in _LOADING_PROMPTS:
+            return compact.rstrip(".…。")
+        if compact and any(word.startswith(compact) for word in _LOADING_PROMPTS):
+            return compact
+        if is_verification_prompt(phrase):
+            return phrase.rstrip(" .!?。！？")
+        if phrase in _PROMPT_PREFIXES:
+            return phrase
+    return None
 
 
 def _is_html(data: bytes, mime: str) -> bool:
@@ -205,12 +246,37 @@ class _Text:
         self.pending_space = False
         self.pre_whitespace = ""
         self.length = 0
+        self.line_count = 0
+        self.marker_width = 0
+        self._prompt_fragment: str | None = ""
+        self._has_verification = False
         self.truncated = False
         self.capture: list | None = None
 
+    @property
+    def only_loading(self) -> bool:
+        return not self.lines or (not self._has_verification and self._prompt_fragment in _LOADING_PROMPTS)
+
+    @property
+    def only_verification(self) -> bool:
+        return self._has_verification and self._prompt_fragment in _PROMPTS
+
+    def discard_output(self) -> None:
+        # The previous block has ended. Keep its character and line charges.
+        self.lines.clear()
+        self._prompt_fragment = ""
+        self._has_verification = False
+
     def boundary(self) -> None:
         if self.current:
+            # Recognize complete prompts across line breaks, excluding only
+            # markers added by the renderer. Never match a truncated prefix.
+            if self._prompt_fragment is not None:
+                self._prompt_fragment = _extend_prompt(self._prompt_fragment, self.current[self.marker_width:])
+                self._has_verification |= self._prompt_fragment in _VERIFICATION_PROMPTS
             self.lines.append(self.current)
+            self.line_count += 1
+            self.marker_width = 0
             self.current = ""
         self.prefix = ""
         self.pending_space = False
@@ -235,6 +301,8 @@ class _Text:
             self.pre_whitespace = ""
             if len(self.current) + int(self.pending_space) >= _LINE_WIDTH:
                 self.boundary()
+            if not self.current:
+                self.marker_width = len(self.prefix)
             prefix = (self.prefix or (" " if self.current and self.pending_space else "")) + indent
             if self.capture is not None and len(self.capture[1]) < 200 and piece.strip():
                 if self.capture[0] is None:
@@ -247,9 +315,9 @@ class _Text:
             segment = prefix + piece
             offset = 0
             while offset < len(segment):
-                if len(self.lines) >= _LINE_LIMIT:
+                if self.line_count >= _LINE_LIMIT:
                     raise _Full
-                total_room = _TEXT_LIMIT - self.length - len(self.lines)
+                total_room = _TEXT_LIMIT - self.length - self.line_count
                 if total_room <= 0:
                     raise _Full
                 used = min(_LINE_WIDTH - len(self.current), len(segment) - offset, total_room)
@@ -262,12 +330,44 @@ class _Text:
 
 def _hidden(node) -> bool:
     return (node.tag in _SKIP or (node.get("hidden", "").lower() != "until-found" and "hidden" in node.attrib)
-            or node.get("aria-hidden", "").lower() == "true" or node.get("role", "").lower() == "navigation"
+            or (node.tag == "dialog" and "open" not in node.attrib)
+            or node.get("aria-hidden", "").strip().lower() == "true" or node.get("role", "").lower() == "navigation"
             or bool(_HIDDEN_STYLE.search(node.get("style", ""))))
+
+
+def _visible(node) -> bool:
+    return not _hidden(node) and not any(_hidden(parent) for parent in node.iterancestors())
+
+
+def _verification_form(form) -> bool:
+    return form.get("id") in {"challenge-form", "captcha", "captcha-form", "b_captcha"} or (
+        "/anomaly.js" in form.get("action", "")
+    )
+
+
+def _visible_verification_form(form) -> bool:
+    if not _verification_form(form) or not _visible(form) or "hidden" in form.attrib:
+        return False
+    # Folded text can be useful in a snapshot, but a hidden form cannot
+    # establish a challenge. Only the first summary of closed details is shown.
+    child = form
+    for parent in form.iterancestors():
+        if "hidden" in parent.attrib:
+            return False
+        if parent.tag == "details" and "open" not in parent.attrib:
+            if child.tag != "summary" or parent.find("summary") is not child:
+                return False
+        child = parent
+    return True
 
 
 def _short(text: str, limit: int) -> str:
     return " ".join(_DROP.sub("", text).split())[:limit]
+
+
+def _title(text: str) -> str:
+    value = _short(text, 512)
+    return "" if _loading(value) else value
 
 
 def _html_url(base: str, href: str) -> str:
@@ -284,13 +384,19 @@ class _Article:
         self.links_truncated = False
         self.nodes = 0
         self.first_heading = ""
+        self.placeholder = None
 
     def render(self, node, *, preserve: bool = False, in_section: bool = False, lists: tuple = ()) -> None:
         self.nodes += 1
         if self.nodes > _NODE_LIMIT:
             raise _Full
         tag = node.tag
+        if node is self.placeholder:
+            self.text.boundary()
+            return
         if not isinstance(tag, str) or _hidden(node):
+            return
+        if tag == "button" and any(_verification_form(form) for form in node.iterancestors("form")):
             return
         in_section = in_section or tag in _SECTIONS
         if not in_section and (tag in {"header", "footer"} or node.get("role") in {"banner", "contentinfo"}):
@@ -335,7 +441,7 @@ class _Article:
         if tag in _BLOCK:
             self.text.boundary()
         if heading_start is not None:
-            self.first_heading = _short(" ".join(self.text.lines[heading_start:]).removeprefix("# "), 512)
+            self.first_heading = _title(" ".join(self.text.lines[heading_start:]).removeprefix("# "))
 
     def add_link(self, href: str, line: int, label: str):
         try:
@@ -362,6 +468,8 @@ class _Article:
         except (ValueError, etree.ParserError) as exc:
             raise WebError("unsupported_content", "Cannot parse HTML resource.") from exc
         self.text.truncated |= any("depth" in error.message.lower() for error in parser.error_log)
+        if _hidden(document):
+            return self.url
         base = next((node for node in document.iter("base") if "href" in node.attrib
                      and not any(parent.tag in {"template", "noscript", "svg", "math"}
                                  for parent in node.iterancestors())), None)
@@ -371,16 +479,15 @@ class _Article:
             except (ValueError, WebError):
                 pass
         title_node = document.find("./head/title")
-        title = _short("".join(title_node.itertext()), 512) if title_node is not None else ""
+        title = _title("".join(title_node.itertext())) if title_node is not None else ""
         if not title:
-            title = next((_short(node.get("content", ""), 512) for node in document.findall("./head/meta")
-                          if node.get("property", "").lower() == "og:title" and node.get("content", "").strip()), "")
+            for node in document.findall("./head/meta"):
+                if node.get("property", "").lower() == "og:title" and (title := _title(node.get("content", ""))):
+                    break
         root = None
         first_article = None
         for node in document.iter("main", "article"):
-            # libxml may put a visible main/article in an implicit head when
-            # an HTML5 document starts with a script and omits the body tag.
-            if _hidden(node) or any(parent.tag != "head" and _hidden(parent) for parent in node.iterancestors()):
+            if not _visible(node):
                 continue
             if node.tag == "main":
                 root = node
@@ -388,17 +495,30 @@ class _Article:
             first_article = node if first_article is None else False
         if root is None and first_article is not None and first_article is not False:
             root = first_article
-        body = next(document.iter("body"), document)
-        if root is None:
-            root = body
+        challenge = any(_visible_verification_form(form) for form in document.iter("form"))
         try:
-            self.render(root)
-            if root is not body and not self.text.lines and not self.text.current and not self.links:
-                # A layout placeholder can precede the actual article. Reuse
-                # the same parser tree, text limits and cumulative node budget.
-                self.render(body)
+            if root is not None:
+                self.render(root)
+            prompt = self.text.only_loading or (challenge and self.text.only_verification)
+            if root is None or (prompt and not self.links):
+                # Skip only loading placeholders. Keep their tail and check
+                # the rest of the page before rejecting a short prompt.
+                if self.text.only_loading:
+                    self.placeholder = root
+                self.text.discard_output()
+                self.first_heading = ""
+                # libxml may place visible HTML5 containers in an implicit
+                # head. Walk it and the body in order, skipping metadata.
+                for child in document:
+                    self.render(child)
         except _Full:
             self.text.truncated = True
+        self.text.boundary()
+        if self.text.lines and not self.links:
+            if self.text.only_loading:
+                raise WebError("unsupported_content", "Only a loading prompt was found. The page may require JavaScript.")
+            if challenge and self.text.only_verification:
+                raise WebError("unsupported_content", "The page requires verification.")
         return title or self.first_heading or self.url
 
 

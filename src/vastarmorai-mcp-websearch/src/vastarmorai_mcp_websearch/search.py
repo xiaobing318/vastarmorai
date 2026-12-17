@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from enum import IntEnum
 from itertools import pairwise
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
@@ -18,7 +19,7 @@ import idna
 from . import engines
 from .config import valid_provider_key
 from .network import WebError, checked_public_url, checked_url, fetch
-from .paid import AccountError, query_with_domains, search_paid, validate_query
+from .paid import AccountError, query_with_domains, search_paid, validate_query, validate_query_text
 from .serp import Candidate, parse_results
 
 
@@ -73,9 +74,8 @@ es-es se-sv ch-de ch-fr tw-tzh th-th tr-tr ua-uk uk-en us-en us-es vn-vi
 
 def normalize_search(arguments: dict) -> dict:
     """Complete schema-validated arguments before choosing a cache key or issuing a query."""
+    validate_query_text(arguments["query"])
     query = " ".join(arguments["query"].split())
-    if not query:
-        raise WebError("invalid_argument", "Query must contain text.")
     try:
         domains = {idna.encode(value.removesuffix("."), uts46=True, std3_rules=True).decode("ascii")
                    for value in arguments.get("domains", [])}
@@ -207,15 +207,19 @@ def _names_product(text: str, aliases: dict[str, str], products: set[str]) -> bo
                for alias, name in aliases.items())
 
 
-def _version_hit(wanted: str, actual: str) -> bool:
+def _version_prefixes(version: str) -> set[str]:
+    """Strict series prefixes of a normalized version, starting with major.minor."""
+    parts = version.split(".")
+    return {".".join(parts[:end]) for end in range(2, len(parts))}
+
+
+def _version_targets(actual: str) -> set[str]:
+    """Queries satisfied by this version, independent of how many were requested."""
     base, _, stage = actual.partition("-")
-    if "-" in wanted:
-        return actual == wanted
-    # A major.minor series includes its prereleases. A full unqualified patch
-    # version denotes the final release and cannot be satisfied by an RC.
-    if stage and wanted.count(".") >= 2:
-        return False
-    return base == wanted or base.startswith(wanted + ".")
+    if stage:
+        # A prerelease matches its exact tag and major.minor series, never a final patch.
+        return {actual, ".".join(base.split(".")[:2])}
+    return {actual} | _version_prefixes(actual)
 
 
 def _alternative_query(query: str, expected: dict, positions: list[_AnchorSpan]) -> bool:
@@ -229,7 +233,8 @@ def _alternative_query(query: str, expected: dict, positions: list[_AnchorSpan])
     return False
 
 
-def _anchor_match(expected: dict, title: str, snippet: str, comparison: bool, alternatives: bool) -> tuple[bool, bool]:
+def _anchor_match(expected: dict, prefixes: dict, title: str, snippet: str,
+                  comparison: bool, alternatives: bool) -> tuple[bool, bool]:
     """Check each named product independently. Absent targets can still provide context."""
     headline, summary = _anchors(title), _anchors(snippet)
     complete = True
@@ -240,9 +245,10 @@ def _anchor_match(expected: dict, title: str, snippet: str, comparison: bool, al
         if not seen:
             complete = False
             continue
-        hits = wanted & seen
         if key[0] == "version":
-            hits |= {v for v in wanted if any(_version_hit(v, actual) for actual in seen)}
+            hits = wanted.intersection(target for actual in seen for target in _version_targets(actual))
+        else:
+            hits = wanted & seen
         if hits:
             if alternatives:
                 return True, False
@@ -251,11 +257,11 @@ def _anchor_match(expected: dict, title: str, snippet: str, comparison: bool, al
                 # A headline comparing A with C cannot stand in for A versus B.
                 extra = primary - wanted
                 if key[0] == "version":
-                    extra = {v for v in extra if not any(_version_hit(w, v) or w.startswith(v + ".") for w in wanted)}
+                    extra = {v for v in extra if v not in prefixes[key] and wanted.isdisjoint(_version_targets(v))}
                 if extra:
                     return False, True
             continue
-        if key[0] == "version" and any("-" not in actual and v.startswith(actual + ".") for v in wanted for actual in seen):
+        if key[0] == "version" and not seen.isdisjoint(prefixes[key]):
             complete = False
             continue
         if not alternatives:
@@ -279,14 +285,24 @@ def _anchor_match(expected: dict, title: str, snippet: str, comparison: bool, al
     return complete, False
 
 
+class _Priority(IntEnum):
+    COMPLETE = 0
+    SNIPPET = 1
+    CONTEXT = 2
+    CONFLICTING_TITLE = 3
+
+
 def _ranked(candidates: list[Candidate], provider: str, args: dict) -> tuple[list[dict], bool, bool]:
     by_url = {}
     positions = []
     expected = _anchors(args["query"], positions)
+    prefixes = {key: {prefix for value in values for prefix in _version_prefixes(value)}
+                for key, values in expected.items() if key[0] == "version"}
     multiple = any(sum(len(ids) for (kind, _), ids in expected.items() if kind == category) > 1
                    for category in ("model", "version"))
     alternatives = multiple and _alternative_query(args["query"], expected, positions)
     comparison = multiple and not alternatives
+    single = bool(expected) and not multiple and len(expected.get(("sku", "ah"), ())) <= 1
     limit = args["limit"]
     complete = 0
     for rank, candidate in enumerate(candidates[:100]):
@@ -302,24 +318,36 @@ def _ranked(candidates: list[Candidate], provider: str, args: dict) -> tuple[lis
         ):
             continue
         earlier = by_url.get(identity)
-        if earlier is not None and (not comparison or earlier[1]):
+        if earlier is not None and (not (single or comparison) or earlier[0] == _Priority.COMPLETE):
             continue
         matched = False
         if expected:
-            matched, conflicts = _anchor_match(expected, title, snippet, comparison, alternatives)
-            if conflicts or (earlier is not None and not matched):
+            matched, conflicts = _anchor_match(expected, prefixes, title, snippet, comparison, alternatives)
+            if conflicts:
                 continue
+        priority = _Priority.COMPLETE if matched else _Priority.CONTEXT
+        if single and snippet:
+            title_match, title_conflict = _anchor_match(expected, prefixes, title, "", False, False)
+            if title_conflict:
+                priority = _Priority.CONFLICTING_TITLE
+            elif matched and not title_match:
+                priority = _Priority.SNIPPET
+        if earlier is not None and priority >= earlier[0]:
+            continue
+        # Only the original first unique window can qualify a single-target source.
+        # Better display records must not change which other engines receive the query.
+        if comparison or (earlier is None and len(by_url) < limit):
+            complete += matched
         row = {"title": title, "snippet": snippet, "url": link, "sources": [provider], "published_at": _date(candidate.date)}
-        by_url[identity] = (rank, matched, row)
-        complete += matched
-        if (complete if comparison else len(by_url)) >= limit:
+        by_url[identity] = (priority, rank, row)
+        if not single and (complete if comparison else len(by_url)) >= limit:
             break
     selected = list(by_url.values())
-    if comparison:
-        # Complete comparisons take the available slots. Rank breaks ties and
-        # determines the display order once the subset has been chosen.
-        selected = sorted(selected, key=lambda item: (not item[1], item[0]))[:limit]
-        selected.sort(key=lambda item: item[0])
+    if single or comparison:
+        selected = sorted(selected, key=lambda item: item[:2])[:limit]
+        if comparison:
+            # Preserve the upstream order after reserving slots for complete comparisons.
+            selected.sort(key=lambda item: item[1])
     return [row for _, _, row in selected], bool(complete), comparison
 
 
@@ -672,7 +700,7 @@ class SearchEngine:
                     self.queued_requests -= 1
         raise AssertionError("search retry loop exhausted")
 
-    def _eligible(self, args: dict, *, direct: bool) -> list[str]:
+    def eligible_free_engines(self, args: dict, *, direct: bool) -> list[str]:
         order = []
         invalid = False
         for name in self.auto_engine_order:
@@ -687,7 +715,7 @@ class SearchEngine:
                     continue
             order.append(name)
         if direct and invalid and not order:
-            raise WebError("invalid_argument", "The encoded query is too long for the selected search sources.")
+            raise WebError("invalid_argument", "Shorten the query or domain list to fit the 8192-character URL limit.")
         return order
 
     async def _auto(self, args: dict, stop: float, order: list[str]) -> dict:
@@ -782,7 +810,7 @@ class SearchEngine:
         args = normalize_search(arguments)
         stop = start + _DEADLINE - _FINISH_RESERVE
         if provider == "auto":
-            return await self._auto(args, stop, self._eligible(args, direct=True))
+            return await self._auto(args, stop, self.eligible_free_engines(args, direct=True))
         validate_query(provider, args)
         if generation is None:
             generation = self._generation
@@ -790,7 +818,7 @@ class SearchEngine:
             raise LocalSearchError("provider_unavailable", "The selected credential changed. Retry the search.", True)
         self.set_generation(generation)
         primary = self._primary = self._primaries.setdefault(provider, _Primary())
-        fallback = self._eligible(args, direct=False) if self.fallback_to_free else []
+        fallback = self.eligible_free_engines(args, direct=False) if self.fallback_to_free else []
         try:
             return await self._paid(args, provider, key, primary,
                                     min(stop, start + _PRIMARY_BUDGET) if fallback else stop)

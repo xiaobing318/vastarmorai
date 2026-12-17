@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from lxml import etree, html
 
 from .network import WebError
-from .pages import decode_text
+from .pages import decode_text, is_verification_prompt
 
 
 _HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b", re.I)
@@ -213,14 +213,5 @@ def _check_challenge_markup(root) -> None:
 
 def _check_refusal_heading(root) -> None:
     # Exact prompts only. Search result titles and queries often discuss these messages.
-    prompts = {
-        "captcha", "unusual traffic", "unusual traffic from your computer network",
-        "our systems have detected unusual traffic from your computer network",
-        "verify you are human", "verify you are a human", "verify that you are human",
-        "please verify you are human", "please verify that you are human", "are you a robot",
-        "请验证您是真人", "请验证你是真人", "请完成安全验证",
-        "請驗證您是真人", "請驗證你是真人", "請完成安全驗證",
-    }
-    if any(_text(node, 160).lower().rstrip(" .!?。！？") in prompts
-           for node in root.xpath("//title|//h1")):
+    if any(is_verification_prompt(_text(node, 160)) for node in root.xpath("//title|//h1")):
         raise WebError("rate_limited", "Search source refused the request.", True)

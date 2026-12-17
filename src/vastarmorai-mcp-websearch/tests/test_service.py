@@ -11,6 +11,17 @@ from vastarmorai_mcp_websearch.service import CAPACITY, WebService
 
 
 @pytest.mark.asyncio
+async def test_oversized_auto_url_rejected_before_cache_and_upstream_slot(monkeypatch):
+    web = WebService("auto", None)
+    web.upstream = CAPACITY  # All slots may still be held by retiring transports.
+    monkeypatch.setattr(web, "_cached", lambda key: pytest.fail("invalid query reached cache"))
+    with pytest.raises(WebError) as error:
+        await web.call(object(), "web_search", {"query": "汉" * 1000})
+    assert error.value.code == "invalid_argument"
+    assert not web.pending and not web._issued and not web.active_calls
+
+
+@pytest.mark.asyncio
 async def test_equivalent_searches_coalesce_and_cancel_independently(monkeypatch):
     web = WebService("auto", None)
     started = asyncio.Event()
@@ -205,7 +216,14 @@ async def test_abandoned_read_never_leaks_a_slot_or_consumes_a_new_key(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_validation_precedes_key_lookup_and_read_time_is_included(monkeypatch):
+@pytest.mark.parametrize("provider,invalid", [
+    pytest.param("deepseek", "x" * 10_001, id="common"),
+    pytest.param("tavily", "x" + " " * 10_000, id="before-whitespace-folding"),
+    pytest.param("exa", "x\ud800", id="isolated-surrogate"),
+    pytest.param("perplexity", "汉" * 2731, id="utf8-bytes"),
+    pytest.param("brave", "x" * 601, id="provider-limit"),
+])
+async def test_validation_precedes_key_lookup_and_read_time_is_included(monkeypatch, provider, invalid):
     starts = []
     loop = asyncio.get_running_loop()
 
@@ -217,12 +235,12 @@ async def test_validation_precedes_key_lookup_and_read_time_is_included(monkeypa
         assert started_at <= starts[0] <= loop.time()
         return {"status": "ok", "provider": provider, "results": []}
 
-    web = WebService("deepseek", read)
+    web = WebService(provider, read)
     monkeypatch.setattr(web.engine, "search", search)
     with pytest.raises(WebError) as error:
-        await web.call(object(), "web_search", {"query": "x" * 129})
+        await web.call(object(), "web_search", {"query": invalid})
     assert error.value.code == "invalid_argument" and not starts
-    await web.call(object(), "web_search", {"query": "example"})
+    await web.call(object(), "web_search", {"query": "x" * 129})
     assert len(starts) == 1
 
 
