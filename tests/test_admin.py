@@ -1,17 +1,34 @@
 from __future__ import annotations
 
+import asyncio
+import os
+import subprocess
 from http.cookiejar import CookieJar
 from pathlib import Path
 
 import httpx
 import pytest
 
-from vastarmorai_service_manager import admin, state
+from vastarmorai_service_manager import admin, admin_auth, admin_setup, state
 from vastarmorai_service_manager.admin_auth import API_PATH, AdminAuth, AdminError
 
 
 ORIGIN = "http://127.0.0.1:31811"
 SERVICE = "vastarmorai-mcp-materials"
+
+
+PASSWORD = "local test only password"
+
+
+def existing_credential(directory, password=PASSWORD):
+    path = directory / "admin-auth.json"
+    state.write_json(path, admin_auth.Credential.create(password.encode()).serialize())
+    return path
+
+
+def signed_up_app(controller, config, directory, port, assets):
+    existing_credential(directory)
+    return admin.create_admin_app(controller, config, directory, port, assets)
 
 
 class Controller:
@@ -52,7 +69,7 @@ def server(tmp_path, monkeypatch):
     assets.mkdir()
     (assets / "index.html").write_text("<html>vastarmorai console</html>", encoding="utf-8")
     controller = Controller()
-    return controller, admin.create_admin_app(controller, state.default_config_path(), tmp_path / "state", 31811, assets)
+    return controller, signed_up_app(controller, state.default_config_path(), tmp_path / "state", 31811, assets)
 
 
 def browser(app, *, host="127.0.0.1", port=31811, peer="127.0.0.1", cookies=None):
@@ -61,7 +78,7 @@ def browser(app, *, host="127.0.0.1", port=31811, peer="127.0.0.1", cookies=None
                              cookies=cookies)
 
 
-async def sign_in(client, password="xbyang"):
+async def sign_in(client, password=PASSWORD):
     response = await client.post(API_PATH + "/login", json={"password": password})
     assert response.status_code == 200
     client.headers["X-CSRF-Token"] = response.json()["csrfToken"]
@@ -100,14 +117,14 @@ async def test_change_persists_hash_and_revokes_every_session(server, tmp_path):
         await sign_in(first)
         await sign_in(second)
         old_credential = (tmp_path / "state" / "admin-auth.json").read_bytes()
-        assert (await first.post(API_PATH + "/password", json={"currentPassword": "xbyang",
-                                                               "newPassword": "全新 Password"})).status_code == 200
+        assert (await first.post(API_PATH + "/password", json={"currentPassword": PASSWORD,
+                                                               "newPassword": "全新 admin Password"})).status_code == 200
         assert (await second.get(API_PATH + "/session")).json() == {"authenticated": False}
-        assert (await first.post(API_PATH + "/login", json={"password": "xbyang"})).status_code == 401
+        assert (await first.post(API_PATH + "/login", json={"password": PASSWORD})).status_code == 401
         new_credential = (tmp_path / "state" / "admin-auth.json").read_bytes()
-        assert new_credential != old_credential and "全新 Password" not in new_credential.decode()
+        assert new_credential != old_credential and "全新 admin Password" not in new_credential.decode()
         auth = AdminAuth(tmp_path / "state")
-        token, session = auth.login("全新 Password")
+        token, session = auth.login("全新 admin Password")
         assert auth.session(token) == session
 
 
@@ -118,7 +135,7 @@ async def test_rejects_foreign_origin_host_peer_and_missing_csrf(server):
             assert (await client.get("/")).status_code == 403
     async with browser(app) as client:
         assert (await client.post(API_PATH + "/login", headers={"Origin": "http://127.0.0.1:31810"},
-                                  json={"password": "xbyang"})).status_code == 403
+                                  json={"password": PASSWORD})).status_code == 403
         await sign_in(client)
         path = API_PATH + f"/services/{SERVICE}/stop"
         assert (await client.post(path, headers={"X-CSRF-Token": "wrong"}, json={})).status_code == 403
@@ -131,24 +148,24 @@ async def test_rejects_foreign_origin_host_peer_and_missing_csrf(server):
 
 
 async def test_default_http_port_origin_is_same_authority(tmp_path):
-    app = admin.create_admin_app(Controller(), state.default_config_path(), tmp_path / "state", 80, tmp_path)
+    app = signed_up_app(Controller(), state.default_config_path(), tmp_path / "state", 80, tmp_path)
     async with browser(app, port=80) as client:
         for host, origin in [("127.0.0.1", "http://127.0.0.1"), ("localhost:80", "http://localhost"),
                              ("localhost", "http://localhost:80")]:
             response = await client.post(API_PATH + "/login", headers={"Host": host, "Origin": origin},
-                                         json={"password": "xbyang"})
+                                         json={"password": PASSWORD})
             assert response.status_code == 200
         for host, origin in [("localhost:81", "http://localhost:81"), ("localhost", "http://localhost:81"),
                              ("localhost", "http://127.0.0.1"), ("localhost:80:80", "http://localhost:80")]:
             response = await client.post(API_PATH + "/login", headers={"Host": host, "Origin": origin},
-                                         json={"password": "xbyang"})
+                                         json={"password": PASSWORD})
             assert response.status_code == 403
 
 
 async def test_same_browser_can_manage_two_local_installations(tmp_path):
     jar = CookieJar()
-    a = admin.create_admin_app(Controller(), state.default_config_path(), tmp_path / "one", 31811, tmp_path)
-    b = admin.create_admin_app(Controller(), state.default_config_path(), tmp_path / "two", 31821, tmp_path)
+    a = signed_up_app(Controller(), state.default_config_path(), tmp_path / "one", 31811, tmp_path)
+    b = signed_up_app(Controller(), state.default_config_path(), tmp_path / "two", 31821, tmp_path)
     async with browser(a, port=31811, cookies=jar) as first, browser(b, port=31821, cookies=jar) as second:
         await sign_in(first)
         assert (await second.get(API_PATH + "/session")).json() == {"authenticated": False}
@@ -204,19 +221,18 @@ def test_invalid_credential_fails_closed(tmp_path):
 
 
 def test_login_attempt_limit_and_expiry(tmp_path, monkeypatch):
-    from vastarmorai_service_manager import admin_auth
-
     # Lower cost of checking the limiter without changing the production work factor.
     monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
+    existing_credential(tmp_path)
     auth = AdminAuth(tmp_path)
     for _ in range(admin_auth.MAX_FAILURES):
         with pytest.raises(AdminError, match="invalid_credentials"):
             auth.login("bad")
     with pytest.raises(AdminError, match="too_many_attempts"):
-        auth.login("xbyang")
+        auth.login(PASSWORD)
     now = admin_auth.time.monotonic()
     monkeypatch.setattr(admin_auth.time, "monotonic", lambda: now + admin_auth.ATTEMPT_WINDOW + 1)
-    token, _ = auth.login("xbyang")
+    token, _ = auth.login(PASSWORD)
     monkeypatch.setattr(admin_auth.time, "monotonic",
                         lambda: now + admin_auth.ATTEMPT_WINDOW + admin_auth.SESSION_SECONDS + 2)
     assert auth.session(token) is None
@@ -236,7 +252,7 @@ async def test_admin_reads_real_configuration_and_empty_usage(tmp_path, monkeypa
     config = state.default_config_path()
     config.parent.mkdir()
     config.write_bytes((Path(__file__).resolve().parents[1] / "vastarmorai.json").read_bytes())
-    app = admin.create_admin_app(Controller(), config, state.data_dir(config), 31811, install)
+    app = signed_up_app(Controller(), config, state.data_dir(config), 31811, install)
     async with browser(app) as client:
         await sign_in(client)
         response = await client.get(API_PATH + "/services")
@@ -249,3 +265,292 @@ async def test_admin_reads_real_configuration_and_empty_usage(tmp_path, monkeypa
         report = (await client.get(API_PATH + "/analytics?year=2026")).json()
         assert report["lifetimeTokens"] == 0 and report["completedTasks"] == 0
         assert report["longestTaskMs"] is None
+
+
+@pytest.fixture
+def bootstrap(tmp_path, monkeypatch):
+    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
+    directory = tmp_path / "data"
+    run = tmp_path / "state" / ("a" * 24) / ("b" * 32)
+
+    def start():
+        return admin.create_admin_app(Controller(), state.default_config_path(), directory, 31811, tmp_path,
+                                      run_directory=run)
+
+    return start, directory, run / admin_setup.CODE_NAME
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_one_time_setup_replaces_only_missing_or_default_credential(bootstrap, legacy, tmp_path):
+    start, directory, path = bootstrap
+    credential = directory / "admin-auth.json"
+    if legacy:
+        existing_credential(directory, "xbyang")
+    initial = credential.read_bytes() if legacy else None
+    app = start()
+    code = path.read_text().strip()
+    assert len(code) == 43
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+    async with browser(app) as client:
+        snapshot = await client.get(API_PATH + "/setup")
+        status = snapshot.json()
+        assert 0 < status.pop("expiresInSeconds") <= 900 and code not in snapshot.text
+        assert status == {"setupRequired": True, "expired": False, "codePath": path.relative_to(tmp_path).as_posix()}
+        assert (await client.get(API_PATH + "/session")).json() == {"authenticated": False}
+        login = await client.post(API_PATH + "/login", json={"password": "xbyang"})
+        assert login.status_code == 403 and login.json()["error"] == "setup_required"
+        for route in ("services", "analytics", "gateway-settings"):
+            assert (await client.get(API_PATH + "/" + route)).status_code == 401
+        body = {"code": code, "password": PASSWORD}
+        for password in ("xbyang", "中" * 14, "中" * 342, 42, None):
+            bad = await client.post(API_PATH + "/setup", json={**body, "password": password})
+            assert bad.status_code == 400 and bad.json()["error"] == "invalid_password"
+        assert (credential.read_bytes() if credential.exists() else None) == initial
+        responses = await asyncio.gather(*(client.post(API_PATH + "/setup", json=body) for _ in range(3)))
+        assert sorted(r.status_code for r in responses) == [200, 409, 409]
+        assert not path.exists() and not path.with_name(admin_setup.STAGING_NAME).exists()
+        assert (await client.post(API_PATH + "/setup/renew", json={})).json() == {
+            "setupRequired": False, "codePath": None, "expiresInSeconds": 0, "expired": False,
+        }
+        assert (await client.get(API_PATH + "/session")).json() == {"authenticated": False}
+        assert PASSWORD not in credential.read_text() and code not in credential.read_text()
+        await sign_in(client)
+        assert (await client.post(API_PATH + "/password", json={
+            "currentPassword": PASSWORD, "newPassword": "中" * 14,
+        })).json()["error"] == "invalid_password"
+    async with browser(start()) as client:
+        assert not path.exists()
+        await sign_in(client)
+
+
+async def test_custom_legacy_password_remains_valid_and_unmodified(bootstrap):
+    start, directory, path = bootstrap
+    old = existing_credential(directory, "custom")
+    initial = old.read_bytes()
+    async with browser(start()) as client:
+        assert not path.exists()
+        await sign_in(client, "custom")
+        assert old.read_bytes() == initial
+        assert (await client.post(API_PATH + "/setup", json={"code": "", "password": PASSWORD})).status_code == 409
+
+
+async def test_password_character_and_utf8_byte_boundaries(bootstrap):
+    start, _, path = bootstrap
+    async with browser(start()) as client:
+        password = "中" * 15
+        exact = "中" * 341 + "x"
+        assert len(exact.encode("utf-8")) == 1024
+        body = {"code": path.read_text().strip(), "password": exact + "x"}
+        assert (await client.post(API_PATH + "/setup", json=body)).json()["error"] == "invalid_password"
+        assert (await client.post(API_PATH + "/setup", json={**body, "password": password})).status_code == 200
+        await sign_in(client, password)
+        change = {"currentPassword": password, "newPassword": exact + "x"}
+        assert (await client.post(API_PATH + "/password", json=change)).json()["error"] == "invalid_password"
+        change["newPassword"] = exact
+        assert (await client.post(API_PATH + "/password", json=change)).status_code == 200
+        await sign_in(client, exact)
+
+
+async def test_finished_setup_never_touches_run_code_again(bootstrap, monkeypatch):
+    start, _, path = bootstrap
+    setup = API_PATH + "/setup"
+    app = start()
+    async with browser(app) as client:
+        body = {"code": path.read_text().strip(), "password": PASSWORD}
+        assert (await client.post(setup, json=body)).status_code == 200
+        assert not path.exists()
+
+        def unexpected(*_):
+            pytest.fail("Finished setup must not touch a code file")
+
+        for action in ("publish", "check_identity", "discard"):
+            monkeypatch.setattr(admin_setup, action, unexpected)
+        for instance in (app, start()):
+            async with browser(instance) as tab:
+                current, renew, retry = await asyncio.gather(
+                    tab.get(setup), tab.post(setup + "/renew", json={}), tab.post(setup, json=body),
+                )
+                assert current.json() == renew.json() == {
+                    "setupRequired": False, "expired": False, "expiresInSeconds": 0, "codePath": None,
+                }
+                assert retry.status_code == 409 and not path.exists()
+
+
+async def test_expiry_read_only_renew_once_and_maintenance_gate(bootstrap, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 1
+    monkeypatch.setattr(admin_auth, "time", SimpleNamespace(monotonic=lambda: now))
+    start, _, path = bootstrap
+    app = start()
+    old = path.read_text().strip()
+    body = {"code": old, "password": PASSWORD}
+    setup = API_PATH + "/setup"
+    async with browser(app) as client:
+        assert (await client.post(setup + "/renew", json={})).status_code == 200
+        assert path.read_text().strip() == old
+        now += 900
+        assert (await client.get(setup)).json()["expired"]
+        assert (await client.post(setup, json=body)).json()["error"] == "setup_expired"
+        assert app.state.writes.drain()
+        assert (await client.get(setup)).json()["expired"]
+        assert (await client.post(setup + "/renew", json={})).status_code == 503
+        assert (await client.post(setup, json=body)).status_code == 503
+        assert path.read_text().strip() == old
+        app.state.writes.resume()
+        publications = []
+        publish = admin_setup.publish
+
+        def tracking(target, code):
+            publications.append(code)
+            return publish(target, code)
+
+        monkeypatch.setattr(admin_setup, "publish", tracking)
+        responses = await asyncio.gather(*(client.post(setup + "/renew", json={}) for _ in range(5)))
+        assert all(r.json()["expiresInSeconds"] == 900 for r in responses)
+        fresh = path.read_text().strip()
+        assert publications == [fresh] and old != fresh
+        assert (await client.post(setup, json=body)).json()["error"] == "invalid_setup_code"
+        assert (await client.post(setup, json={**body, "code": fresh})).status_code == 200
+
+
+async def test_setup_requires_local_origin_exact_routes_and_rate_limits(bootstrap):
+    start, _, path = bootstrap
+    app = start()
+    setup = API_PATH + "/setup"
+    async with browser(app) as client:
+        for url in (setup, setup + "/renew"):
+            assert (await client.post(url, headers={"Origin": "null"}, json={})).status_code == 403
+            assert (await client.post(url, content=b"{}")).status_code == 415
+            assert (await client.put(url, json={})).status_code == 401
+        assert (await client.post(setup + "/other", json={})).status_code == 401
+        assert (await client.get(setup + "/renew")).status_code == 401
+        for _ in range(admin_auth.MAX_FAILURES):
+            response = await client.post(setup, json={"code": "wrong", "password": PASSWORD})
+            assert response.status_code == 400
+        blocked = await client.post(setup, json={"code": path.read_text().strip(), "password": PASSWORD})
+        assert blocked.status_code == 429 and blocked.headers["Retry-After"] == "60"
+        assert (await client.post(setup + "/renew", json={})).status_code == 200
+
+
+async def test_renewal_window_is_independent_of_verification_and_preserves_valid_code(bootstrap, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 1
+    monkeypatch.setattr(admin_auth, "time", SimpleNamespace(monotonic=lambda: now))
+    start, _, path = bootstrap
+    setup = API_PATH + "/setup"
+    renew = setup + "/renew"
+    async with browser(start()) as client:
+        old = path.read_text().strip()
+        now += admin_auth.SETUP_SECONDS
+        replies = await asyncio.gather(*(client.post(renew, json={}) for _ in range(admin_auth.MAX_RENEWALS + 1)))
+        assert sum(response.status_code == 200 for response in replies) == admin_auth.MAX_RENEWALS
+        blocked, = (response for response in replies if response.status_code == 429)
+        assert blocked.headers["Retry-After"] == "60" and blocked.json()["error"] == "too_many_attempts"
+        fresh = path.read_text().strip()
+        assert fresh != old and not (await client.get(setup)).json()["expired"]
+        now += admin_auth.ATTEMPT_WINDOW - 1
+        assert (await client.post(renew, json={})).status_code == 429
+        assert (await client.post(setup, json={"code": old, "password": PASSWORD})).status_code == 400
+        now += 1
+        assert (await client.post(renew, json={})).status_code == 200
+        assert path.read_text().strip() == fresh
+        for _ in range(admin_auth.MAX_RENEWALS - 1):
+            assert (await client.post(renew, json={})).status_code == 200
+        assert (await client.post(renew, json={})).status_code == 429
+        assert (await client.post(setup, json={"code": fresh, "password": PASSWORD})).status_code == 200
+        await sign_in(client)
+
+
+async def test_setup_write_failure_is_retryable_and_refuses_damaged_credential(bootstrap, monkeypatch):
+    start, directory, path = bootstrap
+    async with browser(start()) as client:
+        body = {"code": path.read_text().strip(), "password": "x" * 1024}
+
+        def fail(*_):
+            raise OSError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(state, "write_json", fail)
+            assert (await client.post(API_PATH + "/setup", json=body)).status_code == 503
+        assert path.read_text().strip() == body["code"]
+        damaged = directory / "admin-auth.json"
+        directory.mkdir(exist_ok=True)
+        damaged.write_bytes(b"{")
+        assert (await client.post(API_PATH + "/setup", json=body)).status_code == 503
+        assert damaged.read_bytes() == b"{"
+        damaged.unlink()
+        assert (await client.post(API_PATH + "/setup", json=body)).status_code == 200
+
+
+async def test_setup_shutdown_cleans_code_and_locked_on_permission_failure(bootstrap, monkeypatch):
+    start, directory, path = bootstrap
+    app = start()
+    async with app.router.lifespan_context(app):
+        assert path.exists()
+    assert not path.exists()
+    if os.name == "nt":
+        def reject(*_):
+            raise PermissionError()
+        monkeypatch.setattr(admin_setup, "_windows_private_file", reject)
+    else:
+        path.parent.chmod(0o755)
+    async with browser(start()) as client:
+        assert (await client.get("/")).status_code != 401
+        assert (await client.get(API_PATH + "/setup")).json() == {
+            "setupRequired": True, "expired": False, "codePath": None, "expiresInSeconds": 0,
+        }
+        assert (await client.post(API_PATH + "/setup", json={"code": "", "password": PASSWORD})).status_code == 503
+        assert (await client.get(API_PATH + "/services")).status_code == 401
+        assert not path.exists() and not (directory / "admin-auth.json").exists()
+
+
+def test_setup_staging_cleanup_on_error_and_ownership_check(bootstrap, monkeypatch):
+    start, directory, path = bootstrap
+
+    def reject(*_):
+        raise PermissionError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admin_setup.os, "replace", reject)
+        start()
+    assert not path.exists() and not path.with_name(admin_setup.STAGING_NAME).exists()
+    auth = AdminAuth(directory, run_directory=path.parent)
+    code = path.read_text().strip()
+    path.rename(path.with_suffix(".old"))
+    path.write_text("not an issued code")
+    with pytest.raises(AdminError, match="setup_unavailable"):
+        auth.setup(code, PASSWORD)
+    assert path.read_text() == "not an issued code"
+
+
+def test_runtime_cleanup_removes_only_known_setup_files(tmp_path):
+    from vastarmorai_service_manager.supervisor import cleanup_runtime_files
+
+    run_id = "c" * 32
+    directory = tmp_path / run_id
+    directory.mkdir()
+    unknown = directory / "unrelated.code"
+    for path in (directory / admin_setup.CODE_NAME, directory / admin_setup.STAGING_NAME, unknown):
+        path.touch()
+    cleanup_runtime_files(tmp_path, {"runId": run_id})
+    assert list(directory.iterdir()) == [unknown]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Tests Windows setup file ACLs")
+def test_windows_setup_private_acl(bootstrap):
+    start, _, path = bootstrap
+    start()
+    check_acl = """
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:VAI_TEST_CODE_PATH
+$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IsInherited -or
+    $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow') { exit 1 }
+"""
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", check_acl],
+                   env={**os.environ, "VAI_TEST_CODE_PATH": str(path)}, check=True, timeout=30)

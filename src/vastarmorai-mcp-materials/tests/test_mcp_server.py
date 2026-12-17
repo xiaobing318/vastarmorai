@@ -24,6 +24,7 @@ from vastarmorai_mcp_materials import __version__
 from vastarmorai_mcp_materials import cli as mcp_cli
 from vastarmorai_mcp_materials import server as mcp_server
 from vastarmorai_mcp_materials.cli import _runtime_payload, reserve_server_socket
+from vastarmorai_mcp_materials.safety import safety_response
 from vastarmorai_mcp_materials.server import TOOL_CATEGORIES, TOOL_SPECS, create_mcp
 from vastarmorai_mcp_runtime.runtime import remove_owned_runtime
 
@@ -77,6 +78,8 @@ def _assert_tool_listing(tools: list[dict[str, Any]], *, max_limit: int, default
         for word in _ROUTING_WORDS[name]:
             assert word in description, (name, word)
         assert "status=verified 且 returned=true" in description
+        assert "safetyStop=true" in description
+        assert "否定" in description and "不重试" in description
 
         schema = tool["inputSchema"]
         assert "required" not in schema or not {"query", "limit"} & set(schema["required"])
@@ -84,6 +87,7 @@ def _assert_tool_listing(tools: list[dict[str, Any]], *, max_limit: int, default
         assert query["maxLength"] == 4096
         assert _HAN.search(query["description"]), name
         assert "“" in query["description"], name
+        assert "如果进液" in query["description"] and "刚进液" in query["description"]
         limit = schema["properties"]["limit"]
         assert _HAN.search(limit["description"]), name
         assert f"1 到 {max_limit} 的整数" in limit["description"]
@@ -97,6 +101,7 @@ def _assert_tool_listing(tools: list[dict[str, Any]], *, max_limit: int, default
         assert _CORE_OUTPUT_FIELDS <= set(output["required"])
         assert {
             "responseMode", "safeAnswer", "evidenceScopes", "recoveryHints", "message", "warnings",
+            "safetyStop", "candidateSkus", "clarification", "nextStep",
         } <= set(output["properties"])
         assert output["additionalProperties"] is True
 
@@ -175,6 +180,7 @@ def test_mcp_2025_06_18_handshake_lists_and_calls_all_tools() -> None:
             assert "source_unverified" in instructions
             assert "status=verified 且 returned=true" in instructions
             assert "recoveryHints" in instructions
+            assert "safetyStop=true" in instructions and "交接摘要" in instructions
             for tool_name in TOOL_CATEGORIES:
                 assert f"| {tool_name} |" in instructions
             session_id = initialise.headers["mcp-session-id"]
@@ -203,6 +209,9 @@ def test_mcp_2025_06_18_handshake_lists_and_calls_all_tools() -> None:
             }
             assert "也不要只为确认型号而额外调用本工具" in descriptions["get_products_info"]
             assert "优先且通常只使用本工具" in descriptions["get_service_support_info"]
+            assert "交接摘要" in descriptions["get_service_support_info"]
+            assert "供电接口" in descriptions["get_products_info"]
+            assert "publishedDate" in descriptions["get_social_media_info"]
             assert "驱动、安装、质保和故障问题改用 get_service_support_info" in descriptions[
                 "get_social_media_info"
             ]
@@ -289,9 +298,8 @@ def test_mcp_2025_06_18_handshake_lists_and_calls_all_tools() -> None:
             unverified_result = _sse_json(unverified)["result"]
             structured = unverified_result["structuredContent"]
             assert structured["responseMode"] == "source_unverified"
-            assert "DDU" in structured["results"][0]["content"]
-            assert "过热" in structured["results"][0]["content"]
-            assert "电压" in structured["results"][0]["content"]
+            assert structured["results"][0]["content"] == structured["results"][0]["excerpt"] == ""
+            assert all(term not in json.dumps(structured, ensure_ascii=False) for term in ("DDU", "过热", "电压"))
             safe_text = unverified_result["content"][0]["text"]
             assert "RESPONSE CONTRACT: source_unverified" in safe_text
             assert structured["safeAnswer"] in safe_text
@@ -529,7 +537,172 @@ async def test_query_schema_rejects_oversized_arguments_before_search(
 
     monkeypatch.setattr(index, "search", unexpected_search)
     with pytest.raises(Exception, match="4096"):
-        await mcp.call_tool("get_products_info", {"query": "x" * 4097})
+        await mcp.call_tool("get_products_info", {"query": "x" * 4095 + "冒烟"})
+
+
+@pytest.mark.parametrize("query", [
+    "显卡冒烟了，还能重新开机排查吗？", "显卡突然冒出一股黑烟", "电源接口有焦糊味",
+    "闻到了烧焦的味道，无信号", "显卡进了水，怎么送修？", "现在进液，但没有冒烟",
+    "没有冒烟、没进水，倒是闻到一股焦味", "没有冒烟但有焦味，怎么申请 RMA",
+    "昨天开始冒烟今天还有烟", "显卡之前好好的今天闻到烧焦味", "以前没进水，现在冒烟",
+    "假如没事就不送保了。但刚才进液了。", "RX 9070 XT 怎么送修？显卡冒 烟了！",
+    "有没有办法解决显卡冒烟？", "现在有焦味没有冒烟", "现在冒烟没有焦味", "咖啡溅到了显卡上",
+    "显卡上洒了水，可以重新开机吗？", "显卡冒出大量浓烟", "电源旁有一股焦臭味",
+    "现在主要是闻到了烧焦味", "把水洒在显卡上了", "刚刚冒了点烟",
+    "刚进液是否影响保修", "RX 9070 XT 进液了会影响保修吗", "现在进液会影响保修吗？",
+    "刚进液了，还想先看开不开得了机再送保。", "担心现在冒烟", "没冒烟但有烧焦味",
+    "如果是假设… 现在闻到焦味", "进液是否影响保修？我现在进液了",
+    "现在有焦味是否影响保修", "刚发现显卡进水会影响质保吗？",
+    "显卡进了水会影响保修吗", "RX 9070 XT 冒了黑烟会影响保修吗？",
+    "没有烟味和焦味，不过显卡刚进了几滴冷却液", "显卡冒起了一丝淡烟",
+    "没闻到任何焦味，但电源口有烧黑的痕迹", "显卡上泼了一点咖啡",
+    "没冒烟，但刚刚闻到烧焦的塑料味", "电源冒出了一股灰色的浓烟",
+    "没看到烟雾却闻到一股焦味", "冷却液滴进了显卡",
+    "昨天买的显卡开机冒烟", "昨天开始冒烟一直没停", "电源插头冒出来一小股青烟",
+    "显卡进水口漏水了", "接口迸出几丝电火花", "水冷显卡进水口有焦味",
+    "供电口有很多火星", "主板上的烟从显卡接口处往外冒",
+    "没有冒烟或闻到任何焦味，但现在显卡上倒了一点水",
+    "昨天就开始冒烟了，现在一直没停", "白烟一直不停从显卡里冒出来", "供电口看到了电火花",
+])
+def test_current_hazard_takes_precedence_over_all_other_topics(query: str) -> None:
+    result = safety_response("Products", query)
+    assert result is not None and result["safetyStop"] is True
+
+
+@pytest.mark.parametrize("query", [
+    "没冒烟，黑屏", "没闻到烧焦的味道", "我没有冒烟、焦味或进液，只是无信号",
+    "无明显焦味也没有进水", "没有异响、冒烟或焦味，显示黑屏", "焦味和冒烟都没有",
+    "假如刚刚装上就冒烟怎么办", "如果现在进水，能保修吗？", "没冒烟也没有进液",
+    "去年进液已经处理好，现在没信号", "显卡进过水，已处理好", "以前冒烟，现在没冒烟",
+    "上次有烧焦味，后来修好了。现在是花屏", "如果显卡冒烟呢？",
+    "RX 9070 XT 如果进液会影响保修吗？", "RX 9070 XT 进液 是否影响保修，质保政策 不在保修范围的情形",
+    "进液会影响保修吗？", "显卡进水会不会影响质保？", "担心显卡会冒烟",
+    "没看到冒出白色烟雾，也没发现烧焦的痕迹", "看不到任何明显的烧焦痕迹",
+    "未发现冒烟或者闻到焦糊味", "假如滴了几滴冷却液到显卡上怎么办？",
+    "旧卡去年冒出了一股浓烟，新卡只有黑屏", "没有闻到烧焦的塑料味",
+    "没有把可乐洒在显卡上", "没看到冒烟或闻到过焦味",
+    "没冒烟也没有火花", "旧显卡冒烟过，现在已经更换", "去年买的显卡上次进液已修好",
+    "如果从显卡里冒出很多黑烟会怎么样？", "没有看到任何火花或者闻到明显焦味",
+    "没有水倒到显卡上，只有显示器黑屏", "昨天显卡冒烟，后来已经处理好了",
+])
+def test_denied_historical_or_hypothetical_hazard_does_not_override_search(query: str) -> None:
+    assert safety_response("ServiceSupport", query) is None
+
+
+@pytest.mark.parametrize(("query", "expect_stop"), [
+    pytest.param("A" * 4094 + "冒烟", True, id="danger-at-character-limit"),
+    ("现在冒出了一股浓烟，黑屏了", True),
+    ("显卡刚进了一点水，开机无信号", True),
+    ("开机无信号，显卡刚刚冒出了一股白烟", True),
+    ("没冒烟但电源接口已经烧焦了，黑屏", True),
+    ("现在进了一点水，开机黑屏", True),
+    ("显卡冒着一缕白烟，显示无信号", True),
+    ("供电口有烧焦的痕迹，无信号", True),
+    ("现在显卡冒白色烟，开机无信号", True),
+    ("显卡里刚进了点水，黑屏", True),
+    ("我刚把可乐洒在了显卡上，现在黑屏", True),
+    ("昨天下单的卡正在冒烟，RX 9999 XT 型号哪里下载驱动", True),
+    ("昨天买的显卡正在冒烟，屏幕黑屏", True),
+    ("现在显卡冒烟过热，开机无信号", True),
+    ("刚刚显卡冒了很多烟，开机无信号", True),
+    ("开机白烟直冒", True),
+    ("我刚把水倒到了显卡上", True),
+    ("显卡冒火花后黑屏了", True),
+    ("现在烟正从显卡里冒出来，能继续用吗？", True),
+    ("昨天开始冒烟，现在还没停，显卡黑屏", True),
+    ("显卡刚刚浸了水，黑屏", True),
+    ("机箱冒出很多白烟，显卡没信号", True),
+    ("没有烟味和焦味，黑屏", False),
+    ("没有冒烟或闻到焦味", False),
+    ("没冒烟，也闻不到任何焦味，开机无信号", False),
+    ("液体洒在了桌上，显卡没进水", False),
+    ("水洒到桌子上，显卡却开始冒烟", True),
+    ("显卡刚洒了水", True),
+    ("从显卡上方升起一缕青烟", True),
+    ("显卡白烟不断，顺便查新品", True),
+    ("烧焦味和烟雾都没出现，电脑黑屏", False),
+    ("不是没冒烟，是已经烧了", True),
+    ("显卡刚进了3滴水，开机黑屏", True),
+    ("显卡刚进了三滴水", True),
+    ("显卡被淋湿了", True),
+    ("我刚刚把可乐洒显卡上了", True),
+    ("电脑里进了矿泉水", True),
+    ("显卡上方飘出呛鼻子的烟", True),
+    ("昨天出现焦味，今天仍有", True),
+    ("昨晚冒烟了，今天已经换新的了", False),
+    ("液冷防漏液保护是什么", False),
+    ("显卡正在冒出2股烟", True),
+    ("现在没有冒出2股烟", False),
+    ("以前进了三滴水，修好后换了另一台", False),
+    ("这张显卡能装进水冷机箱吗", False),
+    ("显卡现在没有在冒烟，也没焦味，黑屏", False),
+    ("现在显卡进了半杯水，开机黑屏", True),
+    ("显卡现在黑屏并且冒出一阵刺鼻的烟", True),
+    ("刚才洒了水在显卡上，开机无信号", True),
+    ("不小心倒水进了机箱，RX 9999 XT 规格", True),
+    ("没有倒水进机箱", False),
+    ("如果洒了一杯水在显卡上能保吗", False),
+    ("不小心倒水在桌上，没有洒在显卡上", False),
+    ("我担心会起火因为显卡现在正在冒烟，开机黑屏怎么办", True),
+    ("去年显卡突然冒烟，已修好。今天没冒烟，只是开机无信号", False),
+    ("担心会起火甚至冒烟，能不能预防", False),
+    ("没有冒烟或闻到任何焦味", False),
+    ("水冷显卡进水口和出水口如何区分？", False),
+])
+def test_mcp_prioritises_safety_across_routes_even_without_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, expect_stop: bool,
+) -> None:
+    mcp, index = create_mcp(make_config(tmp_path))
+
+    def unexpected_scan():
+        raise AssertionError("A stop response must not require the material directory")
+
+    if expect_stop:
+        monkeypatch.setattr(index, "_safe_markdown_files", unexpected_scan)
+    with TestClient(mcp.streamable_http_app(), base_url="http://127.0.0.1:8383") as client:
+        headers = _initialize_session(client)
+        for request_id, (name, category) in enumerate(TOOL_CATEGORIES.items(), start=2):
+            response = client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": name, "arguments": {"query": query}},
+            })
+            rpc = _sse_json(response)["result"]
+            assert not rpc["isError"]
+            data = rpc["structuredContent"]
+            assert data["status"] == "no_results" and data["results"] == []
+            assert data["query"] == query and data["category"] == category
+            text = rpc["content"][0]["text"]
+            if not expect_stop:
+                assert not data.get("safetyStop") and "safeAnswer" not in data
+                assert data["recoveryHints"] and json.loads(text) == data
+                continue
+            assert data["safetyStop"] is True
+            assert {"responseMode", "recoveryHints", "nextStep", "clarification"}.isdisjoint(data)
+            assert text.startswith("RESPONSE CONTRACT: safety_stop\n")
+            assert text.partition("SAFE_ANSWER:\n")[2] == data["safeAnswer"]
+            assert query not in text and "不要重试" in text
+            assert all(term in data["safeAnswer"] for term in (
+                "停止试机", "400-966-3588", "https://www.vastarmor.com.cn/policy/",
+            ))
+        assert client.delete("/mcp", headers=headers).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_mcp_search_reports_its_own_snapshot_without_rescanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp, index = create_mcp(make_config(tmp_path))
+    original_scan = index._safe_markdown_files
+    scans = 0
+
+    def count_scan():
+        nonlocal scans
+        scans += 1
+        return original_scan()
+
+    monkeypatch.setattr(index, "_safe_markdown_files", count_scan)
+    await mcp.call_tool("get_products_info", {"query": "RX 9070 XT"})
+    assert scans == 1
 
 
 @pytest.mark.asyncio

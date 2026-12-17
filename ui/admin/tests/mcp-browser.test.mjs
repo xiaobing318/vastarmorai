@@ -18,6 +18,8 @@ const browser = process.env.CHROME_BIN || [
 if (!browser) throw Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
 test('mounted MCP workspace reconciles polling, instance changes and read-only links',
   t => runBrowserFixture(t, 'mcp-browser.html'));
+test('first setup, renewal and gateway edits preserve authentication and saved values',
+  t => runBrowserFixture(t, 'gateway-browser.html', { size: '390,844' }));
 test('session branch graph selects true message paths and preserves ledger navigation',
   t => runBrowserFixture(t, 'sessions-browser.html', { size: '1440,1000' }));
 test('session ledger uses cards and respects reduced motion on a narrow viewport',

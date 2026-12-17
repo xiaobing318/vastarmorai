@@ -14,7 +14,9 @@ from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
 
 from vastarmorai_service_manager import cli, installation, providers, state
-from vastarmorai_service_manager.config import gateway_configuration, load_config, validate_configuration_data
+from vastarmorai_service_manager.config import (
+    gateway_capacity, gateway_configuration, has_legacy_proxy_flags, load_config, validate_configuration_data,
+)
 from vastarmorai_service_manager.preset import portable_preset
 
 
@@ -273,18 +275,88 @@ def test_managed_metrics_are_enabled_once_and_disabled_mcp_can_have_missing_file
     assert load_config(path).gateway_config()["managedMcpServers"][0]["enabled"] is False
 
 
-@pytest.mark.parametrize(("arguments", "expected"), [
-    ([], False),
-    (["--ui-mcp-proxy"], True),
-    (["--ui-mcp-proxy", "--no-webui-mcp-proxy"], False),
-    (["--no-ui-mcp-proxy", "--webui_mcp_proxy"], True),
-])
-def test_gateway_proxy_follows_explicit_llama_toggle(tmp_path, arguments, expected):
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_gateway_proxy_uses_only_gateway_setting_even_on_upgrade(tmp_path, enabled):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["llamaServer"]["arguments"] = arguments
+    original = raw["llamaServer"]["arguments"].copy()
+    assert not has_legacy_proxy_flags(original)
+    raw["llamaServer"]["arguments"].extend([
+        "--ui-mcp-proxy", "--no-ui-mcp-proxy", "--webui-mcp-proxy", "--no-webui-mcp-proxy",
+        "--ui_mcp_proxy", "--no_ui_mcp_proxy", "--webui_mcp_proxy", "--no_webui_mcp_proxy",
+        "--ui-mcp-proxy=false", "--no-webui_mcp-proxy=true", "--webui_mcp_proxy=1", "--ui-mcp-proxy",
+    ])
+    if enabled is None:
+        del raw["gateway"]["enableCorsProxy"]
+    else:
+        raw["gateway"]["enableCorsProxy"] = enabled
     path.write_text(json.dumps(raw), encoding="utf-8")
-    assert gateway_configuration(path)["uiProxyEnabled"] is expected
+    config = load_config(path)
+    assert has_legacy_proxy_flags(config.raw["llamaServer"]["arguments"])
+    argv = config.llama_argv(31812, config.preset)
+    assert argv[argv.index("--metrics") + 1:] == original + (["--ui-mcp-proxy"] if enabled else [])
+    generated = gateway_configuration(path)
+    assert generated == config.gateway_config()
+    assert "uiProxyEnabled" not in generated
+    assert generated["gateway"]["enableCorsProxy"] is bool(enabled)
+    assert json.loads(path.read_text(encoding="utf-8")) == raw
+
+
+@pytest.mark.parametrize("flag", ["--agent", "--no-agent", "-ag", "-no-ag", "--no_agent", "--agent=true"])
+def test_combined_tools_and_proxy_flags_conflict_with_gateway_setting(tmp_path, flag):
+    raw = json.loads(configuration(tmp_path).read_text(encoding="utf-8"))
+    raw["llamaServer"]["arguments"] = ["--ui-agent"]
+    validate_configuration_data(raw)
+    raw["llamaServer"]["arguments"].append(flag)
+    with pytest.raises(ValueError, match="gateway.enableCorsProxy"):
+        validate_configuration_data(raw)
+
+
+def test_gateway_capacity_defaults_apply_to_template_and_previous_v4_files(tmp_path):
+    path = configuration(tmp_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    defaults = {
+        "maxModelRequestMiB": 256, "maxConcurrentModelRequests": 8,
+        "modelRequestBodyTimeoutSeconds": 120, "enableCorsProxy": False,
+    }
+    for key, value in defaults.items():
+        assert raw["gateway"].pop(key) == value
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert gateway_capacity({}) == defaults
+    assert gateway_capacity(load_config(path).raw["gateway"]) == defaults
+    assert gateway_configuration(path)["gateway"] == {
+        **raw["gateway"], **defaults, "allowedOrigins": list(load_config(path).origins),
+    }
+    assert json.loads(path.read_text(encoding="utf-8")) == raw
+
+
+@pytest.mark.parametrize("field, maximum", [
+    ("maxModelRequestMiB", 1024),
+    ("maxConcurrentModelRequests", 64),
+    ("modelRequestBodyTimeoutSeconds", 600),
+])
+def test_model_capacity_bounds_for_launcher_and_standalone_gateway(field, maximum):
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    for value in (1, maximum):
+        raw["gateway"][field] = value
+        assert validate_configuration_data(raw)["gateway"][field] == value
+        assert gateway_capacity(raw["gateway"])[field] == value
+    for value in (0, -1, maximum + 1, "1", True, 1.5, None, float("nan"), float("inf")):
+        raw["gateway"][field] = value
+        with pytest.raises(ValueError, match=field):
+            validate_configuration_data(raw)
+        with pytest.raises(ValueError, match=field):
+            gateway_capacity(raw["gateway"])
+
+
+def test_proxy_switch_is_strictly_boolean():
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    for value in (0, 1, "true", None, [], {}):
+        raw["gateway"]["enableCorsProxy"] = value
+        with pytest.raises(ValueError, match="enableCorsProxy"):
+            validate_configuration_data(raw)
+        with pytest.raises(ValueError, match="enableCorsProxy"):
+            gateway_capacity(raw["gateway"])
 
 
 def test_default_websearch_and_custom_instances_share_the_managed_gateway():
@@ -584,6 +656,7 @@ def test_distinct_instances_derive_routes_and_child_configuration_from_id(tmp_pa
     for entry, service in zip(managed, config.raw["mcpServers"], strict=True):
         child = config.mcp_config(service)
         assert child["server"]["name"] == entry["displayName"] == service["id"]
+        assert entry["type"] == service["type"]
         assert entry["url"] == f"/{service['id']}/mcp"
         assert len(entry["tools"]) == 5
         assert child["materials"]["root"] == str(tmp_path / service["settings"]["root"])

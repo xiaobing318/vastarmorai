@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import math
+import os
 import secrets
 import threading
 import time
@@ -12,7 +15,7 @@ from pathlib import Path
 
 from vastarmorai_mcp_runtime.paths import checked_path
 
-from . import state
+from . import admin_setup, state
 
 
 COOKIE_NAME = "vastarmorai_admin_session"
@@ -20,7 +23,11 @@ API_PATH = "/vastarmorai/admin/api"
 SESSION_SECONDS = 8 * 60 * 60
 PASSWORD_ITERATIONS = 600_000
 MAX_FAILURES = 8
+MAX_RENEWALS = 8
 ATTEMPT_WINDOW = 60
+SETUP_SECONDS = 15 * 60
+# For detecting old installations only. Never create or accept this credential.
+_LEGACY_PASSWORD = b"xbyang"
 
 
 class AdminError(Exception):
@@ -41,8 +48,26 @@ def _password_bytes(value: object) -> bytes:
     return raw
 
 
+def _new_password(value: object) -> bytes:
+    raw = _password_bytes(value)
+    if not isinstance(value, str) or len(value) < 15 or raw == _LEGACY_PASSWORD:
+        raise AdminError(400, "invalid_password")
+    return raw
+
+
 def _digest(password: bytes, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password, salt, PASSWORD_ITERATIONS)
+
+
+def _reserve_attempt(attempts: deque[tuple[float, object]], limit: int) -> tuple[float, object]:
+    """Reserve under the lock that protects this operation's sliding window."""
+    ticket = (time.monotonic(), object())
+    while attempts and attempts[0][0] <= ticket[0] - ATTEMPT_WINDOW:
+        attempts.popleft()
+    if len(attempts) >= limit:
+        raise AdminError(429, "too_many_attempts")
+    attempts.append(ticket)
+    return ticket
 
 
 @dataclass(frozen=True)
@@ -76,21 +101,109 @@ class Session:
 
 
 class AdminAuth:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, run_directory: Path | None = None):
         self.path = checked_path(directory.absolute() / "admin-auth.json")
         self._lock = threading.Lock()
+        self._setup_lock = threading.Lock()
         self._sessions: dict[str, Session] = {}
         self._attempts: deque[tuple[float, object]] = deque()
+        self._renewals: deque[tuple[float, object]] = deque()
+        self._code_path = run_directory.absolute() / admin_setup.CODE_NAME if run_directory else None
+        self._code_file: os.stat_result | None = None
+        self._code_digest: bytes | None = None
+        self._deadline = 0.0
         # The supervisor owns this configuration exclusively throughout its lifetime.
         try:
             raw = state.read_json(self.path)
-            if raw is None:
-                self._credential = Credential.create(b"xbyang")
-                state.write_json(self.path, self._credential.serialize())
-            else:
-                self._credential = Credential.parse(raw)
+            credential = None if raw is None else Credential.parse(raw)
         except (KeyError, TypeError, ValueError, UnicodeError):
-            raise ValueError(f"Invalid admin credential file: {self.path}") from None
+            raise ValueError(f"Invalid admin credential file: {self.path}，请恢复备份") from None
+        if credential and hmac.compare_digest(_digest(_LEGACY_PASSWORD, credential.salt), credential.digest):
+            credential = None
+        self._credential = credential
+        self._initial = raw if credential is None else None
+        if credential is None and self._code_path:
+            self._issue_code()
+
+    def _discard_code(self) -> None:
+        self._code_digest = None
+        if self._code_file and self._code_path:
+            admin_setup.discard(self._code_path, self._code_file)
+        self._code_file = None
+
+    def close(self) -> None:
+        with self._setup_lock:
+            self._discard_code()
+
+    def _issue_code(self) -> None:
+        assert self._code_path is not None
+        code = secrets.token_urlsafe(32)
+        try:
+            self._code_file = admin_setup.publish(self._code_path, code)
+        except (OSError, ValueError):
+            self._discard_code()
+            logging.getLogger(__name__).warning("管理功能已锁定，请修复运行目录权限并重启")
+            return
+        self._code_digest = hashlib.sha256(code.encode("ascii")).digest()
+        self._deadline = time.monotonic() + SETUP_SECONDS
+
+    def _setup_status(self) -> dict:
+        location = None
+        remaining = 0
+        if self._code_path and self._code_digest:
+            # Return only state/<profile>/<run>/admin-setup.code, never its contents.
+            location = "/".join(self._code_path.parts[-4:])
+            remaining = max(0, math.ceil(self._deadline - time.monotonic()))
+        return {"setupRequired": self._credential is None, "codePath": location,
+                "expiresInSeconds": remaining, "expired": location is not None and remaining == 0}
+
+    def setup_status(self) -> dict:
+        with self._setup_lock:
+            return self._setup_status()
+
+    def renew_setup(self) -> dict:
+        with self._setup_lock:
+            # Count every renewal POST, including duplicate tabs. Never consume
+            # a verification attempt or rotate a code that is still valid.
+            _reserve_attempt(self._renewals, MAX_RENEWALS)
+            if self._code_digest and time.monotonic() >= self._deadline:
+                self._issue_code()
+            return self._setup_status()
+
+    def setup(self, code: object, password: object) -> None:
+        # Only a valid code can start password derivation. Serialize it with
+        # renewal and shutdown, leaving unrelated browser requests responsive.
+        with self._setup_lock:
+            if self._credential is not None:
+                raise AdminError(409, "setup_complete")
+            if not self._code_digest or not self._code_file or not self._code_path:
+                raise AdminError(503, "setup_unavailable")
+            if time.monotonic() >= self._deadline:
+                raise AdminError(409, "setup_expired")
+            with self._lock:
+                ticket = _reserve_attempt(self._attempts, MAX_FAILURES)
+            if (not isinstance(code, str) or not code.isascii()
+                    or not hmac.compare_digest(hashlib.sha256(code.encode("ascii")).digest(), self._code_digest)):
+                raise AdminError(400, "invalid_setup_code")
+            with self._lock:
+                self._attempts.remove(ticket)
+            updated = Credential.create(_new_password(password))
+            if time.monotonic() >= self._deadline:
+                raise AdminError(409, "setup_expired")
+            try:
+                admin_setup.check_identity(self._code_path, self._code_file)
+            except (OSError, ValueError):
+                self._discard_code()
+                raise AdminError(503, "setup_unavailable") from None
+            if state.read_json(self.path) != self._initial:
+                raise AdminError(503, "credential_write_failed")
+            state.write_json(self.path, updated.serialize())
+            self._discard_code()
+            self._initial = None
+            with self._lock:
+                self._credential = updated
+                self._sessions.clear()
+                self._attempts.clear()
 
     def session(self, token: str | None) -> Session | None:
         if not token:
@@ -104,14 +217,11 @@ class AdminAuth:
 
     def _check_password(self, value: object) -> Credential:
         raw = _password_bytes(value)
-        ticket = (time.monotonic(), object())
         with self._lock:
-            while self._attempts and self._attempts[0][0] <= ticket[0] - ATTEMPT_WINDOW:
-                self._attempts.popleft()
-            if len(self._attempts) >= MAX_FAILURES:
-                raise AdminError(429, "too_many_attempts")
-            self._attempts.append(ticket)
             credential = self._credential
+            if credential is None:
+                raise AdminError(403, "setup_required")
+            ticket = _reserve_attempt(self._attempts, MAX_FAILURES)
         if not hmac.compare_digest(_digest(raw, credential.salt), credential.digest):
             raise AdminError(401, "invalid_credentials")
         with self._lock:
@@ -139,7 +249,7 @@ class AdminAuth:
                 self._sessions.pop(token, None)
 
     def change_password(self, token: str, current: object, new: object) -> None:
-        raw = _password_bytes(new)
+        raw = _new_password(new)
         verified = self._check_password(current)
         updated = Credential.create(raw)
         with self._lock:

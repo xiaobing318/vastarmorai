@@ -49,7 +49,7 @@ async def test_ui_relay_checks_nondefault_management_port_on_each_hop():
         seen.append((request.url.host, request.url.port))
         return httpx.Response(302, headers={"location": "https://127.0.0.1:27431/"})
 
-    raw = {**_root_config(), "uiProxyEnabled": True, "adminPort": 27431}
+    raw = {**_root_config(enableCorsProxy=True), "adminPort": 27431}
     app = create_gateway_app(raw, "http://127.0.0.1:8283", MCP_URLS)
     async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as upstream:
         _set_upstream_client(app, upstream)
@@ -65,7 +65,7 @@ async def test_public_relay_can_use_the_same_port_as_the_local_admin():
         seen.append(request.url.host)
         return httpx.Response(200, content=b"public")
 
-    raw = {**_root_config(), "uiProxyEnabled": True, "adminPort": 443}
+    raw = {**_root_config(enableCorsProxy=True), "adminPort": 443}
     app = create_gateway_app(raw, "http://127.0.0.1:8283", MCP_URLS)
     async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as upstream:
         _set_upstream_client(app, upstream)
@@ -83,7 +83,7 @@ async def test_ui_relay_only_forwards_public_get_headers_to_a_different_origin()
             return httpx.Response(302, headers={"location": "https://cdn.example/icon"})
         return httpx.Response(200, content=b"icon")
 
-    raw = {**_root_config(), "uiProxyEnabled": True}
+    raw = _root_config(enableCorsProxy=True)
     app = create_gateway_app(raw, "http://127.0.0.1:8283", MCP_URLS)
     async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as upstream:
         _set_upstream_client(app, upstream)

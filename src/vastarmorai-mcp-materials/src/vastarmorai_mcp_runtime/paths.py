@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -36,6 +37,15 @@ def checked_path(path: Path) -> Path:
     for item in (*reversed(path.parents), path):
         try:
             info = item.lstat()
+            # Consecutive atomic replacements can retire more than one inode
+            # during startup. Retry only unlinked regular files. A hard link,
+            # redirect or special file must still fail on the first sighting.
+            for delay in (0, 0.001, 0.005):
+                if item != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 0:
+                    break
+                if delay:
+                    time.sleep(delay)
+                info = item.lstat()
         except FileNotFoundError:
             break
         if (stat.S_ISLNK(info.st_mode)

@@ -347,3 +347,26 @@ def test_runtime_io_and_locks_reject_redirected_parent(tmp_path):
         state.finish_state(root, {"runId": "active"}, locked=True)
     assert list(sentinel.parent.iterdir()) == [sentinel]
     assert sentinel.read_text() == '{"runId":"active"}'
+
+
+def test_status_displays_only_setup_location(monkeypatch, capsys):
+    from vastarmorai_service_manager.admin_setup import CODE_NAME
+
+    config = state.default_config_path()
+    root = state.state_dir(config)
+    run_id = "a" * 32
+    state.write_state(root, {"runId": run_id, "supervisor": {}, "status": "running"})
+    monkeypatch.setattr(cli.processes, "is_alive", lambda _: True)
+    monkeypatch.setattr(cli.processes, "identity_state", lambda _: "alive")
+    code = root / run_id / CODE_NAME
+    code.parent.mkdir(mode=0o700)
+    code.write_text("must-never-be-shown")
+    assert cli.status(config) == 0
+    output = capsys.readouterr().out
+    assert str(code) in output and "must-never-be-shown" not in output
+    assert cli.status(config, json_output=True) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["adminSetupCodePath"] == str(code) and "must-never-be-shown" not in output
+    code.unlink()
+    assert cli.status(config, json_output=True) == 0
+    assert "adminSetupCodePath" not in json.loads(capsys.readouterr().out)

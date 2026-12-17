@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { canEditSettings, canRunAction, live, statusLabel, type Localize, type Service, type ServiceAction } from './api';
+  import { canEditSettings, canRunAction, live, statusLabel, type Localize, type Service, type ServiceAction, type ServiceList } from './api';
   let {
     services,
+    materialsStatus = 'unknown',
     t,
     busy,
     onaction,
     onsettings,
   }: {
     services: Service[];
+    materialsStatus: ServiceList['materialsStatus'];
     t: Localize;
     busy: boolean;
     onaction: (id: string, action: ServiceAction) => void;
@@ -41,7 +43,13 @@
   >
 </header>
 <section class="panel service-panel" aria-label={t('MCP 服务实例', 'MCP instances')}>
-  <div class="panel-title"><h2>{t('MCP 服务实例', 'MCP instances')}</h2></div>
+  <div class="panel-title">
+    <h2>{t('MCP 服务实例', 'MCP instances')}</h2>
+    <span class="status" role="status" class:running={materialsStatus === 'ok'}
+      class:failed={materialsStatus === 'unavailable'} class:degraded={materialsStatus === 'degraded'}>
+      <span aria-hidden="true"></span>{t('资料查询', 'Materials lookup')} · {statusLabel(materialsStatus, t)}
+    </span>
+  </div>
   <div class="table-scroll">
     <table>
       <thead
@@ -138,3 +146,9 @@
     </table>
   </div>
 </section>
+
+<style>
+  .panel-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .status.degraded { color: #875300; }
+  .status.degraded span { background: #ba7f10; }
+</style>

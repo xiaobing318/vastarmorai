@@ -41,6 +41,7 @@ def test_llama_environment_filters_managed_options_and_keeps_credentials(monkeyp
         "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO",
         "LLAMA_ARG_HOST", "LLAMA_ARG_PORT", "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET",
         "LLAMA_ARG_API_PREFIX", "LLAMA_ARG_STATIC_PATH", "LLAMA_ARG_UI", "LLAMA_ARG_NO_UI",
+        "LLAMA_ARG_UI_MCP_PROXY", "LLAMA_ARG_NO_UI_MCP_PROXY", "LLAMA_ARG_AGENT", "LLAMA_ARG_NO_AGENT",
     }
     for name in filtered:
         monkeypatch.setenv(name, "ignored")
@@ -80,7 +81,7 @@ def test_temporary_examples(shell, tmp_path):
         assert commands == [
             r'$env:VASTARMORAI_HOME = "D:\AI\vastarmorai"',
             "$env:VASTARMORAI_HOME",
-            r'& "$env:LOCALAPPDATA\Programs\vastarmorai\0.13.1\vastarmorai-gui.exe"',
+            r'& "$env:LOCALAPPDATA\Programs\vastarmorai\0.14.0\vastarmorai-gui.exe"',
             "Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue",
         ]
         if os.name != "nt":

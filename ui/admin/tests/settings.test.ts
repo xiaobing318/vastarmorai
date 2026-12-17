@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'vite';
-import { canEditSettings, canRunAction, copySettings, sameSettings, type Service } from '../src/api.ts';
+import { canEditSettings, canRunAction, copySettings, passwordError, sameSettings, type Service } from '../src/api.ts';
+
+test('new passwords count Unicode code points and enforce the UTF-8 byte limit', () => {
+  const en = (_zh: string, english: string) => english;
+  const check = (value: string) => passwordError(value, value, en);
+  assert.notEqual(check('🌱'.repeat(14)), '');
+  assert.equal(check('🌱'.repeat(15)), '');
+  assert.equal(check('🌱'.repeat(256)), '');
+  assert.notEqual(check('🌱'.repeat(256) + 'A'), '');
+  assert.notEqual(passwordError('A'.repeat(15), 'B'.repeat(15), en), '');
+});
 
 test('a deleted reference file stays pending until it disappears from the running instance', () => {
   const saved = { provider: 'auto' };

@@ -90,6 +90,9 @@ class RequiredTests:
     def __init__(self):
         self.skipped = []
         self.required = {
+            "tests/test_customer_stack.py::test_customer_tool_loop",
+            "tests/test_gateway_model.py::test_default_limits_and_opt_in_relay",
+            "tests/test_lifecycle.py::test_upgrade_requires_password_rotation_and_gateway_settings_wait_for_restart",
             "tests/test_session_large_record.py::test_large_saved_and_original_attachments_and_export[97-MiB]",
             "tests/test_lifecycle.py::test_detached_lifecycle_keeps_argv_and_logs",
             "tests/test_dev_commands.py::test_native_service_arguments_and_callers_directory",

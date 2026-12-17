@@ -5,23 +5,27 @@
       "references": [
         {
           "description": "查瀚铠官网各业务入口",
-          "url": "https://www.vastarmor.com/"
+          "url": "https://www.vastarmor.com.cn/"
         },
         {
-          "description": "按系列查瀚铠显卡型号与规格",
-          "url": "https://www.vastarmor.com/vga/"
+          "description": "核对显卡与扩展坞目录、完整型号和规格",
+          "url": "https://www.vastarmor.com.cn/vga/"
         },
         {
           "description": "按瀚铠型号和操作系统查驱动",
-          "url": "https://www.vastarmor.com/download/"
+          "url": "https://www.vastarmor.com.cn/download/"
         },
         {
           "description": "核对瀚铠显卡保修与送修政策",
-          "url": "https://www.vastarmor.com/policy/"
+          "url": "https://www.vastarmor.com.cn/policy/"
         },
         {
-          "description": "查瀚铠官方产品新闻",
-          "url": "https://www.vastarmor.com/news/"
+          "description": "核对个人送保申请材料，提供入口供用户自行填写",
+          "url": "https://partner.wpgcnc.com/Disty/Portal/B2CRMARecord/VARMARecord_edit"
+        },
+        {
+          "description": "核对瀚铠产品新闻发布日期，在售情况需另查",
+          "url": "https://www.vastarmor.com.cn/news/"
         },
         {
           "description": "查瀚铠合作店铺与区域经销商",
@@ -55,6 +59,10 @@
         {
           "description": "按产品与系统查 AMD 驱动和安装帮助",
           "url": "https://www.amd.com/zh-cn/support/download/drivers.html"
+        },
+        {
+          "description": "按 AMD 指南区分无供电、无显示和无法启动（英文）",
+          "url": "https://www.amd.com/en/resources/support-articles/faqs/PIBRMATS1.html"
         },
         {
           "description": "查 Adrenalin 显示、游戏与录制设置",

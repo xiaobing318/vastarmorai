@@ -15,6 +15,7 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from io import BytesIO
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import quote, urlsplit
@@ -33,9 +34,10 @@ from vastarmorai_mcp_runtime.paths import bind_home, checked_path, home_lease, p
 from vastarmorai_mcp_websearch.network import WebError, checked_public_url
 
 from . import __version__, lifecycle_gate, state
-from .config import read_json
+from .config import gateway_capacity, read_json
 from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER
 from .gateway_relay import PublicRelayTransport
+from .gateway_health import MaterialsHealth
 from .gateway_routes import LeasedRoutes, RouteRegistry
 from .gateway_ui import ChatAssets
 from .providers import is_service_id
@@ -315,6 +317,10 @@ class GatewaySettings:
     connect_timeout_seconds: float
     upstream_timeout_seconds: float
     html_injection_limit_bytes: int
+    max_model_request_body_bytes: int
+    max_concurrent_model_requests: int
+    model_request_body_timeout_seconds: int
+    enable_cors_proxy: bool
 
 
 def parse_gateway_settings(raw: dict[str, Any]) -> GatewaySettings:
@@ -356,6 +362,7 @@ def parse_gateway_settings(raw: dict[str, Any]) -> GatewaySettings:
     if health_path in servers_by_route:
         raise ValueError("Managed MCP routes and gateway.healthPath must be different")
 
+    capacity = gateway_capacity(gateway)
     return GatewaySettings(
         host=host,
         port=port,
@@ -363,6 +370,10 @@ def parse_gateway_settings(raw: dict[str, Any]) -> GatewaySettings:
         health_path=health_path,
         bootstrap_version=_bootstrap_version(gateway.get("bootstrapVersion", "v3")),
         allowed_origins=tuple(allowed_origins),
+        max_model_request_body_bytes=capacity["maxModelRequestMiB"] * 1024 * 1024,
+        max_concurrent_model_requests=capacity["maxConcurrentModelRequests"],
+        model_request_body_timeout_seconds=capacity["modelRequestBodyTimeoutSeconds"],
+        enable_cors_proxy=capacity["enableCorsProxy"],
         max_mcp_request_body_bytes=_positive_int(
             gateway.get("maxRequestBodyBytes", gateway.get("maxMcpRequestBodyBytes", 4 * 1024 * 1024)),
             "gateway.maxRequestBodyBytes",
@@ -429,6 +440,117 @@ class _ProxyStreamingResponse(StreamingResponse):
             await self.aclose()
 
 
+async def _upload_chunks(body: BytesIO) -> AsyncIterator[bytes]:
+    """Avoid an extra full-size copy in the socket buffer or the retained httpx request."""
+    with body:
+        body.seek(0)
+        while chunk := body.read(256 * 1024):
+            yield chunk
+
+
+class _ModelStream(httpx.AsyncByteStream):
+    """Finish the transport close if cancellation races httpx's automatic EOF close."""
+
+    def __init__(self, stream: httpx.AsyncByteStream):
+        self.stream = stream
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.stream.__aiter__()
+
+    async def aclose(self) -> None:
+        # httpx marks the response closed *before* awaiting the transport. A
+        # second response.aclose() cannot resume an interrupted transport close.
+        closing = asyncio.create_task(self.stream.aclose())
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                await closing
+            raise
+
+
+@dataclass(slots=True)
+class _ModelExchange:
+    """One owner for admission, upload, upstream headers and the downstream stream."""
+
+    proxy: GatewayProxy
+    request: Request
+    target: str
+
+    async def _read(self, body: BytesIO, limit: int, timeout: float) -> Response | None:
+        declared = self.request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if not declared.isascii() or not declared.isdecimal():
+                    raise ValueError
+                if int(declared) > limit:
+                    return JSONResponse({"error": "request_too_large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "invalid_content_length"}, status_code=400)
+        try:
+            async with asyncio.timeout(timeout):
+                async for chunk in self.request.stream():
+                    if body.tell() + len(chunk) > limit:
+                        return JSONResponse({"error": "request_too_large"}, status_code=413)
+                    body.write(chunk)
+        except TimeoutError:
+            return JSONResponse({"error": "request_body_timeout"}, status_code=408)
+        return None
+
+    async def _respond(self, body: BytesIO, send: Send) -> None:
+        response = await self.proxy._forward(self.request, self.target, body=body, inject_html=True)
+        if isinstance(response, _ProxyStreamingResponse):
+            # The same listener watches headers and the stream, even on ASGI 2.4
+            # where StreamingResponse normally waits for the next failing send.
+            try:
+                await response.stream_response(send)
+            finally:
+                await response.aclose()
+        else:
+            await response(self.request.scope, self.request.receive, send)
+
+    async def _disconnected(self) -> None:
+        while (await self.request.receive())["type"] != "http.disconnect":
+            await asyncio.sleep(0)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        slots = self.proxy.model_budget(self.request)
+        if slots.locked():
+            busy = JSONResponse({"error": "model_concurrency_limit"}, status_code=429,
+                                headers={"Retry-After": "1"})
+            await busy(scope, receive, send)
+            return
+        settings = self.proxy.settings
+        async with slots:
+            with BytesIO() as body:
+                if slots is self.proxy._model_slots:
+                    error = await self._read(body, settings.max_model_request_body_bytes,
+                                             settings.model_request_body_timeout_seconds)
+                else:
+                    error = await self._read(body, settings.max_mcp_request_body_bytes,
+                                             settings.request_body_timeout_seconds)
+                if error:
+                    await error(scope, receive, send)
+                    return
+                # Start the listener only after consuming the entire ASGI request.
+                # The responder always owns the upstream, including a simultaneous
+                # disconnect and arrival of headers. Nothing is handed off mid-flight.
+                responding = asyncio.create_task(self._respond(body, send))
+                closed = asyncio.create_task(self._disconnected())
+                try:
+                    done, _ = await asyncio.wait((responding, closed), return_when=asyncio.FIRST_COMPLETED)
+                    if responding in done:
+                        responding.result()
+                    else:
+                        closed.result()
+                        raise ClientDisconnect
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        responding.cancel()
+                        closed.cancel()
+                        await asyncio.gather(responding, closed, return_exceptions=True)
+
+
 class GatewayProxy:
     def __init__(self, settings: GatewaySettings, llama_url: str, mcp_urls: dict[str, str], *,
                  dynamic: bool = False):
@@ -438,7 +560,6 @@ class GatewayProxy:
             raise ValueError("mcpUrls must contain one upstream for each managed MCP service")
         self.upstream_by_route = self.validate_upstreams(mcp_urls)
         self.usage_db: Path | None = None
-        self.ui_proxy_enabled = False
         self.chat_assets: ChatAssets | None = None
         self.registry: RouteRegistry | None = None
         self.bindings = StreamBindings()
@@ -450,6 +571,11 @@ class GatewayProxy:
         # Closing a session must remain possible while its receive stream or
         # tool calls occupy their respective budgets. Keep this path bounded.
         self._mcp_delete_slots = asyncio.Semaphore(MCP_DELETE_CONCURRENCY)
+        # Leave room to interrupt and resume a generation even at full load.
+        self._model_slots = asyncio.BoundedSemaphore(settings.max_concurrent_model_requests)
+        self._control_slots = asyncio.BoundedSemaphore(4)
+        self._resume_slots = asyncio.BoundedSemaphore(8)
+        self._read_slots = asyncio.BoundedSemaphore(16)
 
     def validate_upstreams(self, urls: dict) -> dict[str, str]:
         if not isinstance(urls, dict) or not set(urls) <= {s.id for s in self.settings.servers_by_route.values()}:
@@ -461,9 +587,11 @@ class GatewayProxy:
         return inject_bootstrap(content, self.settings, charset, active_routes=self.upstream_by_route)
 
     async def health(self, _: Request) -> JSONResponse:
+        material_status = await self.materials.status()
         return JSONResponse(
             {
                 "status": "ok",
+                "materialsStatus": material_status,
                 "llamaUrl": self.llama_url,
                 "mcpRoutes": list(self.upstream_by_route),
                 "bootstrapVersion": self.settings.bootstrap_version,
@@ -531,7 +659,17 @@ class GatewayProxy:
             if release_slot:
                 slots.release()
 
-    async def llama(self, request: Request) -> Response:
+    def model_budget(self, request: Request) -> asyncio.BoundedSemaphore:
+        path = request.scope["path"]
+        if request.method == "POST" and path in {"/v1/chat/completions/control", "/v1/streams/lookup"}:
+            return self._control_slots
+        if request.method == "GET" and path == "/v1/stream":
+            return self._resume_slots
+        if request.method in {"GET", "HEAD", "OPTIONS"}:
+            return self._read_slots
+        return self._model_slots
+
+    async def llama(self, request: Request) -> ASGIApp:
         path = request.scope["path"]
         if (path.startswith("//") or "\\" in path or
                 posixpath.normpath(path).rstrip("/") != path.rstrip("/")):
@@ -546,12 +684,11 @@ class GatewayProxy:
                 return served
         # Preserve escaped delimiters in the path when constructing the upstream URL.
         target = self.llama_url + quote(path, safe="/:@!$&'()*+,;=-._~")
-        body = await request.body()
-        return await self._forward(request, target, body=body, inject_html=True)
+        return _ModelExchange(self, request, target)
 
     async def relay(self, request: Request) -> Response:
         """Implement the optional llama UI relay with a destination check on every redirect."""
-        if not self.ui_proxy_enabled:
+        if not self.settings.enable_cors_proxy:
             return JSONResponse({"error": "proxy_disabled"}, status_code=403)
         if request.method not in {"GET", "POST"}:
             return JSONResponse({"error": "method_not_allowed"}, status_code=405)
@@ -618,7 +755,7 @@ class GatewayProxy:
         request: Request,
         target: str,
         *,
-        body: bytes,
+        body: bytes | BytesIO,
         inject_html: bool,
     ) -> Response:
         request_id = getattr(request.state, "requestId", None)
@@ -629,7 +766,13 @@ class GatewayProxy:
             target = target + ("&" if "?" in target else "?") + request.url.query
         headers = _request_headers(request, accept_gzip=inject_html)
         task_token = self.bindings.token_for(request) if inject_html and self.usage_db else None
-        upstream_request = client.build_request(request.method, target, headers=headers, content=body)
+        content: bytes | AsyncIterator[bytes]
+        if isinstance(body, BytesIO) and body.tell():
+            headers["content-length"] = str(body.tell())
+            content = _upload_chunks(body)
+        else:
+            content = body if isinstance(body, bytes) else b""
+        upstream_request = client.build_request(request.method, target, headers=headers, content=content)
         if not inject_html and self.registry is not None:
             upstream_request.extensions["trace"] = self.registry.connection_trace(request.url.path)
         try:
@@ -648,6 +791,19 @@ class GatewayProxy:
                 status_code=502,
             )
 
+        try:
+            if inject_html and not upstream.is_closed:
+                upstream.stream = _ModelStream(upstream.stream)
+            return await self._response(request, upstream, inject_html, task_token)
+        except BaseException:
+            # Response construction can fail before the streaming response takes ownership.
+            with anyio.CancelScope(shield=True):
+                await upstream.aclose()
+            raise
+
+    async def _response(self, request: Request, upstream: httpx.Response, inject_html: bool,
+                        task_token: str | None) -> Response:
+        request_id = getattr(request.state, "requestId", None)
         content_type = upstream.headers.get("content-type", "").lower()
         if inject_html and content_type.startswith("text/html") and request.method != "HEAD":
             try:
@@ -661,7 +817,8 @@ class GatewayProxy:
                 _mark_exception_logged(exc, request.scope)
                 return JSONResponse({"error": "upstream_unavailable"}, status_code=502)
             finally:
-                await upstream.aclose()
+                with anyio.CancelScope(shield=True):
+                    await upstream.aclose()
             if content is None:
                 _log_event("html_size_limit", level=logging.WARNING, requestId=request_id,
                            stage="html_body", errorCode="html_size_limit")
@@ -798,12 +955,13 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
     settings = parse_gateway_settings(raw_config)
     dynamic = "routeFile" in raw_config
     proxy = GatewayProxy(settings, llama_url, mcp_urls, dynamic=dynamic)
-    proxy.ui_proxy_enabled = raw_config.get("uiProxyEnabled") is True
     registry = None
     if dynamic:
         registry = RouteRegistry(Path(raw_config["routeFile"]), Path(raw_config["routeAckFile"]),
-                                 proxy.upstream_by_route, proxy.validate_upstreams)
+                                 proxy.upstream_by_route, proxy.validate_upstreams,
+                                 managed=raw_config["managedMcpServers"])
         proxy.registry = registry
+    proxy.materials = MaterialsHealth(registry, proxy.upstream_by_route, raw_config["managedMcpServers"])
     writes = Writes()
     webui_endpoints = []
     if raw_config.get("usageDb"):
@@ -853,12 +1011,13 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
                     timeout=timeout, follow_redirects=False, trust_env=False, cookies=cookies,
                     limits=httpx.Limits(max_connections=limit, max_keepalive_connections=min(limit, 20)),
                 ))
-            if proxy.ui_proxy_enabled:
+            if settings.enable_cors_proxy:
                 proxy.relay_client = await clients.enter_async_context(httpx.AsyncClient(
                     transport=PublicRelayTransport(), timeout=timeout, trust_env=False, cookies=cookies,
                 ))
             if registry is not None:
                 await clients.enter_async_context(registry.watching())
+            clients.push_async_callback(proxy.materials.close)
             if live_key and proxy.usage_db is not None:
                 from .session_live_routes import live_reservation_cleanup
 

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import monogram from '../assets/vastarmorai-monogram.svg?no-inline';
-  import wordmark from '../assets/vastarmorai-wordmark.svg?no-inline';
+  import SignIn from './SignIn.svelte';
+  import GatewaySettings from './GatewaySettings.svelte';
   import ServiceTable from './ServiceTable.svelte';
   import McpServers from './McpServers.svelte';
   import Usage from './Usage.svelte';
@@ -11,6 +12,8 @@
   import {
     api,
     ApiError,
+    passwordError,
+    passwordHint,
     readableError,
     setCsrf,
     type Language,
@@ -31,8 +34,7 @@
     loadingUsage = $state(false);
   let page = $state('services');
   let selectedId = $state<string | null>(null);
-  let password = $state(''),
-    current = $state(''),
+  let current = $state(''),
     next = $state(''),
     confirmation = $state('');
   let modal = $state<HTMLDialogElement>(),
@@ -53,6 +55,7 @@
     { id: 'mcp', label: 'MCP Servers' },
     { id: 'sessions', label: t('会话数据', 'Session Data') },
     { id: 'logs', label: t('日志', 'Logs') },
+    { id: 'gateway', label: t('网关与模型容量', 'Gateway & model capacity') },
   ]);
   const panelIndex = $derived(pages.findIndex((p) => p.id === page));
   function chooseLanguage(value: Language) {
@@ -83,7 +86,6 @@
     page = 'services';
     selectedId = null;
     year = null;
-    password = '';
     current = '';
     next = '';
     confirmation = '';
@@ -193,24 +195,11 @@
     }, 5000);
     return () => window.clearInterval(timer);
   });
-  async function login(e: SubmitEvent) {
-    e.preventDefault();
-    busy = true;
-    error = '';
-    try {
-      const s = await api<Session>('/login', 'POST', { password });
-      setCsrf(s.csrfToken);
-      authenticated = s.authenticated;
-      password = '';
-      if (authenticated) {
-        notice = '';
-        await fetchServices();
-      }
-    } catch (e) {
-      error = readableError(e, t);
-    } finally {
-      busy = false;
-    }
+  function login(s: Session) {
+    setCsrf(s.csrfToken);
+    authenticated = s.authenticated;
+    notice = '';
+    if (authenticated) void fetchServices();
   }
   async function logout() {
     busy = true;
@@ -270,11 +259,8 @@
   }
   async function updatePassword(e: SubmitEvent) {
     e.preventDefault();
-    accountError = '';
-    if (next !== confirmation) {
-      accountError = t('两次输入的新密码不一致。', 'The new passwords do not match.');
-      return;
-    }
+    accountError = passwordError(next, confirmation, t);
+    if (accountError) return;
     busy = true;
     try {
       await api('/password', 'POST', { currentPassword: current, newPassword: next });
@@ -320,22 +306,12 @@
   </main>
 {:else if !authenticated}
   <main class="login-wrap">
-    <section class="login-panel panel">
-      <img class="login-brand" src={wordmark} alt="" width="52" height="52" />
-      <h1>{t('管理员登录', 'Administrator sign-in')}</h1>
-      <p class="login-host">{location.host}</p>
-      {#if notice}<p class="feedback success" role="status">{notice}</p>{/if}
-      <form onsubmit={login}>
-        <label class="field"
-          >{t('管理密码', 'Administrator password')}
-          <input type="password" required autocomplete="current-password" bind:value={password} /></label
-        >
-        {#if error}<p class="feedback error" role="alert">{error}</p>{/if}
-        <button class="primary login-submit" disabled={busy}
-          >{busy ? t('正在登录…', 'Signing in…') : t('登录', 'Sign in')}</button
-        >
-      </form>
-    </section>
+    {#if error}
+      <p class="feedback error" role="alert">{error}</p>
+      <button onclick={session}>{t('重试', 'Retry')}</button>
+    {:else}
+      <SignIn {t} {notice} onlogin={login} />
+    {/if}
   </main>
 {:else}
   <nav class="nav-frame" aria-label={t('管理模块', 'Management areas')}>
@@ -362,6 +338,7 @@
       {#if page === 'services' && list}
         <ServiceTable
           services={list.services}
+          materialsStatus={serviceReadError ? 'unknown' : list.materialsStatus}
           {t}
           {busy}
           onaction={action}
@@ -384,6 +361,8 @@
         <SessionData {t} {language} request={protectedApi} />
       {:else if page === 'logs'}
         <Logs {t} request={protectedApi} />
+      {:else if page === 'gateway'}
+        <GatewaySettings {t} request={protectedApi} onreload={fetchServices} bind:busy />
       {:else if !error && !readError}<p class="center-state" role="status">{t('正在载入…', 'Loading…')}</p>{/if}
     </div>
   </main>
@@ -414,7 +393,7 @@
           type="password"
           bind:value={next}
           autocomplete="new-password"
-        /></label
+        /><span class="quiet">{passwordHint(t)}</span></label
       >
       <label class="field"
         >{t('确认新密码', 'Confirm new password')}<input

@@ -10,16 +10,18 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.13.1 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.14.0 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.13.1-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.13.1-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.13.1-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.14.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.14.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.14.0-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.13.1-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.14.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
+
+**从 0.13.x 升级到 0.14.0** 请先停服并备份整个数据根目录和原安装包，记下实际生效的目录和配置路径。升级后继续用原路径。0.13.0 不读取 Linux 的 `vastarmorai.conf`，请特别核对启动页所示目录。首次登录与网关默认值有变化，见[管理说明](#4-管理-mcp-实例)。如需回滚，先停止新版本，再同时恢复原安装包、原数据快照和原目录设置，避免旧版读取已变更的配置。
 
 **从 0.12.0 升级**请先停服并备份。0.13.0 统一使用 `VASTARMORAI_HOME`，不会自动搬迁旧数据。旧状态目录变量已移除，运行配置只接受当前数据目录内的默认或已登记配置。旧配置中的 `logging.directory` 需要移除。商业搜索故障时默认允许将查询转交给已启用的免费来源，可在管理后台关闭。
 
@@ -33,7 +35,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.13.1\` 或 Linux 的 `/usr/lib/vastarmorai/0.13.1/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.14.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.14.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -97,7 +99,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.13.1` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.14.0` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有配置会保留 |
 | `--ImportLegacy DIR` | 从指定的 0.11.0 目录导入，可加 `--RuntimeConfig FILE` 选旧配置、`--LegacyStateDir DIR` 选旧状态根 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
@@ -156,7 +158,34 @@ flowchart TB
 
 ## 4. 管理 MCP 实例
 
-在部署机器上打开 [本机管理后台](http://127.0.0.1:31811/)，首次登录密码为 `xbyang`。请登录后立即在顶栏更改密码。顶栏还可切换中英文和退出。改密成功后，用新密码重新登录。同一数据根目录下的多个配置共用搜索密钥，修改时由设置锁协调读写。
+### 首次设置密码
+
+在部署机器上打开[本机管理后台](http://127.0.0.1:31811/)。新装和仍使用旧默认密码的账户需要先设置密码。设密前聊天可用，管理功能锁定。已经自行改过密码的账户继续使用原密码。凭据文件损坏时，请先恢复备份。
+
+1. 用运行服务的账户打开页面提示的 `H/state/<配置路径摘要>/<运行 ID>/admin-setup.code`，其中 H 为数据根目录。`--Status` 也会提示文件位置。请勿转发文件内容。
+2. 输入一次性设置码和新密码。设置码有效期为 15 分钟，过期后刷新设密页获取新码。若无法生成，请检查运行目录归属及私有权限，修复后重启。
+3. 使用新密码登录。新设或更改密码需至少 15 个字符，UTF-8 编码后不超过 1024 字节，禁止使用旧默认密码。设密成功后设置码失效，改密会注销所有登录会话。
+
+顶栏可更改密码、切换中英文和退出。同一数据根目录下的多个配置共用搜索密钥，修改时由设置锁协调读写。
+
+### 网关与模型容量
+
+在管理后台选择 **网关与模型容量**，查看当前生效值和磁盘上的已保存值。恢复默认只修改表单。确认后保存，重启整套服务生效。提示配置冲突时，请重新加载并核对其他维护者的改动。
+
+| 选项 | 默认值与范围 | 对使用的影响 |
+| --- | --- | --- |
+| 单次模型请求 | 256 MiB，可选 1～1024 MiB | 包括编码后的图片和消息正文，超限返回 413 |
+| 并发模型请求 | 8 路，可选 1～64 路 | 普通模型请求满载时返回 429，推理速度还取决于模型配置 |
+| 正文读取时间 | 120 秒，可选 1～600 秒 | 从开始上传到读完正文的总时限，超时返回 408，不包含模型生成时间 |
+| 外部请求转发 | 默认关闭，可手动打开 | 关闭时 `/cors-proxy` 返回 403。仅在自定义远程 MCP 需要浏览器跨域转发时开启 |
+
+默认组合最多同时接收 2 GiB 普通模型正文，最大组合为 64 GiB。还需为转发、数据复制和推理预留内存。公网反向代理可能设置了更低的大小或时间限制。控制和查询、恢复流、其他读取分别保留 4、8、16 路，使用较小的正文预算。MCP 和会话归档保留各自限制。
+
+新装和升级均以 `gateway.enableCorsProxy` 为准，缺省关闭。公网聊天、内置两个同源 MCP 和服务器侧联网搜索仍可用，系统代理不变。旧的 `--ui-mcp-proxy`、`--webui-mcp-proxy` 及其反向和下划线写法会被忽略。`--agent`、`-ag`、`--no-agent`、`-no-ag` 同时修改上游工具和代理开关，与受管设置冲突，启动前请从 `llamaServer.arguments` 移除。内置 MCP 无需启用 llama-server 的本机工具。
+
+### 资料状态与服务管理
+
+网关 `/vastarmorai/health` 的 `status` 表示网关自身状态。`materialsStatus` 分别以 `ok`、`degraded`、`unavailable`、`disabled` 表示资料正常、部分异常、全部不可用和全部停用。管理端无法读取网关时显示未知。探测结果最多缓存 5 秒。资料异常时请核对实例状态、目录和日志。
 
 “服务管理”显示每个实例的完整 ID、运行状态和实际端口，在这里停止实例，再在磁盘上更新资料、推荐清单，或在源码部署中更新该实例的 Python 实现。安装版中的 MCP 实现随整套应用升级。点击启动后，待实例就绪即可重新连接，停止的实例在整套服务重启后保持停用。临时刷新运行中的实例可直接选择重启，聊天客户端的 MCP 连接地址始终使用网关的 `/<实例 ID>/mcp` 路径。
 

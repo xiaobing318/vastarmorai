@@ -216,11 +216,11 @@ async function checkLongLineAnchor() {
 async function readWorkspace() {
   localStorage.setItem('vastarmorai.admin.language', 'zh');
   mount(App, { target: document.querySelector('#app') });
-  await until(() => document.querySelectorAll('nav [role=tab]').length === 5, 'Missing fifth tab');
+  await until(() => document.querySelectorAll('nav [role=tab]').length === 6, 'Missing management tabs');
   const tabs = document.querySelectorAll('nav [role=tab]');
   expect(tabs[4].textContent.trim() === '日志', 'Fifth tab must start in Chinese');
-  tabs[0].focus();
-  tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+  tabs[5].focus();
+  tabs[5].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
   await until(() => text().includes('SUPERVISOR ready'), 'Keyboard navigation did not open the default file');
   expect(document.activeElement === tabs[4] && tabs[4].getAttribute('aria-selected') === 'true', 'Fifth tab did not receive focus');
   toggleSource('启动器');

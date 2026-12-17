@@ -21,6 +21,9 @@ NEXT_VERSION = f"{_version_prefix}.{int(_patch) + 1}"
 
 
 def sandbox(tmp_path, monkeypatch):
+    # The synthetic one-document distribution has its own retirement policy.
+    monkeypatch.setattr(installation, "RETIRED_MATERIALS", ())
+    monkeypatch.setattr(installation, "RETIREMENT_SHA256", "")
     executable = tmp_path / "程序 目录" / "vastarmorai-gui"
     templates = executable.parent / "defaults"
     (templates / "configure").mkdir(parents=True)
@@ -290,6 +293,169 @@ def test_upgrade_refreshes_only_unmodified_resources(user, monkeypatch):
     assert (user.data / "src/vastarmorai-materials/index.md").read_bytes() == b"changed"
     assert read_json(installation_key_file())["keys"]["tavily"] == "example"
     assert read_json(user.config / "layout.json")["applicationVersion"] == NEXT_VERSION
+
+
+RETIRED = "Products/旧资料.md"
+RETIRED_KEY = installation.MATERIALS + RETIRED
+
+
+def test_shipping_retirement_list_matches_distribution():
+    sources = installation.templates(installation.paths())
+    assert installation._retirement_keys(sources) == [
+        installation.MATERIALS + name for name in installation.RETIRED_MATERIALS
+    ]
+
+
+@pytest.fixture
+def retirement_case(monkeypatch):
+    with TemporaryDirectory(prefix="vai-retire-") as directory:
+        user = sandbox(Path(directory), monkeypatch)
+        root = installation.default_root() / "src/vastarmorai-materials"
+        old = root / RETIRED
+        old.parent.mkdir()
+        old.write_bytes(b"previous")
+        installation.initialize()
+        old.rename(root / "Products/new.md")
+        monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+        monkeypatch.setattr(installation, "RETIRED_MATERIALS", (RETIRED,))
+        monkeypatch.setattr(installation, "RETIREMENT_SHA256",
+                            installation.retirement_digest(installation.templates(user)))
+        yield user, user.data / "src/vastarmorai-materials" / RETIRED
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_retire_owned_markdown_and_reintroduce_same_name(retirement_case, monkeypatch, missing):
+    user, retirement = retirement_case
+    if missing:
+        retirement.unlink()
+    installation.initialize()
+    marker = read_json(user.config / "layout.json")
+    assert not retirement.exists()
+    assert retirement.with_name("new.md").read_bytes() == b"previous"
+    assert RETIRED_KEY not in marker["templates"] and RETIRED_KEY not in marker["managedFiles"]
+    assert "retirementConflicts" not in marker
+
+    (installation.default_root() / "src/vastarmorai-materials" / RETIRED).write_bytes(b"new edition")
+    monkeypatch.setattr(installation, "RETIRED_MATERIALS", ())
+    monkeypatch.setattr(installation, "RETIREMENT_SHA256", "")
+    monkeypatch.setattr(installation, "__version__", f"{_version_prefix}.{int(_patch) + 2}")
+    installation.initialize()
+    assert retirement.read_bytes() == b"new edition"
+    marker = read_json(user.config / "layout.json")
+    assert marker["templates"][RETIRED_KEY] == installation.digest(retirement)
+    assert RETIRED_KEY in marker["managedFiles"]
+
+
+@pytest.mark.parametrize("condition", ["edited", "unowned", "no_digest", "imported", "custom", "historical", "link"])
+def test_retirement_preserves_conflicts_and_reports_relative_path(retirement_case, condition, caplog):
+    user, retirement = retirement_case
+    config = user.config / "vastarmorai.json"
+    path = user.config / "layout.json"
+    if condition == "edited":
+        retirement.write_bytes(b"custom")
+    elif condition in {"unowned", "no_digest", "imported"}:
+        if condition == "imported":
+            _registered_profile(user, config)
+        marker = read_json(path)
+        if condition == "imported":
+            marker["sharedFiles"].append(RETIRED_KEY)
+        elif condition == "unowned":
+            marker["managedFiles"].remove(RETIRED_KEY)
+        else:
+            del marker["templates"][RETIRED_KEY]
+        state.write_json(path, marker)
+    elif condition == "custom":
+        custom = _registered_profile(user, config)
+        raw = read_json(custom)
+        raw["mcpServers"][0]["settings"]["root"] = str(retirement.parent)
+        state.write_json(custom, raw)
+    elif condition == "historical":
+        catalog = user.config / "managed-configs.json"
+        raw = read_json(catalog)
+        raw["profiles"][0]["protectedPaths"].append(str(retirement.parent))
+        state.write_json(catalog, raw)
+    else:
+        retirement.with_name("independent.md").hardlink_to(retirement)
+    original = retirement.read_bytes()
+    installation.initialize()
+    assert retirement.read_bytes() == original
+    assert RETIRED_KEY in caplog.text
+    assert read_json(path)["retirementConflicts"] == [RETIRED_KEY]
+
+
+@pytest.mark.parametrize("names", [
+    ("Products/../index.md",), ("Products/C:outside.md",), ("Products//old.md",),
+    ("Products/old.xlsx",), ("_maintenance/README.md",), ("/Products/old.md",),
+    ("Products/new.md",), ("Products/NEW.md",), (RETIRED, RETIRED), (False,),
+])
+def test_invalid_retirement_rejects_whole_list(retirement_case, monkeypatch, names):
+    user, retirement = retirement_case
+    monkeypatch.setattr(installation, "RETIRED_MATERIALS", names)
+    with pytest.raises(ValueError, match="退役路径"):
+        installation.initialize()
+    assert retirement.read_bytes() == b"previous"
+    assert not (user.config / "layout-pending.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed", "list", "unlisted"])
+def test_retirement_requires_complete_distribution_and_explicit_instruction(retirement_case, monkeypatch, damage):
+    user, retirement = retirement_case
+    replacement = installation.default_root() / "src/vastarmorai-materials/Products/new.md"
+    if damage == "unlisted":
+        monkeypatch.setattr(installation, "RETIRED_MATERIALS", ())
+        monkeypatch.setattr(installation, "RETIREMENT_SHA256", "")
+        installation.initialize()
+    else:
+        if damage == "missing":
+            replacement.unlink()
+        elif damage == "changed":
+            replacement.write_bytes(b"damaged")
+        else:
+            monkeypatch.setattr(installation, "RETIRED_MATERIALS", (RETIRED, "Products/unexpected.md"))
+        with pytest.raises(ValueError, match="不完整"):
+            installation.initialize()
+        assert read_json(user.config / "layout.json")["applicationVersion"] != NEXT_VERSION
+    assert retirement.read_bytes() == b"previous"
+    assert not (user.config / "layout-pending.json").exists()
+
+
+@pytest.mark.parametrize("interruption", ["before_delete", "before_marker"])
+def test_retirement_replays_journal_and_never_overwrites_intervening_edit(retirement_case, monkeypatch, interruption):
+    user, retirement = retirement_case
+    unlink, replace = Path.unlink, os.replace
+    journal = user.config / "layout-pending.json"
+    marker = user.config / "layout.json"
+
+    def interrupt_unlink(path, **kwargs):
+        if path == state.io_directory(retirement):
+            raise OSError("interrupted")
+        return unlink(path, **kwargs)
+
+    def interrupt_replace(source, target):
+        if Path(target) == state.io_directory(marker):
+            raise OSError("interrupted")
+        return replace(source, target)
+
+    with monkeypatch.context() as patch:
+        if interruption == "before_delete":
+            patch.setattr(Path, "unlink", interrupt_unlink)
+        else:
+            patch.setattr(os, "replace", interrupt_replace)
+        with pytest.raises(OSError, match="interrupted"):
+            installation.initialize()
+    assert read_json(journal)["ready"] is True
+    if interruption == "before_delete":
+        retirement.write_bytes(b"operator")
+        with pytest.raises(ValueError, match="文件内容已改变"):
+            installation.initialize()
+        assert retirement.read_bytes() == b"operator"
+        retirement.write_bytes(b"previous")
+    else:
+        assert not retirement.exists()
+    installation.initialize()
+    assert not retirement.exists() and not journal.exists()
+    assert not list(user.home.rglob("*.tmp"))
+    assert RETIRED_KEY not in read_json(marker)["templates"]
 
 
 def test_damaged_or_future_layout_refuses_writes(user):

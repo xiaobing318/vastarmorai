@@ -175,9 +175,9 @@ async def test_real_mcp_session_can_list_call_and_delete_while_get_sse_is_open(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saturated_lane", ["mcp", "llama"])
+@pytest.mark.parametrize(("saturated_lane", "stream_limit"), [("mcp", 100), ("llama", 16)])
 async def test_real_upstream_pools_remain_independent_and_recover_after_stream_disconnects(
-    saturated_lane: str,
+    saturated_lane: str, stream_limit: int,
 ) -> None:
     active: set[str] = set()
     opened: set[str] = set()
@@ -248,24 +248,26 @@ async def test_real_upstream_pools_remain_independent_and_recover_after_stream_d
 
                 try:
                     stream_path = route if saturated_lane == "mcp" else "/llama-stream"
-                    ready = [start_stream(stream_path, f"{saturated_lane}-{index}") for index in range(100)]
+                    ready = [start_stream(stream_path, f"{saturated_lane}-{index}") for index in range(stream_limit)]
                     async with asyncio.timeout(10):
                         await asyncio.gather(*(event.wait() for event in ready))
-                    assert len(active) == 100
+                    assert len(active) == stream_limit
                     assert opened == active
+                    rejected = await client.get(stream_path, params={"stream": "over-budget"})
+                    assert rejected.status_code == 429
+                    assert "over-budget" not in opened
 
                     if saturated_lane == "mcp":
                         assert proxy._mcp_stream_slots.locked()
-                        rejected = await client.get(route, params={"stream": "over-budget"})
-                        assert rejected.status_code == 429
                         llama = await client.get("/llama-ready")
                         assert llama.status_code == 200
                         assert llama.json() == {"method": "GET", "path": "/llama-ready"}
                     else:
+                        assert proxy._read_slots.locked()
                         mcp_ready = start_stream(route, "mcp-independent")
                         async with asyncio.timeout(5):
                             await mcp_ready.wait()
-                        assert len(active) == 101
+                        assert len(active) == stream_limit + 1
                         assert proxy._mcp_stream_slots._value == 99
 
                     posted, deleted = await asyncio.gather(
@@ -276,7 +278,7 @@ async def test_real_upstream_pools_remain_independent_and_recover_after_stream_d
                     assert posted.json() == {"method": "POST", "path": "/mcp"}
                     assert deleted.status_code == 200
                     assert deleted.json() == {"method": "DELETE", "path": "/mcp"}
-                    assert len(active) == (100 if saturated_lane == "mcp" else 101)
+                    assert active == set(stream_tokens)
 
                     # Exercise both explicit response closure and cancellation
                     # while the downstream task still owns an open stream.
@@ -294,23 +296,24 @@ async def test_real_upstream_pools_remain_independent_and_recover_after_stream_d
                         for outcome in outcomes
                     )
                     assert all(response.is_closed for response in responses.values())
-                    async with asyncio.timeout(5):
+                    async with asyncio.timeout(2):
                         while (
                             active or proxy._mcp_stream_slots._value != 100
+                            or proxy._read_slots._value != 16
                             or proxy._mcp_slots._value != 1 or proxy._mcp_delete_slots._value != 4
                         ):
                             await asyncio.sleep(0.01)
                     assert closed == opened
-                    assert len(closed) == (100 if saturated_lane == "mcp" else 101)
+                    assert closed == set(stream_tokens)
 
                     # A fresh stream proves the released GET connection and
                     # semaphore can actually be reused after all disconnects.
-                    async with client.stream("GET", route, params={"stream": "after-cleanup"}) as fresh:
+                    async with client.stream("GET", stream_path, params={"stream": "after-cleanup"}) as fresh:
                         assert fresh.status_code == 200
                         chunks = fresh.aiter_bytes()
                         assert await anext(chunks) == b": ready\n\n"
-                    async with asyncio.timeout(5):
-                        while active or proxy._mcp_stream_slots._value != 100:
+                    async with asyncio.timeout(2):
+                        while active or proxy._mcp_stream_slots._value != 100 or proxy._read_slots._value != 16:
                             await asyncio.sleep(0.01)
                     assert closed == opened
                 finally:

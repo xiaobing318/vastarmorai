@@ -7,12 +7,19 @@ import stat
 import tomllib
 import traceback
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 from threading import RLock
 from typing import Any
 
 from .config import MaterialSettings, material_io_path
+from .safety import safety_response
+from .support import (
+    DOCK, FAULT_TERMS, ROLLBACK_OUTCOME, WARRANTY_TERMS, WEB_FALLBACK,
+    apply_customer_guidance, driver_system_labels, driver_systems, needs_driver_symptom, support_intents,
+)
 
 
 CATEGORY_DIRECTORIES = {
@@ -51,6 +58,54 @@ _TABLE_HEADER_VALUES = frozenset(
 )
 _COLOR_FIELD_LABELS = frozenset({"颜色", "外观颜色", "color", "colour"})
 _CAPACITY_FIELD_LABELS = frozenset({"显存大小", "显存容量", "显存配置", "vram", "memory size", "memory capacity"})
+_FAN_SIZE_FIELDS = frozenset({"风扇直径", "风扇尺寸"})
+_FAN_DIAMETER = re.compile(r"(?<![\d.])(\d{2,3})\s*(?:mm|毫米)的?(?:大?直径)?风扇", re.I)
+# Consume specific terms first. For example, a memory clock cannot be evidenced
+# by a memory size or the chip's boost clock. Labels use _normalise spelling.
+_SPECIFICATION_REQUESTS = (
+    # A feature name in promotional copy, the dimensions of the whole card
+    # or the recommended PSU do not establish these component measurements.
+    (re.compile(r"(?:光追|光线追踪|光线|rt)(?:单元|核心|加速器)(?:数量|个数|数)?"),
+     frozenset({"光追单元数量", "光线追踪加速器数量", "光追核心数"})),
+    (re.compile(r"(?<![a-z0-9])tbp(?![a-z0-9])"), frozenset({"tbp", "典型板卡功耗"})),
+    (re.compile(r"(?<![a-z0-9])tdp(?![a-z0-9])"), frozenset({"tdp", "热设计功耗"})),
+    (re.compile(r"(?:整卡|板卡|显卡|典型|满载)?功耗"), frozenset({"功耗", "整卡功耗", "板卡功耗", "典型功耗"})),
+    (re.compile(r"风扇(?:直径|尺寸|大小)"), _FAN_SIZE_FIELDS),
+    (re.compile(r"风扇(?:个数|数量|数)"), frozenset({"风扇数量", "风扇个数"})),
+    (re.compile(r"供电相数|几相供电"), frozenset({"供电相数"})),
+    (re.compile(r"显存延迟"), frozenset({"显存延迟"})),
+    (re.compile(r"显存接口"), frozenset({"显存接口"})),
+    (re.compile(r"流处理器(?:数量|个数|数)?|stream processors?"), frozenset({"流处理器"})),
+    (re.compile(r"(?:显存)?位宽"), frozenset({"显存位宽"})),
+    (re.compile(r"(?:最大)?(?:显存)?带宽"), frozenset({"最大显存带宽"})),
+    (re.compile(r"显存(?:类型|种类)"), frozenset({"显存类型"})),
+    (re.compile(r"显存(?:频率|时钟|速率)"), frozenset({"显存频率"})),
+    (re.compile(r"显存(?!接口)(?:大小|容量|配置)?|vram"), _CAPACITY_FIELD_LABELS),
+    (re.compile(r"核心(?:频率|时钟)"), frozenset({"核心频率"})),
+    (re.compile(r"基础频率|基准频率|base clock"), frozenset({"基础频率"})),
+    (re.compile(r"游戏频率|game clock"), frozenset({"游戏频率"})),
+    (re.compile(r"加速频率|boost(?: clock|频率)?"), frozenset({"加速频率"})),
+    (re.compile(r"infinity\s*cache|无限缓存"), frozenset({"infinity cache", "infinitycache"})),
+    (re.compile(r"总线(?:标准|接口)?|pci(?:e| express)(?:版本|接口)?"), frozenset({"总线标准"})),
+    (re.compile(r"direct\s*x|dx\d+"), frozenset({"directx"})),
+    (re.compile(r"双\s*bios"), frozenset({"是否支持双bios"})),
+    (re.compile(r"风扇(?:不转|停转|启停|温控启停)|温控启停"), frozenset({"是否支持风扇温控启停"})),
+    (re.compile(r"尺寸|长度|宽度|厚度|高度|长宽高|多长"), frozenset({"显卡尺寸", "尺寸"})),
+    (re.compile(r"(?:外接)?供电(?:接口|插头)?|几针|pin"), frozenset({"供电接口"})),
+    (re.compile(r"(?:建议|推荐)?电源(?:功率)?"), frozenset({"建议电源"})),
+    (re.compile(r"(?:视频|显示)?输出(?:接口)?|(?<![a-z0-9])(?:hdmi|displayport|dp)(?![a-z])(?:接口)?"), frozenset({"输出接口"})),
+    (re.compile(r"上行接口"), frozenset({"上行接口"})),
+    (re.compile(r"[拓扩]展接口"), frozenset({"拓展接口", "扩展接口"})),
+    (re.compile(r"支[援持](?:的)?(?:操作)?系统"), frozenset({"支援系统", "支持系统"})),
+    (re.compile(r"材质|材料"), frozenset({"材质"})),
+    (re.compile(r"(?:外观)?颜色"), _COLOR_FIELD_LABELS),
+)
+_COMPARISON_WORDS = re.compile(
+    r"请问|请帮我|帮我|请|查询|查一下|列出|说明|给出|比较|对比|区别|差异|不同|一样|分别|详细|具体"
+    r"|瀚铠|显卡|产品|型号|编号|参数|规格|版本|系列|详情|两款|这两张|两张|这两款|各自|各项"
+    r"|是否|支持|有没有|有哪些|有何|是什么|什么|多少|几个|哪个|多大|以及|[的和与及是有吗呢]"
+    r"|vastarmor|radeon|amd|egpu dock|gpu|vs|sku"
+)
 _IDENTITY_MODIFIER_LABEL = re.compile("|".join(
     re.escape(label) for label in sorted(
         _CAPACITY_FIELD_LABELS | _COLOR_FIELD_LABELS | {"显存", "容量"},
@@ -63,14 +118,44 @@ MAX_QUERY_SEGMENTS = 16
 _URL = re.compile(r"https?://[^\s<>\[\]()]+", re.IGNORECASE)
 _SKU = re.compile(r"(?<![a-z0-9])(?:ah-[a-z0-9]+(?:-[a-z0-9]+)*|vst\d[a-z0-9]+)(?![a-z0-9])")
 _GPU = re.compile(r"(?<![a-z0-9])(rx|rtx|gtx)[\s-]*(\d{3,4})[\s-]*(xtx|xt|gre)?(?![a-z0-9])")
-_GPU_WITH_ATTACHED_CAPACITY = re.compile(
+_GPU_WITH_ATTACHED_MODIFIER = re.compile(
     r"(?<![a-z0-9_-])((?:rx|rtx|gtx)[\s-]*\d{3,4}[\s-]*(?:xtx|xt|gre)?"
     r"|[5-9]\d{3}[\s-]*(?:xtx|xt|gre)|r[\s-]*\d{4})"
-    r"(?=\d{1,3}\s*g(?:b)?(?![a-z0-9]))"
+    r"(?=(?:lp|pro|ultra)?\d{1,3}\s*g(?:b)?(?![a-z0-9])|(?:lp|pro|ultra)(?![a-z0-9]))"
 )
+_VARIANT_WITH_CAPACITY = re.compile(r"(?<![a-z0-9_-])(lp|pro|ultra)(?=\d{1,3}\s*g(?:b)?(?![a-z0-9]))")
 _COMPACT_GPU = re.compile(r"(?<![a-z0-9])([5-9]\d{3})[\s-]*(xtx|xt|gre)(?![a-z0-9])")
 _PRO_GPU = re.compile(r"(?<![a-z0-9])r[\s-]*(\d{4})(?![a-z0-9])")
-_CAPACITY = re.compile(r"(?<![a-z0-9])(\d{1,3})\s*g(?:b)?(?![a-z0-9]|\s*/)")
+_BOARD_SERIES = re.compile(r"超合金|合金|星空|探索")
+_BOARD_EDITION = re.compile(r"升级版|(?<![a-z0-9])(?:lp|pro|ultra)(?![a-z0-9])")
+_WINDOWS_PRO = re.compile(r"(?<![a-z0-9_-])(win(?:dows)?(?:\s*(?:10|11))?)\s*pro(?![a-z0-9])")
+_ENGLISH_SERIES = re.compile(r"(?<![a-z0-9_-])(super\s*alloy|alloy|starry\s*sky|explorer)(?![a-z0-9_-])")
+_SERIES_NAMES = {"superalloy": "超合金", "alloy": "合金", "starrysky": "星空", "explorer": "探索"}
+_COLOR = re.compile(r"[白黑红蓝绿银金粉紫]色")
+_RELEASE_QUERY = re.compile(
+    r"新品|新款|新产品|新发布|(?:最新|最近|近期|新近).{0,12}(?:发布|上市|首发|显卡|产品|新闻)"
+    r"|(?:发布|上市|首发).{0,8}(?:显卡|产品)|(?:产品|显卡).{0,8}(?:发布|上市|首发|新闻)"
+)
+_CAPACITY = re.compile(r"(?<![a-z0-9])(\d{1,3})\s*g(?:b)?(?![a-z0-9]|\s*/\s*[a-z])")
+_ALTERNATIVE = re.compile(
+    r"(?:以及|和|与|对比|比较|[/、,]|(?<![a-z0-9])vs\.?(?![a-z0-9])"
+    r"|(?:另(?:外)?一?|第[二三四五])(?:张|款|个|种)(?:显卡|型号|版本)?(?:是|为|用的?是?)?[:：]?"
+    r"|另外|还有|还要|(?:(?<=gb)|(?<=g))\s+(?=\d{1,3}\s*g))\s*"
+)
+_NEGATED_VARIANT = re.compile(
+    r"(?:非|不是|不要|不含|排除|不带|不选|不考虑|不想要|除了?)\s*(?:的|那款|这个)?\s*"
+    r"(?:超合金|合金|星空|探索|升级版|[白黑红蓝绿银金粉紫]色|(?:lp|pro|ultra|\d{1,3}\s*gb?)(?![a-z0-9]))"
+)
+_GPU_OR_NUMBER = re.compile(_GPU.pattern + r"|(?<![a-z0-9_.-])([5-9]\d{3})(?![a-z0-9_-]|\.\d)")
+_MEASUREMENT_PREFIX = re.compile(
+    r"(?:预算|售价|价格|报价|价位|买成|到手价|花了|花费|人民币|[$¥]|内存|功率|频率|cpu|电源|转速|锐龙|ryzen|ddr\d?)"
+    r"\s*(?:为|是|约|在|有|共|[:=])?\s*$"
+)
+_MEASUREMENT_UNIT = re.compile(
+    r"\s*(?:(?:和|与|、|,)\s*\d{4}\s*){0,3}"
+    r"(?:预算|价位|元|美元|块钱?|人民币|年|瓦|转|赫兹|毫安|毫米|兆|mhz|ghz|hz|rpm|mt/s|mm|gb|mb|w(?![a-z])|分\b)"
+)
+_CARD_NOUN = re.compile(r"超合金|合金|星空|探索|显卡|供电|建议电源|电源|显存|驱动|质保|保修|送修|型号|规格|参数")
 _ALIASES = {
     "使用说明书": "使用说明",
     "使用手册": "使用说明",
@@ -81,9 +166,8 @@ _ALIASES = {
 # One longest-first pass keeps an alias from rewriting the canonical text of
 # another alias (for example 使用手册 must not become 使用使用说明).
 _ALIAS_PATTERN = re.compile("|".join(re.escape(alias) for alias in sorted(_ALIASES, key=len, reverse=True)))
-_UNVERIFIED_SOURCE_STATUSES = frozenset({"unavailable", "changed_unverified"})
 _VIDEO_METADATA_PAGE_TYPES = frozenset({"technical_support_article", "product_video_entry", "product_review_entry"})
-_PUBLISHED_DATE_LINE = re.compile(r"^\s*[-*]\s+发布日期\s*[：:]\s*(\d{4}-\d{2}-\d{2})\b", re.MULTILINE)
+_PUBLISHED_DATE_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?发布日期[ \t]*[：:][ \t]*(\d{4}-\d{2}-\d{2})\b", re.MULTILINE)
 _PUBLISHER_LINE = re.compile(r"^[-*][ \t]+发布账号[ \t]*[：:][ \t]*([^\r\n]+)", re.MULTILINE)
 _PUBLISHER_BYLINE = re.compile(r"^([^\s，。]{1,64})于 \d{4}-\d{2}-\d{2} 发布《", re.MULTILINE)
 _PLAYER_DURATION = re.compile(r"播放器标示(?:的)?时长(?:约为|约|为)?[ \t]*(?:(\d+)[ \t]*分[ \t]*)?(\d+)[ \t]*秒")
@@ -109,36 +193,13 @@ _CATEGORY_TOOLS = {
     "AboutVASTARMOR": "get_about_vastarmor_info",
 }
 _ROUTING_TERMS = (
-    ("ServiceSupport", ("驱动", "说明书", "手册", "质保", "保修", "售后", "故障", "黑屏", "花屏", "安装", "壁纸")),
-    ("SocialMedia", ("评测", "视频", "新闻", "微博", "微信", "热线")),
+    ("ServiceSupport", ("驱动", "说明书", "手册", *WARRANTY_TERMS, "故障", "黑屏", "无信号", "花屏", "安装", "壁纸")),
+    ("SocialMedia", ("评测", "视频", "新闻", "新品", "发布", "微博", "微信", "热线")),
     ("SalesNetwork", ("购买", "店铺", "京东", "天猫", "经销商", "价格")),
     ("AboutVASTARMOR", ("品牌", "条款", "隐私")),
-    ("Products", ("参数", "规格", "尺寸", "长度")),
+    ("Products", ("参数", "规格", "尺寸", "长度", "风扇", "启停", "机箱")),
 )
 _PRICE_TERMS = ("价格", "多少钱", "售价", "报价")
-_FAULT_TERMS = {
-    "drop_driver": ("掉驱动",),
-    "artifacts": ("花屏",),
-    "no_display": ("黑屏", "点不亮", "不亮", "无显示"),
-    "stutter": ("掉帧", "卡顿"),
-    "lighting": ("argb", "神光同步", "灯光同步"),
-}
-# A colour pattern can also describe a wallpaper or product design. Only route
-# these descriptions to the artifact guide when the user reports a symptom.
-_DISPLAY_ARTIFACT = re.compile(
-    r"(?:出现|冒出|闪出|闪现|(?:屏幕|显示器|画面|开机|游戏)(?:上|中|时|后)?(?:突然|偶尔)?有)"
-    r"(?:了|很多|一片|一些|大片|随机|闪烁的|彩色的?){0,3}(?:色块|彩条|彩色条纹)"
-)
-_DRIVER_CHANGE = r"(?:更新|升级|更换|重装|回退|回滚)"
-_DRIVER_CHANGE_BEFORE_FAULT = re.compile(
-    rf"(?:{_DRIVER_CHANGE}[^驱,，。!?！？;；]{{0,12}}驱动|驱动(?:程序|版本)?\s*{_DRIVER_CHANGE})"
-    r"[^驱,，。!?！？;；]{0,18}?(?:之后|以后|后|才开始)"
-)
-_DRIVER_AS_CAUSE = re.compile(
-    r"(?:是|确诊|归因于)(?:显卡)?驱动(?:程序|版本)?(?=[吗么嘛呢的,，。!?！？;；]|$)"
-    r"|驱动(?:程序)?(?:版本)?(?:导致|引起|造成|的?(?:原因|问题|故障))"
-)
-_ROLLBACK_OUTCOME = re.compile(r"(?:回滚|回退|退回|换回)[^,，。!?！？;；]{0,18}(?:好了|没好|没了|好转|恢复|正常|消失|不再)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +210,7 @@ class _ProductTarget:
     gpus: frozenset[str]
     capacities: frozenset[str]
     colors: frozenset[str]
+    variants: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +250,8 @@ class MaterialDocument:
     capacities: frozenset[str]
     colors: frozenset[str]
     video_details: dict[str, str | int] | None
+    variants: frozenset[str] = frozenset()
+    published_date: str | None = None
     identity_source_urls: tuple[str, ...] = ()
     # Returned content for product leaves. Scoring and identity use body.
     content_body: str = ""
@@ -198,6 +262,13 @@ class MaterialDocument:
 class SearchHit:
     document: MaterialDocument
     score: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Evidence:
+    query: _Query
+    hit: SearchHit | None
+    candidate_skus: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,13 +418,10 @@ class MaterialIndex:
                 return False
 
             documents: list[MaterialDocument] = []
-            for path, signature in candidates:
+            for index, (path, signature) in enumerate(candidates):
                 try:
-                    document = self._parse_document(path)
-                    # A replacement may preserve size and mtime. File identity and a
-                    # second stat prevent caching a read across an atomic replacement.
-                    if self._file_fingerprint(path) != signature:
-                        retry_required = True
+                    document, signature = self._read_stable(path, signature)
+                    candidates[index] = (path, signature)
                     documents.append(document)
                 except FileNotFoundError:
                     retry_required = True
@@ -362,14 +430,37 @@ class MaterialIndex:
                     diagnostics.append(_material_diagnostic(relative, exc))
                     retry_required = retry_required or isinstance(exc, OSError)
             self._snapshot = _MaterialSnapshot(
-                fingerprint=None if retry_required else fingerprint,
+                fingerprint=None if retry_required else tuple(signature for _, signature in candidates),
                 documents=tuple(_finalise_content_views(_inherit_driver_attributes(documents))),
                 diagnostics=tuple(diagnostics),
                 errors=tuple(diagnostic.summary() for diagnostic in diagnostics),
             )
             return True
 
-    def search(self, category: str, query: str = "", limit: int | None = None) -> dict[str, Any]:
+    def _read_stable(
+        self, path: Path, signature: _FileFingerprint,
+    ) -> tuple[MaterialDocument, _FileFingerprint]:
+        """Retry one replacement, including an interrupted front matter write."""
+        for _ in range(2):
+            if path.resolve(strict=True) != path:
+                raise OSError("material path changed after scan")
+            try:
+                document = self._parse_document(path)
+            except (OSError, ValueError):
+                after = self._file_fingerprint(path)
+                if after == signature:
+                    raise
+            else:
+                after = self._file_fingerprint(path)
+                if after == signature:
+                    return document, after
+            signature = after
+        raise OSError("material changed during both reads")
+
+    def search(
+        self, category: str, query: str = "", limit: int | None = None, *,
+        report: Callable[[tuple[int, tuple[MaterialDiagnostic, ...]]], object] | None = None,
+    ) -> dict[str, Any]:
         if category not in CATEGORY_DIRECTORIES:
             raise ValueError(f"Unsupported category: {category}")
         prepared = _prepare_query(query)
@@ -379,11 +470,19 @@ class MaterialIndex:
         if not 1 <= requested_limit <= self.settings.max_limit:
             raise ValueError(f"limit must be between 1 and {self.settings.max_limit}")
 
+        stop = safety_response(category, query)
+        if stop is not None:
+            return stop
         snapshot = self._current_snapshot()
+        if report is not None:
+            report((len(snapshot.documents), snapshot.diagnostics))
         normalised_query = prepared.text
         candidates = [document for document in snapshot.documents if document.category == category]
         hits: list[SearchHit]
-        evidence: list[tuple[_Query, SearchHit | None]] = []
+        evidence: list[_Evidence] = []
+        needs_model = False
+        release_request = _release_request(prepared)
+        releases = category == "SocialMedia" and release_request
         general_catalog = (
             prepared.catalog_requested and not (prepared.skus or prepared.gpus or prepared.intents)
             and _catalog_subject(prepared.text) in {
@@ -395,7 +494,10 @@ class MaterialIndex:
         overview = not normalised_query or general_catalog
         # Search calls are stateless. A change in symptoms after a rollback
         # cannot identify the earlier symptom or the relevant fault article.
-        needs_symptom = category == "ServiceSupport" and not prepared.intents and bool(_ROLLBACK_OUTCOME.search(normalised_query))
+        needs_symptom = category == "ServiceSupport" and (
+            not prepared.intents and bool(ROLLBACK_OUTCOME.search(normalised_query))
+            or prepared.intents == ("driver",) and needs_driver_symptom(normalised_query)
+        )
         if needs_symptom:
             hits = []
         elif not overview:
@@ -406,32 +508,45 @@ class MaterialIndex:
             )
             merged: dict[str, SearchHit] = {}
             for scope in scopes:
-                group = _rank_hits(candidates, scope)
-                if len(prepared.targets) > 1:
+                if _missing_model(category, scope):
+                    needs_model = True
+                    group = []
+                else:
+                    group = _rank_hits(candidates, scope, releases=releases)
+                if len(prepared.targets) > 1 or (scope.gpus or scope.skus) and any(
+                    hit.document.metadata.get("page_type") in {"product_detail", "driver_entry"} for hit in group
+                ):
+                    # Prefer explicit data sheets when the catalogue also matches.
                     group = [hit for hit in group if not _is_catalog(hit.document)] or group
                 primary = group[0] if group else None
                 if category == "ServiceSupport" and scope.intents == ("driver",) and (scope.skus or scope.gpus) and not scope.catalog_requested:
                     primary = next((hit for hit in group if hit.document.metadata.get("page_type") == "driver_entry"), primary)
-                evidence.append((scope, primary))
+                evidence.append(_Evidence(scope, primary, _candidate_skus(scope, group)))
                 for hit in group:
                     previous = merged.get(hit.document.relative_path)
                     if previous is None or hit.score > previous.score:
                         merged[hit.document.relative_path] = hit
             hits = list(merged.values())
-            hits.sort(key=lambda hit: (-hit.score, hit.document.title, hit.document.relative_path))
+            if len(scopes) > 1:
+                _sort_hits(hits, releases=releases)
+            if category == "Products" and re.search(r"电源|供电|功率", normalised_query):
+                hits = _prioritise_power_differences(hits)
         else:
             hits = _overview_hits([document for document in candidates if not general_catalog or _is_catalog(document)])
 
-        required = evidence if category == "ServiceSupport" and prepared.support_scopes else evidence[:1]
-        coverage = [hit for _, hit in evidence if hit is not None]
-        mixed_support_evidence = len(required) > 1 and len({
+        coverage = [item.hit for item in evidence if item.hit is not None]
+        mixed_support_evidence = len(evidence) > 1 and len({
             _evidence_status(hit.document.metadata) == "verified" for hit in coverage
         }) == 2
         if mixed_support_evidence:
             coverage.sort(key=lambda hit: _evidence_status(hit.document.metadata) != "verified")
-        selected = _select_hits(hits, coverage, prepared, requested_limit)
+        # News is ordered by publication date even when the question mentions
+        # multiple cards in a different order. Scope order stays as requested.
+        selected = hits[:requested_limit] if releases else _select_hits(hits, coverage, prepared, requested_limit)
         remaining = self.settings.total_character_limit
         results: list[dict[str, Any]] = []
+        passages: dict[str, str] = {}
+        spec_requests = _requested_specs(prepared.text) if category == "Products" else ()
         truncated = len(hits) > len(selected)
         for hit in selected:
             if remaining <= 1:
@@ -439,8 +554,18 @@ class MaterialIndex:
                 break
             allowance = min(self.settings.per_result_character_limit, remaining)
             document = hit.document
-            view_body, omitted_sections = _content_view(document, prepared)
-            content, was_truncated = _relevant_content(view_body, prepared, allowance)
+            verified = _evidence_status(document.metadata) == "verified"
+            view_body, omitted_sections = _content_view(document, prepared) if verified else ("", ())
+            if (
+                document.metadata.get("page_type") == "product_detail" and len(view_body) > allowance
+                and (any(spec_requests) or prepared.capacities or prepared.colors or any(t.variants for t in prepared.targets))
+                and not any(term in prepared.text for term in _FULL_BODY_TERMS)
+            ):
+                content, was_truncated = _specification_passage(view_body, spec_requests, allowance), True
+            else:
+                content, was_truncated = _relevant_content(view_body, prepared, allowance)
+            if was_truncated:
+                passages[document.relative_path] = content
             remaining -= len(content)
             truncated = truncated or was_truncated
             results.append(
@@ -454,7 +579,7 @@ class MaterialIndex:
                     "transcriptionStatus": str(
                         document.metadata.get("transcription_status", "unknown")
                     ),
-                    "excerpt": _excerpt(view_body, query, prepared),
+                    "excerpt": _excerpt(content, query, prepared),
                     "content": content,
                     "score": round(hit.score, 3),
                     "relatedUrls": _string_list(document.metadata.get("related_urls")),
@@ -464,6 +589,8 @@ class MaterialIndex:
                 results[-1]["identitySourceUrls"] = list(document.identity_source_urls)
             if document.video_details is not None:
                 results[-1].update(bodyStatus="metadata_only", **document.video_details)
+            if document.published_date:
+                results[-1]["publishedDate"] = document.published_date
             for metadata_key, result_key in (
                 ("last_checked_at", "lastCheckedAt"),
                 ("source_status", "sourceStatus"),
@@ -474,7 +601,7 @@ class MaterialIndex:
                 if metadata_key == "coverage_notes":
                     # Maintainers may write one note as a string. The public
                     # field is always a list.
-                    if isinstance(value, (str, list)):
+                    if (verified or document.video_details is not None) and isinstance(value, (str, list)):
                         results[-1][result_key] = _string_list(value)
                 elif isinstance(value, str):
                     results[-1][result_key] = value
@@ -489,8 +616,10 @@ class MaterialIndex:
             status = "ok"
         response: dict[str, Any] = {
             "answerGuidance": _answer_guidance(
-                results, overview=overview, mixed_support_evidence=mixed_support_evidence,
-                driver_requested=category == "ServiceSupport" and any("driver" in scope.intents for scope in prepared.support_scopes),
+                results, overview=overview, releases=releases, mixed_support_evidence=mixed_support_evidence,
+                driver_requested=category == "ServiceSupport" and any(
+                    item.hit and "driver" in item.query.intents for item in evidence
+                ),
             ),
             "status": status,
             "category": category,
@@ -498,30 +627,51 @@ class MaterialIndex:
             "results": results,
             "truncated": truncated,
         }
-        # Required support topics are assessed before applying the display limit.
-        # Unrelated secondary sources do not veto independently verified facts.
-        _apply_evidence_guidance(response, required)
+        missing_fields = _apply_evidence_guidance(response, evidence, passages, spec_requests)
         if prepared.workload_memory:
             response["answerGuidance"] += (
                 "工作负载所需的显存不是产品的显存容量版本，应单独说明已核验的设备显存。"
                 "仅凭显存大小不能判断 AI 模型能否运行，也不能判断其性能。"
             )
+        if needs_model:
+            response["clarification"] = "请提供显卡的完整型号或产品编号（SKU），以便找到对应版本。"
+            response["answerGuidance"] += "先确认未指定或仅排除某个版本的型号，不能推荐其他型号的驱动或参数。"
+            if response.get("responseMode") == "source_unverified":
+                response["safeAnswer"] += "\n\n" + response["clarification"]
         if not results:
-            if needs_symptom:
-                response["message"] = "此次追问只说明了回退后的变化，定位排障文章还需要原先的具体症状。"
+            if needs_model:
+                response["message"] = "缺少可确定的产品型号，请先确认完整型号，不要用其他型号替代。"
+            elif needs_symptom:
+                response["message"] = "此次追问只说明了驱动变更后的情况，定位排障文章还需要原先的具体症状。"
+                response["clarification"] = "显卡具体出现了什么异常？"
             elif category == "ServiceSupport" and prepared.video_requested:
                 response["message"] = "没有找到对应的视频资料，不要用通用手册或其他视频替代。"
             elif prepared.skus or prepared.gpus:
                 response["message"] = "资料中没有找到与指定型号或产品编号匹配的内容。不要用其他型号替代。"
             else:
                 response["message"] = "本分类没有找到匹配的瀚铠资料。"
-        if status == "no_results":
+        if status == "no_results" and not needs_model:
             recovery_hints = (
                 ["请从前文补入原先的具体症状，再检索对应排障文章。前文也未说明症状时，先请用户说明。"]
                 if needs_symptom else _recovery_hints(category, prepared)
             )
             if recovery_hints:
                 response["recoveryHints"] = recovery_hints
+        if not overview and not prepared.catalog_requested:
+            intents = prepared.intents
+            if category == "ServiceSupport" and prepared.support_scopes:
+                intents = tuple(dict.fromkeys(intent for scope in prepared.support_scopes for intent in scope.intents))
+            apply_customer_guidance(response, prepared.text, intents, releases=release_request)
+            # One ambiguous variant does not prevent looking up a different
+            # model that was explicitly named but absent from the catalogue.
+            missing = missing_fields or any(item.hit is None and not _missing_model(category, item.query) for item in evidence)
+            if (missing and not needs_symptom
+                    and response.get("responseMode") not in {"source_unverified", "metadata_only"}):
+                response["answerGuidance"] = WEB_FALLBACK + response["answerGuidance"]
+                if "recoveryHints" in response:
+                    response["recoveryHints"].insert(0, WEB_FALLBACK)
+                if not results:
+                    response["nextStep"] = WEB_FALLBACK + response.get("nextStep", "")
         if snapshot.errors:
             response["warnings"] = list(snapshot.errors[:10])
         return response
@@ -604,13 +754,18 @@ class MaterialIndex:
         searchable = f"{normalised_title}\n{normalised_body}"
         # A product leaf can mention another SKU while explaining a conflicting
         # attachment or comparing models. Only its explicit fields identify it.
-        identity_body = "\n".join(model_fields) if metadata.get("page_type") in {"product_detail", "driver_entry"} else body
-        identity_text = _normalise(_URL.sub(" ", f"{title}\n{identity_body}"))
+        if metadata.get("applies_to") == "graphics_cards":
+            # Examples and counterexamples do not constrain a general GPU guide.
+            identity_text = ""
+        else:
+            identity_body = "\n".join(model_fields) if metadata.get("page_type") in {"product_detail", "driver_entry"} else body
+            identity_text = _normalise(_URL.sub(" ", f"{title}\n{identity_body}"))
         skus, gpus = _identities(identity_text)
         capacity_text = " ".join([normalised_title, *_explicit_field_values(specification_fields, _CAPACITY_FIELD_LABELS)])
         color_text = " ".join(
             [normalised_title, *(value for value in specification_fields if _normalise(value).partition(" ")[0] in _COLOR_FIELD_LABELS)]
         )
+        series = _explicit_field_values(specification_fields, frozenset({"所属系列"}))
         return MaterialDocument(
             title=title,
             source_url=source_url,
@@ -618,6 +773,7 @@ class MaterialIndex:
             relative_path=relative,
             metadata=metadata,
             video_details=video_details,
+            published_date=_news_date(metadata, body),
             body=body.strip(),
             model_fields=model_fields,
             specification_fields=specification_fields,
@@ -630,6 +786,7 @@ class MaterialIndex:
             gpus=gpus,
             capacities=frozenset(_CAPACITY.findall(_search_text(capacity_text))),
             colors=_colors(_search_text(color_text)),
+            variants=_variants(" ".join([normalised_title, *series])),
         )
 
 
@@ -648,7 +805,7 @@ def _inherit_driver_attributes(documents: list[MaterialDocument]) -> list[Materi
                 # Every SKU on a shared driver card must identify the same leaf.
                 if len(sources) == 1:
                     product = next(iter(sources.values()))
-                    if product.metadata.get("transcription_status") not in {"verified", "not_required"} or product.metadata.get("source_status") in {"changed_unverified", "unavailable"}:
+                    if _evidence_status(product.metadata) != "verified":
                         enriched.append(document)
                         continue
                     attributes = {
@@ -656,6 +813,8 @@ def _inherit_driver_attributes(documents: list[MaterialDocument]) -> list[Materi
                         for name in ("capacities", "colors", "gpus")
                         if not getattr(document, name) and getattr(product, name)
                     }
+                    if document.variants < product.variants:
+                        attributes["variants"] = product.variants
                     if attributes:
                         document = replace(document, **attributes, identity_source_urls=(product.source_url,))
         enriched.append(document)
@@ -736,12 +895,34 @@ def _is_unverified(metadata: dict[str, Any]) -> bool:
     """Whether a source cannot supply facts, per the maintenance status definitions.
 
     metadata_unchanged only means the body was not re-checked this round. It
-    keeps the earlier verification, so such sources remain usable.
+    keeps an earlier, dated verification. Source-only media are handled separately.
     """
-    return (
-        metadata.get("transcription_status") == "unverified"
-        or metadata.get("source_status") in _UNVERIFIED_SOURCE_STATUSES
-    )
+    if metadata.get("source_status") not in ("body_verified", "metadata_unchanged"):
+        return True
+    if metadata.get("transcription_status") == "source_only":
+        return metadata.get("page_type") != "wallpaper" and not _is_video_metadata(metadata)
+    if metadata["source_status"] == "metadata_unchanged":
+        verified = str(metadata.get("verified_at", ""))
+        try:
+            if date.fromisoformat(verified).isoformat() != verified:
+                return True
+        except ValueError:
+            return True
+    return metadata.get("transcription_status") not in ("verified", "not_required")
+
+
+def _news_date(metadata: dict[str, Any], body: str) -> str | None:
+    if metadata.get("page_type") != "news_article" or _is_unverified(metadata):
+        return None
+    raw = metadata.get("published_date")
+    if not raw and (match := _PUBLISHED_DATE_LINE.search(body)):
+        raw = match[1]
+    if raw:
+        try:
+            return date.fromisoformat(str(raw)).isoformat()
+        except ValueError:
+            pass
+    return None
 
 
 def _is_video_metadata(metadata: dict[str, Any]) -> bool:
@@ -801,6 +982,21 @@ def _parse_front_matter(raw: str) -> tuple[dict[str, Any], str]:
         raise _UnterminatedFrontMatterError("unterminated TOML front matter")
     front_matter = "".join(lines[1:end])
     metadata = tomllib.loads(front_matter)
+    for key in (
+        "title", "source_url", "content_source_url", "page_type", "publisher", "applies_to",
+        "transcription_status", "source_status", "image_transcription_status",
+    ):
+        if key in metadata and not isinstance(metadata[key], str):
+            raise ValueError(f"{key} must be a string")
+    for key in ("collected_at", "verified_at", "last_checked_at", "published_date"):
+        if key in metadata and not isinstance(metadata[key], (str, date)):
+            raise ValueError(f"{key} must be a date or string")
+    for key in ("coverage_notes", "related_urls"):
+        value = metadata.get(key, [])
+        if not (isinstance(value, str) or isinstance(value, list) and all(isinstance(item, str) for item in value)):
+            raise ValueError(f"{key} must be a string or an array of strings")
+    if "duration_seconds" in metadata and type(metadata["duration_seconds"]) is not int:
+        raise ValueError("duration_seconds must be an integer")
     return metadata, "".join(lines[end + 1 :])
 
 
@@ -898,9 +1094,11 @@ def _normalise(value: str) -> str:
 
 def _search_text(value: str) -> str:
     text = _normalise(_URL.sub(" ", value))
-    # Insert a boundary only for a complete GPU token followed by a capacity.
+    # Insert a boundary only for a complete GPU token followed by a board modifier.
     # The leading guard keeps hyphenated SKU components intact.
-    text = _GPU_WITH_ATTACHED_CAPACITY.sub(r"\1 ", text)
+    text = _GPU_WITH_ATTACHED_MODIFIER.sub(r"\1 ", text)
+    text = _VARIANT_WITH_CAPACITY.sub(r"\1 ", text)
+    text = _ENGLISH_SERIES.sub(lambda match: _SERIES_NAMES[match[1].replace(" ", "")], text)
     text = _COMPACT_GPU.sub(
         lambda match: match[0] if re.search(r"(?:rx|rtx|gtx)[\s-]*$", text[:match.start()])
         else f"rx {match[1]} {match[2]}",
@@ -922,32 +1120,11 @@ def _identities(text: str) -> tuple[frozenset[str], frozenset[str]]:
 
 
 def _colors(text: str) -> frozenset[str]:
-    return frozenset(color for color in ("白色", "黑色", "红色", "蓝色", "绿色", "银色", "金色", "粉色", "紫色") if color in text)
+    return frozenset(_COLOR.findall(text))
 
 
-def _support_intents(text: str, *, fault_context: bool = False) -> tuple[str, ...]:
-    intents = [name for name, terms in _FAULT_TERMS.items() if any(term in text for term in terms)]
-    if "artifacts" not in intents and _DISPLAY_ARTIFACT.search(text):
-        intents.append("artifacts")
-    has_fault = bool(intents)
-    if any(term in text for term in ("质保", "三包", "售后")):
-        intents.append("warranty")
-    if "使用说明" in text:
-        intents.append("manual")
-    if "支架" in text and ("安装" in text or "装" in text):
-        intents.append("bracket_install")
-    if not has_fault and "卸载" in text:
-        intents.append("uninstall")
-    if not has_fault and "bracket_install" not in intents and ("安装" in text or "装显卡" in text or "装驱动" in text):
-        intents.append("install")
-    # A driver change dating the onset of a fault is not a request for a driver.
-    driver_text = _DRIVER_AS_CAUSE.sub("", _ROLLBACK_OUTCOME.sub("", text))
-    if has_fault or fault_context:
-        driver_text = _DRIVER_CHANGE_BEFORE_FAULT.sub("", driver_text)
-    driver_request = "驱动版本" in driver_text or any(term in text for term in ("下载驱动", "驱动下载", "驱动链接"))
-    if driver_request or ("驱动" in driver_text and not intents):
-        intents.append("driver")
-    return tuple(intents)
+def _variants(text: str) -> frozenset[str]:
+    return frozenset((*_BOARD_SERIES.findall(text), *_BOARD_EDITION.findall(_SKU.sub(" ", text))))
 
 
 def _requested_capacities(text: str) -> tuple[frozenset[str], bool]:
@@ -955,16 +1132,13 @@ def _requested_capacities(text: str) -> tuple[frozenset[str], bool]:
     workload = False
     for match in _CAPACITY.finditer(text):
         before, after = text[max(0, match.start() - 16):match.start()], text[match.end():match.end() + 16]
-        # Host RAM is not a GPU variant. Generic "memory" needs an explicit
-        # computer context, while VRAM remains a strict product constraint.
-        clause_before = re.split(r"[，,。；;!?！？]", text[:match.start()])[-1]
+        # A host RAM label can occur in the same comparison as the board VRAM.
         host_memory = bool(
-            re.match(r"\s*(?:的)?(?:系统内存|主内存|ram\b)", after)
+            re.match(r"\s*(?:的)?(?:系统内存|主内存|内存|ram(?![a-z]))", after)
             or re.search(
-                r"(?:(?:电脑|主机|整机)(?:的)?内存|系统内存|主内存|\bram)\s*(?:大小)?\s*(?:为|有|是)?\s*[:：]?\s*$",
+                r"(?:(?<!显卡)内存|\bram)\s*(?:大小)?\s*(?:为|有|是)?\s*[:：]?\s*$",
                 before,
             )
-            or re.match(r"\s*(?:的)?内存", after) and re.search(r"电脑|主机|整机|系统", clause_before)
         )
         if host_memory:
             continue
@@ -978,6 +1152,42 @@ def _requested_capacities(text: str) -> tuple[frozenset[str], bool]:
         else:
             capacities.add(match[1])
     return frozenset(capacities), workload
+
+
+def _variant_comparison(text: str, gpu_end: int) -> tuple[str, ...]:
+    """Carry common identifiers across a list such as LP 8GB、16GB 和 32GB."""
+    parts = []
+    prefix = ""
+    start = 0
+    for connector in _ALTERNATIVE.finditer(text, gpu_end):
+        left = prefix + text[start:connector.start()]
+        for field in (_CAPACITY, _COLOR, _BOARD_SERIES, _BOARD_EDITION):
+            alternative = field.match(text, connector.end())
+            if not alternative:
+                continue
+            first = field.search(left, gpu_end)
+            # LP is a board edition, 星空 a series. They can still be the
+            # two alternatives in the same question.
+            if first is None and (
+                connector[0].strip() not in {",", "、"}
+                or re.search(r"对比|比较|区别|差别|哪[款个]", text)
+            ):
+                if field is _BOARD_EDITION:
+                    first = _BOARD_SERIES.search(left, gpu_end)
+                elif field is _BOARD_SERIES:
+                    first = _BOARD_EDITION.search(left, gpu_end)
+            if not first:
+                continue
+            if field is _CAPACITY and (
+                first[1] not in _requested_capacities(left)[0]
+                or alternative[1] not in _requested_capacities(text[connector.end():alternative.end() + 16])[0]
+            ):
+                continue
+            parts.append(left)
+            prefix = left[:first.start()]
+            start = connector.end()
+            break
+    return (*parts, prefix + text[start:])
 
 
 def _product_targets(text: str) -> tuple[_ProductTarget, ...]:
@@ -1006,22 +1216,27 @@ def _product_targets(text: str) -> tuple[_ProductTarget, ...]:
         kinds.add(kind)
         previous_end = end
     targets: list[_ProductTarget] = []
-    seen: set[str] = set()
+    parts = []
     for start, end in zip(starts, [*starts[1:], len(text)], strict=True):
-        part = text[start:end].strip(" ,，、。;；!?！？\r\n与和")
+        group = text[start:end]
+        gpu = _GPU.search(group) or _PRO_GPU.search(group)
+        if gpu and not _SKU.search(group):
+            parts.extend(_variant_comparison(group, gpu.end()))
+        else:
+            parts.append(group)
+    for raw in parts:
+        part = raw.strip(" ,，、。;；!?！？\r\n与和")
         skus, gpus = _identities(part)
         capacities, _ = _requested_capacities(part)
         colors = _colors(part)
-        if part in seen:
-            continue
-        seen.add(part)
-        targets.append(_ProductTarget(part, frozenset(_query_tokens(part)), skus, gpus, capacities, colors))
+        targets.append(_ProductTarget(part, frozenset(_query_tokens(part)), skus, gpus, capacities, colors, _variants(part)))
     return tuple(targets)
 
 
 def _identity_prefix(text: str) -> bool:
     """Whether text before a model consists only of its identity modifiers."""
     remainder = _CAPACITY.sub("", text)
+    remainder = _BOARD_EDITION.sub("", _BOARD_SERIES.sub("", remainder))
     for color in _colors(remainder):
         remainder = remainder.replace(color, "")
     remainder = _IDENTITY_MODIFIER_LABEL.sub("", remainder)
@@ -1047,10 +1262,57 @@ def _target_boundary(gap: str) -> int | None:
         end = start + connector.end()
         if _identity_prefix(gap[end:]):
             return end
+        # In “Win7 A 驱动和 Win10 B 驱动” the second OS prefixes B.
+        prefix = gap[end:]
+        for label in driver_system_labels(prefix):
+            prefix = prefix.replace(label, " ", 1)
+        if _identity_prefix(_DRIVER_VERSION.sub("", prefix)):
+            return end
     commas = list(re.finditer(r"[,，、]", gap[start:]))
     if commas:
         return start + commas[-1].end()
     return start if strong else None
+
+
+def _expand_compared_gpus(text: str) -> str:
+    """Carry the RX prefix through a whole comparison list or a named card series."""
+    groups: list[list[re.Match[str]]] = []
+    for match in _GPU_OR_NUMBER.finditer(text):
+        if match[1] in {"rtx", "gtx"}:
+            continue
+        if not match[1] and (
+            _MEASUREMENT_PREFIX.search(text[max(0, match.start() - 16):match.start()])
+            or _MEASUREMENT_UNIT.match(text, match.end())
+        ):
+            continue
+        gap = text[groups[-1][-1].end():match.start()] if groups else ""
+        # Modifiers such as the 16G in “9070 16G和9070XT” belong to the
+        # preceding model. Do not infer a card from a price or unrelated text.
+        if not groups or not any(
+            _identity_prefix(gap[:connector.start()]) and _identity_prefix(gap[connector.end():])
+            for connector in _ALTERNATIVE.finditer(gap)
+        ):
+            groups.append([])
+        groups[-1].append(match)
+
+    expanded = []
+    start = 0
+    for group in groups:
+        before = text[max(0, group[0].start() - 10):group[0].start()].rstrip()
+        after = text[group[-1].end():group[-1].end() + 14].lstrip()
+        if not (
+            any(item[1] == "rx" for item in group)
+            or _CARD_NOUN.match(after)
+            or re.search(r"(?:瀚铠|显卡|超合金|合金|星空|探索|radeon)$", before)
+            or len(group) > 1 and re.match(r"(?:的)?(?:对比|比较|区别|差别|哪个好)", after)
+            or group[0][0] == text
+        ):
+            continue
+        for item in group:
+            if not item[1]:
+                expanded.append(text[start:item.start()] + "rx ")
+                start = item.start()
+    return "".join(expanded) + text[start:]
 
 
 def _prepare_query(query: str) -> _Query:
@@ -1060,23 +1322,27 @@ def _prepare_query(query: str) -> _Query:
         raise ValueError(f"query 最多包含 {MAX_QUERY_CHARACTERS} 个字符（characters），请缩短后重试")
     # Preserve line breaks as clause boundaries before whitespace normalisation.
     text = _search_text(re.sub(r"[\r\n]+", "；", query))
+    # Keep the operating system edition from matching or boosting a PRO card.
+    text = _WINDOWS_PRO.sub(r"\1", text)
+    text = _expand_compared_gpus(text)
     tokens = frozenset(_query_tokens(text))
     if len(tokens) > MAX_QUERY_TOKENS:
         raise ValueError(f"query 最多包含 {MAX_QUERY_TOKENS} 个不同检索词（tokens），请精简关键词后重试")
     segments = _query_segments(query)
     if len(segments) > MAX_QUERY_SEGMENTS:
         raise ValueError(_segment_budget_error())
-    targets = _product_targets(text)
+    # Keep positions for “A 和 B Win10 驱动，A 和 B Win7 驱动”. The second A
+    # acquires its own constraints only after the list boundaries are known.
+    occurrences = _product_targets(text)
+    targets = tuple(dict.fromkeys(occurrences))
     if len(targets) > MAX_QUERY_SEGMENTS:
         raise ValueError(_segment_budget_error())
     skus, gpus = _identities(text)
     capacities, workload = _requested_capacities(text)
-    prepared = _Query(text, tokens, segments, skus, gpus, capacities, _colors(text), _support_intents(text),
+    prepared = _Query(text, tokens, segments, skus, gpus, capacities, _colors(text), support_intents(text),
                       targets, _video_requested(text), _catalog_requested(text), workload)
-    scopes = _support_queries(prepared)
-    if len(scopes) > MAX_QUERY_SEGMENTS:
-        raise ValueError(_segment_budget_error())
-    return replace(prepared, support_scopes=scopes)
+    support_query = replace(prepared, targets=occurrences) if "驱动" in text else prepared
+    return replace(prepared, support_scopes=_support_queries(support_query))
 
 
 def _segment_budget_error() -> str:
@@ -1207,7 +1473,7 @@ def _support_clause_groups(text: str) -> list[list[str]]:
 
 
 def _target_query(query: _Query, target: _ProductTarget) -> _Query:
-    own_intents = _support_intents(target.text)
+    own_intents = support_intents(target.text)
     return replace(
         query, text=target.text, tokens=target.tokens, skus=target.skus, gpus=target.gpus,
         capacities=target.capacities, colors=target.colors, targets=(target,), segments=(),
@@ -1217,22 +1483,92 @@ def _target_query(query: _Query, target: _ProductTarget) -> _Query:
     )
 
 
+def _support_bases(query: _Query) -> list[tuple[_Query, str]]:
+    """Bind shared questions to each consecutive list of boards, including abbreviated variants."""
+    if len(query.targets) == 1:
+        return [(query, "")]
+    bases = [_target_query(query, target) for target in query.targets]
+    if "驱动" not in query.text:
+        return [(base, "") for base in bases]
+
+    # Use the expanded targets, not the original count of GPU mentions.
+    # Questions or OS constraints between boards start an independent list.
+    edges = []
+    for base in bases:
+        mentions = [m for pattern in (_GPU, _PRO_GPU, _SKU) for m in pattern.finditer(base.text)]
+        prefix = base.text[:min(m.start() for m in mentions)] if mentions else ""
+        suffix = base.text[max(m.end() for m in mentions):] if mentions else base.text
+        edges.append((prefix, suffix))
+    result = []
+    start = 0
+    for end in range(1, len(bases) + 1):
+        if end < len(bases):
+            between = edges[end - 1][1] + " " + edges[end][0]
+            if not (driver_systems(between) or _DRIVER_VERSION.search(between) or support_intents(between)):
+                continue
+        # Both “Win7 下，A 和 B 能用 26.2.2 驱动吗” and the reverse order
+        # have conditions on both sides. Preserve other topics for each board.
+        common = edges[start][0] + " " + edges[end - 1][1]
+        shared = end - start > 1 and (
+            "驱动" in common
+            or query.intents == ("driver",) and bool(driver_systems(common) or _DRIVER_VERSION.search(common))
+        )
+        for base in bases[start:end]:
+            if shared:
+                base = replace(base, text=common, intents=support_intents(common) or base.intents)
+            result.append((base, common if shared else ""))
+        start = end
+    return result
+
+
+def _split_driver_systems(scope: _Query, shared_conditions: str) -> tuple[_Query, ...]:
+    """Keep one model's separately requested systems independently citable."""
+    if scope.intents != ("driver",) or scope.video_requested or scope.catalog_requested:
+        return (scope,)
+    target = scope.targets[0]
+    conditions = shared_conditions or target.text
+    systems = driver_system_labels(conditions)
+    versions = _DRIVER_VERSION.findall(conditions)
+    if _NEGATED_VARIANT.search(target.text) or not (systems or versions):
+        return (scope,)
+    split = len(systems) > 1 and len(versions) in (0, 1, len(systems))
+    if not split and not shared_conditions:
+        return (scope,)
+    # Preserve the original model identity for ranking. Only the label and
+    # system/version used to check the matching download row vary here.
+    identity = " ".join((
+        *(gpu.replace(":", " ").strip() for gpu in sorted(target.gpus)),
+        *sorted(target.variants), *(f"{size}g" for size in sorted(target.capacities)),
+        *sorted(target.colors), *sorted(target.skus),
+    ))
+    if not split:
+        # Preserve all constraints together when a pairing cannot be inferred.
+        label = " ".join((identity, *systems, "驱动", *versions))
+        return (replace(scope, targets=(replace(target, text=label),)),)
+    parts = []
+    for i, system in enumerate(systems):
+        version = versions[i] if len(versions) > 1 else versions[0] if versions else ""
+        label = f"{identity} {system} 驱动 {version}".strip()
+        parts.append(replace(scope, targets=(replace(target, text=label),)))
+    return tuple(parts)
+
+
 def _support_queries(query: _Query) -> tuple[_Query, ...]:
     if not query.intents:
         return ()
-    bases = [_target_query(query, target) for target in query.targets] if len(query.targets) > 1 else [query]
     scopes: list[_Query] = []
+    expanded: set[tuple] = set()
     seen: set[tuple] = set()
-    for base in bases:
+    for base, shared_conditions in _support_bases(query):
         if base.catalog_requested:
             candidates = [base]
         else:
             candidates = []
-            has_fault = any(intent in _FAULT_TERMS for intent in base.intents)
+            has_fault = any(intent in FAULT_TERMS for intent in base.intents)
             for group in _support_clause_groups(base.text):
-                group_fault = any(intent in _FAULT_TERMS for clause in group for intent in _support_intents(clause))
+                group_fault = any(intent in FAULT_TERMS for clause in group for intent in support_intents(clause))
                 for clause in group:
-                    intents = _support_intents(clause, fault_context=has_fault)
+                    intents = support_intents(clause, fault_context=has_fault)
                     if group_fault or has_fault and _proposed_fault_cure(clause):
                         # An explicitly separate question keeps its own scope,
                         # while a proposed cure still requires fault evidence.
@@ -1246,19 +1582,93 @@ def _support_queries(query: _Query) -> tuple[_Query, ...]:
             if not candidates:
                 candidates = [replace(base, intents=(intent,), support_scopes=()) for intent in base.intents]
         for scope in candidates:
-            key = (scope.skus, scope.gpus, scope.capacities, scope.colors, scope.intents,
+            key = (scope.skus, scope.gpus, scope.capacities, scope.colors, scope.targets[0].variants, scope.intents,
                    scope.video_requested, scope.catalog_requested, _tutorial_scope(scope))
-            if key not in seen:
-                seen.add(key)
-                scopes.append(scope)
+            # Several clauses may describe the same list. Expand that list once,
+            # then count distinct, fully bound board/system/version requests.
+            driver = "driver" in scope.intents
+            conditions = (shared_conditions or scope.targets[0].text) if driver else ""
+            if (key, conditions) in expanded:
+                continue
+            expanded.add((key, conditions))
+            for bound in _split_driver_systems(scope, shared_conditions):
+                identity = key
+                if driver:
+                    target = bound.targets[0].text
+                    identity += (tuple(driver_systems(target)), tuple(_DRIVER_VERSION.findall(target)))
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                scopes.append(bound)
+                if len(scopes) > MAX_QUERY_SEGMENTS:
+                    raise ValueError(_segment_budget_error())
     return tuple(scopes)
 
 
-def _rank_hits(candidates: list[MaterialDocument], query: _Query) -> list[SearchHit]:
-    return sorted(
-        (SearchHit(document, score) for document in candidates if (score := _score(document, query)) > 0),
-        key=lambda hit: (-hit.score, hit.document.title, hit.document.relative_path),
+def _release_request(query: _Query) -> bool:
+    if query.catalog_requested or re.search(r"视频|宣传片|评测|驱动", query.text):
+        return False
+    return bool(
+        _RELEASE_QUERY.search(query.text)
+        or (query.gpus or query.skus) and re.search(r"发布|上市|首发", query.text)
     )
+
+
+def _sort_hits(hits: list[SearchHit], *, releases: bool) -> None:
+    hits.sort(key=lambda hit: (-hit.score, hit.document.title, hit.document.relative_path))
+    if releases:
+        hits.sort(key=lambda hit: hit.document.published_date or "", reverse=True)
+
+
+def _missing_model(category: str, query: _Query) -> bool:
+    if category == "ServiceSupport" and query.intents == ("driver",):
+        if not (query.gpus or query.skus or query.catalog_requested):
+            return True
+    elif category != "Products" and not (category == "ServiceSupport" and not query.intents):
+        return False
+    return bool(_NEGATED_VARIANT.search(query.targets[0].text))
+
+
+def _rank_hits(candidates: list[MaterialDocument], query: _Query, *, releases: bool) -> list[SearchHit]:
+    if releases:
+        # A general release request need not contain terms from each headline.
+        target = query.targets[0]
+        hits = [
+            SearchHit(doc, _score(doc, query)) for doc in candidates
+            if doc.metadata.get("page_type") == "news_article"
+            and target.variants <= doc.variants and _matches_target(doc, target)
+        ]
+    else:
+        hits = [SearchHit(document, score) for document in candidates if (score := _score(document, query)) > 0]
+    _sort_hits(hits, releases=releases)
+    return hits
+
+
+def _candidate_skus(query: _Query, hits: list[SearchHit]) -> tuple[str, ...]:
+    if query.skus or not (query.gpus or query.targets[0].variants):
+        return ()
+    skus = {
+        sku.upper() for hit in hits
+        if hit.document.metadata.get("page_type") in {"product_detail", "driver_entry"}
+        and _evidence_status(hit.document.metadata) == "verified"
+        for sku in hit.document.skus
+    }
+    return tuple(sorted(skus)) if len(skus) > 1 else ()
+
+
+def _prioritise_power_differences(hits: list[SearchHit]) -> list[SearchHit]:
+    """Expose distinct power and connector requirements before repeated variants."""
+    seen = set()
+    representatives = []
+    remainder = []
+    for hit in hits:
+        fields = tuple(_explicit_field_values(hit.document.specification_fields, frozenset({"建议电源", "供电接口"})))
+        if fields and fields not in seen and _evidence_status(hit.document.metadata) == "verified":
+            seen.add(fields)
+            representatives.append(hit)
+        else:
+            remainder.append(hit)
+    return representatives + remainder
 
 
 def _select_hits(
@@ -1279,7 +1689,7 @@ def _select_hits(
 
 
 def _matches_target(document: MaterialDocument, target: _ProductTarget) -> bool:
-    if target.skus and target.gpus and _is_catalog(document):
+    if (target.skus and target.gpus or target.variants and (target.skus or target.gpus)) and _is_catalog(document):
         # A catalog lists independent identities. Their presence together does
         # not prove that a requested SKU belongs to the requested GPU family.
         return False
@@ -1287,6 +1697,9 @@ def _matches_target(document: MaterialDocument, target: _ProductTarget) -> bool:
         return False
     if target.gpus and not target.gpus.intersection(document.gpus):
         return False
+    if document.category == "Products" or document.metadata.get("page_type") == "driver_entry":
+        if not target.variants <= document.variants:
+            return False
     if target.skus or target.gpus or document.category == "Products" or document.metadata.get("page_type") == "driver_entry":
         if target.capacities and not target.capacities.intersection(document.capacities):
             return False
@@ -1301,10 +1714,10 @@ def _intent_matches(document: MaterialDocument, intent: str, *, catalog_requeste
     # Older collections can omit the semantic page type.
     path = document.relative_path
     is_manual = page_type == "user_manual" or "UserManual/" in path
-    if intent in _FAULT_TERMS:
-        return any(term in title for term in _FAULT_TERMS[intent]) or (
+    if intent in FAULT_TERMS:
+        return any(term in title for term in FAULT_TERMS[intent]) or (
             catalog_requested and _is_catalog(document) and (page_type == "technical_support_catalog" or "TechnicalSupport/" in path)
-            and any(term in document.normalised_body for term in _FAULT_TERMS[intent])
+            and any(term in document.normalised_body for term in FAULT_TERMS[intent])
         )
     if intent == "warranty":
         return page_type == "warranty_policy" or "WarrantyPolicy/" in path or "质保" in title or "三包" in title
@@ -1327,6 +1740,10 @@ def _score(document: MaterialDocument, query: _Query | str) -> float:
     models = document.normalised_models
     specifications = document.normalised_specifications
     intents = prepared.intents if document.category == "ServiceSupport" else ()
+    if document.category == "ServiceSupport" and (
+        document.metadata.get("applies_to") == "graphics_cards" or document.metadata.get("page_type") == "warranty_policy"
+    ) and any(DOCK.search(target.text) for target in prepared.targets):
+        return 0.0
     if prepared.catalog_requested and not _is_catalog(document):
         return 0.0
     if document.category == "SocialMedia" and not prepared.catalog_requested and _VIDEO_PAGE_QUERY.search(query):
@@ -1425,6 +1842,55 @@ def _truncate(value: str, limit: int) -> tuple[str, bool]:
     return value[: limit - 1].rstrip() + "…", True
 
 
+def _requested_specs(text: str) -> tuple[frozenset[str], ...]:
+    text = re.sub(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])", "", text)
+    for identity in (_SKU, _GPU, _PRO_GPU, _CAPACITY, _BOARD_EDITION, _BOARD_SERIES, _COLOR):
+        text = identity.sub(" ", text)
+    requests = []
+    for pattern, labels in _SPECIFICATION_REQUESTS:
+        text, matches = pattern.subn(" ", text)
+        if matches:
+            requests.append(labels)
+    # Unqualified terms need all relevant rows, not an arbitrary single match.
+    if "频率" in text:
+        requests.extend(frozenset({key}) for key in ("基础频率", "游戏频率", "加速频率", "核心频率", "显存频率"))
+        text = text.replace("频率", " ")
+    if "接口" in text:
+        requests.extend((frozenset({"供电接口", "上行接口"}), frozenset({"输出接口", "拓展接口"})))
+        text = text.replace("接口", " ")
+    # A truncated page with only a matching model cannot establish an unknown
+    # specification. An empty set means no known field can satisfy this part.
+    if re.search(r"\w", _COMPARISON_WORDS.sub(" ", text)):
+        requests.append(frozenset())
+    return tuple(requests)
+
+
+def _specification_passage(body: str, requests: tuple[frozenset[str], ...], limit: int) -> str:
+    """Use complete identity and specification lines, never a series marketing paragraph."""
+    priority = frozenset({"title", "产品编号"}).union(*requests)
+    labels = priority.union({"所属系列"}, _COLOR_FIELD_LABELS, _CAPACITY_FIELD_LABELS)
+    rows: dict[str, str] = {}
+    for line in body.splitlines():
+        if line.startswith("# "):
+            key = "title"
+        elif cells := _two_column_table_cells(line):
+            key = _normalise(cells[0])
+        elif pair := _LABELLED_LIST_ITEM.match(line):
+            key = _normalise(pair[1])
+        else:
+            continue
+        if key in labels:
+            rows.setdefault(key, line)
+    selected: list[str] = []
+    for key in sorted(rows, key=lambda key: key not in priority):
+        line = rows[key]
+        cost = len(line) + (3 if selected else 0)
+        if cost + 2 <= limit:
+            selected.append(line)
+            limit -= cost
+    return "\n…\n".join(selected) + "\n…"
+
+
 def _relevant_content(body: str, query: _Query, limit: int) -> tuple[str, bool]:
     """Return a contiguous passage so truncation retains the answering section."""
     if len(body) <= limit or not query.text or limit < 8:
@@ -1497,7 +1963,7 @@ def _excerpt(body: str, query: str, prepared: _Query, limit: int = 360) -> str:
 
 
 def _answer_guidance(
-    results: list[dict[str, Any]], *, overview: bool, mixed_support_evidence: bool, driver_requested: bool,
+    results: list[dict[str, Any]], *, overview: bool, releases: bool, mixed_support_evidence: bool, driver_requested: bool,
 ) -> str:
     guidance: list[str] = []
     if overview:
@@ -1505,13 +1971,15 @@ def _answer_guidance(
             "这是分类概览，结果按目录顺序排列，不代表与具体问题的相关度。"
             "需要具体事实时请用具体中文关键词和型号再次检索。"
         )
+    elif results and releases:
+        guidance.append("产品新闻按发布日期从新到旧排列，未知日期置后。")
     elif results and mixed_support_evidence:
         guidance.append("多主题支持查询优先返回已核验的必要主题，结果顺序不代表整体相关度。")
     elif results:
         guidance.append("results[0] 是与 query 最相关的结果。")
     guidance.extend((
-        "有可用的已核验正文时，先简短回答用户的问题，再展开细节。",
-        "排障问题先给可以尝试的第一步，再说明各项检查及适用条件。仅在影响建议时提及资料的覆盖范围。",
+        "有可用的已核验正文时，先简短回答用户的问题。非排障类问题可以再展开细节。",
+        "排障每轮只问一个关键问题或给一个有依据且可逆的步骤，结合前文避开已试操作。仅在影响建议时提及资料的覆盖范围。",
         "只使用返回且已核验的正文，不补充产品、品牌、安装或故障处理方面的说法。",
         "回答末尾用可点击链接列出实际使用的每条结果的精确 sourceUrl。",
     ))
@@ -1552,7 +2020,7 @@ def _answer_guidance(
         )
     if any(
         result.get("bodyStatus") != "metadata_only"
-        and result.get("sourceStatus") in {"metadata_unchanged", *_UNVERIFIED_SOURCE_STATUSES}
+        and result.get("sourceStatus") != "body_verified"
         for result in results
     ):
         guidance.append(
@@ -1573,6 +2041,9 @@ def _result_unverified(result: dict[str, Any]) -> bool:
     return _is_unverified({
         "transcription_status": result.get("transcriptionStatus"),
         "source_status": result.get("sourceStatus"),
+        "verified_at": result.get("verifiedAt"),
+        "image_transcription_status": result.get("imageTranscriptionStatus"),
+        "page_type": result.get("pageType"),
     })
 
 
@@ -1640,20 +2111,114 @@ def _source_reference(source: dict[str, Any]) -> str:
     return f"可先参考《{title}》{attribution}：{links}。"
 
 
-def _apply_evidence_guidance(response: dict[str, Any], required: list[tuple[_Query, SearchHit | None]]) -> None:
+def _has_specs(fields: tuple[str, ...], requests: tuple[frozenset[str], ...], *,
+               document: MaterialDocument, content: str) -> bool:
+    # The catalogue often states the finish only in the product heading.
+    # Never infer it from a SKU suffix, a related product or an omitted heading.
+    return all(
+        (labels == _COLOR_FIELD_LABELS and len(_colors(_first_heading(content))) == 1)
+        or (labels == _FAN_SIZE_FIELDS and document.metadata.get("image_transcription_status") == "verified"
+            and len(set(_FAN_DIAMETER.findall(content))) == 1)
+        or any(value not in {"官网该字段留空", "未知", "暂无", "-"} for value in _explicit_field_values(fields, labels))
+        for labels in requests
+    )
+
+
+_DRIVER_VERSION = re.compile(r"(?<![\d.])\d{2}\.\d{1,2}\.\d{1,2}(?![\d.])")
+
+
+def _driver_record_available(body: str, target: str) -> bool:
+    """Match system and driver version in the same complete download row."""
+    systems = driver_systems(target)
+    versions = _DRIVER_VERSION.findall(target)
+    if not systems and not versions:
+        return True
+    records = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not (line.startswith("|") and line.endswith("|")):
+            continue
+        cells = line[1:-1].split("|")
+        if len(cells) != 5 or cells[2].strip() in {"", "-", "官网该字段留空", "未知", "暂无"}:
+            continue
+        for system in driver_systems(_normalise(cells[0])):
+            records.append((system, set(_DRIVER_VERSION.findall(cells[2]))))
+    # An unspecified Windows release can match any Windows row, but never
+    # a different operating system.
+    for index, (release, bits, platform) in enumerate(systems or [("", "", "")]):
+        available = [
+            row_versions for (row_release, row_bits, row_platform), row_versions in records
+            if (not systems or row_platform == platform)
+            and (not release or release == row_release) and (not bits or bits == row_bits)
+        ]
+        # Pair one version per system in order. A single shared version must
+        # instead be present for every requested system.
+        requested = {versions[index]} if versions and len(versions) == len(systems) else set(versions)
+        if not available or not requested.issubset(set().union(*available)):
+            return False
+    return True
+
+
+def _passage_supports(
+    query: _Query, document: MaterialDocument, passage: str, spec_requests: tuple[frozenset[str], ...],
+) -> bool:
+    """Only count a shared source for the identities and topics actually shown."""
+    text = _search_text(passage)
+    skus, gpus = _identities(text)
+    if query.skus & document.skus and not query.skus & skus:
+        return False
+    if query.gpus & document.gpus and not query.gpus & gpus:
+        return False
+    if document.metadata.get("page_type") in {"product_detail", "driver_entry"}:
+        _, fields = _extract_explicit_fields(passage)
+        title = _search_text(_first_heading(passage))
+        capacities = " ".join([title, *_explicit_field_values(fields, _CAPACITY_FIELD_LABELS)])
+        colors = " ".join([title, *_explicit_field_values(fields, _COLOR_FIELD_LABELS)])
+        series = " ".join([title, *_explicit_field_values(fields, frozenset({"所属系列"}))])
+        if not query.capacities.issubset(_CAPACITY.findall(capacities)) or not query.colors <= _colors(colors):
+            return False
+        if not query.targets[0].variants <= _variants(series):
+            return False
+        if not _has_specs(fields, spec_requests, document=document, content=passage):
+            return False
+    if document.category == "ServiceSupport":
+        for intent in query.intents:
+            terms = FAULT_TERMS.get(intent) or {
+                "warranty": WARRANTY_TERMS, "manual": ("使用说明",), "driver": ("驱动", "adrenalin"),
+                "install": ("安装",), "uninstall": ("卸载",), "bracket_install": ("支架",),
+            }.get(intent, ())
+            if terms and not any(term in text for term in terms):
+                return False
+    return bool(text.strip(".… #"))
+
+
+def _apply_evidence_guidance(
+    response: dict[str, Any], required: list[_Evidence], passages: dict[str, str],
+    spec_requests: tuple[frozenset[str], ...],
+) -> bool:
+    """Return whether a verified source itself lacks an explicitly requested fact."""
     # A single missing topic is already described by status=no_results. Several
     # requested topics keep one no_results scope each so none is silently lost.
     if not required or not response["results"] and len(required) < 2:
-        return
+        return False
     returned = {result["relativePath"] for result in response["results"]}
+    has_driver_system = any(
+        "driver" in item.query.intents and driver_systems(item.query.targets[0].text) for item in required
+    )
+    missing_fields = False
     scopes: list[dict[str, Any]] = []
     source_references: dict[str, dict[str, Any]] = {}
-    for query, hit in required:
+    candidates: set[str] = set()
+    for item in required:
+        query, hit = item.query, item.hit
         scope: dict[str, Any] = {
             "topic": ",".join(query.intents) or "requested_source",
-            "query": _truncate(query.text, 256)[0],
+            "query": _truncate(query.targets[0].text if query.gpus or query.skus else query.text, 256)[0],
             "status": "no_results", "returned": False,
         }
+        if item.candidate_skus:
+            scope["candidateSkus"] = list(item.candidate_skus)
+            candidates.update(item.candidate_skus)
         if hit is not None:
             document = hit.document
             status = _evidence_status(document.metadata)
@@ -1662,23 +2227,64 @@ def _apply_evidence_guidance(response: dict[str, Any], required: list[tuple[_Que
                 relatedUrls=_string_list(document.metadata.get("related_urls")),
                 relativePath=document.relative_path, returned=document.relative_path in returned,
             )
+            if status == "verified":
+                target = query.targets[0].text
+                requests = spec_requests
+                page_type = document.metadata.get("page_type")
+                passage = passages.get(document.relative_path)
+                absent = False
+                if page_type == "product_detail" and spec_requests:
+                    # A shared suffix covers both cards unless each names
+                    # its own field. Unknown words constrain excerpts only.
+                    if len(required) > 1:
+                        requests = _requested_specs(target) or spec_requests
+                    if any(requests):
+                        fields = document.specification_fields
+                        if document.content_body:
+                            fields = _extract_explicit_fields(document.content_body)[1]
+                        absent = not _has_specs(
+                            fields, tuple(labels for labels in requests if labels),
+                            document=document, content=document.content_body or document.body,
+                        )
+                elif page_type == "driver_entry":
+                    # Conditions are already bound to the individual board.
+                    # Unknown user input cannot be supplied by another board or by the web.
+                    if has_driver_system and not driver_systems(target):
+                        scope["returned"] = False
+                        if "clarification" not in response:
+                            board = document.title.removesuffix("驱动").strip()
+                            response["clarification"] = f"请确认 {board} 的操作系统及版本。"
+                            response["answerGuidance"] += "系统未说明的型号请先追问，不借用其他型号的系统或推荐下载包。"
+                    else:
+                        absent = not _driver_record_available(document.body, target)
+                        if passage is not None and not _driver_record_available(passage, target):
+                            scope["returned"] = False
+                if absent:
+                    scope["returned"] = False
+                    missing_fields = True
+                elif scope["returned"] and passage is not None:
+                    scope["returned"] = _passage_supports(query, document, passage, requests)
             if document.video_details is not None:
                 scope.update(document.video_details)
             if status != "verified":
                 source_references[document.relative_path] = scope
         scopes.append(scope)
+    if candidates:
+        response["candidateSkus"] = sorted(candidates)
     statuses = {scope["status"] for scope in scopes}
     if statuses == {"verified"} and all(scope["returned"] for scope in scopes):
-        return
+        if len(scopes) > 1:
+            response["evidenceScopes"] = scopes
+        return False
     response["evidenceScopes"] = scopes
     if not response["results"]:
-        return
+        return False
     if "verified" in statuses:
         response["responseMode"] = "partial_evidence"
         response["answerGuidance"] += (
             "只依据 evidenceScopes 中 status=verified 且 returned=true 的主题正文作答。"
             "若问视频时长或发布信息，可直接引用对应主题中实际返回的元数据和来源。"
-            "先简答这些主题，再展开细节。status=verified 但 returned=false 的主题可单独检索后补充。"
+            "先简答这些主题。因截断未返回的主题可单独检索后补充。缺少所问规格或系统版本时，不得用其他字段或系统代替。"
             "再对没有可用正文的主题逐一说明限制，并引用其可用来源。"
             "不要用通用使用说明、其他主题或其他视频替代缺失的故障处理或教程正文。"
         )
@@ -1697,3 +2303,4 @@ def _apply_evidence_guidance(response: dict[str, Any], required: list[tuple[_Que
             "只提供相关视频元数据。若用户询问步骤、评测数据或视频讲解，先给来源，再说明不收录视频内容。"
             "不使用其他结果、通用手册或常识补充所问视频的内容。"
         )
+    return missing_fields

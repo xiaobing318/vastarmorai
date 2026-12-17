@@ -68,6 +68,8 @@ def create_app(config: WebConfig) -> Starlette:
     validators = {}
     for definition in registry["tools"]:
         name = definition["name"]
+        # Some clients forward only the individual tool descriptions.
+        definition["description"] = registry["safety"] + definition["description"]
         if name == "web_search":
             definition["description"] += references
         schema = json.loads(contracts.joinpath(f"{name}.schema.json").read_text(encoding="utf-8"))
@@ -87,7 +89,8 @@ def create_app(config: WebConfig) -> Starlette:
             service.close_session(owner)
 
     mcp = Server(
-        config.server.name, version=__version__, instructions=registry["instructions"], lifespan=session_lifespan,
+        config.server.name, version=__version__, instructions=registry["safety"] + registry["instructions"],
+        lifespan=session_lifespan,
         icons=[svg_icon(files(__package__).joinpath("assets", "icon.svg").read_bytes())],
     )
 

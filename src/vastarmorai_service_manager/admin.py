@@ -69,7 +69,11 @@ class LocalAccess:
             if content_type != "application/json":
                 raise AdminError(415, "json_required")
         path = request.url.path
-        if not path.startswith(API_PATH + "/") or path in {API_PATH + "/session", API_PATH + "/login"}:
+        if not path.startswith(API_PATH + "/") or (request.method, path) in {
+            ("GET", API_PATH + "/session"), ("POST", API_PATH + "/login"),
+            ("GET", API_PATH + "/setup"), ("POST", API_PATH + "/setup"),
+            ("POST", API_PATH + "/setup/renew"),
+        }:
             return
         session = self.auth.session(request.cookies.get(self.cookie_name))
         if session is None:
@@ -127,11 +131,16 @@ def _end_session(cookie_name: str) -> JSONResponse:
 
 
 class AdminAPI:
-    def __init__(self, controller: Controller, config_path: Path, directory: Path, port: int):
+    def __init__(self, controller: Controller, config_path: Path, directory: Path, port: int,
+                 run_directory: Path | None = None, *, effective_gateway: dict | None = None,
+                 live_peer=None):
         from .admin_settings import AdminSettings
 
         self.controller = controller
-        self.auth = AdminAuth(directory)
+        self.live_peer = live_peer
+        # A saved edit must not change the values displayed for the running gateway.
+        self.effective_gateway = dict(effective_gateway or {})
+        self.auth = AdminAuth(directory, run_directory=run_directory)
         # Cookies share a host across ports. Reserve a distinct name for each listener.
         self.cookie_name = f"{COOKIE_NAME}_{port}"
         self.settings = AdminSettings(config_path)
@@ -153,6 +162,21 @@ class AdminAPI:
         if session:
             return JSONResponse({"authenticated": True, "csrfToken": session.csrf})
         return JSONResponse({"authenticated": False})
+
+    def setup_status(self, _: Request) -> Response:
+        return JSONResponse(self.auth.setup_status())
+
+    async def renew_setup(self, request: Request) -> Response:
+        await _object(request, required=set())
+        return JSONResponse(await run_in_threadpool(self.auth.renew_setup))
+
+    async def setup(self, request: Request) -> Response:
+        body = await _object(request, required={"code", "password"})
+        try:
+            await run_in_threadpool(self.auth.setup, body["code"], body["password"])
+        except (OSError, ValueError):
+            raise AdminError(503, "credential_write_failed") from None
+        return _end_session(self.cookie_name)
 
     async def login(self, request: Request) -> Response:
         body = await _object(request, required={"password"})
@@ -176,12 +200,40 @@ class AdminAPI:
             raise AdminError(503, "credential_write_failed") from None
         return _end_session(self.cookie_name)
 
-    def services(self, _: Request) -> Response:
+    async def gateway_settings(self, request: Request) -> Response:
+        from .admin_settings import RevisionConflict
+
+        write = request.method == "PUT"
+        if write:
+            body = await _object(request, required={"revision", "settings"})
+            if not isinstance(body["revision"], str) or not isinstance(body["settings"], dict):
+                raise AdminError(400, "invalid_fields")
         try:
-            snapshot = self.settings.snapshot()
+            if write:
+                result = await run_in_threadpool(
+                    self.settings.save_gateway, self.effective_gateway, body["revision"], body["settings"],
+                )
+            else:
+                result = await run_in_threadpool(self.settings.gateway_snapshot, self.effective_gateway)
+        except RevisionConflict:
+            raise AdminError(409, "stale_revision") from None
+        except ValueError:
+            if write:
+                raise AdminError(400, "invalid_settings") from None
+            raise AdminError(503, "settings_unavailable") from None
+        except (RuntimeError, OSError):
+            if write:
+                request.scope.setdefault("state", {})["persistenceFailed"] = True
+                raise AdminError(503, "settings_write_failed") from None
+            raise AdminError(503, "settings_unavailable") from None
+        return JSONResponse(result)
+
+    async def services(self, _: Request) -> Response:
+        try:
+            snapshot = await run_in_threadpool(self.settings.snapshot)
         except (ValueError, OSError, RuntimeError):
             raise AdminError(503, "settings_unavailable") from None
-        states = self.controller.admin_snapshot()
+        states = await run_in_threadpool(self.controller.admin_snapshot)
         configured = {service["id"]: service for service in snapshot["instances"]}
         rows = []
         for service_id in dict.fromkeys([*configured, *states]):
@@ -204,6 +256,7 @@ class AdminAPI:
                          "port": current.get("port"), "lastAction": current.get("lastAction", ""),
                          "effectiveSettings": current.get("effectiveSettings"), "error": current.get("error")})
         return JSONResponse({
+            "materialsStatus": await self.live_peer.materials_status() if self.live_peer else "unknown",
             "revision": snapshot["revision"], "configuredKeys": snapshot["configuredKeys"], "services": rows,
             "autoEngineCatalog": [{key: item[key] for key in ("id", "label", "scope")}
                                   for item in engines.ENGINE_CATALOG.values()],
@@ -252,7 +305,8 @@ class AdminAPI:
 
 def create_admin_app(controller: Controller, config_path: Path, state_directory: Path,
                      port: int, static_directory: Path | None = None, *, logs: RunLogs | None = None,
-                     live_peer=None) -> Starlette:
+                     live_peer=None, run_directory: Path | None = None,
+                     effective_gateway: dict | None = None) -> Starlette:
     from .session_admin import session_routes
     from .session_live_routes import admin_live_routes
 
@@ -260,12 +314,17 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         from .ui_assets import admin_ui_dir
 
         static_directory = admin_ui_dir()
-    api = AdminAPI(controller, config_path, state_directory, port)
+    api = AdminAPI(controller, config_path, state_directory, port, run_directory,
+                   effective_gateway=effective_gateway, live_peer=live_peer)
     routes = [
         Route(API_PATH + "/session", api.session),
+        Route(API_PATH + "/setup", api.setup_status),
+        Route(API_PATH + "/setup", api.setup, methods=["POST"]),
+        Route(API_PATH + "/setup/renew", api.renew_setup, methods=["POST"]),
         Route(API_PATH + "/login", api.login, methods=["POST"]),
         Route(API_PATH + "/logout", api.logout, methods=["POST"]),
         Route(API_PATH + "/password", api.password, methods=["POST"]),
+        Route(API_PATH + "/gateway-settings", api.gateway_settings, methods=["GET", "PUT"]),
         Route(API_PATH + "/services", api.services),
         Route(API_PATH + "/analytics", api.analytics),
         *(log_routes(logs) if logs is not None else ()),
@@ -280,6 +339,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         try:
             yield
         finally:
+            api.auth.close()
             if live_peer is not None:
                 await live_peer.close()
 

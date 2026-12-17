@@ -16,12 +16,12 @@ coverage_notes = "本轮核验官网可读 HTML 正文。"
 
 # VASTARMOR 网站知识资料
 
-本资料库以中文官网及其直接关联的官方页面为来源，最近复核日期为 2026-11-20。事实按型号、主题和原始来源组织，目录核验与正文核验分别记录。
+本资料库以中文官网及其直接关联的官方页面为来源。2026-11-20 复核五个分类，2026-12-17 [抽查部分目录和售后条款](_maintenance/README.md)。事实按型号、主题和原始来源组织，目录核验与正文核验分别记录。
 
 ## 分类入口
 
-- [产品资料](Products/index.md)：66 个产品，按完整 SKU 关联参数、介绍和下载来源。
-- [服务支持](ServiceSupport/index.md)：65 张驱动卡片、技术支持目录、说明书、质保、壁纸和智能问答。
+- [产品资料](Products/index.md) 共 66 个产品详情页，覆盖 68 个产品编号，按完整 SKU 关联参数、介绍和下载来源。
+- [服务支持](ServiceSupport/index.md) 收录 65 张驱动卡片，覆盖 67 个显卡编号，另含技术支持目录、说明书、质保、壁纸和智能问答。
 - [社交媒体](SocialMedia/index.md)：12 篇官网新闻，45 个评测目录条目和 43 个视频目录条目。
 - [销售网络](SalesNetwork/index.md)：11 个店铺入口和 13 行经销商联系方式。
 - [关于 VASTARMOR](AboutVASTARMOR/index.md)：品牌介绍、愿景及官网条款正文。
@@ -52,6 +52,7 @@ MCP 只索引下表五个一级分类目录及其子目录中的 `*.md` 文件�
 | `source_url` | 官方页面的绝对 URL。采用同篇原刊时，`sourceUrl` 指向实际引用的 `content_source_url` | 是 | `"https://www.vastarmor.com/eGPU-Dock/VST3D01.html"` |
 | `section` | 所在一级目录名，必须与文件路径一致 | 是 | `"Products"` |
 | `page_type` | 页面类型，取值见下文 | 是 | `"product_detail"` |
+| `applies_to` | 显卡通用技术文章、使用说明与质保政策使用 `graphics_cards`。正文举例不会将范围缩小到某一型号，也不能据此推断扩展坞的政策。型号专属资料省略此项 | 否 | `"graphics_cards"` |
 | `collected_at` | 采集日期 | 是 | `"2026-11-16"` |
 | `verified_at` | 正文核验完成日期，正文未取得时写 `unknown` | 是 | `"2026-11-16"` |
 | `last_checked_at` | 该页最近检查日期，有逐篇微信记录时与其 `checked_at` 一致 | 是 | `"2026-11-16"` |
@@ -82,6 +83,8 @@ MCP 只索引下表五个一级分类目录及其子目录中的 `*.md` 文件�
 | `metadata_unchanged` | 目录元数据与旧记录一致，正文未重新核验 | 沿用此前的核验结果，不按未核验处理 |
 | `unavailable` | 正文访问失败或页面仅返回访问限制 | 视为未核验 |
 | `changed_unverified` | 发现新增或变化，正文尚未取得或完成核验 | 视为未核验 |
+
+缺失或未知的核验状态按未核验处理。未核验条目保留来源链接，MCP 的文本和结构化结果均隐藏正文与摘要。
 
 `transcription_status` 的取值：
 

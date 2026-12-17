@@ -116,9 +116,10 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
         return
     # A previously valid state root can be redirected while a service is running.
     directory = checked_path(root / run_id)
+    from .admin_setup import CODE_NAME, STAGING_NAME
     from .providers import is_service_id
 
-    for name in ("models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
+    for name in (CODE_NAME, STAGING_NAME, "models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
                  "gateway.accepted", "gateway.failed",
                  "mcp-routes.json", "mcp-routes.ack.json"):
         checked_path(directory / name).unlink(missing_ok=True)
@@ -340,6 +341,8 @@ class Supervisor:
                 "LLAMA_ARG_DOCKER_REPO", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT",
                 "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET", "LLAMA_ARG_API_PREFIX",
                 "LLAMA_ARG_STATIC_PATH", "LLAMA_ARG_UI", "LLAMA_ARG_NO_UI",
+                "LLAMA_ARG_UI_MCP_PROXY", "LLAMA_ARG_NO_UI_MCP_PROXY",
+                "LLAMA_ARG_AGENT", "LLAMA_ARG_NO_AGENT",
             ):
                 environment.pop(key, None)
         if getattr(sys, "frozen", False):
@@ -502,12 +505,17 @@ class Supervisor:
                 self.children.remove(child)
         self.runtime["processes"].pop(role, None)
 
+    def expected_materials(self) -> list[str]:
+        return [service["id"] for service in self.config.raw["mcpServers"]
+                if service["type"] == "materials" and service.get("enabled", True)]
+
     def write_routes(self) -> None:
         urls = {name: url for name, url in self.runtime["endpoints"].items()
                 if name in self.instance_states}
         owners = {name: self.mcp_owners[name] for name in urls}
         state.write_json(self.routes_file, {
             "generation": self.route_generation, "mcpUrls": urls, "mcpOwners": owners,
+            "expectedMaterials": self.expected_materials(),
         })
 
     def publish_routes(self) -> None:
@@ -677,6 +685,8 @@ class Supervisor:
             affected.append(name)
         # The launch-time topology stays fixed; edits of instance settings and enabled
         # are the only hot-reloadable fields.
+        previous_materials = self.expected_materials()
+        previous_generation = self.route_generation
         for identity in set(affected) | {name}:
             if identity in running_config and identity in new_services and identity not in replaced:
                 desired = new_services[identity]
@@ -705,6 +715,9 @@ class Supervisor:
                     self.retirements[identity].status = "failed"
                     self.retirements[identity].error = str(exc)
                 failures.append(identity)
+        # Enabling a stopped instance can fail before there is an endpoint to publish.
+        if self.route_generation == previous_generation and self.expected_materials() != previous_materials:
+            self.publish_routes()
         self.persist(force=True)
         if failures:
             raise RuntimeError("以下服务操作失败：" + "、".join(failures))
@@ -715,9 +728,12 @@ class Supervisor:
         from .admin_logs import RunLogs
         from .admin_settings import AdminSettings
         from .analytics import UsageSampler
+        from .config import has_legacy_proxy_flags
         from .session_live_ipc import LivePeer
 
         raw = self.config.raw
+        if has_legacy_proxy_flags(raw["llamaServer"]["arguments"]):
+            self.log("supervisor").warning("已忽略旧版代理开关，请改用 gateway.enableCorsProxy")
         startup = raw["startup"]
         gateway = raw["gateway"]
         admin_port = raw["admin"]["port"]
@@ -794,7 +810,8 @@ class Supervisor:
         self.publish_routes()
         run_logs = RunLogs(self.config.log_dir, self.run_id, self.instance_states, raw["logging"]["backupCount"])
         peer = LivePeer(gateway["host"], gateway["port"], gateway_child.record, self._live_key)
-        app = create_admin_app(self, self.config.path, data, admin_port, logs=run_logs, live_peer=peer)
+        app = create_admin_app(self, self.config.path, data, admin_port, logs=run_logs, live_peer=peer,
+                               run_directory=self.directory, effective_gateway=self.config.raw["gateway"])
         from .request_gate import Preparation
 
         self.preparation = Preparation(self.directory, app.state.writes, self.root / "maintenance-response.json")

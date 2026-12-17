@@ -6,7 +6,7 @@ page_type = "driver_catalog"
 collected_at = "2026-11-16"
 verified_at = "2026-11-16"
 language = "zh-CN"
-related_urls = ["https://www.amd.com/zh-hans/support"]
+related_urls = ["https://www.amd.com/zh-cn/support/download/drivers.html", "https://www.amd.com/zh-hans/support"]
 asset_urls = []
 transcription_status = "not_required"
 last_checked_at = "2026-11-16"
@@ -17,6 +17,8 @@ coverage_notes = "65张官网卡片全部核对，包含新增3款。既有62款
 # 驱动下载
 
 本轮于 2026-11-16 核对官网全部 65 个显卡驱动卡片。下表按官网显示顺序排列，产品编号用于区分同名显卡与颜色、容量、版本差异。
+
+查询当前版本时，请先确认完整型号和操作系统，再到 [AMD 驱动支持](https://www.amd.com/zh-cn/support/download/drivers.html)按产品核对。表中的 Windows 版本不能用来判断 Linux 支持情况。
 
 | 官网序号 | 产品 | 产品编号 | 操作系统 |
 | ---: | --- | --- | --- |

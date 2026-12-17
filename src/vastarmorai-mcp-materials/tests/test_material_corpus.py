@@ -180,6 +180,38 @@ def test_all_local_markdown_links_and_attachments_exist() -> None:
             _assert_local_link(path, match.group(1))
 
 
+def test_card_support_scope_does_not_extend_to_model_specific_pages(documents: dict) -> None:
+    scoped = {path: metadata for path, (metadata, _) in documents.items() if "applies_to" in metadata}
+    for path, metadata in scoped.items():
+        assert metadata["applies_to"] == "graphics_cards", path
+        assert metadata["page_type"] in {"technical_support_article", "user_manual", "warranty_policy"}, path
+    for path in ("TechnicalSupport/07.md", "TechnicalSupport/08.md", "TechnicalSupport/10.md",
+                 "TechnicalSupport/DropDriver.md", "UserManual/index.md", "WarrantyPolicy/index.md"):
+        assert f"ServiceSupport/{path}" in scoped
+
+
+def test_service_and_news_sources_keep_their_evidence_boundaries(manifest: dict, documents: dict) -> None:
+    conflicts = json.loads(_relative_file("_maintenance/source-conflicts.json").read_text(encoding="utf-8"))
+    by_id = {item["id"]: item for item in conflicts["items"] if "id" in item}
+    form = by_id["rma_upload_size"]
+    policy, text = documents[form["document_path"]]
+    assert form["source_url"] in policy["related_urls"] and form["source_url"] in text
+    assert date.fromisoformat(form["hash_captured_at"]) <= date.fromisoformat(form["last_checked_at"])
+    for limit in ("2MB", "10MB"):
+        assert limit in text and any(limit in note for note in form["observed"])
+
+    redirect = by_id["news_catalog_redirect"]
+    current = redirect["current_url"]
+    assert documents[redirect["document_path"]][0]["source_url"] == current != redirect["source_url"]
+    assert current in documents["SocialMedia/index.md"][0]["related_urls"]
+    for article in manifest["news"]:
+        path = article["document_path"]
+        metadata, body = documents[path]
+        assert metadata["source_url"] == article["source_url"], path
+        assert current in metadata["related_urls"], path
+        assert f"发布日期：{date.fromisoformat(article['published_at'])}" in body.splitlines(), path
+
+
 def test_manifest_product_coverage_identity_and_specifications(manifest: dict, documents: dict) -> None:
     products = manifest["products"]
     index = MaterialIndex(make_config(MATERIALS_ROOT).materials)

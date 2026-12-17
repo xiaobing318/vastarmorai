@@ -1,6 +1,6 @@
 +++
 title = "产品新闻"
-source_url = "https://www.vastarmor.com/news/"
+source_url = "https://www.vastarmor.com.cn/news/"
 section = "SocialMedia"
 page_type = "news_catalog"
 collected_at = "2026-11-16"
@@ -16,6 +16,8 @@ coverage_notes = ["已逐页核对官网当前 12 篇产品新闻详情页及文
 +++
 
 # 产品新闻
+
+表中日期取自各篇新闻。新闻只反映发布时的情况。查看现有型号请核对[官网产品目录](https://www.vastarmor.com.cn/vga/)，实际在售情况请向销售渠道确认。
 
 截至 2026-11-16，官网产品新闻目录共收录 12 篇文章，现有 12 篇均已逐页读取并核对文字正文。28 张新闻图片均已视觉检查，其中 16 张仍有模糊小字或遮挡内容，12 张为无独立参数或操作知识的外观照片。各文保留发布日期、原文来源、图片来源与 SHA-256，并按图列明已读内容及未读范围。
 

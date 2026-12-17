@@ -12,8 +12,9 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from tests.test_session_admin import ADMIN, CHAT, PREFIX, clients, login, message, publish
-from vastarmorai_service_manager import admin, state, session_archive
+from tests.admin_client import login, reader_app
+from tests.test_session_admin import ADMIN, CHAT, PREFIX, clients, message, publish
+from vastarmorai_service_manager import session_archive
 
 
 async def test_large_projection_preserves_other_strings_and_mixed_attachments(tmp_path, monkeypatch):
@@ -164,7 +165,7 @@ async def test_large_saved_and_original_attachments_and_export(attachment_worksp
     if size > 96 * 1024**2:
         assert record.stat().st_size > 128 * 1024**2
     header.write_bytes(b'{"id":"bulk","name":"PDF","lastModified":5,"currNode":"m"}')
-    manager_app = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path)
+    manager_app = reader_app(tmp_path)
     writer_app = Starlette(routes=session_archive.archive_routes(tmp_path / "sessions.sqlite3", [CHAT]))
     async with (
         httpx.AsyncClient(transport=httpx.ASGITransport(app=writer_app), base_url=CHAT,

@@ -12,10 +12,12 @@ import httpx
 import pytest
 
 from vastarmorai_service_manager import admin_settings, state
+from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_settings import AdminSettings, RevisionConflict
 
 
 ROOT = Path(__file__).resolve().parents[1]
+GATEWAY_API = API_PATH + "/gateway-settings"
 
 
 @pytest.fixture
@@ -101,6 +103,182 @@ def test_validate_files_and_keys_before_saving(deployment):
         store.apply(web["id"], snapshot["revision"], {"provider": "auto"}, "private-input")
     assert store.snapshot() == snapshot
     assert store._secrets() == {"keys": {}}
+
+
+def test_gateway_capacity_round_trip_preserves_unrelated_settings_and_requires_restart(deployment):
+    from vastarmorai_service_manager.config import load_config
+
+    store = deployment
+    document = state.read_json(store.path)
+    current = document["gateway"]
+    current["maxRequestBodyBytes"] = 13579
+    current["maxModelRequestMiB"] = 128
+    del current["enableCorsProxy"]
+    document["llamaServer"]["arguments"].append("--webui_mcp_proxy")
+    state.write_json(store.path, document)
+    state.write_json(store.secrets_path, {"keys": {"exa": "private-value"}})
+    launch = load_config(store.path, validate_files=False)
+    running = launch.raw["gateway"]
+    before = store.gateway_snapshot(running)
+    assert "private-value" not in json.dumps(before)
+    assert before["revision"] == store.snapshot()["revision"]
+    assert before["defaults"] == {
+        "maxModelRequestMiB": 256, "maxConcurrentModelRequests": 8,
+        "modelRequestBodyTimeoutSeconds": 120, "enableCorsProxy": False,
+    }
+    assert before["ranges"] == {
+        "maxModelRequestMiB": {"minimum": 1, "maximum": 1024},
+        "maxConcurrentModelRequests": {"minimum": 1, "maximum": 64},
+        "modelRequestBodyTimeoutSeconds": {"minimum": 1, "maximum": 600},
+    }
+    assert not before["restartRequired"]
+    assert before["saved"] == before["effective"] == {**before["defaults"], "maxModelRequestMiB": 128}
+    settings = {
+        "maxModelRequestMiB": 1024, "maxConcurrentModelRequests": 64,
+        "modelRequestBodyTimeoutSeconds": 600, "enableCorsProxy": True,
+    }
+    saved = store.save_gateway(running, before["revision"], settings)
+    assert saved == store.gateway_snapshot(running)
+    assert saved["restartRequired"] and saved["effective"] == before["effective"]
+    assert saved["saved"] == settings and saved["revision"] != before["revision"]
+    current.update(settings)
+    assert state.read_json(store.path) == document
+    assert "--ui-mcp-proxy" not in launch.llama_argv(31812, launch.preset)
+    restart = load_config(store.path, validate_files=False)
+    assert "--ui-mcp-proxy" in restart.llama_argv(31812, restart.preset)
+    after = store.gateway_snapshot(restart.raw["gateway"])
+    assert after["effective"] == settings and not after["restartRequired"]
+    assert store.save_gateway(restart.raw["gateway"], after["revision"], settings) == after
+    assert store._secrets() == {"keys": {"exa": "private-value"}}
+
+
+def test_gateway_rejects_incomplete_malformed_and_extra_fields_without_writes(deployment):
+    before = deployment.gateway_snapshot({})
+    original = deployment.path.read_bytes()
+    valid = before["defaults"]
+    for settings in (
+        None, [], {}, {key: value for key, value in valid.items() if key != "enableCorsProxy"},
+        {**valid, "port": 31337}, {**valid, "enableCorsProxy": "true"},
+        {**valid, "maxModelRequestMiB": 0}, {**valid, "maxConcurrentModelRequests": False},
+        {**valid, "modelRequestBodyTimeoutSeconds": 601},
+    ):
+        with pytest.raises(ValueError):
+            deployment.save_gateway({}, before["revision"], settings)
+    assert deployment.path.read_bytes() == original
+    assert deployment.gateway_snapshot({}) == before
+
+
+def test_gateway_revision_serializes_mcp_and_gateway_edits(deployment):
+    other = AdminSettings(deployment.path)
+    before = deployment.gateway_snapshot({})
+    web = other.snapshot()["instances"][1]["id"]
+
+    def update_gateway():
+        deployment.save_gateway({}, before["revision"], {**before["saved"], "maxConcurrentModelRequests": 5})
+
+    def update_mcp():
+        other.apply(web, before["revision"], {"provider": "brave"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        edits = [pool.submit(update) for update in (update_gateway, update_mcp)]
+    errors = [future.exception() for future in edits if future.exception() is not None]
+    assert len(errors) == 1 and isinstance(errors[0], RevisionConflict)
+    latest = other.gateway_snapshot({})
+    assert latest["revision"] == deployment.snapshot()["revision"] != before["revision"]
+    state.write_json(other.secrets_path, {"keys": {"brave": "changed"}})
+    with pytest.raises(RevisionConflict):
+        deployment.save_gateway({}, latest["revision"], latest["defaults"])
+    assert deployment.gateway_snapshot({})["saved"] == latest["saved"]
+
+
+def test_gateway_save_failure_keeps_original_file_and_removes_staged_write(deployment, monkeypatch):
+    before = deployment.gateway_snapshot({})
+    original = deployment.path.read_bytes()
+    files = set(deployment.path.parent.iterdir())
+    replace = os.replace
+
+    def fail_publish(source, destination):
+        if destination == deployment.path:
+            raise OSError("failed to publish")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_publish)
+    with pytest.raises(OSError, match="failed to publish"):
+        deployment.save_gateway({}, before["revision"], {**before["saved"], "enableCorsProxy": True})
+    assert deployment.path.read_bytes() == original
+    assert set(deployment.path.parent.iterdir()) == files
+    assert deployment.gateway_snapshot({}) == before
+
+
+@pytest.fixture
+async def gateway_console(deployment, monkeypatch):
+    from tests.admin_client import reader_app
+    from vastarmorai_service_manager import admin_auth
+
+    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
+    app = reader_app(state.data_dir(deployment.path))
+    origin = "http://127.0.0.1:31811"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url=origin, headers={"Origin": origin},
+    ) as client:
+        yield app, client
+
+
+async def test_gateway_api_requires_login_csrf_valid_fields_and_current_revision(gateway_console):
+    from tests.admin_client import login
+
+    app, client = gateway_console
+    assert (await client.get(GATEWAY_API)).status_code == 401
+    assert (await client.put(GATEWAY_API, json={})).status_code == 401
+    await login(client)
+    response = (await client.get(GATEWAY_API)).raise_for_status()
+    assert "no-store" in response.headers["cache-control"]
+    view = response.json()
+    body = {"revision": view["revision"], "settings": {**view["saved"], "maxModelRequestMiB": 512}}
+    for headers, code in [
+        ({"Origin": "http://127.0.0.1:31810"}, "invalid_origin"),
+        ({"X-CSRF-Token": ""}, "invalid_csrf"),
+    ]:
+        rejected = await client.put(GATEWAY_API, json=body, headers=headers)
+        assert rejected.status_code == 403 and rejected.json()["error"] == code
+    for invalid in [
+        {**body, "revision": 123}, {**body, "extra": 1},
+        {**body, "settings": {**body["settings"], "port": 31890}},
+    ]:
+        assert (await client.put(GATEWAY_API, json=invalid)).status_code == 400
+    assert (await client.get(GATEWAY_API)).json() == view
+    saved = (await client.put(GATEWAY_API, json=body)).raise_for_status().json()
+    assert saved["effective"] == view["effective"] and saved["restartRequired"]
+    assert saved["saved"] == body["settings"]
+    conflict = await client.put(GATEWAY_API, json={**body, "settings": view["defaults"]})
+    assert conflict.status_code == 409 and conflict.json()["error"] == "stale_revision"
+    assert app.state.writes.drain()
+    blocked = await client.put(GATEWAY_API, json={"revision": saved["revision"], "settings": view["defaults"]})
+    assert blocked.status_code == 503 and blocked.json()["error"] == "maintenance"
+    assert (await client.get(GATEWAY_API)).json() == saved
+
+
+async def test_gateway_api_reports_read_and_write_failures_without_leaking_details(
+    gateway_console, deployment, monkeypatch,
+):
+    from tests.admin_client import login
+
+    _, client = gateway_console
+    await login(client)
+    view = (await client.get(GATEWAY_API)).raise_for_status().json()
+    settings = {**view["saved"], "enableCorsProxy": True}
+
+    def fail(*_):
+        raise OSError("private failure details")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "write_json", fail)
+        response = await client.put(GATEWAY_API, json={"revision": view["revision"], "settings": settings})
+        assert response.status_code == 503 and response.json() == {"error": "settings_write_failed"}
+    assert (await client.get(GATEWAY_API)).json() == view
+    deployment.path.write_bytes(b"broken configuration")
+    response = await client.get(GATEWAY_API)
+    assert response.status_code == 503 and response.json() == {"error": "settings_unavailable"}
 
 
 def test_instance_auto_order_reaches_child_config_and_preserves_legacy_defaults(deployment, monkeypatch):

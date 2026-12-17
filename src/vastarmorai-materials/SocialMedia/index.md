@@ -6,7 +6,7 @@ page_type = "catalog"
 collected_at = "2026-11-16"
 verified_at = "2026-11-20"
 language = "zh-CN"
-related_urls = ["https://www.vastarmor.com/news/", "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzkxMjI0OTMxMQ%3D%3D&action=getalbum&album_id=2475904602740326401", "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzkxMjI0OTMxMQ%3D%3D&action=getalbum&album_id=2961775519899844611", "https://mp.weixin.qq.com/s?__biz=MzkxMjI0OTMxMQ==&mid=2247485517&idx=2&sn=0c2117a785895048656fc2e75a917173&chksm=c10e90fdf67919eb778769e8176685907423e0855081c1c692827540097427e58f45a17"]
+related_urls = ["https://www.vastarmor.com.cn/news/", "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzkxMjI0OTMxMQ%3D%3D&action=getalbum&album_id=2475904602740326401", "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzkxMjI0OTMxMQ%3D%3D&action=getalbum&album_id=2961775519899844611", "https://mp.weixin.qq.com/s?__biz=MzkxMjI0OTMxMQ==&mid=2247485517&idx=2&sn=0c2117a785895048656fc2e75a917173&chksm=c10e90fdf67919eb778769e8176685907423e0855081c1c692827540097427e58f45a17"]
 asset_urls = []
 transcription_status = "not_required"
 last_checked_at = "2026-11-20"

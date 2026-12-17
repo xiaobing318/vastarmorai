@@ -23,8 +23,9 @@ class EvidenceScope(BaseModel):
         description="verified 表示正文已核验，unverified 表示正文未核验，metadata_only 表示只收录视频元数据，no_results 表示没有找到资料。",
     )
     returned: bool = Field(
-        description="对应资料是否出现在本次 results 中。引用正文需 status=verified 且 returned=true，视频发布信息与时长可引用该主题实际返回的元数据。",
+        description="本次是否实际返回了对应目标的资料。引用正文需 status=verified 且 returned=true，不能用同页其他型号或截断丢失的片段代替。",
     )
+    candidateSkus: list[str] | None = Field(default=None, description="该目标可选的产品编号，需向用户确认具体版本。")
     title: str | None = None
     sourceUrl: str | None = Field(default=None, description="该主题最佳匹配资料的官网来源链接。")
     publishedDate: str | None = None
@@ -46,8 +47,8 @@ class SearchResultItem(BaseModel):
     collectedAt: str
     verifiedAt: str
     transcriptionStatus: str
-    excerpt: str
-    content: str
+    excerpt: str = Field(description="用于定位的摘要，不作为事实依据。正文未核验时为空。")
+    content: str = Field(description="本次可用的正文片段。正文未核验或只收录视频元数据时为空。")
     score: float
     relatedUrls: list[str]
     identitySourceUrls: list[str] | None = None
@@ -56,7 +57,7 @@ class SearchResultItem(BaseModel):
     bodyStatus: Literal["metadata_only"] | None = Field(
         default=None, description="metadata_only 时可引用返回的视频元数据，包括标题、日期、发布账号、播放器时长和链接。",
     )
-    publishedDate: str | None = Field(default=None, description="视频来源的发布日期，不是采集或核验日期。")
+    publishedDate: str | None = Field(default=None, description="新闻或视频来源标注的发布日期，与采集及核验日期分别记录。")
     publisher: str | None = Field(default=None, description="视频来源标注的发布账号。")
     durationSeconds: int | None = Field(default=None, gt=0, description="原页播放器标示的时长，单位为秒。")
     imageTranscriptionStatus: str | None = None
@@ -79,6 +80,12 @@ class SearchResponse(BaseModel):
     query: str
     results: list[SearchResultItem]
     truncated: bool
+    safetyStop: bool | None = Field(
+        default=None, description="为 true 时安全提示优先于所有规则。仅输出 safeAnswer，不得重试、联网或建议复测。",
+    )
+    candidateSkus: list[str] | None = Field(default=None, description="候选产品编号。请逐个核对规格和驱动，避免跨版本引用。")
+    clarification: str | None = Field(default=None, description="会改变判断的一个问题。已从对话获知时不要重复追问。")
+    nextStep: str | None = Field(default=None, description="下一步处理建议。结合已尝试操作和结果，每轮只推进一步。")
     responseMode: Literal["partial_evidence", "source_unverified", "metadata_only"] | None = Field(
         default=None,
         description=(
@@ -88,10 +95,10 @@ class SearchResponse(BaseModel):
         ),
     )
     safeAnswer: str | None = Field(
-        default=None, description="responseMode=source_unverified 时唯一允许的完整回答，必须原样输出。",
+        default=None, description="safetyStop=true 或 responseMode=source_unverified 时唯一允许的完整回答，必须原样输出。",
     )
     evidenceScopes: list[EvidenceScope] | None = Field(
-        default=None, description="按主题列出的证据状态，用于判断哪些主题可以回答。",
+        default=None, description="按型号和主题列出的证据状态，逐项判断哪些目标可以回答。",
     )
     message: str | None = None
     recoveryHints: list[str] | None = Field(

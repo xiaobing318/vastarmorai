@@ -142,6 +142,22 @@ class Deployment:
     def last_run(self):
         return state.read_json(state.state_dir(self.config) / "last-run.json")
 
+    def setup_admin(self, client: httpx.Client, runtime: dict) -> str:
+        directory = state.state_dir(self.config)
+        path = directory / runtime["runId"] / "admin-setup.code"
+        setup = client.get("setup").raise_for_status().json()
+        assert setup["setupRequired"] is True
+        assert setup["codePath"] == path.relative_to(directory.parent.parent).as_posix()
+        assert client.get("services").status_code == 401
+        password = os.urandom(24).hex()
+        response = client.post("setup", json={"code": path.read_text().strip(), "password": password})
+        assert response.raise_for_status().json() == {"authenticated": False}
+        assert not path.exists()
+        assert client.get("services").status_code == 401
+        session = client.post("login", json={"password": password}).raise_for_status()
+        client.headers["X-CSRF-Token"] = session.json()["csrfToken"]
+        return password
+
 
 def test_source_process_uses_temporary_home_for_keys_and_recovery(tmp_path):
     home = tmp_path / "test home 中文"
@@ -181,6 +197,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_executable:
     (materials / "index.md").write_text(
         '+++\ntitle = "Test product"\nsource_url = "https://example.test/product"\n'
         'page_type = "test_page"\ncollected_at = "2026-08-15"\nverified_at = "2026-08-15"\n'
+        'source_status = "body_verified"\n'
         'language = "zh-CN"\nrelated_urls = []\ntranscription_status = "not_required"\n'
         '+++\n\n# Test\n\nA test product.\n', encoding="utf-8",
     )
@@ -295,16 +312,27 @@ def test_detached_lifecycle_keeps_argv_and_logs(deployment: Deployment, monkeypa
     assert any(item["kind"] == "grandchild" for item in records)
     arguments = next(item["arguments"] for item in records if item["kind"] == "server")
     assert next(item["noUiEnvironment"] for item in records if item["kind"] == "server") is None
-    assert arguments[-10:] == [
-        "--ui-mcp-proxy", "--future-option", "中文 and spaces", "--future-empty", "",
+    assert "--ui-mcp-proxy" not in arguments
+    assert arguments[-9:] == [
+        "--future-option", "中文 and spaces", "--future-empty", "",
         "--future-quote", 'value"quoted', "--future-trailing", "C:\\future path\\",
         "--fake-spawn-child",
-    ][-11:]
+    ]
+    setup_file = directory / runtime["runId"] / "admin-setup.code"
+    setup_code = setup_file.read_text().strip()
     report = deployment.command("--Status", "--Json")
     require_ok(report)
-    assert json.loads(report.stdout)["status"] == "running"
+    status = json.loads(report.stdout)
+    assert status["status"] == "running"
+    assert Path(status["adminSetupCodePath"]) == setup_file
+    if setup_code in report.stdout or setup_code in report.stderr:
+        pytest.fail("Status exposed the setup code")
     require_ok(deployment.command("--Stop"))
     assert deployment.runtime() is None
+    assert not setup_file.exists()
+    for path in Path(runtime["logDirectory"]).glob("*.log"):
+        if setup_code in path.read_text(encoding="utf-8", errors="replace"):
+            pytest.fail("Runtime logs exposed the setup code")
     for record in records:
         assert not psutil.pid_exists(record["pid"])
     logged = deployment.command("--Logs", "--Role", "llama")
@@ -464,6 +492,8 @@ def test_second_mcp_port_exhaustion_keeps_first_and_gateway(deployment: Deployme
     assert processes.is_alive(runtime["processes"][services[0]])
     assert httpx.get(runtime["endpoints"]["gateway"] + "/" + services[1] + "/mcp",
                      trust_env=False).status_code == 503
+    health = httpx.get(runtime["endpoints"]["gateway"] + "/vastarmorai/health", trust_env=False)
+    assert health.raise_for_status().json()["materialsStatus"] == "degraded"
 
 
 def test_second_mcp_exit_isolated_from_whole_stack(deployment: Deployment):
@@ -495,11 +525,10 @@ def test_admin_stops_only_one_and_remembers_it(deployment: Deployment):
     mcp = f'{runtime["endpoints"]["gateway"]}/{names[0]}/mcp'
     with httpx.Client(base_url=admin + API_PATH, headers={"Origin": admin},
                       timeout=45, trust_env=False) as client:
-        session = client.post("login", json={"password": "xbyang"})
-        session.raise_for_status()
-        client.headers["X-CSRF-Token"] = session.json()["csrfToken"]
+        password = deployment.setup_admin(client, runtime)
         for action in ("stop", "stop", "start", "restart", "stop"):
             client.post(f"services/{names[0]}/{action}", json={}).raise_for_status()
+            assert client.get("services").raise_for_status().json()["materialsStatus"] == "ok"
             snapshot = deployment.runtime()
             assert processes.is_alive(runtime["processes"][names[1]])
             assert processes.is_alive(runtime["processes"]["llama"])
@@ -511,6 +540,9 @@ def test_admin_stops_only_one_and_remembers_it(deployment: Deployment):
     assert names[0] not in current["processes"]
     assert current["services"][names[0]]["status"] == "stopped"
     assert processes.is_alive(current["processes"][names[1]])
+    with httpx.Client(base_url=admin + API_PATH, headers={"Origin": admin}, trust_env=False) as client:
+        assert client.get("setup").raise_for_status().json()["setupRequired"] is False
+        assert client.post("login", json={"password": password}).raise_for_status().json()["authenticated"]
 
 
 def test_runtime_operation_has_a_new_deadline():
@@ -520,6 +552,51 @@ def test_runtime_operation_has_a_new_deadline():
     assert Supervisor.stage_deadline(supervisor, 10) > time.monotonic() + 9
     supervisor.runtime["status"] = "starting"
     assert Supervisor.stage_deadline(supervisor, 10) == 0
+
+
+def test_upgrade_requires_password_rotation_and_gateway_settings_wait_for_restart(deployment: Deployment):
+    from vastarmorai_service_manager.admin_auth import API_PATH, Credential
+
+    # Match an old v4 installation, including its legacy proxy argument.
+    raw = state.read_json(deployment.config)
+    for key in ("maxModelRequestMiB", "maxConcurrentModelRequests", "modelRequestBodyTimeoutSeconds", "enableCorsProxy"):
+        raw["gateway"].pop(key)
+    state.write_json(deployment.config, raw)
+    state.write_json(state.data_dir(deployment.config) / "admin-auth.json", Credential.create(b"xbyang").serialize())
+    require_ok(deployment.command("--Start", "--Detach"))
+    first = deployment.runtime()
+    admin = first["endpoints"]["admin"]
+    gateway = first["endpoints"]["gateway"]
+    with httpx.Client(base_url=admin + API_PATH, headers={"Origin": admin}, trust_env=False) as client:
+        assert client.post("login", json={"password": "xbyang"}).status_code == 403
+        assert client.get("gateway-settings").status_code == 401
+        assert httpx.get(gateway + "/", trust_env=False).status_code == 200
+        assert httpx.get(gateway + "/cors-proxy", trust_env=False).status_code == 403
+        password = deployment.setup_admin(client, first)
+        before = client.get("gateway-settings").raise_for_status().json()
+        assert before["effective"] == before["saved"] == before["defaults"]
+        settings = {"maxModelRequestMiB": 1, "maxConcurrentModelRequests": 2,
+                    "modelRequestBodyTimeoutSeconds": 30, "enableCorsProxy": True}
+        saved = client.put("gateway-settings", json={
+            "revision": before["revision"], "settings": settings,
+        }).raise_for_status().json()
+        assert saved["restartRequired"] and saved["effective"] == before["effective"]
+        assert saved["saved"] == settings
+        assert httpx.get(gateway + "/cors-proxy", trust_env=False).status_code == 403
+
+        require_ok(deployment.command("--Restart", "--Detach"))
+        assert client.get("gateway-settings").status_code == 401
+        assert client.post("login", json={"password": password}).raise_for_status().json()["authenticated"]
+        active = client.get("gateway-settings").raise_for_status().json()
+        assert not active["restartRequired"] and active["effective"] == active["saved"] == settings
+    # A missing relay target tests the new setting without contacting any remote service.
+    response = httpx.get(gateway + "/cors-proxy", trust_env=False)
+    assert response.status_code == 400 and response.json()["error"] == "invalid_target"
+    oversized = httpx.post(gateway + "/v1/chat/completions", content=b"x" * (1024**2 + 1), trust_env=False)
+    assert oversized.status_code == 413
+    records = Path(os.environ["VASTARMORAI_FAKE_RECORD_FILE"]).read_text(encoding="utf-8").splitlines()
+    launches = [json.loads(line) for line in records]
+    assert [row["arguments"].count("--ui-mcp-proxy") for row in launches if row["kind"] == "server"] == [0, 1]
 
 
 def test_save_applies_disk_edits_to_running_instance(deployment: Deployment):
@@ -534,9 +611,7 @@ def test_save_applies_disk_edits_to_running_instance(deployment: Deployment):
     admin = first["endpoints"]["admin"]
     with httpx.Client(base_url=admin + API_PATH, headers={"Origin": admin},
                       timeout=45, trust_env=False) as client:
-        login = client.post("login", json={"password": "xbyang"})
-        login.raise_for_status()
-        client.headers["X-CSRF-Token"] = login.json()["csrfToken"]
+        deployment.setup_admin(client, first)
         snapshot = client.get("services").json()
         selected = next(row for row in snapshot["services"] if row["id"] == names[0])
         assert selected["effectiveSettings"]["defaultLimit"] != 2
@@ -714,9 +789,7 @@ def test_external_topology_edit_keeps_removed_instance_stoppable(deployment: Dep
     origin = initial["endpoints"]["admin"]
     with httpx.Client(base_url=origin + API_PATH, headers={"Origin": origin},
                       timeout=45, trust_env=False) as client:
-        login = client.post("login", json={"password": "xbyang"})
-        login.raise_for_status()
-        client.headers["X-CSRF-Token"] = login.json()["csrfToken"]
+        deployment.setup_admin(client, initial)
         services = {s["id"]: s for s in client.get("services").json()["services"]}
         assert services[removed]["configurationStatus"] == "removed"
         assert services[removed]["status"] == "running"
@@ -753,6 +826,7 @@ def test_start_failure_rolls_back_every_child(deployment: Deployment):
     assert previous["status"] == "failed"
     assert "error" in previous
     assert Path(previous["logDirectory"]).is_dir()
+    assert not (state.state_dir(deployment.config) / previous["runId"] / "admin-setup.code").exists()
 
 
 def test_total_startup_timeout_waits_for_process_tree_cleanup(
@@ -837,6 +911,7 @@ def test_next_start_retires_dead_runtime_files(deployment: Deployment):
     previous = deployment.runtime()
     old_directory = state.state_dir(deployment.config) / previous["runId"]
     assert (old_directory / "models.ini").is_file()
+    assert (old_directory / "admin-setup.code").is_file()
     psutil.Process(previous["supervisor"]["pid"]).kill()
     deadline = time.monotonic() + 10
     while processes.is_alive(previous["supervisor"]) and time.monotonic() < deadline:

@@ -226,6 +226,26 @@ async def check_export(page, article, message_id, content, digests):
     return sha, stored[1]
 
 
+async def sign_in(admin):
+    await expect(admin.locator("#setup-form")).to_be_visible()
+    relative = await admin.locator(".setup code").inner_text()
+    if not re.fullmatch(r"state/[a-f0-9]{24}/[a-f0-9]{32}/admin-setup\.code", relative):
+        raise RuntimeError("Expected a code file under the isolated runtime directory")
+    home = Path(os.environ["VASTARMORAI_HOME"]).resolve(strict=True)
+    code_file = (home / relative).resolve(strict=True)
+    if not code_file.is_relative_to(home / "state") or admin.url != os.environ["QA_ADMIN_URL"] + "/":
+        raise RuntimeError("The setup code must belong to the isolated test deployment")
+    secret = os.urandom(24).hex()
+    await admin.locator("#setup-code").fill(code_file.read_text().strip())
+    await admin.locator("#setup-password").fill(secret)
+    await admin.locator("#setup-confirmation").fill(secret)
+    await admin.locator("#setup-submit").click()
+    password = admin.locator('input[autocomplete=current-password]')
+    await password.fill(secret)
+    assert not code_file.exists(), "The setup code must be removed before login"
+    await password.press("Enter")
+
+
 async def exercise(chat, admin, model):
     held = 0
     release = asyncio.Event()
@@ -255,9 +275,7 @@ async def exercise(chat, admin, model):
     await admin.add_init_script(RENDER_CLOCK)
     await asyncio.gather(chat.goto(os.environ["QA_CHAT_URL"]), admin.goto(os.environ["QA_ADMIN_URL"]))
     assert await chat.evaluate("document.visibilityState") == await admin.evaluate("document.visibilityState") == "visible"
-    password = admin.locator('input[type=password]')
-    await password.fill("xbyang")
-    await password.press("Enter")
+    await sign_in(admin)
     await admin.get_by_role("tab", name=re.compile("Session Data|会话数据")).click()
     composer = chat.locator('textarea:visible, [contenteditable=true]:visible').last
     await composer.fill(PROMPT)

@@ -19,11 +19,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from . import state
+from .providers import is_service_id
 
 
 class RouteRegistry:
     def __init__(self, source: Path, acknowledgement: Path, upstreams: dict[str, str],
-                 validate: Callable[[dict], dict[str, str]]):
+                 validate: Callable[[dict], dict[str, str]], *, managed: list[dict] | None = None):
         self.source = source
         self.acknowledgement = acknowledgement
         self.upstreams = upstreams
@@ -31,6 +32,16 @@ class RouteRegistry:
         self.generation = -1
         self.active: dict[str, set[asyncio.Task]] = {}
         self.owners: dict[str, tuple[int, float]] = {}
+        self.expected_materials: tuple[str, ...] | None = None
+        # Topology is fixed at launch. Enabled flags can change on every publication.
+        self.material_ids = None
+        if managed and all("type" in item for item in managed):
+            self.material_ids = frozenset(item["id"] for item in managed if item["type"] == "materials")
+
+    def lease(self, route: str, task: asyncio.Task) -> None:
+        active = self.active.setdefault(route, set())
+        active.add(task)
+        task.add_done_callback(active.discard)
 
     def _read_snapshot(self) -> dict | None:
         snapshot = state.read_json(self.source)
@@ -51,6 +62,14 @@ class RouteRegistry:
         if generation < self.generation or generation < 0:
             raise ValueError("Gateway route generation regressed")
         next_routes = self.validate(snapshot.get("mcpUrls"))
+        expected = snapshot.get("expectedMaterials", [])
+        if (not isinstance(expected, list) or not all(map(is_service_id, expected))
+                or len(set(expected)) != len(expected)):
+            raise ValueError("Invalid expected Materials service IDs")
+        if self.material_ids is not None and (
+            "expectedMaterials" not in snapshot or not self.material_ids.issuperset(expected)
+        ):
+            raise ValueError("Missing or unknown expected Materials service IDs")
         owners = snapshot.get("mcpOwners")
         if not isinstance(owners, dict) or set(owners) != set(snapshot["mcpUrls"]):
             raise ValueError("Missing MCP listener identities")
@@ -83,6 +102,7 @@ class RouteRegistry:
         # its verified owner together without yielding to another request.
         self.upstreams.update(next_routes)
         self.owners = next_owners
+        self.expected_materials = tuple(expected) if "expectedMaterials" in snapshot else None
         self.generation = generation
 
     @asynccontextmanager
@@ -168,9 +188,8 @@ class LeasedRoutes:
                 started = True
             await send(message)
 
-        active = self.registry.active.setdefault(route, set())
         task = asyncio.create_task(self.app(scope, receive, observe))
-        active.add(task)
+        self.registry.lease(route, task)
         try:
             await task
         except asyncio.CancelledError:
@@ -180,5 +199,3 @@ class LeasedRoutes:
                 # An active downstream stream cannot change status retroactively.
                 raise ClientDisconnect from None
             await offline(scope, receive, send)
-        finally:
-            active.discard(task)

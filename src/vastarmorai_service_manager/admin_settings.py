@@ -15,7 +15,10 @@ from vastarmorai_mcp_websearch.config import installation_key_file, valid_provid
 from vastarmorai_mcp_websearch.references import load_reference_template
 
 from . import state
-from .config import read_json, resolve_path, validate_configuration_data
+from .config import (
+    GATEWAY_CAPACITY_FIELDS, gateway_capacity, gateway_ranges,
+    read_json, resolve_path, validate_configuration_data,
+)
 from .providers import get_provider
 
 
@@ -114,6 +117,39 @@ class AdminSettings:
             document["llamaServer"].update(changes)
             validate_configuration_data(document)
             state.write_json(self.path, document)
+
+    @staticmethod
+    def _gateway_view(effective: dict, document: dict, keys: dict) -> dict[str, Any]:
+        running = gateway_capacity(effective)
+        gateway = validate_configuration_data(document)["gateway"]
+        saved = {key: gateway[key] for key in GATEWAY_CAPACITY_FIELDS}
+        return {
+            "revision": _revision(document, keys),
+            "effective": running, "saved": saved, "restartRequired": running != saved,
+            "defaults": gateway_capacity({}), "ranges": gateway_ranges(),
+        }
+
+    def gateway_snapshot(self, effective: dict) -> dict[str, Any]:
+        """Compare the launch-time gateway with the configuration on disk."""
+        with self._locked():
+            return self._gateway_view(effective, read_json(self.path), self._secrets())
+
+    def save_gateway(self, effective: dict, revision: str, settings: dict) -> dict[str, Any]:
+        """Save the four editable fields and return their revision under the same lock."""
+        if not isinstance(settings, dict) or settings.keys() != set(GATEWAY_CAPACITY_FIELDS):
+            raise ValueError("Expected the complete gateway capacity settings")
+        with self._locked():
+            document = read_json(self.path)
+            keys = self._secrets()
+            if _revision(document, keys) != revision:
+                raise RevisionConflict("Settings changed. Refresh before saving.")
+            if not isinstance(document.get("gateway"), dict):
+                raise ValueError("Invalid gateway configuration")
+            document["gateway"].update(gateway_capacity(settings))
+            result = self._gateway_view(effective, document, keys)
+            if result["revision"] != revision:
+                state.write_json(self.path, document)
+            return result
 
     def snapshot(self) -> dict[str, Any]:
         with self._locked():

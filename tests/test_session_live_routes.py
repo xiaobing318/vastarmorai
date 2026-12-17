@@ -10,10 +10,11 @@ import pytest
 from starlette.applications import Starlette
 
 from tests import test_session_archive as archive_fixture
+from tests.admin_client import login, reader_app
 from tests.test_gateway import MCP_URLS, _root_config, _set_upstream_client
 from tests.test_gateway_paths import managed_gateway
-from tests.test_session_admin import ADMIN, CHAT, PREFIX, login
-from vastarmorai_service_manager import admin, cli, gateway, session_archive, session_live_routes, state
+from tests.test_session_admin import ADMIN, CHAT, PREFIX
+from vastarmorai_service_manager import cli, gateway, session_archive, session_live_routes
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_listener import AdminListener
 from vastarmorai_service_manager.processes import identity
@@ -119,7 +120,7 @@ async def test_managed_long_poll_rechecks_identity_and_login_at_delivery(tmp_pat
     result = ({"sessions": [{"id": archive_id, "epoch": 1, "title": "draft-secret"}], "cursor": "c"}
               if action == "delete-catalog" else {"epoch": 1, "body": {"content": "draft-secret"}})
     peer = GatedPeer(result)
-    app = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path, live_peer=peer)
+    app = reader_app(tmp_path, live_peer=peer)
     url = PREFIX + ("/live" if action == "delete-catalog" else "/" + archive_id + "/live")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=ADMIN, headers={"origin": ADMIN}) as client:
         assert (await client.get(url)).status_code == 401
@@ -161,7 +162,7 @@ async def test_live_credential_is_removed_from_upstream_requests_and_responses()
     def remote(request):
         seen.append(request.headers)
         return httpx.Response(200, content=b"ok", headers={"x-vastarmor-live-key": "remote-value"})
-    app = gateway.create_gateway_app({**_root_config(), "uiProxyEnabled": True}, "http://127.0.0.1:12345", MCP_URLS)
+    app = gateway.create_gateway_app(_root_config(enableCorsProxy=True), "http://127.0.0.1:12345", MCP_URLS)
     async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as upstream:
         _set_upstream_client(app, upstream)
         app.state.proxy.relay_client = upstream
@@ -182,7 +183,7 @@ async def test_admin_reads_uncommitted_fields_over_the_verified_loopback_connect
     raw = {**_root_config(port=port, allowedOrigins=[chat]), "usageDb": str(tmp_path / "usage.sqlite3")}
     server = AdminListener(gateway.create_gateway_app(raw, "http://127.0.0.1:12345", MCP_URLS, live_key=KEY), sock)
     peer = LivePeer("127.0.0.1", port, identity(os.getpid()), KEY)
-    app = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path, live_peer=peer)
+    app = reader_app(tmp_path, live_peer=peer)
     try:
         server.start(5)
         async with (httpx.AsyncClient(base_url=chat, trust_env=False, headers={"origin": chat, "x-archive-source": SOURCE}) as writer,
@@ -339,7 +340,7 @@ async def test_live_archive_access_recovers_after_rejected_path(tmp_path):
     app = Starlette(routes=session_live_routes.gateway_live_routes(db, [CHAT], KEY))
     peer = GatedPeer({"epoch": 1})
     peer.resume.set()
-    manager = admin.create_admin_app(object(), state.default_config_path(), tmp_path, 31811, tmp_path, live_peer=peer)
+    manager = reader_app(tmp_path, live_peer=peer)
     async with (
         httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=CHAT) as client,
         httpx.AsyncClient(transport=httpx.ASGITransport(manager), base_url=ADMIN, headers={"origin": ADMIN}) as reader,

@@ -9,6 +9,7 @@ import psutil
 
 from .admin_auth import AdminError
 from .analytics_sampler import _owned_connection
+from .gateway_health import read_health
 
 
 LIVE_READ_PATH = "/vastarmorai/internal/session-live/read"
@@ -89,6 +90,20 @@ class LivePeer:
                     await response.aclose()
         except (httpx.HTTPError, OSError, ValueError, RecursionError, psutil.Error, RuntimeError):
             raise AdminError(503, "live_unavailable") from None
+
+    async def materials_status(self) -> str:
+        # The public health endpoint needs no live-session key. Reuse the
+        # connection ownership checks and allow for one full probe round.
+        try:
+            async with asyncio.timeout(2):
+                data = await read_health(self._client, self._url.copy_with(path="/vastarmorai/health"),
+                                         self._verify_connection)
+            value = data.get("materialsStatus")
+            if data.get("status") == "ok" and value in ("ok", "degraded", "unavailable", "disabled"):
+                return value
+        except (AdminError, httpx.HTTPError, OSError, ValueError, RecursionError, psutil.Error, RuntimeError):
+            pass
+        return "unknown"
 
     async def close(self) -> None:
         await self._client.aclose()

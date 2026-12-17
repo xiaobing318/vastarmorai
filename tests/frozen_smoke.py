@@ -412,7 +412,8 @@ def verify_session_reader(client: httpx.Client, gateway: str, admin: str, csrf: 
     return str(exported.url), answer["_archiveSHA256"]
 
 
-def verify_webengine(runtime: dict, port: int, url: str, digest: str, bundle: Path) -> None:
+def verify_webengine(runtime: dict, port: int, bundle: Path, password: str,
+                     *, export: tuple[str, str] | None = None) -> None:
     """Use a fresh Qt profile per run, including after service restart."""
     from scripts.temporary_workspace import temporary_workspace
 
@@ -424,12 +425,19 @@ def verify_webengine(runtime: dict, port: int, url: str, digest: str, bundle: Pa
                      "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"):
             env.pop(name, None)
         case = {
-            "runId": runtime["runId"], "port": port, "url": url, "sha256": digest,
+            "runId": runtime["runId"], "port": port, "password": password,
             "supervisor": {key: runtime["supervisor"][key] for key in ("pid", "createTime", "executablePath")},
         }
+        if export is None:
+            case["setupPath"] = runtime["adminSetupCodePath"]
+        else:
+            case["url"], case["sha256"] = export
         subprocess.run([sys.executable, "-I", "-B", PROJECT / "tests/qt_webengine_smoke.py"],
                        input=json.dumps(case).encode(), env=env, cwd=root, check=True, timeout=75)
-    print("Qt WebEngine login, download cancellation and export digest passed", flush=True)
+    if export is None:
+        print("Qt WebEngine first-time setup and login passed", flush=True)
+    else:
+        print("Qt WebEngine login, download cancellation and export digest passed", flush=True)
 
 
 def verify_log_reader(client: httpx.Client, api: str, runtime: dict, raw: dict) -> None:
@@ -446,7 +454,7 @@ def verify_log_reader(client: httpx.Client, api: str, runtime: dict, raw: dict) 
 
 
 def verify_endpoints(runtime: dict, raw: dict, packaged_materials: bool, bundle: Path,
-                     expected_references: dict[str, str]) -> None:
+                     expected_references: dict[str, str], *, password: str, first_launch: bool) -> None:
     gateway = runtime["endpoints"]["gateway"]
     icons = {
         kind: (bundle / "_internal" / f"vastarmorai_mcp_{kind}" / "assets/icon.svg").read_bytes()
@@ -475,9 +483,29 @@ def verify_endpoints(runtime: dict, raw: dict, packaged_materials: bool, bundle:
         if client.get(gateway + "/vastarmorai/admin/api/session").status_code != 404:
             raise RuntimeError("Chat gateway exposed a management route")
         api = admin + "/vastarmorai/admin/api"
-        if client.get(api + "/session").json().get("authenticated") is not False:
+        if client.get(api + "/session").raise_for_status().json() != {"authenticated": False}:
             raise RuntimeError("Frozen admin unexpectedly has an authenticated session")
-        login = client.post(api + "/login", headers={"Origin": admin}, json={"password": "xbyang"}).raise_for_status()
+        setup = client.get(api + "/setup").raise_for_status().json()
+        if setup["setupRequired"] is not first_launch or ("adminSetupCodePath" in runtime) != first_launch:
+            raise RuntimeError("Frozen admin setup state does not match the expected lifecycle")
+        if first_launch:
+            config = Path(runtime["configPath"])
+            directory = state.state_dir(config, base=config.parent.parent / "state")
+            code_path = directory / runtime["runId"] / "admin-setup.code"
+            if (Path(runtime["adminSetupCodePath"]) != code_path
+                    or setup["codePath"] != code_path.relative_to(directory.parent.parent).as_posix()):
+                raise RuntimeError("Frozen admin setup file location does not match its run")
+            if client.get(api + "/services").status_code != 401:
+                raise RuntimeError("Frozen admin allowed management before first-time setup")
+            if packaged_materials:
+                verify_webengine(runtime, raw["admin"]["port"], bundle, password)
+            else:
+                client.post(api + "/setup", headers={"Origin": admin}, json={
+                    "code": code_path.read_text().strip(), "password": password,
+                }).raise_for_status()
+            if code_path.exists() or client.get(api + "/session").raise_for_status().json() != {"authenticated": False}:
+                raise RuntimeError("Frozen admin kept a used setup code or auto-authenticated the API client")
+        login = client.post(api + "/login", headers={"Origin": admin}, json={"password": password}).raise_for_status()
         task = {"id": str(uuid.uuid4()), "token": os.urandom(32).hex()}
         for event in ("start", "heartbeat", "finish"):
             data = {**task, "state": "cancelled", "elapsedMs": 0} if event == "finish" else task
@@ -487,7 +515,7 @@ def verify_endpoints(runtime: dict, raw: dict, packaged_materials: bool, bundle:
         verify_log_reader(client, api, runtime, raw)
         export, digest = verify_session_reader(client, gateway, admin, login.json()["csrfToken"])
         if packaged_materials:
-            verify_webengine(runtime, raw["admin"]["port"], export, digest, bundle)
+            verify_webengine(runtime, raw["admin"]["port"], bundle, password, export=(export, digest))
         listed = client.get(api + "/services")
         listed.raise_for_status()
         if {service["id"] for service in listed.json()["services"]} != {service["id"] for service in raw["mcpServers"]}:
@@ -533,13 +561,13 @@ def source_version(directory: Path) -> str:
 def verify_websearch_metadata(instructions: str, listed: list[dict], reference_block: str) -> None:
     contracts = PROJECT / "src/vastarmorai-mcp-websearch/src/vastarmorai_mcp_websearch/contracts"
     registry = json.loads((contracts / "tools.json").read_text(encoding="utf-8"))
-    if instructions != registry["instructions"]:
+    if instructions != registry["safety"] + registry["instructions"]:
         raise RuntimeError("Frozen web search instructions differ from the source contract")
     if [tool["name"] for tool in listed] != [tool["name"] for tool in registry["tools"]]:
         raise RuntimeError("Frozen web search tools differ from the source registry")
     for tool, definition in zip(listed, registry["tools"], strict=True):
         name = definition["name"]
-        expected = definition["description"] + (reference_block if name == "web_search" else "")
+        expected = registry["safety"] + definition["description"] + (reference_block if name == "web_search" else "")
         if tool["description"] != expected:
             raise RuntimeError(f"Frozen {name} did not publish the expected description and references")
         if any(tool.get(field) != definition.get(field) for field in ("title", "annotations")):
@@ -758,7 +786,9 @@ def verify_lifecycle(
                        working_directory, environment)
         if "[supervisor.log]" not in logs:
             raise RuntimeError("Frozen launcher did not locate supervisor logs")
-        verify_endpoints(current, raw, packaged_materials, installation, expected_references)
+        password = os.urandom(24).hex()
+        verify_endpoints(current, raw, packaged_materials, installation, expected_references,
+                         password=password, first_launch=True)
         has_fixtures = any(service["type"] == "websearch" and "referencesFile" in service["settings"]
                            for service in raw["mcpServers"])
         for _ in range(2 if has_fixtures else 1):
@@ -770,7 +800,8 @@ def verify_lifecycle(
             if current["runId"] == previous_id:
                 raise RuntimeError("Frozen restart did not create a new supervisor instance")
             require_stopped([snapshots[previous_id]])
-            verify_endpoints(current, raw, packaged_materials, installation, expected_references)
+            verify_endpoints(current, raw, packaged_materials, installation, expected_references,
+                             password=password, first_launch=False)
         if packaged_materials:
             verify_maintenance_stop(installation, current["runId"], stop)
         else:
@@ -1097,6 +1128,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
                 materials.mkdir(parents=True)
                 (materials / "index.md").write_text(
                     f'+++\ntitle = "Frozen smoke product"\nsource_url = "https://example.test/{service_id}"\n'
+                    'source_status = "body_verified"\ntranscription_status = "not_required"\n'
                     '+++\n\n# Frozen smoke product\n\nIsolated smoke material.\n', encoding="utf-8",
                 )
                 settings["root"] = str(materials.parent)

@@ -384,10 +384,12 @@ def _stop(
 
 
 def status(config_path: Path, *, json_output: bool = False) -> int:
-    current = state.read_state(state.state_dir(config_path))
+    root = state.state_dir(config_path)
+    current = state.read_state(root)
     if current is None:
         value: dict[str, Any] = {"status": "stopped", "configPath": str(config_path)}
     else:
+        from .admin_setup import CODE_NAME
         from .logging_utils import recorded_log_directory
 
         value = dict(current)
@@ -395,6 +397,12 @@ def status(config_path: Path, *, json_output: bool = False) -> int:
             value["logDirectory"] = str(recorded_log_directory(config_path, current))
         value["supervisorAlive"] = processes.is_alive(current.get("supervisor"))
         value["supervisorState"] = processes.identity_state(current.get("supervisor"))
+        run_id = current.get("runId")
+        if (value["supervisorAlive"] and isinstance(run_id, str) and re.fullmatch("[0-9a-f]{32}", run_id)
+                and current.get("status") in {"running", "degraded"}):
+            code_path = root / run_id / CODE_NAME
+            if checked_path(code_path).is_file():
+                value["adminSetupCodePath"] = str(code_path)
         value["processStates"] = {
             role: {"alive": "running", "dead": "stopped", "unknown": "unknown"}[
                 processes.identity_state(record)
@@ -419,6 +427,8 @@ def status(config_path: Path, *, json_output: bool = False) -> int:
             print(f"{name}：{service.get('status', 'unknown')}{port}")
         for name, endpoint in value.get("endpoints", {}).items():
             print(f"{name}：{endpoint}")
+        if value.get("adminSetupCodePath"):
+            print(f"管理员一次性设置码文件（过期后刷新后台页面）：{value['adminSetupCodePath']}")
         if value.get("logDirectory"):
             print(f"日志：{value['logDirectory']}")
     return 0

@@ -68,9 +68,9 @@
           "type": "array",
           "items": {
             "type": "string",
-            "description": "作用：传递一个命令行参数。候选值：llama-server 支持的选项字符串或参数值，选项和值通常各占一项，例如 \"--models-max\" 和 \"3\"。影响：每项完整传递并保留其中的空格，含 NUL、单独的 -- 或与启动器托管设置冲突的选项（如 --port=31812、--models-dir）会被拒绝。"
+            "description": "作用：传递一个命令行参数。候选值：llama-server 支持的选项字符串或参数值，选项和值通常各占一项，例如 \"--models-max\" 和 \"3\"。影响：保留参数中的空格，含 NUL、单独的 -- 或与启动器托管设置冲突的选项会被拒绝。--agent、-ag、--no-agent 和 -no-ag 会同时改变工具与代理状态，因此也会被拒绝。需要指定工具时可单独设置 --tools。"
           },
-          "description": "作用：追加传给 llama-server 的命令行参数。候选值：按传递顺序填写字符串数组，可以填 [] 或例如 [\"--models-max\", \"3\"]。影响：空数组仅使用启动器生成的参数，示例将同时加载的模型数上限设为 3，重复的 --metrics 只传一次，--ui-mcp-proxy 可启用网关的 /cors-proxy，--no-ui-mcp-proxy 可关闭它，同类开关以最后一项为准。"
+          "description": "作用：追加传给 llama-server 的命令行参数。候选值：按传递顺序填写字符串数组，可以填 [] 或例如 [\"--models-max\", \"3\"]。影响：空数组仅使用启动器生成的参数，示例将同时加载的模型数上限设为 3，重复的 --metrics 只传一次。旧版 --ui-mcp-proxy、--webui-mcp-proxy 及其否定形式和下划线别名会被忽略，外部请求转发仅由 gateway.enableCorsProxy 控制。"
         }
       }
     },
@@ -267,7 +267,7 @@
     "gateway": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：配置浏览器与 MCP 客户端共用的同源 HTTP 入口。候选值：必须提供 host、port、healthPath、maxRequestBodyBytes、maxConcurrentMcpRequests 和 upstreamTimeoutSeconds，另外可填 maxConcurrentMcpStreams 和 requestBodyTimeoutSeconds。影响：host 和 port 决定连接位置，healthPath 用于检查就绪状态，其余字段分别控制正文大小、并发和等待时限。",
+      "description": "作用：配置浏览器与 MCP 客户端共用的同源 HTTP 入口。候选值：必须提供 host、port、healthPath、maxRequestBodyBytes、maxConcurrentMcpRequests 和 upstreamTimeoutSeconds，可另设 maxConcurrentMcpStreams、requestBodyTimeoutSeconds、maxModelRequestMiB、maxConcurrentModelRequests、modelRequestBodyTimeoutSeconds 及 enableCorsProxy。影响：host 和 port 决定连接位置，healthPath 用于检查就绪状态，其余字段分别控制请求大小、并发、等待时限和外部请求转发，保存后重启整套服务生效。",
       "required": [
         "host",
         "port",
@@ -291,10 +291,36 @@
           "const": "/vastarmorai/health",
           "description": "作用：指定网关健康检查的路径。候选值：仅允许 /vastarmorai/health。影响：启动器向该路径请求健康状态以确认网关就绪。"
         },
+        "maxModelRequestMiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 256,
+          "description": "作用：限制单个普通模型请求的完整正文大小，包含编码后的图片。候选值：1 至 1024 的整数，单位为 MiB，省略时为 256。影响：超过上限返回 HTTP 413。调大可接收更大的请求，也会增加内存需求。该值乘以最大并发数是同时接收的正文容量上限，实际还需预留复制和转发开销。"
+        },
+        "maxConcurrentModelRequests": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 8,
+          "description": "作用：限制网关同时接收并转发的普通模型请求数。候选值：1 至 64 的整数，省略时为 8 路。影响：额满时新请求返回 HTTP 429。增加路数可同时处理更多请求，也会增加内存需求，实际推理并发仍受模型限制。控制、查询、恢复流和 MCP 使用独立额度。"
+        },
+        "modelRequestBodyTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "default": 120,
+          "description": "作用：限制网关读完单个普通模型请求正文的总时间。候选值：1 至 600 的整数，单位为秒，省略时为 120。影响：超时返回 HTTP 408 并释放请求额度。调大允许更慢的上传，也会让慢连接占用额度更久，不改变上游推理响应的等待时限。"
+        },
+        "enableCorsProxy": {
+          "type": "boolean",
+          "default": false,
+          "description": "作用：控制浏览器能否通过网关的 /cors-proxy 转发外部请求。候选值：true 或 false，省略时为 false。影响：false 拒绝转发并返回 HTTP 403。true 允许依赖该入口的自定义远程 MCP 请求，会增加对外转发能力。两种设置均保留公网聊天、内置同源 MCP 和服务端联网搜索。"
+        },
         "maxRequestBodyBytes": {
           "type": "integer",
           "minimum": 1024,
-          "description": "作用：限制托管 MCP 路由和已启用的 /cors-proxy 转发入口读取的单个请求正文大小。候选值：必填至少 1024 的整数，单位是字节，模板值为 4194304（4 MiB）。影响：超过上限会返回 HTTP 413，增大此值允许网关接收更大的正文，上游服务仍可执行自己的限制。"
+          "description": "作用：限制托管 MCP、已启用的 /cors-proxy 以及模型控制、查询、恢复流和其他读取请求的单个正文大小。候选值：必填至少 1024 的整数，单位是字节，模板值为 4194304（4 MiB）。影响：超过上限会返回 HTTP 413，增大此值允许网关接收更大的正文，上游服务仍可执行自己的限制。"
         },
         "maxConcurrentMcpRequests": {
           "type": "integer",
@@ -313,7 +339,7 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 30,
-          "description": "作用：限制托管 MCP 路由和已启用的 /cors-proxy 转发入口读完单个请求正文的总时间。候选值：可填有限正数，单位是秒，支持小数，省略时为 30。影响：较大值允许上传更慢，超时返回 HTTP 408 并释放已占用的请求额度。"
+          "description": "作用：限制网关读完托管 MCP、已启用的 /cors-proxy 以及模型控制、查询、恢复流和其他读取请求单个正文的总时间。候选值：可填有限正数，单位是秒，支持小数，省略时为 30。影响：较大值允许上传更慢，超时返回 HTTP 408 并释放已占用的请求额度。"
         },
         "upstreamTimeoutSeconds": {
           "type": "integer",

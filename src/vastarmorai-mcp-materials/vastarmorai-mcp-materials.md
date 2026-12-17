@@ -39,7 +39,7 @@
 工具 title、description、参数描述、server instructions，以及结果中的 `answerGuidance`、`message` 和 `recoveryHints` 都是中文。字段名、枚举值以及 `RESPONSE CONTRACT`、`SAFE_ANSWER` 标记保留英文。
 
 - description：开头一句说明用途，随后是【覆盖内容】【适合使用】【不要使用】【query 写法】段落。服务支持工具另有【驱动版本】段落，社交媒体、销售网络和品牌工具另有【注意】段落。末尾统一附加共享的【回答规则】。
-- server instructions：说明瀚铠是 VASTARMOR 的中文品牌名，包含按问题类型选择工具的路由表、价格提示和七条回答规则。
+- server instructions：说明瀚铠是 VASTARMOR 的中文品牌名，包含按问题类型选择工具的路由表、优先安全提示、价格提示和八条常规回答规则。
 - annotations：`readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`，`annotations.title` 与工具 `title` 相同。
 - `query`：字符串，默认空字符串，inputSchema 中 `maxLength` 为 4096。中文参数描述带有本工具的 query 示例。
 - `limit`：取 1 到 `maxLimit` 的整数或 null，默认 null，即使用 `defaultLimit`。上下限写在 inputSchema 中，描述里的上限和默认值也按当前配置生成。默认配置下 `limit: 0` 或 `limit: 11` 在执行检索前就被拒绝，返回 `isError=true` 的工具错误。
@@ -55,7 +55,9 @@
 
 多主题支持查询同时命中已核验和未核验的必要主题时，在应用 `limit` 和正文字符预算前，先安排已核验主题的最佳匹配，再安排未核验主题的最佳匹配。各组保留原有顺序，单主题相关度排序和 `evidenceScopes` 的主题顺序不变。
 
-比较多个产品时，型号、显存容量和颜色按各自对象关联。模型占用的显存与显卡自身容量分开处理，GB/s 等带宽单位不作为容量。驱动记录缺少身份属性时，仅通过唯一的完整 SKU 从对应产品资料补充，`identitySourceUrls` 返回该属性的产品页来源。这种关联不表示已核验驱动安装包。
+比较多个产品时，按各自对象核对型号、系列、LP、PRO、ULTRA、升级版、显存容量、颜色和产品编号。模型占用的显存与显卡自身容量分开处理，GB/s 等带宽单位不作为容量。驱动记录缺少身份属性时，仅通过唯一的完整 SKU 从对应产品资料补充，`identitySourceUrls` 返回该属性的产品页来源。这种关联不表示已核验驱动安装包。
+
+带有 `applies_to = "graphics_cards"` 的服务资料面向显卡，避免把通用指南正文里的举例型号当作适用条件。VST3D01 扩展坞的保修范围须向官方确认。查询新品时，社交媒体工具按新闻发布日期从新到旧排列，未知日期排在最后。新闻日期不能证明最新在售状态。
 
 ### 1.4 返回字段
 
@@ -64,16 +66,20 @@
 | 字段 | 出现条件 | 说明 |
 | --- | --- | --- |
 | `answerGuidance` | 始终 | 中文回答指引。有可用正文时先简答，再展开细节并附来源。说明概览目录顺序、混合支持查询的已核验证据优先顺序或其他查询的首条匹配。按需提示驱动快照、`identitySourceUrls`、`sourceStatus`、正文限制、省略章节和工作负载显存 |
-| `status` | 始终 | `ok`、`partial` 或 `no_results`。资料库存在扫描或解析失败的文档时为 `partial`，即使有结果也是如此。没有结果且没有资料错误时为 `no_results` |
+| `status` | 始终 | 普通检索有资料错误时为 `partial`，无错误且有结果时为 `ok`，无错误且无结果时为 `no_results`。危险提示直接返回 `no_results`，不检查资料库 |
 | `category` | 始终 | 工具对应的一级分类，例如 `Products` |
 | `query` | 始终 | 调用时传入的原始 query |
 | `results` | 始终 | 结果数组，可能为空 |
 | `truncated` | 始终 | 有匹配结果因 `limit` 未返回，或正文因单条或合计字符预算被截断时为 `true` |
 | `responseMode` | 只有元数据或正文证据不完整且有结果时 | `metadata_only`、`partial_evidence` 或 `source_unverified`，见 1.6 |
-| `safeAnswer` | `responseMode=source_unverified` 时 | 唯一允许的完整回答，先列可参考的资料和可用来源链接，再用一句话说明正文限制 |
-| `evidenceScopes` | 必要主题存在 `metadata_only`、`unverified` 或 `no_results` 时 | 按主题列出的证据状态，字段见下文 |
-| `message` | `results` 为空时 | 中文说明。query 指定了型号或产品编号时提示资料中没有匹配内容、不要用其他型号替代，否则提示本分类没有找到匹配资料 |
-| `recoveryHints` | `status=no_results` 时 | 字符串数组，依次给出：换用中文关键词和标准型号写法，非空 query 时建议传空 query 查看目录，query 含其他分类关键词时建议改用对应工具，含价格类词语时说明资料不含实时价格，最后提示仍无结果时如实说明 |
+| `safetyStop` | 识别到明确的当前危险征象时 | 值为 `true`，优先于其他规则，停止常规排查、重试和联网操作 |
+| `safeAnswer` | `safetyStop=true` 或 `responseMode=source_unverified` 时 | 唯一允许的完整回答，前者要求停止试机并联系官方售后，后者先列可参考的来源再说明正文限制 |
+| `candidateSkus` | 存在需要区分的产品版本时 | 候选产品编号，不能据此断定用户持有某一版本 |
+| `clarification` | 需要确认产品编号、操作系统或故障阶段等信息时 | 可追问的一个问题。已从对话获知时不重复追问 |
+| `nextStep` | 需要进一步核对资料、指导申请或转人工等情形 | 下一步处理建议，受安全规则与证据范围约束 |
+| `evidenceScopes` | 多目标对比、多主题查询或证据受限时 | 按型号或主题列出的证据状态，字段见下文 |
+| `message` | 普通检索结果为空时 | 中文说明。query 指定了型号或产品编号时提示资料中没有匹配内容、不要用其他型号替代，否则提示本分类没有找到匹配资料 |
+| `recoveryHints` | 普通检索无结果且允许重试时 | 按顺序列出建议。缺少用户条件时先追问。资料未覆盖时先联网核对官方来源，其他提示可帮助校正关键词、型号写法和工具分类 |
 | `warnings` | 存在资料错误时 | 最多 10 条诊断摘要，不含内部堆栈 |
 
 `results` 中每条结果的字段如下：
@@ -81,19 +87,20 @@
 | 字段 | 出现条件 | 说明 |
 | --- | --- | --- |
 | `title` | 始终 | front matter 的 `title`，缺失时取第一个一级标题或文件名 |
-| `sourceUrl` | 始终 | front matter 的 `source_url` |
+| `sourceUrl` | 始终 | 默认取 front matter 的 `source_url`，已核验的评测原刊例外见 1.6 |
 | `relativePath` | 始终 | 相对资料根目录的路径 |
 | `pageType` | 始终 | `page_type`，缺失时为 `unknown` |
 | `collectedAt`、`verifiedAt` | 始终 | `collected_at`、`verified_at`，缺失时为 `unknown` |
 | `transcriptionStatus` | 始终 | `transcription_status`，缺失时为 `unknown` |
 | `bodyStatus`、`publishedDate`、`publisher`、`durationSeconds` | 视频仅收录元数据时 | `bodyStatus=metadata_only`，此时 `content` 和 `excerpt` 为空。按来源页记录返回发布日期、发布账号及播放器标示的秒数，缺少的字段省略 |
-| `excerpt` | 始终 | 约 360 字符的片段，优先定位 query 原文，其次是规范化后的 query 和检索词 |
-| `content` | 始终 | 返回正文，受单条和合计字符预算限制。长文截取与问题最相关的连续段落，截断处带省略号。产品页使用 1.7 的内容视图 |
+| `publishedDate` | 有可核验发布日期的新闻 | 取自发布日期字段或正文中的发布日期 |
+| `excerpt` | 始终 | 用于定位的约 360 字符的片段，正文未核验时为空 |
+| `content` | 始终 | 已核验的正文受单条和合计字符预算限制，正文未核验时为空。长文截取与问题最相关的连续段落，截断处带省略号。产品页使用 1.7 的内容视图 |
 | `score` | 始终 | 相关度分数，保留 3 位小数。概览结果为 0 |
 | `relatedUrls` | 始终 | `related_urls` 数组，可能为空 |
 | `identitySourceUrls` | 驱动卡片从产品页补充属性时 | 通过唯一完整 SKU 补充显存容量、颜色或 GPU 属性的产品页链接，不能证明驱动安装包 |
 | `lastCheckedAt`、`sourceStatus`、`imageTranscriptionStatus` | front matter 有对应字段时 | `last_checked_at`、`source_status`、`image_transcription_status` 原值 |
-| `coverageNotes` | front matter 有 `coverage_notes` 时 | 恒为字符串数组。资料中写成单个字符串时转为单元素数组 |
+| `coverageNotes` | 已核验正文或仅收录元数据的视频有 `coverage_notes` 时 | 恒为字符串数组。资料中写成单个字符串时转为单元素数组 |
 | `omittedSections` | 产品页内容视图省略了章节时 | 被省略的 `##` 章节标题数组，这些章节不能作为回答依据 |
 
 `evidenceScopes` 中每项的字段如下：
@@ -103,19 +110,21 @@
 | `topic` | 始终 | 主题标识，例如 `driver`、`warranty`、`manual`、`install`、`uninstall`、`bracket_install`、`drop_driver`、`artifacts`、`no_display`、`stutter`、`lighting`。多个主题用逗号连接，没有支持主题时为 `requested_source` |
 | `query` | 始终 | 该主题对应的规范化查询文本，最长 256 字符 |
 | `status` | 始终 | `verified`、`unverified`、`metadata_only` 或 `no_results` |
-| `returned` | 始终 | 该主题的最佳匹配资料是否出现在本次 `results` 中 |
+| `returned` | 始终 | 对应目标的内容是否实际返回。所问规格留空、没有对应系统的驱动记录、截断后缺少目标片段时为 `false`。来源页出现在 `results` 中只说明找到了该页 |
+| `candidateSkus` | 该目标有多种候选版本时 | 与当前目标对应的产品编号 |
 | `title`、`sourceUrl`、`relativePath`、`relatedUrls` | 找到匹配资料时 | 该主题最佳匹配资料的信息 |
 | `publishedDate`、`publisher`、`durationSeconds` | 最佳匹配是仅收录元数据的视频且相应信息已记录时 | 视频发布日期、发布账号和播放器标示的秒数 |
 
-服务支持类查询按驱动、质保、使用说明、安装和故障等主题逐项评估，其他查询只评估第一个检索主题。所有必要主题都是 `verified` 时不返回 `evidenceScopes`。没有任何结果时，只有两个以上必要主题才返回该字段，每项都是 `no_results`。
+服务支持类查询按驱动、质保、使用说明、安装和故障等主题逐项评估。比较多款产品时逐项报告证据，即使全部命中也返回 `evidenceScopes`。没有任何结果时，只有两个以上必要主题才返回该字段，每项都是 `no_results`。
 
 ### 1.5 RESPONSE CONTRACT 文本格式
 
-工具结果的 `content` 只有一段文本，格式由 `responseMode` 决定：
+工具结果的 `content` 只有一段文本，优先检查 `safetyStop`，其余格式由 `responseMode` 决定：
 
 | 情况 | 文本内容 |
 | --- | --- |
-| 没有 `responseMode`，无论 `status` 取何值 | 只有结果对象的 JSON |
+| `safetyStop=true` | 第一行 `RESPONSE CONTRACT: safety_stop`，附安全约束和 `SAFE_ANSWER:` 后的 `safeAnswer` 原文，不附 JSON |
+| 没有 `responseMode` 且未触发安全提示 | 只有结果对象的 JSON |
 | `partial_evidence` | 第一行 `RESPONSE CONTRACT: partial_evidence`，第二行要求先简答有依据的主题，再给细节、来源和未覆盖主题的限制，空一行后是完整 JSON |
 | `metadata_only` | 第一行 `RESPONSE CONTRACT: metadata_only`，第二行限定回答只能使用视频元数据，空一行后是完整 JSON |
 | `source_unverified` | 第一行 `RESPONSE CONTRACT: source_unverified`，第二行是中文回答约束，空一行后是 `SAFE_ANSWER:` 和 `safeAnswer` 原文，不附 JSON |
@@ -132,18 +141,24 @@ SAFE_ANSWER:
 这些资料的正文尚未核验，暂不能引用其中的具体事实、参数或处理步骤。
 ```
 
-所有情况下 `structuredContent` 都包含完整字段，仅 `source_unverified` 的文本不附 JSON。
+所有情况下 `structuredContent` 都包含本次输出字段。自 0.2.0 起，两种通道都隐藏未核验的正文及摘要，包括与已核验资料混合的结果。来源链接和核验状态仍可用。
 
 ### 1.6 核验规则与回答约束
+
+五个工具均在完成输入校验后、访问资料目录前识别危险征象。明确报告当前冒烟、焦味或进液等危险时，返回 `safetyStop=true`、`status=no_results` 和空结果，不给出重试建议。此时只原样输出 `safeAnswer`，提醒用户停止试机并联系[瀚铠售后](https://www.vastarmor.com.cn/policy/)。不能在后面拼接联网结果、复测要求或其他咨询答案。
+
+这项判断基于工具实际收到的中文查询。压缩长问题时，应将危险描述连同时间、否定和假设语气一并保留在开头。例如“如果进液会影响保修吗”属于政策咨询，“刚进液了”需要停止试机。网关不检查原始聊天内容来替换答复。模型未调用工具、遗漏关键信息、工具离线或自然语言表述超出规则覆盖范围时，无法保证识别。超过输入上限的请求仍按校验错误处理。
 
 有可用的已核验正文时，先简短回答问题，再展开细节，并附上实际使用的精确来源链接。例如，用户报告屏幕出现色块或游戏画面有彩条时，可检索花屏专文，先给可尝试的排查步骤，再说明适用条件。驱动版本属于带日期的页面记录，需另外引导用户到资料中的官方 AMD 链接核对当前版本。
 
 资料满足以下任一条件即视为未核验：
 
-- `transcription_status = "unverified"`。
-- `source_status` 为 `unavailable` 或 `changed_unverified`。
+- `transcription_status` 缺失、未知或为 `unverified`。标为 `source_only` 的资料仅保留下文明确支持的壁纸与视频元数据用途。
+- `source_status` 缺失、未知或为 `unavailable`、`changed_unverified`。
 
-`metadata_unchanged` 只表示本轮没有重新核验正文，沿用此前的核验结果，不按未核验处理，例如 SmartQA 入口页仍可作为回答依据。结果中出现 `metadata_unchanged`、`unavailable` 或 `changed_unverified` 时，answerGuidance 会提醒区分 `lastCheckedAt` 与 `verifiedAt`，并遵循 `sourceStatus` 和 `coverageNotes`。`image_transcription_status` 只原样返回，不参与这项判定。
+`metadata_unchanged` 表示本轮没有重新核验正文。普通正文须有有效的 `verified_at` 日期（YYYY-MM-DD）才能沿用此前的核验结果。日期缺失或非法时按未核验处理。维护者可查证原始记录后补录实际核验日期，无法查证时须重新核对正文，不得用目录检查日期代替。仅收录元数据的视频和壁纸仍按各自规则处理。
+
+结果中出现 `metadata_unchanged`、`unavailable` 或 `changed_unverified` 时，answerGuidance 会提醒区分 `lastCheckedAt` 与 `verifiedAt`，并遵循 `sourceStatus` 和 `coverageNotes`。`image_transcription_status` 只原样返回，不参与这项判定。
 
 评测以同题原创原刊补录且已核验正文时，若资料页标有 HTTPS 的 `content_source_url`，MCP 在 `sourceUrl` 返回实际引用的原刊，并在 `relatedUrls` 保留微信地址。原刊的复核不代表微信转载版已核对。
 
@@ -151,13 +166,37 @@ SAFE_ANSWER:
 
 有随文活动说明或图文的产品视频页可以返回已核对的网页正文，供回答截止时间、奖品等问题。若用户询问片中帧率、画面或讲解，而该页文字没有给出相应信息，回答引用该视频链接并说明这一点。其他评测中的帧率只能归属于相应评测。
 
-如果结果为 `responseMode=source_unverified`，原样输出 `safeAnswer`。它先提供可参考的来源，再说明正文限制。没有来源链接时如实说明，不编造链接，也不拼接其他资料或常识推断步骤。技术支持问题优先使用支持工具，只有用户另行要求产品规格或媒体内容时才追加对应工具。
+如果结果为 `responseMode=source_unverified`，原样输出 `safeAnswer`。它先提供可参考的来源，再说明正文限制。没有来源链接时如实说明，不编造链接，也不拼接其他资料或常识推断步骤。技术支持问题优先使用支持工具，需要核对风扇温控启停等具体规格时使用产品工具。
 
 `responseMode=partial_evidence` 表示本次只有部分主题取得可引用的正文。原因包括资料状态不同，或结果数量与长度上限使部分已核验正文未能返回。`evidenceScopes` 分别记录主题、来源、证据状态及匹配资料是否已返回。先回答 `status=verified` 且 `returned=true` 的主题。针对视频发布信息或时长，可以直接引用对应主题实际返回的元数据。对已核验但未返回的其他主题，可以单独检索。其余主题按实际情况说明限制及可用来源。必要主题中没有 `verified`、但有未核验资料时，使用 `source_unverified` 回答约束。
 
 核验限制针对问题实际需要的证据。无关的未核验候选不会否决独立已核验的手册或政策，但不能借通用手册推断尚未核验的故障专文内容。
 
-`status=no_results` 时，模型应参考 `message` 和 `recoveryHints` 换用中文关键词、标准型号写法或其他工具再试一次，仍无结果就如实告知，不用其他型号替代。
+普通咨询缺少关键用户条件时先追问。资料未收录、型号缺失、资料服务不可用或需要最新信息时，模型先用 `web_search` 检索并用 `web_open` 核对官方原文。已知准确网址时可直接打开。多项比较只补缺失项，分开注明本地与联网证据。仍无可靠来源时说明限制，提供官方人工渠道。不要用相似型号替代。安全分流与受限回答始终优先。
+
+```mermaid
+flowchart TD
+    A[用户咨询] --> B{明确报告当前危险}
+    B -->|是| C[停止试机并联系售后]
+    B -->|否| D{缺少影响判断的条件}
+    D -->|是| E[只追问一个关键问题]
+    D -->|否| F[按型号和主题核对资料]
+    F --> G{是否有受限回答}
+    G -->|是| H[遵守正文与元数据限制]
+    G -->|否| I{资料是否充分且满足时效}
+    I -->|是| J[分项回答并给出来源]
+    I -->|否或服务离线| K[联网核实官方原文]
+    K -->|核实成功| J
+    K -->|无法核实| L[说明限制并提供人工交接摘要]
+```
+
+三类客服场景都沿用现有对话，不在 MCP 保存会话。
+
+- 质保与送修先核对地区、产品类别、销售日期及除外条件。区分审核时限、到货期限、维修时间和各方向运费。上传限制冲突须同时说明。仅提供官方申请入口和材料指导，不代办、不承诺资格、不虚构进度。
+- 选型时逐个型号比较已返回的证据，存在影响结论的版本差异时再确认完整编号。核对装机空间时一起检查尺寸、挡片、供电接口、建议电源及机箱实测空间。
+- 驱动和排障先区分开机、进入系统后或高负载等阶段，再结合系统、近期变化和已做过的检查。每轮追问一个影响判断的问题，或给出一个有依据且可逆的检查步骤。
+
+需要核对当前信息时，在回答模式允许的前提下用已有 `web_open` 或 `web_search` 查看瀚铠官网或 AMD 官方页面。无法核对时注明快照时间和适用限制。需要人工处理时提供官方入口，按产品型号、现象、发生阶段、已尝试操作、结果和下一步整理可复制的摘要。只使用对话已有信息，未提供的项目明确标注。
 
 ### 1.7 产品页内容视图
 
@@ -201,7 +240,7 @@ coverage_notes = ["已核验本页 HTML 正文。", "介绍图片已完成视觉
 正文内容。
 ```
 
-资料测试 `tests/test_material_corpus.py` 对正式资料执行以下检查，MCP 服务本身不校验这些字段：
+资料测试 `tests/test_material_corpus.py` 对正式资料执行以下检查，运行时另行检查检索用元数据的类型及核验状态：
 
 - 必填字段：`title`、`source_url`、`section`、`page_type`、`collected_at`、`verified_at`、`language`、`related_urls`、`asset_urls`、`transcription_status`、`last_checked_at`、`source_status`、`coverage_notes`。
 - `source_status` 只能是 `body_verified`、`metadata_unchanged`、`unavailable` 或 `changed_unverified`。
@@ -209,9 +248,9 @@ coverage_notes = ["已核验本页 HTML 正文。", "介绍图片已完成视觉
 - `section` 必须与所在一级目录相同，`language` 必须为 `zh-CN`，`coverage_notes` 不能为空。
 - `image_transcription_status` 为可选字段，测试不检查取值。当前资料使用 `verified`、`partial`、`unverified`、`not_required` 和 `no_knowledge`。
 
-不含 front matter 的 Markdown 也能被 MCP 检索，标题取第一个一级标题或文件名，但不能通过资料测试。为了让回答具有可点击的来源，正式资料应填写可核验的 `source_url`。采集日期与核验日期应反映实际行为，不把历史记录当成当前版本事实。
+不含 front matter 的 Markdown 也能被 MCP 检索，标题取第一个一级标题或文件名，但缺少核验状态时不返回正文与摘要。为了让回答具有可点击的来源，正式资料应填写可核验的 `source_url`。采集日期与核验日期应反映实际行为，不把历史记录当成当前版本事实。
 
-索引在检索和健康检查时比较文件变化，新增、修改和移除资料无需重启服务。修改资料后重新调用对应工具，核对返回的来源、正文和日期，不仅观察文件保存成功。
+每次普通检索及其日志诊断共享一次目录扫描和同一份索引快照。读取期间文件变化时再读一次，仍不稳定则隔离该文档并在之后重新检查。索引在检索和健康检查时比较文件变化，新增、修改和移除资料无需重启服务。修改资料后重新调用对应工具，核对返回的来源、正文和日期，不仅观察文件保存成功。
 
 扫描或解析失败的文档会跳过，MCP 日志记录相对路径、原始错误消息和格式化异常链堆栈，仅在诊断变化时重新记录。工具结果的 `warnings` 返回诊断摘要，不包含内部堆栈。权限和 I/O 故障使健康状态降级，恢复后重新索引。正常删除和越出资料根目录的链接文件不作为解析错误。
 

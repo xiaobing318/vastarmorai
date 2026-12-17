@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,28 @@ import pytest
 from vastarmorai_service_manager import gateway, lifecycle_gate, state
 from vastarmorai_service_manager.request_gate import Preparation, Writes
 from vastarmorai_service_manager.supervisor import Supervisor, cleanup_runtime_files
+
+
+@pytest.mark.parametrize("sequence", [(0, 1), (0, 0, 1), (0, 0, 0, 1), (0, 0, 0, 0), (0, 2), (0, 0, 2), (2,)])
+def test_runtime_read_rechecks_only_retired_inodes(tmp_path, monkeypatch, sequence):
+    target = tmp_path / "runtime.json"
+    target.write_text('{"status":"running"}', encoding="utf-8")
+    original = Path.lstat
+    links = iter(sequence)
+
+    def lookup(item):
+        info = original(item)
+        if item == target:
+            return SimpleNamespace(st_mode=info.st_mode, st_nlink=next(links))
+        return info
+
+    monkeypatch.setattr(Path, "lstat", lookup)
+    if sequence[-1] == 1:
+        assert state.read_state(tmp_path) == {"status": "running"}
+    else:
+        with pytest.raises(ValueError, match="硬链接"):
+            state.read_state(tmp_path)
+    assert not list(links)
 
 
 @pytest.fixture

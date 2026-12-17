@@ -59,11 +59,12 @@ def test_review_cites_the_verified_publisher_not_an_unread_repost(tmp_path: Path
     review = write_material(
         tmp_path, "SocialMedia/ProductReviews/review.md", title="RX 9070 超合金评测",
         source_url=repost, body="测试平台使用 Ryzen 7 9800X3D。", page_type="product_review_entry",
+        source_status=source_status,
     )
     content = review.read_text(encoding="utf-8")
     review.write_text(content.replace(
         f'source_url = "{repost}"',
-        f'source_url = "{repost}"\ncontent_source_url = "{publisher}"\nsource_status = "{source_status}"',
+        f'source_url = "{repost}"\ncontent_source_url = "{publisher}"',
     ), encoding="utf-8")
 
     response = MaterialIndex(make_config(tmp_path).materials).search("SocialMedia", "RX 9070 超合金评测")
@@ -184,10 +185,10 @@ def test_dates_and_source_urls_do_not_supply_search_evidence(tmp_path: Path) -> 
 
 def test_source_check_metadata_is_returned_without_claiming_body_verification(tmp_path: Path) -> None:
     target = write_material(tmp_path, "Products/example.md", title="RX 9070 XT",
-                            source_url="https://example.com", body="已有产品资料")
+                            source_url="https://example.com", body="已有产品资料",
+                            source_status="metadata_unchanged", image_transcription_status="unverified")
     raw = target.read_text(encoding="utf-8")
     raw = raw.replace('language = "zh-CN"', 'language = "zh-CN"\nlast_checked_at = "2026-11-16"\n'
-                      'source_status = "metadata_unchanged"\nimage_transcription_status = "unverified"\n'
                       'coverage_notes = ["本次仅核对目录，图片正文未核验"]')
     target.write_text(raw, encoding="utf-8")
     response = MaterialIndex(make_config(tmp_path).materials).search("Products", "RX9070XT")
@@ -594,7 +595,7 @@ def test_product_overview_starts_with_complete_category_catalog(corpus: Material
     "RX9070XT驱动下载，RX9060XT支架安装",
     "质保多久，驱动安装视频教程",
     "RX9070XT质保多久，RX9060XT驱动安装视频教程",
-    "驱动怎么下载，支架怎么安装",
+    "RX9070XT驱动怎么下载，支架怎么安装",
 ])
 @pytest.mark.parametrize("limit", [1, 2, 5])
 def test_each_support_topic_keeps_its_own_product_and_form(
@@ -627,15 +628,9 @@ def test_all_unverified_topics_remain_in_safe_answer_even_when_display_is_limite
 
 @pytest.mark.parametrize("field,value", [("transcription_status", "unverified"), ("source_status", "changed_unverified")])
 def test_driver_does_not_inherit_attributes_from_explicitly_unverified_product(tmp_path: Path, field: str, value: str) -> None:
-    product = write_material(tmp_path, "Products/product.md", title="RX 9070 XT",
-                             source_url="https://example.com/product", page_type="product_detail",
-                             body="- 产品编号：AH-EXAMPLE\n| 显存大小 | 16 GB |")
-    raw = product.read_text(encoding="utf-8")
-    if field == "transcription_status":
-        raw = raw.replace('transcription_status = "not_required"', f'transcription_status = "{value}"')
-    else:
-        raw = raw.replace('language = "zh-CN"', f'language = "zh-CN"\n{field} = "{value}"')
-    product.write_text(raw, encoding="utf-8")
+    write_material(tmp_path, "Products/product.md", title="RX 9070 XT",
+                   source_url="https://example.com/product", page_type="product_detail",
+                   body="- 产品编号：AH-EXAMPLE\n| 显存大小 | 16 GB |", **{field: value})
     write_material(tmp_path, "ServiceSupport/DriverDownload/driver.md", title="RX 9070 XT 驱动",
                    source_url="https://example.com/driver", page_type="driver_entry", body="- 产品编号：AH-EXAMPLE")
     index = MaterialIndex(make_config(tmp_path).materials)

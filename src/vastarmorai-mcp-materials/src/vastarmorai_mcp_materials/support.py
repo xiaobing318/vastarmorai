@@ -1,0 +1,177 @@
+"""Customer-support intents and follow-up guidance for the materials tools."""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+DOCK = re.compile(r"扩展坞|显卡坞|egpu\s*dock|(?<![a-z0-9])vst3d01(?![a-z0-9])")
+_BITNESS = r"(?:x86[_-]64|x86|x64|x32|amd64|(?:32|64)(?:\s*(?:位|-?bit))?)"
+_OS_SEPARATOR = r"\s*(?:[,:/-]\s*)?"
+_DRIVER_OS = re.compile(
+    rf"(?<![a-z0-9_])(?:(?:({_BITNESS}){_OS_SEPARATOR}的?\s*)?win(?:dows)?\s*(\d+(?:\.\d+)?|xp|vista)?"
+    r"(?:\s*(?:专业版|家庭版|企业版|教育版|旗舰版|pro|home|enterprise))?"
+    rf"(?:{_OS_SEPARATOR}\(?({_BITNESS})\)?)?|(linux|ubuntu|mac\s*os|debian|fedora|arch linux|android)\d*)(?![a-z0-9_])"
+)
+WEB_FALLBACK = (
+    "本地资料未覆盖、型号缺失、资料服务不可用或需要最新信息时，先用 web_search 检索问题和完整型号，"
+    "再用 web_open 核对瀚铠、AMD 等官方原文，已知准确网址可直接打开。"
+    "只补充缺失项，分别标注联网来源和本地依据。无法核实时说明限制，提供官方人工渠道，不猜测。"
+)
+WARRANTY_TERMS = (
+    "质保", "三包", "售后", "送修", "送保", "返修", "返厂", "报修", "维修", "保多久", "保几年", "保多长",
+    "能保吗", "能不能保", "在保", "过保", "查保", "运费", "寄修", "寄回", "寄送", "防拆贴",
+)
+FAULT_TERMS = {
+    "drop_driver": ("掉驱动",),
+    "artifacts": ("花屏",),
+    "no_display": (
+        "黑屏", "点不亮", "不亮", "无显示", "不显示", "没显示", "没有显示", "无信号", "没信号", "没有信号",
+        "无画面", "没画面", "没有画面", "无输出", "没输出", "没有输出", "不出画面", "不出图像",
+    ),
+    "stutter": ("掉帧", "卡顿"),
+    "fan": ("风扇不转", "风扇停转", "风扇异常", "风扇温控", "风扇启停", "风扇一直不转", "风扇怎么不转", "风扇不动"),
+    "lighting": ("argb", "神光同步", "灯光同步"),
+}
+# A colour pattern can also describe a wallpaper or product design. Only route
+# these descriptions to the artifact guide when the user reports a symptom.
+_DISPLAY_ARTIFACT = re.compile(
+    r"(?:出现|冒出|闪出|闪现|(?:屏幕|显示器|画面|开机|游戏)(?:上|中|时|后)?(?:突然|偶尔)?有)"
+    r"(?:了|很多|一片|一些|大片|随机|闪烁的|彩色的?){0,3}(?:色块|彩条|彩色条纹)"
+)
+_DRIVER_CHANGE = r"(?:更新|升级|更换|重装|回退|回滚)"
+_DRIVER_CHANGE_BEFORE_FAULT = re.compile(
+    rf"(?:{_DRIVER_CHANGE}[^驱,，。!?！？;；]{{0,12}}驱动|驱动(?:程序|版本)?\s*{_DRIVER_CHANGE})"
+    r"[^驱,，。!?！？;；]{0,18}?(?:之后|以后|后|才开始)"
+)
+_DRIVER_AS_CAUSE = re.compile(
+    r"(?:是|确诊|归因于)(?:显卡)?驱动(?:程序|版本)?(?=[吗么嘛呢的,，。!?！？;；]|$)"
+    r"|驱动(?:程序)?(?:版本)?(?:导致|引起|造成|的?(?:原因|问题|故障))"
+)
+ROLLBACK_OUTCOME = re.compile(r"(?:回滚|回退|退回|换回)[^,，。!?！？;；]{0,18}(?:好了|没好|没了|好转|恢复|正常|消失|不再)")
+
+
+def needs_driver_symptom(text: str) -> bool:
+    """A vague change report needs the symptom before selecting a guide."""
+    return bool(
+        _DRIVER_CHANGE_BEFORE_FAULT.search(text)
+        and re.search(r"有问题|异常|不正常|有故障|出问题|不能用", text)
+        and not re.search(r"下载|驱动版本|驱动链接", text)
+    )
+
+
+def support_intents(text: str, *, fault_context: bool = False) -> tuple[str, ...]:
+    intents = [name for name, terms in FAULT_TERMS.items() if any(term in text for term in terms)]
+    if "artifacts" not in intents and _DISPLAY_ARTIFACT.search(text):
+        intents.append("artifacts")
+    has_fault = bool(intents)
+    if (
+        any(term in text for term in WARRANTY_TERMS) or re.search(r"(?<![a-z0-9])rma(?![a-z0-9])", text)
+        or "工包" in text and "驱动" not in text and not has_fault
+    ):
+        intents.append("warranty")
+    if "使用说明" in text:
+        intents.append("manual")
+    if "支架" in text and ("安装" in text or "装" in text):
+        intents.append("bracket_install")
+    if not has_fault and "卸载" in text:
+        intents.append("uninstall")
+    if not has_fault and "bracket_install" not in intents and ("安装" in text or "装显卡" in text or "装驱动" in text):
+        intents.append("install")
+    # A driver change dating the onset of a fault is not a request for a driver.
+    driver_text = _DRIVER_AS_CAUSE.sub("", ROLLBACK_OUTCOME.sub("", text))
+    if has_fault or fault_context:
+        driver_text = _DRIVER_CHANGE_BEFORE_FAULT.sub("", driver_text)
+    driver_request = "驱动版本" in driver_text or any(term in text for term in ("下载驱动", "驱动下载", "驱动链接"))
+    if driver_request or ("驱动" in driver_text and not intents):
+        intents.append("driver")
+    return tuple(intents)
+
+
+def driver_system_labels(text: str) -> list[str]:
+    """Return the user's OS labels, including architecture, for separate evidence scopes."""
+    return [match[0].strip() for match in _DRIVER_OS.finditer(text)]
+
+
+def driver_systems(text: str) -> list[tuple[str, str, str]]:
+    """Keep OS releases and architectures in mention order for version pairing."""
+    systems = []
+    for prefix, release, suffix, platform in _DRIVER_OS.findall(text):
+        architecture = prefix or suffix
+        bits = ""
+        if architecture:
+            bits = "64" if "64" in architecture else "32"
+        systems.append((release, bits, platform.replace(" ", "")))
+    return systems
+
+
+def apply_customer_guidance(
+    response: dict[str, Any], text: str, intents: tuple[str, ...], *, releases: bool,
+) -> None:
+    """Give the model a bounded next action without overriding restricted answers."""
+    if response.get("responseMode") in {"source_unverified", "metadata_only"}:
+        return
+    category = response["category"]
+    if response.get("candidateSkus"):
+        response["clarification"] = "请提供显卡标签上的完整产品编号（SKU），以便区分同一芯片的不同版本。"
+        response["answerGuidance"] += (
+            "candidateSkus 是待确认的候选编号。按实际返回的版本分别列出影响结论的差异，再追问完整型号。"
+            "不要从同芯片的其他型号借用参数，未返回的版本需单独检索。"
+        )
+    if category in {"Products", "SocialMedia"} and releases:
+        response["nextStep"] = (
+            "用 get_social_media_info 查产品新闻，用 get_products_info 核对产品目录。"
+            "发布日期、采集日期、官网收录和当前在售状态应分开说明。"
+            "需要最新信息时用 WebSearch 核对官网，联网失败时只说明本地快照范围，不把最新一篇新闻当作最新产品。"
+        )
+    if category == "Products" and re.search(r"机箱|挡片|能装|装得下|尺寸|电源|供电", text):
+        response["answerGuidance"] = (
+            "机箱兼容性只能给条件核对结果。未核实长宽厚、挡片和走线空间、建议电源与供电接口时，"
+            "第一句明确说暂不能确定，不能因长度或瓦数达标就承诺能装，不能编造机箱常见尺寸。"
+            + response["answerGuidance"]
+        )
+    if category in {"Products", "ServiceSupport"} and "fan" in intents:
+        response["nextStep"] = "用 get_products_info 核对具体型号的风扇温控启停规格，不凭停转现象判定正常或损坏。"
+    if category != "ServiceSupport":
+        return
+    if "warranty" in intents:
+        if DOCK.search(text):
+            boundary = "现有显卡政策不足以确定扩展坞的质保期限或送保条件。"
+            response["answerGuidance"] += boundary
+            if not response["results"]:
+                response["message"] = boundary
+                response.pop("recoveryHints", None)
+            response["nextStep"] = "请携带产品编号和购买凭证通过官方售后 https://www.vastarmor.com.cn/policy/ 确认扩展坞政策。"
+        else:
+            response["answerGuidance"] += (
+                "区分地区、显卡类别、销售日期及除外条件，不承诺个案资格。"
+                "区分审核通知、送修到货期限与实际维修时间。到货期限从申请后算，不得改为从寄出日算。"
+                "分别说明寄送和寄回运费，保留表单上传大小的来源冲突。"
+            )
+            if re.search(r"进度|维修状态|查保|在保|代办|帮我申请", text):
+                response["nextStep"] = "无法代办、查保或查询实时进度。提供资料中的官方入口与联系方式，并生成可复制的人工交接摘要。"
+            elif re.search(r"送修|送保|报修|寄修|rma|返修|申请维修", text):
+                response["nextStep"] = "列明申请材料、官方表单、包装及送修编号要求，由用户自行申请。"
+    if "driver" in intents:
+        response["answerGuidance"] += (
+            "逐项对应操作系统和版本，不把 Windows 的快照用于其他系统。需要当前版本时用 WebSearch 核对 AMD 官方页面，"
+            "未核实时只提供带日期的快照和官方入口。"
+        )
+        if "clarification" not in response and not any(release or os for release, _, os in driver_systems(text)):
+            response["clarification"] = "你使用的操作系统及其版本是什么？"
+            response["answerGuidance"] = "请先追问系统和版本，暂不推荐任何具体下载包。" + response["answerGuidance"]
+    if any(intent in FAULT_TERMS for intent in intents):
+        response["answerGuidance"] = (
+            "【排障本轮限制】先核对整段会话中用户已说明的现象、发生阶段、最近变化、已试操作及结果。"
+            "没有冒烟或焦味不能排除短路、烧损或其他风险，不得据此断定安全或给出故障结论。"
+            "通用文章不能证明具体供电条件。禁止按 LP 或芯片名推断是否需要外接供电，"
+            "只有 get_products_info 已返回该具体型号的参数才可提及供电规格。"
+            "本次排障回复只能追问一个尚未说明且影响判断的关键问题，或仅给一个有依据、可逆且未试过的步骤并附来源。"
+            "不得同时追问和给操作。不得列出其他步骤、后续方案或整篇指南，不要重复已知问题或已试操作。完成本轮后等待用户反馈。"
+            "若无法继续，停止排障，给出官方入口和交接摘要，按已有信息整理型号、现象、阶段、已试操作、结果和下一步。"
+            + response["answerGuidance"]
+        )
+        if _DRIVER_CHANGE_BEFORE_FAULT.search(text) or ROLLBACK_OUTCOME.search(text):
+            response.setdefault("nextStep", "用户已提供驱动变更线索，不再追问发生阶段。仅选择一项未试过的可逆检查，不预告后续步骤。")
+        elif not re.search(r"开机|启动|进系统|进入系统|桌面|游戏|满载|负载|待机|已经|试过|仍然|之后", text):
+            response.setdefault("clarification", "仅在整段会话均未说明时追问异常是在开机、进入系统后还是高负载时出现。")

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Manager setup and capacity regression</title>
+  </head>
+  <body>
+    <div id="app"></div><output id="result">pending</output>
+    <script type="module">
+      import { mount } from 'svelte';
+      import App from '../src/App.svelte';
+      import '../src/app.css';
+
+      const result = document.querySelector('#result');
+      const $ = selector => document.querySelector(selector);
+      const text = () => $('main').textContent;
+      const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+      const expect = (condition, note) => { if (!condition) throw Error(note); };
+      const input = (selector, value) => {
+        const el = $(selector);
+        el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      const click = async (selector) => { $(selector).click(); await settle(); };
+      const path = 'state/test/run/admin-setup.code';
+      const defaults = { maxModelRequestMiB: 256, maxConcurrentModelRequests: 8,
+        modelRequestBodyTimeoutSeconds: 120, enableCorsProxy: false };
+      const config = {
+        revision: 'old', saved: defaults, defaults, effective: defaults, restartRequired: false,
+        ranges: {
+          maxModelRequestMiB: { minimum: 1, maximum: 1024 },
+          maxConcurrentModelRequests: { minimum: 1, maximum: 64 },
+          modelRequestBodyTimeoutSeconds: { minimum: 1, maximum: 600 },
+        },
+      };
+      let attempts = 0, renewals = 0, locked = true;
+      const writes = [];
+      const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+      const password = 'setup-only-test-credential';
+      window.fetch = async (url, options) => {
+        const body = options.body && JSON.parse(options.body);
+        switch (options.method + ' ' + url.replace('/vastarmorai/admin/api', '')) {
+          case 'GET /session': return response({ authenticated: false });
+          case 'GET /setup':
+            return response({ setupRequired: true, expired: !locked, codePath: locked ? null : path, expiresInSeconds: 0 });
+          case 'POST /setup/renew':
+            renewals++;
+            return response({ setupRequired: true, expired: false, codePath: path, expiresInSeconds: 900 });
+          case 'POST /setup':
+            attempts++;
+            if (body.code !== 'local-code') return response({ error: 'invalid_setup_code' }, 400);
+            expect(body.password === password, 'Wrong password');
+            return response({ authenticated: false });
+          case 'POST /login':
+            expect(body.password === password, 'Sign-in password');
+            return response({ authenticated: true, csrfToken: 'test-csrf' });
+          case 'GET /services':
+            return response({ materialsStatus: 'degraded', services: [] });
+          case 'GET /gateway-settings': return response(config);
+          case 'PUT /gateway-settings':
+            expect(options.headers.get('X-CSRF-Token') === 'test-csrf', 'Missing CSRF');
+            writes.push(body);
+            if (body.revision === 'old') {
+              config.revision = 'fresh';
+              return response({ error: 'stale_revision' }, 409);
+            }
+            expect(body.revision === 'fresh', 'Expected latest revision');
+            config.saved = body.settings;
+            config.restartRequired = true;
+            config.revision = 'saved';
+            return response(config);
+        }
+        throw Error('Unexpected request ' + url);
+      };
+
+      try {
+        localStorage.setItem('vastarmorai.admin.language', 'zh');
+        mount(App, { target: $('#app') });
+        await settle();
+        await settle();
+        expect(text().includes('检查运行目录权限') && text().includes('重启服务') && !text().includes('已过期'),
+          'Missing setup file was mistaken for an expired code');
+        expect(!renewals && !$('main input') && !$('nav'), 'Locked setup must not issue requests or expose credentials');
+        locked = false;
+        await click('.setup .login-submit');
+        expect(renewals === 1 && text().includes(path) && !$('nav'), 'Expired setup must be renewed before sign-in');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'Setup overflows viewport');
+        input('#setup-code', 'wrong');
+        input('#setup-password', password);
+        input('#setup-confirmation', password + 'typo');
+        await click('#setup-submit');
+        expect(!attempts && text().includes('不一致'), 'Password confirmation skipped');
+        input('#setup-confirmation', password);
+        await click('#setup-submit');
+        expect(attempts === 1 && text().includes('设置码不正确'), 'Wrong setup code feedback');
+        input('#setup-code', 'local-code');
+        await click('#setup-submit');
+        expect(!$('#setup-form') && !$('.login-panel input').value && !$('nav'), 'Setup should require a fresh sign-in');
+        input('.login-panel input', password);
+        await click('.login-submit');
+        expect(text().includes('部分异常'), 'Missing materials status');
+        await click('[lang="en"]');
+        expect(text().includes('Degraded'), 'Materials status not translated');
+        $('nav [role=tab]').dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+        await settle();
+        expect(document.activeElement === $('nav [role=tab]:last-child'), 'End must focus the gateway tab');
+        const save = '.gateway button.primary';
+        const restore = '.gateway .form-actions button:nth-child(2)';
+        expect($(save).disabled && text().includes('2 GiB'), 'Default capacity');
+        input('#maxModelRequestMiB', '1025');
+        await settle();
+        expect($(save).disabled && !$('#maxModelRequestMiB').validity.valid, 'Invalid value accepted');
+        input('#maxModelRequestMiB', '1024');
+        input('#maxConcurrentModelRequests', '64');
+        await settle();
+        expect(text().includes('64 GiB'), 'Extreme capacity');
+        await click(save);
+        expect($(save).disabled && $('#maxModelRequestMiB').value === '1024' && text().includes('Reload'), 'Conflict lost draft');
+        await click('.gateway .form-actions button:first-child');
+        expect($('#maxModelRequestMiB').value === '256', 'Reload retained stale draft');
+        const proxy = $('#enableCorsProxy');
+        proxy.selectedIndex = 1;
+        proxy.dispatchEvent(new Event('change', { bubbles: true }));
+        await settle();
+        await click(save);
+        expect(writes[1]?.settings.enableCorsProxy === true && text().includes('Restart required'), 'Proxy toggle or restart');
+        expect(text().includes('Effective Off') && text().includes('Saved On'), 'Effective and saved values confused');
+        await click(restore);
+        expect(writes.length === 2 && !$(save).disabled && proxy.selectedIndex === 0, 'Defaults saved without confirmation');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'Gateway overflows viewport');
+        result.textContent = 'passed';
+      } catch (error) {
+        result.textContent = String(error);
+      }
+    </script>
+  </body>
+</html>

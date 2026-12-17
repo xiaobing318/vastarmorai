@@ -77,7 +77,7 @@ def validate_data(directory: Path, *, full: bool = False) -> None:
         try:
             Credential.parse(read_json(credential))
         except (KeyError, TypeError, ValueError):
-            raise ValueError(f"管理员凭据损坏或版本不兼容：{credential}") from None
+            raise ValueError(f"管理员凭据损坏或版本不兼容，请恢复备份：{credential}") from None
     for name in DATABASES:
         path = directory / name
         for suffix in ("", "-wal", "-shm", "-journal"):

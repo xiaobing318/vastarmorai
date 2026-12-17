@@ -46,7 +46,7 @@ def write_material(
     collected_at: str = "2026-08-15",
     verified_at: str = "2026-08-15",
     transcription_status: str = "not_required",
-    source_status: str | None = None,
+    source_status: str | None = "body_verified",
     image_transcription_status: str | None = None,
 ) -> Path:
     target = root / relative_path

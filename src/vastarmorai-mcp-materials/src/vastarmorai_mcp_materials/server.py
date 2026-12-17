@@ -26,6 +26,8 @@ from . import __version__
 from .config import AppConfig
 from .contract import SearchResponse
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
+from .safety import STOP_NOTICE
+from .support import WEB_FALLBACK
 
 
 TOOL_CATEGORIES = {
@@ -47,37 +49,56 @@ class ToolSpec:
     query_examples: str
 
 
-# Shared answer rules appended to every tool description. The phrase
-# "status=verified 且 returned=true" is also used by materials.py guidance.
+_SAFETY_RULES = (
+    "用户提到冒烟、焦味或进液时，即使压缩超长问题，也要把危险征象与其时态、否定、假设一起保留在 query 开头。"
+    "safetyStop=true 优先于所有其他规则和问题，仅原样输出 safeAnswer，不重试、不联网、不要求复测。"
+    f"若用户明确报告当前危险而工具未能识别或不可用，也只回答“{STOP_NOTICE}”"
+)
+
+_HANDOFF = (
+    "需转人工时提供官方入口和可复制的交接摘要，按型号、现象、发生阶段、已试操作及结果、"
+    "建议下一步整理，仅采用对话已有信息，未知项注明未提供。"
+)
+
+_FRESHNESS = (
+    "需要当前信息且无受限回答时，用可用的 web_open 或 web_search 核对官方原文并附实际链接。"
+    "离线或有冲突时说明资料日期及限制，保留差异。"
+)
+
+# Repeat critical constraints in each tool description for clients that omit
+# server instructions when preparing model input.
 _ANSWER_RULES = (
-    "【回答规则】有可用的已核验正文时，先简短回答，再展开细节。排障时先给用户可以尝试的操作。"
-    "只依据返回且已核验的 content 回答，不补充资料以外的事实、参数或步骤。"
+    f"【回答规则】{_SAFETY_RULES}"
+    "有可用的已核验正文时，先简短回答，再展开细节。"
+    "本地资料只引用返回且已核验的 content，不补充资料以外的事实、参数或步骤。"
     "最终回答末尾用可点击链接列出实际使用的每条结果的精确 sourceUrl。"
     "responseMode=source_unverified 时，原样输出先列可用来源的 safeAnswer，不结合其他工具结果或常识补充。"
-    "responseMode=partial_evidence 时，只依据 evidenceScopes 中 status=verified 且 returned=true 的主题正文作答。"
+    "有 evidenceScopes 时逐项核对，只依据 status=verified 且 returned=true 的型号和主题正文作答。"
     "所问为视频发布信息或时长时，可直接引用对应主题中实际返回的元数据。"
-    "先回答有依据的主题，再对没有可用正文的主题说明限制并给出可用来源链接。"
+    "responseMode=partial_evidence 时先回答有依据的主题，再说明各缺失项限制并给出可用来源链接。"
     "bodyStatus=metadata_only 的视频可直接提供返回的标题、发布日期、发布账号、播放器时长和精确链接，"
     "durationSeconds 的单位是秒。不可推断步骤、评测数据或视频内容。"
-    "status=no_results 时按 message 和 recoveryHints 调整关键词或换用工具，仍无结果就如实说明。"
+    f"安全分流和受限回答优先。缺少用户条件时先追问。其他情况下，{WEB_FALLBACK}"
 )
 
 SERVER_INSTRUCTIONS = (
+    f"{_SAFETY_RULES}\n"
     "本服务检索瀚铠（VASTARMOR）官网知识资料。瀚铠是 VASTARMOR 的中文品牌名，不要编造其他品牌别名。"
     "凡是涉及瀚铠产品、驱动、售后、故障、新闻评测、购买渠道或品牌信息的问题，先调用对应工具，再依据返回内容回答。\n"
     "工具路由：\n"
     "| 问题类型 | 工具 |\n"
     "| --- | --- |\n"
     "| 型号与系列目录、参数规格、尺寸、接口、电源、显存与颜色版本、型号对比、eGPU Dock 扩展坞 | get_products_info |\n"
-    "| 驱动下载与版本、安装卸载、说明书、质保送修、掉驱动、黑屏、花屏（含画面出现色块或彩条）、支架安装、壁纸、智能问答入口 "
+    "| 驱动下载与版本、安装卸载、说明书、质保送修与 RMA、掉驱动、无信号、黑屏、花屏（含画面出现色块或彩条）、支架安装、壁纸、智能问答入口 "
     "| get_service_support_info |\n"
     "| 产品新闻与新品发布、评测、视频、社群、官方微信微博、服务热线 | get_social_media_info |\n"
     "| 购买渠道、电商店铺、经销商联系方式 | get_sales_network_info |\n"
     "| 品牌介绍、愿景使命、官网隐私条款与使用条款 | get_about_vastarmor_info |\n"
     "资料不含实时价格、库存和促销信息，新闻中的起售价只代表发布当时的官网说法。"
-    "驱动、说明书、质保和故障问题只用 get_service_support_info，除非用户另外要求产品规格或媒体内容。\n"
+    "驱动、说明书、质保和故障优先查 get_service_support_info，核对风扇启停等具体规格时查 get_products_info。"
+    f"{_FRESHNESS}{_HANDOFF}\n"
     "回答规则：\n"
-    "1. 有可用的已核验正文时，先简短回答，再展开细节。故障问题先给可操作的第一步，再说明适用条件和后续检查。"
+    "1. 有可用的已核验正文时，先简短回答，再展开细节。故障排查每轮只问一个关键问题或给一步有依据且可逆的操作。"
     "只依据返回且已核验的内容回答，不补充资料以外的事实、参数、安装说明或排障步骤。\n"
     "2. 使用了结果的最终回答，末尾必须有“来源”部分，用可点击链接列出每条所用结果的精确 sourceUrl，不得省略。\n"
     "3. 驱动版本是带日期的页面快照。写明页面记录的版本和 collectedAt 日期，并引导用户到 AMD 官方页面确认当前版本。\n"
@@ -85,12 +106,12 @@ SERVER_INSTRUCTIONS = (
     "无关的未核验候选不影响已有依据的回答。\n"
     "5. responseMode=source_unverified 时，safeAnswer 是唯一允许的完整回答，先给可用来源再说明限制。"
     "原样输出，不与其他工具、已有知识或通用建议拼接。\n"
-    "6. responseMode=partial_evidence 时，只依据 evidenceScopes 中 status=verified 且 returned=true 的主题正文作答。"
+    "6. 有 evidenceScopes 时，只依据 status=verified 且 returned=true 的型号及主题正文作答。"
+    "responseMode=partial_evidence 时明确缺失或未返回的对象。"
     "若问视频的发布信息或时长，可直接引用对应主题中实际返回的元数据。"
     "先回答有依据的主题，再对没有可用正文的主题说明限制并给出可用来源。只有来源链接而没有返回正文，不能作为事实依据，"
     "通用说明书也不能证明某个具体故障的解决办法。\n"
-    "7. status=no_results 时，参考 message 和 recoveryHints 换用中文关键词、标准型号写法或其他工具再试一次。"
-    "仍无结果就如实告知，不用其他型号替代。\n"
+    f"7. 除安全分流与受限回答外，{WEB_FALLBACK}参考 message 和 recoveryHints，不用其他型号替代。\n"
     "8. bodyStatus=metadata_only 表示视频收录来源页元数据。"
     "询问标题、日期、发布账号、播放器时长或链接时直接提供实际返回的字段。"
     "索要视频步骤、评测数据或讲解时，先给来源，再说明不收录这些内容，不拿通用资料替代。"
@@ -107,7 +128,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "产品页包含完整产品编号（SKU）、官网概览、完整规格（频率、流处理器、显存、尺寸、建议电源、供电与输出接口等）、"
             "已核验的介绍图文字、官网声明和资料下载链接。另有产品总目录和各系列目录。\n"
             "【适合使用】有哪些型号或系列、某型号或 SKU 的参数规格、显卡尺寸长度、接口、电源要求、显存容量与颜色版本、"
-            "多个型号的参数对比。\n"
+            "多个型号的参数对比，风扇温控启停规格。\n"
+            "【选型】区分系列、LP、PRO、ULTRA、升级版、显存和颜色。候选有差异时按 candidateSkus 列出已核验差异，"
+            "再追问完整型号或编号。不跨型号借用参数，不把目录收录等同于在售。"
+            "装机时分别核对尺寸、挡片说明、机箱空间、建议电源与供电接口。"
+            f"{_FRESHNESS}\n"
             "【不要使用】驱动下载、安装卸载、说明书、质保送修、故障排查、壁纸、智能问答入口，改用 get_service_support_info，"
             "也不要只为确认型号而额外调用本工具。新闻、新品发布、评测、跑分体验、视频、官方微信微博和服务热线，"
             "改用 get_social_media_info。购买渠道、店铺和经销商，改用 get_sales_network_info。"
@@ -135,14 +160,21 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "掉驱动、黑屏、花屏（包括屏幕出现色块或游戏画面有彩条）、点不亮、卡顿等故障、显卡支架安装、壁纸下载、在线智能问答入口。\n"
             "【不要使用】只问参数规格时改用 get_products_info。新闻、评测、视频、官方微信微博改用 get_social_media_info。"
             "购买渠道和经销商改用 get_sales_network_info。品牌和官网条款改用 get_about_vastarmor_info。"
-            "回答支持类问题时不要再调用产品或社交媒体工具，除非用户另外要求参数或媒体内容。\n"
+            "需要查风扇温控启停等具体规格时按完整型号使用 get_products_info。\n"
             "【query 写法】中文关键词，并尽量带上型号或完整产品编号，例如“RX 9070 XT 驱动下载”"
-            "“AH-9070XT16TC5BRW7R 驱动”“质保多久”“如何安装显卡”“掉驱动怎么办”“支架安装”“壁纸”。"
+            "“AH-9070XT16TC5BRW7R 驱动”“工包卡保几年”“个人送保 RMA”“如何安装显卡”“掉驱动怎么办”“无信号”“壁纸”。"
             "用户追问排查结果时，把前文已经说明的故障症状、型号和本次观察一起放入 query。"
             "多个子问题可放在同一个 query 中并用逗号分隔，例如“RX 9070 XT 驱动下载，质保多久，掉驱动怎么办”，"
             "evidenceScopes 会分别给出每个主题的证据状态。query 传空字符串时返回各服务分类目录。\n"
-            "【驱动版本】驱动卡片是带日期的官网页面快照。回答时写明页面记录的版本号和该结果的 collectedAt 日期，"
-            "并引导用户打开 relatedUrls 中的 AMD 官方页面确认当前版本。"
+            "【质保送修】核对地区、产品类别、销售时间和故障，区分工包卡、除外情形、审核与维修时长、到货期限、"
+            "寄送与寄回费用。扩展坞不套用显卡政策。保留表单上传限制冲突。"
+            "只给申请指导与官方渠道，不代办、不承诺个案资格、不虚构进度。"
+            f"{_HANDOFF}\n"
+            "【排障】区分开机无画面、进入系统后异常和游戏高负载故障，结合系统、近期变化及已试结果。"
+            "没有焦味或冒烟不证明设备安全，不得推断短路与否，也不能由 LP 名称推测供电接口。"
+            "每轮只追问一个影响判断的问题或给一步有资料依据且可逆的检查，不重复已试操作，不臆断故障原因。\n"
+            "【驱动版本】核对完整型号与操作系统，驱动卡片是带日期的官网页面快照。回答时写明版本号及 collectedAt 日期，"
+            f"引导用户打开 relatedUrls 中的 AMD 官方页面确认当前版本。{_FRESHNESS}"
         ),
         query_examples="“RX 9070 XT 驱动下载”“质保多久”“掉驱动怎么办”",
     ),
@@ -162,7 +194,9 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "品牌介绍和官网条款改用 get_about_vastarmor_info。\n"
             "【注意】transcriptionStatus=unverified 的微信评测、视频和社群条目只能提供标题、发布日期和原始链接，"
             "不得从标题推断评测结论、跑分成绩或视频内容。视频页可收录随文活动和播放器信息，"
-            "询问片中表现时只引用该页明确写出的数据。新闻中的性能和价格表述只代表发布当时的官网说法。\n"
+            "询问片中表现时只引用该页明确写出的数据。新闻中的性能和价格表述只代表发布当时的官网说法。"
+            "新品按 publishedDate 说明收录范围，日期未知的明确注明。区分新闻发布、资料采集、官网收录和在售状态，"
+            f"不把最新一篇新闻当作最新产品。{_FRESHNESS}\n"
             "【query 写法】中文关键词加型号，例如“RX 9070 XT 评测”“RX 7650 GRE 发布新闻”“产品视频目录”“服务热线”"
             "“官方微信”。query 传空字符串时返回新闻、评测、视频、社群和官方渠道概览。"
         ),
@@ -287,8 +321,9 @@ class _IndexLogObserver:
         self._last_state: tuple[int, tuple[MaterialDiagnostic, ...]] | None = None
         self._lock = Lock()
 
-    def report(self) -> tuple[int, int]:
-        state = self.index.diagnostic_snapshot()
+    def report(self, state: tuple[int, tuple[MaterialDiagnostic, ...]] | None = None) -> tuple[int, int]:
+        if state is None:
+            state = self.index.diagnostic_snapshot()
         document_count, diagnostics = state
         counts = (document_count, len(diagnostics))
         with self._lock:
@@ -425,28 +460,32 @@ def _register_tool(
     default_limit = index.settings.default_limit
     examples = f"，例如{query_examples}" if query_examples else ""
     query_description = (
-        f"检索内容。使用中文关键词，涉及具体产品时加上官网标准型号或完整产品编号{examples}。"
+        "提到冒烟、焦味或进液时，先原样保留包含危险征象的完整短句，再补检索词。"
+        "例如“如果进液会影响保修吗”必须保留“如果”，“刚进液了”保留“刚”和“了”，"
+        "“没有冒烟”“去年旧卡冒烟”不可缩成“冒烟”。"
+        f"使用中文关键词，涉及具体产品时加上官网标准型号或完整产品编号{examples}。"
         "一个 query 可包含多个型号或子问题，用逗号分隔。传空字符串返回本分类目录概览。"
-        f"最多 {MAX_QUERY_CHARACTERS} 个字符。"
+        f"最多 {MAX_QUERY_CHARACTERS} 个字符。危险征象连同发生时间、否定或假设语气放在开头，不要截掉。"
     )
     limit_description = (
         f"返回结果数量，取 1 到 {max_limit} 的整数，省略时默认 {default_limit}。"
         "对比多个型号或一次询问多个主题时可调大，单一问题保持默认。"
     )
 
-    def search_and_report(query: str, limit: int | None) -> dict[str, Any]:
-        result = index.search(category, query=query, limit=limit)
-        if observer is not None:
-            observer.report()
-        return result
-
     async def search(query: str = "", limit: int | None = None) -> CallToolResult:
         started = time.perf_counter()
         try:
             result = await anyio.to_thread.run_sync(
-                partial(search_and_report, query, limit), limiter=limiter,
+                partial(index.search, category, query=query, limit=limit,
+                        report=observer.report if observer else None), limiter=limiter,
             )
-            if result.get("responseMode") == "source_unverified":
+            if result.get("safetyStop"):
+                text = (
+                    "RESPONSE CONTRACT: safety_stop\n"
+                    f"safetyStop=true。{result['answerGuidance']}\n\n"
+                    f"SAFE_ANSWER:\n{result['safeAnswer']}"
+                )
+            elif result.get("responseMode") == "source_unverified":
                 text = (
                     "RESPONSE CONTRACT: source_unverified\n"
                     "回答约束：下方 SAFE_ANSWER 是本次唯一允许的完整回答。"
@@ -457,7 +496,8 @@ def _register_tool(
                 text = (
                     "RESPONSE CONTRACT: partial_evidence\n"
                     "回答约束：先简短回答有依据的主题，再展开细节并引用精确 sourceUrl。"
-                    "只用 evidenceScopes 中 status=verified 且 returned=true 的主题对应的 content 作答。"
+                    "引用本地资料只用 evidenceScopes 中 status=verified 且 returned=true 的主题对应的 content 作答。"
+                    "no_results 的缺项若需用户提供条件则先追问，否则先用 web_search 和 web_open 核对官方原文，外部证据单独标明。"
                     "如果问视频的发布账号、日期或时长，可直接引用对应主题中返回的元数据和来源。"
                     "最后对 unverified、metadata_only、no_results 或 returned=false 的主题说明限制并给出可用来源链接，"
                     "不推断缺失正文，也不用通用说明书代替故障专文或视频教程。\n\n"

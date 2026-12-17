@@ -12,8 +12,7 @@
       "--models-max",
       "3",
       "--sleep-idle-seconds",
-      "-1",
-      "--ui-mcp-proxy"
+      "-1"
     ]
   },
   "mcpServers": [
@@ -54,6 +53,10 @@
     "host": "127.0.0.1",
     "port": 31810,
     "healthPath": "/vastarmorai/health",
+    "maxModelRequestMiB": 256,
+    "maxConcurrentModelRequests": 8,
+    "modelRequestBodyTimeoutSeconds": 120,
+    "enableCorsProxy": false,
     "maxRequestBodyBytes": 4194304,
     "maxConcurrentMcpRequests": 16,
     "maxConcurrentMcpStreams": 16,

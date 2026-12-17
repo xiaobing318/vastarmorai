@@ -261,12 +261,13 @@ def test_index_detects_atomic_replacement_preserving_size_and_mtime() -> None:
         root = Path(temporary)
         target = root / "Products/example.md"
         target.parent.mkdir()
-        target.write_text("# Old\n\nshared old\n", encoding="utf-8")
+        verified = '+++\nsource_status = "body_verified"\ntranscription_status = "not_required"\n+++\n'
+        target.write_text(verified + "# Old\n\nshared old\n", encoding="utf-8")
         index = MaterialIndex(make_config(root).materials)
         assert index.search("Products")["results"][0]["title"] == "Old"
         original_stat = target.stat()
         replacement = target.with_suffix(".tmp")
-        replacement.write_text("# New\n\nshared new\n", encoding="utf-8")
+        replacement.write_text(verified + "# New\n\nshared new\n", encoding="utf-8")
         os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
         os.replace(replacement, target)
         assert target.stat().st_mtime_ns == original_stat.st_mtime_ns
@@ -516,13 +517,8 @@ def test_unverified_source_status_requires_safe_answer(
     tmp_path: Path, source_status: str, category: str, relative_path: str, title: str, query: str,
 ) -> None:
     source_url = "https://example.com/changed"
-    target = write_material(tmp_path, relative_path, title=title, source_url=source_url,
-                            body="旧正文记录。", transcription_status="not_required")
-    raw = target.read_text(encoding="utf-8")
-    target.write_text(
-        raw.replace('language = "zh-CN"', f'language = "zh-CN"\nsource_status = "{source_status}"'),
-        encoding="utf-8",
-    )
+    write_material(tmp_path, relative_path, title=title, source_url=source_url,
+                   body="旧正文记录。", transcription_status="not_required", source_status=source_status)
 
     response = MaterialIndex(make_config(tmp_path).materials).search(category, query)
 
@@ -535,13 +531,8 @@ def test_unverified_source_status_requires_safe_answer(
 
 
 def test_metadata_unchanged_source_remains_usable(tmp_path: Path) -> None:
-    target = write_material(tmp_path, "ServiceSupport/SmartQA/index.md", title="智能问答",
-                            source_url="https://example.com/qa", body="智能问答入口。")
-    raw = target.read_text(encoding="utf-8")
-    target.write_text(
-        raw.replace('language = "zh-CN"', 'language = "zh-CN"\nsource_status = "metadata_unchanged"'),
-        encoding="utf-8",
-    )
+    write_material(tmp_path, "ServiceSupport/SmartQA/index.md", title="智能问答",
+                   source_url="https://example.com/qa", body="智能问答入口。", source_status="metadata_unchanged")
 
     response = MaterialIndex(make_config(tmp_path).materials).search("ServiceSupport", "智能问答")
 
@@ -602,3 +593,353 @@ def test_no_results_recovery_hints_route_to_other_tools(
     assert any(tool in hint for hint in hints), hints
     assert not any(materials._CATEGORY_TOOLS[category] in hint for hint in hints), hints
     assert any("空 query" in hint for hint in hints)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("source_status", None), ("source_status", "unknown"),
+    ("transcription_status", None), ("transcription_status", "maybe"),
+])
+def test_untrusted_metadata_cannot_supply_answer_content(tmp_path: Path, key: str, value: str | None) -> None:
+    source = "https://example.com/old"
+    path = write_material(tmp_path, "Products/old.md", title="RX 9010 XT", source_url=source, body="失效的旧参数")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = [line for line in lines if not line.startswith(key + " =")]
+    if value is not None:
+        lines.insert(1, f'{key} = "{value}"')
+    lines.insert(1, 'coverage_notes = ["失效的旧参数"]')
+    path.write_text("\n".join(lines), encoding="utf-8")
+    write_material(tmp_path, "Products/good.md", title="RX 9020 XT", source_url="https://example.com/good",
+                   body="仍有效的参数")
+    index = MaterialIndex(make_config(tmp_path).materials)
+
+    single = index.search("Products", "RX9010XT")
+    assert single["responseMode"] == "source_unverified" and source in single["safeAnswer"]
+    mixed = index.search("Products", "RX9010XT 和 RX9020XT")
+    assert mixed["responseMode"] == "partial_evidence"
+    assert [scope["status"] for scope in mixed["evidenceScopes"]] == ["unverified", "verified"]
+    assert mixed["results"][0]["content"].endswith("仍有效的参数")
+    for response in (single, mixed):
+        assert "失效的旧参数" not in str(response)
+        result = next(item for item in response["results"] if item["sourceUrl"] == source)
+        assert result["content"] == result["excerpt"] == ""
+
+
+@pytest.mark.parametrize("malformed", [
+    'page_type = ["article"]', "source_status = 7", "coverage_notes = [{}]", "related_urls = false",
+    'transcription_status = ["verified"]', 'title = {x = "title"}',
+])
+def test_bad_metadata_type_only_quarantines_its_document(tmp_path: Path, malformed: str) -> None:
+    write_material(tmp_path, "Products/good.md", title="Good", source_url="https://example.com/good", body="有效")
+    (tmp_path / "Products/broken.md").write_text(f"+++\n{malformed}\n+++\n无效", encoding="utf-8")
+    response = MaterialIndex(make_config(tmp_path).materials).search("Products")
+    assert response["status"] == "partial"
+    assert "Products/broken.md" in response["warnings"][0] and "invalid_material" in response["warnings"][0]
+    assert [result["title"] for result in response["results"]] == ["Good"]
+
+
+@pytest.mark.parametrize("replacements", [1, 2])
+def test_read_replacement_retries_once_then_recovers(
+    tmp_path: Path, replacements: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_material(tmp_path, "Products/source.md", title="Card", source_url="https://example.com/card", body="初始")
+    index = MaterialIndex(make_config(tmp_path).materials)
+    parse = index._parse_document
+    attempts = 0
+
+    def replace_after_read(path: Path) -> materials.MaterialDocument:
+        nonlocal attempts
+        attempts += 1
+        document = parse(path)
+        if attempts <= replacements:
+            fresh = write_material(tmp_path, "Products/replacement.md", title="Card", source_url="https://example.com/card",
+                                   body=f"更新版本 {attempts}")
+            fresh.replace(path)
+        return document
+
+    monkeypatch.setattr(index, "_parse_document", replace_after_read)
+    response = index.search("Products")
+    assert attempts == 2
+    if replacements == 2:
+        assert response["status"] == "partial" and response["results"] == []
+        assert "material_io_error" in response["warnings"][0]
+        response = index.search("Products")
+        assert attempts == 3
+    assert response["status"] == "ok"
+    assert response["results"][0]["content"].endswith(f"更新版本 {replacements}")
+
+
+def test_shared_passage_only_covers_shown_support_topic(tmp_path: Path) -> None:
+    write_material(tmp_path, "ServiceSupport/guide.md", title="故障指南", source_url="https://example.com/guide",
+                   page_type="user_manual", body="安装说明\n" + "拆开包装。\n" * 100 + "卸载步骤\n")
+    index = MaterialIndex(make_config(tmp_path, per_result_limit=80).materials)
+    response = index.search("ServiceSupport", "安装和卸载")
+    shown = response["results"][0]["content"]
+    assert response["responseMode"] == "partial_evidence"
+    assert [item["returned"] for item in response["evidenceScopes"]] == ["安装" in shown, "卸载" in shown]
+    assert sum(item["returned"] for item in response["evidenceScopes"]) == 1
+
+
+def test_news_uses_only_release_dates_and_matching_products(tmp_path: Path) -> None:
+    for title, published in (("RX 7010", ""), ("RX 7020", "2024-02-29"), ("RX 7030", "2026-02-30")):
+        write_material(tmp_path, f"SocialMedia/{title}.md", title=title, source_url="https://example.com/article",
+                       page_type="news_article", body=f"发布日期：{published}\n示例新闻")
+    write_material(tmp_path, "SocialMedia/review.md", title="RX 7020 评测", source_url="https://example.com/review",
+                   page_type="product_review_entry", body="发布日期：2026-12-12\n评测")
+    index = MaterialIndex(make_config(tmp_path).materials)
+    results = index.search("SocialMedia", "最近有哪些新品")["results"]
+    assert [item.get("publishedDate") for item in results] == ["2024-02-29", None, None]
+    assert {item["pageType"] for item in results} == {"news_article"}
+    assert [item["title"] for item in index.search("SocialMedia", "RX7020什么时候发布")["results"]] == ["RX 7020"]
+    assert index.search("SocialMedia", "RX7040什么时候发布")["status"] == "no_results"
+
+
+@pytest.mark.parametrize("category", ["Products", "ServiceSupport"])
+def test_attached_board_variant_and_capacity_are_strict_constraints(category: str) -> None:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    index = MaterialIndex(make_config(root).materials)
+    suffix = " 驱动" if category == "ServiceSupport" else " 参数"
+    for model in ("RX 9060XTLP", "RX9060XTLP16GB", "9060XTLP"):
+        item, = index.search(category, model + suffix)["results"]
+        assert "AH-9060XTLP16TSSB3N" in item["content"]
+    for model in ("RX9060XTLP8GB", "RX9070XTLP", "RX9070XT 合金PRO", "RX9070XT 星空 升级版"):
+        assert index.search(category, model + suffix)["status"] == "no_results"
+    prepared = materials._prepare_query("AH-9060XTLP16GB")
+    assert prepared.skus == {"ah-9060xtlp16gb"} and not prepared.gpus and not prepared.capacities
+
+
+@pytest.mark.parametrize("category", ["Products", "ServiceSupport"])
+def test_two_variant_comparisons_with_one_named_gpu(category: str) -> None:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    index = MaterialIndex(make_config(root).materials)
+    suffix = " 驱动" if category == "ServiceSupport" else " 参数"
+    comparison = index.search(category, "RX9070XT Alloy 与 Starry Sky" + suffix)
+    first, second = comparison["evidenceScopes"]
+    assert first["returned"] and "合金" in first["title"] and "超合金" not in first["title"]
+    assert second["returned"] and "星空" in second["title"]
+    limited = index.search(category, "RX9060 XT LP 8GB和16GB" + suffix)
+    assert limited["responseMode"] == "partial_evidence"
+    omitted, returned = limited["evidenceScopes"]
+    assert omitted["status"] == "no_results" and not omitted["returned"]
+    assert returned["status"] == "verified" and returned["returned"]
+
+
+def test_support_conversation_selects_one_next_action() -> None:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    index = MaterialIndex(make_config(root).materials)
+    assert "get_products_info" in index.search("ServiceSupport", "RX 9070 XT 风扇一直不转")["nextStep"]
+    change = index.search("ServiceSupport", "RX 9070 XT 驱动更新后有问题")
+    assert change["status"] == "no_results" and "异常" in change["clarification"]
+    warranty = index.search("ServiceSupport", "RX 9070 XT 如何申请维修")
+    assert warranty["results"][0]["pageType"] == "warranty_policy" and "官方表单" in warranty["nextStep"]
+    assert index.search("ServiceSupport", "RX 9060 XT 工包驱动")["results"][0]["pageType"] == "driver_entry"
+    after_update = index.search("ServiceSupport", "RX 7800 XT 升级驱动后花屏")
+    assert "clarification" not in after_update and "不再追问发生阶段" in after_update["nextStep"]
+    assert after_update["answerGuidance"].startswith("【排障本轮限制】")
+    assert "不得列出其他步骤" in after_update["answerGuidance"]
+
+
+@pytest.fixture(scope="module")
+def comparison_index() -> MaterialIndex:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    return MaterialIndex(make_config(root).materials)
+
+
+@pytest.mark.parametrize("budget", [256, 6000])
+def test_product_colour_in_returned_heading_is_evidence(budget: int) -> None:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    index = MaterialIndex(make_config(root, per_result_limit=budget).materials)
+    reply = index.search("Products", "AH-9060XT16DCBRW3N 的颜色")
+    assert "白色" in reply["results"][0]["content"].splitlines()[0]
+    assert "responseMode" not in reply and "web_search" not in reply["answerGuidance"]
+
+
+@pytest.mark.parametrize("field", ["光追单元数量", "板卡功耗", "TDP", "TBP", "供电相数", "显存延迟", "显存接口"])
+def test_full_product_page_does_not_prove_unlisted_values(comparison_index: MaterialIndex, field: str) -> None:
+    reply = comparison_index.search("Products", f"RX 9060 XT LP 和 RX 9070 XT 星空 {field}对比")
+    assert not reply["truncated"] and reply["responseMode"] == "partial_evidence"
+    assert [scope["returned"] for scope in reply["evidenceScopes"]] == [False, False]
+    assert "web_search" in reply["answerGuidance"]
+
+
+def test_explicit_fan_diameter_in_verified_caption(comparison_index: MaterialIndex) -> None:
+    reply = comparison_index.search("Products", "RX 9070 XT 星空 风扇直径")
+    assert "100mm" in reply["results"][0]["content"]
+    assert "responseMode" not in reply and "web_search" not in reply["answerGuidance"]
+
+
+@pytest.mark.parametrize("separator", ["-", "，", "："])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("repeat_model", [True, False])
+def test_one_board_with_different_driver_systems(
+    comparison_index: MaterialIndex, separator: str, reverse: bool, repeat_model: bool,
+) -> None:
+    queries = ["Win7 64 驱动", f"Win10{separator}32位 驱动"]
+    step = -1 if reverse else 1
+    connector = "，RX 550 探索 " if repeat_model else "和"
+    reply = comparison_index.search("ServiceSupport", "RX 550 探索 " + connector.join(queries[::step]))
+    assert [scope["returned"] for scope in reply["evidenceScopes"]] == [True, False][::step]
+    assert all("rx550探索" in scope["query"].replace(" ", "") for scope in reply["evidenceScopes"])
+    assert "web_search" in reply["answerGuidance"]
+
+
+@pytest.mark.parametrize("category,suffix", [("Products", "参数对比"), ("ServiceSupport", "驱动对比")])
+@pytest.mark.parametrize("separator", ["、", "，", ",", "/", " 和 ", " vs "])
+def test_variant_lists_report_missing_objects_individually(
+    comparison_index: MaterialIndex, category: str, suffix: str, separator: str,
+) -> None:
+    for query, statuses in (
+        (f"RX 9060 XT LP 8G{separator}16G", ["no_results", "verified"]),
+        (f"RX 9060 XT 8GB{separator}16GB{separator}32GB", ["verified", "verified", "no_results"]),
+        (f"RX 9070 XT PRO{separator}ULTRA", ["verified", "verified"]),
+    ):
+        response = comparison_index.search(category, query + " " + suffix)
+        scopes = response["evidenceScopes"]
+        assert [scope["status"] for scope in scopes] == statuses, query
+        assert [scope["returned"] for scope in scopes] == [status == "verified" for status in statuses]
+        if "no_results" in statuses:
+            assert response["responseMode"] == "partial_evidence"
+        else:
+            assert "PRO" in scopes[0]["title"] and "ULTRA" in scopes[1]["title"]
+
+
+@pytest.mark.parametrize("query", ["9070和9070XT的区别", "9070XT和9070对比", "9070 16G和9070XT 16G比较"])
+def test_bare_gpu_in_comparison_is_a_separate_target(comparison_index: MaterialIndex, query: str) -> None:
+    scopes = comparison_index.search("Products", query)["evidenceScopes"]
+    assert len(scopes) == 2 and all(scope["returned"] for scope in scopes)
+    assert {("XT" in scope["title"]) for scope in scopes} == {True, False}
+
+
+@pytest.mark.parametrize("symptom", ["没有画面", "不显示", "没显示", "没有输出"])
+def test_display_symptom_with_model_uses_a_guide(comparison_index: MaterialIndex, symptom: str) -> None:
+    answer = comparison_index.search("ServiceSupport", f"RX 9060 XT LP 开机{symptom}")
+    assert "点不亮" in answer["results"][0]["title"]
+
+
+def test_followup_covers_grouped_support_intents(comparison_index: MaterialIndex) -> None:
+    answer = comparison_index.search("ServiceSupport", "RX 9060 XT LP 质保和最新驱动")
+    assert "操作系统" in answer["clarification"]
+    assert "AMD" in answer["answerGuidance"] and "除外条件" in answer["answerGuidance"]
+
+
+def test_driver_selection_requires_a_model_and_separates_os_editions(comparison_index: MaterialIndex) -> None:
+    for query in ("Windows 11 驱动下载", "RX 9070 XT 非PRO 驱动", "驱动怎么下载"):
+        response = comparison_index.search("ServiceSupport", query)
+        assert not response["results"] and "型号" in response["clarification"]
+        assert "请先追问系统" not in response["answerGuidance"]
+    for system in ("Windows 11 Pro", "Win11 Pro", "Win10Pro "):
+        lp = comparison_index.search("ServiceSupport", f"RX 9060 XT LP {system}驱动")
+        assert "LP" in lp["results"][0]["title"]
+        all_boards = comparison_index.search("ServiceSupport", f"RX 9070 XT {system}驱动")
+        assert len(all_boards["candidateSkus"]) == 8
+        pro = comparison_index.search("ServiceSupport", f"RX 9070 XT PRO {system}驱动")
+        assert all("PRO" in result["title"] for result in pro["results"])
+
+
+def test_missing_driver_model_preserves_other_evidence(incomplete_support_index: MaterialIndex) -> None:
+    for question, expected in (("支架怎么安装", "unverified"), ("质保多久", "verified")):
+        response = incomplete_support_index.search("ServiceSupport", f"驱动怎么下载，{question}")
+        unavailable, other = response["evidenceScopes"]
+        assert not unavailable["returned"] and unavailable["status"] == "no_results"
+        assert other["returned"] and other["status"] == expected
+        assert all(result["pageType"] != "driver_entry" for result in response["results"])
+        assert "型号" in response["clarification"]
+        if expected == "unverified":
+            assert response["clarification"] in response["safeAnswer"]
+
+
+@pytest.mark.parametrize("verified", [None, "unknown", "2026-02-29", "2026-00-15", "20260105"])
+def test_metadata_check_needs_a_real_prior_body_verification(tmp_path: Path, verified: str | None) -> None:
+    path = write_material(tmp_path, "Products/card.md", title="RX 9070 XT", source_url="https://example.com/source",
+                          body="旧参数 9999MHz", verified_at=verified or "unknown", source_status="metadata_unchanged")
+    if verified is None:
+        path.write_text(path.read_text(encoding="utf-8").replace('verified_at = "unknown"\n', ""), encoding="utf-8")
+    response = MaterialIndex(make_config(tmp_path).materials).search("Products", "RX9070XT")
+    assert response["responseMode"] == "source_unverified" and "9999MHz" not in str(response)
+    assert "https://example.com/source" in response["safeAnswer"]
+
+
+def test_news_order_precedes_target_order_when_limited(comparison_index: MaterialIndex) -> None:
+    for limit in (1, 2):
+        response = comparison_index.search("SocialMedia", "RX 7900 XT 和 RX 7650 GRE 最新发布新闻", limit)
+        assert [entry["publishedDate"] for entry in response["results"]] == ["2025-02-14", "2023-02-17"][:limit]
+        older, newer = response["evidenceScopes"]
+        assert older["returned"] is (limit == 2) and newer["returned"]
+
+
+def test_low_budget_preserves_exact_variant_fields_instead_of_family_marketing() -> None:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    index = MaterialIndex(make_config(root, per_result_limit=256, total_limit=1024).materials)
+    response = index.search("Products", "RX 9060 XT 8GB和16GB 显存规格")
+    first, second = response["evidenceScopes"]
+    assert first["returned"] and second["returned"]
+    for capacity, item in zip((8, 16), response["results"][:2], strict=True):
+        assert f"| 显存配置 | {capacity}GB" in item["content"]
+        assert "最高16GB" not in item["content"] and len(item["content"]) <= 256
+    assert sum(len(item["content"]) for item in response["results"]) <= 1024
+
+
+def test_low_budget_does_not_mark_an_unseen_field_as_available(tmp_path: Path) -> None:
+    write_material(tmp_path, "Products/card.md", title="RX 9060 XT 8GB 合金 白色",
+                   page_type="product_detail", source_url="https://example.com/gpu",
+                   body="- 产品编号：AH-EXAMPLE\n| 显存配置 | 8GB |\n" + "简介\n" * 80 + "| 建议电源 | " + "描述" * 200 + " |")
+    index = MaterialIndex(make_config(tmp_path, per_result_limit=256, total_limit=1024).materials)
+    response = index.search("Products", "RX 9060 XT 8GB 合金 白色 电源")
+    assert response["responseMode"] == "partial_evidence"
+    assert "建议电源" not in response["results"][0]["content"]
+    assert not response["evidenceScopes"][0]["returned"]
+
+
+@pytest.mark.parametrize(("category", "suffix"), [("Products", "参数"), ("ServiceSupport", "驱动")])
+@pytest.mark.parametrize("models", [
+    "RX 9070 XT、9070、9999", "9070 XT, 9070, 9999", "RX 9070 XT/9070/9999",
+])
+def test_rx_prefix_carries_across_all_compared_cards(
+    comparison_index: MaterialIndex, category: str, suffix: str, models: str,
+) -> None:
+    comparison = comparison_index.search(category, f"{models} {suffix}对比")
+    xt, base, missing = comparison["evidenceScopes"]
+    assert "9070 XT" in xt["title"] and "9070 " in base["title"] and "XT" not in base["title"]
+    assert "9999" in missing["query"] and missing["status"] == "no_results"
+    assert comparison["responseMode"] == "partial_evidence"
+    single = comparison_index.search(category, f"9070 超合金 {suffix} 供电")
+    assert single["results"] and all("9070 超合金" in result["title"] for result in single["results"])
+
+
+@pytest.mark.parametrize("text", [
+    "RX 9070 XT，5999 元，6900元", "RX 9070 XT，6000 W电源", "RX 9070 XT，8000 MHz内存",
+    "2026 年的 RX 9070 XT，预算 6999 元", "RX 9070 XT 主机内存 32GB", "RX 9070 XT 内存频率 6400",
+    "CPU 7900 搭配 RX 9070 XT", "RX 9070 XT，6000 MT/s 的内存", "RX 9070 XT + 锐龙 7800",
+    "RX9070 XT，5999和6999元", "RX9070 XT，5000预算",
+])
+def test_prices_dates_and_host_numbers_are_not_gpu_models(text: str) -> None:
+    query = materials._prepare_query(text)
+    assert len(query.targets) == 1 and query.gpus == {"rx:9070:xt"}
+    assert not query.capacities
+
+
+@pytest.mark.parametrize("category,suffix", [("Products", "参数"), ("ServiceSupport", "驱动")])
+def test_conversational_and_cross_series_variants_are_separate_targets(
+    comparison_index: MaterialIndex, category: str, suffix: str,
+) -> None:
+    for connector in ("另一张是", "，另外一款是", "，另一个型号为", "另外", " "):
+        response = comparison_index.search(category, f"RX 9060 XT 16GB {connector} 8GB，比较一下{suffix}")
+        larger, smaller = response["evidenceScopes"]
+        assert larger["returned"] and "16gb" in larger["query"]
+        assert smaller["returned"] and "8gb" in smaller["query"]
+    response = comparison_index.search(category, f"RX 9060 XT LP和星空{suffix}对比")
+    lp, stars = response["evidenceScopes"]
+    assert lp["returned"] and "LP" in lp["title"]
+    assert stars["returned"] and "星空" in stars["title"]
+
+
+@pytest.mark.parametrize("category,suffix", [("Products", "电源"), ("ServiceSupport", "Windows11 驱动")])
+@pytest.mark.parametrize("model", [
+    "RX 9070 XT 不是红色的", "RX 9060 XT 不是8GB", "RX 9070 XT 非星空", "RX 9070 XT 不是 PRO 版",
+    "RX 9070 XT 不选超合金", "RX 9060 XT 不是 LP",
+])
+def test_negated_variant_is_not_selected_as_an_affirmative_constraint(
+    comparison_index: MaterialIndex, category: str, suffix: str, model: str,
+) -> None:
+    response = comparison_index.search(category, f"{model}，{suffix}")
+    assert response["status"] == "no_results" and response["results"] == []
+    assert "型号" in response["clarification"]

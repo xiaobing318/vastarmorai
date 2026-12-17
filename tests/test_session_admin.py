@@ -12,7 +12,8 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from vastarmorai_service_manager import admin, state, session_admin, session_archive
+from tests.admin_client import login, reader_app
+from vastarmorai_service_manager import session_admin, session_archive
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.session_archive import archive_routes
 
@@ -24,19 +25,13 @@ PREFIX = API_PATH + "/sessions"
 
 @asynccontextmanager
 async def clients(root: Path):
-    manager_app = admin.create_admin_app(object(), state.default_config_path(), root, 31811, root)
+    manager_app = reader_app(root)
     writer_app = Starlette(routes=archive_routes(root / "sessions.sqlite3", [CHAT]))
     async with (httpx.AsyncClient(transport=httpx.ASGITransport(app=manager_app), base_url=ADMIN,
                                   headers={"Origin": ADMIN}) as manager,
                 httpx.AsyncClient(transport=httpx.ASGITransport(app=writer_app), base_url=CHAT,
                                   headers={"Origin": CHAT, "x-archive-source": "39" * 32}) as writer):
         yield manager, writer
-
-
-async def login(manager):
-    response = await manager.post(API_PATH + "/login", json={"password": "xbyang"})
-    assert response.status_code == 200
-    manager.headers["x-csrf-token"] = response.json()["csrfToken"]
 
 
 async def publish(writer, conv_id, messages, *, originals=(), revision=1, title=None):

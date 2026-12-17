@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -22,6 +23,13 @@ MANAGED_ARGUMENTS = frozenset({
     "--docker-repo", "-dr",
     "--api-prefix", "--path", "--ui", "--webui", "--no-webui", "--no-ui",
 })
+_AGENT_FLAGS = frozenset({"--agent", "--no-agent", "-ag", "-no-ag"})
+_LEGACY_PROXY_FLAGS = frozenset({
+    "--ui-mcp-proxy", "--webui-mcp-proxy", "--no-ui-mcp-proxy", "--no-webui-mcp-proxy",
+})
+GATEWAY_CAPACITY_FIELDS = (
+    "maxModelRequestMiB", "maxConcurrentModelRequests", "modelRequestBodyTimeoutSeconds", "enableCorsProxy",
+)
 
 
 def _schema_path() -> Path:
@@ -52,6 +60,41 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"Configuration must be an object: {path}")
     return raw
+
+
+@cache
+def _capacity_schema() -> dict[str, dict]:
+    """Share the shipped defaults and bounds between the gateway and the editor."""
+    fields = read_json(_schema_path())["properties"]["gateway"]["properties"]
+    return {key: fields[key] for key in GATEWAY_CAPACITY_FIELDS}
+
+
+def gateway_capacity(gateway: dict) -> dict[str, int | bool]:
+    if not isinstance(gateway, dict):
+        raise ValueError("gateway must be an object")
+    result = {}
+    for key, field in _capacity_schema().items():
+        value = gateway.get(key, field["default"])
+        if type(value) is not type(field["default"]) or not Draft202012Validator(field).is_valid(value):
+            raise ValueError(f"Invalid gateway.{key}")
+        result[key] = value
+    return result
+
+
+def gateway_ranges() -> dict[str, dict[str, int]]:
+    return {
+        key: {"minimum": field["minimum"], "maximum": field["maximum"]}
+        for key, field in _capacity_schema().items() if field["type"] == "integer"
+    }
+
+
+def _argument_flag(argument: str) -> str:
+    flag = argument.partition("=")[0]
+    return flag.replace("_", "-") if flag.startswith("--") else flag
+
+
+def has_legacy_proxy_flags(arguments: list[str]) -> bool:
+    return any(_argument_flag(argument) in _LEGACY_PROXY_FLAGS for argument in arguments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +132,12 @@ class LauncherConfig:
         }
 
     def llama_argv(self, port: int, preset_path: Path) -> list[str]:
-        extra = [argument for argument in self.raw["llamaServer"]["arguments"] if argument != "--metrics"]
+        extra = [
+            argument for argument in self.raw["llamaServer"]["arguments"]
+            if argument != "--metrics" and _argument_flag(argument) not in _LEGACY_PROXY_FLAGS
+        ]
+        if self.raw.get("gateway", {}).get("enableCorsProxy") is True:
+            extra.append("--ui-mcp-proxy")
         return [
             str(self.executable),
             "--models-dir", str(self.models_dir),
@@ -174,11 +222,15 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
     positive_timeout(raw["gateway"]["upstreamTimeoutSeconds"], "gateway.upstreamTimeoutSeconds")
     startup_timeout(raw)  # Reject an unrepresentable total before restart stops the current instance.
     raw["gateway"].setdefault("maxConcurrentMcpStreams", 16)
+    raw["gateway"].update(gateway_capacity(raw["gateway"]))
     llama = raw["llamaServer"]
     for argument in llama["arguments"]:
-        flag = argument.split("=", 1)[0]
-        if flag.startswith("--"):
-            flag = flag.replace("_", "-")
+        flag = _argument_flag(argument)
+        if flag in _AGENT_FLAGS:
+            raise ValueError(
+                f"llamaServer.arguments: {flag} conflicts with gateway.enableCorsProxy. "
+                "Use --tools to select server tools separately."
+            )
         if flag in MANAGED_ARGUMENTS or argument == "--":
             raise ValueError(f"llamaServer.arguments contains a managed/incompatible option: {flag}")
         if "\x00" in argument:
@@ -193,21 +245,11 @@ def gateway_configuration(path: str | Path) -> dict[str, Any]:
 
 
 def _gateway_settings(raw: dict[str, Any], origins: tuple[str, ...]) -> dict[str, Any]:
-    proxy_flags = {
-        "--ui-mcp-proxy": True, "--webui-mcp-proxy": True,
-        "--no-ui-mcp-proxy": False, "--no-webui-mcp-proxy": False,
-    }
-    ui_proxy = False
-    for argument in raw["llamaServer"]["arguments"]:
-        flag = argument.replace("_", "-")
-        if flag in proxy_flags:
-            ui_proxy = proxy_flags[flag]
     return {
-        "uiProxyEnabled": ui_proxy,
         "gateway": {**raw["gateway"], "allowedOrigins": list(origins)},
         "managedMcpServers": [
             {
-                "id": service["id"], "displayName": service["id"],
+                "id": service["id"], "type": service["type"], "displayName": service["id"],
                 "url": f"/{service['id']}/mcp", "enabled": service["enabled"], "useProxy": False,
                 "tools": list(get_provider(service["type"]).tools()),
             }

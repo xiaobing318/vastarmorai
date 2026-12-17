@@ -191,6 +191,7 @@ def test_mcp_wire_contract_preserves_mixed_and_unverified_topics(
         assert "status=verified 且 returned=true" in guidance
         assert guidance.index("先简短回答") < guidance.index("说明限制")
         assert json.loads(payload) == structured
+        assert "正文无法读取" not in text
         assert [entry["sourceUrl"] for entry in structured["results"]] == [
             "https://example.com/warranty", *([artifact_url] if fault_returned else []),
         ]
@@ -241,15 +242,10 @@ def test_mcp_real_corpus_returns_actionable_references_for_screenshot_question()
 
 @pytest.mark.parametrize("source_url", ["https://example.com/display-fault", ""])
 def test_mcp_wire_unavailable_body_is_never_replaced_by_a_manual(tmp_path: Path, source_url: str) -> None:
-    article = write_material(
+    write_material(
         tmp_path, "ServiceSupport/TechnicalSupport/display.md", title="显卡故障排查--花屏篇",
         source_url=source_url, body="旧正文保存了已经失效的排查步骤。", transcription_status="verified",
-    )
-    article.write_text(
-        article.read_text(encoding="utf-8").replace(
-            'language = "zh-CN"', 'language = "zh-CN"\nsource_status = "unavailable"',
-        ),
-        encoding="utf-8",
+        source_status="unavailable",
     )
     manual_url = "https://example.com/manual"
     write_material(

@@ -356,7 +356,7 @@ async def test_gateway_injects_llama_ui_and_preserves_ui_mcp_proxy_route() -> No
             )
         return httpx.Response(200, content=b"llama-proxy-ok")
 
-    app = create_gateway_app({**_root_config(), "uiProxyEnabled": True}, "http://127.0.0.1:8283", MCP_URLS)
+    app = create_gateway_app(_root_config(enableCorsProxy=True), "http://127.0.0.1:8283", MCP_URLS)
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     _set_upstream_client(app, mock_client)
     try:
@@ -400,7 +400,10 @@ async def test_removed_entry_is_an_unknown_managed_route() -> None:
     assert all(response.status_code == 404 for response in responses)
     assert all("location" not in response.headers for response in responses)
     assert health.status_code == 200
-    assert set(health.json()) == {"status", "llamaUrl", "mcpRoutes", "bootstrapVersion", "serverVersion"}
+    assert set(health.json()) == {
+        "status", "llamaUrl", "mcpRoutes", "bootstrapVersion", "serverVersion", "materialsStatus",
+    }
+    assert health.json()["materialsStatus"] == "disabled"
     assert health.json()["bootstrapVersion"] == "release 1/2"
     assert health.json()["serverVersion"] == __version__
 
@@ -1131,6 +1134,7 @@ async def test_disconnected_responses_close_upstreams_and_do_not_exhaust_mcp_slo
             await app(scope, request.receive, send)
             assert streams[-1].close_count == 1
             assert app.state.proxy._mcp_slots._value == 1
+            assert app.state.proxy._model_slots._value == app.state.settings.max_concurrent_model_requests
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
             response = await client.post("/vastarmorai-mcp-materials/mcp", content=b"{}")

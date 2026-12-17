@@ -49,6 +49,7 @@ export interface Service {
 }
 export interface ServiceList {
   revision: string;
+  materialsStatus: 'ok' | 'disabled' | 'unavailable' | 'degraded' | 'unknown';
   configuredKeys: Record<string, boolean>;
   autoEngineCatalog: AutoEngine[];
   defaultAutoEngineOrder: string[];
@@ -57,6 +58,26 @@ export interface ServiceList {
 export interface Session {
   authenticated: boolean;
   csrfToken?: string;
+}
+export interface SetupStatus {
+  setupRequired: boolean;
+  codePath: string | null;
+  expiresInSeconds: number;
+  expired: boolean;
+}
+export interface GatewaySettings {
+  maxModelRequestMiB: number;
+  maxConcurrentModelRequests: number;
+  modelRequestBodyTimeoutSeconds: number;
+  enableCorsProxy: boolean;
+}
+export interface GatewaySnapshot {
+  revision: string;
+  saved: GatewaySettings;
+  effective: GatewaySettings;
+  defaults: GatewaySettings;
+  ranges: Record<Exclude<keyof GatewaySettings, 'enableCorsProxy'>, { minimum: number; maximum: number }>;
+  restartRequired: boolean;
 }
 export interface SettingsChange {
   revision: string;
@@ -101,6 +122,19 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   return response.status === 204 || method === 'HEAD' ? {} as T : await response.json() as T;
 }
 
+export function passwordHint(t: Localize) {
+  return t(
+    '新密码至少 15 个字符，最多 1024 个 UTF-8 字节，不能使用旧版默认密码。',
+    'Use at least 15 characters and at most 1024 UTF-8 bytes. The previous default password is prohibited.',
+  );
+}
+
+export function passwordError(value: string, confirmation: string, t: Localize) {
+  if (Array.from(value).length < 15 || new TextEncoder().encode(value).length > 1024)
+    return passwordHint(t);
+  return value === confirmation ? '' : t('两次输入的新密码不一致。', 'The new passwords do not match.');
+}
+
 export function readableError(error: unknown, t: Localize): string {
   if (!(error instanceof ApiError))
     return t(
@@ -116,9 +150,16 @@ export function readableError(error: unknown, t: Localize): string {
     );
   const messages: Record<string, [string, string]> = {
     invalid_credentials: ['密码不正确，请重新输入。', 'Incorrect password. Try again.'],
-    invalid_password: ['密码须为 1 至 1024 个 UTF-8 字节。', 'Passwords must be 1 to 1024 UTF-8 bytes.'],
+    invalid_password: ['密码不符合长度或安全要求。', 'The password does not meet the length or security requirements.'],
+    invalid_setup_code: ['设置码不正确，请重新读取本机文件。', 'Incorrect setup code. Check the local file again.'],
+    setup_expired: ['设置码已过期，请获取新码。', 'The code has expired. Request a new one.'],
+    setup_complete: ['已完成设密，请使用新密码登录。', 'Setup is complete. Sign in with the new password.'],
+    setup_required: ['请先设置管理密码。', 'Set the administrator password first.'],
+    setup_unavailable: ['无法安全生成设置码。请检查运行目录权限，修复后重启服务。', 'Cannot securely create a setup code. Check the run directory permissions and restart the service.'],
+    maintenance: ['服务正在维护，请稍后重试。', 'Maintenance is in progress. Try again later.'],
     credential_write_failed: ['无法保存新密码。', 'The new password could not be saved.'],
     settings_unavailable: ['暂时无法读取服务配置。', 'Service settings are currently unavailable.'],
+    settings_write_failed: ['未能保存配置。请检查目录权限后重试。', 'Settings could not be saved. Check directory permissions and try again.'],
     analytics_unavailable: ['暂时无法读取用量统计。', 'Usage analytics are currently unavailable.'],
     unknown_service: ['该实例已从配置中移除。', 'This instance is no longer configured.'],
     invalid_settings: ['配置校验失败。', 'Settings validation failed.'],
@@ -143,6 +184,9 @@ export function readableError(error: unknown, t: Localize): string {
 
 export function statusLabel(status: string, t: Localize) {
   const labels: Record<string, [string, string]> = {
+    ok: ['正常', 'Healthy'],
+    degraded: ['部分异常', 'Degraded'],
+    unavailable: ['不可用', 'Unavailable'],
     running: ['运行中', 'Running'],
     ready: ['运行中', 'Running'],
     starting: ['启动中', 'Starting'],

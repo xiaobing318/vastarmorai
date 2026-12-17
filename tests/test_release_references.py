@@ -353,8 +353,19 @@ def protocol_metadata():
     registry = json.loads((contracts / "tools.json").read_text(encoding="utf-8"))
     tools = registry["tools"]
     for tool in tools:
+        tool["description"] = registry["safety"] + tool["description"]
         tool["inputSchema"] = json.loads((contracts / (tool["name"] + ".schema.json")).read_text(encoding="utf-8"))
-    return registry["instructions"], tools
+    return registry["safety"] + registry["instructions"], tools
+
+
+def test_frozen_contract_requires_shared_safety_instructions(protocol_metadata):
+    instructions, tools = protocol_metadata
+    frozen_smoke.verify_websearch_metadata(instructions, tools, "")
+    with pytest.raises(RuntimeError, match="instructions differ"):
+        frozen_smoke.verify_websearch_metadata(instructions[1:], tools, "")
+    tools[-1]["description"] = tools[-1]["description"][1:]
+    with pytest.raises(RuntimeError, match="expected description"):
+        frozen_smoke.verify_websearch_metadata(instructions, tools, "")
 
 
 @pytest.mark.parametrize("rows", [

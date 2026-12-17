@@ -7,7 +7,8 @@ from threading import Event
 import httpx
 import pytest
 
-from vastarmorai_service_manager import admin, admin_auth, admin_logs, installation, state
+from tests.admin_client import login, reader_app
+from vastarmorai_service_manager import admin_auth, admin_logs, installation, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_logs import RunLogs
 from vastarmorai_service_manager.logging_utils import close_logger, create_role_logger
@@ -29,12 +30,10 @@ async def reader(tmp_path, monkeypatch):
     logger = create_role_logger(root, RUN, "supervisor", {})
     logger.info("manager started")
     close_logger(logger)
-    app = admin.create_admin_app(object(), config, state.data_dir(config), 31811,
-                                 tmp_path, logs=RunLogs(root, RUN, INSTANCES, 3))
+    app = reader_app(state.data_dir(config), logs=RunLogs(root, RUN, INSTANCES, 3))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
                                  headers={"Origin": ORIGIN}) as client:
-        login = await client.post(API_PATH + "/login", json={"password": "xbyang"})
-        client.headers["X-CSRF-Token"] = login.raise_for_status().json()["csrfToken"]
+        await login(client)
         yield client, root / RUN
 
 

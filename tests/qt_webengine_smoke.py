@@ -35,6 +35,14 @@ def script(view, source: str):
     return results[0]
 
 
+def fill(view, selector: str, value: str) -> None:
+    script(view, f"""(() => {{
+        const input = document.querySelector({json.dumps(selector)})
+        input.value = {json.dumps(value)}
+        input.dispatchEvent(new Event('input', {{bubbles:true}}))
+    }})()""")
+
+
 def verify_resize(window, view) -> None:
     stack = window.stack
     background = QColor("#f8faf8")
@@ -67,9 +75,6 @@ def main() -> None:
     case = json.load(sys.stdin)
     root = Path.cwd()
     runtime = Runtime(case["runId"], case["supervisor"], "running", root, case["port"], ())
-    export = QUrl(case["url"])
-    if not same_origin(export, runtime.port):
-        raise ValueError("Expected a local export from the isolated gateway")
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(["vastarmorai-gui"])
     window = desktop_window.Window(root / "vastarmorai.json")
@@ -80,15 +85,26 @@ def main() -> None:
             window.connected(runtime)
         window.watch.stop()  # The verified runtime belongs to the separate frozen installation.
         view = window.view
-        wait_for(lambda: script(view, "!!document.querySelector('.login-panel input')"), "Missing login form")
-        script(view, """(() => {
-            const input = document.querySelector('.login-panel input')
-            input.value = 'xbyang'
-            input.dispatchEvent(new Event('input', {bubbles:true}))
-            input.form.requestSubmit()
-        })()""")
+        if "setupPath" in case:
+            path = Path(case["setupPath"])
+            wait_for(lambda: script(view, "!!document.querySelector('#setup-form')"), "Missing setup form")
+            if script(view, "document.querySelector('.setup code')?.textContent") != "/".join(path.parts[-4:]):
+                raise RuntimeError("The setup page did not identify the current run's code file")
+            fill(view, "#setup-code", path.read_text().strip())
+            fill(view, "#setup-password", case["password"])
+            fill(view, "#setup-confirmation", case["password"])
+            script(view, "document.querySelector('#setup-submit').click()")
+        login = ".login-panel input[autocomplete=current-password]"
+        wait_for(lambda: script(view, f"!!document.querySelector('{login}')"), "Missing login form")
+        fill(view, login, case["password"])
+        script(view, f"document.querySelector('{login}').form.requestSubmit()")
         wait_for(lambda: script(view, "document.querySelectorAll('[role=tab]').length >= 5"),
                  "WebEngine did not sign in to the administration site")
+        if "setupPath" in case:
+            return
+        export = QUrl(case["url"])
+        if not same_origin(export, runtime.port):
+            raise ValueError("Expected a local export from the isolated gateway")
         verify_resize(window, view)
         output = root / "导出消息.txt"
         with patch.object(QFileDialog, "getSaveFileName", side_effect=[("", ""), (str(output), "")]) as choose:
