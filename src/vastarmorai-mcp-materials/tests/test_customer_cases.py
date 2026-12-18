@@ -52,6 +52,51 @@ def test_warranty_and_rma(index: MaterialIndex, query: str, facts: tuple[str, ..
         assert fact in first["content"]
 
 
+def test_followups_keep_the_scope_of_the_evidence(index: MaterialIndex) -> None:
+    driver = index.search("ServiceSupport", "RX 9060 XT LP 驱动下载")
+    assert "操作系统" in driver["clarification"]
+    assert "此前型号、新系统" in driver["answerGuidance"]
+    assert "get_service_support_info" in driver["answerGuidance"]
+    for platform in ("Win11 64", "Linux"):
+        selected = index.search("ServiceSupport", f"RX 9060 XT LP {platform} 驱动")
+        assert "此前型号、新系统" not in selected["answerGuidance"]
+    fit = index.search("Products", "RX 9060 XT LP 挡片 安装 尺寸")
+    assert "测量口径" in fit["answerGuidance"]
+    warranty = index.search("ServiceSupport", "工包卡质保，私自修改BIOS是否保修")
+    assert "实际认定由售后核实" in warranty["answerGuidance"]
+    assert "原样保留数字、单位和限定语" in warranty["answerGuidance"]
+    fault = index.search("ServiceSupport", "RX 9060 XT 游戏卡顿")
+    assert "原症状和新反馈重新调用" in fault["answerGuidance"]
+    assert "不能据此确诊或排除" in fault["answerGuidance"]
+
+
+@pytest.mark.parametrize("query", ["审核通知需要几个工作日", "申请后多久收到审核通知？", "申请后14天能寄吗？"])
+def test_time_units_follow_the_returned_policy_even_without_warranty_keywords(index: MaterialIndex, query: str) -> None:
+    reply = index.search("ServiceSupport", query)
+    assert reply["results"][0]["pageType"] == "warranty_policy"
+    assert "原样保留数字、单位和限定语" in reply["answerGuidance"]
+
+
+def test_driver_followup_preserves_the_requested_release(index: MaterialIndex) -> None:
+    original = index.search("ServiceSupport", "RX 9060 XT LP 驱动 25.1.1")
+    assert "操作系统" in original["clarification"]
+    assert "保留用户已指定的驱动版本" in original["answerGuidance"]
+    followup = index.search("ServiceSupport", "RX 9060 XT LP 驱动 Win11 64 25.1.1")
+    assert followup["responseMode"] == "partial_evidence"
+    assert not followup["evidenceScopes"][0]["returned"]
+    assert "clarification" not in followup
+
+
+@pytest.mark.parametrize("outcome", ["驱动回滚后症状消失", "回滚驱动后症状消失"])
+def test_driver_rollback_feedback_is_not_a_download_request(index: MaterialIndex, outcome: str) -> None:
+    query = f"RX 9060 XT LP 花屏，{outcome}"
+    report = index.search("ServiceSupport", query)
+    assert [row["pageType"] for row in report["results"]] == ["technical_support_article"]
+    assert "操作系统" not in report.get("clarification", "")
+    mixed = index.search("ServiceSupport", query + "，还要下载驱动")
+    assert {row["pageType"] for row in mixed["results"]} >= {"technical_support_article", "driver_entry"}
+
+
 def test_repair_progress_needs_official_handoff(index: MaterialIndex) -> None:
     response = index.search("ServiceSupport", "维修进度怎么查")
     first = response["results"][0]

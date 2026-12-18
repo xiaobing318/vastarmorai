@@ -77,6 +77,8 @@ def _assert_tool_listing(tools: list[dict[str, Any]], *, max_limit: int, default
         for word in _ROUTING_WORDS[name]:
             assert word in description, (name, word)
         assert "status=verified 且 returned=true" in description
+        assert "本轮返回的证据" in description
+        assert "追问、补充型号或反馈排查结果时也要重新查询" in description
 
         schema = tool["inputSchema"]
         assert "required" not in schema or not {"query", "limit"} & set(schema["required"])
@@ -373,6 +375,7 @@ def test_dynamic_port_skips_occupied_preferred_port() -> None:
         reserved = None
         try:
             reserved, selected = reserve_server_socket(config)
+            assert reserved.proto == socket.IPPROTO_TCP
             assert selected > preferred
             assert selected <= preferred + config.server.port_search_limit - 1
         finally:
@@ -640,17 +643,26 @@ async def test_all_tools_share_four_workers_and_health_remains_responsive(
         assert len(started) == 4
         assert not finished
         assert all(worker != loop_thread for worker in started)
+        transport = httpx.ASGITransport(app=mcp.streamable_http_app())
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=mcp.streamable_http_app()),
+            transport=transport,
             base_url="http://127.0.0.1:8383",
         ) as client:
             with anyio.fail_after(1):
                 response = await client.get("/health")
+                sample = (await client.get("/health/activity")).json()
         assert response.status_code == 503
         assert response.json()["documentCount"] == 0
+        # The fifth request is queued. It still prevents a new indexing dispatch.
+        assert response.json()["businessActivity"]["active"] == sample["active"] == 5
+        assert sample["sequence"] == 5
         assert health_threads and all(worker != loop_thread for worker in health_threads)
         assert len(started) == 4
     finally:
         release.set()
         await asyncio.gather(*tasks)
     assert len(started) == len(finished) == 5
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8383") as client:
+        done = (await client.get("/health/activity")).json()
+        assert done["active"] == 0 and done["sequence"] == 10
+        assert sample["sampledNs"] <= done["lastActivityNs"] <= done["sampledNs"]

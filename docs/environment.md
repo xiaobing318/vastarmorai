@@ -37,22 +37,28 @@ H/
 │   └── <配置路径摘要>/
 │       ├── sessions.sqlite3
 │       ├── analytics.sqlite3
+│       ├── materials.sqlite3
+│       ├── materials.registration.json
+│       ├── materials.activation.json
 │       └── admin-auth.json
 ├── state/
 │   ├── <配置路径摘要>/<运行 ID>/
 │   ├── standalone/
 │   └── logs/<运行 ID>/
 └── cache/
+    ├── <配置路径摘要>/materials-vectors.sqlite3
     ├── webengine/
     └── updates/
 ```
 
 - `config` 保存运行配置、搜索密钥、布局登记和设置事务。`configure` 包含模型预设与搜索推荐清单。`--RuntimeConfig` 只能选择当前根目录的默认配置或已登记的配置。导入 0.11.0 时指定的旧配置只用作导入源。
-- `data` 保存内置资料，以及每份配置独立的会话、附件、统计和管理员凭据。搜索密钥由同一根目录的各份配置共享。
+- `data` 保存内置资料模板，以及每份配置独立的资料库、会话、附件、统计和管理员凭据。搜索密钥由同一根目录的各份配置共享。
 - `state` 保存实例锁、进程记录和每次启动生成的内部文件。独立 MCP 的发现文件位于 `standalone`。所有受管日志固定写入 `state/logs/<运行 ID>/`。
-- `cache` 保存桌面网页缓存与安装包下载。`.home.lock` 用于协调运行和卸载清理，退出后仍会保留，请勿手动删除。
+- `cache` 保存桌面网页缓存、安装包下载和可重新生成的当前版向量索引。`.home.lock` 用于协调运行和卸载清理，退出后仍会保留，请勿手动删除。
 
 程序文件、原生安装维护记录、外部模型、用户另选的外部资料及主动导出的文件单独管理。
+
+内置资料实例首次启动时离线生成 `materials.sqlite3`。同一份配置的内置实例共享此库，自定义资料目录独立使用。需要迁移时，在后台导出数据库或在源机器正常停服后复制该单文件。先停止目标服务，备份原库，再替换对应配置下的数据库。请勿一并复制本机登记文件 `materials.registration.json`，服务会在校验迁入库后更新登记。若仍有数据库日志或提示数据库丢失，请先恢复源库或备份，勿删除登记文件强行重建。
 
 ## 4. Windows 设置方法
 
@@ -61,7 +67,7 @@ H/
 ```powershell
 $env:VASTARMORAI_HOME = "D:\AI\vastarmorai"
 $env:VASTARMORAI_HOME
-& "$env:LOCALAPPDATA\Programs\vastarmorai\0.14.0\vastarmorai-gui.exe"
+& "$env:LOCALAPPDATA\Programs\vastarmorai\0.16.0\vastarmorai-gui.exe"
 Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 ```
 

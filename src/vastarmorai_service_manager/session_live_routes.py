@@ -24,7 +24,7 @@ from .session_archive import (
 )
 from .session_live_hub import LiveHub, validate_start
 from .session_live_fence import LiveRemovalFence
-from .session_live_ipc import LIVE_KEY_HEADER, LIVE_READ_PATH
+from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH
 
 
 _ARCHIVE_ID = re.compile(r"[0-9a-f]{32}")
@@ -225,13 +225,25 @@ def gateway_live_routes(path: Path, origins, secret: str) -> list[Route]:
         except (sqlite3.Error, OSError):
             return _reply({"error": "live_unavailable"}, 503)
 
+    def authorized_peer(request: Request) -> bool:
+        keys = request.headers.getlist(LIVE_KEY_HEADER)
+        return bool(request.client and request.client.host in {"127.0.0.1", "::1"}
+                    and len(keys) == 1 and keys[0].isascii() and hmac.compare_digest(keys[0], secret)
+                    and not any(k in request.headers for k in ("origin", "sec-fetch-site", "forwarded"))
+                    and not any(k.startswith("x-forwarded-") for k in request.headers))
+
+    async def activity(request: Request) -> Response:
+        if not authorized_peer(request):
+            return _reply({"error": "live_private"}, 403)
+        state = request.app.state
+        registry = state.proxy.registry
+        if state.writes.draining or state.writes.closed:
+            return _reply({"error": "maintenance"}, 503)
+        return _reply({**state.writes.business_snapshot(), "routeGeneration": registry.generation if registry else 0})
+
     async def read(request: Request) -> Response:
         try:
-            keys = request.headers.getlist(LIVE_KEY_HEADER)
-            if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
-                    or len(keys) != 1 or not keys[0].isascii() or not hmac.compare_digest(keys[0], secret)
-                    or any(k in request.headers for k in ("origin", "sec-fetch-site", "forwarded"))
-                    or any(k.startswith("x-forwarded-") for k in request.headers)):
+            if not authorized_peer(request):
                 raise ArchiveError(403, "live_private")
             if readers.locked():
                 raise ArchiveError(429, "live_busy")
@@ -258,7 +270,10 @@ def gateway_live_routes(path: Path, origins, secret: str) -> list[Route]:
         except (sqlite3.Error, OSError):
             return _reply({"error": "live_unavailable"}, 503)
 
-    return [Route(_SOURCE_PATH, publish, methods=["POST"]), Route(LIVE_READ_PATH, read, methods=["POST"])]
+    return [
+        Route(_SOURCE_PATH, publish, methods=["POST"]), Route(LIVE_READ_PATH, read, methods=["POST"]),
+        Route(ACTIVITY_PATH, activity, methods=["GET"]),
+    ]
 
 
 def admin_live_routes(path: Path, peer, auth, cookie_name: str) -> list[Route]:

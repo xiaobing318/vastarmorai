@@ -48,7 +48,10 @@ _DRIVER_AS_CAUSE = re.compile(
     r"(?:是|确诊|归因于)(?:显卡)?驱动(?:程序|版本)?(?=[吗么嘛呢的,，。!?！？;；]|$)"
     r"|驱动(?:程序)?(?:版本)?(?:导致|引起|造成|的?(?:原因|问题|故障))"
 )
-ROLLBACK_OUTCOME = re.compile(r"(?:回滚|回退|退回|换回)[^,，。!?！？;；]{0,18}(?:好了|没好|没了|好转|恢复|正常|消失|不再)")
+ROLLBACK_OUTCOME = re.compile(
+    r"(?:驱动(?:程序)?(?:版本)?\s*)?(?:回滚|回退|退回|换回)"
+    r"[^,，。!?！？;；]{0,18}(?:好了|没好|没了|好转|恢复|正常|消失|不再)"
+)
 
 
 def needs_driver_symptom(text: str) -> bool:
@@ -128,6 +131,7 @@ def apply_customer_guidance(
         response["answerGuidance"] = (
             "机箱兼容性只能给条件核对结果。未核实长宽厚、挡片和走线空间、建议电源与供电接口时，"
             "第一句明确说暂不能确定，不能因长度或瓦数达标就承诺能装，不能编造机箱常见尺寸。"
+            "保留原始尺寸的测量口径。“不含挡片”无法说明安装后会增加多少长度，不据此断言一定变长或装不下。"
             + response["answerGuidance"]
         )
     if category in {"Products", "ServiceSupport"} and "fan" in intents:
@@ -141,17 +145,18 @@ def apply_customer_guidance(
             if not response["results"]:
                 response["message"] = boundary
                 response.pop("recoveryHints", None)
-            response["nextStep"] = "请携带产品编号和购买凭证通过官方售后 https://www.vastarmor.com.cn/policy/ 确认扩展坞政策。"
+            response["nextStep"] = "请准备产品编号和购买凭证，通过已核验的官方售后渠道确认扩展坞政策。"
         else:
             response["answerGuidance"] += (
                 "区分地区、显卡类别、销售日期及除外条件，不承诺个案资格。"
-                "区分审核通知、送修到货期限与实际维修时间。到货期限从申请后算，不得改为从寄出日算。"
-                "分别说明寄送和寄回运费，保留表单上传大小的来源冲突。"
+                "命中除外条款时引用对应条件，实际认定由售后核实，不替售后判定个案。"
+                "区分审核通知、送修到货期限与实际维修时间，各期限的起算点须以本次返回的原文为准。"
+                "分别说明寄送和寄回运费。若不同来源的表单要求存在冲突，列出差异和各自出处。"
             )
             if re.search(r"进度|维修状态|查保|在保|代办|帮我申请", text):
                 response["nextStep"] = "无法代办、查保或查询实时进度。提供资料中的官方入口与联系方式，并生成可复制的人工交接摘要。"
             elif re.search(r"送修|送保|报修|寄修|rma|返修|申请维修", text):
-                response["nextStep"] = "列明申请材料、官方表单、包装及送修编号要求，由用户自行申请。"
+                response["nextStep"] = "只列出正文明确给出的申请材料、官方表单、包装及送修编号要求，由用户自行申请。"
     if "driver" in intents:
         response["answerGuidance"] += (
             "逐项对应操作系统和版本，不把 Windows 的快照用于其他系统。需要当前版本时用 WebSearch 核对 AMD 官方页面，"
@@ -160,6 +165,13 @@ def apply_customer_guidance(
         if "clarification" not in response and not any(release or os for release, _, os in driver_systems(text)):
             response["clarification"] = "你使用的操作系统及其版本是什么？"
             response["answerGuidance"] = "请先追问系统和版本，暂不推荐任何具体下载包。" + response["answerGuidance"]
+            if any(row.get("pageType") == "driver_entry" for row in response["results"]):
+                response["answerGuidance"] += (
+                    "尚未核验系统兼容性。用户补充或改用其他操作系统的下一轮，"
+                    "先调用 get_service_support_info，query 同时写入此前型号、新系统和“驱动”，"
+                    "保留用户已指定的驱动版本及其他筛选条件。"
+                    "只引用重新匹配的系统记录，不推测驱动包格式、系统内置组件或安装方法。"
+                )
     if any(intent in FAULT_TERMS for intent in intents):
         response["answerGuidance"] = (
             "【排障本轮限制】先核对整段会话中用户已说明的现象、发生阶段、最近变化、已试操作及结果。"
@@ -167,6 +179,8 @@ def apply_customer_guidance(
             "只有 get_products_info 已返回该具体型号的参数才可提及供电规格。"
             "本次排障回复只能追问一个尚未说明且影响判断的关键问题，或仅给一个有依据、可逆且未试过的步骤并附来源。"
             "不得同时追问和给操作。不得列出其他步骤、后续方案或整篇指南，不要重复已知问题或已试操作。完成本轮后等待用户反馈。"
+            "下一轮用户反馈结果时，先用原型号、原症状和新反馈重新调用 get_service_support_info，再判断下一步。"
+            "症状消失只能作为线索，不能据此确诊或排除硬件故障。"
             "若无法继续，停止排障，给出官方入口和交接摘要，按已有信息整理型号、现象、阶段、已试操作、结果和下一步。"
             + response["answerGuidance"]
         )

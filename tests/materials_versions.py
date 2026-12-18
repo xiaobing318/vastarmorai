@@ -1,0 +1,237 @@
+"""Validate portable history and selected-version exports on a running private DEB."""
+from __future__ import annotations
+
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+
+import httpx
+
+from vastarmorai_mcp_materials import database
+from vastarmorai_service_manager.admin_auth import API_PATH
+
+API = API_PATH + "/materials-sync"
+
+
+def status(client: httpx.Client) -> dict:
+    result = client.get(API + "/status").raise_for_status().json()
+    assert result["available"] and result["documentCount"] and result["assetCount"]
+    return result
+
+
+def catalog(client: httpx.Client) -> dict:
+    current = status(client)
+    result = client.get(API + "/versions").raise_for_status().json()
+    for field in ("version", "latestVersion", "revision"):
+        assert current[field] == result[field]
+    ids = [row["version"] for row in result["items"]]
+    assert ids == sorted(set(ids), reverse=True)
+    assert ids[0] == result["latestVersion"] and current["version"] in ids
+    return result
+
+
+def download(client: httpx.Client, target: Path, revision: str, *,
+             version: int | None = None, asset: str | None = None) -> None:
+    body = {"revision": revision}
+    if version is not None:
+        body["version"] = version
+    if asset:
+        assert version is not None
+        body["sha256"] = asset
+    request = client.post(API + ("/asset" if asset else "/export"), json=body)
+    assert request.status_code == 202, request.text
+    task = request.json()["taskId"]
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        ticket = client.get(API + "/tickets/" + task).raise_for_status().json()
+        if ticket["status"] == "ready":
+            break
+        assert ticket["status"] == "pending", ticket["status"]
+        time.sleep(0.2)
+    else:
+        raise TimeoutError("Waiting for materials download")
+    path = ticket["url"]
+    if not path.startswith(API + "/"):
+        raise ValueError("Unexpected download origin")
+    with (client.stream("GET", path) as response,
+          open(target, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as file):
+        response.raise_for_status()
+        for chunk in response.iter_bytes():
+            file.write(chunk)
+    assert client.get(path).status_code in (403, 404, 410)
+    if asset:
+        with target.open("rb") as file:
+            assert hashlib.file_digest(file, "sha256").hexdigest() == asset
+
+
+def _verify_selection(client: httpx.Client, folder: Path, db: Path, revision: str, item: dict) -> None:
+    version = item["version"]
+    scope = {"version": version, "revision": revision}
+    snapshot = database.snapshot(db, version)
+    listing = client.get(API + "/documents", params=scope).raise_for_status().json()
+    assert all(listing[field] == value for field, value in scope.items())
+    assert listing["total"] == item["documentCount"] == len(snapshot.documents)
+    assert all(doc["path"] in snapshot.documents for doc in listing["items"])
+    search = {**scope, "section": "Products", "q": "AH-9060XTLP16TSSB3N"}
+    documents = client.get(API + "/documents", params=search).raise_for_status()
+    for doc in documents.json()["items"]:
+        params = {**scope, "path": doc["path"]}
+        detail = client.get(API + "/document", params=params).raise_for_status().json()
+        assert all(detail[field] == value for field, value in scope.items())
+        assert snapshot.documents[doc["path"]].split("+++", 2)[-1].strip() == detail["body"]
+        assets = [a for a in detail["assets"] if a["sha256"]]
+        if assets and detail["metadata"].get("page_type") == "product_detail" and detail["sourceUrl"]:
+            assert search["q"] in detail["body"]
+            download(client, folder / f"original-v{version}", **scope, asset=assets[0]["sha256"])
+            return
+    raise AssertionError(f"No archived RX 9060 resource in product details of v{version}")
+
+
+def _switch(client: httpx.Client, target: int) -> None:
+    current = status(client)
+    body = {"version": current["version"], "targetVersion": target, "revision": current["revision"]}
+    response = client.post(API + "/rollback", json=body)
+    assert response.status_code == 202, response.text
+    task_id = response.json()["taskId"]
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        task = client.get(API + "/report", params={"id": task_id}).raise_for_status().json()
+        if task["status"] != "running" and not status(client)["running"]:
+            break
+        time.sleep(0.2)
+    else:
+        raise TimeoutError("Waiting for version switch")
+    assert task["status"] == "success", task
+    after = status(client)
+    assert after["version"] == target and after["latestVersion"] == current["latestVersion"]
+    assert after["revision"] != current["revision"]
+    stale = {"version": target, "revision": current["revision"]}
+    assert client.get(API + "/documents", params=stale).status_code == 409
+    assert client.post(API + "/export", json=stale).status_code == 409
+    assert client.post(API + "/rollback", json=body).status_code == 409
+
+
+def verify_admin(client: httpx.Client, folder: Path, db: Path) -> dict:
+    before = catalog(client)
+    print("Materials", before["items"], flush=True)
+    settings = API + "/settings"
+    current = client.get(settings).raise_for_status().json()
+    config = current["settings"]
+    assert not config["enabled"] and config["dailyAt"] == "03:00"
+    assert config["maxVersions"] == 3 and config["idleSeconds"] == 30
+    edited = {"revision": current["revision"],
+              "settings": {**config, "dailyAt": "05:27", "maxVersions": 1, "idleSeconds": 5}}
+    saved = client.put(settings, json=edited).raise_for_status().json()
+    assert saved["settings"] == edited["settings"] and client.put(settings, json=edited).status_code == 409
+    assert catalog(client) == before
+    client.put(settings, json={"settings": config, "revision": saved["revision"]}).raise_for_status()
+    for item in before["items"]:
+        _verify_selection(client, folder, db, before["revision"], item)
+    assert catalog(client) == before
+    if len(before["items"]) > 1:
+        oldest = next(row["version"] for row in reversed(before["items"]) if row["version"] != before["version"])
+        _switch(client, oldest)
+        _switch(client, before["version"])
+        assert catalog(client)["items"] == before["items"]
+        print(f"Switched to v{oldest} and restored v{before['version']}, stale requests rejected", flush=True)
+    return status(client)
+
+
+def _verify_audit_subset(notes: dict, copied: dict, paths: set[str]) -> None:
+    """Compare independent evidence and aggregate invariants against the running source."""
+    source = notes.pop("source-manifest")
+    manifest = copied.pop("source-manifest")
+    assert manifest["scope"] == source["scope"]
+    for section in ("products", "drivers", "news"):
+        rows = [r for r in source[section] if r["document_path"] in paths]
+        assert manifest[section] == rows and manifest["counts"][section] == len(rows)
+    articles = [r for r in source["wechat"]["articles"] if r["document_path"] in paths]
+    assert manifest["wechat"]["articles"] == articles
+    assert manifest["counts"]["distinct_wechat_articles"] == len(articles)
+    pages = {item["source_url"] for item in manifest["products"]}
+    assert all(item in source["sources"] for item in manifest["sources"])
+    original = {r["sha256"]: r for r in source["image_evidence"]["items"]}
+    images = manifest["image_evidence"]
+    assert images["counts"]["unique_downloaded_files"] == len(images["items"])
+    assert images["counts"]["downloaded_bytes"] == sum(row["bytes"] for row in images["items"])
+    for row in images["items"]:
+        evidence = original[row["sha256"]]
+        assert row["verified_text"] == evidence["verified_text"]
+        assert row["references"] and all(ref in evidence["references"] for ref in row["references"])
+        assert set(row["source_urls"]) <= set(evidence["source_urls"])
+    differences = copied.pop("parameter-source-differences")
+    source_differences = notes.pop("parameter-source-differences")
+    assert differences["products"] == [row for row in source_differences["products"] if row["url"] in pages]
+    assert differences["summary"]["products"] == len(differences["products"])
+    attachments = manifest["parameter_attachments"]
+    assert attachments["summary"] == differences["summary"]
+    assert attachments["unique_files"] == len({a["sha256"] for a in attachments["items"]})
+    for item in attachments["items"]:
+        assert item["products"] and all(p["url"] in pages for p in item["products"])
+    for name in ("manual-downloads", "source-conflicts"):
+        previous, current = notes.pop(name), copied.pop(name)
+        assert len(current["items"]) <= len(previous["items"])
+        for item in current["items"] + current.get("resources", []):
+            if path := item.get("document_path") or item.get("previous_document"):
+                assert path in paths
+        if name == "manual-downloads":
+            assert current["counts"]["other_resources"] == len(current["resources"])
+            assert current["counts"]["total"] == len(current["items"])
+
+
+def validate_export(source: Path, target: Path, selected: int | None = None) -> None:
+    """Read every original and match links, evidence, tasks and all selected revisions."""
+    with database.reader(source) as src, database.reader(target) as dst:
+        live, copy = database.read_head(src), database.read_head(dst)
+        assert copy.uuid and live.uuid != copy.uuid and copy.epoch == live.epoch
+        assert copy.active == (selected or live.active)
+        assert copy.previous == (live.previous if selected is None else None)
+        assert copy.pending is None and copy.operation == 0
+        assert dst.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not dst.execute("PRAGMA foreign_key_check").fetchall()
+        assert not dst.execute("SELECT 1 FROM sqlite_schema WHERE name='vectors'").fetchone()
+        ids = [row[0] for row in src.execute("SELECT id FROM versions WHERE confirmed=1 ORDER BY id")]
+        expected = ids if selected is None else [selected]
+        assert [row[0] for row in dst.execute("SELECT id FROM versions ORDER BY id")] == expected
+        for version in expected:
+            original = database.snapshot(source, version)
+            assert replace(original, head=copy) == database.snapshot(target, version)
+            for table in ("versions", "documents", "assets", "links", "identities", "source_pages"):
+                key = "id" if table == "versions" else "version"
+                query = f"SELECT * FROM {table} WHERE {key}=?"
+                assert sorted(src.execute(query, (version,))) == sorted(dst.execute(query, (version,))), table
+        excluded = {"localChanges", "unconfirmed", "missingDraft"}
+        notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k not in excluded}
+        extracted = {k: json.loads(v) for k, v in dst.execute("SELECT name,content FROM maintenance")}
+        assert notes.keys() == extracted.keys()
+        if selected is not None:
+            ids = dict(src.execute("SELECT path,identity FROM identities WHERE version=?", (selected,)))
+            for name, reachable in (("reviewed", ids.keys()), ("missing", set(ids.values()))):
+                if name in notes:
+                    notes[name] = {k: v for k, v in notes[name].items() if k in reachable}
+            if "source-manifest" in notes:
+                _verify_audit_subset(notes, extracted, set(ids))
+        assert extracted == notes
+        tasks = src.execute(
+            "SELECT * FROM tasks WHERE finished IS NOT NULL AND status!='running' ORDER BY id"
+        ).fetchall()
+        assert dst.execute("SELECT * FROM tasks ORDER BY id").fetchall() == (tasks if selected is None else [])
+        referenced = {row[0] for row in dst.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages")}
+        for digest, data in dst.execute("SELECT sha256,data FROM blobs"):
+            assert hashlib.sha256(data).hexdigest() == digest
+            referenced.remove(digest)
+        assert not referenced
+    print(f"Export verified, versions {expected}, {target.stat().st_size} bytes", flush=True)
+
+
+def save_snapshot(client: httpx.Client, source: Path, target: Path, *, selected: int | None = None) -> None:
+    with TemporaryDirectory(dir=target.parent) as staging:
+        snapshot = Path(staging) / "materials.sqlite3"
+        download(client, snapshot, status(client)["revision"], version=selected)
+        validate_export(source, snapshot, selected)
+        os.link(snapshot, target)
+        print("Saved verified single-file export", target, flush=True)

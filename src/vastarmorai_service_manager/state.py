@@ -60,7 +60,7 @@ def checked_database(path: Path) -> Path:
 
 def checked_data_directory(directory: Path) -> Path:
     checked_path(directory / "admin-auth.json")
-    for database in ("analytics.sqlite3", "sessions.sqlite3"):
+    for database in ("analytics.sqlite3", "sessions.sqlite3", "materials.sqlite3"):
         checked_database(directory / database)
     return directory
 

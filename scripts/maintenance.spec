@@ -10,7 +10,7 @@ root = Path(SPECPATH).resolve().parent
 a = Analysis(
     [str(root / "scripts/maintenance-entry.py")],
     pathex=[str(root / "src"), str(root / "src/vastarmorai-mcp-materials/src")],
-    datas=copy_metadata("vastarmorai"),
+    datas=copy_metadata("vastarmorai") + copy_metadata("vastarmorai-mcp-materials"),
     excludes=["PySide6", "pytest", "_pytest", "tkinter"],
 )
 pyz = PYZ(a.pure)

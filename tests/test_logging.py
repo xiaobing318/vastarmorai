@@ -292,7 +292,7 @@ def test_prune_retains_entire_run_with_unrecognized_file(tmp_path, name):
     (directory / name).write_text("keep", encoding="utf-8")
     _age_run(directory)
     stale = _make_old_run(tmp_path, "known-roles")
-    for logfile in ("launcher.log", "gateway.log.1", "llama.log.100", "vastarmorai-mcp-test-2.log.20"):
+    for logfile in ("launcher.log", "gateway.log.1", "llama.log.100", "embedding.log", "vastarmorai-mcp-test-2.log.20"):
         (stale / logfile).touch()
     _age_run(stale)
     prune_logs(tmp_path, 30)

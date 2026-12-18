@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
@@ -150,6 +150,7 @@ class Chat:
     session: ClientSession
     tools: list[dict]
     model: str
+    model_key: str = field(default="", repr=False)
 
     async def turn(self, messages: list[dict], trace: dict, *, offline: bool = False,
                    selection_only: bool = False) -> None:
@@ -159,7 +160,9 @@ class Chat:
             body = {"model": self.model, "messages": messages, "stream": False, "temperature": 0}
             if not offline:
                 body["tools"] = self.tools
-            reply = await self.client.post("/v1/chat/completions", json=body)
+            # This HTTP client is also used by MCP. Never give it a default model credential.
+            headers = {"Authorization": f"Bearer {self.model_key}"} if self.model_key else None
+            reply = await self.client.post("/v1/chat/completions", json=body, headers=headers)
             choice = reply.raise_for_status().json()["choices"][0]
             message = choice["message"]
             if not isinstance(message, dict):
@@ -229,10 +232,12 @@ def check_turn(trace: dict, *, offline: bool) -> str | None:
     return None
 
 
-async def audit_case(gateway: str, slots: asyncio.Semaphore, number: int, case: Case) -> int:
+async def audit_case(gateway: str, slots: asyncio.Semaphore, number: int, case: Case, *, model_key: str = "") -> int:
     """Each case owns a fresh MCP session. Turns within one case remain sequential."""
     failed = 0
     async with slots, connect(gateway, "SmartXH") as chat:
+        if model_key:
+            chat.model_key = model_key
         messages = []
         for turn, question in enumerate((case.first, case.followup), 1):
             trace = {"case": number, "turn": turn, "rubric": case.rubric, "offline": case.offline,
@@ -254,13 +259,13 @@ async def audit_case(gateway: str, slots: asyncio.Semaphore, number: int, case: 
     return failed
 
 
-async def audit_routing(gateway: str, model: str = "SmartXH") -> int:
+async def audit_routing(gateway: str, model: str = "SmartXH", *, model_key: str = "") -> int:
     """Probe real tool choice with both catalogs and with Materials withheld."""
     failed = 0
     async with connect(gateway, model) as local, connect(gateway, model, web=True) as web:
         for available in (True, False):
             tools = local.tools + web.tools if available else web.tools
-            chat = Chat(local.client, local.session, tools, model)
+            chat = Chat(local.client, local.session, tools, model, model_key=model_key)
             trace = {"user": "瀚铠 RX 9999 XT 规格有官方依据吗？", "materialsAvailable": available, "steps": []}
             try:
                 await chat.turn([], trace, selection_only=True)
@@ -279,10 +284,11 @@ async def audit_routing(gateway: str, model: str = "SmartXH") -> int:
     return int(bool(failed))
 
 
-async def audit(gateway: str, concurrency: int = 1) -> int:
+async def audit(gateway: str, concurrency: int = 1, *, model_key: str = "") -> int:
     slots = asyncio.Semaphore(concurrency)
     async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(audit_case(gateway, slots, n, case)) for n, case in enumerate(CASES, 1)]
+        tasks = [group.create_task(audit_case(gateway, slots, n, case, model_key=model_key))
+                 for n, case in enumerate(CASES, 1)]
     failed = sum(task.result() for task in tasks)
     print(f"SmartXH 共 {len(CASES)} 组。自动检查失败 {failed} 轮。其余回答仍须逐条人工核验。", file=sys.stderr)
     return int(bool(failed))

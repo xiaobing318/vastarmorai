@@ -11,6 +11,8 @@ from pathlib import Path
 from vastarmorai_mcp_runtime.paths import UserPaths
 
 from . import __version__, state
+from .materials_sync import DATABASE_FILES, VECTOR_DATABASE, VECTOR_FILES, VECTOR_REGISTRATION
+from .materials_sync.ownership import is_owned
 from .update_package import UpdateError, filename as package_filename, native_platform, pending_package, version_key
 
 _DATA_FILES = {"admin-auth.json"} | {
@@ -19,7 +21,7 @@ _DATA_FILES = {"admin-auth.json"} | {
 _STATE_FILES = {"launcher.lock", "last-run.json", "stop-request.json"}
 _PACKAGE = re.compile(r"vastarmorai-\d+\.\d+\.\d+-(?:linux-x86_64\.deb|windows-x86_64\.msi)")
 _LOG = re.compile(
-    r"(?:launcher|supervisor|gateway|llama|(?=.{1,64}\.)vastarmorai-mcp-[a-z0-9]+(?:-[a-z0-9]+)*)"
+    r"(?:launcher|supervisor|gateway|llama|embedding|(?=.{1,64}\.)vastarmorai-mcp-[a-z0-9]+(?:-[a-z0-9]+)*)"
     r"\.log(?:\.(?:[1-9][0-9]?|100))?"
 )
 
@@ -61,6 +63,24 @@ def _document(path: Path) -> dict | None:
     return state.read_json(path)
 
 
+def _vector_cache_files(directory: Path) -> set[Path]:
+    """A missing or replaced cache must never authorize removing another database."""
+    _safe(directory)
+    if not directory.is_dir():
+        return set()
+    for name in VECTOR_FILES:
+        _safe(directory / name)
+        if name not in (VECTOR_DATABASE, VECTOR_REGISTRATION) and (directory / name).exists():
+            return set()
+    from .materials_sync import vector_cache
+
+    marker = directory / VECTOR_REGISTRATION
+    database = directory / VECTOR_DATABASE
+    if not database.exists() and vector_cache.registered_marker(marker):
+        return {marker}
+    return {marker, database} if vector_cache.is_owned(database) else set()
+
+
 def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
     config = Path(entry["config"])
     known = set()
@@ -76,6 +96,22 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
         if not isinstance(original, list):
             raise ValueError("无法核验预存文件")
         keep.update(directory / _relative(name) for name in original)
+        if area == "data" and entry.get("vectorCacheEnrolled") is True:
+            known.update(_vector_cache_files(user.cache / directory.name))
+        if area == "data" and entry.get("materialsEnrolled") is True and "materials.activation.json" not in original:
+            activation = directory / "materials.activation.json"
+            try:
+                record = _document(activation) or {}
+            except ValueError:
+                record = {}
+            if record.get("format") == "vastarmorai-materials-activation-v1":
+                known.add(activation)
+        if area == "data" and entry.get("materialsEnrolled") is True and DATABASE_FILES.isdisjoint(original):
+            database = directory / "materials.sqlite3"
+            # Preserve migration and rollback files together until recovery is complete.
+            pending = DATABASE_FILES - {database.name, "materials.registration.json"}
+            if not any(os.path.lexists(directory / name) for name in pending) and is_owned(database):
+                known.update((database, directory / "materials.registration.json"))
         if area != "logs":
             known.update(directory / name for name in (_DATA_FILES if area == "data" else _STATE_FILES))
         elif directory.is_dir():

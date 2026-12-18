@@ -42,7 +42,7 @@ class SearchResultItem(BaseModel):
 
     title: str
     sourceUrl: str = Field(description="资料对应的官网原始页面链接，回答末尾必须原样列出实际使用结果的该链接。")
-    relativePath: str
+    relativePath: str = Field(description="用于关联主题与结果的逻辑路径。资料待复核时可能为脱敏标识，不作为事实来源。")
     pageType: str
     collectedAt: str
     verifiedAt: str
@@ -78,6 +78,7 @@ class SearchResponse(BaseModel):
     status: Literal["ok", "partial", "no_results"]
     category: str
     query: str
+    materialsVersion: int | None = Field(default=None, description="数据库检索使用的资料版本号，目录检索省略。")
     results: list[SearchResultItem]
     truncated: bool
     candidateSkus: list[str] | None = Field(default=None, description="候选产品编号。请逐个核对规格和驱动，避免跨版本引用。")

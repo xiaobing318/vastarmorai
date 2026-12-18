@@ -61,7 +61,9 @@ def reserve_server_socket(config: RuntimeConfig) -> tuple[socket.socket, int]:
         port = config.server.preferred_port + offset
         if port > 65535:
             break
-        candidate = socket.socket(family, socket.SOCK_STREAM)
+        # asyncio enables TCP_NODELAY only for sockets with an explicit TCP
+        # protocol. Avoid delayed ACKs between headers and short probe bodies.
+        candidate = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         try:
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 candidate.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)

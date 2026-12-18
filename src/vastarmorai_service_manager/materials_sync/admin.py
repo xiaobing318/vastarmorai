@@ -1,0 +1,200 @@
+"""Loopback administration of the shared materials database and scheduler."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
+
+from ..admin import AdminAPI, _object
+from ..admin_auth import API_PATH, AdminError, Session
+from ..admin_settings import RevisionConflict
+from ..request_gate import Writes
+from . import catalog
+from .downloads import DOWNLOAD_PATH, Downloads
+
+
+_BASE = API_PATH + "/materials-sync"
+
+
+def _integer(text: str, maximum: int) -> int:
+    if not re.fullmatch("[1-9][0-9]{0,8}", text) or int(text) > maximum:
+        raise AdminError(400, "invalid_fields")
+    return int(text)
+
+
+def _version(value: object) -> int:
+    if type(value) is not int or not 0 < value < 2**63:
+        raise AdminError(400, "invalid_fields")
+    return value
+
+
+def _revision(value: object) -> str:
+    if not isinstance(value, str) or not 0 < len(value) <= 128 or "\x00" in value:
+        raise AdminError(400, "invalid_fields")
+    return value
+
+
+def _query_selection(request: Request) -> dict:
+    query = request.query_params
+    if "version" not in query and "revision" not in query:
+        return {}  # Older clients always browse the active version.
+    if (len(query.getlist("version")) != 1 or len(query.getlist("revision")) != 1
+            or not re.fullmatch("[1-9][0-9]{0,18}", query["version"])):
+        raise AdminError(400, "invalid_fields")
+    return {"version": _version(int(query["version"])), "revision": _revision(query["revision"])}
+
+
+def _export_selection(body: dict, *, asset: bool) -> dict:
+    if "version" not in body and "revision" not in body:
+        return {}
+    result = {"revision": _revision(body.get("revision"))}
+    if "version" in body or asset:
+        result["version"] = _version(body.get("version"))
+    return result
+
+
+def _rollback(body: dict) -> dict:
+    active = _version(body["version"])
+    if "previousVersion" in body and len(body) == 2:
+        return {"expected": (active, _version(body["previousVersion"]))}
+    if "previousVersion" in body:
+        raise AdminError(400, "invalid_fields")
+    return {"expected": (active, _version(body.get("targetVersion"))), "revision": _revision(body.get("revision"))}
+
+
+class MaterialsAdmin:
+    def __init__(self, api: AdminAPI, writes: Writes):
+        self.api = api
+        self.downloads = Downloads(writes, api.db.parent)
+
+    def routes(self) -> list[Route]:
+        return [
+            Route(_BASE + "/settings", self.settings, methods=["GET", "PUT"]),
+            Route(_BASE + "/tickets/{identifier}", self.ticket),
+            Route(DOWNLOAD_PATH + "{token}", self.download),
+            *(Route(_BASE + "/" + action, self.read)
+              for action in ("status", "versions", "documents", "document", "history", "report")),
+            *(Route(_BASE + "/" + action, self.command, methods=["POST"])
+              for action in ("check", "update", "rollback", "export", "asset")),
+        ]
+
+    def _session(self, request: Request) -> Session:
+        session = self.api.auth.session(request.cookies.get(self.api.cookie_name))
+        if session is None:
+            raise AdminError(401, "login_required")
+        return session
+
+    async def ticket(self, request: Request) -> JSONResponse:
+        return JSONResponse(await self.downloads.status(self._session(request), request.path_params["identifier"]))
+
+    async def download(self, request: Request) -> Response:
+        return await self.downloads.claim(self._session(request), request)
+
+    async def settings(self, request: Request) -> JSONResponse:
+        write = request.method == "PUT"
+        if write:
+            body = await _object(request, required={"revision", "settings"})
+            if not isinstance(body["revision"], str) or not isinstance(body["settings"], dict):
+                raise AdminError(400, "invalid_fields")
+        try:
+            if write:
+                result = await run_in_threadpool(self.api.settings.save_materials,
+                                                 body["revision"], body["settings"])
+            else:
+                result = await run_in_threadpool(self.api.settings.materials_snapshot)
+        except RevisionConflict:
+            raise AdminError(409, "stale_revision") from None
+        except ValueError:
+            if write:
+                raise AdminError(400, "invalid_settings") from None
+            raise AdminError(503, "settings_unavailable") from None
+        except (RuntimeError, OSError):
+            if write:
+                request.scope.setdefault("state", {})["persistenceFailed"] = True
+                raise AdminError(503, "settings_write_failed") from None
+            raise AdminError(503, "settings_unavailable") from None
+        return JSONResponse(result)
+
+    def read(self, request: Request) -> JSONResponse:
+        action = request.url.path.rsplit("/", 1)[1]
+        scheduler = getattr(self.api.controller, "materials_sync", None)
+        if not scheduler or not scheduler.available:
+            if action == "status":
+                return JSONResponse({"available": False})
+            raise AdminError(503, "materials_unavailable")
+        repository = scheduler.repository
+        query = request.query_params
+        try:
+            if action == "status":
+                # A finished task must never be paired with a snapshot taken before its commit.
+                status = scheduler.status()
+                result = {"available": True, **repository.overview(), **status}
+            elif action == "versions":
+                result = catalog.versions(repository.path)
+            elif action == "documents":
+                section, text = query.get("section", ""), query.get("q", "").strip()
+                if (section and section not in CATEGORY_DIRECTORIES) or len(text) > 512 or "\x00" in text:
+                    raise AdminError(400, "invalid_fields")
+                result = repository.documents(section, text, _integer(query.get("page", "1"), 1_000_000),
+                                              _integer(query.get("pageSize", "20"), 100), **_query_selection(request))
+            elif action == "history":
+                result = repository.history()
+            else:
+                key = query.get("path" if action == "document" else "id", "")
+                if not 0 < len(key) <= 2048 or "\x00" in key:
+                    raise AdminError(400, "invalid_fields")
+                if action == "document":
+                    result = repository.document(key, **_query_selection(request))
+                else:
+                    result = repository.report(key)
+        except catalog.StaleRevision:
+            raise AdminError(409, "stale_revision") from None
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            raise AdminError(503, "materials_unavailable") from None
+        if result is None:
+            raise AdminError(404, "materials_not_found")
+        return JSONResponse(result)
+
+    async def command(self, request: Request) -> JSONResponse:
+        action = request.url.path.rsplit("/", 1)[1]
+        if action == "rollback":
+            body = await _object(request, required={"version"}, optional=("previousVersion", "targetVersion", "revision"))
+        elif action in ("asset", "export"):
+            fields = {"sha256"} if action == "asset" else set()
+            body = await _object(request, required=fields, optional=("version", "revision"))
+        else:
+            body = await _object(request, required=set())
+        scheduler = getattr(self.api.controller, "materials_sync", None)
+        if not scheduler or not scheduler.available:
+            raise AdminError(503, "materials_unavailable")
+        if action in ("asset", "export"):
+            digest = body.get("sha256")
+            if action == "asset" and (not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+                raise AdminError(400, "invalid_fields")
+            selection = _export_selection(body, asset=action == "asset")
+            path = scheduler.repository.path
+            try:
+                revision = await run_in_threadpool(catalog.ensure, path, **selection)
+            except catalog.StaleRevision:
+                raise AdminError(409, "stale_revision") from None
+            except (OSError, ValueError, sqlite3.Error):
+                raise AdminError(503, "materials_unavailable") from None
+            identifier = self.downloads.start(self._session(request), path, digest, revision=revision,
+                                              version=selection.get("version"), legacy_name=not selection)
+        else:
+            args = _rollback(body) if action == "rollback" else {}
+            try:
+                identifier = await run_in_threadpool(scheduler.submit, action, **args)
+            except ValueError:
+                raise AdminError(409, "stale_revision") from None
+            except RuntimeError:
+                raise AdminError(409, "materials_busy") from None
+            except (OSError, sqlite3.Error):
+                raise AdminError(503, "materials_unavailable") from None
+        return JSONResponse({"taskId": identifier}, status_code=202)

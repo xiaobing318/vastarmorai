@@ -136,7 +136,10 @@ def verify_bundle_resources(bundle: Path) -> dict:
     docs = [f"src/{name}/{name}.md" for name in packages]
     if (bundle / "configure/README.md").is_file():
         docs.append("configure/README.md")
-    for relative in ["README.md", "docs/development.md", "docs/environment.md", *docs]:
+    for relative in [
+        "README.md", "docs/development.md", "docs/environment.md",
+        "docs/materials-sync.md", "docs/materials-retrieval.md", *docs,
+    ]:
         document = bundle / relative
         text = document.read_text(encoding="utf-8")
         for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", text):
@@ -444,6 +447,8 @@ def verify_log_reader(client: httpx.Client, api: str, runtime: dict, raw: dict) 
     catalog = client.get(api + "/logs").raise_for_status().json()
     files = {source["id"]: source["files"] for source in catalog["sources"]}
     expected = {"launcher", "supervisor", "gateway", "llama", *(service["id"] for service in raw["mcpServers"])}
+    if raw.get("materialsSync", {}).get("hybrid"):
+        expected.add("embedding")
     if catalog["runId"] != runtime["runId"] or set(files) != expected:
         raise RuntimeError("Frozen logs did not list the roles for this run")
     current = next(file for file in files["supervisor"] if file["generation"] == 0)

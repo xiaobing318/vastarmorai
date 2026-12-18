@@ -545,6 +545,37 @@ def test_admin_stops_only_one_and_remembers_it(deployment: Deployment):
         assert client.post("login", json={"password": password}).raise_for_status().json()["authenticated"]
 
 
+def test_hybrid_waits_for_chat_and_tolerates_missing_model(deployment: Deployment):
+    from vastarmorai_service_manager.admin_auth import API_PATH
+
+    raw = json.loads(deployment.config.read_text(encoding="utf-8"))
+    raw["mcpServers"][0]["settings"]["root"] = str(ROOT / "src/vastarmorai-materials")
+    raw["materialsSync"].update(hybrid=True, idleSeconds=3600)
+    state.write_json(deployment.config, raw)
+    require_ok(deployment.command("--Start", "--Detach"))
+    runtime = deployment.runtime()
+    admin = runtime["endpoints"]["admin"]
+    assert "embedding" not in runtime["processes"]
+    with httpx.Client(base_url=admin + API_PATH, headers={"Origin": admin}, trust_env=False) as client:
+        deployment.setup_admin(client, runtime)
+        assert client.get("materials-sync/status").raise_for_status().json()["hybridStatus"] == "waiting"
+        raw["materialsSync"]["idleSeconds"] = 5
+        state.write_json(deployment.config, raw)
+        deadline = time.monotonic() + 20
+        while True:
+            status = client.get("materials-sync/status").raise_for_status().json()
+            if status["hybridStatus"] == "unavailable":
+                break
+            assert time.monotonic() < deadline, status
+            time.sleep(0.25)
+        assert "缺少" in status["indexProgress"]["reason"]
+        assert client.get("services").raise_for_status().json()["materialsStatus"] == "ok"
+        assert client.get("materials-sync/documents").raise_for_status().json()["items"]
+    current = deployment.runtime()
+    assert current["processes"]["llama"]["pid"] == runtime["processes"]["llama"]["pid"]
+    assert "embedding" not in current["processes"]
+
+
 def test_runtime_operation_has_a_new_deadline():
     from vastarmorai_service_manager.supervisor import Supervisor
 

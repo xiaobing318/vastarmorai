@@ -77,7 +77,7 @@
       "required": ["root", "defaultLimit", "maxLimit", "perResultCharacterLimit", "totalCharacterLimit"],
       "properties": {
         "root": {
-          "description": "作用：选择要索引的资料目录。候选值：已有目录的非空绝对路径，或相对于本配置文件的路径，如 ../vastarmorai-materials。影响：服务只检索指定目录的语料。路径不存在或指向文件时启动失败。",
+          "description": "作用：选择资料来源。候选值：资料目录的非空绝对路径，或相对于本配置文件的路径，如 ../vastarmorai-materials。影响：受管内置实例检索当前部署的资料数据库。独立实例或自定义目录实例只检索指定目录，路径不存在或指向文件时启动失败。",
           "type": "string",
           "minLength": 1
         },

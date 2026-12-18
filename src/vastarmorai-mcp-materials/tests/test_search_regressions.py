@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from vastarmorai_mcp_materials import materials
+from vastarmorai_mcp_materials import materials, records
 from vastarmorai_mcp_materials.materials import MaterialIndex
 
 from .helpers import make_config, write_material
@@ -320,6 +320,63 @@ def test_repeated_segments_do_not_repeat_document_scoring(tmp_path: Path, monkey
     response = index.search("Products", "RX 9070 XT," * 100)
     assert response["results"]
     assert calls == 1
+
+
+def test_semantic_deadline_starts_once_for_all_subqueries(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = 1.0
+    monkeypatch.setattr(records, "monotonic", lambda: clock)
+    prepared = materials._prepare_query("RX 9070 XT Win10 驱动，RX 9060 XT Win11 驱动")
+    first, second = prepared.support_scopes
+    clock = 5.0
+    assert first.semantic_deadline == 5.25
+    clock = 5.5
+    assert second.semantic_deadline == prepared.semantic_deadline == 5.25
+
+
+def test_snapshot_retry_shares_budget_but_new_request_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ticks = iter((3.0, 4.0))
+    monkeypatch.setattr(records, "monotonic", lambda: next(ticks))
+    index = MaterialIndex(make_config(tmp_path).materials)
+    current = iter((False, True, True))
+    monkeypatch.setattr(index, "_still_current", lambda snapshot: next(current))
+    deadlines = []
+
+    def rank(snapshot, candidates, scope):
+        deadlines.append(scope.semantic_deadline)
+        return []
+
+    monkeypatch.setattr(index, "_rank_single", rank)
+    for _ in range(2):
+        index.search("AboutVASTARMOR", "你们在哪些城市搞技术开发？")
+    assert deadlines == [3.25, 3.25, 4.25]
+
+
+def test_managed_page_role_survives_an_old_directory_name() -> None:
+    path = "ServiceSupport/DriverDownload/index.md"
+    raw = '+++\npage_type = "user_manual"\n+++\n# RX 9070 XT 使用说明\n安装显卡。'
+    manual = materials.parse_document(path, raw, managed=True)
+    moved = materials.parse_document("ServiceSupport/new-section/manual.md", raw, managed=True)
+    assert not materials._is_catalog(manual)
+    assert materials._score(manual, "RX 9070 XT 驱动") == materials._score(moved, "RX 9070 XT 驱动") == 0
+    assert materials._score(manual, "使用说明") == materials._score(moved, "使用说明") > 0
+    # An old standalone collection can still indicate a catalog by its directory alone.
+    assert materials._is_catalog(materials.parse_document(path, "# 驱动目录"))
+
+
+def test_directory_uses_scanned_category_while_managed_documents_validate_section(tmp_path: Path) -> None:
+    path = "Products/source.md"
+    file = write_material(tmp_path, path, title="显卡", source_url="https://example.com", body="详细说明")
+    raw = file.read_text(encoding="utf-8").replace("+++\n", '+++\nsection = "ServiceSupport"\n', 1)
+    file.write_text(raw, encoding="utf-8")
+    assert MaterialIndex(make_config(tmp_path).materials).search("Products")["results"]
+    assert materials.parse_document(path, raw, managed=True).category == "ServiceSupport"
+    with pytest.raises(ValueError, match="section"):
+        materials.parse_document(path, raw.replace("ServiceSupport", "Unknown"), managed=True)
+    for unsafe in ("../source.md", "/source.md"):
+        with pytest.raises(ValueError, match="path"):
+            materials.parse_document(unsafe, raw, managed=True)
 
 
 @pytest.mark.parametrize("stage", ["resolve", "stat", "directory"])

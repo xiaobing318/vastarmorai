@@ -327,7 +327,7 @@ def _owned_log_name(name: str) -> bool:
     if not match:
         return False
     role = match[1]
-    return role in {"launcher", "supervisor", "gateway", "llama"} or is_service_id(role)
+    return role in {"launcher", "supervisor", "gateway", "llama", "embedding"} or is_service_id(role)
 
 
 def prune_logs(log_dir: Path, retention_days: int, active_run_ids: Iterable[str] = ()) -> None:

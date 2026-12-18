@@ -148,14 +148,25 @@ def _private_role(argv: list[str]) -> int:
         parser.add_argument("--type", required=True)
         parser.add_argument("--service-id", required=True)
         parser.add_argument("--run-directory", type=Path, required=True)
+        parser.add_argument("--builtin-materials", action="store_true")
+        parser.add_argument("--materials-hybrid", action="store_true")
         args = parser.parse_args(argv[1:])
         if not is_service_id(args.service_id):
             raise ValueError("非法 MCP 服务 ID")
         directory = state.require_run_directory(args.run_directory)
         with home_lease():
+            extra = []
+            if args.builtin_materials:
+                if args.type != "materials":
+                    raise ValueError("仅资料服务可加载内置资料库")
+                database = state.io_directory(state.paths().data / directory.parent.name / "materials.sqlite3")
+                extra = ["--materials-database", str(state.checked_database(database))]
+                if args.materials_hybrid:
+                    extra.extend(("--materials-embedding-state", str(directory / "materials-embedding.json")))
             run_service(args.type, [
                 "--config", str(checked_path(directory / f"{args.service_id}.config.json")),
                 "--runtime-file", str(checked_path(directory / f"{args.service_id}.runtime.json")),
+                *extra,
             ])
         return 0
     if argv[0] == "_gateway":

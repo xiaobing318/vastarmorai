@@ -1,0 +1,310 @@
+"""Single-flight daily checks and supervised publication for one deployment."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
+
+from .. import lifecycle_gate, state
+from .embedding_runtime import EmbeddingRuntime
+
+if TYPE_CHECKING:
+    from ..request_gate import Writes
+    from .publisher import Publisher
+    from .repository import Repository
+
+
+def daily_slots(now: datetime, daily_at: str) -> tuple[datetime, datetime]:
+    local = now.astimezone(ZoneInfo("Asia/Shanghai"))
+    hour, minute = map(int, daily_at.split(":"))
+    last = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if last > local:
+        last -= timedelta(days=1)
+    return last, last + timedelta(days=1)
+
+
+_FORMAT = "vastarmorai-materials-activation-v1"
+
+
+def _activation(config: Path) -> tuple[Path, dict[str, str]]:
+    path = state.data_dir(config) / "materials.activation.json"
+    marker = state.read_json(path)
+    if marker is None:
+        return path, {}
+    if marker.get("format") != _FORMAT:
+        raise ValueError("无法确认资料自动更新记录的归属，已保留原文件")
+    slots = {}
+    records = [marker, marker["previous"]] if "previous" in marker else [marker]
+    for record in records:
+        if (not isinstance(record, dict) or not isinstance(record.get("dailyAt"), str)
+                or not isinstance(record.get("skipThrough"), str)):
+            raise ValueError("资料自动更新的启用记录无效")
+        daily_at = record["dailyAt"]
+        boundary = datetime.fromisoformat(record["skipThrough"])
+        if boundary.tzinfo is None or daily_slots(boundary, daily_at)[0] != boundary or daily_at in slots:
+            raise ValueError("资料自动更新的启用时间无效")
+        slots[daily_at] = boundary.astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
+    return path, slots
+
+
+def save_activation(config: Path, daily_at: str, now: datetime | None = None, *,
+                    previous_at: str | None = None) -> None:
+    """Stage a boundary without advancing the currently running schedule."""
+    last, _ = daily_slots(now or datetime.now().astimezone(), daily_at)
+    path, slots = _activation(config)
+    marker: dict = {"format": _FORMAT, "dailyAt": daily_at, "skipThrough": last.isoformat()}
+    # Until the configuration is replaced, the old boundary must survive both a
+    # failed write and a process exit. Keep only the entry for that active time.
+    if previous_at and previous_at != daily_at and previous_at in slots:
+        marker["previous"] = {"dailyAt": previous_at, "skipThrough": slots[previous_at]}
+    state.write_json(path, marker)
+
+
+def activation_slot(config: Path, settings: dict) -> str | None:
+    return _activation(config)[1].get(settings["dailyAt"]) if settings["enabled"] else None
+
+
+class Scheduler:
+    def __init__(self, repository: Repository, publisher: Publisher, settings: Callable[[], dict],
+                 logger: logging.Logger, *, hybrid: bool = False):
+        self.repository = repository
+        self.publisher = publisher
+        self.settings = settings
+        self.log = logger
+        self.embedding = EmbeddingRuntime(hybrid, logger)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._timer = threading.Thread(target=self._loop, name="materials-schedule", daemon=True)
+        self._worker: threading.Thread | None = None
+        self._writes: Writes | None = None
+        self._running: str | None = None
+        self._action: str | None = None
+        self._progress: dict = {}
+        self._error: str | None = None
+        self._next: str | None = None
+        self._scheduled = False
+        self._cancel_timer = threading.Event()
+        self._schedule: tuple[bool, str] | None = None
+        self._last = repository.last_slot()
+        self._available = threading.Event()
+
+    def start(self, writes: Writes) -> None:
+        self._writes = writes
+        self.embedding.start(self, writes)
+        self._timer.start()
+
+    def set_available(self, available: bool) -> None:
+        if available:
+            self._available.set()
+        else:
+            self._available.clear()
+
+    @property
+    def available(self) -> bool:
+        return self._available.is_set() and not self._stop.is_set()
+
+    def status(self) -> dict:
+        index = self.embedding.snapshot()
+        with self._lock:
+            return {"running": bool(self._running), "taskId": self._running, "action": self._action,
+                    "progress": dict(self._progress), "nextAt": self._next, "error": self._error,
+                    **index}
+
+    def _cancelled(self) -> bool:
+        return (not self.available or not self._writes or self._writes.draining or self._writes.closed
+                or self._scheduled and self._cancel_timer.is_set())
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self.embedding.stop()
+        finally:
+            with self._lock:
+                worker = self._worker
+            for thread in (self._timer, worker):
+                if thread and thread.is_alive():
+                    thread.join(timeout=35)
+                    if thread.is_alive():
+                        raise RuntimeError("资料更新任务未完成清理")
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.tick(datetime.now().astimezone())
+            except Exception as exc:
+                with self._lock:
+                    if self._error != str(exc):
+                        self.log.warning("资料调度失败：%s", exc)
+                    self._error = str(exc)
+            self._stop.wait(2)
+
+    def tick(self, now: datetime) -> None:
+        if self._writes is None or self._writes.draining or lifecycle_gate.maintenance_pending():
+            return
+        settings = self.settings()
+        schedule = settings["enabled"], settings["dailyAt"]
+        last, upcoming = daily_slots(now, schedule[1])
+        slot = last.isoformat()
+        with self._lock:
+            changed = self._schedule is not None and self._schedule != schedule
+            if changed and self._scheduled and not schedule[0]:
+                self._cancel_timer.set()
+            # Apply only the boundary of the configuration actually read. A save
+            # just before the deadline may first be observed just after it.
+            boundary = settings.get("skipThrough") or (slot if changed else None)
+            if schedule[0] and boundary and boundary > (self._last or ""):
+                with self._writes.condition:
+                    if self._writes.draining or self._writes.closed or self._stop.is_set():
+                        return
+                    self._writes.active += 1
+                try:
+                    self.repository.advance_slot(boundary)
+                    self._last = boundary
+                finally:
+                    self._release()
+            self._schedule = schedule
+            self._next = upcoming.isoformat() if schedule[0] else None
+            if (not schedule[0] or not self.available or self._running or self._writes.materials_busy
+                    or (self._last is not None and self._last >= slot)):
+                return
+            self._submit("update", slot, None)
+            self._last = slot
+
+    def submit(self, action: str, *, expected: tuple[int, int] | None = None, revision: str | None = None) -> str:
+        if action not in ("check", "update", "rollback"):
+            raise ValueError("资料操作无效")
+        with self._lock:
+            return self._submit(action, None, expected, revision)
+
+    def _submit(self, action: str, slot: str | None, expected: tuple[int, int] | None,
+                revision: str | None = None) -> str:
+        writes = self._writes
+        if self._running or writes is None:
+            raise RuntimeError("资料库忙或尚未就绪")
+        target = None
+        if action == "rollback":
+            head = self.repository.head()
+            if (head.pending is not None or not isinstance(expected, tuple) or len(expected) != 2
+                    or any(type(value) is not int for value in expected)
+                    or expected[0] != head.active or expected[1] == head.active):
+                raise ValueError("资料版本已变化，请刷新后再试")
+            target = expected[1]
+            if revision is None:
+                # The old two-id API only permits the immediately previous version.
+                if target != head.previous:
+                    raise ValueError("资料版本已变化，请刷新后再试")
+                revision = head.revision
+            elif revision != head.revision or target not in self.repository.confirmed_versions():
+                raise ValueError("资料版本已变化，请刷新后再试")
+        with writes.condition:
+            if self._cancelled() or lifecycle_gate.maintenance_pending():
+                raise RuntimeError("内置资料服务不可用或正在停止")
+            if writes.materials_busy:
+                raise RuntimeError("资料库正准备导出")
+            # Reserve admission before acknowledging the request. The maintenance
+            # verifier may only run after the worker has persisted its final report.
+            writes.active += 1
+            writes.materials_busy = True
+        task = uuid.uuid4().hex
+        started = False
+        try:
+            self.repository.start(task, "scheduled" if slot is not None else action, slot)
+            started = True
+            self._scheduled = slot is not None
+            self._cancel_timer.clear()
+            self._running, self._action, self._progress, self._error = task, action, {}, None
+            self._worker = threading.Thread(target=self._execute, args=(task, action, target, revision),
+                                            name="materials-update", daemon=True)
+            self._worker.start()
+        except BaseException:
+            self._running = self._action = None
+            self._scheduled = False
+            try:
+                if started:
+                    self.repository.finish(task, "failed", {"errors": ["无法启动资料任务"]})
+            finally:
+                self._release(task=True)
+            raise
+        return task
+
+    def _release(self, *, task: bool = False) -> None:
+        with self._writes.condition:
+            if task:
+                self._writes.materials_busy = False
+            self._writes.active -= 1
+            self._writes.condition.notify_all()
+
+    def _execute(self, task: str, action: str, target: int | None, revision: str | None) -> None:
+        result, report = "failed", {}
+        error = None
+
+        def progress(value: dict) -> None:
+            if self._cancelled():
+                raise CancelledError
+            with self._lock:
+                self._progress = dict(value)
+            self.repository.progress(task, value)
+
+        try:
+            from . import engine
+
+            targets = self.publisher.capture()
+            head = self.repository.head()
+            if not targets.readers or self._cancelled():
+                raise CancelledError
+            if action == "rollback":
+                if target is None or revision != head.revision:
+                    raise RuntimeError("资料版本已变化")
+                report = {"candidate": self.repository.prepare_rollback(target), "complete": True}
+            else:
+                def refresh(parent: int, **data) -> None:
+                    if self._cancelled():
+                        raise CancelledError
+                    if action != "update" or parent != head.active:
+                        raise RuntimeError("资料检查不能提交新状态")
+                    self.publisher.refresh(targets, parent, **data)
+
+                report = engine.run(self.repository, check=action == "check", cancelled=self._cancelled,
+                                    progress=progress, refresh=refresh)
+            if self._cancelled():
+                raise CancelledError
+            version = report.get("candidate")
+            if version is not None:
+                if action == "check":
+                    raise RuntimeError("仅检查任务不得发布候选资料")
+                self.publisher.publish(targets, head.active, version, self._cancelled, task=task, report=report)
+            if version is not None or report.get("complete"):
+                result = "success"
+            if not report.get("complete"):
+                error = ("已发布核验通过的部分资料，请查看未完成项目" if version is not None
+                         else "本轮官网检查未完成，请查看更新报告")
+        except CancelledError:
+            result = "cancelled"
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            self.log.exception("资料任务失败：%s", task)
+            report.setdefault("errors", []).append(error)
+        finally:
+            try:
+                pending = self.repository.head().pending
+                if pending is not None:
+                    self.repository.discard(pending)
+                self.repository.finish(task, result, report)
+            except Exception as exc:
+                error = f"资料任务状态保存失败：{exc}"
+                self.log.exception(error)
+                with self._writes.condition:
+                    self._writes.failed = True
+            finally:
+                with self._lock:
+                    self._running = self._action = None
+                    self._scheduled = False
+                    self._error = error
+                self._release(task=True)

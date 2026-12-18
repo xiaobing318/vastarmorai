@@ -53,6 +53,62 @@ def _secondary_profile(store):
     return path
 
 
+def test_materials_schedule_uses_shared_revision_and_preserves_unrelated_fields(deployment):
+    document = state.read_json(deployment.path)
+    # A missing setting in an existing profile never opts into model loading.
+    defaults = {**document.pop("materialsSync"), "hybrid": False}
+    document.pop("admin")
+    state.write_json(deployment.path, document)
+    snapshot = deployment.materials_snapshot()
+    assert snapshot == {"revision": deployment.snapshot()["revision"], "settings": defaults}
+    settings = {"enabled": True, "dailyAt": "23:59", "hybrid": True, "maxVersions": 7, "idleSeconds": 120}
+    result = deployment.save_materials(snapshot["revision"], settings)
+    assert result == deployment.materials_snapshot()
+    assert result["settings"] == settings
+    assert state.read_json(deployment.path) == {**document, "materialsSync": settings}
+    with pytest.raises(RevisionConflict):
+        deployment.save_materials(snapshot["revision"], defaults)
+    # Older editors must not reset retention or indexing preferences.
+    result = deployment.save_materials(result["revision"], {"enabled": False, "dailyAt": "03:00"})
+    assert result["settings"] == {**settings, "enabled": False, "dailyAt": "03:00"}
+    deployment.set_enabled(document["mcpServers"][0]["id"], False)
+    with pytest.raises(RevisionConflict):
+        deployment.save_materials(result["revision"], defaults)
+    assert deployment.materials_snapshot()["settings"] == result["settings"]
+
+
+def test_new_schedule_is_registered_before_restarting_can_observe_it(deployment, monkeypatch):
+    current = deployment.materials_snapshot()
+    enabled = {**current["settings"], "enabled": True}
+    observed = []
+    write = state.write_json
+
+    def observe(path, document):
+        if path.name == "materials.activation.json":
+            observed.append((document["dailyAt"], state.read_json(deployment.path)["materialsSync"]["enabled"]))
+        write(path, document)
+
+    monkeypatch.setattr(state, "write_json", observe)
+    updated = deployment.save_materials(current["revision"], enabled)
+    assert observed == [("03:00", False)]
+    updated = deployment.save_materials(updated["revision"], {**enabled, "hybrid": True})
+    assert len(observed) == 1
+    deployment.save_materials(updated["revision"], {**enabled, "dailyAt": "19:30"})
+    assert observed[-1] == ("19:30", True)
+
+
+def test_bad_materials_schedule_never_modifies_the_configuration(deployment):
+    original = deployment.path.read_bytes()
+    revision = deployment.materials_snapshot()["revision"]
+    for invalid in (None, {"enabled": True}, {"dailyAt": "08:00"}, {"enabled": False, "dailyAt": "24:00"},
+                    {"enabled": 1, "dailyAt": "03:00"}, {"enabled": True, "dailyAt": "01:00", "extra": 0},
+                    {"enabled": False, "dailyAt": "03:00", "maxVersions": 0},
+                    {"enabled": False, "dailyAt": "03:00", "idleSeconds": 3601}):
+        with pytest.raises(ValueError, match="materialsSync"):
+            deployment.save_materials(revision, invalid)
+        assert deployment.path.read_bytes() == original
+
+
 def test_pending_edit_cannot_overwrite_external_configuration(deployment, tmp_path):
     store = deployment
     external = tmp_path / "external.json"

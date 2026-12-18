@@ -39,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", required=True, help="Path to vastarmorai-mcp-materials.json")
     parser.add_argument("--runtime-file", help="Optional discovery JSON under VASTARMORAI_HOME/state/standalone")
+    parser.add_argument("--materials-database", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--materials-embedding-state", type=Path, help=argparse.SUPPRESS)
     return parser
 
 
@@ -108,7 +110,13 @@ def main(argv: list[str] | None = None, *, managed: bool = False) -> None:
     stage = "configuration"
     try:
         with server_lease(managed=managed):
-            config = load_server_config(args.config)
+            if args.materials_database is not None:
+                if not managed:
+                    raise ValueError("The materials database requires a managed instance")
+                config = load_server_config(args.config, database=args.materials_database,
+                                            embedding_state=args.materials_embedding_state)
+            else:
+                config = load_server_config(args.config)
             stage = "runtime_path"
             runtime_file = discovery_path(args.runtime_file, managed=managed)
             stage = "service"

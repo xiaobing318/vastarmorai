@@ -1,0 +1,804 @@
+"""One supervised crawl. Collect and verify before handing a private candidate to the publisher."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from dataclasses import replace
+from datetime import datetime
+from hashlib import sha256
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+import anyio
+
+from vastarmorai_mcp_materials.materials import parse_document
+
+from . import adapters, assets, comparison, verification
+from .adapters.contracts import ORIGIN
+from .fetcher import BudgetExceeded, Fetcher
+from .history import Evidence, asset_key, detail, resource_url
+
+if TYPE_CHECKING:
+    from .repository import Repository
+
+
+_EXTERNAL = (
+    ("catalog:support", "技术支持", "technical_support_catalog", "technical_support_article"),
+    ("catalog:support", "智能小瀚", "smart_qa_entry", None),
+    ("catalog:media", "社群服务", "community_service", None),
+    ("catalog:media", "产品评测", "product_review_catalog", "product_review_entry"),
+    ("catalog:media", "产品视频", "product_video_catalog", "product_video_entry"),
+)
+_DETACHED = "官网外部入口已变更，旧关联内容尚未核验"
+_UNRESOLVED = "官网条目的业务身份无法唯一确认，等待人工核验"
+_ANSWER_FIELDS = ("invalidated_fields", "invalidated_sections", "image_transcription_status",
+                  "asset_urls", "related_urls", "transcription_status", "source_status")
+
+
+class _Round:
+    def __init__(self, repository: Repository, check: bool, progress: Callable[[dict], None],
+                 refresh: Callable | None = None):
+        self.repository, self.check, self.progress = repository, check, progress
+        self.refresh = refresh or repository.refresh
+        self.now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        self.active = Evidence(repository)
+        self.snapshot = self.active.snapshot
+        self.sources = self.active.sources
+        self.originals = self.active.originals
+        self.links = self.active.links
+        self.paths = self.active.paths
+        self.old = self.active.docs
+        self.blocked = self.active.blocked
+        self.history = [self.active]
+        self.history.extend(Evidence(repository, version) for version in repository.confirmed_versions()
+                            if version != self.snapshot.version)
+        # Observe each identity at its active binding, or its newest retained
+        # binding when absent from the live revision. Older URLs are aliases.
+        self.bindings = {identity: evidence for evidence in reversed(self.history)
+                         for identity in evidence.by_identity}
+        self.strikes = repository.missing_by_identity()
+        self.present: set[str] = set()
+        self.products_complete = True
+        self.probing_history = False
+        self.confirmations: dict[str, int] = {}
+        manifest = repository.maintenance("source-manifest.json")
+        self.hashes = comparison.seed_hashes(manifest)
+        self.seed_pages = comparison.seed_pages(manifest)
+        self.reviewed = repository.maintenance("reviewed")
+        self.unavailable: set[str] = set()
+        self.resolved: set[str] = set()
+        self.wallpages: dict[str, set[str]] = {}
+        self.directories: set[str] = set()
+        self.records: dict[str, adapters.Record] = {}
+        self.moves = defaultdict(lambda: defaultdict(list))
+        self.destinations: dict[str, str] = {}
+        self.provenance: dict[str, dict] = {}
+        self.resources: dict[str, list[str]] = {}
+        self.business_assets: set[str] = set()
+        self.missing_assets: dict[str, str] = {}
+        self.downloaded: dict[str, dict] = {}
+        # Releases that keyed withdrawals by the original href may contain
+        # several fragment aliases. Only a fresh download may clear them.
+        self.withdrawn = defaultdict(set)
+        for url in repository.withdrawn():
+            self.withdrawn[resource_url(url)].add(url)
+        self.missing: set[str] = set()
+        self.invalid: dict[str, str] = {}
+        self.changes: list[dict] = []
+        self.restored: dict[str, str] = {}
+        self.errors: list[str] = []
+        self.pages = 0
+
+    def _report(self, path: str, kind: str, detail: str, source: str) -> None:
+        self.changes.append({"path": path, "kind": kind, "detail": detail, "source": source})
+
+    def _restrict(self, reasons: dict[Evidence, dict[str, str]], *, withdrawn: dict[str, bool] | None = None) -> None:
+        # A cancellation between two writes would otherwise let a rollback
+        # revive invalid material. Include all dependents in this same commit.
+        changes = {e.snapshot.version: restrictions for e in self.history
+                   if (restrictions := e.restrictions(reasons.get(e, {})))}
+        if not self.check and (withdrawn or changes):
+            try:
+                self.repository.restrict_versions(changes, withdrawn=withdrawn)
+            except ValueError as exc:
+                raise RuntimeError("未能提交资料失效状态") from exc
+
+    def _reappeared(self, identities: set[str]) -> None:
+        # A confirmed reappearance breaks the streak even if this candidate
+        # is cancelled, fails publication or is later rolled back.
+        self.present.update(identities)
+        reset = {identity: 0 for identity in identities if self.strikes.pop(identity, 0)}
+        if reset and not self.check:
+            self.repository.set_missing(reset)
+
+    def _failed_page(self, url: str, message: str, *, unsafe: bool) -> None:
+        self.errors.append(f"{url} — {message}")
+        if (not self.probing_history
+                and urlsplit(url).path.strip("/").partition("/")[0] in ("vga", *adapters.products.SERIES)):
+            self.products_complete = False
+        if unsafe:
+            self.resolved.add(url)
+            reasons = {e: e.unavailable(url, message) for e in self.history}
+            if url == ORIGIN + "/":
+                for evidence in self.history:
+                    reasons[evidence].update(self._external_entries(evidence, unavailable=True))
+            self._restrict(reasons)
+            self.invalid.update(reasons[self.active])
+        else:
+            self.unavailable.add(url)
+            self._restrict({e: e.unverified_pages(self.active, {url}) for e in self.history[1:]})
+
+    def _external_entries(self, evidence: Evidence, *, unavailable: bool = False) -> dict[str, str]:
+        """Keep externally reviewed material only under its original official entry."""
+        blocked = {}
+        for role, title, kind, child_kind in _EXTERNAL:
+            menu = self.records.get(role)
+            if not menu and not unavailable:
+                continue
+            parents = evidence.manual.get(kind, {})
+            children = evidence.manual.get(child_kind, {}) if child_kind else {}
+            targets = [entry["url"] for entry in menu.facts["entries"] if entry["title"] == title] if menu else []
+            unchanged = (len(parents) == len(targets) == 1
+                         and comparison.same_entry(next(iter(parents.values())).source_url, targets[0]))
+            for path in (*parents, *children):
+                if not unchanged:
+                    blocked[path] = _DETACHED
+                    if evidence is self.active:
+                        self._report(path, "restricted", _DETACHED, ORIGIN + "/")
+                elif evidence is self.active and self.snapshot.restrictions.get(path) == _DETACHED:
+                    self.restored[path] = self.snapshot.documents[path]
+                    self._report(path, "changed", "官网恢复原入口，沿用原核验状态和日期", menu.source_url)
+        return blocked
+
+    def _directory(self, kind: str, reasons: dict[Evidence, dict[str, str]]) -> None:
+        """Quarantine at the directory boundary. Only an entire successful run can advance counts."""
+        self.directories.add(kind)
+        for evidence in self.history:
+            for key, path in evidence.paths.items():
+                if evidence.docs[path].metadata["page_type"] == kind and key not in self.records:
+                    reasons[evidence][path] = "官网目录已缺少该条目，等待完整检查确认下架"
+
+    def _catalogues(self, url: str, page: adapters.Page, reasons: dict[Evidence, dict[str, str]]) -> None:
+        if url == ORIGIN + "/download/":
+            self._directory("driver_entry", reasons)
+        if any(record.page_type == "wallpaper_catalog" for record in page.records):
+            self.wallpages[url] = {url, *page.links}
+            visited = set(self.wallpages)
+            expected = {f"{ORIGIN}/wallpaper/" if i == 1 else f"{ORIGIN}/wallpaper_{i}/"
+                        for i in range(1, len(visited) + 1)}
+            if visited == expected and all(required == visited for required in self.wallpages.values()):
+                self._directory("wallpaper", reasons)
+
+    def _product(self, record: adapters.Record, path: str) -> tuple[adapters.Record, bool]:
+        if ORIGIN + "/" not in self.unavailable:
+            return verification.bind_banners(self.records.get("official:official_channels"), record), False
+        # A homepage outage says nothing about a previously verified banner.
+        # Carry it only if the complete resulting product is otherwise identical.
+        previous = self.sources.get(path, {})
+        banners = previous.get("facts", {}).get("banners")
+        if not banners or path in self.snapshot.restrictions:
+            return record, False
+        images = [image for banner in banners for image in banner["images"]]
+        retained = replace(record, facts={**record.facts, "banners": banners},
+                           related_urls=tuple(dict.fromkeys((*record.related_urls, ORIGIN + "/"))),
+                           asset_urls=tuple(dict.fromkeys((*record.asset_urls, *images))))
+        if verification.fingerprint(retained) == previous["fingerprint"]:
+            return retained, True
+        return record, False
+
+    def _accept(self, url: str, final: str, raw: bytes) -> tuple[str, ...]:
+        page = adapters.parse_page(final, raw)
+        if not page.records:
+            raise ValueError("官网资料为空")
+        text = verification.visible(raw)
+        occupied = set(self.resources)
+        proposed = {}
+        for record in page.records:
+            verification.verify(record, text)
+            if record.key in proposed or record.key in self.records:
+                raise ValueError(f"条目标识发生冲突 {record.key}")
+            path = self.active.destination(record, occupied)
+            proposed[record.key] = path
+            occupied.add(path)
+        returned = set()
+        self.destinations.update(proposed)
+        seen = set()
+        restrict = defaultdict(dict)
+        page_hash = sha256(raw).hexdigest() if self.check else self.repository.put_blob(raw)
+        captured = datetime.now(ZoneInfo("UTC")).isoformat()
+        same_page = self.seed_pages.get(urlsplit(final).path) == page_hash
+        for record in page.records:
+            path = proposed[record.key]
+            retained = False
+            prior_path = self.paths.get(self.active.match(record), path)
+            if record.page_type == "product_detail":
+                record, retained = self._product(record, prior_path)
+            self.records[record.key] = record
+            self.resources[path] = list(dict.fromkeys(map(resource_url, record.asset_urls)))
+            seen.update(self.resources[path])
+            digest = verification.fingerprint(record)
+            for evidence in self.history:
+                identity = evidence.match(record)
+                if identity not in evidence.paths:
+                    continue
+                old_path = evidence.paths[identity]
+                if (identity == record.key and evidence is self.active
+                        and evidence.same_identity(old_path, record)):
+                    returned.add(evidence.identities[old_path])
+                if "fingerprint" not in evidence.sources[old_path]:
+                    for resource in record.asset_urls:
+                        if asset_key(resource) in self.hashes:
+                            evidence.owners[asset_key(resource)].add(old_path)
+                if identity != record.key:
+                    self.moves[evidence][identity].append(record.key)
+                    restrict[evidence][old_path] = "同一组产品编号出现新的官网地址，等待核验"
+                elif evidence.changed(old_path, record, digest, same_page):
+                    restrict[evidence][old_path] = "官网事实已更新，等待新版本核验"
+            identity_key = record.identity_key
+            self.provenance[path] = {
+                "key": record.key, "url": url, "finalUrl": final, "locator": record.locator,
+                "identityKey": identity_key,
+                "htmlSha256": page_hash, "checkedHtmlSha256": page_hash,
+                "capturedAt": captured, "facts": record.facts, "pageAssets": [],
+                "officialText": record.body, "relatedUrls": list(record.related_urls),
+                "checkedAt": self.now.isoformat(), "fingerprint": digest, "missing": 0,
+            }
+            if retained:
+                self.provenance[path]["warning"] = "官网首页暂不可用，沿用上次核验的首页介绍。"
+                self.provenance[path]["checkedAt"] = self.sources[prior_path]["checkedAt"]
+        self.business_assets.update(seen)
+        # Keep one ordered archive link per page resource. It is deliberately
+        # absent from the verified record, fingerprint and citation graph.
+        anchor = proposed[page.records[-1].key]
+        extras = [u for u in dict.fromkeys(map(resource_url, page.assets)) if u not in seen]
+        self.provenance[anchor]["pageAssets"] = extras
+        self.resources[anchor].extend(extras)
+        for evidence in self.history:
+            restrict[evidence].update(evidence.changed_citations(final, page))
+        if final == ORIGIN + "/":
+            for evidence in self.history:
+                restrict[evidence].update(self._external_entries(evidence))
+        self._catalogues(final, page, restrict)
+        self._restrict(restrict)
+        self._reappeared(returned)
+        self.pages += 1
+        return page.links
+
+    async def _scan(self, fetcher: Fetcher) -> None:
+        queue = deque(adapters.SEEDS)
+        seen = set(queue)
+        visited = self.resolved
+        # Probe historical detail URLs only after all officially linked pages
+        # and redirects have been visited. Absence from one menu is insufficient.
+        for probing in (False, True):
+            if probing:
+                self.probing_history = True
+                issues = comparison.validate_listing(self.records, visited)
+                self.errors.extend(issues)
+                if issues and "catalog:products" in self.records:
+                    products = {k: r for k, r in self.records.items() if r.page_type in ("catalog", "product_series")}
+                    if comparison.validate_listing(products, set()):
+                        self.products_complete = False
+                if self.wallpages and "wallpaper" not in self.directories:
+                    self.errors.append("壁纸列表各分页未能互相印证")
+                for evidence in self.history:
+                    for key, path in evidence.paths.items():
+                        doc = evidence.docs[path]
+                        if (key not in self.records and key not in self.moves[evidence]
+                                and doc.metadata["page_type"] in {"product_detail", "news_article"}):
+                            url = detail(doc.source_url)
+                            if url not in seen and url not in visited:
+                                queue.append(url)
+                                seen.add(url)
+            while queue:
+                url = queue.popleft()
+                self.progress({"phase": "pages", "done": len(seen) - len(queue) - 1,
+                               "total": len(seen), "bytes": fetcher.bytes})
+                try:
+                    response = await fetcher.get(url)
+                except BudgetExceeded:
+                    raise
+                except ValueError as exc:
+                    self._failed_page(url, str(exc), unsafe=False)
+                    continue
+                # A redirect to an already visited home page or page 1 must
+                # never satisfy a missing directory, pagination or detail.
+                if response.url != url:
+                    self._failed_page(url, f"官网页面重定向至其他地址 {response.url}", unsafe=True)
+                    continue
+                if response.status in {404, 410}:
+                    if probing:
+                        self.missing.add(url)
+                        visited.add(url)
+                        message = "官网详情已无法访问，等待完整检查确认下架"
+                        self._restrict({e: e.unavailable(url, message) for e in self.history})
+                    else:
+                        self._failed_page(url, "官网链接失效，目录仍可见", unsafe=True)
+                    continue
+                if response.url in visited:
+                    continue
+                try:
+                    links = self._accept(url, response.url, response.body)
+                except ValueError as exc:
+                    self._failed_page(url, str(exc), unsafe=True)
+                    continue
+                visited.add(response.url)
+                for link in links:
+                    if link not in seen:
+                        if len(seen) >= 2000:
+                            raise BudgetExceeded("官网分页或链接数量超出限制")
+                        queue.append(link)
+                        seen.add(link)
+
+    def _defer_product_moves(self) -> None:
+        """An unreachable detail could still claim the SKU. Keep its old identity and strike."""
+        known = {codes for evidence in self.history for codes in evidence.skus}
+        groups = Counter(r.identity_key for r in self.records.values() if r.page_type == "product_detail")
+        for key, record in list(self.records.items()):
+            if record.page_type != "product_detail" or groups[record.identity_key] != 1:
+                continue
+            prior = self.paths.get(key)
+            if prior and self.active.same_identity(prior, record):
+                continue
+            if not prior and frozenset(record.facts["skus"]) not in known:
+                continue
+            path = self.destinations.pop(key)
+            self.records.pop(key)
+            self.provenance.pop(path)
+            self.resources.pop(path)
+            self.invalid.pop(path, None)
+            self.resolved.discard(record.source_url)
+            self._report(path, "restricted", "产品采集不完整，暂缓确认官网地址或编号变化", record.source_url)
+        self.business_assets = {resource_url(url) for r in self.records.values() for url in r.asset_urls}
+
+    def _resolve_moves(self) -> None:
+        """Reuse a logical path only when its former URL is no longer in use."""
+        if not self.products_complete:
+            self._defer_product_moves()
+            return
+        for evidence, moves in self.moves.items():
+            for old, targets in moves.items():
+                if old in self.records or len(targets) != 1:
+                    continue
+                new, = targets
+                path = evidence.paths[new] = evidence.paths.pop(old)
+                if evidence is self.active:
+                    provisional = self.destinations[new]
+                    self.destinations[new] = path
+                    self.provenance[path] = self.provenance.pop(provisional)
+                    self.resources[path] = self.resources.pop(provisional)
+                    if provisional in self.invalid:
+                        self.invalid[path] = self.invalid.pop(provisional)
+
+    def _resolve_presence(self) -> None:
+        """Prefer the live source, then an unambiguous move, then historical-only evidence."""
+        aliases = defaultdict(set)
+        historical = defaultdict(set)
+        for evidence in self.history:
+            for key, path in evidence.paths.items():
+                record = self.records.get(key)
+                identity = evidence.identities[path]
+                if (evidence is not self.active and self.bindings[identity] is evidence
+                        and record and evidence.same_identity(path, record)):
+                    historical[key].add(identity)
+                if alias := evidence.identity_key(path):
+                    aliases[alias].add(identity)
+        present = set()
+        for key, record in self.records.items():
+            source = self.provenance[self.destinations[key]]
+            alias = source["identityKey"]
+            path = self.paths.get(key)
+            if path and self.active.same_identity(path, record):
+                present.add(self.active.identities[path])
+            elif alias and not source.get("identityReview") and len(aliases[alias]) == 1:
+                present.update(aliases[alias])
+            else:
+                present.update(historical.get(key, ()))
+        self._reappeared(present)
+
+    def _original_status(self, url: str, digest: str | None) -> str | None:
+        url = resource_url(url)
+        reasons = {}
+        before = None
+        for evidence in self.history:
+            reasons[evidence], previous = evidence.original(url, digest, self.hashes)
+            if evidence is self.active:
+                before = previous
+        dead = digest is None
+        aliases = self.withdrawn.get(url, ())
+        update = {key: False for key in aliases if key != url}
+        if dead != (url in aliases):
+            update[url] = dead
+        self._restrict(reasons, withdrawn=update)
+        if dead:
+            self.withdrawn[url] = {url}
+        else:
+            self.withdrawn.pop(url, None)
+        return before
+
+    async def _originals(self, fetcher: Fetcher) -> None:
+        owners = defaultdict(list)
+        for path, urls in self.resources.items():
+            for url in urls:
+                owners[url].append(path)
+        # Only current records can gain attachments. A historical check can
+        # revoke evidence but must never modify the old snapshot's bytes.
+        scheduled = {asset_key(url) for url in owners}
+        probes = {}
+        for evidence in self.history:
+            for url, previous in evidence.originals_to_check(self.hashes):
+                key = asset_key(url)
+                if key not in scheduled:
+                    probes[url] = previous
+                    scheduled.add(key)
+        pending = (*owners, *probes)
+        total = len(pending)
+        if len(owners) > 2000:
+            self._unverified_assets(pending, "官网原件数量超出限制")
+            raise BudgetExceeded("官网原件数量超出限制")
+        for index, url in enumerate(pending):
+            self.progress({"phase": "assets", "done": index, "total": total, "bytes": fetcher.bytes})
+            previous = probes.get(url) or self.originals.get(url, {})
+            affected = self.active.owners.get(asset_key(url), ())
+            restricted = url in self.withdrawn or any(p in self.snapshot.restrictions for p in affected)
+            try:
+                item = await assets.acquire(self.repository, fetcher, url, {} if restricted else previous,
+                                            self.now, check=self.check or url in probes)
+            except BudgetExceeded as exc:
+                self._unverified_assets(pending[index:], str(exc))
+                raise
+            except assets.InvalidOriginal as exc:
+                self.missing_assets[url] = str(exc)
+                if url in probes:
+                    self._report("", "restricted", f"历史原件已失效，相关转录暂停引用。{exc}", url)
+                elif url in self.business_assets:
+                    self.errors.append(f"{url} — {exc}")
+                if url in probes or url in self.business_assets or any(asset_key(url) in e.owners for e in self.history):
+                    self._original_status(url, None)
+                continue
+            except ValueError as exc:
+                self._unverified_assets((url,), str(exc))
+                if url in probes or url in self.business_assets:
+                    self.errors.append(f"{url} — {exc}")
+                continue
+            if url in probes:
+                self._original_status(url, item["sha256"])
+                if previous["sha256"] != item["sha256"]:
+                    self._report("", "restricted", "历史原件摘要已变化，相关转录暂停引用", url)
+                continue
+            self.downloaded[url] = item
+            if url not in self.business_assets and not any(asset_key(url) in e.owners for e in self.history):
+                continue
+            if digest := self._original_status(url, item["sha256"]):
+                self._report(owners[url][0], "asset", f"- {digest}\n+ {item['sha256']}", url)
+
+    def _unverified_assets(self, urls: tuple[str, ...], reason: str) -> None:
+        self.missing_assets.update(dict.fromkeys(urls, reason))
+        keys = {asset_key(url) for url in urls}
+        self._restrict({e: e.unverified_assets(self.active, keys) for e in self.history[1:]})
+
+    def _confirmed_missing(self, doc) -> bool:
+        kind = doc.metadata["page_type"]
+        if self.errors:
+            return False
+        if kind in {"product_detail", "news_article"}:
+            return detail(doc.source_url) in self.missing
+        if kind in {"driver_entry", "wallpaper"}:
+            return kind in self.directories
+        return True
+
+    def _absence(self, path: str, changes: dict, sources: dict) -> None:
+        doc = self.old[path]
+        source = self.sources[path].copy()
+        count = self.confirmations.get(self.active.identities[path])
+        if path in self.invalid:
+            self._report(path, "restricted", self.invalid[path], doc.source_url)
+        elif not count and path in self.blocked:
+            self._report(path, "restricted", self.blocked[path], doc.source_url)
+        elif not count:
+            source["warning"] = "本次官网检查不完整，沿用上次核验结果。"
+        else:
+            source.update(missing=count, checkedAt=self.now.isoformat())
+            message = "官网已连续两轮确认下架" if count >= 2 else "官网目录缺失，等待下轮复核"
+            if count >= 2:
+                changes[path] = None
+            self._report(path, "removed" if count >= 2 else "restricted", message, doc.source_url)
+        sources[path] = source
+
+    def _confirm_absences(self) -> None:
+        """Count each identity once per complete round, including historical-only identities."""
+        for evidence in self.history:
+            for path in evidence.paths.values():
+                identity = evidence.identities[path]
+                if (self.bindings[identity] is not evidence or identity in self.present
+                        or not self._confirmed_missing(evidence.docs[path])):
+                    continue
+                self.confirmations[identity] = min(2, self.strikes.get(identity, 0) + 1)
+        # Only the authoritative binding determines absence. Every retained
+        # copy and its own dependents must lose eligibility in the same commit.
+        self._restrict({
+            evidence: {path: "官网目录缺失，等待下轮复核" for identity, path in evidence.by_identity.items()
+                       if identity in self.confirmations}
+            for evidence in self.history
+        })
+
+    def _compare_sources(self) -> None:
+        notes = comparison.conflicts(self.records)
+        restrict = {}
+        for evidence in self.history:
+            reasons = {}
+            for source in self.provenance.values():
+                key = source["key"]
+                path = evidence.paths.get(key)
+                previous = evidence.sources.get(path, {})
+                current = notes.get(key, [])
+                if (verification.same_fingerprint(previous, self.records[key], source["fingerprint"])
+                        and path not in evidence.blocked
+                        and path not in evidence.snapshot.restrictions):
+                    current = comparison.preserve_unavailable(current, previous.get("conflicts", ()), self.unavailable)
+                if evidence is self.active:
+                    source["conflicts"] = current
+                    source["dependencies"] = comparison.dependencies(source)
+                    if current != notes.get(key, []):
+                        source["warning"] = "本轮未能复核关联的官方来源，沿用上次核验的差异记录。"
+                        source["checkedAt"] = previous["checkedAt"]
+                if "conflicts" in previous and current != previous["conflicts"]:
+                    reasons[path] = "官方来源之间的对照结果已发生变化"
+            restrict[evidence] = reasons
+        self._restrict(restrict)
+
+    def _confirmed_swap(self, path: str, source: dict, groups: dict, held: set[str]) -> bool:
+        """Recognize only a complete one-to-one exchange of two known product endpoints."""
+        if not self.products_complete or path not in self.active.product_codes:
+            return False
+        old = self.active.identity_key(path)
+        new = source["identityKey"]
+        if (not old or old == new or old in held or new in held or len(groups.get(old, ())) != 1
+                or len(groups.get(new, ())) != 1):
+            return False
+        other = groups[old][0]
+        return (other in self.active.product_codes and self.active.identity_key(other) == new
+                and all(len(self.active.skus[self.active.product_codes[p]]) == 1
+                        and self.paths.get(self.provenance[p]["key"]) == p
+                        and detail(self.old[p].source_url) == self.provenance[p]["finalUrl"]
+                        for p in (path, other)))
+
+    def _conflicting_identities(self) -> None:
+        """Resolve pending identities and their citations before judging effective changes."""
+        held = set()
+        endpoints = set()
+        for evidence in self.history:
+            for path, doc in evidence.docs.items():
+                source = evidence.sources[path]
+                if source.get("identityReview"):
+                    if alias := evidence.identity_key(path):
+                        held.add(alias)
+                    endpoints.add(asset_key(source.get("finalUrl") or doc.source_url))
+        groups = defaultdict(list)
+        for path, source in self.provenance.items():
+            if key := source["identityKey"]:
+                groups[key].append(path)
+        for path, source in self.provenance.items():
+            key = source["identityKey"]
+            record = self.records[source["key"]]
+            if (not key or key in held or (self.active.needs_review(record, path)
+                                          and not self._confirmed_swap(path, source, groups, held))):
+                source["identityReview"] = True
+        duplicates = {path for paths in groups.values() if len(paths) > 1 for path in paths}
+        if duplicates:
+            self.errors.append(f"{len(duplicates)} 条官网资料存在重复的业务身份，已暂停引用。")
+            for path in duplicates:
+                self.provenance[path]["identityReview"] = True
+        # A missing page remains part of the candidate until its removal is
+        # confirmed. Keep citations through that page in the dependency graph.
+        sources = {path: comparison.with_endpoint(self.sources[path], doc.source_url)
+                   for path, doc in self.old.items()}
+        sources.update(self.provenance)
+        unresolved = {path for path, source in sources.items() if source.get("identityReview")}
+        if not unresolved and not endpoints:
+            return
+        dependents = comparison.dependents(sources)
+        cited = {path for path, source in sources.items() if endpoints & comparison.reference_keys(source)}
+        affected = comparison.affected_paths(dependents, unresolved | cited)
+        restrict = defaultdict(dict)
+        for path in affected:
+            reason = _UNRESOLVED if path in unresolved else "关联的官网资料身份不明确，等待人工核验"
+            if path not in self.provenance:
+                if self.old[path].metadata.get("source_status") != "changed_unverified":
+                    restrict[self.active][path] = reason
+                continue
+            self.invalid[path] = self.provenance[path]["warning"] = reason
+            for evidence in self.history:
+                previous = evidence.paths.get(self.provenance[path]["key"])
+                if previous and evidence.docs[previous].metadata.get("source_status") != "changed_unverified":
+                    restrict[evidence][previous] = reason
+        self._restrict(restrict)
+
+    def _refresh_observations(self, path: str, source: dict) -> dict:
+        """A fresh fetch does not add missing bytes to an immutable archived page."""
+        previous = self.sources.get(path)
+        if not previous or not previous.get("htmlSha256"):
+            return source
+        observed = previous.copy()
+        for key in ("checkedAt", "checkedHtmlSha256", "missingAssets", "missing", "warning"):
+            if key in source:
+                observed[key] = source[key]
+            else:
+                observed.pop(key, None)
+        gaps = {item["url"]: item for item in observed.get("missingAssets", ())}
+        archived = set(map(resource_url, self.links.get(path, ())))
+        for url in previous.get("pageAssets", ()):
+            if url not in archived and url not in gaps:
+                reason = "本轮已下载，历史快照未归档，等待下次有效发布" if url in self.downloaded else "历史快照未归档"
+                gaps[url] = {"url": url, "reason": reason}
+        if gaps:
+            observed["missingAssets"] = list(gaps.values())
+        return observed
+
+    def _finish(self, fetcher: Fetcher) -> dict:
+        self.progress({"phase": "compare", "done": 0, "total": len(self.records), "bytes": fetcher.bytes})
+        changes, sources, links = self.restored.copy(), {}, {}
+        changed_links = False
+        if not self.errors:
+            self._confirm_absences()
+        for key, path in self.paths.items():
+            if key not in self.records:
+                self._absence(path, changes, sources)
+        for key, record in self.records.items():
+            if fetcher.cancelled():
+                raise CancelledError
+            path = self.destinations[key]
+            prior = self.old.get(path)
+            source = self.provenance[path]
+            # Rolled-back or interrupted generations can still contain the
+            # old BLOB. A timeout cannot prove that its transcript is safe.
+            available = {u: self.downloaded[u] for u in self.resources[path] if u in self.downloaded}
+            cached = {}
+            if path not in self.blocked and path not in self.snapshot.restrictions:
+                for original in self.links.get(path, ()):
+                    url = resource_url(original)
+                    if url not in self.withdrawn and url not in available:
+                        # Preserve a legacy database key during an outage. Its
+                        # replacement key is only stored on successful fetch.
+                        cached[url] = original
+                        available[url] = self.originals[original]
+            src = self.sources.get(path, {})
+            shared = set(source["pageAssets"])
+            missing = [u for u in self.resources[path] if u not in self.downloaded]
+            source["missingAssets"] = [{"url": url, "reason": self.missing_assets[url]} for url in missing]
+            missing = [u for u in missing if u not in shared]
+            known_dead = set(self.withdrawn).union(map(resource_url, src.get("withdrawn", ())))
+            if path in self.snapshot.restrictions:
+                # A failed publication or rollback can retain an old URL. Do
+                # not expose unconfirmed originals while clearing restrictions.
+                known_dead.update(missing)
+            source["withdrawn"] = [u for u in missing if u in known_dead]
+            if missing:
+                source["warning"] = source.get("warning", "") + f"{len(missing)} 个原件本轮未能复查，已失效的原件暂停引用。"
+            for note in source["conflicts"]:
+                self._report(path, "conflict", note, record.source_url)
+            baseline = parse_document(path, self.reviewed[path]) if path in self.reviewed else None
+            verified = datetime.fromisoformat(source["checkedAt"]).date().isoformat()
+            unchanged = verification.same_fingerprint(src, record, source["fingerprint"])
+            if source.get("warning") and src.get("verifiedDate") and unchanged:
+                verified = src["verifiedDate"]
+            rendered = verification.render(
+                path, record, baseline, available, verified,
+                source["conflicts"], self.invalid.get(path, ""), prior=prior, withdrawn=frozenset(source["withdrawn"]),
+            )
+            sources[path] = source
+            files = [cached.get(u, u) for u in self.resources[path] if u in available]
+            files.extend(u for u in self.links.get(path, ()) if "://" not in u and u.rsplit("/", 1)[-1] in rendered.body)
+            old_files = self.links.get(path, [])
+            if files != old_files:
+                links[path] = files
+                old_shared = set(src.get("pageAssets", ()))
+                if ([u for u in files if resource_url(u) not in shared]
+                        != [u for u in old_files if resource_url(u) not in old_shared]):
+                    changed_links = True
+            if (prior and unchanged
+                    and rendered.body.split() == prior.body.split()
+                    and all(rendered.metadata.get(k) == prior.metadata.get(k) for k in _ANSWER_FIELDS)
+                    and src.get("conflicts") == source["conflicts"]
+                    and (rendered.restricted or path not in self.snapshot.restrictions and path not in self.blocked)):
+                continue
+            changes[path] = rendered.raw
+            kind = "restricted" if rendered.restricted else "changed" if prior else "added"
+            detail = comparison.changeset(prior.body if prior else "", rendered.body)
+            self._report(path, kind, detail or "来源、关联资源或核验状态变化", record.source_url)
+
+        candidate = None
+        if not self.check:
+            if fetcher.cancelled():
+                raise CancelledError
+            changed_assets = any(u in self.business_assets and u in self.originals
+                                 and self.originals[u]["sha256"] != data["sha256"]
+                                 for u, data in self.downloaded.items())
+            updates = dict(sources=sources, assets=self.downloaded, links=links,
+                           missing=self.confirmations if not self.errors else {})
+            if changes or changed_assets or changed_links:
+                candidate = self.repository.stage(self.snapshot.version, changes, **updates)
+            else:
+                # Preserve the evidence from publication, including the locator
+                # and capture time, even if an unrelated template was replaced.
+                updates["sources"] = {p: self._refresh_observations(p, s) for p, s in sources.items()}
+                updates["links"] = {}
+                updates["assets"] = {u: data for u, data in self.downloaded.items()
+                                     if self.originals.get(u, {}).get("sha256") == data["sha256"]}
+                self.refresh(self.snapshot.version, **updates)
+        return {
+            "candidate": candidate, "changes": self.changes, "complete": not self.errors, "errors": self.errors,
+            "missingAssets": [{"url": url, "reason": reason} for url, reason in self.missing_assets.items()],
+            "counts": {"pages": self.pages, "assets": len(self.downloaded), "records": len(self.records),
+                       "bytes": fetcher.bytes, "requests": fetcher.requests},
+        }
+
+    async def execute(self, cancelled: Callable[[], bool]) -> dict:
+        async with Fetcher(cancelled) as fetcher:
+            self._restrict({
+                e: {path: _UNRESOLVED for paths in e.ambiguous.values() for path in paths}
+                for e in self.history if e.ambiguous
+            })
+            try:
+                await self._scan(fetcher)
+            except BudgetExceeded as exc:
+                if not self.probing_history:
+                    self.products_complete = False
+                self.errors.append(str(exc))
+            self._resolve_moves()
+            # A failed index can hide entire pagination branches or product
+            # series. Their URLs were never queued, so no fetch failure exists.
+            unresolved = set().union(*(e.page_urls for e in self.history)) - self.resolved
+            if self.errors:
+                self.unavailable.update(unresolved)
+            # A wallpaper can move to another page. Reading its old page
+            # does not verify the row when the remaining pages did not load.
+            unseen = {e: {path for key, path in e.paths.items()
+                          if key not in self.records and e.docs[path].metadata["page_type"] == "wallpaper"}
+                      for e in self.history[1:] if "wallpaper" not in self.directories}
+            self._restrict({e: e.unverified_pages(self.active, unresolved, unseen=unseen.get(e))
+                            for e in self.history[1:]})
+            self._compare_sources()
+            self._conflicting_identities()
+            self._resolve_presence()
+            try:
+                await self._originals(fetcher)
+            except BudgetExceeded as exc:
+                self.errors.append(str(exc))
+            # A later withdrawal can remove the active evidence that allowed a
+            # temporary outage earlier in this round. Recheck before publication.
+            if unresolved or self.missing_assets or any(unseen.values()):
+                missing = {asset_key(url) for url in self.missing_assets}
+                self._restrict({e: {**e.unverified_pages(self.active, unresolved, unseen=unseen.get(e)),
+                                    **e.unverified_assets(self.active, missing)} for e in self.history[1:]})
+            return self._finish(fetcher)
+
+
+def run(repository: Repository, *, check: bool, cancelled: Callable[[], bool],
+        progress: Callable[[dict], None], refresh: Callable | None = None) -> dict:
+    """Run inside a manager worker thread, interrupting slow network reads on shutdown."""
+    async def guarded():
+        async def watch(scope):
+            while not cancelled():
+                await anyio.sleep(.2)
+            scope.cancel()
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(watch, group.cancel_scope)
+            try:
+                return await _Round(repository, check, progress, refresh).execute(cancelled)
+            finally:
+                group.cancel_scope.cancel()
+        raise CancelledError
+
+    if cancelled():
+        raise CancelledError
+    try:
+        return anyio.run(guarded)
+    except ExceptionGroup as exc:
+        if len(exc.exceptions) == 1:
+            raise exc.exceptions[0] from None
+        raise

@@ -42,6 +42,7 @@ from .gateway_routes import LeasedRoutes, RouteRegistry
 from .gateway_ui import ChatAssets
 from .providers import is_service_id
 from .request_gate import Preparation, WriteGate, Writes
+from .session_live_ipc import ACTIVITY_PATH, LIVE_READ_PATH
 
 
 LOGGER = logging.getLogger("vastarmorai.gateway")
@@ -157,7 +158,7 @@ def _request_label(path: str, settings: GatewaySettings) -> str:
         return "gateway_health"
     if path in settings.servers_by_route:
         return "mcp"
-    if path in {"/vastarmorai/archive/live", "/vastarmorai/internal/session-live/read"}:
+    if path in {"/vastarmorai/archive/live", LIVE_READ_PATH, ACTIVITY_PATH}:
         return "session_live"
     if path in {"/vastarmorai/archive/open", "/vastarmorai/archive/chunk", "/vastarmorai/archive/commit"}:
         return "session_archive"
@@ -174,12 +175,30 @@ def _request_label(path: str, settings: GatewaySettings) -> str:
     return "llama_other"
 
 
+def _business_request(scope: Scope, settings: GatewaySettings) -> bool:
+    path = scope["path"].rstrip("/")
+    # An open MCP event channel is not an executing tool. A resumed model
+    # stream, on the other hand, can remain active for the entire generation.
+    if scope["method"] == "GET":
+        return path == "/v1/stream"
+    return scope["method"] == "POST" and (
+        path in settings.servers_by_route or path in {
+            "/v1/chat/completions", "/chat/completions", "/v1/chat/completions/control",
+            "/v1/completions", "/completion", "/completions", "/infill",
+            "/v1/responses", "/responses", "/v1/messages", "/messages",
+            "/v1/embeddings", "/embeddings", "/embedding",
+            "/v1/rerank", "/rerank", "/v1/reranking", "/reranking",
+        }
+    )
+
+
 class RequestSummaryMiddleware:
     """Observe streaming ASGI responses without buffering request or response bodies."""
 
-    def __init__(self, app: ASGIApp, settings: GatewaySettings):
+    def __init__(self, app: ASGIApp, settings: GatewaySettings, writes: Writes):
         self.app = app
         self.settings = settings
+        self.activity = writes.business
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -225,6 +244,7 @@ class RequestSummaryMiddleware:
             if message["type"] == "http.response.body":
                 response_complete = not message.get("more_body", False)
 
+        entered = self.activity.enter() if _business_request(scope, self.settings) else None
         try:
             await self.app(scope, receive_counted, send_counted)
         except ClientDisconnect:
@@ -244,6 +264,8 @@ class RequestSummaryMiddleware:
             # below or by the upstream iterator, without chaining it a second time.
             raise RuntimeError("gateway_response_interrupted") from None
         finally:
+            if entered is not None:
+                ended = self.activity.leave()
             method = scope.get("method", "OTHER")
             if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}:
                 method = "OTHER"
@@ -264,6 +286,9 @@ class RequestSummaryMiddleware:
                 "responseBytes": response_bytes,
                 "outcome": outcome,
             }
+            if entered is not None:
+                fields["activityStartNs"], fields["activityStartSequence"] = entered
+                fields["activityEndNs"], fields["activityEndSequence"] = ended
             if failure is not None:
                 fields["errorType"] = type(failure).__name__
                 fields["stage"] = failure_stage
@@ -1062,7 +1087,7 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
     app.state.shutdown_complete = False
     app.state.directory = Path(raw_config["routeFile"]).parent if dynamic else None
     app.add_middleware(WriteGate, writes=app.state.writes)
-    app.add_middleware(RequestSummaryMiddleware, settings=settings)
+    app.add_middleware(RequestSummaryMiddleware, settings=settings, writes=writes)
     app.state.settings = settings
     app.state.proxy = proxy
     return app

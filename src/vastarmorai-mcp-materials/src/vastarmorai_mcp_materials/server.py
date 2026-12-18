@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import traceback
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Annotated, Any, Callable
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings as FastMCPSettings
+from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_mcp_runtime.icons import svg_icon
 from vastarmorai_mcp_runtime.sessions import DeletedSessionCleanup as _DeletedSessionCleanup
 from mcp.server.transport_security import TransportSecuritySettings
@@ -25,6 +27,7 @@ from starlette.responses import JSONResponse
 from . import __version__
 from .config import AppConfig
 from .contract import SearchResponse
+from .database_index import DatabaseIndex
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
 from .support import WEB_FALLBACK
 
@@ -60,8 +63,13 @@ _FRESHNESS = (
 
 # Repeat critical constraints in each tool description for clients that omit
 # server instructions when preparing model input.
+_TURN_RULE = (
+    "资料可能在对话期间更新或撤下。每轮涉及瀚铠资料时，先调用对应资料工具，再用本轮返回的证据回答。"
+    "用户追问、补充型号或反馈排查结果时也要重新查询，结合上下文补全检索词。"
+)
 _ANSWER_RULES = (
     "【回答规则】"
+    f"{_TURN_RULE}"
     "有可用的已核验正文时，先简短回答，再展开细节。"
     "本地资料只引用返回且已核验的 content，不补充资料以外的事实、参数或步骤。"
     "最终回答末尾用可点击链接列出实际使用的每条结果的精确 sourceUrl。"
@@ -77,6 +85,7 @@ _ANSWER_RULES = (
 SERVER_INSTRUCTIONS = (
     "本服务检索瀚铠（VASTARMOR）官网知识资料。瀚铠是 VASTARMOR 的中文品牌名，不要编造其他品牌别名。"
     "凡是涉及瀚铠产品、驱动、售后、故障、新闻评测、购买渠道或品牌信息的问题，先调用对应工具，再依据返回内容回答。\n"
+    f"{_TURN_RULE}\n"
     "工具路由：\n"
     "| 问题类型 | 工具 |\n"
     "| --- | --- |\n"
@@ -115,8 +124,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         title="瀚铠产品资料查询",
         description=(
             "检索瀚铠（VASTARMOR）官网产品资料，返回带 sourceUrl 的产品页正文。\n"
-            "【覆盖内容】Products 目录：超合金 SuperAlloy、合金 Alloy、星空 StarrySky、探索 Explorer 四个显卡系列，"
-            "Radeon AI PRO 系列（如 AI PRO R9700），以及 eGPU Dock 系列的 VST3D01 外置显卡扩展坞（它是扩展坞，不是显卡）。"
+            "【覆盖内容】Products 目录。查询示例包括超合金 SuperAlloy、合金 Alloy、星空 StarrySky、探索 Explorer、"
+            "Radeon AI PRO（如 AI PRO R9700）和 eGPU Dock。实际收录型号和系列以检索结果为准。"
             "产品页包含完整产品编号（SKU）、官网概览、完整规格（频率、流处理器、显存、尺寸、建议电源、供电与输出接口等）、"
             "已核验的介绍图文字、官网声明和资料下载链接。另有产品总目录和各系列目录。\n"
             "【适合使用】有哪些型号或系列、某型号或 SKU 的参数规格、显卡尺寸长度、接口、电源要求、显存容量与颜色版本、"
@@ -160,7 +169,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "多个子问题可放在同一个 query 中并用逗号分隔，例如“RX 9070 XT 驱动下载，质保多久，掉驱动怎么办”，"
             "evidenceScopes 会分别给出每个主题的证据状态。query 传空字符串时返回各服务分类目录。\n"
             "【质保送修】核对地区、产品类别、销售时间和故障，区分工包卡、除外情形、审核与维修时长、到货期限、"
-            "寄送与寄回费用。扩展坞不套用显卡政策，不把资料适用范围的说明当作官网原文引述。保留表单上传限制冲突。"
+            "寄送与寄回费用。扩展坞不套用显卡政策，不把资料适用范围的说明当作官网原文引述。如有冲突保留各自来源。"
             "只给申请指导与官方渠道，不代办、不承诺个案资格、不虚构进度。"
             f"{_HANDOFF}\n"
             "【排障】区分开机无画面、进入系统后异常和游戏高负载故障，结合系统、近期变化及已试结果。"
@@ -222,9 +231,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "【适合使用】瀚铠是什么品牌、品牌愿景与使命、公司背景、官网隐私政策和使用条款的内容。\n"
             "【不要使用】参数规格改用 get_products_info。驱动和售后改用 get_service_support_info。"
             "新闻、评测和官方微信微博改用 get_social_media_info。购买渠道改用 get_sales_network_info。\n"
-            "【注意】官网“隐私条款”页面的正文实际是使用条款，“使用条款”页面的正文实际是隐私政策，"
-            "资料按官网原状保留并在正文中说明。回答时按正文主题区分，并引用实际使用的页面链接。"
-            "“关于瀚铠”与“品牌愿景”两页正文相同，引用其中一页即可。\n"
+            "【注意】按返回的已核验正文区分条款主题，不从网址或目录标题推断。引用实际使用的页面链接。"
+            "不同页面的内容有差异时分别标明出处。\n"
             "【query 写法】中文关键词，例如“品牌愿景”“品牌使命”“隐私政策”“使用条款”。query 传空字符串时返回本分类目录。"
         ),
         query_examples="“品牌愿景”“隐私政策”“使用条款”",
@@ -242,15 +250,45 @@ class _McpPropagationError(RuntimeError):
 class _ConfiguredFastMCP(FastMCP):
     """Apply session expiry through the SDK's public manager on every app build."""
 
-    def __init__(self, *args: Any, session_idle_timeout_seconds: float, **kwargs: Any):
+    def __init__(
+        self, *args: Any, session_idle_timeout_seconds: float,
+        database_index: DatabaseIndex | None = None, **kwargs: Any,
+    ):
         super().__init__(*args, **kwargs)
         self._session_idle_timeout_seconds = session_idle_timeout_seconds
+        self._database_index = database_index
 
     def streamable_http_app(self) -> Starlette:
         app = super().streamable_http_app()
         self.session_manager.session_idle_timeout = self._session_idle_timeout_seconds
         app.add_middleware(_DeletedSessionCleanup, manager=self.session_manager)
+        if self._database_index is not None:
+            lifespan = app.router.lifespan_context
+
+            @asynccontextmanager
+            async def with_preload(application: Starlette):
+                async with lifespan(application) as state, anyio.create_task_group() as group:
+                    group.start_soon(_preload, self._database_index)
+                    try:
+                        yield state
+                    finally:
+                        group.cancel_scope.cancel()
+
+            app.router.lifespan_context = with_preload
         return app
+
+
+async def _preload(index: DatabaseIndex) -> None:
+    failed = False
+    while True:
+        try:
+            await anyio.to_thread.run_sync(index.refresh_if_changed)
+            failed = False
+        except Exception as exc:
+            if not failed:
+                _log_exception("material_index_error", exc, stage="preload", errorCode="material_preload_failed")
+            failed = True
+        await anyio.sleep(1 if failed else 0.5)
 
 
 def _log_event(
@@ -336,7 +374,7 @@ FastMCPSettings.model_rebuild()
 
 
 def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
-    index = MaterialIndex(config.materials)
+    index = DatabaseIndex(config.materials) if config.materials.database is not None else MaterialIndex(config.materials)
     observer = _IndexLogObserver(index)
     try:
         observer.report()
@@ -351,6 +389,7 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
     )
     mcp = _ConfiguredFastMCP(
         config.server.name,
+        database_index=index if isinstance(index, DatabaseIndex) else None,
         session_idle_timeout_seconds=config.server.session_idle_timeout_seconds,
         icons=[_server_icon()],
         instructions=SERVER_INSTRUCTIONS,
@@ -364,6 +403,7 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
     _set_server_version(mcp)
     search_limiter = anyio.CapacityLimiter(4)
     health_limiter = anyio.CapacityLimiter(1)
+    activity = BusinessActivity()
 
     for name, spec in TOOL_SPECS.items():
         _register_tool(
@@ -373,17 +413,30 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
             index,
             spec.description,
             observer,
+            activity=activity,
             limiter=search_limiter,
             title=spec.title,
             query_examples=spec.query_examples,
         )
 
+    # The index worker probes before every dispatch. Do not read SQLite or
+    # rescan standalone document trees just to sample in-flight tools.
+    @mcp.custom_route(config.server.health_path + "/activity", methods=["GET"], include_in_schema=False)
+    async def tool_activity(_: Request) -> JSONResponse:
+        return JSONResponse(activity.snapshot(), headers={"Cache-Control": "no-store"})
+
     @mcp.custom_route(config.server.health_path, methods=["GET"], include_in_schema=False)
     async def health(_: Request) -> JSONResponse:
+        versions = {}
         try:
-            document_count, material_error_count = await anyio.to_thread.run_sync(
-                observer.report, limiter=health_limiter,
-            )
+            if isinstance(index, DatabaseIndex):
+                versions = await anyio.to_thread.run_sync(index.health, limiter=health_limiter)
+                document_count = versions.pop("documentCount")
+                material_error_count = 0
+            else:
+                document_count, material_error_count = await anyio.to_thread.run_sync(
+                    observer.report, limiter=health_limiter,
+                )
         except Exception as exc:
             _log_exception("material_index_error", exc, stage="health_index",
                            errorCode="material_index_unavailable")
@@ -391,7 +444,7 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
         if document_count == 0:
             status = "unavailable"
             status_code = 503
-        elif material_error_count:
+        elif material_error_count or versions and versions["materialsVersion"] is None:
             status = "degraded"
             status_code = 200
         else:
@@ -405,6 +458,8 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
                 "protocolVersion": config.protocol_version,
                 "documentCount": document_count,
                 "materialErrors": material_error_count,
+                "businessActivity": activity.snapshot(),
+                **versions,
             },
             status_code=status_code,
         )
@@ -444,12 +499,15 @@ def _register_tool(
     description: str,
     observer: _IndexLogObserver | None = None,
     *,
+    activity: BusinessActivity | None = None,
     limiter: anyio.CapacityLimiter | None = None,
     title: str | None = None,
     query_examples: str = "",
 ) -> None:
     if limiter is None:
         limiter = anyio.CapacityLimiter(4)
+    if activity is None:
+        activity = BusinessActivity()
     max_limit = index.settings.max_limit
     default_limit = index.settings.default_limit
     examples = f"，例如{query_examples}" if query_examples else ""
@@ -464,6 +522,13 @@ def _register_tool(
     )
 
     async def search(query: str = "", limit: int | None = None) -> CallToolResult:
+        activity.enter()
+        try:
+            return await run_search(query, limit)
+        finally:
+            activity.leave()
+
+    async def run_search(query: str, limit: int | None) -> CallToolResult:
         started = time.perf_counter()
         try:
             result = await anyio.to_thread.run_sync(
@@ -478,11 +543,15 @@ def _register_tool(
                     f"SAFE_ANSWER:\n{result['safeAnswer']}"
                 )
             elif result.get("responseMode") == "partial_evidence":
+                fallback = (
+                    "no_results 的缺项若需用户提供条件则先追问，否则先用 web_search 和 web_open 核对官方原文，外部证据单独标明。"
+                    if any(scope["status"] == "no_results" for scope in result["evidenceScopes"]) else ""
+                )
                 text = (
                     "RESPONSE CONTRACT: partial_evidence\n"
                     "回答约束：先简短回答有依据的主题，再展开细节并引用精确 sourceUrl。"
                     "引用本地资料只用 evidenceScopes 中 status=verified 且 returned=true 的主题对应的 content 作答。"
-                    "no_results 的缺项若需用户提供条件则先追问，否则先用 web_search 和 web_open 核对官方原文，外部证据单独标明。"
+                    f"{fallback}unverified 主题仅给可用来源，不借助联网、其他工具或已核验主题补答。"
                     "如果问视频的发布账号、日期或时长，可直接引用对应主题中返回的元数据和来源。"
                     "最后对 unverified、metadata_only、no_results 或 returned=false 的主题说明限制并给出可用来源链接，"
                     "不推断缺失正文，也不用通用说明书代替故障专文或视频教程。\n\n"

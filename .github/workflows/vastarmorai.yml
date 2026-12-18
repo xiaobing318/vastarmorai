@@ -30,6 +30,11 @@ jobs:
       object: ${{ steps.target.outputs.object }}
       commit: ${{ steps.target.outputs.commit }}
       trusted: ${{ steps.target.outputs.trusted }}
+      # Rebuilding a legacy tag uses that tag's code, predating portable materials databases.
+      materials: >-
+        ${{ !startsWith(steps.target.outputs.tag, 'vastarmorai-v0.12.') &&
+            !startsWith(steps.target.outputs.tag, 'vastarmorai-v0.13.') &&
+            !startsWith(steps.target.outputs.tag, 'vastarmorai-v0.14.') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,9 +181,100 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+      - name: Generate a synthetic materials export
+        if: needs.resolve.outputs.materials == 'true'
+        run: '"$PROJECT_PYTHON" -I -B tests/materials_exchange.py create'
+
+      - name: Store the synthetic database and checksum for the other platform
+        if: needs.resolve.outputs.materials == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: materials-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/materials-exchange/materials.sqlite3
+            ${{ runner.temp }}/materials-exchange/exchange.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Clean up the exported sample
+        if: always() && needs.resolve.outputs.materials == 'true'
+        run: |
+          if [[ -d "$RUNNER_TEMP/materials-exchange" ]]; then
+            rm -f -- "$RUNNER_TEMP/materials-exchange/"{materials.sqlite3,exchange.json}
+            rmdir "$RUNNER_TEMP/materials-exchange"
+          fi
+
+  materials-exchange:
+    name: Read the ${{ matrix.producer }} materials sample on ${{ matrix.runner }}
+    needs: [resolve, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            producer: linux
+            python: ./.venv/Scripts/python.exe
+          - runner: ubuntu-26.04
+            producer: windows
+            python: ./.venv/bin/python
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+      SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+      PROJECT_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.resolve.outputs.materials == 'true'
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Prepare only runtime dependencies for the exchange
+        if: needs.resolve.outputs.materials == 'true'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          host_python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then host_python=python; fi
+          config="$RUNNER_TEMP/exchange-config.json"
+          trap 'rm -f -- "$config"' EXIT
+          "$host_python" -I -B - <<'PY' > "$config"
+          import json
+          from pathlib import Path
+          config = json.loads(Path("scripts/build-config.json").read_bytes())
+          config["dependencyGroups"] = []
+          print(json.dumps(config))
+          PY
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Setup --BuildConfig "$config"
+          else
+            bash ./vastarmorai-dev.sh --Setup --BuildConfig "$config"
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.resolve.outputs.materials == 'true'
+        with:
+          name: materials-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.producer }}
+          path: ${{ runner.temp }}/materials-exchange
+
+      - name: Verify offline import, original bytes and MCP results
+        if: needs.resolve.outputs.materials == 'true'
+        run: '"$PROJECT_PYTHON" -I -B tests/materials_exchange.py verify'
+
+      - name: Clean up the imported sample
+        if: always() && needs.resolve.outputs.materials == 'true'
+        run: |
+          if [[ -d "$RUNNER_TEMP/materials-exchange" ]]; then
+            rm -f -- "$RUNNER_TEMP/materials-exchange/"{materials.sqlite3,exchange.json}
+            rmdir "$RUNNER_TEMP/materials-exchange"
+          fi
+
   prepare:
     name: Verify packages and generate update assets
-    needs: [resolve, build]
+    needs: [resolve, build, materials-exchange]
     if: >-
       needs.resolve.outputs.tag != '' &&
       ((github.event_name == 'push' && github.ref_type == 'tag') ||

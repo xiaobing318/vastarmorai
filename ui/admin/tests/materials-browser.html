@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Materials workspace regression</title>
+  </head>
+  <body>
+    <div id="app"></div><output id="result">pending</output>
+    <script type="module">
+      import { mount } from 'svelte';
+      import App from '../src/App.svelte';
+      import '../src/app.css';
+
+      const $ = selector => document.querySelector(selector);
+      const text = () => $('main').textContent;
+      const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+      const expect = (condition, note) => { if (!condition) throw Error(note); };
+      const click = async selector => {
+        const target = $(selector);
+        expect(target && !target.disabled, 'Unavailable ' + selector);
+        target.click();
+        await settle();
+      };
+      function input(selector, value, event = 'input') {
+        const target = $(selector);
+        target.value = value;
+        target.dispatchEvent(new Event(event, { bubbles: true }));
+      }
+      const refresh = async () => { document.dispatchEvent(new Event('visibilitychange')); await settle(); };
+      const prefix = '/vastarmorai/admin/api/materials-sync';
+      const base = prefix + '/download/';
+      const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+      const source = 'https://www.vastarmor.com.cn/policy/';
+      const asset = { url: source + 'a'.repeat(180) + '.jpg', sha256: 'a'.repeat(64), mime: 'image/jpeg', size: 8192 };
+      const doc = {
+        section: 'ServiceSupport', title: '保修条款', path: 'ServiceSupport/a+b & c.md',
+        verifiedAt: '2026-12-13', sourceUrl: source, restricted: true,
+        sourceStatus: 'changed_unverified', warning: '', restriction: '图片变更',
+        identityReview: true, identity: 'product-key', htmlArchive: 'digest',
+        metadata: {}, source: {}, assets: [asset], body: '<img id="raw-text" src="unknown"> 仅限大陆地区',
+      };
+      const status = {
+        available: true, version: 7, latestVersion: 8, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
+        restrictedCount: 1, lastCheckedAt: '2026-12-15T18:20:00Z', sections: { ServiceSupport: 21 },
+        running: false, taskId: null, action: null, progress: {}, nextAt: null, error: null,
+        localChanges: ['Products/local-only.md'], hybridStatus: 'disabled',
+      };
+      const editions = [8, 7, 5].map(version => ({ ...status, version, verifiedCount: 190,
+        createdAt: '2026-12-16T19:00:00Z', documentCount: 250 + version }));
+      const task = { id: 'previous', kind: 'update', startedAt: status.lastCheckedAt,
+        finishedAt: status.lastCheckedAt, status: 'success' };
+      const config = { revision: 'one', settings: { enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3 } };
+      const slow = Promise.withResolvers();
+      const writes = [], parameters = [], downloads = [];
+      let ticket = '', expired = false, stale = false, target = '', size = 0, byteCount = 4;
+      const suggestions = [], saved = [];
+      let aborted = 0, closed = 0, oldRequest, inspections = 0, replaceOn = 0;
+      const lateDocument = Promise.withResolvers();
+      const handle = {
+        get name() { return target; },
+        getFile: async () => ({ size, lastModified: ++inspections === replaceOn ? 101 : 100 }),
+        createWritable: async () => new WritableStream({
+          write(bytes) { saved.push(...bytes); },
+          abort() { aborted++; },
+          close() { closed++; },
+        }),
+      };
+      window.showSaveFilePicker = undefined;
+      HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href')); };
+      window.fetch = async (url, options) => {
+        if (url.startsWith(base)) {
+          expect(url === ticket && options.credentials === 'same-origin' && options.redirect === 'error',
+            'Missing a protected, single-use download URL');
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { 'Content-Length': String(byteCount), 'Content-Type': 'application/octet-stream' },
+          });
+        }
+        const parsed = new URL(url, location.href);
+        if (url.endsWith('/session')) return response({ authenticated: true, csrfToken: 'csrf' });
+        if (url.endsWith('/services')) return response({ services: [] });
+        const path = parsed.pathname.slice(prefix.length);
+        const body = options.body && JSON.parse(options.body);
+        const params = parsed.searchParams;
+        if (options.method !== 'GET') {
+          expect(options.headers.get('X-CSRF-Token') === 'csrf', 'Missing CSRF');
+          writes.push({ path, body });
+        }
+        switch (options.method + ' ' + path) {
+          case 'GET /status': return expired ? response({}, 401) : response(status);
+          case 'GET /versions': return response({ items: editions, version: status.version,
+            latestVersion: status.latestVersion, revision: status.revision });
+          case 'GET /settings': return response(config);
+          case 'PUT /settings':
+            if (body.revision === 'one') {
+              config.revision = 'two';
+              return response({ error: 'stale_revision' }, 409);
+            }
+            expect(body.revision === 'two', 'Mismatched revision');
+            config.settings = body.settings;
+            status.nextAt = '2026-12-18T06:00:00+08:00';
+            return response(config);
+          case 'GET /documents':
+            parameters.push(Object.fromEntries(params));
+            expect(params.get('revision') === status.revision && editions.some(v => v.version === Number(params.get('version'))),
+              'Catalog requested a stale revision');
+            if (params.get('q') === 'late') {
+              await slow.promise;
+              return response({ items: [], total: 0, page: 1, pageSize: 20 });
+            }
+            return response({ items: [doc], total: 21, page: Number(params.get('page')), pageSize: 20 });
+          case 'GET /document':
+            expect(params.get('path') === doc.path && params.get('revision') === status.revision, 'Incorrect document path');
+            if (params.get('version') === '5') {
+              oldRequest = options.signal;
+              await lateDocument.promise;
+              return response({ ...doc, title: 'Stale document' });
+            }
+            return response(doc);
+          case 'POST /asset':
+            expect(body.sha256 === asset.sha256 && body.revision === status.revision && body.version === 8,
+              'Incorrect asset selection');
+            return response({ taskId: 'asset' }, 202);
+          case 'POST /export':
+            expect(body.revision === status.revision, 'Export omitted its revision');
+            if (stale) return response({ error: 'stale_revision' }, 409);
+            return response({ taskId: 'export' }, 202);
+          case 'GET /tickets/asset': return response({ status: 'ready', url: base + 'b'.repeat(64) });
+          case 'GET /tickets/export': return response({ status: 'ready', url: ticket });
+          case 'POST /check':
+            return response({ error: 'materials_busy' }, 409);
+          case 'POST /update':
+            Object.assign(status, { running: true, action: 'update', taskId: 'active',
+              progress: { phase: 'assets', done: 145, total: 435, bytes: 1024 } });
+            return response({ taskId: 'active' }, 202);
+          case 'GET /history':
+            return response({ items: [task] });
+          case 'GET /report':
+            expect(params.get('id') === task.id, 'Incorrect report ID');
+            return response({ ...task, report: { complete: false, published: 9, prunedVersions: [4], errors: ['partial data'],
+              changes: [{ path: doc.path, kind: 'conflict', source, detail: '-old\n+new' }] } });
+          case 'POST /rollback': return response({ error: 'stale_revision' }, 409);
+        }
+        throw Error('Unexpected request ' + url);
+      };
+
+      try {
+        localStorage.setItem('vastarmorai.admin.language', 'zh');
+        mount(App, { target: $('#app') });
+        await settle();
+        await click('#tab-3');
+        expect(text().includes('2026-12-16 02:20:00') && text().includes('Products/local-only.md'), 'Time or migration warning');
+        expect(parameters.at(-1).version === '8' && text().includes('2026-12-17-03-00-00 · v7')
+          && text().includes('2026-12-17-03-00-00 · v8'), 'Newest and active confused or timestamp collision');
+        expect(text().includes('1.0 MiB') && text().includes('仅提供来源'), 'Library summary');
+        await click('.catalog footer button:last-child');
+        expect(parameters.at(-1).page === '2', 'Pagination');
+        input('.catalog input', 'late');
+        await click('.catalog form button');
+        input('.catalog input', 'a+b & c');
+        input('.catalog select', 'ServiceSupport', 'change');
+        await settle();
+        slow.resolve();
+        await settle();
+        expect(parameters.at(-1).q === 'a+b & c' && parameters.at(-1).page === '1'
+          && parameters.at(-1).section === 'ServiceSupport' && text().includes('保修条款'), 'Search race or encoding');
+        await click('.catalog tbody button');
+        expect(text().includes('仅限大陆地区') && text().includes('图片变更') && text().includes(source) && !$('#raw-text')
+          && text().includes('仅保存摘要') && text().includes('资料身份待核验'),
+          'Missing restricted source or raw HTML injection');
+        await click('dialog[open] summary');
+        await click('dialog[open] .download button');
+        expect(downloads[0] === base + 'b'.repeat(64), 'Missing asset download');
+        expect($('dialog[open]').scrollWidth <= $('dialog[open]').clientWidth, 'Long URL overflow');
+        await click('dialog[open] header button');
+        ticket = 'https://example.invalid/redirect';
+        await click('.switcher .download button');
+        expect(downloads.length === 1 && text().includes('未能准备下载'), 'Untrusted export link');
+        ticket = base + 'c'.repeat(64);
+        await click('.switcher .download button');
+        expect(downloads.length === 2 && downloads[1] === ticket && text().includes('下载前询问保存位置')
+          && writes.at(-1).body.version === 8, 'Missing database download or browser fallback guidance');
+        await click('.catalog footer button:last-child');
+        input('.selection select', '5', 'change');
+        await settle();
+        expect(parameters.at(-1).version === '5' && parameters.at(-1).page === '1' && !parameters.at(-1).q
+          && $('.catalog select').textContent.includes('255'), 'Historical counts, filters or pagination');
+        await click('.catalog tbody button');
+        input('.selection select', '7', 'change');
+        await settle();
+        lateDocument.resolve();
+        await settle();
+        expect(oldRequest.aborted && !$('dialog[open]') && !text().includes('Stale document'), 'Stale detail survived');
+        window.showSaveFilePicker = async options => {
+          suggestions.push(options.suggestedName);
+          if (!target) throw new DOMException('Cancelled', 'AbortError');
+          return handle;
+        };
+        const selectedExport = '.switcher .download button:first-child';
+        const fullExport = '.switcher .download button:nth-child(2)';
+        const previousWrites = writes.length;
+        await click(selectedExport);
+        expect(writes.length === previousWrites && downloads.length === 2 && !$('.download .error'),
+          'Cancelled picker triggered a download');
+        for (target of ['MATERIALS.sqlite3', 'materials-vectors.sqlite3', 'analytics.sqlite3', 'sessions.sqlite3',
+                        'materials.v1-abcd.sqlite3', '.materials.v2-efgh.sqlite3', 'materials-pre-migration.sqlite3']) {
+          await click(selectedExport);
+          expect(writes.length === previousWrites && text().includes('运行数据库文件名'), 'Unsafe target ' + target);
+        }
+        target = 'selected.sqlite3';
+        size = 12;
+        await click(selectedExport);
+        expect(writes.length === previousWrites && text().includes('运行数据库文件名'), 'Nonempty file accepted');
+        size = 0;
+        stale = true;
+        await click(selectedExport);
+        expect(text().includes('资料版本已变化') && !saved.length, 'Stale export silently switched versions');
+        stale = false;
+        await click(selectedExport);
+        await settle();
+        expect(writes.at(-1).body.version === 7 && suggestions.at(-1) === 'materials-2026-12-17-03-00-00-v7.sqlite3'
+          && saved.join() === '1,2,3,4' && closed === 1 && downloads.length === 2 && text().includes(target), 'Selected save');
+        byteCount = 9;
+        await click(fullExport);
+        await settle();
+        expect(!('version' in writes.at(-1).body) && suggestions.at(-1) === 'materials-all-2026-12-17-03-00-00-v8.sqlite3'
+          && aborted === 1 && closed === 1 && downloads.length === 2, 'Truncated database was committed or retried');
+        byteCount = 4;
+        await click(fullExport);
+        await settle();
+        expect(closed === 2 && downloads.length === 2, 'Full export did not finish exactly once');
+        // Even replacing one empty file with another must abort before the final commit.
+        for (replaceOn of [2, 3, 4]) {
+          inspections = 0;
+          await click(selectedExport);
+          await settle();
+          expect(text().includes('目标文件已变化') && closed === 2 && downloads.length === 2
+            && aborted === replaceOn - 1, 'Empty target changed undetected at inspection ' + replaceOn);
+        }
+        await click('.schedule summary');
+        const enable = '.schedule label:first-child input';
+        const time = '.schedule input[type=time]';
+        expect(!$(enable).checked && $(time).value === '03:00', 'Initial settings');
+        await click(enable);
+        input(time, '06:00');
+        await click('.schedule .primary');
+        expect($(enable).checked && $(time).value === '06:00' && $('.schedule .primary').disabled
+          && text().includes('重新载入配置'), 'Stale settings lost draft');
+        await click('.schedule button[type=button]');
+        await click(enable);
+        await click('.schedule label:nth-child(3) input');
+        input(time, '06:00');
+        input('.schedule input[min="1"]', '1');
+        input('.schedule input[min="5"]', '4');
+        await settle();
+        expect(text().includes('无法回退') && !$('.schedule form').checkValidity(), 'Missing retention or idle bounds');
+        input('.schedule input[min="5"]', '40');
+        await click('.schedule .primary');
+        expect(config.settings.maxVersions === 1 && config.settings.idleSeconds === 40 && config.settings.hybrid && config.settings.enabled && config.settings.dailyAt === '06:00'
+          && text().includes('下次运行') && text().includes('重启整套服务后切换检索方式'), 'Schedule not saved');
+        await click('.materials .page-heading button');
+        expect(text().includes('正在执行其他任务'), 'Missing conflict feedback');
+        await click('.materials .page-heading .primary');
+        expect($('.materials .page-heading .primary').disabled && text().includes('检查原件') && text().includes('435'), 'Busy state');
+        editions.unshift({ ...editions[0], version: 9 });
+        Object.assign(status, { running: false, taskId: null, version: 9, latestVersion: 9, revision: 'library:2',
+          hybridStatus: 'paused', indexProgress: { done: 2, total: 18, reason: 'Busy' } });
+        await refresh();
+        expect($('.selection select').value === '7' && parameters.at(-1).version === '7'
+          && parameters.at(-1).revision === status.revision && text().includes('已暂停') && text().includes('2 / 18'),
+          'Polling changed the manual selection or lost indexing progress');
+        await click('.switcher [role=group] button:nth-child(3)');
+        await click('.task');
+        await click('.change summary');
+        expect(text().includes('partial data') && text().includes('冲突') && $('.removed').textContent.includes('-old')
+          && $('.added').textContent.includes('+new'), 'Report diff or error missing');
+        expect(text().includes('已部分发布') && text().includes('v4'), 'Missing partial publication or pruning');
+        await click('.switcher [role=group] button:nth-child(2)');
+        expect(text().includes('190 篇正文已核验') && $('.editions article button:last-child').disabled,
+          'Missing verification or active version');
+        await click('.editions article:last-child button:last-child');
+        expect(writes.at(-1).path !== '/rollback', 'Premature rollback');
+        await click('dialog[open] button.primary');
+        expect(writes.at(-1).body.version === 9 && writes.at(-1).body.targetVersion === 5
+          && writes.at(-1).body.revision === status.revision
+          && text().includes('资料版本已变化'), 'Stale rollback not protected');
+        await click('.editions article:last-child button');
+        expect(parameters.at(-1).version === '5', 'History did not select the requested version');
+        editions.pop();
+        status.revision = 'library:3';
+        await refresh();
+        expect(text().includes('版本已轮换') && $(selectedExport).disabled && !$('.catalog'), 'Expired version silently replaced');
+        input('.selection select', '', 'change');
+        await settle();
+        expect(parameters.at(-1).version === '9', 'Latest edition did not follow publication');
+        await click('.switcher [role=group] button:nth-child(3)');
+        await click('.task');
+        await click('[lang=en]');
+        expect(text().includes('Hybrid search') && text().includes('Conflict'), 'Localization');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'Workspace overflow');
+        status.available = false;
+        await refresh();
+        expect(!$('.switcher') && text().includes('library is unavailable'), 'Unavailable workspace');
+        expired = true;
+        await refresh();
+        expect(!$('nav'), 'Unauthorized polling did not sign out');
+        $('#result').textContent = 'passed';
+      } catch (e) {
+        $('#result').textContent = String(e);
+      }
+    </script>
+  </body>
+</html>

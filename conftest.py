@@ -5,6 +5,14 @@ from tempfile import TemporaryDirectory
 import pytest
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Give concurrent direct runs separate roots, including failed tests."""
+    if config.option.basetemp is None:
+        workspace = TemporaryDirectory(prefix="vastarmorai-pytest-")
+        config.add_cleanup(workspace.cleanup)
+        config.option.basetemp = str(Path(workspace.name) / "pytest")
+
+
 @pytest.fixture(autouse=True)
 def isolated_application_home():
     with TemporaryDirectory(prefix="vai-") as root, pytest.MonkeyPatch.context() as monkeypatch:

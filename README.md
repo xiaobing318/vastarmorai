@@ -1,6 +1,6 @@
 # vastarmorai 使用指南
 
-vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、资料检索和联网搜索。独立的本机管理后台可以配置 MCP 服务、查看日志、统计用量并管理会话。
+vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、资料检索和联网搜索。独立的本机管理后台可以配置 MCP 服务、管理资料库、查看日志、统计用量并管理会话。
 
 **首次使用**时，如需让 Linux 桌面和终端共用自定义数据目录，可在安装前或首次启动前复制执行[持久设置命令](docs/environment.md#5-linux-设置方法)。此功能从 0.13.1 起提供。
 
@@ -10,18 +10,20 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.14.0 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.16.0 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.14.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.14.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.14.0-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.16.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.16.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.16.0-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.14.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.16.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
 
-**从 0.13.x 升级到 0.14.0** 请先停服并备份整个数据根目录和原安装包，记下实际生效的目录和配置路径。升级后继续用原路径。0.13.0 不读取 Linux 的 `vastarmorai.conf`，请特别核对启动页所示目录。首次登录与网关默认值有变化，见[管理说明](#4-管理-mcp-实例)。如需回滚，先停止新版本，再同时恢复原安装包、原数据快照和原目录设置，避免旧版读取已变更的配置。
+**从 0.13.x、0.14.x 或 0.15.x 升级到 0.16.0** 请先停服并备份整个数据根目录和原安装包，记下实际生效的目录和配置路径。升级后继续用原路径。0.13.0 不读取 Linux 的 `vastarmorai.conf`，请特别核对启动页所示目录。首次登录与网关默认值有变化，见[管理说明](#4-管理-mcp-实例)。如需回滚，先停止新版本，再同时恢复原安装包、原数据快照和原目录设置，避免旧版读取已变更的配置。
+
+**已有资料库的升级** 首次启动内置资料服务会校验格式 1 的旧库、备份并转为格式 2。升级前请为备份和转换另预留约两份资料库的空间。旧版无法读取新格式，回滚前请先[恢复原备份](docs/materials-sync.md#如何将资料带到另一台机器)。
 
 **从 0.12.0 升级**请先停服并备份。0.13.0 统一使用 `VASTARMORAI_HOME`，不会自动搬迁旧数据。旧状态目录变量已移除，运行配置只接受当前数据目录内的默认或已登记配置。旧配置中的 `logging.directory` 需要移除。商业搜索故障时默认允许将查询转交给已启用的免费来源，可在管理后台关闭。
 
@@ -35,7 +37,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.14.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.14.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.16.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.16.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -99,7 +101,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.14.0` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.16.0` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有配置会保留 |
 | `--ImportLegacy DIR` | 从指定的 0.11.0 目录导入，可加 `--RuntimeConfig FILE` 选旧配置、`--LegacyStateDir DIR` 选旧状态根 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
@@ -135,26 +137,66 @@ vastarmorai-cli --Stop
 
 ### 服务如何协作
 
+两张图都用**虚线**表示监管器托管线程或管理子进程，用**实线**表示调用或数据访问，箭头从发起方指向目标。节点位置不代表启动顺序。
+
+#### 服务启动与请求处理
+
 ```mermaid
 flowchart TB
-  DEV["vastarmorai-dev.ps1 / .sh"] --> SUP["服务监管器"]
-  GUI["vastarmorai-gui"] --> CLI["vastarmorai-cli"] --> SUP
+  DEV["开发脚本的启动命令"] --> CLI["vastarmorai-cli"]
+  GUI["vastarmorai-gui"] -->|按需启动| CLI
+  CLI -->|前台运行或后台启动| SUP["服务监管器"]
   GUI --> MANAGER["管理页面"]
-  SUP -.->|托管| ADMIN["本机管理服务 · 监管器内线程"]
-  SUP -.->|启动与监控| GW["独立网关进程"]
-  SUP -.->|启动与监控| LLAMA["llama-server"]
-  SUP -.->|启动与监控| MATERIALS["MCP Materials"]
-  SUP -.->|启动与监控| SEARCH["MCP WebSearch"]
-  CHAT["聊天页面"] -->|聊天请求| GW
-  MANAGER -->|本机鉴权访问| ADMIN
-  GW -->|模型请求| LLAMA
-  GW -->|资料检索| MATERIALS
-  GW -->|网络搜索| SEARCH
-  ADMIN --> DATA["会话与统计数据"]
+  MANAGER -->|本机鉴权| ADMIN["本机管理服务<br/>监管器内线程"]
+  SUP -.-> ADMIN
+  SUP -.-> GW["独立聊天网关进程"]
+  SUP -.-> LLAMA["聊天 llama-server"]
+  SUP -.-> MAT["Materials MCP 实例"]
+  SUP -.-> WEB["WebSearch MCP 实例"]
+  CHAT["聊天页面"] -->|模型与工具请求| GW
+  ADMIN -->|读取实时会话和资料状态| GW
+  GW -->|模型推理| LLAMA
+  GW -->|资料检索| MAT
+  GW -->|联网搜索| WEB
+  ADMIN --> DATA[("会话与统计数据库")]
   GW --> DATA
 ```
 
-虚线表示进程管理，实线表示调用和数据访问。源码和安装版共用监管器，它启动模型、MCP 实例和独立网关进程，在自身线程中托管管理端。网关提供聊天页面并分发模型与 MCP 请求。管理页面直接连接本机管理端，管理接口和登录凭据不经聊天网关转发。
+- **启动服务**　桌面程序优先连接已有服务，需要启动时通过 CLI 执行 `--Start --Detach`。开发脚本的 `--Start` 和 `--Restart` 也使用 CLI 入口，`--Dev` 只检查环境并准备前端。CLI 默认在前台运行监管器，加 `--Detach` 时另启后台进程。
+- **聊天与管理**　监管器启动并监控聊天模型、独立网关和按配置启用的 MCP 实例。同一类型可启用多个实例。网关提供聊天页面，按 `/<实例 ID>/mcp` 转发工具请求。管理页面直接连接本机管理服务，管理接口和登录凭据不经网关转发。管理服务通过监管器控制实例，由监管器更新网关路由。
+- **会话与统计**　网关归档会话并记录任务。监管器内的采样线程读取聊天模型的用量指标，写入统计库。管理服务另向网关查询实时会话和资料健康状态。
+- **公网访问**　部署方需将公网请求转发到聊天网关，应用不会自动配置反向代理。网关和 MCP 实例允许的浏览器来源包括 `publicUrl` 指定的公开地址，以及通过网关端口访问的本机地址 `127.0.0.1` 和 `localhost`。管理服务仅供本机访问。
+
+#### 官网资料同步与检索
+
+```mermaid
+flowchart TB
+  ADMIN["本机管理服务"] -->|保存设置| CFG["materialsSync"]
+  ADMIN -->|检查差异、立即更新或回退| SYNC["内置资料模块<br/>调度与更新线程"]
+  ADMIN -->|浏览与导出| DB[("materials.sqlite3")]
+  SUP["服务监管器"] -.-> SYNC
+  SUP -.-> INDEX["向量索引线程<br/>可选"]
+  SUP -.-> EMB["嵌入 llama-server<br/>独立进程，可选"]
+  SYNC -->|读取计划| CFG
+  SYNC --->|首次读取| SEED["随附资料<br/>与维护清单"]
+  SYNC -->|检查或更新时采集| SITE["官网页面<br/>与原件"]
+  SYNC -->|建库、记录报告与发布| DB
+  SYNC -->|核对预加载与生效版本| MCP["Materials MCP<br/>内置实例"]
+  MCP --->|只读预加载与检索| DB
+  MCP -->|请求查询向量| EMB
+  GW["网关"] -.->|业务活动| INDEX
+  MCP -.->|业务活动| INDEX
+  INDEX --->|读当前版正文| DB
+  INDEX -->|逐段保存| VEC[("materials-vectors.sqlite3")]
+  MCP -->|只读完整索引| VEC
+  INDEX -->|请求文档向量| EMB
+```
+
+- **资料从哪里来**　监管器在准备首个内置实例时，用随附资料、维护清单和原件离线建库。源码版从 `src/vastarmorai-materials/` 读取，安装版从程序目录下的 `defaults/src/vastarmorai-materials/` 读取。同一运行配置下的内置实例共享一份资料库。它们在后台预加载候选版本，查询时读取当前活动版本。自定义目录和独立启动的 Materials MCP 继续检索 Markdown 文件。
+- **谁负责更新**　管理服务保存计划并提交手动任务。监管器内的调度线程按计划启动更新，执行任务时须有可用的内置实例。更新线程复用联网搜索的网络模块，直接采集核准的官网页面和原件，无需调用 WebSearch MCP。它解析、清洗并比对资料，依据原文、字段和原件核验事实。发布条件见[同步与迁移指南](docs/materials-sync.md#何时可以用于回答)。
+- **向量如何参与检索**　后台在业务空闲时读取活动版本中已核验的正文，按段生成向量，保存到单独的缓存库。内置实例按需请求查询向量，在本地补充符合条件的文档并合并排序。向量相似度不能证明事实已经核验。嵌入模型或索引不可用、请求失败时，仍可使用关键词和结构化检索。详见[混合检索与模型验证](docs/materials-retrieval.md)。
+
+定时更新默认关闭。新安装默认启用混合检索，已有配置保留原值，缺少开关时仍使用常规检索。调整定时计划无需重启，切换混合检索需重启整套服务。
 
 ## 4. 管理 MCP 实例
 
@@ -183,11 +225,23 @@ flowchart TB
 
 新装和升级均以 `gateway.enableCorsProxy` 为准，缺省关闭。公网聊天、内置两个同源 MCP 和服务器侧联网搜索仍可用，系统代理不变。旧的 `--ui-mcp-proxy`、`--webui-mcp-proxy` 及其反向和下划线写法会被忽略。`--agent`、`-ag`、`--no-agent`、`-no-ag` 同时修改上游工具和代理开关，与受管设置冲突，启动前请从 `llamaServer.arguments` 移除。内置 MCP 无需启用 llama-server 的本机工具。
 
+### 更新官网资料
+
+打开本机管理后台的 **资料库**。启动一个使用内置资料的实例后，可以分类浏览、搜索全文、查来源、下载原件和对照更新记录。首次使用从随包人工核验资料离线建库。同一运行配置的内置实例共享一份资料。自选目录和独立启动的 MCP 保留原有文件检索方式。
+
+1. **检查差异** 会联网核对官网页面和原件，只生成报告，不保存新原件或改变检索内容。**立即更新** 会采集资料、保存原件并核验，有候选版本时自动发起发布。请在更新历史中查看失败项、冲突及受限资料。首次下载的图片和参数附件较多，请预留时间和磁盘空间。
+2. 在 **更新与检索设置** 中启用定时更新。默认关闭，开启后每天北京时间 03:00 执行，可调整时间。应用停止期间错过多次时，下次启动补一次。修改时间无需重启。
+3. **混合检索** 在新安装中默认开启。请将[配套的 F16 权重](configure/README.md)放到模型根目录下的 `embeddinggemma-2/`，保存后重启整套服务。后台显示索引状态。模型缺失、索引过期或请求失败时继续使用原有检索。
+4. 在 **资料版本** 中浏览任一保留版本。浏览默认展示最新创建的版本，只有确认启用后才会改变服务使用的内容。失效证据在所有版本中均受限。默认保留 3 版，调整上限后会在下一次有效发布时裁剪。
+5. 在后台导出所选版本或完整资料库。将文件保存到操作设备的指定目录，按[迁移步骤](docs/materials-sync.md#如何将资料带到另一台机器)使用。两种导出都无需携带向量库。
+
+[同步与迁移指南](docs/materials-sync.md)介绍抓取范围、事实核验规则、备份恢复及测试方法。
+
 ### 资料状态与服务管理
 
 网关 `/vastarmorai/health` 的 `status` 表示网关自身状态。`materialsStatus` 分别以 `ok`、`degraded`、`unavailable`、`disabled` 表示资料正常、部分异常、全部不可用和全部停用。管理端无法读取网关时显示未知。探测结果最多缓存 5 秒。资料异常时请核对实例状态、目录和日志。
 
-“服务管理”显示每个实例的完整 ID、运行状态和实际端口，在这里停止实例，再在磁盘上更新资料、推荐清单，或在源码部署中更新该实例的 Python 实现。安装版中的 MCP 实现随整套应用升级。点击启动后，待实例就绪即可重新连接，停止的实例在整套服务重启后保持停用。临时刷新运行中的实例可直接选择重启，聊天客户端的 MCP 连接地址始终使用网关的 `/<实例 ID>/mcp` 路径。
+“服务管理”显示每个实例的完整 ID、运行状态和实际端口，在这里停止实例，再在磁盘上更新自定义目录资料、推荐清单，或在源码部署中更新该实例的 Python 实现。安装版中的 MCP 实现随整套应用升级。点击启动后，待实例就绪即可重新连接，停止的实例在整套服务重启后保持停用。临时刷新运行中的实例可直接选择重启，聊天客户端的 MCP 连接地址始终使用网关的 `/<实例 ID>/mcp` 路径。
 
 打开 **MCP Servers**，在左侧按实例 ID、运行状态和实际端口选择服务，在右侧查看或修改配置。也可以从“服务管理”展开实例，点击“实例设置”直接进入。已从磁盘配置移除、类型已变更或新增后待重启的实例提供“实例详情”入口，点开可查看只读原因。
 

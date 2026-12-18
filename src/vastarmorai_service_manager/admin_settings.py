@@ -17,9 +17,8 @@ from vastarmorai_mcp_websearch.references import load_reference_template
 from . import state
 from .config import (
     GATEWAY_CAPACITY_FIELDS, gateway_capacity, gateway_ranges,
-    read_json, resolve_path, validate_configuration_data,
+    child_settings, read_json, validate_configuration_data,
 )
-from .providers import get_provider
 
 
 PAID_PROVIDERS = ("brave", "tavily", "exa", "perplexity", "deepseek")
@@ -151,6 +150,46 @@ class AdminSettings:
                 state.write_json(self.path, document)
             return result
 
+    @staticmethod
+    def _materials_view(document: dict, keys: dict) -> dict[str, Any]:
+        return {
+            "revision": _revision(document, keys),
+            "settings": validate_configuration_data(document)["materialsSync"],
+        }
+
+    def materials_snapshot(self) -> dict[str, Any]:
+        with self._locked():
+            return self._materials_view(read_json(self.path), self._secrets())
+
+    def save_materials(self, revision: str, settings: dict) -> dict[str, Any]:
+        """Preserve version and retrieval settings omitted by an older editor."""
+        if not isinstance(settings, dict) or not {"enabled", "dailyAt"} <= settings.keys():
+            raise ValueError("Expected the complete materialsSync settings")
+        with self._locked():
+            document = read_json(self.path)
+            keys = self._secrets()
+            if _revision(document, keys) != revision:
+                raise RevisionConflict("Settings changed. Refresh before saving.")
+            section = document.setdefault("materialsSync", {})
+            if not isinstance(section, dict):
+                raise ValueError("Invalid materialsSync configuration")
+            previous = self._materials_view(document, keys)["settings"]
+            section.update(settings)
+            result = self._materials_view(document, keys)
+            if result["revision"] != revision:
+                updated = result["settings"]
+                if updated["enabled"] and (
+                        not previous["enabled"] or previous["dailyAt"] != updated["dailyAt"]):
+                    from .materials_sync.scheduler import save_activation
+
+                    try:
+                        save_activation(self.path, updated["dailyAt"],
+                                        previous_at=previous["dailyAt"] if previous["enabled"] else None)
+                    except ValueError as exc:
+                        raise RuntimeError("自动更新记录无法安全保存") from exc
+                state.write_json(self.path, document)
+            return result
+
     def snapshot(self) -> dict[str, Any]:
         with self._locked():
             document = read_json(self.path)
@@ -211,9 +250,7 @@ class AdminSettings:
             provider = settings.get("provider", "auto") if service["type"] == "websearch" else None
             if not isinstance(key, str) or (key and (provider not in PAID_PROVIDERS or not valid_provider_key(key))):
                 raise ValueError("Invalid provider key")
-            child = get_provider(service["type"]).child_settings(
-                settings, lambda value: resolve_path(value, self.path.parent), True,
-            )
+            child = child_settings(self.path, service, validate_files=True)
             if service["type"] == "websearch" and "referencesFile" in child["websearch"]:
                 load_reference_template(Path(child["websearch"]["referencesFile"]))
 

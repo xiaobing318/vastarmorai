@@ -1,0 +1,225 @@
+"""Read-only publication handling for supervised materials instances."""
+from __future__ import annotations
+
+import http.client
+import posixpath
+import sqlite3
+import time
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from threading import Lock
+
+from . import database, retrieval, vector_store
+from .config import MaterialSettings, current_embedding
+from .embedding_client import request_embeddings
+from .materials import (
+    MaterialDocument, MaterialIndex, SearchHit, _MaterialSnapshot, _Query,
+    _finalise_content_views, _inherit_driver_attributes, _is_catalog, parse_document,
+)
+
+
+def _references(catalog: MaterialDocument, source: MaterialDocument) -> bool:
+    """Cover old relative links, absolute source links and plain SKU tables."""
+    if catalog.category != source.category:
+        return False
+    link = posixpath.relpath(source.relative_path, posixpath.dirname(catalog.relative_path))
+    return (bool(catalog.skus & source.skus) or f"]({link})" in catalog.body
+            or source.source_url in catalog.body or source.source_url in catalog.metadata.get("related_urls", ()))
+
+
+def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
+    """Construct the identical evidence set for retrieval and vector indexing."""
+    # The SQLite read transaction has ended before parsing starts. Reject the
+    # whole candidate if even one document is malformed.
+    documents = [
+        parse_document(path, raw, restricted=path in source.restrictions, managed=True)
+        for path, raw in source.documents.items()
+    ]
+    for doc in documents:
+        # The same body may have been rechecked since the last content revision.
+        checked = source.checked_at.get(doc.relative_path)
+        if checked and doc.metadata.get("source_status") == "body_verified":
+            doc.metadata.update(verified_at=checked, last_checked_at=checked)
+    # A catalog often repeats the SKU, capacity and title of an unverified
+    # leaf. Withhold such a table too, including in overview and vector search.
+    blocked = [doc for doc in documents if doc.metadata.get("source_status") == "changed_unverified"]
+    if blocked:
+        for i, doc in enumerate(documents):
+            if _is_catalog(doc) and any(_references(doc, leaf) for leaf in blocked):
+                documents[i] = parse_document(
+                    doc.relative_path, source.documents[doc.relative_path], restricted=True, managed=True,
+                )
+    return _MaterialSnapshot(
+        documents=tuple(_finalise_content_views(_inherit_driver_attributes(documents))),
+        version=source.version, epoch=source.head.epoch, warnings=source.warnings,
+        restricted_paths={
+            doc.relative_path: f"{doc.category}/_restricted/{sha256(doc.relative_path.encode()).hexdigest()}.md"
+            for doc in documents if doc.metadata.get("source_status") == "changed_unverified"
+        },
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadyIndex:
+    version: int
+    epoch: int
+    digest: str
+    stamp: vector_store.Stamp
+    vectors: retrieval.Vectors
+
+
+class DatabaseIndex(MaterialIndex):
+    """Keep the published and prepared documents separate until the database commits."""
+
+    def __init__(self, settings: MaterialSettings):
+        super().__init__(settings)
+        if settings.database is None:
+            raise ValueError("缺少资料数据库路径")
+        self.path = settings.database
+        self._uuid = database.head(self.path).uuid
+        self._prepared: _MaterialSnapshot | None = None
+        self._rebuild = Lock()
+        self._prepared_operation: int | None = None
+        self._cache = vector_store.cache_path(self.path)
+        self._ready: _ReadyIndex | None = None
+        self._building: vector_store.Manifest | None = None
+
+    def _refresh_vectors(self, snapshot: _MaterialSnapshot, head: database.Head) -> None:
+        # Loading and verification happen on the lifespan worker. Queries take
+        # an immutable reference or use lexical retrieval without waiting.
+        settings = current_embedding(self.settings)
+        if not settings or (snapshot.version, snapshot.epoch) != (head.active, head.epoch):
+            self._ready = self._building = None
+            return
+        try:
+            stamp = vector_store.stamp(self._cache)
+            ready = self._ready
+            if ready and (ready.version, ready.epoch, ready.digest, ready.stamp) == (
+                    head.active, head.epoch, settings.digest, stamp):
+                return
+            # Long foreground sessions can pause a partial build indefinitely.
+            # Avoid re-tokenizing every document on each lifespan poll.
+            target = self._building
+            if (target is None or target.revision != head.revision
+                    or target.model != retrieval.model_key(settings.digest)):
+                target = self._building = vector_store.manifest(head.revision, snapshot.documents, settings.digest)
+            vectors = vector_store.load(self._cache, target)
+            if vectors and stamp == vector_store.stamp(self._cache) and self._still_current(snapshot):
+                self._building = None
+                self._ready = _ReadyIndex(head.active, head.epoch, settings.digest, stamp, vectors)
+                return
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError, RecursionError):
+            pass
+        self._ready = None
+
+    def _rank_single(
+        self, snapshot: _MaterialSnapshot, candidates: list[MaterialDocument], scope: _Query,
+    ) -> list[SearchHit]:
+        lexical = super()._rank_single(snapshot, candidates, scope)
+        ready = self._ready
+        if (ready is None or not candidates or (ready.version, ready.epoch) != (snapshot.version, snapshot.epoch)
+                or not retrieval.can_expand(scope, lexical)):
+            return lexical
+        deadline = scope.semantic_deadline
+        try:
+            settings = current_embedding(self.settings)
+            if not settings or settings.digest != ready.digest or ready.stamp != vector_store.stamp(self._cache):
+                return lexical
+            prompt = retrieval.query_prompt(scope.text)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return lexical
+            vector, = request_embeddings(settings, [prompt], timeout=remaining)
+            if deadline <= time.monotonic():
+                return lexical
+            scores = retrieval.vector_scores(vector, (doc.relative_path for doc in candidates), ready.vectors)
+            hits = retrieval.hybrid_hits(candidates, scope, lexical, scores)
+            if (self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
+                    and settings == current_embedding(self.settings) and time.monotonic() <= deadline):
+                return hits
+            return lexical
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            return lexical
+
+    def _head(self, head: database.Head | None = None) -> database.Head:
+        head = head or database.head(self.path)
+        if head.uuid != self._uuid:
+            raise RuntimeError("运行中的资料库已被替换，请停服后检查迁入文件")
+        return head
+
+    def _still_current(self, snapshot: _MaterialSnapshot) -> bool:
+        head = self._head()
+        return (snapshot.version, snapshot.epoch) == (head.active, head.epoch)
+
+    def _cached(self, head: database.Head) -> tuple[_MaterialSnapshot | None, bool]:
+        """Only pointer inspection and promotion take the shared query lock."""
+        with self._lock:
+            prepared = self._prepared
+            active = (head.active, head.epoch)
+            same_operation = self._prepared_operation == head.operation
+            if prepared and same_operation and (prepared.version, prepared.epoch) == active:
+                self._snapshot, self._prepared = prepared, None
+            current = self._snapshot
+            if (current.version, current.epoch) != active:
+                return None, False
+            ready = (prepared is not None and same_operation
+                     and (prepared.version, prepared.epoch) == (head.pending, head.epoch + 1))
+            return current, ready
+
+    def _current_snapshot(self) -> _MaterialSnapshot:
+        current, _ = self._cached(self._head())
+        if current:
+            return current
+        # Coalesce misses, including restriction-only changes. Health and
+        # already-prepared versions never wait on this slower path.
+        with self._rebuild:
+            for _ in range(2):
+                current, _ = self._cached(self._head())
+                if current:
+                    return current
+                source = database.snapshot(self.path)
+                self._head(source.head)
+                rebuilt = build_snapshot(source)
+                if self._still_current(rebuilt):
+                    with self._lock:
+                        self._snapshot = rebuilt
+                    return rebuilt
+        raise RuntimeError("资料限制已变化，请稍后重新检索")
+
+    def refresh_if_changed(self) -> bool:
+        """Called by a single lifespan worker, even when the service has no clients."""
+        previous = self._snapshot
+        active = self._current_snapshot()
+        head = self._head()
+        _, ready = self._cached(head)
+        if head.pending is None:
+            with self._lock:
+                self._prepared = None
+        elif not ready:
+            # A cancelled publication or a newer restriction must never
+            # receive a readiness acknowledgement.
+            source = database.snapshot(self.path, head.pending)
+            self._head(source.head)
+            candidate = build_snapshot(source)
+            latest = self._head()
+            if (candidate.version, candidate.epoch, source.head.operation) == (
+                    latest.pending, latest.epoch, latest.operation):
+                with self._lock:
+                    self._prepared = replace(candidate, epoch=latest.epoch + 1)
+                    self._prepared_operation = latest.operation
+        self._refresh_vectors(active, head)
+        return previous is not active
+
+    def health(self) -> dict[str, int | str | None]:
+        head = self._head()
+        current, ready = self._cached(head)
+        # Report the last loaded count during a rebuild, without acknowledging
+        # either version until the matching safety epoch has been loaded.
+        return {
+            "materialsUuid": head.uuid,
+            "materialsOperation": head.operation if ready else None,
+            "materialsEpoch": head.epoch if ready else None,
+            "materialsVersion": current.version if current else None,
+            "materialsPrepared": head.pending if ready else None,
+            "documentCount": len((current or self._snapshot).documents),
+        }

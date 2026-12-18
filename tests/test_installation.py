@@ -715,6 +715,142 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     assert read_json(catalog) == second
 
 
+def _materials_database(config):
+    from vastarmorai_service_manager.materials_sync.repository import Repository
+
+    seed = installation.default_root() / "src/vastarmorai-materials"
+    (seed / "Products").mkdir()
+    (seed / "Products/index.md").write_text(
+        '+++\nsection = "Products"\nsource_url = "https://example.org/"\n+++\n\n# Product\n', encoding="utf-8"
+    )
+    path = state.data_dir(config) / "materials.sqlite3"
+    Repository(path).initialize(seed)
+    return path
+
+
+def test_existing_material_database_removes_dependency_on_the_installed_directory_only(user):
+    path = installation.initialize()
+    launcher = load_config(path, validate_files=False)
+    service = launcher.raw["mcpServers"][0]
+    shutil.rmtree(user.data / "src/vastarmorai-materials")
+    with pytest.raises(ValueError, match="materials.root"):
+        launcher.mcp_config(service, validate_files=True)
+    _materials_database(path)
+    assert launcher.mcp_config(service, validate_files=True)["materials"] == service["settings"]
+    store = AdminSettings(path)
+    snapshot = store.snapshot()
+    assert store.apply(service["id"], snapshot["revision"], service["settings"]) == []
+    service["settings"]["root"] = "./missing-custom-materials"
+    with pytest.raises(ValueError, match="materials.root"):
+        launcher.mcp_config(service, validate_files=True)
+    with pytest.raises(ValueError, match="materials.root"):
+        store.apply(service["id"], snapshot["revision"], service["settings"])
+
+
+@pytest.mark.parametrize("kind", ["owned", "legacy", "replaced", "journal", "migrated", "converting"])
+def test_uninstall_removes_only_materials_created_after_enrollment(user, kind):
+    from vastarmorai_service_manager import maintenance_data
+
+    path = installation.initialize()
+    db = _materials_database(path)
+    marker = db.with_suffix(".registration.json")
+    journal = db.with_name(db.name + "-journal")
+    activation = db.with_suffix(".activation.json")
+    migration = db.with_suffix(".migration.json")
+    backup = db.with_suffix(".v1-" + "a" * 32 + ".sqlite3")
+    backup.write_bytes(b"original copy")
+    state.write_json(activation, {} if kind == "replaced" else {"format": "vastarmorai-materials-activation-v1"})
+    if kind == "legacy":
+        catalog = user.config / "managed-configs.json"
+        document = read_json(catalog)
+        del document["profiles"][0]["materialsEnrolled"]
+        state.write_json(catalog, document)
+        journal.write_bytes(b"pre-existing")
+        installation.initialize()
+        previous = read_json(catalog)["profiles"][0]["preexisting"]["data"]
+        assert {db.name, marker.name, journal.name, activation.name} <= set(previous)
+        journal.unlink()
+    elif kind == "replaced":
+        copied = db.with_name("copy")
+        shutil.copyfile(db, copied)
+        copied.replace(db)
+    elif kind == "journal":
+        journal.write_bytes(b"unrecovered")
+    elif kind == "migrated":
+        state.write_json(marker, {**read_json(marker), "owned": False})
+    elif kind == "converting":
+        state.write_json(migration, {"phase": "ready"})
+    installation.initialize()
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
+    assert db.exists() == marker.exists() == (kind != "owned")
+    assert journal.exists() == (kind == "journal")
+    assert activation.exists() == (kind in {"legacy", "replaced"})
+    assert migration.exists() == (kind == "converting")
+    assert backup.read_bytes() == b"original copy"
+
+
+@pytest.mark.parametrize("kind", ["owned", "legacy", "replaced", "journal", "deleted", "unrelated", "preexisting"])
+def test_uninstall_checks_vector_cache_enrollment_and_identity(user, kind):
+    from vastarmorai_mcp_materials import vector_store
+    from vastarmorai_service_manager import maintenance_data
+    from vastarmorai_service_manager.materials_sync import vector_cache
+
+    path = state.default_config_path()
+    db = vector_store.cache_path(state.data_dir(path) / "materials.sqlite3")
+    if kind != "preexisting":
+        installation.initialize()
+    vector_cache.prepare(db, vector_store.Manifest("revision", "model", "manifest", {}, {}))
+    marker = db.with_suffix(".registration.json")
+    journal = db.with_name(db.name + "-journal")
+    quarantine = db.with_name(db.name + ".corrupt-" + "a" * 32)
+    quarantine.write_bytes(b"preserved for inspection")
+    if kind == "legacy":
+        catalog = user.config / "managed-configs.json"
+        document = read_json(catalog)
+        del document["profiles"][0]["vectorCacheEnrolled"]
+        state.write_json(catalog, document)
+    elif kind == "replaced":
+        copy = db.with_name("copy")
+        shutil.copyfile(db, copy)
+        copy.replace(db)
+    elif kind == "journal":
+        journal.write_bytes(b"interrupted operation")
+    elif kind == "deleted":
+        db.unlink()
+    elif kind == "unrelated":
+        db.unlink()
+        state.write_json(marker, {"other": True})
+    installation.initialize()
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
+    assert db.exists() == (kind not in {"owned", "deleted", "unrelated"})
+    assert marker.exists() == (kind not in {"owned", "deleted"})
+    assert journal.exists() == (kind == "journal")
+    assert quarantine.read_bytes() == b"preserved for inspection"
+
+
+@pytest.mark.parametrize("hybrid", [None, False, True])
+def test_upgrade_keeps_explicit_or_missing_materials_settings(user, monkeypatch, hybrid):
+    config = installation.initialize()
+    raw = read_json(config)
+    raw["materialsSync"] = {"enabled": True, "dailyAt": "17:15"}
+    if hybrid is not None:
+        raw["materialsSync"]["hybrid"] = hybrid
+    state.write_json(config, raw)
+    original = config.read_bytes()
+    template = installation.default_root() / "vastarmorai.json"
+    updated = read_json(template)
+    updated["materialsSync"]["hybrid"] = hybrid is not True
+    state.write_json(template, updated)
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    assert installation.initialize() == config
+    assert config.read_bytes() == original
+    assert load_config(config, validate_files=False).raw["materialsSync"] == {
+        "enabled": True, "dailyAt": "17:15", "hybrid": hybrid is True, "maxVersions": 3, "idleSeconds": 30,
+    }
+
+
 def test_previous_catalog_without_protected_paths_is_backfilled(user):
     config = installation.initialize()
     catalog = user.config / "managed-configs.json"

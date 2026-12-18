@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,18 @@ def source_config() -> dict:
     return result
 
 
+def test_application_and_mcp_versions_match_their_lockfiles():
+    lock = tomllib.loads((build.ROOT / "uv.lock").read_text(encoding="utf-8"))
+    versions = {package["name"]: package["version"] for package in lock["package"]}
+    assert versions["vastarmorai"] == build.project_version(build.ROOT)
+    for name in build.MCP_PACKAGES:
+        assert versions[name] == build.project_version(build.ROOT / "src" / name)
+    admin = build.ROOT / "ui/admin"
+    admin_lock = build.read_object(admin / "package-lock.json")
+    assert build.read_object(admin / "package.json")["version"] == versions["vastarmorai"]
+    assert admin_lock["version"] == admin_lock["packages"][""]["version"] == versions["vastarmorai"]
+
+
 def test_selected_deployment_config_rejects_v3_before_staging(tmp_path: Path) -> None:
     path = tmp_path / "existing.json"
     original = json.dumps({**source_config(), "configurationVersion": 3}).encode()
@@ -73,9 +86,18 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     assert (bundle / "vastarmorai.schema.json").is_file()
     assert (bundle / "docs/development.md").is_file()
     assert (bundle / "docs/environment.md").is_file()
+    assert (bundle / "docs/materials-sync.md").is_file()
+    assert (bundle / "docs/materials-retrieval.md").is_file()
     assert (bundle / "configure/README.md").is_file()
     assert config["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
     assert config["llamaServer"]["modelsDirectory"] == "SmartXH"
+    from scripts.package_validation import verify_materials_seed
+
+    verify_materials_seed(bundle)
+    evidence = bundle / "src/vastarmorai-materials/_maintenance/source-conflicts.json"
+    evidence.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="source-conflicts"):
+        verify_materials_seed(bundle)
     assert not (bundle / "scripts").exists()
     assert not (bundle / "tests").exists()
     assert not list(bundle.glob("vastarmorai-dev.*"))
@@ -144,6 +166,8 @@ def test_selected_configuration_stages_each_instances_own_materials(
     bundle = tmp_path / "bundle"
     build.stage_deployment(deployment_source, bundle, "windows", config_path)
     config = build.read_object(bundle / "vastarmorai.json")
+    assert config["mcpServers"][0]["settings"]["root"] == "./src/data/1"
+    assert not (bundle / "src/vastarmorai-materials").exists()
     secondary_root = Path(config["mcpServers"][1]["settings"]["root"])
     assert len(str(secondary_root)) <= len("src/vastarmorai-materials")
     assert (bundle / secondary_root / attachment).read_bytes() == extra.read_bytes()
@@ -155,6 +179,23 @@ def test_selected_configuration_stages_each_instances_own_materials(
         assert (destination / "Products/index.md").read_text(encoding="utf-8") == f"# {service['id']}\n"
         destinations.append(destination)
     assert len(set(destinations)) == 2
+
+
+def test_repeated_builtin_instances_share_the_seed(tmp_path, deployment_source):
+    config_path = deployment_source / "vastarmorai.json"
+    raw = build.read_object(config_path)
+    duplicate = copy.deepcopy(raw["mcpServers"][0])
+    duplicate["id"] = "vastarmorai-mcp-another"
+    raw["mcpServers"].append(duplicate)
+    build.write_object(config_path, raw)
+    bundle = tmp_path / "bundle"
+    build.stage_deployment(deployment_source, bundle, "linux", None)
+    config = build.read_object(bundle / "vastarmorai.json")
+    assert [s["settings"]["root"] for s in config["mcpServers"] if s["type"] == "materials"] == [
+        "./src/vastarmorai-materials", "./src/vastarmorai-materials",
+    ]
+    assert (bundle / "src/vastarmorai-materials/Products/index.md").is_file()
+    assert not (bundle / "src/data").exists()
 
 
 @pytest.mark.parametrize("field", ["installDirectory", "modelsRoot", "modelsDirectory"])
@@ -321,6 +362,8 @@ def deployment_source(tmp_path: Path) -> Path:
     (source / "configure/README.md").write_text("预设\n", encoding="utf-8")
     (source / "docs/environment.md").write_text("环境变量说明\n", encoding="utf-8")
     (source / "docs/development.md").write_text("开发环境引导说明\n", encoding="utf-8")
+    (source / "docs/materials-sync.md").write_text("资料库管理说明\n", encoding="utf-8")
+    (source / "docs/materials-retrieval.md").write_text("资料库检索说明\n", encoding="utf-8")
     (source / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.md").write_text(
         "[主说明](../../README.md)\n", encoding="utf-8"
     )
@@ -491,6 +534,11 @@ def test_materials_exclude_runtime_state_keys_and_their_aliases(tmp_path, deploy
         "build-config.json", "build-config.schema.json", ".venv/installed.bin", ".build-tools/cache.json",
         "analytics.sqlite3-wal", "analytics.sqlite3-shm", ".runtime/session/evidence.json", "logs/old.txt",
         "sessions.sqlite3", "sessions.sqlite3-wal", "sessions.sqlite3-shm", "sessions.sqlite3-journal",
+        "materials.sqlite3", "materials.sqlite3-wal", "materials.sqlite3-shm", "materials.sqlite3-journal",
+        "materials.registration.json", "materials.activation.json", "materials.migration.json",
+        "materials.v1-bak.sqlite3", ".materials.v2-tmp.sqlite3", "operator-export.sqlite3",
+        "materials-vectors.registration.json", "materials-vectors.sqlite3", "materials-vectors.sqlite3-journal",
+        "materials-vectors.sqlite3.corrupt-abc", "materials-embedding.json",
     )
     for i, name in enumerate(private):
         path = nested / name
@@ -617,7 +665,7 @@ def test_staging_excludes_other_homes_in_inputs(tmp_path, deployment_source, mon
         (root / "configure" / f"copy-{name}.ini").hardlink_to(private)
     bundle = tmp_path / "bundle"
     build.stage_deployment(root, bundle, "linux", None)
-    assert {p.name for p in (bundle / "src/vastarmorai-materials").rglob("*") if p.is_file()} == {"index.md"}
+    assert {p.name for p in (bundle / "src/data/1").rglob("*") if p.is_file()} == {"index.md"}
     assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini"}
 
 

@@ -1,0 +1,31 @@
+group	query	path	evidence
+natural	网站写的公司全称是什么？	AboutVASTARMOR/Terms/PrivacyClause.md	鑫鹏瑜有限公司
+natural	瀚铠的东西是在国内生产的吗？	AboutVASTARMOR/About/index.md	中国制造
+natural	你们收集的资料会传去国外吗？	AboutVASTARMOR/Terms/UseClause.md	跨境传输
+natural	网游抽奖活动的奖品错过领取时间能补发吗？	AboutVASTARMOR/Terms/PrivacyClause.md	视同放弃
+natural	广西和海南有没有共同的业务代表？	SalesNetwork/DistributorService/index.md	广西、海南
+natural	上天猫买显卡，店名应该搜什么？	SalesNetwork/PartnerStores/index.md	VASTARMOR瀚铠电脑旗舰店
+natural	销售团队里谁管内蒙古？	SalesNetwork/DistributorService/index.md	内蒙古
+natural	退回故障卡要不要把维修编号写在箱子外面？	ServiceSupport/WarrantyPolicy/index.md	外箱标示 RMA NO
+natural	想申请售后需要拿出哪些照片？	ServiceSupport/WarrantyPolicy/index.md	产品清晰外观图
+natural	卡淋到水了还能正常走售后吗？	ServiceSupport/WarrantyPolicy/index.md	浸水
+natural	打电话咨询售后周几几点有人接？	ServiceSupport/WarrantyPolicy/index.md	周一至周五 09:30
+natural	装机时显卡金手指外面的套子要不要取下来？	ServiceSupport/UserManual/index.md	去掉显卡金手指保护套
+natural	我需要什么软件才能调卡上的彩灯？	ServiceSupport/TechnicalSupport/11.md	主板厂商官网下载并安装灯效控制软件
+natural	支架那两片一长一短的橡胶片怎么选？	ServiceSupport/TechnicalSupport/01.md	按两者间隙选橡胶垫
+natural	游戏画面突然一顿一顿的，温度用什么工具看？	ServiceSupport/TechnicalSupport/07.md	HWMonitor
+natural	想找个能接 USB4 的扩展坞，系统要什么版本？	Products/GraphicsCards/eGPU-Dock/VST3D01.md	Windows 7/10/11
+natural	专业 AI 卡能提供多大的存储带宽？	Products/GraphicsCards/Radeon-AI-PRO/AI-PRO-R9700.md	640 GB/s
+natural	有没有微信里发的那个爱好者交流群公告？	SocialMedia/CommunityService/index.md	进群引导
+natural	那个黑白配色的新品当时是不是专门为国内做的？	SocialMedia/ProductNews/News11-8.md	专为中国市场打造
+natural	超能网测的紧凑款白卡有几根热管？	SocialMedia/ProductReviews/044.md	四根镀镍热管
+absent	今天金价多少钱一克？	SalesNetwork	-
+absent	请提供公积金贷款利率。	AboutVASTARMOR	-
+absent	电子发票如何开具？	ServiceSupport	-
+absent	今年十一假期售后放假安排？	ServiceSupport	-
+absent	高铁票可以改签几次？	SalesNetwork	-
+absent	怎样清洗洗衣机？	ServiceSupport	-
+absent	给一份公司的季度财务报告。	AboutVASTARMOR	-
+absent	广州明天会不会下雨？	SalesNetwork	-
+absent	有没有机械键盘轴体的测评？	SocialMedia	-
+absent	哪款冰箱的压缩机最省电？	Products	-

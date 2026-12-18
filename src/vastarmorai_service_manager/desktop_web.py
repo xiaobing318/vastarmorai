@@ -16,13 +16,36 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path, paths
 
 from . import processes
 from .admin_auth import API_PATH
 from .desktop import BACKGROUND
 from .desktop_startup import Runtime
+from .materials_sync.downloads import DOWNLOAD_PATH
 
 _DOWNLOAD = re.compile(API_PATH + r"/sessions/[^/]+/(?:attachments/[^/]+|messages/[^/]+/export)")
+_EXPORT = re.compile(DOWNLOAD_PATH + r"[a-f0-9]{64}")
+_DATABASE = re.compile(
+    r"\.?(?:materials(?:-vectors)?|sessions|analytics)(?:\.v[12]-.+|[.-]pre-migration(?:[.-].+)?)?"
+    r"\.sqlite3(?:-wal|-shm|-journal|\.corrupt-.+|\.pre-migration(?:[.-].+)?)?", re.I,
+)
+
+
+def allowed_download(url: QUrl) -> bool:
+    return bool(_DOWNLOAD.fullmatch(url.path()) or
+                (_EXPORT.fullmatch(url.path()) and not url.hasQuery() and not url.hasFragment()))
+
+
+def safe_download_target(target: Path, *, export: bool) -> bool:
+    """Protect the live databases and journals, including aliases of managed paths."""
+    try:
+        destination = ordinary_path(checked_path(target).resolve())
+        if destination.is_relative_to(ordinary_path(paths().home)) or _DATABASE.fullmatch(destination.name.rstrip(" .")):
+            return False
+        return not export or not destination.exists()
+    except (ValueError, OSError):
+        return False
 
 
 def fill_background(widget):
@@ -70,7 +93,7 @@ class AdminPage(QWebEnginePage):
     def acceptNavigationRequest(self, url, navigation_type, main_frame):
         return bool(
             main_frame and same_origin(url, self.port)
-            and (url.path() == "/" or _DOWNLOAD.fullmatch(url.path()))
+            and (url.path() == "/" or allowed_download(url))
         )
 
     def createWindow(self, window_type):
@@ -83,6 +106,8 @@ class AdminView(QWebEngineView):
         fill_background(self)
         self.runtime = runtime
         self.profile = QWebEngineProfile(directory.name, parent)
+        # Let the page route exports through QFileDialog even when Chromium exposes file pickers.
+        self.profile.setHttpUserAgent(self.profile.httpUserAgent() + " VastarmorAI-Desktop")
         self.profile.setCachePath(str(directory / "cache"))
         self.profile.setPersistentStoragePath(str(directory / "storage"))
         self.profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
@@ -109,18 +134,24 @@ class AdminView(QWebEngineView):
     def download(self, request: QWebEngineDownloadRequest) -> None:
         url = request.url()
         if (
-            not same_origin(url, self.runtime.port) or not _DOWNLOAD.fullmatch(url.path())
+            not same_origin(url, self.runtime.port) or not allowed_download(url)
             or not processes.is_alive(self.runtime.supervisor)
         ):
             request.cancel()
             return
         folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
         suggested = Path(folder) / download_name(request.suggestedFileName())
-        selected, _ = QFileDialog.getSaveFileName(self, "保存附件或消息", str(suggested))
+        export = bool(_EXPORT.fullmatch(url.path()))
+        title = "保存资料库或原件" if export else "保存附件或消息"
+        selected, _ = QFileDialog.getSaveFileName(self, title, str(suggested))
         if not selected:
             request.cancel()
             return
         target = Path(selected)
+        if not safe_download_target(target, export=export):
+            request.cancel()
+            QMessageBox.warning(self, "文件保存失败", "请在应用数据目录之外选择新的文件名，避开运行数据库名称。")
+            return
         request.setDownloadDirectory(str(target.parent))
         request.setDownloadFileName(target.name)
         progress = QProgressDialog("正在保存文件…", "取消", 0, 0, self)

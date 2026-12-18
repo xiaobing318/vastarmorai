@@ -86,7 +86,8 @@ def _inputs(root: Path, skip_browser: bool) -> dict[str, str]:
         if name == "chat":
             digest.update((root / "scripts/build-chat-ui.py").read_bytes())
             if ci:
-                for relative in ("scripts/check-doc-diagrams.mjs", "README.md", "docs/development.md"):
+                for relative in ("scripts/check-doc-diagrams.mjs", "README.md", "docs/development.md",
+                                 "docs/materials-sync.md"):
                     digest.update(hashlib.sha256((root / relative).read_bytes()).digest())
         results[name] = digest.hexdigest()
     return results

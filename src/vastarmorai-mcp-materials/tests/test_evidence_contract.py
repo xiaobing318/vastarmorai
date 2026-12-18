@@ -217,6 +217,30 @@ def test_mcp_wire_contract_preserves_mixed_and_unverified_topics(
         assert client.delete("/mcp", headers=headers).status_code == 200
 
 
+def test_missing_driver_platform_ends_the_local_search() -> None:
+    root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
+    mcp, _ = create_mcp(make_config(root))
+    with TestClient(mcp.streamable_http_app(), base_url="http://127.0.0.1:8383") as client:
+        headers = _initialize_session(client)
+        result, text = _call_support(client, headers, "RX 9060 XT LP Linux 驱动", 5)
+        assert result["responseMode"] == "partial_evidence"
+        scope, = result["evidenceScopes"]
+        assert scope["topic"] == "driver" and scope["status"] == "verified" and not scope["returned"]
+        _, _, payload = text.partition("\n\n")
+        assert "请勿换词重复调用" in result["answerGuidance"]
+        assert "没有联网工具时直接说明" in result["answerGuidance"]
+        assert "web_search" in result["answerGuidance"] and "web_open" in result["answerGuidance"]
+        assert json.loads(payload) == result
+        matched, _ = _call_support(client, headers, "RX 9060 XT LP Win11 64 驱动", 5, request_id=3)
+        assert "请勿换词重复调用" not in matched["answerGuidance"]
+        for request_id, query in enumerate(("RX 9060 XT LP 驱动 25.1.1", "RX 9070 XT Linux 驱动"), 4):
+            unclear, _ = _call_support(client, headers, query, 5, request_id=request_id)
+            assert unclear["clarification"]
+            assert "用户补充前请勿重复检索" in unclear["answerGuidance"]
+            assert "结束回答" not in unclear["answerGuidance"]
+        assert client.delete("/mcp", headers=headers).status_code == 200
+
+
 def test_mcp_real_corpus_returns_actionable_references_for_screenshot_question() -> None:
     root = Path(__file__).resolve().parents[2] / "vastarmorai-materials"
     mcp, _ = create_mcp(make_config(root))

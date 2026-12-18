@@ -12,7 +12,7 @@ try {
   await page.addScriptTag({ path: resolve(ui, 'node_modules/mermaid/dist/mermaid.min.js') })
   await page.evaluate(() => window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' }))
   let index = 0
-  for (const file of ['README.md', 'docs/development.md']) {
+  for (const file of ['README.md', 'docs/development.md', 'docs/materials-sync.md']) {
     const source = await readFile(new URL('../' + file, import.meta.url), 'utf8')
     const diagrams = [...source.matchAll(/^```mermaid[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gm)]
     if (!diagrams.length) throw new Error(`Missing Mermaid diagram in ${file}`)

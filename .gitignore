@@ -17,3 +17,14 @@ vastarmorai.local.json
 buildconfig.local.json
 buildConfig.local.json
 build-config.local.json
+
+materials.sqlite3
+materials.sqlite3-*
+materials.registration.json
+materials.activation.json
+materials.migration.json
+materials.v1-*.sqlite3*
+.materials.v2-*.sqlite3*
+materials-*.sqlite3*
+materials-vectors.registration.json
+materials-embedding.json

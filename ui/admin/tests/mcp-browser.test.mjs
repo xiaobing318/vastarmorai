@@ -20,6 +20,8 @@ test('mounted MCP workspace reconciles polling, instance changes and read-only l
   t => runBrowserFixture(t, 'mcp-browser.html'));
 test('first setup, renewal and gateway edits preserve authentication and saved values',
   t => runBrowserFixture(t, 'gateway-browser.html', { size: '390,844' }));
+test('materials browsing, synchronization, migration and rollback remain safe on a narrow viewport',
+  t => runBrowserFixture(t, 'materials-browser.html', { size: '390,844' }));
 test('session branch graph selects true message paths and preserves ledger navigation',
   t => runBrowserFixture(t, 'sessions-browser.html', { size: '1440,1000' }));
 test('session ledger uses cards and respects reduced motion on a narrow viewport',

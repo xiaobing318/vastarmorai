@@ -1,0 +1,547 @@
+"""Lifecycle, scheduling and two-phase publication without network access."""
+from __future__ import annotations
+
+from concurrent.futures import CancelledError
+from contextlib import nullcontext
+from datetime import datetime
+import logging
+import os
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from vastarmorai_mcp_materials.database import Head
+from vastarmorai_service_manager import processes, state
+from vastarmorai_service_manager.materials_sync import publisher, runtime
+from vastarmorai_service_manager.materials_sync.scheduler import Scheduler, daily_slots
+from vastarmorai_service_manager.request_gate import Writes
+
+
+def test_builtin_only_for_managed_catalog(tmp_path):
+    config = state.default_config_path()
+    service = {"type": "materials", "settings": {"root": str(state.paths().data / "src/vastarmorai-materials")}}
+    assert runtime.is_builtin(config, service)
+    service["settings"]["root"] = str(tmp_path / "src/vastarmorai-materials")
+    assert not runtime.is_builtin(config, service)
+    assert not runtime.is_builtin(config, {"type": "websearch"})
+
+
+def test_beijing_slots():
+    prior, following = daily_slots(datetime.fromisoformat("2026-12-16T18:59:59+00:00"), "03:00")
+    assert prior.isoformat() == "2026-12-16T03:00:00+08:00"
+    assert following.isoformat() == "2026-12-17T03:00:00+08:00"
+    assert daily_slots(datetime.fromisoformat("2026-12-16T19:00:00+00:00"), "03:00")[0] == following
+
+
+@pytest.fixture
+def scheduler(monkeypatch):
+    from vastarmorai_service_manager import materials_sync
+
+    engine = SimpleNamespace(run=Mock(return_value={"complete": True, "candidate": None}))
+    monkeypatch.setattr(materials_sync, "engine", engine, raising=False)
+    repo = Mock()
+    repo.last_slot.return_value = None
+    repo.head.return_value = SimpleNamespace(active=1, previous=None, pending=None, revision="current")
+    config = {"enabled": True, "dailyAt": "03:00"}
+    publish = Mock()
+    publish.capture.return_value = SimpleNamespace(readers=("test",))
+    service = Scheduler(repo, publish, lambda: dict(config), logging.getLogger("test"))
+    service._writes = Writes()
+    service.set_available(True)
+    try:
+        yield service, config, engine
+    finally:
+        service.stop()
+        assert not service._writes.active
+        assert not service._writes.materials_busy
+
+
+def test_export_delays_the_scheduled_run_without_consuming_it(scheduler):
+    service, _, engine = scheduler
+    now = datetime.fromisoformat("2026-12-17T05:01:00+08:00")
+    service._writes.materials_busy = True
+    with pytest.raises(RuntimeError, match="导出"):
+        service.submit("update")
+    service.tick(now)
+    assert not service.repository.start.called
+    service._writes.materials_busy = False
+    service.tick(now)
+    service._worker.join(5)
+    assert engine.run.call_count == 1
+    service.tick(now)
+    assert service.repository.start.call_count == 1
+
+
+def test_failed_admission_releases_export_slot(scheduler):
+    service, _, _ = scheduler
+    service.repository.start.side_effect = OSError("disk full")
+    with pytest.raises(OSError):
+        service.submit("check")
+    assert not service._writes.materials_busy
+    assert not service._writes.active
+
+
+def test_schedule_preserves_unrelated_files(tmp_path, monkeypatch):
+    from vastarmorai_service_manager.materials_sync.scheduler import save_activation
+
+    monkeypatch.setattr(state, "data_dir", lambda _: tmp_path)
+    marker = tmp_path / "materials.activation.json"
+    marker.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="归属"):
+        save_activation(tmp_path / "config.json", "03:00")
+    assert marker.read_text(encoding="utf-8") == "{}"
+
+
+def _saved_schedule(service, previous, daily_at, when, monkeypatch):
+    from vastarmorai_service_manager.admin_settings import AdminSettings
+    from vastarmorai_service_manager.materials_sync import scheduler as scheduling
+
+    path = state.default_config_path()
+    document = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
+    document["materialsSync"].update(enabled=previous[0], dailyAt=previous[1])
+    state.write_json(path, document)
+    service.settings = lambda: runtime.read_schedule(path)
+    service._schedule = previous
+    store = AdminSettings(path)
+    save = scheduling.save_activation
+    monkeypatch.setattr(scheduling, "save_activation",
+                        lambda *args, **kwargs: save(*args, now=datetime.fromisoformat(when), **kwargs))
+    store.save_materials(store.materials_snapshot()["revision"], {"enabled": True, "dailyAt": daily_at})
+    service.repository.advance_slot.assert_not_called()
+
+
+def test_plan_saved_before_first_builtin_instance_skips_only_earlier_slots(scheduler, tmp_path, monkeypatch):
+    from vastarmorai_service_manager.materials_sync.scheduler import activation_slot, save_activation
+
+    service, config, engine = scheduler
+    monkeypatch.setattr(state, "data_dir", lambda _: tmp_path)
+    path = tmp_path / "config.json"
+    save_activation(path, "03:00", datetime.fromisoformat("2026-12-17T04:00:00+08:00"))
+    assert activation_slot(path, {**config, "dailyAt": "05:00"}) is None
+    assert activation_slot(path, {**config, "enabled": False}) is None
+    config["skipThrough"] = activation_slot(path, config)
+    service.tick(datetime.fromisoformat("2026-12-17T04:01:00+08:00"))
+    service.repository.advance_slot.assert_called_once_with("2026-12-17T03:00:00+08:00")
+    assert service._worker is None
+    service.tick(datetime.fromisoformat("2026-12-19T04:01:00+08:00"))
+    service._worker.join(5)
+    assert engine.run.call_count == 1
+    assert service.repository.start.call_args.args[1:] == ("scheduled", "2026-12-19T03:00:00+08:00")
+
+
+def test_hot_enable_then_immediate_restart_does_not_catch_up(scheduler, monkeypatch):
+    service, _, engine = scheduler
+    _saved_schedule(service, (False, "03:00"), "03:00", "2026-12-17T03:30:00+08:00", monkeypatch)
+    restart = Scheduler(service.repository, service.publisher, service.settings, service.log)
+    restart._writes = Writes()
+    restart.set_available(True)
+    restart.tick(datetime.fromisoformat("2026-12-17T03:30:01+08:00"))
+    service.repository.advance_slot.assert_called_once_with("2026-12-17T03:00:00+08:00")
+    assert restart._worker is None
+    engine.run.assert_not_called()
+
+
+@pytest.mark.parametrize("old", [(False, "03:00"), (True, "04:00")])
+def test_enabling_or_retiming_just_before_deadline_runs_the_new_slot_once(scheduler, monkeypatch, old):
+    service, _, engine = scheduler
+    _saved_schedule(service, old, "03:00", "2026-12-17T02:59:59+08:00", monkeypatch)
+    after = datetime.fromisoformat("2026-12-17T03:00:01+08:00")
+    service.tick(after)
+    service._worker.join(5)
+    service.tick(after)
+    service.repository.advance_slot.assert_called_once_with("2026-12-16T03:00:00+08:00")
+    assert service.repository.start.call_args.args[2] == "2026-12-17T03:00:00+08:00"
+    assert engine.run.call_count == 1
+
+
+def test_failed_retime_does_not_consume_deferred_old_slot(scheduler, monkeypatch):
+    from vastarmorai_service_manager.admin_settings import AdminSettings
+    from vastarmorai_service_manager.materials_sync import scheduler as scheduling
+
+    service, _, engine = scheduler
+    original = scheduling.save_activation
+    _saved_schedule(service, (False, "03:00"), "03:00", "2026-12-17T02:59:59+08:00", monkeypatch)
+    service._running = "manual"
+    after = datetime.fromisoformat("2026-12-17T03:30:00+08:00")
+    service.tick(after)
+    assert service._last == "2026-12-16T03:00:00+08:00"
+    monkeypatch.setattr(scheduling, "save_activation", lambda *a, **kw: original(*a, now=after, **kw))
+    store = AdminSettings(state.default_config_path())
+    write = state.write_json
+
+    def fail_config(path, document):
+        if path == store.path:
+            raise OSError("disk full")
+        write(path, document)
+
+    monkeypatch.setattr(state, "write_json", fail_config)
+    with pytest.raises(OSError, match="disk full"):
+        store.save_materials(store.materials_snapshot()["revision"], {"enabled": True, "dailyAt": "03:15"})
+    assert service.settings()["skipThrough"] == "2026-12-16T03:00:00+08:00"
+    service._running = None
+    service.tick(after)
+    service._worker.join(5)
+    service.tick(after)
+    assert service.repository.start.call_args.args[2] == "2026-12-17T03:00:00+08:00"
+    assert engine.run.call_count == 1
+
+
+def test_metadata_commit_uses_captured_reader_set_and_revision(scheduler):
+    service, _, engine = scheduler
+    def collect(repo, *, refresh, **_):
+        refresh(1, sources={}, assets={}, links={})
+        return {"complete": True, "candidate": None}
+
+    engine.run.side_effect = collect
+    service.publisher.refresh.side_effect = RuntimeError("reader set changed")
+    task = service.submit("update")
+    service._worker.join(5)
+    service.publisher.refresh.assert_called_once_with(service.publisher.capture.return_value, 1,
+                                                      sources={}, assets={}, links={})
+    assert service.repository.finish.call_args.args[:2] == (task, "failed")
+    assert not service.repository.refresh.called
+    assert not service.publisher.publish.called
+
+
+def test_persistent_slot_catchup_once_and_manual_is_independent(scheduler):
+    service, config, engine = scheduler
+    now = datetime.fromisoformat("2026-12-17T05:01:00+08:00")
+    service.tick(now)
+    service._worker.join(5)
+    assert service.repository.start.call_args.args[2] == "2026-12-17T03:00:00+08:00"
+    service.tick(now)
+    assert engine.run.call_count == 1
+    service.submit("check")
+    service._worker.join(5)
+    assert engine.run.call_args.kwargs["check"]
+    assert not service.publisher.publish.called
+    restart = Scheduler(service.repository, service.publisher, service.settings, service.log)
+    restart._writes = Writes()
+    restart._last = service._last
+    restart.set_available(True)
+    restart.tick(now)
+    assert restart._worker is None
+    config["enabled"] = False
+    service.tick(now)
+    assert service.status()["nextAt"] is None
+    config.update(enabled=True, dailyAt="04:00")
+    service.tick(now)
+    service.repository.advance_slot.assert_called_once_with("2026-12-17T04:00:00+08:00")
+    assert service.status()["nextAt"] == "2026-12-18T04:00:00+08:00"
+    assert engine.run.call_count == 2
+
+
+def test_admission_single_flight_and_maintenance_cancellation(scheduler):
+    service, _, engine = scheduler
+    ready = threading.Event()
+    release = threading.Event()
+
+    def block(repo, *, cancelled, progress, **_):
+        progress({"pages": 10})
+        ready.set()
+        assert release.wait(5)
+        assert cancelled()
+        raise CancelledError
+
+    engine.run.side_effect = block
+    task = service.submit("update")
+    assert ready.wait(5)
+    assert service._writes.materials_busy
+    assert service.status()["progress"] == {"pages": 10}
+    with pytest.raises(RuntimeError):
+        service.submit("update")
+    assert not service._writes.drain()
+    assert service._writes.active == 1
+    release.set()
+    service._worker.join(5)
+    service.repository.finish.assert_called_once_with(task, "cancelled", {})
+    assert service._writes.drain()
+    with pytest.raises(RuntimeError):
+        service.submit("check")
+    service._writes.resume()
+    service.set_available(False)
+    with pytest.raises(RuntimeError):
+        service.submit("update")
+
+
+def test_failed_publication_discards_uncommitted_candidate(scheduler):
+    service, _, engine = scheduler
+    service.repository.head.return_value.pending = 2
+    engine.run.return_value = {"complete": True, "candidate": 2}
+    service.publisher.publish.side_effect = RuntimeError("topology changed")
+    task = service.submit("update")
+    service._worker.join(5)
+    service.repository.discard.assert_called_once_with(2)
+    assert service.repository.finish.call_args.args[:2] == (task, "failed")
+    assert service.status()["error"] == "topology changed"
+
+
+def test_rollback_validates_displayed_pair(scheduler):
+    service, _, _ = scheduler
+    service.repository.head.return_value.previous = 2
+    with pytest.raises(ValueError):
+        service.submit("rollback", expected=(2, 1))
+    service.repository.prepare_rollback.return_value = 2
+    service.submit("rollback", expected=(1, 2))
+    service._worker.join(5)
+    assert service.publisher.publish.call_args.args[1:3] == (1, 2)
+
+
+def test_switching_to_retained_version_requires_matching_revision(scheduler):
+    service, _, engine = scheduler
+    service.repository.head.return_value = Head(4, 3, None, 6, "test", 7)
+    revision = service.repository.head().revision
+    service.repository.confirmed_versions.return_value = (4, 3, 2)
+    for target, token in ((2, None), (2, "obsolete"), (1, revision), (4, revision), (True, revision)):
+        with pytest.raises(ValueError):
+            service.submit("rollback", expected=(4, target), revision=token)
+    service.repository.start.assert_not_called()
+    service.repository.prepare_rollback.return_value = 2
+    task = service.submit("rollback", expected=(4, 2), revision=revision)
+    service._worker.join(5)
+    service.repository.prepare_rollback.assert_called_once_with(2)
+    assert service.publisher.publish.call_args.args[1:3] == (4, 2)
+    assert service.publisher.publish.call_args.kwargs["task"] == task
+    engine.run.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [None, "route", "operation", "epoch", "uuid", "cancel"])
+def test_both_rounds_observe_only_the_original_version(monkeypatch, failure):
+    identity = processes.identity(os.getpid())
+    readers = tuple(publisher.Reader(str(port), port, identity["pid"], identity["createTime"],
+                                     identity["executablePath"]) for port in (10231, 10232))
+    targets = publisher.Targets("test", 4, b"revision", readers)
+    repo = Mock()
+    repo.head.return_value = head = Head(1, None, 2, 3, "test", 4)
+    observations = []
+    version = 1
+
+    def command(payload):
+        nonlocal version
+        assert payload["head"] == head and payload["targets"] == targets
+        if "task" not in payload:
+            assert len(observations) == 2
+            return targets
+        assert len(observations) == 4
+        if failure == "route":
+            raise RuntimeError("发布已撤回")
+        assert payload["task"] == "test" and "published" not in payload["report"]
+        payload["report"].update(published=2, prunedVersions=[])
+        version = 2
+        return targets
+
+    def respond(self, url):
+        observations.append((version, httpx.URL(url).port))
+        stale = len(observations) == 4
+        return httpx.Response(200, json={
+            "materialsVersion": version, "materialsPrepared": 2,
+            "materialsOperation": 3 if stale and failure == "operation" else 4,
+            "materialsEpoch": 2 if stale and failure == "epoch" else 3,
+            "materialsUuid": "other" if stale and failure == "uuid" else "test",
+        })
+
+    monkeypatch.setattr(httpx.Client, "get", respond)
+    coordinator = publisher.Publisher(repo, command, timeout=1)
+    report = {"complete": True}
+
+    def publish():
+        coordinator.publish(targets, 1, 2, lambda: failure == "cancel" and len(observations) == 4,
+                            task="test", report=report)
+
+    if failure:
+        with pytest.raises(CancelledError if failure == "cancel" else RuntimeError):
+            publish()
+        assert version == 1 and "published" not in report
+    else:
+        publish()
+        assert version == 2 and report == {"complete": True, "published": 2, "prunedVersions": []}
+    for observed in (observations[:2], observations[2:]):
+        assert sorted(observed) == [(1, 10231), (1, 10232)]
+
+
+def test_disabling_schedule_cancels_scheduled_job_only(scheduler):
+    service, config, engine = scheduler
+    ready = threading.Event()
+    resume = threading.Event()
+    now = datetime.fromisoformat("2026-12-17T07:00:00+08:00")
+
+    def wait_for_disable(repo, *, cancelled, **_):
+        ready.set()
+        assert resume.wait(5) and cancelled()
+        raise CancelledError
+
+    engine.run.side_effect = wait_for_disable
+    service.tick(now)
+    assert ready.wait(5)
+    config["enabled"] = False
+    service.tick(now)
+    resume.set()
+    service._worker.join(5)
+    assert service.repository.finish.call_args.args[1] == "cancelled"
+    engine.run.side_effect = None
+    service.submit("update")
+    service._worker.join(5)
+    assert service.repository.finish.call_args.args[1] == "success"
+
+
+def test_publication_serializes_configuration_changes_and_drain(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    config = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
+    config["materialsSync"]["maxVersions"] = 5
+    state.write_json(path, config)
+    identity = processes.identity(os.getpid())
+    repository = Mock()
+    manager = SimpleNamespace(
+        run_id="this-run", route_generation=1, database_readers={"materials"}, stop_event=threading.Event(),
+        config=SimpleNamespace(path=path), store=SimpleNamespace(_locked=nullcontext),
+        instance_states={"materials": {"status": "running", "port": 12340}},
+        mcp_owners={"materials": identity},
+        runtime={"processes": {"materials": identity}, "endpoints": {"materials": "local"}},
+        materials_sync=SimpleNamespace(repository=repository, available=True),
+        preparation=SimpleNamespace(writes=Writes()),
+    )
+    monkeypatch.setattr(processes, "listener_ownership", lambda *a, **kwargs: "owned")
+    targets = runtime.publication_command(manager, {})
+    repository.head.return_value = head = Head(1, None, 2, 6, "test", 10)
+    payload = {"targets": targets, "head": head}
+    runtime.publication_command(manager, payload)
+    repository.activate.assert_not_called()
+    manager.route_generation += 1
+    confirm = {**payload, "task": "abc", "report": {"complete": False, "candidate": 2}}
+    with pytest.raises(RuntimeError, match="已更改"):
+        runtime.publication_command(manager, confirm)
+    manager.route_generation -= 1
+    path.write_text('{"enabled": true}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="已更改"):
+        runtime.publication_command(manager, confirm)
+    state.write_json(path, config)
+    manager.preparation.writes.drain()
+    with pytest.raises(RuntimeError):
+        runtime.publication_command(manager, confirm)
+    manager.preparation.writes.resume()
+    repository.head.return_value = Head(1, None, 2, 7, "test", 10)
+    with pytest.raises(RuntimeError, match="核验状态"):
+        runtime.publication_command(manager, confirm)
+    repository.activate.assert_not_called()
+    repository.head.return_value = head
+    runtime.publication_command(manager, confirm)
+    repository.activate.assert_called_once_with(2, 1, generation=10, expected_epoch=6, max_versions=5,
+                                               task="abc", report=confirm["report"])
+
+
+def test_two_readers_switch_history_and_publish_partial_update(scheduler, monkeypatch):
+    """Exercise the real publication, retention, task and read paths in one process."""
+    from vastarmorai_mcp_materials.config import MaterialSettings
+    from vastarmorai_mcp_materials.database_index import DatabaseIndex
+    from vastarmorai_service_manager.materials_sync.repository import Repository
+
+    service, _, engine = scheduler
+    path = state.default_config_path()
+    config = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
+    state.write_json(path, config)
+    seed = path.parent / "seed"
+    key = "ServiceSupport/WarrantyPolicy/index.md"
+    (seed / key).parent.mkdir(parents=True)
+    raw = '''+++
+title = "质保政策"
+section = "ServiceSupport"
+source_url = "https://www.vastarmor.com.cn/policy/"
+source_status = "body_verified"
+page_type = "warranty_policy"
+verified_at = 2026-12-17
++++
+质保政策第 1 版。
+'''
+    (seed / key).write_text(raw, encoding="utf-8")
+    service.repository = store = Repository(state.data_dir(path) / "materials.sqlite3")
+    store.initialize(seed)
+    settings = MaterialSettings(seed, 5, 10, 6000, 24000, database=store.path)
+    readers = {port: DatabaseIndex(settings) for port in (10231, 10232)}
+    identities = {str(port): processes.identity(os.getpid()) for port in readers}
+    manager = SimpleNamespace(
+        run_id="test", route_generation=1, stop_event=threading.Event(), database_readers=set(identities),
+        config=SimpleNamespace(path=path), store=SimpleNamespace(_locked=nullcontext), mcp_owners=identities,
+        instance_states={str(port): {"status": "running", "port": port} for port in readers},
+        runtime={"processes": identities, "endpoints": identities},
+        materials_sync=service, preparation=SimpleNamespace(writes=service._writes),
+    )
+    monkeypatch.setattr(processes, "listener_ownership", lambda *a, **kwargs: "owned")
+    service.publisher = publisher.Publisher(store, lambda data: runtime.publication_command(manager, data), timeout=2)
+    observations = []
+    lose_ack = False
+
+    def respond(self, url):
+        index = readers[httpx.URL(url).port]
+        index.refresh_if_changed()
+        observations.append(index.search("ServiceSupport", "质保")["materialsVersion"])
+        if lose_ack and len(observations) == 4:
+            return httpx.Response(503)
+        return httpx.Response(200, json=index.health())
+
+    def collect(repo, **kwargs):
+        active = store.head().active
+        version = engine.run.call_count + 1
+        candidate = repo.stage(active, {key: raw.replace("第 1", f"第 {version}")})
+        return {"candidate": candidate, "complete": version != 4, "parent": active}
+
+    monkeypatch.setattr(httpx.Client, "get", respond)
+    engine.run.side_effect = collect
+    for parent, target in ((1, 2), (2, 3), (3, 1), (1, 4)):
+        observations.clear()
+        if target == 1:
+            task = service.submit("rollback", expected=(3, 1), revision=store.head().revision)
+        else:
+            task = service.submit("update")
+        service._worker.join(5)
+        assert not service._worker.is_alive()
+        assert observations == [parent] * 4
+        assert store.head().active == target and store.head().pending is None
+        assert all(reader.health()["materialsVersion"] == target for reader in readers.values())
+        outcome = store.report(task)
+        assert outcome["status"] == "success" and outcome["report"]["published"] == target
+    assert store.confirmed_versions() == (4, 3, 1)
+    assert outcome["report"]["parent"] == 1 and not outcome["report"]["complete"]
+    assert outcome["report"]["prunedVersions"] == [2] and "部分" in service.status()["error"]
+
+    # A lost second acknowledgement must leave the readers on v4 and keep v1.
+    observations.clear()
+    lose_ack = True
+    task = service.submit("update")
+    service._worker.join(5)
+    assert observations == [4] * 4 and store.report(task)["status"] == "failed"
+    assert store.confirmed_versions() == (4, 3, 1)
+    assert store.head().pending is None and store.head().active == 4
+    assert all(reader.health()["materialsPrepared"] is None for reader in readers.values())
+
+
+def test_missing_embedding_weights_do_not_prevent_lexical_search(tmp_path, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import activity
+    from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
+
+    manager = Mock()
+    manager.config.models_root = tmp_path
+    runtime = EmbeddingRuntime(True, logging.getLogger("test"))
+    monkeypatch.setattr(activity, "IdleGate", Mock(return_value=Mock(ready=lambda _: True)))
+    runtime.launch(manager)
+    assert runtime.status == "waiting" and runtime.arguments()
+    notified = threading.Event()
+    original = runtime._report
+
+    def notify(*args):
+        original(*args)
+        if runtime.status == "unavailable":
+            notified.set()
+
+    monkeypatch.setattr(runtime, "_report", notify)
+    try:
+        runtime.start(Mock(available=True, settings=lambda: {}), Writes())
+        assert notified.wait(5)
+        assert "缺少" in runtime.snapshot()["indexProgress"]["reason"]
+        manager.admin_command.assert_not_called()
+        manager.spawn.assert_not_called()
+    finally:
+        runtime.stop()

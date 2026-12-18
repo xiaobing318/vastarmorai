@@ -32,6 +32,8 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory and the caller's working tree.
     sys.path.insert(0, str(ROOT))
 
+from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX
+
 PRODUCT = "vastarmorai"
 BUILD_LOG: Path | None = None
 BUILD_TEMP: Path | None = None
@@ -125,7 +127,8 @@ def portable_models_directory(models_root: str, models_directory: str, config_fi
 def deployment_config(
     source: dict[str, Any], platform_name: str, selected_config: Path | None = None,
     *, source_file: Path | None = None, preset_relative: Path | None = None,
-    reference_targets: dict[str, Path] | None = None,
+    reference_targets: dict[str, Path] | None = None, material_targets: dict[str, Path] | None = None,
+    project_root: Path = ROOT,
 ) -> dict[str, Any]:
     """Keep tuning settings while making the default distribution relocatable."""
     from vastarmorai_service_manager.config import resolve_path, validate_configuration_data
@@ -144,16 +147,19 @@ def deployment_config(
         resolve_path(llama["modelsDirectory"], Path(llama["modelsRoot"]))
     if preset_relative is not None:
         llama["modelsPreset"] = "./" + preset_relative.as_posix()
+    source_config = selected_config or source_file or ROOT / "vastarmorai.json"
     for ordinal, service in enumerate(result["mcpServers"], 1):
         if service["type"] == "materials":
-            # Keep generated paths short for native Windows tools.
+            # A custom corpus can use the default service ID. Only the project
+            # seed may occupy the shared, automatically synchronized location.
+            origin = (material_targets[service["id"]] if material_targets is not None
+                      else configured_path(source_config, service["settings"]["root"]))
             service["settings"]["root"] = (
-                "./src/vastarmorai-materials" if service["id"] == "vastarmorai-mcp-materials"
+                "./src/vastarmorai-materials" if origin == project_root.resolve() / "src/vastarmorai-materials"
                 else f"./src/data/{ordinal}"
             )
         elif service["type"] == "websearch" and "referencesFile" in service["settings"]:
             settings = service["settings"]
-            source_config = selected_config or source_file or ROOT / "vastarmorai.json"
             references = (reference_targets[service["id"]] if reference_targets is not None
                           else configured_path(source_config, settings["referencesFile"]))
             if selected_config is not None:
@@ -323,15 +329,6 @@ def preflight_materials(root: Path, settings: dict[str, Any], excluded: frozense
 
 MCP_PACKAGES = ("vastarmorai-mcp-materials", "vastarmorai-mcp-websearch")
 REFERENCES_TEMPLATE = Path("configure/websearch-references.json")
-PRIVATE_DIRECTORIES = {".runtime", ".run", ".build-tools", ".venv", "logs", ".settings"}
-PRIVATE_FILENAMES = {
-    "admin-auth.json", "vastarmorai-secrets.json", "vastarmorai.local.json",
-    "vastarmorai.conf", "vastarmorai.conf.bak",
-    ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
-    "buildconfig.local.json", "build-config.local.json",
-    "buildconfig.json", "buildconfig.schema.json", "build-config.json", "build-config.schema.json",
-}
-PRIVATE_SUFFIX = re.compile(r"(?:^(?:analytics|sessions)\.sqlite3(?:-(?:wal|shm|journal))?|\.log(?:\.\d+)?)$", re.IGNORECASE)
 
 
 def frozen_folders(root: Path) -> tuple[Path, ...]:
@@ -518,6 +515,7 @@ def stage_deployment(
     config = deployment_config(
         sources.source, platform_name, selected_config,
         source_file=sources.config_file, preset_relative=sources.selected_preset, reference_targets=sources.reference_targets,
+        material_targets=sources.materials, project_root=root,
     )
     for preset in sources.presets:
         destination = bundle / preset.relative
@@ -571,16 +569,21 @@ def stage_deployment(
         if Path(destination).is_symlink():
             raise ValueError(f"Materials link changed during staging: {source}")
 
+    copied = set()
     for service in config["mcpServers"]:
         if service["type"] != "materials":
+            continue
+        destination = bundle / service["settings"]["root"]
+        if destination in copied:
             continue
         material_root = io_directory(sources.materials[service["id"]])
         if bundle.resolve().is_relative_to(material_root):
             raise ValueError("The generated installer cannot be placed inside a materials source directory")
         shutil.copytree(
-            material_root, bundle / service["settings"]["root"],
+            material_root, destination,
             symlinks=False, ignore=ignore_material_files, copy_function=copy_material_file,
         )
+        copied.add(destination)
 
     def copy_resource(relative: Path) -> None:
         source = root / relative
@@ -597,7 +600,10 @@ def stage_deployment(
     for name in MCP_PACKAGES:
         for suffix in (".schema.json", ".md"):
             copy_resource(Path("src") / name / (name + suffix))
-    for relative in ("README.md", "docs/development.md", "docs/environment.md", "configure/README.md"):
+    for relative in (
+        "README.md", "docs/development.md", "docs/environment.md", "configure/README.md",
+        "docs/materials-sync.md", "docs/materials-retrieval.md",
+    ):
         copy_resource(Path(relative))
     validate_configuration(bundle / "vastarmorai.json")
 
@@ -833,6 +839,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
     deployment_config(
         sources.source, platform_name,
         source_file=sources.config_file, preset_relative=sources.selected_preset, reference_targets=sources.reference_targets,
+        material_targets=sources.materials,
     )
     python = virtualenv_python(ROOT, platform_name)
     manifest = build_manifest(python, ROOT, platform_name, version)
@@ -854,6 +861,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
             freeze("vastarmorai-cli.spec")
         freeze("maintenance.spec")
         from scripts.installer_tools import stage_tools
+        from scripts.package_validation import verify_materials_seed
         from vastarmorai_service_manager.update_package import inspect_package
 
         if platform_name == "windows":
@@ -865,6 +873,8 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
         (bundle.parent / helper).rename(bundle / helper)
         stage_tools(ROOT, bundle, platform_name)
         stage_deployment(ROOT, bundle / "defaults", platform_name, None, sources=sources)
+        if ROOT / "src/vastarmorai-materials" in sources.materials.values():
+            verify_materials_seed(bundle / "defaults")
         (bundle / "VERSION.txt").write_text(version + "\n", encoding="utf-8", newline="\n")
         write_object(bundle / "manifest.json", manifest)
         run([str(python), "-B", str(ROOT / "tests/frozen_smoke.py"), str(bundle), "--approved-references"], ROOT)

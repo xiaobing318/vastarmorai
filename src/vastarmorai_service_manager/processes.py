@@ -348,7 +348,7 @@ def spawn_owned(
     child_environment = dict(os.environ if env is None else env)
     ownership_token = uuid.uuid4().hex
     child_environment["VASTARMORAI_PROCESS_TOKEN"] = ownership_token
-    with startup_handoff(options) if name != "llama" else nullcontext():
+    with startup_handoff(options) if name not in {"llama", "embedding"} else nullcontext():
         child = subprocess.Popen(
             argv, cwd=cwd, env=child_environment, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **options,

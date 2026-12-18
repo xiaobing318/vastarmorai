@@ -312,6 +312,32 @@ def test_combined_tools_and_proxy_flags_conflict_with_gateway_setting(tmp_path, 
         validate_configuration_data(raw)
 
 
+def test_only_new_templates_opt_in_to_hybrid_retrieval(tmp_path):
+    path = configuration(tmp_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    defaults = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": False, "idleSeconds": 30}
+    assert raw.pop("materialsSync") == defaults | {"hybrid": True}
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert load_config(path).raw["materialsSync"] == defaults
+    assert json.loads(path.read_text(encoding="utf-8")) == raw
+    for partial in ({}, {"enabled": True}, {"dailyAt": "00:00"}, {"dailyAt": "23:59"}, {"hybrid": True},
+                    {"enabled": False, "dailyAt": "21:00", "hybrid": False},
+                    {"maxVersions": 1, "idleSeconds": 5}, {"maxVersions": 10, "idleSeconds": 3600}):
+        assert validate_configuration_data({**raw, "materialsSync": partial})["materialsSync"] == defaults | partial
+
+
+@pytest.mark.parametrize("settings", [
+    False, None, [], {"enabled": 1}, {"enabled": "false"}, {"timezone": "UTC"}, {"hybrid": 1}, {"hybrid": "true"},
+    *({"maxVersions": value} for value in (None, True, 0, 11, 1.5, "3")),
+    *({"idleSeconds": value} for value in (None, True, 4, 3601, 10.5, "30")),
+    *({"dailyAt": value} for value in (None, 300, "3:00", "24:00", "23:60", "１２:００", "00:00\n")),
+])
+def test_materials_sync_rejects_invalid_fields_and_noncanonical_times(settings):
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="materialsSync"):
+        validate_configuration_data({**raw, "materialsSync": settings})
+
+
 def test_gateway_capacity_defaults_apply_to_template_and_previous_v4_files(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))

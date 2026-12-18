@@ -18,20 +18,14 @@ from importlib.metadata import PackageNotFoundError, version as installed_versio
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
+from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX
 from scripts.temporary_workspace import temporary_workspace
 from vastarmorai_service_manager import update_package
 from vastarmorai_service_manager.state import io_directory
 
 PROJECT = Path(__file__).resolve().parents[1]
 MATERIALS = Path("src/vastarmorai-materials")
-PRIVATE_NAMES = {
-    ".runtime", ".run", ".venv", ".build-tools", ".git", "node_modules", "logs", "admin-auth.json",
-    ".settings", ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
-    "vastarmorai-secrets.json", "vastarmorai.local.json", "buildconfig.local.json", "build-config.local.json",
-    "vastarmorai.conf", "vastarmorai.conf.bak",
-    "build-config.json", "build-config.schema.json", "buildconfig.json", "buildconfig.schema.json",
-}
-PRIVATE_SUFFIX = re.compile(r"(?:^(?:analytics|sessions)\.sqlite3(?:-(?:wal|shm|journal))?|\.log(?:\.\d+)?)$")
+PRIVATE_NAMES = PRIVATE_DIRECTORIES | PRIVATE_FILENAMES | {".git", "node_modules"}
 
 
 class _Members:
@@ -67,7 +61,26 @@ def _verify_admin_icons(bundle: Path) -> None:
             raise ValueError(f"Expected one packaged {stem} SVG matching the source artwork")
 
 
-def _verify_attachments(bundle: Path) -> None:
+def verify_materials_seed(bundle: Path) -> None:
+    from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
+
+    # The portable database is seeded offline. Validate all seed inputs, including
+    # manually preserved artwork and evidence not catalogued in the first manifest.
+    seed = PROJECT / MATERIALS
+    for name in ("manual-downloads", "source-conflicts", "parameter-source-differences"):
+        path = MATERIALS / "_maintenance" / f"{name}.json"
+        if (bundle / path).read_bytes() != (PROJECT / path).read_bytes():
+            raise ValueError(f"Packaged materials evidence differs from this checkout: {name}")
+    extensions = {".md", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".xlsx"}
+    ignored = {".git", ".codex", "__pycache__", "node_modules", "AGENTS.md"}
+    for category in CATEGORY_DIRECTORIES.values():
+        for source in (seed / category).rglob("*"):
+            if ignored.intersection(source.relative_to(seed).parts):
+                continue
+            if source.suffix.lower() in extensions and source.is_file():
+                path = source.relative_to(PROJECT)
+                if (bundle / path).read_bytes() != source.read_bytes():
+                    raise ValueError(f"Packaged materials input differs from this checkout: {path}")
     manifest = MATERIALS / "_maintenance/source-manifest.json"
     expected = json.loads((PROJECT / manifest).read_text(encoding="utf-8"))
     if json.loads((bundle / manifest).read_text(encoding="utf-8")) != expected:
@@ -122,7 +135,11 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
     source_files = [
         (icon, bundle / "_internal/assets/vastarmorai.ico"),
         (PROJECT / "scripts/update.schema.json", bundle / "_internal/update.schema.json"),
+        (PROJECT / "vastarmorai.schema.json", bundle / "_internal/vastarmorai.schema.json"),
+        (PROJECT / "vastarmorai.schema.json", defaults / "vastarmorai.schema.json"),
         (PROJECT / "docs/environment.md", defaults / "docs/environment.md"),
+        (PROJECT / "docs/materials-sync.md", defaults / "docs/materials-sync.md"),
+        (PROJECT / "docs/materials-retrieval.md", defaults / "docs/materials-retrieval.md"),
     ]
     for license_file in (PROJECT / "packaging/licenses").glob("*.txt"):
         source_files.append((license_file, bundle / "tools/licenses" / license_file.name))
@@ -165,6 +182,10 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
     if ports != [31810, 31811, 31812, 31813, 31814]:
         raise ValueError(f"Unexpected default release ports: {ports}")
     verify_default_model(defaults, llama)
+    sync = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30}
+    template = json.loads((defaults / "vastarmorai.json").read_text(encoding="utf-8-sig"))
+    if raw["materialsSync"] != sync or template.get("materialsSync") != sync:
+        raise ValueError("Unexpected default materials schedule, retention or retrieval settings")
     if services[0]["settings"]["root"] != "./src/vastarmorai-materials" or "directory" in raw["logging"]:
         raise ValueError("Expected the standard materials path and HOME-managed logging")
     verify_default_references(defaults, services[1]["settings"].get("referencesFile", ""))
@@ -175,7 +196,7 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
         if preset.read_text(encoding="utf-8") != portable_preset(source).replace("\r\n", "\n"):
             raise ValueError(f"Packaged preset differs from the standard template: {source.name}")
     for path in ("admin-ui/index.html", "chat-ui/index.html", "chat-ui/llama.cpp-LICENSE.txt",
-                 "tzdata/zoneinfo/Asia/Singapore"):
+                 "tzdata/zoneinfo/Asia/Singapore", "tzdata/zoneinfo/Asia/Shanghai"):
         if not (bundle / "_internal" / path).is_file():
             raise ValueError(f"Missing runtime asset in package: {path}")
     package = Path("vastarmorai_mcp_websearch/licenses")
@@ -183,7 +204,7 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
         if (bundle / "_internal" / package / source.name).read_text(encoding="utf-8") != source.read_text(encoding="utf-8"):
             raise ValueError(f"Packaged license differs from source: {source.name}")
     _verify_admin_icons(bundle)
-    _verify_attachments(defaults)
+    verify_materials_seed(defaults)
 
 
 def rename_no_replace(source: Path, target: Path) -> None:

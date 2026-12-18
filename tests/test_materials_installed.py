@@ -1,0 +1,133 @@
+"""Check the DEB acceptance probes offline with no external service or weights."""
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from tests import customer_stack, materials_latency as latency, materials_recovery, materials_versions as versions
+from tests.materials_exchange import _DOCUMENT, _IMAGE, _KEY
+from vastarmorai_service_manager import admin, admin_auth, state
+from vastarmorai_service_manager.materials_sync.repository import Repository
+
+
+def test_installed_version_probes(monkeypatch):
+    """Drive the real admin selection, conflict and one-time download handlers."""
+    config = state.default_config_path()
+    root = config.parent.parent
+    state.write_json(config, state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json"))
+    directory = state.data_dir(config)
+    password = "test-only-materials-installed"
+    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
+    state.write_json(directory / "admin-auth.json", admin_auth.Credential.create(password.encode()).serialize())
+    seed = root / "seed"
+    (seed / _KEY).parent.mkdir(parents=True)
+    document = _DOCUMENT.replace("AH-CI", "AH-9060XTLP16TSSB3N")
+    (seed / _KEY).write_text(document, encoding="utf-8")
+    (seed / "Products/图.png").write_bytes(_IMAGE)
+    repo = Repository(directory / "materials.sqlite3")
+    repo.initialize(seed)
+    for parent in (1, 2):
+        version = repo.stage(parent, {_KEY: document + f"\nrevision {parent + 1}"})
+        repo.activate(version, parent)
+
+    def submit(action, expected, revision):
+        assert action == "rollback"
+        if repo.head().revision != revision:
+            raise ValueError("stale")
+        task = uuid4().hex
+        repo.start(task, action)
+        repo.rollback(expected[1])
+        repo.finish(task, "success", {})
+        return task
+
+    scheduler = SimpleNamespace(repository=repo, available=True, submit=submit, status=lambda: {"running": False})
+    app = admin.create_admin_app(SimpleNamespace(materials_sync=scheduler), config, directory, 31811, root)
+    origin = "http://127.0.0.1:31811"
+    with TestClient(app, base_url=origin, headers={"Origin": origin}, client=("127.0.0.1", 52000)) as client:
+        response = client.post(admin_auth.API_PATH + "/login", json={"password": password})
+        client.headers["X-CSRF-Token"] = response.raise_for_status().json()["csrfToken"]
+        assert versions.verify_admin(client, root, repo.path)["version"] == 3
+        versions.save_snapshot(client, repo.path, root / "full.sqlite3")
+        versions.save_snapshot(client, repo.path, root / "version.sqlite3", selected=1)
+
+
+def test_visible_token_requires_nonblank_content_and_complete_stream():
+    events = [
+        'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"ignore"}}]}',
+        'data: {"choices":[{"delta":{"content":" "}}]}',
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        "data: [DONE]",
+    ]
+
+    def stream(request):
+        return httpx.Response(200, text="\n\n".join(events), headers={"x-request-id": "id"})
+
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(stream)) as chat:
+        assert latency._request(chat)[0] == "id"
+        events.pop()
+        with pytest.raises(AssertionError, match="Incomplete"):
+            latency._request(chat)
+        events[-1] = "data: [DONE]"
+        with pytest.raises(AssertionError, match="visible"):
+            latency._request(chat)
+
+
+def test_trace_rejects_dispatch_after_observation_and_multiple_racing_chunks():
+    logs = state.default_config_path().parent
+    run = logs / "run"
+    run.mkdir(parents=True)
+    (run / "gateway.log").write_text(
+        'prefix {"event":"http_request","requestId":"a","route":"llama_completion",'
+        '"activityStartNs":100,"activityEndNs":180,"activityStartSequence":1,"activityEndSequence":2}',
+        encoding="utf-8",
+    )
+    worker = run / "supervisor.log"
+    valid = ("materials-index dispatch monotonic_ns=60\nmaterials-index complete monotonic_ns=90\n"
+             "materials-index dispatch monotonic_ns=120\nmaterials-index complete monotonic_ns=200\n"
+             "materials-index suspended monotonic_ns=210\n")
+    worker.write_text(valid, encoding="utf-8")
+    assert latency._check_trace(logs, ["a"])
+    assert not latency.startup_verified(logs, "a")
+    worker.write_text("materials-index loading monotonic_ns=30 pid=12\n"
+                      "materials-index loaded monotonic_ns=130 pid=12\n", encoding="utf-8")
+    assert latency.startup_verified(logs, "a")
+    for at, error in ((140, "Multiple"), (230, "paused"), (5_000_000_120, "paused")):
+        worker.write_text(valid + f"materials-index dispatch monotonic_ns={at}", encoding="utf-8")
+        with pytest.raises(AssertionError, match=error):
+            latency._check_trace(logs, ["a"])
+    worker.write_text(valid.replace("monotonic_ns=90", "monotonic_ns=130"), encoding="utf-8")
+    with pytest.raises(AssertionError, match="Concurrent"):
+        latency._check_trace(logs, ["a"])
+
+
+def test_timeout_requires_retirement_before_dispatch():
+    events = [(10, "dispatch", 0), (1_975_000_111, "interrupted", 0),
+              (2_201_000_000, "retired", 21), (4_201_000_000, "loading", 22),
+              (5_201_000_000, "loaded", 22), (6_201_000_000, "dispatch", 0)]
+    assert materials_recovery._verify(events, 21, 100)
+    overdue = [events[0], (2_000_000_011, "interrupted", 0), *events[2:]]
+    assert not materials_recovery._verify(overdue, 21, 100)
+    assert not materials_recovery._verify(events[:1], 21, 100)
+    for bad in (events[:2] + events[3:], events[:2] + [(2_010_000_000, "dispatch", 0)] + events[2:]):
+        with pytest.raises(AssertionError):
+            materials_recovery._verify(bad, 21, 100)
+
+
+async def test_hybrid_model_key_is_not_shared_with_mcp():
+    def handler(request):
+        assert request.headers["authorization"] == "Bearer private"
+        choice = {"message": {"role": "assistant", "content": "response"}, "finish_reason": "stop"}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    async with httpx.AsyncClient(base_url="http://localhost", transport=httpx.MockTransport(handler)) as client:
+        chat = customer_stack.Chat(client, None, [], "SmartXH", model_key="private")
+        trace = {"user": "test", "steps": []}
+        await chat.turn([], trace)
+        assert trace["answer"] == "response"
+        assert "private" not in repr(chat) and "private" not in repr(trace)
+        assert "authorization" not in client.headers

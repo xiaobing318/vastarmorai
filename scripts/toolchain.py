@@ -217,10 +217,11 @@ jsonschema.Draft202012Validator.check_schema(schema)
 jsonschema.Draft202012Validator(schema).validate(config)
 modules = [
     "vastarmorai_service_manager", "vastarmorai_mcp_materials", "vastarmorai_mcp_websearch",
-    "vastarmorai_mcp_runtime", "psutil", "httpx", "jsonschema", "mcp", "uvicorn", "starlette",
+    "vastarmorai_mcp_runtime", "psutil", "httpx", "httpcore", "lxml.etree", "jsonschema", "mcp", "uvicorn", "starlette",
 ]
 from zoneinfo import ZoneInfo
 ZoneInfo("Asia/Singapore")
+ZoneInfo("Asia/Shanghai")
 if "dev" in config["dependencyGroups"]:
     modules += ["pytest", "pytest_asyncio"]
 if "build" in config["dependencyGroups"]:

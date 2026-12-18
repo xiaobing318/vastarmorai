@@ -89,13 +89,15 @@ flowchart TD
 
 从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
-要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.14.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.16.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
 同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
 命令行相对路径从调用目录解析。服务配置内的文件和目录通常相对该配置所在目录解析，模型扫描目录和 INI 中的模型文件相对 `modelsRoot` 解析。构建配置中的解释器路径另有固定基准，见下节。
 
-监管器启动 llama-server 时会清除可能改写模型来源、目录、预设、监听地址、端口、接口前缀、静态资源和 UI 开关的环境设置，并显式传入 `--ui`。如需模型服务鉴权，建议使用 `LLAMA_ARG_API_KEY_FILE` 指向密钥文件，使用绝对路径可避免相对于 llama-server 所在目录解析。`LLAMA_API_KEY` 可直接提供密钥。统计采集也会读取模型凭据。联网搜索的密钥独立保存在 `H/config/vastarmorai-secrets.json`。
+监管器启动聊天用的 `llama-server` 时，会清除可能改写模型来源、目录、预设、监听地址、端口、接口前缀、静态资源和 UI 开关的环境设置，并显式传入 `--ui` 和 `--metrics`。如需聊天模型鉴权，建议使用 `LLAMA_ARG_API_KEY_FILE` 指向密钥文件，使用绝对路径可避免相对于 llama-server 所在目录解析。`LLAMA_API_KEY` 可直接提供密钥。统计采集也会读取模型凭据。联网搜索的密钥独立保存在 `H/config/vastarmorai-secrets.json`。
+
+启用[混合检索](materials-retrieval.md)后，聊天服务优先启动。监管器确认业务空闲后尝试另启一个本机 `llama-server`，传入 `--embedding` 和 `--no-ui`。该进程为独立缓存库和资料查询生成向量，不继承聊天模型的鉴权环境变量。
 
 ## 2. 环境、依赖和文件组织
 
@@ -106,8 +108,9 @@ flowchart TD
 | `scripts/` | 环境引导、前端调度、测试、原生打包、发布和 PyInstaller 入口 |
 | `packaging/windows/`、`packaging/linux/` | 平台安装定义、维护脚本及桌面入口 |
 | `src/vastarmorai_service_manager/` | CLI、GUI、监管器、网关、管理端、会话、统计、迁移及更新 |
+| `src/vastarmorai_service_manager/materials_sync/` | 在监管器内调度资料任务、同步和核验官网资料、协调版本发布、维护后台向量索引 |
 | `src/vastarmorai-mcp-materials/`、`src/vastarmorai-mcp-websearch/` | 两个 MCP 子项目及各自的测试 |
-| `src/vastarmorai-materials/` | 资料、维护清单和附件 |
+| `src/vastarmorai-materials/` | 内置资料库首次离线建库所用的五类资料、维护清单和原件 |
 | `ui/admin/`、`ui/chat/` | 管理端项目与聊天端上游补丁、扩展和测试 |
 | `tests/` | 主项目单元测试、模拟服务、端到端和冻结程序验证 |
 
@@ -207,25 +210,29 @@ flowchart TD
 
 ## 4. 打包、验包与增量更新
 
-`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。构建时排除用户级 `vastarmorai.conf`、用户数据目录及相关文件的硬链接。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
+`--Build` 按锁文件同步依赖，准备两套前端，用 PyInstaller 生成 CLI、桌面 GUI 和维护助手。临时程序目录中有只读的 `defaults/`，包含[默认运行配置](../vastarmorai.json)、[模型预设](../configure/README.md)、资料与[环境变量手册](environment.md)。构建时排除用户级 `vastarmorai.conf`、运行中的资料数据库及登记文件、用户数据目录和相关文件的硬链接。不要将个人配置、模型或真实密钥加入发行模板。完成冻结程序模拟验证后，在本机平台制作安装包。临时目录不作为发行资产。
+
+只有项目的 `src/vastarmorai-materials/` 作为内置资料库的初始化来源。选择其他资料目录时，即使使用默认实例名称，打包也会将其放在 `src/data/` 下，继续按自定义目录读取。默认发布验包时核对五类正文、维护清单和本地原件，确认新模板关闭定时更新、启用混合检索。
+
+CI 在 Linux 和 Windows 分别用合成的中文资料和图片生成数据库样本。两个平台交换导出文件，在空目录校验来源平台、提交和 SHA-256，然后重新打开数据库，验证图片原件和 MCP 检索证据。两个方向均通过后才能准备发行资产。样本不读取运行中的部署或用户资料。
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
-- Windows 发布 `vastarmorai-0.14.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.14.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
+- Windows 发布 `vastarmorai-0.16.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.16.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
 ### 隔离验包
 
-在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.14.0，传入 `--Tag` 时标签须与项目版本匹配。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.16.0，传入 `--Tag` 时标签须与项目版本匹配。
 
 ```powershell
 $Expected = Read-Host "请输入可信 SHA-256 值"
-.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.14.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.14.0
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.16.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.16.0
 ```
 
 ```bash
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.14.0-linux-x86_64.deb \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.14.0
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.16.0-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.16.0
 ```
 
 验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
@@ -256,7 +263,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。任一端失败时停止发布。CI 要求浏览器验证，也会检查文档中的 Mermaid 图。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.14.0`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.16.0`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
 安装版标签版本必须匹配 `pyproject.toml`，版本不低于 `0.12.0`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。

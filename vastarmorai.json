@@ -45,6 +45,13 @@
       }
     }
   ],
+  "materialsSync": {
+    "enabled": false,
+    "dailyAt": "03:00",
+    "maxVersions": 3,
+    "hybrid": true,
+    "idleSeconds": 30
+  },
   "admin": {
     "host": "127.0.0.1",
     "port": 31811

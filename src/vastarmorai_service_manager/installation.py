@@ -20,6 +20,7 @@ from vastarmorai_mcp_runtime.paths import UserPaths, checked_path, home_lease, o
 from . import __version__, state
 from .state import require_managed_config
 from .config import read_json, resolve_path, validate_configuration_data
+from .materials_sync import DATABASE_FILES, VECTOR_FILES
 
 LAYOUT_VERSION = 1
 DATA_FORMATS = {
@@ -182,6 +183,14 @@ def _protected_paths(user: UserPaths, config: Path, raw: dict, *, strict: bool =
                     and isinstance(service.get("settings"), dict)):
                 remember(service["settings"].get("root"), config.parent, materials=True)
     return protected
+
+
+def _can_enroll_vectors(cache: Path) -> bool:
+    """Claim only an unused cache name. Unsafe caches must not block keyword search."""
+    try:
+        return not any(checked_path(cache / name).exists() for name in VECTOR_FILES)
+    except (OSError, ValueError):
+        return False
 
 
 class Layout:
@@ -538,13 +547,25 @@ class Layout:
         raw = read_json(require_managed_config(config, self.user))
         logs = checked_path(self.user.state / "logs")
         data, runtime = self.locations(config)
+        cache = self.roots["cache"] / data.name
         locations = {"data": data, "runtime": runtime, "logs": state.io_directory(logs)}
         entry = {"config": str(config), **{name: str(directory) for name, directory in locations.items()}}
         protected = _protected_paths(self.user, config, raw)
         for record in records:
             if all(record.get(k) == v for k, v in entry.items()):
                 merged = sorted(protected.union(record.get("protectedPaths", [])))
-                if merged != record.get("protectedPaths"):
+                # Older catalogs did not reserve the materials filenames. Preserve
+                # anything already there before the first database-aware launch.
+                legacy = "materialsEnrolled" not in record
+                if legacy:
+                    names = record["preexisting"]["data"]
+                    names.extend(sorted(name for name in DATABASE_FILES | {"materials.activation.json"} if name not in names
+                                        and checked_path(data / name).exists()))
+                    record["materialsEnrolled"] = True
+                new_cache = "vectorCacheEnrolled" not in record
+                if new_cache:
+                    record["vectorCacheEnrolled"] = _can_enroll_vectors(cache)
+                if legacy or new_cache or merged != record.get("protectedPaths"):
                     record["protectedPaths"] = merged
                     state.write_json(path, document)
                 return
@@ -559,7 +580,8 @@ class Layout:
                                         if self.relative(p) not in owned)
             else:
                 previous[area] = []
-        records.append({**entry, "preexisting": previous, "protectedPaths": sorted(protected)})
+        records.append({**entry, "preexisting": previous, "protectedPaths": sorted(protected),
+                        "materialsEnrolled": True, "vectorCacheEnrolled": _can_enroll_vectors(cache)})
         state.write_json(path, document)
 
 

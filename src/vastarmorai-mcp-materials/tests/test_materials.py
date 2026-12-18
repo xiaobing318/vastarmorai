@@ -761,8 +761,9 @@ def test_full_product_page_does_not_prove_unlisted_values(comparison_index: Mate
     assert "web_search" in reply["answerGuidance"]
 
 
-def test_explicit_fan_diameter_in_verified_caption(comparison_index: MaterialIndex) -> None:
-    reply = comparison_index.search("Products", "RX 9070 XT 星空 风扇直径")
+@pytest.mark.parametrize("question", ["风扇直径", "风扇多少毫米", "风扇是100mm吗"])
+def test_explicit_fan_diameter_in_verified_caption(comparison_index: MaterialIndex, question: str) -> None:
+    reply = comparison_index.search("Products", f"RX 9070 XT 星空 {question}")
     assert "100mm" in reply["results"][0]["content"]
     assert "responseMode" not in reply and "web_search" not in reply["answerGuidance"]
 

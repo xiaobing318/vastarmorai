@@ -14,6 +14,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QFileDialog
 
+from vastarmorai_mcp_materials.database import reader, snapshot
 from vastarmorai_service_manager import desktop_window
 from vastarmorai_service_manager.desktop_startup import Runtime
 from vastarmorai_service_manager.desktop_web import same_origin
@@ -71,6 +72,56 @@ def verify_resize(window, view) -> None:
         raise RuntimeError("Resizing reloaded the page or changed the signed-in administration site")
 
 
+def verify_materials_export(view, root: Path) -> None:
+    """Use the WebEngine session to obtain a different ticket after cancellation."""
+    script(view, """Array.from(document.querySelectorAll('[role=tab]')).find(
+        item => ['资料库', 'Materials'].includes(item.textContent.trim())).click()""")
+    button = ".materials .switcher .download button:first-child"
+    full = ".materials .switcher .download button:nth-child(2)"
+    wait_for(lambda: script(view, f"!!document.querySelector('{button}, .materials .unavailable')"),
+             "Materials administration did not load")
+    if script(view, "!!document.querySelector('.materials .unavailable')"):
+        return  # A custom directory has no managed database.
+    # Pick the oldest edition if multiple are retained. This must not activate it.
+    version = script(view, """(() => {
+        const select = document.querySelector('.materials .selection select')
+        select.selectedIndex = select.options.length - 1
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+        return Number(select.value)
+    })()""")
+    if not version or not script(view, "navigator.userAgent.includes('VastarmorAI-Desktop')"):
+        raise RuntimeError("Desktop export did not select a version through the native file dialog route")
+
+    output = root / "资料库.sqlite3"
+    library = root / "完整资料库.sqlite3"
+    try:
+        choices = [("", ""), (str(output), ""), (str(library), "")]
+        with patch.object(QFileDialog, "getSaveFileName", side_effect=choices) as choose:
+            script(view, f"document.querySelector('{button}').click()")
+            wait_for(lambda: choose.call_count == 1, "Missing database save dialog")
+            if view.downloads or output.exists():
+                raise RuntimeError("Cancelled database download left a file or running transfer")
+            for ordinal, selector, target in ((2, button, output), (3, full, library)):
+                wait_for(lambda: script(view, f"!document.querySelector('{selector}').disabled"),
+                         "The database export action did not reset")
+                script(view, f"document.querySelector('{selector}').click()")
+                wait_for(lambda: choose.call_count == ordinal and not view.downloads and target.is_file(),
+                         "The database export did not finish")
+                if not snapshot(target).documents:
+                    raise RuntimeError("The database export does not contain a readable materials snapshot")
+                with reader(target) as db:
+                    ids = [row[0] for row in db.execute("SELECT id FROM versions")]
+                    if (target == output and ids != [version]) or version not in ids:
+                        raise RuntimeError("The export contains the wrong edition")
+                    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='vectors'").fetchone():
+                        raise RuntimeError("The export contains the derived index")
+            if f"-v{int(version)}.sqlite3" not in choose.call_args_list[1].args[2]:
+                raise RuntimeError("The selected database filename did not identify its version")
+    finally:
+        output.unlink(missing_ok=True)
+        library.unlink(missing_ok=True)
+
+
 def main() -> None:
     case = json.load(sys.stdin)
     root = Path.cwd()
@@ -117,6 +168,7 @@ def main() -> None:
                      "The message export did not finish")
             if hashlib.sha256(output.read_bytes()).hexdigest() != case["sha256"]:
                 raise RuntimeError("WebEngine did not download the authenticated message")
+        verify_materials_export(view, root)
     finally:
         window.shutdown()
         window.close()

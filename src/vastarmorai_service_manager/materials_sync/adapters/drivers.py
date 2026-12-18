@@ -1,0 +1,94 @@
+"""Align operating systems and downloads by position, including the multiline Windows 7 name."""
+
+from __future__ import annotations
+
+from lxml.html import HtmlElement
+
+from .common import assets, check_body, check_coverage, lines, link, nodes, one, record, require, table, text
+from .contracts import Page, sku_list
+
+
+def fields(rows: list[HtmlElement], value_class: str) -> list[list[str]]:
+    result = []
+    for item in rows:
+        key, value = one(item, "name"), one(item, value_class)
+        check_coverage(item, (key, value))
+        label = text(key).rstrip("：:").strip()
+        if label.replace(" ", "") == "型号":
+            label = "型号"
+        result.append([label, text(value, optional=True)])
+    return result
+
+
+def driver_rows(box: HtmlElement, url: str, *, detail: bool = False) -> tuple[dict, list[dict]]:
+    if detail:
+        items = nodes(one(box, "drive_box"), ".//li")
+        name, first = "tx", "系统类型"
+    else:
+        items = nodes(box, ".//dl/dt | .//dl/dd")
+        name, first = "wz", "型号"
+    rows = fields(items, name)
+    require([key for key, _ in rows] == [first, "更新时间", "软体语言", "文件大小", "软件描述"],
+            "官网驱动卡片字段不完整或顺序变化")
+    values = dict(rows)
+    buttons = nodes(one(box, "but"), ".//a")
+    if detail:
+        check_coverage(box, [*items, *buttons], labels=("驱动下载",))
+    else:
+        check_coverage(box, [one(box, "tit"), *items, *buttons])
+    descriptions = lines(one(items[-1], name))
+    # The site wraps a shared product name at a comma before the Windows 7 qualifier.
+    if (len(descriptions) == len(buttons) + 1 and text(buttons[0]).startswith("Win7")
+            and descriptions[0].endswith(",") and descriptions[1].endswith("(Windows 7)")):
+        descriptions[:2] = [" ".join(descriptions[:2])]
+    dates = values["更新时间"].split("/")
+    sizes = values["文件大小"].split("/")
+    require(len(buttons) == len(dates) == len(sizes) == len(descriptions),
+            "驱动卡片的系统、日期、大小与软件描述未能逐项对应")
+    result = []
+    for button, date, size, description in zip(buttons, dates, sizes, descriptions, strict=True):
+        system = text(button)
+        if detail and values[first] == "64位":
+            system += " 64"
+        require(date.strip() and size.strip(), "驱动卡片缺少对应系统的日期或大小")
+        result.append({"system": system, "date": date.strip(), "size": size.strip(),
+                       "description": description, "url": link(button, url)})
+    return values, result
+
+
+def drivers(doc: HtmlElement, url: str) -> Page:
+    directory = one(doc, "download-list")
+    records, listing = [], []
+    seen = set()
+    cards = nodes(directory, "./div")
+    check_coverage(directory, cards)
+    check_body(doc, directory, *doc.find_class("download-menu"))
+    for index, card in enumerate(cards, start=1):
+        label = text(one(card, "tit"))
+        values, items = driver_rows(card, url)
+        model = values["型号"]
+        codes = sku_list(model)
+        require(seen.isdisjoint(codes), "多个驱动卡片使用相同的产品编号")
+        seen.update(codes)
+        details = table(["字段", "页面记录"], [
+            ["显卡型号", label], ["产品编号", model], ["软件语言", values["软体语言"]],
+        ])
+        systems = table(["操作系统", "页面更新时间", "页面软件描述", "页面文件大小", "下载来源"], [
+            [row["system"], row["date"], row["description"], row["size"], f"[官方入口]({row['url']})"]
+            for row in items
+        ])
+        listing.append([label, model, ", ".join(row["system"] for row in items)])
+        records.append(record(
+            f"ServiceSupport/DriverDownload/{'-'.join(codes)}.md", url, label + " 驱动",
+            "driver_entry", f"{details}\n\n## 按操作系统下载\n\n{systems}\n\n"
+            "以上为瀚铠官网页面记录，安装前请按产品编号和操作系统核对官方入口。",
+            f".download-list > div:nth-child({index})",
+            facts={"model": model, "skus": codes, "drivers": items, "language": values["软体语言"]},
+            related=(item["url"] for item in items), resources=assets(card, url),
+        ))
+    records.append(record(
+        "ServiceSupport/DriverDownload/index.md", url, "驱动下载", "driver_catalog",
+        table(["产品", "产品编号", "操作系统"], listing), ".download-list",
+        facts={"entries": listing},
+    ))
+    return Page(tuple(records))

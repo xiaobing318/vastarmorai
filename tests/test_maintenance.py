@@ -420,7 +420,7 @@ def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated):
     state.write_json(run / ".vastarmorai-log-run.json", {
         "application": "vastarmorai", "runId": run.name, "formatVersion": 1, "createdAt": 1,
     })
-    for name in ("launcher.log", "vastarmorai-mcp-materials.log.2", "personal.log"):
+    for name in ("launcher.log", "embedding.log.2", "vastarmorai-mcp-materials.log.2", "personal.log"):
         (run / name).touch()
     with home_lease(exclusive=True):
         maintenance_data.purge()

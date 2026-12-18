@@ -97,6 +97,20 @@ def has_legacy_proxy_flags(arguments: list[str]) -> bool:
     return any(_argument_flag(argument) in _LEGACY_PROXY_FLAGS for argument in arguments)
 
 
+def child_settings(path: Path, service: dict[str, Any], *, validate_files: bool) -> dict[str, Any]:
+    if validate_files and service["type"] == "materials":
+        from .materials_sync.runtime import is_builtin
+        from .state import data_dir
+
+        # After migration the supervisor validates the database itself. A local
+        # copy of the seed Markdown is unnecessary for the managed reader.
+        if is_builtin(path, service) and (data_dir(path) / "materials.sqlite3").is_file():
+            validate_files = False
+    return get_provider(service["type"]).child_settings(
+        service["settings"], lambda value: resolve_path(value, path.parent), validate_files,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LauncherConfig:
     path: Path
@@ -112,10 +126,7 @@ class LauncherConfig:
         return _gateway_settings(self.raw, self.origins)
 
     def mcp_config(self, service: dict[str, Any], *, validate_files: bool = False) -> dict[str, Any]:
-        provider = get_provider(service["type"])
-        settings = provider.child_settings(
-            service["settings"], lambda value: resolve_path(value, self.path.parent), validate_files,
-        )
+        settings = child_settings(self.path, service, validate_files=validate_files)
         return {
             **settings,
             "protocolVersion": "2025-06-18",
@@ -199,6 +210,9 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
             f"{'.'.join(map(str, error.path)) or '<root>'} ({error.validator})" for error in errors
         )
         raise ValueError(f"Configuration does not match vastarmorai.schema.json: {details}")
+    schedule = raw.setdefault("materialsSync", {})
+    for key, field in schema["properties"]["materialsSync"]["properties"].items():
+        schedule.setdefault(key, field["default"])
     admin = raw.setdefault("admin", {})
     admin.setdefault("host", "127.0.0.1")
     admin.setdefault("port", 31811)

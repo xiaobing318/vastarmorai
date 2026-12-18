@@ -307,6 +307,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
                      port: int, static_directory: Path | None = None, *, logs: RunLogs | None = None,
                      live_peer=None, run_directory: Path | None = None,
                      effective_gateway: dict | None = None) -> Starlette:
+    from .materials_sync.admin import MaterialsAdmin
     from .session_admin import session_routes
     from .session_live_routes import admin_live_routes
 
@@ -316,6 +317,8 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         static_directory = admin_ui_dir()
     api = AdminAPI(controller, config_path, state_directory, port, run_directory,
                    effective_gateway=effective_gateway, live_peer=live_peer)
+    writes = Writes()
+    materials = MaterialsAdmin(api, writes)
     routes = [
         Route(API_PATH + "/session", api.session),
         Route(API_PATH + "/setup", api.setup_status),
@@ -327,6 +330,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         Route(API_PATH + "/gateway-settings", api.gateway_settings, methods=["GET", "PUT"]),
         Route(API_PATH + "/services", api.services),
         Route(API_PATH + "/analytics", api.analytics),
+        *materials.routes(),
         *(log_routes(logs) if logs is not None else ()),
         *admin_live_routes(state_directory / "sessions.sqlite3", live_peer, api.auth, api.cookie_name),
         *session_routes(state_directory / "sessions.sqlite3"),
@@ -340,10 +344,10 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
             yield
         finally:
             api.auth.close()
+            await materials.downloads.close()
             if live_peer is not None:
                 await live_peer.close()
 
-    writes = Writes()
     app = Starlette(routes=routes, lifespan=lifespan, middleware=[
         Middleware(LocalAccess, auth=api.auth, port=port, cookie_name=api.cookie_name),
         Middleware(WriteGate, writes=writes),

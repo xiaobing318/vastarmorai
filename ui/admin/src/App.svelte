@@ -5,6 +5,7 @@
   import GatewaySettings from './GatewaySettings.svelte';
   import ServiceTable from './ServiceTable.svelte';
   import McpServers from './McpServers.svelte';
+  import Materials from './Materials.svelte';
   import Usage from './Usage.svelte';
   import SessionData from './SessionData.svelte';
   import Logs from './Logs.svelte';
@@ -53,6 +54,7 @@
     { id: 'services', label: t('服务管理', 'Services') },
     { id: 'usage', label: t('用量统计', 'Usage') },
     { id: 'mcp', label: 'MCP Servers' },
+    { id: 'materials', label: t('资料库', 'Materials') },
     { id: 'sessions', label: t('会话数据', 'Session Data') },
     { id: 'logs', label: t('日志', 'Logs') },
     { id: 'gateway', label: t('网关与模型容量', 'Gateway & model capacity') },
@@ -357,6 +359,8 @@
       {:else if page === 'mcp' && list}
         <McpServers {list} {selectedId} {busy} {t} onselect={(id) => (selectedId = id)}
           onsave={save} onreload={fetchServices} />
+      {:else if page === 'materials'}
+        <Materials {t} request={protectedApi} onreload={fetchServices} />
       {:else if page === 'sessions'}
         <SessionData {t} {language} request={protectedApi} />
       {:else if page === 'logs'}

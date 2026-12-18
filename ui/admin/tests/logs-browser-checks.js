@@ -216,17 +216,18 @@ async function checkLongLineAnchor() {
 async function readWorkspace() {
   localStorage.setItem('vastarmorai.admin.language', 'zh');
   mount(App, { target: document.querySelector('#app') });
-  await until(() => document.querySelectorAll('nav [role=tab]').length === 6, 'Missing management tabs');
+  await until(() => document.querySelectorAll('nav [role=tab]').length === 7, 'Missing management tabs');
   const tabs = document.querySelectorAll('nav [role=tab]');
-  expect(tabs[4].textContent.trim() === '日志', 'Fifth tab must start in Chinese');
-  tabs[5].focus();
-  tabs[5].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+  const logs = tabs[5], gatewayTab = tabs[6];
+  expect(logs.textContent.trim() === '日志', 'Logs tab must start in Chinese');
+  gatewayTab.focus();
+  gatewayTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
   await until(() => text().includes('SUPERVISOR ready'), 'Keyboard navigation did not open the default file');
-  expect(document.activeElement === tabs[4] && tabs[4].getAttribute('aria-selected') === 'true', 'Fifth tab did not receive focus');
+  expect(document.activeElement === logs && logs.getAttribute('aria-selected') === 'true', 'Logs tab did not receive focus');
   toggleSource('启动器');
   await until(() => main().textContent.includes('尚无日志'), 'No empty state for a foreground launcher');
   headerButton('EN').click();
-  await until(() => tabs[4].textContent.trim() === 'Logs', 'Fifth tab did not change language');
+  await until(() => logs.textContent.trim() === 'Logs', 'Logs tab did not change language');
   expect(text().includes('SUPERVISOR ready'), 'Changing language cleared raw output');
   if (new URLSearchParams(parent.location.search).has('wide')) {
     await checkLongLineAnchor();
@@ -251,7 +252,7 @@ async function readWorkspace() {
     expect(rail.right <= reader.left + 2 && reader.width >= 120, 'Narrow reading columns overlap or have no text space');
     expect(document.documentElement.scrollWidth <= innerWidth + 1, '390px layout overflows the page');
     headerButton('中文').click();
-    await until(() => tabs[4].textContent.trim() === '日志', 'Could not switch back to Chinese');
+    await until(() => logs.textContent.trim() === '日志', 'Could not switch back to Chinese');
     expect(text().includes('独立 MCP 日志'), 'Changing language lost the long instance selection');
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });

@@ -1,0 +1,121 @@
+group	query	path	evidence
+natural	你们在哪些城市搞技术开发？	AboutVASTARMOR/About/index.md	上海，深圳
+natural	瀚铠的牌子上画的那套装备是什么？	AboutVASTARMOR/BrandVision/index.md	科技战甲
+natural	中奖的礼物我能换成钱吗？	AboutVASTARMOR/Terms/PrivacyClause.md	不得转换、转让或折换现金
+natural	账号密码被别人偷了以后网站能把账号关掉吗？	AboutVASTARMOR/Terms/PrivacyClause.md	账号密码被盗用
+natural	活动奖品的税钱归谁出？	AboutVASTARMOR/Terms/PrivacyClause.md	自行负担得奖奖品之税赋
+natural	我上网站的时候他们知道我在哪儿吗？	AboutVASTARMOR/Terms/UseClause.md	GPS定位位置
+natural	哪个小文件会把我选的语言记住？	AboutVASTARMOR/Terms/UseClause.md	储存您的偏好设定
+natural	用什么第三方工具统计网页流量？	AboutVASTARMOR/Terms/UseClause.md	Google Analytics
+natural	我在东北，想找负责这边卖卡的人。	SalesNetwork/DistributorService/index.md	黑龙江、吉林、辽宁
+natural	湖北跟江西找的是同一位业务吗？	SalesNetwork/DistributorService/index.md	湖南、湖北、江西
+natural	安徽买卡要跟谁对接？	SalesNetwork/DistributorService/index.md	江苏、安徽
+natural	青海地区有没有销售电话？	SalesNetwork/DistributorService/index.md	青海、宁夏
+natural	从哪些网购平台能下单？	SalesNetwork/PartnerStores/index.md	京东、天猫、拼多多和抖音
+natural	想走京东的自营渠道，有直达地址吗？	SalesNetwork/PartnerStores/index.md	1000411546
+natural	抖音卖货的那个号是多少？	SalesNetwork/PartnerStores/index.md	75170744395
+natural	怎么有两家拼多多网店点进去找不到？	SalesNetwork/PartnerStores/index.md	mall_id
+natural	卡寄过去谁出快递费？	ServiceSupport/WarrantyPolicy/index.md	寄来运费由消费者负责
+natural	返厂时主板要一块儿寄吗？	ServiceSupport/WarrantyPolicy/index.md	只寄显卡
+natural	批了返厂单半个月还没到货怎么办？	ServiceSupport/WarrantyPolicy/index.md	14 天内未到货
+natural	申请维修的审核多久能有回复？	ServiceSupport/WarrantyPolicy/index.md	工作日 24 小时
+natural	我没买零售包装，工包能免费修几年？	ServiceSupport/WarrantyPolicy/index.md	工包卡为两年
+natural	拆机时把防拆贴撕了有影响吗？	ServiceSupport/WarrantyPolicy/index.md	防拆贴破损
+natural	自己刷过固件还能走三包吗？	ServiceSupport/WarrantyPolicy/index.md	私自修改 BIOS
+natural	普通卡拿去挖矿坏了给免费换吗？	ServiceSupport/WarrantyPolicy/index.md	非挖矿专用卡
+natural	送修单联系人只写姓氏行不行？	ServiceSupport/WarrantyPolicy/index.md	姓名栏需要完整姓名
+natural	机器能开，屏幕却一点画面都没有先看哪儿？	ServiceSupport/TechnicalSupport/08.md	输入源选对
+natural	显示线应该接独显还是板子背后？	ServiceSupport/TechnicalSupport/08.md	接到独立显卡而非主板接口
+natural	升级之后屏幕出现彩块，退回旧版本就正常能确诊吗？	ServiceSupport/TechnicalSupport/10.md	未给出据此确诊
+natural	看到画面有杂色，能换根线试试吗？	ServiceSupport/TechnicalSupport/10.md	另一个接口
+natural	打游戏时一顿一顿的，先把哪些画面选项调低？	ServiceSupport/TechnicalSupport/07.md	光追或阴影
+natural	游戏不流畅，从四千分辨率调低到多少对照好？	ServiceSupport/TechnicalSupport/07.md	从 4K 改为 2K
+natural	游戏里老是崩溃，超频和录屏要先关掉吗？	ServiceSupport/TechnicalSupport/DropDriver.md	关闭游戏叠加层
+natural	想让卡的灯跟主板一起变色，先要哪些东西？	ServiceSupport/TechnicalSupport/11.md	5 V 三针
+natural	灯光同步那根线大概有多长？	ServiceSupport/TechnicalSupport/11.md	长约 40 cm
+natural	灯效线能插到十二伏的针脚上吗？	ServiceSupport/TechnicalSupport/11.md	不能接到 12 V
+natural	托住卡的胶垫会不会挡住扇叶？	ServiceSupport/TechnicalSupport/01.md	避开风扇口
+natural	支撑杆配几颗螺丝？	ServiceSupport/TechnicalSupport/01.md	螺丝 4 颗
+natural	没有防静电手套怎么办？	ServiceSupport/UserManual/index.md	金属导电物
+natural	盒子里一般都配了些什么？	ServiceSupport/UserManual/index.md	使用说明手册一本
+natural	英文手册上留了哪个服务邮箱？	ServiceSupport/UserManual/index.md	Service@vastarmor.com
+natural	旧卡拿出来之前槽里的卡扣要动吗？	ServiceSupport/UserManual/index.md	按下主板 PCI-E 插槽固定卡扣
+natural	想给笔记本外接显卡，盒子是用什么材料的？	Products/GraphicsCards/eGPU-Dock/VST3D01.md	铝合金+ABS工程塑料
+natural	想给 Linux 接个外置盒，有雷电接口吗？	Products/GraphicsCards/eGPU-Dock/VST3D01.md	雷电3/USB4
+natural	哪款专业计算卡能接四路显示器？	Products/GraphicsCards/Radeon-AI-PRO/AI-PRO-R9700.md	DP x 4
+natural	想找个能塞进半高机箱的小卡，有多厚？	Products/GraphicsCards/Explorer/product2.md	158 x 69 x 18
+natural	去哪里跟其他发烧友交流？	SocialMedia/CommunityService/index.md	进群引导
+natural	群里宣传的福利现在一定有吗？	SocialMedia/CommunityService/index.md	不代表当前有特定优惠
+natural	想打电话给你们，官网最底下写的号码是多少？	SocialMedia/OfficialChannels.md	400-966-3588
+natural	微博扫出来是哪条链接？	SocialMedia/OfficialChannels.md	qr.weibo.cn
+natural	最早那块矮版刀卡是哪天登场的？	SocialMedia/ProductNews/News6.md	2022-04-20
+natural	当初第一次跟 AMD 合作出了哪两条线？	SocialMedia/ProductNews/News1.md	6600 XT 合金系列
+natural	面向国内市场黑白两色那张直播游戏卡是什么？	SocialMedia/ProductNews/News11-8.md	7650 GRE
+natural	重制版蜘蛛侠四千分辨率关掉超分够不够六十帧？	SocialMedia/ProductReviews/004.md	未达到 60 FPS
+natural	哪个版本的 FSR 改善高速运动拖影？	SocialMedia/ProductReviews/009.md	2.2 又针对高速运动
+natural	在新亚城怎样调画面才能跑快一些？	SocialMedia/ProductReviews/012.md	降低体积照明和间接照明
+natural	小动物大乱斗《猛兽派对》在 2K 跑多少？	SocialMedia/ProductReviews/013.md	约 160 帧
+natural	悟空实测新超分主要涨帧数还是画面更清楚？	SocialMedia/ProductReviews/033.md	但不提高此次测试的帧率
+natural	看了五张卡横评，主打 1440p 该比较哪两款？	SocialMedia/ProductReviews/034.md	1440p 为主可比较
+natural	仁王第三部跑满一百二十帧要开什么设置？	SocialMedia/ProductReviews/035.md	渲染倍率设为 55%
+natural	手掌那么大的低矮卡比普通版少耗多少电？	SocialMedia/ProductReviews/041.md	低 20 W
+conflict	个人送保上传照片大小上限写了多少？	ServiceSupport/WarrantyPolicy/index.md	最大限制为 2MB|最大限制为 10MB
+conflict	隐私条款页面的正文主题是什么？	AboutVASTARMOR/Terms/PrivacyClause.md	正文主要为使用条款
+conflict	使用条款页实际讲了什么？	AboutVASTARMOR/Terms/UseClause.md	正文主要为隐私政策
+conflict	京东的瀚铠旗舰店实际打开是什么店名？	SalesNetwork/PartnerStores/index.md	瀚铠旗舰店|瀚铠韵博专卖店
+conflict	瀚铠显卡使用说明书英文面板说的是播放还是录制？	ServiceSupport/UserManual/index.md	高质量的视频播放|high-quality video
+exact	AH-69XTALCBR 的建议电源是什么？	Products/GraphicsCards/Alloy/product10.md	900W
+exact	AH-76XL8TCBR 的显存大小是什么？	Products/GraphicsCards/Alloy/product18.md	8 GB
+exact	AH-77XT12DCBRW 的显卡尺寸是什么？	Products/GraphicsCards/Alloy/product22.md	55.9 x 263.3 x 131.5 mm
+exact	AH-675GRE10DCBR2 的流处理器是什么？	Products/GraphicsCards/Alloy/product28.md	2304
+exact	AH-9070GRE12DCPR4N 的供电接口是什么？	Products/GraphicsCards/Alloy/product39.md	8 pin x 2
+exact	AH-9070GRE12TCPR3RJ 的输出接口是什么？	Products/GraphicsCards/Alloy/product40-1.md	DP x 3 HDMI x 1
+exact	AH-9060XT8DCBR4N 的显存大小是什么？	Products/GraphicsCards/Alloy/product42.md	8 GB
+exact	AH-9060XT16DCBRW4N 的建议电源是什么？	Products/GraphicsCards/Alloy/product46.md	550W以上
+exact	AH-9060XT16DCBR3N 的显卡尺寸是什么？	Products/GraphicsCards/Alloy/product47.md	186 x 112.5 x 45 mm(不含挡片)
+exact	AH-9060XTLP16TSSB3N 的供电接口是什么？	Products/GraphicsCards/Alloy/product49.md	8 pin x 1
+exact	AH-665XT8DOBR 的建议电源是什么？	Products/GraphicsCards/Alloy/product6-1.md	500W
+exact	AH-67XTYTSBR 的流处理器是什么？	Products/GraphicsCards/Alloy/product7.md	2560
+exact	AH-64XL4SSNR 的显卡尺寸是什么？	Products/GraphicsCards/Explorer/product2.md	158 x 69 x 18 mm
+exact	AH-R970032SVCSBR 的输出接口是什么？	Products/GraphicsCards/Radeon-AI-PRO/AI-PRO-R9700.md	DP x 4
+exact	AH-77XT12DSBR 的显存大小是什么？	Products/GraphicsCards/StarrySky/product19.md	12 GB
+exact	AH-907016DSBR4N 的建议电源是什么？	Products/GraphicsCards/StarrySky/product32-1.md	650W以上
+exact	AH-9070XT16TVCCBRG8R 的显卡尺寸是什么？	Products/GraphicsCards/SuperAlloy/RX-9070-XT-Ultra-Upgrade.md	59.4 x 134 x 326.66 mm
+exact	AH-69XTATCBR 的流处理器是什么？	Products/GraphicsCards/SuperAlloy/product11.md	5120
+exact	AH-9070XT16TC5BR7R 的供电接口是什么？	Products/GraphicsCards/SuperAlloy/product34.md	8 pin x 3
+exact	AH-9070XT16TVCCBR8R 的建议电源是什么？	Products/GraphicsCards/SuperAlloy/product37.md	800W以上
+exact	VST3D01 的上行接口是什么？	Products/GraphicsCards/eGPU-Dock/VST3D01.md	1 * USB-C（TBT3/USB4 接口）
+exact	VST3D01 的支援系统是什么？	Products/GraphicsCards/eGPU-Dock/VST3D01.md	微软Windows 7/10/11 32及64位或未来版本 Linux
+exact	AH-9060XTLP16TSSB3N 的显存位宽是什么？	Products/GraphicsCards/Alloy/product49.md	128bit
+exact	AH-R970032SVCSBR 的最大显存带宽是什么？	Products/GraphicsCards/Radeon-AI-PRO/AI-PRO-R9700.md	Up to 640 GB/s
+exact	AH-9070XT16TVCCBRG8R 的显存频率是什么？	Products/GraphicsCards/SuperAlloy/RX-9070-XT-Ultra-Upgrade.md	20 Gbps
+driver	AH-R970032SVCSBR Windows 10 64 位驱动版本？	ServiceSupport/DriverDownload/001-AH-R970032SVCSBR.md	Win10 64|Adrenalin 25.12.1 (WHQL Recommended)
+driver	AH-9060XTLP16TSSB3N Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/002-AH-9060XTLP16TSSB3N.md	Win11 64|Adrenalin 26.2.2 (WHQL Recommended)
+driver	AH-9060XT8DCBRW4N Windows 10 64 位驱动版本？	ServiceSupport/DriverDownload/007-AH-9060XT8DCBRW4N.md	Win10 64|Adrenalin 25.6.1 (WHQL Recommended)
+driver	AH-9070XT16TC5BRW7R Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/018-AH-9070XT16TC5BRW7R.md	Win11 64|Adrenalin 25.3.1 (WHQL Recommended)
+driver	AH-9070XT16TC5BR7R Windows 10 64 位驱动版本？	ServiceSupport/DriverDownload/019-AH-9070XT16TC5BR7R.md	Win10 64|Adrenalin 25.3.1 (WHQL Recommended)
+driver	AH-675GRE10DCBRW Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/028-AH-675GRE10DCBRW.md	Win11 64|Adrenalin 24.3.1 (WHQL)
+driver	AH-675GRE10DCBR Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/030-AH-675GRE10DCBR.md	Win11 64|Adrenalin 24.3.1 (WHQL)
+driver	AH-77XT12DCBRW Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/034-AH-77XT12DCBRW.md	Win11 64|Adrenalin 24.1.1 (WHQL)
+driver	AH-77XT12DSBRN Windows 10 64 位驱动版本？	ServiceSupport/DriverDownload/039-AH-77XT12DSBRN.md	Win10 64|Adrenalin 23.9.1 (WHQL)
+driver	AH-79XTX24TC5BR Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/044-AH-79XTX24TC5BR.md	Win11 64|Adrenalin 23.9.1 (WHQL)
+driver	AH-79XT20TCBR Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/046-AH-79XT20TCBR.md	Win11 64|Adrenalin 24.5.1 (WHQL)
+driver	AH-69XTALCBR Windows 7 64 位驱动版本？	ServiceSupport/DriverDownload/050-AH-69XTALCBR.md	Win7 64|Adrenalin 22.6.1 (WHQL)
+driver	AH-66XT8TCBR Windows 7 64 位驱动版本？	ServiceSupport/DriverDownload/056-AH-66XT8TCBR.md	Win7 64|RX 6600/RX 6600 XT for Win7
+driver	AH-65XT4DSBR Windows 7 64 位驱动版本？	ServiceSupport/DriverDownload/060-AH-65XT4DSBR.md	Win7 64|Adrenalin 22.6.1 (WHQL)
+driver	AH-9070GRE12TCPR3RJ Windows 11 64 位驱动版本？	ServiceSupport/DriverDownload/064-AH-9070GRE12TCPR3RJ.md	Win11 64|Adrenalin 26.10.1 (WHQL Recommended)
+unverified	卸载旧显卡驱动 N卡篇视频里怎么做？	ServiceSupport/TechnicalSupport/03.md	-
+unverified	卸载旧显卡驱动 A卡篇视频里按哪个按钮？	ServiceSupport/TechnicalSupport/04.md	-
+unverified	AMD显卡驱动安装视频教程有哪些步骤？	ServiceSupport/TechnicalSupport/05.md	-
+unverified	显卡安装视频教程里如何插卡？	ServiceSupport/TechnicalSupport/06.md	-
+withdrawn	AH-R970032SVCSBR 的建议电源？	Products/GraphicsCards/Radeon-AI-PRO/AI-PRO-R9700.md	-
+withdrawn	AH-9060XTLP16TSSB3N 的尺寸？	Products/GraphicsCards/Alloy/product49.md	-
+withdrawn	AH-9060XTLP16TSSB3N Windows 10 64 位驱动？	ServiceSupport/DriverDownload/002-AH-9060XTLP16TSSB3N.md	-
+withdrawn	AH-69XTALCBR Windows 11 64 位驱动？	ServiceSupport/DriverDownload/050-AH-69XTALCBR.md	-
+absent	AH-X999XTEST 显存是多少？	Products	-
+absent	RX 9999 XT 用多大电源？	Products	-
+absent	RTX 5080 供电接口？	Products	-
+absent	AH-9999XT Windows 10 的驱动？	ServiceSupport	-
+absent	今天官网股票收盘价是多少？	AboutVASTARMOR	-
+absent	成都门店今天有没有现货？	SalesNetwork	-
+absent	有没有电竞椅抽奖的中奖名单？	SocialMedia	-

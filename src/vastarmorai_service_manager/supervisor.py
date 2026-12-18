@@ -121,7 +121,7 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
 
     for name in (CODE_NAME, STAGING_NAME, "models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
                  "gateway.accepted", "gateway.failed",
-                 "mcp-routes.json", "mcp-routes.ack.json"):
+                 "mcp-routes.json", "mcp-routes.ack.json", "materials-embedding.json"):
         checked_path(directory / name).unlink(missing_ok=True)
     for suffix in (".config.json", ".runtime.json"):
         for path in checked_path(directory).glob(f"*{suffix}"):
@@ -189,6 +189,8 @@ class Supervisor:
         self.preparation = None
         self.gateway_commit = None
         self.sampler = None
+        self.materials_sync = None
+        self.database_readers: set[str] = set()
         self.store = None
         self.route_generation = 0
         self.retirements: dict[str, Retirement] = {}
@@ -293,6 +295,8 @@ class Supervisor:
             raise RuntimeError("服务启动总等待时间已耗尽")
         for child in self.children.copy():
             role = child.record["name"]
+            # Optional embeddings are private. Their worker revokes the descriptor
+            # and queues retirement before it can request another generation.
             if role in self.runtime["endpoints"] and child.process.poll() is not None:
                 message = f"{role} 意外退出，退出码 {child.process.returncode}"
                 if role not in self.instance_states:
@@ -313,7 +317,8 @@ class Supervisor:
     def spawn(self, role: str, argv: list[str], cwd: Path) -> processes.ManagedProcess:
         self.checkpoint()
         logger = self.log(role)
-        logger.info("启动 argv=%s cwd=%s", logged_llama_arguments(argv) if role == "llama" else argv, cwd)
+        external = role in ("llama", "embedding")
+        logger.info("启动 argv=%s cwd=%s", logged_llama_arguments(argv) if external else argv, cwd)
 
         child_pid = 0
 
@@ -325,7 +330,7 @@ class Supervisor:
 
         if role in self.jobs:
             raise RuntimeError(f"{role} 的上一进程仍待回收")
-        environment = home_environment(os.environ.copy(), internal=role != "llama")
+        environment = home_environment(os.environ.copy(), internal=not external)
         job = self.jobs[role] = processes.WindowsJob()
         if role == "gateway":
             environment["VASTARMORAI_SESSION_LIVE_KEY"] = self._live_key
@@ -335,6 +340,10 @@ class Supervisor:
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["PYTHONUTF8"] = "1"
         environment["VASTARMORAI_LOG_LEVEL"] = self.config.raw["logging"]["level"]
+        if role == "embedding":
+            from .materials_sync.embeddings import clean_environment
+
+            environment = clean_environment(environment)
         if role == "llama":
             for key in (
                 "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO",
@@ -348,7 +357,7 @@ class Supervisor:
         if getattr(sys, "frozen", False):
             environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         dll_directory: str | None = None
-        if role == "llama" and getattr(sys, "frozen", False):
+        if external and getattr(sys, "frozen", False):
             bundled_root = Path(sys._MEIPASS).resolve()
             kept_paths = []
             for item in environment.get("PATH", "").split(os.pathsep):
@@ -426,7 +435,20 @@ class Supervisor:
 
     def start_mcp(self, service: dict[str, Any]) -> str:
         service_id = service["id"]
-        child_config = self.config.mcp_config(service, validate_files=True)
+        from .materials_sync.runtime import create_scheduler, is_builtin
+
+        builtin = is_builtin(self.config.path, service)
+        if builtin and self.materials_sync is None:
+            try:
+                self.materials_sync = create_scheduler(self)
+                if self.preparation:
+                    self.materials_sync.start(self.preparation.writes)
+            except StopRequested:
+                raise
+            except Exception as exc:
+                raise RuntimeError(f"无法初始化内置资料库：{exc}") from exc
+        extra = ["--builtin-materials", *self.materials_sync.embedding.arguments()] if builtin else []
+        child_config = self.config.mcp_config(service, validate_files=not builtin)
         config_path = self.directory / f"{service_id}.config.json"
         runtime_path = self.directory / f"{service_id}.runtime.json"
         timeout = self.config.raw["startup"]["mcpReadyTimeoutSeconds"]
@@ -439,10 +461,13 @@ class Supervisor:
             checked_path(runtime_path).unlink(missing_ok=True)
             child = self.spawn(service_id, role_command(
                 "_mcp", "--service-id", service_id, "--type", service["type"],
-                "--run-directory", str(self.directory),
+                "--run-directory", str(self.directory), *extra,
             ), state.application_root())
             try:
-                return self.wait_mcp(service_id, child, runtime_path, candidate, deadline)
+                url = self.wait_mcp(service_id, child, runtime_path, candidate, deadline)
+                if builtin:
+                    self.database_readers.add(service_id)
+                return url
             except RuntimeError:
                 if processes.listener_ownership("127.0.0.1", candidate, child.record) != "foreign":
                     raise
@@ -555,10 +580,15 @@ class Supervisor:
             raise
         status.update(status="running", port=urllib.parse.urlsplit(url).port,
                       effectiveSettings=copy.deepcopy(service["settings"]))
+        if name in self.database_readers:
+            self.materials_sync.set_available(True)
 
     def stop_instance(self, name: str, *, final_status: str = "stopped", error: str | None = None) -> None:
         status = self.instance_states[name]
         status["status"] = "stopping"
+        if name in self.database_readers:
+            self.database_readers.remove(name)
+            self.materials_sync.set_available(bool(self.database_readers))
         self.refresh_snapshot()
         self.runtime["endpoints"].pop(name, None)
         self.retirements[name] = Retirement(self.route_generation + 1,
@@ -611,8 +641,8 @@ class Supervisor:
                 for service in self.config.raw["mcpServers"]
             }
 
-    def admin_command(self, action: str, service_id: str, payload: dict[str, Any]) -> None:
-        future: Future[None] = Future()
+    def admin_command(self, action: str, service_id: str, payload: dict[str, Any]) -> Any:
+        future: Future[Any] = Future()
         with self.commands_lock:
             if not self.accepting_commands or lifecycle_gate.maintenance_pending():
                 raise RuntimeError("管理服务尚未就绪或正在停止")
@@ -636,7 +666,14 @@ class Supervisor:
         if not future.set_running_or_notify_cancel():
             return
         try:
-            result = self.change_instance(action, service_id, payload)
+            if action == "_materials" and not service_id:
+                from .materials_sync.runtime import publication_command
+
+                result = publication_command(self, payload)
+            elif action == "_embedding" and not service_id:
+                result = self.materials_sync.embedding.command(payload)
+            else:
+                result = self.change_instance(action, service_id, payload)
         except StopRequested:
             future.set_exception(RuntimeError("服务正在停止"))
             raise
@@ -808,7 +845,10 @@ class Supervisor:
         self.runtime["endpoints"]["gateway"] = gateway_url
         self.runtime["endpoints"]["public"] = raw["publicUrl"]
         self.publish_routes()
-        run_logs = RunLogs(self.config.log_dir, self.run_id, self.instance_states, raw["logging"]["backupCount"])
+        roles = list(self.instance_states)
+        if raw.get("materialsSync", {}).get("hybrid"):
+            roles.append("embedding")
+        run_logs = RunLogs(self.config.log_dir, self.run_id, roles, raw["logging"]["backupCount"])
         peer = LivePeer(gateway["host"], gateway["port"], gateway_child.record, self._live_key)
         app = create_admin_app(self, self.config.path, data, admin_port, logs=run_logs, live_peer=peer,
                                run_directory=self.directory, effective_gateway=self.config.raw["gateway"])
@@ -821,6 +861,8 @@ class Supervisor:
         self.runtime["status"] = "running"
         with self.commands_lock:
             self.accepting_commands = True
+        if self.materials_sync is not None:
+            self.materials_sync.start(app.state.writes)
         self.persist(force=True)
         message = f"服务已启动：{raw['publicUrl']}（本机 {gateway_url}/）"
         self.log("supervisor").info(message)
@@ -889,6 +931,12 @@ class Supervisor:
         self.runtime["status"] = "stopping"
         maintaining = self.gateway_commit is not None or lifecycle_gate.maintenance_pending()
         failures = []
+        if self.materials_sync is not None:
+            try:
+                self.materials_sync.stop()
+            except Exception as exc:
+                failures.append(f"资料更新服务停止失败：{exc}")
+                self.log("supervisor").exception("资料更新线程未停止")
         if self.admin is not None:
             try:
                 self.admin.stop()

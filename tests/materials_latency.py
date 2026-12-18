@@ -1,0 +1,240 @@
+"""Measure real streaming SmartXH latency and inspect the worker's monotonic trace."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import time
+
+import httpx
+
+from tests.materials_versions import status
+from vastarmorai_service_manager import state
+
+
+TRIALS = 20
+IDLE_SECONDS = 5
+
+
+def _request(chat: httpx.Client) -> tuple[str, float]:
+    """Time the first visible token. Drain the stream to avoid overlapping trials."""
+    body = {"model": "SmartXH", "messages": [{"role": "user", "content": "请只回答一个汉字，好。"}],
+            "stream": True, "temperature": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False}}
+    first = None
+    started = time.monotonic_ns()
+    with chat.stream("POST", "/v1/chat/completions", json=body) as stream:
+        stream.raise_for_status()
+        for line in stream.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            for choice in json.loads(data)["choices"]:
+                content = choice.get("delta", {}).get("content")
+                if first is None and content and content.strip():
+                    first = time.monotonic_ns()
+        else:
+            raise AssertionError("Incomplete SmartXH stream")
+        assert first is not None, "No visible answer token"
+        return stream.headers["x-request-id"], (first - started) / 1_000_000
+
+
+def _wait_for_chunk(client: httpx.Client, previous: int) -> int:
+    """Poll admin status only. A new persisted chunk separates consecutive probes."""
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        current = status(client)
+        phase, progress = current["hybridStatus"], current["indexProgress"]
+        if phase == "building" and previous < progress["done"] < progress["total"]:
+            return progress["done"]
+        if phase == "unavailable":
+            raise RuntimeError(progress["reason"])
+        time.sleep(0.08)
+    raise TimeoutError(f"No new in-progress chunk after {previous}, phase {phase}, progress {progress}")
+
+
+def probe_model_start(client: httpx.Client, gateway: str, key: str, home: Path) -> str | None:
+    """Capture the optional process starting without polling its inference API."""
+    directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
+    deadline = time.monotonic() + 60
+    headers = {"Authorization": f"Bearer {key}"}
+    with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60) as chat:
+        while time.monotonic() < deadline:
+            phase = status(client)["hybridStatus"]
+            if phase in ("building", "ready", "unavailable"):
+                break
+            if phase == "starting":
+                # The child is registered before the supervisor returns to the
+                # worker. Wait for its load interval, not just PID publication.
+                child = state.read_state(directory)["processes"].get("embedding")
+                if child:
+                    events = [kind for _, kind, pid in _events(home / "state/logs") if pid == child["pid"]]
+                    if events and events[-1] == "loading":
+                        identifier, first = _request(chat)
+                        print(f"SmartXH startup probe, first token {first:.1f} ms", flush=True)
+                        return identifier
+            time.sleep(0.1)
+    return None
+
+
+def _busy_stream(chat: httpx.Client, client: httpx.Client) -> tuple[int, str]:
+    """Hold real generation past an idle window, then disconnect without draining."""
+    body = {"model": "SmartXH", "messages": [{"role": "user", "content": "依次逐个写出从1到3000的整数。"}],
+            "stream": True, "temperature": 0, "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}}
+    deadline = time.monotonic() + IDLE_SECONDS + 1
+    paused = None
+    last_check = 0
+    with chat.stream("POST", "/v1/chat/completions", json=body) as stream:
+        stream.raise_for_status()
+        for line in stream.iter_lines():
+            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+            now = time.monotonic()
+            if now - last_check >= 0.25 or now >= deadline:
+                current = status(client)
+                if current["hybridStatus"] == "paused" and paused is None:
+                    paused = current["indexProgress"]["done"]
+                if paused is not None:
+                    assert current["hybridStatus"] == "paused" and current["indexProgress"]["done"] == paused
+                last_check = now
+            if now >= deadline:
+                assert paused is not None, "No pause under sustained generation"
+                print(f"Sustained SmartXH activity, disconnect at chunk {paused}", flush=True)
+                return paused, stream.headers["x-request-id"]
+    raise RuntimeError("SmartXH stream finished before the sustained-activity check")
+
+
+def _entries(logs: Path) -> dict[str, tuple[int, int, int, int]]:
+    entries = {}
+    for path in logs.glob("*/gateway.log*"):
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                offset = line.find('{"event":"http_request"')
+                if offset < 0:
+                    continue
+                record, _ = json.JSONDecoder().raw_decode(line[offset:])
+                if record["route"] == "llama_completion" and "activityStartNs" in record:
+                    entries[record["requestId"]] = (
+                        record["activityStartNs"], record["activityEndNs"],
+                        record["activityStartSequence"], record["activityEndSequence"],
+                    )
+    return entries
+
+
+def _events(logs: Path) -> list[tuple[int, str, int]]:
+    result = []
+    for path in logs.glob("*/supervisor.log*"):
+        source = path.read_text(encoding="utf-8", errors="replace")
+        for kind, stamp, pid in re.findall(r"materials-index (\w+) monotonic_ns=(\d+)(?: pid=(\d+))?", source):
+            result.append((int(stamp), kind, int(pid or 0)))
+    return sorted(result)
+
+
+def startup_verified(logs: Path, request_id: str | None) -> bool:
+    if request_id:
+        entered = _entries(logs)[request_id][0]
+        started = {}
+        for stamp, kind, pid in _events(logs):
+            if kind == "loading":
+                started[pid] = stamp
+            if kind == "loaded" and pid in started and started[pid] <= entered < stamp:
+                print(f"Startup overlap verified (ns) {started[pid]} <= {entered} < {stamp}", flush=True)
+                return True
+    print("NOT VERIFIED: no foreground request captured inside model loading", flush=True)
+    return False
+
+
+def _check_trace(logs: Path, ids: list[str]) -> bool:
+    entries = _entries(logs)
+    events = _events(logs)
+    dispatches = [stamp for stamp, kind, _ in events if kind == "dispatch"]
+    suspensions = [stamp for stamp, kind, _ in events if kind == "suspended"]
+    completions = [stamp for stamp, kind, _ in events if kind == "complete"]
+    assert set(ids) <= entries.keys(), "Missing gateway activity traces"
+    last_pause = last_sequence = overlaps = 0
+    for request_id in ids:
+        entered, left, begin, end = entries[request_id]
+        assert entered < left and last_sequence < begin < end
+        last_sequence = end
+        resumed = left + IDLE_SECONDS * 1_000_000_000
+        observed = next((t for t in suspensions if entered <= t < resumed), None)
+        assert observed is not None, "Worker did not observe SmartXH activity within idle window"
+        before = [t for t in dispatches if last_pause < t < entered]
+        assert before, "No worker dispatch between trials"
+        racing = [t for t in dispatches if entered <= t < observed]
+        assert len(racing) <= 1, "Multiple chunks dispatched while detecting a foreground request"
+        assert not any(observed <= t < resumed for t in dispatches), "Chunk dispatched while paused"
+        started = before + racing
+        ended = [t for t in completions if last_pause < t <= observed]
+        assert len(ended) == len(started), "Worker suspended with an unaccounted inference"
+        for index, (start, finish) in enumerate(zip(started, ended, strict=True)):
+            assert 0 <= finish - start <= 2_000_000_000, "Background request exceeded two seconds"
+            assert not index or ended[index - 1] <= start, "Concurrent background requests"
+        inflight = sum(t >= entered for t in ended)
+        assert inflight <= 1, "More than one in-flight chunk before observation"
+        overlaps += inflight
+        last_pause = resumed
+        print("Preemption ns", json.dumps({"entered": entered, "observed": observed, "left": left,
+                                          "sequence": [begin, end], "lastDispatch": started[-1],
+                                          "lastCompletion": ended[-1], "racing": len(racing), "inFlight": inflight}))
+    print(f"Observed in-flight background work on {overlaps}/{len(ids)} requests", flush=True)
+    return overlaps > 0
+
+
+def _server_idle(port: int) -> bool:
+    """Check server slots independently of the worker's client-side timestamps."""
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=2, trust_env=False) as peer:
+        response = peer.get("/slots")
+        if response.status_code in (403, 404, 501):
+            print(f"NOT VERIFIED: embedding slot telemetry unavailable ({response.status_code})", flush=True)
+            return False
+        slots = response.raise_for_status().json()
+        assert isinstance(slots, list) and slots and all(slot["is_processing"] is False for slot in slots)
+        print(f"Embedding server idle during preemption, {len(slots)} slots", flush=True)
+        return True
+
+
+def preemption(client: httpx.Client, gateway: str, key: str, cache: Path, logs: Path, port: int) -> tuple[float, bool]:
+    """Caller passes only the ready, newly created cache from the temporary test home."""
+    headers = {"Authorization": f"Bearer {key}"}
+    with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
+                      limits=httpx.Limits(keepalive_expiry=30)) as chat:
+        _request(chat)
+        baseline = [_request(chat)[1] for _ in range(TRIALS)]
+        assert status(client)["hybridStatus"] == "ready"
+        cache.unlink()
+        probes = []
+        completed = 0
+        for number in range(TRIALS):
+            completed = _wait_for_chunk(client, completed)
+            probes.append(_request(chat))
+            # A racing chunk can finish during the foreground call. Require a
+            # pause before another completed chunk qualifies as a resumed trial.
+            deadline = time.monotonic() + IDLE_SECONDS
+            while time.monotonic() < deadline:
+                current = status(client)
+                if current["hybridStatus"] == "paused":
+                    completed = current["indexProgress"]["done"]
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("Worker did not pause on foreground traffic")
+            if number == 0:
+                idle_verified = _server_idle(port)
+            print(f"Preemption {number + 1}/{TRIALS}, chunk {completed}, first token {probes[-1][1]:.1f} ms",
+                  flush=True)
+        _wait_for_chunk(client, completed)
+        completed, stream_id = _busy_stream(chat, client)
+    ids, measured = zip(*probes, strict=True)
+    # Await the last resumed chunk before reading the final suspension and gateway records.
+    _wait_for_chunk(client, completed)
+    overlap = _check_trace(logs, [*ids, stream_id])
+    entered, left, *_ = _entries(logs)[stream_id]
+    assert left - entered >= IDLE_SECONDS * 1_000_000_000, "No continuous busy interval"
+    plain, busy = sorted(baseline)[18], sorted(measured)[18]  # Nearest-rank P95 of 20.
+    print("SmartXH first visible token (ms)", json.dumps({
+        "baseline": baseline, "preempting": measured, "baselineP95": plain, "preemptingP95": busy,
+        "incrementP95": busy - plain,
+    }), flush=True)
+    return busy - plain, idle_verified and overlap

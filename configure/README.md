@@ -16,7 +16,7 @@
 | [gemma-4-31B-it.ini](gemma-4-31B-it.ini)         | 图文对话，Q8_0                           |              262144 | 外置 F16，3            |
 | [Muse-Glimmer-30B.ini](Muse-Glimmer-30B.ini)     | 图文对话，BF16                           |              131072 | 未启用                 |
 | [Laguna-S-2.1.ini](Laguna-S-2.1.ini)             | 纯文本生成，UD-Q4_K_XL                   |              262144 | 未启用                 |
-| [embeddinggemma-2.ini](embeddinggemma-2.ini)     | 文本或图片向量，用于相似度检索，Q8_0     |               16384 | 不适用                 |
+| [embeddinggemma-2.ini](embeddinggemma-2.ini)     | 文本、图片和音频向量，F16                |               16384 | 不适用                 |
 
 其中 MTP（多 token 预测）让模型先草拟后续 token 输出，再验证是否接受，内置 MTP 使用主模型中的预测层，图文模型和嵌入模型需要各自 INI 中 `mmproj` 指定的投影文件。
 
@@ -51,18 +51,37 @@ wget -qO- "$BASE/models" | jq .
 
 ### 2.2 切换模型或生成向量
 
-在终端 A 按 `Ctrl+C` 停止当前服务，等命令行提示符返回后执行下一条启动命令，例如，切换到 Qwen4 时运行 `run_preset Qwen4-35B-A3B` 命令，并将终端 B 请求中的模型名同步改为 `Qwen4-35B-A3B` 模型。如果要为检索生成向量，在终端 A 停止原服务后运行下面的命令。
+在终端 A 按 `Ctrl+C` 停止当前服务，等命令行提示符返回后再启动下一个模型。例如，切换到 Qwen4 时运行 `run_preset Qwen4-35B-A3B`，并将终端 B 请求中的模型名同步改为 `Qwen4-35B-A3B`。
+
+将 ModelScope 的 [主模型](https://www.modelscope.cn/models/unsloth/embeddinggemma-2-GGUF/file/view/master/embeddinggemma-2-F16.gguf) 和 [投影器](https://www.modelscope.cn/models/unsloth/embeddinggemma-2-GGUF/file/view/master/mmproj-F16.gguf) 放在同一目录 `TransformerModels/embeddinggemma-2/`。下载时只在下载进程内关闭代理。以下摘要对应同一修订 `a8414f04e3d306014570a3b94ad65596d6bf003e`。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `embeddinggemma-2-F16.gguf` | `0d4350867eddbb94af485501a3d07e9374c47779d88f8a39cd1abd6a8e2d0901` |
+| `mmproj-F16.gguf` | `74bf65c860d292a1eebafd7ca85b44532a2528f03017f9204fe1695916d2c66f` |
+
+准备好权重后，在终端 A 启动独立嵌入服务。
 
 ```bash
 run_preset embeddinggemma-2
 ```
 
-在终端 B 重复状态检查，看到 `embeddinggemma-2` 已加载后，请求嵌入接口，预期输出向量维数 `768`。
+在终端 B 重复状态检查，看到 `embeddinggemma-2` 已加载后，请求嵌入接口，预期输出向量维数 `768`。每条输入连同提示模板和特殊 token 最多 2,048 token，过长时先分段。
 
 ```bash
 wget -qO- --header='Content-Type: application/json' \
-  --post-data='{"model":"embeddinggemma-2","input":"如何切换模型预设？","encoding_format":"float"}' \
+  --post-data='{"model":"embeddinggemma-2","input":"task: search result | query: 如何切换模型预设？","encoding_format":"float"}' \
   "$BASE/v1/embeddings" | jq '.data[0].embedding | length'
+```
+
+### 2.3 复核模型更换
+
+F16 表示权重的存储格式。[模型说明](https://huggingface.co/google/embeddinggemma-2) 提醒纯 FP16 推理可能出现非有限数值或精度损失。更换权重或推理环境前保留原有文件和预设，验证模型加载、向量数值及同题检索结果后再清理旧权重。原有手工修改的预设需要核对 `model` 和 `mmproj` 两条路径。
+
+在 Linux ROCm 源码测试环境中，下面的脚本会依次检查项目预设和 `TransformerModels/configure/` 中的单卡、双卡、三卡 32 GB 预设。使用 `--max-devices 2` 只检查项目预设及单卡、双卡预设，单卡机器指定 `--max-devices 1`。候选模式只改临时预设。四套预设均在 32 GB R9700 和 llama.cpp `612546c44` 上通过了文本、图片、WAV 音频测试，向量均为 768 维且 L2 范数与 1 的偏差小于 0.001。项目单卡预设的服务进程在这组样本完成后实测占用约 2,088 MiB 显存。
+
+```bash
+python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root "$MODELS_ROOT" --candidate-f16
 ```
 
 ## 3. 通过 vastarmorai 启动

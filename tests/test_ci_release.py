@@ -55,6 +55,35 @@ def test_ci_uses_pinned_actions_and_both_developer_entries():
             assert f"vastarmorai-dev.{suffix} --{action}" in workflow
 
 
+def test_native_materials_exchange_is_required_before_release():
+    workflow = (ROOT / ".github/workflows/vastarmorai.yml").read_text(encoding="utf-8")
+    build, jobs = workflow.split("\n  materials-exchange:\n")
+    exchange, prepare = jobs.split("\n  prepare:\n")
+    assert "tests/materials_exchange.py create" in build
+    assert "needs: [resolve, build]" in exchange
+    assert "runner: windows-2025\n            producer: linux" in exchange
+    assert "runner: ubuntu-26.04\n            producer: windows" in exchange
+    assert "tests/materials_exchange.py verify" in exchange
+    assert "needs: [resolve, build, materials-exchange]" in prepare
+
+
+def test_materials_exchange_validates_commit_origin_checksum_and_mcp(tmp_path):
+    from tests import materials_exchange as exchange
+
+    folder = tmp_path / "exchange"
+    exchange.create(folder, COMMIT)
+    assert {file.name for file in folder.iterdir()} == {"exchange.json", "materials.sqlite3"}
+    exchange.verify(folder, exchange._PLATFORM, COMMIT)
+    with pytest.raises(ValueError, match="mismatch"):
+        exchange.verify(folder, exchange._PLATFORM, "b" * 40)
+    with pytest.raises(ValueError, match="mismatch"):
+        exchange.verify(folder, "other", COMMIT)
+    with (folder / "materials.sqlite3").open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="mismatch"):
+        exchange.verify(folder, exchange._PLATFORM, COMMIT)
+
+
 @LINUX
 def test_ci_uses_generic_amd64_zstd_even_with_shadowing_binary(tmp_path):
     from scripts.installer_tools import LINUX_SHA256

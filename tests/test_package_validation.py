@@ -232,6 +232,12 @@ def test_static_release_checks_reject_local_packages_and_private_data(tmp_path):
     with pytest.raises(ValueError, match="default"):
         release._verify_bundle(tmp_path, "linux", "1.2.3")
     for name in ("buildconfig.local.json", "build-config.local.json", "sessions.sqlite3-wal",
+                 "materials.registration.json", "materials.sqlite3", "materials.sqlite3-journal",
+                 "materials.activation.json", "materials.migration.json", "materials-embedding.json",
+                 "materials-vectors.registration.json", "materials-vectors.sqlite3", "materials-vectors.sqlite3-wal",
+                 "materials-vectors.sqlite3.corrupt-123", ".materials.v2-123.sqlite3", "materials.v1-123.sqlite3",
+                 "materials-2026-12-18-03-00-00-v3.sqlite3", "exported.SQLITE3",
+                 "MATERIALS.SQLITE3-WAL", "materials.sqlite3-shm",
                  "vastarmorai.conf", "vastarmorai.conf.bak",
                  ".home.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",
                  "config", "data", "state", "cache"):

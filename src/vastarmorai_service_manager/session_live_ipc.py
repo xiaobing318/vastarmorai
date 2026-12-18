@@ -13,6 +13,7 @@ from .gateway_health import read_health
 
 
 LIVE_READ_PATH = "/vastarmorai/internal/session-live/read"
+ACTIVITY_PATH = "/vastarmorai/internal/business-activity"
 LIVE_KEY_HEADER = "X-Vastarmor-Live-Key"
 MAX_REPLY = 8 * 1024 * 1024
 _PUBLIC_ERRORS = {
@@ -104,6 +105,15 @@ class LivePeer:
         except (AdminError, httpx.HTTPError, OSError, ValueError, RecursionError, psutil.Error, RuntimeError):
             pass
         return "unknown"
+
+    async def business_activity(self) -> dict:
+        # Only the gateway peer has a run credential. Never forward it to MCP.
+        if self._secret:
+            path, headers = ACTIVITY_PATH, {LIVE_KEY_HEADER: self._secret}
+        else:
+            path, headers = "/health/activity", {}
+        return await read_health(self._client, self._url.copy_with(path=path),
+                                 self._verify_connection, headers=headers)
 
     async def close(self) -> None:
         await self._client.aclose()

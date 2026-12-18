@@ -10,6 +10,7 @@ from pathlib import Path
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from . import lifecycle_gate, state
@@ -25,6 +26,10 @@ class Writes:
         self.condition = threading.Condition()
         self.task_commit = threading.Lock()
         self.active = 0
+        # Only the update worker and the database snapshot preparation compete
+        # for this slot. Streaming a finished download does not block updates.
+        self.materials_busy = False
+        self.business = BusinessActivity()
         self.tasks: dict[str, float] = {}
         self.expire: Callable[[], None] | None = None
         self.draining = False
@@ -43,7 +48,22 @@ class Writes:
                     self.tasks[identifier] = time.monotonic()
                 elif identifier:
                     self.tasks.pop(identifier, None)
+                if identifier:
+                    self.business.touch()
                 self.condition.notify_all()
+
+    def business_snapshot(self) -> dict[str, int]:
+        """An abandoned browser task stops blocking once its last lease expires."""
+        with self.condition:
+            sample = self.business.snapshot()
+            now = sample["sampledNs"]
+            for seen in self.tasks.values():
+                expiry = int((seen + HEARTBEAT_TIMEOUT) * 1_000_000_000)
+                if expiry > now:
+                    sample["active"] += 1
+                else:
+                    sample["lastActivityNs"] = max(sample["lastActivityNs"], expiry)
+            return sample
 
     def stale_tasks(self) -> tuple[str, ...]:
         with self.condition:
