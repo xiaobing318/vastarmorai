@@ -3,18 +3,22 @@
   import { ApiError, readableError, type api, type Localize } from './api';
   import { root, timestamp, type Overview, type Schedule } from './materials';
 
-  let { t, request, nextAt, hybridStatus, indexProgress, onreload }: {
-    t: Localize; request: typeof api; nextAt: string | null;
-    hybridStatus: Overview['hybridStatus']; indexProgress: Overview['indexProgress'];
+  let { t, request, overview, busy, onreload }: {
+    t: Localize; request: typeof api; overview: Overview | null; busy: boolean;
     onreload: () => Promise<unknown>;
   } = $props();
   const controller = new AbortController(), { signal } = controller;
   let data = $state.raw<Schedule | null>(null), draft = $state<Schedule['settings'] | null>(null);
   let failure = $state<unknown>(null), pending = $state(false), saved = $state(false);
+  const hybridStatus = $derived(overview?.hybridStatus);
+  const indexProgress = $derived(overview?.indexProgress);
+  const progressReason = $derived(hybridStatus !== 'ready' ? indexProgress?.reason : '');
   const stale = $derived(failure instanceof ApiError && failure.code === 'stale_revision');
+  const rateChanged = $derived(draft?.requestsPerSecond !== data?.settings.requestsPerSecond);
+  const rateLocked = $derived(busy && rateChanged);
   const changed = $derived(data && draft && (draft.enabled !== data.settings.enabled
     || draft.dailyAt !== data.settings.dailyAt || draft.hybrid !== data.settings.hybrid
-    || draft.maxVersions !== data.settings.maxVersions || draft.idleSeconds !== data.settings.idleSeconds));
+    || draft.maxVersions !== data.settings.maxVersions || draft.idleSeconds !== data.settings.idleSeconds || rateChanged));
   const hybridLabels = $derived({
     disabled: t('已关闭', 'Off'), starting: t('正在启动', 'Starting'),
     waiting: t('等待空闲', 'Waiting for idle'), paused: t('已暂停', 'Paused'),
@@ -24,7 +28,7 @@
   const restart = $derived(data && hybridStatus && data.settings.hybrid !== (hybridStatus !== 'disabled'));
 
   async function load(save = false) {
-    if (pending || (save && (!data || !draft || !changed || stale))) return;
+    if (pending || (save && (!data || !draft || !changed || stale || rateLocked))) return;
     pending = true;
     saved = false;
     failure = null;
@@ -53,8 +57,11 @@
         <strong>{data.settings.enabled ? t('每天 ', 'Daily at ') + data.settings.dailyAt : t('已关闭', 'Off')}</strong>
       {/if}
     </span>
-    {#if data?.settings.enabled && nextAt}
-      <span class="quiet">{t('下次运行', 'Next run')} {timestamp(nextAt)}</span>
+    {#if data?.settings.enabled && overview?.nextAt}
+      <span class="quiet">{t('下次运行', 'Next run')} {timestamp(overview.nextAt)}</span>
+    {/if}
+    {#if data}
+      <span class="quiet">{data.settings.requestsPerSecond}{t(' 次请求/秒', data.settings.requestsPerSecond === 1 ? ' request/s' : ' requests/s')}</span>
     {/if}
     {#if hybridStatus}
       <span>{t('混合检索', 'Hybrid search')} <strong>{hybridLabels[hybridStatus]}</strong>
@@ -63,10 +70,18 @@
         {/if}
       </span>
     {/if}
-    {#if indexProgress?.reason && hybridStatus !== 'disabled' && hybridStatus !== 'ready'}
-      <span class="quiet">{indexProgress.reason}</span>
-    {/if}
     <span class="edit">{t('更新与检索设置', 'Update & search settings')} <i class="chevron"></i></span>
+    {#if overview && hybridStatus && hybridStatus !== 'disabled'}
+      <span class="embedding quiet">
+        <span>{t('嵌入模型', 'Embedding model')} <strong>{overview.embeddingModel || '—'}</strong></span>
+        <span>{t('设备', 'Device')} <strong>{overview.embeddingDevice || '—'}</strong></span>
+        <span>{t('向量维度', 'Dimensions')} <strong>{overview.embeddingDimensions || t('未知', 'Unknown')}</strong></span>
+        {#if overview.embeddingReason && !progressReason?.includes(overview.embeddingReason)}
+          <span>{overview.embeddingReason}</span>
+        {/if}
+        {#if progressReason}<span>{progressReason}</span>{/if}
+      </span>
+    {/if}
   </summary>
   <form onsubmit={(event) => { event.preventDefault(); void load(true); }} oninput={() => saved = false}>
     <p class="quiet">{t('按北京时间每日执行。错过时，下次启动补一次。关闭后仍可手动检查或更新。',
@@ -86,8 +101,17 @@
         <label class="field">{t('空闲秒数', 'Idle seconds')}
           <input type="number" min="5" max="3600" step="1" required disabled={stale || pending} bind:value={draft.idleSeconds} />
         </label>
+        <label class="field">{t('官网请求速率', 'Website request rate')}
+          <select disabled={stale || pending || busy} bind:value={draft.requestsPerSecond}>
+            <option value={1}>{t('每秒 1 次', '1 request/s')}</option>
+            <option value={2}>{t('每秒 2 次（默认）', '2 requests/s (default)')}</option>
+          </select>
+        </label>
       {/if}
     </div>
+    {#if overview?.running}
+      <p class="quiet hint">{t('资料任务结束后可调整请求速率。', 'You can change the request rate once the task finishes.')}</p>
+    {/if}
     <p class="quiet hint">{t('保留 1 至 10 个版本。连续空闲 5 至 3600 秒后才开始构建索引。',
       'Keep 1 to 10 versions. Indexing starts after 5 to 3600 seconds of inactivity.')}</p>
     {#if data && draft && draft.maxVersions > 0 && (draft.maxVersions < data.settings.maxVersions || draft.maxVersions === 1)}
@@ -99,13 +123,13 @@
         {/if}
       </p>
     {/if}
-    <p class="quiet hint">{t('混合检索需要 EmbeddingGemma 2 F16。切换后重启整套服务生效，索引不可用时采用常规检索。',
-      'Hybrid search requires EmbeddingGemma 2 F16. Restart the service manager after switching modes. Standard search is used if the index is unavailable.')}</p>
+    <p class="quiet hint">{t('切换混合检索后需重启整套服务。嵌入模型或索引不可用时采用常规检索。',
+      'Restart the service manager after switching search modes. Standard search is used if the embedding model or index is unavailable.')}</p>
     <div class="actions">
       <button type="button" disabled={pending} onclick={() => load()}>
         {changed ? t('放弃修改并重新载入', 'Discard and reload') : t('重新载入', 'Reload')}
       </button>
-      <button class="primary" disabled={!changed || !draft?.dailyAt || stale || pending}>{t('保存设置', 'Save settings')}</button>
+      <button class="primary" disabled={!changed || !draft?.dailyAt || stale || pending || rateLocked}>{t('保存设置', 'Save settings')}</button>
     </div>
     {#if restart}
       <p class="feedback warning" role="status">{t('设置已保存，重启整套服务后切换检索方式。', 'Saved. Restart the service manager to switch search modes.')}</p>
@@ -122,6 +146,8 @@
   summary { padding-block: 15px; gap: 6px 16px; }
   summary::-webkit-details-marker { display: none; }
   strong { margin-left: 6px; }
+  .embedding { display: flex; flex-wrap: wrap; gap: 4px 18px; flex-basis: 100%; overflow-wrap: anywhere; }
+  .embedding strong { color: var(--ink); }
   .edit { color: var(--green); font-weight: 600; margin-left: auto; }
   .chevron { margin: 0 3px 2px 5px; }
   details[open] .chevron { transform: rotate(45deg); }

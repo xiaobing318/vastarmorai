@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event, Lock, get_ident
 
 import anyio
+import httpcore
 import pytest
 
 from vastarmorai_mcp_materials.database import snapshot
 from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_service_manager.materials_sync import adapters, assets, backup, engine
+from vastarmorai_service_manager.materials_sync import adapters, assets, backup, engine, fetcher, originals
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.fetcher import BudgetExceeded, Fetcher, Response, target
 from vastarmorai_service_manager.materials_sync.repository import Repository
@@ -1542,3 +1544,410 @@ def test_structured_banner_only_tracks_its_target_and_originals(site, monkeypatc
     for view in (repo.snapshot(), repo.snapshot(3)):
         assert (path in view.restrictions) == restricted
         assert (path in build_snapshot(view).restricted_paths) == restricted
+
+
+def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_order(site, monkeypatch):
+    repo, pages = site
+    articles = [ORIGIN + f"/news/News{i}.html" for i in range(7)]
+    pictures = [ORIGIN + f"/static/{i}.png" for i in range(7)]
+    for i, (url, image) in enumerate(zip(articles, pictures, strict=True)):
+        pages[url] = _news(f'新闻 {i}<img src="{image}">')
+        pages[image] = BODY + bytes([i])
+    articles.append(BRAND)
+    pictures.append(PICTURE)
+    monkeypatch.setattr(adapters, "SEEDS", tuple(articles))
+    main = get_ident()
+    writes = []
+    lock = Lock()
+
+    def monitor(module, name):
+        # 后三项先通过校验。第一项返回前，第五项不能进入窗口。
+        verify = getattr(module, name)
+        pair = Barrier(2, timeout=3)
+        ready = Event()
+        started = completed = active = 0
+
+        def checked(*args):
+            nonlocal started, completed, active
+            assert get_ident() != main
+            with lock:
+                started += 1
+                active += 1
+                assert active <= 2
+                first_pair = started <= 2
+            if first_pair:
+                pair.wait()
+            result = verify(*args)
+            with lock:
+                active -= 1
+                completed += 1
+                if completed == 3:
+                    ready.set()
+            return result
+
+        monkeypatch.setattr(module, name, checked)
+        return ready
+
+    pages_ready = monitor(adapters, "parse_page")
+    images_ready = monitor(assets, "_mime")
+    get = Fetcher.get
+    save = repo.put_blob
+    requested = []
+
+    async def delayed(self, url, *, asset=False, conditional=None):
+        requested.append(url)
+        if url in (articles[0], pictures[0]):
+            ready = images_ready if asset else pages_ready
+            with anyio.fail_after(5):
+                while not ready.is_set():
+                    await anyio.sleep(.005)
+            assert requested == (articles + pictures[:4] if asset else articles[:4])
+            assert len(writes) == (len(articles) if asset else 0)
+        return await get(self, url, asset=asset, conditional=conditional)
+
+    def record(data):
+        assert get_ident() == main
+        assert isinstance(data, originals.Blob)
+        assert data.digest == sha256(data.data).hexdigest()
+        writes.append(data.data)
+        return save(data)
+
+    monkeypatch.setattr(Fetcher, "get", delayed)
+    monkeypatch.setattr(repo, "put_blob", record)
+    assert update(repo)["complete"]
+    assert writes == [pages[url] for url in articles + pictures]
+
+
+def test_prepared_original_keeps_its_digest_through_storage(site, monkeypatch):
+    repo, _ = site
+    calls = []
+    digest = sha256(BODY).hexdigest()
+
+    def fingerprint(data):
+        calls.append(data)
+        return sha256(data).hexdigest()
+
+    monkeypatch.setattr(originals, "fingerprint", fingerprint)
+    with pytest.raises(TypeError):
+        originals.Blob(bytearray(BODY))
+    blob = originals.Blob(BODY)
+    assert repo.put_blob(blob) == digest and calls == [BODY]
+    assert repo.put_blob(BODY) == digest and calls == [BODY, BODY]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_oversized_headers_still_trigger_shared_backoff(monkeypatch, status):
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        yield httpcore.Response(status, headers={"Retry-After": "15", "X-Pad": "a" * fetcher.HEADER_LIMIT})
+
+    async with Fetcher(lambda: False) as transport:
+        monkeypatch.setattr(transport.pool, "stream", stream)
+        start = fetcher.monotonic()
+        with pytest.raises(ValueError, match="响应头过大"):
+            await transport.get(BRAND)
+        assert transport.requests_per_second == 1
+        assert transport.next_start >= start + 15
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("rate", [1, 2])
+async def test_redirects_retries_and_other_requests_share_round_rate(monkeypatch, status, rate):
+    now = 100.
+    starts = []
+    sleep = anyio.sleep
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+        await sleep(0)
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        starts.append(now)
+        if len(starts) == 1:
+            yield httpcore.Response(302, headers={"Location": "/news/"})
+        elif len(starts) == 2:
+            yield httpcore.Response(status, headers={"Retry-After": "7"})
+            assert transport.requests_per_second == 1
+            assert transport.next_start >= now + 7
+        else:
+            yield httpcore.Response(200, content=b"ok")
+
+    monkeypatch.setattr(fetcher, "monotonic", lambda: now)
+    monkeypatch.setattr(anyio, "sleep", advance)
+    async with Fetcher(lambda: False, requests_per_second=rate) as transport:
+        monkeypatch.setattr(transport.pool, "stream", stream)
+        async with anyio.create_task_group() as group:
+            group.start_soon(transport.get, BRAND)
+            group.start_soon(transport.get, ARTICLE)
+        assert transport.requests_per_second == 1
+        assert transport.requests == 4
+    step = 1 / rate
+    assert starts == pytest.approx([100, 100 + step, 107 + step, 108 + step])
+    async with Fetcher(lambda: False) as fresh:
+        assert fresh.requests_per_second == 2
+
+
+@pytest.mark.parametrize("rate", [True, 0, 3, 1.0, "2"])
+def test_invalid_request_rate_is_rejected_before_network(site, rate):
+    repo, _ = site
+    with pytest.raises(ValueError, match="每秒请求"):
+        engine.run(repo, check=False, cancelled=lambda: False, progress=lambda _: None, requests_per_second=rate)
+    assert repo.head().pending is None
+
+
+def test_cancel_drops_completed_pages_waiting_behind_a_stalled_request(site, monkeypatch):
+    repo, pages = site
+    stop = Event()
+    pages[ARTICLE] = _news("已核验但尚未轮到写入")
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
+    parse = engine._parse
+
+    def verified(*args):
+        page = parse(*args)
+        stop.set()
+        return page
+
+    async def get(self, url, **kwargs):
+        if url == BRAND:
+            with anyio.fail_after(3):
+                await anyio.sleep_forever()
+        return Response(url, 200, {}, pages[url])
+
+    monkeypatch.setattr(Fetcher, "get", get)
+    monkeypatch.setattr(engine, "_parse", verified)
+    with pytest.raises(CancelledError):
+        engine.run(repo, check=False, cancelled=stop.is_set, progress=lambda _: None)
+    assert not repo.head().pending and not repo.snapshot().restrictions
+    assert not repo.has_blob(sha256(pages[ARTICLE]).hexdigest())
+
+
+def test_asset_budget_leaves_all_later_originals_unverified(site, monkeypatch):
+    repo, pages = site
+    second = ORIGIN + "/static/second.png"
+    pages[BRAND] = pages[BRAND].replace(b"</div></html>", f'<img src="{second}"></div></html>'.encode())
+    pages[second] = BODY + b"second"
+    get = Fetcher.get
+    buffered = anyio.Event()
+
+    async def delayed(self, url, **kwargs):
+        if url == PICTURE:
+            with anyio.fail_after(3):
+                await buffered.wait()
+            raise BudgetExceeded("本轮流量已耗尽")
+        if url == second:
+            buffered.set()
+        return await get(self, url, **kwargs)
+
+    monkeypatch.setattr(Fetcher, "get", delayed)
+    report = update(repo)
+    assert not report["complete"] and not repo.missing_by_identity()
+    assert report["missingAssets"] == [{"url": url, "reason": "本轮流量已耗尽"} for url in (PICTURE, second)]
+    assert not repo.assets() and not repo.has_blob(sha256(pages[second]).hexdigest())
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_buffered_withdrawal_survives_interrupted_predecessor(site, monkeypatch, cancelled):
+    repo, pages = site
+    second = ORIGIN + "/static/second.png"
+    pages[BRAND] = pages[BRAND].replace(b"</div></html>", f'<img src="{second}"></div></html>'.encode())
+    pages[second] = BODY + b"second"
+    assert update(repo)["complete"]
+    version = repo.head().active
+    pages[second] = 410
+    stop = Event()
+    get = Fetcher.get
+
+    async def delayed(self, url, **kwargs):
+        if url == PICTURE:
+            with anyio.fail_after(3):
+                while not stop.is_set():
+                    await anyio.sleep(.005)
+            raise BudgetExceeded("本轮流量已耗尽")
+        response = await get(self, url, **kwargs)
+        if url == second:
+            stop.set()
+        return response
+
+    monkeypatch.setattr(Fetcher, "get", delayed)
+    if cancelled:
+        with pytest.raises(CancelledError):
+            engine.run(repo, check=False, cancelled=stop.is_set, progress=lambda _: None)
+        assert repo.head().pending is None
+    else:
+        report = update(repo)
+        assert not report["complete"]
+        reasons = {item["url"]: item["reason"] for item in report["missingAssets"]}
+        assert "410" in reasons[second] and "流量" in reasons[PICTURE]
+    assert second in repo.withdrawn() and PICTURE not in repo.withdrawn()
+    assert KEY in snapshot(repo.path, version).restrictions
+    assert not repo.missing_by_identity()
+
+
+def _interrupt_after_verification(repo, monkeypatch, first, buffered, *, cancel, check=False, publish=None):
+    """Let the head request fail only after its successor is ready for ordered consumption."""
+    ready = anyio.Event()
+    stop = Event()
+    run = engine._Pending.run
+    get = Fetcher.get
+
+    async def signal(self, prepare):
+        await run(self, prepare)
+        if self.url == buffered:
+            ready.set()
+
+    async def delayed(self, url, **kwargs):
+        if url != first:
+            return await get(self, url, **kwargs)
+        with anyio.fail_after(3):
+            await ready.wait()
+            if cancel:
+                stop.set()
+                await anyio.sleep_forever()
+        raise BudgetExceeded("本轮流量已耗尽")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine._Pending, "run", signal)
+        patch.setattr(Fetcher, "get", delayed)
+        if check:
+            for name in ("put_blob", "set_missing", "restrict_versions", "refresh", "stage"):
+                patch.setattr(repo, name, lambda *args, **kwargs: pytest.fail("检查模式写入了资料库"))
+        if cancel:
+            with pytest.raises(CancelledError):
+                engine.run(repo, check=check, cancelled=stop.is_set, progress=lambda _: None)
+        else:
+            report = engine.run(repo, check=check, cancelled=stop.is_set, progress=lambda _: None)
+            if publish is None:
+                assert not report["complete"] and report["candidate"] is None
+            else:
+                assert not report["complete"] and report["errors"] == ["本轮流量已耗尽"]
+                assert report["candidate"] == repo.head().pending == publish
+                repo.activate(publish, repo.head().active, report=report)
+    assert ready.is_set() and repo.head().pending is None
+
+
+@pytest.mark.parametrize("asset", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize(("changed", "check"), [(True, False), (False, False), (True, True)])
+def test_buffered_change_restricts_all_copies_and_dependents_without_publication(
+        site, monkeypatch, asset, cancel, changed, check):
+    repo, pages = site
+    picture = ORIGIN + "/static/article.png"
+    pages[ARTICLE] = _news(f'旧新闻<img src="{picture}">')
+    pages[picture] = BODY + b"article"
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
+    note = f"编号见[文章]({ARTICLE})"
+    monkeypatch.setattr(engine.comparison, "conflicts", lambda _: {"official:brand_vision": [note]})
+    assert update(repo)["candidate"] == 2
+    repo.activate(repo.stage(2, {}), 2)
+    before = repo.snapshot()
+    first, buffered = (PICTURE, picture) if asset else (BRAND, ARTICLE)
+    if changed:
+        pages[buffered] = BODY + b"new" if asset else _news(f'更正后的新闻<img src="{picture}">')
+    elif not asset:
+        pages[ARTICLE] = pages[ARTICLE].replace(b"<html>", b"<html><!--new layout-->")
+    _interrupt_after_verification(repo, monkeypatch, first, buffered, cancel=cancel, check=check)
+    assert repo.head().active == 3 and not repo.missing_by_identity() and not repo.withdrawn()
+    if changed or not asset:
+        assert not repo.has_blob(sha256(pages[buffered]).hexdigest())
+    expected = {KEY, LEAF} if changed and not check else set()
+    for version in (2, 3):
+        view = repo.snapshot(version)
+        assert view.documents == before.documents and set(view.restrictions) == expected
+        assert repo.assets(version)[picture]["sha256"] == sha256(BODY + b"article").hexdigest()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize(("history", "check"), [(False, False), (True, False), (False, True)])
+def test_buffered_reappearance_breaks_streak_without_clearing_restrictions(
+        site, monkeypatch, cancel, history, check):
+    repo, pages = site
+    pages[ARTICLE] = _news("新闻")
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
+    assert update(repo)["candidate"] == 2
+    identity = repo.identities()[LEAF]
+    if history:
+        repo.activate(repo.stage(2, {LEAF: None}), 2)
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
+    pages[ARTICLE] = 404
+    assert update(repo)["complete"] and repo.missing_by_identity() == {identity: 1}
+    pages[ARTICLE] = _news("新闻重新出现")
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
+    _interrupt_after_verification(repo, monkeypatch, BRAND, ARTICLE, cancel=cancel, check=check)
+    assert repo.missing_by_identity() == ({identity: 1} if check else {})
+    assert LEAF in repo.snapshot(2).restrictions
+    assert not repo.has_blob(sha256(pages[ARTICLE]).hexdigest())
+    if not check:
+        if history:
+            repo.rollback(2)
+        monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
+        pages[ARTICLE] = 404
+        assert update(repo)["complete"] and repo.missing_by_identity() == {identity: 1}
+        assert LEAF in repo.snapshot().documents
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_buffered_product_requires_both_original_address_and_identity(site, product_site, monkeypatch, moved):
+    repo, crawl, first, second, x, y = product_site
+    _, pages = site
+    assert crawl((first, x))["complete"]
+    identity = repo.identities()["Products/GraphicsCards/Alloy/one.md"]
+    assert crawl((first, 404))["complete"]
+    url, model = (second, x) if moved else (first, y)
+    pages[url] = f"<html>{model}</html>".encode()
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, url))
+    _interrupt_after_verification(repo, monkeypatch, BRAND, url, cancel=False)
+    assert repo.missing_by_identity() == {identity: 1}
+
+
+@pytest.mark.parametrize("asset", [False, True])
+def test_buffered_recovery_keeps_withdrawals_and_dependent_restrictions(site, monkeypatch, asset):
+    repo, pages = site
+    picture = ORIGIN + "/static/article.png"
+    pages[ARTICLE] = _news(f'新闻<img src="{picture}">')
+    pages[picture] = BODY + b"article"
+    note = f"编号见[文章]({ARTICLE})"
+    monkeypatch.setattr(engine.comparison, "conflicts", lambda _: {"official:brand_vision": [note]})
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
+    assert update(repo)["candidate"] == 2
+    withdrawn = {picture + "#old": True} if asset else {}
+    repo.restrict_versions({2: {LEAF: "核验中", KEY: "依赖待核验"}}, withdrawn=withdrawn)
+    if asset:
+        first, buffered = PICTURE, picture
+    else:
+        first, buffered = ORIGIN + "/news/", ARTICLE
+        monkeypatch.setattr(adapters, "SEEDS", (BRAND, first, ARTICLE))
+    _interrupt_after_verification(repo, monkeypatch, first, buffered, cancel=False)
+    assert repo.withdrawn() == set(withdrawn)
+    assert set(repo.snapshot().restrictions) == {KEY, LEAF}
+
+
+def test_asset_budget_publishes_independent_change_with_buffered_restrictions(site, monkeypatch):
+    repo, pages = site
+    article = ORIGIN + "/news/News2.html"
+    independent = "SocialMedia/ProductNews/News2.md"
+    picture = ORIGIN + "/static/article.png"
+    pages[article] = _news("独立新闻初稿")
+    pages[ARTICLE] = _news(f'图片新闻<img src="{picture}">')
+    pages[picture] = BODY + b"article"
+    note = f"编号见[文章]({ARTICLE})"
+    monkeypatch.setattr(engine.comparison, "conflicts", lambda _: {"official:brand_vision": [note]})
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE, article))
+    assert update(repo)["candidate"] == 2
+    before = repo.snapshot()
+    assert not before.restrictions and repo.sources()[KEY]["dependencies"] == [ARTICLE]
+    pages[article] = _news("独立新闻修订稿")
+    pages[picture] = BODY + b"replaced"
+    _interrupt_after_verification(repo, monkeypatch, PICTURE, picture, cancel=False, publish=3)
+    assert repo.head().active == 3 and not repo.missing_by_identity() and not repo.withdrawn()
+    assert "独立新闻初稿" in repo.snapshot(2).documents[independent]
+    assert "独立新闻修订稿" in repo.snapshot(3).documents[independent]
+    assert set(repo.snapshot(3).restrictions) == {KEY, LEAF}
+    for version in (2, 3):
+        view = repo.snapshot(version)
+        for path in (KEY, LEAF):
+            assert path in view.restrictions and view.documents[path] == before.documents[path]
+        assert repo.links(version)[LEAF] == [picture]
+        assert repo.assets(version)[picture]["sha256"] == sha256(BODY + b"article").hexdigest()
+    assert not repo.has_blob(sha256(pages[picture]).hexdigest())

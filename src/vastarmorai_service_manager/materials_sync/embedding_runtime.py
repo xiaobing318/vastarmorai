@@ -1,65 +1,119 @@
-"""One restartable embedding worker per managed profile, subordinate to chat."""
+"""One private, restartable embedding router per managed profile, subordinate to chat."""
 
 from __future__ import annotations
 
+import asyncio
 import http.client
 import logging
+import os
+import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+import httpx
+import psutil
 from vastarmorai_mcp_materials.config import EmbeddingSettings
+from vastarmorai_mcp_materials.embedding_client import probe_embeddings, router_request
+from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import lifecycle_gate, processes, state
+from ..analytics_sampler import loaded_workers
 
 if TYPE_CHECKING:
+    from ..config import LauncherConfig
     from ..request_gate import Writes
     from ..supervisor import Supervisor
     from .activity import IdleGate
+    from .embedding_model import Preset
     from .scheduler import Scheduler
 
 
-def _healthy(child: processes.ManagedProcess, port: int) -> bool:
-    """Check the exact local listener without modifying the supervisor's process records."""
-    record = {key: child.record[key] for key in ("name", "pid", "createTime", "executablePath")}
+@contextmanager
+def private_router(config: LauncherConfig, preset: Preset, port: int, directory: Path,
+                   device: str | None) -> Iterator[tuple[list[str], Path, Path]]:
+    """Keep the key file and managed preset scoped to one router generation."""
+    from .embedding_model import server_args
 
-    def owned() -> bool:
-        owner = processes.listener_ownership("127.0.0.1", port, record, expected_pid=record["pid"])
-        if owner == "foreign":
-            raise RuntimeError("嵌入服务端口被占用")
-        return owner == "owned"
+    generation = secrets.token_hex(8)
+    cache = checked_path(directory / f"embedding-cache-{generation}")
+    ini = checked_path(directory / "materials-embedding.ini")
+    key = checked_path(directory / f"materials-embedding-{generation}.key")
+    with ExitStack() as stack:
+        cache.mkdir(mode=0o700)
 
-    if not owned():
-        return False
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
-    try:
-        connection.request("GET", "/health")
+        @stack.callback
+        def remove_cache() -> None:
+            with suppress(OSError):
+                cache.rmdir()  # Preserve any unexpected files.
+
+        with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as stream:
+            stack.callback(key.unlink, missing_ok=True)
+            stream.write(secrets.token_hex(32))
+        stack.callback(ini.unlink, missing_ok=True)
+        argv = server_args(config, preset, port, ini, device)
+        yield [*argv, "--api-key-file", str(key)], key, cache
+
+
+def _status(port: int, path: str, *, browser: bool = False) -> int:
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)) as connection:
+        headers = {"Origin": f"http://127.0.0.1:{port}"} if browser else {}
+        connection.request("GET", path, headers=headers)
         with connection.getresponse() as response:
-            return response.status == 200 and owned()
-    except (OSError, http.client.HTTPException):
-        return False
-    finally:
-        connection.close()
+            return response.status
 
 
-def _wait_ready(child: processes.ManagedProcess, port: int, stop: threading.Event) -> None:
-    deadline = time.monotonic() + 25
+def _resident(child: processes.ManagedProcess, settings: EmbeddingSettings) -> tuple[int, int, float] | None:
+    listing = router_request(settings, "GET", "/models")
+    workers = loaded_workers(child.record, settings.port, listing, private=True)
+    if workers.keys() - {settings.model}:
+        raise RuntimeError("嵌入服务加载了其他模型")
+    for item in listing["data"]:
+        if item["id"] == settings.model:
+            if item["status"].get("failed"):
+                raise RuntimeError("嵌入模型加载失败")
+            return workers.get(settings.model)
+    raise RuntimeError("嵌入服务未识别指定预设")
+
+
+def _wait_ready(child: processes.ManagedProcess, settings: EmbeddingSettings,
+                stop: threading.Event, timeout: float) -> tuple[int, int, float]:
+    deadline = time.monotonic() + timeout
+    record = {key: child.record[key] for key in ("name", "pid", "createTime", "executablePath")}
     while not stop.is_set() and time.monotonic() < deadline:
         if child.process.poll() is not None:
             raise RuntimeError("嵌入服务提前退出")
-        if _healthy(child, port):
-            return
+        owner = processes.listener_ownership("127.0.0.1", settings.port, record, expected_pid=settings.pid)
+        if owner == "foreign":
+            raise RuntimeError("嵌入服务端口被占用")
+        try:
+            if owner == "owned" and _status(settings.port, "/health") == 200:
+                worker = _resident(child, settings)
+                if worker:
+                    # llama.cpp strips the router key from native children. Their
+                    # browser guard and loopback-only bind must both be active.
+                    if (_status(settings.port, "/models") != 401
+                            or _status(worker[0], "/health", browser=True) != 403):
+                        raise RuntimeError("嵌入服务访问限制未生效")
+                    return worker
+        except (OSError, http.client.HTTPException):
+            pass
         stop.wait(0.25)
     raise TimeoutError("嵌入服务启动超时")
 
 
 class _HealthMonitor:
-    """Watch an already indexed generation without issuing GPU work."""
+    """Watch the exact model generation, including while indexing is paused."""
 
-    def __init__(self, child: processes.ManagedProcess, port: int, gate: IdleGate):
+    def __init__(self, child: processes.ManagedProcess, settings: EmbeddingSettings,
+                 worker: tuple[int, int, float], gate: IdleGate):
         self.child = child
-        self.port = port
+        self.settings = settings
+        self.worker = worker
         self.gate = gate
         self._next = time.monotonic() + 5
         self._failures = 0
@@ -69,14 +123,15 @@ class _HealthMonitor:
         if now < self._next:
             return
         self._next = now + 5
-        # A saturated foreground service can legitimately reject or delay a
-        # probe. Only count a failure after excluding recent user activity.
-        if _healthy(self.child, self.port) or not self.gate.ready(1):
+        try:
+            if _resident(self.child, self.settings) != self.worker:
+                raise RuntimeError("嵌入模型进程已更改")
             self._failures = 0
-            return
-        self._failures += 1
-        if self._failures >= 3:
-            raise RuntimeError("嵌入服务连续三次健康检查失败")
+        except (OSError, http.client.HTTPException) as exc:
+            # Saturated foreground traffic may delay a probe.
+            self._failures = self._failures + 1 if self.gate.ready(1) else 0
+            if self._failures >= 3:
+                raise RuntimeError("嵌入服务连续三次健康检查失败") from exc
 
 
 class EmbeddingRuntime:
@@ -86,7 +141,13 @@ class EmbeddingRuntime:
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._report("waiting" if enabled else "disabled", 0, 0, "等待连续空闲" if enabled else "")
+        self._placement("", "", 0, "")
+        self._report("waiting" if enabled else "disabled", 0, 0, "等待资料服务启动" if enabled else "")
+
+    def _placement(self, model: str, device: str, dimensions: int, reason: str) -> None:
+        with self._lock:
+            self._details = {"embeddingModel": model, "embeddingDevice": device,
+                             "embeddingDimensions": dimensions, "embeddingReason": reason}
 
     def _report(self, status: str, done: int, total: int, reason: str) -> None:
         with self._lock:
@@ -95,10 +156,9 @@ class EmbeddingRuntime:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"hybridStatus": self.status, "indexProgress": dict(self.progress)}
+            return {"hybridStatus": self.status, "indexProgress": dict(self.progress), **self._details}
 
     def launch(self, manager: Supervisor) -> None:
-        # Initial MCP startup must not touch the model files or compete with llama.
         self._manager = manager
 
     def arguments(self) -> list[str]:
@@ -115,22 +175,25 @@ class EmbeddingRuntime:
     def _allowed(self) -> bool:
         writes = self._writes
         return (not self._stop.is_set() and self._scheduler.available
-                and not (writes.materials_busy or writes.draining or writes.closed)
+                and not (writes.draining or writes.closed)
                 and not lifecycle_gate.maintenance_pending())
 
     def _idle(self, gate: IdleGate) -> bool:
-        return (self._allowed() and gate.ready(self._scheduler.settings().get("idleSeconds", 30))
-                and self._allowed())
+        return (self._allowed() and not self._writes.materials_busy
+                and gate.ready(self._scheduler.settings().get("idleSeconds", 30))
+                and self._allowed() and not self._writes.materials_busy)
 
     def command(self, payload: dict) -> processes.ManagedProcess | None:
         """Serialize all child ownership changes on the supervisor command queue."""
         manager = self._manager
         if not payload:
             manager.release_child("embedding")
+            manager.persist(force=True)
             return None
-        if not self._allowed() or time.monotonic() - payload["checked"] > 0.5:
+        if not self._allowed():
             return None
-        child = manager.spawn("embedding", payload["argv"], manager.config.executable.parent)
+        child = manager.spawn("embedding", payload["argv"], manager.config.executable.parent,
+                              embedding_cache=payload["cache"])
         child.record["port"] = payload["port"]
         manager.persist(force=True)
         return child
@@ -144,7 +207,7 @@ class EmbeddingRuntime:
             while not self._stop.is_set():
                 started = time.monotonic()
                 try:
-                    if not self._idle(gate):
+                    if not self._allowed():
                         self._stop.wait(0.5)
                         continue
                     self._generation(gate)
@@ -154,66 +217,127 @@ class EmbeddingRuntime:
                     if time.monotonic() - started >= 120:
                         delay = 2
                     if isinstance(exc, FileNotFoundError):
-                        reason = "缺少嵌入模型或投影文件"
+                        reason = "缺少嵌入预设、目录或模型文件"
                     elif isinstance(exc, ValueError):
-                        reason = "嵌入模型校验失败或数据无效"
+                        reason = "嵌入预设、模型或探测结果无效"
                     elif isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
                         reason = "嵌入服务超时"
                     else:
                         reason = "嵌入服务不可用"
                     self.log.warning("使用常规检索，%s，%s 秒后重试：%s", reason, delay, exc)
+                    self._placement(self._details["embeddingModel"], "", 0, reason)
                     self._report("unavailable", self.progress["done"], self.progress["total"],
-                                 f"{reason}，空闲时自动重试")
+                                 f"{reason}，稍后自动重试")
                     self._stop.wait(delay)
                     delay = min(120, delay * 2)
         finally:
             gate.close()
 
-    def _generation(self, gate: IdleGate) -> None:
-        from ..supervisor import reserve_listener
-        from .embeddings import model_args, run_index
+    def _device(self, preset: Preset) -> tuple[str | None, str]:
+        from .embedding_model import choose_device
 
+        config = self._manager.config
+        if config.raw["embeddingServer"]["device"] == "cpu":
+            return None, "已指定 CPU"
+        self._report("starting", 0, 0, "等待主模型加载")
+        deadline = time.monotonic() + config.raw["startup"]["llamaReadyTimeoutSeconds"]
+        try:
+            while self._allowed() and time.monotonic() < deadline:
+                workers = asyncio.run(self._manager.sampler.loaded_models())
+                if workers is None:
+                    self._stop.wait(0.5)
+                    continue
+                if not workers:
+                    break
+                self._report("starting", 0, 0, "正在评估剩余显存")
+                device = choose_device(config, preset, self._stop.is_set)
+                if not device:
+                    return None, "无法确认有足够的可用显存，改用 CPU"
+                if self._allowed() and asyncio.run(self._manager.sampler.loaded_models()) == workers:
+                    return device, ""
+                break
+        except (OSError, ValueError, RuntimeError, psutil.Error, httpx.HTTPError) as exc:
+            self.log.warning("无法确认主模型或显存状态，改用 CPU (%s)", type(exc).__name__)
+        return None, "无法确认主模型已稳定加载，改用 CPU"
+
+    def _generation(self, gate: IdleGate) -> None:
+        from .embedding_model import fingerprint, read_preset
+
+        config = self._manager.config
+        self._report("starting", 0, 0, "正在校验嵌入预设和模型文件")
+        preset = read_preset(config)
+        self._placement(preset.name, "", 0, "")
+        digest = fingerprint(config, preset, self._stop.is_set)
+        device, reason = self._device(preset)
+        if device:
+            try:
+                self._serve(gate, preset, digest, device, reason)
+                return
+            except Exception as exc:
+                if self._stop.is_set():
+                    return
+                self.log.warning("嵌入服务在 %s 上运行失败，已回收，改用 CPU：%s", device, exc)
+                reason = "GPU 加载、探测或运行失败，改用 CPU"
+                # A previously resident worker can fail long after its files were read.
+                preset = read_preset(config)
+                digest = fingerprint(config, preset, self._stop.is_set)
+        self._serve(gate, preset, digest, None, reason)
+
+    def _serve(self, gate: IdleGate, preset: Preset, digest: str, device: str | None, reason: str) -> None:
+        from ..supervisor import reserve_listener
+        from .embeddings import run_index
+
+        if not self._allowed():
+            return
         manager = self._manager
-        self._report("starting", 0, 0, "正在校验并加载嵌入模型")
+        config = manager.config
+        options = config.raw["embeddingServer"]
+        self._placement(preset.name, device or "CPU", 0, reason)
+        self._report("starting", 0, 0, "正在加载嵌入模型")
+        descriptor = manager.directory / "materials-embedding.json"
         with reserve_listener("127.0.0.1", 0, "嵌入服务") as sock:
             port = sock.getsockname()[1]
-            argv, digest = model_args(manager.config, port, self._stop.is_set)
-            if not self._idle(gate):
-                self._report("waiting", 0, 0, "等待连续空闲")
-                return
-        descriptor = manager.directory / "materials-embedding.json"
-        child = None
-        try:
-            child = manager.admin_command("_embedding", "", {
-                "argv": argv, "port": port, "checked": time.monotonic(),
-            })
-            if child is None:
-                self._report("waiting", 0, 0, "等待连续空闲")
-                return
-            self.log.debug("materials-index loading monotonic_ns=%d pid=%d", time.monotonic_ns(), child.record["pid"])
-            _wait_ready(child, port, self._stop)
-            self.log.debug("materials-index loaded monotonic_ns=%d pid=%d", time.monotonic_ns(), child.record["pid"])
-            settings = EmbeddingSettings(port, digest, child.record["pid"], child.record["createTime"])
-            state.write_json(descriptor, asdict(settings))
-
-            def cancelled() -> bool:
-                return self._stop.is_set() or child.process.poll() is not None
-
-            run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
-                      self._report, lambda: self._idle(gate), log=self.log, monitor=_HealthMonitor(child, port, gate))
-            if not self._stop.is_set():
-                raise RuntimeError("嵌入服务已退出")
-        finally:
-            # A client timeout does not prove that GPU work stopped. Revoke first,
-            # then require verified process-tree retirement before another spawn.
-            if child is not None:
-                self._report("unavailable", self.progress["done"], self.progress["total"],
-                             "正在回收嵌入进程")
+        with private_router(config, preset, port, manager.directory, device) as (argv, key, cache):
+            child = None
             try:
-                if descriptor.exists():
-                    state.write_json(descriptor, {})
+                child = manager.admin_command("_embedding", "", {"argv": argv, "port": port, "cache": cache})
+                if child is None:
+                    return
+                settings = EmbeddingSettings(
+                    port, digest, child.record["pid"], child.record["createTime"], preset.name, str(key),
+                    query_template=options["queryTemplate"], document_template=options["documentTemplate"],
+                    min_similarity=options["minSimilarity"],
+                    input_bytes=min(options["inputBytes"], preset.input_bytes_limit),
+                )
+                self.log.debug("materials-index loading monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
+                worker = _wait_ready(child, settings, self._stop, config.raw["startup"]["llamaReadyTimeoutSeconds"])
+                settings = probe_embeddings(settings)
+                if _resident(child, settings) != worker:
+                    raise RuntimeError("探测期间嵌入模型进程已更改")
+                if self._stop.is_set():
+                    return
+                self.log.debug("materials-index loaded monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
+                self._placement(preset.name, device or "CPU", settings.dimensions, reason)
+                state.write_json(descriptor, asdict(settings))
+
+                def cancelled() -> bool:
+                    return self._stop.is_set() or child.process.poll() is not None
+
+                run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
+                          self._report, lambda: self._idle(gate), log=self.log,
+                          monitor=_HealthMonitor(child, settings, worker, gate))
+                if not self._stop.is_set():
+                    raise RuntimeError("嵌入服务已退出")
             finally:
-                self._retire(child)
+                # Revoke before retiring even after a timeout or a partial spawn.
+                try:
+                    if descriptor.exists():
+                        state.write_json(descriptor, {})
+                finally:
+                    if child is not None:
+                        self._report("unavailable", self.progress["done"], self.progress["total"],
+                                     "正在回收嵌入进程")
+                    self._retire(child)
 
     def _retire(self, child: processes.ManagedProcess | None) -> None:
         # Maintenance may temporarily reject commands. Keep this generation
@@ -239,4 +363,5 @@ class EmbeddingRuntime:
             self._worker.join(timeout=15)
             if self._worker.is_alive():
                 raise RuntimeError("资料索引线程未停止")
+            self._placement("", "", 0, "嵌入服务已停止")
             self._report("unavailable", 0, 0, "嵌入服务已停止")

@@ -12,12 +12,17 @@ from vastarmorai_mcp_websearch.references import load_reference_template
 
 from . import config, logging_utils, ui_assets
 from .admin_settings import AdminSettings
+from .materials_sync import embedding_model
 
 PATH_LABELS = {
     "installDirectory": "llama.cpp 安装目录",
     "modelsRoot": "模型根目录",
-    "modelsDirectory": "模型扫描目录",
-    "modelsPreset": "模型预设文件",
+    "modelsDirectory": "主模型扫描目录",
+    "modelsPreset": "主模型预设文件",
+}
+EMBEDDING_LABELS = {
+    "modelsDirectory": "嵌入模型扫描目录",
+    "modelsPreset": "嵌入模型预设文件",
 }
 
 
@@ -34,6 +39,8 @@ class Report:
     revision: str
     checks: list[Check] = field(default_factory=list)
     log_dir: Path | None = None
+    embedding: dict[str, str] = field(default_factory=dict)
+    hybrid: bool = True
 
     @property
     def ready(self) -> bool:
@@ -72,16 +79,70 @@ def _ports(launcher: config.LauncherConfig) -> list[Check]:
     return result
 
 
+def _embedding_checks(launcher: config.LauncherConfig) -> list[Check]:
+    if not launcher.raw["materialsSync"]["hybrid"]:
+        return [Check("资料混合检索", "已关闭，保留关键词和结构化检索。", "info")]
+
+    directory, ini = launcher.embedding_models_dir, launcher.embedding_preset
+    fallback = "仍可启动主模型，资料库保留关键词和结构化检索。"
+    missing = []
+    if not directory.is_dir():
+        missing.append(f"扫描目录 {directory}")
+    if not ini.is_file():
+        missing.append(f"预设文件 {ini}")
+    if missing:
+        return [Check("嵌入模型", "找不到" + "、".join(missing) + "。" + fallback, "warning")]
+
+    try:
+        preset = embedding_model.read_preset(launcher)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return [Check("嵌入模型", f"{exc}。{fallback}", "warning"), Check("嵌入预设", str(ini), "info")]
+
+    checks = [Check("嵌入扫描目录", str(directory)), Check("嵌入预设", str(ini))]
+    files = f"{preset.name}  ·  {preset.model}"
+    if preset.mmproj:
+        files += f"\n投影  ·  {preset.mmproj}"
+    options = preset.options
+    settings = launcher.raw["embeddingServer"]
+    max_bytes = min(settings["inputBytes"], preset.input_bytes_limit)
+    checks.append(Check("嵌入模型", files))
+    checks.append(Check(
+        "嵌入参数",
+        f"池化 {options.get('pooling', '模型默认')}  ·  上下文 {options['ctx-size']}  ·  并行 {options['parallel']}"
+        f"  ·  批次 {options['batch-size']}  ·  微批次 {options['ubatch-size']}  ·  输入不超过 {max_bytes} 字节",
+    ))
+    # Only check the helper's availability. The supervisor measures free memory after chat loads.
+    if settings["device"] == "cpu":
+        checks.append(Check("嵌入设备", "仅使用 CPU，跳过显存评估。", "info"))
+    else:
+        fit = launcher.executable.with_name("llama-fit-params" + launcher.executable.suffix)
+        if not fit.is_file() or (os.name != "nt" and not os.access(fit, os.X_OK)):
+            checks.append(Check("嵌入设备", f"无法运行 {fit}，自动模式将使用 CPU。", "warning"))
+        else:
+            checks.append(Check("嵌入设备", "主模型就绪后自动选择单张显卡，显存不足或无法评估时使用 CPU。", "info"))
+    return checks
+
+
 def inspect_config(path: Path) -> Report:
     """Keep all broken paths editable even when strict launcher validation fails."""
     document, revision = AdminSettings(path).launch_snapshot()
-    llama = document.get("llamaServer")
-    values = {key: llama[key] for key in PATH_LABELS if isinstance(llama, dict) and isinstance(llama.get(key), str)}
-    report = Report(values, revision)
+
+    def fields(name: str, keys: tuple[str, ...]) -> dict[str, str]:
+        section = document.get(name)
+        if not isinstance(section, dict):
+            return {}
+        return {key: section[key] for key in keys if isinstance(section.get(key), str)}
+
+    schedule = document.get("materialsSync")
+    report = Report(
+        fields("llamaServer", tuple(PATH_LABELS)), revision,
+        embedding=fields("embeddingServer", (*EMBEDDING_LABELS, "device")),
+        hybrid=not isinstance(schedule, dict) or schedule.get("hybrid") is not False,
+    )
     checks = report.checks
     try:
         launcher = config.load_config(path, validate_files=False, validate_mcp_files=False)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         checks.append(Check("运行配置", str(exc), "error"))
         return report
 
@@ -102,9 +163,10 @@ def inspect_config(path: Path) -> Report:
         try:
             launcher.render_preset()
             checks.append(Check("模型文件", "预设引用的文件均可访问"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             checks.append(Check("模型文件", str(exc), "error"))
 
+    checks.extend(_embedding_checks(launcher))
     for service in launcher.raw["mcpServers"]:
         name = service["id"]
         if not service["enabled"]:

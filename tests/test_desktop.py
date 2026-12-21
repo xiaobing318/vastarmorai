@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QUrl, Signal
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton, QScrollArea, QWidget
 
 from vastarmorai_service_manager import desktop as entry, desktop_startup, diagnostics, installation, processes, state
 from vastarmorai_service_manager import desktop_window as desktop
@@ -34,21 +34,32 @@ def config(tmp_path, monkeypatch):
     return path
 
 
-def test_preflight_reports_missing_files_and_non_blocking_mcp(config, monkeypatch):
+@pytest.fixture
+def chat_root(config, monkeypatch):
     monkeypatch.setattr(diagnostics.psutil, "net_connections", lambda kind: [])
     root = config.parent
     (root / "models.ini").write_text("[test]\nmodel=scan/demo.gguf\n", encoding="utf-8")
-    missing = diagnostics.inspect_config(config)
-    errors = {item.name: item.detail for item in missing.checks if item.level == "error"}
-    assert not missing.ready and "demo.gguf" in errors["模型文件"]
-    assert {"llama-server", "扫描目录", "模型根目录"} <= errors.keys()
+    return root
+
+
+def install_chat_files(root):
     (root / "模型/scan").mkdir(parents=True)
     (root / "模型/scan/demo.gguf").touch()
     executable = root / "推理 服务/bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
     executable.parent.mkdir(parents=True)
     executable.touch(mode=0o700)
+    return executable
+
+
+def test_preflight_reports_missing_files_and_non_blocking_mcp(config, chat_root, monkeypatch):
+    missing = diagnostics.inspect_config(config)
+    errors = {item.name: item.detail for item in missing.checks if item.level == "error"}
+    assert not missing.ready and "demo.gguf" in errors["模型文件"]
+    assert {"llama-server", "扫描目录", "模型根目录"} <= errors.keys()
+    install_chat_files(chat_root)
     complete = diagnostics.inspect_config(config)
     assert complete.ready
+    assert any(item.name == "嵌入模型" and item.level == "warning" for item in complete.checks)
     assert any(item.name.endswith("materials") and item.level == "warning" for item in complete.checks)
     assert any("31811" in item.detail for item in complete.checks)
     assert complete.log_dir == state.paths().state / "logs"
@@ -56,6 +67,83 @@ def test_preflight_reports_missing_files_and_non_blocking_mcp(config, monkeypatc
     monkeypatch.setattr(diagnostics.psutil, "net_connections", lambda kind: [listener])
     busy = diagnostics.inspect_config(config)
     assert not busy.ready and any("PID 123" in check.detail and check.level == "error" for check in busy.checks)
+
+
+def test_embedding_preflight_uses_shared_root_and_stays_lightweight(config, chat_root, monkeypatch):
+    executable = install_chat_files(chat_root)
+    document = state.read_json(config)
+    document["materialsSync"].pop("hybrid")
+    state.write_json(config, document)
+    directory = config.parent / "模型/embeddinggemma-2"
+    directory.mkdir(parents=True)
+    weights = directory / "embeddinggemma-2-F16.gguf"
+    projection = directory / "mmproj-F16.gguf"
+    weights.touch()
+    projection.touch()
+    preset = config.parent / "configure/embeddinggemma-2.ini"
+    original = Path.open
+
+    def guard(path, *args, **kwargs):
+        assert path.suffix != ".gguf", "preflight must not read model contents"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard)
+    monkeypatch.setattr(diagnostics.embedding_model, "_probe", lambda *_: pytest.fail("unexpected hardware probe"))
+    report = diagnostics.inspect_config(config)
+    assert report.ready and report.hybrid and report.embedding["device"] == "auto"
+    ok = {item.name: item.detail for item in report.checks if item.level == "ok"}
+    assert ok["嵌入扫描目录"] == str(directory)
+    assert ok["嵌入预设"] == str(preset)
+    assert str(weights) in ok["嵌入模型"] and str(projection) in ok["嵌入模型"]
+    assert "池化 mean" in ok["嵌入参数"] and "2000 字节" in ok["嵌入参数"]
+    fit = executable.with_name("llama-fit-params" + executable.suffix)
+    assert any(str(fit) in c.detail and "CPU" in c.detail and c.level == "warning" for c in report.checks)
+    fit.touch(mode=0o700)
+    report = diagnostics.inspect_config(config)
+    assert any(c.name == "嵌入设备" and "自动" in c.detail and c.level == "info" for c in report.checks)
+    for change in (projection.unlink, lambda: preset.write_text("[broken]", encoding="utf-8"), preset.unlink):
+        change()
+        report = diagnostics.inspect_config(config)
+        assert report.ready
+        assert any(c.name == "嵌入模型" and c.level == "warning" and "关键词" in c.detail for c in report.checks)
+
+    document["materialsSync"]["hybrid"] = False
+    state.write_json(config, document)
+    monkeypatch.setattr(diagnostics.embedding_model, "read_preset", lambda _: pytest.fail("hybrid is off"))
+    report = diagnostics.inspect_config(config)
+    assert not report.hybrid and any(item.name == "资料混合检索" and item.level == "info" for item in report.checks)
+
+
+def test_embedding_preflight_checks_text_only_preset_pooling_and_shards(config, chat_root):
+    install_chat_files(chat_root)
+    document = state.read_json(config)
+    document["embeddingServer"].update(modelsDirectory="索引", modelsPreset="独立.ini", device="cpu")
+    state.write_json(config, document)
+    report = diagnostics.inspect_config(config)
+    missing = next(item.detail for item in report.checks if item.name == "嵌入模型")
+    assert report.ready and "索引" in missing and "独立.ini" in missing
+    (config.parent / "模型/索引").mkdir()
+    prefix = config.parent / "模型/scan"
+    first, second = (prefix / f"encoder-{number:05d}-of-00002.gguf" for number in (1, 2))
+    first.touch()
+    preset = config.parent / "独立.ini"
+    source = f"[text-encoder]\nmodel = scan/{first.name}\nbatch-size = 512\nparallel = 2\n"
+    preset.write_text(source, encoding="utf-8")
+    report = diagnostics.inspect_config(config)
+    assert report.ready and any(str(second) in item.detail and item.level == "warning" for item in report.checks)
+    second.touch()
+    for pooling in ("", "last", "none"):
+        preset.write_text(source + (f"pooling = {pooling}\n" if pooling else ""), encoding="utf-8")
+        report = diagnostics.inspect_config(config)
+        assert report.ready
+        checks = {item.name: item for item in report.checks}
+        if pooling == "none":
+            assert checks["嵌入模型"].level == "warning" and "pooling" in checks["嵌入模型"].detail
+            continue
+        assert checks["嵌入设备"].level == "info" and "仅使用 CPU" in checks["嵌入设备"].detail
+        assert "text-encoder" in checks["嵌入模型"].detail and "投影" not in checks["嵌入模型"].detail
+        assert f"池化 {pooling or '模型默认'}" in checks["嵌入参数"].detail
+        assert "并行 2" in checks["嵌入参数"].detail and "批次 512" in checks["嵌入参数"].detail
 
 
 def test_service_command_uses_sibling_cli_and_exact_run_id(config, monkeypatch):
@@ -80,17 +168,11 @@ def test_service_command_uses_sibling_cli_and_exact_run_id(config, monkeypatch):
     assert all(kwargs["stdout"].closed for _, kwargs in calls)
 
 
-def test_source_profile_window_inherits_home_and_rejects_unknown_config(config, monkeypatch):
-    calls = []
-    monkeypatch.setattr(desktop_startup.subprocess, "Popen", lambda args, **kw: calls.append((args, kw["env"])))
-    desktop_startup.open_profile(config)
-    assert calls[0][0] == [sys.executable, "-m", "vastarmorai_service_manager.desktop", "--RuntimeConfig", str(config)]
-    assert calls[0][1]["VASTARMORAI_HOME"] == str(state.paths().home)
+def test_service_command_rejects_unknown_config(config):
     with pytest.raises(ValueError):
-        desktop_startup.open_profile(config.with_name("unregistered.json"))
+        desktop_startup.ServiceCommand(config.with_name("unregistered.json"))
     with pytest.raises(ValueError):
         desktop_startup.ServiceCommand(state.paths().home.parent / "outside.json")
-    assert len(calls) == 1
 
 
 def test_runtime_verifies_config_owner_session_and_run_id(config, monkeypatch):
@@ -212,6 +294,20 @@ def test_window_fills_client_area_without_recoloring_menu(window):
     assert window.menuBar().palette().window() == QApplication.palette(window.menuBar()).window()
 
 
+def test_short_screen_keeps_actions_visible_while_scrolling_model_fields(window):
+    window.prepared(diagnostics.Report({}, "revision"), automatic=False)
+    window.resize(800, 600)
+    form = window.setup
+    scroll = form.findChild(QScrollArea)
+    until(lambda: scroll.verticalScrollBar().maximum() > 0)
+    assert window.height() <= 600
+    start = form.start.geometry()
+    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+    QCoreApplication.processEvents()
+    assert form.start.geometry() == start and form.rect().contains(start)
+    assert form.rect().contains(form.retry.geometry()) and form.start.isEnabled()
+
+
 def test_setup_coalesces_width_changes_and_preserves_draft(window, measured_rows):
     table, timer, widths = measured_rows
     edit = window.setup.fields["modelsRoot"]
@@ -314,6 +410,110 @@ def test_single_instance_wakes_only_the_matching_profile(window, config, monkeyp
         assert desktop_startup.instance_key(state.default_config_path()) != key
     finally:
         first.close()
+
+
+def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window, config, monkeypatch):
+    window.begin()
+    until(lambda: window.job is None)
+    form = window.setup
+    assert form.hybrid.isChecked()
+    assert [form.device.itemData(i) for i in range(form.device.count())] == ["auto", "cpu"]
+    assert form.device.currentData() == "auto"
+    original = state.read_json(config)
+    form.fields["modelsRoot"].setText("草稿")
+    form.device.setCurrentIndex(1)
+    form.hybrid.setChecked(False)
+    starts = []
+    directory = config.parent / "草稿/独立目录"
+    preset = config.parent / "配置/独立.ini"
+
+    def choose_directory(parent, title, start):
+        starts.append(Path(start))
+        return str(directory)
+
+    def choose_file(parent, title, start, extensions):
+        starts.append(Path(start))
+        return str(preset), ""
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", choose_directory)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose_file)
+    buttons = {button.accessibleName(): button for button in form.findChildren(QPushButton)}
+    buttons["选择嵌入模型扫描目录"].click()
+    buttons["选择嵌入模型预设文件"].click()
+    assert starts == [config.parent / "草稿/embeddinggemma-2", config.parent / "configure/embeddinggemma-2.ini"]
+    form.start.click()
+    until(lambda: window.job is None)
+    assert state.read_json(config) == {
+        **original,
+        "llamaServer": {**original["llamaServer"], "modelsRoot": "草稿"},
+        "embeddingServer": {**original["embeddingServer"], "modelsDirectory": str(directory),
+                            "modelsPreset": str(preset), "device": "cpu"},
+        "materialsSync": {**original["materialsSync"], "hybrid": False},
+    }
+    assert form.device.currentData() == "cpu" and not form.hybrid.isChecked()
+    assert form.embedding_fields["modelsPreset"].text() == str(preset)
+
+
+def test_missing_embedding_weights_allow_start_after_saving(window, config, chat_root, monkeypatch):
+    install_chat_files(chat_root)
+    (chat_root / "模型/embeddinggemma-2").mkdir()
+    launched = []
+    monkeypatch.setattr(window, "start_command", lambda: launched.append(True))
+    window.prepare(automatic=False)
+    until(lambda: window.job is None)
+    table = window.setup.table
+    warnings = [table.item(i, 2).text() for i in range(table.rowCount()) if table.item(i, 0).text() == "注意"]
+    assert not launched and any("embeddinggemma-2-F16.gguf" in warning for warning in warnings)
+    window.setup.device.setCurrentIndex(1)
+    window.setup.start.click()
+    until(lambda: window.job is None)
+    assert launched == [True] and state.read_json(config)["embeddingServer"]["device"] == "cpu"
+
+
+def test_invalid_device_can_be_repaired_but_old_configuration_cannot_be_saved(window, config):
+    document = state.read_json(config)
+    document["embeddingServer"]["device"] = "bad-device"
+    state.write_json(config, document)
+    window.begin()
+    until(lambda: window.job is None)
+    assert window.setup.device.currentIndex() == -1
+    window.setup.start.click()
+    assert "请选择" in window.setup.message.text() and state.read_json(config) == document
+    window.setup.device.setCurrentIndex(0)
+    window.setup.start.click()
+    until(lambda: window.job is None)
+    assert state.read_json(config)["embeddingServer"]["device"] == "auto"
+
+    document["configurationVersion"] = 4
+    state.write_json(config, document)
+    window.setup.retry.click()
+    until(lambda: window.job is None)
+    assert not window.setup.start.isEnabled() and not window.setup.revision
+    assert "configurationVersion" in window.setup.table.item(0, 2).text()
+    assert state.read_json(config) == document
+
+
+def test_stop_to_edit_rechecks_revision_without_restarting(window, config, monkeypatch):
+    runtime = desktop.Runtime("3" * 32, {}, "running", config.parent, 31811, ())
+    calls = []
+
+    def command(path, *, stop_run_id):
+        calls.append((path, stop_run_id))
+        return SimpleNamespace(stopping=True, result=lambda: "")
+
+    monkeypatch.setattr(desktop, "ServiceCommand", command)
+    monkeypatch.setattr(desktop, "inspect_runtime", lambda path: None)
+    monkeypatch.setattr(desktop, "inspect_config", lambda path: diagnostics.Report({}, "updated"))
+    window.current = runtime
+    window.busy(False)
+    window.edit_action.trigger()
+    assert calls == [(config, runtime.run_id)]
+    assert not window.setup.start.isEnabled() and not window.edit_action.isEnabled()
+    window.poll()
+    until(lambda: window.job is None)
+    assert window.setup.revision == "updated" and window.setup.start.isEnabled()
+    assert window.current is None and window.command is None and len(calls) == 1
+    assert not window.edit_action.isEnabled() and not window.stop_action.isEnabled()
 
 
 def test_configuration_conflict_cannot_overwrite_concurrent_admin_change(window, config):
@@ -430,20 +630,27 @@ def test_stop_while_starting_and_wait_for_maintenance_handoff(window, config, mo
 
 
 @pytest.mark.parametrize("frozen", [False, True])
-def test_first_launch_offers_import_before_initialization(window, config, monkeypatch, frozen):
+def test_first_launch_shows_model_form_before_starting(window, config, chat_root, monkeypatch, frozen):
+    install_chat_files(chat_root)
+    document = state.read_json(config)
     config.unlink()
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(Path(__file__).resolve().parents[1]), raising=False)
     assert window.default
     calls = []
 
-    def initialize():
+    def initialize(path, *, allow_repair):
+        assert path == config and allow_repair
         calls.append(True)
-        state.write_json(config, {"configurationVersion": 4, "llamaServer": {}})
+        state.write_json(config, document)
 
-    monkeypatch.setattr(desktop.installation, "prepare_config", lambda path: initialize())
+    monkeypatch.setattr(desktop.installation, "prepare_config", initialize)
+    monkeypatch.setattr(window, "start_command", lambda: pytest.fail("unexpected automatic first launch"))
     window.begin()
     until(lambda: window.job is None)
     assert window.setup.welcome.isVisible() and not calls
+    assert all("导入" not in button.text() for button in window.setup.findChildren(QPushButton))
+    assert all("导入" not in action.text() for action in window.menuBar().actions()[0].menu().actions())
     checks = window.setup.table
     assert checks.rowCount() == 4
     paths = {checks.item(i, 1).text(): checks.item(i, 2).text() for i in range(checks.rowCount())}
@@ -458,6 +665,12 @@ def test_first_launch_offers_import_before_initialization(window, config, monkey
     until(lambda: window.job is None)
     assert not window.setup.welcome.isVisible() and calls == [True]
     assert window.setup.form.isVisible() and window.maintenance.isEnabled()
+    assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "auto"
+    assert set(window.setup.fields) == {"installDirectory", "modelsRoot", "modelsDirectory", "modelsPreset"}
+    assert set(window.setup.embedding_fields) == {"modelsDirectory", "modelsPreset"}
+    for section, fields in (("llamaServer", window.setup.fields), ("embeddingServer", window.setup.embedding_fields)):
+        assert all(edit.text() == document[section][name] for name, edit in fields.items())
+    assert window.setup.start.isEnabled()
 
 
 @pytest.mark.parametrize("content", [None, b"{", b"{}", b'{"groups": []}'])
@@ -496,34 +709,6 @@ def test_missing_pyside_explains_build_group(monkeypatch, capsys):
     assert "PySide6" in message and "build" in message and "--Setup" in message
 
 
-def test_another_legacy_profile_opens_its_own_configuration(window, config, monkeypatch):
-    from vastarmorai_service_manager import migration
-
-    new = config.parent / "profiles/123/vastarmorai.json"
-    state.write_json(new, {})
-    active = desktop.Runtime("2" * 32, {}, "running", config.parent, 32222, ())
-    window.current = active
-    window.busy(False)
-    opened = []
-    notices = []
-    selected = SimpleNamespace(
-        exec=lambda: True, directory=SimpleNamespace(text=lambda: str(config.parent)),
-        config=SimpleNamespace(text=lambda: ""), state_root=SimpleNamespace(text=lambda: ""),
-    )
-    monkeypatch.setattr(desktop, "LegacyDialog", lambda parent: selected)
-    monkeypatch.setattr(desktop.QMessageBox, "information", lambda _, title, text: notices.append(text))
-    monkeypatch.setattr(migration, "import_legacy", lambda directory, **options: new)
-    monkeypatch.setattr(desktop, "open_profile", opened.append)
-    window.import_data()
-    until(lambda: window.job is None)
-    assert opened == [new] and str(new) in notices[0]
-    assert window.path == config and window.current is active
-    monkeypatch.setattr(desktop.installation, "imported_configs", lambda: [config, new])
-    monkeypatch.setattr(desktop.QInputDialog, "getItem", lambda *args: (str(new), True))
-    window.choose_profile()
-    assert opened == [new, new] and window.current is active
-
-
 def test_profile_marker_never_claims_existing_directory(config, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(config.parent))
     monkeypatch.setenv("LOCALAPPDATA", str(config.parent))
@@ -543,7 +728,7 @@ def test_missing_default_configuration_reuses_a_verified_service(window, config,
     connected = []
     monkeypatch.setattr(desktop, "inspect_runtime", lambda path: runtime)
     monkeypatch.setattr(window, "connected", connected.append)
-    monkeypatch.setattr(desktop.installation, "prepare_config", lambda _: pytest.fail("unexpected initialization"))
+    monkeypatch.setattr(installation, "prepare_config", lambda *a, **kw: pytest.fail("unexpected initialization"))
     window.begin()
     until(lambda: window.job is None)
     assert connected == [runtime]
@@ -556,7 +741,7 @@ def test_restored_window_neither_consumes_primary_result_nor_starts_stopped_serv
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(maintenance, "result_message", lambda: pytest.fail("only the primary window reads this"))
     monkeypatch.setattr(desktop, "inspect_runtime", lambda path: None)
-    monkeypatch.setattr(installation, "prepare_config", lambda path: None)
+    monkeypatch.setattr(installation, "prepare_config", lambda path, *, allow_repair: None)
     monkeypatch.setattr(desktop, "inspect_config", lambda path: diagnostics.Report({}, "ready"))
     monkeypatch.setattr(window, "start_command", lambda: pytest.fail("unexpected launch after maintenance"))
     window.begin(resume=True)
@@ -564,8 +749,7 @@ def test_restored_window_neither_consumes_primary_result_nor_starts_stopped_serv
     assert window.setup.start.isEnabled()
 
 
-@pytest.mark.parametrize("role", ["gui", "cli"])
-def test_gui_child_preserves_boot_lease_after_parent_closes(role, config, monkeypatch):
+def test_gui_child_preserves_boot_lease_after_parent_closes(config, monkeypatch):
     gate = desktop.lifecycle_gate
     (config.parent / "runtime.lock").touch()
     monkeypatch.setattr(gate, "_package", lambda: config.parent)
@@ -585,10 +769,7 @@ def test_gui_child_preserves_boot_lease_after_parent_closes(role, config, monkey
     try:
         with gate._lease(exclusive=False) as handle:
             monkeypatch.setattr(gate, "_boot_handle", handle)
-            if role == "gui":
-                desktop_startup.open_profile(config)
-            else:
-                desktop_startup.ServiceCommand(config).output.close()
+            desktop_startup.ServiceCommand(config).output.close()
         monkeypatch.setattr(gate, "_boot_handle", None)
         until(lambda: ready.is_file() or children[0].poll() is not None)
         assert ready.is_file()

@@ -103,19 +103,35 @@ class AdminSettings:
             document = read_json(self.path)
             return document, _revision(document, self._secrets())
 
-    def save_paths(self, revision: str, changes: dict[str, str]) -> None:
-        allowed = {"installDirectory", "modelsRoot", "modelsDirectory", "modelsPreset"}
-        if not changes.keys() <= allowed or not all(isinstance(value, str) for value in changes.values()):
-            raise ValueError("Invalid llamaServer path settings")
+    def save_paths(self, revision: str, changes: dict[str, str], *,
+                   embedding: dict[str, str] | None = None, hybrid: bool | None = None) -> None:
+        """Save the desktop model settings together, preserving tuning and schedule fields."""
+        paths = {"modelsDirectory", "modelsPreset"}
+        sections = {"llamaServer": (changes, paths | {"installDirectory", "modelsRoot"})}
+        if embedding is not None:
+            sections["embeddingServer"] = (embedding, paths | {"device"})
+        for name, (values, allowed) in sections.items():
+            if (not isinstance(values, dict) or not values.keys() <= allowed
+                    or not all(isinstance(value, str) for value in values.values())):
+                raise ValueError(f"Invalid {name} path settings")
         with self._locked():
             document = read_json(self.path)
-            if _revision(document, self._secrets()) != revision:
+            keys = self._secrets()
+            if _revision(document, keys) != revision:
                 raise RevisionConflict("Settings changed. Refresh before saving.")
-            if not isinstance(document.get("llamaServer"), dict):
-                raise ValueError("Invalid llamaServer configuration")
-            document["llamaServer"].update(changes)
+            for name, (values, _) in sections.items():
+                section = document.setdefault(name, {})
+                if not isinstance(section, dict):
+                    raise ValueError(f"Invalid {name} configuration")
+                section.update(values)
+            if hybrid is not None:
+                schedule = document.setdefault("materialsSync", {})
+                if not isinstance(schedule, dict):
+                    raise ValueError("Invalid materialsSync configuration")
+                schedule["hybrid"] = hybrid
             validate_configuration_data(document)
-            state.write_json(self.path, document)
+            if _revision(document, keys) != revision:
+                state.write_json(self.path, document)
 
     @staticmethod
     def _gateway_view(effective: dict, document: dict, keys: dict) -> dict[str, Any]:
@@ -162,7 +178,7 @@ class AdminSettings:
             return self._materials_view(read_json(self.path), self._secrets())
 
     def save_materials(self, revision: str, settings: dict) -> dict[str, Any]:
-        """Preserve version and retrieval settings omitted by an older editor."""
+        """Keep omitted rate, version and retrieval settings from the running profile."""
         if not isinstance(settings, dict) or not {"enabled", "dailyAt"} <= settings.keys():
             raise ValueError("Expected the complete materialsSync settings")
         with self._locked():

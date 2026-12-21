@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing
+import math
 import sqlite3
+import struct
 import time
+import weakref
 from threading import Event, Thread
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests import retrieval_benchmark
 from tests.retrieval_benchmark import (
     Case, Corpus, compare_models, evidence_rank, questions, report, synchronized_cases, vector_hit,
 )
@@ -23,9 +27,10 @@ from vastarmorai_service_manager.materials_sync import embeddings, vector_cache
 from vastarmorai_service_manager.materials_sync.repository import Repository
 from vastarmorai_service_manager.request_gate import Writes
 
-SETTINGS = EmbeddingSettings(12345, "a" * 64, 123, 1.0)
-VECTOR = (1.0,) + (0.0,) * 767
-SECOND = (0.0, 1.0) + (0.0,) * 766
+SETTINGS = EmbeddingSettings(12345, "a" * 64, 123, 1.0, "example", str(
+    Path(__file__).with_name("materials-embedding-0123456789abcdef.key")), 3)
+VECTOR = retrieval.checked_vector([1, 0, 0])
+SECOND = retrieval.checked_vector([0, 1, 0])
 FIRST, OTHER = "AboutVASTARMOR/brand.md", "AboutVASTARMOR/company.md"
 
 
@@ -96,6 +101,7 @@ def test_prompts_respect_multibyte_budget_and_do_not_split_characters():
     prefix = f"title: {title} | text: "
     text = "显卡🎮" * 5000
     prompts = list(retrieval.document_prompts(title, text + "\nhttps://example.com/a.jpg"))
+    assert list(retrieval.document_prompts(title, text, SETTINGS)) == prompts
     assert all(len(p.encode()) <= retrieval.INPUT_BYTES and p.startswith(prefix) for p in prompts)
     assert "".join(p.removeprefix(prefix) for p in prompts) == text
     assert retrieval.query_prompt("换卡") == "task: search result | query: 换卡"
@@ -105,12 +111,62 @@ def test_prompts_respect_multibyte_budget_and_do_not_split_characters():
         list(retrieval.document_prompts(text, "x"))
 
 
+@pytest.mark.parametrize("limit,template,frame", [
+    (4, "{title}{text}", ("", "", 4)),
+    (5, "{text}{title}", ("", "A", 4)),
+    (14, "《{title}》{text}", ("《A卡》", "", 4)),
+    (21, "{text}《{title}》", ("", "《A卡》", 11)),
+    (64, "{text}", ("", "", 64)),
+    (128, "{title}{text}" + "文" * 40, ("A卡", "文" * 40, 4)),
+])
+def test_tiny_effective_budget_preserves_multibyte_text(limit, template, frame):
+    settings = replace(SETTINGS, input_bytes=limit, document_template=template, query_template="{query}")
+    title, body = "A卡🎮" * 50, "🎮中a bc" * 23
+    assert retrieval.document_frame(title, settings) == frame
+    prefix, suffix, _ = frame
+    prompts = list(retrieval.document_prompts(title, body, settings))
+    assert all(len(p.encode()) <= limit and p.startswith(prefix) and p.endswith(suffix) for p in prompts)
+    assert "".join(p.removeprefix(prefix).removesuffix(suffix) for p in prompts) == body
+
+
 @pytest.mark.parametrize("value", [
-    (value,) + (0.0,) * 767 for value in (float("nan"), float("inf"), 0.0, 1.01, True)
-] + [(1.0,)])
+    (float("nan"),), (float("inf"),), (float("-inf"),), (True,), ("1",), (0,), (), (1,) * 16385,
+    (10**400,), (1, None), ([1],), None, b"123", {1: 2},
+])
 def test_invalid_vectors(value):
     with pytest.raises(ValueError):
         retrieval.checked_vector(value)
+
+
+@pytest.mark.parametrize("value", [(4,), (3, 4), (1e308,) * 4, (5e-324,) * 2, (1,) * 16384])
+def test_arbitrary_vector_width_and_normalization(value):
+    vector = retrieval.checked_vector(value)
+    assert len(vector) == len(value) and vector.itemsize == 4
+    assert math.hypot(*vector) == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        retrieval.checked_vector(value, len(value) + 1)
+
+
+def test_prompt_options_and_index_identity():
+    settings = replace(SETTINGS, query_template="【{query}】", document_template="{text}《{title}》", input_bytes=128)
+    assert retrieval.query_prompt("换卡", settings) == "【换卡】"
+    title = "{text}"
+    prompts = list(retrieval.document_prompts(title, "显卡🎮" * 500, settings))
+    assert all(len(p.encode()) <= 128 and p.endswith("《{text}》") for p in prompts)
+    assert "".join(p.removesuffix("《{text}》") for p in prompts) == "显卡🎮" * 500
+    for change in (dict(model="example2"), dict(dimensions=8), dict(digest="b"*64),
+                   dict(query_template="{query}"), dict(document_template="{text}"), dict(input_bytes=129)):
+        assert retrieval.model_key(settings) != retrieval.model_key(replace(settings, **change))
+    assert retrieval.model_key(settings) == retrieval.model_key(replace(settings, pid=333, min_similarity=0.9))
+    with pytest.raises(ValueError):
+        retrieval.model_key(replace(settings, dimensions=None))
+
+
+def test_vector_scoring_budget_includes_last_chunk(monkeypatch):
+    clock = iter((2.0, 2.26))
+    monkeypatch.setattr(retrieval, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(TimeoutError):
+        retrieval.vector_scores(VECTOR, [FIRST], {FIRST: (VECTOR,)}, deadline=2.25)
 
 
 def test_fusion_preserves_identity_and_filters_weak_or_unrelated_scores(repository):
@@ -121,6 +177,11 @@ def test_fusion_preserves_identity_and_filters_weak_or_unrelated_scores(reposito
     q = materials._prepare_query("你们在哪些城市搞技术开发？")
     hits = retrieval.hybrid_hits(candidates, q, [], {FIRST: 0.7, OTHER: 0.699})
     assert [hit.document.relative_path for hit in hits] == [FIRST]
+    assert not retrieval.hybrid_hits(candidates, q, [], {FIRST: 0.7}, 0.8)
+    assert not retrieval.hybrid_hits(candidates, q, [], {}, 0)
+    assert not retrieval.hybrid_hits(candidates, q, [], {FIRST: math.inf, OTHER: math.nan}, 0)
+    with pytest.raises(TimeoutError):
+        retrieval.hybrid_hits(candidates, q, [], scores, deadline=time.monotonic() - 1)
     tied = {FIRST: 0.8, OTHER: 0.8}
     expected = sorted(doc.title for doc in candidates)
     for ordered in (candidates, candidates[::-1]):
@@ -129,13 +190,41 @@ def test_fusion_preserves_identity_and_filters_weak_or_unrelated_scores(reposito
         assert not retrieval.hybrid_hits(candidates, materials._prepare_query(text), [], {FIRST: 0.99})
 
 
-def _target(repository, digest=SETTINGS.digest):
+def test_scoped_and_restricted_corpus_queries_never_request_semantic_expansion():
+    cases = questions() + questions(holdout=True)
+    corpus = Corpus({case.path for case in cases if case.group == "withdrawn"})
+    corpus.rerank = Mock(side_effect=AssertionError("unexpected semantic expansion"))
+    for case in cases:
+        if case.group in {"exact", "driver", "unverified", "withdrawn"}:
+            corpus.search(case.category, case.query)
+    corpus.rerank.assert_not_called()
+
+
+def _target(repository, settings=SETTINGS):
     source = repository.snapshot()
-    return vector_store.manifest(source.head.revision, build_snapshot(source).documents, digest)
+    return vector_store.manifest(source.head.revision, build_snapshot(source).documents, settings)
 
 
 def _refresh(repository, *, writes=None, cancelled=lambda: False, idle=lambda: True, settings=SETTINGS):
     return embeddings._refresh(repository, settings, cancelled, writes or Writes(), Mock(), idle)
+
+
+def test_long_title_does_not_block_index_or_change_document_title(repository, monkeypatch):
+    title = "显卡🎮" * 40
+    raw = repository.snapshot().documents[FIRST].replace("品牌愿景", title)
+    repository.activate(repository.stage(1, {FIRST: raw}), 1)
+    settings = replace(SETTINGS, input_bytes=128)
+    snapshot = build_snapshot(repository.snapshot())
+    target = vector_store.manifest(repository.head().revision, snapshot.documents, settings)
+    assert set(target.documents) == {FIRST, OTHER}
+    assert next(doc.title for doc in snapshot.documents if doc.relative_path == FIRST) == title
+    prefix = "title: " + "显卡🎮" * 5 + "显卡 | text: "
+    assert all(target.prompts[key].startswith(prefix) for key in target.documents[FIRST])
+    generate = Mock(return_value=[VECTOR])
+    monkeypatch.setattr(embeddings, "request_embeddings", generate)
+    _refresh(repository, settings=settings)
+    assert generate.call_count == len(target.prompts)
+    assert set(vector_store.load(vector_store.cache_path(repository.path), target)) == {FIRST, OTHER}
 
 
 def test_incremental_index_and_safety_restrictions(repository, monkeypatch):
@@ -146,7 +235,7 @@ def test_incremental_index_and_safety_restrictions(repository, monkeypatch):
     assert _refresh(repository, writes=writes)[0] == repository.head().revision
     assert generate.call_count == 2
     assert vector_store.load(cache, _target(repository)) == {FIRST: (VECTOR,), OTHER: (VECTOR,)}
-    assert not vector_store.load(cache, _target(repository, "b" * 64))
+    assert not vector_store.load(cache, _target(repository, replace(SETTINGS, digest="b" * 64)))
     _refresh(repository)
     assert generate.call_count == 2
     version = repository.stage(1, {FIRST: repository.snapshot().documents[FIRST] + "\n新资料"})
@@ -208,10 +297,75 @@ def test_vector_cache_partitions_and_retirement(repository, monkeypatch):
     generate = Mock(return_value=[VECTOR])
     monkeypatch.setattr(embeddings, "request_embeddings", generate)
     _refresh(repository)
-    _refresh(repository, settings=replace(SETTINGS, digest="b"*64))
+    _refresh(repository, settings=replace(SETTINGS, pid=124, min_similarity=0.9))
+    assert generate.call_count == 2
+    replacement = replace(SETTINGS, digest="b" * 64)
+    _refresh(repository, settings=replacement)
     assert generate.call_count == 4
     assert not vector_store.load(cache, target)
-    assert vector_store.load(cache, _target(repository, "b"*64))
+    assert vector_store.load(cache, _target(repository, replacement))
+
+
+def test_cache_writer_validates_every_vector_without_retaining_the_whole_index(repository, monkeypatch):
+    cache = vector_store.cache_path(repository.path)
+    settings = replace(SETTINGS, input_bytes=4, query_template="{query}", document_template="{text}")
+    target = _target(repository, settings)
+    generation, _ = vector_cache.prepare(cache, target)
+    assert len(target.prompts) > 2
+    for key in target.prompts:
+        vector_cache.put(cache, target, generation, key, VECTOR)
+
+    checked_chunk = vector_store.checked_chunk
+    checked = {}
+
+    def track(target, key, value, fingerprint):
+        vector = checked_chunk(target, key, value, fingerprint)
+        checked[key] = weakref.ref(vector)
+        # The previous loop variable may still be alive during this call.
+        assert sum(ref() is not None for ref in checked.values()) <= 2
+        return vector
+
+    monkeypatch.setattr(vector_store, "checked_chunk", track)
+    vector_cache.finish(cache, target, generation)
+    assert checked.keys() == target.prompts.keys()
+
+
+@pytest.mark.parametrize("width", [1, 2, 768, 16384])
+def test_cache_round_trip_is_compact_and_preserves_float32_values(repository, monkeypatch, width):
+    settings = replace(SETTINGS, dimensions=width)
+    # At width 2 these components would change under a second normalization.
+    vector = retrieval.checked_vector(([11, 37] + [0] * width)[:width])
+    generate = Mock(return_value=[vector])
+    monkeypatch.setattr(embeddings, "request_embeddings", generate)
+    _refresh(repository, settings=settings)
+    cache = vector_store.cache_path(repository.path)
+    with closing(sqlite3.connect(cache)) as db:
+        expected = struct.pack(f"<{width}f", *vector)
+        assert list(db.execute("SELECT value FROM vectors")) == [(expected,), (expected,)]
+    rows = vector_store.load(cache, _target(repository, settings))
+    loaded, = rows[FIRST]
+    assert loaded == vector and loaded.itemsize == 4
+    assert retrieval.vector_scores(vector, [FIRST], rows) == {FIRST: 1.0}
+    _refresh(repository, settings=settings)
+    assert generate.call_count == 2
+
+
+@pytest.mark.parametrize("bad", [(1.0,), (0, 0, 0), (1, 1, 1), (math.nan, 1, 0), (math.inf, 1, 0)])
+def test_cache_repairs_invalid_vector_even_with_matching_checksum(repository, monkeypatch, bad):
+    cache, target = vector_store.cache_path(repository.path), _target(repository)
+    generate = Mock(return_value=[VECTOR])
+    monkeypatch.setattr(embeddings, "request_embeddings", generate)
+    _refresh(repository)
+    key = next(iter(target.prompts))
+    raw = struct.pack(f"<{len(bad)}f", *bad)
+    with closing(sqlite3.connect(cache)) as db, db:
+        db.execute("UPDATE vectors SET value=?,checksum=? WHERE digest=?",
+                   (raw, vector_store.checksum(target.model, key, raw), key))
+    with pytest.raises(ValueError):
+        vector_store.load(cache, target)
+    _refresh(repository)
+    assert generate.call_count == 3
+    assert vector_store.load(cache, target) == {FIRST: (VECTOR,), OTHER: (VECTOR,)}
 
 
 def test_disposable_cache_recovers_missing_rows_bad_checksums_and_damage(repository, monkeypatch):
@@ -223,7 +377,7 @@ def test_disposable_cache_recovers_missing_rows_bad_checksums_and_damage(reposit
     assert vector_cache.registered_marker(cache.with_suffix(".registration.json"))
     with closing(sqlite3.connect(cache)) as db, db:
         db.execute("UPDATE vectors SET value=? WHERE digest=?",
-                   (retrieval.BINARY_VECTOR.pack(*SECOND), next(iter(target.prompts))))
+                   (vector_store.encode(SECOND, target.dimensions), next(iter(target.prompts))))
     with pytest.raises(ValueError, match="摘要"):
         vector_store.load(cache, target)
     _refresh(repository)
@@ -324,19 +478,6 @@ def test_timeout_hands_control_back_to_lifecycle_before_retry(repository, monkey
     assert not vector_store.load(vector_store.cache_path(repository.path), _target(repository))
 
 
-def test_secret_isolation_and_wrong_weight_digest():
-    main = {"LLAMA_ARG_MODEL": "default", "LLAMA_API_KEY": "key", "LLAMA_ARG_API_KEY_FILE": "secret",
-            "HIP_VISIBLE_DEVICES": "1"}
-    assert embeddings.clean_environment(main) == {"HIP_VISIBLE_DEVICES": "1"}
-    assert main["LLAMA_API_KEY"] == "key"
-    with TemporaryDirectory() as work:
-        folder = Path(work) / "embeddinggemma-2"
-        folder.mkdir()
-        (folder / "embeddinggemma-2-F16.gguf").write_bytes(b"wrong weight")
-        with pytest.raises(ValueError, match="digest"):
-            embeddings.model_args(SimpleNamespace(models_root=Path(work)), SETTINGS.port)
-
-
 def test_vector_ranking_needs_evidence_in_document_and_reports_best_chunk():
     doc = SimpleNamespace(relative_path=FIRST, category="AboutVASTARMOR", title="标题",
                           metadata={"source_status": "body_verified", "transcription_status": "verified"},
@@ -349,6 +490,76 @@ def test_vector_ranking_needs_evidence_in_document_and_reports_best_chunk():
     assert vector_hit(result) and not result["chunkEvidence"]
     result = evidence_rank(replace(case, evidence="没有依据"), docs, vectors, VECTOR)
     assert result["vectorRank"] == 1 and not vector_hit(result)
+
+
+def test_benchmark_embeds_shared_prompts_once_in_document_order(monkeypatch):
+    target = vector_store.Manifest("r", "m", "d", 3, {"a": "one", "b": "two"},
+                                   {FIRST: ("b", "a", "b"), OTHER: ("a",)})
+    embed = Mock(side_effect=lambda _, text: VECTOR if text == "one" else SECOND)
+    monkeypatch.setattr(retrieval_benchmark, "embed", embed)
+    result = retrieval_benchmark._document_vectors(SETTINGS, target)
+    assert result == {FIRST: (SECOND, VECTOR, SECOND), OTHER: (VECTOR,)}
+    assert result[FIRST][1] is result[OTHER][0] and embed.call_count == 2
+    monkeypatch.setattr(retrieval_benchmark, "embed", lambda *_: VECTOR)
+    with pytest.raises(ValueError, match="Collapsed"):
+        retrieval_benchmark._document_vectors(SETTINGS, target)
+
+
+@pytest.mark.parametrize("limit", [96, 64])
+def test_benchmark_keeps_oversized_questions_distinct_from_negatives(monkeypatch, limit):
+    def embed(settings, prompt, *, timeout=2.0):
+        assert 0 < len(prompt.encode()) <= settings.input_bytes
+        return VECTOR if len(prompt.encode()) % 2 else SECOND
+
+    monkeypatch.setattr(retrieval_benchmark, "embed", embed)
+    cases = questions() + questions(holdout=True)
+    result = retrieval_benchmark.evaluate(replace(SETTINGS, input_bytes=limit))
+    rows = result["rows"]
+    assert [row["query"] for row in rows] == [case.query for case in cases]
+    unscored = []
+    for case, row in zip(cases, rows, strict=True):
+        if case.evidence == "-":
+            assert row["vectorRank"] is None and not row.get("vectorOverBudget")
+            assert isinstance(row["lexical"], list) and isinstance(row["hybrid"], list)
+        elif len(retrieval.query_prompt(case.query, SETTINGS).encode()) > limit:
+            assert row["vectorOverBudget"] and row["vectorRank"] is None and not vector_hit(row)
+            unscored.append(case.query)
+        else:
+            assert row["vectorRank"] >= 1
+        if row["hybridOverBudget"]:
+            assert row["hybrid"] == row["lexical"]
+
+    summary = report("probe", result)
+    assert (summary["positives"], summary["negatives"]) == (125, 25)
+    assert summary["vectorScored"] == 125 - len(unscored)
+    assert summary["vectorUnscored"] == unscored and not summary["hybridPass"]
+    if limit == 96:
+        assert len(unscored) == 2
+    else:
+        fallbacks = [row for row in rows if row["hybridOverBudget"]]
+        assert {"natural", "absent"} <= {row["group"] for row in fallbacks}
+        assert summary["hybridOverBudget"] == [row["query"] for row in fallbacks]
+
+
+def test_incomplete_benchmark_cannot_pass_even_with_gains_and_no_regressions():
+    gain = dict(group="natural", path="p", query="自然语言", vectorRank=1, lexical=None, hybrid=1,
+                documentEvidence=True, chunkEvidence=True)
+    exact = dict(gain, group="exact", query="精确", lexical=1)
+    unscored = dict(group="exact", path="p", query="精确", vectorRank=None, vectorOverBudget=True,
+                    lexical=1, hybrid=1)
+    results = dict(lexicalP95ms=1, hybridP95ms=21, rows=[gain, exact])
+    assert report("probe", results)["hybridPass"]
+    summary = report("probe", dict(results, rows=[gain, unscored]))
+    assert not summary["regressions"] and not summary["hybridPass"]
+    assert summary["vectorUnscored"] == ["精确"]
+    for before, after in ((exact, unscored), (unscored, exact), (unscored, unscored)):
+        comparison = compare_models([gain, before], [gain, after])
+        assert not comparison["pureVectorPass"] and comparison["vectorUnscored"] == ["精确"]
+    negative = dict(group="absent", path="x", query="无证据", lexical=[], hybrid=[],
+                    vectorRank=None, hybridOverBudget=True)
+    summary = report("probe", dict(results, rows=[gain, negative]))
+    assert not summary["vectorUnscored"] and summary["hybridOverBudget"] == ["无证据"]
+    assert not summary["hybridPass"]
 
 
 def test_pure_vector_gate_does_not_average_away_failures():

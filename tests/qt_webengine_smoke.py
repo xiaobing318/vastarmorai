@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import QColor
@@ -110,13 +112,17 @@ def verify_materials_export(view, root: Path) -> None:
                 if not snapshot(target).documents:
                     raise RuntimeError("The database export does not contain a readable materials snapshot")
                 with reader(target) as db:
-                    ids = [row[0] for row in db.execute("SELECT id FROM versions")]
-                    if (target == output and ids != [version]) or version not in ids:
+                    editions = {v: datetime.fromisoformat(created) for v, created in db.execute(
+                        "SELECT id,created FROM versions")}
+                    if (target == output and len(editions) != 1) or version not in editions:
                         raise RuntimeError("The export contains the wrong edition")
+                    stamp = max(editions.values()).astimezone(ZoneInfo("Asia/Shanghai"))
+                    prefix = "materials" if target == output else "materials-all"
+                    suggested = Path(choose.call_args_list[ordinal - 1].args[2]).name
+                    if suggested != f"{prefix}-{stamp:%Y-%m-%d-%H-%M-%S}.sqlite3":
+                        raise RuntimeError("导出文件名与版本创建时间不一致")
                     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='vectors'").fetchone():
                         raise RuntimeError("The export contains the derived index")
-            if f"-v{int(version)}.sqlite3" not in choose.call_args_list[1].args[2]:
-                raise RuntimeError("The selected database filename did not identify its version")
     finally:
         output.unlink(missing_ok=True)
         library.unlink(missing_ok=True)

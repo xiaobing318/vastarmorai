@@ -28,6 +28,7 @@ _PAGE = re.compile(
 )
 _ASSET = re.compile(r"/(?:static|uploadfiles|template)/[\w./ ()+-]+\.(?:jpe?g|png|gif|webp|bmp|avif|ico|svg|xlsx)", re.I)
 _REDIRECTS = {301, 302, 303, 307, 308}
+MAX_IN_FLIGHT = 4
 
 
 def target(url: str, *, asset: bool) -> str:
@@ -56,10 +57,13 @@ def _retry_after(value: str, attempt: int) -> float:
 class Fetcher:
     """One round owns a reusable connection pool. Redirects and retries also consume the budget."""
 
-    def __init__(self, cancelled: Callable[[], bool]):
+    def __init__(self, cancelled: Callable[[], bool], *, requests_per_second: int = 2):
+        if type(requests_per_second) is not int or requests_per_second not in (1, 2):
+            raise ValueError("每秒请求次数只能为 1 或 2")
         self.cancelled = cancelled
-        self.pool = public_connection_pool(max_connections=2, keepalive_expiry=30)
+        self.pool = public_connection_pool(max_connections=MAX_IN_FLIGHT, keepalive_expiry=30)
         self.gate = anyio.Lock()
+        self.requests_per_second = requests_per_second
         self.next_start = 0.0
         self.requests = self.bytes = 0
         self.deadline = monotonic() + 45 * 60
@@ -88,7 +92,14 @@ class Fetcher:
                     break
                 await anyio.sleep(min(wait, .2))
             self.requests += 1
-            self.next_start = monotonic() + 1
+            self.next_start = monotonic() + 1 / self.requests_per_second
+
+    def _backoff(self, status: int, headers: dict, attempt: int) -> None:
+        # 所有请求共享同一个事件循环。只延长等待，保留其他并发响应要求的更晚时间。
+        if status in (429, 503):
+            self.requests_per_second = 1
+        delay = _retry_after(headers.get("retry-after", ""), attempt)
+        self.next_start = max(self.next_start, monotonic() + delay)
 
     async def _request(self, url: str, headers: dict, limit: int) -> Response:
         await self._start()
@@ -97,6 +108,11 @@ class Fetcher:
                 "GET", url, headers=headers,
                 extensions={"timeout": {"connect": 35, "write": 5, "read": 20, "pool": 5}},
             ) as remote:
+                if remote.status in (429, 503):
+                    # 格式异常的响应也要退让。只读取有界的等待提示，随后仍拒绝超限响应头。
+                    retry = next((v for k, v in remote.headers if k.lower() == b"retry-after"
+                                  and len(v) <= HEADER_LIMIT), b"")
+                    self._backoff(remote.status, {"retry-after": retry.decode("latin-1")}, 0)
                 if sum(len(k) + len(v) for k, v in remote.headers) > HEADER_LIMIT:
                     raise ValueError("响应头过大")
                 fields = {k.decode("ascii").lower(): v.decode("latin-1") for k, v in remote.headers}
@@ -128,7 +144,7 @@ class Fetcher:
                     WebError, OSError, TimeoutError) as exc:
                 if retries >= 2 or isinstance(exc, WebError) and not exc.retryable:
                     raise ValueError(f"官网连接失败 ({type(exc).__name__})") from None
-                delay = 2 ** retries
+                self.next_start = max(self.next_start, monotonic() + 2 ** retries)
             else:
                 if response.status in _REDIRECTS:
                     if redirects >= 5 or not response.headers.get("location"):
@@ -144,9 +160,7 @@ class Fetcher:
                     return response
                 if response.status != 429 and not 500 <= response.status < 600:
                     raise ValueError(f"官网返回 HTTP {response.status}")
-                delay = _retry_after(response.headers.get("retry-after", ""), retries)
+                self._backoff(response.status, response.headers, retries)
                 if retries >= 2:
-                    self.next_start = max(self.next_start, monotonic() + delay)
                     raise ValueError(f"官网返回 HTTP {response.status}")
             retries += 1
-            self.next_start = max(self.next_start, monotonic() + delay)

@@ -191,7 +191,7 @@ def prepare(path: Path, target: store.Manifest) -> tuple[str, set[str]]:
         for key, value, fingerprint in db.execute("SELECT digest,value,checksum FROM vectors"):
             if row and row[2] == target.model and key in target.prompts:
                 try:
-                    store.checked_chunk(target.model, key, value, fingerprint)
+                    store.checked_chunk(target, key, value, fingerprint)
                 except ValueError:
                     pass
                 else:
@@ -220,13 +220,13 @@ def _transaction(path: Path, target: store.Manifest, generation: str) -> Iterato
 def put(path: Path, target: store.Manifest, generation: str, key: str, vector: retrieval.Vector) -> None:
     if key not in target.prompts:
         raise ValueError("无效的向量分块")
-    value = retrieval.BINARY_VECTOR.pack(*retrieval.checked_vector(vector))
+    value = store.encode(vector, target.dimensions)
     with _transaction(path, target, generation) as db:
         db.execute("INSERT INTO vectors VALUES(?,?,?)", (key, value, store.checksum(target.model, key, value)))
 
 
 def finish(path: Path, target: store.Manifest, generation: str) -> store.Stamp:
     with _transaction(path, target, generation) as db:
-        store.checked_rows(db, target)
+        store.check_rows(db, target)
         db.execute("UPDATE metadata SET ready=1 WHERE id=1 AND ready=0")
     return store.stamp(path)

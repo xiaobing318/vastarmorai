@@ -40,6 +40,9 @@ class _Scheduler:
     def status(self):
         return {"running": self.running}
 
+    def save_settings(self, store, revision, settings):
+        return store.save_materials(revision, settings)
+
     def submit(self, action, expected=None):
         if self.running:
             raise RuntimeError("busy")
@@ -192,7 +195,8 @@ async def test_legacy_requests_bind_revision_and_reject_withdrawal(export_server
     async with _browser(app) as client:
         await _login(client)
         ticket, ready = await _export(client, digest if asset else None)
-        assert ready["filename"] == (digest + ".png" if asset else "materials.sqlite3")
+        latest = repo.overview()["latestVersionName"]
+        assert ready["filename"] == (digest + ".png" if asset else f"materials-all-{latest}.sqlite3")
         repo.restrict({_DOC_PATH: "核验失效"})
         response = await client.get(ticket if endpoint == "ticket" else ready["url"])
         assert response.status_code == 409 and response.json()["error"] == "stale_revision"
@@ -229,10 +233,14 @@ async def test_legacy_ticket_poll_and_claim_racing_with_withdrawal(export_server
 
 
 @pytest.fixture
-async def history_server(server):
+async def history_server(server, monkeypatch):
     """After a rollback, the newest, active, selected and prepared versions all differ."""
+    from vastarmorai_service_manager.materials_sync import repository
     from vastarmorai_service_manager.materials_sync.repository import Repository
 
+    # 不同时区和跨日时间，确认文件名与版本选择一致。
+    created = "2026-12-17T15:59:59.999999Z"
+    monkeypatch.setattr(repository, "_now", lambda: created)
     scheduler, app = server
     root = scheduler.repository.path.parent
     seed, local = root / "seed", root / "local"
@@ -245,7 +253,7 @@ async def history_server(server):
     scheduler.repository = repo
     repo.start("report-only", "check")
     repo.finish("report-only", "success", {"complete": True})
-    for version in (2, 3):
+    for version, created in ((2, "2026-12-17T16:00:00.100000Z"), (3, "2026-12-17T08:00:01.000001-08:00")):
         asset = repo.put_blob(f"image-only-{version}".encode())
         html = repo.put_blob(f"<html>page-only-{version}</html>".encode())
         candidate = repo.stage(
@@ -269,7 +277,12 @@ async def test_confirmed_catalog_and_stale_ticket_after_restriction(history_serv
     catalog = (await client.get(BASE + "/versions")).json()
     assert status["version"] == catalog["version"] == 1
     assert status["latestVersion"] == catalog["latestVersion"] == 3
+    assert status["versionName"] == catalog["versionName"] == "2026-12-17-23-59-59"
+    assert status["latestVersionName"] == catalog["latestVersionName"] == "2026-12-18-00-00-01"
     assert [item["version"] for item in catalog["items"]] == [3, 2, 1]
+    assert [item["versionName"] for item in catalog["items"]] == [
+        "2026-12-18-00-00-01", "2026-12-18-00-00-00", "2026-12-17-23-59-59",
+    ]
     item = catalog["items"][1]
     assert item["restrictedCount"] == item["documentCount"] == item["verifiedCount"] == item["assetCount"] == 1
     assert item["assetBytes"] == len(b"image-only-2") and item["sections"] == {"Products": 1}
@@ -359,8 +372,8 @@ async def test_portable_export_rebuilds_only_requested_history_and_reachable_blo
     _, ticket = await _export(client, revision=repo.head().revision, **({"version": 2} if single else {}))
     response = await client.get(ticket["url"])
     assert response.status_code == 200 and ticket["filename"] in response.headers["content-disposition"]
-    assert ticket["filename"].endswith("-v2.sqlite3" if single else "-v3.sqlite3")
-    assert ticket["filename"].startswith("materials-all-") == (not single)
+    assert ticket["filename"] == ("materials-2026-12-18-00-00-00.sqlite3" if single
+                                  else "materials-all-2026-12-18-00-00-01.sqlite3")
     for marker in (b"candidate-only", b"live-only", b"machine-only.txt", repo.head().uuid.encode()):
         assert marker not in response.content
     for marker in (b"body-only-3", b"page-only-3", b"image-only-3", b"report-only"):
@@ -783,7 +796,7 @@ def test_desktop_export_paths_and_managed_storage(tmp_path):
                  "materials.v1-abc.sqlite3", ".materials.v2-abc.sqlite3", "materials.pre-migration.sqlite3",
                  "materials-vectors.sqlite3.corrupt-abc", "materials.sqlite3.pre-migration"):
         assert not safe_download_target(tmp_path / name, export=True)
-    other = tmp_path / "materials-2026-12-18-03-00-00-v3.sqlite3"
+    other = tmp_path / "materials-2026-12-18-03-00-00.sqlite3"
     assert safe_download_target(other, export=True)
     other.write_bytes(b"existing")
     assert not safe_download_target(other, export=True)

@@ -8,7 +8,7 @@
   <body>
     <div id="app"></div><output id="result">pending</output>
     <script type="module">
-      import { mount } from 'svelte';
+      import { mount, unmount } from 'svelte';
       import App from '../src/App.svelte';
       import '../src/app.css';
 
@@ -40,18 +40,28 @@
         identityReview: true, identity: 'product-key', htmlArchive: 'digest',
         metadata: {}, source: {}, assets: [asset], body: '<img id="raw-text" src="unknown"> 仅限大陆地区',
       };
+      const sameSecond = '2026-12-17-03-00-00', published = '2026-12-18-06-00-04';
       const status = {
-        available: true, version: 7, latestVersion: 8, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
+        available: true, version: 7, latestVersion: 6, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
+        versionName: sameSecond, latestVersionName: sameSecond,
         restrictedCount: 1, lastCheckedAt: '2026-12-15T18:20:00Z', sections: { ServiceSupport: 21 },
         running: false, taskId: null, action: null, progress: {}, nextAt: null, error: null,
         localChanges: ['Products/local-only.md'], hybridStatus: 'disabled',
+        embeddingModel: '', embeddingDevice: '', embeddingDimensions: 0, embeddingReason: '',
       };
-      const editions = [8, 7, 5].map(version => ({ ...status, version, verifiedCount: 190,
-        createdAt: '2026-12-16T19:00:00Z', documentCount: 250 + version }));
+      // The API preserves microsecond order, even when IDs and raw timestamp strings disagree.
+      const editions = [6, 7, 5].map(version => ({ ...status, version, verifiedCount: 190,
+        createdAt: '2026-12-16T19:00:00.000002Z', documentCount: 250 + version }));
+      editions[1].createdAt = '2026-12-17T03:00:00.000001+08:00';
+      Object.assign(editions[2], { createdAt: '2026-12-12T18:00:00Z', versionName: '2026-12-13-02-00-00' });
       const task = { id: 'previous', kind: 'update', startedAt: status.lastCheckedAt,
         finishedAt: status.lastCheckedAt, status: 'success' };
-      const config = { revision: 'one', settings: { enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3 } };
+      const switched = { ...task, id: 'switched', kind: 'rollback' };
+      const config = { revision: 'one', settings: {
+        enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3, requestsPerSecond: 2,
+      } };
       const slow = Promise.withResolvers();
+      const startUpdate = Promise.withResolvers();
       const writes = [], parameters = [], downloads = [];
       let ticket = '', expired = false, stale = false, target = '', size = 0, byteCount = 4;
       const suggestions = [], saved = [];
@@ -66,6 +76,10 @@
           close() { closed++; },
         }),
       };
+      const language = localStorage.getItem('vastarmorai.admin.language');
+      const { fetch, showSaveFilePicker } = window;
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      let app;
       window.showSaveFilePicker = undefined;
       HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href')); };
       window.fetch = async (url, options) => {
@@ -89,6 +103,7 @@
         switch (options.method + ' ' + path) {
           case 'GET /status': return expired ? response({}, 401) : response(status);
           case 'GET /versions': return response({ items: editions, version: status.version,
+            versionName: status.versionName, latestVersionName: status.latestVersionName,
             latestVersion: status.latestVersion, revision: status.revision });
           case 'GET /settings': return response(config);
           case 'PUT /settings':
@@ -118,7 +133,7 @@
             }
             return response(doc);
           case 'POST /asset':
-            expect(body.sha256 === asset.sha256 && body.revision === status.revision && body.version === 8,
+            expect(body.sha256 === asset.sha256 && body.revision === status.revision && body.version === 6,
               'Incorrect asset selection');
             return response({ taskId: 'asset' }, 202);
           case 'POST /export':
@@ -130,14 +145,19 @@
           case 'POST /check':
             return response({ error: 'materials_busy' }, 409);
           case 'POST /update':
+            await startUpdate.promise;
             Object.assign(status, { running: true, action: 'update', taskId: 'active',
               progress: { phase: 'assets', done: 145, total: 435, bytes: 1024 } });
             return response({ taskId: 'active' }, 202);
           case 'GET /history':
-            return response({ items: [task] });
+            return response({ items: [task, switched] });
           case 'GET /report':
+            if (params.get('id') === switched.id) return response({ ...switched,
+              report: { version: 7, published: 7, versionName: sameSecond } });
             expect(params.get('id') === task.id, 'Incorrect report ID');
-            return response({ ...task, report: { complete: false, published: 9, prunedVersions: [4], errors: ['partial data'],
+            return response({ ...task, report: { complete: false, published: 9, versionName: published,
+              prunedVersions: [4, 3, 2], prunedVersionNames: ['2026-12-09-01-02-03', '2026-12-09-01-02-03', null],
+              errors: ['partial data'],
               changes: [{ path: doc.path, kind: 'conflict', source, detail: '-old\n+new' }] } });
           case 'POST /rollback': return response({ error: 'stale_revision' }, 409);
         }
@@ -146,12 +166,16 @@
 
       try {
         localStorage.setItem('vastarmorai.admin.language', 'zh');
-        mount(App, { target: $('#app') });
+        app = mount(App, { target: $('#app') });
         await settle();
         await click('#tab-3');
         expect(text().includes('2026-12-16 02:20:00') && text().includes('Products/local-only.md'), 'Time or migration warning');
-        expect(parameters.at(-1).version === '8' && text().includes('2026-12-17-03-00-00 · v7')
-          && text().includes('2026-12-17-03-00-00 · v8'), 'Newest and active confused or timestamp collision');
+        const selection = $('.selection select');
+        expect(parameters.at(-1).version === '6' && selection.value === '6'
+          && [...selection.options].map(option => option.value).join() === '6,7,5'
+          && selection.options[0].text.includes(sameSecond + ' · 同秒 2/2') && selection.options[0].text.includes('最新')
+          && selection.options[1].text.includes(sameSecond + ' · 同秒 1/2') && selection.options[1].text.includes('使用中')
+          && !selection.options[0].text.includes('使用中') && !/v\d+/.test(text()), 'Newest and active confused or timestamp collision');
         expect(text().includes('1.0 MiB') && text().includes('仅提供来源'), 'Library summary');
         await click('.catalog footer button:last-child');
         expect(parameters.at(-1).page === '2', 'Pagination');
@@ -179,7 +203,7 @@
         ticket = base + 'c'.repeat(64);
         await click('.switcher .download button');
         expect(downloads.length === 2 && downloads[1] === ticket && text().includes('下载前询问保存位置')
-          && writes.at(-1).body.version === 8, 'Missing database download or browser fallback guidance');
+          && writes.at(-1).body.version === 6, 'Missing database download or browser fallback guidance');
         await click('.catalog footer button:last-child');
         input('.selection select', '5', 'change');
         await settle();
@@ -218,12 +242,12 @@
         stale = false;
         await click(selectedExport);
         await settle();
-        expect(writes.at(-1).body.version === 7 && suggestions.at(-1) === 'materials-2026-12-17-03-00-00-v7.sqlite3'
+        expect(writes.at(-1).body.version === 7 && suggestions.at(-1) === 'materials-2026-12-17-03-00-00.sqlite3'
           && saved.join() === '1,2,3,4' && closed === 1 && downloads.length === 2 && text().includes(target), 'Selected save');
         byteCount = 9;
         await click(fullExport);
         await settle();
-        expect(!('version' in writes.at(-1).body) && suggestions.at(-1) === 'materials-all-2026-12-17-03-00-00-v8.sqlite3'
+        expect(!('version' in writes.at(-1).body) && suggestions.at(-1) === 'materials-all-2026-12-17-03-00-00.sqlite3'
           && aborted === 1 && closed === 1 && downloads.length === 2, 'Truncated database was committed or retried');
         byteCount = 4;
         await click(fullExport);
@@ -240,6 +264,8 @@
         await click('.schedule summary');
         const enable = '.schedule label:first-child input';
         const time = '.schedule input[type=time]';
+        const rate = '.schedule select';
+        expect($(rate).value === '2' && [...$(rate).options].map(o => o.value).join() === '1,2', 'Request rate bounds');
         expect(!$(enable).checked && $(time).value === '03:00', 'Initial settings');
         await click(enable);
         input(time, '06:00');
@@ -255,31 +281,72 @@
         await settle();
         expect(text().includes('无法回退') && !$('.schedule form').checkValidity(), 'Missing retention or idle bounds');
         input('.schedule input[min="5"]', '40');
+        input(rate, '1', 'change');
         await click('.schedule .primary');
         expect(config.settings.maxVersions === 1 && config.settings.idleSeconds === 40 && config.settings.hybrid && config.settings.enabled && config.settings.dailyAt === '06:00'
-          && text().includes('下次运行') && text().includes('重启整套服务后切换检索方式'), 'Schedule not saved');
+          && config.settings.requestsPerSecond === 1 && text().includes('下次运行') && text().includes('重启整套服务后切换检索方式'), 'Schedule not saved');
         await click('.materials .page-heading button');
         expect(text().includes('正在执行其他任务'), 'Missing conflict feedback');
+        input(rate, '2', 'change');
+        await settle();
+        expect(!$('.schedule .primary').disabled, 'A rate-only change should be savable');
         await click('.materials .page-heading .primary');
+        expect($(rate).disabled && $('.schedule .primary').disabled, 'Rate was editable during task submission');
+        startUpdate.resolve();
+        await settle();
         expect($('.materials .page-heading .primary').disabled && text().includes('检查原件') && text().includes('435'), 'Busy state');
-        editions.unshift({ ...editions[0], version: 9 });
+        expect($(rate).disabled && $('.schedule .primary').disabled, 'Changed request rate during a task');
+        $('.schedule form').requestSubmit();
+        await settle();
+        expect(writes.at(-1).path === '/update' && config.settings.requestsPerSecond === 1, 'Rate lock bypassed by form submission');
+        editions.unshift({ ...editions[0], version: 9, versionName: published, createdAt: '2026-12-17T22:00:04Z' });
         Object.assign(status, { running: false, taskId: null, version: 9, latestVersion: 9, revision: 'library:2',
+          versionName: published, latestVersionName: published, embeddingModel: 'EmbeddingGemma 2 F16',
+          embeddingDevice: 'CPU', embeddingReason: '显存不足，使用 CPU', embeddingDimensions: 768,
           hybridStatus: 'paused', indexProgress: { done: 2, total: 18, reason: 'Busy' } });
         await refresh();
         expect($('.selection select').value === '7' && parameters.at(-1).version === '7'
           && parameters.at(-1).revision === status.revision && text().includes('已暂停') && text().includes('2 / 18'),
           'Polling changed the manual selection or lost indexing progress');
+        expect(!$(rate).disabled && !$('.schedule .primary').disabled && text().includes('EmbeddingGemma 2 F16')
+          && text().includes(status.embeddingReason) && text().includes('768') && text().includes('Busy'), 'Embedding details or rate lock');
+        target = '';
+        await click(selectedExport);
+        await click(fullExport);
+        expect(suggestions.at(-2) === 'materials-' + sameSecond + '.sqlite3'
+          && suggestions.at(-1) === 'materials-all-' + published + '.sqlite3', 'Export names confused selected and latest versions');
+        Object.assign(status, { embeddingModel: 'Local-Embedding', embeddingDimensions: 384,
+          hybridStatus: 'ready', indexProgress: { done: 18, total: 18, reason: '' } });
+        await refresh();
+        expect(text().includes('已就绪') && text().includes('Local-Embedding') && text().includes('384')
+          && text().includes(status.embeddingReason) && !text().includes('EmbeddingGemma 2 F16'), 'CPU fallback disappeared when ready');
+        const missing = '缺少嵌入预设、目录或模型文件';
+        Object.assign(status, { embeddingDevice: '', embeddingDimensions: 0, embeddingReason: missing,
+          hybridStatus: 'unavailable', indexProgress: { done: 0, total: 0, reason: missing + '，稍后自动重试' } });
+        await refresh();
+        expect(text().includes('已切回常规检索') && text().includes('稍后自动重试')
+          && $('.embedding').textContent.split(missing).length === 2, 'Missing or duplicated fallback reason');
+        Object.assign(status, { embeddingDevice: 'GPU 1', embeddingReason: '', embeddingDimensions: 0,
+          hybridStatus: 'starting', indexProgress: { done: 0, total: 0, reason: '正在加载' } });
+        await refresh();
+        expect(text().includes('GPU 1') && text().includes('未知') && !text().includes('显存不足'), 'Stale embedding details');
         await click('.switcher [role=group] button:nth-child(3)');
         await click('.task');
         await click('.change summary');
         expect(text().includes('partial data') && text().includes('冲突') && $('.removed').textContent.includes('-old')
           && $('.added').textContent.includes('+new'), 'Report diff or error missing');
-        expect(text().includes('已部分发布') && text().includes('v4'), 'Missing partial publication or pruning');
+        expect(text().includes('已部分发布 ' + published) && text().includes('2026-12-09-01-02-03')
+          && [...document.querySelectorAll('.report .status')].map(node => node.textContent).join() === '同秒 2/2,同秒 1/2'
+          && text().includes('创建时间未知') && !/v\d+/.test(text()), 'Missing partial publication or pruning');
+        await click('article:last-child .task');
+        expect(text().includes('已切换至 ' + sameSecond) && $('.report .status').textContent === '同秒 1/2',
+          'Rollback history omitted version name or same-second marker');
         await click('.switcher [role=group] button:nth-child(2)');
         expect(text().includes('190 篇正文已核验') && $('.editions article button:last-child').disabled,
           'Missing verification or active version');
         await click('.editions article:last-child button:last-child');
-        expect(writes.at(-1).path !== '/rollback', 'Premature rollback');
+        expect(writes.at(-1).path !== '/rollback' && $('dialog[open]').textContent.includes(published)
+          && $('dialog[open]').textContent.includes(editions.at(-1).versionName), 'Premature rollback or missing names');
         await click('dialog[open] button.primary');
         expect(writes.at(-1).body.version === 9 && writes.at(-1).body.targetVersion === 5
           && writes.at(-1).body.revision === status.revision
@@ -290,9 +357,14 @@
         status.revision = 'library:3';
         await refresh();
         expect(text().includes('版本已轮换') && $(selectedExport).disabled && !$('.catalog'), 'Expired version silently replaced');
-        input('.selection select', '', 'change');
+        input('.selection select', '9', 'change');
         await settle();
-        expect(parameters.at(-1).version === '9', 'Latest edition did not follow publication');
+        expect(parameters.at(-1).version === '9' && selection.options.length === editions.length, 'Duplicate latest edition');
+        editions.unshift({ ...editions[0], version: 10, versionName: '2026-12-19-06-00-04', createdAt: '2026-12-18T22:00:04Z' });
+        Object.assign(status, { latestVersion: 10, latestVersionName: editions[0].versionName, revision: 'library:4' });
+        await refresh();
+        expect(parameters.at(-1).version === '10' && selection.value === '10' && selection.options.length === editions.length,
+          'Latest edition did not follow publication');
         await click('.switcher [role=group] button:nth-child(3)');
         await click('.task');
         await click('[lang=en]');
@@ -307,6 +379,13 @@
         $('#result').textContent = 'passed';
       } catch (e) {
         $('#result').textContent = String(e);
+      } finally {
+        if (app) await unmount(app);
+        window.fetch = fetch;
+        window.showSaveFilePicker = showSaveFilePicker;
+        HTMLAnchorElement.prototype.click = anchorClick;
+        if (language === null) localStorage.removeItem('vastarmorai.admin.language');
+        else localStorage.setItem('vastarmorai.admin.language', language);
       }
     </script>
   </body>

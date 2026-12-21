@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { type api, type Localize } from './api';
-  import { bytes, editionName, label, libraryError, root, timestamp, type Edition, type Library, type Overview } from './materials';
+  import { bytes, editionHint, label, libraryError, root, timestamp, type Edition, type Library, type Overview } from './materials';
   import MaterialSchedule from './MaterialSchedule.svelte';
   import MaterialBrowser from './MaterialBrowser.svelte';
   import MaterialHistory from './MaterialHistory.svelte';
@@ -19,15 +19,15 @@
   let view = $state<'browse' | 'versions' | 'history'>('browse');
   let library = $state.raw<Library>();
   // A null pin follows publications, an explicit version stays fixed until the user changes it.
-  let pinned = $state<number | null>(null);
+  let pinned = $state.raw<Edition | null>(null);
   const active = $derived(library?.items.find(item => item.version === library?.version));
   const latest = $derived(library?.items.find(item => item.version === library?.latestVersion));
-  const selected = $derived(pinned === null ? latest : library?.items.find(item => item.version === pinned));
+  const selected = $derived(pinned === null ? latest : library?.items.find(item => item.version === pinned?.version));
   let revision = $state(0);
   const busy = $derived(!!readError || submitting || !!data?.running);
   const controller = new AbortController();
   let dialog = $state<HTMLDialogElement>();
-  let target = $state.raw<{ from: Edition; to: Edition; revision: string }>();
+  let target = $state.raw<{ from: Edition; to: Edition; snapshot: Library }>();
 
   async function poll(afterCommand = false) {
     const id = ++attempt;
@@ -81,10 +81,9 @@
     commandError = null;
     try {
       const body = action === 'rollback' && target ? {
-        version: target.from.version, targetVersion: target.to.version, revision: target.revision,
+        version: target.from.version, targetVersion: target.to.version, revision: target.snapshot.revision,
       } : {};
       await request(root + '/' + action, 'POST', body, controller.signal);
-      if (action === 'rollback') pinned = null;
       if (!controller.signal.aborted) await poll(true);
     } catch (e) {
       if (!controller.signal.aborted) {
@@ -98,12 +97,21 @@
   async function settingsChanged() {
     await Promise.all([poll(), onreload()]);
   }
+  function browse(version: number) {
+    const item = library?.items.find(item => item.version === version);
+    if (item) pinned = item === latest ? null : item;
+  }
   function confirmRollback(item: Edition) {
     if (busy || !active || !library || active.version === item.version) return;
-    target = { from: active, to: item, revision: library.revision };
+    target = { from: active, to: item, snapshot: library };
     dialog?.showModal();
   }
 </script>
+
+{#snippet edition(item: Edition, snapshot: Library)}
+  {@const hint = editionHint(item, snapshot.items, t)}
+  {item.versionName}{#if hint} <small>{hint}</small>{/if}
+{/snippet}
 
 <div class="materials">
   <header class="page-heading">
@@ -130,15 +138,15 @@
   {/if}
   {#if status}
     <section class="panel" aria-label={t('资料概览', 'Overview')}>
-      {#if data && active && latest}
+      {#if data && library && active && latest}
         <dl>
           <div class="edition">
             <dt>{t('当前服务版本', 'Active version')}</dt>
-            <dd>{editionName(active)}</dd>
+            <dd>{@render edition(active, library)}</dd>
           </div>
           <div class="edition">
             <dt>{t('最新创建版本', 'Newest version')}</dt>
-            <dd>{editionName(latest)}</dd>
+            <dd>{@render edition(latest, library)}</dd>
           </div>
           <div>
             <dt>{t('资料总数', 'Documents')}</dt>
@@ -156,8 +164,7 @@
         <p class="unavailable quiet">{t('内置资料库暂不可用。请检查资料服务是否启动并使用内置资料库。',
           'The built-in library is unavailable. Check that a running Materials service uses this library.')}</p>
       {/if}
-      <MaterialSchedule {t} {request} nextAt={data?.nextAt ?? null} hybridStatus={data?.hybridStatus}
-        indexProgress={data?.indexProgress} onreload={settingsChanged} />
+      <MaterialSchedule {t} {request} overview={data} {busy} onreload={settingsChanged} />
     </section>
   {:else if !readError}
     <p class="center-state" role="status">{t('正在载入…', 'Loading…')}</p>
@@ -191,11 +198,14 @@
     <div class="selection">
       <label>
         {t('浏览版本', 'Browse version')}
-        <select value={pinned ?? ''} onchange={event => pinned = Number(event.currentTarget.value) || null}>
-          <option value="">{t('最新', 'Latest')} · {latest && editionName(latest)}</option>
-          {#if pinned && !selected}<option value={pinned}>v{pinned} · {t('已轮换', 'Expired')}</option>{/if}
+        <select value={pinned?.version ?? library.latestVersion} onchange={event => browse(Number(event.currentTarget.value))}>
+          {#if pinned && !selected}
+            <option value={pinned.version} disabled>{pinned.versionName} · {t('已轮换', 'Expired')}</option>
+          {/if}
           {#each library.items as item (item.version)}
-            <option value={item.version}>{editionName(item)}{item.version === library.version ? t(' · 使用中', ' · Active') : ''}</option>
+            {@const hint = editionHint(item, library.items, t)}
+            <option value={item.version}>{item.versionName}{hint ? ' · ' + hint : ''}
+              {item === latest ? t(' · 最新', ' · Latest') : ''}{item === active ? t(' · 使用中', ' · Active') : ''}</option>
           {/each}
         </select>
       </label>
@@ -213,10 +223,10 @@
       <MaterialDownload {t} {request} revision={library.revision} edition={selected} {latest} disabled={busy} />
     </div>
     {#if view === 'history'}
-      <MaterialHistory {t} {request} {data} {revision} />
+      <MaterialHistory {t} {request} {data} {revision} items={library.items} />
     {:else if view === 'versions'}
       <MaterialVersions {t} {library} {busy} activate={confirmRollback} browse={item => {
-        pinned = item.version;
+        browse(item.version);
         view = 'browse';
       }} />
     {:else if selected}
@@ -230,8 +240,8 @@
 <dialog class="account-dialog" bind:this={dialog} aria-labelledby="rollback-title">
   <h2 id="rollback-title">{t('切换服务版本', 'Switch active version')}</h2>
   {#if target}
-    <p class="impact">{t('将问答资料从', 'Switch live answers from')} {editionName(target.from)}
-      {t('切换至', 'to')} {editionName(target.to)}{t('。已失效的事实仍受限制。', '. Restrictions on invalidated facts remain in place.')}</p>
+    <p class="impact">{t('将问答资料从', 'Switch live answers from')} {@render edition(target.from, target.snapshot)}
+      {t('切换至', 'to')} {@render edition(target.to, target.snapshot)}{t('。已失效的事实仍受限制。', '. Restrictions on invalidated facts remain in place.')}</p>
     <div class="actions">
       <button onclick={() => dialog?.close()}>{t('取消', 'Cancel')}</button>
       <button class="primary" disabled={busy || !data} onclick={() => { dialog?.close(); void run('rollback'); }}>

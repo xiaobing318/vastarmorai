@@ -53,15 +53,53 @@ def _secondary_profile(store):
     return path
 
 
+def test_model_paths_and_hybrid_are_saved_as_one_revision(deployment, monkeypatch):
+    original, revision = deployment.launch_snapshot()
+    paths = {"installDirectory": "安装", "modelsRoot": "模型", "modelsDirectory": "chat"}
+    embedding = {"modelsDirectory": "向量", "modelsPreset": "embedding.ini", "device": "cpu"}
+    deployment.save_paths(revision, paths, embedding=embedding, hybrid=False)
+    saved, updated = deployment.launch_snapshot()
+    assert saved == {
+        **original,
+        "llamaServer": {**original["llamaServer"], **paths},
+        "embeddingServer": {**original["embeddingServer"], **embedding},
+        "materialsSync": {**original["materialsSync"], "hybrid": False},
+    }
+    with pytest.raises(RevisionConflict):
+        deployment.save_paths(revision, {}, embedding={"device": "auto"}, hybrid=True)
+    for invalid in ({"modelsRoot": "bad"}, {"installDirectory": "bad"}, {"device": "gpu"},
+                    {"inputBytes": "2000"}, {"modelsDirectory": 1}):
+        with pytest.raises(ValueError, match="embeddingServer"):
+            deployment.save_paths(updated, {"modelsRoot": "bad"}, embedding=invalid, hybrid=True)
+    with pytest.raises(ValueError, match="materialsSync"):
+        deployment.save_paths(updated, {"modelsRoot": "bad"}, hybrid=1)
+    assert deployment.launch_snapshot() == (saved, updated)
+    monkeypatch.setattr(state, "write_json", lambda *_: pytest.fail("unchanged settings must not rewrite the file"))
+    deployment.save_paths(updated, paths, embedding=embedding, hybrid=False)
+
+
+def test_model_settings_reject_old_profiles_without_rewriting_them(deployment):
+    document = state.read_json(deployment.path)
+    document["configurationVersion"] = 4
+    document.pop("embeddingServer")
+    state.write_json(deployment.path, document)
+    original = deployment.path.read_bytes()
+    _, revision = deployment.launch_snapshot()
+    with pytest.raises(ValueError, match="configurationVersion"):
+        deployment.save_paths(revision, {"modelsRoot": "new"}, embedding={"device": "auto"}, hybrid=True)
+    assert deployment.path.read_bytes() == original
+
+
 def test_materials_schedule_uses_shared_revision_and_preserves_unrelated_fields(deployment):
     document = state.read_json(deployment.path)
-    # A missing setting in an existing profile never opts into model loading.
-    defaults = {**document.pop("materialsSync"), "hybrid": False}
+    defaults = document.pop("materialsSync")
+    assert defaults["hybrid"] is True and defaults["requestsPerSecond"] == 2
     document.pop("admin")
     state.write_json(deployment.path, document)
     snapshot = deployment.materials_snapshot()
     assert snapshot == {"revision": deployment.snapshot()["revision"], "settings": defaults}
-    settings = {"enabled": True, "dailyAt": "23:59", "hybrid": True, "maxVersions": 7, "idleSeconds": 120}
+    settings = {"enabled": True, "dailyAt": "23:59", "hybrid": False, "maxVersions": 7,
+                "idleSeconds": 120, "requestsPerSecond": 1}
     result = deployment.save_materials(snapshot["revision"], settings)
     assert result == deployment.materials_snapshot()
     assert result["settings"] == settings
@@ -91,7 +129,7 @@ def test_new_schedule_is_registered_before_restarting_can_observe_it(deployment,
     monkeypatch.setattr(state, "write_json", observe)
     updated = deployment.save_materials(current["revision"], enabled)
     assert observed == [("03:00", False)]
-    updated = deployment.save_materials(updated["revision"], {**enabled, "hybrid": True})
+    updated = deployment.save_materials(updated["revision"], {**enabled, "hybrid": False, "requestsPerSecond": 1})
     assert len(observed) == 1
     deployment.save_materials(updated["revision"], {**enabled, "dailyAt": "19:30"})
     assert observed[-1] == ("19:30", True)
@@ -102,6 +140,8 @@ def test_bad_materials_schedule_never_modifies_the_configuration(deployment):
     revision = deployment.materials_snapshot()["revision"]
     for invalid in (None, {"enabled": True}, {"dailyAt": "08:00"}, {"enabled": False, "dailyAt": "24:00"},
                     {"enabled": 1, "dailyAt": "03:00"}, {"enabled": True, "dailyAt": "01:00", "extra": 0},
+                    {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": True},
+                    {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": 3},
                     {"enabled": False, "dailyAt": "03:00", "maxVersions": 0},
                     {"enabled": False, "dailyAt": "03:00", "idleSeconds": 3601}):
         with pytest.raises(ValueError, match="materialsSync"):

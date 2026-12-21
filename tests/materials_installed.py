@@ -4,7 +4,8 @@ Run python -B -m tests.materials_installed PACKAGE SHA256 --llama-install DIR
 --models-root DIR --check-routing. Supply --database FILE to start with a
 stopped or exported official snapshot instead of a fresh offline seed.
 --probe-update starts and cancels a real update. The separate --full-update
-mode runs one scheduled catch-up from the offline seed. Pair --full-update
+mode runs one scheduled catch-up from the offline seed. --manual-update uses
+the admin's Update Now action for the same full crawl. Pair --full-update
 with --check-routing to run both customer cases and routing while the scheduler
 updates, followed by version checks, export and sequential migration.
 Only these modes ask the private supervisor to contact the official site.
@@ -14,6 +15,7 @@ Pair it with --check-routing to repeat customer and routing checks after indexin
 and measures the same retrieval suite via the two deployed MCP profiles.
 --probe-timeout additionally stalls only the private embedding child for 2.2 s.
 --missing-embedding tests a selected-version transfer without access to the embedder.
+--switch-embedding restarts the same profile with Q8_0 on auto and CPU after testing F16.
 Use --skip-conversations for a separate candidate run without the customer suite.
 The customer cases emit their original JSON lines for semantic review.
 """
@@ -29,6 +31,8 @@ import signal
 import sqlite3
 import sys
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -42,6 +46,8 @@ from scripts.temporary_workspace import temporary_workspace
 from tests import customer_stack, frozen_smoke as smoke, materials_latency
 from tests.materials_versions import API, catalog, save_snapshot, status, verify_admin
 from vastarmorai_mcp_materials import database, retrieval, vector_store
+from vastarmorai_mcp_materials.config import EmbeddingSettings
+from vastarmorai_mcp_materials.embedding_client import request_embeddings
 from vastarmorai_service_manager import processes, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.config import startup_timeout
@@ -57,7 +63,7 @@ PROBES = {
 
 @contextmanager
 def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path | None, *,
-               key: str = "", missing: bool = False):
+               key: str = "", missing: bool = False, restart: tuple[str, str] | None = None):
     """Use independently enrolled profiles and the launchers from the authenticated payload."""
     env = smoke.isolated_environment(root / "user")
     for name in tuple(env):
@@ -79,20 +85,30 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     raw["admin"]["port"] = admin
     sync = raw["materialsSync"]
     assert not sync["enabled"] and sync["dailyAt"] == "03:00"
-    assert sync["maxVersions"] == 3 and sync["idleSeconds"] == 30
+    assert sync["maxVersions"] == 3 and sync["idleSeconds"] == (materials_latency.IDLE_SECONDS if restart else 30)
+    assert raw["configurationVersion"] == 5 and sync["hybrid"] and sync["requestsPerSecond"] == 2
     # Keep the control lexical even if the final package defaults to hybrid.
     sync["hybrid"] = missing or bool(key and args.hybrid)
     if sync["hybrid"]:
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
         if args.latency and not missing:
             raw["logging"]["level"] = "DEBUG"
-    if args.full_update and snapshot is None:
+    if args.full_update and not args.manual_update and snapshot is None and not restart:
         last = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=2)
         sync.update(enabled=True, dailyAt=last.strftime("%H:%M"))
     for service, port in zip(raw["mcpServers"], ports, strict=True):
         service.update(enabled=True, preferredPort=port)
     raw["llamaServer"].update(installDirectory=str(args.llama_install.resolve()),
                               modelsRoot=str(args.models_root.resolve()), preferredPort=model)
+    if restart:
+        from tests.embedding_models import weight_pair
+
+        password, device = restart
+        options = raw["embeddingServer"]
+        if device == "auto":
+            options["modelsPreset"] = str(weight_pair(root, args.models_root,
+                                                      config.parent / options["modelsPreset"], False))
+        options["device"] = device
     if missing:
         # Refer to the original chat weights by absolute path from a private
         # rendered preset. The model root itself contains no embedding pair.
@@ -104,7 +120,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         llama.update(modelsRoot=str(empty), modelsDirectory=".", modelsPreset=str(preset))
     smoke.write_json(config, raw)
     db = state.data_dir(config, base=home / "data") / "materials.sqlite3"
-    assert not vector_store.cache_path(db).exists()
+    assert vector_store.cache_path(db).exists() == bool(restart)
     if snapshot:
         if any(snapshot.with_name(snapshot.name + suffix).exists() for suffix in ("-journal", "-wal", "-shm")):
             raise ValueError("Supply a stopped or exported database without sidecars")
@@ -112,20 +128,35 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         with snapshot.open("rb") as source, db.open("xb") as target:
             shutil.copyfileobj(source, target)
     tracked = {}
-    password = secrets.token_urlsafe(24)
+    if not restart:
+        password = secrets.token_urlsafe(24)
     try:
-        smoke.command(cli, ["--Start", "--Detach"], root, env, timeout=startup_timeout(raw) + 60)
+        # Observe loading before the blocking launcher and admin setup can miss the interval.
+        observe = sync["hybrid"] and args.latency and not missing and not restart
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stop = threading.Event()
+            if observe:
+                probe = pool.submit(materials_latency.probe_model_start, gateway, key, home, stop)
+            try:
+                smoke.command(cli, ["--Start", "--Detach"], root, env, timeout=startup_timeout(raw) + 60)
+                if observe:
+                    args.start_request = probe.result(timeout=120)
+            finally:
+                stop.set()
         runtime = json.loads(smoke.command(cli, ["--Status", "--Json"], root, env))
         smoke.remember_runtime(runtime, tracked)
         assert runtime["status"] == "running" and Path(runtime["configPath"]) == config
         assert runtime["endpoints"]["gateway"] == gateway and runtime["endpoints"]["admin"] == origin
         assert all(s["id"] in runtime["endpoints"] for s in raw["mcpServers"])
         setup = state.state_dir(config, base=home / "state") / runtime["runId"] / "admin-setup.code"
-        assert Path(runtime["adminSetupCodePath"]) == setup
         with httpx.Client(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=60) as client:
             assert client.get(API + "/status").status_code == 401
-            client.post(API_PATH + "/setup", json={"code": setup.read_text().strip(),
-                                                   "password": password}).raise_for_status()
+            if restart:
+                assert not setup.exists()
+            else:
+                assert Path(runtime["adminSetupCodePath"]) == setup
+                client.post(API_PATH + "/setup", json={"code": setup.read_text().strip(),
+                                                       "password": password}).raise_for_status()
             login = client.post(API_PATH + "/login", json={"password": password}).raise_for_status().json()
             assert client.post(API + "/export", json={}).status_code == 403
             client.headers["X-CSRF-Token"] = login["csrfToken"]
@@ -146,6 +177,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         smoke.cleanup_stack(config, tracked, lambda run: smoke.command(cli, ["--Stop", "--RunId", run],
                                                                       root, env, timeout=90))
     assert not any(db.with_name(db.name + suffix).exists() for suffix in ("-journal", "-shm", "-wal"))
+    assert not list((home / "state").rglob("materials-embedding*"))
+    assert not list((home / "state").rglob("embedding-cache-*"))
     if key:
         logs = list((home / "state/logs").glob("*/*.log*"))
         if not logs or any(key.encode() in path.read_bytes() for path in logs):
@@ -236,8 +269,6 @@ def _probe_hybrid(gateway: str, lexical: set[str]) -> None:
 def verify_hybrid(client: httpx.Client, gateway: str, db: Path, lexical: set[str], key: str,
                   args: argparse.Namespace) -> int:
     home = db.parents[2]
-    if args.latency:
-        request_id = materials_latency.probe_model_start(client, gateway, key, home)
     generation, count = _index_ready(client, gateway, db)
     directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
     runtime = state.read_state(directory)
@@ -248,16 +279,26 @@ def verify_hybrid(client: httpx.Client, gateway: str, db: Path, lexical: set[str
     assert "embedding" not in runtime["endpoints"]
     assert processes.listener_ownership("127.0.0.1", port, service) == "owned"
     _probe_hybrid(gateway, lexical)
-    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=30) as embedding:
-        request = {"model": "embeddinggemma-2", "input": retrieval.query_prompt(next(iter(PROBES)))}
-        response = embedding.post("/v1/embeddings", json=request).raise_for_status().json()
-        retrieval.checked_vector(response["data"][0]["embedding"])
+    descriptor = directory / runtime["runId"] / "materials-embedding.json"
+    settings = EmbeddingSettings(**state.read_json(descriptor))
+    assert settings.pid == service["pid"] and settings.port == port
+    snapshot = status(client)
+    assert snapshot["embeddingModel"] == settings.model and snapshot["embeddingDimensions"] == settings.dimensions
+    assert snapshot["embeddingDevice"] and settings.dimensions
+    print("Loaded", settings.model, snapshot["embeddingDevice"], settings.dimensions, snapshot["embeddingReason"],
+          flush=True)
+    prompt = retrieval.query_prompt(next(iter(PROBES)), settings)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as embedding:
+        request = {"model": settings.model, "input": prompt}
+        assert embedding.post("/v1/embeddings", json=request).status_code in (401, 403)
+    vector, = request_embeddings(settings, [prompt], timeout=2)
+    assert len(vector) == settings.dimensions
     cache = vector_store.cache_path(db)
     failed = 0
     if args.latency:
         logs = home / "state/logs"
-        failed |= int(not materials_latency.startup_verified(logs, request_id))
-        increment, observed = materials_latency.preemption(client, gateway, key, cache, logs, port)
+        failed |= int(not materials_latency.startup_verified(logs, args.start_request, settings.pid))
+        increment, observed = materials_latency.preemption(client, gateway, key, cache, logs, settings)
         failed |= int(not observed)
         if increment > 300:
             print(f"SmartXH first-token P95 increase {increment:.2f} ms exceeds 300 ms", file=sys.stderr)
@@ -273,6 +314,29 @@ def verify_hybrid(client: httpx.Client, gateway: str, db: Path, lexical: set[str
     _probe_hybrid(gateway, lexical)
     print("Live cache deletion, automatic rebuild and hybrid MCP retrieval verified", flush=True)
     return failed
+
+
+def _placement(client: httpx.Client, db: Path) -> tuple[str, str]:
+    from tests.embedding_models import vram_mib
+    import psutil
+
+    home = db.parents[2]
+    directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
+    runtime = state.read_state(directory)
+    settings = EmbeddingSettings(**state.read_json(directory / runtime["runId"] / "materials-embedding.json"))
+    info = status(client)
+    assert processes.is_alive(runtime["processes"]["llama"]) and processes.is_alive(runtime["processes"]["embedding"])
+    assert info["embeddingDimensions"] == settings.dimensions == 768
+    # Exercise a full input before measuring the resident model and its buffers.
+    vector, = request_embeddings(settings, ["A" * settings.input_bytes], timeout=2)
+    assert len(vector) == 768
+    process = psutil.Process(settings.pid)
+    rss = sum(proc.memory_info().rss for proc in [process, *process.children(recursive=True)])
+    usage = vram_mib(settings.pid)
+    print(f"Embedding {info['embeddingDevice']} RSS {rss / 2**20:.1f} MiB, KFD VRAM MiB {usage}", flush=True)
+    if info["embeddingDevice"] == "CPU":
+        assert not usage
+    return settings.digest, info["embeddingDevice"]
 
 
 def verify_missing(client: httpx.Client, gateway: str, db: Path, selected: Path) -> None:
@@ -327,12 +391,17 @@ async def check_reader(gateway: str, *, published: bool, official: bool = True) 
                        for result in reply.structuredContent["results"])
 
 
-async def scheduled_update(client: httpx.Client, gateway: str, db: Path) -> None:
-    """Let the real timer initiate the only crawl. Never fall back to a manual retry."""
+async def full_update(client: httpx.Client, gateway: str, db: Path, *, manual: bool) -> None:
+    """Exercise exactly one real crawl, initiated by the selected trigger."""
     from vastarmorai_service_manager.materials_sync.repository import Repository
 
     started = time.monotonic()
-    task_id = None
+    task_id = begin_update(client, gateway) if manual else None
+    if manual:
+        settings = client.get(API + "/settings").raise_for_status().json()
+        settings["settings"]["requestsPerSecond"] = 1
+        response = client.put(API + "/settings", json=settings)
+        assert response.status_code == 409 and response.json()["error"] == "materials_busy"
     next_probe = started
     with httpx.Client(base_url=gateway, trust_env=False, timeout=5) as chat:
         while time.monotonic() - started < 48 * 60:
@@ -351,7 +420,7 @@ async def scheduled_update(client: httpx.Client, gateway: str, db: Path) -> None
             elif time.monotonic() - started > 30:
                 raise TimeoutError("No scheduled catch-up after startup")
             if time.monotonic() >= next_probe:
-                print("Scheduled update", current["progress"], flush=True)
+                print("Update progress", current["progress"], flush=True)
                 assert chat.get("/vastarmorai/health").raise_for_status().json()["materialsStatus"] == "ok"
                 await check_reader(gateway, published=False)
                 next_probe = time.monotonic() + 60
@@ -360,8 +429,8 @@ async def scheduled_update(client: httpx.Client, gateway: str, db: Path) -> None
             raise TimeoutError("Scheduled update exceeded the test budget")
     task = client.get(API + "/report", params={"id": task_id}).raise_for_status().json()
     report = task["report"]
-    print("Scheduled update result", task["status"], report.get("counts"), report.get("errors", [])[:8],
-          "version", current["version"], "documents", current["documentCount"], "assets", current["assetCount"],
+    print(f"Update result after {time.monotonic() - started:.2f}s", task["status"], report.get("counts"), report.get("errors", [])[:8],
+          "version", current["versionName"], "documents", current["documentCount"], "assets", current["assetCount"],
           "bytes", current["assetBytes"], flush=True)
     assert task["status"] == "success" and report["complete"] and not report["errors"]
     assert current["version"] == report["published"] == report["candidate"] > 1
@@ -376,7 +445,7 @@ async def scheduled_update(client: httpx.Client, gateway: str, db: Path) -> None
     tasks = client.get(API + "/history").raise_for_status().json()["items"]
     assert len(tasks) == 1 and tasks[0]["id"] == task_id and not status(client)["running"]
 
-    print("Single catch-up, publication and live MCP reads verified", flush=True)
+    print("Single update, publication and live MCP reads verified", flush=True)
 
 
 async def conversations(gateway: str, args: argparse.Namespace, *, key: str = "") -> int:
@@ -400,7 +469,7 @@ async def conversations(gateway: str, args: argparse.Namespace, *, key: str = ""
 async def scheduled_run(client: httpx.Client, gateway: str, db: Path, args: argparse.Namespace) -> int:
     # One SmartXH stack serves the customer probes and the live update checks.
     audit = asyncio.create_task(conversations(gateway, args)) if args.check_routing else None
-    await scheduled_update(client, gateway, db)
+    await full_update(client, gateway, db, manual=args.manual_update)
     return await audit if audit else 0
 
 
@@ -414,6 +483,7 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--check-routing", action="store_true")
     parser.add_argument("--hybrid", action="store_true", help="Run EmbeddingGemma alongside SmartXH after migration")
+    parser.add_argument("--switch-embedding", action="store_true", help="Verify Q8_0 rebuild and CPU placement")
     parser.add_argument("--skip-conversations", action="store_true", help="Omit the 15 customer cases")
     parser.add_argument("--latency", action="store_true", help="Compare 20+20 SmartXH first-token samples")
     parser.add_argument("--probe-timeout", action="store_true",
@@ -422,15 +492,20 @@ def main() -> int:
                         help="Migrate the selected version to a profile without the embedding model")
     parser.add_argument("--pause", action="store_true", help="Pause for an interactive browser check")
     parser.add_argument("--probe-update", action="store_true", help="Start a real official update before shutdown")
-    parser.add_argument("--full-update", action="store_true", help="Run a full scheduled official update from the seed")
+    trigger = parser.add_mutually_exclusive_group()
+    trigger.add_argument("--manual-update", action="store_true", help="Run a full update using the admin API")
+    trigger.add_argument("--full-update", action="store_true", help="Run a full scheduled official update from the seed")
     parser.add_argument("--save-database", type=Path, help="New export path for a successful --full-update")
     args = parser.parse_args()
+    args.full_update |= args.manual_update
     if sys.platform != "linux" or not __debug__:
         parser.error("Requires native Linux with assertions enabled")
     if args.skip_conversations and args.check_routing:
         parser.error("--check-routing includes customer cases and cannot be paired with --skip-conversations")
     if args.latency and not args.hybrid:
         parser.error("--latency requires --hybrid")
+    if args.switch_embedding and (not args.hybrid or args.probe_update):
+        parser.error("--switch-embedding requires --hybrid and a stable database without --probe-update")
     if args.probe_timeout and not args.latency:
         parser.error("--probe-timeout requires --latency")
     if args.full_update and args.database:
@@ -483,7 +558,7 @@ def main() -> int:
             if args.pause:
                 pause_for_browser(client, root, password)
         key = secrets.token_urlsafe(24)
-        with deployment(cli, root / "destination", args, exported, key=key) as (client, gateway, db, _):
+        with deployment(cli, root / "destination", args, exported, key=key) as (client, gateway, db, password):
             assert database.snapshot(exported) == database.snapshot(db)
             migrated = status(client)
             assert catalog(client)["items"] == items
@@ -501,6 +576,24 @@ def main() -> int:
                     assert status(client)["hybridStatus"] == "ready"
             if args.probe_update:
                 task_id = begin_update(client, gateway)
+            if args.switch_embedding:
+                generation, count = _index_ready(client, gateway, db)
+                digest, _ = _placement(client, db)
+        if args.switch_embedding:
+            for mode in ("auto", "cpu"):
+                with deployment(cli, root / "destination", args, None, key=key,
+                                restart=(password, mode)) as (client, gateway, db, _):
+                    verify_auth(gateway, key)
+                    current, total = _index_ready(client, gateway, db)
+                    model, device = _placement(client, db)
+                    assert total == count
+                    if mode == "auto":
+                        assert generation != current and digest != model
+                        generation, digest = current, model
+                    else:
+                        assert device == "CPU" and generation == current and digest == model
+                    _probe_hybrid(gateway, lexical)
+            print("Same-profile model switch, automatic rebuild and CPU cache reuse verified", flush=True)
         assert database.head(db).pending is None
         if args.probe_update:
             from vastarmorai_service_manager.materials_sync.repository import Repository

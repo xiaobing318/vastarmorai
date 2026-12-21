@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
-from hashlib import sha256
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -18,8 +18,9 @@ from vastarmorai_mcp_materials.materials import parse_document
 
 from . import adapters, assets, comparison, verification
 from .adapters.contracts import ORIGIN
-from .fetcher import BudgetExceeded, Fetcher
+from .fetcher import MAX_IN_FLIGHT, BudgetExceeded, Fetcher
 from .history import Evidence, asset_key, detail, resource_url
+from .originals import Blob
 
 if TYPE_CHECKING:
     from .repository import Repository
@@ -38,10 +39,59 @@ _ANSWER_FIELDS = ("invalidated_fields", "invalidated_sections", "image_transcrip
                   "asset_urls", "related_urls", "transcription_status", "source_status")
 
 
+@asynccontextmanager
+async def _tasks():
+    """单个任务失败时保留原异常类型，交给上层处理取消、预算和发布错误。"""
+    try:
+        async with anyio.create_task_group() as group:
+            yield group
+    except ExceptionGroup as exc:
+        if len(exc.exceptions) == 1:
+            raise exc.exceptions[0] from None
+        raise
+
+
+class _Pending[T]:
+    def __init__(self, url: str):
+        self.url = url
+        self.ready = anyio.Event()
+
+    async def run(self, prepare: Callable[[str], Awaitable[T]]) -> None:
+        # 失败与成功的响应都按发现顺序处理。
+        try:
+            self.value = await prepare(self.url)
+        except Exception as exc:
+            self.value = exc
+        self.ready.set()
+
+    def result(self) -> T:
+        try:
+            if isinstance(self.value, Exception):
+                raise self.value
+            return self.value
+        finally:
+            del self.value
+
+
+class _InvalidPage(ValueError):
+    """官网内容校验失败会使历史证据失效，网络故障单独处理。"""
+
+
+def _parse(url: str, raw: bytes) -> tuple[adapters.Page, Blob]:
+    page = adapters.parse_page(url, raw)
+    if not page.records:
+        raise ValueError("官网资料为空")
+    text = verification.visible(raw)
+    for record in page.records:
+        verification.verify(record, text)
+    return page, Blob(raw)
+
+
 class _Round:
     def __init__(self, repository: Repository, check: bool, progress: Callable[[dict], None],
                  refresh: Callable | None = None):
         self.repository, self.check, self.progress = repository, check, progress
+        self.parsers = anyio.CapacityLimiter(2)
         self.refresh = refresh or repository.refresh
         self.now = datetime.now(ZoneInfo("Asia/Shanghai"))
         self.active = Evidence(repository)
@@ -72,6 +122,9 @@ class _Round:
         self.resolved: set[str] = set()
         self.wallpages: dict[str, set[str]] = {}
         self.directories: set[str] = set()
+        self.observed: dict[str, adapters.Record] = {}
+        self.deferred: set[str] = set()
+        self.buffered_assets: set[str] = set()
         self.records: dict[str, adapters.Record] = {}
         self.moves = defaultdict(lambda: defaultdict(list))
         self.destinations: dict[str, str] = {}
@@ -92,19 +145,64 @@ class _Round:
         self.errors: list[str] = []
         self.pages = 0
 
+    async def _ordered[T](self, fetcher: Fetcher, phase: str, queue: deque[str],
+                          prepare: Callable[[str], Awaitable[T]],
+                          consume: Callable[[_Pending[T], bool], None], *, done: int = 0) -> None:
+        # 队列只存网址。先完成的响应也占用窗口，直到按顺序处理完毕。
+        slots: deque[_Pending[T]] = deque()
+        try:
+            async with _tasks() as group:
+                while queue:
+                    self.progress({"phase": phase, "done": done, "total": done + len(queue), "bytes": fetcher.bytes})
+                    if fetcher.cancelled():
+                        raise CancelledError
+                    while len(slots) < min(MAX_IN_FLIGHT, len(queue)):
+                        slot = _Pending[T](queue[len(slots)])
+                        group.start_soon(slot.run, prepare)
+                        slots.append(slot)
+                    await slots[0].ready.wait()
+                    if fetcher.cancelled():
+                        raise CancelledError
+                    consume(slots.popleft(), False)
+                    queue.popleft()
+                    done += 1
+        except (BudgetExceeded, CancelledError, anyio.get_cancelled_exc_class()) as exc:
+            # A failed commit can also raise CancelledError. Do not attempt further
+            # writes when the repository itself interrupted the coordinator.
+            if isinstance(exc, CancelledError) and not fetcher.cancelled():
+                raise
+            # Keep verified evidence in discovery order, including changes and
+            # reappearances. Buffered results cannot supply candidate content.
+            for slot in slots:
+                if not slot.ready.is_set():
+                    continue
+                if not isinstance(slot.value, Exception) or isinstance(slot.value, (assets.InvalidOriginal, _InvalidPage)):
+                    consume(slot, True)
+            raise
+
     def _report(self, path: str, kind: str, detail: str, source: str) -> None:
         self.changes.append({"path": path, "kind": kind, "detail": detail, "source": source})
 
-    def _restrict(self, reasons: dict[Evidence, dict[str, str]], *, withdrawn: dict[str, bool] | None = None) -> None:
+    def _restrict(self, reasons: dict[Evidence, dict[str, str]], *, withdrawn: dict[str, bool] | None = None,
+                  buffered: bool = False) -> None:
         # A cancellation between two writes would otherwise let a rollback
         # revive invalid material. Include all dependents in this same commit.
         changes = {e.snapshot.version: restrictions for e in self.history
                    if (restrictions := e.restrictions(reasons.get(e, {})))}
+        if buffered:
+            # Keep these restrictions, including dependent paths, if an earlier
+            # independent change is published after the budget runs out.
+            self.deferred.update(reasons.get(self.active, {}))
         if not self.check and (withdrawn or changes):
             try:
                 self.repository.restrict_versions(changes, withdrawn=withdrawn)
             except ValueError as exc:
                 raise RuntimeError("未能提交资料失效状态") from exc
+
+    def _defer_recovery(self, paths: set[str]) -> None:
+        """Reappearing evidence cannot restore its dependents until it is accepted."""
+        affected = comparison.affected_paths(self.active.dependents, paths)
+        self.deferred.update(affected & self.snapshot.restrictions.keys())
 
     def _reappeared(self, identities: set[str]) -> None:
         # A confirmed reappearance breaks the streak even if this candidate
@@ -114,7 +212,7 @@ class _Round:
         if reset and not self.check:
             self.repository.set_missing(reset)
 
-    def _failed_page(self, url: str, message: str, *, unsafe: bool) -> None:
+    def _failed_page(self, url: str, message: str, *, unsafe: bool, buffered: bool = False) -> None:
         self.errors.append(f"{url} — {message}")
         if (not self.probing_history
                 and urlsplit(url).path.strip("/").partition("/")[0] in ("vga", *adapters.products.SERIES)):
@@ -124,18 +222,19 @@ class _Round:
             reasons = {e: e.unavailable(url, message) for e in self.history}
             if url == ORIGIN + "/":
                 for evidence in self.history:
-                    reasons[evidence].update(self._external_entries(evidence, unavailable=True))
-            self._restrict(reasons)
+                    reasons[evidence].update(self._external_entries(evidence, unavailable=True, buffered=buffered))
+            self._restrict(reasons, buffered=buffered)
             self.invalid.update(reasons[self.active])
         else:
             self.unavailable.add(url)
             self._restrict({e: e.unverified_pages(self.active, {url}) for e in self.history[1:]})
 
-    def _external_entries(self, evidence: Evidence, *, unavailable: bool = False) -> dict[str, str]:
+    def _external_entries(self, evidence: Evidence, *, unavailable: bool = False,
+                          buffered: bool = False) -> dict[str, str]:
         """Keep externally reviewed material only under its original official entry."""
         blocked = {}
         for role, title, kind, child_kind in _EXTERNAL:
-            menu = self.records.get(role)
+            menu = self.observed.get(role)
             if not menu and not unavailable:
                 continue
             parents = evidence.manual.get(kind, {})
@@ -148,7 +247,7 @@ class _Round:
                     blocked[path] = _DETACHED
                     if evidence is self.active:
                         self._report(path, "restricted", _DETACHED, ORIGIN + "/")
-                elif evidence is self.active and self.snapshot.restrictions.get(path) == _DETACHED:
+                elif not buffered and evidence is self.active and self.snapshot.restrictions.get(path) == _DETACHED:
                     self.restored[path] = self.snapshot.documents[path]
                     self._report(path, "changed", "官网恢复原入口，沿用原核验状态和日期", menu.source_url)
         return blocked
@@ -158,7 +257,7 @@ class _Round:
         self.directories.add(kind)
         for evidence in self.history:
             for key, path in evidence.paths.items():
-                if evidence.docs[path].metadata["page_type"] == kind and key not in self.records:
+                if evidence.docs[path].metadata["page_type"] == kind and key not in self.observed:
                     reasons[evidence][path] = "官网目录已缺少该条目，等待完整检查确认下架"
 
     def _catalogues(self, url: str, page: adapters.Page, reasons: dict[Evidence, dict[str, str]]) -> None:
@@ -174,7 +273,7 @@ class _Round:
 
     def _product(self, record: adapters.Record, path: str) -> tuple[adapters.Record, bool]:
         if ORIGIN + "/" not in self.unavailable:
-            return verification.bind_banners(self.records.get("official:official_channels"), record), False
+            return verification.bind_banners(self.observed.get("official:official_channels"), record), False
         # A homepage outage says nothing about a previously verified banner.
         # Carry it only if the complete resulting product is otherwise identical.
         previous = self.sources.get(path, {})
@@ -189,66 +288,86 @@ class _Round:
             return retained, True
         return record, False
 
-    def _accept(self, url: str, final: str, raw: bytes) -> tuple[str, ...]:
-        page = adapters.parse_page(final, raw)
-        if not page.records:
-            raise ValueError("官网资料为空")
-        text = verification.visible(raw)
-        occupied = set(self.resources)
-        proposed = {}
-        for record in page.records:
-            verification.verify(record, text)
-            if record.key in proposed or record.key in self.records:
-                raise ValueError(f"条目标识发生冲突 {record.key}")
-            path = self.active.destination(record, occupied)
-            proposed[record.key] = path
-            occupied.add(path)
+    def _observe_page(self, url: str, page: adapters.Page, page_hash: str, proposed: dict[str, str], *,
+                      buffered: bool) -> list[tuple[adapters.Record, str, str | None]]:
+        """Compare verified facts against every retained binding before archiving any content."""
         returned = set()
-        self.destinations.update(proposed)
-        seen = set()
         restrict = defaultdict(dict)
-        page_hash = sha256(raw).hexdigest() if self.check else self.repository.put_blob(raw)
-        captured = datetime.now(ZoneInfo("UTC")).isoformat()
-        same_page = self.seed_pages.get(urlsplit(final).path) == page_hash
+        same_page = self.seed_pages.get(urlsplit(url).path) == page_hash
+        observed = []
         for record in page.records:
-            path = proposed[record.key]
             retained = False
-            prior_path = self.paths.get(self.active.match(record), path)
+            prior_path = self.paths.get(self.active.match(record), proposed[record.key])
             if record.page_type == "product_detail":
                 record, retained = self._product(record, prior_path)
-            self.records[record.key] = record
-            self.resources[path] = list(dict.fromkeys(map(resource_url, record.asset_urls)))
-            seen.update(self.resources[path])
+            self.observed[record.key] = record
             digest = verification.fingerprint(record)
+            observed.append((record, digest, prior_path if retained else None))
             for evidence in self.history:
-                identity = evidence.match(record)
-                if identity not in evidence.paths:
+                key = evidence.match(record)
+                if key not in evidence.paths:
                     continue
-                old_path = evidence.paths[identity]
-                if (identity == record.key and evidence is self.active
+                old_path = evidence.paths[key]
+                identity = evidence.identities[old_path]
+                if (key == record.key and self.bindings[identity] is evidence
                         and evidence.same_identity(old_path, record)):
-                    returned.add(evidence.identities[old_path])
+                    returned.add(identity)
                 if "fingerprint" not in evidence.sources[old_path]:
                     for resource in record.asset_urls:
                         if asset_key(resource) in self.hashes:
                             evidence.owners[asset_key(resource)].add(old_path)
-                if identity != record.key:
-                    self.moves[evidence][identity].append(record.key)
+                if key != record.key:
+                    if not buffered:
+                        self.moves[evidence][key].append(record.key)
                     restrict[evidence][old_path] = "同一组产品编号出现新的官网地址，等待核验"
                 elif evidence.changed(old_path, record, digest, same_page):
                     restrict[evidence][old_path] = "官网事实已更新，等待新版本核验"
-            identity_key = record.identity_key
+        for evidence in self.history:
+            restrict[evidence].update(evidence.changed_citations(url, page))
+            if url == ORIGIN + "/":
+                restrict[evidence].update(self._external_entries(evidence, buffered=buffered))
+        self._catalogues(url, page, restrict)
+        self._restrict(restrict, buffered=buffered)
+        self._reappeared(returned)
+        return observed
+
+    def _accept(self, url: str, page: adapters.Page, raw: Blob, *, buffered: bool) -> tuple[str, ...]:
+        page_hash = raw.digest
+        occupied = set(self.resources)
+        proposed = {}
+        for record in page.records:
+            if record.key in proposed or record.key in self.observed:
+                raise ValueError(f"条目标识发生冲突 {record.key}")
+            path = self.active.destination(record, occupied)
+            proposed[record.key] = path
+            occupied.add(path)
+        observed = self._observe_page(url, page, page_hash, proposed, buffered=buffered)
+        if buffered:
+            # Cross-source comparisons still use only material accepted for publication.
+            self._defer_recovery(set(proposed.values()))
+            self.unavailable.add(url)
+            return ()
+        if not self.check:
+            self.repository.put_blob(raw)
+        self.destinations.update(proposed)
+        captured = datetime.now(ZoneInfo("UTC")).isoformat()
+        seen = set()
+        for record, digest, retained_from in observed:
+            path = proposed[record.key]
+            self.records[record.key] = record
+            self.resources[path] = list(dict.fromkeys(map(resource_url, record.asset_urls)))
+            seen.update(self.resources[path])
             self.provenance[path] = {
-                "key": record.key, "url": url, "finalUrl": final, "locator": record.locator,
-                "identityKey": identity_key,
+                "key": record.key, "url": url, "finalUrl": url, "locator": record.locator,
+                "identityKey": record.identity_key,
                 "htmlSha256": page_hash, "checkedHtmlSha256": page_hash,
                 "capturedAt": captured, "facts": record.facts, "pageAssets": [],
                 "officialText": record.body, "relatedUrls": list(record.related_urls),
                 "checkedAt": self.now.isoformat(), "fingerprint": digest, "missing": 0,
             }
-            if retained:
+            if retained_from:
                 self.provenance[path]["warning"] = "官网首页暂不可用，沿用上次核验的首页介绍。"
-                self.provenance[path]["checkedAt"] = self.sources[prior_path]["checkedAt"]
+                self.provenance[path]["checkedAt"] = self.sources[retained_from]["checkedAt"]
         self.business_assets.update(seen)
         # Keep one ordered archive link per page resource. It is deliberately
         # absent from the verified record, fingerprint and citation graph.
@@ -256,14 +375,6 @@ class _Round:
         extras = [u for u in dict.fromkeys(map(resource_url, page.assets)) if u not in seen]
         self.provenance[anchor]["pageAssets"] = extras
         self.resources[anchor].extend(extras)
-        for evidence in self.history:
-            restrict[evidence].update(evidence.changed_citations(final, page))
-        if final == ORIGIN + "/":
-            for evidence in self.history:
-                restrict[evidence].update(self._external_entries(evidence))
-        self._catalogues(final, page, restrict)
-        self._restrict(restrict)
-        self._reappeared(returned)
         self.pages += 1
         return page.links
 
@@ -271,6 +382,56 @@ class _Round:
         queue = deque(adapters.SEEDS)
         seen = set(queue)
         visited = self.resolved
+
+        type Result = tuple[str, tuple[adapters.Page, Blob] | None]
+
+        async def prepare(url: str) -> Result:
+            response = await fetcher.get(url)
+            if response.url != url or response.status in {404, 410}:
+                return response.url, None
+            try:
+                parsed = await anyio.to_thread.run_sync(_parse, url, response.body, limiter=self.parsers)
+            except ValueError as exc:
+                raise _InvalidPage(str(exc)) from exc
+            return response.url, parsed
+
+        def consume(slot: _Pending[Result], buffered: bool) -> None:
+            url = slot.url
+            try:
+                final, parsed = slot.result()
+            except BudgetExceeded:
+                raise
+            except ValueError as exc:
+                self._failed_page(url, str(exc), unsafe=isinstance(exc, _InvalidPage), buffered=buffered)
+                return
+            # 重定向到首页或第一页，不能用作目录、分页或详情仍然存在的证据。
+            if final != url:
+                self._failed_page(url, f"官网页面重定向至其他地址 {final}", unsafe=True, buffered=buffered)
+                return
+            if parsed is None:
+                if self.probing_history and not buffered:
+                    self.missing.add(url)
+                    visited.add(url)
+                    message = "官网详情已无法访问，等待完整检查确认下架"
+                    self._restrict({e: e.unavailable(url, message) for e in self.history})
+                else:
+                    self._failed_page(url, "官网链接失效，目录仍可见", unsafe=True, buffered=buffered)
+                return
+            if url in visited:
+                return
+            try:
+                links = self._accept(url, *parsed, buffered=buffered)
+            except ValueError as exc:
+                self._failed_page(url, str(exc), unsafe=True, buffered=buffered)
+                return
+            visited.add(url)
+            for link in links:
+                if link not in seen:
+                    if len(seen) >= 2000:
+                        raise BudgetExceeded("官网分页或链接数量超出限制")
+                    queue.append(link)
+                    seen.add(link)
+
         # Probe historical detail URLs only after all officially linked pages
         # and redirects have been visited. Absence from one menu is insufficient.
         for probing in (False, True):
@@ -293,45 +454,7 @@ class _Round:
                             if url not in seen and url not in visited:
                                 queue.append(url)
                                 seen.add(url)
-            while queue:
-                url = queue.popleft()
-                self.progress({"phase": "pages", "done": len(seen) - len(queue) - 1,
-                               "total": len(seen), "bytes": fetcher.bytes})
-                try:
-                    response = await fetcher.get(url)
-                except BudgetExceeded:
-                    raise
-                except ValueError as exc:
-                    self._failed_page(url, str(exc), unsafe=False)
-                    continue
-                # A redirect to an already visited home page or page 1 must
-                # never satisfy a missing directory, pagination or detail.
-                if response.url != url:
-                    self._failed_page(url, f"官网页面重定向至其他地址 {response.url}", unsafe=True)
-                    continue
-                if response.status in {404, 410}:
-                    if probing:
-                        self.missing.add(url)
-                        visited.add(url)
-                        message = "官网详情已无法访问，等待完整检查确认下架"
-                        self._restrict({e: e.unavailable(url, message) for e in self.history})
-                    else:
-                        self._failed_page(url, "官网链接失效，目录仍可见", unsafe=True)
-                    continue
-                if response.url in visited:
-                    continue
-                try:
-                    links = self._accept(url, response.url, response.body)
-                except ValueError as exc:
-                    self._failed_page(url, str(exc), unsafe=True)
-                    continue
-                visited.add(response.url)
-                for link in links:
-                    if link not in seen:
-                        if len(seen) >= 2000:
-                            raise BudgetExceeded("官网分页或链接数量超出限制")
-                        queue.append(link)
-                        seen.add(link)
+            await self._ordered(fetcher, "pages", queue, prepare, consume, done=len(seen) - len(queue))
 
     def _defer_product_moves(self) -> None:
         """An unreachable detail could still claim the SKU. Keep its old identity and strike."""
@@ -399,7 +522,7 @@ class _Round:
                 present.update(historical.get(key, ()))
         self._reappeared(present)
 
-    def _original_status(self, url: str, digest: str | None) -> str | None:
+    def _original_status(self, url: str, digest: str | None, *, buffered: bool = False) -> str | None:
         url = resource_url(url)
         reasons = {}
         before = None
@@ -408,11 +531,17 @@ class _Round:
             if evidence is self.active:
                 before = previous
         dead = digest is None
+        if buffered and not dead:
+            # A digest can disprove a transcript without supplying a replacement.
+            # Only an accepted download can clear a prior withdrawal.
+            self.buffered_assets.add(asset_key(url))
+            self._restrict(reasons, buffered=True)
+            return before
         aliases = self.withdrawn.get(url, ())
         update = {key: False for key in aliases if key != url}
         if dead != (url in aliases):
             update[url] = dead
-        self._restrict(reasons, withdrawn=update)
+        self._restrict(reasons, withdrawn=update, buffered=buffered)
         if dead:
             self.withdrawn[url] = {url}
         else:
@@ -434,21 +563,25 @@ class _Round:
                 if key not in scheduled:
                     probes[url] = previous
                     scheduled.add(key)
-        pending = (*owners, *probes)
-        total = len(pending)
+        pending = deque((*owners, *probes))
         if len(owners) > 2000:
-            self._unverified_assets(pending, "官网原件数量超出限制")
+            self._unverified_assets(tuple(pending), "官网原件数量超出限制")
             raise BudgetExceeded("官网原件数量超出限制")
-        for index, url in enumerate(pending):
-            self.progress({"phase": "assets", "done": index, "total": total, "bytes": fetcher.bytes})
+
+        async def prepare(url: str) -> assets.Original:
             previous = probes.get(url) or self.originals.get(url, {})
             affected = self.active.owners.get(asset_key(url), ())
             restricted = url in self.withdrawn or any(p in self.snapshot.restrictions for p in affected)
+            return await assets.prepare(self.repository, fetcher, url, {} if restricted else previous,
+                                        self.now, check=self.check or url in probes, limiter=self.parsers)
+
+        def consume(slot: _Pending[assets.Original], buffered: bool) -> None:
+            url = slot.url
+            linked = url in probes or url in self.business_assets or any(asset_key(url) in e.owners for e in self.history)
             try:
-                item = await assets.acquire(self.repository, fetcher, url, {} if restricted else previous,
-                                            self.now, check=self.check or url in probes)
-            except BudgetExceeded as exc:
-                self._unverified_assets(pending[index:], str(exc))
+                original = slot.result()
+                item = original.metadata if buffered else original.save(self.repository)
+            except BudgetExceeded:
                 raise
             except assets.InvalidOriginal as exc:
                 self.missing_assets[url] = str(exc)
@@ -456,28 +589,40 @@ class _Round:
                     self._report("", "restricted", f"历史原件已失效，相关转录暂停引用。{exc}", url)
                 elif url in self.business_assets:
                     self.errors.append(f"{url} — {exc}")
-                if url in probes or url in self.business_assets or any(asset_key(url) in e.owners for e in self.history):
-                    self._original_status(url, None)
-                continue
+                if linked:
+                    self._original_status(url, None, buffered=buffered)
+                return
             except ValueError as exc:
                 self._unverified_assets((url,), str(exc))
                 if url in probes or url in self.business_assets:
                     self.errors.append(f"{url} — {exc}")
-                continue
+                return
+            if url not in probes and not buffered:
+                self.downloaded[url] = item
+            if not linked:
+                return
+            digest = self._original_status(url, item["sha256"], buffered=buffered)
+            if buffered:
+                paths = set(owners.get(url, ()))
+                self._defer_recovery(paths.union(self.active.owners.get(asset_key(url), ())))
+                if url in self.withdrawn:
+                    self.deferred.update(paths)
             if url in probes:
-                self._original_status(url, item["sha256"])
-                if previous["sha256"] != item["sha256"]:
+                if probes[url]["sha256"] != item["sha256"]:
                     self._report("", "restricted", "历史原件摘要已变化，相关转录暂停引用", url)
-                continue
-            self.downloaded[url] = item
-            if url not in self.business_assets and not any(asset_key(url) in e.owners for e in self.history):
-                continue
-            if digest := self._original_status(url, item["sha256"]):
+            elif digest:
                 self._report(owners[url][0], "asset", f"- {digest}\n+ {item['sha256']}", url)
 
+        try:
+            await self._ordered(fetcher, "assets", pending, prepare, consume)
+        except BudgetExceeded as exc:
+            self._unverified_assets(tuple(pending), str(exc))
+            raise
+
     def _unverified_assets(self, urls: tuple[str, ...], reason: str) -> None:
-        self.missing_assets.update(dict.fromkeys(urls, reason))
-        keys = {asset_key(url) for url in urls}
+        for url in urls:
+            self.missing_assets.setdefault(url, reason)
+        keys = {asset_key(url) for url in urls} - self.buffered_assets
         self._restrict({e: e.unverified_assets(self.active, keys) for e in self.history[1:]})
 
     def _confirmed_missing(self, doc) -> bool:
@@ -640,7 +785,8 @@ class _Round:
 
     def _finish(self, fetcher: Fetcher) -> dict:
         self.progress({"phase": "compare", "done": 0, "total": len(self.records), "bytes": fetcher.bytes})
-        changes, sources, links = self.restored.copy(), {}, {}
+        changes = {path: raw for path, raw in self.restored.items() if path not in self.deferred}
+        sources, links = {}, {}
         changed_links = False
         if not self.errors:
             self._confirm_absences()
@@ -651,6 +797,8 @@ class _Round:
             if fetcher.cancelled():
                 raise CancelledError
             path = self.destinations[key]
+            if path in self.deferred:
+                continue
             prior = self.old.get(path)
             source = self.provenance[path]
             # Rolled-back or interrupted generations can still contain the
@@ -736,8 +884,8 @@ class _Round:
                        "bytes": fetcher.bytes, "requests": fetcher.requests},
         }
 
-    async def execute(self, cancelled: Callable[[], bool]) -> dict:
-        async with Fetcher(cancelled) as fetcher:
+    async def execute(self, cancelled: Callable[[], bool], requests_per_second: int) -> dict:
+        async with Fetcher(cancelled, requests_per_second=requests_per_second) as fetcher:
             self._restrict({
                 e: {path: _UNRESOLVED for paths in e.ambiguous.values() for path in paths}
                 for e in self.history if e.ambiguous
@@ -757,7 +905,7 @@ class _Round:
             # A wallpaper can move to another page. Reading its old page
             # does not verify the row when the remaining pages did not load.
             unseen = {e: {path for key, path in e.paths.items()
-                          if key not in self.records and e.docs[path].metadata["page_type"] == "wallpaper"}
+                          if key not in self.observed and e.docs[path].metadata["page_type"] == "wallpaper"}
                       for e in self.history[1:] if "wallpaper" not in self.directories}
             self._restrict({e: e.unverified_pages(self.active, unresolved, unseen=unseen.get(e))
                             for e in self.history[1:]})
@@ -771,14 +919,15 @@ class _Round:
             # A later withdrawal can remove the active evidence that allowed a
             # temporary outage earlier in this round. Recheck before publication.
             if unresolved or self.missing_assets or any(unseen.values()):
-                missing = {asset_key(url) for url in self.missing_assets}
+                missing = {asset_key(url) for url in self.missing_assets} - self.buffered_assets
                 self._restrict({e: {**e.unverified_pages(self.active, unresolved, unseen=unseen.get(e)),
                                     **e.unverified_assets(self.active, missing)} for e in self.history[1:]})
             return self._finish(fetcher)
 
 
 def run(repository: Repository, *, check: bool, cancelled: Callable[[], bool],
-        progress: Callable[[dict], None], refresh: Callable | None = None) -> dict:
+        progress: Callable[[dict], None], refresh: Callable | None = None,
+        requests_per_second: int = 2) -> dict:
     """Run inside a manager worker thread, interrupting slow network reads on shutdown."""
     async def guarded():
         async def watch(scope):
@@ -786,19 +935,14 @@ def run(repository: Repository, *, check: bool, cancelled: Callable[[], bool],
                 await anyio.sleep(.2)
             scope.cancel()
 
-        async with anyio.create_task_group() as group:
+        async with _tasks() as group:
             group.start_soon(watch, group.cancel_scope)
             try:
-                return await _Round(repository, check, progress, refresh).execute(cancelled)
+                return await _Round(repository, check, progress, refresh).execute(cancelled, requests_per_second)
             finally:
                 group.cancel_scope.cancel()
         raise CancelledError
 
     if cancelled():
         raise CancelledError
-    try:
-        return anyio.run(guarded)
-    except ExceptionGroup as exc:
-        if len(exc.exceptions) == 1:
-            raise exc.exceptions[0] from None
-        raise
+    return anyio.run(guarded)

@@ -6,13 +6,15 @@ import os
 import sys
 from dataclasses import dataclass
 from functools import cache
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
+from vastarmorai_mcp_materials.config import validate_embedding_options
 from vastarmorai_mcp_runtime.paths import checked_path, paths
 from vastarmorai_mcp_runtime.endpoints import http_origin, positive_timeout
 
+from .deployment_paths import CONFIGURATION_VERSION, resolve_path
 from .preset import render_preset
 from .providers import get_provider, is_service_id
 
@@ -39,17 +41,6 @@ def _schema_path() -> Path:
     if packaged.is_file():
         return packaged
     return Path(__file__).resolve().parents[2] / "vastarmorai.schema.json"
-
-
-def resolve_path(value: str, base: Path) -> Path:
-    windows_path = PureWindowsPath(value)
-    if windows_path.drive and not windows_path.root:
-        raise ValueError(f"Drive-relative paths are not supported: {value}")
-    # Do not silently interpret a Windows drive path as a relative POSIX path.
-    if os.name != "nt" and windows_path.is_absolute():
-        raise ValueError(f"Windows path is not valid on this platform: {value}")
-    path = Path(value).expanduser()
-    return (path if path.is_absolute() else base / path).resolve()
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -119,6 +110,8 @@ class LauncherConfig:
     models_root: Path
     models_dir: Path
     preset: Path
+    embedding_models_dir: Path
+    embedding_preset: Path
     log_dir: Path
     origins: tuple[str, ...]
 
@@ -199,8 +192,8 @@ def startup_timeout(config: dict[str, Any]) -> float:
 def validate_configuration_data(raw: Any) -> dict[str, Any]:
     """Validate schema and semantics without requiring deployment files to exist."""
     raw = _copy_json_value(raw)
-    if isinstance(raw, dict) and raw.get("configurationVersion") != 4:
-        raise ValueError("Unsupported configurationVersion (expected 4)")
+    if isinstance(raw, dict) and raw.get("configurationVersion") != CONFIGURATION_VERSION:
+        raise ValueError(f"Unsupported configurationVersion (expected {CONFIGURATION_VERSION})")
     schema = read_json(_schema_path())
     validator = Draft202012Validator(schema)
     errors = sorted(validator.iter_errors(raw), key=lambda item: str(list(item.path)))
@@ -210,6 +203,14 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
             f"{'.'.join(map(str, error.path)) or '<root>'} ({error.validator})" for error in errors
         )
         raise ValueError(f"Configuration does not match vastarmorai.schema.json: {details}")
+    embedding = raw["embeddingServer"]
+    try:
+        validate_embedding_options(
+            embedding["queryTemplate"], embedding["documentTemplate"],
+            embedding["minSimilarity"], embedding["inputBytes"],
+        )
+    except ValueError as exc:
+        raise ValueError(f"embeddingServer.{exc}") from exc
     schedule = raw.setdefault("materialsSync", {})
     for key, field in schema["properties"]["materialsSync"]["properties"].items():
         schedule.setdefault(key, field["default"])
@@ -283,6 +284,7 @@ def load_config(path: str | Path, *, validate_files: bool = True, validate_mcp_f
     config_path = Path(path).expanduser().resolve()
     raw = validate_configuration(config_path)
     llama = raw["llamaServer"]
+    embedding = raw["embeddingServer"]
     base = config_path.parent
     install_directory = resolve_path(llama["installDirectory"], base)
     executable = install_directory / "bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
@@ -294,6 +296,9 @@ def load_config(path: str | Path, *, validate_files: bool = True, validate_mcp_f
         models_root=models_root,
         models_dir=resolve_path(llama["modelsDirectory"], models_root),
         preset=resolve_path(llama["modelsPreset"], base),
+        # Availability is checked separately so a missing embedding model only disables semantic search.
+        embedding_models_dir=resolve_path(embedding["modelsDirectory"], models_root),
+        embedding_preset=resolve_path(embedding["modelsPreset"], base),
         log_dir=checked_path(paths().state / "logs"),
         origins=_allowed_origins(raw),
     )

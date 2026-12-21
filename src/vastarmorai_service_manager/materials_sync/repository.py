@@ -30,7 +30,7 @@ _MAINTENANCE = ("source-manifest", "source-conflicts", "manual-downloads", "para
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _seed_digest(db: sqlite3.Connection) -> str:
@@ -67,7 +67,7 @@ def _seal(db: sqlite3.Connection, version: int) -> None:
 def _check_version(db: sqlite3.Connection, version: int) -> None:
     row = db.execute("SELECT digest FROM versions WHERE id=?", (version,)).fetchone()
     if not row or _version_digest(db, version) != row[0]:
-        raise ValueError(f"资料版本 {version} 内容摘要不匹配")
+        raise ValueError("资料版本内容摘要不匹配")
 
 
 def _enforce_reviews(db: sqlite3.Connection) -> None:
@@ -120,9 +120,7 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
     sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name='versions'").fetchall()
     if len(sequence) != 1 or type(sequence[0][0]) is not int or sequence[0][0] < max(versions):
         raise ValueError("资料版本序号异常")
-    for created, in db.execute("SELECT created FROM versions WHERE confirmed=1"):
-        if datetime.fromisoformat(created).tzinfo is None:
-            raise ValueError("资料版本缺少时区")
+    catalog.confirmed(db)
     for progress, report in db.execute("SELECT progress,report FROM tasks"):
         if not all(isinstance(json.loads(value), dict) for value in (progress, report)):
             raise ValueError("资料任务记录损坏")
@@ -365,14 +363,20 @@ def _recover_activation(db: sqlite3.Connection) -> None:
     db.execute("DELETE FROM versions WHERE confirmed=0")
 
 
-def _retain(db: sqlite3.Connection, limit: int) -> list[int]:
-    """Retain the new head and its parent first, then fill by monotonic publication ID."""
-    candidates = db.execute(
-        "SELECT v.id FROM versions v CROSS JOIN publication p WHERE v.confirmed=1 "
-        "ORDER BY v.id=p.active DESC, v.id=p.previous DESC, v.id DESC LIMIT -1 OFFSET ?", (limit,),
-    )
-    removed = [v for v, in candidates]
-    db.executemany("DELETE FROM versions WHERE id=?", ((v,) for v in removed))
+def _retain(db: sqlite3.Connection, editions: dict[int, catalog.Edition], limit: int) -> list[int]:
+    """新活动版和上一活动版优先，其余按创建时间从新到旧保留。"""
+    head = database.read_head(db)
+    ordered = sorted(editions, key=lambda v: v not in (head.active, head.previous))
+    removed = ordered[limit:]
+    if removed:
+        # 在删除创建时间前，给旧版程序留下的历史报告补齐可查证的名称。
+        for task, raw in db.execute("SELECT id,report FROM tasks WHERE status<>'running'").fetchall():
+            report = json.loads(raw)
+            fields = len(report)
+            catalog.name_report(report, editions)
+            if len(report) != fields:
+                db.execute("UPDATE tasks SET report=? WHERE id=?", (_json(report), task))
+        db.executemany("DELETE FROM versions WHERE id=?", ((v,) for v in removed))
     return removed
 
 
@@ -476,7 +480,7 @@ class Repository:
 
     def confirmed_versions(self) -> tuple[int, ...]:
         with database.reader(self.path) as db:
-            return tuple(row[0] for row in db.execute("SELECT id FROM versions WHERE confirmed=1 ORDER BY id DESC"))
+            return tuple(catalog.confirmed(db))
 
     def identities(self, version: int | None = None) -> dict[str, str]:
         with database.reader(self.path) as db:
@@ -520,7 +524,7 @@ class Repository:
     def has_blob(self, sha256: str) -> bool:
         return originals.has_blob(self.path, sha256)
 
-    def put_blob(self, data: bytes) -> str:
+    def put_blob(self, data: bytes | originals.Blob) -> str:
         return originals.put_blob(self.path, data)
 
     def restrict(self, reasons: dict[str, str], *, version: int | None = None) -> None:
@@ -616,8 +620,10 @@ class Repository:
                 _seal(db, version)
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
-            summary = {**(report or {}), "published": version, "version": version,
-                       "prunedVersions": _retain(db, max_versions) if fresh else []}
+            editions = catalog.confirmed(db)
+            removed = _retain(db, editions, max_versions) if fresh else []
+            summary = {**(report or {}), "published": version, "version": version, "versionName": editions[version].name,
+                       "prunedVersions": removed, "prunedVersionNames": [editions[v].name for v in removed]}
             if fresh:
                 _backfill_pages(db)
             _finish_missing(db, candidate=version if summary.get("complete", True) else None)

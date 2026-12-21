@@ -13,25 +13,21 @@ import sys
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Iterator
 
 from vastarmorai_mcp_runtime.paths import UserPaths, checked_path, home_lease, ordinary_path, paths
 
 from . import __version__, state
 from .state import require_managed_config
-from .config import read_json, resolve_path, validate_configuration_data
+from .config import read_json, validate_configuration_data
+from .deployment_paths import (
+    CONFIGURATION_VERSION, DATA_FORMATS, LAYOUT_VERSION, catalog_profiles, protected_paths, resolve_path,
+)
 from .materials_sync import DATABASE_FILES, VECTOR_FILES
 
-LAYOUT_VERSION = 1
-DATA_FORMATS = {
-    "configurationVersion": 4,
-    "sessionVersion": 3,
-    "sessionApplicationId": "0x56415349",
-    "analyticsVersion": "0.11.0",
-    "credentialAlgorithm": "pbkdf2-sha256",
-}
 CONFIG = "config/vastarmorai.json"
 KEYS = "config/vastarmorai-secrets.json"
+SCHEMA = "config/vastarmorai.schema.json"
 LAYOUT = "config/layout.json"
 CATALOG = "config/managed-configs.json"
 RESOURCE_PREFIXES = ("config/configure/", "data/src/")
@@ -40,7 +36,7 @@ MATERIALS = "data/src/vastarmorai-materials/"
 # upgrades, remove reintroduced names and pin retirement_digest() when the list is nonempty.
 RETIRED_MATERIALS: tuple[str, ...] = ()
 RETIREMENT_SHA256 = ""
-Source = Path | bytes | Callable[[Path], None]
+Source = Path | bytes
 
 
 def valid_digest(value: object) -> bool:
@@ -100,7 +96,7 @@ def templates(user: UserPaths) -> dict[str, bytes | Path]:
     files = {
         CONFIG: encoded(config),
         KEYS: encoded({"keys": {}}),
-        "config/vastarmorai.schema.json": root / "vastarmorai.schema.json",
+        SCHEMA: root / "vastarmorai.schema.json",
     }
     for folder, area in (("configure", "config"), ("src/vastarmorai-materials", "data"), ("src/data", "data")):
         for path in files_under(root / folder):
@@ -151,40 +147,6 @@ def _retirement_keys(sources: dict[str, bytes | Path]) -> list[str]:
     return keys
 
 
-def _protected_paths(user: UserPaths, config: Path, raw: dict, *, strict: bool = False) -> set[str]:
-    """Retain physical paths even when an external configuration is later removed."""
-    protected: set[str] = set()
-    builtin = {ordinary_path(user.data) / "src/vastarmorai-materials", ordinary_path(user.data) / "src/data"}
-
-    def remember(value: object, base: Path, *, materials: bool = False) -> Path | None:
-        # A malformed path must remain editable on the desktop diagnostics page.
-        if not isinstance(value, str) or not value:
-            return None
-        try:
-            path = resolve_path(value, base)
-        except (OSError, ValueError):
-            if strict:
-                raise
-            return None
-        if not materials or ordinary_path(path) not in builtin:
-            protected.add(str(path))
-        return path
-
-    llama = raw.get("llamaServer")
-    if isinstance(llama, dict):
-        remember(llama.get("installDirectory"), config.parent)
-        models = remember(llama.get("modelsRoot"), config.parent)
-        if models is not None:
-            remember(llama.get("modelsDirectory"), models)
-    servers = raw.get("mcpServers")
-    if isinstance(servers, list):
-        for service in servers:
-            if (isinstance(service, dict) and service.get("type") == "materials"
-                    and isinstance(service.get("settings"), dict)):
-                remember(service["settings"].get("root"), config.parent, materials=True)
-    return protected
-
-
 def _can_enroll_vectors(cache: Path) -> bool:
     """Claim only an unused cache name. Unsafe caches must not block keyword search."""
     try:
@@ -194,27 +156,19 @@ def _can_enroll_vectors(cache: Path) -> bool:
 
 
 class Layout:
-    """Serialize initialization, resource refresh and legacy import with settings edits."""
+    """Serialize initialization and resource refresh with settings edits."""
 
     def __init__(self, user: UserPaths):
         state.check_home(user)
         self.user = user
         self.managed = {key: str(getattr(user, key)) for key in ("config", "data", "state", "cache")}
         self.roots = {key: state.io_directory(Path(value)) for key, value in self.managed.items()}
-        self.select()
+        self.config = user.config / "vastarmorai.json"
         self.journal = user.config / "layout-pending.json"
         self.marker = user.config / "layout.json"
         self.previous: dict = {}
         self.pending_settings = state.io_directory(user.config / ".settings/pending.json")
         self.created_locks: set[str] = set()
-
-    def select(self, identifier: str = "") -> None:
-        if not isinstance(identifier, str) or (identifier and not re.fullmatch("[0-9a-f]{24}", identifier)):
-            raise ValueError("无效的用户配置标识")
-        self.identifier = identifier
-        self.config_key = f"config/profiles/{identifier}/vastarmorai.json" if identifier else CONFIG
-        self.config = self.user.config / self.config_key.removeprefix("config/")
-        self.roots["profile"], self.runtime = self.locations(self.config)
 
     def locations(self, path: Path) -> tuple[Path, Path]:
         return state.data_dir(path, base=self.user.data), state.state_dir(path, base=self.user.state)
@@ -261,49 +215,54 @@ class Layout:
             check_link(self.user.config / "vastarmorai-secrets.json")
             checked_path(self.journal)
             checked_path(self.marker)
-            self.recover()
-            self.select()
-            document = state.read_json(self.marker)
-            if document is None and self.target(CATALOG).exists():
-                raise ValueError("用户配置登记已存在且缺少布局记录")
-            if document is not None:
-                version = document.get("applicationVersion")
-                previous = document.get("templates")
-                if (type(document.get("layoutVersion")) is not int or document["layoutVersion"] != LAYOUT_VERSION
-                        or not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
-                        or tuple(map(int, version.split("."))) > tuple(map(int, __version__.split(".")))
-                        or document.get("formats") != DATA_FORMATS
-                        or not isinstance(document.get("profiles"), dict)
-                        or not isinstance(document.get("managedFiles"), list)
-                        or not all(isinstance(name, str) for name in document["managedFiles"])
-                        or not isinstance(previous, dict) or KEYS not in previous
-                        or not all(valid_digest(value) for value in previous.values())):
-                    raise ValueError("数据布局或应用版本不兼容，未改写用户数据")
-                if document.get("managedPaths") != self.managed:
-                    raise ValueError("应用目录与初始化记录不一致，请先恢复原有的用户目录设置")
-                profiles = document["profiles"]
-                for key, record in profiles.items():
-                    if (not re.fullmatch("[0-9a-f]{24}", key) or not isinstance(record, dict)
-                            or not isinstance(record.get("source"), dict)
-                            or not isinstance(record.get("files"), list)
-                            or not all(isinstance(name, str) for name in record["files"])
-                            or not all(isinstance(record.get(name), str) for name in ("config", "data", "runtime"))):
-                        raise ValueError("迁移配置登记记录损坏")
-                if profiles and (document.get("defaultProfile") not in profiles
-                                 or not isinstance(document.get("sharedFiles"), list)
-                                 or not all(isinstance(name, str) for name in document["sharedFiles"])
-                                 or not isinstance(document.get("importedFrom"), dict)
-                                 or not isinstance(document["importedFrom"].get("directory"), str)):
-                    raise ValueError("迁移来源登记记录损坏")
-                self.previous = document
+            self.previous = self._read_layout()
+            if self.journal.exists():
+                self.recover(resuming=True)
+                self.previous = self._read_layout()
             yield
 
-    def recover(self) -> None:
+    def _read_layout(self) -> dict:
+        document = state.read_json(self.marker)
+        if document is None and self.target(CATALOG).exists():
+            raise ValueError("用户配置登记已存在且缺少布局记录")
+        if document is not None:
+            version = document.get("applicationVersion")
+            previous = document.get("templates")
+            if (type(document.get("layoutVersion")) is not int or document["layoutVersion"] != LAYOUT_VERSION
+                    or not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+                    or tuple(map(int, version.split("."))) > tuple(map(int, __version__.split(".")))
+                    or document.get("formats") != DATA_FORMATS
+                    or not isinstance(document.get("profiles"), dict)
+                    or not isinstance(document.get("managedFiles"), list)
+                    or not all(isinstance(name, str) for name in document["managedFiles"])
+                    or not isinstance(previous, dict) or KEYS not in previous
+                    or not all(valid_digest(value) for value in previous.values())):
+                raise ValueError("数据布局或应用版本不兼容，未改写用户数据")
+            if document.get("managedPaths") != self.managed:
+                raise ValueError("应用目录与初始化记录不一致，请先恢复原有的用户目录设置")
+            profiles = document["profiles"]
+            for key, record in profiles.items():
+                if (not re.fullmatch("[0-9a-f]{24}", key) or not isinstance(record, dict)
+                        or not isinstance(record.get("source"), dict)
+                        or not isinstance(record.get("files"), list)
+                        or not all(isinstance(name, str) for name in record["files"])
+                        or not all(isinstance(record.get(name), str) for name in ("config", "data", "runtime"))):
+                    raise ValueError("迁移配置登记记录损坏")
+            if profiles and (document.get("defaultProfile") not in profiles
+                             or not isinstance(document.get("sharedFiles"), list)
+                             or not all(isinstance(name, str) for name in document["sharedFiles"])
+                             or not isinstance(document.get("importedFrom"), dict)
+                             or not isinstance(document["importedFrom"].get("directory"), str)):
+                raise ValueError("迁移来源登记记录损坏")
+        return document or {}
+
+    def recover(self, *, resuming: bool = False) -> None:
         """Replay only complete, verified staging sets. Never overwrite an intervening edit."""
         pending = state.read_json(self.journal)
         if pending is None:
             return
-        self.select(pending.get("profile", ""))
+        if pending.get("configurationVersion") != CONFIGURATION_VERSION:
+            raise ValueError("待恢复的布局版本不兼容，未改写用户数据")
         token = pending.get("id")
         if (not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token)
                 or pending.get("roots") != {k: str(v) for k, v in self.roots.items()}):
@@ -315,23 +274,29 @@ class Layout:
         verified = []
         for index, entry in enumerate(entries):
             if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                    or (entry["name"] not in (CONFIG, KEYS, SCHEMA, LAYOUT)
+                        and not entry["name"].startswith(RESOURCE_PREFIXES))
+                    or type(entry.get("remove")) is not bool
                     or (entry.get("before") is not None and not valid_digest(entry["before"]))
                     or (ready and not entry.get("remove") and not valid_digest(entry.get("after")))):
                 raise ValueError("迁移文件记录损坏")
             if entry.get("remove") and (not entry["name"].startswith(RESOURCE_PREFIXES)
                                         or not valid_digest(entry.get("before")) or "after" in entry):
                 raise ValueError("迁移文件记录损坏")
-            target = self.target(entry["name"])
-            if entry.get("remove"):
-                checked_path(target)
-            staged = target.with_name(f".{token}-{index}.tmp")
-            check_link(staged)
+            target = checked_path(self.target(entry["name"]))
+            staged = checked_path(target.with_name(f".{token}-{index}.tmp"))
             replace = ready and digest(target) != entry.get("after")
             if replace and (digest(target) != entry.get("before") or digest(staged) != entry.get("after")):
                 raise ValueError(f"迁移期间文件内容已改变，停止恢复：{target}")
             verified.append((entry, target, staged, replace))
-        if entries[-1]["name"] != LAYOUT:
+        if entries[-1]["name"] != LAYOUT or len({item[1] for item in verified}) != len(verified):
             raise ValueError("迁移记录缺少完整的布局标记")
+        if resuming and self.previous and any(replace for _, _, _, replace in verified):
+            # A stopped profile may now use a formerly managed resource as its model directory.
+            protected = self._protected_roots()
+            for _, target, _, replace in verified:
+                if replace and any(ordinary_path(target).is_relative_to(root) for root in protected):
+                    raise ValueError(f"迁移期间配置已更改，停止覆盖受保护的资源：{target}")
         for entry, target, staged, replace in verified:
             if replace:
                 if digest(target) != entry.get("before"):
@@ -341,9 +306,6 @@ class Layout:
                 else:
                     os.replace(staged, target)
             staged.unlink(missing_ok=True)
-            if not ready and target.suffix == ".sqlite3":
-                for suffix in ("-wal", "-shm", "-journal"):
-                    staged.with_name(staged.name + suffix).unlink(missing_ok=True)
         self.journal.unlink()
 
     def publish(self, changes: dict[str, Source | None], marker: dict) -> None:
@@ -351,7 +313,7 @@ class Layout:
         changes[LAYOUT] = encoded(marker)
         previous = self.previous.get("templates", {})
         pending = {
-            "id": uuid.uuid4().hex, "ready": False, "profile": self.identifier,
+            "id": uuid.uuid4().hex, "ready": False, "configurationVersion": CONFIGURATION_VERSION,
             "roots": {k: str(v) for k, v in self.roots.items()},
             "files": [{"name": name, "before": previous.get(name) if name != LAYOUT else digest(self.marker),
                        "remove": changes[name] is None}
@@ -374,10 +336,8 @@ class Layout:
                             shutil.copyfileobj(stream, output)
                     output.flush()
                     os.fsync(output.fileno())
-                if callable(source):
-                    source(staged)
                 entry["after"] = digest(staged)
-                if entry["name"] == self.config_key:
+                if entry["name"] == CONFIG:
                     validate_configuration_data(read_json(staged))
             pending["ready"] = True
             state.write_json(self.journal, pending)
@@ -394,20 +354,16 @@ class Layout:
         protected = {ordinary_path(Path(p)) for row in records for p in row.get("protectedPaths", [])}
         configs = {self.config, *(Path(row["config"]) for row in records),
                    *(Path(row["config"]) for row in self.previous["profiles"].values())}
+        managed = set(self.previous["managedFiles"])
         for config in configs:
             raw = validate_configuration_data(read_json(require_managed_config(config, self.user)))
-            protected.update(ordinary_path(Path(p)) for p in _protected_paths(self.user, config, raw, strict=True))
+            protected.update(protected_paths(self.user, config, raw, managed))
         return protected
 
     def _retire(self, keys: list[str], changes: dict[str, Source | None], hashes: dict[str, str],
-                owned: set[str]) -> list[str]:
+                owned: set[str], protected: set[Path]) -> list[str]:
         if not keys or not self.previous:
             return []
-        try:
-            protected = self._protected_roots()
-        except (OSError, ValueError) as exc:
-            logging.getLogger(__name__).warning("无法确认受保护目录，跳过资料退役：%s", exc)
-            return keys
         shared = {Path(p) for p in self.previous.get("sharedFiles", [])}
         conflicts = []
         for key in keys:
@@ -432,94 +388,43 @@ class Layout:
             del hashes[key]
         return conflicts
 
-    def prepare(self, *, imported: dict[str, Source] | None = None, origin: dict | None = None,
-                custom_only: bool = False) -> None:
+    def prepare(self, *, custom_only: bool = False) -> None:
         previous = self.previous.get("templates", {})
         owned = set(self.previous.get("managedFiles", []))
+        protected = self._protected_roots() if self.previous else set()
         changes: dict[str, Source | None] = {}
         hashes = dict(previous)
-        conflicts = []
-        # An additional account only contributes its own configuration and database.
-        if not self.identifier:
-            sources = templates(self.user)
-            for key, source in sources.items():
-                if custom_only and key == CONFIG:
+        sources = templates(self.user)
+        for key, source in sources.items():
+            if custom_only and key == CONFIG:
+                continue
+            target = self.target(key)
+            if any(ordinary_path(target).is_relative_to(root) for root in protected):
+                continue
+            current = digest(checked_path(target))
+            if current is not None and key not in owned:
+                # 卸载后保留的预设或资料即使与模板相同，也不能接管或覆盖。
+                if key.startswith(RESOURCE_PREFIXES):
                     continue
-                new = digest(source) if isinstance(source, Path) else hashlib.sha256(source).hexdigest()
-                if new is None:
-                    raise ValueError(f"缺少安装资源：{key}")
-                hashes[key] = new
-                current = digest(self.target(key))
-                # A previous uninstall may have protected a model preset or material.
-                # Unowned resources stay outside template refresh and future deletion,
-                # even if they happen to match this release byte for byte.
-                if (current is not None and key.startswith(RESOURCE_PREFIXES)
-                        and key not in owned and imported is None):
-                    continue
-                if not self.previous and current is not None:
-                    raise ValueError(f"用户文件已存在且缺少布局记录：{key}")
-                if imported is not None and key.startswith(RESOURCE_PREFIXES) and key not in imported:
-                    # Do not resurrect a resource removed from the old distribution.
-                    if current is not None:
-                        if key not in owned or current != previous.get(key):
-                            raise ValueError(f"共享资源发生冲突，拒绝覆盖：{key}")
-                        changes[key] = None
-                    continue
-                if current == previous.get(key) and current != new and (key != CONFIG or key not in previous):
-                    changes[key] = source
-            if imported is None:
-                # Publish replacements before removing the old names in the same journal.
-                conflicts = self._retire(_retirement_keys(sources), changes, hashes, owned)
-
+                raise ValueError(f"用户文件已存在且缺少布局记录：{key}")
+            new = digest(source) if isinstance(source, Path) else hashlib.sha256(source).hexdigest()
+            if new is None:
+                raise ValueError(f"缺少安装资源：{key}")
+            hashes[key] = new
+            if current == previous.get(key) and current != new and (key != CONFIG or key not in previous):
+                changes[key] = source
+        conflicts = self._retire(_retirement_keys(sources), changes, hashes, owned, protected)
+        owned.update({LAYOUT, CATALOG, *self.created_locks})
+        owned.update(key for key, source in changes.items() if source is not None)
         marker = {
             **self.previous, "layoutVersion": LAYOUT_VERSION, "applicationVersion": __version__,
             "managedPaths": self.managed, "templates": hashes, "formats": DATA_FORMATS,
-            "profiles": dict(self.previous.get("profiles", {})),
+            "profiles": dict(self.previous.get("profiles", {})), "managedFiles": sorted(owned),
         }
-        if not self.identifier and imported is None:
-            marker.pop("retirementConflicts", None)
-            if conflicts:
-                marker["retirementConflicts"] = conflicts
-                logging.getLogger(__name__).warning("已保留有冲突的退役资料，请人工核对：%s", "、".join(conflicts))
-        if imported is not None and origin is not None:
-            shared = {key for key in imported if key == KEYS or key.startswith(RESOURCE_PREFIXES)}
-            if self.identifier and set(marker["sharedFiles"]) != shared:
-                raise ValueError("旧版共享资源清单已改变，拒绝覆盖")
-            for key, source in imported.items():
-                target = self.target(key)
-                current = digest(target)
-                if self.identifier and (key in shared or key.startswith("state/logs/")):
-                    if key == KEYS:
-                        identical = current is not None and read_json(target) == json.loads(source)
-                    else:
-                        identical = isinstance(source, Path) and current == digest(source)
-                    if not identical and (key in shared or current is not None):
-                        raise ValueError(f"共享资源发生冲突，拒绝覆盖：{key}")
-                    if identical:
-                        continue
-                if current != previous.get(key) or (current is not None and key not in owned):
-                    raise ValueError(f"安装版文件已更改，拒绝覆盖：{key}")
-                changes[key] = source
-            old_id = state.state_dir(origin["config"], base=Path(origin["state"])).name
-            if not self.identifier:
-                marker["defaultProfile"] = old_id
-                marker["importedFrom"] = origin
-                marker["sharedFiles"] = sorted(shared)
-            else:
-                marker["applicationVersion"] = self.previous["applicationVersion"]
-            marker["profiles"][old_id] = {
-                "source": origin, "config": str(self.config),
-                "data": str(self.roots["profile"]), "runtime": str(self.runtime),
-                "files": [key.removeprefix("profile/") for key in imported if key.startswith("profile/")],
-            }
-        owned.update({LAYOUT, CATALOG, *self.created_locks})
-        for key, source in changes.items():
-            name = self.relative(self.target(key)) if key.startswith("profile/") else key
-            if name and source is not None:
-                owned.add(name)
-            elif name:
-                owned.discard(name)
-        marker["managedFiles"] = sorted(owned)
+        marker.pop("retirementConflicts", None)
+        if conflicts:
+            marker["retirementConflicts"] = conflicts
+            logging.getLogger(__name__).warning("已保留有冲突的退役资料，请人工核对：%s", "、".join(conflicts))
         self.publish(changes, marker)
         self.previous = marker
 
@@ -527,16 +432,7 @@ class Layout:
         document = state.read_json(self.target(CATALOG))
         if document is None:
             document = {"version": 1, "profiles": []}
-        records = document.get("profiles")
-        if document.get("version") != 1 or not isinstance(records, list):
-            raise ValueError("用户配置登记记录损坏")
-        for record in records:
-            if (not isinstance(record, dict) or not isinstance(record.get("preexisting"), dict)
-                    or not all(isinstance(record.get(name), str) for name in ("config", "data", "runtime", "logs"))
-                    or not isinstance(record.get("protectedPaths", []), list)
-                    or not all(isinstance(p, str) and Path(p).is_absolute() for p in record.get("protectedPaths", []))
-                    or not all(isinstance(record["preexisting"].get(name), list) for name in ("data", "runtime", "logs"))):
-                raise ValueError("用户配置登记记录损坏")
+        catalog_profiles(document)
         return document
 
     def register(self, config: Path) -> None:
@@ -550,7 +446,8 @@ class Layout:
         cache = self.roots["cache"] / data.name
         locations = {"data": data, "runtime": runtime, "logs": state.io_directory(logs)}
         entry = {"config": str(config), **{name: str(directory) for name, directory in locations.items()}}
-        protected = _protected_paths(self.user, config, raw)
+        owned = set(self.previous["managedFiles"])
+        protected = {str(path) for path in protected_paths(self.user, config, raw, owned, strict=False)}
         for record in records:
             if all(record.get(k) == v for k, v in entry.items()):
                 merged = sorted(protected.union(record.get("protectedPaths", [])))
@@ -570,7 +467,6 @@ class Layout:
                     state.write_json(path, document)
                 return
         previous = {}
-        owned = set(self.previous["managedFiles"])
         for area, root in locations.items():
             prior = next((r for r in records if r.get(area) == str(root)), None)
             if prior:
@@ -585,18 +481,23 @@ class Layout:
         state.write_json(path, document)
 
 
-def _prepare(layout: Layout, config: Path, *, default: bool) -> None:
+def _prepare(layout: Layout, config: Path, *, default: bool, allow_repair: bool = False) -> None:
     from .migration import validate_data, validate_keys
 
     with layout.locked():
         require_managed_config(config, layout.user)
         seeded = CONFIG in layout.previous.get("templates", {})
-        if default and seeded:
-            if read_json(layout.target(CONFIG)).get("configurationVersion") != DATA_FORMATS["configurationVersion"]:
-                raise ValueError("Unsupported configurationVersion (expected 4)")
-        elif not default:
-            validate_configuration_data(read_json(config))
-        validate_keys(layout.target(KEYS), strict=False)
+        if seeded or not default:
+            raw = read_json(config)
+            try:
+                validate_configuration_data(raw)
+            except ValueError:
+                if allow_repair and raw.get("configurationVersion") == CONFIGURATION_VERSION:
+                    # The desktop can display invalid V5 fields. Defer enrollment
+                    # and resource updates until it saves a valid configuration.
+                    return
+                raise
+        validate_keys(layout.target(KEYS))
         refresh = layout.previous.get("applicationVersion") != __version__
         validate_data(layout.locations(config)[0], full=refresh)
         if refresh or (default and not seeded):
@@ -611,24 +512,8 @@ def initialize() -> Path:
     return layout.config
 
 
-def prepare_config(config_path: Path) -> None:
+def prepare_config(config_path: Path, *, allow_repair: bool = False) -> None:
     """Validate only the selected account and its shared resources before launch."""
     layout = Layout(paths())
     config = require_managed_config(config_path, layout.user)
-    if config == state.canonical_config(layout.config):
-        initialize()
-    else:
-        _prepare(layout, config, default=False)
-
-
-def imported_configs() -> list[Path]:
-    """Return only paths derived from the current user's enrolled profile identifiers."""
-    layout = Layout(paths())
-    if not layout.marker.exists() and not layout.journal.exists():
-        return []
-    with layout.locked():
-        result = []
-        for identifier in layout.previous.get("profiles", {}):
-            layout.select("" if identifier == layout.previous["defaultProfile"] else identifier)
-            result.append(layout.config)
-        return result
+    _prepare(layout, config, default=config == state.canonical_config(layout.config), allow_repair=allow_repair)

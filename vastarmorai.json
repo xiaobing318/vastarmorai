@@ -1,6 +1,6 @@
 {
   "$schema": "./vastarmorai.schema.json",
-  "configurationVersion": 4,
+  "configurationVersion": 5,
   "publicUrl": "https://chat.vastarmorai.com/",
   "llamaServer": {
     "installDirectory": "../llama.cpp-bin",
@@ -14,6 +14,15 @@
       "--sleep-idle-seconds",
       "-1"
     ]
+  },
+  "embeddingServer": {
+    "modelsDirectory": "embeddinggemma-2",
+    "modelsPreset": "./configure/embeddinggemma-2.ini",
+    "device": "auto",
+    "queryTemplate": "task: search result | query: {query}",
+    "documentTemplate": "title: {title} | text: {text}",
+    "minSimilarity": 0.7,
+    "inputBytes": 2000
   },
   "mcpServers": [
     {
@@ -48,6 +57,7 @@
   "materialsSync": {
     "enabled": false,
     "dailyAt": "03:00",
+    "requestsPerSecond": 2,
     "maxVersions": 3,
     "hybrid": true,
     "idleSeconds": 30

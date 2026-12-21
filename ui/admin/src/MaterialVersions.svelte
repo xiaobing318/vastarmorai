@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Localize } from './api';
-  import { bytes, editionName, type Edition, type Library } from './materials';
+  import { bytes, editionHint, type Edition, type Library } from './materials';
 
   let { t, library, busy, browse, activate }: {
     t: Localize; library: Library; busy: boolean;
@@ -11,15 +11,17 @@
 <section class="panel editions" aria-label={t('资料版本', 'Versions')}>
   <header class="panel-title">
     <h2>{t('资料版本', 'Versions')} · {library.items.length}</h2>
-    <p class="quiet">{t('按创建顺序排列，时间为北京时间。浏览版本不会改变问答使用的资料。',
-      'Ordered by creation, in Beijing time. Browsing an edition leaves the live service unchanged.')}</p>
+    <p class="quiet">{t('按创建时间从新到旧排列，时间为北京时间。浏览版本不会改变问答使用的资料。',
+      'Newest first, in Beijing time. Browsing an edition leaves the live service unchanged.')}</p>
   </header>
   {#each library.items as item (item.version)}
     {@const active = item.version === library.version}
+    {@const hint = editionHint(item, library.items, t)}
     <article>
       <div>
-        <h3>{editionName(item)}
-          {#if active}<span class="status running"><span></span>{t('正在使用', 'Active')}</span>{/if}
+        <h3>{item.versionName}
+          {#if hint}<span class="status">{hint}</span>{/if}
+          {#if active}<span class="status running"><span></span>{t('使用中', 'Active')}</span>{/if}
           {#if item.version === library.latestVersion}<span class="status">{t('最新', 'Newest')}</span>{/if}
         </h3>
         <p class="quiet">

@@ -156,25 +156,6 @@ def inspect_runtime(path: Path) -> Runtime | None:
     return Runtime(run_id, supervisor, status, log_directory, port, warnings)
 
 
-def open_profile(path: Path) -> None:
-    """Open an imported profile independently, preserving the original window and its service."""
-    path = state.require_managed_config(path)
-    env = home_environment(os.environ.copy(), internal=True)
-    command = [sys.executable]
-    if getattr(sys, "frozen", False):
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    else:
-        command.extend(["-m", "vastarmorai_service_manager.desktop"])
-    options = {}
-    with processes.startup_handoff(options):
-        subprocess.Popen(
-            [*command, "--RuntimeConfig", str(path)], env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt",
-            **options,
-        )
-
-
 def profile_directory(path: Path) -> Path:
     """Only directories created by this launcher may be purged as managed WebEngine data."""
     cache = installation.paths().cache

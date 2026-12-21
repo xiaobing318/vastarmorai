@@ -59,9 +59,9 @@ def test_application_and_mcp_versions_match_their_lockfiles():
     assert admin_lock["version"] == admin_lock["packages"][""]["version"] == versions["vastarmorai"]
 
 
-def test_selected_deployment_config_rejects_v3_before_staging(tmp_path: Path) -> None:
+def test_selected_deployment_config_rejects_v4_before_staging(tmp_path: Path) -> None:
     path = tmp_path / "existing.json"
-    original = json.dumps({**source_config(), "configurationVersion": 3}).encode()
+    original = json.dumps({**source_config(), "configurationVersion": 4}).encode()
     path.write_bytes(original)
     with pytest.raises(ValueError, match="Unsupported configurationVersion"):
         build.deployment_sources(build.ROOT, path)
@@ -70,15 +70,17 @@ def test_selected_deployment_config_rejects_v3_before_staging(tmp_path: Path) ->
 
 def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path: Path) -> None:
     source = build.read_object(build.ROOT / "vastarmorai.json")
-    selected = build.ROOT / source["llamaServer"]["modelsPreset"]
     bundle = tmp_path / "bundle"
     sources = build.deployment_sources(build.ROOT, None)
     build.validate_frozen_resources(build.ROOT, sources)
     build.stage_deployment(build.ROOT, bundle, "linux", None, sources=sources)
     config = build.read_object(bundle / "vastarmorai.json")
-    staged = (bundle / config["llamaServer"]["modelsPreset"]).resolve()
-    assert staged.is_relative_to(bundle.resolve())
-    assert staged.read_bytes() == portable_preset(selected).encode("utf-8")
+    assert config["embeddingServer"] == source["embeddingServer"]
+    for server in ("llamaServer", "embeddingServer"):
+        selected = build.ROOT / source[server]["modelsPreset"]
+        staged = (bundle / config[server]["modelsPreset"]).resolve()
+        assert staged.is_relative_to(bundle.resolve())
+        assert staged.read_bytes() == portable_preset(selected).encode("utf-8")
     for preset in (build.ROOT / "configure").rglob("*.ini", case_sensitive=False):
         assert (bundle / preset.relative_to(build.ROOT)).read_bytes() == portable_preset(preset).encode("utf-8")
     assert config["llamaServer"]["installDirectory"] == "../llama.cpp-bin"
@@ -149,6 +151,7 @@ def test_selected_configuration_stages_each_instances_own_materials(
         installDirectory="./llama", modelsRoot="./models",
         modelsPreset=str(deployment_source / "configure/models.ini"),
     )
+    raw["embeddingServer"]["modelsPreset"] = str(deployment_source / "configure/embeddinggemma-2.ini")
     first = raw["mcpServers"][0]
     second = copy.deepcopy(first)
     second["id"] = "vastarmorai-mcp-" + "s" * 48
@@ -224,8 +227,10 @@ def test_windows_absolute_model_directory_becomes_portable(platform_name: str) -
     original = source_config()
     original["llamaServer"]["modelsRoot"] = "E:/ModelsData/TransformerModels"
     original["llamaServer"]["modelsDirectory"] = "e:/ModelsData/TransformerModels/MainModels"
+    original["embeddingServer"]["modelsDirectory"] = "E:/ModelsData/TransformerModels/嵌入模型"
     result = build.deployment_config(original, platform_name)
     assert result["llamaServer"]["modelsDirectory"] == "MainModels"
+    assert result["embeddingServer"]["modelsDirectory"] == "嵌入模型"
     assert "E:/" not in json.dumps(result)
     assert "e:/" not in json.dumps(result)
 
@@ -327,6 +332,7 @@ def test_packaging_rejects_invalid_configuration_before_resources(tmp_path: Path
 def test_packaging_rejects_empty_materials_without_model_requirements(tmp_path: Path) -> None:
     raw = source_config()
     (tmp_path / "configure").mkdir()
+    (tmp_path / "configure/embeddinggemma-2.ini").touch()
     (tmp_path / "configure/models.ini").write_text("[model]\nctx-size = 64\n", encoding="utf-8")
     (tmp_path / "src/vastarmorai-materials").mkdir(parents=True)
     build.write_object(tmp_path / "vastarmorai.json", raw)
@@ -343,6 +349,7 @@ def deployment_source(tmp_path: Path) -> Path:
     source = tmp_path / "source"
     source.mkdir()
     (source / "configure").mkdir()
+    (source / "configure/embeddinggemma-2.ini").write_bytes(b"[embeddinggemma-2]\nmodel = embedding/model.gguf\n")
     write_reference_example(source / build.REFERENCES_TEMPLATE, "https://example.org/")
     (source / "configure/models.ini").write_text("[model]\nmmproj = model/mmproj.gguf\nparallel = 8\n", encoding="utf-8")
     (source / "src/vastarmorai-materials/Products").mkdir(parents=True)
@@ -412,6 +419,7 @@ def test_custom_websearch_references_stay_relative_to_selected_config(tmp_path, 
     cfg_dir.mkdir()
     raw["llamaServer"].update(installDirectory="./llama", modelsRoot="./models",
                               modelsPreset=str(deployment_source / "configure/models.ini"))
+    raw["embeddingServer"]["modelsPreset"] = str(deployment_source / "configure/embeddinggemma-2.ini")
     for service, name in zip(raw["mcpServers"], ("first", "second"), strict=True):
         path = Path(name) / "sites.json"
         (cfg_dir / name).mkdir()
@@ -449,10 +457,11 @@ def test_materials_staging_excludes_only_files_used_as_search_references(tmp_pat
 
 
 @pytest.mark.parametrize("reference", ["configure/websearch-references.json", "configure/private-list.json"])
-def test_selected_model_preset_cannot_also_be_a_reference_list(deployment_source, reference):
+@pytest.mark.parametrize("server", ["llamaServer", "embeddingServer"])
+def test_selected_model_preset_cannot_also_be_a_reference_list(deployment_source, reference, server):
     raw = source_config()
     write_reference_example(deployment_source / reference, "https://example.org/")
-    raw["llamaServer"]["modelsPreset"] = reference
+    raw[server]["modelsPreset"] = reference
     raw["mcpServers"][1]["settings"]["referencesFile"] = reference
     selected = deployment_source / "custom.json"
     build.write_object(selected, raw)
@@ -631,7 +640,7 @@ def test_staging_excludes_persistent_setting_and_shadowed_homes(tmp_path, deploy
     bundle = tmp_path / "bundle"
     build.stage_deployment(root, bundle, "linux", None, sources=sources)
     assert {p.name for p in (bundle / products.relative_to(root)).rglob("*") if p.is_file()} == {"index.md"}
-    assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini"}
+    assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini", "embeddinggemma-2.ini"}
     # A hard link added to the live setting invalidates it, even after preflight.
     (products / "renamed.txt").hardlink_to(setting)
     with pytest.raises(ValueError, match="vastarmorai.conf"):
@@ -666,10 +675,10 @@ def test_staging_excludes_other_homes_in_inputs(tmp_path, deployment_source, mon
     bundle = tmp_path / "bundle"
     build.stage_deployment(root, bundle, "linux", None)
     assert {p.name for p in (bundle / "src/data/1").rglob("*") if p.is_file()} == {"index.md"}
-    assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini"}
+    assert {p.name for p in (bundle / "configure").rglob("*.ini")} == {"models.ini", "embeddinggemma-2.ini"}
 
 
-@pytest.mark.parametrize("resource", ["materials", "preset"])
+@pytest.mark.parametrize("resource", ["materials", "llamaServer", "embeddingServer"])
 def test_selected_resources_must_not_be_inside_another_home(tmp_path, deployment_source, monkeypatch, resource):
     monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "current"))
     home = tmp_path / "old"
@@ -684,7 +693,7 @@ def test_selected_resources_must_not_be_inside_another_home(tmp_path, deployment
     else:
         preset = selected / "custom.ini"
         preset.write_text("[model]\nparallel = 2\n", encoding="utf-8")
-        raw["llamaServer"]["modelsPreset"] = str(preset)
+        raw[resource]["modelsPreset"] = str(preset)
     build.write_object(deployment_source / "vastarmorai.json", raw)
     with pytest.raises(ValueError, match="private"):
         build.deployment_sources(deployment_source, None)
@@ -734,7 +743,9 @@ def test_unselected_presets_do_not_follow_links_to_other_homes(tmp_path, deploym
     if os.name != "nt":
         (deployment_source / "configure/alias.ini").symlink_to(private)
     sources = build.deployment_sources(deployment_source, None)
-    assert [item.relative for item in sources.presets] == [Path("configure/models.ini")]
+    assert {item.relative for item in sources.presets} == {
+        Path("configure/models.ini"), Path("configure/embeddinggemma-2.ini"),
+    }
 
 
 @pytest.mark.parametrize("name", ["configure/models.ini", "configure/websearch-references.json",
@@ -901,7 +912,8 @@ def test_stage_preserves_all_preset_names_and_selected_nested_path(
     assert not (bundle / old_material_list.relative_to(source)).exists()
     assert config["llamaServer"]["modelsPreset"] == "./configure/nested/Chosen Model.INI"
     assert sorted(path.relative_to(bundle / "configure").as_posix() for path in (bundle / "configure").rglob("*") if path.is_file()) == [
-        "Another.ini", "README.md", "models.ini", "nested/Chosen Model.INI", "websearch-references.json",
+        "Another.ini", "README.md", "embeddinggemma-2.ini", "models.ini", "nested/Chosen Model.INI",
+        "websearch-references.json",
     ]
     expected_selected = selected_content if local else (
         b"[chosen]\r\nmmproj = Models/mmproj.gguf # keep\r\nparallel = 8\r\n"
@@ -912,6 +924,25 @@ def test_stage_preserves_all_preset_names_and_selected_nested_path(
     assert selected.read_bytes() == selected_content
     assert alternate.read_bytes() == alternate_content
     assert not (source / "models").exists()
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_distinct_external_presets_can_share_a_filename(tmp_path, deployment_source, local):
+    selected = deployment_source / "vastarmorai.json"
+    raw = source_config()
+    for server in ("llamaServer", "embeddingServer"):
+        preset = tmp_path / server / "custom.ini"
+        preset.parent.mkdir()
+        preset.write_bytes(f"[{server}]\nmodel = {server}/model.gguf\n".encode())
+        raw[server]["modelsPreset"] = str(preset)
+    build.write_object(selected, raw)
+    bundle = tmp_path / "bundle"
+    build.stage_deployment(deployment_source, bundle, "linux", selected if local else None)
+    config = load_config(bundle / "vastarmorai.json", validate_files=False)
+    assert config.preset == bundle / "configure/_external/custom.ini"
+    assert config.embedding_preset == bundle / "configure/_external-2/custom.ini"
+    assert config.preset.read_bytes() == Path(raw["llamaServer"]["modelsPreset"]).read_bytes()
+    assert config.embedding_preset.read_bytes() == Path(raw["embeddingServer"]["modelsPreset"]).read_bytes()
 
 
 @pytest.mark.parametrize("collisions,expected", [(False, "_external"), (True, "_external-3")])
@@ -1024,7 +1055,9 @@ def test_preflight_rejects_internal_casefold_collisions(deployment_source: Path,
         build.deployment_sources(deployment_source, None)
 
 
-@pytest.mark.parametrize("failure", ["wrong-materials-root", "empty-materials", "missing-preset", "broken-documentation-link"])
+@pytest.mark.parametrize("failure", [
+    "wrong-materials-root", "empty-materials", "missing-preset", "missing-embedding-preset", "broken-documentation-link",
+])
 def test_frozen_resource_check_rejects_incomplete_deployment(
     tmp_path: Path, deployment_source: Path, frozen_smoke, failure: str,
 ) -> None:
@@ -1039,8 +1072,9 @@ def test_frozen_resource_check_rejects_incomplete_deployment(
     elif failure == "empty-materials":
         (bundle / "src/vastarmorai-materials/Products/index.md").unlink()
         message = "no usable MCP documents"
-    elif failure == "missing-preset":
-        (bundle / "configure/models.ini").unlink()
+    elif failure in ("missing-preset", "missing-embedding-preset"):
+        name = "models.ini" if failure == "missing-preset" else "embeddinggemma-2.ini"
+        (bundle / "configure" / name).unlink()
         message = "does not locate its model preset"
     else:
         (bundle / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.md").write_text(

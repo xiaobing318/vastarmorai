@@ -1,9 +1,9 @@
 <script lang="ts">
   import { readableError, type api, type Localize } from './api';
-  import { bytes, label, root, timestamp, type Overview, type Task } from './materials';
+  import { bytes, editionHint, label, root, timestamp, type Edition, type Overview, type Task } from './materials';
 
-  let { t, request, data, revision }: {
-    t: Localize; request: typeof api; data: Overview;
+  let { t, request, data, revision, items }: {
+    t: Localize; request: typeof api; data: Overview; items: Edition[];
     revision: number;
   } = $props();
   let tasks = $state.raw<Task[] | null>(null), listError = $state<unknown>(null);
@@ -12,6 +12,11 @@
   const key = $derived([revision, data.taskId, data.version, data.lastCheckedAt, reload].join('/'));
   const changes = $derived(report?.changes ?? []);
   const matching = $derived(type ? changes.filter(change => change.kind === type) : changes);
+  const published = $derived(items.find(item => item.version === (report?.published ?? report?.version)
+    && item.versionName === report?.versionName));
+  const pruned = $derived(report?.prunedVersions?.map((version, i) => ({
+    version, versionName: report?.prunedVersionNames?.[i] ?? '',
+  })) ?? []);
 
   $effect(() => {
     void key;
@@ -67,16 +72,24 @@
             {#if failure}
               <p class="feedback error" role="alert">{readableError(failure, t)}</p>
             {:else if report}
+              {@const unknown = t('创建时间未知', 'Creation time unknown')}
+              {@const hint = published && editionHint(published, items, t)}
               <div class="actions">
                 <span>{t('结束时间', 'Finished')} {timestamp(task.finishedAt)}</span>
                 {#if task.kind === 'rollback' && report.version}
-                  <strong> · {t('已切换至', 'Switched to')} v{report.version}</strong>
+                  <strong> · {t('已切换至', 'Switched to')} {report.versionName || unknown}</strong>
                 {:else if report.published}
-                  <strong> · {report.complete === false ? t('已部分发布', 'Partially published') : t('已发布', 'Published')} v{report.published}</strong>
+                  <strong> · {report.complete === false ? t('已部分发布', 'Partially published') : t('已发布', 'Published')} {report.versionName || unknown}</strong>
                 {/if}
+                {#if hint}<span class="status">{hint}</span>{/if}
               </div>
-              {#if report.prunedVersions?.length}
-                <p class="quiet">{t('已轮换版本', 'Pruned versions')} {report.prunedVersions.map(id => 'v' + id).join(', ')}</p>
+              {#if pruned.length}
+                <p class="quiet">{t('已轮换版本', 'Pruned versions')}
+                  {#each pruned as item, i}
+                    {@const marker = editionHint(item, pruned, t)}
+                    {i ? t('、', ', ') : ''}{item.versionName || unknown}{#if marker} <span class="status">{marker}</span>{/if}
+                  {/each}
+                </p>
               {/if}
               {#if report.error}<p class="feedback error">{report.error}</p>{/if}
               {#if report.counts}

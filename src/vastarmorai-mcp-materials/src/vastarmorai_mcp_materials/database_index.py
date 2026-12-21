@@ -5,6 +5,7 @@ import http.client
 import posixpath
 import sqlite3
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Lock
@@ -63,7 +64,7 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
 class _ReadyIndex:
     version: int
     epoch: int
-    digest: str
+    model: str
     stamp: vector_store.Stamp
     vectors: retrieval.Vectors
 
@@ -92,21 +93,22 @@ class DatabaseIndex(MaterialIndex):
             self._ready = self._building = None
             return
         try:
+            model = retrieval.model_key(settings)
             stamp = vector_store.stamp(self._cache)
             ready = self._ready
-            if ready and (ready.version, ready.epoch, ready.digest, ready.stamp) == (
-                    head.active, head.epoch, settings.digest, stamp):
+            if ready and (ready.version, ready.epoch, ready.model, ready.stamp) == (
+                    head.active, head.epoch, model, stamp):
                 return
             # Long foreground sessions can pause a partial build indefinitely.
             # Avoid re-tokenizing every document on each lifespan poll.
             target = self._building
             if (target is None or target.revision != head.revision
-                    or target.model != retrieval.model_key(settings.digest)):
-                target = self._building = vector_store.manifest(head.revision, snapshot.documents, settings.digest)
+                    or target.model != model):
+                target = self._building = vector_store.manifest(head.revision, snapshot.documents, settings)
             vectors = vector_store.load(self._cache, target)
             if vectors and stamp == vector_store.stamp(self._cache) and self._still_current(snapshot):
                 self._building = None
-                self._ready = _ReadyIndex(head.active, head.epoch, settings.digest, stamp, vectors)
+                self._ready = _ReadyIndex(head.active, head.epoch, model, stamp, vectors)
                 return
         except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError, RecursionError):
             pass
@@ -121,21 +123,25 @@ class DatabaseIndex(MaterialIndex):
                 or not retrieval.can_expand(scope, lexical)):
             return lexical
         deadline = scope.semantic_deadline
+        if time.monotonic() >= deadline:
+            return lexical
         try:
             settings = current_embedding(self.settings)
-            if not settings or settings.digest != ready.digest or ready.stamp != vector_store.stamp(self._cache):
+            if (not settings or retrieval.model_key(settings) != ready.model
+                    or ready.stamp != vector_store.stamp(self._cache)):
                 return lexical
-            prompt = retrieval.query_prompt(scope.text)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return lexical
-            vector, = request_embeddings(settings, [prompt], timeout=remaining)
-            if deadline <= time.monotonic():
-                return lexical
-            scores = retrieval.vector_scores(vector, (doc.relative_path for doc in candidates), ready.vectors)
-            hits = retrieval.hybrid_hits(candidates, scope, lexical, scores)
-            if (self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
-                    and settings == current_embedding(self.settings) and time.monotonic() <= deadline):
+
+            def score(paths: Iterable[str]) -> dict[str, float]:
+                prompt = retrieval.query_prompt(scope.text, settings)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("向量评分超时")
+                vector, = request_embeddings(settings, [prompt], timeout=remaining)
+                return retrieval.vector_scores(vector, paths, ready.vectors, deadline=deadline)
+
+            hits = retrieval.hybrid_hits(candidates, scope, lexical, score, settings.min_similarity, deadline=deadline)
+            if (time.monotonic() < deadline and self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
+                    and settings == current_embedding(self.settings) and time.monotonic() < deadline):
                 return hits
             return lexical
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError):

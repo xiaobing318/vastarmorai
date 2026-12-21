@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from time import monotonic
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from datetime import datetime, timedelta
@@ -16,6 +17,7 @@ from .. import lifecycle_gate, state
 from .embedding_runtime import EmbeddingRuntime
 
 if TYPE_CHECKING:
+    from ..admin_settings import AdminSettings
     from ..request_gate import Writes
     from .publisher import Publisher
     from .repository import Repository
@@ -71,6 +73,10 @@ def activation_slot(config: Path, settings: dict) -> str | None:
     return _activation(config)[1].get(settings["dailyAt"]) if settings["enabled"] else None
 
 
+class RateConflict(RuntimeError):
+    """A running task has reserved its configured request rate."""
+
+
 class Scheduler:
     def __init__(self, repository: Repository, publisher: Publisher, settings: Callable[[], dict],
                  logger: logging.Logger, *, hybrid: bool = False):
@@ -90,6 +96,7 @@ class Scheduler:
         self._error: str | None = None
         self._next: str | None = None
         self._scheduled = False
+        self._rate = 2
         self._cancel_timer = threading.Event()
         self._schedule: tuple[bool, str] | None = None
         self._last = repository.last_slot()
@@ -148,11 +155,11 @@ class Scheduler:
     def tick(self, now: datetime) -> None:
         if self._writes is None or self._writes.draining or lifecycle_gate.maintenance_pending():
             return
-        settings = self.settings()
-        schedule = settings["enabled"], settings["dailyAt"]
-        last, upcoming = daily_slots(now, schedule[1])
-        slot = last.isoformat()
         with self._lock:
+            settings = self.settings()
+            schedule = settings["enabled"], settings["dailyAt"]
+            last, upcoming = daily_slots(now, schedule[1])
+            slot = last.isoformat()
             changed = self._schedule is not None and self._schedule != schedule
             if changed and self._scheduled and not schedule[0]:
                 self._cancel_timer.set()
@@ -174,17 +181,25 @@ class Scheduler:
             if (not schedule[0] or not self.available or self._running or self._writes.materials_busy
                     or (self._last is not None and self._last >= slot)):
                 return
-            self._submit("update", slot, None)
+            self._submit("update", slot, None, rate=settings.get("requestsPerSecond", 2))
             self._last = slot
+
+    def save_settings(self, store: AdminSettings, revision: str, settings: dict) -> dict:
+        # Hold admission until the atomic replace. A timer cannot reserve a stale rate.
+        with self._lock:
+            if self._running and settings.get("requestsPerSecond", self._rate) != self._rate:
+                if store.materials_snapshot()["revision"] == revision:
+                    raise RateConflict("资料任务结束后才能修改请求速率")
+            return store.save_materials(revision, settings)
 
     def submit(self, action: str, *, expected: tuple[int, int] | None = None, revision: str | None = None) -> str:
         if action not in ("check", "update", "rollback"):
             raise ValueError("资料操作无效")
         with self._lock:
-            return self._submit(action, None, expected, revision)
+            return self._submit(action, None, expected, revision, rate=self.settings().get("requestsPerSecond", 2))
 
     def _submit(self, action: str, slot: str | None, expected: tuple[int, int] | None,
-                revision: str | None = None) -> str:
+                revision: str | None = None, *, rate: int) -> str:
         writes = self._writes
         if self._running or writes is None:
             raise RuntimeError("资料库忙或尚未就绪")
@@ -218,6 +233,7 @@ class Scheduler:
             self.repository.start(task, "scheduled" if slot is not None else action, slot)
             started = True
             self._scheduled = slot is not None
+            self._rate = rate
             self._cancel_timer.clear()
             self._running, self._action, self._progress, self._error = task, action, {}, None
             self._worker = threading.Thread(target=self._execute, args=(task, action, target, revision),
@@ -244,13 +260,23 @@ class Scheduler:
     def _execute(self, task: str, action: str, target: int | None, revision: str | None) -> None:
         result, report = "failed", {}
         error = None
+        persisted: dict = {}
+        last_write = 0.0
+
+        def flush() -> None:
+            nonlocal persisted, last_write
+            if self._progress != persisted:
+                self.repository.progress(task, self._progress)
+                persisted = self._progress
+                last_write = monotonic()
 
         def progress(value: dict) -> None:
             if self._cancelled():
                 raise CancelledError
             with self._lock:
                 self._progress = dict(value)
-            self.repository.progress(task, value)
+            if value.get("phase") != persisted.get("phase") or monotonic() - last_write >= 1:
+                flush()
 
         try:
             from . import engine
@@ -271,8 +297,12 @@ class Scheduler:
                         raise RuntimeError("资料检查不能提交新状态")
                     self.publisher.refresh(targets, parent, **data)
 
-                report = engine.run(self.repository, check=action == "check", cancelled=self._cancelled,
-                                    progress=progress, refresh=refresh)
+                try:
+                    report = engine.run(self.repository, check=action == "check", cancelled=self._cancelled,
+                                        progress=progress, refresh=refresh, requests_per_second=self._rate)
+                finally:
+                    # Activation seals the report, so persist the last sample before publishing.
+                    flush()
             if self._cancelled():
                 raise CancelledError
             version = report.get("candidate")

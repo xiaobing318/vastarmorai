@@ -78,6 +78,8 @@ flowchart TD
 
 开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
+项目 0.17.0 对应 Materials MCP 0.5.0、WebSearch MCP 0.2.4。启动、初始化、打包与配置编辑只接受 V5。程序拒绝 V4 配置和旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
+
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
 ```bash
@@ -89,7 +91,7 @@ flowchart TD
 
 从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
-要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.16.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.17.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
 同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
@@ -97,7 +99,37 @@ flowchart TD
 
 监管器启动聊天用的 `llama-server` 时，会清除可能改写模型来源、目录、预设、监听地址、端口、接口前缀、静态资源和 UI 开关的环境设置，并显式传入 `--ui` 和 `--metrics`。如需聊天模型鉴权，建议使用 `LLAMA_ARG_API_KEY_FILE` 指向密钥文件，使用绝对路径可避免相对于 llama-server 所在目录解析。`LLAMA_API_KEY` 可直接提供密钥。统计采集也会读取模型凭据。联网搜索的密钥独立保存在 `H/config/vastarmorai-secrets.json`。
 
-启用[混合检索](materials-retrieval.md)后，聊天服务优先启动。监管器确认业务空闲后尝试另启一个本机 `llama-server`，传入 `--embedding` 和 `--no-ui`。该进程为独立缓存库和资料查询生成向量，不继承聊天模型的鉴权环境变量。
+### 受管嵌入服务
+
+启用[混合检索](materials-retrieval.md)且内置资料实例可用时，监管器在后台准备独立的嵌入服务。两种模型共用 `llamaServer.installDirectory` 和 `llamaServer.modelsRoot`，各自读取 `modelsDirectory`、`modelsPreset`。聊天启动和正常检索无需等待向量索引。
+
+```mermaid
+flowchart TD
+  START["后台核验嵌入预设与文件"] --> AUTO{"自动选择设备？"}
+  AUTO -->|否| CPU["CPU 驻留"]
+  AUTO -->|是| LOADED{"主模型已加载<br/>且进程归属可信？"}
+  LOADED -->|否或超时| CPU
+  LOADED -->|是| FIT{"有单卡满足显存预算？"}
+  FIT -->|否或估算失败| CPU
+  FIT -->|是| GPU["单卡驻留"]
+  GPU -->|加载、探测或运行失败，回收后| CPU
+  GPU --> PROBE["校验端口、鉴权、向量与维数"]
+  CPU --> PROBE
+  PROBE -->|通过| READY["发布本机连接信息"]
+  PROBE -->|CPU 也失败| RETRY["常规检索，退避重试"]
+  READY --> IDLE{"业务连续空闲达标？"}
+  IDLE -->|否| WAIT["保留模型，暂停处理新分块"]
+  WAIT --> IDLE
+  IDLE -->|是| BUILD["逐段校验并写入缓存"]
+  BUILD -->|还有缺块| IDLE
+  BUILD -->|活动版本的索引完整| QUERY["允许语义扩展"]
+```
+
+`auto` 模式通过聊天路由的 `/models` 核对已加载的模型进程。加载中最多等待 `startup.llamaReadyTimeoutSeconds`。在可见设备中按可用显存从多到少检查，用同一安装目录的 `llama-fit-params --fit-print on` 按实际并行数、上下文和批次配置逐卡估算。单卡预算为模型、上下文和计算缓冲区之和，再加投影文件大小（向上取整到 MiB）与 1,536 MiB 余量。选择首张满足条件的卡，加载前复核主模型。显存估算无法保证分配成功，失败时先回收进程再转用 CPU。指定 `cpu` 跳过显存探测。
+
+嵌入路由仅监听 `127.0.0.1`，使用独立随机密钥文件和独立空缓存目录，网关不暴露该路由。监管器过滤聊天鉴权及可能改变模型参数的环境变量。llama.cpp 原生模型子进程不继承路由密钥，启动时另核对进程归属、回环监听和浏览器来源限制。**仅在可信本机运行**，有权直接连接本机端口的进程仍可能绕过路由访问原生子进程。不要对外转发内部端口、分发运行目录或将临时连接信息当作外部 API。
+
+后台仅在索引完整并与当前版本匹配时启用语义扩展。模型失效时撤回连接信息并回收，索引暂停或不可用时保留关键词和结构化检索。配置、缓存失效条件与复测方法见[模型预设指南](../configure/README.md)和[混合检索指南](materials-retrieval.md)。
 
 ## 2. 环境、依赖和文件组织
 
@@ -218,26 +250,26 @@ CI 在 Linux 和 Windows 分别用合成的中文资料和图片生成数据库�
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
-- Windows 发布 `vastarmorai-0.16.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.16.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
+- Windows 发布 `vastarmorai-0.17.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.17.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
 ### 隔离验包
 
-在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.16.0，传入 `--Tag` 时标签须与项目版本匹配。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.17.0，传入 `--Tag` 时标签须与项目版本匹配。
 
 ```powershell
 $Expected = Read-Host "请输入可信 SHA-256 值"
-.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.16.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.16.0
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.17.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.17.0
 ```
 
 ```bash
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.16.0-linux-x86_64.deb \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.16.0
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.17.0-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.17.0
 ```
 
 验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
 
-在 Linux 可对原版 0.13.0 DEB 和本次构建执行隔离升级与回滚演练。下方参数依次是旧包路径、新包路径和新包构建步骤给出的 SHA-256。脚本固定核对旧包的发布摘要，不会调用系统安装器。它在临时目录使用模拟模型启动各版本，验证同路径配置、资料、管理员轮换和会话导出，再恢复原包和停服时的数据快照。演练还会核对联网搜索工具说明、查询上限、自定义参考清单及测试密钥，仅读取工具列表和本地状态，不提交搜索。
+在 Linux 可对原版 0.13.0 DEB 和本次构建执行隔离升级与回滚演练。下方参数依次是旧包路径、新包路径和新包构建步骤给出的 SHA-256。脚本核对旧包摘要，在临时目录验证 V5 拒绝旧配置并保留原有文件，再检查旧版回滚。整个演练不会调用系统安装器。
 
 ```bash
 .venv/bin/python -B -m tests.check_deb_upgrade "$OLD_DEB" "$NEW_DEB" "$EXPECTED"
@@ -263,7 +295,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。任一端失败时停止发布。CI 要求浏览器验证，也会检查文档中的 Mermaid 图。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.16.0`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.17.0`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
 安装版标签版本必须匹配 `pyproject.toml`，版本不低于 `0.12.0`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。

@@ -1,4 +1,4 @@
-"""Check the public HOME guide and child process environment handling."""
+"""Check deployment guide examples and child process environment handling."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 from unittest.mock import Mock
 
 import pytest
@@ -66,10 +67,43 @@ def test_llama_environment_filters_managed_options_and_keeps_credentials(monkeyp
     ]
 
 
-def guide_example(heading, shell="bash"):
-    section = GUIDE.split(f" {heading}\n", 1)[1].split("\n##", 1)[0]
-    snippet, = re.findall(rf"^```{shell}\n(.*?)\n```$", section, re.DOTALL | re.MULTILINE)
+def guide_example(heading, language="bash", guide=GUIDE):
+    section = guide.split(f" {heading}\n", 1)[1].split("\n##", 1)[0]
+    snippet, = re.findall(rf"^```{language}\n(.*?)\n```$", section, re.DOTALL | re.MULTILINE)
     return snippet
+
+
+def test_materials_guide_matches_template_and_omitted_settings():
+    from vastarmorai_service_manager.config import validate_configuration_data
+
+    guide = (ROOT / "docs/materials-sync.md").read_text(encoding="utf-8")
+    example = json.loads(guide_example("定时与检索", "json", guide))
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    template = raw.pop("materialsSync")
+    assert example["materialsSync"] == template == validate_configuration_data(raw)["materialsSync"]
+
+
+def test_text_embedding_example_uses_shared_model_root_without_projection(tmp_path):
+    from vastarmorai_service_manager.config import load_config
+    from vastarmorai_service_manager.materials_sync.embedding_model import read_preset
+
+    guide = (ROOT / "configure/README.md").read_text(encoding="utf-8")
+    heading = "3.2 更换资料库的嵌入模型"
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    raw.update(json.loads(guide_example(heading, "json", guide)))
+    raw["llamaServer"]["modelsRoot"] = "../TransformerModels"
+    path = tmp_path / "config/vastarmorai.json"
+    preset = path.parent / "configure/local-encoder.ini"
+    weights = tmp_path / "TransformerModels/local-encoder/encoder.gguf"
+    preset.parent.mkdir(parents=True)
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"GGUFexample")
+    preset.write_text(guide_example(heading, "ini", guide), encoding="utf-8")
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = load_config(path, validate_files=False)
+    assert config.embedding_models_dir == weights.parent
+    parsed = read_preset(config)
+    assert parsed.model == weights and parsed.mmproj is None
 
 
 @pytest.mark.parametrize("shell", ["powershell", "bash"])
@@ -78,10 +112,11 @@ def test_temporary_examples(shell, tmp_path):
     heading = "4. Windows 设置方法" if shell == "powershell" else "仅在当前终端临时设置"
     commands = guide_example(heading, shell).splitlines()
     if shell == "powershell":
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
         assert commands == [
             r'$env:VASTARMORAI_HOME = "D:\AI\vastarmorai"',
             "$env:VASTARMORAI_HOME",
-            r'& "$env:LOCALAPPDATA\Programs\vastarmorai\0.16.0\vastarmorai-gui.exe"',
+            rf'& "$env:LOCALAPPDATA\Programs\vastarmorai\{version}\vastarmorai-gui.exe"',
             "Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue",
         ]
         if os.name != "nt":

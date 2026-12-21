@@ -17,7 +17,7 @@ from vastarmorai_service_manager import __version__, cli, installation, state, u
     ["--VerifyPackage"], ["--VerifyPackage", "--Package", "test", "--Sha256", "bad"],
     ["--VerifyPackage", "--Package", "test", "--Sha256", "1" * 64, "--Tag", "bad"],
     ["--Status", "--Tag", "vastarmorai-v0.12.0"], ["--VerifyPackage", "--Package", "test"],
-    ["--ImportLegacy"], ["--Initialize", "--RuntimeConfig", "bad"], ["--ImportLegacy", "a", "--Start"],
+    ["--ImportLegacy"], ["--ImportLegacy", "old"], ["--Initialize", "--RuntimeConfig", "bad"], ["--ImportLegacy", "a", "--Start"],
     ["--LegacyStateDir", "x", "--Status"], ["--ImportLegacy", "a", "--Detach"],
     ["start"], ["status", "--json"], ["--start"], ["--Star"], ["--Action", "Start"],
     ["--version"], ["--config", "x"], ["--Help", "--Start"], ["--Help", "--Help"],
@@ -47,9 +47,10 @@ def test_help_and_version_are_standalone(capsys, monkeypatch):
     monkeypatch.setenv("VASTARMORAI_HOME", "invalid/relative")
     assert cli.main(["--Help"]) == 0
     help_text = capsys.readouterr().out
-    for flag in ("Help", "Version", "VerifyPackage", "Package", "Sha256", "Tag", "Initialize", "ImportLegacy", "LegacyStateDir", "Start", "Stop", "Restart", "Status", "Doctor", "Logs",
+    for flag in ("Help", "Version", "VerifyPackage", "Package", "Sha256", "Tag", "Initialize", "Start", "Stop", "Restart", "Status", "Doctor", "Logs",
                  "RuntimeConfig", "Detach", "RunId", "Json", "Role", "Lines", "Follow"):
         assert "--" + flag in help_text
+    assert "--ImportLegacy" not in help_text and "--LegacyStateDir" not in help_text
     assert "--Action" not in help_text and "--config" not in help_text
     assert cli.main(["--Version"]) == 0
     assert capsys.readouterr().out == f"vastarmorai-cli {__version__}\n"
@@ -239,22 +240,45 @@ def test_restart_holds_ui_read_lock_during_handoff(tmp_path, monkeypatch):
         pass
 
 
-def test_initialize_and_import_select_distinct_paths(tmp_path, monkeypatch, capsys):
-    from vastarmorai_service_manager import migration
-
+def test_initialize_selects_managed_configuration(tmp_path, monkeypatch, capsys):
     selected = tmp_path / "配置" / "vastarmorai.json"
-    calls = []
     monkeypatch.setattr(installation, "initialize", lambda: selected)
-    monkeypatch.setattr(migration, "import_legacy",
-                        lambda path, **kw: calls.append((path, kw)) or selected)
     assert cli.main(["--Initialize"]) == 0
     assert capsys.readouterr().out.strip() == str(selected)
-    assert cli.main(["--ImportLegacy", "旧 版本"]) == 0
-    assert cli.main(["--RuntimeConfig", "custom.json", "--ImportLegacy", "old", "--LegacyStateDir", "state"]) == 0
-    assert calls == [
-        (Path("旧 版本"), {"config_path": None, "state_root": None}),
-        (Path("old"), {"config_path": Path("custom.json"), "state_root": Path("state")}),
-    ]
+    assert cli.build_parser().parse_args(["--Logs", "--Role", "embedding"]).role == "embedding"
+
+
+@pytest.mark.parametrize(("hybrid", "available", "message"), [
+    (True, True, "OK 嵌入模型预设"), (True, False, "WARN 嵌入模型不可用"), (False, False, "INFO 已停用混合检索"),
+])
+def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypatch, capsys, hybrid, available, message):
+    from tests.test_installation import sandbox
+    from vastarmorai_service_manager import lifecycle_gate
+
+    user = sandbox(tmp_path, monkeypatch)
+    config = installation.initialize()
+    raw = state.read_json(config)
+    raw["materialsSync"]["hybrid"] = hybrid
+    for service in raw["mcpServers"]:
+        service["enabled"] = False
+    state.write_json(config, raw)
+    executable = user.home / "llama.cpp-bin/bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
+    executable.parent.mkdir(parents=True)
+    executable.touch(mode=0o700)
+    models = user.home / "ModelsData/TransformerModels"
+    for name in ("SmartXH/SmartXH.gguf", "SmartXH/mmproj-F16.gguf",
+                 "embeddinggemma-2/embeddinggemma-2-F16.gguf", "embeddinggemma-2/mmproj-F16.gguf"):
+        if available or name.startswith("SmartXH/"):
+            (models / name).parent.mkdir(parents=True, exist_ok=True)
+            (models / name).touch()
+    monkeypatch.setattr(lifecycle_gate, "_installed", lambda: False)
+    monkeypatch.setattr(ui_assets, "require_ui_assets", lambda: None)
+    monkeypatch.setattr(cli.processes.psutil, "net_connections", lambda kind: [])
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: pytest.fail("doctor started a process"))
+    before = {path: path.read_bytes() for path in user.home.rglob("*") if path.is_file()}
+    assert cli.main(["--Doctor"]) == 0
+    assert message in capsys.readouterr().out
+    assert {path: path.read_bytes() for path in user.home.rglob("*") if path.is_file()} == before
 
 
 def test_verify_package_checks_digest_before_metadata(tmp_path, monkeypatch, capsys):

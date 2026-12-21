@@ -108,7 +108,6 @@ class _Ticket:
     source: Path
     version: int | None
     revision: str
-    legacy_name: bool
     stale: bool = False
     task: asyncio.Task | None = None
     folder: _Workspace | None = None
@@ -161,12 +160,12 @@ class Downloads:
         self.stopping = False
 
     def start(self, owner: Session, db: Path, digest: str | None, *, revision: str,
-              version: int | None = None, legacy_name: bool = False) -> str:
+              version: int | None = None) -> str:
         # Bound disk use even if a client requests exports without consuming them.
         if len(self.tickets) >= 4 or (digest is None and any(t.database for t in self.tickets.values())):
             raise AdminError(409, "materials_busy")
         identifier = secrets.token_hex(16)
-        ticket = _Ticket(owner, digest is None, db, version, revision, legacy_name)
+        ticket = _Ticket(owner, digest is None, db, version, revision)
         with self.writes.condition:
             if self.stopping or self.writes.draining or self.writes.closed:
                 raise AdminError(503, "maintenance")
@@ -193,8 +192,6 @@ class Downloads:
             if digest is None:
                 ticket.filename = await run_in_threadpool(backup.export_database, ticket.source, target,
                                                           self._cancelled, **selection)
-                if ticket.legacy_name:
-                    ticket.filename = "materials.sqlite3"
             else:
                 ticket.filename = await run_in_threadpool(backup.export_asset, ticket.source, digest, target, **selection)
             if self._cancelled() or not checked_path(target).is_file():

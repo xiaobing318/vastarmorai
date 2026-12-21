@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -26,16 +28,23 @@ def status(client: httpx.Client) -> dict:
 def catalog(client: httpx.Client) -> dict:
     current = status(client)
     result = client.get(API + "/versions").raise_for_status().json()
-    for field in ("version", "latestVersion", "revision"):
+    for field in ("version", "versionName", "latestVersion", "latestVersionName", "revision"):
         assert current[field] == result[field]
-    ids = [row["version"] for row in result["items"]]
-    assert ids == sorted(set(ids), reverse=True)
-    assert ids[0] == result["latestVersion"] and current["version"] in ids
+    items = result["items"]
+    order = [(datetime.fromisoformat(row["createdAt"]), row["version"]) for row in items]
+    assert order == sorted(order, reverse=True)
+    names = {row["version"]: row["versionName"] for row in items}
+    assert len(names) == len(items)
+    for created, version in order:
+        assert names[version] == created.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d-%H-%M-%S")
+    assert items[0]["version"] == result["latestVersion"]
+    assert names[current["version"]] == current["versionName"]
+    assert names[current["latestVersion"]] == current["latestVersionName"]
     return result
 
 
 def download(client: httpx.Client, target: Path, revision: str, *,
-             version: int | None = None, asset: str | None = None) -> None:
+             version: int | None = None, asset: str | None = None) -> str:
     body = {"revision": revision}
     if version is not None:
         body["version"] = version
@@ -60,12 +69,14 @@ def download(client: httpx.Client, target: Path, revision: str, *,
     with (client.stream("GET", path) as response,
           open(target, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as file):
         response.raise_for_status()
+        assert ticket["filename"] in response.headers["content-disposition"]
         for chunk in response.iter_bytes():
             file.write(chunk)
     assert client.get(path).status_code in (403, 404, 410)
     if asset:
         with target.open("rb") as file:
             assert hashlib.file_digest(file, "sha256").hexdigest() == asset
+    return ticket["filename"]
 
 
 def _verify_selection(client: httpx.Client, folder: Path, db: Path, revision: str, item: dict) -> None:
@@ -86,9 +97,10 @@ def _verify_selection(client: httpx.Client, folder: Path, db: Path, revision: st
         assets = [a for a in detail["assets"] if a["sha256"]]
         if assets and detail["metadata"].get("page_type") == "product_detail" and detail["sourceUrl"]:
             assert search["q"] in detail["body"]
-            download(client, folder / f"original-v{version}", **scope, asset=assets[0]["sha256"])
+            with TemporaryDirectory(dir=folder) as staging:
+                download(client, Path(staging) / "original", **scope, asset=assets[0]["sha256"])
             return
-    raise AssertionError(f"No archived RX 9060 resource in product details of v{version}")
+    raise AssertionError(f"未在 {item['versionName']} 的产品详情中找到 RX 9060 原件")
 
 
 def _switch(client: httpx.Client, target: int) -> None:
@@ -117,7 +129,7 @@ def _switch(client: httpx.Client, target: int) -> None:
 
 def verify_admin(client: httpx.Client, folder: Path, db: Path) -> dict:
     before = catalog(client)
-    print("Materials", before["items"], flush=True)
+    print("资料版本", [row["versionName"] for row in before["items"]], flush=True)
     settings = API + "/settings"
     current = client.get(settings).raise_for_status().json()
     config = current["settings"]
@@ -133,11 +145,12 @@ def verify_admin(client: httpx.Client, folder: Path, db: Path) -> dict:
         _verify_selection(client, folder, db, before["revision"], item)
     assert catalog(client) == before
     if len(before["items"]) > 1:
-        oldest = next(row["version"] for row in reversed(before["items"]) if row["version"] != before["version"])
-        _switch(client, oldest)
+        oldest = next(row for row in reversed(before["items"]) if row["version"] != before["version"])
+        _switch(client, oldest["version"])
+        assert status(client)["versionName"] == oldest["versionName"]
         _switch(client, before["version"])
         assert catalog(client)["items"] == before["items"]
-        print(f"Switched to v{oldest} and restored v{before['version']}, stale requests rejected", flush=True)
+        print(f"已切换至 {oldest['versionName']} 并恢复 {before['versionName']}，过期请求均已拒绝", flush=True)
     return status(client)
 
 
@@ -225,13 +238,19 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
             assert hashlib.sha256(data).hexdigest() == digest
             referenced.remove(digest)
         assert not referenced
-    print(f"Export verified, versions {expected}, {target.stat().st_size} bytes", flush=True)
+    print(f"已验证导出文件，含 {len(expected)} 个版本，共 {target.stat().st_size} 字节", flush=True)
 
 
 def save_snapshot(client: httpx.Client, source: Path, target: Path, *, selected: int | None = None) -> None:
     with TemporaryDirectory(dir=target.parent) as staging:
         snapshot = Path(staging) / "materials.sqlite3"
-        download(client, snapshot, status(client)["revision"], version=selected)
+        library = catalog(client)
+        name = download(client, snapshot, library["revision"], version=selected)
+        if selected is None:
+            assert name == f"materials-all-{library['latestVersionName']}.sqlite3"
+        else:
+            edition = next(row for row in library["items"] if row["version"] == selected)
+            assert name == f"materials-{edition['versionName']}.sqlite3"
         validate_export(source, snapshot, selected)
         os.link(snapshot, target)
         print("Saved verified single-file export", target, flush=True)

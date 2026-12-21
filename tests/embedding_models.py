@@ -10,21 +10,27 @@ import base64
 import io
 import itertools
 import json
+import secrets
+import threading
 import math
 import struct
-import time
 import wave
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
-import httpx
 import psutil
 
 from scripts.temporary_workspace import temporary_workspace
 from tests.frozen_smoke import PROJECT, deployment_ports, isolated_environment
+from vastarmorai_mcp_materials import retrieval
+from vastarmorai_mcp_materials.config import EmbeddingSettings
+from vastarmorai_mcp_materials.embedding_client import probe_embeddings, router_request
 from vastarmorai_service_manager import processes
+from vastarmorai_service_manager.config import load_config, resolve_path
+from vastarmorai_service_manager.materials_sync import embedding_model, embedding_runtime
 
 
 def samples() -> dict:
@@ -56,82 +62,112 @@ def vram_mib(pid: int) -> dict[str, float]:
     return {card: round(size / 2**20, 1) for card, size in usage.items() if size}
 
 
-def exercise(client: httpx.Client, model: str, pid: int) -> dict:
+def exercise(settings: EmbeddingSettings) -> dict:
     vectors = {}
     trace = {}
     for name, data in samples().items():
-        reply = client.post("/v1/embeddings", json={"model": model, "input": data})
-        if not reply.is_success:
-            raise RuntimeError(f"{name} failed {reply.status_code}: {reply.text[:300]}")
-        body = reply.json()
-        vector = body["data"][0]["embedding"]
-        if len(vector) != 768 or not all(math.isfinite(value) for value in vector):
-            raise ValueError(f"Invalid {name} vector")
+        body = router_request(settings, "POST", "/v1/embeddings",
+                              {"model": settings.model, "input": data}, timeout=60)
+        raw = body["data"][0]["embedding"]
+        vector = retrieval.checked_vector(raw, settings.dimensions)
         norm = math.hypot(*vector)
-        if abs(norm - 1) > 0.001:
-            raise ValueError(f"Invalid {name} norm {norm}")
         vectors[name] = vector
-        trace[name] = {"norm": norm, "tokens": body["usage"]["prompt_tokens"], "vramMiB": vram_mib(pid)}
+        trace[name] = {"rawNorm": math.hypot(*raw), "norm": norm,
+                       "tokens": body["usage"]["prompt_tokens"], "vramMiB": vram_mib(settings.pid)}
     similarity = max(math.sumprod(a, b) for a, b in itertools.combinations(vectors.values(), 2))
     if similarity >= 0.99999:
-        raise ValueError(f"Collapsed embeddings for {model}")
-    return {"model": model, "maxSimilarity": similarity, "samples": trace}
+        raise ValueError(f"Collapsed embeddings for {settings.model}")
+    return {"model": settings.model, "dimensions": settings.dimensions, "maxSimilarity": similarity, "samples": trace}
+
+
+def weight_pair(root: Path, models: Path, preset: Path, candidate: bool) -> Path:
+    """Select one historical comparison pair without editing the deployment preset."""
+    contents = preset.read_text(encoding="utf-8")
+    for q8, f16 in (("mmproj-embeddinggemma-2-Q8_0.gguf", "mmproj-F16.gguf"),
+                    ("embeddinggemma-2-Q8_0.gguf", "embeddinggemma-2-F16.gguf")):
+        old, new = (q8, f16) if candidate else (f16, q8)
+        contents = contents.replace("/" + old, "/" + new)
+        weight = models / "embeddinggemma-2" / new
+        if "embeddinggemma-2/" + new not in contents or not weight.is_file():
+            raise ValueError(f"Missing weight {weight} for {preset}")
+    copy = root / preset.name
+    copy.write_text(contents, encoding="utf-8")
+    return copy
+
+
+def run_router(args: list[str], cwd: Path, env: dict[str, str], port: int, model: str, key: Path,
+               callback: Callable[[EmbeddingSettings], dict], **options) -> dict:
+    log = deque(maxlen=50)
+    with closing(processes.WindowsJob()) as job:
+        child = processes.spawn_owned(args, name="embedding", cwd=cwd, env=env, job=job,
+                                      on_created=lambda _: None, on_output=lambda _, line: log.append(line))
+        try:
+            settings = EmbeddingSettings(port=port, pid=child.record["pid"], started=child.record["createTime"],
+                                         model=model, api_key_file=str(key), **options)
+            worker = embedding_runtime._wait_ready(child, settings, threading.Event(), 90)
+            result = callback(probe_embeddings(settings))
+            if embedding_runtime._resident(child, settings) != worker:
+                raise RuntimeError("Model worker changed during the benchmark")
+            return result
+        except Exception:
+            print("\n".join(log.copy())[-4000:])
+            raise
+        finally:
+            if not processes.terminate_owned(child.record):
+                raise RuntimeError("Model worker did not exit")
+            child.join_output()
+
+
+def benchmark_model(config_path: Path, callback: Callable[[EmbeddingSettings], dict], *,
+                    install: Path | None = None, models: Path | None = None, quant: str | None = None) -> dict:
+    """Use the deployment parser, private router and probe for the retrieval comparison."""
+    with temporary_workspace(PROJECT / "build", "embedding-smoke-") as work:
+        root = Path(work)
+        env = embedding_model.clean_environment(isolated_environment(root / "user"))
+        env.update(TMPDIR=work, TEMP=work, TMP=work)
+        config = load_config(config_path, validate_files=False, validate_mcp_files=False)
+        options = config.raw["embeddingServer"]
+        if models and install:
+            config = replace(config, executable=install.resolve() / "bin" / config.executable.name,
+                             models_root=models.resolve(),
+                             embedding_models_dir=resolve_path(options["modelsDirectory"], models.resolve()))
+        if quant:
+            copy = weight_pair(root, config.models_root, config.embedding_preset, quant == "F16")
+            config = replace(config, embedding_preset=copy)
+        preset = embedding_model.read_preset(config)
+        digest = embedding_model.fingerprint(config, preset, lambda: False)
+        device = embedding_model.choose_device(config, preset, lambda: False)
+        port = deployment_ports(1).start
+        print(json.dumps({"model": preset.name, "device": device or "CPU", "digest": digest}), flush=True)
+        with embedding_runtime.private_router(config, preset, port, root, device) as (args, key, cache):
+            env["LLAMA_CACHE"] = str(cache)
+            return run_router(args, config.executable.parent, env, port, preset.name, key, callback,
+                              digest=digest, query_template=options["queryTemplate"],
+                              document_template=options["documentTemplate"], min_similarity=options["minSimilarity"],
+                              input_bytes=min(options["inputBytes"], preset.input_bytes_limit))
 
 
 def probe(server: Path, models: Path, preset: Path, count: int, candidate: bool, *,
-          baseline_q8: bool = False, callback: Callable[[httpx.Client, str, int], dict] = exercise) -> dict:
-    if candidate and baseline_q8:
-        raise ValueError("Select one weight pair")
+          baseline_q8: bool = False) -> dict:
+    """Exercise the historical multimodal and multi-device presets separately."""
     with temporary_workspace(PROJECT / "build", "embedding-smoke-") as work:
         root = Path(work)
-        env = isolated_environment(root / "user")
-        for name in list(env):
-            if name.upper().startswith("LLAMA_ARG_") or name.upper() in {
-                "LLAMA_API_KEY", "LLAMA_API_KEY_FILE", "CUDA_VISIBLE_DEVICES",
-                "ROCR_VISIBLE_DEVICES", "MTMD_BACKEND_DEVICE",
-            }:
-                del env[name]
-        env.update(TMPDIR=work, TEMP=work, TMP=work, HIP_VISIBLE_DEVICES=",".join(map(str, range(count))))
+        env = embedding_model.clean_environment(isolated_environment(root / "user"))
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        env.pop("ROCR_VISIBLE_DEVICES", None)
+        env.update(TMPDIR=work, TEMP=work, TMP=work, HIP_VISIBLE_DEVICES=",".join(map(str, range(count))),
+                   LLAMA_CACHE=str(root / "embedding-cache"))
         if candidate or baseline_q8:
-            contents = preset.read_text(encoding="utf-8")
-            for q8, f16 in (("mmproj-embeddinggemma-2-Q8_0.gguf", "mmproj-F16.gguf"),
-                            ("embeddinggemma-2-Q8_0.gguf", "embeddinggemma-2-F16.gguf")):
-                old, new = (q8, f16) if candidate else (f16, q8)
-                contents = contents.replace("/" + old, "/" + new)
-                weight = models / "embeddinggemma-2" / new
-                if "embeddinggemma-2/" + new not in contents or not weight.is_file():
-                    raise ValueError(f"Missing weight {weight} for {preset}")
-            preset = root / preset.name
-            preset.write_text(contents, encoding="utf-8")
+            preset = weight_pair(root, models, preset, candidate)
         port = deployment_ports(1).start
+        key = root / f"materials-embedding-{secrets.token_hex(8)}.key"
+        key.touch(mode=0o600, exist_ok=False)
+        key.write_text(secrets.token_hex(32), encoding="ascii")
         args = [str(server), "--models-preset", str(preset), "--host", "127.0.0.1", "--port", str(port),
+                "--api-key-file", str(key), "--offline", "--no-ui", "--no-ui-mcp-proxy",
                 "-dev", ",".join(f"ROCm{i}" for i in range(count)), "-ts", ",".join(["1"] * count)]
-        log = deque(maxlen=50)
-        with closing(processes.WindowsJob()) as job, httpx.Client(
-            base_url=f"http://127.0.0.1:{port}", timeout=60, trust_env=False
-        ) as client:
-            child = processes.spawn_owned(args, name="llama", cwd=models, env=env, job=job,
-                                          on_created=lambda _: None, on_output=lambda _, line: log.append(line))
-            try:
-                deadline = time.monotonic() + 90
-                while child.process.poll() is None and time.monotonic() < deadline:
-                    try:
-                        ready = client.get("/health", timeout=2).is_success
-                    except httpx.TransportError:
-                        ready = False
-                    if ready:
-                        if processes.listener_ownership("127.0.0.1", port, child.record) != "owned":
-                            raise RuntimeError("Cannot verify server ownership")
-                        return callback(client, preset.stem, child.process.pid)
-                    time.sleep(0.2)
-                raise RuntimeError(f"{preset.stem} did not start")
-            except Exception:
-                print("\n".join(log.copy())[-4000:])
-                raise
-            finally:
-                if not processes.terminate_owned(child.record):
-                    raise RuntimeError("Model worker did not exit")
-                child.join_output()
+        return run_router(args, models, env, port, preset.stem, key, exercise,
+                          digest=retrieval.prompt_digest(preset.read_text(encoding="utf-8")))
 
 
 def main() -> None:
@@ -153,6 +189,9 @@ def main() -> None:
         presets.append((models / f"configure/embeddinggemma-2-{label}-32GB.ini", count))
     for preset, count in presets:
         result = probe(server, models, preset, count, args.candidate_f16, baseline_q8=args.baseline_q8)
+        if preset == presets[0][0] and (result["dimensions"] != 768 or any(
+                not math.isclose(sample["rawNorm"], 1.0, abs_tol=1e-3) for sample in result["samples"].values())):
+            raise RuntimeError(f"Unexpected dimensions or raw L2 norm for the bundled preset: {result}")
         if any(len(sample["vramMiB"]) != count for sample in result["samples"].values()):
             raise RuntimeError(f"Expected {count} active ROCm devices for {preset.stem}: {result}")
         print(json.dumps(result), flush=True)

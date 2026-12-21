@@ -85,20 +85,32 @@ def verify_default_references(bundle: Path, configured: str) -> str:
     return expected
 
 
-def verify_default_model(bundle: Path, settings: dict) -> None:
-    """Check the release configuration before introducing any simulated model files."""
+def verify_default_models(bundle: Path, raw: dict) -> None:
+    """Check both release presets before introducing any simulated model files."""
     expected = {
-        "installDirectory": "../llama.cpp-bin",
-        "modelsRoot": "../ModelsData/TransformerModels",
-        "modelsDirectory": "SmartXH",
-        "modelsPreset": "./configure/SmartXH.ini",
+        "llamaServer": {
+            "installDirectory": "../llama.cpp-bin",
+            "modelsRoot": "../ModelsData/TransformerModels",
+            "modelsDirectory": "SmartXH",
+            "modelsPreset": "./configure/SmartXH.ini",
+        },
+        "embeddingServer": {
+            "modelsDirectory": "embeddinggemma-2",
+            "modelsPreset": "./configure/embeddinggemma-2.ini",
+            "device": "auto",
+            "queryTemplate": "task: search result | query: {query}",
+            "documentTemplate": "title: {title} | text: {text}",
+            "minSimilarity": 0.7,
+            "inputBytes": 2000,
+        },
     }
-    for key, value in expected.items():
-        if settings.get(key) != value:
-            raise ValueError(f"Standard SmartXH release requires llamaServer.{key} = {value}")
-    relative = Path("configure/SmartXH.ini")
-    if (bundle / relative).read_bytes() != portable_preset(PROJECT / relative).encode("utf-8"):
-        raise ValueError("Packaged SmartXH preset differs from the source preset")
+    for name, settings in expected.items():
+        for key, value in settings.items():
+            if raw[name].get(key) != value:
+                raise ValueError(f"Standard release requires {name}.{key} = {value}")
+        relative = Path(settings["modelsPreset"])
+        if (bundle / relative).read_bytes() != portable_preset(PROJECT / relative).encode("utf-8"):
+            raise ValueError(f"Packaged {name} preset differs from the source preset")
 
 
 def verify_bundle_resources(bundle: Path) -> dict:
@@ -130,9 +142,10 @@ def verify_bundle_resources(bundle: Path) -> dict:
         schema = json.loads((bundle / relative).read_text(encoding="utf-8-sig"))
         if not isinstance(schema, dict):
             raise RuntimeError(f"Bundled schema is not a JSON object: {relative}")
-    preset = resolve_path(raw["llamaServer"]["modelsPreset"], config_path.parent)
-    if not preset.is_relative_to((bundle / "configure").resolve()) or not preset.is_file():
-        raise RuntimeError(f"Bundled configuration does not locate its model preset: {preset}")
+    for name in ("llamaServer", "embeddingServer"):
+        preset = resolve_path(raw[name]["modelsPreset"], config_path.parent)
+        if not preset.is_relative_to((bundle / "configure").resolve()) or not preset.is_file():
+            raise RuntimeError(f"Bundled {name} does not locate its model preset: {preset}")
     docs = [f"src/{name}/{name}.md" for name in packages]
     if (bundle / "configure/README.md").is_file():
         docs.append("configure/README.md")
@@ -1088,7 +1101,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
         raw = verify_bundle_resources(defaults)
         expected_references: dict[str, str] = {}
         if approved_references:
-            verify_default_model(defaults, raw["llamaServer"])
+            verify_default_models(defaults, raw)
             service_id = "vastarmorai-mcp-websearch"
             default_service = next((s for s in raw["mcpServers"] if s["id"] == service_id and s["type"] == "websearch"), None)
             if default_service is None:

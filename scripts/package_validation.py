@@ -100,7 +100,7 @@ def verify_materials_seed(bundle: Path) -> None:
 
 
 def _verify_bundle(bundle: Path, system: str, version: str) -> None:
-    from tests.frozen_smoke import verify_bundle_resources, verify_default_model, verify_default_references
+    from tests.frozen_smoke import verify_bundle_resources, verify_default_models, verify_default_references
     from vastarmorai_service_manager.preset import portable_preset
 
     suffix = ".exe" if system == "windows" else ""
@@ -181,8 +181,11 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
              *(service["preferredPort"] for service in services)]
     if ports != [31810, 31811, 31812, 31813, 31814]:
         raise ValueError(f"Unexpected default release ports: {ports}")
-    verify_default_model(defaults, llama)
-    sync = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30}
+    verify_default_models(defaults, raw)
+    sync = {
+        "enabled": False, "dailyAt": "03:00", "requestsPerSecond": 2,
+        "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+    }
     template = json.loads((defaults / "vastarmorai.json").read_text(encoding="utf-8-sig"))
     if raw["materialsSync"] != sync or template.get("materialsSync") != sync:
         raise ValueError("Unexpected default materials schedule, retention or retrieval settings")

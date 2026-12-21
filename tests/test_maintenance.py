@@ -10,6 +10,7 @@ from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import (
     __version__, lifecycle_gate, maintenance, maintenance_data, maintenance_runtime, maintenance_system as system, state,
 )
+from vastarmorai_service_manager.deployment_paths import DATA_FORMATS
 from vastarmorai_service_manager.update_package import Package
 
 
@@ -35,15 +36,17 @@ def isolated(tmp_path, monkeypatch):
     state.write_json(paths.config / "vastarmorai.schema.json", {})
     state.write_json(paths.config / "layout.json", {
         "layoutVersion": 1, "applicationVersion": __version__, "profiles": {},
+        "formats": DATA_FORMATS,
         "managedFiles": ["config/layout.json", "config/vastarmorai.json", "config/managed-configs.json",
                          "config/vastarmorai.schema.json"],
         "managedPaths": {key: str(getattr(paths, key)) for key in names},
         "importedFrom": {"directory": str(root.parent / "legacy")},
     })
     state.write_json(paths.config / "vastarmorai.json", {
-        "configurationVersion": 4,
+        "configurationVersion": 5,
         "llamaServer": {"modelsRoot": "../../models", "modelsDirectory": "default",
-                        "installDirectory": "../../llama.cpp"},
+                        "installDirectory": "../../llama.cpp", "modelsPreset": "../../chat.ini"},
+        "embeddingServer": {"modelsDirectory": "embedding", "modelsPreset": "../../embedding.ini"},
         "mcpServers": [{"type": "materials", "settings": {"root": "../../materials"}}],
     })
     return paths
@@ -611,7 +614,7 @@ def test_windows_reopen_only_after_commit_and_preserve_separate_environments(
     assert env["LLAMA_API_KEY"] not in maintenance._journal().read_text()
 
 
-@pytest.mark.parametrize("damage", ["external", "unregistered", "logs", "database"])
+@pytest.mark.parametrize("damage", ["external", "unregistered", "logs", "database", "history", "inventory"])
 def test_invalid_catalog_cancels_cleanup_before_handoff(tmp_path, isolated, trace, damage):
     entry = {
         "config": str(trace.config), "data": str(state.data_dir(trace.config)),
@@ -624,6 +627,10 @@ def test_invalid_catalog_cancels_cleanup_before_handoff(tmp_path, isolated, trac
         entry["config"] = str(isolated.config / "unregistered.json")
     elif damage == "logs":
         entry["logs"] = str(isolated.state / "alternate")
+    elif damage == "history":
+        entry["protectedPaths"] = [str(isolated.data / "../models")]
+    elif damage == "inventory":
+        del entry["preexisting"]["runtime"]
     else:
         entry["data"] = str(state.paths(tmp_path / "other").data)
     state.write_json(isolated.config / "managed-configs.json", {"version": 1, "profiles": [entry]})

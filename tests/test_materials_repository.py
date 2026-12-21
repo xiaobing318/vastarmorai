@@ -16,7 +16,7 @@ from threading import Thread
 import pytest
 
 from vastarmorai_mcp_materials import database
-from vastarmorai_service_manager.materials_sync import backup
+from vastarmorai_service_manager.materials_sync import backup, catalog
 from vastarmorai_service_manager.materials_sync.repository import Repository, is_owned
 
 
@@ -166,7 +166,8 @@ def test_portable_backup_and_restore_without_original_root(store, root):
     destination = root / "other"
     destination.mkdir()
     copy = Repository(destination / store.path.name)
-    assert backup.export_database(store.path, copy.path) == "materials.sqlite3"
+    name = store.overview()["latestVersionName"]
+    assert backup.export_database(store.path, copy.path) == f"materials-all-{name}.sqlite3"
     assert list(destination.iterdir()) == [copy.path]
     copy.initialize(Path("missing"))
     assert not is_owned(copy.path)
@@ -596,32 +597,84 @@ def test_interrupted_multi_version_observation_never_partially_commits(store, mo
     assert not store.snapshot().restrictions and not store.snapshot(1).restrictions
 
 
-def test_retention_monotonic_order_and_arbitrary_switch(store, monkeypatch):
+def test_retention_after_clock_correction_and_arbitrary_switch(store, root, monkeypatch):
     from vastarmorai_service_manager.materials_sync import repository
 
-    # The first two updates share a clock tick. The third follows a clock correction.
-    stamps = iter(["2026-12-18T03:00:00+00:00"] * 2 + ["2026-12-17T03:00:00+00:00"] * 5)
-    monkeypatch.setattr(repository, "_now", lambda: next(stamps))
+    # 前两次更新的时间完全相同，切换后系统时钟回拨。
+    monkeypatch.setattr(repository, "_now", lambda: "2099-12-18T03:00:00+00:00")
     for version in (2, 3):
         store.activate(store.stage(version - 1, {KEY: DOC + str(version)}), version - 1)
     assert store.confirmed_versions() == (3, 2, 1)
+    original = catalog.versions(store.path)["items"]
     revision = store.head().revision
     assert store.rollback(1) == 1
-    assert store.confirmed_versions() == (3, 2, 1)
+    assert catalog.versions(store.path)["items"] == original
     assert store.overview()["latestVersion"] == 3
     assert store.snapshot().documents[KEY] == DOC
+    monkeypatch.setattr(repository, "_now", lambda: "2099-12-17T03:00:00+00:00")
     store.activate(store.stage(1, {OTHER: DOC + "4"}), 1)
-    assert store.confirmed_versions() == (4, 3, 1)
+    assert store.confirmed_versions() == (3, 4, 1)
+    assert store.overview()["versionName"] == "2099-12-17-11-00-00"
+    assert store.overview()["latestVersionName"] == "2099-12-18-11-00-00"
+    assert backup.export_database(store.path, root / "all") == "materials-all-2099-12-18-11-00-00.sqlite3"
+    assert backup.export_database(store.path, root / "one", version=4) == "materials-2099-12-17-11-00-00.sqlite3"
     assert store.snapshot().documents[KEY] == DOC
     assert store.snapshot(3).documents[KEY] == DOC + "3"
     assert store.head().revision != revision
     for version in (5, 6):
         store.activate(store.stage(version - 1, {KEY: DOC + str(version)}), version - 1)
-    assert store.confirmed_versions() == (6, 5, 4)
+    assert store.confirmed_versions() == (3, 6, 5)
+    assert store.head().active == 6 and store.head().previous == 5
     with pytest.raises(RuntimeError):
-        store.prepare_rollback(3)
+        store.prepare_rollback(4)
     with pytest.raises(ValueError):
-        store.snapshot(3)
+        store.snapshot(4)
+
+
+def test_same_second_versions_keep_exact_order_and_separate_identity(store, root, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import repository
+
+    # 同一秒内的微秒差异不能舍入，完全相同时才按内部序号倒序排列。
+    stamps = ("2098-12-31T16:00:00.000002Z", "2099-01-01T00:00:00.000002+08:00", "2099-01-01T01:00:00.000001+09:00")
+    for parent, stamp in enumerate(stamps, 1):
+        monkeypatch.setattr(repository, "_now", lambda value=stamp: value)
+        store.activate(store.stage(parent, {KEY: DOC + str(parent)}), parent)
+    items = catalog.versions(store.path)["items"]
+    assert [row["version"] for row in items] == [3, 2, 4]
+    assert [row["createdAt"] for row in items] == [stamps[1], stamps[0], stamps[2]]
+    assert {row["versionName"] for row in items} == {"2099-01-01-00-00-00"}
+    assert store.overview()["latestVersion"] == 3
+    assert store.rollback(2) == 2 and store.snapshot().documents[KEY] == DOC + "1"
+    destination = root / "materials-2099-01-01-00-00-00.sqlite3"
+    assert backup.export_database(store.path, destination, version=3) == destination.name
+    with pytest.raises(FileExistsError):
+        backup.export_database(store.path, destination, version=2)
+    assert database.snapshot(destination).version == 3
+
+
+def test_reports_preserve_version_names_across_pruning_and_export(store, root, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import repository
+
+    seed = store.overview()["versionName"]
+    store.start("legacy", "update")
+    store.finish("legacy", "success", {"published": 1, "prunedVersions": [99]})
+    assert store.report("legacy")["report"]["versionName"] == seed
+    assert store.report("legacy")["report"]["prunedVersionNames"] == [None]
+    monkeypatch.setattr(repository, "_now", lambda: "2099-01-01T00:01:02+08:00")
+    store.start("update", "update")
+    store.activate(store.stage(1, {}), 1, task="update", max_versions=1)
+    store.start("next", "update")
+    store.activate(store.stage(2, {}), 2, task="next", max_versions=1)
+    backup.export_database(store.path, root / "export")
+    copy = Repository(root / "export")
+    for repo in (store, copy):
+        assert repo.confirmed_versions() == (3,)
+        assert repo.report("legacy")["report"]["versionName"] == seed
+        history = {row["id"]: row["report"] for row in repo.history()["items"]}
+        assert history["update"] == repo.report("update")["report"]
+        assert history["update"]["versionName"] == "2099-01-01-00-01-02"
+        assert history["update"]["prunedVersionNames"] == [seed]
+        assert history["next"]["prunedVersionNames"] == ["2099-01-01-00-01-02"]
 
 
 def test_lower_limit_waits_for_fresh_publication(store):

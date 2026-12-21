@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import sys
@@ -10,8 +9,47 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
-from vastarmorai_mcp_runtime.paths import checked_path
+from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 from vastarmorai_mcp_runtime.runtime import ServerSettings
+
+QUERY_TEMPLATE = "task: search result | query: {query}"
+DOCUMENT_TEMPLATE = "title: {title} | text: {text}"
+MIN_SIMILARITY = 0.70
+INPUT_BYTES = 2000
+MAX_DIMENSIONS = 16384
+SPECIAL_TOKEN_RESERVE = 4
+MIN_CONTENT_BYTES = 4  # One arbitrary UTF-8 code point.
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_MAX_DESCRIPTOR = 16384
+
+
+def validate_dimensions(dimensions: int) -> None:
+    if type(dimensions) is not int or not 1 <= dimensions <= MAX_DIMENSIONS:
+        raise ValueError("嵌入向量维度无效")
+
+
+def validate_embedding_options(
+    query_template: str, document_template: str, min_similarity: float, input_bytes: int,
+    *, effective: bool = False,
+) -> None:
+    """Validate the same literal placeholders in the supervisor and the MCP reader."""
+    if type(min_similarity) not in (float, int) or not 0 <= min_similarity <= 1:
+        raise ValueError("minSimilarity 必须在 0 至 1 之间")
+    # A small batch or context may lower the runtime limit below the config minimum.
+    minimum = MIN_CONTENT_BYTES if effective else 128
+    if type(input_bytes) is not int or not minimum <= input_bytes <= 8192:
+        raise ValueError(f"inputBytes 必须是 {minimum} 至 8192 之间的整数")
+    for name, template, required in (("queryTemplate", query_template, "{query}"),
+                                     ("documentTemplate", document_template, "{text}")):
+        if not isinstance(template, str) or len(template) > 512 or template.count(required) != 1:
+            raise ValueError(f"{name} 最多 512 个字符，必须包含一个 {required}")
+        fixed = template.replace(required, "")
+        if required == "{text}" and template.count("{title}") == 1:
+            fixed = fixed.replace("{title}", "", 1)
+        if re.search(r"[{}\x00]", fixed):
+            raise ValueError(f"{name} 包含无效占位符或字符")
+        if len(fixed.encode()) + MIN_CONTENT_BYTES > input_bytes:
+            raise ValueError(f"{name} 超出 inputBytes 的输入预算")
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,13 +58,30 @@ class EmbeddingSettings:
     digest: str
     pid: int
     started: float
+    model: str
+    api_key_file: str
+    dimensions: int | None = None  # Only the initial runtime probe may infer the width.
+    query_template: str = QUERY_TEMPLATE
+    document_template: str = DOCUMENT_TEMPLATE
+    min_similarity: float = MIN_SIMILARITY
+    input_bytes: int = INPUT_BYTES
 
     def __post_init__(self) -> None:
         if (type(self.port) is not int or not 0 < self.port < 65536
                 or not isinstance(self.digest, str) or not re.fullmatch("[0-9a-f]{64}", self.digest)
+                or not isinstance(self.model, str) or not MODEL_NAME.fullmatch(self.model)
                 or type(self.pid) is not int or self.pid <= 0
-                or type(self.started) not in (float, int) or self.started <= 0 or not math.isfinite(self.started)):
-            raise ValueError("Invalid managed embedding service identity")
+                or type(self.started) not in (float, int) or not 0 < self.started <= sys.float_info.max):
+            raise ValueError("无效的受管嵌入服务身份")
+        key = Path(self.api_key_file) if isinstance(self.api_key_file, str) else Path()
+        if (not key.is_absolute() or ".." in key.parts
+                or not re.fullmatch(r"materials-embedding-[a-f0-9]{16}\.key", key.name)):
+            raise ValueError("嵌入服务密钥文件路径无效")
+        if self.dimensions is not None:
+            validate_dimensions(self.dimensions)
+        validate_embedding_options(
+            self.query_template, self.document_template, self.min_similarity, self.input_bytes, effective=True,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,15 +99,18 @@ class MaterialSettings:
 def current_embedding(settings: MaterialSettings) -> EmbeddingSettings | None:
     """Resolve each supervised generation independently of MCP startup or restart."""
     if settings.embedding_state is None:
-        return settings.embedding
+        return settings.embedding if settings.embedding and settings.embedding.dimensions else None
     try:
         with checked_path(settings.embedding_state).open("rb") as stream:
-            raw = stream.read(1025)
-        if len(raw) > 1024:
+            raw = stream.read(_MAX_DESCRIPTOR + 1)
+        if len(raw) > _MAX_DESCRIPTOR:
             return None
         identity = json.loads(raw)
         if identity:
-            return EmbeddingSettings(**identity)
+            service = EmbeddingSettings(**identity)
+            if (service.dimensions is not None
+                    and ordinary_path(Path(service.api_key_file).parent) == ordinary_path(settings.embedding_state.parent)):
+                return service
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         pass  # A revoked or unreadable descriptor disables only semantic expansion.
     return None

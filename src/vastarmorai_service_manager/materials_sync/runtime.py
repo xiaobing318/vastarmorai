@@ -59,7 +59,7 @@ def create_scheduler(manager: Supervisor) -> Scheduler:
             return dict(schedule)
 
     scheduler = Scheduler(repository, publisher, settings, manager.log("supervisor"),
-                          hybrid=manager.config.raw.get("materialsSync", {}).get("hybrid", False))
+                          hybrid=manager.config.raw.get("materialsSync", {}).get("hybrid", True))
     scheduler.embedding.launch(manager)
     return scheduler
 

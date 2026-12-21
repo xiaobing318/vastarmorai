@@ -17,6 +17,7 @@ from ..admin_settings import RevisionConflict
 from ..request_gate import Writes
 from . import catalog
 from .downloads import DOWNLOAD_PATH, Downloads
+from .scheduler import RateConflict
 
 
 _BASE = API_PATH + "/materials-sync"
@@ -104,10 +105,17 @@ class MaterialsAdmin:
                 raise AdminError(400, "invalid_fields")
         try:
             if write:
-                result = await run_in_threadpool(self.api.settings.save_materials,
-                                                 body["revision"], body["settings"])
+                scheduler = getattr(self.api.controller, "materials_sync", None)
+                if scheduler is None:
+                    result = await run_in_threadpool(self.api.settings.save_materials,
+                                                     body["revision"], body["settings"])
+                else:
+                    result = await run_in_threadpool(scheduler.save_settings, self.api.settings,
+                                                     body["revision"], body["settings"])
             else:
                 result = await run_in_threadpool(self.api.settings.materials_snapshot)
+        except RateConflict:
+            raise AdminError(409, "materials_busy") from None
         except RevisionConflict:
             raise AdminError(409, "stale_revision") from None
         except ValueError:
@@ -186,7 +194,7 @@ class MaterialsAdmin:
             except (OSError, ValueError, sqlite3.Error):
                 raise AdminError(503, "materials_unavailable") from None
             identifier = self.downloads.start(self._session(request), path, digest, revision=revision,
-                                              version=selection.get("version"), legacy_name=not selection)
+                                              version=selection.get("version"))
         else:
             args = _rollback(body) if action == "rollback" else {}
             try:

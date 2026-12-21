@@ -1,6 +1,6 @@
 # 模型预设使用指南
 
-默认使用 `SmartXH.ini`。单独试用模型时，按第 2 节直接启动 `llama-server`。需要聊天网关、管理后台和 MCP 服务时，按第 3 节通过 vastarmorai 启动。两种方式任选其一，避免同时加载多份模型。
+聊天默认使用 `SmartXH.ini`，内置资料库默认使用 `embeddinggemma-2.ini`。单独试用模型时，按第 2 节直接启动 `llama-server`。需要聊天网关、管理后台和 MCP 服务时，按第 3 节通过 vastarmorai 启动。切换方式前先停止已启动的服务，避免重复加载。
 
 ## 1. 按场景选择预设
 
@@ -18,7 +18,7 @@
 | [Laguna-S-2.1.ini](Laguna-S-2.1.ini)             | 纯文本生成，UD-Q4_K_XL                   |              262144 | 未启用                 |
 | [embeddinggemma-2.ini](embeddinggemma-2.ini)     | 文本、图片和音频向量，F16                |               16384 | 不适用                 |
 
-其中 MTP（多 token 预测）让模型先草拟后续 token 输出，再验证是否接受，内置 MTP 使用主模型中的预测层，图文模型和嵌入模型需要各自 INI 中 `mmproj` 指定的投影文件。
+MTP（多 token 预测）让模型先草拟后续 token，再验证是否接受。内置 MTP 使用主模型中的预测层。上表图文模型和默认嵌入预设需要各自 INI 中 `mmproj` 指定的投影文件。自行配置纯文本嵌入模型时可省略投影。
 
 ## 2. 直接运行 llama-server
 
@@ -74,15 +74,17 @@ wget -qO- --header='Content-Type: application/json' \
   "$BASE/v1/embeddings" | jq '.data[0].embedding | length'
 ```
 
-### 2.3 复核模型更换
+### 2.3 复核默认嵌入模型
 
 F16 表示权重的存储格式。[模型说明](https://huggingface.co/google/embeddinggemma-2) 提醒纯 FP16 推理可能出现非有限数值或精度损失。更换权重或推理环境前保留原有文件和预设，验证模型加载、向量数值及同题检索结果后再清理旧权重。原有手工修改的预设需要核对 `model` 和 `mmproj` 两条路径。
 
-在 Linux ROCm 源码测试环境中，下面的脚本会依次检查项目预设和 `TransformerModels/configure/` 中的单卡、双卡、三卡 32 GB 预设。使用 `--max-devices 2` 只检查项目预设及单卡、双卡预设，单卡机器指定 `--max-devices 1`。候选模式只改临时预设。四套预设均在 32 GB R9700 和 llama.cpp `612546c44` 上通过了文本、图片、WAV 音频测试，向量均为 768 维且 L2 范数与 1 的偏差小于 0.001。项目单卡预设的服务进程在这组样本完成后实测占用约 2,088 MiB 显存。
+在 Linux ROCm 源码测试环境中，下面的脚本会依次检查项目预设和 `TransformerModels/configure/` 中的单卡、双卡、三卡 32 GB 预设。使用 `--max-devices 2` 只检查项目预设及单卡、双卡预设，单卡机器指定 `--max-devices 1`。候选模式只改临时预设。
 
 ```bash
 python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root "$MODELS_ROOT" --candidate-f16
 ```
+
+**早期独立预设测试**　四套预设在 32 GB R9700 和 llama.cpp `612546c44` 上通过了文本、图片、WAV 音频测试，向量均为 768 维且 L2 范数与 1 的偏差小于 0.001。项目单卡预设的服务进程在这组样本完成后实测占用约 2,088 MiB 显存。V5 受管服务按本机可用显存重新估算，只选单卡或 CPU。
 
 ## 3. 通过 vastarmorai 启动
 
@@ -90,7 +92,7 @@ python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root 
 
 源码版和安装版共用[数据根目录](../docs/environment.md)，下文用 `H` 表示。首次使用时，在桌面启动页新建配置或用 CLI 执行 `--Initialize`。默认配置位于 `H/config/vastarmorai.json`，模型预设位于 `H/config/configure/`。
 
-切换前先停止使用这份配置的服务。可从桌面启动页选择路径，或打开实际运行的配置，把下面四项合并到已有的 `llamaServer` 对象，保留端口、启动参数和其他字段。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
+0.17.0 只接受 V5 配置。旧目录请按[切换步骤](../README.md#选择用户配置)备份后另行初始化。更换模型前，先停止使用这份配置的服务。在桌面启动页选择路径，或把下面四项合并到实际运行配置的 `llamaServer` 对象，保留端口、启动参数和其他字段。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
 
 ```json
 {
@@ -101,17 +103,64 @@ python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root 
 }
 ```
 
-- `installDirectory` 指向包含 `bin/` 的安装目录，字段 `modelsRoot` 指向包含各模型子目录的根目录，换机时按实际位置填写，这两项和 `modelsPreset` 也可以使用相对路径，均从部署 JSON 所在目录解析。
-- `modelsDirectory` 是 llama-server 的扫描目录，它和 INI 中的模型文件相对路径都从 `modelsRoot` 解析，启动器要求扫描目录存在。切换预设时确认这个目录存在。
+- `installDirectory` 指向包含 `bin/` 的安装目录，`modelsRoot` 指向包含各模型子目录的根目录。两项都可使用相对路径，从运行配置所在目录解析。
+- 主模型和嵌入模型共用安装目录和模型根目录，分别指定 `modelsDirectory` 和 `modelsPreset`。两份 INI 中的相对模型路径和两个扫描目录都从 `modelsRoot` 解析。预设路径从运行配置所在目录解析。扫描目录需要实际存在。
 - 整体搬迁模型目录并保留内部结构时，只需更新 `modelsRoot` 字段，直接运行时改终端 A 的 `MODELS_ROOT` 变量，启动器会自行传入预设和扫描目录，不要在 `arguments` 中重复添加。
 
 | 使用场景      | `modelsPreset` 示例              | `modelsDirectory`                     |
 | ------------- | -------------------------------- | ------------------------------------- |
 | SmartXH       | `./configure/SmartXH.ini`        | `SmartXH`                             |
 | Qwen4         | `./configure/Qwen4-35B-A3B.ini`  | `Qwen4-35B-A3B` 或已有的空扫描目录    |
-| 其他 7 份预设 | `./configure/gemma-4-31B-it.ini` | `.`，扫描模型根目录，也会列出其他模型 |
+| 其他聊天预设  | `./configure/gemma-4-31B-it.ini` | `gemma-4-31B-it`，按所选模型更改       |
 
-### 3.2 检查、启动与停止
+### 3.2 更换资料库的嵌入模型
+
+保留聊天用的 `llamaServer.modelsPreset`。默认嵌入预设使用第 2.2 节的两个 GGUF 文件，查询模板为 `task: search result | query: {query}`，正文模板为 `title: {title} | text: {text}`。要改用其他模型，先确认本机的 llama.cpp 能为每条输入返回一个向量，再按模型说明选择池化方式和输入模板。
+
+以下示例假设已有纯文本模型 `TransformerModels/local-encoder/encoder.gguf`，适用均值池化和无前缀输入。将预设保存为 `H/config/configure/local-encoder.ini`。
+
+```ini
+version = 1
+
+[local-encoder]
+model = local-encoder/encoder.gguf
+embedding = true
+pooling = mean
+ctx-size = 4096
+batch-size = 512
+ubatch-size = 512
+parallel = 2
+```
+
+将以下片段合并到运行配置的顶层，替换原有的 `embeddingServer`。该对象只接受下面七项，均为必填，关闭 `materialsSync.hybrid` 时也要保留。
+
+```json
+{
+  "embeddingServer": {
+    "modelsDirectory": "local-encoder",
+    "modelsPreset": "./configure/local-encoder.ini",
+    "device": "auto",
+    "queryTemplate": "{query}",
+    "documentTemplate": "{text}",
+    "minSimilarity": 0.7,
+    "inputBytes": 480
+  }
+}
+```
+
+| 项目 | 设置方法 |
+| --- | --- |
+| 模型节 | 只写一个节，以英文字母或数字开头，后续可用英文字母、数字、点、下划线和连字符，最长 128 个字符。扫描目录下不能再有与节名同名的子目录。 |
+| 权重 | `model` 必填，`mmproj` 可选，均指向本地 GGUF。分片填写 `-00001-of-00002.gguf` 这样的首片，所有分片放在同一目录。 |
+| 池化与容量 | `pooling` 可省略或选 `mean`、`cls`、`last`。可调 `embd-normalize`、`kv-unified` 和示例中的四项容量参数。实际批次取 `batch-size` 与 `ubatch-size` 中较小的值。 |
+| 设备 | `auto` 根据主模型加载后的剩余显存选择单卡。缺少与 `llama-server` 同目录的 `llama-fit-params`、无法确认余量或 GPU 运行失败时改用 CPU。`cpu` 跳过显存探测。 |
+| 输入模板 | `queryTemplate` 必须含一个 `{query}`。`documentTemplate` 必须含一个 `{text}`，可另含一个 `{title}`。每个模板最多 512 个字符，不能再写其他花括号或空字符。 |
+| 输入长度 | `inputBytes` 填 128 至 8192 的整数，按 UTF-8 字节计算，包含替换后的模板。运行时根据单槽上下文和批次大小为特殊 token 预留空间，实际预算可能低于 128 字节。扣除模板和标题后至少要剩 4 字节。 |
+| 语义门槛 | `minSimilarity` 取 0 至 1。示例沿用 0.7，换模型后请用本地题库[复测检索效果](../docs/materials-retrieval.md#从源码复测)。 |
+
+监管器另写临时预设，固定使用 `embedding = true`、`load-on-startup = true`、`sleep-idle-seconds = -1` 和 `fit = off`。不要在 INI 中指定监听地址、鉴权、远程模型来源或设备分配参数。桌面启动页可更改路径、设备和混合检索开关。模板、输入长度和语义门槛请在停服后编辑 JSON，重启整套服务后生效。
+
+### 3.3 检查、启动与停止
 
 Linux 安装版先检查配置，再后台启动并查看实际地址。
 
@@ -120,10 +169,13 @@ vastarmorai-cli --Doctor && vastarmorai-cli --Start --Detach
 vastarmorai-cli --Status --Json
 ```
 
-通过网关访问时，在终端 B 将 `BASE` 设为实际网关地址，默认是 `BASE=http://127.0.0.1:31810`，再运行第 2 节的状态检查或嵌入请求。查看最近 80 行模型日志可运行以下命令。
+聊天服务可通过网关访问。将终端 B 的 `BASE` 设为实际网关地址，默认为 `BASE=http://127.0.0.1:31810`，再运行第 2.1 节的模型列表查询。资料库的嵌入服务使用独立的[本机私有路由](../docs/development.md#受管嵌入服务)，第 2.2 节的嵌入请求仅用于直接启动的服务。请在管理后台的 **资料库** 核对嵌入模型、实际设备、探测到的向量维度和索引状态。
+
+查看最近 80 行聊天和嵌入日志可分别运行以下命令。
 
 ```bash
 vastarmorai-cli --Logs --Role llama --Lines 80
+vastarmorai-cli --Logs --Role embedding --Lines 80
 ```
 
 切换预设前执行 `vastarmorai-cli --Stop` 停止整套服务。修改配置后重新检查并启动。Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe` 加相同参数，每次执行一条命令。程序位置及受管模型参数见[使用指南](../README.md)和[开发指南](../docs/development.md)。
@@ -134,7 +186,7 @@ vastarmorai-cli --Logs --Role llama --Lines 80
 ./vastarmorai-dev.sh --Doctor && ./vastarmorai-dev.sh --Start
 ```
 
-Windows 源码入口为 `.\vastarmorai-dev.ps1`。`--RuntimeConfig FILE` 只能选择当前数据根目录下的默认配置或已登记配置。具体 INI 由所选配置中的 `llamaServer.modelsPreset` 指定。
+Windows 源码入口为 `.\vastarmorai-dev.ps1`。`--RuntimeConfig FILE` 只能选择当前数据根目录下的默认配置或已登记配置。
 
 ## 4. 常见问题
 

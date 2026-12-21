@@ -23,8 +23,7 @@ from .supervisor import live_records, role_command, run_supervisor, stop_orphane
 
 
 _MODIFIERS = {
-    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs", "importlegacy"},
-    "--LegacyStateDir": {"importlegacy"},
+    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs"},
     "--Package": {"verifypackage"},
     "--Sha256": {"verifypackage"},
     "--Tag": {"verifypackage"},
@@ -40,7 +39,7 @@ _MODIFIERS = {
 def _check_log_role(value: str) -> None:
     from .providers import is_service_id
 
-    if value not in {"supervisor", "llama", "gateway", "launcher"} and not is_service_id(value):
+    if value not in {"supervisor", "llama", "embedding", "gateway", "launcher"} and not is_service_id(value):
         raise ValueError("--Role 必须是启动器角色或有效的 MCP 服务 ID")
 
 
@@ -71,8 +70,6 @@ class CommandParser(argparse.ArgumentParser):
                     self.error(f"{token} 不可重复")
                 switches.add(token)
         result = super().parse_args(arguments or ["--Start"], namespace)
-        if result.legacy is not None:
-            result.command = "importlegacy"
         for option, commands in _MODIFIERS.items():
             if option in switches and result.command not in commands:
                 self.error(f"{option} 不能与 --{result.command.title()} 一起使用")
@@ -111,22 +108,18 @@ def build_parser() -> argparse.ArgumentParser:
         ("Logs", "显示本次或最近一次运行的日志"),
     ):
         commands.add_argument("--" + name, action="store_const", const=name.lower(), dest="command", help=help_text)
-    commands.add_argument("--ImportLegacy", dest="legacy", type=Path, metavar="DIR",
-                          help="从 0.11.0 程序目录导入，保留原件")
     parser.add_argument("--Package", dest="package", type=Path, metavar="FILE", help="本机 MSI 或 DEB 文件")
     parser.add_argument("--Sha256", dest="sha256", metavar="HASH", help="预期安装包 SHA-256")
     parser.add_argument("--Tag", dest="tag", metavar="TAG", help="预期发行标签 vastarmorai-vX.Y.Z")
-    parser.add_argument("--LegacyStateDir", dest="legacy_state", type=Path, metavar="DIR",
-                        help="使用旧版自定义状态根目录导入")
     parser.add_argument("--RuntimeConfig", dest="config", metavar="FILE",
-                        help="指定当前数据目录的默认配置或已登记配置，导入时指定旧版配置")
+                        help="指定当前数据目录的默认配置或已登记配置")
     parser.add_argument("--Detach", action="store_true", dest="detach", help="--Start 或 --Restart 在后台启动")
     parser.add_argument("--Json", action="store_true", dest="json_output", help="--Status 输出 JSON")
     parser.add_argument("--RunId", dest="run_id", metavar="ID", help="--Stop 仅停止指定运行实例")
     parser.add_argument("--Lines", type=_line_count, dest="lines", metavar="N", default=100,
                         help="--Logs 显示末尾行数，默认 100")
     parser.add_argument("--Role", dest="role", metavar="ROLE",
-                        help="--Logs 指定服务 ID 或 supervisor、llama、gateway、launcher")
+                        help="--Logs 指定服务 ID 或 supervisor、llama、embedding、gateway、launcher")
     parser.add_argument("--Follow", action="store_true", dest="follow", help="--Logs 持续查看，Ctrl+C 仅退出查看")
     return parser
 
@@ -485,6 +478,17 @@ def doctor(config_path: Path) -> int:
     except (ValueError, OSError) as exc:
         failed = True
         print(f"FAIL 模型预设：{exc}")
+    if config.raw["materialsSync"]["hybrid"]:
+        from .materials_sync.embedding_model import read_preset
+
+        try:
+            preset = read_preset(config)
+            print(f"OK 嵌入模型目录：{config.embedding_models_dir}")
+            print(f"OK 嵌入模型预设：{config.embedding_preset}（{preset.name}）")
+        except (ValueError, OSError) as exc:
+            print(f"WARN 嵌入模型不可用，资料检索可回退到关键词模式：{exc}")
+    else:
+        print("INFO 已停用混合检索")
     gateway = config.raw["gateway"]
     # Only inspect listeners. Do not bind a socket during the read-only doctor.
     listeners = [item.laddr for item in processes.psutil.net_connections(kind="tcp")
@@ -606,12 +610,6 @@ def main(argv: list[str] | None = None) -> int:
                     from .installation import initialize
 
                     print(initialize())
-                    return 0
-                if command == "importlegacy":
-                    from .migration import import_legacy
-
-                    print(import_legacy(args.legacy, config_path=Path(args.config) if args.config else None,
-                                        state_root=args.legacy_state))
                     return 0
                 config_path = _managed_config(args.config)
                 if command in {"start", "restart"}:

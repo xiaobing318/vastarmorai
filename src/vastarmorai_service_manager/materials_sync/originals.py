@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import sqlite3
@@ -56,14 +57,27 @@ def has_blob(store: Path, sha256: str) -> bool:
     return row is not None and fingerprint(row[0]) == sha256
 
 
-def put_blob(store: Path, data: bytes) -> str:
-    if len(data) > 32 * 1024 * 1024:
-        raise ValueError("资料附件超过单文件大小限制")
-    digest = fingerprint(data)
+@dataclass(frozen=True, slots=True)
+class Blob:
+    """Keep the worker's digest bound to the immutable bytes it verified."""
+
+    data: bytes = field(repr=False)
+    digest: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if type(self.data) is not bytes:
+            raise TypeError("资料原件必须是不可变字节串")
+        if len(self.data) > 32 * 1024 * 1024:
+            raise ValueError("资料附件超过单文件大小限制")
+        object.__setattr__(self, "digest", fingerprint(self.data))
+
+
+def put_blob(store: Path, data: bytes | Blob) -> str:
+    blob = data if isinstance(data, Blob) else Blob(data)
     with writer(store) as db:
         db.execute("INSERT INTO blobs VALUES(?,?) ON CONFLICT(sha256) DO UPDATE "
-                   "SET data=excluded.data WHERE blobs.data<>excluded.data", (digest, data))
-    return digest
+                   "SET data=excluded.data WHERE blobs.data<>excluded.data", (blob.digest, blob.data))
+    return blob.digest
 
 
 def prune_blobs(store: Path) -> None:

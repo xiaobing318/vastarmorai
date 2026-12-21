@@ -3,15 +3,24 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import re
 import socket
+import stat
 import time
 from contextlib import closing, suppress
+from dataclasses import replace
+from pathlib import Path
 from threading import Timer
+from urllib.parse import urlencode
 
 import psutil
+from vastarmorai_mcp_runtime.paths import checked_path
 
-from .config import EmbeddingSettings
-from .retrieval import Vector, checked_vector
+from .config import MAX_DIMENSIONS, SPECIAL_TOKEN_RESERVE, EmbeddingSettings
+from .retrieval import Vector, checked_vector, document_prompts, query_prompt
+
+_MAX_RESPONSE = 4 * 1024 * 1024
 
 
 def _remaining(deadline: float) -> float:
@@ -40,15 +49,26 @@ def _check_owner(sock: socket.socket, settings: EmbeddingSettings, deadline: flo
     raise ConnectionError("Embedding connection owner mismatch")
 
 
-def request_embeddings(
-    settings: EmbeddingSettings, prompts: list[str], *, timeout: float = 0.25,
-) -> list[Vector]:
+def _api_key(settings: EmbeddingSettings) -> str:
+    path = checked_path(Path(settings.api_key_file))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not os.path.samestat(info, checked_path(path).lstat())
+                or os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+            raise ValueError("嵌入服务密钥文件权限或归属无效")
+        raw = stream.read(67)
+    if not re.fullmatch(rb"[a-f0-9]{64}(?:\r?\n)?", raw):
+        raise ValueError("嵌入服务密钥文件无效")
+    return raw[:64].decode("ascii")
+
+
+def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None,
+             deadline: float, limit: int) -> dict:
     """Bypass proxies, redirects and all ambient credentials for this local connection."""
-    deadline = time.monotonic() + timeout
-    payload = json.dumps({
-        "model": "embeddinggemma-2", "input": prompts[0] if len(prompts) == 1 else prompts,
-    }, ensure_ascii=False).encode()
-    with closing(http.client.HTTPConnection("127.0.0.1", settings.port, timeout=timeout)) as conn:
+    body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+    with closing(http.client.HTTPConnection("127.0.0.1", settings.port, timeout=_remaining(deadline))) as conn:
         conn.connect()
         sock = conn.sock
 
@@ -63,30 +83,95 @@ def request_embeddings(
         timer.start()
         try:
             _check_owner(sock, settings, deadline)
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + _api_key(settings)}
             sock.settimeout(_remaining(deadline))
-            conn.request("POST", "/v1/embeddings", body=payload, headers={"Content-Type": "application/json"})
+            conn.request(method, path, body=body, headers=headers)
             sock.settimeout(_remaining(deadline))
             with conn.getresponse() as response:
-                if response.status != 200:
-                    raise ConnectionError("Embedding service did not return HTTP 200")
+                if not 200 <= response.status < 300:
+                    raise ValueError(f"嵌入服务返回 HTTP {response.status}")
+                if response.length is not None and response.length > limit:
+                    raise ValueError("嵌入服务响应过大")
                 data = bytearray()
                 while not response.isclosed():
                     sock.settimeout(_remaining(deadline))
-                    chunk = response.read1(16384)
+                    chunk = response.read1(min(16384, limit + 1 - len(data)))
                     if not chunk:
                         break
                     data.extend(chunk)
-                    if len(data) > 65536 * len(prompts):
-                        raise ValueError("Oversized embedding response")
+                    if len(data) > limit:
+                        raise ValueError("嵌入服务响应过大")
+                _remaining(deadline)
+                if response.length:
+                    raise ValueError("嵌入服务响应不完整")
         except (OSError, http.client.HTTPException):
             _remaining(deadline)
             raise
         finally:
             timer.cancel()
     _remaining(deadline)
-    rows = json.loads(data)["data"]
-    if not isinstance(rows, list) or len(rows) != len(prompts):
-        raise ValueError("Incomplete embedding response")
-    vectors = [checked_vector(row["embedding"]) for row in rows]
+    result = json.loads(data) if data else {}
+    if not isinstance(result, dict):
+        raise ValueError("嵌入服务响应格式无效")
     _remaining(deadline)
+    return result
+
+
+def router_request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None = None,
+                   *, timeout: float = 0.5) -> dict:
+    return _request(settings, method, path, payload, time.monotonic() + timeout, _MAX_RESPONSE)
+
+
+def request_embeddings(
+    settings: EmbeddingSettings, prompts: list[str], *, timeout: float = 0.25,
+) -> list[Vector]:
+    deadline = time.monotonic() + timeout
+    if not prompts or any(not isinstance(prompt, str) or not prompt
+                          or len(prompt.encode()) > settings.input_bytes for prompt in prompts):
+        raise ValueError("嵌入输入为空或超过字节预算")
+    payload = {"model": settings.model, "input": prompts[0] if len(prompts) == 1 else prompts}
+    # Bound even a chunked reply. Allow decimal exponents and JSON framing.
+    row_bytes = 4096 + 32 * (settings.dimensions or MAX_DIMENSIONS)
+    limit = min(_MAX_RESPONSE, row_bytes * len(prompts))
+    result = _request(settings, "POST", "/v1/embeddings", payload, deadline, limit)
+    if result.get("model", settings.model) != settings.model:
+        raise ValueError("嵌入服务返回的模型不匹配")
+    rows = result.get("data")
+    if not isinstance(rows, list) or len(rows) != len(prompts):
+        raise ValueError("嵌入服务响应数量无效")
+    vectors = []
+    dimensions = settings.dimensions
+    for index, row in enumerate(rows):
+        if (not isinstance(row, dict) or not isinstance(row.get("embedding"), list)
+                or type(row.get("index", index)) is not int or row.get("index", index) != index):
+            raise ValueError("嵌入服务响应行无效")
+        vector = checked_vector(row["embedding"], dimensions)
+        dimensions = len(vector)
+        vectors.append(vector)
+        _remaining(deadline)
     return vectors
+
+
+def probe_embeddings(settings: EmbeddingSettings, *, timeout: float = 2.0) -> EmbeddingSettings:
+    """Probe the effective per-slot context and both prompt types under one deadline."""
+    deadline = time.monotonic() + timeout
+    # The router's unqualified /props has a dummy n_ctx. The selected worker's
+    # value already accounts for parallel slots and the model's training limit.
+    path = "/props?" + urlencode({"model": settings.model})
+    props = router_request(settings, "GET", path, timeout=_remaining(deadline))
+    defaults = props.get("default_generation_settings", {})
+    if not isinstance(defaults, dict):
+        raise ValueError("嵌入服务上下文设置无效")
+    if "n_ctx" in defaults:
+        context = defaults["n_ctx"]
+        if type(context) is not int or context <= SPECIAL_TOKEN_RESERVE:
+            raise ValueError("嵌入服务上下文大小无效")
+        settings = replace(settings, input_bytes=min(settings.input_bytes, context - SPECIAL_TOKEN_RESERVE))
+
+    query = query_prompt("问", settings)
+    document = next(document_prompts("", "答", settings))
+    vector, = request_embeddings(settings, [query], timeout=_remaining(deadline))
+    detected = replace(settings, dimensions=len(vector))
+    request_embeddings(detected, [document], timeout=_remaining(deadline))
+    _remaining(deadline)
+    return detected

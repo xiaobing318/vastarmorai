@@ -28,6 +28,19 @@ from tests.frozen_smoke import deployment_ports, fake_process_kinds, install_pos
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("pids,expected", [
+    ([None, 42], "owned"), ([None, None, None], "foreign"), ([43], "foreign"), ([None, 43], "foreign"),
+])
+def test_listener_snapshot_requires_verified_pid(monkeypatch, pids, expected):
+    address = SimpleNamespace(ip="127.0.0.1", port=12345)
+    snapshots = iter(pids)
+    monkeypatch.setattr(processes, "all_alive", lambda record: [record])
+    monkeypatch.setattr(psutil, "net_connections", lambda kind: [
+        SimpleNamespace(pid=next(snapshots), status=psutil.CONN_LISTEN, laddr=address)])
+    assert processes.listener_ownership(address.ip, address.port, {"pid": 42}, expected_pid=42) == expected
+    assert not list(snapshots)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows shared-file deletion semantics")
 @pytest.mark.parametrize("filename", ["runtime.json", "stop-request.json"])
 def test_retire_state_with_concurrent_reader(tmp_path, monkeypatch, filename):
@@ -399,7 +412,7 @@ def test_invalid_restart_preserves_the_running_instance_and_cleanup_commands(dep
     invalid_logging = {**raw["logging"], "directory": "./logs"}
     drive_relative = {**materials, "settings": {**materials["settings"], "root": "C:materials"}}
     invalid_configs = [
-        (json.dumps({**raw, "configurationVersion": 3}), "Unsupported configurationVersion"),
+        (json.dumps({**raw, "configurationVersion": 4}), "Unsupported configurationVersion (expected 5)"),
         (json.dumps({**raw, "llamaServer": missing_preset}), "Missing models preset"),
         (json.dumps({**raw, "mcpServers": [materials, {**offline, "enabled": True}]}), "Missing materials.root"),
         (json.dumps({**raw, "mcpServers": [drive_relative]}), "Drive-relative paths"),
@@ -545,7 +558,7 @@ def test_admin_stops_only_one_and_remembers_it(deployment: Deployment):
         assert client.post("login", json={"password": password}).raise_for_status().json()["authenticated"]
 
 
-def test_hybrid_waits_for_chat_and_tolerates_missing_model(deployment: Deployment):
+def test_hybrid_checks_missing_model_before_idle_and_keeps_lexical_search(deployment: Deployment):
     from vastarmorai_service_manager.admin_auth import API_PATH
 
     raw = json.loads(deployment.config.read_text(encoding="utf-8"))
@@ -558,9 +571,6 @@ def test_hybrid_waits_for_chat_and_tolerates_missing_model(deployment: Deploymen
     assert "embedding" not in runtime["processes"]
     with httpx.Client(base_url=admin + API_PATH, headers={"Origin": admin}, trust_env=False) as client:
         deployment.setup_admin(client, runtime)
-        assert client.get("materials-sync/status").raise_for_status().json()["hybridStatus"] == "waiting"
-        raw["materialsSync"]["idleSeconds"] = 5
-        state.write_json(deployment.config, raw)
         deadline = time.monotonic() + 20
         while True:
             status = client.get("materials-sync/status").raise_for_status().json()
@@ -568,7 +578,8 @@ def test_hybrid_waits_for_chat_and_tolerates_missing_model(deployment: Deploymen
                 break
             assert time.monotonic() < deadline, status
             time.sleep(0.25)
-        assert "缺少" in status["indexProgress"]["reason"]
+        assert "缺少" in status["indexProgress"]["reason"] and "缺少" in status["embeddingReason"]
+        assert status["embeddingDimensions"] == 0 and status["embeddingDevice"] == ""
         assert client.get("services").raise_for_status().json()["materialsStatus"] == "ok"
         assert client.get("materials-sync/documents").raise_for_status().json()["items"]
     current = deployment.runtime()

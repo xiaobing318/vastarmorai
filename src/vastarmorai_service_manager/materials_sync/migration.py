@@ -88,7 +88,7 @@ def _validate_v1(db: sqlite3.Connection) -> tuple[str, int, int | None]:
         if not 0 < version <= last_id[0][0] or datetime.fromisoformat(created).tzinfo is None:
             raise ValueError("旧资料库版本序号或时间异常")
         if repository._version_digest(db, version, legacy=True) != digest:
-            raise ValueError(f"旧资料版本 {version} 内容摘要不匹配")
+            raise ValueError("旧资料版本内容摘要不匹配")
     repository._validate_content(db, full=True)
     for progress, report in db.execute("SELECT progress,report FROM tasks"):
         if not all(isinstance(json.loads(value), dict) for value in (progress, report)):
@@ -153,7 +153,7 @@ def _convert(source: sqlite3.Connection, target: Path, active: int, previous: in
             parent = None
             for version, digest in source.execute("SELECT id,digest FROM versions WHERE id IN (?,?) ORDER BY id", pair):
                 if repository._version_digest(db, version, legacy=True) != digest:
-                    raise ValueError(f"转换后的资料版本 {version} 与旧库不一致")
+                    raise ValueError("转换后的资料版本与旧库不一致")
                 repository._index_evidence(db, version, parent)
                 repository._seal(db, version)
                 parent = version

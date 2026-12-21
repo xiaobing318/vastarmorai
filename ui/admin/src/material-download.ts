@@ -1,5 +1,5 @@
 import { adminApiPrefix, ApiError, type api } from './api';
-import { editionTime, root, type Edition } from './materials';
+import { root, type Edition } from './materials';
 
 interface Ticket {
   status: 'pending' | 'failed' | 'ready';
@@ -23,7 +23,7 @@ export function saveMode() {
 }
 
 export function exportName(item: Edition, all: boolean) {
-  return 'materials-' + (all ? 'all-' : '') + editionTime(item) + '-v' + item.version + '.sqlite3';
+  return 'materials-' + (all ? 'all-' : '') + item.versionName + '.sqlite3';
 }
 
 const reserved = /^\.?(?:materials(?:-vectors)?|sessions|analytics)(?:\.v[12]-.+|[.-]pre-migration(?:[.-].+)?)?\.sqlite3$/i;

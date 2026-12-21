@@ -80,11 +80,11 @@ class Publisher:
                     if cancelled():
                         raise CancelledError
                     if time.monotonic() >= deadline:
-                        raise RuntimeError(f"{reader.name} 未确认资料版本 {head.pending}")
+                        raise RuntimeError(f"{reader.name} 未确认资料版本")
                     if _ready(client, reader, head):
                         waiting.remove(reader)
                     elif final:
-                        raise RuntimeError(f"{reader.name} 未能再次确认资料版本 {head.pending}")
+                        raise RuntimeError(f"{reader.name} 未能再次确认资料版本")
                 if waiting:
                     time.sleep(0.1)
 

@@ -5,34 +5,35 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QProgressBar, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import __version__, state
 from .config import resolve_path
 from .desktop import BACKGROUND
-from .diagnostics import PATH_LABELS, Check, Report
+from .diagnostics import EMBEDDING_LABELS, PATH_LABELS, Check, Report
 
 STYLE = f"QWidget#setup {{ background: {BACKGROUND}; }}\n" + """
-QWidget#setup QLabel { color: #1b2822; font-size: 14px; }
+QWidget#setup QLabel, QWidget#setup QCheckBox { color: #1b2822; font-size: 14px; }
 QWidget#setup QLabel#brand { font-size: 24px; font-weight: 750; color: #132f22; }
 QWidget#setup QLabel#heading { font-size: 17px; font-weight: 650; }
 QWidget#setup QLabel#note { color: #56665e; font-size: 13px; }
 QWidget#setup QFrame#panel { background: white; border: 1px solid #dbe2dd; border-radius: 10px; }
-QWidget#setup QLineEdit, QWidget#setup QPushButton {
+QWidget#setup QLineEdit, QWidget#setup QComboBox, QWidget#setup QPushButton {
     background: white; border: 1px solid #ccd6ce; border-radius: 7px;
-    color: #1b2822; font-size: 14px; padding: 8px 12px;
+    color: #1b2822; font-size: 14px; padding: 6px 12px;
 }
-QWidget#setup QLineEdit:focus, QWidget#setup QPushButton:focus { border: 1px solid #126443; }
+QWidget#setup QLineEdit:focus, QWidget#setup QComboBox:focus, QWidget#setup QPushButton:focus { border-color: #126443; }
 QWidget#setup QPushButton:hover { background: #edf5ef; border-color: #819e89; }
 QWidget#setup QPushButton#primary { background: #126443; color: white; border-color: #126443; padding: 10px 20px; }
 QWidget#setup QPushButton#primary:hover { background: #0d5035; }
-QWidget#setup QPushButton:disabled, QWidget#setup QLineEdit:disabled { background: #eff3f0; color: #61746a; }
+QWidget#setup QPushButton:disabled, QWidget#setup QLineEdit:disabled,
+QWidget#setup QComboBox:disabled { background: #eff3f0; color: #61746a; }
 QWidget#setup QTableWidget { background: white; alternate-background-color: #f8faf8; color: #1b2822;
     selection-background-color: #edf5ef; selection-color: #1b2822; border: 0; font-size: 13px; }
 QWidget#setup QTableWidget::item { padding: 5px 8px; }
@@ -52,15 +53,13 @@ def label(text: str, style: str = "") -> QLabel:
 def panel(layout) -> QFrame:
     frame = QFrame()
     frame.setObjectName("panel")
-    layout.setContentsMargins(20, 16, 20, 16)
+    layout.setContentsMargins(20, 12, 20, 12)
     layout.setSpacing(10)
     frame.setLayout(layout)
     return frame
 
 
 class Setup(QWidget):
-    import_requested = Signal()
-
     def __init__(self, path: Path):
         super().__init__()
         self.path = path
@@ -68,9 +67,21 @@ class Setup(QWidget):
         self.setObjectName("setup")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setStyleSheet(STYLE)
-        body = QVBoxLayout(self)
-        body.setContentsMargins(30, 22, 30, 22)
-        body.setSpacing(14)
+        # Keep the actions reachable on short screens and at higher display scales.
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        scroll.setWidget(content)
+        scroll.viewport().setAutoFillBackground(False)
+        content.setAutoFillBackground(False)
+        layout.addWidget(scroll, 1)
+        body = QVBoxLayout(content)
+        body.setContentsMargins(24, 16, 24, 6)
+        body.setSpacing(10)
         header = QHBoxLayout()
         logo = QLabel()
         logo.setPixmap(QApplication.windowIcon().pixmap(36, 36))
@@ -95,16 +106,13 @@ class Setup(QWidget):
 
         intro = QVBoxLayout()
         intro.addWidget(label("初次使用", "heading"))
-        note = label("新建配置后可以设置 llama.cpp 和模型路径。使用过 0.11.0 的用户可以导入原配置、会话和资料。", "note")
+        note = label("新建配置后，请设置 llama.cpp、主模型和资料检索用的嵌入模型。", "note")
         note.setWordWrap(True)
         intro.addWidget(note)
         actions = QHBoxLayout()
         self.initialize = QPushButton("新建配置")
         self.initialize.setObjectName("primary")
-        migrate = QPushButton("导入旧版数据…")
-        migrate.clicked.connect(self.import_requested)
         actions.addWidget(self.initialize)
-        actions.addWidget(migrate)
         actions.addStretch()
         intro.addLayout(actions)
         self.welcome = panel(intro)
@@ -113,26 +121,51 @@ class Setup(QWidget):
 
         grid = QGridLayout()
         grid.addWidget(label("运行路径", "heading"), 0, 0)
-        grid.addWidget(label("扫描目录相对模型根目录解析，其他路径相对配置文件解析。", "note"), 0, 1, 1, 2)
+        hint = label("两种模型共用安装目录和模型根目录。扫描目录相对于模型根目录，其他路径相对于配置文件。", "note")
+        hint.setWordWrap(True)
+        grid.addWidget(hint, 0, 1, 1, 2)
         self.fields = {}
-        for index, (key, title) in enumerate(PATH_LABELS.items(), start=1):
-            edit = QLineEdit()
-            edit.setAccessibleName(title)
-            self.fields[key] = edit
-            choose = QPushButton("选择…")
-            choose.setAccessibleName("选择" + title)
-            choose.clicked.connect(lambda checked=False, field=key: self.browse(field))
-            grid.addWidget(label(title), index, 0)
-            grid.addWidget(edit, index, 1)
-            grid.addWidget(choose, index, 2)
+        self.embedding_fields = {}
+        for fields, labels in ((self.fields, PATH_LABELS), (self.embedding_fields, EMBEDDING_LABELS)):
+            for key, title in labels.items():
+                edit = QLineEdit()
+                edit.setAccessibleName(title)
+                fields[key] = edit
+                choose = QPushButton("选择…")
+                choose.setAccessibleName("选择" + title)
+                choose.clicked.connect(lambda checked=False, key=key, edit=edit: self.browse(key, edit))
+                index = grid.rowCount()
+                grid.addWidget(label(title), index, 0)
+                grid.addWidget(edit, index, 1)
+                grid.addWidget(choose, index, 2)
+        options = QHBoxLayout()
+        self.device = QComboBox()
+        self.device.setAccessibleName("嵌入模型设备")
+        self.device.setPlaceholderText("请选择设备")
+        self.device.addItem("自动 (auto)", "auto")
+        self.device.addItem("仅 CPU (cpu)", "cpu")
+        self.device.setToolTip("自动模式会在主模型就绪后评估显存，显存不足或无法评估时使用 CPU。")
+        options.addWidget(self.device)
+        options.addSpacing(12)
+        self.hybrid = QCheckBox("启用资料混合检索")
+        self.hybrid.setChecked(True)
+        options.addWidget(self.hybrid)
+        options.addWidget(label("缺少嵌入模型时仍可使用关键词和结构化检索。", "note"))
+        options.addStretch()
+        row = grid.rowCount()
+        grid.addWidget(label("嵌入模型设备"), row, 0)
+        grid.addLayout(options, row, 1, 1, 2)
         grid.setColumnStretch(1, 1)
         self.form = panel(grid)
+        grid.setVerticalSpacing(6)
         body.addWidget(self.form)
 
         results = QVBoxLayout()
         self.results_title = label("启动检查", "heading")
         results.addWidget(self.results_title)
         self.table = QTableWidget(0, 3)
+        self.table.setMinimumHeight(120)
+        self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.table.setAccessibleName("启动检查结果")
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -152,10 +185,11 @@ class Setup(QWidget):
         self._row_timer.timeout.connect(self._fit_rows)
         self.table.installEventFilter(self)
         header.sectionResized.connect(self._column_resized)
-        results.addWidget(self.table)
+        results.addWidget(self.table, 1)
         body.addWidget(panel(results), 1)
 
         footer = QHBoxLayout()
+        footer.setContentsMargins(24, 6, 24, 16)
         note = label("关闭窗口后服务会继续运行。", "note")
         footer.addWidget(note)
         footer.addStretch()
@@ -164,7 +198,7 @@ class Setup(QWidget):
         self.start.setObjectName("primary")
         footer.addWidget(self.retry)
         footer.addWidget(self.start)
-        body.addLayout(footer)
+        layout.addLayout(footer)
 
     def busy(self, active: bool) -> None:
         self.progress.setVisible(active)
@@ -183,9 +217,12 @@ class Setup(QWidget):
 
     def show_report(self, report: Report):
         self.revision = report.revision
-        for key, edit in self.fields.items():
-            edit.setText(report.paths.get(key, ""))
-            edit.setCursorPosition(0)
+        for fields, values in ((self.fields, report.paths), (self.embedding_fields, report.embedding)):
+            for key, edit in fields.items():
+                edit.setText(values.get(key, ""))
+                edit.setCursorPosition(0)
+        self.device.setCurrentIndex(self.device.findData(report.embedding.get("device", "auto")))
+        self.hybrid.setChecked(report.hybrid)
         self.show_checks(report.checks)
 
     def show_checks(self, checks: list[Check]):
@@ -248,8 +285,7 @@ class Setup(QWidget):
             self._invalidate_rows()
         return super().eventFilter(source, event)
 
-    def browse(self, key: str):
-        edit = self.fields[key]
+    def browse(self, key: str, edit: QLineEdit):
         try:
             base = self.path.parent
             if key == "modelsDirectory":
@@ -258,43 +294,8 @@ class Setup(QWidget):
         except (ValueError, OSError, RuntimeError):
             start = str(self.path.parent)
         if key == "modelsPreset":
-            chosen, _ = QFileDialog.getOpenFileName(self, PATH_LABELS[key], start, "INI 文件 (*.ini);;所有文件 (*)")
+            chosen, _ = QFileDialog.getOpenFileName(self, edit.accessibleName(), start, "INI 文件 (*.ini);;所有文件 (*)")
         else:
-            chosen = QFileDialog.getExistingDirectory(self, PATH_LABELS[key], start)
+            chosen = QFileDialog.getExistingDirectory(self, edit.accessibleName(), start)
         if chosen:
             edit.setText(chosen)
-
-
-class LegacyDialog(QDialog):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setWindowTitle("导入旧版数据")
-        self.resize(650, 220)
-        layout = QGridLayout(self)
-        layout.addWidget(label("请先停止旧版服务。未单独指定的配置和状态目录将从旧目录读取。"), 0, 0, 1, 3)
-        self.directory, self.config, self.state_root = QLineEdit(), QLineEdit(), QLineEdit()
-        for row, (title, edit) in enumerate((
-            ("旧版目录", self.directory), ("配置文件（可选）", self.config), ("外部状态根（可选）", self.state_root),
-        ), start=1):
-            edit.setAccessibleName(title)
-            browse = QPushButton("选择…")
-            browse.clicked.connect(lambda checked=False, field=edit: self.pick(field))
-            layout.addWidget(label(title), row, 0)
-            layout.addWidget(edit, row, 1)
-            layout.addWidget(browse, row, 2)
-        buttons = QDialogButtonBox()
-        confirm = buttons.addButton("开始导入", QDialogButtonBox.ButtonRole.AcceptRole)
-        confirm.setEnabled(False)
-        self.directory.textChanged.connect(lambda text: confirm.setEnabled(bool(text.strip())))
-        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons, 4, 0, 1, 3)
-
-    def pick(self, field):
-        if field is self.config:
-            selected, _ = QFileDialog.getOpenFileName(self, "选择配置文件", self.directory.text(), "JSON 文件 (*.json)")
-        else:
-            selected = QFileDialog.getExistingDirectory(self, field.accessibleName(), self.directory.text())
-        if selected:
-            field.setText(selected)

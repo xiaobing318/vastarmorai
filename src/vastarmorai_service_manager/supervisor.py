@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import queue
+import re
 import secrets
 import signal
 import socket
@@ -121,8 +122,17 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
 
     for name in (CODE_NAME, STAGING_NAME, "models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
                  "gateway.accepted", "gateway.failed",
-                 "mcp-routes.json", "mcp-routes.ack.json", "materials-embedding.json"):
+                 "mcp-routes.json", "mcp-routes.ack.json", "materials-embedding.json", "materials-embedding.ini"):
         checked_path(directory / name).unlink(missing_ok=True)
+    for path in checked_path(directory).glob("materials-embedding-*.key"):
+        if re.fullmatch(r"materials-embedding-[a-f0-9]{16}\.key", path.name):
+            checked_path(path).unlink(missing_ok=True)
+    for path in directory.glob("embedding-cache-*"):
+        if re.fullmatch(r"embedding-cache-[a-f0-9]{16}", path.name):
+            try:
+                checked_path(path).rmdir()
+            except OSError:
+                pass  # Preserve unknown cache contents.
     for suffix in (".config.json", ".runtime.json"):
         for path in checked_path(directory).glob(f"*{suffix}"):
             if is_service_id(path.name.removesuffix(suffix)):
@@ -314,7 +324,8 @@ class Supervisor:
         deadline = time.monotonic() + timeout
         return min(deadline, self.startup_deadline) if self.runtime["status"] == "starting" else deadline
 
-    def spawn(self, role: str, argv: list[str], cwd: Path) -> processes.ManagedProcess:
+    def spawn(self, role: str, argv: list[str], cwd: Path, *,
+              embedding_cache: Path | None = None) -> processes.ManagedProcess:
         self.checkpoint()
         logger = self.log(role)
         external = role in ("llama", "embedding")
@@ -341,9 +352,12 @@ class Supervisor:
         environment["PYTHONUTF8"] = "1"
         environment["VASTARMORAI_LOG_LEVEL"] = self.config.raw["logging"]["level"]
         if role == "embedding":
-            from .materials_sync.embeddings import clean_environment
+            from .materials_sync.embedding_model import clean_environment
 
             environment = clean_environment(environment)
+            if embedding_cache is None or embedding_cache.parent != self.directory:
+                raise ValueError("缺少本次嵌入进程的私有缓存目录")
+            environment["LLAMA_CACHE"] = str(checked_path(embedding_cache))
         if role == "llama":
             for key in (
                 "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO",

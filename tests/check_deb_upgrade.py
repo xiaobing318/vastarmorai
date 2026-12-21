@@ -1,4 +1,4 @@
-"""Run the 0.13.0 → current → 0.13.0 DEB data rehearsal without touching dpkg or a user profile."""
+"""Rehearse V5 rejection, clean installation and 0.13.0 rollback in private directories."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,7 @@ import json
 import secrets
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,9 +26,15 @@ from vastarmorai_service_manager.admin_auth import API_PATH, _LEGACY_PASSWORD
 ORIGINAL = "4cdd5380913748e706d0e42fbb3c39dbb41e3189062b15c768958f8e9d1ab612"
 
 
-def prepare(root: Path, cli: Path, env: dict[str, str]) -> dict:
+def prepare(root: Path, cli: Path, env: dict[str, str], *, current: bool) -> dict:
     smoke.command(cli, ["--Initialize"], root, env)
-    raw = json.loads(smoke.profile_config(env).read_bytes())
+    config = smoke.profile_config(env)
+    raw = json.loads(config.read_bytes())
+    if current:
+        assert raw["configurationVersion"] == 5
+        smoke.verify_default_models(config.parent, raw)
+    else:
+        assert raw["configurationVersion"] < 5
     smoke.build_fake_llama(root)
     (root / "models").mkdir()
     (root / "test.ini").write_text("[smoke]\nctx-size = 64\n", encoding="utf-8")
@@ -41,8 +48,41 @@ def prepare(root: Path, cli: Path, env: dict[str, str]) -> dict:
         service.update(enabled=service["type"] in {"materials", "websearch"}, preferredPort=port)
         if service["type"] == "websearch":
             service["settings"].update(provider="deepseek", fallbackToFree=False)
-    smoke.write_json(smoke.profile_config(env), raw)
+    smoke.write_json(config, raw)
+    smoke.write_json(config.parent / "configure/websearch-references.json", {"groups": [
+        {"name": "升级测试", "references": [{"description": "自定义入口", "url": "https://example.org/upgrade"}]},
+    ]})
+    smoke.write_json(config.parent / "vastarmorai-secrets.json", {"keys": {"deepseek": "fake-upgrade-key"}})
     return raw
+
+
+def inventory(home: Path) -> dict[Path, str | None]:
+    """Compare the complete stopped deployment, including databases and unknown files."""
+    return {
+        path.relative_to(home): update_package.digest(path) if path.is_file() else None
+        for path in home.rglob("*")
+    }
+
+
+def verify_rejection(root: Path, cli: Path, env: dict[str, str], original: dict[Path, str | None]) -> None:
+    config = smoke.profile_config(env)
+    for args in (["--Initialize"], ["--Doctor"], ["--Start", "--Detach"]):
+        try:
+            result = subprocess.run(
+                [cli, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, encoding="utf-8", timeout=120,
+            )
+            if result.returncode != 1 or not any(
+                reason in result.stderr for reason in ("版本不兼容", "configurationVersion")
+            ):
+                raise RuntimeError(f"Expected V5 to reject {args}: {result.stdout}{result.stderr}")
+        finally:
+            if "--Start" in args:
+                smoke.cleanup_stack(config, {}, lambda run: smoke.command(
+                    cli, ["--Stop", "--RunId", run], root, env, timeout=60,
+                ))
+        if inventory(config.parent.parent) != original:
+            raise RuntimeError(f"V5 modified the 0.13.0 data while rejecting {args}")
 
 
 async def verify_websearch(gateway: str, current: bool) -> None:
@@ -138,13 +178,9 @@ def main() -> None:
         env = smoke.isolated_environment(root / "user")
         home = root / "home"
         env.update(VASTARMORAI_HOME=str(home), TMPDIR=tmp, TEMP=tmp, TMP=tmp, PYINSTALLER_RESET_ENVIRONMENT="1")
-        raw = prepare(root, old, env)
+        raw = prepare(root, old, env, current=False)
         references = home / "config/configure/websearch-references.json"
         keys = home / "config/vastarmorai-secrets.json"
-        smoke.write_json(references, {"groups": [{"name": "升级测试", "references": [
-            {"description": "自定义入口", "url": "https://example.org/upgrade"},
-        ]}]})
-        smoke.write_json(keys, {"keys": {"deepseek": "fake-upgrade-key"}})
         web_files = {path: path.read_bytes() for path in (references, keys)}
 
         def verify_files() -> None:
@@ -156,19 +192,27 @@ def main() -> None:
         original = policy.read_bytes()
         custom = policy.parent / "custom.md"
         custom.write_bytes(original)
+        (home / "config/configure/embeddinggemma-2.ini").write_bytes(b"[custom]\n")
         digest = exercise(root, old, env, raw, current=False, expected=None)
         verify_files()
         shutil.copytree(home, root / "snapshot")
         print("0.13.0 stopped and backed up", flush=True)
-        smoke.command(new, ["--Initialize"], root, env)
-        verify_files()
-        assert custom.read_bytes() == original
-        assert policy.read_bytes() == (latest / "defaults/src/vastarmorai-materials/ServiceSupport/WarrantyPolicy/index.md").read_bytes()
-        exercise(root, new, env, raw, current=True, expected=digest)
-        verify_files()
-        print("Upgrade preserved configuration, web references, keys, custom material, sessions and digest", flush=True)
-        home.rename(root / "upgraded")
+        baseline = inventory(root / "snapshot")
+        verify_rejection(root, new, env, baseline)
+        print("V5 rejected the old profile and preserved every file", flush=True)
+
+        fresh = root / "fresh"
+        current_env = dict(env, VASTARMORAI_HOME=str(fresh / "home"))
+        fresh.mkdir()
+        current = prepare(fresh, new, current_env, current=True)
+        exercise(fresh, new, current_env, current, current=True, expected=None)
+        assert json.loads(smoke.profile_config(current_env).read_bytes()) == current
+        assert inventory(home) == baseline
+        print("A separate V5 home initialized both presets and passed the service checks", flush=True)
+
+        home.rename(root / "preserved")
         (root / "snapshot").rename(home)
+        assert inventory(home) == baseline
         verify_files()
         assert policy.read_bytes() == original
         exercise(root, old, env, raw, current=False, expected=digest)

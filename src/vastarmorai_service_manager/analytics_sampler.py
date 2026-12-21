@@ -126,7 +126,7 @@ def _counts(text: str) -> tuple[tuple[int, int | None, int], tuple[int, int, int
             (rounding[_METRICS[0]], rounding.get(_METRICS[1], 0), rounding[_METRICS[2]]))
 
 
-def _model_ports(payload: object) -> dict[str, int | None]:
+def _model_ports(payload: object, *, sleeping: bool = True) -> dict[str, int | None]:
     """Router model IDs are canonical; aliases must not create a second series."""
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise ValueError("invalid llama model list")
@@ -137,7 +137,7 @@ def _model_ports(payload: object) -> dict[str, int | None]:
         status = item.get("status")
         if not isinstance(status, dict) or not isinstance(status.get("value"), str):
             raise ValueError("missing llama worker status")
-        if status["value"] not in {"loaded", "sleeping"}:
+        if status["value"] != "loaded" and not (sleeping and status["value"] == "sleeping"):
             continue
         args = status.get("args")
         port = None
@@ -151,7 +151,7 @@ def _model_ports(payload: object) -> dict[str, int | None]:
     return ports
 
 
-def _listeners(router: dict) -> dict[int, tuple[int, float]]:
+def _listeners(router: dict, *, private: bool = False) -> dict[int, tuple[int, float]]:
     """Only accept a loopback listener owned by the verified llama process tree."""
     if not processes.is_alive(router):
         raise ValueError("llama process identity changed")
@@ -159,7 +159,10 @@ def _listeners(router: dict) -> dict[int, tuple[int, float]]:
     workers = [root, *root.children(recursive=True)]
     members = {worker.pid: worker for worker in workers}
     by_port: dict[int, set[int | None]] = {}
-    for connection in psutil.net_connections(kind="tcp4"):
+    for connection in psutil.net_connections(kind="tcp" if private else "tcp4"):
+        if (private and connection.status == psutil.CONN_LISTEN
+                and connection.pid in members and connection.laddr.ip != "127.0.0.1"):
+            raise ValueError("嵌入服务必须仅监听本机回环地址")
         if connection.status == psutil.CONN_LISTEN and connection.laddr.ip in ("127.0.0.1", "0.0.0.0"):
             by_port.setdefault(connection.laddr.port, set()).add(connection.pid)
     owned = {}
@@ -170,6 +173,21 @@ def _listeners(router: dict) -> dict[int, tuple[int, float]]:
             if worker is not None and worker.is_running():
                 owned[port] = (worker.pid, worker.create_time())
     return owned
+
+
+def loaded_workers(router: dict, port: int, payload: dict, *, private: bool = False) -> dict[str, tuple[int, int, float]]:
+    """Use only resident workers with a verified listener distinct from the router."""
+    ports = _model_ports(payload, sleeping=False)
+    listeners = _listeners(router, private=private)
+    if listeners.get(port) != (router["pid"], router["createTime"]):
+        raise ValueError("模型路由器监听进程已更改")
+    workers = {}
+    for name, worker_port in ports.items():
+        identity = listeners.get(worker_port)
+        if identity is None or identity[0] == router["pid"]:
+            raise ValueError("无法确认模型子进程归属")
+        workers[name] = (worker_port, *identity)
+    return workers
 
 
 class UsageSampler:
@@ -283,7 +301,8 @@ class UsageSampler:
                 or url.path not in ("/models", "/metrics", "/models/sse") or request.method != "GET"):
             raise ValueError("Unexpected destination for managed metrics")
         request.extensions["trace"] = self._verify_peer
-        request.headers.update([(b"Authorization", b"Bearer " + self._bearer)])
+        if self._bearer:
+            request.headers.update([(b"Authorization", b"Bearer " + self._bearer)])
 
     async def _verify_peer(self, event: str, info: dict) -> None:
         # httpcore calls this after TCP connect and before writing any HTTP
@@ -335,6 +354,19 @@ class UsageSampler:
             self.gaps.add(model)
         if not isinstance(data, dict) or "progress" not in data:
             self.wakeup.set()
+
+    async def loaded_models(self) -> dict[str, tuple[int, int, float]] | None:
+        """Read fresh residency for placement. None means preloading is still in progress."""
+        async with asyncio.timeout(_SAMPLE_BUDGET), httpx.AsyncClient(
+            base_url=self.url, timeout=2, trust_env=False, event_hooks={"request": [self._authorize]},
+        ) as client:
+            response = await client.get("/models")
+            response.raise_for_status()
+            payload = response.json()
+            workers = loaded_workers(self.router, self.router_port, payload)
+            if any(item["status"]["value"] == "loading" for item in payload["data"]):
+                return None
+            return workers
 
     async def _models(self, client: httpx.AsyncClient) -> dict[str, int | None]:
         response = await client.get("/models")

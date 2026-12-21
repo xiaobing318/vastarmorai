@@ -28,7 +28,7 @@ def sandbox(tmp_path, monkeypatch):
     templates = executable.parent / "defaults"
     (templates / "configure").mkdir(parents=True)
     for filename in ("vastarmorai.json", "vastarmorai.schema.json", "configure/SmartXH.ini",
-                     "configure/websearch-references.json"):
+                     "configure/embeddinggemma-2.ini", "configure/websearch-references.json"):
         shutil.copyfile(PROJECT / filename, templates / filename)
     material = templates / "src/vastarmorai-materials/index.md"
     material.parent.mkdir(parents=True)
@@ -90,7 +90,13 @@ def test_new_install_and_concurrent_initialization(user, tmp_path, monkeypatch):
     assert "directory" not in read_json(path)["logging"]
     assert load_config(path, validate_files=False).log_dir == user.state / "logs"
     assert Path(read_json(path)["mcpServers"][0]["settings"]["root"]) == user.data / "src/vastarmorai-materials"
-    assert (user.config / "configure/SmartXH.ini").is_file()
+    assert read_json(path)["configurationVersion"] == 5
+    layout = read_json(user.config / "layout.json")
+    assert layout["formats"]["configurationVersion"] == 5
+    for section in ("llamaServer", "embeddingServer"):
+        preset = Path(read_json(path)[section]["modelsPreset"])
+        assert (user.config / preset).read_bytes() == (installation.default_root() / preset).read_bytes()
+        assert "config/" + preset.as_posix() in layout["managedFiles"]
     assert (user.data / "src/vastarmorai-materials/index.md").is_file()
     assert user.cache.is_dir()
     assert installation_key_file() == user.config / "vastarmorai-secrets.json"
@@ -293,6 +299,117 @@ def test_upgrade_refreshes_only_unmodified_resources(user, monkeypatch):
     assert (user.data / "src/vastarmorai-materials/index.md").read_bytes() == b"changed"
     assert read_json(installation_key_file())["keys"]["tavily"] == "example"
     assert read_json(user.config / "layout.json")["applicationVersion"] == NEXT_VERSION
+
+
+def test_nested_distribution_presets_are_updated_and_removed_only_when_owned(user, monkeypatch):
+    from vastarmorai_service_manager import maintenance_data
+
+    root = installation.default_root()
+    template = root / "vastarmorai.json"
+    raw = read_json(template)
+    presets = []
+    for name in ("llamaServer", "embeddingServer"):
+        source = Path(raw[name]["modelsPreset"])
+        nested = Path("configure/团队") / source.name
+        (root / nested).parent.mkdir(exist_ok=True)
+        (root / source).rename(root / nested)
+        raw[name]["modelsPreset"] = nested.as_posix()
+        presets.append(nested)
+    state.write_json(template, raw)
+    # An existing copy, even byte-identical to this release, belongs to the user.
+    existing, installed = presets
+    (user.config / existing).parent.mkdir(parents=True)
+    shutil.copyfile(root / existing, user.config / existing)
+    original = (user.config / existing).read_bytes()
+    installation.initialize()
+    marker = read_json(user.config / "layout.json")
+    record, = read_json(user.config / "managed-configs.json")["profiles"]
+    assert "config/" + existing.as_posix() not in marker["managedFiles"]
+    assert str(user.config / existing) in record["protectedPaths"]
+    assert "config/" + installed.as_posix() in marker["managedFiles"]
+    assert str(user.config / installed) not in record["protectedPaths"]
+    for preset in presets:
+        (root / preset).write_bytes(b"updated")
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    monkeypatch.setattr(maintenance_data, "__version__", NEXT_VERSION)
+    installation.initialize()
+    assert (user.config / existing).read_bytes() == original
+    assert (user.config / installed).read_bytes() == b"updated"
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
+    assert (user.config / existing).read_bytes() == original
+    assert not (user.config / installed).exists()
+
+
+@pytest.mark.parametrize("historical", [True, False])
+def test_disabled_embedding_paths_survive_refresh_and_purge(user, monkeypatch, historical):
+    from vastarmorai_service_manager import maintenance_data
+
+    defaults = installation.default_root()
+    (defaults / "src/data").mkdir()
+    (defaults / "src/data/custom.ini").write_bytes(b"model preset")
+    config = installation.initialize()
+    scan = user.data / "src/vastarmorai-materials"
+    preset = user.data / "src/data/custom.ini"
+    original = read_json(config)
+    raw = read_json(config)
+    raw["materialsSync"]["hybrid"] = False
+    raw["embeddingServer"].update(modelsDirectory=str(scan), modelsPreset="../data/src/data/custom.ini")
+    state.write_json(config, raw)
+    if historical:
+        installation.prepare_config(config)
+        record, = read_json(user.config / "managed-configs.json")["profiles"]
+        assert {str(scan), str(preset)} <= set(record["protectedPaths"])
+        state.write_json(config, original)
+    (defaults / "src/data/custom.ini").write_bytes(b"new preset")
+    (defaults / "src/vastarmorai-materials/index.md").write_bytes(b"new material")
+    (defaults / "src/vastarmorai-materials/new.md").write_bytes(b"new entry")
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    monkeypatch.setattr(maintenance_data, "__version__", NEXT_VERSION)
+    installation.initialize()
+    assert not (scan / "new.md").exists()
+    with home_lease(exclusive=True):
+        maintenance_data.purge()
+    assert not config.exists()
+    assert (scan / "index.md").read_bytes() == b"original"
+    assert preset.read_bytes() == b"model preset"
+
+
+@pytest.mark.parametrize("change", ["legacy", "protected"])
+def test_interrupted_upgrade_rechecks_configuration_before_replay(user, monkeypatch, change):
+    config = installation.initialize()
+    preset = user.config / "configure/embeddinggemma-2.ini"
+    original = preset.read_bytes()
+    (installation.default_root() / "configure/embeddinggemma-2.ini").write_bytes(b"update")
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    replace = os.replace
+
+    def interrupt(source, destination):
+        if Path(destination) == state.io_directory(preset):
+            raise OSError("interrupted")
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            installation.initialize()
+    journal = user.config / "layout-pending.json"
+    assert read_json(journal)["ready"]
+    raw = read_json(config)
+    if change == "legacy":
+        raw["configurationVersion"] = 4
+    else:
+        raw["embeddingServer"]["modelsDirectory"] = str(preset.parent)
+    state.write_json(config, raw)
+    before = {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()}
+    with pytest.raises(ValueError, match="configurationVersion|受保护"):
+        installation.initialize()
+    assert {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()} == before
+    assert preset.read_bytes() == original
+    shutil.copyfile(installation.default_root() / "vastarmorai.json", config)
+    installation.initialize()
+    assert preset.read_bytes() == b"update" and not journal.exists()
+    assert not list(user.home.rglob("*.tmp"))
 
 
 RETIRED = "Products/旧资料.md"
@@ -699,8 +816,10 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     initial = read_json(catalog)
     record = initial["profiles"][1]
     assert set(record["protectedPaths"]) == {
-        str(custom.parent.parent / folder) for folder in ("llama", "models", "models/扫描", "external-materials")
-    }
+        str(custom.parent.parent / folder) for folder in (
+            "llama", "models", "models/扫描", "models/embeddinggemma-2", "external-materials",
+        )
+    } | {str(custom.parent / raw[key]["modelsPreset"]) for key in ("llamaServer", "embeddingServer")}
     assert str(user.data / "src/vastarmorai-materials") not in initial["profiles"][0]["protectedPaths"]
 
     llama["modelsRoot"] = str(user.data / "src/vastarmorai-materials")
@@ -710,6 +829,7 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     assert len(second["profiles"]) == 2
     assert set(record["protectedPaths"]) | {
         str(user.data / "src/vastarmorai-materials"), str(user.data / "src/vastarmorai-materials/扫描"),
+        str(user.data / "src/vastarmorai-materials/embeddinggemma-2"),
     } == set(second["profiles"][1]["protectedPaths"])
     installation.prepare_config(custom)
     assert read_json(catalog) == second
@@ -800,7 +920,7 @@ def test_uninstall_checks_vector_cache_enrollment_and_identity(user, kind):
     db = vector_store.cache_path(state.data_dir(path) / "materials.sqlite3")
     if kind != "preexisting":
         installation.initialize()
-    vector_cache.prepare(db, vector_store.Manifest("revision", "model", "manifest", {}, {}))
+    vector_cache.prepare(db, vector_store.Manifest("revision", "model", "manifest", 768, {}, {}))
     marker = db.with_suffix(".registration.json")
     journal = db.with_name(db.name + "-journal")
     quarantine = db.with_name(db.name + ".corrupt-" + "a" * 32)
@@ -847,7 +967,8 @@ def test_upgrade_keeps_explicit_or_missing_materials_settings(user, monkeypatch,
     assert installation.initialize() == config
     assert config.read_bytes() == original
     assert load_config(config, validate_files=False).raw["materialsSync"] == {
-        "enabled": True, "dailyAt": "17:15", "hybrid": hybrid is True, "maxVersions": 3, "idleSeconds": 30,
+        "enabled": True, "dailyAt": "17:15", "hybrid": hybrid is not False, "maxVersions": 3,
+        "idleSeconds": 30, "requestsPerSecond": 2,
     }
 
 

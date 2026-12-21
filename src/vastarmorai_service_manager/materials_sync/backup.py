@@ -4,19 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 import os
 import sqlite3
 import time
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
-from .catalog import ensure, selection
+from .catalog import confirmed, ensure, selection
 from .repository import _seed_digest, _validate
 from .export_evidence import scoped_records
 from .schema import SCHEMA
@@ -82,10 +80,9 @@ def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: databa
 
 
 def _filename(copy: sqlite3.Connection, *, complete: bool) -> str:
-    version, created = copy.execute("SELECT id,created FROM versions ORDER BY id DESC LIMIT 1").fetchone()
-    stamp = datetime.fromisoformat(created).astimezone(ZoneInfo("Asia/Shanghai"))
+    latest = next(iter(confirmed(copy).values()))
     prefix = "materials-all" if complete else "materials"
-    return f"{prefix}-{stamp:%Y-%m-%d-%H-%M-%S}-v{version}.sqlite3"
+    return f"{prefix}-{latest.name}.sqlite3"
 
 
 def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None = None, *,
@@ -137,8 +134,6 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
             raise
         ensure(db, version=version, revision=head.revision)
         progress()
-        if version is None and revision is None:
-            return "materials.sqlite3"
         return _filename(copy, complete=version is None)
 
 

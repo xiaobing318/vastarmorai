@@ -4,11 +4,19 @@ export const root = '/materials-sync';
 export const sections = ['Products', 'ServiceSupport', 'SocialMedia', 'SalesNetwork', 'AboutVASTARMOR'];
 export interface Schedule {
   revision: string;
-  settings: { enabled: boolean; dailyAt: string; hybrid: boolean; maxVersions: number; idleSeconds: number };
+  settings: {
+    enabled: boolean;
+    dailyAt: string;
+    hybrid: boolean;
+    maxVersions: number;
+    idleSeconds: number;
+    requestsPerSecond: 1 | 2;
+  };
 }
 
 export interface Edition {
   version: number;
+  versionName: string;
   createdAt: string;
   documentCount: number;
   assetCount: number;
@@ -18,18 +26,20 @@ export interface Edition {
   sections: Record<string, number>;
 }
 
-export interface Library {
+interface Versions {
   revision: string;
   version: number;
+  versionName: string;
   latestVersion: number;
+  latestVersionName: string;
+}
+
+export interface Library extends Versions {
   items: Edition[];
 }
 
-export interface Overview {
+export interface Overview extends Versions {
   available: true;
-  version: number;
-  latestVersion: number;
-  revision: string;
   lastCheckedAt: string | null;
   running: boolean;
   taskId: string | null;
@@ -38,6 +48,10 @@ export interface Overview {
   nextAt: string | null;
   hybridStatus?: 'disabled' | 'starting' | 'waiting' | 'paused' | 'building' | 'ready' | 'unavailable';
   indexProgress?: { done: number; total: number; reason: string };
+  embeddingModel: string;
+  embeddingDevice: string;
+  embeddingDimensions: number;
+  embeddingReason: string;
   localChanges?: string[];
   error: string | null;
 }
@@ -82,7 +96,9 @@ export interface Task {
     complete?: boolean;
     published?: number;
     version?: number;
+    versionName?: string | null;
     prunedVersions?: number[];
+    prunedVersionNames?: (string | null)[];
     changes?: { path: string; kind: string; detail: string; source: string }[];
     errors?: string[];
     error?: string;
@@ -145,12 +161,15 @@ export function timestamp(value: string | null) {
   return clock.format(new Date(value));
 }
 
-export function editionTime(item: Edition) {
-  return timestamp(item.createdAt).replace(/[ :]/g, '-');
-}
+type NamedEdition = Pick<Edition, 'version' | 'versionName'>;
 
-export function editionName(item: Edition) {
-  return editionTime(item) + ' · v' + item.version;
+// The server orders by creation instant, breaking exact ties by ID. Keep names intact.
+export function editionHint(item: NamedEdition, items: NamedEdition[], t: Localize) {
+  if (!item.versionName) return '';
+  const peers = items.filter(peer => peer.versionName === item.versionName);
+  if (peers.length < 2) return '';
+  const ordinal = peers.length - peers.findIndex(peer => peer.version === item.version);
+  return t('同秒 ', 'Same second ') + ordinal + '/' + peers.length;
 }
 
 export function libraryError(error: unknown, t: Localize) {

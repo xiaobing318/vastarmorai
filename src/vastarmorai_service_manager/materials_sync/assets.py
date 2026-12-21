@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from hashlib import sha256
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+import anyio
+
+from .originals import Blob
 
 if TYPE_CHECKING:
     from .fetcher import Fetcher
@@ -59,22 +63,47 @@ def validators(repository: Repository, previous: dict, now: datetime) -> dict[st
     ) if isinstance(previous.get(key), str) and previous[key]}
 
 
-async def acquire(repository: Repository, fetcher: Fetcher, url: str, previous: dict,
-                  now: datetime, *, check: bool) -> dict:
+@dataclass(slots=True)
+class Original:
+    metadata: dict
+    body: Blob | None
+
+    def save(self, repository: Repository) -> dict:
+        if self.body is not None:
+            repository.put_blob(self.body)
+        return self.metadata
+
+
+async def prepare(repository: Repository, fetcher: Fetcher, url: str, previous: dict,
+                  now: datetime, *, check: bool, limiter: anyio.CapacityLimiter | None = None) -> Original:
+    """并行核验原件，由调用方按发现顺序写入。"""
     # A validator from a previous redirect target belongs to that resource.
-    conditional = validators(repository, previous, now) if previous.get("finalUrl") == url else {}
+    conditional = {}
+    if previous.get("finalUrl") == url:
+        conditional = await anyio.to_thread.run_sync(validators, repository, previous, now, limiter=limiter)
     response = await fetcher.get(url, asset=True, conditional=conditional)
     checked = now.isoformat()
     if response.status == 304 and conditional and response.url == url:
-        return {**previous, "checkedAt": checked}
+        return Original({**previous, "checkedAt": checked}, None)
     if response.status in (404, 410):
         raise InvalidOriginal(f"原件返回 HTTP {response.status}")
     if response.status != 200:
         raise ValueError(f"原件返回 HTTP {response.status}")
-    mime = _mime(url, response.body)
-    digest = sha256(response.body).hexdigest() if check else repository.put_blob(response.body)
-    return {
-        "sha256": digest, "size": len(response.body), "mime": mime, "finalUrl": response.url,
-        "etag": response.headers.get("etag"), "lastModified": response.headers.get("last-modified"),
-        "hashedAt": checked, "checkedAt": checked,
-    }
+
+    def verify() -> Original:
+        mime = _mime(url, response.body)
+        blob = Blob(response.body)
+        metadata = {
+            "size": len(response.body), "mime": mime, "finalUrl": response.url,
+            "etag": response.headers.get("etag"), "lastModified": response.headers.get("last-modified"),
+            "hashedAt": checked, "checkedAt": checked, "sha256": blob.digest,
+        }
+        return Original(metadata, None if check else blob)
+
+    return await anyio.to_thread.run_sync(verify, limiter=limiter)
+
+
+async def acquire(repository: Repository, fetcher: Fetcher, url: str, previous: dict,
+                  now: datetime, *, check: bool) -> dict:
+    original = await prepare(repository, fetcher, url, previous, now, check=check)
+    return original.save(repository)

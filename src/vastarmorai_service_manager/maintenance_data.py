@@ -11,6 +11,7 @@ from pathlib import Path
 from vastarmorai_mcp_runtime.paths import UserPaths
 
 from . import __version__, state
+from .deployment_paths import DATA_FORMATS, LAYOUT_VERSION, catalog_profiles, protected_paths
 from .materials_sync import DATABASE_FILES, VECTOR_DATABASE, VECTOR_FILES, VECTOR_REGISTRATION
 from .materials_sync.ownership import is_owned
 from .update_package import UpdateError, filename as package_filename, native_platform, pending_package, version_key
@@ -93,8 +94,6 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
         directory = base / expected.name
         _safe(directory)
         original = entry["preexisting"][area]
-        if not isinstance(original, list):
-            raise ValueError("无法核验预存文件")
         keep.update(directory / _relative(name) for name in original)
         if area == "data" and entry.get("vectorCacheEnrolled") is True:
             known.update(_vector_cache_files(user.cache / directory.name))
@@ -180,27 +179,6 @@ def _cache_files(cache: Path, residuals: set[Path] | None = None) -> set[Path]:
     return known
 
 
-def _configured_paths(config: Path, user: UserPaths) -> set[Path]:
-    current = state.read_json(config)
-    if not current or current.get("configurationVersion") != 4:
-        raise ValueError("无效的配置版本")
-
-    def resolve(base: Path, value: str) -> Path:
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("无效的配置目录")
-        return (base / Path(value).expanduser()).resolve()
-
-    llama = current["llamaServer"]
-    models = resolve(config.parent, llama["modelsRoot"])
-    result = {models, resolve(config.parent, llama["installDirectory"]), resolve(models, llama["modelsDirectory"])}
-    for item in current["mcpServers"]:
-        if item["type"] == "materials":
-            path = resolve(config.parent, item["settings"]["root"])
-            if path not in (user.data / "src/vastarmorai-materials", user.data / "src/data"):
-                result.add(path)
-    return result
-
-
 def managed_roots(
     configs: tuple[Path, ...] = (), *, user: UserPaths | None = None, residuals: set[Path] | None = None,
 ) -> tuple[set[Path], set[Path]]:
@@ -224,14 +202,19 @@ def managed_roots(
         raise RuntimeError("设置或数据迁移尚未完成，已保留用户数据")
     layout = _document(marker)
     known = _cache_files(user.cache, residuals)
-    if layout is None and not (user.config / "vastarmorai.json").exists():
+    catalog_path = user.config / "managed-configs.json"
+    if layout is None and not (user.config / "vastarmorai.json").exists() and not catalog_path.exists():
         # Uninstall from the first-run screen, before any configuration was created.
         return _checked_inventory(areas, known)
-    if (not layout or layout.get("layoutVersion") != 1 or not isinstance(layout.get("managedFiles"), list)
+    if (not layout or type(layout.get("layoutVersion")) is not int or layout["layoutVersion"] != LAYOUT_VERSION
+            or layout.get("formats") != DATA_FORMATS or not isinstance(layout.get("profiles"), dict)
+            or not isinstance(layout.get("managedFiles"), list)
+            or not all(isinstance(name, str) for name in layout["managedFiles"])
             or layout.get("managedPaths") != {k: str(v) for k, v in roots.items()}
             or version_key(layout.get("applicationVersion")) > version_key(__version__)):
         raise RuntimeError("用户数据布局或目录与初始化记录不一致，无法安全清理")
-    for name in layout["managedFiles"]:
+    managed = set(layout["managedFiles"])
+    for name in managed:
         area, _, relative = name.partition("/")
         if area not in roots:
             raise RuntimeError("清理清单区域无效")
@@ -247,13 +230,15 @@ def managed_roots(
         documents.add(Path(profile["config"]))
     keep = set()
     profiles: dict[Path, list[dict]] = {}
-    catalog = _document(user.config / "managed-configs.json")
-    if catalog is None and user.config / "managed-configs.json" in known:
+    catalog = _document(catalog_path)
+    if catalog is None and catalog_path in known:
         raise RuntimeError("缺少用户配置登记，已保留用户数据")
     if catalog is not None:
-        if catalog.get("version") != 1 or not isinstance(catalog.get("profiles"), list):
-            raise RuntimeError("用户配置登记损坏，已保留用户数据")
-        for item in catalog["profiles"]:
+        try:
+            records = catalog_profiles(catalog)
+        except ValueError as exc:
+            raise RuntimeError("用户配置登记损坏，已保留用户数据") from exc
+        for item in records:
             config = Path(item["config"])
             documents.add(config)
             profiles.setdefault(config, []).append(item)
@@ -270,18 +255,17 @@ def managed_roots(
         _safe(config)
         entries = profiles.get(config, [])
         history = {Path(value) for item in entries for value in item.get("protectedPaths", [])}
-        if any(not path.is_absolute() for path in history):
-            raise RuntimeError("用户资源登记无效")
         try:
-            protected = _configured_paths(config, user)
+            protected = protected_paths(user, config, state.read_json(config) or {}, managed)
         except (ValueError, OSError, RuntimeError, KeyError, TypeError):
             raise RuntimeError(f"无法检查模型及外部资料目录：{config}") from None
         keep.update(history | protected)
         for entry in entries:
             known.update(_profile_files(entry, user, keep))
-    if any(any(root.is_relative_to(path) for root in areas) for path in keep):
+    keep = {_ordinary(path) for path in keep}
+    if any(any(_ordinary(root).is_relative_to(path) for root in areas) for path in keep):
         raise RuntimeError("应用目录与受保护的资源重叠，无法安全清理")
-    return _checked_inventory(areas, {item for item in known if not keep.intersection((item, *item.parents))})
+    return _checked_inventory(areas, {item for item in known if not any(_ordinary(item).is_relative_to(p) for p in keep)})
 
 
 def _checked_inventory(roots: set[Path], files: set[Path]) -> tuple[set[Path], set[Path]]:

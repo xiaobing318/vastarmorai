@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
+from zoneinfo import ZoneInfo
 
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, parse_document
@@ -19,6 +22,35 @@ _TASK_FIELDS = "id,kind,status,started,finished,progress,report"
 
 class StaleRevision(ValueError):
     """The requested version or the safety state has changed."""
+
+
+@dataclass(frozen=True)
+class Edition:
+    created: str
+    name: str
+
+
+def confirmed(db: sqlite3.Connection) -> dict[int, Edition]:
+    """按真实时刻排序，保留原始时间串。显示名只精确到秒，不能用于排序或选择。"""
+    rows = []
+    for version, created in db.execute("SELECT id,created FROM versions WHERE confirmed=1"):
+        instant = datetime.fromisoformat(created)
+        if instant.tzinfo is None:
+            raise ValueError("资料版本缺少时区")
+        try:
+            local = instant.astimezone(ZoneInfo("Asia/Shanghai"))
+        except OverflowError as exc:
+            raise ValueError("资料版本时间超出范围") from exc
+        rows.append((instant, version, Edition(created, f"{local.year:04d}-{local:%m-%d-%H-%M-%S}")))
+    if not rows:
+        raise ValueError("资料库缺少已发布版本")
+    return {version: edition for _, version, edition in sorted(rows, reverse=True)}
+
+
+def _pointers(head: database.Head, editions: dict[int, Edition]) -> dict:
+    latest = next(iter(editions))
+    return {"version": head.active, "versionName": editions[head.active].name,
+            "latestVersion": latest, "latestVersionName": editions[latest].name, "revision": head.revision}
 
 
 def selection(db: sqlite3.Connection, version: int | None, revision: str | None) -> tuple[database.Head, int]:
@@ -42,27 +74,40 @@ def _summary(row: tuple) -> dict:
     return {**dict(zip(_SUMMARY_KEYS, row)), "restricted": bool(row[7]) or row[4] == "changed_unverified"}
 
 
-def _task(row: tuple, *, compact: bool = False) -> dict:
+def name_report(report: dict, editions: dict[int, Edition]) -> None:
+    """旧报告可能只存了序号，已无法查证的创建时间留空。"""
+    def name(version: int) -> str | None:
+        return editions[version].name if type(version) is int and version in editions else None
+
+    if "published" in report or "version" in report:
+        report.setdefault("versionName", name(report.get("published", report.get("version"))))
+    if isinstance(report.get("prunedVersions"), list) and "prunedVersionNames" not in report:
+        report["prunedVersionNames"] = [name(v) for v in report["prunedVersions"]]
+
+
+def _task(row: tuple, editions: dict[int, Edition], *, compact: bool = False) -> dict:
     result = dict(zip(_TASK_KEYS, row, strict=True))
     result["progress"] = json.loads(result["progress"])
     report = json.loads(result["report"])
+    name_report(report, editions)
     if compact:
         report = {k: v for k, v in report.items() if k in (
-            "counts", "complete", "error", "published", "prunedVersions")}
+            "counts", "complete", "error", "published", "version", "versionName", "prunedVersions", "prunedVersionNames")}
     result["report"] = report
     return result
 
 
 def history(path: Path) -> dict:
     with database.reader(path) as db:
+        editions = confirmed(db)
         rows = db.execute(f"SELECT {_TASK_FIELDS} FROM tasks ORDER BY rowid DESC LIMIT 30")
-        return {"items": [_task(row, compact=True) for row in rows]}
+        return {"items": [_task(row, editions, compact=True) for row in rows]}
 
 
 def report(path: Path, id: str) -> dict | None:
     with database.reader(path) as db:
         row = db.execute(f"SELECT {_TASK_FIELDS} FROM tasks WHERE id=?", (id,)).fetchone()
-        return _task(row) if row else None
+        return _task(row, confirmed(db)) if row else None
 
 
 def _stats(db: sqlite3.Connection, version: int) -> dict:
@@ -82,24 +127,22 @@ def _stats(db: sqlite3.Connection, version: int) -> dict:
 def versions(path: Path) -> dict:
     with database.reader(path) as db:
         head = database.read_head(db)
-        rows = db.execute("SELECT id,created FROM versions WHERE confirmed=1 ORDER BY id DESC")
-        items = [{"version": version, "createdAt": created, **_stats(db, version)} for version, created in rows]
-        if not items:
-            raise ValueError("资料库缺少已发布版本")
-        return {"version": head.active, "latestVersion": items[0]["version"], "revision": head.revision,
-                "items": items}
+        editions = confirmed(db)
+        items = [{"version": version, "versionName": edition.name, "createdAt": edition.created, **_stats(db, version)}
+                 for version, edition in editions.items()]
+        return {**_pointers(head, editions), "items": items}
 
 
 def overview(path: Path) -> dict:
     with database.reader(path) as db:
         head = database.read_head(db)
-        latest = db.execute("SELECT max(id) FROM versions WHERE confirmed=1").fetchone()[0]
+        editions = confirmed(db)
         checked = db.execute("SELECT max(finished) FROM tasks WHERE kind IN ('check','update','scheduled')").fetchone()[0]
         running = db.execute(f"SELECT {_TASK_FIELDS} FROM tasks WHERE status='running'").fetchone()
         local = db.execute("SELECT content FROM maintenance WHERE name='localChanges'").fetchone()
-        return {"version": head.active, "previousVersion": head.previous, "latestVersion": latest,
-                "revision": head.revision, **_stats(db, head.active), "lastCheckedAt": checked,
-                "running": _task(running) if running else None, "localChanges": json.loads(local[0]) if local else []}
+        return {**_pointers(head, editions), "previousVersion": head.previous,
+                **_stats(db, head.active), "lastCheckedAt": checked,
+                "running": _task(running, editions) if running else None, "localChanges": json.loads(local[0]) if local else []}
 
 
 def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,

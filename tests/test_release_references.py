@@ -191,23 +191,22 @@ def test_foreground_timeout_terminates_unregistered_launcher(tmp_path, monkeypat
     assert calls == ["terminate", "wait"]
 
 
-def test_release_requires_matching_smartxh_before_simulation(tmp_path):
-    relative = Path("configure/SmartXH.ini")
-    packaged = tmp_path / relative
-    packaged.parent.mkdir()
-    source = frozen_smoke.PROJECT / relative
-    packaged.write_bytes(frozen_smoke.portable_preset(source).encode("utf-8"))
-    settings = {
-        "installDirectory": "../llama.cpp-bin", "modelsRoot": "../ModelsData/TransformerModels",
-        "modelsDirectory": "SmartXH", "modelsPreset": "./configure/SmartXH.ini",
-    }
-    frozen_smoke.verify_default_model(tmp_path, settings)
-    for key in settings:
+@pytest.mark.parametrize("name", ["llamaServer", "embeddingServer"])
+def test_release_requires_matching_presets_before_simulation(tmp_path, name):
+    raw = frozen_smoke.validate_configuration(frozen_smoke.PROJECT / "vastarmorai.json")
+    for server in ("llamaServer", "embeddingServer"):
+        relative = Path(raw[server]["modelsPreset"])
+        packaged = tmp_path / relative
+        packaged.parent.mkdir(exist_ok=True)
+        source = frozen_smoke.PROJECT / relative
+        packaged.write_bytes(frozen_smoke.portable_preset(source).encode("utf-8"))
+    frozen_smoke.verify_default_models(tmp_path, raw)
+    for key in ("modelsDirectory", "modelsPreset", "device" if name == "embeddingServer" else "modelsRoot"):
         with pytest.raises(ValueError, match=key):
-            frozen_smoke.verify_default_model(tmp_path, {**settings, key: "other"})
-    packaged.write_bytes(b"[other]\n")
+            frozen_smoke.verify_default_models(tmp_path, {**raw, name: {**raw[name], key: "other"}})
+    (tmp_path / raw[name]["modelsPreset"]).write_bytes(b"[other]\n")
     with pytest.raises(ValueError, match="differs"):
-        frozen_smoke.verify_default_model(tmp_path, settings)
+        frozen_smoke.verify_default_models(tmp_path, raw)
 
 
 def test_interrupted_stack_reclaims_recorded_processes_if_stop_fails(tmp_path, monkeypatch):

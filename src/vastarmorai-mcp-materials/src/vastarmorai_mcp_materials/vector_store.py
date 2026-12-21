@@ -1,19 +1,23 @@
 """Shared identity and read-only validation for the disposable semantic index."""
 from __future__ import annotations
 
+from array import array
 from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from typing import TYPE_CHECKING
 
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
 from . import database, retrieval
+from .config import EmbeddingSettings, validate_dimensions
 
 if TYPE_CHECKING:
     from .materials import MaterialDocument
@@ -57,25 +61,30 @@ class Manifest:
     revision: str
     model: str
     digest: str
+    dimensions: int
     prompts: dict[str, str]
     documents: dict[str, tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        validate_dimensions(self.dimensions)
 
     @property
     def identity(self) -> tuple[str, str, str, int]:
         return self.revision, self.model, self.digest, len(self.prompts)
 
 
-def manifest(revision: str, documents: Iterable[MaterialDocument], digest: str) -> Manifest:
+def manifest(revision: str, documents: Iterable[MaterialDocument], settings: EmbeddingSettings) -> Manifest:
+    model = retrieval.model_key(settings)
     prompts, entries = {}, {}
     for document in documents:
-        pairs = tuple(retrieval.document_keys(document))
+        pairs = tuple(retrieval.document_keys(document, settings))
         if pairs:
             entries[document.relative_path] = tuple(key for key, _ in pairs)
             prompts.update(pairs)
     # Bind each ordered list of passages to its source. Identical prompts still
     # share one embedding across documents, path changes and revisions.
     data = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
-    return Manifest(revision, retrieval.model_key(digest), hashlib.sha256(data).hexdigest(), prompts, entries)
+    return Manifest(revision, model, hashlib.sha256(data).hexdigest(), settings.dimensions, prompts, entries)
 
 
 def valid_generation(value: object) -> bool:
@@ -93,22 +102,48 @@ def checksum(model: str, key: str, value: bytes) -> bytes:
     return hashlib.sha256(model.encode() + key.encode() + value).digest()
 
 
-def checked_chunk(model: str, key: str, value: bytes, fingerprint: bytes) -> retrieval.Vector:
-    if (not isinstance(value, bytes) or len(value) != retrieval.BINARY_VECTOR.size
-            or checksum(model, key, value) != fingerprint):
+def _unit(vector: retrieval.Vector) -> bool:
+    return abs(math.hypot(*vector) - 1) <= retrieval.UNIT_TOLERANCE
+
+
+def encode(vector: retrieval.Vector, dimensions: int) -> bytes:
+    validate_dimensions(dimensions)
+    # The client already normalized the response before reducing it to float32.
+    # A second normalization can round components differently on cache reload.
+    if not (isinstance(vector, array) and vector.typecode == "f" and len(vector) == dimensions and _unit(vector)):
+        vector = retrieval.checked_vector(vector, dimensions)
+    if sys.byteorder == "little":
+        return vector.tobytes()
+    copy = vector[:]
+    copy.byteswap()
+    return copy.tobytes()
+
+
+def checked_chunk(target: Manifest, key: str, value: bytes, fingerprint: bytes) -> retrieval.Vector:
+    if (not isinstance(value, bytes) or len(value) != 4 * target.dimensions
+            or checksum(target.model, key, value) != fingerprint):
         raise ValueError("向量摘要不匹配")
-    return retrieval.checked_vector(retrieval.BINARY_VECTOR.unpack(value))
+    vector = array("f", value)
+    if sys.byteorder != "little":
+        vector.byteswap()
+    if not _unit(vector):
+        raise ValueError("缓存向量未归一化")
+    return vector
 
 
-def checked_rows(db: sqlite3.Connection, target: Manifest) -> dict[str, retrieval.Vector]:
-    rows = {}
+def check_rows(db: sqlite3.Connection, target: Manifest, *,
+               vectors: dict[str, retrieval.Vector] | None = None) -> None:
+    """Validate every expected digest once. Only the reader keeps decoded vectors."""
+    missing = set(target.prompts)
     for key, value, fingerprint in db.execute("SELECT digest,value,checksum FROM vectors"):
-        if key not in target.prompts:
+        if key not in missing:
             raise ValueError("向量缓存包含过期内容")
-        rows[key] = checked_chunk(target.model, key, value, fingerprint)
-    if rows.keys() != target.prompts.keys():
+        missing.remove(key)
+        vector = checked_chunk(target, key, value, fingerprint)
+        if vectors is not None:
+            vectors[key] = vector
+    if missing:
         raise ValueError("向量缓存不完整")
-    return rows
 
 
 def load(path: Path, target: Manifest) -> Mapping[str, tuple[retrieval.Vector, ...]]:
@@ -122,5 +157,6 @@ def load(path: Path, target: Manifest) -> Mapping[str, tuple[retrieval.Vector, .
         row = db.execute("SELECT generation,revision,model,manifest,total,ready FROM metadata WHERE id=1").fetchone()
         if not row or not valid_generation(row[0]) or row[1:] != (*target.identity, 1):
             return {}
-        rows = checked_rows(db, target)
+        rows = {}
+        check_rows(db, target, vectors=rows)
     return {path: tuple(rows[key] for key in keys) for path, keys in target.documents.items()}

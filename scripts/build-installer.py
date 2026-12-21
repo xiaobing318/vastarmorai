@@ -35,6 +35,7 @@ if __name__ == "__main__":
 from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX
 
 PRODUCT = "vastarmorai"
+MODEL_SERVERS = ("llamaServer", "embeddingServer")
 BUILD_LOG: Path | None = None
 BUILD_TEMP: Path | None = None
 
@@ -126,7 +127,7 @@ def portable_models_directory(models_root: str, models_directory: str, config_fi
 
 def deployment_config(
     source: dict[str, Any], platform_name: str, selected_config: Path | None = None,
-    *, source_file: Path | None = None, preset_relative: Path | None = None,
+    *, source_file: Path | None = None, preset_targets: dict[str, Path] | None = None,
     reference_targets: dict[str, Path] | None = None, material_targets: dict[str, Path] | None = None,
     project_root: Path = ROOT,
 ) -> dict[str, Any]:
@@ -135,19 +136,23 @@ def deployment_config(
 
     result = validate_configuration_data(copy.deepcopy(source))
     llama = result["llamaServer"]
+    source_config = selected_config or source_file or ROOT / "vastarmorai.json"
+    for name in MODEL_SERVERS:
+        server = result[name]
+        if selected_config is None:
+            server["modelsDirectory"] = portable_models_directory(
+                llama["modelsRoot"], server["modelsDirectory"], source_config,
+            )
+        else:
+            resolve_path(server["modelsDirectory"], configured_path(source_config, llama["modelsRoot"]))
+        if preset_targets is not None:
+            server["modelsPreset"] = "./" + preset_targets[name].as_posix()
     if selected_config is None:
-        llama["modelsDirectory"] = portable_models_directory(
-            llama["modelsRoot"], llama["modelsDirectory"], source_file or ROOT / "vastarmorai.json"
-        )
         llama["installDirectory"] = "../llama.cpp-bin"
         llama["modelsRoot"] = "../ModelsData/TransformerModels"
     else:
         for field in ("installDirectory", "modelsRoot"):
             llama[field] = str(configured_path(selected_config, llama[field]))
-        resolve_path(llama["modelsDirectory"], Path(llama["modelsRoot"]))
-    if preset_relative is not None:
-        llama["modelsPreset"] = "./" + preset_relative.as_posix()
-    source_config = selected_config or source_file or ROOT / "vastarmorai.json"
     for ordinal, service in enumerate(result["mcpServers"], 1):
         if service["type"] == "materials":
             # A custom corpus can use the default service ID. Only the project
@@ -214,7 +219,7 @@ class PresetResource:
 @dataclass(frozen=True)
 class DeploymentSources:
     config_file: Path
-    preset_file: Path
+    preset_files: dict[str, Path]
     source: dict[str, Any]
     materials: dict[str, Path]
     reference_targets: dict[str, Path]
@@ -222,7 +227,7 @@ class DeploymentSources:
     private_file_ids: frozenset[tuple[int, int]]
     reference_template: bytes
     presets: tuple[PresetResource, ...]
-    selected_preset: Path
+    preset_targets: dict[str, Path]
 
 
 def file_identity(path: Path) -> tuple[int, int] | None:
@@ -239,8 +244,9 @@ def file_identity(path: Path) -> tuple[int, int] | None:
 
 
 def preset_resources(
-    root: Path, selected: Path, reference_files: set[Path], reference_ids: set[tuple[int, int]], *, portable: bool,
-) -> tuple[tuple[PresetResource, ...], Path]:
+    root: Path, selected_files: dict[str, Path], reference_files: set[Path], reference_ids: set[tuple[int, int]],
+    *, portable: bool,
+) -> tuple[tuple[PresetResource, ...], dict[str, Path]]:
     """Map model presets separately from web search lists, retaining their portable names."""
     from vastarmorai_service_manager.preset import portable_preset
 
@@ -283,27 +289,30 @@ def preset_resources(
                         and file_identity(target) not in reference_ids):
                     reserve(source, Path("configure") / source.relative_to(configure))
 
-    selected_relative = next((relative for source, relative in paths if source.resolve() == selected), None)
-    if selected_relative is None:
+    def select(selected: Path) -> Path:
+        for source, relative in paths:
+            if source.resolve() == selected:
+                return relative
         if selected.is_relative_to(configure.resolve()):
-            selected_relative = Path("configure") / selected.relative_to(configure.resolve())
+            target = Path("configure") / selected.relative_to(configure.resolve())
         else:
             reserved_directories = {path.name.casefold() for path in configure.iterdir()} if configure.is_dir() else set()
             number = 1
             while True:
                 directory = "_external" if number == 1 else f"_external-{number}"
-                candidate = Path("configure") / directory / selected.name
-                if directory.casefold() not in reserved_directories and not conflicts(candidate):
-                    selected_relative = candidate
+                target = Path("configure") / directory / selected.name
+                if directory.casefold() not in reserved_directories and not conflicts(target):
                     break
                 number += 1
-        reserve(selected, selected_relative)
+        reserve(selected, target)
+        return target
 
+    targets = {name: select(path) for name, path in selected_files.items()}
     resources = tuple(
         PresetResource(source, relative, portable_preset(source).encode("utf-8") if portable else source.read_bytes())
         for source, relative in paths
     )
-    return resources, selected_relative
+    return resources, targets
 
 
 def preflight_materials(root: Path, settings: dict[str, Any], excluded: frozenset[Path]) -> None:
@@ -339,7 +348,9 @@ def frozen_folders(root: Path) -> tuple[Path, ...]:
     )
 
 
-def runtime_files(root: Path, config_file: Path, materials: dict[str, Path], preset: Path) -> set[Path]:
+def runtime_files(
+    root: Path, config_file: Path, materials: dict[str, Path], preset_files: dict[str, Path],
+) -> set[Path]:
     """Identify private files, including originals of renamed hard links inside the corpus."""
     from vastarmorai_mcp_runtime.paths import configured_home, default_home, environment_home, linux_home_file, paths
     from vastarmorai_service_manager.state import io_directory
@@ -383,7 +394,7 @@ def runtime_files(root: Path, config_file: Path, materials: dict[str, Path], pre
             raise ValueError(f"Linked deployment directory: {tree}")
     # Only inspect the selected inputs and their ancestors. A different HOME may
     # have been active when a corpus or preset was created.
-    inputs = trees | {io_directory(path).resolve() for path in (config_file, preset, root / REFERENCES_TEMPLATE)}
+    inputs = trees | {io_directory(path).resolve() for path in (config_file, *preset_files.values(), root / REFERENCES_TEMPLATE)}
     candidates = {part.parent for path in inputs for part in (path, *path.parents)
                   if part.name.casefold() in {"config", "data", "state", "cache"}}
     for home in candidates:
@@ -437,10 +448,13 @@ def deployment_sources(root: Path, selected_config: Path | None) -> DeploymentSo
     from vastarmorai_service_manager.config import validate_configuration
     config_file = selected_config or root / "vastarmorai.json"
     source = validate_configuration(config_file)
-    preset_setting = source["llamaServer"]["modelsPreset"]
-    preset = configured_path(config_file, preset_setting)
-    if Path(preset_setting).name.casefold() in LEGACY_REFERENCE_NAMES or preset.name.casefold() in LEGACY_REFERENCE_NAMES:
-        raise ValueError(f"modelsPreset uses a filename reserved for legacy web search references: {preset_setting}")
+    preset_files = {}
+    for name in MODEL_SERVERS:
+        setting = source[name]["modelsPreset"]
+        preset = configured_path(config_file, setting)
+        if Path(setting).name.casefold() in LEGACY_REFERENCE_NAMES or preset.name.casefold() in LEGACY_REFERENCE_NAMES:
+            raise ValueError(f"{name}.modelsPreset uses a filename reserved for legacy web search references: {setting}")
+        preset_files[name] = preset
     materials = {
         service["id"]: configured_path(config_file, service["settings"]["root"])
         for service in source["mcpServers"] if service["type"] == "materials"
@@ -452,10 +466,11 @@ def deployment_sources(root: Path, selected_config: Path | None) -> DeploymentSo
         if service["type"] == "websearch" and "referencesFile" in service["settings"]
     }
     reference_files = {template, *reference_targets.values()}
-    if not preset.is_file():
-        raise FileNotFoundError(f"Model preset does not exist: {preset}")
+    for preset in preset_files.values():
+        if not preset.is_file():
+            raise FileNotFoundError(f"Model preset does not exist: {preset}")
     private_lists = {path for path in reference_files - {template} if not path.is_dir()}
-    private_files = frozenset(private_lists | runtime_files(root, config_file, materials, preset))
+    private_files = frozenset(private_lists | runtime_files(root, config_file, materials, preset_files))
     private_ids = {identity for path in private_files if (identity := file_identity(path)) is not None}
     for path in (config_file, template):
         if file_identity(path) in private_ids:
@@ -463,9 +478,14 @@ def deployment_sources(root: Path, selected_config: Path | None) -> DeploymentSo
     reference_ids = private_ids.copy()
     if (identity := file_identity(template)) is not None:
         reference_ids.add(identity)
-    if preset in reference_files or file_identity(preset) in reference_ids:
-        raise ValueError(f"modelsPreset and a private or references file share the same path or file identity: {preset}")
-    presets, selected_preset = preset_resources(root, preset, reference_files, reference_ids, portable=selected_config is None)
+    for name, preset in preset_files.items():
+        if preset in reference_files or file_identity(preset) in reference_ids:
+            raise ValueError(
+                f"{name}.modelsPreset and a private or references file share the same path or file identity: {preset}"
+            )
+    presets, preset_targets = preset_resources(
+        root, preset_files, reference_files, reference_ids, portable=selected_config is None,
+    )
     for service in source["mcpServers"]:
         if service["type"] == "materials":
             preflight_materials(materials[service["id"]], service["settings"], private_files)
@@ -477,14 +497,14 @@ def deployment_sources(root: Path, selected_config: Path | None) -> DeploymentSo
         template_bytes, _ = load_reference_template(template)
     except (OSError, ValueError) as exc:
         raise ValueError(f"Invalid release template {REFERENCES_TEMPLATE}: {exc}") from exc
-    return DeploymentSources(config_file, preset, source, materials, reference_targets, private_files,
-                             frozenset(private_ids), template_bytes, presets, selected_preset)
+    return DeploymentSources(config_file, preset_files, source, materials, reference_targets, private_files,
+                             frozenset(private_ids), template_bytes, presets, preset_targets)
 
 
 def validate_frozen_resources(root: Path, sources: DeploymentSources) -> None:
     """Cover assets collected directly by PyInstaller or the native installer."""
     private_ids = sources.private_file_ids | {
-        identity for path in runtime_files(root, sources.config_file, sources.materials, sources.preset_file)
+        identity for path in runtime_files(root, sources.config_file, sources.materials, sources.preset_files)
         if (identity := file_identity(path)) is not None
     }
 
@@ -514,7 +534,7 @@ def stage_deployment(
     sources = sources or deployment_sources(root, selected_config)
     config = deployment_config(
         sources.source, platform_name, selected_config,
-        source_file=sources.config_file, preset_relative=sources.selected_preset, reference_targets=sources.reference_targets,
+        source_file=sources.config_file, preset_targets=sources.preset_targets, reference_targets=sources.reference_targets,
         material_targets=sources.materials, project_root=root,
     )
     for preset in sources.presets:
@@ -528,7 +548,7 @@ def stage_deployment(
         if io_directory(original).resolve() != io_directory(original):
             raise ValueError(f"Linked materials directory replaced the preflight root: {original}")
     # copytree uses extended paths on Windows, so compare both sides in the same form.
-    protected = sources.private_files | runtime_files(root, sources.config_file, sources.materials, sources.preset_file)
+    protected = sources.private_files | runtime_files(root, sources.config_file, sources.materials, sources.preset_files)
     private_lists = {io_directory(path).resolve() for path in protected if not io_directory(path).is_dir()}
     # A private list may have been atomically replaced while freezing the executable.
     private_ids = sources.private_file_ids | {
@@ -838,7 +858,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
     sources = deployment_sources(ROOT, None)
     deployment_config(
         sources.source, platform_name,
-        source_file=sources.config_file, preset_relative=sources.selected_preset, reference_targets=sources.reference_targets,
+        source_file=sources.config_file, preset_targets=sources.preset_targets, reference_targets=sources.reference_targets,
         material_targets=sources.materials,
     )
     python = virtualenv_python(ROOT, platform_name)

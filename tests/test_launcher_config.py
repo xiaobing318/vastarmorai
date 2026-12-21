@@ -131,6 +131,9 @@ def test_source_default_copies_template_and_keeps_sibling_model_paths(tmp_path, 
     assert config.models_dir == (config.models_root / "SmartXH").resolve()
     assert config.preset == expected.parent / "configure/SmartXH.ini"
     assert config.preset.is_file()
+    assert config.embedding_models_dir == (config.models_root / "embeddinggemma-2").resolve()
+    assert config.embedding_preset == expected.parent / "configure/embeddinggemma-2.ini"
+    assert config.embedding_preset.is_file()
     assert config.log_dir == home / "state/logs"
     assert config.gateway_config()["gateway"]["port"] == 31810
     assert config.raw["admin"] == {"host": "127.0.0.1", "port": 31811}
@@ -214,7 +217,7 @@ def test_custom_logging_directory_is_rejected(tmp_path):
     assert not (tmp_path / "external").exists()
 
 
-def test_v4_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path) -> None:
+def test_v5_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path) -> None:
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw.pop("admin")
     raw["gateway"]["port"] = 8282
@@ -246,7 +249,7 @@ def test_v4_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path
 
 @pytest.mark.parametrize("version_fields", [
     pytest.param({}, id="missing"),
-    *[pytest.param({"configurationVersion": value}, id=repr(value)) for value in (1, 2, 3, 5, 4.5, "4", None, True)],
+    *[pytest.param({"configurationVersion": value}, id=repr(value)) for value in (1, 2, 3, 4, 6, 5.5, "5", None, True)],
 ])
 def test_schema_and_loader_reject_unsupported_versions_without_writing(tmp_path, version_fields):
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
@@ -257,7 +260,7 @@ def test_schema_and_loader_reject_unsupported_versions_without_writing(tmp_path,
     path = tmp_path / "unsupported.json"
     original = json.dumps(raw).encode()
     path.write_bytes(original)
-    with pytest.raises(ValueError, match=r"Unsupported configurationVersion \(expected 4\)"):
+    with pytest.raises(ValueError, match=r"Unsupported configurationVersion \(expected 5\)"):
         load_config(path, validate_files=False)
     assert path.read_bytes() == original
 
@@ -312,22 +315,76 @@ def test_combined_tools_and_proxy_flags_conflict_with_gateway_setting(tmp_path, 
         validate_configuration_data(raw)
 
 
-def test_only_new_templates_opt_in_to_hybrid_retrieval(tmp_path):
+def test_v5_requires_embedding_settings_even_when_hybrid_is_off():
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    raw["materialsSync"]["hybrid"] = False
+    embedding = raw.pop("embeddingServer")
+    with pytest.raises(ValueError, match="required"):
+        validate_configuration_data(raw)
+    for name in embedding:
+        raw["embeddingServer"] = {key: value for key, value in embedding.items() if key != name}
+        with pytest.raises(ValueError, match="embeddingServer"):
+            validate_configuration_data(raw)
+
+
+@pytest.mark.parametrize("settings", [
+    {"device": "gpu"}, {"device": True}, {"modelsDirectory": ""}, {"modelsPreset": " "},
+    {"queryTemplate": "{text}"}, {"queryTemplate": "{query}{query}"}, {"queryTemplate": "{query}\x00"},
+    {"documentTemplate": "{title}"}, {"documentTemplate": "{title}{title}{text}"},
+    {"documentTemplate": "{text}{other}"}, {"documentTemplate": "X" * 507 + "{text}"},
+    {"inputBytes": 128, "queryTemplate": "中" * 42 + "{query}"},
+    *({"minSimilarity": value} for value in (True, -0.1, 1.1, float("nan"), "0.7")),
+    *({"inputBytes": value} for value in (True, 127, 8193, 500.1, "2000")),
+    {"port": 31815},
+])
+def test_v5_rejects_invalid_embedding_options(settings):
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    raw["embeddingServer"].update(settings)
+    with pytest.raises(ValueError, match="embeddingServer"):
+        validate_configuration_data(raw)
+
+
+def test_embedding_paths_and_options_do_not_require_model_files(tmp_path, monkeypatch):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    defaults = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": False, "idleSeconds": 30}
-    assert raw.pop("materialsSync") == defaults | {"hybrid": True}
+    monkeypatch.chdir(ROOT.parent)
+    config = load_config(path)
+    assert config.embedding_models_dir == tmp_path / "模型/embeddinggemma-2"
+    assert config.embedding_preset == tmp_path / "configure/embeddinggemma-2.ini"
+    assert not config.embedding_models_dir.exists() and not config.embedding_preset.exists()
+    raw["embeddingServer"].update(
+        device="cpu", modelsDirectory=str(tmp_path / "外部模型"), modelsPreset=str(tmp_path / "自定义.ini"),
+        queryTemplate="{query}", documentTemplate="{text}",
+    )
+    for threshold, budget in ((0, 128), (1, 8192)):
+        raw["embeddingServer"].update(minSimilarity=threshold, inputBytes=budget)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        config = load_config(path)
+        assert config.embedding_models_dir == tmp_path / "外部模型"
+        assert config.embedding_preset == tmp_path / "自定义.ini"
+        assert config.raw["embeddingServer"] == raw["embeddingServer"]
+
+
+def test_v5_materials_sync_defaults_and_overrides(tmp_path):
+    path = configuration(tmp_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    defaults = {
+        "enabled": False, "dailyAt": "03:00", "requestsPerSecond": 2,
+        "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+    }
+    assert raw.pop("materialsSync") == defaults
     path.write_text(json.dumps(raw), encoding="utf-8")
     assert load_config(path).raw["materialsSync"] == defaults
     assert json.loads(path.read_text(encoding="utf-8")) == raw
     for partial in ({}, {"enabled": True}, {"dailyAt": "00:00"}, {"dailyAt": "23:59"}, {"hybrid": True},
-                    {"enabled": False, "dailyAt": "21:00", "hybrid": False},
+                    {"enabled": False, "dailyAt": "21:00", "hybrid": False, "requestsPerSecond": 1},
                     {"maxVersions": 1, "idleSeconds": 5}, {"maxVersions": 10, "idleSeconds": 3600}):
         assert validate_configuration_data({**raw, "materialsSync": partial})["materialsSync"] == defaults | partial
 
 
 @pytest.mark.parametrize("settings", [
     False, None, [], {"enabled": 1}, {"enabled": "false"}, {"timezone": "UTC"}, {"hybrid": 1}, {"hybrid": "true"},
+    *({"requestsPerSecond": value} for value in (None, True, False, 0, 3, 1.5, "2")),
     *({"maxVersions": value} for value in (None, True, 0, 11, 1.5, "3")),
     *({"idleSeconds": value} for value in (None, True, 4, 3601, 10.5, "30")),
     *({"dailyAt": value} for value in (None, 300, "3:00", "24:00", "23:60", "１２:００", "00:00\n")),
@@ -338,7 +395,7 @@ def test_materials_sync_rejects_invalid_fields_and_noncanonical_times(settings):
         validate_configuration_data({**raw, "materialsSync": settings})
 
 
-def test_gateway_capacity_defaults_apply_to_template_and_previous_v4_files(tmp_path):
+def test_gateway_capacity_defaults_apply_to_v5_template_and_partial_settings(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     defaults = {
@@ -750,7 +807,7 @@ def test_registered_type_controls_validation_child_settings_tools_and_dispatch(t
 def test_schema_integer_values_are_normalized_before_use(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["configurationVersion"] = 4.0
+    raw["configurationVersion"] = 5.0
     service = raw["mcpServers"][0]
     service["portSearchLimit"] = 2.0
     service["settings"]["maxLimit"] = 7.0

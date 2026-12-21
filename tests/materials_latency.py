@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import re
 import time
+import threading
 
 import httpx
 
 from tests.materials_versions import status
+from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_service_manager import state
 
 
@@ -54,27 +56,24 @@ def _wait_for_chunk(client: httpx.Client, previous: int) -> int:
     raise TimeoutError(f"No new in-progress chunk after {previous}, phase {phase}, progress {progress}")
 
 
-def probe_model_start(client: httpx.Client, gateway: str, key: str, home: Path) -> str | None:
-    """Capture the optional process starting without polling its inference API."""
+def probe_model_start(gateway: str, key: str, home: Path, stop: threading.Event) -> str | None:
+    """Observe this disposable profile as early as the launcher process starts."""
     directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
-    deadline = time.monotonic() + 60
     headers = {"Authorization": f"Bearer {key}"}
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60) as chat:
-        while time.monotonic() < deadline:
-            phase = status(client)["hybridStatus"]
-            if phase in ("building", "ready", "unavailable"):
+        while not stop.wait(.05):
+            runtime = state.read_state(directory) or {}
+            child = runtime.get("processes", {}).get("embedding")
+            if not child or runtime.get("endpoints", {}).get("gateway") != gateway:
+                continue
+            events = [kind for _, kind, pid in _events(home / "state/logs") if pid == child["pid"]]
+            if "loaded" in events:
                 break
-            if phase == "starting":
-                # The child is registered before the supervisor returns to the
-                # worker. Wait for its load interval, not just PID publication.
-                child = state.read_state(directory)["processes"].get("embedding")
-                if child:
-                    events = [kind for _, kind, pid in _events(home / "state/logs") if pid == child["pid"]]
-                    if events and events[-1] == "loading":
-                        identifier, first = _request(chat)
-                        print(f"SmartXH startup probe, first token {first:.1f} ms", flush=True)
-                        return identifier
-            time.sleep(0.1)
+            if "loading" in events:
+                identifier, first = _request(chat)
+                print(f"SmartXH startup probe, run {runtime['runId']}, PID {child['pid']}, first token {first:.1f} ms",
+                      flush=True)
+                return identifier
     return None
 
 
@@ -131,12 +130,12 @@ def _events(logs: Path) -> list[tuple[int, str, int]]:
     return sorted(result)
 
 
-def startup_verified(logs: Path, request_id: str | None) -> bool:
+def startup_verified(logs: Path, request_id: str | None, expected_pid: int) -> bool:
     if request_id:
         entered = _entries(logs)[request_id][0]
         started = {}
         for stamp, kind, pid in _events(logs):
-            if kind == "loading":
+            if kind == "loading" and pid == expected_pid:
                 started[pid] = stamp
             if kind == "loaded" and pid in started and started[pid] <= entered < stamp:
                 print(f"Startup overlap verified (ns) {started[pid]} <= {entered} < {stamp}", flush=True)
@@ -182,10 +181,11 @@ def _check_trace(logs: Path, ids: list[str]) -> bool:
     return overlaps > 0
 
 
-def _server_idle(port: int) -> bool:
+def _server_idle(settings: EmbeddingSettings) -> bool:
     """Check server slots independently of the worker's client-side timestamps."""
-    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=2, trust_env=False) as peer:
-        response = peer.get("/slots")
+    with httpx.Client(base_url=f"http://127.0.0.1:{settings.port}", timeout=2, trust_env=False) as peer:
+        key = Path(settings.api_key_file).read_text(encoding="ascii").strip()
+        response = peer.get("/slots", params={"model": settings.model}, headers={"Authorization": f"Bearer {key}"})
         if response.status_code in (403, 404, 501):
             print(f"NOT VERIFIED: embedding slot telemetry unavailable ({response.status_code})", flush=True)
             return False
@@ -195,7 +195,8 @@ def _server_idle(port: int) -> bool:
         return True
 
 
-def preemption(client: httpx.Client, gateway: str, key: str, cache: Path, logs: Path, port: int) -> tuple[float, bool]:
+def preemption(client: httpx.Client, gateway: str, key: str, cache: Path, logs: Path,
+               settings: EmbeddingSettings) -> tuple[float, bool]:
     """Caller passes only the ready, newly created cache from the temporary test home."""
     headers = {"Authorization": f"Bearer {key}"}
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
@@ -221,7 +222,7 @@ def preemption(client: httpx.Client, gateway: str, key: str, cache: Path, logs: 
             else:
                 raise AssertionError("Worker did not pause on foreground traffic")
             if number == 0:
-                idle_verified = _server_idle(port)
+                idle_verified = _server_idle(settings)
             print(f"Preemption {number + 1}/{TRIALS}, chunk {completed}, first token {probes[-1][1]:.1f} ms",
                   flush=True)
         _wait_for_chunk(client, completed)

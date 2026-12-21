@@ -1,14 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://www.vastarmor.com.cn/schemas/vastarmorai.schema.json",
-  "title": "vastarmorai configuration v4",
+  "title": "vastarmorai configuration v5",
   "type": "object",
   "additionalProperties": false,
-  "description": "作用：配置启动器管理的 llama-server、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V4 对象必须包含 configurationVersion、publicUrl、llamaServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
+  "description": "作用：配置启动器管理的主模型和嵌入服务、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V5 对象必须包含 configurationVersion、publicUrl、llamaServer、embeddingServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
   "required": [
     "configurationVersion",
     "publicUrl",
     "llamaServer",
+    "embeddingServer",
     "mcpServers",
     "gateway",
     "startup",
@@ -16,8 +17,8 @@
   ],
   "properties": {
     "configurationVersion": {
-      "const": 4,
-      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 4，4.0 与 4 数值相等。影响：启动器按 V4 格式读取配置，缺失版本、填写数字 3、字符串 \"4\" 或其他值均会被拒绝，旧配置文件和端口不会被自动改写。"
+      "const": 5,
+      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 5，5.0 与 5 数值相等。影响：启动器只读取 V5 配置，缺失版本、旧版本、字符串 \"5\" 和其他值均会被拒绝，原文件不会被自动改写。"
     },
     "publicUrl": {
       "type": "string",
@@ -41,12 +42,12 @@
         "installDirectory": {
           "type": "string",
           "minLength": 1,
-          "description": "作用：指定已安装的 llama.cpp 根目录。候选值：非空的本平台绝对路径，或相对部署配置文件所在目录的路径，例如 ../llama.cpp-bin。影响：启动器在其 bin 子目录查找 Windows 的 llama-server.exe 或其他支持平台的 llama-server，缺少文件或在非 Windows 平台没有执行权限时启动失败。"
+          "description": "作用：指定已安装的 llama.cpp 根目录。候选值：非空的本平台绝对路径，或相对部署配置文件所在目录的路径，例如 ../llama.cpp-bin。影响：主模型和嵌入服务共用此安装。启动器在其 bin 子目录查找 Windows 的 llama-server.exe 或其他支持平台的 llama-server，缺少文件或在非 Windows 平台没有执行权限时启动失败。"
         },
         "modelsRoot": {
           "type": "string",
           "minLength": 1,
-          "description": "作用：指定模型文件的根目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ../ModelsData/TransformerModels。影响：modelsDirectory 和预设中以相对路径指定的模型文件均从此目录解析，启动检查要求该目录存在。"
+          "description": "作用：指定模型文件的根目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ../ModelsData/TransformerModels。影响：主模型和嵌入服务各自的 modelsDirectory 和预设中以相对路径指定的模型文件均从此目录解析，启动检查要求该目录存在。"
         },
         "modelsDirectory": {
           "type": "string",
@@ -71,6 +72,63 @@
             "description": "作用：传递一个命令行参数。候选值：llama-server 支持的选项字符串或参数值，选项和值通常各占一项，例如 \"--models-max\" 和 \"3\"。影响：保留参数中的空格，含 NUL、单独的 -- 或与启动器托管设置冲突的选项会被拒绝。--agent、-ag、--no-agent 和 -no-ag 会同时改变工具与代理状态，因此也会被拒绝。需要指定工具时可单独设置 --tools。"
           },
           "description": "作用：追加传给 llama-server 的命令行参数。候选值：按传递顺序填写字符串数组，可以填 [] 或例如 [\"--models-max\", \"3\"]。影响：空数组仅使用启动器生成的参数，示例将同时加载的模型数上限设为 3，重复的 --metrics 只传一次。旧版 --ui-mcp-proxy、--webui-mcp-proxy 及其否定形式和下划线别名会被忽略，外部请求转发仅由 gateway.enableCorsProxy 控制。"
+        }
+      }
+    },
+    "embeddingServer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "作用：配置内置资料库混合检索所用的独立嵌入服务。候选值：包含以下七个必填字段的对象，指定扫描目录、预设、设备、两种输入模板、相似度阈值和输入预算。影响：重启整套服务后生效。仅在启用 materialsSync.hybrid 时使用，服务不可用时保留结构化和关键词检索。",
+      "required": [
+        "modelsDirectory",
+        "modelsPreset",
+        "device",
+        "queryTemplate",
+        "documentTemplate",
+        "minSimilarity",
+        "inputBytes"
+      ],
+      "properties": {
+        "modelsDirectory": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "作用：指定嵌入服务的模型扫描目录。候选值：本机绝对路径，或相对 llamaServer.modelsRoot 的路径，模板值为 embeddinggemma-2。影响：仅嵌入服务使用此目录。目录缺失时提示警告，内置资料库仍可使用常规检索。"
+        },
+        "modelsPreset": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "作用：选择嵌入模型的独立 INI 预设。候选值：本机绝对路径，或相对部署配置文件所在目录的路径，模板值为 ./configure/embeddinggemma-2.ini。影响：预设中的相对模型路径从 llamaServer.modelsRoot 解析。预设或所需模型不可用时提示警告，内置资料库仍可使用常规检索。"
+        },
+        "device": {
+          "enum": [
+            "auto",
+            "cpu"
+          ],
+          "description": "作用：选择嵌入服务的计算设备。候选值：auto 或 cpu，模板值为 auto。影响：auto 允许使用可用的 GPU 加速，cpu 仅使用处理器，减少显存占用但可能延长索引构建和查询时间。此选项不影响主模型。"
+        },
+        "queryTemplate": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "作用：指定生成查询向量的文本格式。候选值：最多 512 个字符，必须包含一个 {query}，不能包含其他花括号或 NUL。影响：查询词替换 {query} 后作为模型输入。格式应与模型训练时的查询格式一致，否则可能降低召回率。"
+        },
+        "documentTemplate": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "作用：指定资料片段生成向量时的文本格式。候选值：最多 512 个字符，必须包含一个 {text}，可另含一个 {title}，不能包含其他花括号或 NUL。影响：省略 {title} 时只插入正文。使用 {title} 时，标题最多占扣除固定文字后剩余字节的一半，并为正文保留至少 4 字节。过长标题按完整字符截短，不改变资料中的原始标题。修改模板会重建向量索引。"
+        },
+        "minSimilarity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "作用：设置语义检索的最低相似度。候选值：0 至 1 之间的数值，含两端，模板值为 0.7。影响：调高可减少低相关结果，也可能漏掉相关资料。调低可扩大语义召回范围，不改变关键词检索。"
+        },
+        "inputBytes": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 8192,
+          "description": "作用：限制单条查询或资料片段送入嵌入模型的 UTF-8 字节数，包含模板。候选值：128 至 8192 的整数，模板值为 2000，每种模板的固定文字之外至少须留 4 字节。影响：调小会缩短每个片段，可能增加索引分块数。调大可容纳更多文字，实际输入仍受模型上下文和批次大小限制。"
         }
       }
     },
@@ -249,7 +307,7 @@
     "materialsSync": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：设置内置资料库的官网更新、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定 enabled、dailyAt、maxVersions、hybrid、idleSeconds 中的任意字段。影响：缺省时关闭定时更新和混合检索，预设北京时间 03:00、最多 3 版和连续空闲 30 秒。后台修改计划与空闲时间后即时生效，版本上限在下次有效发布时应用，检索方式在重启整套服务后生效。自定义资料目录不受影响。",
+      "description": "作用：设置内置资料库的官网更新、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定 enabled、dailyAt、requestsPerSecond、maxVersions、hybrid、idleSeconds 中的任意字段。影响：缺省时关闭定时更新，开启混合检索，预设北京时间 03:00、每秒最多 2 次请求、最多保留 3 版和连续空闲 30 秒。自定义资料目录不受影响。",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -263,6 +321,15 @@
           "default": "03:00",
           "description": "作用：设置每天启动自动更新的北京时间。候选值：5 个字符的 24 小时制 HH:MM，从 00:00 到 23:59，省略时为 03:00。影响：后台保存后即时调整计划。开启自动更新时按指定时间执行，关闭时仅保存该时间，不触发联网。"
         },
+        "requestsPerSecond": {
+          "type": "integer",
+          "enum": [
+            1,
+            2
+          ],
+          "default": 2,
+          "description": "作用：限制官网资料同步每秒发起的请求次数。候选值：整数 1 或 2，省略时为 2。影响：手动检查、手动更新和定时更新共用此设置。1 减轻官网负载但耗时更长，2 缩短请求间隔，遇到限流时仍会降速。任务运行中不能修改此值。"
+        },
         "maxVersions": {
           "type": "integer",
           "minimum": 1,
@@ -272,8 +339,8 @@
         },
         "hybrid": {
           "type": "boolean",
-          "default": false,
-          "description": "作用：选择内置资料库是否使用本机向量服务辅助检索。候选值：true 或 false，省略时为 false。新安装模板显式设置为 true，升级时保留已有配置。影响：重启整套服务后生效。true 在空闲时用校验通过的 EmbeddingGemma 2 F16 模型构建当前服务版本的独立索引，额外占用显存和缓存空间。索引就绪后融合语义和关键词结果，模型、索引或服务不可用时采用常规检索。false 仅采用结构化和关键词检索，不启动嵌入服务。"
+          "default": true,
+          "description": "作用：选择内置资料库是否使用本机向量服务辅助检索。候选值：true 或 false，省略时为 true。影响：重启整套服务后生效。true 使用 embeddingServer 配置，在空闲时为当前服务版本构建独立索引，额外占用计算和存储资源。索引就绪后融合语义和关键词结果，模型、索引或服务不可用时采用常规检索。false 仅采用结构化和关键词检索，不启动嵌入服务。"
         },
         "idleSeconds": {
           "type": "integer",
@@ -466,7 +533,7 @@
     },
     "$schema": {
       "type": "string",
-      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V4 Schema 校验。"
+      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V5 Schema 校验。"
     }
   }
 }

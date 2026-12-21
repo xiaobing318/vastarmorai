@@ -60,6 +60,63 @@ def scheduler(monkeypatch):
         assert not service._writes.materials_busy
 
 
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_rate_is_reserved_until_the_report_is_persisted(scheduler, scheduled):
+    from vastarmorai_service_manager.materials_sync.scheduler import RateConflict
+
+    service, config, engine = scheduler
+    config["requestsPerSecond"] = 1
+    store = Mock()
+    store.materials_snapshot.return_value = {"revision": "current"}
+    started, release = threading.Event(), threading.Event()
+
+    def run(repo, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return {"complete": True}
+
+    engine.run.side_effect = run
+    try:
+        if scheduled:
+            service.tick(datetime.fromisoformat("2026-12-17T05:01:00+08:00"))
+        else:
+            service.submit("update")
+        assert started.wait(5)
+        assert engine.run.call_args.kwargs["requests_per_second"] == 1
+        with pytest.raises(RateConflict):
+            service.save_settings(store, "current", {**config, "requestsPerSecond": 2})
+        store.save_materials.assert_not_called()
+        with pytest.raises(RuntimeError, match="忙"):
+            service.submit("check")
+    finally:
+        release.set()
+        service._worker.join(5)
+    service.save_settings(store, "current", {**config, "requestsPerSecond": 2})
+    store.save_materials.assert_called_once()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_live_progress_is_coalesced_by_phase_time_and_finish(scheduler, monkeypatch, cancelled):
+    service, _, engine = scheduler
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr("vastarmorai_service_manager.materials_sync.scheduler.monotonic", clock)
+
+    def run(repo, *, progress, **kwargs):
+        for i in range(5):
+            clock.return_value = 10.0 + i * 0.5
+            progress({"phase": "pages" if i < 3 else "assets", "done": i})
+            assert service.status()["progress"]["done"] == i
+        if cancelled:
+            raise CancelledError
+        return {"complete": True}
+
+    engine.run.side_effect = run
+    service.submit("update")
+    service._worker.join(5)
+    assert [call.args[1]["done"] for call in service.repository.progress.call_args_list] == [0, 2, 3, 4]
+    assert service.repository.finish.call_args.args[1] == ("cancelled" if cancelled else "success")
+
+
 def test_export_delays_the_scheduled_run_without_consuming_it(scheduler):
     service, _, engine = scheduler
     now = datetime.fromisoformat("2026-12-17T05:01:00+08:00")
@@ -523,9 +580,11 @@ def test_missing_embedding_weights_do_not_prevent_lexical_search(tmp_path, monke
     from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
 
     manager = Mock()
-    manager.config.models_root = tmp_path
+    manager.config.embedding_models_dir = tmp_path / "missing"
     runtime = EmbeddingRuntime(True, logging.getLogger("test"))
-    monkeypatch.setattr(activity, "IdleGate", Mock(return_value=Mock(ready=lambda _: True)))
+    gate = Mock()
+    gate.ready.return_value = False
+    monkeypatch.setattr(activity, "IdleGate", Mock(return_value=gate))
     runtime.launch(manager)
     assert runtime.status == "waiting" and runtime.arguments()
     notified = threading.Event()
@@ -541,6 +600,7 @@ def test_missing_embedding_weights_do_not_prevent_lexical_search(tmp_path, monke
         runtime.start(Mock(available=True, settings=lambda: {}), Writes())
         assert notified.wait(5)
         assert "缺少" in runtime.snapshot()["indexProgress"]["reason"]
+        gate.ready.assert_not_called()
         manager.admin_command.assert_not_called()
         manager.spawn.assert_not_called()
     finally:

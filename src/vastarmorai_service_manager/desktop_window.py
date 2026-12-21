@@ -8,19 +8,17 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QThread, QTimer, QUrl, Qt, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QSize, QThread, QTimer, QUrl, Qt, Slot
 from PySide6.QtGui import QDesktopServices, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (
-    QApplication, QInputDialog, QMainWindow, QMessageBox, QProgressDialog, QStackedWidget,
-)
+from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QStackedWidget
 
 from vastarmorai_mcp_runtime.paths import bind_home, checked_path, home_lease
 
 from . import __version__, installation, lifecycle_gate, state
 from .admin_settings import AdminSettings, RevisionConflict
-from .desktop_setup import LegacyDialog, Setup
-from .desktop_startup import Runtime, ServiceCommand, inspect_runtime, instance_key, open_profile, profile_directory
+from .desktop_setup import Setup
+from .desktop_startup import Runtime, ServiceCommand, inspect_runtime, instance_key, profile_directory
 from .desktop_web import AdminView, fill_background
 from .diagnostics import Check, Report, inspect_config
 
@@ -69,7 +67,7 @@ class SingleInstance:
 
 
 class Worker(QThread):
-    """Run filesystem checks, migration and process verification outside the Qt event loop."""
+    """Run filesystem checks and process verification outside the Qt event loop."""
 
     def __init__(self, function: Callable, completed: Callable):
         super().__init__()
@@ -91,7 +89,7 @@ class Window(QMainWindow):
         from .desktop_dialogs import add_maintenance_menu
 
         self.setWindowTitle("vastarmorai")
-        self.resize(1120, 820)
+        self.resize(QSize(1120, 820).boundedTo(self.screen().availableSize() * 0.94))
         self.path = path
         self.default = path == state.canonical_config()
         # Keep the native menu's background independent of the client area.
@@ -109,6 +107,7 @@ class Window(QMainWindow):
         self.queued = None
         self.command: ServiceCommand | None = None
         self.launching: ServiceCommand | None = None
+        self.edit_after_stop = False
         self.view: AdminView | None = None
         self.current: Runtime | None = None
         self.log_dir: Path | None = None
@@ -120,8 +119,7 @@ class Window(QMainWindow):
         self.gate.start(1000)
 
         menu = bar.addMenu("服务")
-        self.migrate_action = menu.addAction("导入旧版数据…", self.import_data)
-        self.profiles_action = menu.addAction("打开已导入配置…", self.choose_profile)
+        self.edit_action = menu.addAction("停止服务并编辑配置", lambda: self.stop_services(edit=True))
         self.log_action = menu.addAction("打开日志目录", self.open_logs)
         self.log_action.setEnabled(False)
         menu.addSeparator()
@@ -130,9 +128,8 @@ class Window(QMainWindow):
         menu.addAction("关闭窗口", self.close)
         self.maintenance = add_maintenance_menu(self, path)
         self.setup.logs.clicked.connect(self.open_logs)
-        self.setup.initialize.clicked.connect(lambda: self.prepare(initialize=True))
-        self.setup.import_requested.connect(self.import_data)
-        self.setup.retry.clicked.connect(lambda: self.prepare())
+        self.setup.initialize.clicked.connect(lambda: self.prepare(automatic=False, initialize=True))
+        self.setup.retry.clicked.connect(lambda: self.prepare(automatic=False))
         self.setup.start.clicked.connect(self.save)
         self.busy(True)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
@@ -200,8 +197,7 @@ class Window(QMainWindow):
 
     def busy(self, active):
         self.setup.busy(active)
-        self.migrate_action.setEnabled(not active)
-        self.profiles_action.setEnabled(not active)
+        self.edit_action.setEnabled(not active and self.current is not None and self.command is None)
         self.maintenance.setEnabled(not active)
         self.stop_action.setEnabled(self.current is not None and not (self.command and self.command.stopping))
 
@@ -225,6 +221,7 @@ class Window(QMainWindow):
 
     def prepare(self, *, automatic=True, initialize=False):
         self.watch.stop()
+        self.setup.revision = ""
         self.busy(True)
         self.setup.first_run(False)
         self.setup.message.setText("正在检查应用资源和运行环境…")
@@ -235,7 +232,7 @@ class Window(QMainWindow):
                 return existing
             if self.default and not initialize and not self.path.exists():
                 return None
-            installation.prepare_config(self.path)
+            installation.prepare_config(self.path, allow_repair=True)
             report = inspect_config(self.path)
             # An independent CLI may have launched while we checked files and ports.
             return inspect_runtime(self.path) or report
@@ -250,7 +247,7 @@ class Window(QMainWindow):
         if result is None:
             self.set_logs(None)
             self.setup.first_run(True)
-            self.setup.message.setText("选择如何开始使用 vastarmorai")
+            self.setup.message.setText("欢迎使用 vastarmorai")
             self.setup.show_checks([
                 Check("配置目录", str(self.path.parent), "info"),
                 Check("会话与统计", str(state.data_dir(self.path)), "info"),
@@ -269,68 +266,15 @@ class Window(QMainWindow):
         else:
             self.setup.message.setText("检查已完成，确认配置后即可启动服务。")
 
-    def import_data(self):
-        from .migration import import_legacy
-
-        dialog = LegacyDialog(self)
-        if not dialog.exec():
-            return
-        directory = Path(dialog.directory.text())
-        config = Path(dialog.config.text()) if dialog.config.text() else None
-        root = Path(dialog.state_root.text()) if dialog.state_root.text() else None
-        self.busy(True)
-        self.stop_action.setEnabled(False)
-        progress = QProgressDialog("正在检查并导入旧版数据，请勿关闭窗口…", "", 0, 0, self)
-        progress.setCancelButton(None)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.show()
-
-        def migrate():
-            try:
-                return import_legacy(directory, config_path=config, state_root=root)
-            except Exception as exc:
-                # An import error must not disconnect an unrelated running profile.
-                return exc
-
-        def finished(result):
-            progress.close()
-            progress.deleteLater()
-            self.busy(False)
-            if self.current:
-                self.watch.start(1000)
-            if isinstance(result, Exception):
-                QMessageBox.warning(self, "未能导入旧版数据", str(result))
-                return
-            QMessageBox.information(self, "导入完成", f"即将打开已导入配置。\n{result}")
-            self.open_config(result)
-
-        self.submit(migrate, finished)
-
-    def open_config(self, path: Path):
-        if path == self.path:
-            if not self.current:
-                self.prepare()
-            return
-        try:
-            open_profile(path)
-        except (OSError, RuntimeError, ValueError) as exc:
-            QMessageBox.warning(self, "无法打开配置", f"{path}\n{exc}")
-
-    def choose_profile(self):
-        try:
-            items = [str(path) for path in installation.imported_configs()]
-        except (OSError, RuntimeError, ValueError) as exc:
-            QMessageBox.warning(self, "无法读取配置列表", str(exc))
-            return
-        if not items:
-            QMessageBox.information(self, "已导入配置", "还没有从旧版导入的配置。")
-            return
-        value, accepted = QInputDialog.getItem(self, "打开已导入配置", "选择配置文件", items, 0, False)
-        if accepted:
-            self.open_config(Path(value))
-
     def save(self):
+        if self.setup.device.currentIndex() < 0:
+            self.setup.message.setText("请选择嵌入模型设备。")
+            self.setup.device.setFocus()
+            return
         values = {key: edit.text() for key, edit in self.setup.fields.items()}
+        embedding = {key: edit.text() for key, edit in self.setup.embedding_fields.items()}
+        embedding["device"] = self.setup.device.currentData()
+        hybrid = self.setup.hybrid.isChecked()
         revision = self.setup.revision
         self.busy(True)
         self.setup.message.setText("正在保存配置…")
@@ -338,7 +282,7 @@ class Window(QMainWindow):
         def write():
             if inspect_runtime(self.path):
                 raise RuntimeError("服务已启动，请重新检查并连接现有实例")
-            AdminSettings(self.path).save_paths(revision, values)
+            AdminSettings(self.path).save_paths(revision, values, embedding=embedding, hybrid=hybrid)
 
         self.submit(write, lambda _: self.prepare())
 
@@ -353,11 +297,12 @@ class Window(QMainWindow):
         self.setup.message.setText("正在停止本次服务并保存数据…" if stop else "正在启动 MCP、模型和聊天网关…")
         self.watch.start(350)
 
-    def stop_services(self):
+    def stop_services(self, *, edit=False):
         if self.current and not (self.command and self.command.stopping):
             self.drop_view()
             try:
                 self.start_command(stop=True)
+                self.edit_after_stop = edit
             except (OSError, ValueError, RuntimeError) as exc:
                 self.failure(exc)
 
@@ -379,6 +324,9 @@ class Window(QMainWindow):
                 if stopping:
                     if error:
                         self.failure(RuntimeError(error))
+                    elif self.edit_after_stop:
+                        self.current = None
+                        self.prepare(automatic=False)
                     else:
                         QApplication.quit()
                     return
@@ -392,7 +340,7 @@ class Window(QMainWindow):
             elif self.command:
                 self.watch.start(500)
             else:
-                self.failure(RuntimeError(error or "后台服务已停止。等待重新连接，或点击「重新检查」启动。"))
+                self.failure(RuntimeError(error or "后台服务已停止。等待重新连接，或点击「重新检查」查看配置。"))
 
         self.submit(lambda: inspect_runtime(self.path), checked)
 

@@ -45,7 +45,8 @@ def test_installed_version_probes(monkeypatch):
         repo.finish(task, "success", {})
         return task
 
-    scheduler = SimpleNamespace(repository=repo, available=True, submit=submit, status=lambda: {"running": False})
+    scheduler = SimpleNamespace(repository=repo, available=True, submit=submit, status=lambda: {"running": False},
+                                save_settings=lambda store, rev, data: store.save_materials(rev, data))
     app = admin.create_admin_app(SimpleNamespace(materials_sync=scheduler), config, directory, 31811, root)
     origin = "http://127.0.0.1:31811"
     with TestClient(app, base_url=origin, headers={"Origin": origin}, client=("127.0.0.1", 52000)) as client:
@@ -92,10 +93,11 @@ def test_trace_rejects_dispatch_after_observation_and_multiple_racing_chunks():
              "materials-index suspended monotonic_ns=210\n")
     worker.write_text(valid, encoding="utf-8")
     assert latency._check_trace(logs, ["a"])
-    assert not latency.startup_verified(logs, "a")
+    assert not latency.startup_verified(logs, "a", 12)
     worker.write_text("materials-index loading monotonic_ns=30 pid=12\n"
                       "materials-index loaded monotonic_ns=130 pid=12\n", encoding="utf-8")
-    assert latency.startup_verified(logs, "a")
+    assert latency.startup_verified(logs, "a", 12)
+    assert not latency.startup_verified(logs, "a", 13)
     for at, error in ((140, "Multiple"), (230, "paused"), (5_000_000_120, "paused")):
         worker.write_text(valid + f"materials-index dispatch monotonic_ns={at}", encoding="utf-8")
         with pytest.raises(AssertionError, match=error):

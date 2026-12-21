@@ -154,17 +154,23 @@ def all_alive(record: dict[str, Any]) -> list[dict[str, Any]]:
 def listener_ownership(
     host: str, port: int, record: dict[str, Any], *, expected_pid: int | None = None,
 ) -> str:
-    owned = {item["pid"] for item in all_alive(record)}
-    try:
-        listeners = {
-            item.pid
-            for item in psutil.net_connections(kind="tcp")
-            if item.status == psutil.CONN_LISTEN
-            and item.laddr.port == port
-            and item.laddr.ip in (host, "0.0.0.0", "::")
-        }
-    except (psutil.Error, OSError) as exc:
-        raise RuntimeError(f"无法验证端口 {port} 的进程归属：{exc}") from exc
+    # Linux may start listening between psutil's fd and TCP snapshots.
+    # Recheck only an unidentified listener, never trust it without a PID.
+    for attempt in range(3):
+        owned = {item["pid"] for item in all_alive(record)}
+        try:
+            listeners = {
+                item.pid
+                for item in psutil.net_connections(kind="tcp")
+                if item.status == psutil.CONN_LISTEN
+                and item.laddr.port == port
+                and item.laddr.ip in (host, "0.0.0.0", "::")
+            }
+        except (psutil.Error, OSError) as exc:
+            raise RuntimeError(f"无法验证端口 {port} 的进程归属：{exc}") from exc
+        if listeners != {None} or attempt == 2:
+            break
+        time.sleep(0.02)
     if not listeners:
         return "none"
     if expected_pid is not None and listeners != {expected_pid}:

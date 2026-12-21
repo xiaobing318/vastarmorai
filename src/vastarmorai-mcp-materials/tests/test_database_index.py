@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import sqlite3
@@ -13,7 +13,7 @@ import time
 import pytest
 from starlette.testclient import TestClient
 
-from vastarmorai_mcp_materials import database_index, vector_store
+from vastarmorai_mcp_materials import database_index, retrieval, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings, load_server_config
 from vastarmorai_mcp_materials.database_index import DatabaseIndex
 from vastarmorai_mcp_materials.materials import invalidated_product_fields, parse_document
@@ -270,11 +270,16 @@ def test_malformed_candidate_is_not_acknowledged(store):
     assert index.search("ServiceSupport", "质保")["materialsVersion"] == 1
 
 
+def embedding_settings(store):
+    key = store.path.with_name("materials-embedding-0123456789abcdef.key")
+    return EmbeddingSettings(1234, "a" * 64, 123, 10, "example", str(key), 2)
+
+
 def ready_cache(store, index):
-    vector = (1.0, *([0.0] * 767))
+    vector = (1.0, 0.0)
     path = vector_store.cache_path(store.path)
     target = vector_store.manifest(store.head().revision, index._current_snapshot().documents,
-                                   index.settings.embedding.digest)
+                                   index.settings.embedding)
     generation, _ = vector_cache.prepare(path, target)
     for key in target.prompts:
         vector_cache.put(path, target, generation, key, vector)
@@ -287,7 +292,7 @@ def ready_cache(store, index):
 
 
 def test_hybrid_unavailability_keeps_lexical_results_and_respects_restrictions(store, monkeypatch):
-    settings = EmbeddingSettings(1234, "a" * 64, 123, 10)
+    settings = embedding_settings(store)
     index = DatabaseIndex(replace(config_for(store).materials, embedding=settings))
     baseline = index.search("Products", "显卡尺寸")
     assert baseline["results"]
@@ -423,7 +428,7 @@ def test_mcp_wire_separates_stale_fields_from_answerable_and_never_recorded_fiel
 
 
 def test_verified_semantic_result_is_removed_on_revision_change(store, monkeypatch):
-    settings = EmbeddingSettings(1234, "a" * 64, 123, 10)
+    settings = embedding_settings(store)
     index = DatabaseIndex(replace(config_for(store).materials, embedding=settings))
     query = "普通主机机壳里面空间不大，要看看这块卡的尺寸"
     assert index.search("Products", query)["status"] == "no_results"
@@ -433,6 +438,72 @@ def test_verified_semantic_result_is_removed_on_revision_change(store, monkeypat
     version = store.stage(1, {P: store.snapshot().documents[P].replace("999mm", "888mm")})
     store.activate(version, 1)
     assert index.search("Products", query)["status"] == "no_results"
+
+
+def test_managed_query_only_scores_eligible_documents(store, monkeypatch):
+    raw = store.snapshot().documents[P]
+    store.activate(store.stage(1, {
+        "Products/list.md": raw.replace(URL + "card", URL + "list").replace("product_detail", "catalog"),
+        "Products/driver.md": raw.replace(URL + "card", URL + "driver").replace("product_detail", "driver_entry"),
+        "Products/other.md": raw.replace(URL + "card", URL + "other").replace(
+            "AH-TEST", "AH-OTHER").replace("显卡尺寸", "建议功率"),
+    }), 1)
+    index = DatabaseIndex(replace(config_for(store).materials, embedding=embedding_settings(store)))
+    vector = ready_cache(store, index)
+    assert {P, "Products/list.md", "Products/driver.md", "Products/other.md"} <= index._ready.vectors.keys()
+    requests, scored = [], []
+    original_scores = retrieval.vector_scores
+
+    def embed(settings, prompts, *, timeout):
+        requests.extend(prompts)
+        return [vector]
+
+    def score(query, paths, vectors, *, deadline):
+        scored.append(list(paths))
+        return original_scores(query, scored[-1], vectors, deadline=deadline)
+
+    monkeypatch.setattr(database_index, "request_embeddings", embed)
+    monkeypatch.setattr(retrieval, "vector_scores", score)
+    assert index.search("Products", "显卡尺寸")["results"]
+    assert not index.search("Products", "天气预报")["results"]
+    assert requests == [retrieval.query_prompt("显卡尺寸")]
+    assert scored == [[P]]
+
+
+def test_live_descriptor_cannot_mix_models_or_thresholds_in_a_query(store, monkeypatch):
+    settings = replace(embedding_settings(store), query_template="检索《{query}》", min_similarity=0.5)
+    descriptor = store.path.with_name("materials-embedding.json")
+
+    def publish(service):
+        descriptor.write_text(json.dumps(asdict(service)), encoding="utf-8")
+
+    publish(settings)
+    index = DatabaseIndex(replace(config_for(store).materials, embedding=settings, embedding_state=descriptor))
+    ready_cache(store, index)
+    query = "普通主机机壳里面空间不大，要看看这块卡的尺寸"
+    calls = []
+    replacement = replace(settings, model="other-encoder")
+
+    def embed(service, prompts, *, timeout):
+        assert service.model == settings.model and 0 < timeout <= 0.250
+        calls.extend(prompts)
+        if len(calls) == 3:
+            publish(replacement)
+        return [retrieval.checked_vector([3, 4])]
+
+    monkeypatch.setattr(database_index, "request_embeddings", embed)
+    assert "999mm" in index.search("Products", query)["results"][0]["content"]
+    assert calls == ["检索《普通主机机壳里面空间不大,要看看这块卡的尺寸》"]
+    # A threshold change reuses the vectors but affects the next query.
+    publish(replace(settings, min_similarity=0.7))
+    assert index.search("Products", query)["status"] == "no_results"
+    publish(settings)
+    # The old response is discarded if a same-width model takes over mid-query.
+    assert index.search("Products", query)["status"] == "no_results"
+    assert index.search("Products", query)["status"] == "no_results"
+    assert len(calls) == 3
+    index.refresh_if_changed()
+    assert index._ready is None
 
 
 def test_prepared_rollback_is_bound_to_operation_and_promoted_without_reparse(store, monkeypatch):
@@ -456,7 +527,7 @@ def test_prepared_rollback_is_bound_to_operation_and_promoted_without_reparse(st
 
 
 def test_vector_cache_is_disposable_even_after_loading(store, monkeypatch):
-    settings = EmbeddingSettings(1234, "a" * 64, 123, 10)
+    settings = embedding_settings(store)
     index = DatabaseIndex(replace(config_for(store).materials, embedding=settings))
     ready_cache(store, index)
     monkeypatch.setattr(database_index, "request_embeddings", lambda *_a, **_kw: pytest.fail("stale cache"))
@@ -466,9 +537,10 @@ def test_vector_cache_is_disposable_even_after_loading(store, monkeypatch):
     assert not index._ready
 
 
-def test_semantic_deadline_shared_across_scopes(store, monkeypatch):
+@pytest.mark.parametrize("filter_time,expected", [(0, [0.25, 0.10]), (0.02, [0.23, 0.06]), (0.25, [])])
+def test_semantic_deadline_shared_across_scopes(store, monkeypatch, filter_time, expected):
     from vastarmorai_mcp_materials import materials, records
-    settings = EmbeddingSettings(1234, "a" * 64, 123, 10)
+    settings = embedding_settings(store)
     index = DatabaseIndex(replace(config_for(store).materials, embedding=settings))
     vector = ready_cache(store, index)
     snapshot = index._current_snapshot()
@@ -476,6 +548,11 @@ def test_semantic_deadline_shared_across_scopes(store, monkeypatch):
     scope = materials._prepare_query("显卡尺寸")
     now = [100.0]
     calls = []
+    is_catalog = materials._is_catalog
+
+    def classify(doc):
+        now[0] += filter_time
+        return is_catalog(doc)
 
     def generate(*args, timeout):
         calls.append(timeout)
@@ -483,8 +560,10 @@ def test_semantic_deadline_shared_across_scopes(store, monkeypatch):
         return [vector]
 
     monkeypatch.setattr(records, "monotonic", lambda: now[0])
+    monkeypatch.setattr(materials, "_is_catalog", classify)
     monkeypatch.setattr(database_index, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
+    monkeypatch.setattr(retrieval, "time", database_index.time)
     monkeypatch.setattr(database_index, "request_embeddings", generate)
     for _ in range(3):
         index._rank_single(snapshot, candidates, replace(scope))
-    assert calls == pytest.approx([0.25, 0.10])
+    assert calls == pytest.approx(expected)
