@@ -41,7 +41,7 @@ class _Scheduler:
         return {"running": self.running}
 
     def save_settings(self, store, revision, settings):
-        return store.save_materials(revision, settings)
+        return store.save_materials(revision, settings, busy=self.running)
 
     def submit(self, action, expected=None, review=None):
         if self.running:
@@ -103,6 +103,67 @@ async def test_materials_admin_browsing_and_revision(server):
         scheduler.available = False
         assert (await client.get(BASE + "/status")).json() == {"available": False}
         assert (await client.post(BASE + "/update", json={})).status_code == 503
+
+
+async def test_settings_options_are_opt_in_and_read_only(server, monkeypatch):
+    scheduler, app = server
+    scheduler.available = False
+    monkeypatch.setattr("os.process_cpu_count", lambda: 11)
+    url = BASE + "/settings"
+    async with _browser(app) as client:
+        assert (await client.get(url + "?options=1")).status_code == 401
+        await _login(client)
+        original = (await client.get(url)).raise_for_status().json()
+        assert original.keys() == {"settings", "revision"}
+        extended = (await client.get(url + "?options=1")).raise_for_status().json()
+        options = extended["options"]
+        assert extended == {**original, "options": options}
+        assert options.keys() == {"ranges", "presets", "autoThreads"}
+        assert options["autoThreads"] == 5
+        assert options["ranges"] == {
+            "requestsPerSecond": {"minimum": 1, "maximum": 8}, "maxInFlight": {"minimum": 1, "maximum": 24},
+            "parserThreads": {"minimum": 1, "maximum": 32}, "networkRetries": {"minimum": 0, "maximum": 5},
+            "maxRoundMinutes": {"minimum": 5, "maximum": 180}, "maxRequests": {"minimum": 100, "maximum": 10000},
+        }
+        balanced = {key: original["settings"][key] for key in options["ranges"]}
+        assert options["presets"] == {
+            "conservative": {"requestsPerSecond": 2, "maxInFlight": 4, "parserThreads": 2,
+                             "networkRetries": 2, "maxRoundMinutes": 45, "maxRequests": 2000},
+            "balanced": balanced, "performance": {**balanced, "requestsPerSecond": 8, "maxInFlight": 24},
+        }
+        assert (await client.put(url, json=extended)).status_code == 400
+        assert (await client.get(url + "?options=0")).json() == original
+        saved = (await client.put(url + "?options=1", json=original)).raise_for_status().json()
+        assert saved == original
+
+
+async def test_busy_settings_check_revision_then_validation_before_limit_conflicts(server):
+    scheduler, app = server
+    scheduler.running = True
+    url = BASE + "/settings"
+    async with _browser(app) as client:
+        await _login(client)
+        original = (await client.get(url)).raise_for_status().json()
+        path = state.default_config_path()
+        content = path.read_bytes()
+        schedule = {"enabled": True, "dailyAt": "07:30"}
+        invalid = {**schedule, "parserThreads": True, "maxInFlight": 1}
+        stale = await client.put(url, json={"revision": "old", "settings": invalid})
+        assert stale.status_code == 409 and stale.json()["error"] == "stale_revision"
+        for settings in (invalid, {"dailyAt": "12:00"}, {**schedule, "unknown": 3}, {**schedule, "maxRequests": 99}):
+            response = await client.put(url, json={"revision": original["revision"], "settings": settings})
+            assert response.status_code == 400 and response.json()["error"] == "invalid_settings"
+        for key, value in (("requestsPerSecond", 2), ("maxInFlight", 10), ("parserThreads", 2),
+                           ("networkRetries", 0), ("maxRoundMinutes", 60), ("maxRequests", 500)):
+            change = {"revision": original["revision"], "settings": {**schedule, key: value}}
+            response = await client.put(url, json=change)
+            assert response.status_code == 409 and response.json()["error"] == "materials_busy"
+        assert path.read_bytes() == content
+        assert not scheduler.repository.path.with_name("materials.activation.json").exists()
+        change = {**schedule, "parserThreads": "auto", "idleSeconds": 10}
+        saved = (await client.put(url, json={"revision": original["revision"], "settings": change})).raise_for_status()
+        assert saved.json()["settings"] == original["settings"] | change
+        assert saved.json() == (await client.get(url)).json()
 
 
 @pytest.mark.parametrize("content", ["{}", "not json"])

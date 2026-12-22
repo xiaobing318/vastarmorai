@@ -8,14 +8,13 @@ import re
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-import anyio
 import httpcore
 from lxml import etree, html
 
 from vastarmorai_mcp_materials.wechat import identity as _identity
 from vastarmorai_mcp_websearch.network import BODY_LIMIT, Response, WebError, checked_public_url
 
-from .fetcher import BudgetExceeded, Fetcher
+from .fetcher import Fetcher, WechatStopped
 
 
 _HOST = "mp.weixin.qq.com"
@@ -24,7 +23,7 @@ _IMAGES = {"mmbiz.qpic.cn", "mmbiz.qlogo.cn", "mmecoa.qpic.cn", "mmbiz.qpic.com"
 
 
 class Blocked(ValueError):
-    """A challenge or rate limit ends this branch without visiting the challenge URL."""
+    """Only a real access challenge stops further WeChat requests in this round."""
 
 
 class Withdrawn(ValueError):
@@ -74,17 +73,17 @@ def endpoint(key: str) -> str:
 async def request(fetcher: Fetcher, url: str, *, image: bool = False) -> Response:
     """Share the first-party round's request gate, byte accounting and cancellation."""
     url = _link(url, image=image)
+    if fetcher.wechat_stopped:
+        raise WechatStopped("微信访问受限，本轮未发起请求")
     headers = {"user-agent": "VastarmorAI-Materials", "accept-encoding": "identity"}
     try:
-        with anyio.fail_after(45):
-            result = await fetcher._request(url, headers, 32 * 1024**2 if image else BODY_LIMIT)
-    except BudgetExceeded:
-        raise
+        result = await fetcher.wechat_request(url, headers, 32 * 1024**2 if image else BODY_LIMIT)
     except (httpcore.NetworkError, httpcore.TimeoutException, httpcore.ProtocolError, WebError, OSError) as exc:
-        raise Blocked(f"微信来源访问失败 ({type(exc).__name__})") from exc
+        raise ValueError(f"微信来源访问失败 ({type(exc).__name__})") from exc
     if result.status in (404, 410):
         raise Withdrawn(f"微信资源返回 HTTP {result.status}")
     if result.status in (401, 403, 429, 503) or 300 <= result.status < 400:
+        fetcher.wechat_stopped = True
         raise Blocked(f"微信要求验证、跳转或限流 (HTTP {result.status})，未继续请求")
     if result.status != 200:
         raise ValueError(f"微信资源返回 HTTP {result.status}")
@@ -105,6 +104,7 @@ class Images:
             try:
                 _html(head)
             except Blocked:
+                self.fetcher.wechat_stopped = True
                 raise
             except ValueError:
                 pass  # Let the normal image signature check handle a changed format.
@@ -155,10 +155,12 @@ def _first_page(key: str, raw: bytes) -> tuple[int, list[dict]]:
 
 
 def _next_page(raw: bytes) -> list[dict]:
+    if raw.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
+        _html(raw)  # A continuation may be a challenge page instead of JSON.
     try:
         info = json.loads(raw)
         if info["base_resp"]["ret"] != 0:
-            raise Blocked("微信专辑续页暂不可访问")
+            raise ValueError("微信专辑续页暂不可访问")
         items = info["getalbum_resp"]["article_list"]
         if isinstance(items, dict):
             # The last page of the technical album currently contains a single object.

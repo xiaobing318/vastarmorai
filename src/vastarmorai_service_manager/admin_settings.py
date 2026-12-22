@@ -19,6 +19,7 @@ from .config import (
     GATEWAY_CAPACITY_FIELDS, gateway_capacity, gateway_ranges,
     child_settings, preset_config, read_json, validate_configuration_data,
 )
+from .materials_sync.limits import CrawlLimits
 
 
 PAID_PROVIDERS = ("brave", "tavily", "exa", "perplexity", "deepseek")
@@ -27,6 +28,10 @@ _REVISION_KEY = secrets.token_bytes(32)
 
 class RevisionConflict(ValueError):
     """An administrator or file editor has changed the displayed configuration."""
+
+
+class CrawlLimitsConflict(RuntimeError):
+    """A materials task is running and its crawl limits cannot be changed."""
 
 
 def _encode(document: object) -> bytes:
@@ -40,6 +45,16 @@ def _digest(document: object) -> str:
 def _revision(config: dict, secrets_file: dict) -> str:
     # An opaque token avoids exposing an offline verifier for short operator keys.
     return hmac.digest(_REVISION_KEY, _encode([config, secrets_file]), "sha256").hex()
+
+
+def _instance_edit(document: dict) -> dict:
+    """Keep implicit V5 crawl settings out of unrelated MCP edits and their recovery journal."""
+    config = validate_configuration_data(document)
+    if "materialsSync" in document:
+        config["materialsSync"] = document["materialsSync"]
+    else:
+        del config["materialsSync"]
+    return config
 
 
 class AdminSettings:
@@ -177,23 +192,25 @@ class AdminSettings:
         with self._locked():
             return self._materials_view(read_json(self.path), self._secrets())
 
-    def save_materials(self, revision: str, settings: dict) -> dict[str, Any]:
-        """Keep omitted rate, version and retrieval settings from the running profile."""
-        if not isinstance(settings, dict) or not {"enabled", "dailyAt"} <= settings.keys():
-            raise ValueError("Expected the complete materialsSync settings")
+    def save_materials(self, revision: str, settings: dict, *, busy: bool = False) -> dict[str, Any]:
+        """Merge the schedule and any supplied changes without writing omitted defaults."""
         with self._locked():
             document = read_json(self.path)
             keys = self._secrets()
             if _revision(document, keys) != revision:
                 raise RevisionConflict("Settings changed. Refresh before saving.")
+            if not isinstance(settings, dict) or not {"enabled", "dailyAt"} <= settings.keys():
+                raise ValueError("Expected materialsSync.enabled and materialsSync.dailyAt")
             section = document.setdefault("materialsSync", {})
             if not isinstance(section, dict):
                 raise ValueError("Invalid materialsSync configuration")
-            previous = self._materials_view(document, keys)["settings"]
+            previous = validate_configuration_data(document)["materialsSync"]
             section.update(settings)
             result = self._materials_view(document, keys)
+            updated = result["settings"]
+            if busy and CrawlLimits.from_settings(updated) != CrawlLimits.from_settings(previous):
+                raise CrawlLimitsConflict("资料任务结束后才能修改采集参数")
             if result["revision"] != revision:
-                updated = result["settings"]
                 if updated["enabled"] and (
                         not previous["enabled"] or previous["dailyAt"] != updated["dailyAt"]):
                     from .materials_sync.scheduler import save_activation
@@ -233,7 +250,7 @@ class AdminSettings:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         with self._locked():
-            config = validate_configuration_data(read_json(self.path))
+            config = _instance_edit(read_json(self.path))
             service = self._find(config, service_id)
             if expected_type is not None and service["type"] != expected_type:
                 if enabled:
@@ -251,7 +268,7 @@ class AdminSettings:
             old_keys = self._secrets()
             if _revision(document, old_keys) != revision:
                 raise RevisionConflict("Settings changed. Refresh before saving.")
-            config = validate_configuration_data(document)
+            config = _instance_edit(document)
             service = self._find(config, service_id)
             if expected_type is not None and service["type"] != expected_type:
                 raise RuntimeError("实例类型已修改，请重启整套服务")

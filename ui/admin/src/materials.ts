@@ -2,16 +2,35 @@ import { ApiError, readableError, type Localize } from './api';
 
 export const root = '/materials-sync';
 export const sections = ['Products', 'ServiceSupport', 'SocialMedia', 'SalesNetwork', 'AboutVASTARMOR'];
+export const performanceKeys = [
+  'requestsPerSecond', 'maxInFlight', 'parserThreads', 'networkRetries', 'maxRoundMinutes', 'maxRequests',
+] as const;
+export const presets = ['conservative', 'balanced', 'performance'] as const;
+export type Preset = typeof presets[number] | 'custom';
+type PerformanceKey = typeof performanceKeys[number];
+type CollectionLimits = Record<Exclude<PerformanceKey, 'parserThreads'>, number> & { parserThreads: number | 'auto' };
+
 export interface Schedule {
   revision: string;
-  settings: {
+  settings: CollectionLimits & {
     enabled: boolean;
     dailyAt: string;
     hybrid: boolean;
     maxVersions: number;
     idleSeconds: number;
-    requestsPerSecond: 1 | 2;
   };
+}
+
+export interface ScheduleSnapshot extends Schedule {
+  options: {
+    ranges: Record<PerformanceKey, { minimum: number; maximum: number }>;
+    presets: Record<typeof presets[number], CollectionLimits>;
+    autoThreads: number;
+  };
+}
+
+export function savedPreset({ settings, options }: ScheduleSnapshot): Preset {
+  return presets.find(name => performanceKeys.every(key => settings[key] === options.presets[name][key])) ?? 'custom';
 }
 
 export interface Edition {
@@ -175,6 +194,26 @@ export interface MaterialList {
   pageSize: number;
 }
 
+export interface CollectionStats {
+  settings: CollectionLimits;
+  effectiveThreads: number;
+  peakParsers: number;
+  peakInFlight: number;
+  peakRssBytes?: number;
+  retries: number;
+  redirects: number;
+  notModified: number;
+  throttled: number;
+  networkErrors: number;
+  timeouts: number;
+  budgetReasons: string[];
+  durationMs: Partial<Record<'pages' | 'assets' | 'external' | 'compare' | 'preload' | 'publish', number>>;
+  mainAssets?: {
+    total: number; successful: number; successfulAt45Minutes: number; failed: number; unattempted: number;
+    historicalProbes: number; peakBuffered: number; peakBufferedBytes: number;
+  };
+}
+
 export interface Task {
   id: string;
   kind: string;
@@ -183,6 +222,7 @@ export interface Task {
   finishedAt: string | null;
   report?: {
     counts?: { pages?: number; assets?: number; bytes?: number; records?: number };
+    collection?: CollectionStats;
     complete?: boolean;
     coverage?: CrawlCoverage;
     discovery?: Discovery;

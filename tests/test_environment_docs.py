@@ -95,12 +95,30 @@ def guide_example(heading, language="bash", guide=GUIDE):
 
 def test_materials_guide_matches_template_and_omitted_settings():
     from vastarmorai_service_manager.config import validate_configuration_data
+    from vastarmorai_service_manager.materials_sync.limits import crawl_options
 
     guide = (ROOT / "docs/materials-sync.md").read_text(encoding="utf-8")
     example = json.loads(guide_example("定时与检索", "json", guide))
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     template = raw.pop("materialsSync")
-    assert example["materialsSync"] == template == validate_configuration_data(raw)["materialsSync"]
+    assert example == {"materialsSync": template}
+    presets = crawl_options()["presets"]
+    assert validate_configuration_data(raw)["materialsSync"] == template | presets["conservative"]
+    assert "materialsSync" not in raw
+
+
+def test_materials_guide_ranges_and_presets_match_admin_options():
+    from vastarmorai_service_manager.materials_sync.limits import crawl_options
+
+    guide = (ROOT / "docs/materials-sync.md").read_text(encoding="utf-8")
+    options = crawl_options()
+    for name, bounds in options["ranges"].items():
+        row, = (line for line in guide.splitlines() if f"| `{name}` |" in line)
+        _, _, limits, *values = row.strip("|").split("|")
+        assert list(map(int, re.findall(r"\d+", limits))) == [bounds["minimum"], bounds["maximum"]]
+        assert [json.loads(value.strip().strip("`")) for value in values] == [
+            options["presets"][preset][name] for preset in ("conservative", "balanced", "performance")
+        ]
 
 
 def test_text_embedding_example_uses_shared_model_root_without_projection(tmp_path):

@@ -2,25 +2,28 @@
 from __future__ import annotations
 
 import json
+from itertools import pairwise
 from pathlib import Path
 import re
 import time
 import threading
 
 import httpx
+import psutil
 
 from tests.materials_versions import status
 from vastarmorai_mcp_materials.config import EmbeddingSettings
-from vastarmorai_service_manager import state
+from vastarmorai_service_manager import processes, state
 
 
 TRIALS = 20
 IDLE_SECONDS = 5
+SHORT_PROMPT = "请只回答一个汉字，好。"
 
 
 def _request(chat: httpx.Client) -> tuple[str, float]:
     """Time the first visible token. Drain the stream to avoid overlapping trials."""
-    body = {"model": "SmartXH", "messages": [{"role": "user", "content": "请只回答一个汉字，好。"}],
+    body = {"model": "SmartXH", "messages": [{"role": "user", "content": SHORT_PROMPT}],
             "stream": True, "temperature": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False}}
     first = None
     started = time.monotonic_ns()
@@ -121,14 +124,90 @@ def _entries(logs: Path) -> dict[str, tuple[int, int, int, int]]:
     return entries
 
 
-def _events(logs: Path, source_name: str = "index") -> list[tuple[int, str, int]]:
+def _events(logs: Path, source_name: str = "index", *, run_id: str | None = None) -> list[tuple[int, str, int]]:
     result = []
     for path in logs.glob("*/supervisor.log*"):
+        if run_id is not None and path.parent.name != run_id:
+            continue
         source = path.read_text(encoding="utf-8", errors="replace")
         pattern = rf"materials-{source_name} (\w+) monotonic_ns=(\d+)(?: pid=(\d+))?"
         for kind, stamp, pid in re.findall(pattern, source):
             result.append((int(stamp), kind, int(pid or 0)))
     return sorted(result)
+
+
+def supervisor_peak(runtime: dict) -> int:
+    """Linux VmHWM covers this supervisor's lifetime, excluding model and MCP children."""
+    supervisor = runtime["supervisor"]
+    assert processes.is_alive(supervisor), "管理进程已更换"
+    path = Path("/proc") / str(supervisor["pid"]) / "status"
+    for line in path.read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            _, value, unit = line.split()
+            assert unit == "kB"
+            return int(value) * 1024
+    raise RuntimeError("无法读取管理进程 RSS 峰值")
+
+
+def _crawl_point(current: dict, task: str | None, *, warmup: bool = False) -> dict:
+    if task is None:
+        if current["running"]:
+            raise ValueError("空闲基线期间有资料任务")
+    elif (not task or not current["running"] or current["taskId"] != task or current["action"] != "update"
+          or current["progress"].get("phase") not in ("pages", "assets", "external")):
+        raise ValueError("需要同一更新任务持续处于 pages、assets 或 external 采集阶段")
+    index = current["hybridStatus"]
+    if index not in ("disabled", "ready") and not (task and index == "paused"):
+        raise ValueError("索引尚未就绪，请先执行 index")
+    # The unscored request can preempt an existing visual stream.
+    if (not warmup and current.get("visionStatus") == "processing"
+            or current.get("visionProgress", {}).get("unreleased")):
+        raise ValueError("视觉推理尚未释放")
+    return {k: current["progress"][k] for k in ("phase", "done", "bytes")} if task else {}
+
+
+def _check_quiet(logs: Path, run_id: str, started: int, finished: int) -> None:
+    # Status samples can miss a whole dispatch or an in-flight cancellation.
+    for worker in ("index", "vision"):
+        events = _events(logs, worker, run_id=run_id)
+        previous = next((kind for stamp, kind, _ in reversed(events) if stamp < started), None)
+        if (previous in ("loading", "dispatch", "cancel", "unreleased")
+                or any(started <= stamp <= finished and kind != "suspended" for stamp, kind, _ in events)):
+            raise ValueError(f"采样期间存在 {worker} 后台推理，请重新测量")
+
+
+def crawl_latency(client: httpx.Client, gateway: str, key: str, runtime: dict, logs: Path,
+                  task: str | None) -> dict:
+    """None selects idle. An empty task ID pins the current update before warmup."""
+    current = status(client)
+    if task == "":
+        task = current.get("taskId") or ""
+    _crawl_point(current, task, warmup=True)
+    supervisor = runtime["supervisor"]
+    model = runtime["processes"]["llama"]
+    assert processes.is_alive(supervisor) and processes.is_alive(model), "请检查管理进程和模型进程"
+    process = psutil.Process(supervisor["pid"])
+    with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"}, trust_env=False,
+                      timeout=60, limits=httpx.Limits(keepalive_expiry=30)) as chat:
+        _request(chat)
+        points = [_crawl_point(status(client), task)]
+        peak = process.memory_info().rss
+        samples = []
+        started = time.monotonic_ns()
+        for _ in range(TRIALS):
+            samples.append(_request(chat)[1])
+            points.append(_crawl_point(status(client), task))
+            peak = max(peak, process.memory_info().rss)
+        finished = time.monotonic_ns()
+    assert processes.is_alive(supervisor) and processes.is_alive(model), "采样期间管理进程或模型进程已更换"
+    _check_quiet(logs, runtime["runId"], started, finished)
+    if task and not any(b["bytes"] > a["bytes"] or (b["phase"] == a["phase"] and b["done"] > a["done"])
+                        for a, b in pairwise(points)):
+        raise ValueError(f"任务 {task} 在采样期间没有采集进展，无法验证重叠")
+    return {"runId": runtime["runId"], "model": "SmartXH", "modelPid": model["pid"], "prompt": SHORT_PROMPT,
+            "taskId": task, "phases": list(dict.fromkeys(p["phase"] for p in points)) if task else [],
+            "start": points[0], "end": points[-1], "supervisorSamplePeakRssBytes": peak,
+            "warmups": 1, "firstTokenMs": samples, "p95Ms": sorted(samples)[18]}
 
 
 def startup_verified(logs: Path, request_id: str | None, expected_pid: int) -> bool:

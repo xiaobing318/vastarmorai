@@ -1,6 +1,7 @@
 """Exercise the manual installation probes without contacting the website or starting servers."""
 from contextlib import asynccontextmanager, contextmanager
 import io
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,27 +20,53 @@ def test_wait_follows_the_requested_id_and_does_not_submit_updates(monkeypatch):
         calls.append(req.url.path)
         if req.url.path.endswith("/history"):
             return httpx.Response(200, json={"items": [{"id": "task3"}, {"id": "task2"}]})
+        if req.url.path.endswith("/settings"):
+            return httpx.Response(200, json={"revision": "r", "settings": {"maxRoundMinutes": 120}})
         assert req.url.params["id"] == "task3"
-        return httpx.Response(200, json={"id": "task3", "progress": {}, "status": "running" if len(calls) == 2
+        return httpx.Response(200, json={"id": "task3", "progress": {}, "status": "running" if len(calls) == 3
                                          else "success", "report": {"complete": True}})
 
-    monkeypatch.setattr(live.time, "sleep", lambda n: None)
+    clock = iter([0, 0, 0, 0, 134 * 60])
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=clock.__next__, sleep=lambda _: None))
     with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(request)) as client:
         assert live.observe(client, "", wait=True)["status"] == "success"
-    assert calls == [live.API + "/history", live.API + "/report", live.API + "/report"]
+    assert calls == [live.API + path for path in ("/history", "/settings", "/report", "/report")]
 
 
-def test_wait_rejects_wrong_task_and_times_out(monkeypatch):
+@pytest.mark.parametrize(("settings", "minutes"), [({}, 60), ({"maxRoundMinutes": 5}, 20)])
+def test_wait_rejects_wrong_task_and_times_out(monkeypatch, settings, minutes):
     def request(req):
+        if req.url.path.endswith("/settings"):
+            return httpx.Response(200, json={"revision": "r", "settings": settings})
         return httpx.Response(200, json={"id": "other", "status": "running", "progress": {}})
 
     with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(request)) as client:
         with pytest.raises(AssertionError):
             live.observe(client, "task", wait=False)
         with monkeypatch.context() as patch:
-            patch.setattr(live, "time", SimpleNamespace(monotonic=iter([0, 3601]).__next__))
-            with pytest.raises(TimeoutError):
+            patch.setattr(live, "time", SimpleNamespace(monotonic=iter([0, minutes * 60]).__next__))
+            with pytest.raises(TimeoutError, match=f"{minutes} 分钟"):
                 live.observe(client, "task", wait=True)
+
+
+@pytest.mark.parametrize("metrics", [None, {"requests": 32, "peakInFlight": 4}])
+def test_stats_keeps_collection_but_omits_content(monkeypatch, tmp_path, capsys, metrics):
+    def request(req):
+        assert req.method == "GET" and req.url.path == live.API + "/report" and req.url.params["id"] == "task"
+        report = {"changes": ["private"], "complete": True}
+        if metrics:
+            report["collection"] = metrics
+        return httpx.Response(200, json={"id": "task", "kind": "update", "status": "success",
+                                         "startedAt": "start", "finishedAt": "end", "progress": {}, "report": report})
+
+    monkeypatch.setattr(live.sys, "stdin", io.StringIO("stats task\nquit\n"))
+    monkeypatch.setattr(live, "_runtime", lambda *_: (tmp_path, {"runId": "run"}))
+    monkeypatch.setattr(latency, "supervisor_peak", lambda _: 1024)
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(request)) as client:
+        live.console(client, "", tmp_path, "secret")
+    row = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert row["taskId"] == "task" and "private" not in str(row)
+    assert row["collection"] == metrics and row["supervisorRunPeakRssBytes"] == 1024
 
 
 @pytest.mark.parametrize("exit_reason", [None, KeyboardInterrupt, SystemExit, TimeoutError])

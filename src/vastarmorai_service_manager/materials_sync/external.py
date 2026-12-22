@@ -1,7 +1,7 @@
 """Officially linked WeChat content, kept separate from first-party absence observations."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from datetime import date
@@ -12,13 +12,16 @@ from time import time
 import tomllib
 from typing import TYPE_CHECKING
 
+import anyio
+
 from vastarmorai_mcp_materials import vector_store
 from vastarmorai_mcp_materials.materials import parse_document
 
 from .. import state
 from . import adapters, assets, external_wechat as wx
 from .adapters.contracts import ORIGIN
-from .fetcher import BudgetExceeded, Fetcher
+from .fetcher import BudgetExceeded, Fetcher, WechatStopped, WechatWait
+from .ordered import _Pending, _tasks
 from .schema import encode, fingerprint
 from .verification import Rendered
 
@@ -50,6 +53,7 @@ class _Collected:
     facts: dict
     digest: str
     gaps: list[dict]
+    interrupted_images: list[str]
 
 
 _FEEDS = (
@@ -64,6 +68,8 @@ _DETACHED = "官网不再关联此微信资料，旧内容暂停引用"
 _HISTORICAL = "本轮未重新核验微信正文，仅可参考标注日期的历史证据。"
 _PARTIAL = "微信专辑目录不完整，已排除有冲突或已撤回的条目，无法确认最新一篇。"
 _LIMIT = "外链采集预算不足，待下次补采"
+_STOPPED = "微信访问受限，本轮后续图片待补采"
+_INCOMPLETE = "前一张微信图片未完成核验，待下次补采"
 
 
 class _Report(dict):
@@ -239,6 +245,7 @@ class Batch:
         self.retry = {}
         self.photos = {}
         self.next_album = None
+        self.exhausted = False
         self.restrictions = defaultdict(dict)
         self.membership_edits = set()
         self.limits = defaultdict(dict)
@@ -338,6 +345,9 @@ class Batch:
     def _paused(self, key):
         return self.retry.get(key, 0) > time()
 
+    def _stopped(self):
+        return self.fetcher.wechat_stopped or self.exhausted
+
     def _resume_photos(self):
         """Keep an unvisited sibling's cursor only while its exact article and image are still eligible."""
         previous = self.cursor.get("photos")
@@ -356,10 +366,14 @@ class Batch:
                     self.photos[key] = marker
                 break
 
-    def _pause(self, key):
-        # Main-site collection can be longer than the entire backoff interval.
-        if not self._paused(key):
+    def _stop_on(self, key, error):
+        if isinstance(error, wx.Blocked):
+            # Start the cooldown when the response arrives, even if the
+            # coordinator is still waiting for an earlier picture.
+            self.fetcher.wechat_stopped = True
             self.retry[key] = int(time()) + 900
+        elif isinstance(error, BudgetExceeded):
+            self.exhausted = True
 
     def _roots(self, menus):
         for name in ("catalog:support", "catalog:media"):
@@ -425,12 +439,22 @@ class Batch:
             split = order.index(first)
             order = order[split:] + order[:split]
         for index, root in enumerate(order):
+            if self.fetcher.cancelled():
+                raise CancelledError
+            if self._stopped():
+                # These albums supplied no membership evidence. In particular,
+                # never mistake a skipped album for a detached one.
+                self.failed.update(order[index:])
+                break
             feed = self.roots[root]
             url = wx.endpoint(root)
+            if self._paused(root):
+                self.failed.add(root)
+                self._issue(url, "微信专辑仍在访问退避期", blocked=True)
+                self.next_album = order[(index + 1) % len(order)]
+                continue
             before = self.fetcher.requests
             try:
-                if self._paused(root):
-                    raise wx.Blocked("微信专辑仍在访问退避期")
                 entries = await wx.album(self.fetcher, root)
             except wx.Withdrawn as exc:
                 self.withdrawn_albums.add(root)
@@ -441,12 +465,11 @@ class Batch:
                 self._warn(feed.path, attempted=self.fetcher.requests > before)
                 self._issue(url, _LIMIT if isinstance(exc, BudgetExceeded) else str(exc),
                             blocked=isinstance(exc, wx.Blocked))
-                if isinstance(exc, (wx.Blocked, BudgetExceeded)) and not self.next_album:
+                self._stop_on(root, exc)
+                if isinstance(exc, (wx.Blocked, BudgetExceeded, WechatWait, WechatStopped)):
                     # A long album can consume the whole remaining budget before its second page.
-                    advance = isinstance(exc, wx.Blocked) or (index == 0 and self.fetcher.requests > before)
+                    advance = isinstance(exc, wx.Blocked) or self.fetcher.requests > before
                     self.next_album = order[(index + int(advance)) % len(order)]
-                if isinstance(exc, wx.Blocked):
-                    self._pause(root)
                 continue
             self.report["albums"] += 1
             self.report["memberships"] += len(entries)
@@ -604,43 +627,122 @@ class Batch:
                 self._restrict(edition, path, _CHANGED)
         self._flush()
 
+    async def _image_window(self, queue, prepare, consume):
+        """Bound both in-flight requests and completed responses waiting for their turn."""
+        slots: deque[_Pending[assets.Original]] = deque()
+        width = min(2, self.fetcher.limits.max_in_flight)
+        barrier = None
+        try:
+            async with _tasks() as group:
+                while queue or slots:
+                    if self.fetcher.cancelled():
+                        raise CancelledError
+                    while queue and len(slots) < width and not barrier and not self._stopped():
+                        # A completed sibling might already contain a gap.
+                        if slots and slots[0].ready.is_set():
+                            break
+                        slot = _Pending[assets.Original](queue.popleft())
+                        group.start_soon(slot.run, prepare)
+                        slots.append(slot)
+                    if not slots:
+                        break
+                    await slots[0].ready.wait()
+                    if self.fetcher.cancelled():
+                        raise CancelledError
+                    barrier = consume(slots.popleft(), barrier)
+        except (CancelledError, anyio.get_cancelled_exc_class()):
+            for slot in slots:
+                if not slot.ready.is_set():
+                    continue
+                if isinstance(slot.value, assets.Original):
+                    self._observe_image(slot.url, slot.value.metadata["sha256"])
+                elif isinstance(slot.value, (wx.Withdrawn, assets.InvalidOriginal)):
+                    self._observe_image(slot.url, None)
+            raise
+        return barrier
+
     async def _images(self, key, article):
-        gaps = []
         client = wx.Images(self.fetcher)
-        images = list(article.images)
-        ids = [_fingerprint(url) for url in images]
+        ids = {url: _fingerprint(url) for url in article.images}
         first = self.photos.pop(key, None)
-        start = ids.index(first) if first in ids else 0
-        order = images[start:] + images[:start]
+        images = list(ids)
+        start = next((i for i, url in enumerate(images) if ids[url] == first), None)
+        order = images[start:] + images[:start] if start is not None else images
+        gaps = {}
+        eligible = []
+        resume = None
         for offset, url in enumerate(order):
-            if self.fetcher.cancelled():
-                raise CancelledError()
+            if self._paused(ids[url]):
+                gaps[url] = "微信图片仍在访问退避期"
+                resume = resume or order[(offset + 1) % len(order)]
+            elif url in self.unavailable_images:
+                gaps[url] = "微信原件已失效"
+            else:
+                eligible.append(url)
+        queue = deque(url for url in eligible if url not in self.assets)
+
+        async def prepare(url):
+            if self.exhausted:
+                raise BudgetExceeded(_LIMIT)
+            # The anonymous image client never sends validators. Avoid a
+            # redundant disk check which could reorder the request starts.
             try:
-                identifier = ids[(start + offset) % len(ids)]
-                if self._paused(identifier):
-                    raise wx.Blocked("微信图片仍在访问退避期")
-                if url in self.unavailable_images:
-                    raise ValueError("微信原件已失效")
-                if url not in self.assets:
-                    self.assets[url] = await assets.acquire(self.crawl.repository, client, url,
-                                                            self.crawl.originals.get(url, {}),
-                                                            self.crawl.now, check=self.crawl.check)
-                    self._observe_image(url, self.assets[url]["sha256"])
+                return await assets.prepare(self.crawl.repository, client, url, {}, self.crawl.now,
+                                            check=self.crawl.check, limiter=self.crawl.parsers)
+            except (BudgetExceeded, wx.Blocked) as exc:
+                self._stop_on(ids[url], exc)
+                raise
+
+        interrupted = []
+
+        def consume(slot, barrier):
+            nonlocal resume
+            url = slot.url
+            try:
+                original = slot.result()
             except ValueError as exc:
-                gaps.append({"url": url, "reason": str(exc)})
+                gaps[url] = _LIMIT if isinstance(exc, BudgetExceeded) else str(exc)
                 if isinstance(exc, (wx.Withdrawn, assets.InvalidOriginal)):
+                    # A confirmed withdrawal is a completed observation.
                     self.unavailable_images.add(url)
                     self._observe_image(url, None)
-                if isinstance(exc, wx.Blocked):
-                    self._pause(identifier)
-                    self.photos.setdefault(key, ids[(start + offset + 1) % len(ids)])
-                if isinstance(exc, BudgetExceeded):
-                    self.photos[key] = identifier
-                    gaps.extend({"url": other, "reason": _LIMIT} for other in order[offset + 1:])
-                    break
-        return gaps
+                    return barrier
+                if not barrier:
+                    # Rotate past only the first gap, in the article's order.
+                    # A shared picture need not have a network slot of its own.
+                    position = eligible.index(url)
+                    interrupted.extend(eligible[position:])
+                    resume = eligible[(position + 1) % len(eligible)]
+                    first_wait = start is None and isinstance(exc, WechatWait)
+                    if (isinstance(exc, BudgetExceeded) or first_wait) and url not in self.fetcher.attempted:
+                        resume = url
+                if isinstance(exc, (wx.Blocked, WechatStopped)):
+                    return barrier or _STOPPED
+                return barrier or (_LIMIT if isinstance(exc, BudgetExceeded) else _INCOMPLETE)
+            # A later response may disprove a shared old image even when the
+            # replacement cannot be published beyond the first interrupted URL.
+            if barrier:
+                gaps[url] = barrier
+            else:
+                self.assets[url] = original.save(self.crawl.repository)
+            self._observe_image(url, original.metadata["sha256"])
+            return barrier
 
-    async def _article(self, entry):
+        if queue:
+            barrier = await self._image_window(queue, prepare, consume)
+            for url in interrupted:
+                gaps.setdefault(url, barrier)
+        # Give unsent requests the first turn after a stop. On later passes
+        # skipping a buffered success again could starve it indefinitely.
+        if start is None and self._stopped():
+            resume = next((url for url in interrupted
+                           if url not in self.fetcher.attempted and url not in self.assets), resume)
+        if resume:
+            self.photos[key] = ids[resume]
+        return [{"url": url, "reason": gaps[url]} for url in order if url in gaps], interrupted
+
+    async def _article(self, entry) -> bool:
+        """Return whether any picture request was sent after checking the body."""
         key = entry.key
         path, url = self._target(entry)
         before = self.fetcher.requests
@@ -659,9 +761,11 @@ class Batch:
             if edition.sources[old.relative_path].get("fingerprint") != digest:
                 self._restrict(edition, old.relative_path, _CHANGED)
         self._flush()
-        gaps = await self._images(key, article)
+        before_images = self.fetcher.requests
+        gaps, interrupted = await self._images(key, article)
         self.collected.append(_Collected(key, path, url, article, response.url, fingerprint(response.body),
-                                         facts, digest, gaps))
+                                         facts, digest, gaps, interrupted))
+        return self.fetcher.requests > before_images
 
     def _render_article(self, item: _Collected):
         """Merge reviews only after all owners have had a chance to recheck shared bytes."""
@@ -673,15 +777,23 @@ class Batch:
         links = [wx.endpoint(k) for k, feed in groups.items() if feed.catalog]
         scope = sorted({f.folder.split("/")[0] for f in groups.values()})
         feed = next(iter(groups.values()))
-        withdrawn = self.unavailable_images | (set(prior.get("withdrawn", ())) - self.assets.keys())
-        available = {u: self.assets[u] for u in article.images if u in self.assets and u not in withdrawn}
+        available = {u: self.assets[u] for u in article.images if u in self.assets and u not in self.unavailable_images}
+        # A different article may resolve this one's gap, but its independent
+        # downloads cannot add links beyond the first unresolved picture.
+        for index, picture in enumerate(item.interrupted_images):
+            if picture not in available and picture not in self.unavailable_images:
+                for later in item.interrupted_images[index + 1:]:
+                    available.pop(later, None)
+                break
+        withdrawn = self.unavailable_images | (set(prior.get("withdrawn", ())) - available.keys())
         gaps = [gap for gap in item.gaps if gap["url"] not in available]
         if not gaps:
             self.photos.pop(key, None)
         if gaps or article.unsupported:
             self.held.add(key)
-            self._issue(wx.endpoint(key), gaps[0]["reason"] if gaps else "微信正文含未适配图片",
-                        blocked=any(self._paused(_fingerprint(gap["url"])) for gap in gaps))
+            blocked = next((gap for gap in gaps if self._paused(_fingerprint(gap["url"]))), None)
+            self._issue(wx.endpoint(key), (blocked or gaps[0])["reason"] if gaps else "微信正文含未适配图片",
+                        blocked=bool(blocked))
         if (prior.get("fingerprint") == digest and path not in self.crawl.snapshot.restrictions
                 and path not in self.crawl.active.blocked):
             for picture in article.images:
@@ -756,7 +868,12 @@ class Batch:
         self.report["articles"] = len(self.entries)
         queue = [key for key in self.entries if key not in self.ambiguous]
         stamp = _fingerprint({key: sorted(groups) for key, groups in self.groups.items()})
-        if self.cursor.get("stamp") != stamp:
+        if self._stopped():
+            # A partial roster cannot invalidate a prior article rotation.
+            self.held.update(queue)
+            queue = []
+            stamp = self.cursor.get("stamp", stamp)
+        elif self.cursor.get("stamp") != stamp:
             self.cursor = {}
         first = self.cursor.get("next")
         if first in queue:
@@ -764,23 +881,30 @@ class Batch:
             queue = queue[split:] + queue[:split]
         # Give one changed article a head start, then reserve the next turn
         # for the ordinary cursor even if only one request fits in each run.
-        promoted = None
+        promoted = self.cursor.get("promoted") if self._stopped() else None
         if queue and queue[0] not in self.priority and not self.cursor.get("promoted"):
             promoted = next((key for key in queue if key in self.priority and not self._paused(key)), None)
             if promoted:
                 queue.remove(promoted)
                 queue.insert(0, promoted)
-        next_key = None
+        next_key = first if self._stopped() else None
+        before_articles = self.fetcher.requests
         for index, key in enumerate(queue):
             if self.fetcher.cancelled():
                 raise CancelledError()
             self.crawl.progress({"phase": "external", "done": index, "total": len(queue), "bytes": self.fetcher.bytes})
+            before = self.fetcher.requests
             try:
                 if self._paused(key):
                     self._issue(wx.endpoint(key), "微信文章仍在访问退避期", blocked=True)
                     self.held.add(key)
                     continue
-                await self._article(self.entries[key])
+                sent_picture = await self._article(self.entries[key])
+                # If earlier articles used some of the budget, starting here
+                # next time may leave room for this article's first picture.
+                # A lone body taking the entire budget must still yield.
+                if self.exhausted and not sent_picture and before > before_articles:
+                    next_key = next_key or key
             except wx.Shared as exc:
                 self.photos.pop(key, None)
                 self._issue(wx.endpoint(key), str(exc))
@@ -803,13 +927,16 @@ class Batch:
                 self._issue(wx.endpoint(key), _LIMIT if isinstance(exc, BudgetExceeded) else str(exc),
                             blocked=isinstance(exc, wx.Blocked))
                 self.held.add(key)
-                if isinstance(exc, (BudgetExceeded, wx.Blocked)):
-                    advance = isinstance(exc, wx.Blocked)
-                    if isinstance(exc, wx.Blocked):
-                        self._pause(key)
-                    next_key = queue[(index + int(advance or key == promoted)) % len(queue)]
-                    self.held.update(queue[index + 1:])
-                    break
+                self._stop_on(key, exc)
+                if isinstance(exc, WechatWait):
+                    next_key = next_key or key
+            if self._stopped():
+                # A challenge in a picture pauses that picture alone. The
+                # article was attempted, so hand the next turn to its sibling.
+                advance = self.fetcher.wechat_stopped or self.fetcher.requests > before or key == promoted
+                next_key = next_key or queue[(index + int(advance)) % len(queue)]
+                self.held.update(queue[index + 1:])
+                break
         for item in self.collected:
             if self.fetcher.cancelled():
                 raise CancelledError()

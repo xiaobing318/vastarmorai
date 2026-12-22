@@ -14,6 +14,7 @@ import pytest
 from vastarmorai_service_manager import admin_settings, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_settings import AdminSettings, RevisionConflict
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,23 +95,30 @@ def test_model_settings_reject_old_profiles_without_rewriting_them(deployment):
 
 def test_materials_schedule_uses_shared_revision_and_preserves_unrelated_fields(deployment):
     document = state.read_json(deployment.path)
-    defaults = document.pop("materialsSync")
-    assert defaults["hybrid"] is True and defaults["requestsPerSecond"] == 2
+    document.pop("materialsSync")
+    defaults = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+                **CrawlLimits().as_dict()}
     document.pop("admin")
     state.write_json(deployment.path, document)
     snapshot = deployment.materials_snapshot()
     assert snapshot == {"revision": deployment.snapshot()["revision"], "settings": defaults}
+    assert state.read_json(deployment.path) == document
     settings = {"enabled": True, "dailyAt": "23:59", "hybrid": False, "maxVersions": 7,
                 "idleSeconds": 120, "requestsPerSecond": 1}
     result = deployment.save_materials(snapshot["revision"], settings)
     assert result == deployment.materials_snapshot()
-    assert result["settings"] == settings
+    assert result["settings"] == defaults | settings
     assert state.read_json(deployment.path) == {**document, "materialsSync": settings}
     with pytest.raises(RevisionConflict):
         deployment.save_materials(snapshot["revision"], defaults)
-    # Older editors must not reset retention or indexing preferences.
+    # Older editors must not reset crawl, retention or indexing preferences.
+    changes = {"enabled": True, "dailyAt": "23:59", "maxInFlight": 7, "networkRetries": 0}
+    result = deployment.save_materials(result["revision"], changes)
+    assert result["settings"] == defaults | settings | changes
     result = deployment.save_materials(result["revision"], {"enabled": False, "dailyAt": "03:00"})
-    assert result["settings"] == {**settings, "enabled": False, "dailyAt": "03:00"}
+    updated = {**settings, **changes, "enabled": False, "dailyAt": "03:00"}
+    assert result["settings"] == defaults | updated
+    assert state.read_json(deployment.path) == {**document, "materialsSync": updated}
     deployment.set_enabled(document["mcpServers"][0]["id"], False)
     with pytest.raises(RevisionConflict):
         deployment.save_materials(result["revision"], defaults)
@@ -137,18 +145,48 @@ def test_new_schedule_is_registered_before_restarting_can_observe_it(deployment,
     assert observed[-1] == ("19:30", True)
 
 
+@pytest.mark.parametrize("section", [None, {"requestsPerSecond": 1, "hybrid": False}])
+def test_mcp_edits_preserve_missing_materials_settings(deployment, section):
+    document = state.read_json(deployment.path)
+    if section is None:
+        del document["materialsSync"]
+    else:
+        document["materialsSync"] = section
+    state.write_json(deployment.path, document)
+    web = document["mcpServers"][1]["id"]
+    deployment.set_enabled(web, False)
+    assert state.read_json(deployment.path).get("materialsSync") == section
+    deployment.apply(web, deployment.snapshot()["revision"], {"provider": "brave"}, "installed-provider-key")
+    assert state.read_json(deployment.path).get("materialsSync") == section
+
+
 def test_bad_materials_schedule_never_modifies_the_configuration(deployment):
     original = deployment.path.read_bytes()
     revision = deployment.materials_snapshot()["revision"]
     for invalid in (None, {"enabled": True}, {"dailyAt": "08:00"}, {"enabled": False, "dailyAt": "24:00"},
                     {"enabled": 1, "dailyAt": "03:00"}, {"enabled": True, "dailyAt": "01:00", "extra": 0},
                     {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": True},
-                    {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": 3},
+                    {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": 9},
                     {"enabled": False, "dailyAt": "03:00", "maxVersions": 0},
                     {"enabled": False, "dailyAt": "03:00", "idleSeconds": 3601}):
         with pytest.raises(ValueError, match="materialsSync"):
             deployment.save_materials(revision, invalid)
         assert deployment.path.read_bytes() == original
+
+
+def test_concurrent_materials_edits_commit_only_one_revision(deployment):
+    other = AdminSettings(deployment.path)
+    current = deployment.materials_snapshot()
+    schedule = {"enabled": False, "dailyAt": "03:00"}
+    changes = [{"maxInFlight": 7}, {"parserThreads": 13}]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        edits = [pool.submit(store.save_materials, current["revision"], schedule | change)
+                 for store, change in zip((deployment, other), changes)]
+    failures = [edit.exception() for edit in edits if edit.exception()]
+    assert len(failures) == 1 and isinstance(failures[0], RevisionConflict)
+    saved = deployment.materials_snapshot()
+    assert saved == next(edit.result() for edit in edits if not edit.exception())
+    assert saved["settings"] in [current["settings"] | change for change in changes]
 
 
 def test_pending_edit_cannot_overwrite_external_configuration(deployment, tmp_path):

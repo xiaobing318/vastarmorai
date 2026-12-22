@@ -19,6 +19,7 @@ from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import adapters, assets, backup, engine, fetcher, originals
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.fetcher import BudgetExceeded, Fetcher, Response, target
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
@@ -56,6 +57,7 @@ def site(monkeypatch):
     async def get(self, url, *, asset=False, conditional=None):
         data = pages[url]
         self.requests += 1
+        self.attempted.add(url)
         if isinstance(data, Exception):
             raise data
         if isinstance(data, int):
@@ -90,6 +92,9 @@ def test_preview_is_report_only_and_unchanged_run_preserves_version(site):
     before = repo.snapshot()
     report = update(repo, check=True)
     assert report["complete"] and report["candidate"] is None
+    assert report["collection"]["mainAssets"]["successfulAt45Minutes"] == 1
+    assert report["collection"]["peakRssBytes"] > 0
+    assert set(report["collection"]["durationMs"]) == {"pages", "assets", "external", "compare"}
     assert "-旧资料" in report["changes"][0]["detail"]
     assert repo.snapshot() == before and not repo.assets()
     assert not repo.has_blob(sha256(BODY).hexdigest())
@@ -100,8 +105,33 @@ def test_preview_is_report_only_and_unchanged_run_preserves_version(site):
     assert repo.assets()[PICTURE]["sha256"] == sha256(BODY).hexdigest()
     pages[PICTURE] = 304
     pages[BRAND] = brand("  新愿景   ")
-    assert update(repo)["candidate"] is None
+    hot = update(repo)
+    assert hot["candidate"] is None
+    assert hot["collection"]["mainAssets"]["successful"] == 1
+    assert hot["collection"]["mainAssets"]["peakBufferedBytes"] == 0
     assert repo.head().active == 2
+
+
+def test_45_minute_successes_exclude_invalid_late_and_unattempted_originals(site, monkeypatch):
+    repo, pages = site
+    other = [ORIGIN + f"/static/{i}.png" for i in range(4)]
+    tags = "".join(f'<img src="{url}">' for url in other)
+    pages[BRAND] = brand().replace(b"</div></html>", (tags + "</div></html>").encode())
+    pages.update(zip(other, [b"wrong signature", BODY, BudgetExceeded("测试预算不足"), BODY]))
+    get = Fetcher.get
+
+    async def delayed(self, url, **kwargs):
+        if url == other[1]:
+            self.started_at -= 2701
+        return await get(self, url, **kwargs)
+
+    monkeypatch.setattr(Fetcher, "get", delayed)
+    report = engine.run(repo, check=True, cancelled=lambda: False, progress=lambda _: None,
+                        limits=CrawlLimits(max_in_flight=1, max_round_minutes=120))
+    stats = report["collection"]["mainAssets"]
+    assert stats["successful"] == 2 and stats["successfulAt45Minutes"] == 1
+    assert stats["total"] == 5 and stats["failed"] == 2 and stats["unattempted"] == 1
+    assert not report["complete"] and not repo.assets() and repo.head().pending is None
 
 
 def test_template_change_preserves_original_bytes_and_cleans_up_unused_html(site):
@@ -266,7 +296,7 @@ def test_urls_outside_public_materials_are_never_requested(url, asset):
 async def test_redirects_rechecked_and_headers_limited(monkeypatch):
     calls = []
 
-    async def request(self, url, headers, limit):
+    async def request(self, url, headers, limit, **kwargs):
         calls.append((url, headers.copy()))
         if url == PICTURE:
             return Response(url, 302, {"location": "/static/upload/new.png"}, b"")
@@ -320,7 +350,7 @@ async def test_retry_after_and_budget_limits(monkeypatch):
     statuses = iter([429, 503, 200])
     pauses = []
 
-    async def request(self, url, headers, limit):
+    async def request(self, url, headers, limit, **kwargs):
         pauses.append(self.next_start)
         return Response(url, next(statuses), {"retry-after": "15"}, b"content")
 
@@ -853,6 +883,9 @@ def test_history_only_attachment_cannot_reappear_after_a_rollback(site, monkeypa
     pages[original] = 404
     report = update(repo)
     assert not report["complete"] and report["candidate"] is None
+    stats = report["collection"]["mainAssets"]
+    assert stats["historicalProbes"] == 1
+    assert stats["total"] == stats["successfulAt45Minutes"] == 1 and stats["failed"] == 0
     assert original in repo.withdrawn() and original not in repo.assets()
     assert repo.rollback(2) == 2 and LEAF in repo.snapshot().restrictions
     assert repo.assets(2)[original]["sha256"] == sha256(BODY).hexdigest()
@@ -1836,10 +1869,11 @@ def test_structured_banner_only_tracks_its_target_and_originals(site, monkeypatc
         assert (path in build_snapshot(view).restricted_paths) == restricted
 
 
-def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_order(site, monkeypatch):
+@pytest.mark.parametrize("cap,window", [(4, 4), (5, 10), (12, 24), (16, 24), (24, 24)])
+def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_order(site, monkeypatch, cap, window):
     repo, pages = site
-    articles = [ORIGIN + f"/news/News{i}.html" for i in range(7)]
-    pictures = [ORIGIN + f"/static/{i}.png" for i in range(7)]
+    articles = [ORIGIN + f"/news/News{i}.html" for i in range(window + 1)]
+    pictures = [ORIGIN + f"/static/{i}.png" for i in range(window + 1)]
     for i, (url, image) in enumerate(zip(articles, pictures, strict=True)):
         pages[url] = _news(f'新闻 {i}<img src="{image}">')
         pages[image] = BODY + bytes([i])
@@ -1850,8 +1884,8 @@ def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_o
     writes = []
     lock = Lock()
 
-    def monitor(module, name):
-        # 后三项先通过校验。第一项返回前，第五项不能进入窗口。
+    def monitor(module, name, size):
+        # 等其余位置完成核验。队首返回前，下一项不能进入窗口。
         verify = getattr(module, name)
         pair = Barrier(2, timeout=3)
         ready = Event()
@@ -1871,15 +1905,15 @@ def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_o
             with lock:
                 active -= 1
                 completed += 1
-                if completed == 3:
+                if completed == size - 1:
                     ready.set()
             return result
 
         monkeypatch.setattr(module, name, checked)
         return ready
 
-    pages_ready = monitor(adapters, "parse_page")
-    images_ready = monitor(assets, "_mime")
+    pages_ready = monitor(adapters, "parse_page", cap)
+    images_ready = monitor(assets, "_mime", window)
     get = Fetcher.get
     save = repo.put_blob
     requested = []
@@ -1891,7 +1925,7 @@ def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_o
             with anyio.fail_after(5):
                 while not ready.is_set():
                     await anyio.sleep(.005)
-            assert requested == (articles + pictures[:4] if asset else articles[:4])
+            assert requested == (articles + pictures[:window] if asset else articles[:cap])
             assert len(writes) == (len(articles) if asset else 0)
         return await get(self, url, asset=asset, conditional=conditional)
 
@@ -1904,7 +1938,14 @@ def test_window_includes_buffered_pages_and_originals_and_commits_in_discovery_o
 
     monkeypatch.setattr(Fetcher, "get", delayed)
     monkeypatch.setattr(repo, "put_blob", record)
-    assert update(repo)["complete"]
+    limits = CrawlLimits(max_in_flight=cap)
+    report = engine.run(repo, check=False, cancelled=lambda: False, progress=lambda _: None, limits=limits)
+    assert report["complete"]
+    stats = report["collection"]
+    assert stats["settings"] == limits.as_dict()
+    assert stats["peakParsers"] == stats["effectiveThreads"] == 2
+    assert 1 <= stats["mainAssets"]["peakBuffered"] <= window
+    assert stats["mainAssets"]["peakBufferedBytes"] <= window * (len(BODY) + 1)
     assert writes == [pages[url] for url in articles + pictures]
 
 
@@ -1941,7 +1982,7 @@ async def test_oversized_headers_still_trigger_shared_backoff(monkeypatch, statu
 
 
 @pytest.mark.parametrize("status", [429, 503])
-@pytest.mark.parametrize("rate", [1, 2])
+@pytest.mark.parametrize("rate", [1, 2, 4, 8])
 async def test_redirects_retries_and_other_requests_share_round_rate(monkeypatch, status, rate):
     now = 100.
     starts = []
@@ -1966,7 +2007,7 @@ async def test_redirects_retries_and_other_requests_share_round_rate(monkeypatch
 
     monkeypatch.setattr(fetcher, "monotonic", lambda: now)
     monkeypatch.setattr(anyio, "sleep", advance)
-    async with Fetcher(lambda: False, requests_per_second=rate) as transport:
+    async with Fetcher(lambda: False, limits=CrawlLimits(requests_per_second=rate)) as transport:
         monkeypatch.setattr(transport.pool, "stream", stream)
         async with anyio.create_task_group() as group:
             group.start_soon(transport.get, BRAND)
@@ -1979,11 +2020,11 @@ async def test_redirects_retries_and_other_requests_share_round_rate(monkeypatch
         assert fresh.requests_per_second == 2
 
 
-@pytest.mark.parametrize("rate", [True, 0, 3, 1.0, "2"])
+@pytest.mark.parametrize("rate", [True, 0, 9, 1.0, "2"])
 def test_invalid_request_rate_is_rejected_before_network(site, rate):
     repo, _ = site
-    with pytest.raises(ValueError, match="每秒请求"):
-        engine.run(repo, check=False, cancelled=lambda: False, progress=lambda _: None, requests_per_second=rate)
+    with pytest.raises(ValueError, match="requestsPerSecond"):
+        engine.run(repo, check=False, cancelled=lambda: False, progress=lambda _: None, limits=CrawlLimits(requests_per_second=rate))
     assert repo.head().pending is None
 
 
@@ -2241,3 +2282,32 @@ def test_asset_budget_publishes_independent_change_with_buffered_restrictions(si
         assert repo.links(version)[LEAF] == [picture]
         assert repo.assets(version)[picture]["sha256"] == sha256(BODY + b"article").hexdigest()
     assert not repo.has_blob(sha256(pages[picture]).hexdigest())
+
+
+def test_asset_transport_aliases_count_once_and_retain_each_binding(site, monkeypatch):
+    repo, pages = site
+    first = PICTURE.replace("poster", "测试图片")
+    encoded = target(first, asset=True)
+    assert encoded != first and target(encoded.lower(), asset=True) == encoded
+    pages[BRAND] = brand().replace(PICTURE.encode(), first.encode())
+    pages[ARTICLE] = _news(f'说明<img src="{encoded.lower()}">')
+    pages[encoded] = BODY
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
+    get = Fetcher.get
+    visited = []
+
+    async def count(self, url, **kwargs):
+        if kwargs.get("asset"):
+            visited.append(url)
+        return await get(self, url, **kwargs)
+
+    monkeypatch.setattr(Fetcher, "get", count)
+    stats = update(repo)["collection"]["mainAssets"]
+    assert stats["total"] == stats["successfulAt45Minutes"] == 1
+    assert visited == [encoded]
+    assert repo.links()[KEY] == [first] and repo.links()[LEAF] == [encoded.lower()]
+    assert repo.assets()[first]["sha256"] == repo.assets()[encoded.lower()]["sha256"]
+    pages[encoded] = 410
+    stats = update(repo)["collection"]["mainAssets"]
+    assert stats["total"] == stats["failed"] == 1 and not stats["unattempted"]
+    assert visited == [encoded, encoded] and {first, encoded.lower()} <= set(repo.withdrawn())

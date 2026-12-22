@@ -1,6 +1,7 @@
 """Check the DEB acceptance probes offline with no external service or weights."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,9 +11,35 @@ import pytest
 from starlette.testclient import TestClient
 
 from tests import customer_stack, materials_latency as latency, materials_recovery, materials_versions as versions
+from tests import materials_installed as installed
 from tests.materials_exchange import _DOCUMENT, _IMAGE, _KEY
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync.repository import Repository
+
+
+def test_installed_crawl_defaults_distinguish_old_profiles_and_new_packages():
+    template = json.loads((installed.smoke.PROJECT / "vastarmorai.json").read_bytes())["materialsSync"]
+    installed._check_crawl_defaults(template, legacy=False)
+    installed._check_crawl_defaults({**template, "idleSeconds": latency.IDLE_SECONDS}, legacy=False)
+    installed._check_crawl_defaults({"requestsPerSecond": 2}, legacy=True)
+    for key in installed.CrawlLimits().as_dict():
+        with pytest.raises(AssertionError):
+            installed._check_crawl_defaults({k: v for k, v in template.items() if k != key}, legacy=False)
+    with pytest.raises(AssertionError):
+        installed._check_crawl_defaults(template, legacy=True)
+
+
+@pytest.mark.parametrize(("settings", "minutes"), [({}, 60), ({"maxRoundMinutes": 120}, 135)])
+async def test_installed_full_update_uses_the_running_budget(monkeypatch, settings, minutes, tmp_path):
+    def request(req):
+        assert req.method == "GET" and req.url.path == installed.API + "/settings"
+        return httpx.Response(200, json={"revision": "r", "settings": settings})
+
+    clock = iter([0, minutes * 60])
+    monkeypatch.setattr(installed, "time", SimpleNamespace(monotonic=clock.__next__))
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(request)) as client:
+        with pytest.raises(TimeoutError, match=f"{minutes} minute"):
+            await installed.full_update(client, "http://localhost", tmp_path, manual=False)
 
 
 def test_installed_version_probes(monkeypatch):

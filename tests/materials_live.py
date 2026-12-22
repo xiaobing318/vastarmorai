@@ -3,6 +3,7 @@
 .venv/bin/python -B -m tests.materials_live --installed --llama-install DIR --models-root DIR
 验证候选包时将 --installed 换为 --package FILE --sha256 HEX。加 --hybrid 启用混合检索。
 更新和切换版本须在本机管理界面操作。控制台只观察已启动的资料任务，不写入官网。
+索引就绪后执行 latency idle，再从本机后台启动更新，采集期间执行 latency crawl [ID]。
 """
 from __future__ import annotations
 
@@ -31,8 +32,9 @@ from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
 from vastarmorai_service_manager import state
 
 
-HELP = """status | versions | history | report [ID] | wait [ID] | index | sections [栏目] | routing
+HELP = """status | versions | history | report [ID] | stats [ID]（性能简报） | wait [ID] | index | sections [栏目] | routing
 ask 问题（新会话） | follow 问题（追问） | tool 工具名 问题 | find 关键词（本地库）
+latency idle（后台启动更新前） | latency crawl [ID]（更新采集期间）
 latency index（重建本轮私有索引） | latency vision（需有待识别图片）
 benchmark（测量同一资料库的混合与常规检索后退出）
 help | quit（或 EOF，自动停服清理）"""
@@ -66,9 +68,10 @@ def observe(client: httpx.Client, task: str, *, wait: bool) -> dict:
         if not rows:
             raise ValueError("还没有资料任务，请先在后台操作")
         task = rows[0]["id"]
-    deadline = time.monotonic() + 3600
+    minutes = installed.wait_minutes(installed.sync_settings(client)) if wait else 0
+    deadline = time.monotonic() + minutes * 60
     next_notice = 0
-    while time.monotonic() < deadline:
+    while not wait or time.monotonic() < deadline:
         row = client.get(API + "/report", params={"id": task}).raise_for_status().json()
         assert row["id"] == task
         if not wait or row["status"] != "running":
@@ -77,7 +80,7 @@ def observe(client: httpx.Client, task: str, *, wait: bool) -> dict:
             show({"taskId": task, "progress": row["progress"]})
             next_notice = time.monotonic() + 60
         time.sleep(2)
-    raise TimeoutError(f"等待任务 {task} 超过一小时")
+    raise TimeoutError(f"等待任务 {task} 超过 {minutes} 分钟")
 
 
 def check_snapshot(client: httpx.Client, db: Path) -> dict:
@@ -109,13 +112,46 @@ def find(client: httpx.Client, db: Path, keyword: str) -> dict:
     return {**scope, "count": page["total"], "matches": matches}
 
 
-def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str) -> None:
+def _runtime(db: Path, gateway: str) -> tuple[Path, dict]:
     home = db.parents[2]
     directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
     current = state.read_state(directory)
-    assert current["endpoints"]["gateway"] == gateway and not status(client)["running"]
-    logs = home / "state/logs"
-    if mode == "vision":
+    assert current["endpoints"]["gateway"] == gateway
+    return directory, current
+
+
+def stats(task: dict, runtime: dict) -> dict:
+    report = task["report"]
+    return {"taskId": task["id"], "kind": task["kind"], "status": task["status"],
+            "startedAt": task["startedAt"], "finishedAt": task["finishedAt"], "progress": task["progress"],
+            "complete": report.get("complete"), "counts": report.get("counts"), "published": report.get("published"),
+            "collection": report.get("collection"), "runId": runtime["runId"],
+            "supervisorRunPeakRssBytes": materials_latency.supervisor_peak(runtime)}
+
+
+def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
+            baseline: dict | None = None) -> dict | None:
+    directory, current = _runtime(db, gateway)
+    logs = db.parents[2] / "state/logs"
+    name, _, task = mode.partition(" ")
+    if mode == "idle" or name == "crawl":
+        if name == "crawl" and (not baseline or baseline["runId"] != current["runId"]
+                                or baseline["modelPid"] != current["processes"]["llama"]["pid"]):
+            raise ValueError("请在本次服务运行期间、启动更新之前先执行 latency idle")
+        sample = materials_latency.crawl_latency(client, gateway, key, current, logs,
+                                                 task.strip() if name == "crawl" else None)
+        if name == "idle":
+            baseline = sample
+        else:
+            # Retain the nanosecond precision of the original timer at the 300 ms boundary.
+            increment = round(sample["p95Ms"] - baseline["p95Ms"], 6)
+            sample.update(idleP95Ms=baseline["p95Ms"], incrementP95Ms=increment)
+        show(sample)
+        if name == "crawl" and sample["incrementP95Ms"] > 300:
+            raise AssertionError("采集期间首字延迟 P95 增量超过 300 ms")
+    elif mode in ("vision", "index") and status(client)["running"]:
+        raise ValueError("请等待资料任务结束")
+    elif mode == "vision":
         materials_latency.vision_preemption(client, gateway, key, logs)
     elif mode == "index":
         generation, total = installed._index_ready(client, gateway, db)
@@ -127,8 +163,9 @@ def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str) -
         rebuilt, count = installed._index_ready(client, gateway, db)
         assert rebuilt != generation and total == count and overlap and increment <= 300
     else:
-        raise ValueError("请选择 latency index 或 latency vision")
-    show({"passed": mode})
+        raise ValueError("请选择 latency idle、latency crawl [ID]、latency index 或 latency vision")
+    show({"passed": name})
+    return baseline
 
 
 async def query(gateway: str, key: str, command: str, argument: str, messages: list,
@@ -179,6 +216,7 @@ async def sections(gateway: str, key: str, section: str) -> None:
 
 def console(client: httpx.Client, gateway: str, db: Path, key: str) -> bool:
     messages = []
+    baseline = None
     print(HELP, flush=True)
     for line in sys.stdin:
         command, _, args = line.strip().partition(" ")
@@ -197,6 +235,8 @@ def console(client: httpx.Client, gateway: str, db: Path, key: str) -> bool:
                 show(client.get(API + "/history").raise_for_status().json())
             elif command == "versions":
                 show(catalog(client))
+            elif command == "stats":
+                show(stats(observe(client, args, wait=False), _runtime(db, gateway)[1]))
             elif command in ("report", "wait"):
                 task = observe(client, args, wait=command == "wait")
                 if command == "wait":
@@ -211,7 +251,9 @@ def console(client: httpx.Client, gateway: str, db: Path, key: str) -> bool:
             elif command == "find":
                 show(find(client, db, args))
             elif command == "latency":
-                latency(client, gateway, db, key, args)
+                if args == "idle":
+                    baseline = None
+                baseline = latency(client, gateway, db, key, args, baseline)
             elif command == "sections":
                 asyncio.run(sections(gateway, key, args))
             elif command == "routing":

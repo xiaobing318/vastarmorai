@@ -5,14 +5,15 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import anyio
+import psutil
 
 from vastarmorai_mcp_materials.materials import parse_document
 
@@ -20,7 +21,9 @@ from . import adapters, assets, comparison, coverage, discovery, external, revie
 from .adapters.contracts import ORIGIN, wallpaper_filter
 from .adapters.columns import eligible, eligible_single
 from .column_inventory import KINDS as COLUMN_KINDS
-from .fetcher import MAX_IN_FLIGHT, BudgetExceeded, Fetcher
+from .fetcher import BudgetExceeded, Fetcher, target
+from .limits import CrawlLimits
+from .ordered import _Pending, _tasks
 from .history import UNLISTED, Evidence, asset_key, detail, news_disputes, resource_url
 from .originals import Blob
 
@@ -43,40 +46,6 @@ _ANSWER_FIELDS = ("invalidated_fields", "invalidated_sections", "reviewed_fields
                   "asset_urls", "related_urls", "transcription_status", "source_status")
 
 
-@asynccontextmanager
-async def _tasks():
-    """单个任务失败时保留原异常类型，交给上层处理取消、预算和发布错误。"""
-    try:
-        async with anyio.create_task_group() as group:
-            yield group
-    except ExceptionGroup as exc:
-        if len(exc.exceptions) == 1:
-            raise exc.exceptions[0] from None
-        raise
-
-
-class _Pending[T]:
-    def __init__(self, url: str):
-        self.url = url
-        self.ready = anyio.Event()
-
-    async def run(self, prepare: Callable[[str], Awaitable[T]]) -> None:
-        # 失败与成功的响应都按发现顺序处理。
-        try:
-            self.value = await prepare(self.url)
-        except Exception as exc:
-            self.value = exc
-        self.ready.set()
-
-    def result(self) -> T:
-        try:
-            if isinstance(self.value, Exception):
-                raise self.value
-            return self.value
-        finally:
-            del self.value
-
-
 class _InvalidPage(ValueError):
     """官网内容校验失败会使历史证据失效，网络故障单独处理。"""
 
@@ -96,11 +65,29 @@ def _parse(url: str, raw: bytes, column: tuple[str, str] | None = None,
     return page, Blob(raw)
 
 
+class _Parsers:
+    """Track simultaneous permits handed to AnyIO worker threads."""
+
+    def __init__(self, count: int):
+        self.limiter = anyio.CapacityLimiter(count)
+        self.peak = 0
+
+    async def __aenter__(self):
+        await self.limiter.acquire()
+        self.peak = max(self.peak, self.limiter.borrowed_tokens)
+
+    async def __aexit__(self, *exc):
+        self.limiter.release()
+
+
 class _Round:
     def __init__(self, repository: Repository, check: bool, progress: Callable[[dict], None],
-                 refresh: Callable | None = None):
+                 refresh: Callable | None = None, *, limits: CrawlLimits = CrawlLimits()):
         self.repository, self.check, self.progress = repository, check, progress
-        self.parsers = anyio.CapacityLimiter(2)
+        self.limits = limits
+        self.parsers = _Parsers(limits.effective_threads)
+        self.asset_stats = dict(total=0, successful=0, successfulAt45Minutes=0, failed=0, unattempted=0,
+                                historicalProbes=0, peakBuffered=0, peakBufferedBytes=0)
         self.refresh = refresh or repository.refresh
         self.now = datetime.now(ZoneInfo("Asia/Shanghai"))
         self.active = Evidence(repository)
@@ -176,10 +163,16 @@ class _Round:
         self.errors: list[str] = []
         self.pages = 0
 
+    @property
+    def asset_window(self) -> int:
+        n = self.limits.max_in_flight
+        return n if n <= 4 else min(24, 2 * n)
+
     async def _ordered[T](self, fetcher: Fetcher, phase: str, queue: deque[str],
                           prepare: Callable[[str], Awaitable[T]],
                           consume: Callable[[_Pending[T], bool], None], *, done: int = 0) -> None:
         # 队列只存网址。先完成的响应也占用窗口，直到按顺序处理完毕。
+        window = self.asset_window if phase == "assets" else self.limits.max_in_flight
         slots: deque[_Pending[T]] = deque()
         try:
             async with _tasks() as group:
@@ -187,13 +180,19 @@ class _Round:
                     self.progress({"phase": phase, "done": done, "total": done + len(queue), "bytes": fetcher.bytes})
                     if fetcher.cancelled():
                         raise CancelledError
-                    while len(slots) < min(MAX_IN_FLIGHT, len(queue)):
+                    while len(slots) < min(window, len(queue)):
                         slot = _Pending[T](queue[len(slots)])
                         group.start_soon(slot.run, prepare)
                         slots.append(slot)
                     await slots[0].ready.wait()
                     if fetcher.cancelled():
                         raise CancelledError
+                    if phase == "assets":
+                        ready = [slot.value for slot in slots if slot.ready.is_set()]
+                        size = sum(len(v.body.data) for v in ready if isinstance(v, assets.Original) and v.body)
+                        self.asset_stats["peakBuffered"] = max(self.asset_stats["peakBuffered"], len(ready))
+                        self.asset_stats["peakBufferedBytes"] = max(self.asset_stats["peakBufferedBytes"], size)
+                        del ready
                     consume(slots.popleft(), False)
                     queue.popleft()
                     done += 1
@@ -845,43 +844,46 @@ class _Round:
                 if key not in scheduled:
                     probes[url] = previous
                     scheduled.add(key)
-        pending = deque((*owners, *probes))
+        # Share network work across equivalent spellings without rewriting the
+        # source addresses used by links, withdrawal records or reviewed facts.
+        aliases = defaultdict(list)
+        current = set()
+        for url in (*owners, *probes):
+            try:
+                address = target(url, asset=True)
+            except ValueError:
+                address = url  # The fetcher will report the rejected original as before.
+            aliases[address].append(url)
+            if url in owners:
+                current.add(address)
+        pending = deque(aliases)
+        stats = self.asset_stats
+        stats.update(total=len(current), unattempted=len(current), historicalProbes=len(aliases) - len(current))
+
+        def unresolved():
+            return tuple(url for address in pending for url in aliases[address])
+
         if len(owners) > 2000:
-            self._unverified_assets(tuple(pending), "官网原件数量超出限制")
+            self._unverified_assets(unresolved(), "官网原件数量超出限制")
             raise BudgetExceeded("官网原件数量超出限制")
 
-        async def prepare(url: str) -> assets.Original:
-            previous = probes.get(url) or self.originals.get(url, {})
-            affected = self.active.owners.get(asset_key(url), ())
-            restricted = url in self.withdrawn or any(p in self.snapshot.restrictions for p in affected)
-            return await assets.prepare(self.repository, fetcher, url, {} if restricted else previous,
-                                        self.now, check=self.check or url in probes, limiter=self.parsers)
+        async def prepare(address: str) -> assets.Original:
+            urls = aliases[address]
+            first = urls[0]
+            previous = probes.get(first) or self.originals.get(first, {})
+            restricted = any(url in self.withdrawn or any(
+                p in self.snapshot.restrictions for p in self.active.owners.get(asset_key(url), ())
+            ) for url in urls)
+            return await assets.prepare(self.repository, fetcher, address, {} if restricted else previous,
+                                        self.now, check=self.check or address not in current, limiter=self.parsers)
 
-        def consume(slot: _Pending[assets.Original], buffered: bool) -> None:
-            url = slot.url
-            linked = url in probes or url in self.business_assets or any(asset_key(url) in e.owners for e in self.history)
-            try:
-                original = slot.result()
-                item = original.metadata if buffered else original.save(self.repository)
-            except BudgetExceeded:
-                raise
-            except assets.InvalidOriginal as exc:
-                self.missing_assets[url] = str(exc)
-                if url in probes:
-                    self._report("", "restricted", f"历史原件已失效，相关转录暂停引用。{exc}", url)
-                elif url in self.business_assets:
-                    self.errors.append(f"{url} — {exc}")
-                if linked:
-                    self._original_status(url, None, buffered=buffered)
-                return
-            except ValueError as exc:
-                self._unverified_assets((url,), str(exc))
-                if url in probes or url in self.business_assets:
-                    self.errors.append(f"{url} — {exc}")
-                return
+        def linked(url):
+            return url in probes or url in self.business_assets or any(asset_key(url) in e.owners for e in self.history)
+
+        def accept(url, item, buffered):
             if url not in probes and not buffered:
                 self.downloaded[url] = item
-            if not linked:
+            if not linked(url):
                 return
             digest = self._original_status(url, item["sha256"], buffered=buffered)
             if buffered:
@@ -895,11 +897,44 @@ class _Round:
             elif digest:
                 self._report(owners[url][0], "asset", f"- {digest}\n+ {item['sha256']}", url)
 
+        def consume(slot: _Pending[assets.Original], buffered: bool) -> None:
+            urls = aliases[slot.url]
+            try:
+                original = slot.result()
+                item = original.metadata if buffered else original.save(self.repository)
+            except BudgetExceeded:
+                raise
+            except assets.InvalidOriginal as exc:
+                for url in urls:
+                    self.missing_assets[url] = str(exc)
+                    if url in probes:
+                        self._report("", "restricted", f"历史原件已失效，相关转录暂停引用。{exc}", url)
+                    elif url in self.business_assets:
+                        self.errors.append(f"{url} — {exc}")
+                    if linked(url):
+                        self._original_status(url, None, buffered=buffered)
+                return
+            except ValueError as exc:
+                self._unverified_assets(tuple(urls), str(exc))
+                for url in urls:
+                    if url in probes or url in self.business_assets:
+                        self.errors.append(f"{url} — {exc}")
+                return
+            if slot.url in current and not buffered:
+                stats["successful"] += 1
+                if monotonic() - fetcher.started_at <= 45 * 60:
+                    stats["successfulAt45Minutes"] += 1
+            for url in urls:
+                accept(url, item, buffered)
+
         try:
             await self._ordered(fetcher, "assets", pending, prepare, consume)
         except BudgetExceeded as exc:
-            self._unverified_assets(tuple(pending), str(exc))
+            self._unverified_assets(unresolved(), str(exc))
             raise
+        finally:
+            stats["unattempted"] = sum(u not in fetcher.attempted for u in pending if u in current)
+            stats["failed"] = stats["total"] - stats["successful"] - stats["unattempted"]
 
     def _unverified_assets(self, urls: tuple[str, ...], reason: str) -> None:
         for url in urls:
@@ -1181,68 +1216,109 @@ class _Round:
                        "bytes": fetcher.bytes, "requests": fetcher.requests},
         }
 
-    async def execute(self, cancelled: Callable[[], bool], requests_per_second: int, *, supplement: bool = False) -> dict:
-        async with Fetcher(cancelled, requests_per_second=requests_per_second) as fetcher:
+    async def execute(self, cancelled: Callable[[], bool], *, supplement: bool = False) -> dict:
+        async with Fetcher(cancelled, limits=self.limits) as fetcher:
+            durations = {}
+            start = fetcher.started_at
+
+            def phase(name: str) -> None:
+                nonlocal start
+                now = monotonic()
+                durations[name] = round((now - start) * 1000)
+                start = now
+
             if supplement:
-                return await external.supplement(self, fetcher)
-            self._restrict({
-                e: {path: _UNRESOLVED for paths in e.ambiguous.values() for path in paths}
-                for e in self.history if e.ambiguous
-            })
-            try:
-                await self._scan(fetcher)
-            except BudgetExceeded as exc:
-                if not self.probing_history:
-                    self.products_complete = False
-                self.errors.append(str(exc))
-            self._resolve_moves()
-            self._defer_unconfirmed_reappearances()
-            # A failed index can hide entire pagination branches or product
-            # series. Their URLs were never queued, so no fetch failure exists.
-            unresolved = set().union(*(e.page_urls for e in self.history)) - self.resolved
-            if self.errors:
-                self.unavailable.update(unresolved)
-            # A row can move to a different page or subgroup. Reading its old
-            # page does not verify the row when the whole list did not load.
-            incomplete = {"wallpaper", "driver_entry"} - self.directories
-            unseen = {e: {path for key, path in e.paths.items()
-                          if key not in self.observed and e.docs[path].metadata["page_type"] in incomplete}
-                      for e in self.history[1:] if incomplete}
-            self._restrict({e: e.unverified_pages(self.active, unresolved, unseen=unseen.get(e))
-                            for e in self.history[1:]})
-            self._compare_sources()
-            self._conflicting_identities()
-            self._resolve_presence()
-            try:
-                await self._originals(fetcher)
-            except BudgetExceeded as exc:
-                self.errors.append(str(exc))
-            # A later withdrawal can remove the active evidence that allowed a
-            # temporary outage earlier in this round. Recheck before publication.
-            if unresolved or self.missing_assets or any(unseen.values()):
-                missing = {asset_key(url) for url in self.missing_assets} - self.buffered_assets
-                self._restrict({e: {**e.unverified_pages(self.active, unresolved, unseen=unseen.get(e)),
-                                    **e.unverified_assets(self.active, missing)} for e in self.history[1:]})
-            # Only the main site's observations can establish a missing official record.
-            self.external = await external.collect(self, fetcher)
-            return self._finish(fetcher)
+                report = await external.supplement(self, fetcher)
+                phase("external")
+            else:
+                report = await self._main(fetcher, phase)
+            report["collection"] = {
+                "settings": self.limits.as_dict(), "effectiveThreads": self.parsers.limiter.total_tokens,
+                "peakParsers": self.parsers.peak, "durationMs": durations, **fetcher.stats,
+            }
+            if not supplement:
+                report["collection"]["mainAssets"] = self.asset_stats
+            return report
+
+    async def _main(self, fetcher: Fetcher, phase: Callable[[str], None]) -> dict:
+        self._restrict({
+            e: {path: _UNRESOLVED for paths in e.ambiguous.values() for path in paths}
+            for e in self.history if e.ambiguous
+        })
+        try:
+            await self._scan(fetcher)
+        except BudgetExceeded as exc:
+            if not self.probing_history:
+                self.products_complete = False
+            self.errors.append(str(exc))
+        self._resolve_moves()
+        self._defer_unconfirmed_reappearances()
+        # A failed index can hide entire pagination branches or product
+        # series. Their URLs were never queued, so no fetch failure exists.
+        unresolved = set().union(*(e.page_urls for e in self.history)) - self.resolved
+        if self.errors:
+            self.unavailable.update(unresolved)
+        # A row can move to a different page or subgroup. Reading its old
+        # page does not verify the row when the whole list did not load.
+        incomplete = {"wallpaper", "driver_entry"} - self.directories
+        unseen = {e: {path for key, path in e.paths.items()
+                      if key not in self.observed and e.docs[path].metadata["page_type"] in incomplete}
+                  for e in self.history[1:] if incomplete}
+        self._restrict({e: e.unverified_pages(self.active, unresolved, unseen=unseen.get(e))
+                        for e in self.history[1:]})
+        self._compare_sources()
+        self._conflicting_identities()
+        self._resolve_presence()
+        phase("pages")
+        try:
+            await self._originals(fetcher)
+        except BudgetExceeded as exc:
+            self.errors.append(str(exc))
+        # A later withdrawal can remove the active evidence that allowed a
+        # temporary outage earlier in this round. Recheck before publication.
+        if unresolved or self.missing_assets or any(unseen.values()):
+            missing = {asset_key(url) for url in self.missing_assets} - self.buffered_assets
+            self._restrict({e: {**e.unverified_pages(self.active, unresolved, unseen=unseen.get(e)),
+                                **e.unverified_assets(self.active, missing)} for e in self.history[1:]})
+        # Only the main site's observations can establish a missing official record.
+        phase("assets")
+        self.external = await external.collect(self, fetcher)
+        phase("external")
+        report = self._finish(fetcher)
+        phase("compare")
+        return report
 
 
 def run(repository: Repository, *, check: bool, cancelled: Callable[[], bool],
         progress: Callable[[dict], None], refresh: Callable | None = None,
-        requests_per_second: int = 2, supplement: bool = False) -> dict:
+        limits: CrawlLimits = CrawlLimits(), supplement: bool = False) -> dict:
     """Run inside a manager worker thread, interrupting slow network reads on shutdown."""
     async def guarded():
+        process = psutil.Process()
+        peak_rss = 0
+
+        def sample_memory():
+            nonlocal peak_rss
+            try:
+                peak_rss = max(peak_rss, process.memory_info().rss)
+            except (psutil.Error, OSError):
+                pass  # Resource telemetry must not interrupt verification.
+
         async def watch(scope):
             while not cancelled():
+                sample_memory()
                 await anyio.sleep(.2)
             scope.cancel()
 
         async with _tasks() as group:
             group.start_soon(watch, group.cancel_scope)
             try:
-                crawl = _Round(repository, check, progress, refresh)
-                return await crawl.execute(cancelled, requests_per_second, supplement=supplement)
+                crawl = _Round(repository, check, progress, refresh, limits=limits)
+                report = await crawl.execute(cancelled, supplement=supplement)
+                sample_memory()
+                if peak_rss:
+                    report["collection"]["peakRssBytes"] = peak_rss
+                return report
             finally:
                 group.cancel_scope.cancel()
         raise CancelledError

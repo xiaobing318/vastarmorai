@@ -13,11 +13,11 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
 
 from ..admin import AdminAPI, _object
 from ..admin_auth import API_PATH, AdminError, Session
-from ..admin_settings import RevisionConflict
+from ..admin_settings import CrawlLimitsConflict, RevisionConflict
 from ..request_gate import Writes
 from . import catalog
 from .downloads import DOWNLOAD_PATH, Downloads
-from .scheduler import RateConflict
+from .limits import crawl_options
 
 
 _BASE = API_PATH + "/materials-sync"
@@ -125,7 +125,9 @@ class MaterialsAdmin:
                                                      body["revision"], body["settings"])
             else:
                 result = await run_in_threadpool(self.api.settings.materials_snapshot)
-        except RateConflict:
+                if request.query_params.getlist("options") == ["1"]:
+                    result["options"] = crawl_options()
+        except CrawlLimitsConflict:
             raise AdminError(409, "materials_busy") from None
         except RevisionConflict:
             raise AdminError(409, "stale_revision") from None

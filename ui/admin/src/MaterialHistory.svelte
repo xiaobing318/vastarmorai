@@ -4,6 +4,7 @@
   import { bytes, editionHint, label, linkedIncomplete, linkedSummary, root, taskStatus, timestamp,
     type Edition, type Overview, type Task } from './materials';
   import MaterialCoverage from './MaterialCoverage.svelte';
+  import MaterialCollection from './MaterialCollection.svelte';
 
   let { t, request, data, revision, items, initial }: {
     t: Localize; request: typeof api; data: Overview; items: Edition[];
@@ -124,6 +125,9 @@
                   <summary>{t('异常详情', 'Errors')} · {report.errors.length}</summary>
                   <ul>{#each report.errors as message}<li>{message}</li>{/each}</ul>
                 </details>
+              {/if}
+              {#if report.collection}
+                <MaterialCollection {t} stats={report.collection} />
               {/if}
               {#if report.coverage || report.discovery || report.external || report.pendingReviewCount != null}
                 <MaterialCoverage {t} crawl={report.coverage} discovery={report.discovery} pending={report.pendingReviewCount}

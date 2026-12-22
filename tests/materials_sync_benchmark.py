@@ -1,7 +1,8 @@
-"""用相同的离线官网响应、初始库和业务时间对比两版基线和当前资料更新。
+"""用相同的离线响应、初始库和业务时间对比历史版本和当前资料更新。
 
 从仓库根目录运行 .venv/bin/python tests/materials_sync_benchmark.py
-只测旧版可追加 --baseline-only。计时覆盖任务启动到本地发布和收尾。
+默认对照 99a2473 和 87cdd82，--baseline-only 只测 99a2473。
+--matrix 另行对照 ded693e 和候选采集参数。计时覆盖任务启动到本地发布和收尾。
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -30,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "99a2473"
 PRIOR = "87cdd82"
 SOURCES = ("src", "src/vastarmorai-mcp-materials/src", "src/vastarmorai-mcp-websearch/src")
+PACKAGES = ("src/vastarmorai_service_manager", *SOURCES[1:])
 SITE = "https://www.vastarmor.com.cn"
 BRAND = SITE + "/brand/"
 NEWS = SITE + "/news/"
@@ -82,7 +85,8 @@ class Clock(datetime):
 
 
 class Replay:
-    def __init__(self):
+    def __init__(self, pages=PAGES, assets=ASSETS):
+        self.pages, self.assets = pages, assets
         self.starts = []
         self.status = {}
         self.active = self.peak = 0
@@ -93,6 +97,10 @@ class Replay:
     async def __aexit__(self, *exc):
         pass
 
+    def delay(self, url, cached):
+        # 第一篇详情较慢，让并发请求可乱序完成。
+        return 1.6 if url.endswith("News1.html") else .1 if cached else .65
+
     @asynccontextmanager
     async def stream(self, method, url, *, headers, **kwargs):
         assert method == "GET" and url not in self.status, url
@@ -100,18 +108,17 @@ class Replay:
         self.active += 1
         self.peak = max(self.active, self.peak)
         try:
-            data = PAGES[url] if url in PAGES else ASSETS[url]
+            data = self.pages[url] if url in self.pages else self.assets[url]
             tag = f'"{sha256(data).hexdigest()}"'
             cached = headers.get("if-none-match") == tag
             self.status[url] = 304 if cached else 200
-            # 第一篇详情较慢，让并发请求可乱序完成。
-            await anyio.sleep(1.6 if url.endswith("News1.html") else .1 if cached else .65)
+            await anyio.sleep(self.delay(url, cached))
             yield httpcore.Response(self.status[url], headers={"etag": tag}, content=b"" if cached else data)
         finally:
             self.active -= 1
 
 
-def evidence(repo) -> str:
+def evidence(repo, expected_pages=PAGES, expected_assets=ASSETS) -> str:
     from vastarmorai_mcp_materials import database
     from vastarmorai_service_manager.materials_sync import repository
 
@@ -129,24 +136,33 @@ def evidence(repo) -> str:
         ids = {}
         identities = [(v, p, ids.setdefault(uid, len(ids)), alias, review) for v, p, uid, alias, review in db.execute(
             "SELECT version,path,identity,alias,review FROM identities ORDER BY 1,2")]
-    assert {s["url"]: digest for (_, _, digest), (_, _, _, s, *_) in zip(pages, docs[1:], strict=True)} == {
-        url: sha256(data).hexdigest() for url, data in PAGES.items()}
-    assert {u: digest for _, u, digest, _ in assets} == {u: sha256(data).hexdigest() for u, data in ASSETS.items()}
+    sources = {(v, p): s for v, p, _, s, *_ in docs}
+    assert len(pages) == len(expected_pages) and {
+        sources[v, p]["url"]: digest for v, p, digest in pages
+    } == {url: sha256(data).hexdigest() for url, data in expected_pages.items()}
+    assert {u: digest for _, u, digest, _ in assets} == {
+        u: sha256(data).hexdigest() for u, data in expected_assets.items()}
     data = [docs, pages, assets, links, identities]
     return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def seed_database(folder: Path) -> None:
+    from vastarmorai_service_manager.materials_sync import repository
+
+    seed = folder / "seed"
+    doc = seed / "AboutVASTARMOR/BrandVision/index.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text(SEED, encoding="utf-8")
+    repository.Repository(folder / "cold.sqlite3").initialize(seed)
+
+
 def measure(folder: Path, baseline: bool) -> dict:
-    sys.path[:0] = [str(Path.cwd() / path) for path in SOURCES]
     from vastarmorai_service_manager.materials_sync import adapters, engine, fetcher, repository
 
     cold, warm = folder / "cold.sqlite3", folder / "warm.sqlite3"
     seed = folder / "seed"
     if baseline:
-        doc = seed / "AboutVASTARMOR/BrandVision/index.md"
-        doc.parent.mkdir(parents=True)
-        doc.write_text(SEED, encoding="utf-8")
-        repository.Repository(cold).initialize(seed)
+        seed_database(folder)
     result = {}
     for mode, initial in (("cold", cold), ("warm", warm)):
         Clock.day = 18 if mode == "cold" else 19
@@ -183,22 +199,37 @@ def measure(folder: Path, baseline: bool) -> dict:
     return result
 
 
+def archive(folder: Path, revision: str) -> Path:
+    source = folder / revision
+    files = subprocess.check_output(["git", "archive", revision, *PACKAGES], cwd=ROOT)
+    with tarfile.open(fileobj=BytesIO(files)) as tar:
+        tar.extractall(source, filter="data")
+    return source
+
+
+def worker(folder: Path, source: Path, command: str, *args: str) -> dict:
+    env = os.environ.copy()
+    env.pop("_VASTARMORAI_HOME_HANDOFF", None)
+    env["VASTARMORAI_HOME"] = str(folder / "home")
+    raw = subprocess.check_output([sys.executable, "-IB", str(Path(__file__).resolve()), command,
+                                   str(folder), *args], cwd=source, env=env)
+    return json.loads(raw)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline-only", action="store_true", help="只测旧版")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--baseline-only", action="store_true", help="只测 99a2473")
+    options.add_argument("--matrix", action="store_true", help="对照 ded693e，测采集参数、慢图和微信补采")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="materials-sync-") as tmp:
+        folder = Path(tmp)
+        if args.matrix:
+            from tests.materials_sync_matrix import matrix
+            return matrix(folder)
+
         def run(revision: str | None) -> dict:
-            source = ROOT
-            if revision:
-                source = Path(tmp) / revision
-                files = subprocess.check_output(
-                    ["git", "archive", revision, "src/vastarmorai_service_manager", *SOURCES[1:]], cwd=ROOT)
-                with tarfile.open(fileobj=BytesIO(files)) as tar:
-                    tar.extractall(source, filter="data")
-            raw = subprocess.check_output([sys.executable, "-IB", str(Path(__file__).resolve()), "_measure", tmp],
-                                          cwd=source)
-            result = json.loads(raw)
+            result = worker(folder, archive(folder, revision) if revision else ROOT, "_measure")
             print(revision or "工作区", json.dumps(result, ensure_ascii=False), flush=True)
             return result
 
@@ -219,8 +250,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+    if sys.argv[1:2] in (["_measure"], ["_trial"]):
+        sys.path[:0] = [str(Path.cwd() / path) for path in SOURCES]
     if sys.argv[1:2] == ["_measure"]:
         print(json.dumps(measure(Path(sys.argv[2]), Path.cwd().name == BASE)))
+    elif sys.argv[1:2] == ["_trial"]:
+        from tests.materials_sync_matrix import trial
+        print(json.dumps(trial(Path(sys.argv[2]), *sys.argv[3:])))
     else:
         signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
         raise SystemExit(main())

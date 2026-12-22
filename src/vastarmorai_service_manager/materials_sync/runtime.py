@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -93,6 +94,10 @@ def publication_command(manager: Supervisor, payload: dict) -> Targets:
         targets = Targets(manager.run_id, manager.route_generation, hashlib.sha256(raw).digest(), _readers(manager))
         if not payload:
             return targets
+        # Disabling and re-enabling while this command was queued can restore
+        # the exact config bytes. The worker waits for us before releasing its slot.
+        if manager.materials_sync.scheduled_task_cancelled:
+            raise CancelledError
         writes = manager.preparation.writes
         if (targets != payload["targets"] or writes.draining or writes.closed or lifecycle_gate.maintenance_pending()
                 or manager.stop_event.is_set()):

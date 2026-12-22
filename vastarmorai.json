@@ -55,7 +55,12 @@
   "materialsSync": {
     "enabled": false,
     "dailyAt": "03:00",
-    "requestsPerSecond": 2,
+    "requestsPerSecond": 4,
+    "maxInFlight": 8,
+    "parserThreads": "auto",
+    "networkRetries": 3,
+    "maxRoundMinutes": 120,
+    "maxRequests": 6000,
     "maxVersions": 3,
     "hybrid": true,
     "idleSeconds": 30

@@ -1007,12 +1007,15 @@ def test_uninstall_checks_vector_cache_enrollment_and_identity(user, kind):
 
 
 @pytest.mark.parametrize("hybrid", [None, False, True])
-def test_upgrade_keeps_explicit_or_missing_materials_settings(user, monkeypatch, hybrid):
+@pytest.mark.parametrize("rate", [None, 1])
+def test_upgrade_keeps_explicit_or_missing_materials_settings(user, monkeypatch, hybrid, rate):
     config = installation.initialize()
     raw = read_json(config)
     raw["materialsSync"] = {"enabled": True, "dailyAt": "17:15"}
     if hybrid is not None:
         raw["materialsSync"]["hybrid"] = hybrid
+    if rate is not None:
+        raw["materialsSync"]["requestsPerSecond"] = rate
     state.write_json(config, raw)
     original = config.read_bytes()
     template = installation.default_root() / "vastarmorai.json"
@@ -1024,7 +1027,8 @@ def test_upgrade_keeps_explicit_or_missing_materials_settings(user, monkeypatch,
     assert config.read_bytes() == original
     assert load_config(config, validate_files=False).raw["materialsSync"] == {
         "enabled": True, "dailyAt": "17:15", "hybrid": hybrid is not False, "maxVersions": 3,
-        "idleSeconds": 30, "requestsPerSecond": 2,
+        "idleSeconds": 30, "requestsPerSecond": 2 if rate is None else rate,
+        "maxInFlight": 4, "parserThreads": 2, "networkRetries": 2, "maxRoundMinutes": 45, "maxRequests": 2000,
     }
 
 

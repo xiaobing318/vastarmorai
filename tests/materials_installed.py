@@ -53,6 +53,7 @@ from vastarmorai_mcp_materials.embedding_client import request_embeddings
 from vastarmorai_service_manager import processes, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.config import startup_timeout
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits, crawl_options
 from vastarmorai_service_manager.preset import render_preset
 
 
@@ -61,6 +62,27 @@ PROBES = {
     "从哪些网购平台能下单？": "SalesNetwork/PartnerStores/index.md",
     "抖音卖货的那个号是多少？": "SalesNetwork/PartnerStores/index.md",
 }
+
+
+def _check_crawl_defaults(sync: dict, *, legacy: bool) -> None:
+    limits = CrawlLimits.from_settings(sync).as_dict()
+    if legacy:
+        assert limits == CrawlLimits().as_dict()
+        return
+    template = json.loads((smoke.PROJECT / "vastarmorai.json").read_bytes())["materialsSync"]
+    assert limits == crawl_options()["presets"]["balanced"]
+    # Require all six keys in both artifacts, even those with a legacy fallback.
+    assert all(sync[k] == template[k] == value for k, value in limits.items())
+
+
+def sync_settings(client: httpx.Client) -> dict:
+    data = client.get(API + "/settings").raise_for_status().json()
+    return {"revision": data["revision"], "settings": data["settings"]}
+
+
+def wait_minutes(settings: dict) -> int:
+    """Leave time for comparison and publication after the actual crawl budget."""
+    return CrawlLimits.from_settings(settings["settings"]).max_round_minutes + 15
 
 
 @contextmanager
@@ -76,11 +98,13 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     home = root / "home"
     env.update(VASTARMORAI_HOME=str(home), TMPDIR=str(root), TEMP=str(root), TMP=str(root),
                PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
-    legacy = False
+    legacy = legacy_limits = False
     if getattr(args, "live", False):
         version = smoke.command(cli, ["--Version"], root, env).strip()
         print(version, flush=True)
-        legacy = args.installed and tuple(map(int, version.split()[-1].split("."))) < (0, 18, 1)
+        release = tuple(map(int, version.split()[-1].split(".")))
+        legacy = args.installed and release < (0, 18, 1)
+        legacy_limits = args.installed and release < (0, 18, 2)
     smoke.command(cli, ["--Initialize"], root, env)
     config = smoke.profile_config(env)
     raw = json.loads(config.read_bytes())
@@ -93,7 +117,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     sync = raw["materialsSync"]
     assert not sync["enabled"] and sync["dailyAt"] == "03:00"
     assert sync["maxVersions"] == 3 and sync["idleSeconds"] == (materials_latency.IDLE_SECONDS if restart else 30)
-    assert raw["configurationVersion"] == 5 and sync["hybrid"] and sync["requestsPerSecond"] == 2
+    assert raw["configurationVersion"] == 5 and sync["hybrid"]
+    _check_crawl_defaults(sync, legacy=legacy_limits)
     # Keep the control lexical even if the final package defaults to hybrid.
     sync["hybrid"] = missing or bool(key and args.hybrid)
     if sync["hybrid"]:
@@ -450,14 +475,15 @@ async def full_update(client: httpx.Client, gateway: str, db: Path, *, manual: b
 
     started = time.monotonic()
     task_id = begin_update(client, gateway) if manual else None
+    settings = sync_settings(client)
+    budget = wait_minutes(settings)
     if manual:
-        settings = client.get(API + "/settings").raise_for_status().json()
         settings["settings"]["requestsPerSecond"] = 1
         response = client.put(API + "/settings", json=settings)
         assert response.status_code == 409 and response.json()["error"] == "materials_busy"
     next_probe = started
     with httpx.Client(base_url=gateway, trust_env=False, timeout=5) as chat:
-        while time.monotonic() - started < 48 * 60:
+        while time.monotonic() - started < budget * 60:
             current = status(client)
             assert current["hybridStatus"] == "disabled"
             if task_id is None and current["running"]:
@@ -479,7 +505,7 @@ async def full_update(client: httpx.Client, gateway: str, db: Path, *, manual: b
                 next_probe = time.monotonic() + 60
             await asyncio.sleep(2)
         else:
-            raise TimeoutError("Scheduled update exceeded the test budget")
+            raise TimeoutError(f"Update exceeded the {budget} minute test budget")
     task = client.get(API + "/report", params={"id": task_id}).raise_for_status().json()
     report = task["report"]
     print(f"Update result after {time.monotonic() - started:.2f}s", task["status"], report.get("counts"), report.get("errors", [])[:8],
@@ -589,7 +615,7 @@ def main() -> int:
                 if not args.check_routing:
                     return failed
                 settings = API + "/settings"
-                current = client.get(settings).raise_for_status().json()
+                current = sync_settings(client)
                 current["settings"].update(enabled=False, dailyAt="03:00")
                 client.put(settings, json=current).raise_for_status()
             original = verify_admin(client, root, db)

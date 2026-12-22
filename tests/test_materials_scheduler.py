@@ -1,7 +1,7 @@
 """Lifecycle, scheduling and two-phase publication without network access."""
 from __future__ import annotations
 
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
@@ -17,7 +17,9 @@ import pytest
 
 from vastarmorai_mcp_materials.database import Head
 from vastarmorai_service_manager import processes, state
+from vastarmorai_service_manager.admin_settings import AdminSettings, CrawlLimitsConflict
 from vastarmorai_service_manager.materials_sync import publisher, runtime
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits
 from vastarmorai_service_manager.materials_sync.scheduler import Scheduler, daily_slots
 from vastarmorai_service_manager.request_gate import Writes
 
@@ -61,39 +63,87 @@ def scheduler(monkeypatch):
         assert not service._writes.materials_busy
 
 
-@pytest.mark.parametrize("scheduled", [True, False])
-def test_rate_is_reserved_until_the_report_is_persisted(scheduler, scheduled):
-    from vastarmorai_service_manager.materials_sync.scheduler import RateConflict
+def _settings_store(service, **changes):
+    path = state.default_config_path()
+    document = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
+    document["materialsSync"].update(changes)
+    state.write_json(path, document)
+    service.settings = lambda: runtime.read_schedule(path)
+    return AdminSettings(path)
 
-    service, config, engine = scheduler
-    config["requestsPerSecond"] = 1
-    store = Mock()
-    store.materials_snapshot.return_value = {"revision": "current"}
+
+@pytest.mark.parametrize("action", ["scheduled", "update", "check", "supplement"])
+def test_all_crawls_reserve_one_snapshot_through_report_persistence(scheduler, action):
+    service, _, engine = scheduler
+    limits = CrawlLimits(requests_per_second=6, max_in_flight=17, parser_threads=7,
+                         network_retries=0, max_round_minutes=90, max_requests=7500)
+    store = _settings_store(service, enabled=True, **limits.as_dict())
+    snapshot = store.materials_snapshot()
+    changes = {"enabled": True, "dailyAt": "03:00", "parserThreads": "auto"}
     started, release = threading.Event(), threading.Event()
 
-    def run(repo, **kwargs):
+    def persist(*args):
         started.set()
         assert release.wait(5)
-        return {"complete": True}
 
-    engine.run.side_effect = run
+    service.repository.finish.side_effect = persist
     try:
-        if scheduled:
+        if action == "scheduled":
             service.tick(datetime.fromisoformat("2026-12-17T05:01:00+08:00"))
         else:
-            service.submit("update")
+            service.submit(action)
         assert started.wait(5)
-        assert engine.run.call_args.kwargs["requests_per_second"] == 1
-        with pytest.raises(RateConflict):
-            service.save_settings(store, "current", {**config, "requestsPerSecond": 2})
-        store.save_materials.assert_not_called()
+        arguments = engine.run.call_args.kwargs
+        assert arguments["limits"] == limits and "requests_per_second" not in arguments
+        assert arguments["check"] == (action == "check")
+        assert arguments["supplement"] == (action == "supplement")
+        with pytest.raises(CrawlLimitsConflict):
+            service.save_settings(store, snapshot["revision"], changes)
+        assert store.materials_snapshot() == snapshot
         with pytest.raises(RuntimeError, match="忙"):
             service.submit("check")
     finally:
         release.set()
         service._worker.join(5)
-    service.save_settings(store, "current", {**config, "requestsPerSecond": 2})
-    store.save_materials.assert_called_once()
+    service.save_settings(store, snapshot["revision"], changes)
+    service.submit("update")
+    service._worker.join(5)
+    assert engine.run.call_args.kwargs["limits"] == replace(limits, parser_threads="auto")
+    assert arguments["limits"] == limits
+
+
+def test_admission_waits_for_settings_replace_and_sees_every_change(scheduler, monkeypatch):
+    service, _, engine = scheduler
+    store = _settings_store(service)
+    snapshot = store.materials_snapshot()
+    settings = {**snapshot["settings"], **CrawlLimits().as_dict()}
+    saving, submitting, release = threading.Event(), threading.Event(), threading.Event()
+    write = state.write_json
+
+    def pause_replace(path, document):
+        if path == store.path:
+            saving.set()
+            assert release.wait(5)
+        write(path, document)
+
+    def submit():
+        submitting.set()
+        return service.submit("check")
+
+    monkeypatch.setattr(state, "write_json", pause_replace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        save = pool.submit(service.save_settings, store, snapshot["revision"], settings)
+        try:
+            assert saving.wait(5) and service._lock.locked()
+            start = pool.submit(submit)
+            assert submitting.wait(5)
+            service.repository.start.assert_not_called()
+        finally:
+            release.set()
+        assert save.result(timeout=5)["settings"] == settings
+        start.result(timeout=5)
+    service._worker.join(5)
+    assert engine.run.call_args.kwargs["limits"] == CrawlLimits()
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -155,16 +205,10 @@ def test_schedule_preserves_unrelated_files(tmp_path, monkeypatch):
 
 
 def _saved_schedule(service, previous, daily_at, when, monkeypatch):
-    from vastarmorai_service_manager.admin_settings import AdminSettings
     from vastarmorai_service_manager.materials_sync import scheduler as scheduling
 
-    path = state.default_config_path()
-    document = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
-    document["materialsSync"].update(enabled=previous[0], dailyAt=previous[1])
-    state.write_json(path, document)
-    service.settings = lambda: runtime.read_schedule(path)
+    store = _settings_store(service, enabled=previous[0], dailyAt=previous[1])
     service._schedule = previous
-    store = AdminSettings(path)
     save = scheduling.save_activation
     monkeypatch.setattr(scheduling, "save_activation",
                         lambda *args, **kwargs: save(*args, now=datetime.fromisoformat(when), **kwargs))
@@ -217,7 +261,6 @@ def test_enabling_or_retiming_just_before_deadline_runs_the_new_slot_once(schedu
 
 
 def test_failed_retime_does_not_consume_deferred_old_slot(scheduler, monkeypatch):
-    from vastarmorai_service_manager.admin_settings import AdminSettings
     from vastarmorai_service_manager.materials_sync import scheduler as scheduling
 
     service, _, engine = scheduler
@@ -498,6 +541,96 @@ def test_disabling_schedule_cancels_scheduled_job_only(scheduler):
     assert service.repository.finish.call_args.args[1] == "success"
 
 
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_only_a_successful_disable_cancels_an_active_scheduled_task(scheduler, scheduled):
+    service, _, engine = scheduler
+    store = _settings_store(service, enabled=True)
+    current = store.materials_snapshot()
+    started, release = threading.Event(), threading.Event()
+
+    def run(repo, *, cancelled, **kwargs):
+        started.set()
+        assert release.wait(5)
+        if cancelled():
+            raise CancelledError
+        return {"complete": True}
+
+    engine.run.side_effect = run
+    if scheduled:
+        service.tick(datetime.fromisoformat("2026-12-17T07:00:00+08:00"))
+    else:
+        service.submit("update")
+    try:
+        assert started.wait(5)
+        disable = {"enabled": False, "dailyAt": "09:30"}
+        with pytest.raises(CrawlLimitsConflict):
+            service.save_settings(store, current["revision"], {**disable, "maxInFlight": 1})
+        assert not service._cancelled()
+        updated = service.save_settings(store, current["revision"], disable)
+        assert updated["settings"] == current["settings"] | disable
+        assert service._cancelled() == scheduled
+    finally:
+        release.set()
+        service._worker.join(5)
+    assert service.repository.finish.call_args.args[1] == ("cancelled" if scheduled else "success")
+
+
+@pytest.mark.parametrize("operation", ["refresh", "activate"])
+def test_reenabling_schedule_cannot_commit_a_cancelled_queued_command(scheduler, monkeypatch, operation):
+    from vastarmorai_service_manager.materials_sync import external
+
+    service, _, engine = scheduler
+    store = _settings_store(service, enabled=True)
+    original = store.path.read_bytes()
+    manager = SimpleNamespace(
+        run_id="test", route_generation=1, config=SimpleNamespace(path=store.path), store=store,
+        materials_sync=service, preparation=SimpleNamespace(writes=service._writes), stop_event=threading.Event(),
+    )
+    queued, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def command(payload):
+        if "refresh" in payload or "task" in payload:
+            queued.set()
+            assert release.wait(5)
+        return runtime.publication_command(manager, payload)
+
+    def collect(repo, *, refresh, **kwargs):
+        report = {"complete": True, "external": {"articles": 1}}
+        if operation == "refresh":
+            refresh(1, sources={}, assets={})
+        else:
+            repo.head.return_value = Head(1, None, 2, 6, "test", 10)
+            report["candidate"] = 2
+        return report
+
+    monkeypatch.setattr(runtime, "_readers", lambda manager: ("reader",))
+    monkeypatch.setattr(external, "committed", Mock())
+    service.publisher = publisher.Publisher(service.repository, command)
+    monkeypatch.setattr(service.publisher, "_wait", Mock())
+    service.repository.finish.side_effect = lambda *args: finished.set()
+    engine.run.side_effect = collect
+    service.tick(datetime.fromisoformat("2026-12-17T07:00:00+08:00"))
+    try:
+        assert queued.wait(5)
+        before = store.materials_snapshot()
+        off = service.save_settings(store, before["revision"], {"enabled": False, "dailyAt": "03:00"})
+        service.save_settings(store, off["revision"], before["settings"])
+        assert store.path.read_bytes() == original
+        # The supervisor must not acquire the scheduler lock while holding the settings lock.
+        with service._lock:
+            release.set()
+            assert finished.wait(5)
+    finally:
+        release.set()
+        service._worker.join(5)
+    service.repository.refresh.assert_not_called()
+    service.repository.activate.assert_not_called()
+    if operation == "activate":
+        service.repository.discard.assert_called_once_with(2)
+    assert service.repository.finish.call_args.args[1] == "cancelled"
+    external.committed.assert_not_called()
+
+
 def test_publication_serializes_configuration_changes_and_drain(tmp_path, monkeypatch):
     path = tmp_path / "config.json"
     config = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
@@ -511,7 +644,7 @@ def test_publication_serializes_configuration_changes_and_drain(tmp_path, monkey
         instance_states={"materials": {"status": "running", "port": 12340}},
         mcp_owners={"materials": identity},
         runtime={"processes": {"materials": identity}, "endpoints": {"materials": "local"}},
-        materials_sync=SimpleNamespace(repository=repository, available=True),
+        materials_sync=SimpleNamespace(repository=repository, available=True, scheduled_task_cancelled=False),
         preparation=SimpleNamespace(writes=Writes()),
     )
     monkeypatch.setattr(processes, "listener_ownership", lambda *a, **kwargs: "owned")
@@ -525,6 +658,9 @@ def test_publication_serializes_configuration_changes_and_drain(tmp_path, monkey
     with pytest.raises(RuntimeError, match="已更改"):
         runtime.publication_command(manager, confirm)
     manager.route_generation -= 1
+    state.write_json(path, {**config, "materialsSync": {**config["materialsSync"], "dailyAt": "21:00"}})
+    with pytest.raises(RuntimeError, match="已更改"):
+        runtime.publication_command(manager, confirm)
     path.write_text('{"enabled": true}', encoding="utf-8")
     with pytest.raises(RuntimeError, match="已更改"):
         runtime.publication_command(manager, confirm)
@@ -596,7 +732,8 @@ verified_at = 2026-12-17
         active = store.head().active
         version = engine.run.call_count + 1
         candidate = repo.stage(active, {key: raw.replace("第 1", f"第 {version}")})
-        return {"candidate": candidate, "complete": version != 4, "parent": active}
+        return {"candidate": candidate, "complete": version != 4, "parent": active,
+                "collection": {"durationMs": {"pages": 10}}}
 
     monkeypatch.setattr(httpx.Client, "get", respond)
     engine.run.side_effect = collect
@@ -613,6 +750,11 @@ verified_at = 2026-12-17
         assert all(reader.health()["materialsVersion"] == target for reader in readers.values())
         outcome = store.report(task)
         assert outcome["status"] == "success" and outcome["report"]["published"] == target
+        if target != 1:
+            durations = outcome["report"]["collection"]["durationMs"]
+            assert durations["pages"] == 10 and min(durations["preload"], durations["publish"]) >= 0
+        else:
+            assert "collection" not in outcome["report"]
     assert store.confirmed_versions() == (4, 3, 1)
     assert outcome["report"]["parent"] == 1 and not outcome["report"]["complete"]
     assert outcome["report"]["prunedVersions"] == [2] and "部分" in service.status()["error"]

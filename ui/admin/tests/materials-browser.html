@@ -96,9 +96,22 @@
         finishedAt: status.lastCheckedAt, status: 'success' };
       const switched = { ...task, id: 'switched', kind: 'rollback' };
       let immediate;
+      const conservative = { requestsPerSecond: 2, maxInFlight: 4, parserThreads: 2, networkRetries: 2, maxRoundMinutes: 45, maxRequests: 2000 };
+      const balanced = { requestsPerSecond: 4, maxInFlight: 8, parserThreads: 'auto', networkRetries: 3, maxRoundMinutes: 120, maxRequests: 6000 };
+      const range = (minimum, maximum) => ({ minimum, maximum });
+      const scheduleOptions = {
+        ranges: { requestsPerSecond: range(1, 8), maxInFlight: range(1, 24), parserThreads: range(1, 32),
+          networkRetries: range(0, 5), maxRoundMinutes: range(5, 180), maxRequests: range(100, 10000) },
+        presets: { conservative, balanced, performance: { ...balanced, requestsPerSecond: 8, maxInFlight: 24 } },
+        autoThreads: 7,
+      };
       const config = { revision: 'one', settings: {
-        enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3, requestsPerSecond: 2,
+        enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3, ...conservative,
       } };
+      const collection = {
+        settings: balanced, effectiveThreads: 7, peakParsers: 3, peakInFlight: 7, retries: 4, redirects: 2, notModified: 15,
+        throttled: 1, networkErrors: 2, timeouts: 1, durationMs: { external: 4900 }, budgetReasons: [],
+      };
       const slow = Promise.withResolvers();
       const startUpdate = Promise.withResolvers();
       const writes = [], parameters = [], downloads = [];
@@ -144,15 +157,20 @@
           case 'GET /versions': return response({ items: editions, version: status.version,
             versionName: status.versionName, latestVersionName: status.latestVersionName,
             latestVersion: status.latestVersion, revision: status.revision });
-          case 'GET /settings': return response(config);
+          case 'GET /settings':
+            expect(parsed.search === '?options=1', 'Missing schedule options');
+            return response({ ...config, options: scheduleOptions });
           case 'PUT /settings':
+            expect(!parsed.search && Object.keys(body).sort().join() === 'revision,settings'
+              && typeof body.settings.enabled === 'boolean' && body.settings.dailyAt, 'Invalid settings payload');
+            expect(body.revision === config.revision, 'Mismatched revision');
             if (body.revision === 'one') {
               config.revision = 'two';
               return response({ error: 'stale_revision' }, 409);
             }
-            expect(body.revision === 'two', 'Mismatched revision');
-            config.settings = body.settings;
-            status.nextAt = '2026-12-18T06:00:00+08:00';
+            config.revision += '+';
+            Object.assign(config.settings, body.settings);
+            status.nextAt = config.settings.enabled ? '2026-12-18T06:00:00+08:00' : null;
             return response(config);
           case 'GET /documents':
             parameters.push(Object.fromEntries(params));
@@ -196,7 +214,7 @@
           case 'GET /reviews':
             return response({version: status.version, revision: status.revision, items: candidates});
           case 'POST /supplement':
-            immediate = {...task, id: 'linked', kind: 'supplement', report: {complete: true, external}};
+            immediate = {...task, id: 'linked', kind: 'supplement', report: {complete: true, external, collection}};
             status.lastSupplementAt = '2026-12-16T01:00:00Z';
             return response({taskId: immediate.id}, 202);
           case 'POST /review':
@@ -214,6 +232,10 @@
             expect(params.get('id') === task.id, 'Incorrect report ID');
             return response({ ...task, report: { complete: false, published: 9, versionName: published,
               prunedVersions: [4, 3, 2], prunedVersionNames: ['2026-12-09-01-02-03', '2026-12-09-01-02-03', null],
+              collection: { ...collection, budgetReasons: ['requests'],
+                durationMs: { pages: 121000, assets: 2900000, external: 0, compare: 330, preload: 611, publish: 165 },
+                mainAssets: { total: 92, successful: 89, successfulAt45Minutes: 68,
+                  failed: 2, unattempted: 1, historicalProbes: 4, peakBuffered: 5, peakBufferedBytes: 2048 } },
               errors: ['partial data'], coverage, external, discovery, pendingReviewCount: 3,
               changes: [{ path: doc.path, kind: 'conflict', source, detail: '-old\n+new' }] } });
           case 'POST /rollback': return response({ error: 'stale_revision' }, 409);
@@ -325,41 +347,125 @@
           expect(text().includes('目标文件已变化') && closed === 2 && downloads.length === 2
             && aborted === replaceOn - 1, 'Empty target changed undetected at inspection ' + replaceOn);
         }
+        const enable = '.schedule [name=enabled]', time = '.schedule input[type=time]', rate = '#requestsPerSecond';
+        const reload = '.schedule .form-actions button[type=button]', save = '.schedule .primary';
+        const preset = (index) => '.schedule .presets button:nth-child(' + index + ')';
+        const activePreset = () => $('.schedule .presets [aria-pressed=true]').textContent;
+        const summary = () => $('.schedule summary').textContent;
+        const submittedKeys = () => Object.keys(writes.at(-1).body.settings).sort().join();
+        const locked = () => [...document.querySelectorAll('.schedule .presets button, .schedule select')]
+          .every(control => control.disabled) && Object.keys(conservative).every(key => $('#' + key).disabled);
+        expect(summary().includes('保守') && summary().includes('2 次请求/秒') && summary().includes('在途上限 4')
+          && summary().includes('每轮时限 45 分钟'), 'Collapsed performance summary');
         await click('.schedule summary');
-        const enable = '.schedule label:first-child input';
-        const time = '.schedule input[type=time]';
-        const rate = '.schedule select';
-        expect($(rate).value === '2' && [...$(rate).options].map(o => o.value).join() === '1,2', 'Request rate bounds');
-        expect(!$(enable).checked && $(time).value === '03:00', 'Initial settings');
-        await click(enable);
-        input(time, '06:00');
-        await click('.schedule .primary');
-        expect($(enable).checked && $(time).value === '06:00' && $('.schedule .primary').disabled
-          && text().includes('重新载入配置'), 'Stale settings lost draft');
-        await click('.schedule button[type=button]');
-        await click(enable);
-        await click('.schedule label:nth-child(3) input');
-        input(time, '06:00');
-        input('.schedule input[min="1"]', '1');
-        input('.schedule input[min="5"]', '4');
+        expect(!$(enable).checked && $(time).value === '03:00' && activePreset() === '保守'
+          && $('.schedule select').value === 'manual' && $(save).disabled, 'Initial settings');
+        input(time, '');
         await settle();
-        expect(text().includes('无法回退') && !$('.schedule form').checkValidity(), 'Missing retention or idle bounds');
-        input('.schedule input[min="5"]', '40');
-        input(rate, '1', 'change');
-        await click('.schedule .primary');
-        expect(config.settings.maxVersions === 1 && config.settings.idleSeconds === 40 && config.settings.hybrid && config.settings.enabled && config.settings.dailyAt === '06:00'
-          && config.settings.requestsPerSecond === 1 && text().includes('下次运行') && text().includes('重启整套服务后切换检索方式'), 'Schedule not saved');
+        expect($(save).disabled && $(time).getAttribute('aria-invalid') === 'true' && text().includes('请选择每日时间'),
+          'Missing schedule time accepted');
+        await click(enable);
+        input(time, '06:00');
+        await settle();
+        await click(save);
+        expect($(enable).checked && $(time).value === '06:00' && $(save).disabled && locked()
+          && submittedKeys() === 'dailyAt,enabled' && text().includes('重新载入配置'), 'Stale settings lost draft or included defaults');
+        await click(reload);
+        expect(!$(enable).checked && $(time).value === '03:00', 'Stale draft survived reload');
+        $(preset(1)).focus();
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        await settle();
+        expect(document.activeElement === $(preset(2)), 'Preset keyboard navigation did not follow selection');
+        expect($('.schedule select').value === 'auto' && $('#parserThreads').disabled && $('#parserThreads').value === '7'
+          && $(rate).value === '4' && $('#maxInFlight').value === '8' && activePreset() === '均衡'
+          && summary().includes('保守') && !$(enable).checked, 'Balanced draft or server thread count');
+        await click(save);
+        expect(Object.entries(balanced).every(([key, value]) => config.settings[key] === value)
+          && summary().includes('均衡') && text().includes('设置已保存。') && text().includes('下次任务起生效，无需重启')
+          && $(save).disabled, 'Balanced limits were not saved');
+        await click(preset(3));
+        expect(!text().includes('设置已保存。') && activePreset() === '高性能', 'High performance selection');
+        await click(save);
+        expect(submittedKeys() === 'dailyAt,enabled,maxInFlight,requestsPerSecond' && config.settings.requestsPerSecond === 8
+          && config.settings.maxInFlight === 24, 'Preset payload included unchanged fields');
+        await click(preset(4));
+        expect(activePreset() === '自定义' && $(save).disabled && $(rate).value === '8', 'Custom selection changed values');
+        await click(reload);
+        expect(activePreset() === '高性能', 'Reload did not recognize matching limits');
+        input('.schedule select', 'manual', 'change');
+        await settle();
+        expect(activePreset() === '自定义' && !$('#parserThreads').disabled, 'Manual mode did not select Custom');
+        for (const [key, { minimum, maximum }] of Object.entries(scheduleOptions.ranges)) {
+          const selector = '#' + key, field = $(selector);
+          expect(field.labels.length && field.min === String(minimum) && field.max === String(maximum)
+            && field.step === '1' && field.required, 'Missing field bounds or label ' + key);
+          for (const value of ['', minimum - 1, maximum + 1, minimum + 0.5]) {
+            input(selector, value);
+            await settle();
+            expect($(save).disabled && !field.validity.valid && field.getAttribute('aria-invalid') === 'true'
+              && $('#' + field.getAttribute('aria-describedby'))?.textContent.includes('整数'), 'Invalid ' + key + ' accepted');
+          }
+          input(selector, minimum);
+          await settle();
+          expect(field.validity.valid && !$(save).disabled, 'Valid minimum rejected for ' + key);
+        }
+        await click('button[lang=en]');
+        expect(activePreset() === 'Custom' && text().includes('Collection performance') && text().includes('Network retries')
+          && document.documentElement.scrollWidth <= innerWidth, 'English performance form or overflow');
+        await click('button[lang=zh-CN]');
+        input('#parserThreads', '32');
+        await settle();
+        await click(save);
+        expect(config.settings.parserThreads === 32 && config.settings.networkRetries === 0
+          && config.settings.maxRequests === 100 && summary().includes('自定义'), 'Manual limits lost integer values or zero retries');
+        await click(preset(1));
+        await click(enable);
+        await click('.schedule [name=hybrid]');
+        input(time, '06:00');
+        input('#maxVersions', '1');
+        input('#idleSeconds', '4');
+        await settle();
+        expect(text().includes('无法回退') && $(save).disabled && !$('.schedule form').checkValidity(), 'Missing retention or idle bounds');
+        input('#idleSeconds', '40');
+        input(rate, '1');
+        await settle();
+        expect(activePreset() === '自定义', 'Manual input did not select Custom');
+        await click(save);
+        expect(config.settings.maxVersions === 1 && config.settings.idleSeconds === 40 && config.settings.hybrid && config.settings.enabled
+          && config.settings.dailyAt === '06:00' && config.settings.requestsPerSecond === 1 && config.settings.parserThreads === 2
+          && text().includes('下次运行') && text().includes('重启整套服务后切换检索方式'), 'Schedule not saved');
+        await click(reload);
+        expect(activePreset() === '自定义' && summary().includes('自定义'), 'Custom settings reloaded as a preset');
+        input('#networkRetries', '0');
+        await settle();
+        expect(!$(save).disabled, 'Zero retries should be savable');
+        Object.assign(status, { running: true, action: 'scheduled', taskId: 'scheduled' });
+        await refresh();
+        await click(enable);
+        expect(locked() && $(save).disabled && text().includes('中止本次发布') && text().includes('取消正在运行的定时任务'),
+          'Missing performance lock or publication warning');
+        const beforeSubmit = writes.length;
+        $('.schedule form').requestSubmit();
+        await settle();
+        expect(writes.length === beforeSubmit, 'Submission bypassed performance lock');
+        await click('.schedule button.text-action');
+        expect($('#networkRetries').value === '2' && !$(enable).checked && !$(save).disabled, 'Discard lost the schedule toggle');
+        await click(save);
+        expect(!config.settings.enabled && submittedKeys() === 'dailyAt,enabled' && !summary().includes('下次运行'),
+          'Schedule could not be disabled independently during a task');
+        Object.assign(status, { running: false, action: null, taskId: null });
+        await refresh();
         await click('.materials .page-heading button');
         expect(text().includes('正在执行其他任务'), 'Missing conflict feedback');
-        input(rate, '2', 'change');
+        input(rate, '2');
         await settle();
-        expect(!$('.schedule .primary').disabled, 'A rate-only change should be savable');
+        expect(!$(save).disabled && activePreset() === '自定义', 'A manual rate change should be savable as Custom');
         await click('.materials .page-heading .primary');
-        expect($(rate).disabled && $('.schedule .primary').disabled, 'Rate was editable during task submission');
+        expect(locked() && $(save).disabled, 'Performance editable during task submission');
         startUpdate.resolve();
         await settle();
         expect($('.materials .page-heading .primary').disabled && text().includes('检查原件') && text().includes('435'), 'Busy state');
-        expect($(rate).disabled && $('.schedule .primary').disabled, 'Changed request rate during a task');
+        expect(locked() && $(save).disabled, 'Performance editable during a task');
         $('.schedule form').requestSubmit();
         await settle();
         expect(writes.at(-1).path === '/update' && config.settings.requestsPerSecond === 1, 'Rate lock bypassed by form submission');
@@ -399,6 +505,17 @@
           && text().includes('目录待核验') && text().includes('等待访问验证'), 'Missing task-specific report');
         expect(!$('.report .columns') && $('.report .linked-issues summary').textContent.includes('已保留的外链异常明细'),
           'Legacy reports must not infer an empty section list or an issue total');
+        const stats = () => $('.report .collection').innerText;
+        expect(stats().includes('主站原件成功 89 / 92') && stats().includes('45 分钟内成功 68')
+          && stats().includes('重试 4') && stats().includes('限流 1'), 'Collection summary');
+        await click('.report .collection summary');
+        expect(['失败 2', '未尝试 1', '网页 2 分 1 秒', '外链 0 ms', '预加载 611 ms', '发布 165 ms', '在途请求 7',
+          '解析线程 3', '缓冲大小 2.0 KiB', '自动 7', '达到请求上限'].every(metric => stats().includes(metric)),
+          'Historical collection counts, limits or timings');
+        await click('button[lang=en]');
+        expect(stats().includes('Unattempted 1') && stats().includes('Request limit reached')
+          && document.documentElement.scrollWidth <= innerWidth, 'English collection detail or overflow');
+        await click('button[lang=zh-CN]');
         await click('.change summary');
         expect(text().includes('partial data') && text().includes('冲突') && $('.removed').textContent.includes('-old')
           && $('.added').textContent.includes('+new'), 'Report diff or error missing');
@@ -406,6 +523,7 @@
           && [...document.querySelectorAll('.report .status')].map(node => node.textContent).join() === '同秒 2/2,同秒 1/2'
           && text().includes('创建时间未知') && !/v\d+/.test(text()), 'Missing partial publication or pruning');
         await click('article:last-child .task');
+        expect(!$('.report .collection'), 'Missing statistics must not render as zero');
         expect(text().includes('已切换至 ' + sameSecond) && $('.report .status').textContent === '同秒 1/2',
           'Rollback history omitted version name or same-second marker');
         await click(group + '(5)');
@@ -463,6 +581,9 @@
         await click('.materials > .feedback.actions .text-action');
         expect($('.task .summary').textContent.includes(incomplete) && !$('.task .status').textContent.includes('已完成')
           && $('.report').textContent.includes(incomplete), 'Missing external backlog in history or report');
+        await click('.report .collection summary');
+        expect(stats().includes('外链 4.9 秒') && !stats().includes('主站原件') && !stats().includes('预加载'),
+          'Supplement report invented website counts or missing stage durations');
         await click('[lang=en]');
         expect($('.task .summary').textContent.includes('Linked sources incomplete · Queued 1 · Blocked 18')
           && document.documentElement.scrollWidth <= innerWidth, 'External task localization or overflow');

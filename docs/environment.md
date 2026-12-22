@@ -70,7 +70,7 @@ H/
 ```powershell
 $env:VASTARMORAI_HOME = "D:\AI\vastarmorai"
 $env:VASTARMORAI_HOME
-& "$env:LOCALAPPDATA\Programs\vastarmorai\0.18.1\vastarmorai-gui.exe"
+& "$env:LOCALAPPDATA\Programs\vastarmorai\0.18.2\vastarmorai-gui.exe"
 Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 ```
 
@@ -162,7 +162,7 @@ mv "$HOME/.config/vastarmorai/vastarmorai.conf" \
 
 修改设置只影响之后独立启动的进程。已运行的窗口、监管器及其后续启动的受管服务继续使用原目录。维护助手按各实例登记的目录恢复。
 
-**沿用 V5**　已使用 V5 的用户[升级至 0.18.1](../README.md#选择用户配置)时可继续使用原目录，无需再次初始化。
+**沿用 V5**　已使用 V5 的用户[升级至 0.18.2](../README.md#选择用户配置)时可继续使用原目录，无需再次初始化。
 
 **从 V4 切换到 V5**　程序会拒绝 V4 配置和旧版目录布局。请先用旧版停服备份，再指定一个空目录初始化 V5。需要清理旧数据时，先在旧版卸载工具中核对路径及保留范围。详见[选择用户配置](../README.md#选择用户配置)。
 

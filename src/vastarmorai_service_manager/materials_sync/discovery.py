@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
-from concurrent.futures import CancelledError
 from dataclasses import replace
 import re
 from urllib.parse import urlsplit
 
-import anyio
 from lxml import etree
 
 from . import adapters
@@ -17,7 +15,8 @@ from .adapters import Page, Record, products, social
 from .adapters.columns import excluded
 from .adapters.contracts import ORIGIN
 from .column_inventory import Columns
-from .fetcher import MAX_IN_FLIGHT, BudgetExceeded, Fetcher, Response
+from .fetcher import BudgetExceeded, Fetcher, Response
+from .ordered import _Pending, _tasks
 
 _DOWNLOAD = ORIGIN + "/download/"
 _MAP = ORIGIN + "/sitemap.xml"
@@ -176,20 +175,26 @@ class Discovery:
         extra = urls - self.urls - _ALIASES
         numeric = {item for item in extra if _NUMERIC.fullmatch(urlsplit(item).path) and "?" not in item}
         self._references.update(extra - numeric)
-        pending = iter(sorted(numeric))
+        pending = deque(sorted(numeric))
         missing, live, failed = [], [], []
-
         remaining = 8 * 1024 * 1024
-
-        async def probe():
-            nonlocal remaining
-            for url in pending:
+        # Admit up to N responses and allocate cache space in discovery order.
+        slots: deque[_Pending[Response]] = deque()
+        async with _tasks() as group:
+            while pending or slots:
+                while pending and len(slots) < fetcher.limits.max_in_flight:
+                    slot = _Pending[Response](pending.popleft())
+                    group.start_soon(slot.run, fetcher.get)
+                    slots.append(slot)
                 if self._progress:
                     done = len(self.pages) + len(missing) + len(live) + len(failed)
                     self._progress({"phase": "pages", "done": done, "total": len(self.pages) + len(numeric),
                                     "bytes": fetcher.bytes})
+                slot = slots.popleft()
+                url = slot.url
+                await slot.ready.wait()
                 try:
-                    result = await fetcher.get(url)
+                    result = slot.result()
                 except BudgetExceeded:
                     raise
                 except ValueError:
@@ -204,15 +209,7 @@ class Discovery:
                     if url.endswith("/") and len(result.body) <= remaining:
                         self.map_responses[url] = result
                         remaining -= len(result.body)
-
-        try:
-            async with anyio.create_task_group() as group:
-                for _ in range(min(MAX_IN_FLIGHT, len(numeric))):
-                    group.start_soon(probe)
-        except ExceptionGroup as exc:
-            if all(isinstance(e, (BudgetExceeded, CancelledError)) for e in exc.exceptions):
-                raise exc.exceptions[0] from None
-            raise
+                del result
         self._references.update(live)
         self.map_roots = (extra - numeric) | set(live)
         self._sitemap = {"status": "partial" if failed else "checked", "discovered": len(urls),

@@ -294,7 +294,7 @@
     "materialsSync": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：设置内置资料库的官网更新、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定 enabled、dailyAt、requestsPerSecond、maxVersions、hybrid、idleSeconds 中的任意字段。影响：缺省时关闭定时更新，开启混合检索，预设北京时间 03:00、每秒最多 2 次请求、最多保留 3 版和连续空闲 30 秒。自定义资料目录不受影响。",
+      "description": "作用：设置内置资料库的官网更新、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定下列任意字段。影响：新安装模板采用均衡档，省略的采集参数沿用 V5 原有上限。检查差异、立即更新、定时更新和外链补采在每轮开始时读取采集参数，任务结束后可在后台修改。自定义资料目录不受影响。",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -310,12 +310,46 @@
         },
         "requestsPerSecond": {
           "type": "integer",
-          "enum": [
-            1,
-            2
+          "minimum": 1,
+          "maximum": 8,
+          "default": 2,
+          "description": "作用：限制每秒发起的资料采集请求次数。候选值：1 至 8 的整数，省略时为 2。影响：值越大，相邻请求的最短间隔越短，网站负载越高。遇到限流时本轮仍会降速。"
+        },
+        "maxInFlight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24,
+          "default": 4,
+          "description": "作用：限制同时在途的采集请求数。候选值：1 至 24 的整数，省略时为 4。影响：调高可在等待较慢的响应时继续发起请求，也会占用更多连接和内存。每秒请求次数仍受 requestsPerSecond 限制。"
+        },
+        "parserThreads": {
+          "oneOf": [
+            {"type": "integer", "minimum": 1, "maximum": 32},
+            {"const": "auto"}
           ],
           "default": 2,
-          "description": "作用：限制官网资料同步每秒发起的请求次数。候选值：整数 1 或 2，省略时为 2。影响：手动检查、手动更新和定时更新共用此设置。1 减轻官网负载但耗时更长，2 缩短请求间隔，遇到限流时仍会降速。任务运行中不能修改此值。"
+          "description": "作用：设置本地资料解析的线程数。候选值：1 至 32 的整数或字符串 auto，省略时为 2。影响：auto 取进程可用逻辑处理器数量的一半并向下取整，最少 1 个、最多 32 个。线程越多，同时解析的资料越多，也会增加处理器和内存占用。"
+        },
+        "networkRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 2,
+          "description": "作用：限制单次获取遇到暂时性网络错误后的额外重试次数。候选值：0 至 5 的整数，省略时为 2。影响：0 表示不重试。调高可增加从临时故障中恢复的机会，重试也会消耗本轮请求次数和时间。"
+        },
+        "maxRoundMinutes": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 180,
+          "default": 45,
+          "description": "作用：限制一轮资料采集的时长，单位为分钟。候选值：5 至 180 的整数，省略时为 45。影响：调高可给慢速响应和退避等待留出更多时间。达到上限后停止继续采集，并在报告中记录未完成的核验。"
+        },
+        "maxRequests": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 10000,
+          "default": 2000,
+          "description": "作用：限制一轮资料采集的请求总次数。候选值：100 至 10000 的整数，省略时为 2000。影响：网页、原件、重试和重定向共用此上限。调高可容纳更多请求，仍受本轮时长和流量上限约束。"
         },
         "maxVersions": {
           "type": "integer",

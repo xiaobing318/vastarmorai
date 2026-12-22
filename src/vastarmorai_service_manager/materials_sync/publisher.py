@@ -90,6 +90,7 @@ class Publisher:
 
     def publish(self, targets: Targets, parent: int, version: int, cancelled: Callable[[], bool],
                 *, task: str, report: dict) -> None:
+        started = time.monotonic()
         head = self.repository.head()
         if (head.active, head.pending) != (parent, version):
             raise RuntimeError("候选版本已变化")
@@ -103,4 +104,7 @@ class Publisher:
         self._wait(targets, head, cancelled, final=True)
         if cancelled():
             raise CancelledError
+        if "collection" in report:
+            # Activation persists this report in the same transaction as the pointer.
+            report["collection"]["durationMs"]["preload"] = round((time.monotonic() - started) * 1000)
         self.command({**request, "task": task, "report": report})

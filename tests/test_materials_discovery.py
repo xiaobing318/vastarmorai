@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import anyio
 import httpcore
 import pytest
 
@@ -10,6 +11,7 @@ from tests.test_material_adapters import CARD, OVERVIEW, driver, pagination, pai
 from vastarmorai_service_manager.materials_sync.adapters import Page
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.discovery import Discovery
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits
 from vastarmorai_service_manager.materials_sync.fetcher import BudgetExceeded, Fetcher, Response, target
 
 
@@ -118,6 +120,8 @@ async def test_wallpaper_filter_can_only_corroborate_the_authoritative_list(size
 
 
 class _Site:
+    limits = CrawlLimits()
+
     def __init__(self, contents):
         self.contents = contents
         self.calls = []
@@ -183,3 +187,30 @@ def test_empty_store_link_does_not_suppress_other_rows():
     assert stores.related_urls == ("https://example.org/shop",)
     assert stores.facts["conflicts"] and "缺链接" in stores.body
     assert dealers.facts["contacts"] == [["华东", "上海", "甲", "000"]]
+
+
+@pytest.mark.parametrize("delay_first", [True, False])
+async def test_sitemap_cache_follows_discovery_order_with_bounded_buffer(delay_first):
+    urls = [ORIGIN + f"/list_{i}/" for i in range(50, 53)]
+    xml = "<urlset>" + "".join(f"<url><loc>{u}</loc></url>" for u in urls) + "</urlset>"
+    second = anyio.Event()
+    visits = []
+
+    async def get(url):
+        if url.endswith("sitemap.xml"):
+            return Response(url, 200, {}, xml.encode())
+        visits.append(url)
+        if url == urls[0] and delay_first:
+            await second.wait()
+            assert visits == urls[:2]
+        if url == urls[1]:
+            second.set()
+        size = 5 if url == urls[0] else 4
+        return Response(url, 200, {}, b"x" * (size * 1024**2))
+
+    crawl = Discovery()
+    crawl.observe(ORIGIN + "/", Page((), references=(ORIGIN + "/product/",)))
+    with anyio.fail_after(3):
+        await crawl.finish(SimpleNamespace(limits=CrawlLimits(max_in_flight=2), get=get), {})
+    assert visits == urls and list(crawl.map_responses) == urls[:1]
+    assert crawl.report()["sitemap"]["numericLive"] == urls

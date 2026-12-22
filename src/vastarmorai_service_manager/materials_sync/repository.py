@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import sqlite3
 from tempfile import TemporaryDirectory
+from time import monotonic
 import tomllib
 from uuid import uuid4
 
@@ -722,6 +723,7 @@ class Repository:
                  expected_epoch: int | None = None, max_versions: int = 3,
                  task: str | None = None, report: dict | None = None) -> None:
         """Publish once. Pointer, task outcome, retention and observations commit together."""
+        started = monotonic()
         if type(max_versions) is not int or not 1 <= max_versions <= 10:
             raise ValueError("资料版本保留数量必须为 1 至 10")
         with _writer(self.path) as db:
@@ -747,6 +749,8 @@ class Repository:
             _finish_missing(db, candidate=version if summary.get("complete", True) else None)
             if summary["prunedVersions"]:
                 _normalize_missing(db)
+            if "collection" in summary:
+                summary["collection"]["durationMs"]["publish"] = round((monotonic() - started) * 1000)
             if task is not None:
                 if not db.execute("UPDATE tasks SET finished=?,status='success',report=? "
                                   "WHERE id=? AND status='running'", (_now(), _json(summary), task)).rowcount:

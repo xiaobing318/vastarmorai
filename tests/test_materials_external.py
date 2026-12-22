@@ -17,7 +17,8 @@ from vastarmorai_mcp_materials.documents import _in_category
 from vastarmorai_service_manager.materials_sync import adapters, backup, engine, external, external_wechat as wx, reviews
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.verification import render
-from vastarmorai_service_manager.materials_sync.fetcher import BudgetExceeded, Fetcher, Response
+from vastarmorai_service_manager.materials_sync.fetcher import BudgetExceeded, Fetcher, Response, WechatWait
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
@@ -27,6 +28,8 @@ A = "abc==|111|1|" + "1" * 32
 B = "abc==|222|2|" + "2" * 32
 IMAGE = "https://mmbiz.qpic.cn/mmbiz_png/abc123/640?wx_fmt=png"
 OTHER = IMAGE.replace("abc123", "def456")
+THIRD = IMAGE.replace("abc123", "ghi789")
+FOURTH = IMAGE.replace("abc123", "jkl012")
 PNG = b"\x89PNG\r\n\x1a\nimage"
 SEED = """+++
 title = "官网"
@@ -83,7 +86,7 @@ class Site:
             def now(cls, tz=None):
                 return self.clock.astimezone(tz)
 
-        async def request(fetcher, url, headers, limit):
+        async def request(fetcher, url, headers, limit, *, attempt=None):
             assert not ({"cookie", "referer", "authorization"} & headers.keys())
             if url == ORIGIN + "/":
                 return Response(url, 200, {}, self.home)
@@ -99,9 +102,13 @@ class Site:
             value = self.pages[key]
             if isinstance(value, list):
                 value = value.pop(0)
+            if isinstance(value, (BudgetExceeded, WechatWait)):
+                raise value
+            attempt.sent = True
+            fetcher.attempted.add(url)
+            fetcher.requests += 1
             if isinstance(value, Exception):
                 raise value
-            fetcher.requests += 1
             if isinstance(value, int):
                 return Response(url, value, {}, b"")
             fetcher.bytes += len(value)
@@ -122,9 +129,10 @@ class Site:
         monkeypatch.setattr(Fetcher, "_request", request)
         monkeypatch.setattr(adapters, "parse_page", parse)
 
-    def run(self, commit=True):
+    def run(self, commit=True, *, limits=CrawlLimits()):
         self.visited.clear()
-        report = engine.run(self.repo, check=False, supplement=True, cancelled=lambda: False, progress=lambda _: None)
+        report = engine.run(self.repo, check=False, supplement=True, cancelled=lambda: False, progress=lambda _: None,
+                            limits=limits)
         if version := report.get("candidate"):
             self.repo.activate(version, self.repo.head().active)
         if commit:
@@ -199,12 +207,13 @@ def test_album_detach_removes_only_its_membership_and_full_detach_restricts(site
     assert site.repo.missing() == {}
 
 
-def test_captcha_no_redirection_rotation_backoff_and_no_fictitious_date(site):
+@pytest.mark.parametrize("challenge", [302, b'<html><div id="js_verify"></div></html>'])
+def test_captcha_no_redirection_rotation_backoff_and_no_fictitious_date(site, challenge):
     site.pages[REVIEW] = page(REVIEW, count=2)
     site.run()
     path = site.leaf()
     site.clock += timedelta(days=1)
-    site.pages[A] = 302
+    site.pages[A] = challenge
     rep = site.run()
     assert rep["complete"] and not rep["external"]["complete"]
     assert rep["external"]["blocked"] == 1 and rep["external"]["pending"] == 2
@@ -352,14 +361,62 @@ def test_image_only_requires_review_and_never_claims_body_automatically(site):
 def test_blocked_album_does_not_permanently_starve_other_feeds(site):
     site.pages[TECHNICAL] = 302
     rep = site.run()
-    assert rep["external"]["albums"] == 1 and site.visited == [TECHNICAL, REVIEW, A]
+    assert rep["external"]["albums"] == 0 and site.visited == [TECHNICAL]
+    assert rep["external"]["pending"] == 2 and rep["external"]["blocked"] == 1
     site.clock += timedelta(seconds=30)
     site.run()
     assert site.visited == [REVIEW, A]
     site.clock += timedelta(minutes=16)
     rep = site.run()
-    assert site.visited[0] == REVIEW
-    assert rep["external"]["albums"] == 1 and rep["external"]["verified"] == 1
+    assert site.visited == [REVIEW, TECHNICAL]
+    assert rep["external"]["albums"] == 1 and rep["external"]["verified"] == 0
+    site.pages[TECHNICAL] = page(TECHNICAL)
+    site.clock += timedelta(seconds=900)
+    assert site.run()["external"]["complete"]
+    assert site.visited == [REVIEW, TECHNICAL, A]
+
+
+@pytest.mark.parametrize("page_key", [TECHNICAL, "tail"])
+def test_album_challenge_leaves_unvisited_memberships_and_body_dates_intact(site, page_key):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.run()
+    a, b = site.leaf(), site.leaf(B)
+    before = site.repo.snapshot()
+    site.clock += timedelta(days=1)
+    site.pages[page_key] = b'<html><div id="js_wx_verify"></div></html>'
+    site.pages[A] = site.pages[B] = 404
+    report = site.run()["external"]
+    assert site.visited == ([TECHNICAL] if page_key == TECHNICAL else [TECHNICAL, REVIEW, "tail"])
+    assert report["blocked"] == 1 and not report["verified"]
+    assert "人工验证" in report["issues"][0]["reason"]
+    current = site.repo.snapshot()
+    assert not current.restrictions and not site.repo.withdrawn()
+    for path in (a, b):
+        assert current.documents[path] == before.documents[path]
+        assert current.checked_at[path] == before.checked_at[path]
+        assert current.attempted_at[path] == before.attempted_at[path]
+        assert path in current.warnings
+
+
+@pytest.mark.parametrize("failure", [500, TimeoutError(), WechatWait("本次排队超时")])
+def test_article_network_failure_or_wait_does_not_pause_the_queue_or_retract_evidence(site, failure):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.run()
+    path = site.leaf()
+    before = site.repo.snapshot()
+    site.clock += timedelta(days=1)
+    site.pages[A] = failure
+    report = site.run(limits=CrawlLimits(network_retries=0))["external"]
+    assert report["pending"] == 1 and not report["blocked"]
+    assert site.visited[-2:] == [A, B]
+    cursor = json.loads(site.cache.read_bytes())
+    assert not cursor["retry"]
+    current = site.repo.snapshot()
+    assert not current.restrictions and current.checked_at[path] == before.checked_at[path]
+    if isinstance(failure, WechatWait):
+        assert current.attempted_at[path] == before.attempted_at[path] and cursor["next"] == A
+    else:
+        assert current.attempted_at[path] == "2026-12-22"
 
 
 def test_shared_image_replacement_with_an_unreadable_sibling_restricts_stale_copies(site):
@@ -385,7 +442,7 @@ def test_supplement_without_menu_evidence_cannot_claim_completion(site, monkeypa
     assert not site.visited and path not in site.repo.snapshot().restrictions
 
 
-def test_backoff_starts_at_actual_failure_and_first_challenge_does_not_block_other_pictures(site):
+def test_picture_challenge_stops_dispatch_then_backoff_skips_only_that_picture(site):
     site.pages[IMAGE] = 302
     site.pages[OTHER] = PNG
     site.pages[A] = article(f'<img data-src="{IMAGE}"><img data-src="{OTHER}">甲')
@@ -393,18 +450,119 @@ def test_backoff_starts_at_actual_failure_and_first_challenge_does_not_block_oth
     site.offset = 1800
     rep = site.run()
     path = site.leaf()
-    assert rep["external"]["images"] == 1 and site.repo.links()[path] == [OTHER]
-    assert site.visited[-2:] == [IMAGE, OTHER]
+    assert rep["external"]["images"] == 0 and not site.repo.links().get(path)
+    assert site.visited[-1] == IMAGE and OTHER not in site.visited
+    cursor = json.loads(site.cache.read_bytes())
+    assert cursor["retry"] == {external._fingerprint(IMAGE): int(site.clock.timestamp()) + site.offset + 900}
+    assert cursor["photos"][A] == external._fingerprint(OTHER)
     site.clock += timedelta(minutes=10)
     site.offset = 0
     rep = site.run()
     assert OTHER in site.visited and IMAGE not in site.visited
-    assert rep["external"]["pending"] == 1 and rep["candidate"] is None
+    assert rep["external"]["pending"] == 1 and site.repo.links()[path] == [OTHER]
+    assert json.loads(site.cache.read_bytes())["retry"] == cursor["retry"]
     site.clock += timedelta(minutes=36)
     site.run()
     assert site.visited[-2:] == [OTHER, IMAGE]
     site.pages[A] = article(f'<img data-src="{OTHER}">甲')
     assert site.run()["external"]["complete"]
+
+
+@pytest.mark.parametrize("limit", [1, 2, 24])
+def test_same_article_pictures_use_bounded_preparation_and_ordered_saves(site, monkeypatch, limit):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article("甲" + "".join(f'<img src="{u}">' for u in (IMAGE, OTHER, IMAGE, THIRD)))
+    site.pages[B] = article(f'乙<img src="{OTHER}">', "次篇")
+    site.pages[OTHER] = PNG + b"other"
+    site.pages[THIRD] = PNG + b"third"
+    prepare, save = external.assets.prepare, external.assets.Original.save
+    started, saved = [], []
+    workers = set()
+    second_ready = anyio.Event()
+    active = peak = 0
+
+    async def observe(repository, client, url, *args, **kwargs):
+        nonlocal active, peak
+        assert B not in site.visited
+        workers.add(anyio.get_current_task().id)
+        started.append(url)
+        active += 1
+        peak = max(peak, active)
+        original = await prepare(repository, client, url, *args, **kwargs)
+        if url == IMAGE and limit > 1:
+            with anyio.fail_after(2):
+                await second_ready.wait()
+            assert started == [IMAGE, OTHER] and not saved
+        elif url == OTHER:
+            second_ready.set()
+        active -= 1
+        return original
+
+    def record(original, repository):
+        assert anyio.get_current_task().id not in workers
+        saved.append(original.metadata["finalUrl"])
+        return save(original, repository)
+
+    monkeypatch.setattr(external.assets, "prepare", observe)
+    monkeypatch.setattr(external.assets.Original, "save", record)
+    result = site.run(limits=CrawlLimits(max_in_flight=limit, parser_threads=3))
+    assert 1 <= result["collection"]["peakParsers"] <= min(limit, 2)
+    assert result["external"]["complete"] and result["external"]["images"] == 3
+    assert started == saved == site.repo.links()[site.leaf()] == [IMAGE, OTHER, THIRD]
+    assert site.visited[-4:] == [IMAGE, OTHER, THIRD, B]
+    assert peak == min(limit, 2) and site.repo.links()[site.leaf(B)] == [OTHER]
+
+
+def _delay_first_picture(monkeypatch):
+    """Let the second picture finish before the first response reaches the client."""
+    request, prepare = Fetcher._request, external.assets.prepare
+    second_ready = anyio.Event()
+
+    async def delayed(fetcher, url, *args, **kwargs):
+        try:
+            return await request(fetcher, url, *args, **kwargs)
+        finally:
+            if url == IMAGE:
+                with anyio.fail_after(2):
+                    await second_ready.wait()
+
+    async def signal(repository, client, url, *args, **kwargs):
+        try:
+            return await prepare(repository, client, url, *args, **kwargs)
+        finally:
+            if url == OTHER:
+                second_ready.set()
+
+    monkeypatch.setattr(Fetcher, "_request", delayed)
+    monkeypatch.setattr(external.assets, "prepare", signal)
+
+
+@pytest.mark.parametrize("response", [401, 403, 302, 429, 503, b'<html><div id="js_verify"></div></html>'])
+def test_second_picture_challenge_stops_new_requests_immediately_then_rotates(site, monkeypatch, response):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}"><img src="{THIRD}">')
+    site.pages[OTHER] = response
+    site.pages[THIRD] = PNG + b"third"
+    with monkeypatch.context() as patch:
+        _delay_first_picture(patch)
+        report = site.run()["external"]
+    assert site.visited == [TECHNICAL, REVIEW, "tail", A, IMAGE, OTHER]
+    assert report["images"] == report["blocked"] == 1 and report["pending"] == 2
+    path = site.leaf()
+    assert site.repo.links()[path] == [IMAGE]
+    assert [g["url"] for g in site.repo.sources()[path]["missingAssets"]] == [OTHER, THIRD]
+    cursor = json.loads(site.cache.read_bytes())
+    assert cursor["next"] == B and cursor["photos"] == {A: external._fingerprint(THIRD)}
+    assert cursor["retry"] == {external._fingerprint(OTHER): int(site.clock.timestamp()) + 900}
+    site.pages[OTHER] = PNG + b"other"
+    site.clock += timedelta(seconds=899)
+    assert not site.run()["external"]["complete"]
+    assert site.visited[3:] == [B, A, THIRD, IMAGE]
+    assert not site.repo.snapshot().restrictions
+    site.clock += timedelta(seconds=1)
+    assert site.run()["external"]["complete"]
+    assert site.repo.links()[path] == [IMAGE, OTHER, THIRD]
+    assert not json.loads(site.cache.read_bytes())["photos"]
 
 
 @pytest.mark.parametrize("code", [404, 410])
@@ -496,11 +654,288 @@ def _approve_images(repo):
     repo.activate(candidate, head.active)
 
 
+@pytest.mark.parametrize("interruption", [429, BudgetExceeded("无余量"), CancelledError()])
+@pytest.mark.parametrize("later", [404, PNG + b"replacement"])
+def test_buffered_picture_can_only_invalidate_old_shared_copies(site, monkeypatch, interruption, later):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}"><img src="{THIRD}">')
+    site.pages[B] = article(f'乙<img src="{OTHER}">', "次篇")
+    site.pages[OTHER] = PNG + b"other"
+    site.pages[THIRD] = PNG + b"third"
+    site.run()
+    _approve_images(site.repo)
+    a, b = site.leaf(), site.leaf(B)
+    before = site.repo.snapshot()
+    assert all("附图摘录" in before.documents[path] for path in (a, b))
+    saved = site.cache.read_bytes()
+    site.pages[IMAGE] = interruption
+    site.pages[OTHER] = later
+    with monkeypatch.context() as patch:
+        _delay_first_picture(patch)
+        if isinstance(interruption, CancelledError):
+            with pytest.raises(CancelledError):
+                site.run()
+            assert site.cache.read_bytes() == saved
+            assert site.repo.head().active == before.version
+        else:
+            result = site.run()["external"]
+            assert result["images"] == 0 and result["pending"] == 2
+            assert result["blocked"] == int(interruption == 429)
+            cursor = json.loads(site.cache.read_bytes())
+            # An unstarted first URL retains its turn. An actual challenge
+            # yields to the untried third picture, before the buffered second.
+            expected = THIRD if interruption == 429 else IMAGE
+            assert cursor["photos"] == {A: external._fingerprint(expected)}
+            assert cursor["next"] == B
+            assert set(cursor["retry"]) == ({external._fingerprint(IMAGE)} if interruption == 429 else set())
+            assert OTHER not in site.repo.links().get(a, ())
+            assert not any(f["url"] == OTHER for f in site.repo.sources()[a].get("reviewedFacts", ()))
+    assert site.visited == [TECHNICAL, REVIEW, "tail", A, IMAGE, OTHER]
+    assert not site.repo.has_blob(external.fingerprint(PNG + b"replacement"))
+    assert {a, b} <= site.repo.snapshot(before.version).restrictions.keys()
+    assert b in site.repo.snapshot().restrictions
+    site.clock += timedelta(seconds=901)
+    site.pages[IMAGE] = PNG
+    site.pages[OTHER] = PNG + b"replacement"
+    assert site.run()["external"]["complete"]
+    assert not site.repo.snapshot().restrictions
+    for path in (a, b):
+        assert OTHER in site.repo.links()[path]
+        assert not any(f["url"] == OTHER for f in site.repo.sources()[path].get("reviewedFacts", ()))
+
+
+def test_interrupted_picture_cursor_is_not_persisted_before_publication_succeeds(site):
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}">')
+    site.pages[OTHER] = PNG + b"other"
+    site.run()
+    saved = site.cache.read_bytes()
+    site.pages[IMAGE] = 403
+    result = site.run(commit=False)["external"]
+    assert result["blocked"] == 1 and OTHER not in site.visited
+    assert site.cache.read_bytes() == saved
+    site.pages[IMAGE] = PNG
+    assert site.run()["external"]["complete"]
+    assert site.visited[-2:] == [IMAGE, OTHER]
+
+
+def test_cancelling_an_inflight_picture_preserves_cursor_and_revokes_changed_shared_bytes(site, monkeypatch):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}"><img src="{THIRD}">')
+    site.pages[B] = article(f'乙<img src="{OTHER}">', "次篇")
+    site.pages[OTHER] = site.pages[THIRD] = PNG
+    site.run()
+    saved, head = site.cache.read_bytes(), site.repo.head().active
+    a, b = site.leaf(), site.leaf(B)
+    site.pages[OTHER] = PNG + b"changed"
+    cancelled = False
+    prepare = external.assets.prepare
+
+    async def hold(repository, client, url, *args, **kwargs):
+        nonlocal cancelled
+        if url == IMAGE:
+            with anyio.fail_after(2):
+                await anyio.sleep_forever()
+        result = await prepare(repository, client, url, *args, **kwargs)
+        if url == OTHER:
+            cancelled = True
+        return result
+
+    monkeypatch.setattr(external.assets, "prepare", hold)
+    site.visited.clear()
+    with pytest.raises(CancelledError):
+        engine.run(site.repo, check=False, supplement=True, cancelled=lambda: cancelled, progress=lambda _: None)
+    assert site.visited[-1] == OTHER and THIRD not in site.visited and B not in site.visited
+    assert site.cache.read_bytes() == saved and site.repo.head().active == head
+    assert not site.repo.has_blob(external.fingerprint(site.pages[OTHER]))
+    assert {a, b} <= site.repo.snapshot().restrictions.keys()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), WechatWait("本次排队超时")])
+def test_unavailable_transport_keeps_dated_pictures_without_refreshing_them(site, failure):
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}">')
+    site.pages[OTHER] = PNG + b"other"
+    site.run()
+    _approve_images(site.repo)
+    path = site.leaf()
+    before = site.repo.snapshot()
+    site.clock += timedelta(days=1)
+    site.pages[IMAGE] = failure
+    result = site.run(limits=CrawlLimits(network_retries=0))["external"]
+    assert not result["images"] and result["pending"] == 1 and not result["blocked"]
+    assert site.visited[-2:] == [IMAGE, OTHER]
+    current = site.repo.snapshot()
+    assert current.checked_at[path] == before.checked_at[path]
+    assert "共享图片摘录" in current.documents[path] and not current.restrictions
+    assert site.repo.links()[path] == [IMAGE, OTHER]
+    cursor = json.loads(site.cache.read_bytes())
+    assert not cursor["retry"]
+    if isinstance(failure, WechatWait):
+        assert cursor["photos"] == {A: external._fingerprint(IMAGE)}
+
+
+@pytest.mark.parametrize("failure", [500, TimeoutError(), WechatWait("本次排队超时")])
+def test_temporary_image_gap_defers_later_pictures_but_not_the_next_article(site, failure):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}"><img src="{THIRD}">')
+    site.pages[IMAGE] = failure
+    site.pages[OTHER] = PNG + b"other"
+    site.pages[THIRD] = PNG + b"third"
+    result = site.run(limits=CrawlLimits(network_retries=0))["external"]
+    assert result["pending"] == 1 and not result["images"] and not result["blocked"]
+    assert site.visited[3:] == [A, IMAGE, OTHER, B]
+    path = site.leaf()
+    assert not site.repo.links().get(path) and not site.repo.has_blob(external.fingerprint(site.pages[OTHER]))
+    assert [gap["url"] for gap in site.repo.sources()[path]["missingAssets"]] == [IMAGE, OTHER, THIRD]
+    cursor = json.loads(site.cache.read_bytes())
+    first = IMAGE if isinstance(failure, WechatWait) else OTHER
+    assert cursor["photos"] == {A: external._fingerprint(first)} and not cursor["retry"]
+    site.repo = Repository(site.repo.path)
+    site.pages[IMAGE] = PNG
+    assert site.run()["external"]["complete"]
+    assert site.visited[4] == first and site.repo.links()[path] == [IMAGE, OTHER, THIRD]
+    assert not site.repo.sources()[path]["missingAssets"]
+
+
+@pytest.mark.parametrize("failure", [404, 410, 500])
+def test_permanent_picture_failure_cannot_starve_later_images(site, failure):
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}"><img src="{THIRD}">')
+    site.pages[IMAGE] = failure
+    site.pages[OTHER] = PNG + b"other"
+    site.pages[THIRD] = PNG + b"third"
+    result = site.run()["external"]
+    path = site.leaf()
+    if failure == 500:
+        assert result["images"] == 0 and THIRD not in site.visited
+        site.run()
+        assert site.visited[3:] == [OTHER, THIRD, IMAGE]
+        assert not site.repo.sources()[path]["withdrawn"]
+    else:
+        assert result["images"] == 2 and site.visited[-3:] == [IMAGE, OTHER, THIRD]
+        assert site.repo.sources()[path]["withdrawn"] == [IMAGE]
+    assert site.repo.links()[path] == [OTHER, THIRD]
+
+
+def test_alternating_temporary_failures_cannot_starve_buffered_images_across_restarts(site):
+    urls = [IMAGE, OTHER, THIRD, FOURTH]
+    site.pages[A] = article("甲" + "".join(f'<img src="{url}">' for url in urls))
+    site.pages[IMAGE] = site.pages[THIRD] = 500
+    site.pages[OTHER] = PNG + b"second"
+    site.pages[FOURTH] = PNG + b"fourth"
+    for first in (IMAGE, OTHER, FOURTH):
+        site.repo = Repository(site.repo.path)
+        result = site.run()["external"]
+        assert site.visited[3] == first
+        assert result["pending"] == 1 and not result["blocked"]
+    path = site.leaf()
+    assert site.repo.links()[path] == [OTHER, FOURTH]
+    site.pages[IMAGE] = site.pages[THIRD] = PNG
+    site.repo = Repository(site.repo.path)
+    assert site.run()["external"]["complete"]
+    assert site.repo.links()[path] == urls
+    assert not json.loads(site.cache.read_bytes())["photos"]
+
+
+def test_shared_image_between_failures_gets_its_own_turn_across_restarts(site):
+    site.pages[TECHNICAL] = page(TECHNICAL, B, title="次篇")
+    site.pages[B] = article(f'乙<img src="{OTHER}">', "次篇")
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}"><img src="{THIRD}">')
+    site.pages[IMAGE] = site.pages[THIRD] = 500
+    site.pages[OTHER] = PNG + b"shared"
+    for index, marker in enumerate((OTHER, IMAGE, OTHER)):
+        site.repo = Repository(site.repo.path)
+        report = site.run()["external"]
+        assert report["pending"] == 1 and report["images"] == 1 and not report["blocked"]
+        assert site.visited[2:5] == [B, OTHER, A] and site.visited.count(OTHER) == 1
+        assert json.loads(site.cache.read_bytes())["photos"] == {A: external._fingerprint(marker)}
+        assert site.repo.links()[site.leaf(B)] == [OTHER]
+        assert site.repo.links().get(site.leaf(), []) == ([OTHER] if index else [])
+
+
+def test_alternating_slow_rate_limits_prefer_untried_then_rotate_deferred_images(site, monkeypatch):
+    urls = [IMAGE, OTHER, THIRD, FOURTH]
+    site.pages[A] = article("甲" + "".join(f'<img src="{url}">' for url in urls))
+    site.pages[IMAGE] = site.pages[THIRD] = 429
+    site.pages[OTHER] = PNG + b"second"
+    site.pages[FOURTH] = PNG + b"fourth"
+    request = Fetcher._request
+
+    async def slow_limit(fetcher, url, *args, **kwargs):
+        result = await request(fetcher, url, *args, **kwargs)
+        if result.status == 429:
+            await anyio.sleep(0)  # The other request has already started before the 429 is known.
+        return result
+
+    monkeypatch.setattr(Fetcher, "_request", slow_limit)
+    for index, first in enumerate((IMAGE, THIRD, FOURTH, OTHER)):
+        site.repo = Repository(site.repo.path)
+        report = site.run()["external"]
+        assert report["pending"] == report["blocked"] == 1
+        assert site.visited[3] == first
+        if index < 2:
+            assert site.visited[3:] == urls[index * 2:index * 2 + 2]
+            assert not site.repo.links().get(site.leaf())
+        cursor = json.loads(site.cache.read_bytes())
+        assert len(cursor["retry"]) == 1
+        assert next(iter(cursor["retry"].values())) == int(site.clock.timestamp()) + 900
+        site.clock += timedelta(seconds=901)
+    assert site.repo.links()[site.leaf()] == [OTHER, FOURTH]
+    site.pages[IMAGE] = site.pages[THIRD] = PNG
+    site.repo = Repository(site.repo.path)
+    assert site.run()["external"]["complete"]
+    assert site.repo.links()[site.leaf()] == urls
+
+
+@pytest.mark.parametrize("mode", ["new", "changed", "collected-first"])
+def test_shared_success_cannot_jump_a_gap_in_another_article(site, mode):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}">')
+    site.pages[B] = article(f'乙<img src="{OTHER}">', "次篇")
+    if mode == "collected-first":
+        site.pages[TECHNICAL] = page(TECHNICAL, B, title="次篇")
+    if mode == "changed":
+        site.pages[OTHER] = PNG + b"old"
+        site.run()
+        _approve_images(site.repo)
+        old = site.repo.snapshot()
+    site.pages[IMAGE] = 500
+    site.pages[OTHER] = PNG + b"new"
+    report = site.run()["external"]
+    a, b = site.leaf(), site.leaf(B)
+    assert report["images"] == report["pending"] == 1
+    assert site.repo.links()[b] == [OTHER] and not site.repo.links().get(a)
+    assert [gap["url"] for gap in site.repo.sources()[a]["missingAssets"]] == [IMAGE, OTHER]
+    assert not site.repo.sources()[b]["missingAssets"]
+    assert "bodyCheckedAt" not in site.repo.sources()[a]
+    if mode == "changed":
+        assert {a, b} <= site.repo.snapshot(old.version).restrictions.keys()
+        assert all("附图摘录" not in site.repo.snapshot().documents[path] for path in (a, b))
+    site.pages[IMAGE] = PNG
+    site.repo = Repository(site.repo.path)
+    assert site.run()["external"]["complete"]
+    assert site.repo.links()[a] == [IMAGE, OTHER]
+
+
+def test_later_owner_can_fill_the_gap_and_its_deferred_sibling_together(site):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}">')
+    site.pages[B] = article(f'乙<img src="{OTHER}"><img src="{IMAGE}">', "次篇")
+    site.pages[IMAGE] = [500, PNG]
+    site.pages[OTHER] = PNG + b"other"
+    report = site.run()["external"]
+    assert report["complete"] and report["images"] == 2
+    assert site.repo.links()[site.leaf()] == [IMAGE, OTHER]
+    assert site.repo.links()[site.leaf(B)] == [OTHER, IMAGE]
+    assert not json.loads(site.cache.read_bytes())["photos"]
+
+
 @pytest.mark.parametrize("later", [404, 410, PNG + b"changed"])
-@pytest.mark.parametrize("change", ["membership", "another-picture"])
+@pytest.mark.parametrize("change", ["membership", "membership-buffered", "another-picture"])
 def test_later_observation_of_shared_bytes_supersedes_early_borrowed_review(site, later, change):
     site.pages[REVIEW] = page(REVIEW, count=2)
-    site.pages[A] = article(f'<img data-src="{IMAGE}"><img data-src="{OTHER}">甲')
+    # Only a picture accepted before the temporary failure can supply evidence
+    # once the shared image has invalidated the previous article.
+    images = (OTHER, IMAGE) if change == "membership" else (IMAGE, OTHER)
+    site.pages[A] = article("".join(f'<img data-src="{u}">' for u in images) + "甲")
     site.pages[B] = article(f'<img data-src="{IMAGE}">乙', "次篇")
     site.pages[OTHER] = PNG + b"other"
     site.run()
@@ -508,7 +943,7 @@ def test_later_observation_of_shared_bytes_supersedes_early_borrowed_review(site
     a, b = site.leaf(), site.leaf(B)
     previous = site.repo.snapshot()
     assert all("共享图片摘录" in previous.documents[path] for path in (a, b))
-    if change == "membership":
+    if change.startswith("membership"):
         del site.feeds["技术支持"]
     else:
         site.pages[OTHER] = PNG + b"updated"
@@ -651,13 +1086,14 @@ def test_album_withdrawal_removes_only_that_scope_across_export_rollback_and_rec
     assert {catalog, single} <= site.repo.snapshot(first).restrictions.keys()
 
 
-@pytest.mark.parametrize("failure", [404, 410, 500, TimeoutError()])
+@pytest.mark.parametrize("failure", [404, 410, 500, TimeoutError(), b'{"base_resp":{"ret":-1}}'])
 def test_missing_continuation_is_not_an_album_withdrawal(site, failure):
     site.pages[REVIEW] = page(REVIEW, count=2)
     site.run()
     site.pages["tail"] = failure
-    result = site.run()
+    result = site.run(limits=CrawlLimits(network_retries=0))
     assert not result["external"]["complete"] and result["external"]["pending"] == 1
+    assert not result["external"]["blocked"] and A in site.visited
     assert not result["candidate"]
     snapshot = site.repo.snapshot()
     assert not snapshot.restrictions and site.leaf(B) in snapshot.warnings
@@ -798,6 +1234,37 @@ def test_image_budget_exhaustion_records_unattempted_images_and_retries_them(sit
     assert not site.repo.sources()[path]["missingAssets"]
 
 
+def test_budget_used_by_last_body_resumes_its_unsent_pictures_across_restarts(site):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[B] = article(f'乙<img src="{IMAGE}"><img src="{OTHER}">', "次篇")
+    site.pages[OTHER] = PNG + b"other"
+    site.limit = 5  # Three album requests, then two bodies or one body and one picture.
+    for expected, marker in (([A, B], IMAGE), ([B, IMAGE], OTHER), ([A, B], OTHER), ([B, OTHER], IMAGE)):
+        site.repo = Repository(site.repo.path)
+        result = site.run()["external"]
+        assert site.visited[3:] == expected and not result["complete"]
+        cursor = json.loads(site.cache.read_bytes())
+        assert cursor["next"] == (B if expected == [A, B] else A)
+        assert cursor["photos"] == {B: external._fingerprint(marker)}
+    assert site.repo.links()[site.leaf(B)] == [IMAGE, OTHER]
+    site.limit = None
+    assert site.run()["external"]["complete"]
+    assert not json.loads(site.cache.read_bytes())["photos"]
+
+
+def test_budget_for_only_one_body_keeps_rotating_even_without_a_picture_request(site):
+    site.pages[REVIEW] = page(REVIEW, count=2)
+    site.pages[A] = article(f'甲<img src="{IMAGE}">')
+    site.pages[B] = article(f'乙<img src="{OTHER}">', "次篇")
+    site.pages[OTHER] = PNG + b"other"
+    site.limit = 4
+    for first in (A, B, A, B):
+        site.repo = Repository(site.repo.path)
+        assert not site.run()["external"]["complete"]
+        assert site.visited[3:] == [first]
+    assert set(json.loads(site.cache.read_bytes())["photos"]) == {A, B}
+
+
 def test_photos_resume_across_articles_after_cancellation_and_four_budget_limited_rounds(site):
     other_images = [url.replace("640", "800") for url in (IMAGE, OTHER)]
     site.pages[REVIEW] = page(REVIEW, count=2)
@@ -833,6 +1300,10 @@ def test_photos_drop_detached_articles_and_outdated_image_markers(site):
     site.pages[B] = article(f'乙<img data-src="{OTHER}">', "次篇")
     site.pages[IMAGE] = site.pages[OTHER] = 302
     site.run()
+    assert set(json.loads(site.cache.read_bytes())["photos"]) == {A}
+    assert B not in site.visited
+    site.run()
+    assert A not in site.visited
     assert set(json.loads(site.cache.read_bytes())["photos"]) == {A, B}
     site.pages[REVIEW] = page(REVIEW)
     site.pages[A] = article("不再附图")

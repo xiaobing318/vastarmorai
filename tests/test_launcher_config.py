@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from contextlib import nullcontext
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,6 +18,7 @@ from vastarmorai_service_manager import cli, installation, providers, state
 from vastarmorai_service_manager.config import (
     gateway_capacity, gateway_configuration, has_legacy_proxy_flags, load_config, validate_configuration_data,
 )
+from vastarmorai_service_manager.materials_sync.limits import CrawlLimits, crawl_options
 from vastarmorai_service_manager.preset import portable_preset
 
 
@@ -373,23 +375,70 @@ def test_embedding_paths_and_options_do_not_require_model_files(tmp_path, monkey
 def test_v5_materials_sync_defaults_and_overrides(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    defaults = {
-        "enabled": False, "dailyAt": "03:00", "requestsPerSecond": 2,
-        "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+    schedule = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30}
+    conservative = {
+        "requestsPerSecond": 2, "maxInFlight": 4, "parserThreads": 2,
+        "networkRetries": 2, "maxRoundMinutes": 45, "maxRequests": 2000,
     }
-    assert raw.pop("materialsSync") == defaults
+    balanced = {
+        "requestsPerSecond": 4, "maxInFlight": 8, "parserThreads": "auto",
+        "networkRetries": 3, "maxRoundMinutes": 120, "maxRequests": 6000,
+    }
+    assert raw.pop("materialsSync") == schedule | balanced == load_config(path).raw["materialsSync"]
+    assert crawl_options()["presets"] == {
+        "conservative": conservative, "balanced": balanced,
+        "performance": {**balanced, "requestsPerSecond": 8, "maxInFlight": 24},
+    }
+    defaults = schedule | conservative
+    assert CrawlLimits().as_dict() == conservative
     path.write_text(json.dumps(raw), encoding="utf-8")
     assert load_config(path).raw["materialsSync"] == defaults
     assert json.loads(path.read_text(encoding="utf-8")) == raw
     for partial in ({}, {"enabled": True}, {"dailyAt": "00:00"}, {"dailyAt": "23:59"}, {"hybrid": True},
                     {"enabled": False, "dailyAt": "21:00", "hybrid": False, "requestsPerSecond": 1},
-                    {"maxVersions": 1, "idleSeconds": 5}, {"maxVersions": 10, "idleSeconds": 3600}):
-        assert validate_configuration_data({**raw, "materialsSync": partial})["materialsSync"] == defaults | partial
+                    {"maxVersions": 1, "idleSeconds": 5}, {"maxVersions": 10, "idleSeconds": 3600},
+                    {"networkRetries": 0, "maxRequests": 100}, {"parserThreads": "auto"}):
+        effective = validate_configuration_data({**raw, "materialsSync": partial})["materialsSync"]
+        assert effective == defaults | partial
+        assert CrawlLimits.from_settings(partial) == CrawlLimits.from_settings(effective)
+
+
+@pytest.mark.parametrize("field, minimum, maximum", [
+    ("requestsPerSecond", 1, 8), ("maxInFlight", 1, 24), ("parserThreads", 1, 32),
+    ("networkRetries", 0, 5), ("maxRoundMinutes", 5, 180), ("maxRequests", 100, 10000),
+])
+def test_materials_crawl_bounds_for_schema_editor_and_runtime(field, minimum, maximum):
+    raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
+    assert crawl_options()["ranges"][field] == {"minimum": minimum, "maximum": maximum}
+    for value in (minimum, maximum):
+        settings = {field: value}
+        assert validate_configuration_data({**raw, "materialsSync": settings})["materialsSync"][field] == value
+        assert CrawlLimits.from_settings(settings).as_dict()[field] == value
+    for value in (minimum - 1, maximum + 1, None, True, False, "1", "AUTO", 1.5, [], {}):
+        with pytest.raises(ValueError, match=field):
+            validate_configuration_data({**raw, "materialsSync": {field: value}})
+        with pytest.raises(ValueError, match=field):
+            CrawlLimits.from_settings({field: value})
+    with pytest.raises(ValueError, match=field):
+        CrawlLimits.from_settings({field: float(minimum)})
+
+
+@pytest.mark.parametrize("cpus, expected", [(None, 1), (1, 1), (5, 2), (64, 32), (128, 32)])
+def test_auto_parser_threads_and_immutable_snapshot(monkeypatch, cpus, expected):
+    monkeypatch.setattr(os, "process_cpu_count", lambda: cpus)
+    settings = {"parserThreads": "auto"}
+    limits = CrawlLimits.from_settings(settings)
+    settings["parserThreads"] = 3
+    assert limits.effective_threads == crawl_options()["autoThreads"] == expected
+    assert limits.as_dict()["parserThreads"] == "auto"
+    assert CrawlLimits.from_settings(settings).effective_threads == 3
+    with pytest.raises(FrozenInstanceError):
+        limits.parser_threads = 1
 
 
 @pytest.mark.parametrize("settings", [
     False, None, [], {"enabled": 1}, {"enabled": "false"}, {"timezone": "UTC"}, {"hybrid": 1}, {"hybrid": "true"},
-    *({"requestsPerSecond": value} for value in (None, True, False, 0, 3, 1.5, "2")),
+    *({"parserThreads": value} for value in (" auto", "auto ", "2", "")),
     *({"maxVersions": value} for value in (None, True, 0, 11, 1.5, "3")),
     *({"idleSeconds": value} for value in (None, True, 4, 3601, 10.5, "30")),
     *({"dailyAt": value} for value in (None, 300, "3:00", "24:00", "23:60", "１２:００", "00:00\n")),

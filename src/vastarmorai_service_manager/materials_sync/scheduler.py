@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from .. import lifecycle_gate, state
 from .embedding_runtime import EmbeddingRuntime
+from .limits import CrawlLimits
 
 if TYPE_CHECKING:
     from ..admin_settings import AdminSettings
@@ -74,10 +75,6 @@ def activation_slot(config: Path, settings: dict) -> str | None:
     return _activation(config)[1].get(settings["dailyAt"]) if settings["enabled"] else None
 
 
-class RateConflict(RuntimeError):
-    """A running task has reserved its configured request rate."""
-
-
 class Scheduler:
     def __init__(self, repository: Repository, publisher: Publisher, settings: Callable[[], dict],
                  logger: logging.Logger, *, hybrid: bool = False):
@@ -98,7 +95,6 @@ class Scheduler:
         self._error: str | None = None
         self._next: str | None = None
         self._scheduled = False
-        self._rate = 2
         self._cancel_timer = threading.Event()
         self._schedule: tuple[bool, str] | None = None
         self._last = repository.last_slot()
@@ -129,9 +125,15 @@ class Scheduler:
                     "progress": dict(self._progress), "nextAt": self._next, "error": self._error,
                     **index, **vision}
 
+    @property
+    def scheduled_task_cancelled(self) -> bool:
+        # The supervisor reads this under the settings lock. Never acquire the
+        # admission lock here because save_settings takes them in the opposite order.
+        return self._scheduled and self._cancel_timer.is_set()
+
     def _cancelled(self) -> bool:
         return (not self.available or not self._writes or self._writes.draining or self._writes.closed
-                or self._scheduled and self._cancel_timer.is_set())
+                or self.scheduled_task_cancelled)
 
     def stop(self) -> None:
         self._stop.set()
@@ -190,16 +192,16 @@ class Scheduler:
             if (not schedule[0] or not self.available or self._running or self._writes.materials_busy
                     or (self._last is not None and self._last >= slot)):
                 return
-            self._submit("update", slot, None, rate=settings.get("requestsPerSecond", 2))
+            self._submit("update", slot, None, limits=CrawlLimits.from_settings(settings))
             self._last = slot
 
     def save_settings(self, store: AdminSettings, revision: str, settings: dict) -> dict:
-        # Hold admission until the atomic replace. A timer cannot reserve a stale rate.
+        # Hold admission until the atomic replace so new tasks use the saved limits.
         with self._lock:
-            if self._running and settings.get("requestsPerSecond", self._rate) != self._rate:
-                if store.materials_snapshot()["revision"] == revision:
-                    raise RateConflict("资料任务结束后才能修改请求速率")
-            return store.save_materials(revision, settings)
+            result = store.save_materials(revision, settings, busy=self._running is not None)
+            if self._scheduled and not result["settings"]["enabled"]:
+                self._cancel_timer.set()
+            return result
 
     def submit(self, action: str, *, expected: tuple[int, int] | None = None, revision: str | None = None,
                review: dict | None = None) -> str:
@@ -208,10 +210,10 @@ class Scheduler:
             raise ValueError("资料操作无效")
         with self._lock:
             return self._submit(action, None, expected, revision, review=review,
-                                rate=self.settings().get("requestsPerSecond", 2))
+                                limits=CrawlLimits.from_settings(self.settings()))
 
     def _submit(self, action: str, slot: str | None, expected: tuple[int, int] | None,
-                revision: str | None = None, *, rate: int, review: dict | None = None) -> str:
+                revision: str | None = None, *, limits: CrawlLimits, review: dict | None = None) -> str:
         writes = self._writes
         if self._running or writes is None:
             raise RuntimeError("资料库忙或尚未就绪")
@@ -250,10 +252,9 @@ class Scheduler:
             self.repository.start(task, "scheduled" if slot is not None else action, slot)
             started = True
             self._scheduled = slot is not None
-            self._rate = rate
             self._cancel_timer.clear()
             self._running, self._action, self._progress, self._error = task, action, {}, None
-            self._worker = threading.Thread(target=self._execute, args=(task, action, target, revision, review),
+            self._worker = threading.Thread(target=self._execute, args=(task, action, target, revision, limits, review),
                                             name="materials-update", daemon=True)
             self._worker.start()
         except BaseException:
@@ -274,7 +275,7 @@ class Scheduler:
             self._writes.active -= 1
             self._writes.condition.notify_all()
 
-    def _execute(self, task: str, action: str, target: int | None, revision: str | None,
+    def _execute(self, task: str, action: str, target: int | None, revision: str | None, limits: CrawlLimits,
                  review: dict | None = None) -> None:
         result, report = "failed", {}
         error = None
@@ -325,7 +326,7 @@ class Scheduler:
                 try:
                     report = engine.run(self.repository, check=action == "check", supplement=action == "supplement",
                                         cancelled=self._cancelled,
-                                        progress=progress, refresh=refresh, requests_per_second=self._rate)
+                                        progress=progress, refresh=refresh, limits=limits)
                 finally:
                     # Activation seals the report, so persist the last sample before publishing.
                     flush()

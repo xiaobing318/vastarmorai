@@ -69,7 +69,7 @@ def columns(site, monkeypatch):
     replay = Fetcher.get
     requested = []
 
-    async def request(self, url, headers, limit):
+    async def request(self, url, headers, limit, **kwargs):
         requested.append(url)
         assert url in pages, f"目录外请求 {url}"
         return await replay(self, url)

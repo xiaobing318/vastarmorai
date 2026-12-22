@@ -183,7 +183,9 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
         raise ValueError(f"Unexpected default release ports: {ports}")
     verify_default_models(defaults, raw)
     sync = {
-        "enabled": False, "dailyAt": "03:00", "requestsPerSecond": 2,
+        "enabled": False, "dailyAt": "03:00", "requestsPerSecond": 4,
+        "maxInFlight": 8, "parserThreads": "auto", "networkRetries": 3,
+        "maxRoundMinutes": 120, "maxRequests": 6000,
         "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
     }
     template = json.loads((defaults / "vastarmorai.json").read_text(encoding="utf-8-sig"))
