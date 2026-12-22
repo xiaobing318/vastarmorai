@@ -29,7 +29,7 @@ from vastarmorai_mcp_materials import retrieval
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.embedding_client import probe_embeddings, router_request
 from vastarmorai_service_manager import processes
-from vastarmorai_service_manager.config import load_config, resolve_path
+from vastarmorai_service_manager.config import load_config
 from vastarmorai_service_manager.materials_sync import embedding_model, embedding_runtime
 
 
@@ -129,8 +129,7 @@ def benchmark_model(config_path: Path, callback: Callable[[EmbeddingSettings], d
         options = config.raw["embeddingServer"]
         if models and install:
             config = replace(config, executable=install.resolve() / "bin" / config.executable.name,
-                             models_root=models.resolve(),
-                             embedding_models_dir=resolve_path(options["modelsDirectory"], models.resolve()))
+                             models_root=models.resolve())
         if quant:
             copy = weight_pair(root, config.models_root, config.embedding_preset, quant == "F16")
             config = replace(config, embedding_preset=copy)

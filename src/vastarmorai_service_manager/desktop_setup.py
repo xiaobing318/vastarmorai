@@ -121,7 +121,8 @@ class Setup(QWidget):
 
         grid = QGridLayout()
         grid.addWidget(label("运行路径", "heading"), 0, 0)
-        hint = label("两种模型共用安装目录和模型根目录。扫描目录相对于模型根目录，其他路径相对于配置文件。", "note")
+        hint = label("两种模型共用安装目录和模型根目录。下方的相对路径以配置文件所在目录为准，"
+                     "INI 预设中的相对路径以模型根目录为准。", "note")
         hint.setWordWrap(True)
         grid.addWidget(hint, 0, 1, 1, 2)
         self.fields = {}
@@ -287,10 +288,7 @@ class Setup(QWidget):
 
     def browse(self, key: str, edit: QLineEdit):
         try:
-            base = self.path.parent
-            if key == "modelsDirectory":
-                base = resolve_path(self.fields["modelsRoot"].text(), base)
-            start = str(resolve_path(edit.text(), base))
+            start = str(resolve_path(edit.text(), self.path.parent))
         except (ValueError, OSError, RuntimeError):
             start = str(self.path.parent)
         if key == "modelsPreset":

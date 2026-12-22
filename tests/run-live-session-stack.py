@@ -41,7 +41,7 @@ def configure(config: Path) -> dict[str, str]:
     raw["mcpServers"][0]["settings"]["root"] = "./materials"
     raw["gateway"]["port"] = chat
     raw["admin"]["port"] = admin
-    raw["llamaServer"].update(installDirectory="./llama.cpp-bin", modelsRoot="./models", modelsDirectory=".",
+    raw["llamaServer"].update(installDirectory="./llama.cpp-bin", modelsRoot="./models",
                               modelsPreset="./models.ini", preferredPort=model, arguments=[])
     raw["startup"].update(llamaPortSearchLimit=1, pollIntervalMilliseconds=50)
     write_json(config, raw)

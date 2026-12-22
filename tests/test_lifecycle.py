@@ -217,7 +217,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_executable:
     raw = json.loads(config.read_text(encoding="utf-8"))
     gateway, llama, materials_port, _spare, admin = deployment_ports(5)
     raw["llamaServer"].update({
-        "installDirectory": str(fake_executable.parent.parent), "modelsRoot": "./models", "modelsDirectory": ".",
+        "installDirectory": str(fake_executable.parent.parent), "modelsRoot": "./models",
         "modelsPreset": "./models.ini", "preferredPort": llama, "arguments": ["--ui-mcp-proxy"],
     })
     raw["mcpServers"] = [service for service in raw["mcpServers"] if service["type"] == "materials"]

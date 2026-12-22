@@ -55,8 +55,8 @@ def _secondary_profile(store):
 
 def test_model_paths_and_hybrid_are_saved_as_one_revision(deployment, monkeypatch):
     original, revision = deployment.launch_snapshot()
-    paths = {"installDirectory": "安装", "modelsRoot": "模型", "modelsDirectory": "chat"}
-    embedding = {"modelsDirectory": "向量", "modelsPreset": "embedding.ini", "device": "cpu"}
+    paths = {"installDirectory": "安装", "modelsRoot": "模型", "modelsPreset": "chat.ini"}
+    embedding = {"modelsPreset": "embedding.ini", "device": "cpu"}
     deployment.save_paths(revision, paths, embedding=embedding, hybrid=False)
     saved, updated = deployment.launch_snapshot()
     assert saved == {
@@ -67,8 +67,10 @@ def test_model_paths_and_hybrid_are_saved_as_one_revision(deployment, monkeypatc
     }
     with pytest.raises(RevisionConflict):
         deployment.save_paths(revision, {}, embedding={"device": "auto"}, hybrid=True)
+    with pytest.raises(ValueError, match="llamaServer"):
+        deployment.save_paths(updated, {"modelsPreset": ""})
     for invalid in ({"modelsRoot": "bad"}, {"installDirectory": "bad"}, {"device": "gpu"},
-                    {"inputBytes": "2000"}, {"modelsDirectory": 1}):
+                    {"inputBytes": "2000"}, {"modelsPreset": 1}, {"modelsPreset": ""}):
         with pytest.raises(ValueError, match="embeddingServer"):
             deployment.save_paths(updated, {"modelsRoot": "bad"}, embedding=invalid, hybrid=True)
     with pytest.raises(ValueError, match="materialsSync"):

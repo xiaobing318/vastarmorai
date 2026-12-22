@@ -29,11 +29,10 @@
     "llamaServer": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：配置启动器要运行的 llama-server。候选值：包含以下六个必填字段的对象，分别指定安装目录、模型根目录、扫描目录、预设、首选端口和附加参数。影响：启动器使用指定的 llama.cpp 安装，按所选模型配置与参数生成命令行。",
+      "description": "作用：配置启动器要运行的 llama-server。候选值：指定安装目录、模型根目录、预设、首选端口和附加参数的对象。影响：启动器仅通过预设选择聊天模型，每次启动使用独立的模型缓存。",
       "required": [
         "installDirectory",
         "modelsRoot",
-        "modelsDirectory",
         "modelsPreset",
         "preferredPort",
         "arguments"
@@ -47,12 +46,7 @@
         "modelsRoot": {
           "type": "string",
           "minLength": 1,
-          "description": "作用：指定模型文件的根目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ../ModelsData/TransformerModels。影响：主模型和嵌入服务各自的 modelsDirectory 和预设中以相对路径指定的模型文件均从此目录解析，启动检查要求该目录存在。"
-        },
-        "modelsDirectory": {
-          "type": "string",
-          "minLength": 1,
-          "description": "作用：选择 llama-server 扫描模型的目录。候选值：非空的本机绝对路径，或相对 modelsRoot 的路径，模板值为 SmartXH。影响：绝对路径直接指定扫描位置，SmartXH 会扫描 modelsRoot 下的 SmartXH 子目录。启动器将选定目录传给 --models-dir，目录不存在时启动失败。"
+          "description": "作用：指定模型文件的根目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ../ModelsData/TransformerModels。影响：主模型和嵌入预设内的相对模型路径均从此目录解析，绝对路径保持不变。启动检查要求该目录存在。"
         },
         "modelsPreset": {
           "type": "string",
@@ -78,9 +72,8 @@
     "embeddingServer": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：配置内置资料库混合检索所用的独立嵌入服务。候选值：包含以下七个必填字段的对象，指定扫描目录、预设、设备、两种输入模板、相似度阈值和输入预算。影响：重启整套服务后生效。仅在启用 materialsSync.hybrid 时使用，服务不可用时保留结构化和关键词检索。",
+      "description": "作用：配置资料库混合检索所用的独立嵌入服务。候选值：指定预设、设备、两种输入模板、相似度阈值和输入预算的对象。影响：重启整套服务后生效。仅在启用 materialsSync.hybrid 时使用，服务不可用时保留结构化和关键词检索。",
       "required": [
-        "modelsDirectory",
         "modelsPreset",
         "device",
         "queryTemplate",
@@ -89,12 +82,6 @@
         "inputBytes"
       ],
       "properties": {
-        "modelsDirectory": {
-          "type": "string",
-          "minLength": 1,
-          "pattern": "\\S",
-          "description": "作用：指定嵌入服务的模型扫描目录。候选值：本机绝对路径，或相对 llamaServer.modelsRoot 的路径，模板值为 embeddinggemma-2。影响：仅嵌入服务使用此目录。目录缺失时提示警告，内置资料库仍可使用常规检索。"
-        },
         "modelsPreset": {
           "type": "string",
           "minLength": 1,

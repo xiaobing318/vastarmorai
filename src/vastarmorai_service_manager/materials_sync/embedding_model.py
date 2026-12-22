@@ -75,8 +75,6 @@ def _weights(path: Path) -> tuple[Path, ...]:
 
 def read_preset(config: LauncherConfig) -> Preset:
     """Read only path metadata for diagnostics. Never forward unvalidated INI lines."""
-    if not config.embedding_models_dir.is_dir():
-        raise FileNotFoundError(f"缺少嵌入模型扫描目录：{config.embedding_models_dir}")
     rendered = render_preset(config.embedding_preset, config.models_root, validate_files=False)
     name = ""
     version = False
@@ -100,9 +98,6 @@ def read_preset(config: LauncherConfig) -> Preset:
         supplied[key] = value
     if not name or "model" not in supplied:
         raise ValueError("嵌入预设必须指定一个 model")
-    # A same-name subdirectory may silently merge auto-discovered draft/projector files.
-    if (config.embedding_models_dir / name).is_dir():
-        raise ValueError("嵌入预设名称与扫描目录下的子目录冲突，请更改模型节名称")
     # Accept the old shipped GPU hint for migration, but placement always wins.
     if supplied.pop("n-gpu-layers", "all") != "all" or any(
         supplied.get(key, value) != value for key, value in _FIXED.items()
@@ -265,7 +260,7 @@ def server_args(config: LauncherConfig, preset: Preset, port: int, destination: 
     contents = f"version = 1\n\n[{preset.name}]\n" + "".join(f"{k} = {v}\n" for k, v in values.items())
     checked_path(destination).write_text(contents, encoding="utf-8", newline="\n")
     args = [str(config.executable), "--host", "127.0.0.1", "--port", str(port),
-            "--models-dir", str(config.embedding_models_dir), "--models-preset", str(destination),
+            "--models-preset", str(destination),
             "--models-max", "1", "--no-models-autoload", "--offline", "--no-ui", "--no-ui-mcp-proxy"]
     if not preset.mmproj:
         args.append("--no-mmproj")

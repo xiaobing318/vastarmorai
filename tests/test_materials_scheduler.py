@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime
 import logging
 import os
@@ -628,11 +629,12 @@ verified_at = 2026-12-17
 
 
 def test_missing_embedding_weights_do_not_prevent_lexical_search(tmp_path, monkeypatch):
+    from vastarmorai_service_manager.config import load_config
     from vastarmorai_service_manager.materials_sync import activity
     from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
 
-    manager = Mock()
-    manager.config.embedding_models_dir = tmp_path / "missing"
+    config = load_config(Path(__file__).resolve().parents[1] / "vastarmorai.json", validate_files=False)
+    manager = Mock(config=replace(config, models_root=tmp_path))
     runtime = EmbeddingRuntime(True, logging.getLogger("test"))
     gate = Mock()
     gate.ready.return_value = False

@@ -76,8 +76,11 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     home = root / "home"
     env.update(VASTARMORAI_HOME=str(home), TMPDIR=str(root), TEMP=str(root), TMP=str(root),
                PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
+    legacy = False
     if getattr(args, "live", False):
-        print(smoke.command(cli, ["--Version"], root, env).strip(), flush=True)
+        version = smoke.command(cli, ["--Version"], root, env).strip()
+        print(version, flush=True)
+        legacy = args.installed and tuple(map(int, version.split()[-1].split("."))) < (0, 18, 1)
     smoke.command(cli, ["--Initialize"], root, env)
     config = smoke.profile_config(env)
     raw = json.loads(config.read_bytes())
@@ -129,7 +132,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         preset = root / "chat-only.ini"
         llama = raw["llamaServer"]
         preset.write_text(render_preset(config.parent / llama["modelsPreset"], args.models_root), encoding="utf-8")
-        llama.update(modelsRoot=str(empty), modelsDirectory=".", modelsPreset=str(preset))
+        llama.update(modelsRoot=str(empty), modelsPreset=str(preset))
     smoke.write_json(config, raw)
     db = state.data_dir(config, base=home / "data") / "materials.sqlite3"
     assert vector_store.cache_path(db).exists() == bool(restart)
@@ -164,9 +167,22 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         setup = state.state_dir(config, base=home / "state") / runtime["runId"] / "admin-setup.code"
         rendered = (setup.parent / "models.ini").read_text(encoding="utf-8-sig")
         expected = render_preset(reference, args.models_root)
-        assert rendered.splitlines() == expected.splitlines(), "实际运行的 SmartXH 模型或参数与候选预设不同"
+        def effective(text: str) -> list[str]:
+            return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(("#", ";"))]
+
+        assert effective(rendered) == effective(expected), "实际运行的 SmartXH 模型或参数与候选预设不同"
         for file in customer_stack.SMARTXH_FILES:
             assert (args.models_root / file).is_file()
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=15) as chat:
+            items = chat.get("/models").raise_for_status().json()["data"]
+        names = [entry["id"] for entry in items]
+        if legacy:
+            assert "SmartXH" in names
+            print("Legacy chat model list:", names, flush=True)
+        else:
+            assert names == ["SmartXH"], "聊天模型列表含有预设外的条目"
+            print("Verified preset-only chat model list: SmartXH", flush=True)
         if getattr(args, "live", False):
             print("Verified runtime preset", *customer_stack.SMARTXH_FILES, flush=True)
         with httpx.Client(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=60) as client:
@@ -215,6 +231,7 @@ def _check_cleanup(home: Path, db: Path, runtime: dict, key: str) -> None:
     assert not any(db.with_name(db.name + suffix).exists() for suffix in ("-journal", "-shm", "-wal"))
     assert not list((home / "state").rglob("materials-embedding*"))
     assert not list((home / "state").rglob("embedding-cache-*"))
+    assert not list((home / "state").rglob("llama-cache"))
     if key:
         logs = list((home / "state/logs").glob("*/*.log*"))
         if not logs or any(key.encode() in path.read_bytes() for path in logs):

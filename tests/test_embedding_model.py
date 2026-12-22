@@ -31,7 +31,7 @@ def config(tmp_path):
     (folder / "encoder.gguf").write_bytes(b"GGUFcustom")
     preset = tmp_path / "preset.ini"
     preset.write_text(BASE, encoding="utf-8")
-    return replace(launcher, models_root=tmp_path, embedding_models_dir=folder, embedding_preset=preset)
+    return replace(launcher, models_root=tmp_path, embedding_preset=preset)
 
 
 def test_shipped_f16_preset_and_router(config, tmp_path):
@@ -39,21 +39,22 @@ def test_shipped_f16_preset_and_router(config, tmp_path):
     folder.mkdir()
     for filename in ("mmproj-F16.gguf", "embeddinggemma-2-F16.gguf"):
         (folder / filename).write_bytes(b"GGUF" + filename.encode())
-    config = replace(config, embedding_models_dir=folder, embedding_preset=ROOT / "configure/embeddinggemma-2.ini")
+    config = replace(config, embedding_preset=ROOT / "configure/embeddinggemma-2.ini")
     preset = model.read_preset(config)
     assert preset.input_bytes_limit == 2048 - 4
     target = tmp_path / "managed.ini"
     argv = model.server_args(config, preset, 50125, target, "ROCm7")
     assert argv[0] == str(config.executable)
-    assert "--no-mmproj" not in argv
+    assert "--models-dir" not in argv and "--no-mmproj" not in argv
     assert {"--no-ui", "--no-ui-mcp-proxy", "--offline", "--no-models-autoload"} <= set(argv)
     for key, value in (("--host", "127.0.0.1"), ("--port", "50125"), ("--models-max", "1"),
-                       ("--models-preset", str(target)), ("--models-dir", str(folder))):
+                       ("--models-preset", str(target))):
         assert argv[argv.index(key) + 1] == value
     managed = target.read_text(encoding="utf-8").splitlines()
     assert {"[embeddinggemma-2]", "pooling = mean", "ctx-size = 16384", "batch-size = 2048",
             "ubatch-size = 2048", "parallel = 8", "load-on-startup = true", "sleep-idle-seconds = -1",
             "n-gpu-layers = all", "device = ROCm7", "mmproj-device = ROCm7", "fit = off", "split-mode = none",
+            f"model = {(folder / 'embeddinggemma-2-F16.gguf').as_posix()}",
             f"mmproj = {(folder / 'mmproj-F16.gguf').as_posix()}"} <= set(managed)
 
 
@@ -65,7 +66,7 @@ def test_cpu_skips_probes_and_disables_offload(config, tmp_path, monkeypatch):
     assert model.choose_device(config, preset, lambda: False) is None
     target = tmp_path / "managed.ini"
     argv = model.server_args(config, preset, 50125, target, None)
-    assert "--no-mmproj" in argv
+    assert "--models-dir" not in argv and "--no-mmproj" in argv
     managed = target.read_text(encoding="utf-8").splitlines()
     assert not any(line.startswith("mmproj = ") for line in managed)
     assert {
@@ -77,15 +78,18 @@ def test_cpu_skips_probes_and_disables_offload(config, tmp_path, monkeypatch):
 
 
 def test_model_only_preset_is_portable_and_does_not_pick_up_a_projector(config, tmp_path):
-    original = config.embedding_models_dir / "encoder.gguf"
-    (config.embedding_models_dir / "mmproj.gguf").write_bytes(b"GGUFother")
+    original = config.models_root / "模型/encoder.gguf"
+    original.with_name("mmproj.gguf").write_bytes(b"GGUFother")
+    same_name = original.parent / "text-only"
+    same_name.mkdir()
+    (same_name / "mmproj.gguf").write_bytes(b"GGUFignored")
     source = "[text-only]\nmodel = 模型/encoder.gguf\n"
     config.embedding_preset.write_text(source, encoding="utf-8-sig")
     preset = model.read_preset(config)
     assert preset.files == (original,) and preset.mmproj is None
     target = tmp_path / "managed.ini"
     argv = model.server_args(config, preset, 50125, target, "ROCm0")
-    assert "--no-mmproj" in argv
+    assert "--models-dir" not in argv and "--no-mmproj" in argv
     managed = target.read_text(encoding="utf-8").splitlines()
     assert {"[text-only]", "device = ROCm0", "mmproj-device = none", "mmproj-offload = false"} <= set(managed)
     assert not any(line.startswith(("mmproj = ", "pooling = ")) for line in managed)
@@ -96,7 +100,7 @@ def test_model_only_preset_is_portable_and_does_not_pick_up_a_projector(config, 
         f"[text-only]\nmodel = {moved.as_posix()}\nn-gpu-layers = all\nfit = off\nctx-size = 016384\n",
         encoding="utf-8",
     )
-    config = replace(config, models_root=config.embedding_models_dir)
+    config = replace(config, models_root=original.parent)
     assert model.fingerprint(config, model.read_preset(config), lambda: False) == before
     moved.write_bytes(b"GGUFsecond")
     assert model.fingerprint(config, model.read_preset(config), lambda: False) != before
@@ -160,7 +164,7 @@ def test_shard_sequence_must_start_at_one_and_fit_the_gguf_count(config, shard):
 
 
 def test_shard_and_template_identity(config):
-    folder = config.embedding_models_dir
+    folder = config.models_root / "模型"
     first, second = (folder / f"a-{index:05d}-of-00002.gguf" for index in (1, 2))
     projection, tail = (folder / f"p-{index:05d}-of-00002.GGUF" for index in (1, 2))
     first.write_bytes(b"GGUFa")
@@ -208,7 +212,7 @@ def test_fit_uses_matching_visible_device_and_exact_reserve(config, monkeypatch,
     names = [f"projection-{index:05d}-of-{len(sizes):05d}.gguf" for index in range(1, len(sizes) + 1)]
     config.embedding_preset.write_text(BASE + f"mmproj = 模型/{names[0]}\n", encoding="utf-8")
     for name, size in zip(names, sizes, strict=True):
-        with (config.embedding_models_dir / name).open("wb") as stream:
+        with (config.models_root / "模型" / name).open("wb") as stream:
             stream.write(b"GGUF")
             stream.truncate(size)
     preset = model.read_preset(config)
@@ -256,7 +260,8 @@ def test_missing_insufficient_or_invalid_device_list_skips_fit(config, listing, 
 
 
 def test_probe_environment_and_cancellation(monkeypatch):
-    env = {"LLAMA_ARG_MODEL": "private", "LLAMA_API_KEY": "key", "LLAMA_ARG_API_KEY_FILE": "secret",
+    env = {"LLAMA_ARG_MODEL": "private", "LLAMA_ARG_MODELS_DIR": "other",
+           "LLAMA_API_KEY": "key", "LLAMA_ARG_API_KEY_FILE": "secret",
            "MTMD_BACKEND_DEVICE": "GPU2", "HF_TOKEN": "token", "HIP_VISIBLE_DEVICES": "1", "CUDA_VISIBLE_DEVICES": "2"}
     assert model.clean_environment(env) == {"HIP_VISIBLE_DEVICES": "1", "CUDA_VISIBLE_DEVICES": "2"}
     assert env["LLAMA_API_KEY"] == "key"

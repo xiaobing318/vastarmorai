@@ -44,9 +44,9 @@ def isolated(tmp_path, monkeypatch):
     })
     state.write_json(paths.config / "vastarmorai.json", {
         "configurationVersion": 5,
-        "llamaServer": {"modelsRoot": "../../models", "modelsDirectory": "default",
-                        "installDirectory": "../../llama.cpp", "modelsPreset": "../../chat.ini"},
-        "embeddingServer": {"modelsDirectory": "embedding", "modelsPreset": "../../embedding.ini"},
+        "llamaServer": {"modelsRoot": "../../models", "installDirectory": "../../llama.cpp",
+                        "modelsPreset": "../../chat.ini"},
+        "embeddingServer": {"modelsPreset": "../../embedding.ini"},
         "mcpServers": [{"type": "materials", "settings": {"root": "../../materials"}}],
     })
     return paths
@@ -183,7 +183,7 @@ def test_mismatched_package_stops_before_shutdown(package, monkeypatch):
         system.verify_package(Package(package.path, __version__, package.sha256, 6))
 
 
-@pytest.mark.parametrize("reason", ["changed", "model", "scan", "materials", "imported", "pending", "link"])
+@pytest.mark.parametrize("reason", ["changed", "model", "materials", "imported", "pending", "link"])
 def test_purge_refuses_unsafe_or_unenrolled_roots(isolated, reason, monkeypatch):
     marker = isolated.config / "layout.json"
     config = isolated.config / "vastarmorai.json"
@@ -192,10 +192,6 @@ def test_purge_refuses_unsafe_or_unenrolled_roots(isolated, reason, monkeypatch)
     elif reason == "model":
         data = state.read_json(config)
         data["llamaServer"]["modelsRoot"] = str(isolated.cache / "models")
-        state.write_json(config, data)
-    elif reason == "scan":
-        data = state.read_json(config)
-        data["llamaServer"]["modelsDirectory"] = str(isolated.data / "my-models")
         state.write_json(config, data)
     elif reason == "materials":
         data = state.read_json(config)
@@ -208,8 +204,8 @@ def test_purge_refuses_unsafe_or_unenrolled_roots(isolated, reason, monkeypatch)
     else:
         original = Path.is_junction
         monkeypatch.setattr(Path, "is_junction", lambda p: p == isolated.data or original(p))
-    if reason in {"model", "scan", "materials"}:
-        path = {"model": "cache/models", "scan": "data/my-models", "materials": "data/src/user-files"}[reason]
+    if reason in {"model", "materials"}:
+        path = {"model": "cache/models", "materials": "data/src/user-files"}[reason]
         source = isolated.config.parent / path / "keep"
         source.parent.mkdir(parents=True)
         source.touch()
@@ -224,6 +220,17 @@ def test_purge_refuses_unsafe_or_unenrolled_roots(isolated, reason, monkeypatch)
             maintenance_data.purge()
         assert config.is_file()
     assert (isolated.cache / "private").exists()
+
+
+@pytest.mark.parametrize("server", ["llamaServer", "embeddingServer"])
+def test_missing_model_server_blocks_cleanup(isolated, server):
+    config = isolated.config / "vastarmorai.json"
+    raw = state.read_json(config)
+    del raw[server]
+    state.write_json(config, raw)
+    with home_lease(exclusive=True), pytest.raises(RuntimeError, match="无法检查模型"):
+        maintenance_data.purge()
+    assert config.is_file()
 
 
 def test_pkexec_uses_stream_not_package_path(package, monkeypatch):
@@ -398,7 +405,7 @@ def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated):
     model = isolated.data / "src/models"
     model.mkdir(parents=True)
     (model / "external.gguf").touch()
-    raw["llamaServer"]["modelsDirectory"] = str(model)
+    raw["llamaServer"]["modelsRoot"] = str(model)
     state.write_json(second, raw)
     marker = isolated.config / "layout.json"
     layout = state.read_json(marker)

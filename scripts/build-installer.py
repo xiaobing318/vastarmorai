@@ -6,10 +6,8 @@ import argparse
 import copy
 import hashlib
 import json
-import ntpath
 import os
 import platform
-import posixpath
 import re
 import shutil
 import signal
@@ -23,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 
@@ -92,39 +90,6 @@ def configured_path(config_file: Path, value: str) -> Path:
     return resolve_path(value, config_file.parent)
 
 
-def portable_models_directory(models_root: str, models_directory: str, config_file: Path) -> str:
-    """Resolve path relationships lexically, including foreign Windows paths."""
-    root_windows = PureWindowsPath(models_root)
-    directory_windows = PureWindowsPath(models_directory)
-    base = str(config_file.parent)
-    if root_windows.drive or directory_windows.drive:
-        windows = True
-    elif PurePosixPath(models_root).is_absolute() or PurePosixPath(models_directory).is_absolute():
-        windows = False
-    else:
-        windows = bool(PureWindowsPath(base).drive)
-    path_type = PureWindowsPath if windows else PurePosixPath
-    normalize = ntpath.normpath if windows else posixpath.normpath
-    root = path_type(models_root)
-    directory = path_type(models_directory)
-    error = (
-        "Portable modelsDirectory must be inside modelsRoot. "
-        "Set up external paths after installation."
-    )
-    if windows and any(path.drive and not path.root for path in (root, directory)):
-        raise ValueError(error)
-    if not root.is_absolute():
-        root = path_type(base) / root
-    root = path_type(normalize(str(root)))
-    candidate = path_type(normalize(str(root / directory)))
-    if not root.is_absolute() or not candidate.is_absolute():
-        raise ValueError(error)
-    try:
-        return candidate.relative_to(root).as_posix()
-    except ValueError as exc:
-        raise ValueError(error) from exc
-
-
 def deployment_config(
     source: dict[str, Any], platform_name: str, selected_config: Path | None = None,
     *, source_file: Path | None = None, preset_targets: dict[str, Path] | None = None,
@@ -132,21 +97,14 @@ def deployment_config(
     project_root: Path = ROOT,
 ) -> dict[str, Any]:
     """Keep tuning settings while making the default distribution relocatable."""
-    from vastarmorai_service_manager.config import resolve_path, validate_configuration_data
+    from vastarmorai_service_manager.config import validate_configuration_data
 
     result = validate_configuration_data(copy.deepcopy(source))
     llama = result["llamaServer"]
     source_config = selected_config or source_file or ROOT / "vastarmorai.json"
-    for name in MODEL_SERVERS:
-        server = result[name]
-        if selected_config is None:
-            server["modelsDirectory"] = portable_models_directory(
-                llama["modelsRoot"], server["modelsDirectory"], source_config,
-            )
-        else:
-            resolve_path(server["modelsDirectory"], configured_path(source_config, llama["modelsRoot"]))
-        if preset_targets is not None:
-            server["modelsPreset"] = "./" + preset_targets[name].as_posix()
+    if preset_targets is not None:
+        for name in MODEL_SERVERS:
+            result[name]["modelsPreset"] = "./" + preset_targets[name].as_posix()
     if selected_config is None:
         llama["installDirectory"] = "../llama.cpp-bin"
         llama["modelsRoot"] = "../ModelsData/TransformerModels"

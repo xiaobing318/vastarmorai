@@ -48,23 +48,43 @@ def test_llama_environment_filters_managed_options_and_keeps_credentials(monkeyp
         monkeypatch.setenv(name, "ignored")
     monkeypatch.setenv("LLAMA_API_KEY", "example-key")
     monkeypatch.setenv("LLAMA_ARG_API_KEY_FILE", "example-file")
+    personal = tmp_path / "personal"
+    monkeypatch.setenv("LLAMA_CACHE", str(personal))
     spawn = Mock()
     monkeypatch.setattr(supervisor.processes, "WindowsJob", Mock())
     monkeypatch.setattr(supervisor.processes, "spawn_owned", spawn)
     manager = Mock(jobs={}, children=[])
     manager.config.raw = {"logging": {"level": "INFO"}, "llamaServer": {"arguments": []}}
     manager.config.executable = tmp_path / "llama-server"
-    manager.config.models_dir = tmp_path / "models"
+    manager.directory = tmp_path / ("a" * 32)
+    manager.directory.mkdir()
     argv = LauncherConfig.llama_argv(manager.config, 31812, tmp_path / "models.ini")
     assert "--ui" in argv and "--metrics" in argv
     supervisor.Supervisor.spawn(manager, "llama", argv, tmp_path)
     child = spawn.call_args.kwargs["env"]
     assert filtered.isdisjoint(child)
+    cache = Path(child["LLAMA_CACHE"])
+    assert cache == manager.directory / "llama-cache"
+    assert not list(cache.iterdir())
+    assert os.environ["LLAMA_CACHE"] == str(personal)
+    supervisor.cleanup_runtime_files(tmp_path, {"runId": manager.directory.name})
+    assert not manager.directory.exists()
     assert child["LLAMA_API_KEY"] == "example-key"
     assert child["LLAMA_ARG_API_KEY_FILE"] == "example-file"
     assert analytics_sampler._auth_sources([]) == [
         ("--api-key", "example-key"), ("--api-key-file", "example-file"),
     ]
+
+
+def test_cleanup_preserves_nonempty_chat_cache(tmp_path):
+    from vastarmorai_service_manager.supervisor import cleanup_runtime_files
+
+    run_id = "b" * 32
+    cache = tmp_path / run_id / "llama-cache"
+    cache.mkdir(parents=True)
+    (cache / "unknown").write_text("keep", encoding="utf-8")
+    cleanup_runtime_files(tmp_path, {"runId": run_id})
+    assert (cache / "unknown").read_text(encoding="utf-8") == "keep"
 
 
 def guide_example(heading, language="bash", guide=GUIDE):
@@ -101,7 +121,6 @@ def test_text_embedding_example_uses_shared_model_root_without_projection(tmp_pa
     preset.write_text(guide_example(heading, "ini", guide), encoding="utf-8")
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = load_config(path, validate_files=False)
-    assert config.embedding_models_dir == weights.parent
     parsed = read_preset(config)
     assert parsed.model == weights and parsed.mmproj is None
 

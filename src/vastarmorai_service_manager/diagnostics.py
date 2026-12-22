@@ -17,13 +17,9 @@ from .materials_sync import embedding_model
 PATH_LABELS = {
     "installDirectory": "llama.cpp 安装目录",
     "modelsRoot": "模型根目录",
-    "modelsDirectory": "主模型扫描目录",
     "modelsPreset": "主模型预设文件",
 }
-EMBEDDING_LABELS = {
-    "modelsDirectory": "嵌入模型扫描目录",
-    "modelsPreset": "嵌入模型预设文件",
-}
+EMBEDDING_LABELS = {"modelsPreset": "嵌入模型预设文件"}
 
 
 @dataclass(frozen=True)
@@ -83,22 +79,17 @@ def _embedding_checks(launcher: config.LauncherConfig) -> list[Check]:
     if not launcher.raw["materialsSync"]["hybrid"]:
         return [Check("资料混合检索", "已关闭，保留关键词和结构化检索。", "info")]
 
-    directory, ini = launcher.embedding_models_dir, launcher.embedding_preset
+    ini = launcher.embedding_preset
     fallback = "仍可启动主模型，资料库保留关键词和结构化检索。"
-    missing = []
-    if not directory.is_dir():
-        missing.append(f"扫描目录 {directory}")
     if not ini.is_file():
-        missing.append(f"预设文件 {ini}")
-    if missing:
-        return [Check("嵌入模型", "找不到" + "、".join(missing) + "。" + fallback, "warning")]
+        return [Check("嵌入模型", f"找不到预设文件 {ini}。{fallback}", "warning")]
 
     try:
         preset = embedding_model.read_preset(launcher)
     except (ValueError, OSError, RuntimeError) as exc:
         return [Check("嵌入模型", f"{exc}。{fallback}", "warning"), Check("嵌入预设", str(ini), "info")]
 
-    checks = [Check("嵌入扫描目录", str(directory)), Check("嵌入预设", str(ini))]
+    checks = [Check("嵌入预设", str(ini))]
     files = f"{preset.name}  ·  {preset.model}"
     if preset.mmproj:
         files += f"\n投影  ·  {preset.mmproj}"
@@ -149,7 +140,6 @@ def inspect_config(path: Path) -> Report:
     for name, location, directory in (
         ("llama-server", launcher.executable, False),
         ("模型根目录", launcher.models_root, True),
-        ("扫描目录", launcher.models_dir, True),
         ("模型预设", launcher.preset, False),
     ):
         if not (location.is_dir() if directory else location.is_file()):

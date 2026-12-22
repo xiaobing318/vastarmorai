@@ -126,12 +126,11 @@ def test_source_default_copies_template_and_keeps_sibling_model_paths(tmp_path, 
     assert json.loads(original)["llamaServer"]["modelsRoot"] == "../ModelsData/TransformerModels"
     assert config.executable == (ROOT.parent / "llama.cpp-bin").resolve() / "bin" / SERVER_NAME
     assert config.models_root == (ROOT.parent / "ModelsData/TransformerModels").resolve()
-    assert config.raw["llamaServer"]["modelsDirectory"] == "SmartXH"
+    for section in ("llamaServer", "embeddingServer"):
+        assert "modelsDirectory" not in config.raw[section]
     assert config.raw["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
-    assert config.models_dir == (config.models_root / "SmartXH").resolve()
     assert config.preset == expected.parent / "configure/SmartXH.ini"
     assert config.preset.is_file()
-    assert config.embedding_models_dir == (config.models_root / "embeddinggemma-2").resolve()
     assert config.embedding_preset == expected.parent / "configure/embeddinggemma-2.ini"
     assert config.embedding_preset.is_file()
     assert config.log_dir == home / "state/logs"
@@ -157,19 +156,20 @@ def test_shipped_model_presets_and_default_files(tmp_path):
     path = tmp_path / "vastarmorai.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = load_config(path, validate_files=False)
-    config.models_dir.mkdir(parents=True)
+    model_dir = config.models_root / "SmartXH"
+    model_dir.mkdir(parents=True)
     from tests.customer_stack import SMARTXH_FILES
 
     for name in SMARTXH_FILES:
-        (config.models_dir / Path(name).name).touch()
+        (model_dir / Path(name).name).touch()
     template = portable_preset(presets / "Qwen4-35B-A3B.ini").replace("Qwen4-35B-A3B", "SmartXH")
     alias = portable_preset(presets / "SmartXH.ini")
     assert [s for s in template.splitlines() if not s.startswith("#")] == [
         s for s in alias.splitlines() if not s.startswith("#")
     ]
     rendered = config.render_preset().splitlines()
-    assert f"model = {config.models_dir.as_posix()}/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf" in rendered
-    assert f"mmproj = {config.models_dir.as_posix()}/mmproj-F32.gguf" in rendered
+    assert f"model = {model_dir.as_posix()}/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf" in rendered
+    assert f"mmproj = {model_dir.as_posix()}/mmproj-F32.gguf" in rendered
 
 
 def test_managed_defaults_match_mcp_contracts_from_arbitrary_run_directory(tmp_path):
@@ -335,7 +335,7 @@ def test_v5_requires_embedding_settings_even_when_hybrid_is_off():
 
 
 @pytest.mark.parametrize("settings", [
-    {"device": "gpu"}, {"device": True}, {"modelsDirectory": ""}, {"modelsPreset": " "},
+    {"device": "gpu"}, {"device": True}, {"modelsPreset": " "},
     {"queryTemplate": "{text}"}, {"queryTemplate": "{query}{query}"}, {"queryTemplate": "{query}\x00"},
     {"documentTemplate": "{title}"}, {"documentTemplate": "{title}{title}{text}"},
     {"documentTemplate": "{text}{other}"}, {"documentTemplate": "X" * 507 + "{text}"},
@@ -356,18 +356,16 @@ def test_embedding_paths_and_options_do_not_require_model_files(tmp_path, monkey
     raw = json.loads(path.read_text(encoding="utf-8"))
     monkeypatch.chdir(ROOT.parent)
     config = load_config(path)
-    assert config.embedding_models_dir == tmp_path / "模型/embeddinggemma-2"
     assert config.embedding_preset == tmp_path / "configure/embeddinggemma-2.ini"
-    assert not config.embedding_models_dir.exists() and not config.embedding_preset.exists()
+    assert not config.embedding_preset.exists()
     raw["embeddingServer"].update(
-        device="cpu", modelsDirectory=str(tmp_path / "外部模型"), modelsPreset=str(tmp_path / "自定义.ini"),
+        device="cpu", modelsPreset=str(tmp_path / "自定义.ini"),
         queryTemplate="{query}", documentTemplate="{text}",
     )
     for threshold, budget in ((0, 128), (1, 8192)):
         raw["embeddingServer"].update(minSimilarity=threshold, inputBytes=budget)
         path.write_text(json.dumps(raw), encoding="utf-8")
         config = load_config(path)
-        assert config.embedding_models_dir == tmp_path / "外部模型"
         assert config.embedding_preset == tmp_path / "自定义.ini"
         assert config.raw["embeddingServer"] == raw["embeddingServer"]
 
@@ -488,12 +486,11 @@ def configuration(tmp_path: Path) -> Path:
     raw["llamaServer"].update(
         installDirectory="安装 with spaces",
         modelsRoot="模型",
-        modelsDirectory="MainModels",
         modelsPreset="configure/models.ini",
     )
     raw["mcpServers"] = [service for service in raw["mcpServers"] if service["type"] == "materials"]
     raw["mcpServers"][0]["settings"]["root"] = "资料"
-    for item in ["安装 with spaces/bin", "模型/MainModels", "资料", "configure"]:
+    for item in ["安装 with spaces/bin", "模型", "资料", "configure"]:
         (tmp_path / item).mkdir(parents=True)
     executable = tmp_path / raw["llamaServer"]["installDirectory"] / "bin" / SERVER_NAME
     executable.write_bytes(b"test")
@@ -519,7 +516,20 @@ def test_paths_are_independent_of_cwd_and_preset_tuning_is_unchanged(tmp_path, m
     assert rendered == source.replace("projection.gguf", (tmp_path / "模型/projection.gguf").as_posix())
     assert config.preset.read_bytes().decode("utf-8") == source
     assert config.executable == tmp_path / "安装 with spaces/bin" / SERVER_NAME
-    assert config.models_dir == tmp_path / "模型/MainModels"
+    argv = config.llama_argv(31812, config.preset)
+    assert "--models-dir" not in argv
+    assert argv[argv.index("--models-preset") + 1] == str(config.preset)
+
+
+def test_preset_only_still_checks_root_and_files(tmp_path):
+    path = configuration(tmp_path)
+    config = load_config(path)
+    (config.models_root / "projection.gguf").unlink()
+    with pytest.raises(ValueError, match="projection.gguf"):
+        load_config(path)
+    config.models_root.rmdir()
+    with pytest.raises(ValueError, match="modelsRoot"):
+        load_config(path)
 
 
 def test_single_public_url_controls_both_origins(tmp_path):

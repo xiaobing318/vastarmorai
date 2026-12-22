@@ -10,20 +10,22 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.18.0 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.18.1 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.18.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.18.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.18.0-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.18.1-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.18.1-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.18.1-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.18.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.18.1-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
 
-**首次安装**　在启动页选择“新建配置”，或执行 `vastarmorai-cli --Initialize`。按第 2 节准备模型。已初始化的 V5 目录可继续使用。配置完整时自动启动，已有后台服务时直接连接。
+**首次安装**　在启动页选择“新建配置”，或执行 `vastarmorai-cli --Initialize`。按第 2 节准备模型。配置完整时自动启动，已有后台服务时直接连接。
 
-**从 V4 切换到 V5**　0.18.0 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
+**沿用 V5**　升级至 0.18.1 时可继续使用原目录。每份受管配置在首次初始化或启动时自动移除两项旧扫描设置，保留其他字段。若自定义预设曾依靠目录匹配模型，请在 INI 中用 `model` 指定模型文件或首分片，并按需填写投影和草稿模型路径。
+
+**从 V4 切换到 V5**　0.18.1 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
 
 1. 用旧版记下数据根目录、配置路径和模型位置，确认需要保留的会话、资料、附件和密钥。停止服务，退出所有窗口和独立 MCP，备份完整数据目录、外部自定义文件及旧安装包。
 2. 如需卸载并清理旧数据，请在切换前用旧版的卸载工具操作，先核对目标目录。清理范围仅限已登记且能确认归属的文件。**没有备份时，删除的数据无法恢复。**
@@ -32,7 +34,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.18.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.18.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.18.1\` 或 Linux 的 `/usr/lib/vastarmorai/0.18.1/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -65,18 +67,18 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
       └─ mmproj-F16.gguf
 ```
 
-在桌面启动页填写共用的 llama.cpp 安装目录和模型根目录，再分别选择主模型与嵌入模型的扫描目录和预设。也可以停服后编辑用户配置 `vastarmorai.json`。下表使用[模板](vastarmorai.json)中的相对路径。源码版首次初始化时按仓库模板所在位置解析两个共用目录。
+在桌面启动页填写共用的 llama.cpp 安装目录和模型根目录，分别选择主模型和嵌入模型的 INI 预设。也可以停服后编辑用户配置 `vastarmorai.json`。下表使用[模板](vastarmorai.json)中的相对路径。源码版首次初始化时按仓库模板所在位置解析两个共用目录。
 
 | 配置字段 | 模板值 | 相对路径的起点 |
 | --- | --- | --- |
 | `llamaServer.installDirectory` | `../llama.cpp-bin` | 运行配置所在目录，指向含 `bin/` 的目录 |
 | `llamaServer.modelsRoot` | `../ModelsData/TransformerModels` | 运行配置所在目录 |
-| `llamaServer.modelsDirectory` | `SmartXH` | 共用模型根目录 |
 | `llamaServer.modelsPreset` | `./configure/SmartXH.ini` | 运行配置所在目录 |
-| `embeddingServer.modelsDirectory` | `embeddinggemma-2` | 共用模型根目录 |
 | `embeddingServer.modelsPreset` | `./configure/embeddinggemma-2.ini` | 运行配置所在目录 |
 
-两份 INI 中的相对模型路径都从共用模型根目录解析。嵌入模型可换成 llama.cpp 支持的单个本地 GGUF 嵌入模型，纯文本预设可省略投影。更换前先停服，按[模型预设指南](configure/README.md)核对文件、池化和输入模板，重新启动后等待索引重建。
+两个服务只使用各自的预设。两份 INI 中的相对模型路径都从共用模型根目录解析。每次启动时，两个服务分别使用独立的空缓存目录，避免列出个人 Hugging Face 缓存中的模型。
+
+嵌入模型可换成 llama.cpp 支持的单个本地 GGUF 嵌入模型，纯文本预设可省略投影。更换前先停服，按[模型预设指南](configure/README.md)核对文件、池化和输入模板，重新启动后等待索引重建。
 
 `embeddingServer` 是 V5 必填配置。配置格式错误会阻止启动。暂未准备好嵌入模型文件时，诊断会提示警告，聊天和常规资料检索仍可使用。若无需向量功能，保留这组字段，将 `materialsSync.hybrid` 设为 `false` 后重启。
 
@@ -108,7 +110,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.18.0` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.18.1` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有 V5 配置会保留 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
 | `--Start`、`--Restart` | 前台启动或重启，增加 `--Detach` 切换为后台运行 |

@@ -19,7 +19,7 @@ from vastarmorai_mcp_runtime.paths import UserPaths, checked_path, home_lease, o
 
 from . import __version__, state
 from .state import require_managed_config
-from .config import read_json, validate_configuration_data
+from .config import preset_config, read_json, validate_configuration_data
 from .deployment_paths import (
     CONFIGURATION_VERSION, DATA_FORMATS, LAYOUT_VERSION, catalog_profiles, protected_paths, resolve_path,
 )
@@ -356,7 +356,8 @@ class Layout:
                    *(Path(row["config"]) for row in self.previous["profiles"].values())}
         managed = set(self.previous["managedFiles"])
         for config in configs:
-            raw = validate_configuration_data(read_json(require_managed_config(config, self.user)))
+            raw = read_json(require_managed_config(config, self.user))
+            validate_configuration_data(preset_config(raw))
             protected.update(protected_paths(self.user, config, raw, managed))
         return protected
 
@@ -487,8 +488,10 @@ def _prepare(layout: Layout, config: Path, *, default: bool, allow_repair: bool 
     with layout.locked():
         require_managed_config(config, layout.user)
         seeded = CONFIG in layout.previous.get("templates", {})
+        original = raw = None
         if seeded or not default:
-            raw = read_json(config)
+            original = read_json(config)
+            raw = preset_config(original)
             try:
                 validate_configuration_data(raw)
             except ValueError:
@@ -500,9 +503,22 @@ def _prepare(layout: Layout, config: Path, *, default: bool, allow_repair: bool 
         validate_keys(layout.target(KEYS))
         refresh = layout.previous.get("applicationVersion") != __version__
         validate_data(layout.locations(config)[0], full=refresh)
+        if raw != original and layout.pending_settings.is_file():
+            # Finish any interrupted settings edit before migrating its target.
+            from .admin_settings import AdminSettings
+
+            AdminSettings(config).recover_locked()
+            original = read_json(config)
+            raw = preset_config(original)
+            validate_configuration_data(raw)
         if refresh or (default and not seeded):
             layout.prepare(custom_only=not default)
+        # Persist the old resource protections before retiring any profile fields.
         layout.register(config)
+        if raw != original:
+            if read_json(config) != original:
+                raise ValueError("运行配置已更新，请重新打开后再试")
+            state.write_json(config, raw)
 
 
 def initialize() -> Path:

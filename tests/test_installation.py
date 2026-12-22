@@ -73,6 +73,48 @@ def _assert_layout(user, home):
         assert getattr(user, name) == home / name
 
 
+def test_v5_upgrade_removes_only_scan_paths_when_each_profile_is_opened(user, monkeypatch):
+    path = installation.initialize()
+    desired = read_json(path)
+    desired["llamaServer"]["arguments"] = ["--models-max", "2"]
+    desired["embeddingServer"]["device"] = "cpu"
+    desired["materialsSync"]["hybrid"] = False
+    old = {**desired, "llamaServer": {**desired["llamaServer"], "modelsDirectory": "SmartXH"},
+           "embeddingServer": {**desired["embeddingServer"], "modelsDirectory": "old-encoder"}}
+    state.write_json(path, old)
+    second = _registered_profile(user, path)
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    assert load_config(path, validate_files=False).raw == desired
+    assert read_json(path) == old
+    installation.initialize()
+    assert read_json(path) == desired and read_json(second) == old
+    installation.prepare_config(second)
+    assert read_json(second) == desired
+    mtime = path.stat().st_mtime_ns
+    installation.initialize()
+    assert path.stat().st_mtime_ns == mtime
+
+
+def test_v5_preset_upgrade_resumes_pending_edit_without_overwriting_it(user, monkeypatch):
+    from vastarmorai_service_manager.admin_settings import _digest
+
+    path = installation.initialize()
+    before = read_json(path)
+    before["llamaServer"]["modelsDirectory"] = "SmartXH"
+    state.write_json(path, before)
+    after = {**before, "publicUrl": "https://new.example.org/"}
+    store = AdminSettings(path)
+    state.write_json(store.pending, {
+        "configPath": str(path), "before": _digest(before), "after": after,
+        "keysDigest": _digest(store._secrets()),
+    })
+    monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    installation.initialize()
+    assert not store.pending.exists()
+    del after["llamaServer"]["modelsDirectory"]
+    assert read_json(path) == after
+
+
 def test_new_install_and_concurrent_initialization(user, tmp_path, monkeypatch):
     _assert_layout(user, tmp_path / ("local" if os.name == "nt" else "data") / "vastarmorai")
     assert not user.home.exists()
@@ -342,24 +384,29 @@ def test_nested_distribution_presets_are_updated_and_removed_only_when_owned(use
 
 
 @pytest.mark.parametrize("historical", [True, False])
-def test_disabled_embedding_paths_survive_refresh_and_purge(user, monkeypatch, historical):
+@pytest.mark.parametrize("legacy", [None, "llamaServer", "embeddingServer"])
+def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(user, monkeypatch, historical, legacy):
     from vastarmorai_service_manager import maintenance_data
 
     defaults = installation.default_root()
     (defaults / "src/data").mkdir()
     (defaults / "src/data/custom.ini").write_bytes(b"model preset")
     config = installation.initialize()
-    scan = user.data / "src/vastarmorai-materials"
+    models = user.data / "src/vastarmorai-materials"
     preset = user.data / "src/data/custom.ini"
     original = read_json(config)
     raw = read_json(config)
     raw["materialsSync"]["hybrid"] = False
-    raw["embeddingServer"].update(modelsDirectory=str(scan), modelsPreset="../data/src/data/custom.ini")
+    if legacy:
+        raw[legacy]["modelsDirectory"] = str(models)
+    else:
+        raw["llamaServer"]["modelsRoot"] = str(models)
+    raw["embeddingServer"]["modelsPreset"] = "../data/src/data/custom.ini"
     state.write_json(config, raw)
     if historical:
         installation.prepare_config(config)
         record, = read_json(user.config / "managed-configs.json")["profiles"]
-        assert {str(scan), str(preset)} <= set(record["protectedPaths"])
+        assert {str(models), str(preset)} <= set(record["protectedPaths"])
         state.write_json(config, original)
     (defaults / "src/data/custom.ini").write_bytes(b"new preset")
     (defaults / "src/vastarmorai-materials/index.md").write_bytes(b"new material")
@@ -367,11 +414,15 @@ def test_disabled_embedding_paths_survive_refresh_and_purge(user, monkeypatch, h
     monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
     monkeypatch.setattr(maintenance_data, "__version__", NEXT_VERSION)
     installation.initialize()
-    assert not (scan / "new.md").exists()
+    assert not (models / "new.md").exists()
+    if legacy:
+        assert "modelsDirectory" not in read_json(config)[legacy]
+        record, = read_json(user.config / "managed-configs.json")["profiles"]
+        assert str(models) in record["protectedPaths"]
     with home_lease(exclusive=True):
         maintenance_data.purge()
     assert not config.exists()
-    assert (scan / "index.md").read_bytes() == b"original"
+    assert (models / "index.md").read_bytes() == b"original"
     assert preset.read_bytes() == b"model preset"
 
 
@@ -399,7 +450,7 @@ def test_interrupted_upgrade_rechecks_configuration_before_replay(user, monkeypa
     if change == "legacy":
         raw["configurationVersion"] = 4
     else:
-        raw["embeddingServer"]["modelsDirectory"] = str(preset.parent)
+        raw["llamaServer"]["modelsRoot"] = str(preset.parent)
     state.write_json(config, raw)
     before = {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()}
     with pytest.raises(ValueError, match="configurationVersion|受保护"):
@@ -808,7 +859,7 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     custom = _registered_profile(user, installation.initialize())
     raw = read_json(custom)
     llama = raw["llamaServer"]
-    llama.update(installDirectory="../llama", modelsRoot="../models", modelsDirectory="扫描")
+    llama.update(installDirectory="../llama", modelsRoot="../models")
     raw["mcpServers"][0]["settings"]["root"] = "../external-materials"
     state.write_json(custom, raw)
     installation.prepare_config(custom)
@@ -816,9 +867,7 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     initial = read_json(catalog)
     record = initial["profiles"][1]
     assert set(record["protectedPaths"]) == {
-        str(custom.parent.parent / folder) for folder in (
-            "llama", "models", "models/扫描", "models/embeddinggemma-2", "external-materials",
-        )
+        str(custom.parent.parent / folder) for folder in ("llama", "models", "external-materials")
     } | {str(custom.parent / raw[key]["modelsPreset"]) for key in ("llamaServer", "embeddingServer")}
     assert str(user.data / "src/vastarmorai-materials") not in initial["profiles"][0]["protectedPaths"]
 
@@ -827,10 +876,7 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     installation.prepare_config(custom)
     second = read_json(catalog)
     assert len(second["profiles"]) == 2
-    assert set(record["protectedPaths"]) | {
-        str(user.data / "src/vastarmorai-materials"), str(user.data / "src/vastarmorai-materials/扫描"),
-        str(user.data / "src/vastarmorai-materials/embeddinggemma-2"),
-    } == set(second["profiles"][1]["protectedPaths"])
+    assert set(record["protectedPaths"]) | {llama["modelsRoot"]} == set(second["profiles"][1]["protectedPaths"])
     installation.prepare_config(custom)
     assert read_json(catalog) == second
 

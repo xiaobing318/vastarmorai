@@ -42,9 +42,9 @@ run_preset() (
 run_preset SmartXH
 ```
 
-先用 `PRESETS` 保存预设目录的绝对路径，函数再进入模型根目录启动服务，这样 `model = SmartXH/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf` 就能找到主文件。直接运行时，配置文件 INI 内的相对路径从进程工作目录解析。独立预设已指定主文件，无需追加 `-m` 或 `--models-dir` 参数，其中参数 `--models-max 1` 限制同时加载的模型数量。
+先用 `PRESETS` 保存预设目录的绝对路径，函数再进入模型根目录启动服务，这样 `model = SmartXH/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf` 就能找到主文件。直接运行时，INI 内的相对路径从进程工作目录解析。预设已指定主文件，无需追加 `-m`。`--models-max 1` 限制同时加载的模型数量。
 
-在终端 B 确认服务地址并查看模型列表。下面的查询需要 wget 和 jq。
+在终端 B 确认服务地址并查看模型列表。直接启动时，`llama-server` 也可能列出个人 Hugging Face 缓存中的模型。下面的查询需要 wget 和 jq。
 
 ```bash
 BASE=http://127.0.0.1:8080
@@ -94,26 +94,20 @@ python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root 
 
 源码版和安装版共用[数据根目录](../docs/environment.md)，下文用 `H` 表示。首次使用时，在桌面启动页新建配置或用 CLI 执行 `--Initialize`。默认配置位于 `H/config/vastarmorai.json`，模型预设位于 `H/config/configure/`。
 
-0.18.0 沿用 V5 配置。V4 目录请按[切换步骤](../README.md#选择用户配置)备份后另行初始化。更换模型前，先停止使用这份配置的服务。在桌面启动页选择路径，或把下面四项合并到实际运行配置的 `llamaServer` 对象，保留端口、启动参数和其他字段。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
+0.18.1 沿用 V5 配置。V4 目录请按[切换步骤](../README.md#选择用户配置)备份后另行初始化。更换模型前，先停止使用这份配置的服务。在桌面启动页选择路径，或按以下示例修改实际运行配置的 `llamaServer` 对象，保留端口和启动参数。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
 
 ```json
 {
   "installDirectory": "../llama.cpp-bin",
   "modelsRoot": "../ModelsData/TransformerModels",
-  "modelsDirectory": "SmartXH",
   "modelsPreset": "./configure/SmartXH.ini"
 }
 ```
 
 - `installDirectory` 指向包含 `bin/` 的安装目录，`modelsRoot` 指向包含各模型子目录的根目录。两项都可使用相对路径，从运行配置所在目录解析。
-- 主模型和嵌入模型共用安装目录和模型根目录，分别指定 `modelsDirectory` 和 `modelsPreset`。两份 INI 中的相对模型路径和两个扫描目录都从 `modelsRoot` 解析。预设路径从运行配置所在目录解析。扫描目录需要实际存在。
-- 整体搬迁模型目录并保留内部结构时，只需更新 `modelsRoot` 字段，直接运行时改终端 A 的 `MODELS_ROOT` 变量，启动器会自行传入预设和扫描目录，不要在 `arguments` 中重复添加。
-
-| 使用场景      | `modelsPreset` 示例              | `modelsDirectory`                     |
-| ------------- | -------------------------------- | ------------------------------------- |
-| SmartXH       | `./configure/SmartXH.ini`        | `SmartXH`                             |
-| Qwen4         | `./configure/Qwen4-35B-A3B.ini`  | `Qwen4-35B-A3B` 或已有的空扫描目录    |
-| 其他聊天预设  | `./configure/gemma-4-31B-it.ini` | `gemma-4-31B-it`，按所选模型更改       |
+- 主模型和嵌入模型共用安装目录和模型根目录，分别使用 `llamaServer.modelsPreset` 和 `embeddingServer.modelsPreset` 指定的 INI。相对预设路径从运行配置所在目录解析，两份 INI 中的相对模型路径从 `modelsRoot` 解析。
+- 整体搬迁模型并保留内部结构时，只需更新 `modelsRoot`。直接运行时改终端 A 的 `MODELS_ROOT` 变量。
+- 启动器只使用指定的预设。每次启动时，两个服务各用独立的空缓存目录，避免列出个人 Hugging Face 缓存中的模型。
 
 ### 3.2 更换资料库的嵌入模型
 
@@ -134,12 +128,11 @@ ubatch-size = 512
 parallel = 2
 ```
 
-将以下片段合并到运行配置的顶层，替换原有的 `embeddingServer`。该对象只接受下面七项，均为必填，关闭 `materialsSync.hybrid` 时也要保留。
+将以下片段合并到运行配置的顶层，替换原有的 `embeddingServer`。该对象只接受下面六项，均为必填，关闭 `materialsSync.hybrid` 时也要保留。
 
 ```json
 {
   "embeddingServer": {
-    "modelsDirectory": "local-encoder",
     "modelsPreset": "./configure/local-encoder.ini",
     "device": "auto",
     "queryTemplate": "{query}",
@@ -152,7 +145,7 @@ parallel = 2
 
 | 项目 | 设置方法 |
 | --- | --- |
-| 模型节 | 只写一个节，以英文字母或数字开头，后续可用英文字母、数字、点、下划线和连字符，最长 128 个字符。扫描目录下不能再有与节名同名的子目录。 |
+| 模型节 | 只写一个节，以英文字母或数字开头，后续可用英文字母、数字、点、下划线和连字符，最长 128 个字符。 |
 | 权重 | `model` 必填，`mmproj` 可选，均指向本地 GGUF。分片填写 `-00001-of-00002.gguf` 这样的首片，所有分片放在同一目录。 |
 | 池化与容量 | `pooling` 可省略或选 `mean`、`cls`、`last`。可调 `embd-normalize`、`kv-unified` 和示例中的四项容量参数。实际批次取 `batch-size` 与 `ubatch-size` 中较小的值。 |
 | 设备 | `auto` 根据主模型加载后的剩余显存选择单卡。缺少与 `llama-server` 同目录的 `llama-fit-params`、无法确认余量或 GPU 运行失败时改用 CPU。`cpu` 跳过显存探测。 |

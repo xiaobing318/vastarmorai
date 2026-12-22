@@ -5,7 +5,6 @@
   "llamaServer": {
     "installDirectory": "../llama.cpp-bin",
     "modelsRoot": "../ModelsData/TransformerModels",
-    "modelsDirectory": "SmartXH",
     "modelsPreset": "./configure/SmartXH.ini",
     "preferredPort": 31812,
     "arguments": [
@@ -16,7 +15,6 @@
     ]
   },
   "embeddingServer": {
-    "modelsDirectory": "embeddinggemma-2",
     "modelsPreset": "./configure/embeddinggemma-2.ini",
     "device": "auto",
     "queryTemplate": "task: search result | query: {query}",

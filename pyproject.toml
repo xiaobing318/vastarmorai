@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vastarmorai"
-version = "0.18.0"
+version = "0.18.1"
 description = "vastarmorai llama-server supervisor and knowledge gateway"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"

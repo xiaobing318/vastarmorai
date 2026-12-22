@@ -127,8 +127,8 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
     for path in checked_path(directory).glob("materials-embedding-*.key"):
         if re.fullmatch(r"materials-embedding-[a-f0-9]{16}\.key", path.name):
             checked_path(path).unlink(missing_ok=True)
-    for path in directory.glob("embedding-cache-*"):
-        if re.fullmatch(r"embedding-cache-[a-f0-9]{16}", path.name):
+    for path in (directory / "llama-cache", *directory.glob("embedding-cache-*")):
+        if re.fullmatch(r"llama-cache|embedding-cache-[a-f0-9]{16}", path.name):
             try:
                 checked_path(path).rmdir()
             except OSError:
@@ -359,6 +359,10 @@ class Supervisor:
                 raise ValueError("缺少本次嵌入进程的私有缓存目录")
             environment["LLAMA_CACHE"] = str(checked_path(embedding_cache))
         if role == "llama":
+            # The router also discovers cached models even without --models-dir.
+            cache = checked_path(self.directory / "llama-cache")
+            cache.mkdir(mode=0o700, exist_ok=True)
+            environment["LLAMA_CACHE"] = str(cache)
             for key in (
                 "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO",
                 "LLAMA_ARG_DOCKER_REPO", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT",

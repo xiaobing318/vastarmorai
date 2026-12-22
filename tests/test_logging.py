@@ -452,6 +452,7 @@ def test_supervisor_masks_llama_api_keys_and_preserves_child_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str,
 ) -> None:
     supervisor = _make_supervisor(tmp_path, monkeypatch)
+    supervisor.directory.mkdir(parents=True)
     supervisor.config.raw["logging"]["level"] = level
     monkeypatch.setattr(processes, "WindowsJob", SimpleNamespace)
     monkeypatch.setattr(supervisor, "checkpoint", lambda: None)

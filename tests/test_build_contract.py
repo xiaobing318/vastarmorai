@@ -40,7 +40,7 @@ def source_config() -> dict:
     result = build.read_object(Path(__file__).resolve().parents[1] / "vastarmorai.json")
     result["llamaServer"].update({
         "installDirectory": "./private-build", "modelsRoot": "./private-models",
-        "modelsDirectory": "MainModels", "modelsPreset": "./configure/models.ini",
+        "modelsPreset": "./configure/models.ini",
         "preferredPort": 8283, "arguments": ["--models-max", "3"],
     })
     result["mcpServers"][0]["settings"]["root"] = "./src/vastarmorai-materials"
@@ -92,7 +92,7 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     assert (bundle / "docs/materials-retrieval.md").is_file()
     assert (bundle / "configure/README.md").is_file()
     assert config["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
-    assert config["llamaServer"]["modelsDirectory"] == "SmartXH"
+    assert config["embeddingServer"]["modelsPreset"] == "./configure/embeddinggemma-2.ini"
     from scripts.package_validation import verify_materials_seed
 
     verify_materials_seed(bundle)
@@ -124,7 +124,8 @@ def test_portable_config_removes_local_paths_but_preserves_tuning(platform_name:
     assert result["llamaServer"]["installDirectory"] == "../llama.cpp-bin"
     assert result["llamaServer"]["modelsRoot"] == "../ModelsData/TransformerModels"
     assert result["llamaServer"]["arguments"] == original["llamaServer"]["arguments"]
-    assert result["llamaServer"]["modelsDirectory"] == "MainModels"
+    assert result["llamaServer"]["modelsPreset"] == original["llamaServer"]["modelsPreset"]
+    assert result["embeddingServer"] == original["embeddingServer"]
     assert result["mcpServers"][0]["settings"]["root"] == "./src/vastarmorai-materials"
     assert result["logging"] == original["logging"]
     assert "directory" not in result["logging"]
@@ -201,7 +202,7 @@ def test_repeated_builtin_instances_share_the_seed(tmp_path, deployment_source):
     assert not (bundle / "src/data").exists()
 
 
-@pytest.mark.parametrize("field", ["installDirectory", "modelsRoot", "modelsDirectory"])
+@pytest.mark.parametrize("field", ["installDirectory", "modelsRoot"])
 def test_selected_configuration_rejects_drive_relative_paths(tmp_path: Path, field: str) -> None:
     raw = source_config()
     raw["llamaServer"]["installDirectory"] = "./installation"
@@ -211,7 +212,9 @@ def test_selected_configuration_rejects_drive_relative_paths(tmp_path: Path, fie
         build.deployment_config(raw, "windows", tmp_path / "settings.json")
 
 
-@pytest.mark.parametrize("section,field", [("llamaServer", "modelsPreset"), ("materials", "root")])
+@pytest.mark.parametrize("section,field", [
+    ("llamaServer", "modelsPreset"), ("embeddingServer", "modelsPreset"), ("materials", "root"),
+])
 def test_deployment_resources_reject_drive_relative_paths(tmp_path: Path, section: str, field: str) -> None:
     raw = source_config()
     section_settings = raw["mcpServers"][0]["settings"] if section == "materials" else raw[section]
@@ -220,70 +223,6 @@ def test_deployment_resources_reject_drive_relative_paths(tmp_path: Path, sectio
     build.write_object(config_file, raw)
     with pytest.raises(ValueError):
         build.deployment_sources(tmp_path, config_file)
-
-
-@pytest.mark.parametrize("platform_name", ["windows", "linux"])
-def test_windows_absolute_model_directory_becomes_portable(platform_name: str) -> None:
-    original = source_config()
-    original["llamaServer"]["modelsRoot"] = "E:/ModelsData/TransformerModels"
-    original["llamaServer"]["modelsDirectory"] = "e:/ModelsData/TransformerModels/MainModels"
-    original["embeddingServer"]["modelsDirectory"] = "E:/ModelsData/TransformerModels/嵌入模型"
-    result = build.deployment_config(original, platform_name)
-    assert result["llamaServer"]["modelsDirectory"] == "MainModels"
-    assert result["embeddingServer"]["modelsDirectory"] == "嵌入模型"
-    assert "E:/" not in json.dumps(result)
-    assert "e:/" not in json.dumps(result)
-
-
-@pytest.mark.parametrize(
-    "root,directory,expected",
-    [
-        ("/srv/models", "/srv/models/MainModels", "MainModels"),
-        ("E:/Models", "E:/Models/nested/../MainModels", "MainModels"),
-        ("E:/Models", "nested/../MainModels", "MainModels"),
-        ("E:/Models", "../Models/MainModels", "MainModels"),
-        ("/srv/models", "/srv/models", "."),
-    ],
-)
-def test_portable_model_directory_normalizes_with_pure_paths(root: str, directory: str, expected: str) -> None:
-    assert build.portable_models_directory(root, directory, Path("settings.json")) == expected
-
-
-def test_portable_model_directory_uses_source_config_for_relative_root(tmp_path: Path) -> None:
-    original = source_config()
-    original["llamaServer"]["modelsRoot"] = "./models"
-    original["llamaServer"]["modelsDirectory"] = str(tmp_path / "models/MainModels")
-    result = build.deployment_config(original, "linux", source_file=tmp_path / "settings.json")
-    assert result["llamaServer"]["modelsDirectory"] == "MainModels"
-
-
-@pytest.mark.parametrize(
-    "root,directory",
-    [
-        ("E:/Models", "E:/Other/MainModels"),
-        ("E:/Models", "F:/Models/MainModels"),
-        ("E:/Models", "E:/Models/../Other/MainModels"),
-        ("E:/Models", "../Other/MainModels"),
-        ("E:/Models", "E:MainModels"),
-        ("/srv/models", "/srv/models-other/MainModels"),
-    ],
-)
-def test_portable_template_rejects_model_directory_outside_root(root: str, directory: str) -> None:
-    original = source_config()
-    original["llamaServer"]["modelsRoot"] = root
-    original["llamaServer"]["modelsDirectory"] = directory
-    with pytest.raises(ValueError, match="after installation"):
-        build.deployment_config(original, "linux")
-
-
-def test_selected_config_preserves_absolute_model_directory_outside_root(tmp_path: Path) -> None:
-    original = source_config()
-    original["llamaServer"]["installDirectory"] = str(tmp_path / "llama.cpp")
-    original["llamaServer"]["modelsRoot"] = str(tmp_path / "models")
-    external_directory = str(tmp_path / "separate-models/MainModels")
-    original["llamaServer"]["modelsDirectory"] = external_directory
-    result = build.deployment_config(original, "windows", tmp_path / "settings.json")
-    assert result["llamaServer"]["modelsDirectory"] == external_directory
 
 
 @pytest.mark.parametrize("model_path", ["E:/private/model.gguf", "/opt/private/model.gguf"])

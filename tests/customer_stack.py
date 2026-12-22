@@ -123,12 +123,12 @@ def deployment(*, smartxh: tuple[Path, Path] | None, web_tools: bool = False) ->
             (root / "models").mkdir()
             (root / "qa.ini").write_text("[customer-qa]\nctx-size = 8192\n", encoding="utf-8")
             llama.update(installDirectory=str(root / "llama.cpp-bin"), modelsRoot=str(root / "models"),
-                         modelsDirectory=".", modelsPreset=str(root / "qa.ini"), arguments=[])
+                         modelsPreset=str(root / "qa.ini"), arguments=[])
             raw["startup"].update(llamaReadyTimeoutSeconds=30, pollIntervalMilliseconds=50)
         else:
             install, models = smartxh
             llama.update(installDirectory=str(install.resolve()), modelsRoot=str(models.resolve()),
-                         modelsDirectory="SmartXH", modelsPreset="./configure/SmartXH.ini")
+                         modelsPreset="./configure/SmartXH.ini")
         write_json(config, raw)
         tracked = {}
         try:

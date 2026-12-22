@@ -25,9 +25,7 @@ def config(tmp_path, monkeypatch):
     monkeypatch.setattr(diagnostics.ui_assets, "require_ui_assets", lambda: None)
     path = installation.initialize()
     raw = state.read_json(path)
-    raw["llamaServer"].update(
-        installDirectory="./推理 服务", modelsRoot="./模型", modelsDirectory="scan", modelsPreset="models.ini",
-    )
+    raw["llamaServer"].update(installDirectory="./推理 服务", modelsRoot="./模型", modelsPreset="models.ini")
     raw["mcpServers"][0]["settings"]["root"] = "missing"
     raw["mcpServers"][1]["enabled"] = False
     state.write_json(path, raw)
@@ -38,13 +36,13 @@ def config(tmp_path, monkeypatch):
 def chat_root(config, monkeypatch):
     monkeypatch.setattr(diagnostics.psutil, "net_connections", lambda kind: [])
     root = config.parent
-    (root / "models.ini").write_text("[test]\nmodel=scan/demo.gguf\n", encoding="utf-8")
+    (root / "models.ini").write_text("[test]\nmodel=chat/demo.gguf\n", encoding="utf-8")
     return root
 
 
 def install_chat_files(root):
-    (root / "模型/scan").mkdir(parents=True)
-    (root / "模型/scan/demo.gguf").touch()
+    (root / "模型/chat").mkdir(parents=True)
+    (root / "模型/chat/demo.gguf").touch()
     executable = root / "推理 服务/bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
     executable.parent.mkdir(parents=True)
     executable.touch(mode=0o700)
@@ -55,7 +53,7 @@ def test_preflight_reports_missing_files_and_non_blocking_mcp(config, chat_root,
     missing = diagnostics.inspect_config(config)
     errors = {item.name: item.detail for item in missing.checks if item.level == "error"}
     assert not missing.ready and "demo.gguf" in errors["模型文件"]
-    assert {"llama-server", "扫描目录", "模型根目录"} <= errors.keys()
+    assert errors.keys() == {"llama-server", "模型根目录", "模型文件"}
     install_chat_files(chat_root)
     complete = diagnostics.inspect_config(config)
     assert complete.ready
@@ -92,7 +90,7 @@ def test_embedding_preflight_uses_shared_root_and_stays_lightweight(config, chat
     report = diagnostics.inspect_config(config)
     assert report.ready and report.hybrid and report.embedding["device"] == "auto"
     ok = {item.name: item.detail for item in report.checks if item.level == "ok"}
-    assert ok["嵌入扫描目录"] == str(directory)
+    assert ok["模型预设"] == str(chat_root / "models.ini")
     assert ok["嵌入预设"] == str(preset)
     assert str(weights) in ok["嵌入模型"] and str(projection) in ok["嵌入模型"]
     assert "池化 mean" in ok["嵌入参数"] and "2000 字节" in ok["嵌入参数"]
@@ -117,17 +115,16 @@ def test_embedding_preflight_uses_shared_root_and_stays_lightweight(config, chat
 def test_embedding_preflight_checks_text_only_preset_pooling_and_shards(config, chat_root):
     install_chat_files(chat_root)
     document = state.read_json(config)
-    document["embeddingServer"].update(modelsDirectory="索引", modelsPreset="独立.ini", device="cpu")
+    document["embeddingServer"].update(modelsPreset="独立.ini", device="cpu")
     state.write_json(config, document)
     report = diagnostics.inspect_config(config)
     missing = next(item.detail for item in report.checks if item.name == "嵌入模型")
-    assert report.ready and "索引" in missing and "独立.ini" in missing
-    (config.parent / "模型/索引").mkdir()
-    prefix = config.parent / "模型/scan"
+    assert report.ready and "独立.ini" in missing
+    prefix = config.parent / "模型"
     first, second = (prefix / f"encoder-{number:05d}-of-00002.gguf" for number in (1, 2))
     first.touch()
     preset = config.parent / "独立.ini"
-    source = f"[text-encoder]\nmodel = scan/{first.name}\nbatch-size = 512\nparallel = 2\n"
+    source = f"[text-encoder]\nmodel = {first.name}\nbatch-size = 512\nparallel = 2\n"
     preset.write_text(source, encoding="utf-8")
     report = diagnostics.inspect_config(config)
     assert report.ready and any(str(second) in item.detail and item.level == "warning" for item in report.checks)
@@ -267,7 +264,7 @@ def until(predicate):
 
 @pytest.fixture
 def measured_rows(window, monkeypatch):
-    check = diagnostics.Check("模型目录", "找不到文件 / 模型目录 / example.gguf " * 25, "error")
+    check = diagnostics.Check("模型根目录", "找不到文件 / 模型根目录 / example.gguf " * 25, "error")
     window.prepared(diagnostics.Report({"modelsRoot": "./模型"}, "revision", [check]), automatic=False)
     # A long configuration path can raise the minimum width on Windows runners.
     narrow = max(800, window.minimumWidth(), window.minimumSizeHint().width())
@@ -330,7 +327,7 @@ def test_setup_coalesces_width_changes_and_preserves_draft(window, measured_rows
     assert widths == [table.columnWidth(2)] and not timer.isActive()
 
     # The stretched detail column can change without a window resize.
-    table.item(0, 1).setText("模型目录及预设文件检查")
+    table.item(0, 1).setText("模型根目录及预设文件检查")
     until(lambda: len(widths) > 1 and not timer.isActive())
     assert len(widths) == 2 and widths[0] > widths[1] == table.columnWidth(2)
     assert table.rowHeight(0) == table.sizeHintForRow(0)
@@ -425,7 +422,8 @@ def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window
     form.hybrid.setChecked(False)
     starts = []
     directory = config.parent / "草稿/独立目录"
-    preset = config.parent / "配置/独立.ini"
+    chat = config.parent / "配置/主模型.ini"
+    embedding = config.parent / "配置/嵌入模型.ini"
 
     def choose_directory(parent, title, start):
         starts.append(Path(start))
@@ -433,30 +431,32 @@ def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window
 
     def choose_file(parent, title, start, extensions):
         starts.append(Path(start))
-        return str(preset), ""
+        return str(chat if title == "主模型预设文件" else embedding), ""
 
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", choose_directory)
     monkeypatch.setattr(QFileDialog, "getOpenFileName", choose_file)
     buttons = {button.accessibleName(): button for button in form.findChildren(QPushButton)}
-    buttons["选择嵌入模型扫描目录"].click()
+    buttons["选择模型根目录"].click()
+    buttons["选择主模型预设文件"].click()
     buttons["选择嵌入模型预设文件"].click()
-    assert starts == [config.parent / "草稿/embeddinggemma-2", config.parent / "configure/embeddinggemma-2.ini"]
+    assert starts == [
+        config.parent / "草稿", config.parent / "models.ini", config.parent / "configure/embeddinggemma-2.ini",
+    ]
     form.start.click()
     until(lambda: window.job is None)
     assert state.read_json(config) == {
         **original,
-        "llamaServer": {**original["llamaServer"], "modelsRoot": "草稿"},
-        "embeddingServer": {**original["embeddingServer"], "modelsDirectory": str(directory),
-                            "modelsPreset": str(preset), "device": "cpu"},
+        "llamaServer": {**original["llamaServer"], "modelsRoot": str(directory), "modelsPreset": str(chat)},
+        "embeddingServer": {**original["embeddingServer"], "modelsPreset": str(embedding), "device": "cpu"},
         "materialsSync": {**original["materialsSync"], "hybrid": False},
     }
     assert form.device.currentData() == "cpu" and not form.hybrid.isChecked()
-    assert form.embedding_fields["modelsPreset"].text() == str(preset)
+    assert form.fields["modelsPreset"].text() == str(chat)
+    assert form.embedding_fields["modelsPreset"].text() == str(embedding)
 
 
 def test_missing_embedding_weights_allow_start_after_saving(window, config, chat_root, monkeypatch):
     install_chat_files(chat_root)
-    (chat_root / "模型/embeddinggemma-2").mkdir()
     launched = []
     monkeypatch.setattr(window, "start_command", lambda: launched.append(True))
     window.prepare(automatic=False)
@@ -666,8 +666,8 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     assert not window.setup.welcome.isVisible() and calls == [True]
     assert window.setup.form.isVisible() and window.maintenance.isEnabled()
     assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "auto"
-    assert set(window.setup.fields) == {"installDirectory", "modelsRoot", "modelsDirectory", "modelsPreset"}
-    assert set(window.setup.embedding_fields) == {"modelsDirectory", "modelsPreset"}
+    assert set(window.setup.fields) == {"installDirectory", "modelsRoot", "modelsPreset"}
+    assert set(window.setup.embedding_fields) == {"modelsPreset"}
     for section, fields in (("llamaServer", window.setup.fields), ("embeddingServer", window.setup.embedding_fields)):
         assert all(edit.text() == document[section][name] for name, edit in fields.items())
     assert window.setup.start.isEnabled()

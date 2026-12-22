@@ -454,7 +454,6 @@ def doctor(config_path: Path) -> int:
     for name, path, kind in (
         ("llama-server", config.executable, "file"),
         ("模型根目录", config.models_root, "directory"),
-        ("模型目录", config.models_dir, "directory"),
         ("模型预设", config.preset, "file"),
     ):
         valid = path.is_file() if kind == "file" else path.is_dir()
@@ -483,7 +482,6 @@ def doctor(config_path: Path) -> int:
 
         try:
             preset = read_preset(config)
-            print(f"OK 嵌入模型目录：{config.embedding_models_dir}")
             print(f"OK 嵌入模型预设：{config.embedding_preset}（{preset.name}）")
         except (ValueError, OSError) as exc:
             print(f"WARN 嵌入模型不可用，资料检索可回退到关键词模式：{exc}")

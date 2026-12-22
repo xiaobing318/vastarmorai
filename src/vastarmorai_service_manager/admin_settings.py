@@ -17,7 +17,7 @@ from vastarmorai_mcp_websearch.references import load_reference_template
 from . import state
 from .config import (
     GATEWAY_CAPACITY_FIELDS, gateway_capacity, gateway_ranges,
-    child_settings, read_json, validate_configuration_data,
+    child_settings, preset_config, read_json, validate_configuration_data,
 )
 
 
@@ -57,7 +57,7 @@ class AdminSettings:
             state.require_managed_config(self.path)
             checked_path(self.secrets_path)
             checked_path(self.pending)
-            self._recover()
+            self.recover_locked()
             yield
 
     def _secrets(self) -> dict:
@@ -71,7 +71,8 @@ class AdminSettings:
             raise ValueError("Invalid installation provider key file")
         return document
 
-    def _recover(self) -> None:
+    def recover_locked(self) -> None:
+        """Resume an edit while holding the shared installation settings lock."""
         # The journal contains only the public config and hashes. It is written before
         # changing keys. If the process stopped after that change, finish the config write.
         pending = state.read_json(self.pending)
@@ -83,7 +84,7 @@ class AdminSettings:
         if _digest(self._secrets()) == pending.get("keysDigest"):
             current = _digest(read_json(destination))
             if current == pending["before"]:
-                validate_configuration_data(pending["after"])
+                validate_configuration_data(preset_config(pending["after"]))
                 state.write_json(destination, pending["after"])
             elif current != _digest(pending["after"]):
                 # Never overwrite an operator's intervening edit.
@@ -106,10 +107,9 @@ class AdminSettings:
     def save_paths(self, revision: str, changes: dict[str, str], *,
                    embedding: dict[str, str] | None = None, hybrid: bool | None = None) -> None:
         """Save the desktop model settings together, preserving tuning and schedule fields."""
-        paths = {"modelsDirectory", "modelsPreset"}
-        sections = {"llamaServer": (changes, paths | {"installDirectory", "modelsRoot"})}
+        sections = {"llamaServer": (changes, {"installDirectory", "modelsRoot", "modelsPreset"})}
         if embedding is not None:
-            sections["embeddingServer"] = (embedding, paths | {"device"})
+            sections["embeddingServer"] = (embedding, {"modelsPreset", "device"})
         for name, (values, allowed) in sections.items():
             if (not isinstance(values, dict) or not values.keys() <= allowed
                     or not all(isinstance(value, str) for value in values.values())):
@@ -129,7 +129,7 @@ class AdminSettings:
                 if not isinstance(schedule, dict):
                     raise ValueError("Invalid materialsSync configuration")
                 schedule["hybrid"] = hybrid
-            validate_configuration_data(document)
+            validate_configuration_data(preset_config(document))
             if _revision(document, keys) != revision:
                 state.write_json(self.path, document)
 

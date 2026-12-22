@@ -37,13 +37,16 @@ def prepare(root: Path, cli: Path, env: dict[str, str], *, current: bool) -> dic
         assert raw["configurationVersion"] < 5
     smoke.build_fake_llama(root)
     (root / "models").mkdir()
+    if not current:
+        # The 0.13.0 launcher also validates the directory named by its V4 template.
+        (root / "models" / "SmartXH").mkdir()
     (root / "test.ini").write_text("[smoke]\nctx-size = 64\n", encoding="utf-8")
     chat, admin, llama, *ports = smoke.deployment_ports(3 + len(raw["mcpServers"]))
     raw["gateway"]["port"] = chat
     raw["publicUrl"] = f"http://127.0.0.1:{chat}/"
     raw["admin"]["port"] = admin
     raw["llamaServer"].update(installDirectory=str(root / "llama.cpp-bin"), preferredPort=llama,
-                              modelsRoot=str(root / "models"), modelsDirectory=".", modelsPreset=str(root / "test.ini"))
+                              modelsRoot=str(root / "models"), modelsPreset=str(root / "test.ini"))
     for service, port in zip(raw["mcpServers"], ports, strict=True):
         service.update(enabled=service["type"] in {"materials", "websearch"}, preferredPort=port)
         if service["type"] == "websearch":

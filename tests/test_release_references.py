@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests import frozen_smoke
+from vastarmorai_service_manager.config import read_json, validate_configuration_data
 
 
 TEMPLATE = Path("configure/websearch-references.json")
@@ -191,9 +192,25 @@ def test_foreground_timeout_terminates_unregistered_launcher(tmp_path, monkeypat
     assert calls == ["terminate", "wait"]
 
 
+def test_smoke_overrides_personal_model_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLAMA_CACHE", str(tmp_path / "personal"))
+    for profile in (tmp_path / "user-a", tmp_path / "user-b"):
+        env = frozen_smoke.isolated_environment(profile)
+        assert Path(env["LLAMA_CACHE"]) == profile / "llama-cache"
+
+
+@pytest.mark.parametrize("name", ["llamaServer", "embeddingServer"])
+def test_release_rejects_retired_scan_directories(tmp_path, name):
+    raw = read_json(frozen_smoke.PROJECT / "vastarmorai.json")
+    raw[name]["modelsDirectory"] = "models"
+    frozen_smoke.write_json(tmp_path / "vastarmorai.json", raw)
+    with pytest.raises(ValueError, match=rf"{name} \(additionalProperties\)"):
+        frozen_smoke.verify_bundle_resources(tmp_path)
+
+
 @pytest.mark.parametrize("name", ["llamaServer", "embeddingServer"])
 def test_release_requires_matching_presets_before_simulation(tmp_path, name):
-    raw = frozen_smoke.validate_configuration(frozen_smoke.PROJECT / "vastarmorai.json")
+    raw = validate_configuration_data(read_json(frozen_smoke.PROJECT / "vastarmorai.json"))
     for server in ("llamaServer", "embeddingServer"):
         relative = Path(raw[server]["modelsPreset"])
         packaged = tmp_path / relative
@@ -201,12 +218,43 @@ def test_release_requires_matching_presets_before_simulation(tmp_path, name):
         source = frozen_smoke.PROJECT / relative
         packaged.write_bytes(frozen_smoke.portable_preset(source).encode("utf-8"))
     frozen_smoke.verify_default_models(tmp_path, raw)
-    for key in ("modelsDirectory", "modelsPreset", "device" if name == "embeddingServer" else "modelsRoot"):
+    for key in ("modelsPreset", "device" if name == "embeddingServer" else "modelsRoot"):
         with pytest.raises(ValueError, match=key):
             frozen_smoke.verify_default_models(tmp_path, {**raw, name: {**raw[name], key: "other"}})
     (tmp_path / raw[name]["modelsPreset"]).write_bytes(b"[other]\n")
     with pytest.raises(ValueError, match="differs"):
         frozen_smoke.verify_default_models(tmp_path, raw)
+
+
+def test_frozen_smoke_requires_preset_only(tmp_path):
+    records = tmp_path / "fake-records.jsonl"
+    preset = ["--models-preset", "models.ini"]
+
+    def check(arguments):
+        records.write_text(json.dumps({"kind": "server", "pid": 101, "arguments": arguments}), encoding="utf-8")
+        return frozen_smoke.fake_process_kinds(records, 0, {101})
+
+    assert check(preset) == {"server"}
+    for invalid in ([], [*preset, "--models-dir", "models"]):
+        with pytest.raises(RuntimeError, match="only the configured preset"):
+            check(invalid)
+
+
+def test_legacy_upgrade_fixture_provides_the_v4_model_directory(tmp_path, monkeypatch):
+    from tests import check_deb_upgrade
+
+    config = tmp_path / "config/vastarmorai.json"
+    (config.parent / "configure").mkdir(parents=True)
+    frozen_smoke.write_json(config, {
+        "configurationVersion": 4, "llamaServer": {"modelsDirectory": "SmartXH"},
+        "admin": {}, "gateway": {}, "mcpServers": [],
+    })
+    monkeypatch.setattr(frozen_smoke, "command", lambda *_: "")
+    monkeypatch.setattr(frozen_smoke, "profile_config", lambda _: config)
+    monkeypatch.setattr(frozen_smoke, "build_fake_llama", lambda _: None)
+    monkeypatch.setattr(frozen_smoke, "deployment_ports", lambda count: range(31400, 31400 + count))
+    old = check_deb_upgrade.prepare(tmp_path, tmp_path / "old", {}, current=False)["llamaServer"]
+    assert (Path(old["modelsRoot"]) / old["modelsDirectory"]).is_dir()
 
 
 def test_interrupted_stack_reclaims_recorded_processes_if_stop_fails(tmp_path, monkeypatch):

@@ -108,9 +108,7 @@ class LauncherConfig:
     raw: dict[str, Any]
     executable: Path
     models_root: Path
-    models_dir: Path
     preset: Path
-    embedding_models_dir: Path
     embedding_preset: Path
     log_dir: Path
     origins: tuple[str, ...]
@@ -144,7 +142,6 @@ class LauncherConfig:
             extra.append("--ui-mcp-proxy")
         return [
             str(self.executable),
-            "--models-dir", str(self.models_dir),
             "--models-preset", str(preset_path),
             "--host", "127.0.0.1", "--port", str(port),
             "--ui", "--metrics", *extra,
@@ -155,10 +152,21 @@ class LauncherConfig:
         return render_preset(self.preset, self.models_root, validate_files=validate_files)
 
 
+def preset_config(document: dict) -> dict:
+    """Drop only the retired V5 scan paths, without changing other user settings."""
+    result = document
+    if document.get("configurationVersion") == CONFIGURATION_VERSION:
+        for name in ("llamaServer", "embeddingServer"):
+            section = document.get(name)
+            if isinstance(section, dict) and "modelsDirectory" in section:
+                result = {**result, name: {k: v for k, v in section.items() if k != "modelsDirectory"}}
+    return result
+
+
 def validate_configuration(path: str | Path) -> dict[str, Any]:
     """Validate configuration syntax without resolving deployment paths."""
     config_path = Path(path).expanduser().resolve()
-    return validate_configuration_data(read_json(config_path))
+    return validate_configuration_data(preset_config(read_json(config_path)))
 
 
 def normalize_origin(value: str) -> str:
@@ -294,10 +302,8 @@ def load_config(path: str | Path, *, validate_files: bool = True, validate_mcp_f
         raw=raw,
         executable=executable,
         models_root=models_root,
-        models_dir=resolve_path(llama["modelsDirectory"], models_root),
         preset=resolve_path(llama["modelsPreset"], base),
         # Availability is checked separately so a missing embedding model only disables semantic search.
-        embedding_models_dir=resolve_path(embedding["modelsDirectory"], models_root),
         embedding_preset=resolve_path(embedding["modelsPreset"], base),
         log_dir=checked_path(paths().state / "logs"),
         origins=_allowed_origins(raw),
@@ -315,10 +321,7 @@ def load_config(path: str | Path, *, validate_files: bool = True, validate_mcp_f
                 raise ValueError(f"Missing {label} file: {target}")
         if os.name != "nt" and not os.access(executable, os.X_OK):
             raise ValueError(f"llama-server is not executable: {executable}")
-        for target, label in (
-            (models_root, "modelsRoot"), (config.models_dir, "modelsDirectory"),
-        ):
-            if not target.is_dir():
-                raise ValueError(f"Missing {label} directory: {target}")
+        if not models_root.is_dir():
+            raise ValueError(f"Missing modelsRoot directory: {models_root}")
         config.render_preset()
     return config

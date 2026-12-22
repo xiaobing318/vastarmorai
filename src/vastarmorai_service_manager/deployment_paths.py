@@ -55,14 +55,12 @@ def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str],
         raise ValueError(f"仅支持 configurationVersion {CONFIGURATION_VERSION}")
     protected: set[Path] = set()
 
-    def resource(section: object, key: str, base: Path | None) -> Path | None:
+    def resource(section: object, key: str, base: Path = config.parent) -> Path | None:
         value = section.get(key) if isinstance(section, dict) else None
         try:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"无效的配置路径：{key}")
-            if base is None and not Path(value).expanduser().is_absolute():
-                return None
-            return ordinary_path(resolve_path(value, base or config.parent))
+            return ordinary_path(resolve_path(value, base))
         except (ValueError, OSError, RuntimeError):
             # 桌面诊断允许修复路径，升级和清理则必须完整核验。
             if strict:
@@ -70,16 +68,18 @@ def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str],
             return None
 
     llama = raw.get("llamaServer")
-    models = resource(llama, "modelsRoot", config.parent)
-    for path in (models, resource(llama, "installDirectory", config.parent)):
+    models = resource(llama, "modelsRoot")
+    for path in (models, resource(llama, "installDirectory")):
         if path is not None:
             protected.add(path)
     presets = ordinary_path(user.config) / "configure"
     for section in (llama, raw.get("embeddingServer")):
-        directory = resource(section, "modelsDirectory", models)
-        if directory is not None:
-            protected.add(directory)
-        preset = resource(section, "modelsPreset", config.parent)
+        # Reserve external paths from pre-0.18.1 profiles before migration or cleanup.
+        if isinstance(section, dict) and "modelsDirectory" in section and models is not None:
+            previous = resource(section, "modelsDirectory", models)
+            if previous is not None:
+                protected.add(previous)
+        preset = resource(section, "modelsPreset")
         if preset is not None and not (
             preset.is_relative_to(presets) and preset.suffix.lower() == ".ini"
             and f"config/configure/{preset.relative_to(presets).as_posix()}" in managed
@@ -96,7 +96,7 @@ def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str],
             if strict:
                 raise ValueError("无效的 MCP 服务配置")
         elif service["type"] == "materials":
-            root = resource(service.get("settings"), "root", config.parent)
+            root = resource(service.get("settings"), "root")
             if root is not None and root not in builtin:
                 protected.add(root)
     return protected

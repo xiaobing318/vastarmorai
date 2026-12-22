@@ -28,7 +28,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from vastarmorai_service_manager import processes, state
-from vastarmorai_service_manager.config import resolve_path, validate_configuration
+from vastarmorai_service_manager.config import read_json, resolve_path, validate_configuration_data
 from vastarmorai_service_manager.preset import portable_preset
 from vastarmorai_mcp_materials.config import MaterialSettings, material_io_path
 from vastarmorai_mcp_materials.materials import MaterialIndex
@@ -91,11 +91,9 @@ def verify_default_models(bundle: Path, raw: dict) -> None:
         "llamaServer": {
             "installDirectory": "../llama.cpp-bin",
             "modelsRoot": "../ModelsData/TransformerModels",
-            "modelsDirectory": "SmartXH",
             "modelsPreset": "./configure/SmartXH.ini",
         },
         "embeddingServer": {
-            "modelsDirectory": "embeddinggemma-2",
             "modelsPreset": "./configure/embeddinggemma-2.ini",
             "device": "auto",
             "queryTemplate": "task: search result | query: {query}",
@@ -116,7 +114,8 @@ def verify_default_models(bundle: Path, raw: dict) -> None:
 def verify_bundle_resources(bundle: Path) -> dict:
     """Check actual deployment resources before substituting the isolated smoke data."""
     config_path = bundle / "vastarmorai.json"
-    raw = validate_configuration(config_path)
+    # A release template must pass the current schema before any user migration.
+    raw = validate_configuration_data(read_json(config_path))
     total_documents = 0
     warning_count = 0
     for service in raw["mcpServers"]:
@@ -291,6 +290,10 @@ def fake_process_kinds(path: Path, offset: int, owned_pids: set[int]) -> set[str
             # A concurrent append may leave the final line incomplete for this read.
             continue
         if record.get("pid") in owned_pids:
+            if record.get("kind") == "server":
+                flags = {arg.partition("=")[0] for arg in record["arguments"]}
+                if "--models-preset" not in flags or "--models-dir" in flags:
+                    raise RuntimeError("Expected llama-server to use only the configured preset")
             kinds.add(record.get("kind", ""))
     return kinds
 
@@ -873,6 +876,7 @@ def profile_environment(profile: Path) -> dict[str, str]:
     return {
         "HOME": str(profile), "USERPROFILE": str(profile), "LOCALAPPDATA": str(local),
         "APPDATA": str(roaming), "XDG_RUNTIME_DIR": str(profile / "runtime"), "VASTARMORAI_HOME": "",
+        "LLAMA_CACHE": str(profile / "llama-cache"),
         **{f"XDG_{area}_HOME": str(profile / area.lower()) for area in ("CONFIG", "DATA", "STATE", "CACHE")},
     }
 
@@ -1048,8 +1052,7 @@ def verify_foreground_pair(executable: Path, environment: dict[str, str], *, roo
         test["admin"]["port"] = next(ports)
         test["llamaServer"].update(
             preferredPort=next(ports), arguments=[], installDirectory=str(cwd / "llama.cpp-bin"),
-            modelsRoot=str(cwd / "ModelsData/TransformerModels"), modelsDirectory="SmartXH",
-            modelsPreset=str(root / "models.ini"),
+            modelsRoot=str(cwd / "ModelsData/TransformerModels"), modelsPreset=str(root / "models.ini"),
         )
         test["startup"]["llamaPortSearchLimit"] = 1
         write_json(config, test)
@@ -1115,7 +1118,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
             raise RuntimeError("Frozen initialization did not create configuration and keys at the expected home")
         raw = json.loads(config_path.read_bytes())
         build_fake_llama(deployment)
-        (deployment / "ModelsData/TransformerModels/SmartXH").mkdir(parents=True)
+        (deployment / "ModelsData/TransformerModels").mkdir(parents=True)
         (root / "models.ini").write_text("[smoke]\nctx-size = 64\n", encoding="utf-8")
         for service in raw["mcpServers"]:
             if service["type"] == "websearch":
@@ -1152,7 +1155,7 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
                 settings["root"] = str(materials.parent)
         raw["llamaServer"].update({
             "installDirectory": str(deployment / "llama.cpp-bin"),
-            "modelsRoot": str(deployment / "ModelsData/TransformerModels"), "modelsDirectory": "SmartXH",
+            "modelsRoot": str(deployment / "ModelsData/TransformerModels"),
             "modelsPreset": str(root / "models.ini"), "arguments": ["--fake-spawn-child"],
         })
         chat, admin, llama, *ports = deployment_ports(3 + len(raw["mcpServers"]))
