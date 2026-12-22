@@ -1,0 +1,598 @@
+"""Review the same archived evidence through refresh, restart, export, revocation and rollback."""
+
+from concurrent.futures import CancelledError
+from pathlib import Path
+import shutil
+
+import pytest
+
+from vastarmorai_mcp_materials import database, vector_store
+from vastarmorai_mcp_materials.database_index import build_snapshot
+from vastarmorai_service_manager.materials_sync import adapters, backup, catalog, engine, reviews, verification
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from vastarmorai_service_manager.materials_sync.fetcher import Fetcher, Response
+from vastarmorai_service_manager.materials_sync.repository import Repository
+
+KEY = "AboutVASTARMOR/BrandVision/index.md"
+BRAND = ORIGIN + "/brand/"
+IMAGE = ORIGIN + "/static/upload/poster.png"
+PNG = b"\x89PNG\r\n\x1a\nimage"
+MODEL = "SmartXH-test"
+TRANSCRIPT = "仅在原件出现的测试文字"
+CURRENT = "当期官网品牌愿景"
+
+
+def _brand():
+    return f"""<html><div class="about-title">品牌愿景</div>
+        <div class="about-con"><p>{CURRENT}</p><img src="{IMAGE}"></div></html>""".encode()
+
+
+def _run(repo, *, check=False):
+    report = engine.run(repo, check=check, cancelled=lambda: False, progress=lambda value: None)
+    if report["candidate"]:
+        repo.activate(report["candidate"], repo.head().active)
+    return report
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    pages = {BRAND: _brand(), IMAGE: PNG}
+
+    async def get(self, url, *, asset=False, conditional=None):
+        data = pages[url]
+        self.requests += 1
+        self.bytes += len(data)
+        return Response(url, 200, {}, data)
+
+    monkeypatch.setattr(Fetcher, "get", get)
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
+    seed = tmp_path / "seed"
+    (seed / KEY).parent.mkdir(parents=True)
+    (seed / KEY).write_text(f'''+++
+section = "AboutVASTARMOR"
+title = "品牌愿景"
+source_url = "{BRAND}"
+page_type = "brand_vision"
+source_status = "body_verified"
+transcription_status = "not_required"
++++
+
+# 品牌愿景
+
+旧版
+''', encoding="utf-8")
+    repo = Repository(tmp_path / "live/materials.sqlite3")
+    repo.initialize(seed)
+    repo.vision_model = MODEL
+    assert _run(repo)["candidate"] == 2
+    return repo, pages
+
+
+def _image(repo, text=TRANSCRIPT, *, error=""):
+    item = reviews.next_image(repo, repo.vision_model)
+    assert item["data"] == PNG and item["done"] < item["total"]
+    reviews.submit_image(repo, item, repo.vision_model, text, error=error)
+    return item
+
+
+def _request(repo, action, *ids):
+    head = repo.head()
+    return {"version": head.active, "revision": head.revision, "ids": list(ids), "action": action}
+
+
+def _publish(repo, request):
+    reviews.validate(repo, **request)
+    report = reviews.apply(repo, **request)
+    candidate = report["candidate"]
+    if candidate:
+        repo.activate(candidate, repo.head().active)
+    return candidate
+
+
+def _export(repo, tmp_path, version=None):
+    dest = tmp_path / ("all" if version is None else str(version))
+    dest.mkdir()
+    copied = Repository(dest / "materials.sqlite3")
+    backup.export_database(repo.path, copied.path, version=version)
+    copied.initialize(Path("no-seed"))
+    assert copied.head().uuid != repo.head().uuid
+    return copied
+
+
+def _body(repo, path=KEY):
+    return next(doc.body for doc in build_snapshot(repo.snapshot()).documents if doc.relative_path == path)
+
+
+def test_refresh_reopen_export_and_revoke_without_resurrection(site, tmp_path):
+    repo, pages = site
+    _image(repo)
+    pending, = reviews.listing(repo)["items"]
+    assert pending["status"] == "pending" and not reviews.automatic(repo)
+    assert TRANSCRIPT not in _body(repo)
+    assert repo.overview()["reviewCounts"]["pending"] == 1
+    before = _request(repo, "approve", pending["id"])
+    assert _publish(repo, before) == 3
+    assert _body(repo).count(TRANSCRIPT) == 1
+    assert reviews.next_image(repo, MODEL) is None
+    with pytest.raises(catalog.StaleRevision):
+        reviews.validate(repo, **before)
+    assert _publish(repo, _request(repo, "approve", pending["id"])) is None
+    assert _run(repo)["candidate"] is None
+    repo.initialize(Path("no-seed"))
+    assert _body(repo).count(TRANSCRIPT) == 1
+    assert reviews.listing(repo)["items"][0]["status"] == "approved"
+    # Existing sparse refresh callers only send updated observation fields.
+    repo.refresh(3, sources={KEY: {"warning": "网络故障"}}, assets={})
+    assert _run(repo)["candidate"] is None
+    moved = _export(repo, tmp_path)
+    assert _body(moved).count(TRANSCRIPT) == 1
+    assert reviews.listing(moved)["items"][0]["status"] == "approved"
+    assert _run(moved)["candidate"] is None
+    assert _publish(moved, _request(moved, "revoke", pending["id"])) == 4
+    assert TRANSCRIPT not in _body(moved) and CURRENT in _body(moved)
+    assert reviews.listing(moved)["items"][0]["status"] == "revoked"
+    historical = _export(moved, tmp_path, 3)
+    assert not _body(historical)
+    assert historical.maintenance("revokedReviews") == moved.maintenance("revokedReviews")
+    moved.rollback(3)
+    assert not _body(moved)
+    assert _run(moved)["candidate"]
+    assert TRANSCRIPT not in _body(moved) and CURRENT in _body(moved)
+    assert _run(moved)["candidate"] is None
+    assert TRANSCRIPT not in _body(moved)
+
+
+def test_rejected_candidate_survives_rechecks_but_is_not_portable(site, tmp_path):
+    repo, _ = site
+    _image(repo)
+    item, = reviews.listing(repo)["items"]
+    request = _request(repo, "reject", item["id"])
+    assert _publish(repo, request) is None
+    assert _publish(repo, request) is None
+    assert reviews.listing(repo)["items"][0]["status"] == "rejected"
+    assert _run(repo)["candidate"] is None
+    assert not reviews.next_image(repo, MODEL)
+    with pytest.raises(catalog.StaleRevision):
+        reviews.validate(repo, **_request(repo, "approve", item["id"]))
+    moved = _export(repo, tmp_path)
+    assert not reviews.listing(moved)["items"]
+    assert TRANSCRIPT.encode() not in moved.path.read_bytes()
+    repo.vision_model = "new-weights"
+    assert reviews.next_image(repo, repo.vision_model)
+
+
+def test_model_replacement_stale_revision_and_failed_recognition(site):
+    repo, pages = site
+    item = reviews.next_image(repo, MODEL)
+    repo.vision_model = "other"
+    reviews.submit_image(repo, item, MODEL, TRANSCRIPT)
+    assert not reviews.listing(repo)["items"]
+    repo.vision_model = MODEL
+    pages[IMAGE] = PNG + b"changed"
+    assert _run(repo)["candidate"]
+    reviews.submit_image(repo, item, MODEL, TRANSCRIPT)
+    assert not reviews.listing(repo)["items"]
+    changed = reviews.next_image(repo, MODEL)
+    reviews.submit_image(repo, changed, MODEL, "", error="原件过大")
+    failed, = reviews.listing(repo)["items"]
+    assert failed["error"] and not reviews.automatic(repo)
+    with pytest.raises(ValueError):
+        reviews.validate(repo, **_request(repo, "approve", failed["id"]))
+    assert TRANSCRIPT not in _body(repo)
+
+
+def test_independent_match_authorizes_only_identical_current_text(site):
+    repo, pages = site
+    _image(repo, CURRENT)
+    command = reviews.automatic(repo)
+    assert _publish(repo, command)
+    assert not reviews.automatic(repo)
+    pages[BRAND] = _brand().replace(CURRENT.encode(), "品牌愿景已修改".encode())
+    assert _run(repo)["candidate"]
+    assert CURRENT not in _body(repo)
+    assert reviews.next_image(repo, MODEL)
+    repo.rollback(command["version"] + 1)
+    assert CURRENT not in _body(repo)
+
+
+def test_candidate_replacement_cancel_and_database_switch(site):
+    repo, _ = site
+    _image(repo)
+    one, = reviews.listing(repo)["items"]
+    with pytest.raises(CancelledError):
+        reviews.apply(repo, **_request(repo, "approve", one["id"]), cancelled=lambda: True)
+    assert not repo.head().pending
+    assert _publish(repo, _request(repo, "approve", one["id"]))
+    with pytest.raises(ValueError):
+        reviews.validate(repo, **_request(repo, "revoke", one["id"], one["id"]))
+    old = repo.head()
+    report = reviews.apply(repo, **_request(repo, "revoke", one["id"]))
+    # Simulate failure after the safety observation but before publisher activation.
+    assert TRANSCRIPT not in _body(repo)
+    repo.discard(report["candidate"])
+    assert repo.head().active == old.active and repo.head().revision != old.revision
+    assert _run(repo)["candidate"]
+    assert TRANSCRIPT not in _body(repo)
+
+
+def test_cache_loss_and_full_rotation_cannot_clear_a_revocation(site):
+    repo, _ = site
+    _image(repo, CURRENT)
+    command = reviews.automatic(repo)
+    _publish(repo, command)
+    _publish(repo, _request(repo, "revoke", command["ids"][0]))
+    # Simulate a new clean publication without any retained review transcripts.
+    raw = repo.snapshot().documents[KEY]
+    source = repo.sources()[KEY]
+    source.pop("reviewedFacts")
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, {KEY: raw}, sources={KEY: source}), parent, max_versions=1)
+    shutil.rmtree(vector_store.cache_path(repo.path).parent)
+    _image(repo, CURRENT)
+    record, = reviews.listing(repo)["items"]
+    assert record["status"] == "revoked" and not reviews.automatic(repo)
+
+
+def _prepare(repo, records, data):
+    digest = repo.put_blob(data)
+    changes, sources, links, assets = {}, {}, {}, {}
+    for record in records:
+        url, = record.asset_urls
+        assets[url] = {"sha256": digest, "mime": "image/png" if url.endswith(".png") else "application/octet-stream"}
+        source = {"identityKey": record.identity_key, "fingerprint": verification.fingerprint(record),
+                  "finalUrl": record.source_url, "officialText": record.body, "facts": record.facts}
+        base = verification.render(record.path, record, None, assets, "2026-12-17", [], "")
+        result = reviews.merge(repo, record.path, base, {}, source, assets)
+        changes[record.path] = result.raw
+        sources[record.path] = source
+        links[record.path] = [url]
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, changes, sources=sources, assets=assets, links=links), parent)
+
+
+def test_same_image_bound_to_two_skus_is_reviewed_and_revoked_separately(site):
+    repo, _ = site
+    _image(repo, "")
+    records = [adapters.Record(f"Products/{sku}.md", ORIGIN + f"/Alloy/{sku}.html", sku, "product_detail",
+                               f"# {sku}\n\n- 产品编号：{sku}", "product_detail:" + sku, ".product",
+                               facts={"skus": [sku], "description_images": [IMAGE]}, asset_urls=(IMAGE,))
+               for sku in ("AH-01", "AH-02")]
+    _prepare(repo, records, PNG)
+    _image(repo)
+    _image(repo)
+    a, b = reviews.listing(repo)["items"]
+    assert a["id"] != b["id"] and a["sha256"] == b["sha256"] and a["scope"] != b["scope"]
+    assert _publish(repo, _request(repo, "approve", a["id"], b["id"])) == 4
+    assert TRANSCRIPT in _body(repo, a["path"]) and TRANSCRIPT in _body(repo, b["path"])
+    assert _publish(repo, _request(repo, "revoke", a["id"])) == 5
+    assert TRANSCRIPT not in _body(repo, a["path"]) and TRANSCRIPT in _body(repo, b["path"])
+    repo.rollback(4)
+    assert TRANSCRIPT not in _body(repo, a["path"]) and TRANSCRIPT in _body(repo, b["path"])
+
+
+def test_manual_approval_does_not_restore_unverified_material(site):
+    repo, _ = site
+    _image(repo, "")
+    path = "ServiceSupport/UserManual/index.md"
+    record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
+                             "# 使用说明", "user_manual:graphics_cards", ".manual",
+                             facts={"manual_images": [IMAGE], "applies_to": "graphics_cards"},
+                             asset_urls=(IMAGE,), source_only=True)
+    _prepare(repo, [record], PNG)
+    _image(repo)
+    item, = reviews.listing(repo)["items"]
+    assert not _body(repo, path)
+    _publish(repo, _request(repo, "approve", item["id"]))
+    assert TRANSCRIPT in _body(repo, path)
+    _publish(repo, _request(repo, "revoke", item["id"]))
+    assert not _body(repo, path)
+
+
+def test_xlsx_candidates_require_matching_sku_and_nonconflicting_fields(site):
+    from tests.test_materials_xlsx import workbook
+
+    repo, _ = site
+    url = ORIGIN + "/static/upload/card.xlsx"
+    facts = {"skus": ["AH-01", "AH-02"], "downloads": [["产品参数", url]]}
+    record = adapters.Record("Products/AH-01.md", ORIGIN + "/Alloy/01.html", "产品", "product_detail",
+                             "# 产品\n\n- 产品编号：AH-01/AH-02", "product_detail:01", ".product",
+                             facts=facts, asset_urls=(url,))
+    _prepare(repo, [record], workbook())
+    assert "涡轮散热" not in _body(repo, record.path)
+    ready, missing = reviews.listing(repo)["items"]
+    assert ready["scope"] == "AH-01" and ready["locator"] == "参数1!B7"
+    assert missing["scope"] == "AH-02" and missing["error"]
+    with pytest.raises(ValueError):
+        reviews.validate(repo, **_request(repo, "approve", ready["id"], missing["id"]))
+    _publish(repo, _request(repo, "approve", ready["id"]))
+    assert "AH-01（参数1!B7" in _body(repo, record.path) and "涡轮散热" in _body(repo, record.path)
+    with database.reader(repo.path) as db:
+        assert reviews.stats(db)["approved"] == 1
+
+
+def test_unrelated_private_cache_is_preserved_and_cannot_publish(site):
+    repo, _ = site
+    root = vector_store.cache_path(repo.path).parent
+    root.mkdir(exist_ok=True)
+    unrelated = root / f"materials-reviews-{repo.head().uuid}.json"
+    unrelated.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="缓存"):
+        reviews.next_image(repo, MODEL)
+    assert repo.overview()["reviewCounts"]["failed"] == 1
+    assert not _run(repo)["candidate"]
+    assert CURRENT in _body(repo)
+    assert unrelated.read_text(encoding="utf-8") == "{}"
+
+
+def test_visual_claim_must_not_replace_a_product_field(site):
+    repo, _ = site
+    _image(repo, "")
+    record = adapters.Record("Products/AH-01.md", ORIGIN + "/Alloy/01.html", "产品", "product_detail",
+                             "# 产品\n\n- 产品编号：AH-01\n\n- 显存大小：16GB",
+                             "product_detail:01", ".product", facts={"skus": ["AH-01"],
+                             "description_images": [IMAGE], "specifications": [["显存大小", "16GB"]]},
+                             asset_urls=(IMAGE,))
+    _prepare(repo, [record], PNG)
+    _image(repo, "显存大小：1 6GB")
+    conflict, = reviews.listing(repo)["items"]
+    assert conflict["error"] and reviews.automatic(repo) is None
+    with pytest.raises(ValueError):
+        reviews.apply(repo, **_request(repo, "approve", conflict["id"]))
+    assert "16GB" in _body(repo, record.path) and "1 6GB" not in _body(repo, record.path)
+
+
+def test_pending_image_wrong_model_cannot_be_confirmed(site):
+    repo, _ = site
+    _image(repo, CURRENT)
+    request = reviews.automatic(repo)
+    repo.vision_model = ""
+    disabled, = reviews.listing(repo)["items"]
+    assert disabled["error"]
+    with pytest.raises(ValueError):
+        reviews.apply(repo, **request)
+    repo.vision_model = "new-weights"
+    with pytest.raises(catalog.StaleRevision):
+        reviews.apply(repo, **request)
+
+
+def test_new_attempt_day_refreshes_reader_without_changing_verified_date(site):
+    repo, _ = site
+    version = repo.head().active
+    source = repo.sources()[KEY]
+    checked = source["verifiedDate"]
+    repository_source = {**source, "warning": "受限", "lastAttemptAt": "2099-05-10T04:00:00+08:00"}
+    repo.refresh(version, sources={KEY: repository_source}, assets={})
+    first = repo.head().epoch
+    repository_source["lastAttemptAt"] = "2099-05-10T20:00:00+08:00"
+    repo.refresh(version, sources={KEY: repository_source}, assets={})
+    assert repo.head().epoch == first
+    repository_source["lastAttemptAt"] = "2099-05-11T01:00:00+08:00"
+    repo.refresh(version, sources={KEY: repository_source}, assets={})
+    assert repo.head().epoch == first + 1
+    assert repo.sources()[KEY]["verifiedDate"] == checked
+
+
+def test_one_claim_on_two_image_urls_revoke_all_proofs_before_activation(site):
+    repo, pages = site
+    second = ORIGIN + "/static/upload/second.png"
+    pages[second] = PNG
+    pages[BRAND] = _brand().replace(b"</div></html>", f'<img src="{second}"></div></html>'.encode())
+    assert _run(repo)["candidate"]
+    _image(repo)
+    _image(repo)
+    a, b = reviews.listing(repo)["items"]
+    assert a["id"] != b["id"] and a["sha256"] == b["sha256"] and a["url"] != b["url"]
+    active = _publish(repo, _request(repo, "approve", a["id"], b["id"]))
+    old_raw, old_source = repo.snapshot().documents[KEY], repo.sources()[KEY]
+    assert len({fact["claim"] for fact in old_source["reviewedFacts"]}) == 1
+    assert TRANSCRIPT in _body(repo)
+    request = _request(repo, "revoke", a["id"])
+    result = reviews.apply(repo, **request)
+    assert result["counts"]["records"] == 2
+    assert not _body(repo)
+    repo.activate(result["candidate"], active)
+    assert all(row["status"] == "revoked" for row in reviews.listing(repo)["items"])
+    assert TRANSCRIPT not in _body(repo) and CURRENT in _body(repo)
+    assert _run(repo)["candidate"] is None
+    with pytest.raises(ValueError, match="仍引用已撤销"):
+        repo.stage(repo.head().active, {KEY: old_raw}, sources={KEY: old_source})
+    assert repo.head().pending is None
+    repo.rollback(active)
+    assert not _body(repo)
+
+
+def test_image_only_article_approval_cannot_release_other_restrictions(site):
+    repo, _ = site
+    _image(repo, "")
+    path = "SocialMedia/ProductNews/image-only.md"
+    news = adapters.Record(path, ORIGIN + "/news/image-only.html", "图文新闻", "news_article",
+                           "# 图文新闻\n\n发布日期：2026-11-20", "news_article:/news/image-only.html", ".article",
+                           facts={"published_date": "2026-11-20"}, asset_urls=(IMAGE,), source_only=True)
+    _prepare(repo, [news], PNG)
+    assert not _body(repo, path)
+    _image(repo)
+    item, = reviews.listing(repo)["items"]
+    assert item["status"] == "pending" and item["path"] == path
+    assert TRANSCRIPT not in _body(repo, path)
+    _publish(repo, _request(repo, "approve", item["id"]))
+    assert TRANSCRIPT in _body(repo, path)
+    prior = repo.sources()[path]
+    for reason in ("官方目录缺失", "官网标题不一致"):
+        source = {k: v for k, v in prior.items() if k not in ("reviewedFacts", "reviewableManual", "reviewBase")}
+        blocked = verification.render(path, news, None, repo.assets(), "2026-12-20", [], reason)
+        render = reviews.merge(repo, path, blocked, prior, source, repo.assets())
+        assert render.restricted and TRANSCRIPT not in render.body and not source.get("reviewableManual")
+    _publish(repo, _request(repo, "revoke", item["id"]))
+    assert not _body(repo, path)
+
+
+def test_image_processing_and_status_share_queue_without_rescanning(site, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import reviews_cache as index
+
+    repo, pages = site
+    urls = [ORIGIN + f"/static/upload/pic-{n}.png" for n in range(21)]
+    pages.update(dict.fromkeys(urls, PNG))
+    pictures = "".join(f'<img src="{url}">' for url in urls)
+    pages[BRAND] = _brand().replace(b"</div></html>", f'{pictures}</div></html>'.encode())
+    assert _run(repo)["candidate"]
+    writes, scans = [], []
+    original_write, original_inputs = index.state.write_json, index.inputs
+
+    def write(path, data):
+        writes.append(path.name)
+        original_write(path, data)
+
+    def inputs(*args):
+        scans.append(len(args[-1]))
+        return original_inputs(*args)
+
+    monkeypatch.setattr(index.state, "write_json", write)
+    monkeypatch.setattr(index, "inputs", inputs)
+    for i in range(22):
+        _image(repo, f"图文{i}")
+        with database.reader(repo.path) as db:
+            assert reviews.stats(db)["done"] == i + 1
+    assert scans.count(22) == 1 and scans.count(1) == 22
+    assert len(writes) == 2
+    assert len(reviews.listing(repo)["items"]) == 22
+    assert not reviews.next_image(repo, MODEL)
+
+
+def test_product_review_scope_and_revoked_label_do_not_republish_old_value(site):
+    from vastarmorai_mcp_materials.materials import parse_document
+    import json
+
+    repo, _ = site
+    _image(repo, "")
+    record = adapters.Record("Products/AH-01.md", ORIGIN + "/Alloy/01.html", "产品", "product_detail",
+                             "# 产品\n\n- 产品编号：AH-01", "product_detail:01", ".product",
+                             facts={"skus": ["AH-01"], "description_images": [IMAGE]}, asset_urls=(IMAGE,))
+    _prepare(repo, [record], PNG)
+    _image(repo, "风扇直径：108mm")
+    row, = reviews.listing(repo)["items"]
+    _publish(repo, _request(repo, "approve", row["id"]))
+    doc = parse_document(record.path, repo.snapshot().documents[record.path])
+    assert json.loads(doc.metadata["reviewed_fields"][0]) == {"scope": "AH-01", "text": "风扇直径：108mm"}
+    _publish(repo, _request(repo, "revoke", row["id"]))
+    doc = parse_document(record.path, repo.snapshot().documents[record.path])
+    assert "reviewed_fields" not in doc.metadata
+    assert json.loads(doc.metadata["revoked_fields"][0]) == {"scope": "AH-01", "label": "风扇直径"}
+    assert "108mm" not in repo.snapshot().documents[record.path]
+
+
+def test_sheet_qualifier_binds_claim_body_metadata_and_cannot_reuse_old_proposal(site):
+    from vastarmorai_mcp_materials.materials import parse_document
+    from vastarmorai_service_manager.materials_sync import reviews_cache as cache
+    from tests.test_materials_xlsx import workbook
+    import json
+
+    repo, _ = site
+    url = ORIGIN + "/static/upload/variant.xlsx"
+    facts = {"skus": ["AH-01"], "downloads": [["产品参数", url]]}
+    record = adapters.Record("Products/AH-01.md", ORIGIN + "/Alloy/01.html", "产品", "product_detail",
+                             "# 产品\n\n- 产品编号：AH-01", "product_detail:01", ".product",
+                             facts=facts, asset_urls=(url,))
+    _prepare(repo, [record], workbook(code="AH-01  短背板"))
+    item, = reviews.listing(repo)["items"]
+    assert item["condition"] == "短背板"
+    prior = repo.sources()[record.path]
+    original, = cache.inputs(record.path, record.title, prior, repo.assets())
+    qualified = cache.candidate(original, item)
+    other = cache.candidate(original, {**item, "condition": "长背板"})
+    plain = cache.candidate(original, {**item, "condition": ""})
+    assert len({row["claim"] for row in (qualified, other, plain)}) == 3
+    assert len({row["id"] for row in (qualified, other, plain)}) == 3
+    assert qualified["id"] == item["id"]
+    with pytest.raises(catalog.StaleRevision):
+        reviews.validate(repo, **_request(repo, "approve", plain["id"]))
+    # An old parser omitted the qualification even though the attachment bytes were identical.
+    legacy = cache.key(record.path, record.identity_key, prior["fingerprint"], record.source_url,
+                       [], "xlsx", url, url, original["sha256"])
+    assert legacy != original["input"]
+    prior["reviewedFacts"] = [{**plain, "input": legacy, "status": "approved", "date": "2026-12-16"}]
+    base = verification.render(record.path, record, None, repo.assets(), "2026-12-17", [], "")
+    merged = reviews.merge(repo, record.path, base, prior, repo.sources()[record.path], repo.assets())
+    assert "涡轮散热" not in merged.raw
+    _publish(repo, _request(repo, "approve", item["id"]))
+    doc = parse_document(record.path, repo.snapshot().documents[record.path])
+    assert "适用条件【短背板】 散热：涡轮散热" in doc.body
+    assert json.loads(doc.metadata["reviewed_fields"][0])["condition"] == "短背板"
+    assert repo.sources()[record.path]["reviewedFacts"][0]["condition"] == "短背板"
+    _publish(repo, _request(repo, "revoke", item["id"]))
+    doc = parse_document(record.path, repo.snapshot().documents[record.path])
+    assert "涡轮散热" not in doc.body
+    assert json.loads(doc.metadata["revoked_fields"][0])["condition"] == "短背板"
+
+
+@pytest.mark.parametrize("action", ["listing", "approval"])
+def test_status_publication_and_review_readers_obey_delete_lock_order(site, monkeypatch, action):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing, contextmanager
+    import sqlite3
+    from threading import Event
+    from time import monotonic, sleep
+    from vastarmorai_service_manager.materials_sync import reviews_cache as cache
+
+    repo, _ = site
+    _image(repo)
+    row, = reviews.listing(repo)["items"]
+    request = _request(repo, "approve", row["id"])
+    parent = repo.head().active
+    candidate = repo.stage(parent, {})
+    entered = Event()
+    read = database.reader
+
+    @contextmanager
+    def observe(path, **kwargs):
+        entered.set()
+        with read(path, **kwargs) as db:
+            yield db
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        with read(repo.path) as status:
+            assert database.read_head(status).active == parent
+            publishing = threads.submit(repo.activate, candidate, parent)
+            # Detect PENDING from a separate connection. The writer now needs
+            # the open status reader to finish before any new reader can begin.
+            deadline = monotonic() + 5
+            with closing(sqlite3.connect(repo.path, timeout=0)) as probe:
+                while True:
+                    try:
+                        probe.execute("SELECT active FROM publication").fetchall()
+                    except sqlite3.OperationalError as exc:
+                        assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                        break
+                    assert monotonic() < deadline
+                    sleep(0.005)
+            monkeypatch.setattr(database, "reader", observe)
+            if action == "listing":
+                waiting = threads.submit(reviews.listing, repo)
+            else:
+                waiting = threads.submit(reviews.apply, repo, **request)
+            assert entered.wait(2)
+            assert cache.lock.acquire(blocking=False)
+            try:
+                assert reviews.stats(status)["pending"] == 1
+            finally:
+                cache.lock.release()
+        publishing.result(timeout=5)
+        if action == "listing":
+            assert waiting.result(timeout=5)["version"] == candidate
+        else:
+            with pytest.raises(catalog.StaleRevision):
+                waiting.result(timeout=5)
+    assert repo.head().active == candidate and not repo.head().pending
+
+
+@pytest.mark.parametrize("kind", ("site_article", "site_column"))
+def test_dynamic_column_images_require_separate_review_per_owner(kind):
+    from vastarmorai_service_manager.materials_sync.reviews_cache import inputs
+
+    source = {"identityKey": kind + ":/activities/", "fingerprint": "current"}
+    assets = {IMAGE: {"mime": "image/png", "sha256": "original"}}
+    first, = inputs(KEY, "活动说明", source, assets)
+    source["identityKey"] = kind + ":/service/"
+    second, = inputs(KEY, "服务说明", source, assets)
+    assert first["input"] != second["input"] and first["method"] == second["method"] == "vision"
+    source["withdrawn"] = [IMAGE]
+    assert not list(inputs(KEY, "服务说明", source, assets))

@@ -198,9 +198,9 @@ def test_two_full_checks_exclude_preview_and_incomplete_runs(site, monkeypatch):
         <div class="tiem">2021-08-11</div></div><div class="info-con">消息</div></div></html>""".encode()
     monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
     assert update(repo)["complete"]
-    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
     assert update(repo)["complete"] and LEAF not in repo.snapshot().restrictions
     original = pages[ARTICLE]
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
     pages[ARTICLE] = 410
     assert update(repo, check=True)["candidate"] is None and not repo.snapshot().restrictions
     assert update(repo)["complete"]
@@ -209,7 +209,9 @@ def test_two_full_checks_exclude_preview_and_incomplete_runs(site, monkeypatch):
     assert not update(repo)["complete"] and LEAF in repo.snapshot().documents
     pages[BRAND] = brand()
     pages[ARTICLE] = original
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
     assert update(repo)["complete"] and LEAF not in repo.snapshot().restrictions
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
     pages[ARTICLE] = 404
     assert update(repo)["complete"] and LEAF in repo.snapshot().documents
     report = update(repo)
@@ -456,8 +458,10 @@ def test_rollback_cannot_restore_an_old_missing_streak(site, monkeypatch):
     pages[PICTURE] = BODY
     assert update(repo)["complete"] and repo.missing() == {LEAF: 1}
     pages[ARTICLE] = page
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, ARTICLE))
     assert update(repo)["complete"] and not repo.missing()
     repo.rollback()
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
     pages[ARTICLE] = 410
     assert update(repo)["complete"]
     assert LEAF in repo.snapshot().documents and repo.missing() == {LEAF: 1}
@@ -565,6 +569,234 @@ def test_rolled_back_manual_requires_fresh_bytes_after_withdrawal(site, monkeypa
 def _news(message):
     return f"""<html><div class="news-info"><div class="info-title"><div class="title">新闻</div>
         <div class="tiem">2021-08-11</div></div><div class="info-con">{message}</div></div></html>""".encode()
+
+
+NEWS = ORIGIN + "/news/"
+OTHER = ORIGIN + "/news/News2.html"
+STABLE = ORIGIN + "/news/News3.html"
+
+
+def _listing(*articles, page=1, total=1):
+    cards = "".join(f'<li><a href="{url}"><span class="tit">新闻</span>'
+                    '<span class="tiem">2021-08-11</span></a></li>' for url in articles)
+    pagination = ""
+    for number in range(1, total + 1):
+        url = NEWS if number == 1 else f"{ORIGIN}/news_{number}/"
+        current = " page-num-current" if page == number else ""
+        pagination += f'<a class="page-num{current}" href="{url}">{number}</a>'
+    return (f'<html><div class="news-list"><ul class="ul">{cards}</ul></div>'
+            f'<div class="Pages">{pagination}</div></html>').encode()
+
+
+@pytest.fixture
+def listed(site, monkeypatch):
+    repo, pages = site
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, NEWS))
+    pages.update({NEWS: _listing(ARTICLE, OTHER, STABLE), ARTICLE: _news("原始正文"),
+                  OTHER: _news("独立文章"), STABLE: _news("保留文章")})
+    assert update(repo)["candidate"] == 2
+    return repo, pages
+
+
+def test_live_unlisted_article_is_never_staged_and_does_not_delay_an_independent_removal(listed):
+    repo, pages = listed
+    other = "SocialMedia/ProductNews/News2.md"
+    pages[NEWS] = _listing(STABLE)
+    pages[OTHER] = 410
+    pages[ARTICLE] = _news('未重新发布的内容<img src="/static/unlisted.png">')
+    before = repo.snapshot()
+    report = update(repo, check=True)
+    assert report["complete"] and report["pendingReviewCount"] == 1
+    assert repo.snapshot() == before and not repo.missing()
+
+    report = update(repo)
+    assert report["complete"] and report["pendingReviewCount"] == 1
+    assert repo.missing() == {other: 1}
+    assert {LEAF, other} <= repo.snapshot().restrictions.keys()
+    assert "原始正文" in repo.snapshot().documents[LEAF]
+    assert not repo.has_blob(sha256(pages[ARTICLE]).hexdigest())
+    assert update(repo)["complete"] and other not in repo.snapshot().documents
+    assert update(repo)["candidate"] is None
+    assert LEAF in build_snapshot(repo.snapshot()).restricted_paths
+    old_version = repo.head().active
+    pages[NEWS] = _listing(ARTICLE, STABLE)
+    pages[ARTICLE] = _news("正式重新发布")
+    assert update(repo)["candidate"]
+    assert "正式重新发布" in repo.snapshot().documents[LEAF] and LEAF not in repo.snapshot().restrictions
+    assert repo.rollback(old_version) == old_version and LEAF in repo.snapshot().restrictions
+
+
+@pytest.mark.parametrize("history_only", [False, True])
+def test_unlisted_page_interrupts_only_its_own_streak_once_across_versions(listed, history_only):
+    repo, pages = listed
+    repo.activate(repo.stage(2, {}), 2)
+    identity = repo.identities()[LEAF]
+    if history_only:
+        repo.activate(repo.stage(3, {LEAF: None}), 3, max_versions=6)
+    pages[NEWS] = _listing(OTHER, STABLE)
+    pages[ARTICLE] = 404
+    assert update(repo, max_versions=6)["complete"]
+    assert repo.missing_by_identity() == {identity: 1}
+    pages[ARTICLE] = _news("撤稿后仍存在的页面")
+    assert update(repo, check=True)["pendingReviewCount"] == 1
+    assert repo.missing_by_identity() == {identity: 1}
+    report = update(repo)
+    assert report["candidate"] is None and report["pendingReviewCount"] == 1
+    assert not repo.missing_by_identity()
+    assert sum(change["path"] == LEAF for change in report["changes"]) == 1
+    assert (LEAF in repo.snapshot().documents) is not history_only
+    for version in (2, 3):
+        assert LEAF in repo.snapshot(version).restrictions
+    pages[ARTICLE] = 404
+    assert update(repo)["complete"] and repo.missing_by_identity() == {identity: 1}
+
+
+@pytest.mark.parametrize("problem", ["title", "date", "duplicate"])
+def test_news_dispute_holds_affected_evidence_and_never_confirms_other_removals(listed, problem):
+    repo, pages = listed
+    pages[NEWS] = _listing(ARTICLE, STABLE)
+    pages[OTHER] = 410
+    if problem == "duplicate":
+        pages[NEWS] = _listing(ARTICLE, STABLE, total=2)
+        pages[ORIGIN + "/news_2/"] = _listing(ARTICLE, page=2, total=2)
+    elif problem == "title":
+        pages[ARTICLE] = pages[ARTICLE].replace("新闻".encode(), "更正标题".encode())
+    else:
+        pages[ARTICLE] = pages[ARTICLE].replace(b"2021-08-11", b"2026-12-21")
+    report = update(repo)
+    assert not report["complete"] and not repo.missing_by_identity()
+    assert any(c["kind"] == "conflict" and c["path"] == LEAF for c in report["changes"])
+    assert LEAF in repo.snapshot(2).restrictions
+    assert repo.sources()[LEAF]["listingConflict"] is True
+    unavailable = build_snapshot(repo.snapshot()).restricted_paths
+    assert LEAF in unavailable and "SocialMedia/ProductNews/News3.md" not in unavailable
+    pages[NEWS] = _listing(ARTICLE, STABLE)
+    pages[ARTICLE] = _news("更正后正文")
+    assert update(repo)["complete"] and LEAF not in build_snapshot(repo.snapshot()).restricted_paths
+    assert "listingConflict" not in repo.sources()[LEAF]
+
+
+@pytest.mark.parametrize("failure", [ValueError, BudgetExceeded])
+def test_confirmed_delisting_restricts_before_probing_even_when_probe_fails(listed, failure):
+    repo, pages = listed
+    pages[NEWS] = _listing(OTHER, STABLE)
+    pages[ARTICLE] = failure("无法复核旧地址")
+    report = update(repo)
+    assert not report["complete"] and not repo.missing_by_identity()
+    assert LEAF in repo.snapshot().restrictions
+    assert "SocialMedia/ProductNews/News2.md" not in repo.snapshot().restrictions
+
+
+def test_sitemap_budget_exhaustion_preserves_delisting_without_advancing_absence(listed, monkeypatch):
+    repo, pages = listed
+    pages[NEWS] = _listing(OTHER, STABLE)
+
+    async def exhausted(*_):
+        raise BudgetExceeded("站点地图预算耗尽")
+
+    monkeypatch.setattr(engine.discovery.Discovery, "finish", exhausted)
+    report = update(repo)
+    assert not report["complete"] and not repo.missing_by_identity()
+    assert LEAF in repo.snapshot().restrictions
+
+
+def test_news_correction_invalidates_outdated_detail_even_when_detail_times_out(listed):
+    repo, pages = listed
+    pages[NEWS] = pages[NEWS].replace(b"2021-08-11", b"2021-08-13", 1)
+    pages[ARTICLE] = ValueError("正文暂时不可访问")
+    report = update(repo)
+    assert not report["complete"] and not repo.missing_by_identity()
+    assert LEAF in repo.snapshot().restrictions and LEAF in repo.snapshot(2).restrictions
+    pages[ARTICLE] = _news("更正后的日期").replace(b"2021-08-11", b"2021-08-13")
+    assert update(repo)["complete"] and LEAF not in repo.snapshot().restrictions
+
+
+def test_unlisted_article_blocks_old_citations_and_cannot_return_through_new_comparison(listed, monkeypatch):
+    repo, pages = listed
+    note = f"撤销后不能再引用的[旧材料]({ARTICLE})"
+    monkeypatch.setattr(engine.comparison, "conflicts", lambda _: {"official:brand_vision": [note]})
+    assert update(repo)["candidate"] == 3 and note in repo.snapshot().documents[KEY]
+    pages[NEWS] = _listing(OTHER, STABLE)
+    assert update(repo)["pendingReviewCount"] == 1
+    assert {KEY, LEAF} <= repo.snapshot(3).restrictions.keys()
+    assert note not in repo.snapshot().documents[KEY] and not repo.sources()[KEY]["dependencies"]
+    assert update(repo)["candidate"] is None
+
+
+def test_failed_catalogue_cannot_restore_a_suspended_article_through_its_old_address(listed):
+    repo, pages = listed
+    pages[NEWS] = _listing(OTHER, STABLE)
+    assert update(repo)["pendingReviewCount"] == 1
+    pages[NEWS] = _listing(OTHER, STABLE, total=2)
+    pages[ORIGIN + "/news_2/"] = ValueError("分页访问超时")
+    del pages[ARTICLE]
+    result = update(repo)
+    assert not result["complete"] and not repo.missing()
+    assert LEAF in repo.snapshot().restrictions
+
+
+@pytest.mark.parametrize("history_only", [False, True])
+def test_partial_relisting_does_not_restore_article_or_reset_its_streak(listed, history_only):
+    repo, pages = listed
+    identity = repo.identities()[LEAF]
+    pages[NEWS] = _listing(OTHER, STABLE)
+    pages[ARTICLE] = 404
+    assert update(repo)["complete"] and repo.missing_by_identity() == {identity: 1}
+    if history_only:
+        assert update(repo)["complete"] and LEAF not in repo.snapshot().documents
+    strikes = repo.missing_by_identity()
+    pages[NEWS] = _listing(ARTICLE, total=2)
+    pages[ARTICLE] = _news("待重新核验的文章")
+    pages[ORIGIN + "/news_2/"] = ValueError("分页暂时不可访问")
+    pages[BRAND] = brand("其他栏目正常发布")
+    result = update(repo, max_versions=6)
+    assert not result["complete"] and result["candidate"]
+    assert repo.missing_by_identity() == strikes
+    assert "其他栏目正常发布" in repo.snapshot().documents[KEY]
+    if history_only:
+        assert LEAF not in repo.snapshot().documents
+    else:
+        assert LEAF in repo.snapshot().restrictions
+    assert not any("待重新核验的文章" in doc.body for doc in build_snapshot(repo.snapshot()).documents)
+    pages[ORIGIN + "/news_2/"] = _listing(OTHER, STABLE, page=2, total=2)
+    assert update(repo)["complete"] and not repo.missing_by_identity()
+    assert LEAF not in repo.snapshot().restrictions and "待重新核验的文章" in repo.snapshot().documents[LEAF]
+
+
+def test_archived_external_attempt_time_is_kept_without_refreshing_body_date(site, monkeypatch):
+    repo, _ = site
+    assert update(repo)["candidate"] == 2
+    path = "SocialMedia/ProductReviews/original.md"
+    url = "https://mp.weixin.qq.com/s/example"
+    raw = (DOC.replace("AboutVASTARMOR", "SocialMedia").replace("brand_vision", "product_review_entry")
+           .replace(BRAND, url))
+    source = {"url": url, "checkedAt": "2026-10-01T00:00:00+08:00", "htmlSha256": repo.put_blob(b"archived")}
+    repo.activate(repo.stage(2, {path: raw}, sources={path: source}), 2)
+    prior = repo.sources()[path]
+    attempt = "2026-12-21T10:00:00+08:00"
+
+    async def blocked(crawl, fetcher):
+        batch = engine.external.Batch(crawl, fetcher)
+        batch.when = attempt
+        batch._warn(path)
+        batch.sources[path]["publisherEntryCheckedAt"] = attempt
+        return batch
+
+    monkeypatch.setattr(engine.external, "collect", blocked)
+    assert update(repo)["candidate"] is None
+    after = repo.sources()[path]
+    assert after["lastAttemptAt"] == after["publisherEntryCheckedAt"] == attempt
+    assert after["verifiedDate"] == prior["verifiedDate"] == "2026-10-01"
+    assert after["htmlSha256"] == prior["htmlSha256"]
+
+
+def test_fixed_page_never_expires_just_because_it_is_unlinked(site, monkeypatch):
+    repo, pages = site
+    pages[ARTICLE] = _news("正常采集")
+    monkeypatch.setattr(adapters, "SEEDS", (ARTICLE,))
+    for _ in range(2):
+        assert update(repo)["complete"] and not repo.missing_by_identity()
+        assert KEY in repo.snapshot().documents and KEY not in repo.snapshot().restrictions
 
 
 def test_previous_only_article_is_restricted_before_cancel_and_next_rollback(site, monkeypatch):
@@ -871,6 +1103,7 @@ def test_two_urls_claiming_the_same_complete_sku_set_are_both_held_for_review(si
         assert "changed_unverified" in repo.snapshot().documents[path]
     assert update(repo)["candidate"] and path not in repo.snapshot().documents
     pages[first] = original
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, first))
     assert update(repo)["candidate"] and first_id not in repo.missing_by_identity()
     assert repo.sources()[path]["identityReview"] and "changed_unverified" in repo.snapshot().documents[path]
 
@@ -1035,6 +1268,18 @@ def product_site(site, monkeypatch):
     return repo, crawl, first, second, x, y
 
 
+def test_unlisted_product_waits_for_a_verified_move_before_reusing_the_sku(product_site):
+    repo, crawl, first, second, x, _ = product_site
+    path = "Products/GraphicsCards/Alloy/one.md"
+    assert crawl((first, x))["complete"]
+    identity = repo.identities()[path]
+    assert crawl()["pendingReviewCount"] == 1 and path in repo.snapshot().restrictions
+    report = crawl((second, x))
+    assert report["complete"] and report["pendingReviewCount"] == 0
+    assert repo.identities()[path] == identity and repo.sources()[path]["url"] == second
+    assert path not in repo.snapshot().restrictions and path in repo.snapshot(2).restrictions
+
+
 @pytest.mark.parametrize("max_versions", [1, 3])
 @pytest.mark.parametrize("both", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
@@ -1177,6 +1422,26 @@ def test_complete_driver_list_quarantines_removed_or_split_card_even_during_asse
     assert update(repo)["complete"] and path not in repo.snapshot().documents
 
 
+def test_driver_restoration_waits_for_group_reconciliation(site, monkeypatch):
+    repo, pages = site
+    model, other = "AH-907016DC5BRW4R", "AH-907016DC5PRW4R"
+    path = f"ServiceSupport/DriverDownload/{model}.md"
+    download, group = ORIGIN + "/download/", ORIGIN + "/list_19/"
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, download))
+    pages[download] = _driver_page(model, other)
+    assert update(repo)["complete"]
+    pages[download] = _driver_page(other)
+    assert update(repo)["complete"] and repo.missing() == {path: 1}
+    pages[download] = _driver_page(model, other).replace(b"<body>", """<body><div class="download-menu">
+        <a href="/download/" class="active">全部</a><a href="/list_19/">系列</a></div>""".encode())
+    pages[group] = ValueError("分组超时")
+    report = update(repo)
+    assert not report["complete"] and group in str(report["errors"])
+    assert path in repo.snapshot().restrictions and repo.missing() == {path: 1}
+    pages[download] = _driver_page(model, other)
+    assert update(repo)["complete"] and path not in repo.snapshot().restrictions and not repo.missing()
+
+
 def _wallpaper(title):
     return f"""<html><body><div class="wallpaper-list"><div class="item"><div class="tit">{title}</div>
         <ul><li data-img="{PICTURE}">1920*1080</li></ul></div></div>
@@ -1222,6 +1487,31 @@ def test_wallpaper_removal_is_independent_of_unrelated_page_failure(site, monkey
     pages[BRAND] = ValueError("timeout")
     assert not update(repo)["complete"] and path in repo.snapshot().restrictions
     assert not repo.missing()
+
+
+@pytest.mark.parametrize("filter_page", [False, True])
+def test_wallpaper_restoration_waits_for_complete_pagination(site, monkeypatch, filter_page):
+    repo, pages = site
+    url = ORIGIN + "/wallpaper/"
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, url))
+    pages[url] = _wallpaper("旧壁纸")
+    assert update(repo)["complete"]
+    path = next(k for k, v in repo.sources().items() if v.get("key") == "wallpaper:旧壁纸")
+    pages[url] = _wallpaper("新壁纸")
+    assert update(repo)["complete"] and path in repo.snapshot().restrictions
+    if filter_page:
+        pages[url] = _wallpaper("旧壁纸").replace(b"<body>", """<body><div class="category_pull"><div>
+            <div class="name">日期</div><div class="txt">全部</div><a href="/wallpaper/">全部</a>
+            <a href="/wallpaper/?ext_date=2024">2024</a></div></div>""".encode())
+        pages[url + "?ext_date=2024"] = ValueError("筛选页超时")
+    else:
+        pages[url] = _wallpaper("旧壁纸").replace(
+            b"1</a>", b'1</a><a class="page-num" href="/wallpaper_2/">2</a>')
+        pages[ORIGIN + "/wallpaper_2/"] = ValueError("分页超时")
+    assert not update(repo)["complete"]
+    assert path in repo.snapshot().restrictions and repo.missing() == {path: 1}
+    pages[url] = _wallpaper("旧壁纸")
+    assert update(repo)["complete"] and path not in repo.snapshot().restrictions
 
 
 def test_known_dead_wallpaper_url_cannot_return_on_network_failure(site, monkeypatch):
@@ -1305,9 +1595,9 @@ def test_restrictions_for_both_versions_are_committed_as_one_decision(site, monk
     calls = []
     save = repo.restrict_versions
 
-    def restrict(versions, *, withdrawn=None):
+    def restrict(versions, *, withdrawn=None, memberships=None):
         calls.append((versions, withdrawn))
-        save(versions, withdrawn=withdrawn)
+        save(versions, withdrawn=withdrawn, memberships=memberships)
         raise CancelledError
 
     monkeypatch.setattr(repo, "restrict_versions", restrict)

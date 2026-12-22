@@ -157,6 +157,13 @@ def scoped_records(copy: sqlite3.Connection, records: dict[str, str]) -> dict[st
     """Filter before inserting any bytes into the export, including the seed's reviewed Markdown."""
     identities = dict(copy.execute("SELECT path,identity FROM identities"))
     paths = set(identities)
+    if "revokedReviews" in records:
+        aliases = {alias for alias, in copy.execute("SELECT alias FROM identities WHERE alias<>''")}
+        aliases.update(alias for alias, in copy.execute("SELECT json_extract(source,'$.identityKey') FROM documents")
+                       if alias)
+        records["revokedReviews"] = encode({
+            claim: owner for claim, owner in json.loads(records["revokedReviews"]).items() if owner in aliases
+        })
     for name, keys in (("reviewed", paths), ("missing", set(identities.values()))):
         if name in records:
             values = json.loads(records[name])

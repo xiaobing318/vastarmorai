@@ -15,6 +15,7 @@ import httpcore
 from vastarmorai_mcp_websearch.network import (
     BODY_LIMIT, HEADER_LIMIT, Response, WebError, checked_public_url, public_connection_pool,
 )
+from .adapters.contracts import wallpaper_filter
 
 
 class BudgetExceeded(ValueError):
@@ -22,26 +23,29 @@ class BudgetExceeded(ValueError):
 
 
 _PAGE = re.compile(
-    r"/(?:(?:vga|news|wallpaper|download|network|Manual|policy|about|brand|privacyclause|"
+    r"/(?:sitemap\.xml|(?:vga|news|wallpaper|download|network|Manual|policy|about|brand|privacyclause|"
     r"useclause|Alloy|StarrySky|Explorer|superAlloy|Radeon-AI-PRO|eGPU-Dock)(?:_\d+)?/"
-    r"(?:[\w.-]+\.html)?)?"
+    r"(?:[\w.-]+\.html)?|list_[1-9]\d{0,7}(?:_\d+)?/(?:\d{1,10}\.html)?)?"
 )
 _ASSET = re.compile(r"/(?:static|uploadfiles|template)/[\w./ ()+-]+\.(?:jpe?g|png|gif|webp|bmp|avif|ico|svg|xlsx)", re.I)
 _REDIRECTS = {301, 302, 303, 307, 308}
 MAX_IN_FLIGHT = 4
 
 
-def target(url: str, *, asset: bool) -> str:
+def target(url: str, *, asset: bool, product_pages: set[str] | None = None) -> str:
     """Check the decoded path and authority at every hop, before sending any headers."""
     try:
         parsed = checked_public_url(url)
     except WebError as exc:
         raise ValueError(exc.message) from None
     allowed = {"www.vastarmor.com.cn", "www.vastarmor.com"} if asset else {"www.vastarmor.com.cn"}
+    approved = (parsed.path == "/favicon.png" or _ASSET.fullmatch(parsed.path)) if asset else (
+        _PAGE.fullmatch(parsed.path) or product_pages and str(parsed) in product_pages
+    )
     if (parsed.host not in allowed or parsed.scheme != "https" or parsed.port not in (None, 443)
-            or ".." in parsed.path or "//" in parsed.path or not ((asset and parsed.path == "/favicon.png")
-                or (_ASSET if asset else _PAGE).fullmatch(parsed.path))
-            or (parsed.query and not (asset and re.fullmatch(rb"(?:v=)?[\d.]+", parsed.query)))):
+            or ".." in parsed.path or "//" in parsed.path or not approved
+            or (parsed.query and not ((asset and re.fullmatch(rb"(?:v=)?[\d.]+", parsed.query))
+                                      or (not asset and wallpaper_filter(str(parsed)))))):
         raise ValueError("网址不属于已核准的官网资料范围")
     return str(parsed)
 
@@ -67,6 +71,9 @@ class Fetcher:
         self.next_start = 0.0
         self.requests = self.bytes = 0
         self.deadline = monotonic() + 45 * 60
+        # A new product series may only extend the current round with its confirmed public URLs.
+        self.product_pages: set[str] = set()
+        self.column_pages: set[str] = set()
 
     async def __aenter__(self):
         await self.pool.__aenter__()
@@ -128,10 +135,22 @@ class Fetcher:
                         if len(data) + len(chunk) > limit:
                             raise ValueError("资源大小超出限制")
                         data.extend(chunk)
+                elif remote.status in (404, 410):
+                    # The sitemap contains many historical addresses. Drain small error responses
+                    # for connection reuse, but never put their bytes into the page archive.
+                    discarded = 0
+                    async for chunk in remote.aiter_stream():
+                        discarded += len(chunk)
+                        self.bytes += len(chunk)
+                        self.check()
+                        if discarded > 32 * 1024:
+                            break
                 return Response(url, remote.status, fields, bytes(data))
 
     async def get(self, url: str, *, asset: bool = False, conditional: dict | None = None) -> Response:
-        url = target(url, asset=asset)
+        # Dynamic routes are granted individually for this round, never by URL prefix.
+        approved = self.column_pages if url in self.column_pages else self.product_pages
+        url = target(url, asset=asset, product_pages=approved)
         headers = {"user-agent": "VastarmorAI-Materials", "accept-encoding": "identity"}
         for key, value in (conditional or {}).items():
             if key in {"if-modified-since", "if-none-match"} and re.fullmatch(r"[ -~]{1,1024}", value):
@@ -149,7 +168,8 @@ class Fetcher:
                 if response.status in _REDIRECTS:
                     if redirects >= 5 or not response.headers.get("location"):
                         raise ValueError("无效的官网重定向")
-                    url = target(urljoin(url, response.headers["location"]), asset=asset)
+                    url = target(urljoin(url, response.headers["location"]), asset=asset,
+                                 product_pages=approved)
                     headers.pop("if-none-match", None)
                     headers.pop("if-modified-since", None)
                     redirects += 1

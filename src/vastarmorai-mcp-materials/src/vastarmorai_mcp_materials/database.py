@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 
@@ -38,6 +39,19 @@ class Snapshot:
     restrictions: dict[str, str]
     warnings: dict[str, str]
     checked_at: dict[str, str] = field(default_factory=dict)
+    attempted_at: dict[str, str] = field(default_factory=dict)
+
+
+def attempt_date(checked: object, last_attempt: object) -> str:
+    """A failed visit can advance the attempt date only."""
+    dates = []
+    for value in (checked, last_attempt):
+        if isinstance(value, str):
+            try:
+                dates.append(datetime.fromisoformat(value).date().isoformat())
+            except ValueError:
+                continue
+    return max(dates, default="")
 
 
 def checked_file(path: Path) -> Path:
@@ -81,7 +95,7 @@ def head(path: Path) -> Head:
 
 def snapshot(path: Path, version: int | None = None) -> Snapshot:
     """Read metadata and text in one short transaction. Never open a BLOB here."""
-    documents, restrictions, warnings, checked_at = {}, {}, {}, {}
+    documents, restrictions, warnings, checked_at, attempted_at = {}, {}, {}, {}, {}
     with reader(path) as db:
         current = read_head(db)
         if version is None:
@@ -91,17 +105,24 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
         ).fetchone():
             raise ValueError("资料版本不再可用")
         rows = db.execute(
-            "SELECT path,raw,restriction,json_extract(source,'$.warning'),json_extract(source,'$.verifiedDate') "
+            "SELECT path,raw,restriction,json_extract(source,'$.warning'),json_extract(source,'$.verifiedDate'),"
+            "json_extract(source,'$.checkedAt'),json_extract(source,'$.lastAttemptAt'),"
+            "json_extract(source,'$.albumFingerprint'),json_extract(source,'$.fingerprint') "
             "FROM documents WHERE version=? ORDER BY path", (version,),
         )
-        for key, raw, restriction, warning, verified_date in rows:
+        for key, raw, restriction, warning, verified_date, checked, last_attempt, roster, visible in rows:
             documents[key] = raw
             if restriction:
                 restrictions[key] = restriction
             if warning:
                 warnings[key] = str(warning)
+            elif roster and roster != visible:
+                # Format 2 exports can predate explicit warnings for filtered album members.
+                warnings[key] = "微信专辑目录不完整，无法确认最新一篇。"
             if verified_date and not restriction:
                 checked_at[key] = verified_date
+            if attempted := attempt_date(checked, last_attempt):
+                attempted_at[key] = attempted
     if not documents:
         raise ValueError("资料库缺少文档")
-    return Snapshot(current, version, documents, restrictions, warnings, checked_at)
+    return Snapshot(current, version, documents, restrictions, warnings, checked_at, attempted_at)

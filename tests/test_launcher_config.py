@@ -158,11 +158,18 @@ def test_shipped_model_presets_and_default_files(tmp_path):
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = load_config(path, validate_files=False)
     config.models_dir.mkdir(parents=True)
-    for name in ("SmartXH.gguf", "mmproj-F16.gguf"):
-        (config.models_dir / name).touch()
+    from tests.customer_stack import SMARTXH_FILES
+
+    for name in SMARTXH_FILES:
+        (config.models_dir / Path(name).name).touch()
+    template = portable_preset(presets / "Qwen4-35B-A3B.ini").replace("Qwen4-35B-A3B", "SmartXH")
+    alias = portable_preset(presets / "SmartXH.ini")
+    assert [s for s in template.splitlines() if not s.startswith("#")] == [
+        s for s in alias.splitlines() if not s.startswith("#")
+    ]
     rendered = config.render_preset().splitlines()
-    assert f"model = {config.models_dir.as_posix()}/SmartXH.gguf" in rendered
-    assert f"mmproj = {config.models_dir.as_posix()}/mmproj-F16.gguf" in rendered
+    assert f"model = {config.models_dir.as_posix()}/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf" in rendered
+    assert f"mmproj = {config.models_dir.as_posix()}/mmproj-F32.gguf" in rendered
 
 
 def test_managed_defaults_match_mcp_contracts_from_arbitrary_run_directory(tmp_path):

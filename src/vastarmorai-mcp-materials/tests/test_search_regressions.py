@@ -243,6 +243,14 @@ def test_explicit_unverified_video_request_is_not_replaced_by_generic_manual(tmp
     assert response["responseMode"] == "source_unverified"
 
 
+def test_legacy_wallpaper_preserves_verified_dimensions_and_distinct_button_labels(corpus: MaterialIndex) -> None:
+    response = corpus.search("ServiceSupport", "瀚铠合金壁纸第2张的分辨率")
+    item, = response["results"]
+    assert item["title"] == "合金壁纸 2"
+    assert "2048 × 1152 原图（官网按钮标为 2048 × 1080）" in item["content"]
+    assert "3840 × 2160 原图（官网按钮标为 4096 × 2160）" in item["content"]
+
+
 def test_product_video_and_wallpaper_source_only_status_are_distinct(tmp_path: Path) -> None:
     write_material(
         tmp_path, "SocialMedia/clip.md", title="RX 7900 XTX 宣传片", source_url="https://example.com/clip",

@@ -874,6 +874,14 @@ def test_uninstall_removes_only_materials_created_after_enrollment(user, kind):
     path = installation.initialize()
     db = _materials_database(path)
     marker = db.with_suffix(".registration.json")
+    uid = read_json(marker)["uuid"]
+    cache = user.cache / db.parent.name
+    review = cache / f"materials-reviews-{uid}.json"
+    queue = cache / f"materials-wechat-{uid}.json"
+    unclaimed = cache / "materials-reviews-other.json"
+    state.write_json(review, {"cache": "materials-reviews", "uuid": uid})
+    state.write_json(queue, {"cache": "materials-wechat", "uuid": uid})
+    state.write_json(unclaimed, {"cache": "materials-reviews", "uuid": uid})
     journal = db.with_name(db.name + "-journal")
     activation = db.with_suffix(".activation.json")
     migration = db.with_suffix(".migration.json")
@@ -904,6 +912,8 @@ def test_uninstall_removes_only_materials_created_after_enrollment(user, kind):
     with home_lease(exclusive=True):
         maintenance_data.purge()
     assert db.exists() == marker.exists() == (kind != "owned")
+    assert review.exists() == queue.exists() == (kind != "owned")
+    assert unclaimed.exists()
     assert journal.exists() == (kind == "journal")
     assert activation.exists() == (kind in {"legacy", "replaced"})
     assert migration.exists() == (kind == "converting")

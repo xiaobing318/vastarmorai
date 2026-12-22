@@ -1,6 +1,7 @@
 """Parse directory and database documents into the same searchable, evidence-aware form."""
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from dataclasses import replace
@@ -8,8 +9,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from .records import CATEGORY_DIRECTORIES, MaterialDocument, _Query
-from .support import DOCK
+from .records import CATEGORY_DIRECTORIES, MaterialDocument, ReviewedField, _Query
+from .support import DOCK, verified_footer
 from .terms import (
     _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS, _MODEL_FIELD_LABELS, _URL, _colors, _identities,
     _normalise, _search_text, _variants,
@@ -23,8 +24,16 @@ _TABLE_HEADER_LABELS = frozenset(
 _TABLE_HEADER_VALUES = frozenset(
     {"值", "内容", "页面记录", "参数值", "规格值", "官网记录", "核验记录", "官网所列入口", "产品数"}
 )
-_VIDEO_METADATA_PAGE_TYPES = frozenset({"technical_support_article", "product_video_entry", "product_review_entry"})
+_WECHAT_ENTRY_TYPES = frozenset({
+    "technical_support_article", "product_video_entry", "product_review_entry", "community_service",
+})
+_WECHAT_CATEGORIES = frozenset({"SocialMedia", "ServiceSupport"})
+SITE_PAGES = frozenset({"site_column", "site_article"})
 _PUBLISHED_DATE_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?发布日期[ \t]*[：:][ \t]*(\d{4}-\d{2}-\d{2})\b", re.MULTILINE)
+_WECHAT_BYLINE = re.compile(
+    r"^- (\d{4}-\d{2}-\d{2}) 发布(?:（中国标准时间）)?，\[阅读原文\]\((https://mp\.weixin\.qq\.com/s\?[^)]+)\)", re.M,
+)
+_COMMUNITY_DATE = re.compile(r"公告发布于 (\d{4}-\d{2}-\d{2})。")
 _PUBLISHER_LINE = re.compile(r"^[-*][ \t]+发布账号[ \t]*[：:][ \t]*([^\r\n]+)", re.MULTILINE)
 _PUBLISHER_BYLINE = re.compile(r"^([^\s，。]{1,64})于 \d{4}-\d{2}-\d{2} 发布《", re.MULTILINE)
 _PLAYER_DURATION = re.compile(r"播放器标示(?:的)?时长(?:约为|约|为)?[ \t]*(?:(\d+)[ \t]*分[ \t]*)?(\d+)[ \t]*秒")
@@ -33,6 +42,7 @@ _PLAYER_DURATION = re.compile(r"播放器标示(?:的)?时长(?:约为|约|为)?
 _SCAFFOLDING_SECTIONS = frozenset({"参数附件核验", "介绍图片与核验范围", "来源与检查状态"})
 _KEPT_SCAFFOLDING_SUBSECTIONS = frozenset({"网页与附件的差异", "概览字段的记法差异"})
 _DRIVER_SECTION = "驱动下载"
+_REVIEW_SECTION = "\n\n## 官网原件核验摘录\n\n"
 _FULL_BODY_TERMS = ("附件", "核验", "校验", "sha")
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _IMAGE_HASH_LINE = re.compile(r"^\s*原图 SHA-256：")
@@ -56,6 +66,40 @@ def manual_image_evidence(body: str) -> str:
     section = section.replace("，中文两个二维码的载荷与官网页脚二维码一致", "")
     section = section.replace("| 本轮目标访问结果 |", "| 原图核验时的目标访问结果 |")
     return before + marker + section + end + tail
+
+
+def _reviewed_fields(metadata: dict, body: str) -> tuple[ReviewedField, ...]:
+    """Bind every reviewed product claim to its published line, including the original link."""
+    approved = metadata.get("reviewed_fields", ())
+    withdrawn = metadata.get("revoked_fields", ())
+    _, marker, suffix = body.rstrip().rpartition(_REVIEW_SECTION)
+    lines = suffix.splitlines() if marker else []
+    if len(approved) != len(lines):
+        raise ValueError("核验摘录数量与资料正文不一致")
+    fields = []
+    for index, encoded in enumerate((*approved, *withdrawn)):
+        item = json.loads(encoded)
+        if not isinstance(item, dict) or not isinstance(item.get("scope"), str):
+            raise ValueError("核验摘录缺少适用编号")
+        scope = frozenset(_normalise(sku) for sku in item["scope"].split("/"))
+        condition = item.get("condition", "")
+        if not isinstance(condition, str):
+            raise ValueError("核验摘录适用条件必须为文本")
+        if index >= len(lines):
+            if not isinstance(item.get("label"), str):
+                raise ValueError("已撤销字段缺少名称")
+            fields.append(ReviewedField(scope, _normalise(item["label"]), condition=_search_text(condition)))
+            continue
+        line = lines[index]
+        text = item.get("text")
+        prefix = f"适用条件【{condition}】 " if condition else ""
+        if (not isinstance(text, str) or not line.startswith(f"- {item['scope']}（")
+                or f"核验） {prefix}{text} [官网原件](" not in line or not line.endswith(")")):
+            raise ValueError("核验摘录与资料正文不一致")
+        pair = _LABELLED_LIST_ITEM.fullmatch("- " + text)
+        fields.append(ReviewedField(scope, _normalise(pair[1]) if pair else "", line,
+                                    pair[2] if pair else "", _search_text(condition)))
+    return tuple(fields)
 
 
 def parse_document(
@@ -82,6 +126,8 @@ def parse_document(
                         related_urls=[], image_transcription_status="unverified")
     if managed and metadata.get("page_type") == "user_manual":
         body = manual_image_evidence(body)
+    if metadata.get("page_type") == "official_channels":
+        body = verified_footer(body)
     if managed and metadata.get("page_type") == "product_detail" and not DOCK.search(_normalise(title)):
         # Only the download page establishes a graphics card driver. A full
         # attachment query must not reopen a stale copy from a product page.
@@ -94,8 +140,9 @@ def parse_document(
     content_source_url = str(metadata.get("content_source_url") or "").strip()
     if (
         metadata.get("page_type") == "product_review_entry"
-        and metadata.get("source_status") == "body_verified"
+        and (managed or metadata.get("source_status") == "body_verified")
         and not _is_unverified(metadata)
+        and not _is_video_metadata(metadata)
         and content_source_url.startswith("https://")
         and content_source_url != source_url
     ):
@@ -109,6 +156,10 @@ def parse_document(
     model_fields, specification_fields = _extract_explicit_fields(body)
     normalised_title = _search_text(title)
     normalised_body = _search_text(body)
+    if metadata.get("page_type") in SITE_PAGES and metadata.get("column"):
+        column = _search_text(metadata["column"])
+        if column not in normalised_body:
+            normalised_body += "\n" + column
     searchable = f"{normalised_title}\n{normalised_body}"
     # A product leaf can mention another SKU while explaining a conflicting
     # attachment or comparing models. Only its explicit fields identify it.
@@ -142,7 +193,9 @@ def parse_document(
         managed=managed,
         metadata=metadata,
         video_details=video_details,
-        published_date=_news_date(metadata, body),
+        published_date=_publication_date(metadata, body),
+        reviews=_reviewed_fields(metadata, body)
+        if not restricted and metadata.get("page_type") == "product_detail" else (),
         body=body.strip(),
         model_fields=model_fields,
         specification_fields=specification_fields,
@@ -157,6 +210,16 @@ def parse_document(
         colors=_colors(_search_text(color_text)),
         variants=_variants(" ".join([normalised_title, *series])),
     )
+
+
+def _in_category(document: MaterialDocument, category: str) -> bool:
+    """Allow a verified album binding to route one article to both tools."""
+    bindings = document.metadata.get("wechat_categories")
+    if (document.managed and bindings is not None and document.category in _WECHAT_CATEGORIES
+            and document.metadata.get("page_type") in _WECHAT_ENTRY_TYPES
+            and str(document.metadata.get("source_url", "")).startswith("https://mp.weixin.qq.com/")):
+        return category in _WECHAT_CATEGORIES and category in bindings
+    return document.category == category
 
 
 def _inherit_driver_attributes(documents: list[MaterialDocument]) -> list[MaterialDocument]:
@@ -216,6 +279,7 @@ def _finalise_content_views(documents: list[MaterialDocument]) -> list[MaterialD
 
 
 def _product_content_view(body: str, *, drop_driver: bool) -> tuple[str, tuple[str, ...]]:
+    body, marker, reviews = body.partition(_REVIEW_SECTION)
     dropped = _SCAFFOLDING_SECTIONS | ({_DRIVER_SECTION} if drop_driver else frozenset())
     kept: list[str] = []
     omitted: list[str] = []
@@ -243,14 +307,22 @@ def _product_content_view(body: str, *, drop_driver: bool) -> tuple[str, tuple[s
         # A knowledge sentence can cite its image hash inline. Keep the sentence.
         kept.append(_INLINE_IMAGE_HASH.sub("", line))
     view = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
-    return view, tuple(omitted)
+    return view + marker + reviews, tuple(omitted)
 
 
-def _content_view(document: MaterialDocument, query: _Query) -> tuple[str, tuple[str, ...]]:
+def _content_view(document: MaterialDocument, query: _Query,
+                  reviews: tuple[ReviewedField, ...]) -> tuple[str, tuple[str, ...]]:
     """Return the body used for content and excerpts and its omitted sections."""
-    if not document.content_body or any(term in query.text for term in _FULL_BODY_TERMS):
-        return document.body, ()
-    return document.content_body, document.omitted_sections
+    full = not document.content_body or any(term in query.text for term in _FULL_BODY_TERMS)
+    body = document.body if full else document.content_body
+    if document.reviews:
+        # One product detail can carry separate rows for multiple board variants.
+        included = set(reviews)
+        excluded = {row.line for row in document.reviews if row.line and row not in included}
+        if excluded:
+            body = "\n".join(line for line in body.splitlines() if line not in excluded)
+            body = body.rstrip().removesuffix(_REVIEW_SECTION.rstrip()).rstrip()
+    return body, () if full else document.omitted_sections
 
 
 def _string_list(value: object) -> list[str]:
@@ -259,6 +331,14 @@ def _string_list(value: object) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [text for item in value if (text := str(item)).strip()]
     return []
+
+
+def _dated(metadata: dict[str, Any]) -> bool:
+    verified = str(metadata.get("verified_at", ""))
+    try:
+        return date.fromisoformat(verified).isoformat() == verified
+    except ValueError:
+        return False
 
 
 def _is_unverified(metadata: dict[str, Any]) -> bool:
@@ -271,22 +351,24 @@ def _is_unverified(metadata: dict[str, Any]) -> bool:
         return True
     if metadata.get("transcription_status") == "source_only":
         return metadata.get("page_type") != "wallpaper" and not _is_video_metadata(metadata)
-    if metadata["source_status"] == "metadata_unchanged":
-        verified = str(metadata.get("verified_at", ""))
-        try:
-            if date.fromisoformat(verified).isoformat() != verified:
-                return True
-        except ValueError:
-            return True
+    if metadata["source_status"] == "metadata_unchanged" and not _dated(metadata):
+        return True
     return metadata.get("transcription_status") not in ("verified", "not_required")
 
 
-def _news_date(metadata: dict[str, Any], body: str) -> str | None:
-    if metadata.get("page_type") != "news_article" or _is_unverified(metadata):
+def _publication_date(metadata: dict[str, Any], body: str) -> str | None:
+    kind = metadata.get("page_type")
+    if (kind != "news_article" and kind not in SITE_PAGES and kind not in _WECHAT_ENTRY_TYPES) or _is_unverified(metadata):
         return None
     raw = metadata.get("published_date")
-    if not raw and (match := _PUBLISHED_DATE_LINE.search(body)):
+    if not raw and kind not in SITE_PAGES and (match := _PUBLISHED_DATE_LINE.search(body)):
         raw = match[1]
+    if not raw and kind in _WECHAT_ENTRY_TYPES:
+        # Some older reviews also credit a publisher with a different release date.
+        if (match := _WECHAT_BYLINE.search(body)) and match[2] == metadata.get("source_url"):
+            raw = match[1]
+        elif kind == "community_service" and (match := _COMMUNITY_DATE.search(body)):
+            raw = match[1]
     if raw:
         try:
             return date.fromisoformat(str(raw)).isoformat()
@@ -297,7 +379,7 @@ def _news_date(metadata: dict[str, Any], body: str) -> str | None:
 
 def _is_video_metadata(metadata: dict[str, Any]) -> bool:
     return (
-        metadata.get("page_type") in _VIDEO_METADATA_PAGE_TYPES
+        metadata.get("page_type") in _WECHAT_ENTRY_TYPES
         and metadata.get("transcription_status") == "source_only"
         and metadata.get("source_status") == "metadata_unchanged"
         and metadata.get("image_transcription_status") == "not_required"
@@ -353,11 +435,13 @@ def _parse_front_matter(raw: str) -> tuple[dict[str, Any], str]:
     front_matter = "".join(lines[1:end])
     metadata = tomllib.loads(front_matter)
     for key in (
-        "title", "source_url", "content_source_url", "page_type", "publisher", "applies_to",
+        "title", "source_url", "content_source_url", "page_type", "publisher", "applies_to", "column",
         "transcription_status", "source_status", "image_transcription_status",
     ):
         if key in metadata and not isinstance(metadata[key], str):
             raise ValueError(f"{key} must be a string")
+    if "column_kind" in metadata and metadata["column_kind"] not in ("list", "page"):
+        raise ValueError("column_kind must be list or page")
     for key in ("collected_at", "verified_at", "last_checked_at", "published_date"):
         if key in metadata and not isinstance(metadata[key], (str, date)):
             raise ValueError(f"{key} must be a date or string")
@@ -365,7 +449,7 @@ def _parse_front_matter(raw: str) -> tuple[dict[str, Any], str]:
         value = metadata.get(key, [])
         if not (isinstance(value, str) or isinstance(value, list) and all(isinstance(item, str) for item in value)):
             raise ValueError(f"{key} must be a string or an array of strings")
-    for key in ("invalidated_fields", "invalidated_sections"):
+    for key in ("invalidated_fields", "invalidated_sections", "wechat_categories", "reviewed_fields", "revoked_fields"):
         value = metadata.get(key, [])
         if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
             raise ValueError(f"{key} must be an array of non-empty strings")
@@ -462,6 +546,8 @@ def _is_table_header(lines: list[str], index: int) -> bool:
 
 def _is_catalog(document: MaterialDocument) -> bool:
     page_type = str(document.metadata.get("page_type", ""))
+    if page_type in SITE_PAGES:
+        return page_type == "site_column" and document.metadata.get("column_kind") == "list"
     if page_type in {"catalog", "product_series"} or page_type.endswith("_catalog"):
         return True
     # Older collections use index.md inside a specific material section.

@@ -879,3 +879,68 @@ def test_retained_identity_conflict_survives_a_branch_export_and_restart(store, 
     docs = {doc.relative_path: doc for doc in build_snapshot(exported.snapshot()).documents}
     assert all(not docs[path].body for path in (KEY, driver))
     assert docs[OTHER].body
+
+
+def test_membership_narrowing_is_atomic_with_other_withdrawals(store):
+    article = "SocialMedia/ProductReviews/001.md"
+    raw = """+++
+title = "评测"
+section = "SocialMedia"
+source_url = "https://mp.weixin.qq.com/s/abc"
+wechat_categories = ["SocialMedia", "ServiceSupport"]
+related_urls = ["album-a", "album-b"]
+source_status = "body_verified"
+page_type = "product_review_entry"
++++
+
+原文
+"""
+    narrow = raw.replace(', "ServiceSupport"', '').replace(', "album-b"', '')
+    v2 = store.stage(1, {article: raw})
+    store.activate(v2, parent=1)
+    v3 = store.stage(v2, {KEY: DOC.replace("产品甲", "产品乙")})
+    store.activate(v3, parent=v2)
+    before = store.head()
+    for invalid in (narrow.replace("原文", "新文"), narrow.replace("album-a", "album-c"),
+                    narrow.replace('["SocialMedia"]', "[]")):
+        with pytest.raises(ValueError):
+            store.restrict_versions({v3: {OTHER: "已撤回"}}, memberships={
+                v2: {article: (raw, narrow)}, v3: {article: (raw, invalid)}})
+        assert store.head() == before and OTHER not in store.snapshot().restrictions
+        assert database.snapshot(store.path, v2).documents[article] == raw
+    store.restrict_versions({v3: {OTHER: "已撤回"}}, memberships={
+        version: {article: (raw, narrow)} for version in (v2, v3)})
+    assert store.head().epoch == before.epoch + 1 and OTHER in store.snapshot().restrictions
+    assert store.snapshot().documents[article] == narrow
+    assert store.rollback() == v2
+    assert store.snapshot().documents[article] == narrow
+
+
+def test_wechat_identity_survives_rollback_recollection_and_share_card(store):
+    article = "SocialMedia/ProductReviews/001.md"
+    original = "https://mp.weixin.qq.com/s?__biz=ABC%3D%3D&mid=21&idx=1&sn=" + "a" * 32
+    raw = f"""+++
+title = "评测"
+section = "SocialMedia"
+source_url = "{original}&chksm=abc#rd"
+content_source_url = "https://example.org/article"
+source_status = "body_verified"
+verified_at = "2026-11-20"
+page_type = "product_review_entry"
++++
+
+原刊
+"""
+    v2 = store.stage(1, {article: raw})
+    store.activate(v2, parent=1)
+    identity = store.identities()[article]
+    assert store.rollback() == 1
+    current = raw.replace("&chksm=abc#rd", "").replace('content_source_url = "https://example.org/article"', '')
+    updated = "SocialMedia/ProductReviews/rediscovered.md"
+    v3 = store.stage(1, {updated: current}, sources={updated: {"wechatIdentity": "ABC==|21|1|" + "a" * 32}})
+    store.activate(v3, parent=1)
+    assert store.identities()[updated] == identity
+    v4 = store.stage(v3, {article: raw})
+    store.activate(v4, parent=v3)
+    assert store.identities()[article] != store.identities()[updated]
+    assert store.document(article)["identityReview"] and store.document(updated)["identityReview"]

@@ -69,6 +69,17 @@ def _rollback(body: dict) -> dict:
     return {"expected": (active, _version(body.get("targetVersion"))), "revision": _revision(body.get("revision"))}
 
 
+def _review(body: dict) -> dict:
+    ids = body["ids"]
+    if (body["action"] not in ("approve", "reject", "revoke") or not isinstance(ids, list)
+            or not 1 <= len(ids) <= 50
+            or any(not isinstance(i, str) or not i or len(i) > 128 or "\x00" in i for i in ids)
+            or len(ids) != len(set(ids))):
+        raise AdminError(400, "invalid_fields")
+    return {"review": {"version": _version(body["version"]), "revision": _revision(body["revision"]),
+                       "action": body["action"], "ids": ids}}
+
+
 class MaterialsAdmin:
     def __init__(self, api: AdminAPI, writes: Writes):
         self.api = api
@@ -80,9 +91,9 @@ class MaterialsAdmin:
             Route(_BASE + "/tickets/{identifier}", self.ticket),
             Route(DOWNLOAD_PATH + "{token}", self.download),
             *(Route(_BASE + "/" + action, self.read)
-              for action in ("status", "versions", "documents", "document", "history", "report")),
+              for action in ("status", "versions", "documents", "document", "history", "report", "reviews")),
             *(Route(_BASE + "/" + action, self.command, methods=["POST"])
-              for action in ("check", "update", "rollback", "export", "asset")),
+              for action in ("check", "update", "rollback", "export", "asset", "review", "supplement")),
         ]
 
     def _session(self, request: Request) -> Session:
@@ -145,12 +156,21 @@ class MaterialsAdmin:
                 result = {"available": True, **repository.overview(), **status}
             elif action == "versions":
                 result = catalog.versions(repository.path)
+            elif action == "reviews":
+                from . import reviews
+
+                result = reviews.listing(repository)
             elif action == "documents":
                 section, text = query.get("section", ""), query.get("q", "").strip()
-                if (section and section not in CATEGORY_DIRECTORIES) or len(text) > 512 or "\x00" in text:
+                status, source = query.get("status", ""), query.get("source", "").strip()
+                if ((section and section not in CATEGORY_DIRECTORIES) or status not in catalog.STATUS_FILTERS
+                        or any(len(v) > 512 or "\x00" in v for v in (text, source))
+                        or any(len(query.getlist(key)) > 1 for key in ("status", "source"))):
                     raise AdminError(400, "invalid_fields")
+                filters = {k: v for k, v in (("status", status), ("source", source)) if v}
                 result = repository.documents(section, text, _integer(query.get("page", "1"), 1_000_000),
-                                              _integer(query.get("pageSize", "20"), 100), **_query_selection(request))
+                                              _integer(query.get("pageSize", "20"), 100),
+                                              **filters, **_query_selection(request))
             elif action == "history":
                 result = repository.history()
             else:
@@ -173,6 +193,8 @@ class MaterialsAdmin:
         action = request.url.path.rsplit("/", 1)[1]
         if action == "rollback":
             body = await _object(request, required={"version"}, optional=("previousVersion", "targetVersion", "revision"))
+        elif action == "review":
+            body = await _object(request, required={"version", "revision", "ids", "action"})
         elif action in ("asset", "export"):
             fields = {"sha256"} if action == "asset" else set()
             body = await _object(request, required=fields, optional=("version", "revision"))
@@ -196,7 +218,7 @@ class MaterialsAdmin:
             identifier = self.downloads.start(self._session(request), path, digest, revision=revision,
                                               version=selection.get("version"))
         else:
-            args = _rollback(body) if action == "rollback" else {}
+            args = _rollback(body) if action == "rollback" else _review(body) if action == "review" else {}
             try:
                 identifier = await run_in_threadpool(scheduler.submit, action, **args)
             except ValueError:

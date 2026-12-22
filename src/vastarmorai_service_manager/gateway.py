@@ -35,7 +35,7 @@ from vastarmorai_mcp_websearch.network import WebError, checked_public_url
 
 from . import __version__, lifecycle_gate, state
 from .config import gateway_capacity, read_json
-from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER
+from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER, grounded_chat
 from .gateway_relay import PublicRelayTransport
 from .gateway_health import MaterialsHealth
 from .gateway_routes import LeasedRoutes, RouteRegistry
@@ -523,6 +523,14 @@ class _ModelExchange:
         return None
 
     async def _respond(self, body: BytesIO, send: Send) -> None:
+        if (self.request.method == "POST" and self.request.url.path in {"/v1/chat/completions", "/chat/completions"}
+                and body.tell() <= 1024 * 1024 and "content-encoding" not in self.request.headers
+                and self.request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json"):
+            limit = self.proxy.settings.max_model_request_body_bytes
+            if payload := grounded_chat(body.getvalue(), limit):
+                body.seek(0)
+                body.write(payload)
+                body.truncate()
         response = await self.proxy._forward(self.request, self.target, body=body, inject_html=True)
         if isinstance(response, _ProxyStreamingResponse):
             # The same listener watches headers and the stream, even on ASGI 2.4

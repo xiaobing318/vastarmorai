@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import re
+from urllib.parse import urlsplit
+
 from lxml.html import HtmlElement
 
-from .common import assets, check_body, check_coverage, lines, link, nodes, one, record, require, table, text
-from .contracts import Page, sku_list
+from .columns import eligible
+from .common import assets, check_body, check_coverage, lines, link, nodes, one, pagination, record, require, table, text
+from .contracts import ORIGIN, Page, sku_list
+
+DIRECTORY = re.compile(r"/(download|list_[1-9][0-9]{0,7})(?:_([1-9][0-9]*))?/")
 
 
 def fields(rows: list[HtmlElement], value_class: str) -> list[list[str]]:
@@ -50,6 +56,7 @@ def driver_rows(box: HtmlElement, url: str, *, detail: bool = False) -> tuple[di
         system = text(button)
         if detail and values[first] == "64位":
             system += " 64"
+        require(not any(row["system"] == system for row in result), "驱动卡片出现重复的操作系统")
         require(date.strip() and size.strip(), "驱动卡片缺少对应系统的日期或大小")
         result.append({"system": system, "date": date.strip(), "size": size.strip(),
                        "description": description, "url": link(button, url)})
@@ -57,12 +64,40 @@ def driver_rows(box: HtmlElement, url: str, *, detail: bool = False) -> tuple[di
 
 
 def drivers(doc: HtmlElement, url: str) -> Page:
+    match = DIRECTORY.fullmatch(urlsplit(url).path)
+    require(match, "无法识别驱动分组")
+    section = match[1]
+    base = f"{ORIGIN}/{section}/"
+    total = f"{ORIGIN}/download/"
+    menus = doc.find_class("download-menu")
+    groups = {}
+    if menus:
+        menu = one(doc, "download-menu")
+        anchors = nodes(menu, ".//a")
+        check_coverage(menu, anchors)
+        for anchor in anchors:
+            target = link(anchor, url)
+            slug = DIRECTORY.fullmatch(urlsplit(target).path)
+            if not slug and target.endswith("/") and eligible(target):
+                continue
+            require(slug and not slug[2] and target == f"{ORIGIN}/{slug[1]}/" and target not in groups,
+                    "驱动分组出现无法识别或重复的目录")
+            groups[target] = text(anchor)
+        require(total in groups and base in groups and link(one(menu, "active"), url) == base,
+                "驱动分组与请求地址不一致")
+    else:
+        require(url == total and not doc.find_class("header"), "官网驱动分组目录缺失")
+    more = ()
+    if doc.find_class("Pages"):
+        _, more = pagination(doc, url, section)
+    else:
+        require(not match[2], "缺少驱动分页")
     directory = one(doc, "download-list")
     records, listing = [], []
     seen = set()
     cards = nodes(directory, "./div")
     check_coverage(directory, cards)
-    check_body(doc, directory, *doc.find_class("download-menu"))
+    check_body(doc, directory, *menus, *doc.find_class("Pages"))
     for index, card in enumerate(cards, start=1):
         label = text(one(card, "tit"))
         values, items = driver_rows(card, url)
@@ -86,9 +121,20 @@ def drivers(doc: HtmlElement, url: str) -> Page:
             facts={"model": model, "skus": codes, "drivers": items, "language": values["软体语言"]},
             related=(item["url"] for item in items), resources=assets(card, url),
         ))
+    facts = {"entries": listing, "groups": groups, "pages": sorted((url, *more)), "directory": base}
+    if url == total:
+        records.append(record(
+            "ServiceSupport/DriverDownload/index.md", url, "驱动下载", "driver_catalog",
+            table(["产品", "产品编号", "操作系统"], listing), ".download-list",
+            facts=facts, related=(*more, *(u for u in groups if u != total)),
+        ))
+        # Process every total page before its subgroups to retain stable row ownership.
+        return Page(tuple(records), (*more, *(u for u in groups if u != total)))
+    label = groups[base]
     records.append(record(
-        "ServiceSupport/DriverDownload/index.md", url, "驱动下载", "driver_catalog",
-        table(["产品", "产品编号", "操作系统"], listing), ".download-list",
-        facts={"entries": listing},
+        f"ServiceSupport/DriverDownload/{urlsplit(url).path.strip('/')}.md", url,
+        f"{label}驱动下载 第 {match[2] or 1} 页", "driver_group",
+        f"[{label}驱动下载]({url})", ".download-menu .active",
+        facts=facts, related=(total, *more),
     ))
-    return Page(tuple(records))
+    return Page(tuple(records), more)

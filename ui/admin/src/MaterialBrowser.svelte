@@ -1,13 +1,16 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { type api, type Localize } from './api';
   import { bytes, label, libraryError, root, sections, timestamp, type MaterialDetail, type MaterialList,
-    type MaterialRow, type Edition } from './materials';
+    type MaterialRow, type Edition, type Filters } from './materials';
   import MaterialDownload from './MaterialDownload.svelte';
 
-  let { t, request, data, revision }: {
-    t: Localize; request: typeof api; data: Edition; revision: string;
+  let { t, request, data, revision, filters = $bindable() }: {
+    t: Localize; request: typeof api; data: Edition; revision: string; filters: Filters;
   } = $props();
-  let section = $state(''), search = $state(''), query = $state(''), page = $state(1);
+  const statuses = ['citable', 'restricted', 'body_verified', 'changed_unverified', 'metadata_unchanged',
+    'metadata_only', 'partial', 'unavailable', 'conflict'];
+  let search = $state(untrack(() => filters.q)), source = $state(untrack(() => filters.source)), page = $state(1);
   let list = $state.raw<MaterialList | null>(null), listError = $state<unknown>(null);
   let selected = $state(''), dialog = $state<HTMLDialogElement>();
   let detail = $state.raw<MaterialDetail | null>(null), detailError = $state<unknown>(null);
@@ -19,7 +22,7 @@
   $effect(() => {
     void retry;
     const controller = new AbortController(), { signal } = controller;
-    const params = new URLSearchParams({ version, revision, section, q: query, page: String(page), pageSize: '20' });
+    const params = new URLSearchParams({ version, revision, ...filters, page: String(page), pageSize: '20' });
     listError = null;
     list = null;
     request<MaterialList>(root + '/documents?' + params, 'GET', undefined, signal)
@@ -46,9 +49,9 @@
     return () => controller.abort();
   });
 
-  function filter() {
+  function filter(changes: Partial<Filters> = {}) {
     page = 1;
-    query = search.trim();
+    filters = { ...filters, q: search.trim(), source: source.trim(), ...changes };
   }
   function open(path: string) {
     selected = path;
@@ -59,27 +62,40 @@
 
 {#snippet verification(item: MaterialRow)}
   <span class="status" class:failed={item.restricted || !!item.warning}
-    class:running={!item.restricted && !item.warning && item.sourceStatus === 'body_verified'}>
-    <span></span>{label(item.restricted ? 'restricted' : item.sourceStatus, t)}
+    class:running={!item.restricted && !item.warning && item.citable === true}>
+    <span></span>{label(item.sourceStatus, t)}
   </span>
+  {#if item.conflict}<small class="problem">{t('来源冲突', 'Source conflict')}</small>{/if}
+  {#if item.partial}<small class="problem">{label('partial', t)}</small>{/if}
+  {#if item.metadataOnly}<small>{label('metadata_only', t)}</small>
+  {:else if item.restricted || item.citable === false}<small class="problem">{label('restricted', t)}</small>
+  {:else if item.citable}<small class="eligible">{label('citable', t)}</small>{/if}
   {#if item.warning}<small>{item.warning}</small>{/if}
 {/snippet}
 
 <section class="panel catalog" aria-label={t('资料浏览', 'Browse materials')}>
   <form class="panel-title" role="search" onsubmit={(event) => { event.preventDefault(); filter(); }}>
-    <select aria-label={t('资料分类', 'Category')} value={section} onchange={event => {
-      section = event.currentTarget.value;
-      filter();
-    }}>
+    <select aria-label={t('资料分类', 'Category')} value={filters.section}
+      onchange={event => filter({section: event.currentTarget.value})}>
       <option value="">{t('全部分类', 'All categories')} · {data.documentCount}</option>
       {#each sections as category}
         <option value={category}>{label(category, t)} · {data.sections[category] ?? 0}</option>
       {/each}
     </select>
+    <select aria-label={t('核验与引用状态', 'Verification and citation')} value={filters.status}
+      onchange={event => filter({status: event.currentTarget.value})}>
+      <option value="">{t('全部状态', 'All statuses')}</option>
+      {#each statuses as status}<option value={status}>{label(status, t)}</option>{/each}
+    </select>
     <div class="field">
       <input type="search" maxlength="512" bind:value={search} aria-label={t('搜索资料', 'Search materials')}
         placeholder={t('搜索标题或正文', 'Search titles or text')}
-        oninput={event => { if (!event.currentTarget.value) { page = 1; query = ''; } }} />
+        oninput={event => { if (!event.currentTarget.value) filter({q: ''}); }} />
+    </div>
+    <div class="field">
+      <input type="search" maxlength="512" bind:value={source} aria-label={t('筛选来源', 'Filter by source')}
+        placeholder={t('来源网址', 'Source URL')}
+        oninput={event => { if (!event.currentTarget.value) filter({source: ''}); }} />
     </div>
     <button>{t('搜索', 'Search')}</button>
   </form>
@@ -94,7 +110,7 @@
   {:else}
     <table>
       <thead><tr>
-        <th>{t('资料标题', 'Title')}</th>
+        <th>{t('资料标题与来源', 'Title and source')}</th>
         <th>{t('分类', 'Category')}</th>
         <th>{t('核验状态', 'Verification')}</th>
         <th>{t('核验日期', 'Verified on')}</th>
@@ -106,6 +122,7 @@
               <button class="instance-toggle" aria-haspopup="dialog" onclick={() => open(row.path)}>
                 <span class="chevron"></span>{row.title}
               </button>
+              {#if row.sourceUrl}<small class="url" title={row.sourceUrl}>{row.sourceUrl}</small>{/if}
             </th>
             <td>{label(row.section, t)}</td>
             <td>{@render verification(row)}</td>
@@ -149,7 +166,9 @@
           : detail.htmlArchive === 'digest' ? t('仅保存摘要', 'Digest only') : t('无存档', 'Not archived')}
         {#if detail.identityReview} · {t('资料身份待核验', 'Identity pending verification')}{/if}
       </p>
-      {#if detail.restricted}
+      {#if detail.metadataOnly}
+        <p class="feedback warning">{t('此条仅含元数据，不能据此推断视频内容。', 'This entry only contains metadata. It cannot support claims about video content.')}</p>
+      {:else if detail.restricted || detail.citable === false}
         <p class="feedback warning">{t('此资料已限制检索。以下存档仅供核对。', 'This item is restricted. Its archive is shown for review only.')} {detail.restriction}</p>
       {/if}
       <details>
@@ -182,7 +201,7 @@
 </dialog>
 
 <style>
-  form { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: stretch; gap: 10px; font-size: 14px; }
+  form { display: grid; grid-template-columns: auto auto minmax(0, 1fr) minmax(0, 1fr) auto; align-items: stretch; gap: 10px; font-size: 14px; }
   .field { min-width: 0; }
   .field input { height: 100%; }
   .catalog { overflow: hidden; }
@@ -195,6 +214,9 @@
   tbody tr:hover { background: #f7faf7; }
   .instance-toggle { color: var(--green); }
   small { display: block; color: var(--muted); margin-top: 3px; }
+  .problem { color: #944117; }
+  .eligible { color: var(--green); }
+  .url { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-weight: 450; margin-left: 18px; }
   footer, header, .asset { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   footer { flex-wrap: wrap; font-size: 14px; padding: 16px var(--inset); border-top: 1px solid var(--line); }
   dialog { width: min(880px, calc(100% - 24px)); max-height: 88vh; padding: 0; overflow-wrap: anywhere; }
@@ -209,14 +231,18 @@
   pre { margin: 12px 0 0; font: inherit; white-space: pre-wrap; }
   details pre { max-height: 35vh; overflow-y: auto; }
   .asset { margin-top: 10px; background: #f7faf7; padding: 12px; border-radius: 6px; }
-  @media (max-width: 960px) {
-    form { grid-template-columns: minmax(0, 1fr) auto; }
-    select { grid-column: 1 / -1; }
+  @media (max-width: 1060px) {
+    form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+    form button { grid-column: 3; grid-row: 1 / 3; }
     thead { position: absolute; width: 1px; height: 1px; clip-path: inset(100%); }
     tbody tr { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; padding: 16px; }
     tbody tr + tr { border-top: 1px solid var(--line); }
     tbody tr :is(th:first-child, td) { border: 0; padding: 0; font-size: 13px; color: var(--muted); }
     tbody tr th:first-child { width: 100%; }
     .asset { align-items: start; flex-direction: column; }
+  }
+  @media (max-width: 560px) {
+    form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    form button { grid-column: 1 / -1; grid-row: auto; }
   }
 </style>

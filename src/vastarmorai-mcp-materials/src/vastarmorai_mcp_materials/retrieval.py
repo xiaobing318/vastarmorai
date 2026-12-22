@@ -141,19 +141,28 @@ def model_key(settings: EmbeddingSettings) -> str:
 
 
 def document_keys(document: MaterialDocument, settings: EmbeddingSettings | None = None) -> Iterator[tuple[str, str]]:
-    from .materials import _evidence_status
+    from .documents import SITE_PAGES, _evidence_status, _is_catalog
     if _evidence_status(document.metadata) != "verified":
         return
-    for prompt in document_prompts(document.title, document.content_body or document.body, settings):
+    body = document.content_body or document.body
+    if document.metadata.get("page_type") in SITE_PAGES:
+        if _is_catalog(document):
+            return
+        if (column := document.metadata.get("column")) and column not in body:
+            body = column + "\n" + body
+    for prompt in document_prompts(document.title, body, settings):
         yield prompt_digest(prompt), prompt
 
 
 def can_expand(query: _Query, lexical: Sequence[SearchHit]) -> bool:
     from .materials import DOCK, _evidence_status, _tutorial_scope, driver_systems
+    from .support import official_hotline
     from .terms import _DRIVER_VERSION
+    from .wechat import album_request
     return not (
         query.skus or query.gpus or query.capacities or query.colors or query.catalog_requested
-        or query.intents or query.video_requested or len(query.targets) != 1
+        or query.intents or query.video_requested or len(query.targets) != 1 or official_hotline(query.text)
+        or album_request(query.text)
         or query.targets[0].variants or DOCK.search(query.text)
         or _DRIVER_VERSION.search(query.text) or driver_systems(query.text) or any(_tutorial_scope(query))
         or any(_evidence_status(hit.document.metadata) != "verified" for hit in lexical)
@@ -165,14 +174,14 @@ def hybrid_hits(candidates: Sequence[MaterialDocument], query: _Query,
                 min_similarity: float = MIN_SIMILARITY, *, deadline: float | None = None) -> list[SearchHit]:
     """Never broaden a scoped request or substitute a missing source."""
     from .materials import SearchHit, _evidence_status, _is_catalog
-    from .ranking import tie_key
+    from .ranking import _topic_candidates, tie_key
     if not can_expand(query, lexical):
         return lexical
     terms = tuple(token for token in query.tokens if len(token) > 1)
     if not terms:
         return lexical
     eligible = []
-    for doc in candidates:
+    for doc in _topic_candidates(candidates, query):
         _check_deadline(deadline)
         if (_evidence_status(doc.metadata) == "verified" and not _is_catalog(doc)
                 and doc.metadata.get("page_type") != "driver_entry"

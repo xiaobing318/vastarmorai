@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vastarmorai-mcp-websearch"
-version = "0.2.4"
+version = "0.2.5"
 description = "Public web search and page reading for VASTARMOR"
 readme = "vastarmorai-mcp-websearch.md"
 requires-python = ">=3.14,<3.15"

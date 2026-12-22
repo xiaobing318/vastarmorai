@@ -1,4 +1,4 @@
-"""用相同的离线官网响应、初始库和业务时间对比两版资料更新。
+"""用相同的离线官网响应、初始库和业务时间对比两版基线和当前资料更新。
 
 从仓库根目录运行 .venv/bin/python tests/materials_sync_benchmark.py
 只测旧版可追加 --baseline-only。计时覆盖任务启动到本地发布和收尾。
@@ -13,6 +13,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import shutil
+import signal
 from statistics import median
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import httpcore
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "99a2473"
+PRIOR = "87cdd82"
 SOURCES = ("src", "src/vastarmorai-mcp-materials/src", "src/vastarmorai-mcp-websearch/src")
 SITE = "https://www.vastarmor.com.cn"
 BRAND = SITE + "/brand/"
@@ -186,27 +188,32 @@ def main() -> int:
     parser.add_argument("--baseline-only", action="store_true", help="只测旧版")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="materials-sync-") as tmp:
-        archive = Path(tmp) / BASE
-        files = subprocess.check_output(["git", "archive", BASE, "src/vastarmorai_service_manager", *SOURCES[1:]], cwd=ROOT)
-        with tarfile.open(fileobj=BytesIO(files)) as tar:
-            tar.extractall(archive, filter="data")
-
-        def run(source: Path) -> dict:
+        def run(revision: str | None) -> dict:
+            source = ROOT
+            if revision:
+                source = Path(tmp) / revision
+                files = subprocess.check_output(
+                    ["git", "archive", revision, "src/vastarmorai_service_manager", *SOURCES[1:]], cwd=ROOT)
+                with tarfile.open(fileobj=BytesIO(files)) as tar:
+                    tar.extractall(source, filter="data")
             raw = subprocess.check_output([sys.executable, "-IB", str(Path(__file__).resolve()), "_measure", tmp],
                                           cwd=source)
             result = json.loads(raw)
-            print(BASE if source == archive else "工作区", json.dumps(result, ensure_ascii=False), flush=True)
+            print(revision or "工作区", json.dumps(result, ensure_ascii=False), flush=True)
             return result
 
-        old = run(archive)
+        old = run(BASE)
         if args.baseline_only:
             return 0
-        new = run(ROOT)
+        prior = run(PRIOR)
+        new = run(None)
         passed = True
         for mode in old:
             gain = 1 - new[mode]["median"] / old[mode]["median"]
-            same = all(old[mode][key] == new[mode][key] for key in ("counts", "evidence"))
-            print(f"{mode} 耗时下降 {gain:.1%}，证据和计数{'一致' if same else '不一致'}")
+            recent = new[mode]["median"] / prior[mode]["median"] - 1
+            same = all(old[mode][key] == prior[mode][key] == new[mode][key] for key in ("counts", "evidence"))
+            print(f"{mode} 相对 {BASE} 耗时下降 {gain:.1%}，相对 {PRIOR} 耗时变化 {recent:+.1%}，"
+                  f"三版证据和计数{'一致' if same else '不一致'}")
             passed &= same and gain >= .30
         return int(not passed)
 
@@ -215,4 +222,5 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["_measure"]:
         print(json.dumps(measure(Path(sys.argv[2]), Path.cwd().name == BASE)))
     else:
+        signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
         raise SystemExit(main())

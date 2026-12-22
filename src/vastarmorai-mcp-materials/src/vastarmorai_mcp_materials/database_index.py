@@ -3,29 +3,73 @@ from __future__ import annotations
 
 import http.client
 import posixpath
+import re
 import sqlite3
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Lock
+from urllib.parse import urljoin
 
-from . import database, retrieval, vector_store
+from . import database, retrieval, vector_store, wechat
 from .config import MaterialSettings, current_embedding
+from .documents import _dated, _evidence_status, _in_category, _string_list
 from .embedding_client import request_embeddings
 from .materials import (
     MaterialDocument, MaterialIndex, SearchHit, _MaterialSnapshot, _Query,
     _finalise_content_views, _inherit_driver_attributes, _is_catalog, parse_document,
 )
+from .terms import _URL
 
 
-def _references(catalog: MaterialDocument, source: MaterialDocument) -> bool:
+def _link_key(url: str) -> str:
+    if url.startswith("https://www.vastarmor.com/"):
+        url = "https://www.vastarmor.com.cn/" + url.removeprefix("https://www.vastarmor.com/")
+    if url.startswith("https://www.vastarmor.com.cn/"):
+        return url.partition("#")[0]
+    if "mp.weixin.qq.com/" in url.lower():
+        try:
+            return "wechat:" + wechat.identity(url)
+        except ValueError:
+            # Ambiguous or incomplete identities can only match the original URL.
+            pass
+    return url
+
+
+def _catalog_links(document: MaterialDocument) -> set[str]:
+    urls = _URL.findall(document.body)
+    if document.metadata.get("page_type") == "site_column":
+        # related_urls records the parent. Only explicit child links in the
+        # listing propagate a restriction up the hierarchy, never down it.
+        for href in re.findall(r"\]\(([^()\s]+)\)", document.body):
+            if not href.startswith(("http://", "https://")):
+                try:
+                    urls.append(urljoin(document.source_url, href))
+                except ValueError:
+                    continue
+    else:
+        urls.extend(_string_list(document.metadata.get("related_urls")))
+    return {_link_key(url.rstrip("，。；")) for url in urls}
+
+
+def _references(catalog: MaterialDocument, source: MaterialDocument, links: set[str]) -> bool:
     """Cover old relative links, absolute source links and plain SKU tables."""
-    if catalog.category != source.category:
+    column = catalog.metadata.get("page_type") == "site_column"
+    if not column and source.category != catalog.category and not _in_category(source, catalog.category):
         return False
     link = posixpath.relpath(source.relative_path, posixpath.dirname(catalog.relative_path))
-    return (bool(catalog.skus & source.skus) or f"]({link})" in catalog.body
-            or source.source_url in catalog.body or source.source_url in catalog.metadata.get("related_urls", ()))
+    if f"]({link})" in catalog.body:
+        return True
+    if not column and not _is_catalog(source) and catalog.skus & source.skus:
+        return True
+    if _is_catalog(source) and _link_key(catalog.source_url) == _link_key(source.source_url):
+        # Sibling catalogues can legitimately share URLs and SKUs.
+        return False
+    # For a share card the catalogue may cite either the WeChat page or the
+    # publisher. Never treat the parent album in related_urls as the article.
+    urls = {source.source_url, source.metadata.get("source_url"), source.metadata.get("content_source_url")}
+    return any(url and _link_key(url) in links for url in urls)
 
 
 def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
@@ -36,20 +80,36 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
         parse_document(path, raw, restricted=path in source.restrictions, managed=True)
         for path, raw in source.documents.items()
     ]
-    for doc in documents:
+    for i, doc in enumerate(documents):
         # The same body may have been rechecked since the last content revision.
         checked = source.checked_at.get(doc.relative_path)
         if checked and doc.metadata.get("source_status") == "body_verified":
             doc.metadata.update(verified_at=checked, last_checked_at=checked)
+        if attempted := source.attempted_at.get(doc.relative_path):
+            doc.metadata["last_checked_at"] = attempted
+        undated_history = doc.relative_path in source.warnings and not _dated(doc.metadata)
+        if (undated_history or not doc.body) and _evidence_status(doc.metadata) == "verified":
+            # A failed visit can only retain prior evidence with a known date.
+            documents[i] = parse_document(
+                doc.relative_path, source.documents[doc.relative_path], restricted=True, managed=True,
+            )
     # A catalog often repeats the SKU, capacity and title of an unverified
     # leaf. Withhold such a table too, including in overview and vector search.
     blocked = [doc for doc in documents if doc.metadata.get("source_status") == "changed_unverified"]
-    if blocked:
+    links = {}
+    while blocked:
+        dependents = []
         for i, doc in enumerate(documents):
-            if _is_catalog(doc) and any(_references(doc, leaf) for leaf in blocked):
+            if not _is_catalog(doc) or doc.metadata.get("source_status") == "changed_unverified":
+                continue
+            if i not in links:
+                links[i] = _catalog_links(doc)
+            if any(_references(doc, leaf, links[i]) for leaf in blocked):
                 documents[i] = parse_document(
                     doc.relative_path, source.documents[doc.relative_path], restricted=True, managed=True,
                 )
+                dependents.append(documents[i])
+        blocked = dependents
     return _MaterialSnapshot(
         documents=tuple(_finalise_content_views(_inherit_driver_attributes(documents))),
         version=source.version, epoch=source.head.epoch, warnings=source.warnings,
@@ -58,6 +118,19 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
             for doc in documents if doc.metadata.get("source_status") == "changed_unverified"
         },
     )
+
+
+def evidence_statuses(source: database.Snapshot) -> dict[str, str]:
+    """Use the exact same filtered snapshot for the manager and both retrieval paths."""
+    snapshot = build_snapshot(source)
+    statuses = {}
+    for document in snapshot.documents:
+        path = document.relative_path
+        status = _evidence_status(document.metadata)
+        if path in snapshot.restricted_paths:
+            status = "restricted"
+        statuses[path] = status
+    return statuses
 
 
 @dataclass(frozen=True, slots=True)

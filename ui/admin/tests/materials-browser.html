@@ -41,6 +41,35 @@
         metadata: {}, source: {}, assets: [asset], body: '<img id="raw-text" src="unknown"> 仅限大陆地区',
       };
       const sameSecond = '2026-12-17-03-00-00', published = '2026-12-18-06-00-04';
+      const counts = { pages: 28, fields: 626, assets: 40, images: 25, spreadsheets: 15, restricted: 1, conflicts: 2 };
+      const coverage = { ServiceSupport: { ...counts, discovered: 30, parsed: 127 } };
+      const discovery = { pages: 47, unsupported: [source + 'new/'], drivers: {
+        groups: [{ title: '示例驱动分组', entries: 15, url: source }], total: 28,
+        conflicts: [], groupOnly: ['driver-a'], totalOnly: ['driver-b'], complete: true,
+      } };
+      const official = 'https://www.vastarmor.com.cn/';
+      const publicColumns = [
+        { title: '夏季新品', url: official + 'events/new_2/', category: 'Products', pages: 3, articles: 42, status: 'parsed' },
+        { title: '驱动说明', url: official + 'list_88/', category: 'ServiceSupport', pages: 1, articles: 2, status: 'incomplete' },
+        ...['activity.html', 'events/launch.html', 'news/events/launch.html']
+          .map(path => ({ title: '春季活动', url: official + path, category: 'SocialMedia', pages: 1, articles: 0, status: 'parsed' })),
+      ];
+      const columns = [
+        ...publicColumns,
+        ...['javascript:void(0)', 'https://www.vastarmor.com.cn.example.invalid/' + 'a'.repeat(170) + '/',
+          official + 'preview/page/', official + 'En/sales/', official + 'AdminPanel/', official + 'news/?redirect=/',
+          official + 'news_2/expired.html', official + 'SuperAlloy/model.html', official + 'list_19/101.html',
+          official + 'private.html', official + 'news/events/admin/hidden.html', official + 'activity.html?draft=1',
+          official + 'en/launch.html', official + 'events/../activity.html', official + 'events/'.repeat(9) + 'launch.html']
+          .map(url => ({ title: '<b id="invalid-column">入口</b>', url, category: '', pages: 0, articles: 0, status: 'unsupported' })),
+      ];
+      const external = { complete: false, albums: 3, memberships: 99, articles: 90, verified: 44, images: 40, videos: 46,
+        blocked: 18, pending: 1, issues: [{ url: source, reason: '等待访问验证' }], requests: 10, bytes: 2048 };
+      const candidate = { id: 'abc', title: doc.title, path: doc.path, url: asset.url, sha256: asset.sha256, scope: '样例型号',
+        text: '<b id="untrusted">测试</b>', locator: 'A2', method: 'vision', status: 'pending', basis: '样例原件',
+        condition: '短背板' };
+      const candidates = [candidate, { ...candidate, id: 'def', locator: 'A3', error: '文件无法解析' }];
+      const group = '.switcher [role=group] button:nth-child';
       const status = {
         available: true, version: 7, latestVersion: 6, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
         versionName: sameSecond, latestVersionName: sameSecond,
@@ -48,15 +77,25 @@
         running: false, taskId: null, action: null, progress: {}, nextAt: null, error: null,
         localChanges: ['Products/local-only.md'], hybridStatus: 'disabled',
         embeddingModel: '', embeddingDevice: '', embeddingDimensions: 0, embeddingReason: '',
+        lastCompleteUpdateAt: '2026-12-12T18:05:00Z', lastSupplementAt: '2026-12-15T17:20:00Z',
+        citableCount: 186, lastCoverage: coverage, lastCoverageAt: '2026-12-15T18:20:00Z', lastCoverageComplete: false,
+        coverage: { ServiceSupport: { ...counts, documents: 21, verified: 20, citable: 19, metadataOnly: 1, unavailable: 0 } },
+        discovery: {...discovery, columns},
+        external: {...external, issueCount: 107, issues: Array(100).fill(external.issues[0])},
+        reviewCounts: {pending: 2, approved: 0, rejected: 0, revoked: 0}, pendingReviewCount: 3,
+        visionStatus: 'paused', visionProgress: {
+          done: 23, total: 42, cancelled: 5, resumed: 4, releaseMs: 231, unreleased: 0, reason: '前台问答优先',
+        },
       };
       // The API preserves microsecond order, even when IDs and raw timestamp strings disagree.
       const editions = [6, 7, 5].map(version => ({ ...status, version, verifiedCount: 190,
         createdAt: '2026-12-16T19:00:00.000002Z', documentCount: 250 + version }));
       editions[1].createdAt = '2026-12-17T03:00:00.000001+08:00';
       Object.assign(editions[2], { createdAt: '2026-12-12T18:00:00Z', versionName: '2026-12-13-02-00-00' });
-      const task = { id: 'previous', kind: 'update', startedAt: status.lastCheckedAt,
+      const task = { id: 'active', kind: 'update', startedAt: status.lastCheckedAt,
         finishedAt: status.lastCheckedAt, status: 'success' };
       const switched = { ...task, id: 'switched', kind: 'rollback' };
+      let immediate;
       const config = { revision: 'one', settings: {
         enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3, requestsPerSecond: 2,
       } };
@@ -149,15 +188,33 @@
             Object.assign(status, { running: true, action: 'update', taskId: 'active',
               progress: { phase: 'assets', done: 145, total: 435, bytes: 1024 } });
             return response({ taskId: 'active' }, 202);
-          case 'GET /history':
-            return response({ items: [task, switched] });
+          case 'GET /history': {
+            const compact = immediate?.kind === 'supplement' ? { ...immediate,
+              report: { complete: true, external: { complete: false, pending: 1, blocked: 18 } } } : immediate;
+            return response({ items: [...(compact ? [compact] : []), task, switched] });
+          }
+          case 'GET /reviews':
+            return response({version: status.version, revision: status.revision, items: candidates});
+          case 'POST /supplement':
+            immediate = {...task, id: 'linked', kind: 'supplement', report: {complete: true, external}};
+            status.lastSupplementAt = '2026-12-16T01:00:00Z';
+            return response({taskId: immediate.id}, 202);
+          case 'POST /review':
+            expect(body.version === status.version && body.revision === status.revision, 'Review did not target active edition');
+            expect(body.ids.length === 1 && !body.text && !body.url, 'Invalid review selection or untrusted content submitted');
+            const row = candidates.find(item => item.id === body.ids[0]);
+            row.status = {approve: 'approved', revoke: 'revoked', reject: 'rejected'}[body.action];
+            status.reviewCounts.pending = candidates.filter(item => item.status === 'pending').length;
+            immediate = {...task, id: 'reviewed', kind: 'review', report: {complete: true}};
+            return response({taskId: immediate.id}, 202);
           case 'GET /report':
+            if (immediate && params.get('id') === immediate.id) return response(immediate);
             if (params.get('id') === switched.id) return response({ ...switched,
               report: { version: 7, published: 7, versionName: sameSecond } });
             expect(params.get('id') === task.id, 'Incorrect report ID');
             return response({ ...task, report: { complete: false, published: 9, versionName: published,
               prunedVersions: [4, 3, 2], prunedVersionNames: ['2026-12-09-01-02-03', '2026-12-09-01-02-03', null],
-              errors: ['partial data'],
+              errors: ['partial data'], coverage, external, discovery, pendingReviewCount: 3,
               changes: [{ path: doc.path, kind: 'conflict', source, detail: '-old\n+new' }] } });
           case 'POST /rollback': return response({ error: 'stale_revision' }, 409);
         }
@@ -177,6 +234,8 @@
           && selection.options[1].text.includes(sameSecond + ' · 同秒 1/2') && selection.options[1].text.includes('使用中')
           && !selection.options[0].text.includes('使用中') && !/v\d+/.test(text()), 'Newest and active confused or timestamp collision');
         expect(text().includes('1.0 MiB') && text().includes('仅提供来源'), 'Library summary');
+        expect(text().includes('186') && text().includes('2026-12-13 02:05:00') && text().includes('2026-12-16 01:20:00')
+          && text().includes('前台问答优先') && text().includes('23 / 42'), 'Missing citation, times or vision status');
         await click('.catalog footer button:last-child');
         expect(parameters.at(-1).page === '2', 'Pagination');
         input('.catalog input', 'late');
@@ -188,6 +247,10 @@
         await settle();
         expect(parameters.at(-1).q === 'a+b & c' && parameters.at(-1).page === '1'
           && parameters.at(-1).section === 'ServiceSupport' && text().includes('保修条款'), 'Search race or encoding');
+        input('.catalog input[aria-label="筛选来源"]', source);
+        input('.catalog select:nth-child(2)', 'restricted', 'change');
+        await settle();
+        expect(parameters.at(-1).source === source && parameters.at(-1).status === 'restricted', 'Source and state filters');
         await click('.catalog tbody button');
         expect(text().includes('仅限大陆地区') && text().includes('图片变更') && text().includes(source) && !$('#raw-text')
           && text().includes('仅保存摘要') && text().includes('资料身份待核验'),
@@ -207,7 +270,8 @@
         await click('.catalog footer button:last-child');
         input('.selection select', '5', 'change');
         await settle();
-        expect(parameters.at(-1).version === '5' && parameters.at(-1).page === '1' && !parameters.at(-1).q
+        expect(parameters.at(-1).version === '5' && parameters.at(-1).page === '1' && parameters.at(-1).q === 'a+b & c'
+          && parameters.at(-1).source === source && parameters.at(-1).status === 'restricted'
           && $('.catalog select').textContent.includes('255'), 'Historical counts, filters or pagination');
         await click('.catalog tbody button');
         input('.selection select', '7', 'change');
@@ -330,8 +394,11 @@
           hybridStatus: 'starting', indexProgress: { done: 0, total: 0, reason: '正在加载' } });
         await refresh();
         expect(text().includes('GPU 1') && text().includes('未知') && !text().includes('显存不足'), 'Stale embedding details');
-        await click('.switcher [role=group] button:nth-child(3)');
-        await click('.task');
+        await click('.materials > .feedback.actions .text-action');
+        expect($('.task').getAttribute('aria-expanded') === 'true' && text().includes('任务 ID active')
+          && text().includes('目录待核验') && text().includes('等待访问验证'), 'Missing task-specific report');
+        expect(!$('.report .columns') && $('.report .linked-issues summary').textContent.includes('已保留的外链异常明细'),
+          'Legacy reports must not infer an empty section list or an issue total');
         await click('.change summary');
         expect(text().includes('partial data') && text().includes('冲突') && $('.removed').textContent.includes('-old')
           && $('.added').textContent.includes('+new'), 'Report diff or error missing');
@@ -341,7 +408,7 @@
         await click('article:last-child .task');
         expect(text().includes('已切换至 ' + sameSecond) && $('.report .status').textContent === '同秒 1/2',
           'Rollback history omitted version name or same-second marker');
-        await click('.switcher [role=group] button:nth-child(2)');
+        await click(group + '(5)');
         expect(text().includes('190 篇正文已核验') && $('.editions article button:last-child').disabled,
           'Missing verification or active version');
         await click('.editions article:last-child button:last-child');
@@ -365,8 +432,72 @@
         await refresh();
         expect(parameters.at(-1).version === '10' && selection.value === '10' && selection.options.length === editions.length,
           'Latest edition did not follow publication');
-        await click('.switcher [role=group] button:nth-child(3)');
-        await click('.task');
+        await click(group + '(2)');
+        expect(text().includes('使用中的资料') && text().includes('最近一次主站采集')
+          && text().includes('示例驱动分组') && text().includes('driver-a') && text().includes('driver-b')
+          && text().includes('未适配入口') && text().includes('626') && text().includes('等待访问验证'), 'Missing website coverage');
+        await click('.coverage .category summary');
+        await click('.coverage .columns summary');
+        const discovered = $('.coverage .columns');
+        expect(discovered.textContent.includes('夏季新品') && discovered.textContent.includes('产品资料')
+          && discovered.textContent.includes('已解析') && discovered.textContent.includes('采集未完成')
+          && discovered.textContent.includes('未适配') && discovered.textContent.includes('未分类')
+          && discovered.textContent.includes('分页 3') && discovered.textContent.includes('直属详情 42'),
+          'Dynamic website sections lost their status, category, pages or entries');
+        const links = [...discovered.querySelectorAll('a')];
+        expect(links.length === publicColumns.length && links.every((link, index) => link.href === publicColumns[index].url)
+          && links.every(a => a.target === '_blank' && a.relList.contains('noreferrer') && a.relList.contains('noopener'))
+          && !$('#invalid-column'), 'Only public website sections should be navigable');
+        expect($('.linked-issues summary').textContent.includes('100 / 107'), 'Truncated issue list hid the full count');
+        await click('button[lang=en]');
+        expect(discovered.textContent.includes('Direct entries 42') && discovered.textContent.includes('Unsupported')
+          && $('.linked-issues summary').textContent.includes('Details retained')
+          && document.documentElement.scrollWidth <= innerWidth, 'Localized dynamic sections or issue count overflow');
+        await click('button[lang=zh-CN]');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'Coverage overflow');
+        await click('.materials .supplement');
+        expect(writes.at(-1).path === '/supplement' && Object.keys(writes.at(-1).body).length === 0
+          && text().includes('2026-12-16 09:00:00'), 'Supplement request or status');
+        const incomplete = '外链未完成 · 待补采 1 · 访问受限 18';
+        expect($('.materials > .feedback.actions.warning')?.textContent.includes(incomplete), 'Incomplete external task marked complete');
+        await click('.materials > .feedback.actions .text-action');
+        expect($('.task .summary').textContent.includes(incomplete) && !$('.task .status').textContent.includes('已完成')
+          && $('.report').textContent.includes(incomplete), 'Missing external backlog in history or report');
+        await click('[lang=en]');
+        expect($('.task .summary').textContent.includes('Linked sources incomplete · Queued 1 · Blocked 18')
+          && document.documentElement.scrollWidth <= innerWidth, 'External task localization or overflow');
+        await click('button[lang=zh-CN]');
+        await click(group + '(3)');
+        expect(text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
+          && text().includes('文件无法解析') && !$('#untrusted'), 'Missing evidence or raw candidate injection');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'Review overflow');
+        const first = '.reviews article input[type=checkbox]', last = '.reviews article:last-child input[type=checkbox]';
+        await click(last);
+        expect($('.reviews .primary').disabled && !$('.reviews .reject').disabled, 'Unverifiable candidate can be approved');
+        await click(first);
+        await click(last);
+        await click('.reviews .primary');
+        expect($('dialog[open]')?.textContent.includes('短背板') && writes.at(-1).path === '/supplement', 'Missing review confirmation');
+        status.revision = 'library:5';
+        await refresh();
+        expect(!$('dialog[open]') && !$(first).checked && $('.reviews .primary').disabled, 'Stale selection or dialog survived');
+        await click(first);
+        await click('.reviews .primary');
+        await click('dialog[open] .primary');
+        expect(candidate.status === 'approved' && writes.at(-1).body.version === 9
+          && writes.at(-1).body.ids[0] === 'abc', 'Approval not bound to the active version');
+        await click(first);
+        await click('.reviews .reject');
+        await click('dialog[open] .primary');
+        expect(candidates[1].status === 'rejected', 'Candidate rejection did not persist');
+        input('.reviews select', 'approved', 'change');
+        await settle();
+        await click(first);
+        await click('.reviews .revoke');
+        await click('dialog[open] .primary');
+        expect(candidate.status === 'revoked', 'Could not revoke an approved item');
+        await click(group + '(4)');
+        await click('article:nth-of-type(2) .task');
         await click('[lang=en]');
         expect(text().includes('Hybrid search') && text().includes('Conflict'), 'Localization');
         expect(document.documentElement.scrollWidth <= innerWidth, 'Workspace overflow');

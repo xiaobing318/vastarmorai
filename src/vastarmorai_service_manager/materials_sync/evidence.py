@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from vastarmorai_mcp_materials.materials import parse_document
+from vastarmorai_mcp_materials.wechat import identity as wechat_identity
 
 from . import comparison
 from .adapters.contracts import business_key
@@ -27,15 +28,28 @@ def _alias(path: str, raw: str, source: dict) -> str:
         return ""
 
 
+def _wechat_alias(path: str, raw: str | None, url: str) -> str:
+    """A publisher share can store the original article as its display URL."""
+    if not raw or "mp.weixin.qq.com/" not in raw:
+        return ""
+    try:
+        origin = url if urlsplit(url).hostname == "mp.weixin.qq.com" else parse_document(path, raw).metadata["source_url"]
+        key = wechat_identity(origin)
+    except (ValueError, KeyError):
+        return ""
+    return "wechat:" + key if key.count("|") == 3 else ""
+
+
 def index_evidence(db: sqlite3.Connection, version: int, parent: int | None = None) -> None:
     """Resolve only unambiguous business keys. Paths can preserve, but never merge, old records."""
     history = defaultdict(set)
     previous = {}
     for old, path, identity, alias, url, raw in db.execute(
-        "SELECT version,path,identity,alias,url,CASE WHEN alias='' AND version=? THEN raw END "
+        "SELECT version,path,identity,alias,url,CASE WHEN alias='' THEN raw END "
         "FROM identities JOIN versions ON id=version JOIN documents USING(version,path) WHERE confirmed=1",
-        (parent,),
     ):
+        if not alias:
+            alias = _wechat_alias(path, raw, url)
         if alias:
             history[alias].add(identity)
         if old == parent:
@@ -46,8 +60,10 @@ def index_evidence(db: sqlite3.Connection, version: int, parent: int | None = No
     for path, raw, value, url in db.execute("SELECT path,raw,source,url FROM documents WHERE version=?", (version,)):
         source = json.loads(value)
         official = urlsplit(url).hostname in {"www.vastarmor.com", "www.vastarmor.com.cn"}
-        key = _alias(path, raw, source) if official else ""
-        review = bool(source.get("identityReview")) or (official and not key)
+        key = _alias(path, raw, source) if official else _wechat_alias(path, raw, url)
+        stored = source.get("wechatIdentity")
+        review = (bool(source.get("identityReview")) or (official and not key)
+                  or bool(stored and key != f"wechat:{stored}"))
         identity = None
         if path in previous:
             old_id, old_key, old_url, old_raw = previous[path]

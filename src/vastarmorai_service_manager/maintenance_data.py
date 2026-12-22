@@ -13,7 +13,7 @@ from vastarmorai_mcp_runtime.paths import UserPaths
 from . import __version__, state
 from .deployment_paths import DATA_FORMATS, LAYOUT_VERSION, catalog_profiles, protected_paths
 from .materials_sync import DATABASE_FILES, VECTOR_DATABASE, VECTOR_FILES, VECTOR_REGISTRATION
-from .materials_sync.ownership import is_owned
+from .materials_sync.ownership import is_owned, registration
 from .update_package import UpdateError, filename as package_filename, native_platform, pending_package, version_key
 
 _DATA_FILES = {"admin-auth.json"} | {
@@ -82,6 +82,22 @@ def _vector_cache_files(directory: Path) -> set[Path]:
     return {marker, database} if vector_cache.is_owned(database) else set()
 
 
+def _materials_caches(directory: Path, database: Path) -> set[Path]:
+    """Only remove the two private caches bound to this enrolled database."""
+    uid = (registration(database) or {}).get("uuid")
+    known = set()
+    if uid:
+        for kind in ("materials-reviews", "materials-wechat"):
+            path = directory / f"{kind}-{uid}.json"
+            try:
+                data = _document(path) or {}
+            except (ValueError, RecursionError):
+                continue
+            if data.get("uuid") == uid and data.get("cache") == kind:
+                known.add(path)
+    return known
+
+
 def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
     config = Path(entry["config"])
     known = set()
@@ -111,6 +127,7 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
             pending = DATABASE_FILES - {database.name, "materials.registration.json"}
             if not any(os.path.lexists(directory / name) for name in pending) and is_owned(database):
                 known.update((database, directory / "materials.registration.json"))
+                known.update(_materials_caches(user.cache / directory.name, database))
         if area != "logs":
             known.update(directory / name for name in (_DATA_FILES if area == "data" else _STATE_FILES))
         elif directory.is_dir():

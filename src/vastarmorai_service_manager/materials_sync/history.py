@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from vastarmorai_mcp_materials.materials import parse_document
 
 from . import adapters, comparison, verification
-from .adapters.contracts import ORIGIN, business_key
+from .adapters.contracts import ORIGIN, business_key, wallpaper_filter
 from .comparison import asset_key
 
 if TYPE_CHECKING:
@@ -19,15 +19,45 @@ if TYPE_CHECKING:
 
 
 UNCHECKED = "历史版本独有的来源本轮未完成复核，暂停引用"
+UNLISTED = "官网目录已移除该条目，但原详情仍可访问，暂停引用并等待核验"
 
 
 def detail(source: str) -> str:
-    return ORIGIN + urlsplit(source).path
+    parsed = urlsplit(source)
+    query = "?" + parsed.query if parsed.query and wallpaper_filter(source) else ""
+    return ORIGIN + parsed.path + query
 
 
 def resource_url(url: str) -> str:
     """An HTTP resource keeps its authority and query, never the local fragment."""
     return url.partition("#")[0] if "://" in url else url
+
+
+def news_disputes(records: dict[str, adapters.Record]) -> dict[str, str]:
+    """同一新闻只允许在一页目录出现，标题和日期须与其详情相符。"""
+    entries = defaultdict(list)
+    articles = {}
+    for record in records.values():
+        if record.page_type == "news_catalog":
+            for entry in record.facts["entries"]:
+                entries[entry["url"]].append((record.key, entry))
+        elif record.page_type == "news_article":
+            articles[record.source_url] = record
+    conflicts = {}
+    for url, rows in entries.items():
+        article = articles.get(url)
+        entry = rows[0][1]
+        if len(rows) > 1:
+            reason = "新闻在不同目录分页重复出现"
+        elif article and (entry["title"] != article.title
+                          or entry["published_date"] != article.facts["published_date"]):
+            reason = "新闻目录与详情的标题或发布日期不一致"
+        else:
+            continue
+        for key, _ in rows:
+            conflicts[key] = reason
+        conflicts["news_article:" + urlsplit(url).path] = reason
+    return conflicts
 
 
 class Evidence:
@@ -123,10 +153,43 @@ class Evidence:
                         self.digests[asset_key(url)].add(digest)
 
     def changed_citations(self, url: str, page: adapters.Page) -> dict[str, str]:
-        return {path: "官网核验原图或链接归属已变化，暂停引用旧转录"
-                for path, images in self.citations.get(url, {}).items()
-                if not all(verification.cited_image_present(page.records, target, image)
-                           for target, image, _ in images)}
+        reasons = {path: "官网核验原图或链接归属已变化，暂停引用旧转录"
+                   for path, images in self.citations.get(url, {}).items()
+                   if not all(verification.cited_image_present(page.records, target, image)
+                              for target, image, _ in images)}
+        # A listing can already contradict a stored article, even if fetching
+        # its replacement later times out or is cancelled.
+        for record in page.records:
+            if record.page_type not in {"news_catalog", "site_column"}:
+                continue
+            news = record.page_type == "news_catalog"
+            for entry in record.facts.get("entries", ()):
+                target = urlsplit(entry["url"]).path
+                if news:
+                    kind = "news_article"
+                else:
+                    kind = "site_column" if target.endswith("/") else "site_article"
+                path = self.paths.get(f"{kind}:{target}")
+                if path:
+                    doc = self.docs[path]
+                    date = doc.metadata.get("published_date")
+                    # 新栏目日期可选。目录未标日期不代表已有日期失效。
+                    listed = entry.get("published_date")
+                    if doc.title != entry["title"] or (date and listed and str(date) != listed):
+                        label = "新闻目录" if news else "栏目列表"
+                        reasons[path] = f"官网{label}已更正标题或日期，等待重新核验详情"
+        return reasons
+
+    def retained_product_url(self, path: str, url: str) -> bool:
+        """A new series can leave the public inventory after its first verified publication."""
+        match = adapters.products.DETAIL.fullmatch(urlsplit(url).path)
+        if not match or not adapters.products.series_name(match[1]):
+            return False
+        source = self.sources[path]
+        return (path in self.product_codes and source.get("facts", {}).get("series") == match[1]
+                and source.get("url") == source.get("finalUrl") == self.docs[path].source_url == url
+                and source.get("key") == "product_detail:" + urlsplit(url).path
+                and bool(source.get("htmlSha256") and source.get("fingerprint")))
 
     def identity_key(self, path: str) -> str | None:
         source = self.sources[path]

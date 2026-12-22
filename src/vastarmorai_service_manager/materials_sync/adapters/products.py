@@ -10,13 +10,21 @@ from lxml.html import HtmlElement
 from .common import (
     assets, check_body, check_coverage, lines, link, links, nodes, one, record, require, table, text, unique,
 )
-from .contracts import ORIGIN, Page, sku_list
+from .columns import eligible, excluded
+from .contracts import ORIGIN, SEEDS, SERIES, Page, sku_list
 from .drivers import driver_rows, fields
 
 
-SERIES = ("superAlloy", "Alloy", "StarrySky", "Explorer", "eGPU-Dock", "Radeon-AI-PRO")
-DETAIL = re.compile(r"/(" + "|".join(SERIES) + r")/([a-zA-Z0-9][a-zA-Z0-9_-]*)\.html")
+SERIES_SLUG = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}")
+DETAIL = re.compile(r"/(" + SERIES_SLUG.pattern + r")/([a-zA-Z0-9][a-zA-Z0-9_-]*)\.html")
 ROOT = "Products/GraphicsCards"
+_RESERVED = {"login", "logout", "admin", "user", "register", "service", "media", "product", "en",
+             "api", "index", "static", "template", "uploadfiles", "whir", "whir-system",
+             *(urlsplit(url).path.strip("/").casefold() for url in SEEDS)}
+
+
+def series_name(slug: str) -> bool:
+    return bool(SERIES_SLUG.fullmatch(slug) and slug.casefold() not in _RESERVED and not excluded(slug))
 
 
 def _directory(name: str) -> str:
@@ -35,12 +43,26 @@ def catalog(doc: HtmlElement, url: str, series: str) -> Page:
     menu = one(doc, "download-menu")
     anchors = nodes(menu, ".//a")
     series_links = {link(a, url): text(a) for a in anchors}
-    allowed = {f"{ORIGIN}/{folder}/" for folder in ("vga", *SERIES)}
-    require(series_links.keys() <= allowed and url in series_links
-            and len(anchors) == len(series_links), "官网产品系列目录变化")
+    require(url in series_links and f"{ORIGIN}/vga/" in series_links
+            and len(anchors) == len({address.casefold() for address in series_links}), "官网产品系列目录变化")
+    # A new product section need not be a model series. Only a matching product card
+    # on the overview (or the series page itself) can grant the specialised route.
+    offered = {link(a, url).rsplit("/", 1)[0] + "/" for a in listing.xpath("./div/a[@href]")}
+    series_links = {target: label for target, label in series_links.items()
+                    if not (eligible(target) and target.endswith("/") and target not in offered)}
+    for address in series_links:
+        slug = urlsplit(address).path.strip("/")
+        require(address == f"{ORIGIN}/{slug}/" and (slug == "vga" or series_name(slug)), "官网产品系列链接异常")
+        if slug not in ("vga", *SERIES):
+            require(doc.find_class("header"), "新增产品系列未获官网导航印证")
     if doc.find_class("header"):
         menu_links = nodes(one(doc, "header"), ".//li[a/@href='/product/']//dd/a")
-        require({link(a, url) for a in menu_links} == series_links.keys(), "产品系列与官网导航不一致")
+        # The product navigation may also have non-series children. The listing itself
+        # is the authority for product series and must still be present in navigation.
+        advertised = {link(a, url) for a in menu_links}
+        known = {f"{ORIGIN}/{folder}/" for folder in ("vga", *SERIES)}
+        require(series_links.keys() <= advertised and (advertised & known) <= series_links.keys(),
+                "产品系列与官网导航不一致")
         require(link(one(menu, "active"), url) == url, "返回的产品系列与请求页不一致")
     entries = []
     cards = nodes(listing, "./div")
@@ -51,7 +73,8 @@ def catalog(doc: HtmlElement, url: str, series: str) -> Page:
         require(len(anchors) == 1, "目录条目关联多个产品详情")
         detail = link(anchors[0], url)
         match = DETAIL.fullmatch(urlsplit(detail).path)
-        require(detail == ORIGIN + urlsplit(detail).path and match and (series == "vga" or match[1] == series),
+        require(detail == ORIGIN + urlsplit(detail).path and match and f"{ORIGIN}/{match[1]}/" in series_links
+                and (series == "vga" or match[1] == series),
                 "产品详情链接与系列不一致")
         pairs = nodes(card, ".//dl/dt | .//dl/dd")
         check_coverage(card, [one(card, "tit"), *pairs])
@@ -127,6 +150,8 @@ def product(doc: HtmlElement, url: str, series: str, stem: str) -> Page:
     facts["driver"] = values
     facts["drivers"] = [] if series == "eGPU-Dock" else items
     facts["series"] = series
+    # Gallery originals belong to this SKU, but their appearance cannot establish a specification.
+    facts["gallery_images"] = list(assets(one(doc, "Pro-info-one"), url))
     content = [
         f"## 产品身份\n\n- 产品编号：{facts['model']}\n- 所属系列：{series}",
         "## 官网概览\n\n" + table(["参数", "官网记录"], overview),
@@ -146,5 +171,5 @@ def product(doc: HtmlElement, url: str, series: str, stem: str) -> Page:
         f"{ROOT}/{_directory(series)}/{stem}.md", url, title, "product_detail",
         "\n\n".join(content), ".Pro_con, .Pro-info-two", facts=facts,
         related=(f"{ORIGIN}/{series}/", f"{ORIGIN}/download/", *links(tabs, url)),
-        resources=(*assets(one(doc, "Pro-info-one"), url), *assets(tabs, url)),
+        resources=(*facts["gallery_images"], *assets(tabs, url)),
     ),))

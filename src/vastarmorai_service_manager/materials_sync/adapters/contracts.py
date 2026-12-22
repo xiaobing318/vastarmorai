@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 
 ORIGIN = "https://www.vastarmor.com.cn"
+SERIES = ("superAlloy", "Alloy", "StarrySky", "Explorer", "eGPU-Dock", "Radeon-AI-PRO")
 SEEDS = tuple(ORIGIN + path for path in (
     "/", "/vga/", "/download/", "/news/", "/network/", "/Manual/", "/policy/",
     "/wallpaper/", "/about/", "/brand/", "/privacyclause/", "/useclause/",
@@ -41,6 +42,10 @@ class Page:
     records: tuple[Record, ...]
     links: tuple[str, ...] = ()
     assets: tuple[str, ...] = ()
+    # Navigation and sitemap references can reveal gaps. Only links prove catalogue membership.
+    references: tuple[str, ...] = ()
+    columns: tuple[tuple[str, str, str], ...] = ()
+    single_pages: tuple[tuple[str, str, str], ...] = ()
 
 
 def sku_list(model: str) -> list[str]:
@@ -50,6 +55,21 @@ def sku_list(model: str) -> list[str]:
     if len(set(codes)) != len(codes):
         raise ValueError("同一条目中出现重复的产品编号")
     return codes
+
+
+def wallpaper_filter(url: str) -> tuple[str, str] | None:
+    """Only the public category or year filter, never user-generated query parameters."""
+    parsed = urlsplit(url)
+    key, _, raw = parsed.query.partition("=")
+    if (not re.fullmatch(r"/wallpaper(?:_\d+)?/", parsed.path)
+            or url != f"{ORIGIN}{parsed.path}?{parsed.query}" or len(raw) > 288):
+        return None
+    value = unquote(raw)
+    if key == "ext_date" and re.fullmatch("[0-9]{4}", raw):
+        return "日期", value
+    if key == "ext_type" and re.fullmatch(r"[\w-]{1,32}", value) and quote(value) == raw:
+        return "分类", value
+    return None
 
 
 # Only old seed catalogues lack a role. Newly parsed pages supply it explicitly.
@@ -69,8 +89,10 @@ def identify(path: str, metadata: dict, body: str) -> str | None:
     source = urlsplit(metadata.get("source_url", ""))
     if source.hostname not in {"www.vastarmor.com", "www.vastarmor.com.cn"}:
         return None
+    if kind == "wallpaper_filter_catalog" and wallpaper_filter(metadata["source_url"]):
+        return f"{kind}:{source.path}?{source.query}"
     if kind in {"product_detail", "news_article", "product_series", "news_catalog", "wallpaper_catalog",
-                "website_terms"}:
+                "driver_group", "website_terms", "site_column", "site_article"}:
         return f"{kind}:{source.path}"
     if kind == "catalog":
         role = metadata.get("catalog_role") or _SEED_ROLES.get(path)

@@ -55,6 +55,13 @@ def verify(record: Record, text: str) -> None:
         if not content.strip() or _compact(content) not in text:
             raise ValueError("连续正文与官网原文不匹配")
     facts = record.facts
+    if record.page_type in {"site_column", "site_article"}:
+        values = [facts.get("text", ""), facts.get("published_label") or facts.get("published_date", "")]
+        if facts.get("column_kind") != "list":
+            values.append(record.title)
+        values.extend(entry["title"] for entry in facts.get("entries", ()))
+        if any(_compact(value) not in text for value in values if value):
+            raise ValueError("新增栏目标题、条目或正文与官网原文不匹配")
     if disclaimer := facts.get("disclaimer"):
         if (_compact(disclaimer) not in text or
                 _compact(_section(record.body, "官网声明")) != "##官网声明" + _compact(disclaimer)):
@@ -106,7 +113,7 @@ def homepage_evidence(doc: MaterialDocument, source: dict) -> MaterialDocument:
     if not source.get("fingerprint") or not {"codes", "banners"} <= facts.keys():
         return doc
     images = list(dict.fromkeys([url for row in facts["banners"] for url in row["images"]]
-                                + [url for _, url in facts["codes"]]))
+                                + [url for _, url in facts["codes"] if url]))
     original = doc.metadata.get("asset_urls", [])
     if not set(images) <= set(original) or images == original:
         return doc
@@ -262,6 +269,41 @@ def _product_sections(record: Record, prior: MaterialDocument, assets: dict[str,
     return sections
 
 
+def _footer_codes(record: Record, seed: MaterialDocument | None, assets: dict[str, dict]) -> tuple[str, str]:
+    """Bind a decoded destination to its own label, original and digest, never to OCR output."""
+    codes = record.facts["codes"]
+    labels = Counter(label for label, _ in codes)
+    targets, hashes = [], []
+    if (seed and seed.metadata.get("source_status") == "body_verified"
+            and seed.metadata.get("image_transcription_status") == "verified"
+            and seed.metadata.get("page_type") == "official_channels"
+            and _same_link(seed.source_url, record.source_url)):
+        section = _section(seed.body, "官网页脚二维码")
+        targets = re.findall(
+            r"^\| ([^|\n]+) \| \[二维码目标\]\((https?://[^)\s]+)\) \| \[原图\]\(([^)\s]+)\) \|",
+            section, re.M,
+        )
+        hashes = re.findall(r"^- (.+二维码)原图 SHA-256：`([a-f0-9]{64})`", seed.body, re.M)
+    verified, pending = [], []
+    for label, url in codes:
+        rows = [(target, original) for name, target, original in targets if name == label]
+        digests = [digest for name, digest in hashes if name == label]
+        if seed and labels[label] == len(rows) == len(digests) == 1:
+            target, original = rows[0]
+            if (target in seed.metadata.get("related_urls", ()) and original in seed.metadata.get("asset_urls", ())
+                    and _bound(original, digests[0], (url,), record, assets)):
+                verified.append(f"- {label}：[二维码目标]({target})，对应[原图]({url})，"
+                                f"SHA-256：`{digests[0]}`")
+                continue
+        pending.append(f"- {label}的目标待核验，未确认解码结果。")
+    if verified:
+        verified.insert(0, "## 官网页脚二维码\n\n仅确认原图中已解码的地址，未核验目标页面正文和账号状态。")
+    if pending:
+        pending.insert(0, "## 待核验的页脚二维码")
+    status = "partial" if verified and pending else "verified" if verified else "unverified"
+    return "\n\n".join((*verified, *pending)), status
+
+
 def _transcripts(record: Record, previous: MaterialDocument, assets: dict[str, dict]) -> list[str]:
     """Carry reviewed sections only while the exact linked bytes and their scope still agree."""
     sections = []
@@ -287,15 +329,6 @@ def _transcripts(record: Record, previous: MaterialDocument, assets: dict[str, d
                         for url, digest, image in zip(links, hashes, images))
                 and previous.metadata.get("transcription_status") == "verified"):
             sections.append(manual_image_evidence(previous.body))
-    if record.page_type == "official_channels":
-        section = _section(previous.body, "官网页脚二维码")
-        codes = record.facts.get("codes", [])
-        original = re.findall(r"^\| ([^|]+) \| .*?\[原图\]\(([^)]+)\)", section, re.M)
-        hashes = dict(re.findall(r"^- (.+二维码)原图 SHA-256：`([a-f0-9]{64})`", previous.body, re.M))
-        if (original and len(original) == len(codes) and all(
-                label == current and label in hashes and _bound(source, hashes[label], (url,), record, assets)
-                for (label, source), (current, url) in zip(original, codes))):
-            sections.append(section)
     if record.page_type in {"partner_stores", "warranty_policy"}:
         if not previous.metadata.get("verified_at") or not previous.metadata.get("related_urls"):
             return []
@@ -402,6 +435,10 @@ def render(path: str, record: Record, previous: MaterialDocument | None, assets:
                 item["url"].partition("#")[0] in unavailable for item in record.facts.get("downloads", ())):
             reason = reason or "壁纸下载原件已失效，仅提供官网来源。"
     extra = _transcripts(record, previous, assets) if previous and not reason else []
+    qr_status = None
+    if record.page_type == "official_channels" and record.facts.get("codes") and not reason:
+        section, qr_status = _footer_codes(record, previous, assets)
+        extra.append(section)
     manual = record.page_type == "user_manual" and extra
     restricted = bool(reason or (record.source_only and not manual))
     body = extra[0] if manual else "\n\n".join([record.body.strip(), *extra])
@@ -418,6 +455,8 @@ def render(path: str, record: Record, previous: MaterialDocument | None, assets:
             "已核验官网可读正文。图片和附件仅使用摘要相符、范围一致的既有人工核验记录。")
     if unavailable and not restricted:
         note += "失效原件不再提供链接。"
+    if qr_status in {"partial", "unverified"}:
+        note += "待核验的二维码不提供目标地址。"
     metadata = {
         "title": record.title, "source_url": record.source_url, "section": record.path.partition("/")[0],
         "page_type": record.page_type, "collected_at": date, "language": "zh-CN",
@@ -426,11 +465,17 @@ def render(path: str, record: Record, previous: MaterialDocument | None, assets:
         "source_status": "changed_unverified" if restricted else "body_verified",
         "transcription_status": "unverified" if restricted else "verified" if extra else "not_required",
     }
+    if qr_status:
+        metadata["image_transcription_status"] = qr_status
+        if qr_status == "unverified" and not restricted:
+            metadata["transcription_status"] = "not_required"
     # An attachment, title color or banner cannot verify claims in the introduction images.
     if (record.page_type == "product_detail" and not restricted
             and any(section.startswith(f"## {_PRODUCT_TRANSCRIPT}\n") for section in extra)):
         metadata["image_transcription_status"] = "verified"
-    for key in ("applies_to", "published_date"):
+    if record.page_type == "site_column":
+        metadata["column_kind"] = record.facts["column_kind"]
+    for key in ("applies_to", "published_date", "column"):
         if record.facts.get(key):
             metadata[key] = record.facts[key]
     if sections := _invalid_sections(record, previous, prior, extra, unavailable):

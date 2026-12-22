@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from lxml.html import HtmlElement
+from vastarmorai_mcp_materials.support import hotline_value
 
 from .common import (
     assets, check_body, check_coverage, lines, link, links, nodes, one, pagination, record,
@@ -33,21 +34,45 @@ def homepage(doc: HtmlElement, url: str) -> Page:
             related=(item["url"] for item in entries), role=role,
         ))
     footer = one(doc, "footer")
-    phone = text(one(footer, "haoma"))
+    numbers = [text(node, optional=True) for node in footer.find_class("haoma")]
+    phone = numbers[0] if len(numbers) == 1 and hotline_value(numbers[0]) else ""
     codes = []
-    for card in nodes(one(footer, "code_box"), "./div"):
+    box = one(footer, "code_box")
+    cards = box.xpath("./div")
+    check_coverage(box, cards)
+    for card in cards:
         images = assets(card, url)
-        require(len(images) == 1, "二维码标签与原件对应关系不明确")
-        codes.append([text(one(card, "txt")), images[0]])
+        codes.append([text(one(card, "txt")), images[0] if len(images) == 1 else ""])
     # Carousel templates can repeat the same slide for seamless scrolling.
-    slides = dict.fromkeys((link(a, url), tuple(assets(a, url))) for a in nodes(one(doc, "hoem-banner"), ".//a"))
-    banners = [{"url": target, "images": list(images)} for target, images in slides]
+    carousel = one(doc, "hoem-banner")
+    anchors = nodes(carousel, ".//a")
+    check_coverage(carousel, anchors)
+    slides = dict.fromkeys((link(a, url), assets(a, url), text(a, optional=True)) for a in anchors)
+    banners = [{"url": target, "images": list(images), **({"text": label} if label else {})}
+               for target, images, label in slides]
+    sections = doc.find_class("index_one")
+    check_body(doc, carousel, *sections)
+    featured = []
+    for section in sections:
+        cards = nodes(section, ".//a")
+        check_coverage(section, cards, labels=("产品系列",))
+        for card in cards:
+            featured.append({"title": text(card), "url": link(card, url)})
+    contents = [f"官网页脚服务热线：{phone}"] if phone else ["官网页脚服务热线本轮无法确认。"]
+    qr_links = set(links(box, url))
+    for heading, entries in (("首页产品系列", featured), ("首页横幅", [item for item in banners if item.get("text")])):
+        if entries:
+            contents.append(f"## {heading}")
+            contents.extend(f"- [{entry.get('title') or entry['text']}]({entry['url']})" for entry in entries)
     records.append(record(
         "SocialMedia/OfficialChannels.md", url, "官网社交渠道与联系方式", "official_channels",
-        f"官网页脚服务热线：{phone}\n\n" + "\n".join(f"- [{label}]({image})" for label, image in codes),
-        ".footer", facts={"phone": phone, "codes": codes, "banners": banners},
-        resources=(*(image for entry in banners for image in entry["images"]), *(image for _, image in codes)),
-        related=(*links(footer, url), *(entry["url"] for entry in banners)),
+        "\n\n".join(contents),
+        ".footer, .hoem-banner, .index_one", facts={"phone": phone, "codes": codes,
+                                                    **({} if phone else {"conflicts": ["官网页脚缺少唯一可核验的完整服务热线"]}),
+                                                    "banners": banners, "featured": featured},
+        resources=(*(image for entry in banners for image in entry["images"]), *(image for _, image in codes if image)),
+        related=(*(item for item in links(footer, url) if item not in qr_links),
+                 *(entry["url"] for entry in (*banners, *featured))),
     ))
     return Page(tuple(records))
 

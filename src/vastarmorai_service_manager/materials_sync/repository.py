@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import sqlite3
 from tempfile import TemporaryDirectory
+import tomllib
 from uuid import uuid4
 
 from vastarmorai_mcp_materials import database
@@ -20,7 +21,8 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDo
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, evidence, originals, ownership
+from . import catalog, comparison, evidence, originals, ownership
+from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
 from .schema import SCHEMA as _SCHEMA, encode as _json, fingerprint as _digest, writer as _writer
@@ -70,6 +72,20 @@ def _check_version(db: sqlite3.Connection, version: int) -> None:
         raise ValueError("资料版本内容摘要不匹配")
 
 
+def _check_revocations(db: sqlite3.Connection, version: int) -> None:
+    """A historical document may retain an old transcript only under an active restriction."""
+    row = db.execute("SELECT content FROM maintenance WHERE name='revokedReviews'").fetchone()
+    if not row:
+        return
+    withdrawn = json.loads(row[0])
+    for records, in db.execute(
+        "SELECT json_extract(source,'$.reviewedFacts') FROM documents WHERE version=? AND restriction='' "
+        "AND json_array_length(source,'$.reviewedFacts')>0", (version,),
+    ):
+        if any(item["status"] == "approved" and item["claim"] in withdrawn for item in json.loads(records)):
+            raise ValueError("资料仍引用已撤销的核准事实")
+
+
 def _enforce_reviews(db: sqlite3.Connection) -> None:
     """Keep identity flags, MCP restrictions and historical seals in one transaction."""
     changed = False
@@ -117,6 +133,7 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
         raise ValueError("人工核验记录摘要不匹配")
     for version in versions:
         _check_version(db, version)
+        _check_revocations(db, version)
     sequence = db.execute("SELECT seq FROM sqlite_sequence WHERE name='versions'").fetchall()
     if len(sequence) != 1 or type(sequence[0][0]) is not int or sequence[0][0] < max(versions):
         raise ValueError("资料版本序号异常")
@@ -240,7 +257,7 @@ def _require_parent(db: sqlite3.Connection, parent: int) -> database.Head:
     return current
 
 
-def _update_observations(db: sqlite3.Connection, name: str, changes: dict[str, int | bool]) -> None:
+def _update_observations(db: sqlite3.Connection, name: str, changes: dict[str, int | bool | str]) -> None:
     """Checks survive a document rollback. Only a fresh observation can clear one."""
     if not changes:
         return
@@ -311,6 +328,40 @@ def _resolve_missing(db: sqlite3.Connection, changes: dict[str, int]) -> dict[st
     return resolved
 
 
+def _membership_fields(raw: str) -> tuple[set[str], set[str], dict, str]:
+    # Read archived front matter directly. A reader may add the original publisher URL
+    # to a share card or omit the body of a metadata-only video.
+    header, marker, body = raw.replace("\r\n", "\n").removeprefix("+++\n").partition("\n+++\n")
+    if not marker:
+        raise ValueError("微信资料缺少来源信息")
+    fields = tomllib.loads(header)
+    categories = fields.pop("wechat_categories", [fields.get("section")])
+    links = fields.pop("related_urls", [])
+    if (not fields.get("source_url", "").startswith("https://mp.weixin.qq.com/")
+            or not isinstance(categories, list) or not categories or not isinstance(links, list)
+            or not all(isinstance(value, str) for value in categories + links)):
+        raise ValueError("微信资料归属无效")
+    return set(categories), set(links), fields, body.strip()
+
+
+def _limit_memberships(db: sqlite3.Connection, updates: dict[int, dict[str, tuple[str, str]]]) -> None:
+    """Narrow retained WeChat routes without changing any archived text or adding a route."""
+    if database.read_head(db).pending is not None:
+        raise catalog.StaleRevision("资料版本正在切换，请重新核对专辑归属")
+    for version, changes in updates.items():
+        _check_version(db, version)
+        for path, (before, after) in changes.items():
+            old_groups, old_urls, old_fields, old_body = _membership_fields(before)
+            groups, urls, fields, body = _membership_fields(after)
+            if fields != old_fields or body != old_body or not groups <= old_groups or not urls <= old_urls:
+                raise ValueError("仅允许移除已解绑的微信入口和所属栏目")
+            changed = db.execute("UPDATE documents SET raw=? WHERE version=? AND path=? AND raw=?",
+                                 (after, version, path, before))
+            if changed.rowcount != 1:
+                raise catalog.StaleRevision("资料已变化，请重新核对专辑归属")
+        _seal(db, version)
+
+
 def _restrict_versions(db: sqlite3.Connection, reasons: dict[int, dict[str, str]],
                        withdrawn: dict[str, bool]) -> None:
     """Commit one observation and all affected versions under a single safety epoch."""
@@ -363,6 +414,20 @@ def _recover_activation(db: sqlite3.Connection) -> None:
     db.execute("DELETE FROM versions WHERE confirmed=0")
 
 
+def _remember_columns(db: sqlite3.Connection, version: int) -> None:
+    """Keep directory requirements across rollback, retention and scoped export."""
+    observed = {}
+    for url, kind, map_only in db.execute(
+        "SELECT url,json_extract(source,'$.facts.column_kind'),json_extract(source,'$.facts.sitemap_only') "
+        "FROM documents WHERE version=? AND path GLOB '*/Columns/*.md'", (version,)
+    ):
+        if kind == "article":
+            observed[origin_key("article", url)] = True
+        if kind and not map_only:
+            observed[origin_key("menu", url)] = True
+    _update_observations(db, "columnOrigins", observed)
+
+
 def _retain(db: sqlite3.Connection, editions: dict[int, catalog.Edition], limit: int) -> list[int]:
     """新活动版和上一活动版优先，其余按创建时间从新到旧保留。"""
     head = database.read_head(db)
@@ -387,6 +452,10 @@ def _backfill_pages(db: sqlite3.Connection) -> None:
         _seal(db, version)
 
 
+def _observed_date(source: dict) -> str:
+    return database.attempt_date(source.get("checkedAt"), source.get("lastAttemptAt"))
+
+
 def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dict], changed: dict,
                     *, refresh: bool = False) -> bool:
     """Advance only successful, verified checks. Keep the prior date through a network outage."""
@@ -398,6 +467,16 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
             continue
         previous = json.loads(row[0])
         result = dict(source)
+        if path not in changed and previous.get("reviewedFacts"):
+            # Rechecking a date or archiving a missing original cannot edit
+            # a transcript. Only a candidate can replace the paired raw text.
+            result = {**previous, **result}
+            for key in ("reviewedFacts", "reviewBase"):
+                if key in previous:
+                    result[key] = previous[key]
+            for key in ("warning", "missingAssets", "missing", "bodyCheckedAt"):
+                if key not in source:
+                    result.pop(key, None)
         if refresh and previous.get("identityReview"):
             result["identityReview"] = True
         if refresh and previous.get("htmlSha256"):
@@ -408,12 +487,18 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
             result.setdefault("capturedAt", result["checkedAt"])
         result.pop("verifiedDate", None)
         if row[1] == "body_verified" and not row[2]:
-            if source.get("checkedAt") and not source.get("warning"):
-                result["verifiedDate"] = datetime.fromisoformat(source["checkedAt"]).date().isoformat()
+            checked = source.get("checkedAt")
+            # A dated album warning can coexist with a successful article fetch.
+            # Never promote a directory observation, an attempted fetch or a missing original.
+            body_checked = (source.get("wechatIdentity") and not source.get("missingAssets")
+                            and checked == source.get("bodyCheckedAt") == source.get("lastAttemptAt"))
+            if checked and (not source.get("warning") or body_checked):
+                result["verifiedDate"] = datetime.fromisoformat(checked).date().isoformat()
             elif path not in changed and previous.get("verifiedDate"):
                 result["verifiedDate"] = previous["verifiedDate"]
         if result != previous:
             needs_reload |= any(previous.get(k) != result.get(k) for k in ("warning", "verifiedDate"))
+            needs_reload |= _observed_date(previous) != _observed_date(result)
             db.execute("UPDATE documents SET source=? WHERE version=? AND path=?", (_json(result), version, path))
     return needs_reload
 
@@ -440,6 +525,7 @@ def _local_state(path: Path, db: sqlite3.Connection) -> dict:
 class Repository:
     def __init__(self, path: Path):
         self.path = path.absolute()
+        self.vision_model = ""
 
     def initialize(self, seed_root: Path, local_root: Path | None = None) -> None:
         """Called once by the owning supervisor, before exposing APIs or starting readers."""
@@ -534,14 +620,40 @@ class Repository:
             versions = [version] if version is not None else [row[0] for row in db.execute("SELECT id FROM versions")]
             _restrict_versions(db, {target: reasons for target in versions}, {})
 
-    def restrict_versions(self, reasons: dict[int, dict[str, str]], *, withdrawn: dict[str, bool] | None = None) -> None:
-        if not any(reasons.values()) and not withdrawn:
+    def restrict_versions(self, reasons: dict[int, dict[str, str]], *, withdrawn: dict[str, bool] | None = None,
+                          memberships: dict[int, dict[str, tuple[str, str]]] | None = None) -> None:
+        if not any(reasons.values()) and not withdrawn and not memberships:
             return
         with _writer(self.path) as db:
+            if memberships:
+                _limit_memberships(db, memberships)
             _restrict_versions(db, reasons, withdrawn or {})
 
     def withdrawn(self) -> set[str]:
         return set(self.maintenance("withdrawn"))
+
+    def revoke_reviews(self, revision: str, withdrawn: dict[str, str]) -> str:
+        """Block an exact scoped claim before publishing its replacement."""
+        with _writer(self.path) as db:
+            head = database.read_head(db)
+            if head.revision != revision or head.pending is not None:
+                raise catalog.StaleRevision("资料已变化，请重新核对原件")
+            restrictions = {}
+            for version in catalog.confirmed(db):
+                sources = {path: comparison.with_endpoint(json.loads(source), url)
+                           for path, source, url in db.execute(
+                               "SELECT path,source,url FROM documents WHERE version=?", (version,))}
+                affected = {path for path, source in sources.items()
+                            if any(item["claim"] in withdrawn and item["status"] == "approved"
+                                   for item in source.get("reviewedFacts", ()))}
+                if affected:
+                    restrictions[version] = {
+                        path: "所引用的官网原件核验结果已撤销"
+                        for path in comparison.affected_paths(comparison.dependents(sources), affected)
+                    }
+            _update_observations(db, "revokedReviews", withdrawn)
+            _restrict_versions(db, restrictions, {})
+            return database.read_head(db).revision
 
     def refresh(self, parent: int, *, sources: dict[str, dict], assets: dict[str, dict],
                 links: dict[str, list[str]] | None = None, missing: dict[str, int] | None = None) -> None:
@@ -559,10 +671,12 @@ class Repository:
 
     def stage(self, parent: int, changes: dict[str, str | None], *, sources: dict[str, dict] | None = None,
               assets: dict[str, dict] | None = None, links: dict[str, list[str]] | None = None,
-              missing: dict[str, int] | None = None) -> int:
+              missing: dict[str, int] | None = None, expected_revision: str | None = None) -> int:
         fields = {path: _fields(path, parse_document(path, raw))
                   for path, raw in changes.items() if raw is not None}
         with _writer(self.path) as db:
+            if expected_revision is not None and database.read_head(db).revision != expected_revision:
+                raise catalog.StaleRevision("资料已变化，请重新核对原件")
             if _require_parent(db, parent).pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
             _check_version(db, parent)
@@ -580,6 +694,7 @@ class Repository:
                            "section=excluded.section,title=excluded.title,url=excluded.url,"
                            "status=excluded.status,verified=excluded.verified", (version, path, raw, *fields[path]))
             _update_sources(db, version, sources or {}, changes)
+            _check_revocations(db, version)
             originals.update_assets(db, version, assets or {}, links or {}, supplement=False)
             if not db.execute("SELECT 1 FROM documents WHERE version=?", (version,)).fetchone():
                 raise ValueError("不能发布空资料库")
@@ -599,6 +714,7 @@ class Repository:
                     or not db.execute("SELECT 1 FROM versions WHERE id=? AND confirmed=1", (target,)).fetchone()):
                 raise RuntimeError("没有可回退的版本或已有待发布的版本")
             _check_version(db, target)
+            _check_revocations(db, target)
             db.execute("UPDATE publication SET pending=?,operation=operation+1", (target,))
             return target
 
@@ -614,10 +730,12 @@ class Repository:
                     or expected_epoch is not None and current.epoch != expected_epoch):
                 raise RuntimeError("候选版本已变化")
             _check_version(db, version)
+            _check_revocations(db, version)
             fresh = db.execute("UPDATE versions SET confirmed=1,created=? WHERE id=? AND confirmed=0",
                                (_now(), version)).rowcount
             if fresh:
                 _seal(db, version)
+                _remember_columns(db, version)
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
             editions = catalog.confirmed(db)
@@ -702,8 +820,9 @@ class Repository:
         return catalog.overview(self.path)
 
     def documents(self, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,
-                  version: int | None = None, revision: str | None = None) -> dict:
-        return catalog.documents(self.path, section, q, page, page_size, version=version, revision=revision)
+                  version: int | None = None, revision: str | None = None, status: str = "", source: str = "") -> dict:
+        return catalog.documents(self.path, section, q, page, page_size, version=version, revision=revision,
+                                 status=status, source=source)
 
     def document(self, path: str, *, version: int | None = None, revision: str | None = None) -> dict | None:
         return catalog.document(self.path, path, version=version, revision=revision)

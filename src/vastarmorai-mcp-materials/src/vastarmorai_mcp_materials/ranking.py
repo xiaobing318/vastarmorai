@@ -1,17 +1,32 @@
 """Select and rank lexical matches while preserving explicit product constraints."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from pathlib import Path
+import re
 
-from .documents import _evidence_status, _explicit_field_values, _is_catalog, _is_video_metadata
+from .documents import SITE_PAGES, _evidence_status, _explicit_field_values, _is_catalog, _is_video_metadata
+from .evidence import _requested_specs
 from .query import (
-    _VIDEO_PAGE_QUERY, _catalog_subject, _prepare_query, _tutorial_scope, _tutorial_subject,
+    _VIDEO_PAGE_QUERY, _catalog_subject, _prepare_query, _release_request, _tutorial_scope, _tutorial_subject,
     _tutorial_vendor,
 )
 from .records import MaterialDocument, SearchHit, _ProductTarget, _Query
-from .support import DOCK, FAULT_TERMS
-from .terms import _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS
+from .support import DOCK, FAULT_TERMS, driver_systems
+from .terms import _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS, _search_text
+
+
+_EVENT = re.compile(r"活动|体验日|体验会|线下体验|沙龙|见面会|发布会|巡展|展会|展览|报名|签到|会场|赛程|赛事")
+
+
+def _event_query(query: _Query) -> bool:
+    """A board name may identify an event. It never makes that notice a specification sheet."""
+    return bool(
+        _EVENT.search(query.text) and not query.intents and not query.video_requested
+        and not re.search(r"参数|规格|驱动|质保|保修|说明书|售后|功率|风扇|显存|接口", query.text)
+        and not any(_requested_specs(query.text))
+    )
 
 
 def tie_key(document: MaterialDocument) -> tuple[str, ...]:
@@ -31,6 +46,8 @@ def _overview_order(item: MaterialDocument) -> tuple[bool, bool, tuple[str, ...]
 def _overview_branch(item: MaterialDocument) -> tuple[str, ...]:
     if item.managed:
         role = item.metadata.get("page_type", "")
+        if role in SITE_PAGES:
+            return "site_column", item.metadata.get("column") or item.title
         # Each series is a distinct catalog. Pair a topic's catalog with its
         # articles so a long list of drivers cannot crowd out other topics.
         if role in {"catalog", "product_series"}:
@@ -58,6 +75,139 @@ def _sort_hits(hits: list[SearchHit], *, releases: bool) -> None:
     hits.sort(key=lambda hit: (-hit.score, tie_key(hit.document)))
     if releases:
         hits.sort(key=lambda hit: hit.document.published_date or "", reverse=True)
+
+
+def _wallpaper_hits(candidates: Sequence[MaterialDocument], query: _Query) -> list[SearchHit]:
+    """Join official filter entries to download cards before lexical or semantic ranking."""
+    filters: dict[tuple[str, str], list[MaterialDocument]] = {}
+    cards = []
+    catalogs = []
+    for doc in candidates:
+        kind = doc.metadata.get("page_type")
+        if kind == "wallpaper":
+            # A shipped title can be “合金壁纸 1” while the official entry is “合金1”.
+            entry = re.search(r"官网条目名称[：:]\s*([^。\n]+)", doc.body)
+            name = _search_text(entry[1] if entry else doc.normalised_title).replace("壁纸", "").replace(" ", "")
+            cards.append((name, doc))
+        elif kind == "wallpaper_catalog":
+            catalogs.append(doc)
+        elif kind == "wallpaper_filter_catalog":
+            label = re.fullmatch(r"高清壁纸 (分类|日期) (.+) 第 \d+ 页", doc.normalised_title)
+            if label:
+                filters.setdefault((label[1], label[2]), []).append(doc)
+
+    text = query.text.replace("vastarmor", "瀚铠")
+    # Dimensions, aspect ratios, years and “4K” are not card numbers.
+    text = re.sub(r"\d+\s*[*×x:：]\s*\d+|\d+\s*k(?![a-z0-9])", "", text)
+    year_pattern = r"(?<!\d)(20\d{2})(?!\d)\s*年?"
+    years = set(re.findall(year_pattern, text))
+    text = re.sub(year_pattern + r"(?:\s*(?:以及|和|与|及|、|,|，)\s*(?=20\d{2}(?!\d)))?", "", text)
+    numbers = {n.lstrip("0") for n in re.findall(r"(?<!\d)\d{1,3}(?!\d|\s*种)", text)}
+    for ordinal in re.findall(r"第\s*([一二三四五六七八九十])\s*[张幅套款号]", text):
+        numbers.add(str("一二三四五六七八九十".index(ordinal) + 1))
+    labels = {label for field, label in filters if field == "分类"}
+    if not labels:
+        # Legacy collections have item names but no separate filter pages.
+        labels = {re.sub(r"\d+$", "", name) for name, _ in cards}
+    # 瀚铠 names both the site and one filter. Only a category or card reference
+    # narrows a brand-wide question. Do not turn a missing category into this one.
+    label_pattern = "|".join(map(re.escape, sorted(filter(None, labels), key=len, reverse=True)))
+    topics = set(re.findall(label_pattern, text)) if label_pattern else set()
+    if "瀚铠" in topics and not re.search(
+        r"(?:分类|系列)\s*:?\s*瀚铠|瀚铠\s*(?:分类|系列|\d|壁纸\s*第?\s*(?:\d|[一二三四五六七八九十]张))", text,
+    ):
+        topics.discard("瀚铠")
+    if any(variant not in topics for target in query.targets for variant in target.variants):
+        return []
+    if not topics:
+        # An unknown series must not silently become an all-wallpapers search.
+        subject = text.replace("瀚铠", "").replace("高清", "").replace("的", "")
+        qualifier = re.search(r"([\w-]+)\s*壁纸", subject)
+        if (qualifier and not qualifier[1].endswith(("官网", "官方", "哪些", "下载", "wallpapers"))
+                or re.search(r"(?:分类|系列)\s*[:：]", text)):
+            return []
+    selected = []
+    allowed = None
+    for field, values in (("分类", topics), ("日期", years)):
+        if not values:
+            continue
+        pages = [page for value in sorted(values) for page in filters.get((field, value), ())]
+        if not pages and field == "分类":
+            cards = [(name, doc) for name, doc in cards if re.sub(r"\d+$", "", name) in topics]
+            continue
+        selected.extend(pages)
+        names = {_search_text(row).replace(" ", "") for page in pages if _evidence_status(page.metadata) == "verified"
+                 for row in re.findall(r"^- (.+)$", page.body, re.M)}
+        allowed = names if allowed is None else allowed & names
+    # Two independent filter pages would expose the union instead of the requested intersection.
+    if query.catalog_requested and not numbers and not (topics and years) and (selected or not (topics or years)):
+        return [SearchHit(doc, 1.0) for doc in selected or catalogs]
+    hits = []
+    for name, doc in cards:
+        if allowed is not None and name not in allowed:
+            continue
+        if numbers and (not (suffix := re.search(r"\d+$", name)) or suffix[0].lstrip("0") not in numbers):
+            continue
+        hits.append(SearchHit(doc, 1.0 if _evidence_status(doc.metadata) == "verified" else 0.5))
+    _sort_hits(hits, releases=False)
+    return hits
+
+
+def _topic_candidates(candidates: Sequence[MaterialDocument], query: _Query) -> Sequence[MaterialDocument]:
+    """Shared lexical and vector gate. General columns never replace dedicated business evidence."""
+    if not any(doc.metadata.get("page_type") in SITE_PAGES for doc in candidates):
+        return candidates
+    if _event_query(query):
+        # A bare model mention in an unrelated article is not an event match.
+        return [doc for doc in candidates if doc.metadata.get("page_type") not in SITE_PAGES
+                or _EVENT.search(doc.searchable)]
+    specs = _requested_specs(query.text)
+    if (query.skus or query.gpus or query.capacities or query.intents or query.video_requested
+            or driver_systems(query.text) or DOCK.search(query.text) or _release_request(query)
+            or re.search(r"驱动|型号|规格|显卡参数|产品参数|经销商|代理商|官方店铺|旗舰店|隐私|使用条款"
+                         r"|质保|三包|品牌愿景|品牌介绍|关于瀚铠|购买渠道|销售网络", query.text)
+            or any(specs) and (frozenset() not in specs or re.search(r"显卡|产品|板卡|显存|风扇", query.text))):
+        return [doc for doc in candidates if doc.metadata.get("page_type") not in SITE_PAGES]
+    return candidates
+
+
+def _primary_sources(category: str, query: _Query, hits: list[SearchHit]) -> list[SearchHit]:
+    """Keep lower-priority copies out of a matched official topic, even after fusion."""
+    if not hits or query.catalog_requested:
+        return hits
+    if _event_query(query):
+        events = [hit for hit in hits if hit.document.metadata.get("page_type") in SITE_PAGES
+                  and _EVENT.search(hit.document.searchable) and not _is_catalog(hit.document)]
+        if events:
+            return events
+    if not hits[0].document.managed:
+        return hits
+    roles = set()
+    if category == "Products" and (query.skus or query.gpus):
+        roles.add("product_detail")
+    elif category == "ServiceSupport" and not query.video_requested:
+        for intent, role in (("warranty", "warranty_policy"), ("driver", "driver_entry"), ("manual", "user_manual")):
+            if query.intents == (intent,):
+                roles.add(role)
+    elif category == "SalesNetwork":
+        if re.search(r"经销|代理商", query.text):
+            roles.add("distributor_contacts")
+        if re.search(r"店铺|旗舰店|天猫|京东|拼多多|抖音", query.text):
+            roles.add("partner_stores")
+    elif category == "SocialMedia" and "新闻" in query.text and not re.search("评测|视频", query.text):
+        roles.add("news_article")
+    elif category == "AboutVASTARMOR" and re.search("隐私|条款", query.text):
+        roles.add("website_terms")
+    if not roles:
+        return hits
+    primary = [
+        hit for hit in hits if hit.document.metadata.get("page_type") in roles
+        and hit.document.source_url.startswith(("https://www.vastarmor.com.cn/", "https://www.vastarmor.com/"))
+    ]
+    # An outdated discussion cannot substitute for a missing policy or driver.
+    if category == "ServiceSupport" and query.intents in (("warranty",), ("driver",)):
+        return primary
+    return primary or hits
 
 
 def _candidate_skus(query: _Query, hits: list[SearchHit]) -> tuple[str, ...]:
@@ -105,6 +255,10 @@ def _select_hits(
 
 
 def _matches_target(document: MaterialDocument, target: _ProductTarget) -> bool:
+    if document.metadata.get("page_type") in SITE_PAGES:
+        # A colour in a column article need not describe a graphics-card variant.
+        return (target.skus <= document.skus and target.gpus <= document.gpus
+                and target.capacities.issubset(_CAPACITY.findall(document.searchable)))
     if (target.skus and target.gpus or target.variants and (target.skus or target.gpus)) and _is_catalog(document):
         # A catalog lists independent identities. Their presence together does
         # not prove that a requested SKU belongs to the requested GPU family.
@@ -193,10 +347,14 @@ def _score(document: MaterialDocument, query: _Query | str) -> float:
     if not matched_targets and not generic_support:
         return 0.0
     identity_match = any(target.skus or target.gpus for target in matched_targets)
+    if (document.metadata.get("page_type") == "distributor_contacts"
+            and (region := re.search(r"([\u4e00-\u9fff]{2,3})经销电话", query)) and region[1] in body):
+        return 300.0
     score = 0.0
     if catalog_title_match:
         score += 900.0 if catalog_subject == title else 600.0
-    if query == title:
+    if query == title or (document.metadata.get("page_type") == "site_column"
+                          and query.removeprefix("官网").removesuffix("栏目").strip() == title):
         score += 900.0
     elif len(title) >= 6 and title in query:
         score += 700.0

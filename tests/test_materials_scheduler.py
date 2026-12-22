@@ -247,6 +247,58 @@ def test_failed_retime_does_not_consume_deferred_old_slot(scheduler, monkeypatch
     assert engine.run.call_count == 1
 
 
+def test_review_uses_the_same_single_flight_publication(scheduler, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    service, _, engine = scheduler
+    request = {"version": 1, "revision": "current", "ids": ["entry"], "action": "approve"}
+    validate = Mock(side_effect=ValueError("stale"))
+    monkeypatch.setattr(reviews, "validate", validate)
+    with pytest.raises(ValueError):
+        service.submit("review", review=request)
+    assert not service.repository.start.called
+    validate.side_effect = None
+    result = {"candidate": 2, "complete": True, "counts": {"records": 1}}
+    apply = Mock(return_value=result)
+    monkeypatch.setattr(reviews, "apply", apply)
+    task = service.submit("review", review=request)
+    service._worker.join(5)
+    service.repository.start.assert_called_once_with(task, "review", None)
+    apply.assert_called_once_with(service.repository, **request, cancelled=service._cancelled)
+    service.publisher.publish.assert_called_once_with(service.publisher.capture.return_value, 1, 2,
+                                                       service._cancelled, task=task, report=result)
+    assert service._last is None
+    engine.run.assert_not_called()
+    assert service.repository.finish.call_args.args[:2] == (task, "success")
+
+
+@pytest.mark.parametrize("failure", ["", "cursor", "publish"])
+def test_supplement_commits_cursor_only_after_publication(scheduler, monkeypatch, failure):
+    from vastarmorai_service_manager.materials_sync import external
+
+    service, _, engine = scheduler
+    events = []
+    report = {"candidate": 2, "complete": True, "external": {"articles": 1}}
+    engine.run.return_value = report
+    service.repository.finish.side_effect = lambda *args: events.append("finish")
+
+    def committed(repo, data):
+        events.append("cursor")
+        if failure == "cursor":
+            raise OSError("cache unavailable")
+
+    monkeypatch.setattr(external, "committed", committed)
+    if failure == "publish":
+        service.publisher.publish.side_effect = RuntimeError("preload failed")
+    task = service.submit("supplement")
+    service._worker.join(5)
+    assert engine.run.call_args.kwargs["supplement"] and not engine.run.call_args.kwargs["check"]
+    assert events == (["finish"] if failure == "publish" else ["finish", "cursor"])
+    expected = "failed" if failure == "publish" else "success"
+    assert service.repository.finish.call_args.args[:2] == (task, expected)
+    assert service._last is None and not service._writes.failed
+
+
 def test_metadata_commit_uses_captured_reader_set_and_revision(scheduler):
     service, _, engine = scheduler
     def collect(repo, *, refresh, **_):

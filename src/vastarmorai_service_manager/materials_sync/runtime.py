@@ -35,6 +35,7 @@ def read_schedule(path: Path) -> dict:
 
 def create_scheduler(manager: Supervisor) -> Scheduler:
     from .repository import Repository
+    from .vision import VisionRuntime
 
     path = manager.config.path
     database = state.data_dir(path) / "materials.sqlite3"
@@ -61,6 +62,7 @@ def create_scheduler(manager: Supervisor) -> Scheduler:
     scheduler = Scheduler(repository, publisher, settings, manager.log("supervisor"),
                           hybrid=manager.config.raw.get("materialsSync", {}).get("hybrid", True))
     scheduler.embedding.launch(manager)
+    scheduler.vision = VisionRuntime(manager, scheduler)
     return scheduler
 
 

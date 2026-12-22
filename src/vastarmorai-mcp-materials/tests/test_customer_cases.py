@@ -403,7 +403,7 @@ def test_complete_pages_keep_model_specific_questions(index: MaterialIndex, quer
 
 
 @pytest.mark.parametrize("system", [
-    "Linux", "Ubuntu24.04", "macOS", "Windows 7", "Windows 8.1", "Win 12", "Win11 32位", "Win10 32bit",
+    "Linux", "FreeBSD", "Ubuntu24.04", "macOS", "Windows 7", "Windows 8.1", "Win 12", "Win11 32位", "Win10 32bit",
     "Debian 12", "Ubuntu", "Mac OS", "Win10 专业版 32位", "Win10 x86", "32位 Win10", "x86 Windows 10",
 ])
 def test_windows_rows_cannot_substitute_for_missing_systems(index: MaterialIndex, system: str) -> None:

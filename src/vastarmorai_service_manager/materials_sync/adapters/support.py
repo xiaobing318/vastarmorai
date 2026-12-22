@@ -8,9 +8,9 @@ import re
 from lxml.html import HtmlElement
 
 from .common import (
-    assets, check_body, check_coverage, http_link, lines, links, nodes, one, pagination, record, require, text,
+    assets, check_body, check_coverage, http_link, lines, link, links, nodes, one, pagination, record, require, text,
 )
-from .contracts import Page
+from .contracts import ORIGIN, Page, wallpaper_filter
 
 
 def policy(doc: HtmlElement, url: str, *, manual: bool) -> Page:
@@ -40,6 +40,27 @@ def policy(doc: HtmlElement, url: str, *, manual: bool) -> Page:
 
 def wallpapers(doc: HtmlElement, url: str) -> Page:
     number, next_pages = pagination(doc, url, "wallpaper")
+    active_filter = wallpaper_filter(url)
+    filters = {}
+    if doc.find_class("category_pull"):
+        menu = one(doc, "category_pull")
+        selected = []
+        for group in nodes(menu, "./div"):
+            field = text(one(group, "name"))
+            label = text(one(group, "txt"))
+            if label != "全部":
+                selected.append((field, label))
+            if not active_filter:
+                for anchor in nodes(group, ".//a"):
+                    target = link(anchor, url)
+                    if target == ORIGIN + "/wallpaper/" and text(anchor) == "全部":
+                        continue
+                    require(wallpaper_filter(target) == (field, text(anchor)) and target not in filters,
+                            "壁纸筛选条件与分组入口不一致")
+                    filters[target] = text(anchor)
+        require(selected == ([active_filter] if active_filter else []), "返回的壁纸分类与请求不符")
+    else:
+        require(not active_filter, "壁纸筛选页缺少栏目")
     directory = one(doc, "wallpaper-list")
     check_body(doc, directory, one(doc, "Pages"), *doc.find_class("Hd-tit"), *doc.find_class("category_pull"))
     records, entries = [], []
@@ -72,10 +93,21 @@ def wallpapers(doc: HtmlElement, url: str) -> Page:
             facts={"name": title, "downloads": downloads}, resources=assets(card, url),
         ))
         entries.append(title)
+    if active_filter:
+        field, label = active_filter
+        stem = sha256(url.encode()).hexdigest()[:16]
+        records.append(record(
+            f"ServiceSupport/Wallpapers/filters/{stem}.md", url,
+            f"高清壁纸 {field} {label} 第 {number} 页", "wallpaper_filter_catalog",
+            "\n".join(f"- {title}" for title in entries), ".category_pull, .wallpaper-list",
+            facts={"entries": entries, "filter": [field, label], "pages": sorted((url, *next_pages))},
+            related=next_pages,
+        ))
+        return Page(tuple(records), next_pages)
     stem = "index" if number == 1 else f"page-{number}"
     records.append(record(
         f"ServiceSupport/Wallpapers/{stem}.md", url, f"高清壁纸 第 {number} 页", "wallpaper_catalog",
         "\n".join(f"- {title}" for title in entries), ".wallpaper-list",
-        facts={"entries": entries}, related=next_pages,
+        facts={"entries": entries, "filters": filters}, related=(*next_pages, *filters),
     ))
-    return Page(tuple(records), next_pages)
+    return Page(tuple(records), (*next_pages, *filters))

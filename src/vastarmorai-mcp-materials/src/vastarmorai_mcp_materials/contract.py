@@ -44,8 +44,15 @@ class SearchResultItem(BaseModel):
     sourceUrl: str = Field(description="资料对应的官网原始页面链接，回答末尾必须原样列出实际使用结果的该链接。")
     relativePath: str = Field(description="用于关联主题与结果的逻辑路径。资料待复核时可能为脱敏标识，不作为事实来源。")
     pageType: str
+    column: str | None = Field(default=None, description="官网通用栏目名称，用于区分同名文章和定位所属栏目。")
+    columnKind: Literal["list", "page"] | None = Field(
+        default=None, description="官网栏目类型。list 是目录，按链接查阅详情。page 是单页，按已核验正文回答。",
+    )
     collectedAt: str
     verifiedAt: str
+    historicalNoteVerifiedAt: str | None = Field(
+        default=None, description="外部店铺或送保表单附注的独立核验日期。引用时标明当日所见，不能用官网入口的新日期代替。",
+    )
     transcriptionStatus: str
     excerpt: str = Field(description="用于定位的摘要，不作为事实依据。正文未核验时为空。")
     content: str = Field(description="本次可用的正文片段。正文未核验或只收录视频元数据时为空。")
@@ -57,7 +64,10 @@ class SearchResultItem(BaseModel):
     bodyStatus: Literal["metadata_only"] | None = Field(
         default=None, description="metadata_only 时可引用返回的视频元数据，包括标题、日期、发布账号、播放器时长和链接。",
     )
-    publishedDate: str | None = Field(default=None, description="新闻或视频来源标注的发布日期，与采集及核验日期分别记录。")
+    publishedDate: str | None = Field(default=None, description="新闻、微信图文或视频标注的发布日期，与采集及核验日期分别记录。")
+    publishedDateSourceUrl: str | None = Field(
+        default=None, description="微信分享页与正文原刊不同时，标明发布日期所属的分享页面链接。",
+    )
     publisher: str | None = Field(default=None, description="视频来源标注的发布账号。")
     durationSeconds: int | None = Field(default=None, gt=0, description="原页播放器标示的时长，单位为秒。")
     imageTranscriptionStatus: str | None = None
@@ -79,6 +89,9 @@ class SearchResponse(BaseModel):
     category: str
     query: str
     materialsVersion: int | None = Field(default=None, description="数据库检索使用的资料版本号，目录检索省略。")
+    materialsEpoch: int | None = Field(
+        default=None, description="数据库中的资料修订序号。版本切换或证据限制变化时更新，跨修订的结果不可混用。",
+    )
     results: list[SearchResultItem]
     truncated: bool
     candidateSkus: list[str] | None = Field(default=None, description="候选产品编号。请逐个核对规格和驱动，避免跨版本引用。")

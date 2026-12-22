@@ -223,6 +223,13 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
         assert notes.keys() == extracted.keys()
         if selected is not None:
             ids = dict(src.execute("SELECT path,identity FROM identities WHERE version=?", (selected,)))
+            if "revokedReviews" in notes:
+                aliases = {owner for owner, in src.execute(
+                    "SELECT alias FROM identities WHERE version=? "
+                    "UNION SELECT json_extract(source,'$.identityKey') FROM documents WHERE version=?",
+                    (selected, selected)) if owner}
+                notes["revokedReviews"] = {claim: owner for claim, owner in notes["revokedReviews"].items()
+                                            if owner in aliases}
             for name, reachable in (("reviewed", ids.keys()), ("missing", set(ids.values()))):
                 if name in notes:
                     notes[name] = {k: v for k, v in notes[name].items() if k in reachable}

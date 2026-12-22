@@ -1,4 +1,4 @@
-"""Verified, uncached activity probes owned by the single embedding worker."""
+"""Verified, uncached activity probes for background model workers."""
 from __future__ import annotations
 
 import asyncio
@@ -59,12 +59,11 @@ def _targets(manager: Supervisor) -> tuple[int, tuple[_Endpoint, ...]]:
     return generation, tuple(targets)
 
 
-class IdleGate:
-    """One event loop and one verified connection pool per peer, never shared with the admin UI."""
+class ActivityProbe:
+    """One verified connection pool per worker, never shared with the admin UI."""
 
     def __init__(self, manager: Supervisor):
         self._manager = manager
-        self._runner = asyncio.Runner()
         self._peers: dict[_Endpoint, LivePeer] = {}
         self._sequences: tuple[int, ...] | None = None
         self._last_unknown = 0
@@ -83,11 +82,11 @@ class IdleGate:
             return await asyncio.gather(*(self._peers[t].business_activity() for t in targets),
                                         return_exceptions=True)
 
-    def ready(self, seconds: int) -> bool:
+    async def ready(self, seconds: int) -> bool:
         try:
             generation, targets = _targets(self._manager)
             start = time.monotonic_ns()
-            samples = self._runner.run(self._probe(targets))
+            samples = await self._probe(targets)
             if ((generation, targets) != _targets(self._manager)
                     or not processes.is_alive(targets[0].record())):
                 raise ValueError("Activity peer changed")
@@ -121,10 +120,24 @@ class IdleGate:
             self._last_unknown = time.monotonic_ns()
             return False
 
+    async def close(self) -> None:
+        for peer in self._peers.values():
+            await peer.close()
+        self._peers.clear()
+
+
+class IdleGate:
+    """The synchronous indexer owns its probe's event loop."""
+
+    def __init__(self, manager: Supervisor):
+        self._runner = asyncio.Runner()
+        self._probe = ActivityProbe(manager)
+
+    def ready(self, seconds: int) -> bool:
+        return self._runner.run(self._probe.ready(seconds))
+
     def close(self) -> None:
         try:
-            for peer in self._peers.values():
-                self._runner.run(peer.close())
-            self._peers.clear()
+            self._runner.run(self._probe.close())
         finally:
             self._runner.close()

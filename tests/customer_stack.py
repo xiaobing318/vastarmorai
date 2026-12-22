@@ -36,6 +36,13 @@ from vastarmorai_mcp_websearch import TOOL_NAMES as WEB_TOOLS
 from vastarmorai_service_manager.config import startup_timeout
 
 
+SMARTXH_FILES = (
+    "SmartXH/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf",
+    "SmartXH/SmartXH-UD-Q6_K_XL-00002-of-00002.gguf",
+    "SmartXH/mmproj-F32.gguf",
+)
+
+
 @dataclass(frozen=True)
 class Case:
     first: str
@@ -304,8 +311,8 @@ def main() -> int:
                         help="Concurrent independent SmartXH conversations (default 1)")
     args = parser.parse_args()
     binary = "llama-server.exe" if os.name == "nt" else "llama-server"
-    for path in (args.llama_install / "bin" / binary, args.models_root / "SmartXH/SmartXH.gguf",
-                 args.models_root / "SmartXH/mmproj-F16.gguf"):
+    for path in (args.llama_install / "bin" / binary,
+                 *(args.models_root / name for name in SMARTXH_FILES)):
         if not path.is_file():
             parser.error(f"SmartXH 未验证，缺少 {path}")
     with deployment(smartxh=(args.llama_install, args.models_root), web_tools=args.check_routing) as gateway:

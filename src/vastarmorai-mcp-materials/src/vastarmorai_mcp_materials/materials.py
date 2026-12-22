@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from .config import MaterialSettings
 from .directory import DirectoryIndex, _material_diagnostic
 from .documents import (
     _evidence_status, _extract_explicit_fields, _finalise_content_views, _inherit_driver_attributes,
-    _is_catalog, parse_document,
+    _in_category, _is_catalog, parse_document,
 )
 from .evidence import invalidated_product_fields
 from .passages import _truncate
@@ -18,19 +19,29 @@ from .query import (
     _prepare_query, _release_request, _target_query, _tutorial_scope,
 )
 from .ranking import (
-    _candidate_skus, _overview_hits, _prioritise_power_differences, _matches_target, _score, _sort_hits,
+    _candidate_skus, _event_query, _overview_hits, _primary_sources, _prioritise_power_differences, _matches_target, _score, _sort_hits,
+    _topic_candidates, _wallpaper_hits,
 )
 from .records import (
     CATEGORY_DIRECTORIES, MaterialDiagnostic, MaterialDocument, SearchHit, _Evidence, _MaterialSnapshot,
     _Query,
 )
 from .results import _CATEGORY_TOOLS, build_response
-from .support import DOCK, ROLLBACK_OUTCOME, driver_systems, needs_driver_symptom
+from .support import DOCK, ROLLBACK_OUTCOME, driver_systems, hotline_topics, needs_driver_symptom, official_hotline
 from .terms import _identities, _normalise, _search_text
+from .wechat import album_navigation, album_request, latest_album, latest_request
 
 
 def _rank_hits(candidates: list[MaterialDocument], query: _Query, *, releases: bool) -> list[SearchHit]:
-    if releases:
+    if official_hotline(query.text):
+        # A restricted footer still needs to provide the source-only reply.
+        hits = [SearchHit(doc, 1.0) for doc in candidates
+                if doc.category == "SocialMedia" and doc.metadata.get("page_type") == "official_channels"
+                and doc.source_url.rstrip("/") in {"https://www.vastarmor.com.cn", "https://www.vastarmor.com"}]
+    elif candidates and candidates[0].category == "SocialMedia" and (topics := album_request(query.text)):
+        menu = album_navigation(candidates, topics)
+        hits = [SearchHit(menu, 1.0)] if menu else []
+    elif releases:
         # A general release request need not contain terms from each headline.
         target = query.targets[0]
         hits = [
@@ -39,7 +50,8 @@ def _rank_hits(candidates: list[MaterialDocument], query: _Query, *, releases: b
             and target.variants <= doc.variants and _matches_target(doc, target)
         ]
     else:
-        hits = [SearchHit(document, score) for document in candidates if (score := _score(document, query)) > 0]
+        hits = [SearchHit(document, score) for document in _topic_candidates(candidates, query)
+                if (score := _score(document, query)) > 0]
     _sort_hits(hits, releases=releases)
     return hits
 
@@ -82,11 +94,32 @@ class MaterialIndex(DirectoryIndex):
         self, snapshot: _MaterialSnapshot, category: str, query: str, prepared: _Query, requested_limit: int,
     ) -> dict[str, Any]:
         normalised_query = prepared.text
-        candidates = [document for document in snapshot.documents if document.category == category]
+        candidates = [
+            document if document.category == category else replace(document, category=category)
+            for document in snapshot.documents if _in_category(document, category)
+        ]
         hits: list[SearchHit]
         evidence: list[_Evidence] = []
         needs_model = False
-        release_request = _release_request(prepared)
+        phone, remainder = hotline_topics(prepared.text)
+        split_album = category == "SocialMedia" and phone and latest_request(remainder or normalised_query)
+        if category == "SocialMedia" and not phone and (topics := latest_request(normalised_query)):
+            hits, answer = latest_album(snapshot, candidates, topics, prepared)
+            response = build_response(
+                snapshot, self.settings, category, query, prepared, requested_limit, hits, [],
+                overview=False, needs_model=False, needs_symptom=False, release_request=False,
+            )
+            if answer:
+                response.pop("recoveryHints", None)
+                response.update(responseMode="source_unverified", safeAnswer=answer,
+                                answerGuidance="只原样输出 safeAnswer，不根据检索顺序推断最新文章或正文。")
+            else:
+                response["answerGuidance"] = (
+                    "已按专辑完整目录核对最晚发布日期，首条为对应文章。正文核验日期仅使用该文章的 verifiedAt。"
+                    + response["answerGuidance"]
+                )
+            return response
+        release_request = not phone and not _event_query(prepared) and _release_request(prepared)
         releases = category == "SocialMedia" and release_request
         general_catalog = (
             prepared.catalog_requested and not (prepared.skus or prepared.gpus or prepared.intents)
@@ -106,26 +139,51 @@ class MaterialIndex(DirectoryIndex):
         if needs_symptom:
             hits = []
         elif not overview:
+            # Split a phone question from a different business topic before
+            # assigning product, support or dealer constraints to that topic.
+            scoped = _prepare_query(remainder) if phone and remainder else prepared
             scopes = (
-                prepared.support_scopes if category == "ServiceSupport" and prepared.support_scopes
-                else tuple(_target_query(prepared, target) for target in prepared.targets) if len(prepared.targets) > 1
-                else (prepared,)
+                scoped.support_scopes if category == "ServiceSupport" and scoped.support_scopes
+                else tuple(_target_query(scoped, target) for target in scoped.targets) if len(scoped.targets) > 1
+                else (scoped,)
             )
+            if split_album:
+                # Relevance-ranked articles cannot establish publication order.
+                scopes = (_prepare_query(phone),)
+            elif category == "SocialMedia" and phone and remainder:
+                additional = scopes if re.search(r"新闻|视频|评测|新品|社群", remainder) else ()
+                scopes = (_prepare_query(phone), *additional)
             merged: dict[str, SearchHit] = {}
             for scope in scopes:
                 if _missing_model(category, scope):
                     needs_model = True
                     group = []
+                elif (category == "ServiceSupport" and not (scope.intents or scope.skus or scope.gpus)
+                      and re.search(r"壁纸|wallpapers?", scope.text)):
+                    group = _wallpaper_hits(candidates, scope)
                 elif len(scopes) == 1 and not releases:
                     group = self._rank_single(snapshot, candidates, scope)
                 else:
-                    group = _rank_hits(candidates, scope, releases=releases)
+                    group = _rank_hits(candidates, scope, releases=releases or (
+                        bool(phone) and category == "SocialMedia" and _release_request(scope)
+                    ))
+                group = _primary_sources(category, scope, group)
                 if len(prepared.targets) > 1 or (scope.gpus or scope.skus) and any(
                     hit.document.metadata.get("page_type") in {"product_detail", "driver_entry"} for hit in group
                 ):
                     # Prefer explicit data sheets when the catalogue also matches.
                     group = [hit for hit in group if not _is_catalog(hit.document)] or group
                 primary = group[0] if group else None
+                if not group and scope.skus and not scope.catalog_requested:
+                    # A withdrawn SKU cannot prove a colour or capacity. Keep its
+                    # restriction even when a qualifier filters out the old hit.
+                    check_product = (category == "ServiceSupport" and scope.intents == ("driver",)
+                                     and (scope.colors or scope.capacities or scope.targets[0].variants))
+                    primary = next((SearchHit(doc, 0.0) for doc in snapshot.documents
+                                    if doc.relative_path in snapshot.restricted_paths
+                                    and not _is_catalog(doc) and scope.skus & doc.skus
+                                    and (_in_category(doc, category) or check_product
+                                         and doc.metadata.get("page_type") == "product_detail")), None)
                 if category == "ServiceSupport" and scope.intents == ("driver",) and (scope.skus or scope.gpus) and not scope.catalog_requested:
                     primary = next((hit for hit in group if hit.document.metadata.get("page_type") == "driver_entry"), primary)
                 evidence.append(_Evidence(scope, primary, _candidate_skus(scope, group)))
@@ -141,8 +199,15 @@ class MaterialIndex(DirectoryIndex):
         else:
             hits = _overview_hits([document for document in candidates if not general_catalog or _is_catalog(document)])
 
-        return build_response(
+        response = build_response(
             snapshot, self.settings, category, query, prepared, requested_limit, hits, evidence,
             overview=overview, needs_model=needs_model, needs_symptom=needs_symptom,
             release_request=release_request,
         )
+        if split_album:
+            step = "本次只核对官网热线。请去掉热线问题，保留专辑和日期条件，单独调用 get_social_media_info 核对最新条目。"
+            response["nextStep"] = response.get("nextStep", "") + step
+            response["answerGuidance"] = step + response["answerGuidance"]
+            if response.get("safeAnswer"):
+                response["safeAnswer"] += "请单独查询专辑的最新条目。"
+        return response

@@ -23,6 +23,7 @@ export interface Edition {
   assetBytes: number;
   restrictedCount: number;
   verifiedCount: number;
+  citableCount?: number;
   sections: Record<string, number>;
 }
 
@@ -38,9 +39,90 @@ export interface Library extends Versions {
   items: Edition[];
 }
 
+export interface EvidenceCounts {
+  pages: number;
+  fields: number;
+  assets: number;
+  images: number;
+  galleryImages?: number;
+  spreadsheets: number;
+  restricted: number;
+  conflicts: number;
+}
+
+export type LibraryCoverage = Record<string, EvidenceCounts & {
+  documents: number; verified: number; citable: number; metadataOnly: number; unavailable: number; partial?: number;
+}>;
+export type CrawlCoverage = Record<string, EvidenceCounts & {
+  discovered: number; parsed: number; expectedAssets?: number; fieldCounts?: Record<string, number>;
+}>;
+
+export interface Discovery {
+  pages: number;
+  unsupported: string[];
+  unlisted?: string[];
+  columns?: {
+    url: string; title: string; category: string; pages: number; articles: number;
+    status: 'parsed' | 'unsupported' | 'incomplete';
+  }[];
+  sitemap?: {
+    status?: string; reason?: string; discovered?: number; numericMissing?: number;
+    numericLive?: string[]; failed?: string[];
+  };
+  drivers?: {
+    groups: { url: string; title: string; entries: number }[];
+    total: number; groupOnly: string[]; totalOnly: string[]; conflicts: string[]; complete: boolean;
+  };
+}
+
+// Compact reports omit the issue list and older reports may lack counters.
+export type ExternalCoverage = Partial<{
+  complete: boolean;
+  albums: number; memberships: number; articles: number; verified: number;
+  images: number; videos: number; blocked: number; pending: number;
+  issueCount: number;
+  issues: {url: string; reason: string}[];
+  requests: number; bytes: number;
+}>;
+
+export type ReviewStatus = 'pending' | 'approved' | 'rejected' | 'revoked';
+export interface Reviews {
+  version: number;
+  revision: string;
+  items: {
+    id: string; path: string; title: string; url: string; sha256: string; scope: string;
+    text: string; locator: string; method: string; status: ReviewStatus; basis: string; error?: string; condition?: string;
+  }[];
+}
+export interface ReviewDecision {
+  version: number;
+  revision: string;
+  ids: string[];
+  action: 'approve' | 'reject' | 'revoke';
+}
+
 export interface Overview extends Versions {
   available: true;
   lastCheckedAt: string | null;
+  lastCompleteUpdateAt?: string | null;
+  lastSupplementAt?: string | null;
+  citableCount?: number;
+  earliestVerifiedAt?: string | null;
+  latestVerifiedAt?: string | null;
+  coverage?: LibraryCoverage;
+  lastCoverage?: CrawlCoverage | null;
+  lastCoverageAt?: string | null;
+  lastCoverageKind?: string | null;
+  lastCoverageComplete?: boolean | null;
+  pendingReviewCount?: number | null;
+  discovery?: Discovery | null;
+  external?: ExternalCoverage | null;
+  reviewCounts?: Record<ReviewStatus, number> & { queued: number; failed: number; done: number; total: number } | null;
+  visionStatus?: 'waiting' | 'processing' | 'paused' | 'ready' | 'unavailable';
+  visionProgress?: {
+    done: number; total: number; reason: string;
+    cancelled: number; releaseMs: number; unreleased: number; resumed: number;
+  };
   running: boolean;
   taskId: string | null;
   action: string | null;
@@ -56,6 +138,10 @@ export interface Overview extends Versions {
   error: string | null;
 }
 
+export interface Filters {
+  section: string; status: string; q: string; source: string;
+}
+
 export interface MaterialRow {
   title: string;
   path: string;
@@ -65,6 +151,10 @@ export interface MaterialRow {
   verifiedAt: string;
   warning: string;
   restricted: boolean;
+  citable?: boolean;
+  conflict?: boolean;
+  metadataOnly?: boolean;
+  partial?: boolean;
 }
 
 export interface MaterialDetail extends MaterialRow {
@@ -92,14 +182,18 @@ export interface Task {
   startedAt: string;
   finishedAt: string | null;
   report?: {
-    counts?: { pages: number; assets: number; bytes: number; records: number };
+    counts?: { pages?: number; assets?: number; bytes?: number; records?: number };
     complete?: boolean;
+    coverage?: CrawlCoverage;
+    discovery?: Discovery;
+    external?: ExternalCoverage;
+    pendingReviewCount?: number;
     published?: number;
     version?: number;
     versionName?: string | null;
     prunedVersions?: number[];
     prunedVersionNames?: (string | null)[];
-    changes?: { path: string; kind: string; detail: string; source: string }[];
+    changes?: { path?: string; kind: string; detail?: string; source?: string }[];
     errors?: string[];
     error?: string;
   };
@@ -116,10 +210,35 @@ const labels: Record<string, [string, string]> = {
   unavailable: ['访问失败', 'Unavailable'],
   changed_unverified: ['变化待核验', 'Awaiting verification'],
   restricted: ['仅提供来源', 'Source only'],
+  citable: ['可引用', 'Citable'],
   removed: ['已下架', 'Removed'],
   check: ['检查差异', 'Check for changes'],
   update: ['更新资料', 'Update'],
   scheduled: ['定时更新', 'Scheduled update'],
+  supplement: ['补采外链', 'Fetch linked sources'],
+  external: ['采集官方外链', 'Checking linked sources'],
+  review: ['资料审核', 'Review evidence'],
+  approve: ['确认', 'Approve'],
+  reject: ['拒绝', 'Reject'],
+  revoke: ['撤销', 'Revoke'],
+  pending: ['待审核', 'Pending'],
+  approved: ['已确认', 'Approved'],
+  rejected: ['已拒绝', 'Rejected'],
+  revoked: ['已撤销', 'Revoked'],
+  pending_review: ['目录待核验', 'Listing to verify'],
+  vision: ['图片识别', 'Image recognition'],
+  xlsx: ['参数表解析', 'Spreadsheet'],
+  checked: ['已核对', 'Checked'],
+  parsed: ['已解析', 'Parsed'],
+  unsupported: ['未适配', 'Unsupported'],
+  incomplete: ['采集未完成', 'Incomplete'],
+  absent: ['未提供', 'Not available'],
+  partial: ['部分覆盖', 'Partial coverage'],
+  metadata_only: ['仅元数据', 'Metadata only'],
+  waiting: ['等待空闲', 'Waiting for idle'],
+  paused: ['已暂停', 'Paused'],
+  processing: ['正在识别', 'Processing'],
+  ready: ['已就绪', 'Ready'],
   rollback: ['切换版本', 'Switch version'],
   pages: ['采集网页', 'Reading pages'],
   assets: ['检查原件', 'Checking originals'],
@@ -134,10 +253,82 @@ const labels: Record<string, [string, string]> = {
   changed: ['修改', 'Changed'],
   conflict: ['冲突', 'Conflict'],
   asset: ['原件变化', 'Asset changed'],
+  series: ['产品系列', 'Series'],
+  model: ['型号', 'Model'],
+  skus: ['产品编号', 'SKUs'],
+  overview: ['产品概览', 'Overview'],
+  specifications: ['完整规格', 'Specifications'],
+  description_images: ['介绍图', 'Description images'],
+  gallery_images: ['展示图', 'Gallery images'],
+  disclaimer: ['官网声明', 'Website notice'],
+  downloads: ['下载', 'Downloads'],
+  driver: ['驱动信息', 'Driver details'],
+  drivers: ['驱动列表', 'Driver entries'],
+  groups: ['分组', 'Groups'],
+  directory: ['目录', 'Directory'],
+  language: ['语言', 'Language'],
+  applies_to: ['适用范围', 'Scope'],
+  manual_images: ['手册图片', 'Manual images'],
+  filters: ['筛选条件', 'Filters'],
+  filter: ['筛选项', 'Filter'],
+  name: ['名称', 'Name'],
+  entries: ['条目', 'Entries'],
+  phone: ['电话', 'Phone'],
+  codes: ['二维码', 'QR codes'],
+  banners: ['横幅', 'Banners'],
+  featured: ['首页推荐', 'Featured'],
+  published_date: ['发布日期', 'Publication date'],
+  stores: ['店铺', 'Stores'],
+  contacts: ['联系方式', 'Contacts'],
 };
 
 export function label(key: string, t: Localize) {
   return Object.hasOwn(labels, key) ? t(...labels[key]) : key;
+}
+
+// Only canonical public column addresses from the Chinese site become links in imported reports.
+const reserved = new Set([
+  'system', 'manager', 'manage', 'login', 'logout', 'signin', 'register', 'private', 'internal', 'preview',
+  'user', 'member', 'account', 'password', 'auth', 'api', 'static', 'template', 'upload', 'uploadfiles',
+  'en', 'english', 'backend', 'dashboard', 'cache', 'config', 'cms', 'draft',
+]);
+// Keep specialised first-level lists and leaves out of standalone column links.
+const specialised = new Set([
+  'superalloy', 'alloy', 'starrysky', 'explorer', 'egpu-dock', 'radeon-ai-pro',
+  'list_19', 'list_20', 'list_21', 'list_22', 'list_69', 'vga', 'download', 'news', 'wallpaper',
+]);
+const fixed = new Set([...specialised, 'network', 'manual', 'policy', 'about', 'brand', 'privacyclause',
+  'useclause', 'product', 'service', 'media']);
+export function publicColumn(url: string) {
+  const site = 'https://www.vastarmor.com.cn/';
+  if (typeof url !== 'string' || !url.startsWith(site)) return false;
+  const single = url.endsWith('.html');
+  if (!single && !url.endsWith('/')) return false;
+  const parts = url.slice(site.length, single ? -5 : -1).split('/');
+  const depth = parts.length - Number(single);
+  if (depth > 8 || !parts.every(part => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(part)
+    && !part.toLowerCase().split(/[_-]/).some(word => reserved.has(word) || /^(admin|whir)/.test(word)))) return false;
+  if (depth > 1) return true;
+  const root = parts[0].toLowerCase();
+  const taken = single && depth === 1 ? specialised : fixed;
+  return !taken.has(root) && !taken.has(root.replace(/_[0-9]+$/, ''));
+}
+
+export function linkedIncomplete(external?: ExternalCoverage) {
+  return external?.complete === false || (external?.pending ?? 0) > 0 || (external?.blocked ?? 0) > 0;
+}
+
+export function linkedSummary(external: ExternalCoverage, t: Localize) {
+  const state = linkedIncomplete(external) ? t('外链未完成', 'Linked sources incomplete')
+    : external.complete === true ? t('外链已完成', 'Linked sources complete') : t('外链状态未知', 'Linked source status unknown');
+  return [state, t('待补采 ', 'Queued ') + (external.pending ?? '—'), t('访问受限 ', 'Blocked ') + (external.blocked ?? '—')].join(' · ');
+}
+
+export function taskStatus(task: Task, t: Localize) {
+  if (task.status === 'success' && (task.report?.complete === false || linkedIncomplete(task.report?.external))) {
+    return t('任务结束', 'Finished');
+  }
+  return label(task.status, t);
 }
 
 export function bytes(size: number) {

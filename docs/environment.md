@@ -46,7 +46,10 @@ H/
 │   ├── standalone/
 │   └── logs/<运行 ID>/
 └── cache/
-    ├── <配置路径摘要>/materials-vectors.sqlite3
+    ├── <配置路径摘要>/
+    │   ├── materials-vectors.sqlite3
+    │   ├── materials-reviews-<库标识>.json
+    │   └── materials-wechat-<库标识>.json
     ├── webengine/
     └── updates/
 ```
@@ -54,7 +57,7 @@ H/
 - `config` 保存运行配置、搜索密钥、布局登记和设置事务。`configure` 包含模型预设与搜索推荐清单。`--RuntimeConfig` 只能选择当前根目录的默认配置或已登记的配置。V5 的主模型和嵌入模型共用引擎和模型根目录，各自选择模型目录与预设。
 - `data` 保存内置资料模板，以及每份配置独立的资料库、会话、附件、统计和管理员凭据。搜索密钥由同一根目录的各份配置共享。
 - `state` 保存实例锁、进程记录和每次启动生成的内部文件。运行目录可能含有临时密钥和嵌入服务连接信息，请勿共享。独立 MCP 的发现文件位于 `standalone`。所有受管日志固定写入 `state/logs/<运行 ID>/`。
-- `cache` 保存桌面网页缓存、安装包下载和可重新生成的当前版向量索引。`.home.lock` 用于协调运行和卸载清理，退出后仍会保留，请勿手动删除。
+- `cache` 保存桌面网页缓存、安装包下载和可重新生成的当前版向量索引。原件识别候选、本机拒绝记录及微信补采进度按配置和资料库标识保存，清除后可能需要重新采集或审核。它们不随资料库导出。`.home.lock` 用于协调运行和卸载清理，退出后仍会保留，请勿手动删除。
 
 程序文件、原生安装维护记录、外部模型、用户另选的外部资料及主动导出的文件单独管理。
 
@@ -67,7 +70,7 @@ H/
 ```powershell
 $env:VASTARMORAI_HOME = "D:\AI\vastarmorai"
 $env:VASTARMORAI_HOME
-& "$env:LOCALAPPDATA\Programs\vastarmorai\0.17.0\vastarmorai-gui.exe"
+& "$env:LOCALAPPDATA\Programs\vastarmorai\0.18.0\vastarmorai-gui.exe"
 Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 ```
 
@@ -159,7 +162,11 @@ mv "$HOME/.config/vastarmorai/vastarmorai.conf" \
 
 修改设置只影响之后独立启动的进程。已运行的窗口、监管器及其后续启动的受管服务继续使用原目录。维护助手按各实例登记的目录恢复。
 
-**从旧版切换到 0.17.0** 时，程序会拒绝 V4 配置和旧版目录布局。请先用旧版停服备份，再指定一个空目录初始化 V5。需要清理旧数据时，先在旧版卸载工具中核对路径及保留范围。保留旧程序和数据快照可供回滚。详见[选择用户配置](../README.md#选择用户配置)。
+**沿用 V5**　已使用 V5 的 0.17.0 用户升级至 0.18.0 时可继续使用原目录，无需再次初始化。
+
+**从 V4 切换到 V5**　程序会拒绝 V4 配置和旧版目录布局。请先用旧版停服备份，再指定一个空目录初始化 V5。需要清理旧数据时，先在旧版卸载工具中核对路径及保留范围。详见[选择用户配置](../README.md#选择用户配置)。
+
+如需另行切换数据目录，请按以下顺序操作。
 
 1. 记下正在使用的根目录和配置路径。在原环境中停止相关服务，退出桌面窗口和独立 MCP。
 2. 将原目录备份到另一位置，妥善保护配置、密钥、数据库和随附文件。不要在数据库仍有写入时复制。

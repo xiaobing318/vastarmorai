@@ -28,6 +28,7 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
 import sys
 import time
@@ -36,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -74,6 +76,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     home = root / "home"
     env.update(VASTARMORAI_HOME=str(home), TMPDIR=str(root), TEMP=str(root), TMP=str(root),
                PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
+    if getattr(args, "live", False):
+        print(smoke.command(cli, ["--Version"], root, env).strip(), flush=True)
     smoke.command(cli, ["--Initialize"], root, env)
     config = smoke.profile_config(env)
     raw = json.loads(config.read_bytes())
@@ -81,8 +85,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     gateway = f"http://127.0.0.1:{chat}"
     origin = f"http://127.0.0.1:{admin}"
     raw["publicUrl"] = gateway + "/"
-    raw["gateway"].update(port=chat, enableCorsProxy=False)
-    raw["admin"]["port"] = admin
+    raw["gateway"].update(host="127.0.0.1", port=chat, enableCorsProxy=False)
+    raw["admin"].update(host="127.0.0.1", port=admin)
     sync = raw["materialsSync"]
     assert not sync["enabled"] and sync["dailyAt"] == "03:00"
     assert sync["maxVersions"] == 3 and sync["idleSeconds"] == (materials_latency.IDLE_SECONDS if restart else 30)
@@ -91,8 +95,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     sync["hybrid"] = missing or bool(key and args.hybrid)
     if sync["hybrid"]:
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
-        if args.latency and not missing:
-            raw["logging"]["level"] = "DEBUG"
+    if (args.latency or getattr(args, "live", False)) and not missing:
+        raw["logging"]["level"] = "DEBUG"
     if args.full_update and not args.manual_update and snapshot is None and not restart:
         last = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=2)
         sync.update(enabled=True, dailyAt=last.strftime("%H:%M"))
@@ -100,6 +104,14 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         service.update(enabled=True, preferredPort=port)
     raw["llamaServer"].update(installDirectory=str(args.llama_install.resolve()),
                               modelsRoot=str(args.models_root.resolve()), preferredPort=model)
+    reference = Path(__file__).resolve().parents[1] / "configure/SmartXH.ini"
+    if getattr(args, "worktree_preset", False):
+        assert args.installed and not args.package and config.resolve().is_relative_to(home.resolve())
+        preset = config.parent / "SmartXH-comparison.ini"
+        with reference.open("rb") as source, preset.open("xb") as out:
+            shutil.copyfileobj(source, out)
+        raw["llamaServer"]["modelsPreset"] = str(preset)
+        print("Old installed release with isolated worktree SmartXH preset", flush=True)
     if restart:
         from tests.embedding_models import weight_pair
 
@@ -128,6 +140,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         with snapshot.open("rb") as source, db.open("xb") as target:
             shutil.copyfileobj(source, target)
     tracked = {}
+    runtime = {}
     if not restart:
         password = secrets.token_urlsafe(24)
     try:
@@ -149,6 +162,13 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         assert runtime["endpoints"]["gateway"] == gateway and runtime["endpoints"]["admin"] == origin
         assert all(s["id"] in runtime["endpoints"] for s in raw["mcpServers"])
         setup = state.state_dir(config, base=home / "state") / runtime["runId"] / "admin-setup.code"
+        rendered = (setup.parent / "models.ini").read_text(encoding="utf-8-sig")
+        expected = render_preset(reference, args.models_root)
+        assert rendered.splitlines() == expected.splitlines(), "实际运行的 SmartXH 模型或参数与候选预设不同"
+        for file in customer_stack.SMARTXH_FILES:
+            assert (args.models_root / file).is_file()
+        if getattr(args, "live", False):
+            print("Verified runtime preset", *customer_stack.SMARTXH_FILES, flush=True)
         with httpx.Client(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=60) as client:
             assert client.get(API + "/status").status_code == 401
             if restart:
@@ -174,8 +194,24 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
                 print(log.name, "\n".join(failures[-3:])[-1200:], file=sys.stderr)
         raise
     finally:
-        smoke.cleanup_stack(config, tracked, lambda run: smoke.command(cli, ["--Stop", "--RunId", run],
-                                                                      root, env, timeout=90))
+        original = sys.exception()
+        try:
+            smoke.cleanup_stack(config, tracked, lambda run: smoke.command(
+                cli, ["--Stop", "--RunId", run], root, env, timeout=90))
+            _check_cleanup(home, db, runtime, key)
+        except Exception as exc:
+            if original is None:
+                raise
+            original.add_note(f"隔离环境清理核对失败 {type(exc).__name__}: {exc}")
+
+
+def _check_cleanup(home: Path, db: Path, runtime: dict, key: str) -> None:
+    for endpoint in runtime.get("endpoints", {}).values():
+        address = urlsplit(endpoint)
+        assert address.hostname == "127.0.0.1" and address.port
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((address.hostname, address.port))
     assert not any(db.with_name(db.name + suffix).exists() for suffix in ("-journal", "-shm", "-wal"))
     assert not list((home / "state").rglob("materials-embedding*"))
     assert not list((home / "state").rglob("embedding-cache-*"))
@@ -516,8 +552,8 @@ def main() -> int:
     if args.save_database and (not args.full_update or not args.save_database.parent.is_dir()
                                or os.path.lexists(args.save_database)):
         parser.error("--save-database requires --full-update and a new file under an existing directory")
-    for path in (args.llama_install / "bin/llama-server", args.models_root / "SmartXH/SmartXH.gguf",
-                 args.models_root / "SmartXH/mmproj-F16.gguf"):
+    for path in (args.llama_install / "bin/llama-server",
+                 *(args.models_root / name for name in customer_stack.SMARTXH_FILES)):
         if not path.is_file():
             parser.error(f"Real model test requires {path}")
     with (temporary_workspace(smoke.PROJECT / "build", "materials-installed-") as temporary,

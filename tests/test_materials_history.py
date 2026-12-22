@@ -8,7 +8,7 @@ import pytest
 from vastarmorai_service_manager.materials_sync import adapters, backup, engine
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.fetcher import Fetcher, Response
-from vastarmorai_service_manager.materials_sync.history import Evidence, UNCHECKED, asset_key
+from vastarmorai_service_manager.materials_sync.history import Evidence, UNCHECKED, asset_key, detail
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
@@ -53,6 +53,30 @@ def publish(store, changes, **kwargs):
     version = store.stage(parent, changes, **kwargs)
     store.activate(version, parent)
     return version
+
+
+def test_retained_product_probe_is_scoped_to_its_exact_verified_series_and_url(store):
+    path = "Products/GraphicsCards/NewSeries/product.md"
+    url = ORIGIN + "/NewSeries/product.html"
+    product = (DOC.replace("AboutVASTARMOR", "Products").replace(BRAND, url)
+               .replace("brand_vision", "product_detail").replace("品牌介绍", "- 产品编号：VG-9000"))
+    source = {"url": url, "finalUrl": url, "key": "product_detail:/NewSeries/product.html",
+              "htmlSha256": store.put_blob(b"<html>product</html>"), "fingerprint": "f" * 64,
+              "facts": {"series": "NewSeries", "skus": ["VG-9000"]}}
+    publish(store, {path: product}, sources={path: source})
+    retained = Evidence(store)
+    assert retained.retained_product_url(path, url)
+    for other in (url + "?preview", url.replace("product.html", "another.html"),
+                  url.replace("NewSeries", "admin"), url.replace("NewSeries", "AnotherSeries")):
+        assert not retained.retained_product_url(path, other)
+    retained.sources[path].pop("fingerprint")
+    assert not retained.retained_product_url(path, url)
+
+
+def test_retained_wallpaper_filter_is_distinct_from_the_main_listing():
+    base = ORIGIN + "/wallpaper/"
+    assert detail(base + "?ext_date=2024") == base + "?ext_date=2024"
+    assert detail(base + "?unknown=2024") == base
 
 
 def test_declared_url_cannot_vouch_for_a_later_archive_after_rollback_and_export(store, monkeypatch):

@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache, wraps
 import json
 from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, database_index
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, parse_document
+
+from . import coverage
 
 
 _SUMMARY = ("path,title,section,url,status,coalesce(json_extract(source,'$.verifiedDate'),verified),"
-            "coalesce(json_extract(source,'$.warning'),''),restriction")
+            f"{coverage.WARNING},restriction,{coverage.CONFLICT}")
 _SUMMARY_KEYS = ("path", "title", "section", "sourceUrl", "sourceStatus", "verifiedAt", "warning")
 _TASK_KEYS = ("id", "kind", "status", "startedAt", "finishedAt", "progress", "report")
 _TASK_FIELDS = "id,kind,status,started,finished,progress,report"
+_ELIGIBILITY_FILTERS = {"restricted": "restricted", "citable": "verified", "metadata_only": "metadata_only"}
+STATUS_FILTERS = frozenset(("", "body_verified", "changed_unverified", "unavailable", "metadata_unchanged",
+                            "partial", "conflict", *_ELIGIBILITY_FILTERS))
 
 
 class StaleRevision(ValueError):
@@ -70,8 +78,49 @@ def ensure(path: Path, *, version: int | None = None, revision: str | None = Non
         return head.revision
 
 
-def _summary(row: tuple) -> dict:
-    return {**dict(zip(_SUMMARY_KEYS, row)), "restricted": bool(row[7]) or row[4] == "changed_unverified"}
+@lru_cache(maxsize=16)
+def _eligibility(path: Path, version: int, revision: str) -> dict[str, str]:
+    """Cache only path states, never document bodies. A withdrawal also changes the revision."""
+    try:
+        snapshot = database.snapshot(path, version)
+    except ValueError:
+        if database.head(path).revision != revision:
+            raise StaleRevision("资料版本已变化，请刷新后再试") from None
+        raise
+    if snapshot.head.revision != revision:
+        raise StaleRevision("资料版本已变化，请刷新后再试")
+    return database_index.evidence_statuses(snapshot)
+
+
+@contextmanager
+def _view(path: Path, version: int | None = None, revision: str | None = None
+          ) -> Iterator[tuple[sqlite3.Connection, database.Head, int, dict[str, str]]]:
+    # 先释放 SQLite 读锁再解析正文和依赖，最后复核所读修订，避免长时间阻塞发布。
+    with database.reader(path) as db:
+        head, selected = selection(db, version, revision)
+    eligibility = _eligibility(path, selected, head.revision)
+    with database.reader(path) as db:
+        head, _ = selection(db, selected, head.revision)
+        yield db, head, selected, eligibility
+
+
+def _summary(row: tuple, eligibility: dict[str, str]) -> dict:
+    state = eligibility[row[0]]
+    return {**dict(zip(_SUMMARY_KEYS, row)), "restricted": state == "restricted",
+            "citable": state == "verified", "conflict": bool(row[8]), "metadataOnly": state == "metadata_only",
+            "partial": bool(row[6])}
+
+
+def _current(read: Callable[[Path], dict]) -> Callable[[Path], dict]:
+    """Retry one unpinned poll if a publication raced the MCP eligibility calculation."""
+    @wraps(read)
+    def current(path: Path) -> dict:
+        try:
+            return read(path)
+        except StaleRevision:
+            return read(path)
+
+    return current
 
 
 def name_report(report: dict, editions: dict[int, Edition]) -> None:
@@ -91,8 +140,14 @@ def _task(row: tuple, editions: dict[int, Edition], *, compact: bool = False) ->
     report = json.loads(result["report"])
     name_report(report, editions)
     if compact:
+        external = report.get("external")
         report = {k: v for k, v in report.items() if k in (
-            "counts", "complete", "error", "published", "version", "versionName", "prunedVersions", "prunedVersionNames")}
+            "counts", "complete", "error", "published", "version", "versionName", "prunedVersions",
+            "prunedVersionNames", "pendingReviewCount")}
+        # 主站发布成功时外链仍可能受限。只保留已有统计，缺失字段不补零。
+        if isinstance(external, dict):
+            report["external"] = {k: v for k, v in external.items() if k in (
+                "complete", "pending", "blocked", "articles", "verified")}
     result["report"] = report
     return result
 
@@ -110,9 +165,9 @@ def report(path: Path, id: str) -> dict | None:
         return _task(row, confirmed(db)) if row else None
 
 
-def _stats(db: sqlite3.Connection, version: int) -> dict:
+def _stats(db: sqlite3.Connection, version: int, eligibility: dict[str, str]) -> dict:
     rows = db.execute(
-        "SELECT section,count(*),sum(status='body_verified'),sum(restriction<>'' OR status='changed_unverified') "
+        "SELECT section,count(*),sum(status='body_verified') "
         "FROM documents WHERE version=? GROUP BY section", (version,),
     ).fetchall()
     count, size = db.execute(
@@ -120,49 +175,106 @@ def _stats(db: sqlite3.Connection, version: int) -> dict:
         "WHERE sha256 IN (SELECT digest FROM assets WHERE version=?)", (version,),
     ).fetchone()
     return {"sections": {row[0]: row[1] for row in rows}, "documentCount": sum(row[1] for row in rows),
-            "verifiedCount": sum(row[2] for row in rows), "restrictedCount": sum(row[3] for row in rows),
+            "verifiedCount": sum(row[2] for row in rows),
+            "restrictedCount": sum(state == "restricted" for state in eligibility.values()),
+            "citableCount": sum(state == "verified" for state in eligibility.values()),
             "assetCount": count, "assetBytes": size}
 
 
+@_current
 def versions(path: Path) -> dict:
     with database.reader(path) as db:
         head = database.read_head(db)
         editions = confirmed(db)
-        items = [{"version": version, "versionName": edition.name, "createdAt": edition.created, **_stats(db, version)}
-                 for version, edition in editions.items()]
+    states = {version: _eligibility(path, version, head.revision) for version in editions}
+    with database.reader(path) as db:
+        selection(db, head.active, head.revision)
+        items = [{"version": version, "versionName": edition.name, "createdAt": edition.created,
+                  **_stats(db, version, states[version])} for version, edition in editions.items()]
         return {**_pointers(head, editions), "items": items}
 
 
+def _recent(db: sqlite3.Connection) -> dict:
+    """Report independent attempt, successful main-site update and external clocks."""
+    result = dict.fromkeys(("lastCheckedAt", "lastCompleteUpdateAt", "lastSupplementAt", "lastCoverageAt",
+                            "lastCoverageKind", "lastCoverageComplete", "lastCoverage", "pendingReviewCount",
+                            "external", "discovery"))
+    rows = db.execute(
+        "SELECT id,kind,status,finished FROM tasks WHERE finished IS NOT NULL "
+        "AND kind IN ('check','update','scheduled','supplement') ORDER BY rowid DESC LIMIT 30"
+    )
+    for task, kind, status, finished in sorted(rows, key=lambda row: datetime.fromisoformat(row[3]), reverse=True):
+        if kind == "supplement":
+            result["lastSupplementAt"] = result["lastSupplementAt"] or finished
+        else:
+            result["lastCheckedAt"] = result["lastCheckedAt"] or finished
+        if kind == "check" or status not in ("success", "failed"):
+            continue
+        # A crawl with no publishable changes can fail while still reporting real coverage gaps.
+        main_known = result["lastCompleteUpdateAt"] and result["lastCoverageAt"]
+        if result["external"] is not None and (kind == "supplement" or main_known):
+            continue
+        value, = db.execute(
+            "SELECT json_extract(report,'$.complete','$.coverage','$.discovery','$.pendingReviewCount','$.external') "
+            "FROM tasks WHERE id=?", (task,),
+        ).fetchone()
+        complete, summary, discovery, pending, external = json.loads(value)
+        if isinstance(external, dict) and result["external"] is None:
+            result["external"] = external
+        if kind == "supplement":
+            continue
+        if status == "success" and complete is True and not result["lastCompleteUpdateAt"]:
+            result["lastCompleteUpdateAt"] = finished
+        if isinstance(summary, dict) and result["lastCoverage"] is None:
+            result.update(lastCoverageAt=finished, lastCoverageKind=kind, lastCoverage=summary,
+                          discovery=discovery, pendingReviewCount=pending,
+                          lastCoverageComplete=complete if isinstance(complete, bool) else None)
+    return result
+
+
+@_current
 def overview(path: Path) -> dict:
-    with database.reader(path) as db:
-        head = database.read_head(db)
+    from . import reviews
+
+    with _view(path) as (db, head, _, eligibility):
         editions = confirmed(db)
-        checked = db.execute("SELECT max(finished) FROM tasks WHERE kind IN ('check','update','scheduled')").fetchone()[0]
         running = db.execute(f"SELECT {_TASK_FIELDS} FROM tasks WHERE status='running'").fetchone()
         local = db.execute("SELECT content FROM maintenance WHERE name='localChanges'").fetchone()
         return {**_pointers(head, editions), "previousVersion": head.previous,
-                **_stats(db, head.active), "lastCheckedAt": checked,
+                **_stats(db, head.active, eligibility), **coverage.published(db, head.active, eligibility),
+                **_recent(db), "reviewCounts": reviews.stats(db),
                 "running": _task(running, editions) if running else None, "localChanges": json.loads(local[0]) if local else []}
 
 
 def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,
-              version: int | None = None, revision: str | None = None) -> dict:
-    if page < 1 or not 1 <= page_size <= 100 or section and section not in CATEGORY_DIRECTORIES:
+              version: int | None = None, revision: str | None = None, status: str = "", source: str = "") -> dict:
+    if (page < 1 or not 1 <= page_size <= 100 or section and section not in CATEGORY_DIRECTORIES
+            or status not in STATUS_FILTERS):
         raise ValueError("无效的资料分类或分页参数")
-    with database.reader(path) as db:
-        head, selected = selection(db, version, revision)
-        where = "FROM documents WHERE version=? AND (?='' OR section=?) AND (?='' OR instr(lower(raw),lower(?))>0)"
-        args = (selected, section, section, q, q)
+    with _view(path, version, revision) as (db, head, selected, eligibility):
+        where = ("FROM documents WHERE version=? AND (?='' OR section=?) AND (?='' OR instr(lower(raw),lower(?))>0)"
+                 " AND (?='' OR instr(lower(url), lower(?))>0)")
+        args = (selected, section, section, q, q, source, source)
+        if status in _ELIGIBILITY_FILTERS:
+            db.create_function("eligibility", 1, eligibility.get)
+            where += " AND eligibility(path)=?"
+            args += (_ELIGIBILITY_FILTERS[status],)
+        elif status == "conflict":
+            where += " AND " + coverage.CONFLICT
+        elif status == "partial":
+            where += f" AND {coverage.WARNING}<>''"
+        elif status:
+            where += " AND status=?"
+            args += (status,)
         total = db.execute("SELECT count(*) " + where, args).fetchone()[0]
         rows = db.execute(f"SELECT {_SUMMARY} {where} ORDER BY path LIMIT ? OFFSET ?",
                           (*args, page_size, (page - 1) * page_size))
-        return {"version": selected, "revision": head.revision, "items": [_summary(row) for row in rows],
+        return {"version": selected, "revision": head.revision, "items": [_summary(row, eligibility) for row in rows],
                 "total": total, "page": page, "pageSize": page_size}
 
 
 def document(db_path: Path, path: str, *, version: int | None = None, revision: str | None = None) -> dict | None:
-    with database.reader(db_path) as db:
-        head, selected = selection(db, version, revision)
+    with _view(db_path, version, revision) as (db, head, selected, eligibility):
         args = (selected, path)
         row = db.execute(f"SELECT {_SUMMARY},raw,source FROM documents WHERE version=? AND path=?", args).fetchone()
         if not row:
@@ -176,12 +288,15 @@ def document(db_path: Path, path: str, *, version: int | None = None, revision: 
                       "SELECT url,digest,json_extract(metadata,'$.mime'),length(data) FROM links "
                       "JOIN assets USING(version,url) JOIN blobs ON sha256=digest "
                       "WHERE version=? AND path=? ORDER BY position", args)]
-    parsed = parse_document(path, row[8])
+    raw = row[9]
+    parsed = parse_document(path, raw)
     metadata = json.loads(json.dumps(parsed.metadata, default=lambda value: value.isoformat()))
-    source = json.loads(row[9])
+    source = json.loads(row[10])
     if source.get("verifiedDate"):
         metadata.update(verified_at=source["verifiedDate"], last_checked_at=source["verifiedDate"])
-    return {**_summary(row), "version": selected, "revision": head.revision, "restriction": row[7],
+    result = _summary(row, eligibility)
+    reason = row[7] or ("当前资料或关联证据已受限" if result["restricted"] else "")
+    return {**result, "version": selected, "revision": head.revision, "restriction": reason,
             "identity": identity[0], "identityReview": bool(identity[1]),
             "htmlArchive": "stored" if archived else "digest" if source.get("htmlSha256") else "none",
-            "body": row[8].split("+++", 2)[-1].strip(), "metadata": metadata, "source": source, "assets": assets}
+            "body": raw.split("+++", 2)[-1].strip(), "metadata": metadata, "source": source, "assets": assets}

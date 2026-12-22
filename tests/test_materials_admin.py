@@ -43,11 +43,15 @@ class _Scheduler:
     def save_settings(self, store, revision, settings):
         return store.save_materials(revision, settings)
 
-    def submit(self, action, expected=None):
+    def submit(self, action, expected=None, review=None):
         if self.running:
             raise RuntimeError("busy")
         if action == "rollback" and expected != (2, 1):
             raise ValueError("stale")
+        if action == "review":
+            if review["revision"] != "current":
+                raise ValueError("stale")
+            self.review = review
         self.running = True
         return action + "-task"
 
@@ -77,7 +81,7 @@ async def _login(client):
 async def test_materials_admin_browsing_and_revision(server):
     scheduler, app = server
     async with _browser(app) as client:
-        for route in ("status", "settings", "versions", "documents", "history", "tickets/test", "download/test"):
+        for route in ("status", "settings", "versions", "documents", "history", "reviews", "tickets/test", "download/test"):
             assert (await client.get(BASE + "/" + route)).status_code == 401
         await _login(client)
         status = (await client.get(BASE + "/status")).json()
@@ -120,7 +124,7 @@ async def test_command_guards_and_rollback_version(server):
     scheduler, app = server
     async with _browser(app) as client:
         await _login(client)
-        for route in ("check", "update", "rollback", "asset", "export"):
+        for route in ("check", "update", "rollback", "asset", "export", "supplement", "review"):
             for headers in ({"X-CSRF-Token": "invalid"}, {"Origin": "https://example.org"}):
                 assert (await client.post(BASE + "/" + route, json={}, headers=headers)).status_code == 403
         for route, data in (("update", {"url": "example"}), ("asset", {"sha256": "../a"}),
@@ -129,7 +133,7 @@ async def test_command_guards_and_rollback_version(server):
             assert (await client.post(BASE + "/" + route, json=data)).status_code == 400
         conflict = await client.post(BASE + "/rollback", json={"version": 3, "previousVersion": 2})
         assert conflict.status_code == 409 and conflict.json()["error"] == "stale_revision"
-        for action in ("rollback", "check", "update"):
+        for action in ("rollback", "check", "update", "supplement"):
             scheduler.running = False
             payload = {"version": 2, "previousVersion": 1} if action == "rollback" else {}
             response = await client.post(BASE + "/" + action, json=payload)
@@ -137,6 +141,24 @@ async def test_command_guards_and_rollback_version(server):
             assert (await client.post(BASE + "/update", json={})).status_code == 409
         assert app.state.writes.drain()
         assert (await client.post(BASE + "/export", json={})).status_code == 503
+
+
+async def test_review_accepts_only_current_scoped_identifiers(server):
+    scheduler, app = server
+    async with _browser(app) as client:
+        await _login(client)
+        payload = {"version": 2, "revision": "current", "ids": ["a", "b"], "action": "approve"}
+        for invalid in ({"version": True}, {"revision": None}, {"ids": ["a", "a"]}, {"ids": []},
+                        {"ids": [str(i) for i in range(51)]}, {"ids": [None]}, {"action": "edit"},
+                        {"text": "untrusted change"}, {"ids": "a"}):
+            assert (await client.post(BASE + "/review", json=payload | invalid)).status_code == 400
+        assert (await client.post(BASE + "/supplement", json={"url": "example"})).status_code == 400
+        stale = await client.post(BASE + "/review", json=payload | {"revision": "old"})
+        assert stale.status_code == 409 and stale.json()["error"] == "stale_revision"
+        response = await client.post(BASE + "/review", json=payload)
+        assert response.status_code == 202 and response.json() == {"taskId": "review-task"}
+        assert scheduler.review == payload
+        assert (await client.post(BASE + "/supplement", json={})).status_code == 409
 
 
 async def _export(client, digest=None, **selection):

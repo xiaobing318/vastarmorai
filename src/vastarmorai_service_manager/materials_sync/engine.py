@@ -16,10 +16,12 @@ import anyio
 
 from vastarmorai_mcp_materials.materials import parse_document
 
-from . import adapters, assets, comparison, verification
-from .adapters.contracts import ORIGIN
+from . import adapters, assets, comparison, coverage, discovery, external, reviews, verification
+from .adapters.contracts import ORIGIN, wallpaper_filter
+from .adapters.columns import eligible, eligible_single
+from .column_inventory import KINDS as COLUMN_KINDS
 from .fetcher import MAX_IN_FLIGHT, BudgetExceeded, Fetcher
-from .history import Evidence, asset_key, detail, resource_url
+from .history import UNLISTED, Evidence, asset_key, detail, news_disputes, resource_url
 from .originals import Blob
 
 if TYPE_CHECKING:
@@ -27,15 +29,17 @@ if TYPE_CHECKING:
 
 
 _EXTERNAL = (
-    ("catalog:support", "技术支持", "technical_support_catalog", "technical_support_article"),
     ("catalog:support", "智能小瀚", "smart_qa_entry", None),
-    ("catalog:media", "社群服务", "community_service", None),
-    ("catalog:media", "产品评测", "product_review_catalog", "product_review_entry"),
-    ("catalog:media", "产品视频", "product_video_catalog", "product_video_entry"),
 )
 _DETACHED = "官网外部入口已变更，旧关联内容尚未核验"
 _UNRESOLVED = "官网条目的业务身份无法唯一确认，等待人工核验"
-_ANSWER_FIELDS = ("invalidated_fields", "invalidated_sections", "image_transcription_status",
+_ROOTS = {"news_article": ORIGIN + "/news/", "product_detail": ORIGIN + "/vga/",
+          "driver_entry": ORIGIN + "/download/", "wallpaper": ORIGIN + "/wallpaper/"}
+_CATALOGUES = {"news_catalog": "news_article", "product_series": "product_detail",
+               "driver_group": "driver_entry", "driver_catalog": "driver_entry",
+               "wallpaper_catalog": "wallpaper", "wallpaper_filter_catalog": "wallpaper"}
+_ANSWER_FIELDS = ("invalidated_fields", "invalidated_sections", "reviewed_fields", "revoked_fields",
+                  "image_transcription_status",
                   "asset_urls", "related_urls", "transcription_status", "source_status")
 
 
@@ -77,8 +81,13 @@ class _InvalidPage(ValueError):
     """官网内容校验失败会使历史证据失效，网络故障单独处理。"""
 
 
-def _parse(url: str, raw: bytes) -> tuple[adapters.Page, Blob]:
-    page = adapters.parse_page(url, raw)
+def _parse(url: str, raw: bytes, column: tuple[str, str] | None = None,
+           single: bool = False) -> tuple[adapters.Page, Blob]:
+    if column:
+        page = (adapters.parse_single(url, raw, *column, from_map=not column[0]) if single
+                else adapters.parse_column(url, raw, *column))
+    else:
+        page = adapters.parse_page(url, raw)
     if not page.records:
         raise ValueError("官网资料为空")
     text = verification.visible(raw)
@@ -113,6 +122,28 @@ class _Round:
         self.present: set[str] = set()
         self.products_complete = True
         self.probing_history = False
+        self.discovery = discovery.Discovery(progress)
+        self.discovery.columns.origins = set(repository.maintenance("columnOrigins"))
+        self.previous_columns = {}
+        self.previous_singles = set()
+        self.previous_articles = set()
+        self.navigation_history = set()
+        for evidence in self.history:
+            for path, doc in evidence.docs.items():
+                if doc.metadata["page_type"] in {"product_detail", "news_article"}:
+                    self.previous_articles.add(detail(doc.source_url))
+                if doc.metadata["page_type"] in COLUMN_KINDS:
+                    url = detail(doc.source_url)
+                    if doc.metadata["page_type"] == "site_article":
+                        self.previous_articles.add(url)
+                    elif eligible_single(url):
+                        self.previous_singles.add(url)
+                    if eligible(url) or url in self.previous_singles:
+                        self.previous_columns.setdefault(url, (doc.metadata.get("column", ""), doc.category))
+                        if not evidence.sources[path].get("facts", {}).get("sitemap_only"):
+                            self.navigation_history.add(url)
+        self.probes: dict[str, set[str]] = defaultdict(set)
+        self.pending_review: set[str] = set()
         self.confirmations: dict[str, int] = {}
         manifest = repository.maintenance("source-manifest.json")
         self.hashes = comparison.seed_hashes(manifest)
@@ -180,11 +211,14 @@ class _Round:
                     consume(slot, True)
             raise
 
-    def _report(self, path: str, kind: str, detail: str, source: str) -> None:
-        self.changes.append({"path": path, "kind": kind, "detail": detail, "source": source})
+    def _report(self, path: str, kind: str, detail: str, source: str, *, external: bool = False) -> None:
+        change = {"path": path, "kind": kind, "detail": detail, "source": source}
+        if external:
+            change["scope"] = "external"
+        self.changes.append(change)
 
     def _restrict(self, reasons: dict[Evidence, dict[str, str]], *, withdrawn: dict[str, bool] | None = None,
-                  buffered: bool = False) -> None:
+                  memberships: dict[int, dict[str, tuple[str, str]]] | None = None, buffered: bool = False) -> None:
         # A cancellation between two writes would otherwise let a rollback
         # revive invalid material. Include all dependents in this same commit.
         changes = {e.snapshot.version: restrictions for e in self.history
@@ -193,9 +227,9 @@ class _Round:
             # Keep these restrictions, including dependent paths, if an earlier
             # independent change is published after the budget runs out.
             self.deferred.update(reasons.get(self.active, {}))
-        if not self.check and (withdrawn or changes):
+        if not self.check and (withdrawn or changes or memberships):
             try:
-                self.repository.restrict_versions(changes, withdrawn=withdrawn)
+                self.repository.restrict_versions(changes, withdrawn=withdrawn, memberships=memberships)
             except ValueError as exc:
                 raise RuntimeError("未能提交资料失效状态") from exc
 
@@ -203,6 +237,51 @@ class _Round:
         """Reappearing evidence cannot restore its dependents until it is accepted."""
         affected = comparison.affected_paths(self.active.dependents, paths)
         self.deferred.update(affected & self.snapshot.restrictions.keys())
+
+    def _awaiting_directory(self, record: adapters.Record) -> str | None:
+        if record.page_type in COLUMN_KINDS:
+            columns = self.discovery.columns
+            root = record.facts["column_url"]
+            if root not in columns.verified:
+                return "site_article:" + root
+        kind = _CATALOGUES.get(record.page_type, record.page_type)
+        if record.key in {"catalog:products", "catalog:graphics_cards"}:
+            kind = "product_detail"
+        if (kind in _ROOTS and _ROOTS[kind] in self.discovery.urls
+                and (not self.probing_history or kind not in self.directories)):
+            return kind
+        return None
+
+    def _defer_unconfirmed_reappearances(self) -> None:
+        """One successfully parsed page cannot release a previously suspended binding."""
+        catalogues = defaultdict(set)
+        held = defaultdict(set)
+        for key, record in self.records.items():
+            kind = self._awaiting_directory(record)
+            path = self.destinations[key]
+            if not kind or path in self.invalid:
+                continue
+            if record.page_type in COLUMN_KINDS:
+                # A partially read column cannot supply even a first publication.
+                held[kind].add(path)
+                continue
+            if record.page_type != kind:
+                catalogues[kind].add(path)
+            for evidence in self.history:
+                old = evidence.paths.get(evidence.match(record))
+                if not old or self.bindings[evidence.identities[old]] is not evidence:
+                    continue
+                if (old in evidence.snapshot.restrictions or evidence.identities[old] in self.strikes
+                        or evidence.docs[old].metadata.get("source_status") == "changed_unverified"):
+                    held[kind].add(path)
+                    break
+        for kind, paths in held.items():
+            # Also hold aggregate pages that could repeat the unconfirmed title or SKU.
+            paths.update(catalogues[kind])
+            self.deferred.update(paths)
+            self._defer_recovery(paths)
+            for path in sorted(paths):
+                self._report(path, "restricted", "官网目录尚未完整互证，暂缓恢复引用", self.provenance[path]["url"])
 
     def _reappeared(self, identities: set[str]) -> None:
         # A confirmed reappearance breaks the streak even if this candidate
@@ -214,8 +293,10 @@ class _Round:
 
     def _failed_page(self, url: str, message: str, *, unsafe: bool, buffered: bool = False) -> None:
         self.errors.append(f"{url} — {message}")
-        if (not self.probing_history
-                and urlsplit(url).path.strip("/").partition("/")[0] in ("vga", *adapters.products.SERIES)):
+        catalogue = self.observed.get("catalog:graphics_cards")
+        if not self.probing_history and (
+                urlsplit(url).path.strip("/").partition("/")[0] in ("vga", *adapters.products.SERIES)
+                or catalogue and url in catalogue.related_urls):
             self.products_complete = False
         if unsafe:
             self.resolved.add(url)
@@ -261,10 +342,8 @@ class _Round:
                     reasons[evidence][path] = "官网目录已缺少该条目，等待完整检查确认下架"
 
     def _catalogues(self, url: str, page: adapters.Page, reasons: dict[Evidence, dict[str, str]]) -> None:
-        if url == ORIGIN + "/download/":
-            self._directory("driver_entry", reasons)
         if any(record.page_type == "wallpaper_catalog" for record in page.records):
-            self.wallpages[url] = {url, *page.links}
+            self.wallpages[url] = {url, *(link for link in page.links if "?" not in link)}
             visited = set(self.wallpages)
             expected = {f"{ORIGIN}/wallpaper/" if i == 1 else f"{ORIGIN}/wallpaper_{i}/"
                         for i in range(1, len(visited) + 1)}
@@ -309,7 +388,7 @@ class _Round:
                     continue
                 old_path = evidence.paths[key]
                 identity = evidence.identities[old_path]
-                if (key == record.key and self.bindings[identity] is evidence
+                if (key == record.key and self.bindings[identity] is evidence and not self._awaiting_directory(record)
                         and evidence.same_identity(old_path, record)):
                     returned.add(identity)
                 if "fingerprint" not in evidence.sources[old_path]:
@@ -378,19 +457,200 @@ class _Round:
         self.pages += 1
         return page.links
 
+    def _listing_conflicts(self) -> None:
+        """A conflicting row must not become eligible by staging it as a fresh document."""
+        disputes = news_disputes(self.records)
+        if disputes:
+            self.errors.extend(sorted(set(disputes.values())))
+        disputes.update(self.discovery.columns.disputes)
+        disputes.update({key: "驱动分组与其他官网记录不一致，等待核验"
+                         for key in self.discovery.driver_conflicts})
+        disputes.update({key: "壁纸筛选结果与其他官网记录不一致，等待核验"
+                         for key in self.discovery.wallpaper_conflicts})
+        if not disputes:
+            return
+        self._restrict({e: {e.paths[k]: message for k, message in disputes.items() if k in e.paths}
+                        for e in self.history})
+        for key, reason in disputes.items():
+            if path := self.destinations.get(key):
+                self.invalid[path] = self.provenance[path]["warning"] = reason
+                self.provenance[path]["listingConflict"] = True
+                self._report(path, "conflict", reason, self.records[key].source_url)
+
+    def _freeze_listings(self, seen: set[str], fetcher: Fetcher) -> None:
+        """Capture direct membership before any fallback request can supply a record."""
+        self.errors.extend(self.discovery.errors)
+        self._listing_conflicts()
+        if self.discovery.drivers_complete:
+            reasons = defaultdict(dict)
+            self._directory("driver_entry", reasons)
+            self._restrict(reasons)
+        if self.wallpages and "wallpaper" not in self.directories:
+            self.errors.append("壁纸列表各分页未能互相印证")
+        if (self.discovery.wallpaper_conflicts
+                or any(wallpaper_filter(url) for url in self.discovery.urls - self.discovery.pages)):
+            self.directories.discard("wallpaper")
+
+        products = {key: record for key, record in self.records.items()
+                    if record.page_type in ("catalog", "product_series")}
+        if issues := comparison.validate_listing(products, set()):
+            self.errors.extend(issues)
+            self.products_complete = False
+        elif "catalog:graphics_cards" in products:
+            self.directories.add("product_detail")
+        news = {key: record for key, record in self.records.items() if record.page_type == "news_catalog"}
+        urls = {record.source_url for record in news.values()}
+        if issues := comparison.validate_listing(news, urls):
+            self.errors.extend(issues)
+        elif news and all(self.destinations[key] not in self.invalid for key in news):
+            self.directories.add("news_article")
+
+        # A historical URL may only disprove the availability of its own binding.
+        # Never probe an old alias in place of a moved SKU or a failed directory.
+        delisted = set()
+        complete_navigation = not self.errors and ORIGIN + "/" in self.discovery.pages
+        detached = self.discovery.columns.detached(self.history)
+        for evidence in self.history:
+            for key, path in evidence.paths.items():
+                doc = evidence.docs[path]
+                kind = doc.metadata["page_type"]
+                if key in self.records or key in self.moves[evidence]:
+                    continue
+                if kind in COLUMN_KINDS:
+                    root = evidence.sources[path].get("facts", {}).get("column_url")
+                    if (not complete_navigation and root not in self.discovery.columns.verified
+                            and root not in detached):
+                        continue
+                elif (kind not in {"news_article", "product_detail"}
+                      or _ROOTS[kind] in seen and kind not in self.directories):
+                    continue
+                identity = evidence.identities[path]
+                url = detail(doc.source_url)
+                if kind in COLUMN_KINDS and url in seen and (
+                        url not in self.discovery.columns.routes or
+                        url in self.discovery.columns.records and self.discovery.columns.records[url].key != key):
+                    # A specialist catalogue has taken over a formerly generic route.
+                    delisted.add(identity)
+                if self.bindings[identity] is evidence and url not in seen:
+                    if kind in COLUMN_KINDS:
+                        if url not in self.previous_columns:
+                            continue
+                        fetcher.column_pages.add(url)
+                    self.probes[url].add(identity)
+                    if kind in COLUMN_KINDS or kind in self.directories:
+                        delisted.add(identity)
+                    if kind == "product_detail" and evidence.retained_product_url(path, url):
+                        fetcher.product_pages.add(url)
+        if delisted:
+            # Failed or cancelled detail requests cannot undo a reliable removal
+            # from the catalogue. They also cannot supply a missing observation.
+            self._restrict_identities(delisted, "官网目录已移除该条目，暂停引用并等待复核")
+
+    def _restrict_identities(self, identities: set[str], reason: str, *, buffered: bool = False) -> None:
+        self._restrict({e: {e.by_identity[i]: reason for i in identities if i in e.by_identity}
+                        for e in self.history}, buffered=buffered)
+
+    def _history_result(self, url: str, page: adapters.Page | None, *, buffered: bool) -> None:
+        """An unlisted but live page resets its own streak without reviving its contents."""
+        identities = self.probes[url]
+        message = UNLISTED if page else "官网详情已无法访问，等待完整检查确认下架"
+        self._restrict_identities(identities, message, buffered=buffered)
+        self.resolved.add(url)
+        if page is None:
+            if not buffered:
+                self.missing.add(url)
+            return
+        self.pending_review.update(identities)
+        returned = set()
+        for identity in identities:
+            evidence = self.bindings[identity]
+            path = evidence.by_identity[identity]
+            if any(evidence.same_identity(path, record) for record in page.records):
+                returned.add(identity)
+            if evidence is not self.active:
+                self._report(path, "restricted", UNLISTED, url)
+        self._reappeared(returned)
+
+    async def _map_parents(self, fetcher: Fetcher, seen: set[str]) -> None:
+        """Resolve overlapping map entries before concurrent workers bind any of their records."""
+        columns = self.discovery.columns
+        entries = columns.map_entries(seen, self.previous_articles)
+        if not entries:
+            return
+        fetcher.column_pages.update(entries)
+        cache = self.discovery.map_responses
+        remaining = 8 * 1024 * 1024 - sum(len(item.body) for item in cache.values())
+        pending = deque(entries)
+        menus = {}
+
+        async def inspect(url: str):
+            response = None
+            try:
+                response = cache.get(url) or await fetcher.get(url)
+                if response.url != url or response.status in {404, 410}:
+                    return response, None
+                page, _ = await anyio.to_thread.run_sync(
+                    _parse, url, response.body, entries[url], url.endswith(".html"), limiter=self.parsers)
+                return response, page
+            except BudgetExceeded:
+                raise
+            except ValueError:
+                # The ordinary scan records failures. This pass cannot admit
+                # articles, update restrictions or count a missing observation.
+                return response, None
+
+        def register(slot: _Pending, buffered: bool) -> None:
+            nonlocal remaining
+            if buffered:
+                return
+            url = slot.url
+            response, page = slot.result()
+            if response and url not in cache and len(response.body) <= remaining:
+                cache[url] = response
+                remaining -= len(response.body)
+            menus[url] = {}
+            if page is None:
+                return
+            # A directory can be reached through any number of named pages.
+            # Record its membership before admitting shortcuts as standalones.
+            for target, _, _ in page.columns:
+                if target.endswith(".html"):
+                    columns.members.add(target)
+            for target, title, category in (*page.columns, *page.single_pages):
+                if target == url or target in seen:
+                    continue
+                if target.endswith(".html") and not columns.possible_single(target, self.previous_articles):
+                    continue
+                menus[url][target] = (title, category)
+                if target not in entries:
+                    if len(entries) + len(seen) >= 2000:
+                        raise BudgetExceeded("官网栏目菜单超出发现上限")
+                    entries[target] = (title, category)
+                    fetcher.column_pages.add(target)
+                    pending.append(target)
+
+        await self._ordered(fetcher, "pages", pending, inspect, register, done=len(self.discovery.pages))
+        columns.prefer_parents(menus)
+
     async def _scan(self, fetcher: Fetcher) -> None:
         queue = deque(adapters.SEEDS)
         seen = set(queue)
         visited = self.resolved
+        columns = self.discovery.columns
 
         type Result = tuple[str, tuple[adapters.Page, Blob] | None]
 
         async def prepare(url: str) -> Result:
-            response = await fetcher.get(url)
+            response = self.discovery.map_responses.pop(url, None) or await fetcher.get(url)
             if response.url != url or response.status in {404, 410}:
                 return response.url, None
             try:
-                parsed = await anyio.to_thread.run_sync(_parse, url, response.body, limiter=self.parsers)
+                context = (self.previous_columns if self.probing_history else columns.routes).get(url)
+                singles = self.previous_singles if self.probing_history else columns.standalone
+                args = (context, url in singles) if context else ()
+                parsed = await anyio.to_thread.run_sync(_parse, url, response.body, *args, limiter=self.parsers)
+                if url in columns.routes and not self.probing_history:
+                    parsed = columns.bind(url, parsed[0]), parsed[1]
             except ValueError as exc:
                 raise _InvalidPage(str(exc)) from exc
             return response.url, parsed
@@ -402,28 +662,32 @@ class _Round:
             except BudgetExceeded:
                 raise
             except ValueError as exc:
+                if isinstance(exc, _InvalidPage) and url in columns.routes:
+                    columns.unsupported.add(url)
                 self._failed_page(url, str(exc), unsafe=isinstance(exc, _InvalidPage), buffered=buffered)
                 return
             # 重定向到首页或第一页，不能用作目录、分页或详情仍然存在的证据。
             if final != url:
                 self._failed_page(url, f"官网页面重定向至其他地址 {final}", unsafe=True, buffered=buffered)
                 return
+            if self.probing_history:
+                self._history_result(url, parsed[0] if parsed else None, buffered=buffered)
+                return
             if parsed is None:
-                if self.probing_history and not buffered:
-                    self.missing.add(url)
-                    visited.add(url)
-                    message = "官网详情已无法访问，等待完整检查确认下架"
-                    self._restrict({e: e.unavailable(url, message) for e in self.history})
-                else:
-                    self._failed_page(url, "官网链接失效，目录仍可见", unsafe=True, buffered=buffered)
+                self._failed_page(url, "官网链接失效，目录仍可见", unsafe=True, buffered=buffered)
                 return
             if url in visited:
                 return
             try:
-                links = self._accept(url, *parsed, buffered=buffered)
+                page = self.discovery.observe(url, parsed[0], buffered=buffered, fetcher=fetcher)
+                links = self._accept(url, page, parsed[1], buffered=buffered)
+            except BudgetExceeded:
+                raise
             except ValueError as exc:
                 self._failed_page(url, str(exc), unsafe=True, buffered=buffered)
                 return
+            if not buffered:
+                columns.accepted(url, page)
             visited.add(url)
             for link in links:
                 if link not in seen:
@@ -432,29 +696,43 @@ class _Round:
                     queue.append(link)
                     seen.add(link)
 
-        # Probe historical detail URLs only after all officially linked pages
-        # and redirects have been visited. Absence from one menu is insufficient.
-        for probing in (False, True):
-            if probing:
-                self.probing_history = True
-                issues = comparison.validate_listing(self.records, visited)
-                self.errors.extend(issues)
-                if issues and "catalog:products" in self.records:
-                    products = {k: r for k, r in self.records.items() if r.page_type in ("catalog", "product_series")}
-                    if comparison.validate_listing(products, set()):
-                        self.products_complete = False
-                if self.wallpages and "wallpaper" not in self.directories:
-                    self.errors.append("壁纸列表各分页未能互相印证")
-                for evidence in self.history:
-                    for key, path in evidence.paths.items():
-                        doc = evidence.docs[path]
-                        if (key not in self.records and key not in self.moves[evidence]
-                                and doc.metadata["page_type"] in {"product_detail", "news_article"}):
-                            url = detail(doc.source_url)
-                            if url not in seen and url not in visited:
-                                queue.append(url)
-                                seen.add(url)
-            await self._ordered(fetcher, "pages", queue, prepare, consume, done=len(seen) - len(queue))
+        async def collect_columns(*, include_singles: bool) -> None:
+            while True:
+                pending = columns.admit(seen)
+                if not pending and include_singles:
+                    pending = columns.singles(seen, self.previous_articles)
+                if not pending:
+                    return
+                self.discovery.urls.update(pending)
+                fetcher.column_pages.update(pending)
+                await self._ordered(fetcher, "pages", deque(pending), prepare, consume, done=len(seen) - len(pending))
+
+        try:
+            await self._ordered(fetcher, "pages", queue, prepare, consume)
+            # A shortcut must never claim a detail before the last public
+            # directory has had an opportunity to establish its membership.
+            await collect_columns(include_singles=False)
+        except BudgetExceeded:
+            self.errors.extend(columns.validate())
+            self._listing_conflicts()
+            raise
+        # The map can exhaust the remaining requests after all directories
+        # have been read. Keep their restrictions but never count a removal.
+        try:
+            await self.discovery.survey_map(fetcher)
+            columns.sitemap(self.discovery.map_roots, self.navigation_history)
+            await self._map_parents(fetcher, seen)
+            await collect_columns(include_singles=True)
+            await self.discovery.finish(fetcher, self.records, False)
+        except BudgetExceeded:
+            self.errors.append("站点地图与新增栏目未完成核对")
+            self.errors.extend(columns.validate())
+            self.probing_history = True
+            self._freeze_listings(seen, fetcher)
+            raise
+        self.probing_history = True
+        self._freeze_listings(seen, fetcher)
+        await self._ordered(fetcher, "pages", deque(self.probes), prepare, consume, done=len(seen))
 
     def _defer_product_moves(self) -> None:
         """An unreachable detail could still claim the SKU. Keep its old identity and strike."""
@@ -511,6 +789,8 @@ class _Round:
                     aliases[alias].add(identity)
         present = set()
         for key, record in self.records.items():
+            if self._awaiting_directory(record):
+                continue
             source = self.provenance[self.destinations[key]]
             alias = source["identityKey"]
             path = self.paths.get(key)
@@ -551,6 +831,8 @@ class _Round:
     async def _originals(self, fetcher: Fetcher) -> None:
         owners = defaultdict(list)
         for path, urls in self.resources.items():
+            if path in self.deferred:
+                continue
             for url in urls:
                 owners[url].append(path)
         # Only current records can gain attachments. A historical check can
@@ -629,23 +911,28 @@ class _Round:
         kind = doc.metadata["page_type"]
         if self.errors:
             return False
-        if kind in {"product_detail", "news_article"}:
+        if kind in COLUMN_KINDS or kind in {"product_detail", "news_article"}:
             return detail(doc.source_url) in self.missing
-        if kind in {"driver_entry", "wallpaper"}:
-            return kind in self.directories
-        return True
+        # Only inventories can prove a disappearance. Fixed policy, brand and
+        # support pages cannot be removed just because their menu link vanished.
+        return _CATALOGUES.get(kind, kind) in self.directories and kind != "driver_catalog"
 
     def _absence(self, path: str, changes: dict, sources: dict) -> None:
         doc = self.old[path]
         source = self.sources[path].copy()
-        count = self.confirmations.get(self.active.identities[path])
-        if path in self.invalid:
+        identity = self.active.identities[path]
+        count = self.confirmations.get(identity)
+        if identity in self.pending_review:
+            source.update(missing=self.strikes.get(identity, 0), warning=UNLISTED)
+            self._report(path, "restricted", UNLISTED, doc.source_url)
+        elif path in self.invalid:
             self._report(path, "restricted", self.invalid[path], doc.source_url)
         elif not count and path in self.blocked:
             self._report(path, "restricted", self.blocked[path], doc.source_url)
         elif not count:
             source["warning"] = "本次官网检查不完整，沿用上次核验结果。"
         else:
+            source.pop("warning", None)
             source.update(missing=count, checkedAt=self.now.isoformat())
             message = "官网已连续两轮确认下架" if count >= 2 else "官网目录缺失，等待下轮复核"
             if count >= 2:
@@ -664,14 +951,16 @@ class _Round:
                 self.confirmations[identity] = min(2, self.strikes.get(identity, 0) + 1)
         # Only the authoritative binding determines absence. Every retained
         # copy and its own dependents must lose eligibility in the same commit.
-        self._restrict({
-            evidence: {path: "官网目录缺失，等待下轮复核" for identity, path in evidence.by_identity.items()
-                       if identity in self.confirmations}
-            for evidence in self.history
-        })
+        self._restrict_identities(set(self.confirmations), "官网目录缺失，等待下轮复核")
 
     def _compare_sources(self) -> None:
-        notes = comparison.conflicts(self.records)
+        current_records = {k: r for k, r in self.records.items() if self.destinations[k] not in self.deferred}
+        notes = comparison.conflicts(current_records)
+        if self.probes:
+            blocked = {asset_key(url) for url in self.probes if url in self.resolved}
+            notes = {key: [note for note in entries if not any(
+                asset_key(url) in blocked for url in comparison.citations(note))]
+                for key, entries in notes.items()}
         restrict = {}
         for evidence in self.history:
             reasons = {}
@@ -768,7 +1057,11 @@ class _Round:
         if not previous or not previous.get("htmlSha256"):
             return source
         observed = previous.copy()
-        for key in ("checkedAt", "checkedHtmlSha256", "missingAssets", "missing", "warning"):
+        for key in ("lastAttemptAt", "publisherEntryCheckedAt"):
+            if key in source:
+                observed[key] = source[key]
+        for key in ("checkedAt", "checkedHtmlSha256", "missingAssets", "missing", "warning", "listingConflict",
+                    "reviewableManual", "bodyCheckedAt"):
             if key in source:
                 observed[key] = source[key]
             else:
@@ -837,6 +1130,7 @@ class _Round:
                 path, record, baseline, available, verified,
                 source["conflicts"], self.invalid.get(path, ""), prior=prior, withdrawn=frozenset(source["withdrawn"]),
             )
+            rendered = reviews.merge(self.repository, path, rendered, src, source, available, check=self.check)
             sources[path] = source
             files = [cached.get(u, u) for u in self.resources[path] if u in available]
             files.extend(u for u in self.links.get(path, ()) if "://" not in u and u.rsplit("/", 1)[-1] in rendered.body)
@@ -858,6 +1152,7 @@ class _Round:
             detail = comparison.changeset(prior.body if prior else "", rendered.body)
             self._report(path, kind, detail or "来源、关联资源或核验状态变化", record.source_url)
 
+        self.external.merge(changes, sources, links, self.downloaded)
         candidate = None
         if not self.check:
             if fetcher.cancelled():
@@ -879,13 +1174,17 @@ class _Round:
                 self.refresh(self.snapshot.version, **updates)
         return {
             "candidate": candidate, "changes": self.changes, "complete": not self.errors, "errors": self.errors,
+            "pendingReviewCount": len(self.pending_review), "coverage": coverage.round_summary(self),
+            "discovery": self.discovery.report(), "external": self.external.report,
             "missingAssets": [{"url": url, "reason": reason} for url, reason in self.missing_assets.items()],
             "counts": {"pages": self.pages, "assets": len(self.downloaded), "records": len(self.records),
                        "bytes": fetcher.bytes, "requests": fetcher.requests},
         }
 
-    async def execute(self, cancelled: Callable[[], bool], requests_per_second: int) -> dict:
+    async def execute(self, cancelled: Callable[[], bool], requests_per_second: int, *, supplement: bool = False) -> dict:
         async with Fetcher(cancelled, requests_per_second=requests_per_second) as fetcher:
+            if supplement:
+                return await external.supplement(self, fetcher)
             self._restrict({
                 e: {path: _UNRESOLVED for paths in e.ambiguous.values() for path in paths}
                 for e in self.history if e.ambiguous
@@ -897,16 +1196,18 @@ class _Round:
                     self.products_complete = False
                 self.errors.append(str(exc))
             self._resolve_moves()
+            self._defer_unconfirmed_reappearances()
             # A failed index can hide entire pagination branches or product
             # series. Their URLs were never queued, so no fetch failure exists.
             unresolved = set().union(*(e.page_urls for e in self.history)) - self.resolved
             if self.errors:
                 self.unavailable.update(unresolved)
-            # A wallpaper can move to another page. Reading its old page
-            # does not verify the row when the remaining pages did not load.
+            # A row can move to a different page or subgroup. Reading its old
+            # page does not verify the row when the whole list did not load.
+            incomplete = {"wallpaper", "driver_entry"} - self.directories
             unseen = {e: {path for key, path in e.paths.items()
-                          if key not in self.observed and e.docs[path].metadata["page_type"] == "wallpaper"}
-                      for e in self.history[1:] if "wallpaper" not in self.directories}
+                          if key not in self.observed and e.docs[path].metadata["page_type"] in incomplete}
+                      for e in self.history[1:] if incomplete}
             self._restrict({e: e.unverified_pages(self.active, unresolved, unseen=unseen.get(e))
                             for e in self.history[1:]})
             self._compare_sources()
@@ -922,12 +1223,14 @@ class _Round:
                 missing = {asset_key(url) for url in self.missing_assets} - self.buffered_assets
                 self._restrict({e: {**e.unverified_pages(self.active, unresolved, unseen=unseen.get(e)),
                                     **e.unverified_assets(self.active, missing)} for e in self.history[1:]})
+            # Only the main site's observations can establish a missing official record.
+            self.external = await external.collect(self, fetcher)
             return self._finish(fetcher)
 
 
 def run(repository: Repository, *, check: bool, cancelled: Callable[[], bool],
         progress: Callable[[dict], None], refresh: Callable | None = None,
-        requests_per_second: int = 2) -> dict:
+        requests_per_second: int = 2, supplement: bool = False) -> dict:
     """Run inside a manager worker thread, interrupting slow network reads on shutdown."""
     async def guarded():
         async def watch(scope):
@@ -938,11 +1241,14 @@ def run(repository: Repository, *, check: bool, cancelled: Callable[[], bool],
         async with _tasks() as group:
             group.start_soon(watch, group.cancel_scope)
             try:
-                return await _Round(repository, check, progress, refresh).execute(cancelled, requests_per_second)
+                crawl = _Round(repository, check, progress, refresh)
+                return await crawl.execute(cancelled, requests_per_second, supplement=supplement)
             finally:
                 group.cancel_scope.cancel()
         raise CancelledError
 
+    if supplement and check:
+        raise ValueError("检查差异不能同时提交外链补采")
     if cancelled():
         raise CancelledError
     return anyio.run(guarded)

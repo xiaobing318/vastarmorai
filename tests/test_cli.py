@@ -266,7 +266,9 @@ def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypat
     executable.parent.mkdir(parents=True)
     executable.touch(mode=0o700)
     models = user.home / "ModelsData/TransformerModels"
-    for name in ("SmartXH/SmartXH.gguf", "SmartXH/mmproj-F16.gguf",
+    from tests.customer_stack import SMARTXH_FILES
+
+    for name in (*SMARTXH_FILES,
                  "embeddinggemma-2/embeddinggemma-2-F16.gguf", "embeddinggemma-2/mmproj-F16.gguf"):
         if available or name.startswith("SmartXH/"):
             (models / name).parent.mkdir(parents=True, exist_ok=True)

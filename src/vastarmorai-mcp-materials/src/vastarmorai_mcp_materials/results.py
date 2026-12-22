@@ -1,19 +1,21 @@
 """Render evidence, warnings and customer guidance for the five materials tools."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .config import MaterialSettings
 from .documents import (
-    _DRIVER_SECTION, _FULL_BODY_TERMS, _content_view, _evidence_status, _is_unverified, _string_list,
+    SITE_PAGES, _DRIVER_SECTION, _FULL_BODY_TERMS, _content_view, _evidence_status, _is_unverified, _string_list,
 )
-from .evidence import _apply_evidence_guidance, _requested_specs, _split_invalidated
+from .evidence import _applicable_reviews, _apply_evidence_guidance, _requested_specs, _split_invalidated
 from .passages import _excerpt, _relevant_content, _specification_passage
 from .query import _missing_model
 from .ranking import _select_hits
 from .records import SearchHit, _Evidence, _MaterialSnapshot, _Query
-from .support import WARRANTY_TERMS, WEB_FALLBACK, apply_customer_guidance
+from .support import OFFICIAL_PRIORITY, WARRANTY_TERMS, WEB_FALLBACK, apply_customer_guidance, hotline_line, official_hotline
 from .terms import _search_text
+from .wechat import album_request
 
 
 _CATEGORY_TOOLS = {
@@ -25,12 +27,13 @@ _CATEGORY_TOOLS = {
 }
 _ROUTING_TERMS = (
     ("ServiceSupport", ("驱动", "说明书", "手册", *WARRANTY_TERMS, "故障", "黑屏", "无信号", "花屏", "安装", "壁纸")),
-    ("SocialMedia", ("评测", "视频", "新闻", "新品", "发布", "微博", "微信", "热线")),
+    ("SocialMedia", ("评测", "视频", "新闻", "新品", "发布", "微博", "微信")),
     ("SalesNetwork", ("购买", "店铺", "京东", "天猫", "经销商", "价格")),
     ("AboutVASTARMOR", ("品牌", "条款", "隐私")),
     ("Products", ("参数", "规格", "尺寸", "长度", "风扇", "启停", "机箱")),
 )
 _PRICE_TERMS = ("价格", "多少钱", "售价", "报价")
+_HISTORICAL_NOTE = re.compile(r"^以下外部页面内容于 (\d{4}-\d{2}-\d{2}) 人工核验，本轮仅核对官网入口。$", re.M)
 
 
 def build_response(
@@ -41,12 +44,15 @@ def build_response(
 ) -> dict[str, Any]:
     """Limit hits, check the actual returned passages and apply scope guidance."""
     releases = category == "SocialMedia" and release_request
-    spec_requests = _requested_specs(prepared.text) if category == "Products" else ()
+    reviews = tuple(row for item in evidence if item.hit for row in item.hit.document.reviews)
+    spec_requests = _requested_specs(prepared.text, reviews) if category == "Products" else ()
     evidence = [
         part for item in evidence
         for part in _split_invalidated(item, spec_requests, multiple=len(evidence) > 1)
     ]
-    coverage = [item.hit for item in evidence if item.hit is not None]
+    # A withheld SKU can impose an answer constraint without matching a requested variant.
+    matched_paths = {hit.document.relative_path for hit in hits}
+    coverage = [item.hit for item in evidence if item.hit and item.hit.document.relative_path in matched_paths]
     mixed_support_evidence = len(evidence) > 1 and len({
         _evidence_status(hit.document.metadata) == "verified" for hit in coverage
     }) == 2
@@ -55,6 +61,11 @@ def build_response(
     # News is ordered by publication date even when the question mentions
     # multiple cards in a different order. Scope order stays as requested.
     selected = hits[:requested_limit] if releases else _select_hits(hits, coverage, prepared, requested_limit)
+    if snapshot.version is not None and coverage and all(
+            _evidence_status(hit.document.metadata) != "verified" for hit in coverage):
+        # Some clients only consume structuredContent. Do not attach unrelated
+        # verified bodies to a source-only reply, even as secondary matches.
+        selected = [hit for hit in selected if _evidence_status(hit.document.metadata) != "verified"]
     results, passages, truncated = _render_results(selected, query, prepared, spec_requests, settings)
     truncated = truncated or len(hits) > len(selected)
 
@@ -78,6 +89,12 @@ def build_response(
         "truncated": truncated,
     }
     missing_fields = _apply_evidence_guidance(response, evidence, passages, spec_requests)
+    if category == "SocialMedia" and album_request(prepared.text) and not response.get("safeAnswer"):
+        response["answerGuidance"] = (
+            "专辑入口只原样引用本轮官网导航中对应标签的完整链接，附官网 sourceUrl。"
+            "未返回链接时说明无法确认。不要猜测公众号菜单、访问路径、账号或专辑 ID。"
+            + response["answerGuidance"]
+        )
     if prepared.workload_memory:
         response["answerGuidance"] += (
             "工作负载所需的显存不是产品的显存容量版本，应单独说明已核验的设备显存。"
@@ -100,7 +117,7 @@ def build_response(
             response["message"] = "资料中没有找到与指定型号或产品编号匹配的内容。不要用其他型号替代。"
         else:
             response["message"] = "本分类没有找到匹配的瀚铠资料。"
-    if status == "no_results" and not needs_model:
+    if status == "no_results" and not needs_model and response.get("responseMode") != "source_unverified":
         recovery_hints = (
             ["请从前文补入原先的具体症状，再检索对应排障文章。前文也未说明症状时，先请用户说明。"]
             if needs_symptom else _recovery_hints(category, prepared)
@@ -128,7 +145,7 @@ def build_response(
         # One ambiguous variant does not prevent looking up a different
         # model that was explicitly named but absent from the catalogue.
         missing = missing_fields or any(item.hit is None and not _missing_model(category, item.query) for item in evidence)
-        if (missing and not needs_symptom
+        if (missing and not needs_symptom and not (category != "SocialMedia" and official_hotline(prepared.text))
                 and response.get("responseMode") not in {"source_unverified", "metadata_only"}):
             response["answerGuidance"] = WEB_FALLBACK + response["answerGuidance"]
             if "recoveryHints" in response:
@@ -155,13 +172,25 @@ def _render_results(
         allowance = min(settings.per_result_character_limit, remaining)
         document = hit.document
         verified = _evidence_status(document.metadata) == "verified"
-        view_body, omitted_sections = _content_view(document, prepared) if verified else ("", ())
-        if (
+        reviews = _applicable_reviews(document, prepared)
+        view_body, omitted_sections = _content_view(document, prepared, reviews) if verified else ("", ())
+        if (verified and document.metadata.get("page_type") == "official_channels"
+                and official_hotline(prepared.text)):
+            line = hotline_line(view_body)
+            # A partial phone number is unusable. Only include a complete field.
+            was_truncated = len(view_body) > allowance
+            content = line if len(line) <= allowance else ""
+            if line and not was_truncated and re.search(r"微信|微博|二维码|网址", prepared.text):
+                content = view_body
+        elif document.metadata.get("page_type") == "catalog" and album_request(prepared.text):
+            was_truncated = len(view_body) > allowance
+            content = "" if was_truncated else view_body
+        elif (
             document.metadata.get("page_type") == "product_detail" and len(view_body) > allowance
             and (any(spec_requests) or prepared.capacities or prepared.colors or any(t.variants for t in prepared.targets))
             and not any(term in prepared.text for term in _FULL_BODY_TERMS)
         ):
-            content, was_truncated = _specification_passage(view_body, spec_requests, allowance), True
+            content, was_truncated = _specification_passage(view_body, spec_requests, allowance, reviews), True
         else:
             content, was_truncated = _relevant_content(view_body, prepared, allowance)
         if was_truncated:
@@ -187,10 +216,21 @@ def _render_results(
         )
         if document.identity_source_urls:
             results[-1]["identitySourceUrls"] = list(document.identity_source_urls)
+        if verified and document.metadata.get("page_type") in SITE_PAGES:
+            if column := document.metadata.get("column"):
+                results[-1]["column"] = column
+            if kind := document.metadata.get("column_kind"):
+                results[-1]["columnKind"] = kind
         if document.video_details is not None:
             results[-1].update(bodyStatus="metadata_only", **document.video_details)
         if document.published_date:
             results[-1]["publishedDate"] = document.published_date
+            if (share := document.metadata.get("source_url")) and share != document.source_url:
+                results[-1]["publishedDateSourceUrl"] = share
+        if verified and document.metadata.get("page_type") in {"partner_stores", "warranty_policy"}:
+            # Preserve the scope even when passage selection omits the date marker.
+            if marker := _HISTORICAL_NOTE.search(document.body):
+                results[-1]["historicalNoteVerifiedAt"] = marker[1]
         for metadata_key, result_key in (
             ("last_checked_at", "lastCheckedAt"),
             ("source_status", "sourceStatus"),
@@ -216,6 +256,7 @@ def _apply_snapshot_metadata(response: dict[str, Any], snapshot: _MaterialSnapsh
         response["warnings"] = list(snapshot.errors[:10])
     if snapshot.version is not None:
         response["materialsVersion"] = snapshot.version
+        response["materialsEpoch"] = snapshot.epoch
         if results and response.get("responseMode") not in {"source_unverified", "metadata_only"}:
             # Some clients retain the tool reply but omit the server instructions.
             response["answerGuidance"] += (
@@ -257,11 +298,34 @@ def _answer_guidance(
     elif results:
         guidance.append("results[0] 是与 query 最相关的结果。")
     guidance.extend((
+        OFFICIAL_PRIORITY,
         "有可用的已核验正文时，先简短回答用户的问题。非排障类问题可以再展开细节。",
         "排障每轮只问一个关键问题或给一个有依据且可逆的步骤，结合前文避开已试操作。仅在影响建议时提及资料的覆盖范围。",
         "只使用返回且已核验的正文，不补充产品、品牌、安装或故障处理方面的说法。",
         "回答末尾用可点击链接列出实际使用的每条结果的精确 sourceUrl。",
     ))
+    if any("historicalNoteVerifiedAt" in result for result in results):
+        guidance.append(
+            "店铺或送保表单的外部附注只代表 historicalNoteVerifiedAt 当日所见。引用时单列该日期，"
+            "verifiedAt 只说明官网正文及入口的核验日期，不能证明外部页面仍然相同。"
+        )
+    if any("publishedDateSourceUrl" in result for result in results):
+        guidance.append("publishedDate 是微信分享页的发布日期，出处为 publishedDateSourceUrl。原刊正文引用 sourceUrl，分别注明。")
+    if any(result["pageType"] == "wallpaper" for result in results):
+        guidance.append(
+            "仅就本轮返回的壁纸条目回答，不把部分条目推广至整个分类。区分官网按钮标注和已核验的原图实际像素。"
+            "只有标注时列出官网标注，说明无法确认实际像素及两者是否相同，不借用其他壁纸或旧版尺寸。"
+        )
+    if any(result["pageType"] in SITE_PAGES for result in results):
+        guidance.append(
+            "通用栏目按 column 区分归属。columnKind=list 仅提供目录，查询正文时按文章标题重新检索。"
+            "产品规格、驱动、质保等业务事实只采用对应业务页面的核验结果。"
+        )
+    if any("适用条件【" in result["content"] for result in results):
+        guidance.append(
+            "原件摘录仅适用于同行列出的型号和适用条件。按条件分别列出对应值，保留条件和官网原件链接。"
+            "不得把有条件的规格概括为所有型号或版本都适用。用户条件与原件不符时，说明无法确认。"
+        )
     if any(result.get("pageType") == "warranty_policy" and result.get("content")
            and not _result_unverified(result) for result in results):
         guidance.append(
@@ -272,7 +336,7 @@ def _answer_guidance(
     if driver_requested:
         guidance.append(
             "回答驱动类结果时，明确写出页面记录的确切驱动版本和该结果的 collectedAt 日期，"
-            "说明这是带日期的快照，并另行引导用户到 relatedUrls 中的 AMD 官方驱动页面确认当前版本。"
+            "说明这是带日期的快照，区分瀚铠驱动页的适用记录与 relatedUrls 中的 AMD 官方驱动页面。"
         )
     if any(result["pageType"] == "technical_support_article" and not _result_unverified(result)
            and result.get("bodyStatus") != "metadata_only" for result in results):
@@ -335,6 +399,8 @@ def _result_unverified(result: dict[str, Any]) -> bool:
 
 def _recovery_hints(category: str, prepared: _Query) -> list[str]:
     """Suggest how a model can recover from an empty result set."""
+    if category != "SocialMedia" and official_hotline(prepared.text):
+        return ["请改用 get_social_media_info 查询“服务热线”，核对官网首页页脚。"]
     hints = [
         "换用中文关键词重新检索。涉及型号时使用官网标准写法（例如 RX 9070 XT）或完整产品编号。",
     ]

@@ -302,7 +302,7 @@ def test_archived_manual_does_not_confirm_current_footer_after_withdrawal(tmp_pa
         assert all("与官网页脚二维码一致" not in row["content"] for row in rows)
 
 
-def test_qr_transcript_is_removed_when_a_code_is_missing_or_its_label_changes():
+def test_each_decoded_qr_target_depends_on_its_own_label_source_and_digest():
     seed = document("SocialMedia/OfficialChannels.md")
     weibo, weixin = (ORIGIN + f"/static/upload/uploadfiles/QrCode{i}.png" for i in (2, 1))
     assets = {
@@ -312,6 +312,34 @@ def test_qr_transcript_is_removed_when_a_code_is_missing_or_its_label_changes():
     codes = [["瀚铠微博二维码", weibo], ["瀚铠微信二维码", weixin]]
     record = Record(seed.relative_path, ORIGIN + "/", seed.title, "official_channels", "# " + seed.title,
                     "key", "locator", {"codes": codes}, asset_urls=(weibo, weixin))
-    assert "二维码目标" in render(seed, record, assets).body
-    for partial in (codes[:1], [codes[0], ["微信", weixin]]):
-        assert "二维码目标" not in render(seed, replace(record, facts={"codes": partial}), assets).body
+    microblog = "http://qr.weibo.cn/g/beegpf"
+    messenger = "http://weixin.qq.com/r/CRLz6_rEorfdra6I90cb"
+    for order in (codes, codes[::-1]):
+        doc = render(seed, replace(record, facts={"codes": order}), assets)
+        assert microblog in doc.body and messenger in doc.body
+        assert all(asset["sha256"] in doc.body for asset in assets.values())
+        assert doc.metadata["image_transcription_status"] == "verified"
+    doc = render(seed, replace(record, facts={"codes": codes[:1]}, asset_urls=(weibo,)), assets)
+    assert microblog in doc.body and messenger not in doc.body and "瀚铠微信" not in doc.body
+    for changed, originals in (
+        ([codes[0], ["微信", weixin]], assets),
+        ([codes[0], [codes[1][0], ""]], assets),
+        (codes, {weibo: assets[weibo]}),
+        (codes, {**assets, weixin: {"sha256": "1" * 64}}),
+        (codes, {**assets, weixin: {**assets[weixin], "finalUrl": weibo}}),
+        (codes + [codes[1]], assets),
+    ):
+        partial = render(seed, replace(record, facts={"codes": changed}), originals)
+        assert microblog in partial.body and messenger not in partial.body
+        assert "待核验" in partial.body and partial.metadata["image_transcription_status"] == "partial"
+        assert "官网页脚二维码" not in partial.metadata.get("invalidated_sections", ())
+    unbound = replace(seed, body=seed.body.replace(messenger, "https://example.org/fake"))
+    doc = render(unbound, record, assets)
+    assert microblog in doc.body and messenger not in doc.body and "example.org" not in doc.body
+    withdrawn = verification.render(seed.relative_path, record, seed, assets, "2026-12-21", [], "",
+                                    withdrawn=frozenset({weibo}))
+    assert not withdrawn.restricted and microblog not in withdrawn.body and messenger in withdrawn.body
+    assert weibo not in withdrawn.metadata["asset_urls"] and "瀚铠微博二维码的目标待核验" in withdrawn.body
+    raw = verification.render(seed.relative_path, record, None, assets, "2026-12-21", [], "")
+    assert "待核验" in raw.body and "二维码目标" not in raw.body
+    assert raw.metadata["image_transcription_status"] == "unverified"

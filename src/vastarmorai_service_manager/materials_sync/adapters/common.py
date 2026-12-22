@@ -51,7 +51,8 @@ def check_coverage(node: HtmlElement, consumed: Iterable[HtmlElement], *, labels
 
 def check_body(doc: HtmlElement, *sections: HtmlElement, labels: tuple[str, ...] = ()) -> None:
     require(doc.body is not None, "官网页面缺少 body")
-    check_coverage(doc.body, [*doc.find_class("header"), *doc.find_class("footer"), *sections], labels=labels)
+    check_coverage(doc.body, [*doc.find_class("header"), *doc.find_class("footer"),
+                              *doc.body.xpath("./header|./footer|./nav"), *sections], labels=labels)
 
 
 def _fragments(node: HtmlElement) -> Iterable[str]:
@@ -159,6 +160,8 @@ def pagination(doc: HtmlElement, url: str, section: str) -> tuple[int, tuple[str
             index = int(label)
             require(index == len(result) + 1, "官网分页缺号、重复或顺序变化")
             expected = f"{ORIGIN}/{section}" + (f"_{index}/" if index > 1 else "/")
+            if query := urlsplit(url).query:
+                expected += "?" + query
             require(link(a, url) == expected, "分页链接与页码不一致")
             result.append(expected)
         else:

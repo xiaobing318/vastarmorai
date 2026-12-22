@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ApiError, readableError, type api, type Localize } from './api';
-  import { root, timestamp, type Overview, type Schedule } from './materials';
+  import { label, root, timestamp, type Overview, type Schedule } from './materials';
 
   let { t, request, overview, busy, onreload }: {
     t: Localize; request: typeof api; overview: Overview | null; busy: boolean;
@@ -13,6 +13,7 @@
   const hybridStatus = $derived(overview?.hybridStatus);
   const indexProgress = $derived(overview?.indexProgress);
   const progressReason = $derived(hybridStatus !== 'ready' ? indexProgress?.reason : '');
+  const vision = $derived(overview?.visionProgress);
   const stale = $derived(failure instanceof ApiError && failure.code === 'stale_revision');
   const rateChanged = $derived(draft?.requestsPerSecond !== data?.settings.requestsPerSecond);
   const rateLocked = $derived(busy && rateChanged);
@@ -70,6 +71,12 @@
         {/if}
       </span>
     {/if}
+    {#if overview?.visionStatus}
+      <span>{t('图片识别', 'Image recognition')}
+        <strong>{overview.visionStatus === 'unavailable' ? t('不可用', 'Unavailable') : label(overview.visionStatus, t)}</strong>
+        {#if vision?.total}<span class="quiet"> · {vision.done} / {vision.total}</span>{/if}
+      </span>
+    {/if}
     <span class="edit">{t('更新与检索设置', 'Update & search settings')} <i class="chevron"></i></span>
     {#if overview && hybridStatus && hybridStatus !== 'disabled'}
       <span class="embedding quiet">
@@ -82,6 +89,7 @@
         {#if progressReason}<span>{progressReason}</span>{/if}
       </span>
     {/if}
+    {#if vision?.reason}<span class="quiet">{vision.reason}</span>{/if}
   </summary>
   <form onsubmit={(event) => { event.preventDefault(); void load(true); }} oninput={() => saved = false}>
     <p class="quiet">{t('按北京时间每日执行。错过时，下次启动补一次。关闭后仍可手动检查或更新。',
@@ -111,6 +119,10 @@
     </div>
     {#if overview?.running}
       <p class="quiet hint">{t('资料任务结束后可调整请求速率。', 'You can change the request rate once the task finishes.')}</p>
+      {#if overview.action === 'scheduled' || overview.action === 'update'}
+        <p class="quiet hint">{t('如果当前更新由定时任务触发，关闭自动更新会取消本次任务。',
+          'Turning off automatic updates cancels an active scheduled run.')}</p>
+      {/if}
     {/if}
     <p class="quiet hint">{t('保留 1 至 10 个版本。连续空闲 5 至 3600 秒后才开始构建索引。',
       'Keep 1 to 10 versions. Indexing starts after 5 to 3600 seconds of inactivity.')}</p>
@@ -125,6 +137,14 @@
     {/if}
     <p class="quiet hint">{t('切换混合检索后需重启整套服务。嵌入模型或索引不可用时采用常规检索。',
       'Restart the service manager after switching search modes. Standard search is used if the embedding model or index is unavailable.')}</p>
+    {#if vision}
+      <p class="quiet hint">
+        {t('图片识别独立于混合检索，优先让出资源给问答和索引。', 'Image recognition runs independently and yields to chat and indexing.')}
+        {t('已取消', 'Cancelled')} {vision.cancelled} · {t('已恢复', 'Resumed')} {vision.resumed}
+        · {t('未确认释放', 'Unconfirmed releases')} {vision.unreleased}
+        {#if vision.cancelled && vision.releaseMs != null} · {t('最近释放耗时', 'Last release')} {vision.releaseMs} ms{/if}
+      </p>
+    {/if}
     <div class="actions">
       <button type="button" disabled={pending} onclick={() => load()}>
         {changed ? t('放弃修改并重新载入', 'Discard and reload') : t('重新载入', 'Reload')}

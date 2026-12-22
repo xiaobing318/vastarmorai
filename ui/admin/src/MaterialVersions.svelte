@@ -26,6 +26,7 @@
         </h3>
         <p class="quiet">
           {item.documentCount} {t('篇资料', 'documents')} · {item.verifiedCount} {t('篇正文已核验', 'verified')}
+          {#if item.citableCount != null} · {item.citableCount} {t('篇可引用', 'citable')}{/if}
           · {item.restrictedCount} {t('篇受限', 'restricted')}
           · {item.assetCount} {t('份原件', 'originals')} ({bytes(item.assetBytes)})
         </p>

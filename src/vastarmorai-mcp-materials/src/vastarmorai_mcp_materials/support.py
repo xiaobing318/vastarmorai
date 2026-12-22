@@ -11,12 +11,17 @@ _OS_SEPARATOR = r"\s*(?:[,:/-]\s*)?"
 _DRIVER_OS = re.compile(
     rf"(?<![a-z0-9_])(?:(?:({_BITNESS}){_OS_SEPARATOR}的?\s*)?win(?:dows)?\s*(\d+(?:\.\d+)?|xp|vista)?"
     r"(?:\s*(?:专业版|家庭版|企业版|教育版|旗舰版|pro|home|enterprise))?"
-    rf"(?:{_OS_SEPARATOR}\(?({_BITNESS})\)?)?|(linux|ubuntu|mac\s*os|debian|fedora|arch linux|android)\d*)(?![a-z0-9_])"
+    rf"(?:{_OS_SEPARATOR}\(?({_BITNESS})\)?)?|(linux|ubuntu|mac\s*os|debian|fedora|arch linux|android|freebsd)\d*)(?![a-z0-9_])"
+)
+OFFICIAL_PRIORITY = (
+    "瀚铠事实以官网当前公开的对应业务页面为准。"
+    "同级官网证据冲突时注明各自出处和差异，暂停断言争议项。"
+    "不得用外站、历史会话或已有知识覆盖官网结论或补答受限内容。"
 )
 WEB_FALLBACK = (
     "本地资料未覆盖、型号缺失、资料服务不可用或需要最新信息时，先用 web_search 检索问题和完整型号，"
-    "再用 web_open 核对瀚铠、AMD 等官方原文，已知准确网址可直接打开。"
-    "只补充缺失项，分别标注联网来源和本地依据。无法核实时说明限制，提供官方人工渠道，不猜测。"
+    "再用 web_open 核对瀚铠官网当前原文，已知准确网址可直接打开。"
+    "仅核对未受限的缺项或更新，标注官方来源和日期。未能核实时说明限制，建议向官方人工客服确认，不猜测。"
 )
 WARRANTY_TERMS = (
     "质保", "三包", "售后", "送修", "送保", "返修", "返厂", "报修", "维修", "保多久", "保几年", "保多长",
@@ -52,6 +57,60 @@ ROLLBACK_OUTCOME = re.compile(
     r"(?:驱动(?:程序)?(?:版本)?\s*)?(?:回滚|回退|退回|换回)"
     r"[^,，。!?！？;；]{0,18}(?:好了|没好|没了|好转|恢复|正常|消失|不再)"
 )
+
+
+_OTHER_CONTACT = re.compile(
+    r"经销|代理|分销|店铺|旗舰店|门店|商家|京东|天猫|收件|寄件|送修地址|寄修地址|申请表"
+    r"|隐私|条款|协议|质保政策|售后政策|维修中心|维修点|服务网点|售后网点|电话会议"
+)
+_HOTLINE = re.compile(
+    r"(?:客服|客户服务|人工服务|售后|官方).{0,4}(?:电话|号码|热线)|服务热线"
+    r"|(?:官网|首页|页脚|瀚铠).{0,8}(?:电话|热线|号码)|电话.{0,6}(?:客服|售后)"
+    r"|联系.{0,4}客服|客服.{0,4}联系|^(?:热线|客服电话|服务电话|客服电话号码|客服|官方客服)$"
+)
+
+
+def hotline_topics(text: str) -> tuple[str, str]:
+    """Identify the hotline within its own clause, never by another party's phone request."""
+    if not _HOTLINE.search(text) and not re.search(r"热线|电话|客服", text):
+        return "", text
+    phone, rest = [], []
+    for part in re.split(r"以及|还有|另外|[，,；;。！？!?、和与及]", text):
+        if part := part.strip():
+            target = phone if _HOTLINE.search(part) and not _OTHER_CONTACT.search(part) else rest
+            target.append(part)
+    return "，".join(phone), "，".join(rest) if phone else text
+
+
+def official_hotline(text: str) -> bool:
+    return bool(hotline_topics(text)[0])
+
+
+_PHONE = re.compile(
+    r"(?:400|800)(?:[0-9]{7}|[ -][0-9]{3}[ -][0-9]{4}|[ -][0-9]{4}[ -][0-9]{3})"
+    r"|(?:\+86[ -]?)?1[3-9][0-9](?:[0-9]{8}|[ -][0-9]{4}[ -][0-9]{4})"
+    r"|(?:0(?:10|2[0-9])|\(0(?:10|2[0-9])\))[ -]?[1-9][0-9]{7}"
+    r"|(?:0[3-9][0-9]{2}|\(0[3-9][0-9]{2}\))[ -]?[1-9][0-9]{6,7}"
+)
+_HOTLINE_FIELD = re.compile(r"(?:-\s+)?(官网页脚服务热线[：:]\s*(.*))")
+
+
+def hotline_value(value: str) -> bool:
+    """Accept one complete service, mobile or area-coded landline number."""
+    return bool(_PHONE.fullmatch(value.strip()))
+
+
+def hotline_line(body: str) -> str:
+    """Validate the unique footer field without changing its spelling or separators."""
+    rows = [item for line in body.splitlines() if (item := _HOTLINE_FIELD.fullmatch(line.strip()))]
+    return rows[0][1] if len(rows) == 1 and hotline_value(rows[0][2]) else ""
+
+
+def verified_footer(body: str) -> str:
+    """Do not index or expose a broken footer via an unrelated banner or QR query."""
+    if hotline_line(body):
+        return body
+    return "\n".join(line for line in body.splitlines() if not _HOTLINE_FIELD.fullmatch(line.strip()))
 
 
 def needs_driver_symptom(text: str) -> bool:
@@ -115,6 +174,19 @@ def apply_customer_guidance(
     if response.get("responseMode") in {"source_unverified", "metadata_only"}:
         return
     category = response["category"]
+    if official_hotline(text):
+        if category == "SocialMedia":
+            response["answerGuidance"] = (
+                "只原样引用本轮 official_channels 正文中的完整官网页脚服务热线，并附 sourceUrl。"
+                "缺少完整号码时说明无法确认，禁止猜测或沿用历史号码。"
+                + response["answerGuidance"]
+            )
+            if re.search(r"经销|代理|分销", text):
+                response["nextStep"] = "经销商电话另用 get_sales_network_info 按地区查询，不能用官网客服热线代替。"
+        else:
+            redirect = "官网客服电话请调用 get_social_media_info，query 填“服务热线”。不要用其他资料中的电话代替。"
+            response["answerGuidance"] = redirect + response["answerGuidance"]
+            response["nextStep"] = redirect
     if response.get("candidateSkus"):
         response["clarification"] = "请提供显卡标签上的完整产品编号（SKU），以便区分同一芯片的不同版本。"
         response["answerGuidance"] += (
@@ -159,7 +231,8 @@ def apply_customer_guidance(
                 response["nextStep"] = "只列出正文明确给出的申请材料、官方表单、包装及送修编号要求，由用户自行申请。"
     if "driver" in intents:
         response["answerGuidance"] += (
-            "逐项对应操作系统和版本，不把 Windows 的快照用于其他系统。需要当前版本时用 WebSearch 核对 AMD 官方页面，"
+            "逐项对应操作系统和版本，不把 Windows 的快照用于其他系统。需要当前版本时用 WebSearch 核对瀚铠驱动页，"
+            "AMD 官方页面仅供核对厂商发布情况，不能代替瀚铠的型号适用记录。"
             "未核实时只提供带日期的快照和官方入口。"
         )
         if "clarification" not in response and not any(release or os for release, _, os in driver_systems(text)):

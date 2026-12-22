@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .documents import _LABELLED_LIST_ITEM, _two_column_table_cells
 from .query import _query_tokens
-from .records import _Query
+from .records import ReviewedField, _Query
 from .terms import _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS, _normalise, _search_text
 
 
@@ -15,12 +15,19 @@ def _truncate(value: str, limit: int) -> tuple[str, bool]:
     return value[: limit - 1].rstrip() + "…", True
 
 
-def _specification_passage(body: str, requests: tuple[frozenset[str], ...], limit: int) -> str:
+def _specification_passage(body: str, requests: tuple[frozenset[str], ...], limit: int,
+                           reviews: tuple[ReviewedField, ...] = ()) -> str:
     """Use complete identity and specification lines, never a series marketing paragraph."""
     priority = frozenset({"title", "产品编号"}).union(*requests)
     labels = priority.union({"所属系列"}, _COLOR_FIELD_LABELS, _CAPACITY_FIELD_LABELS)
     rows: dict[str, str] = {}
+    approved = {row.line: row.label for row in reviews if row.line}
+    citations = []
     for line in body.splitlines():
+        if line in approved:
+            if approved[line] in labels:
+                citations.append(line)
+            continue
         if line.startswith("# "):
             key = "title"
         elif cells := _two_column_table_cells(line):
@@ -32,8 +39,9 @@ def _specification_passage(body: str, requests: tuple[frozenset[str], ...], limi
         if key in labels:
             rows.setdefault(key, line)
     selected: list[str] = []
-    for key in sorted(rows, key=lambda key: key not in priority):
-        line = rows[key]
+    requested = [line for key, line in rows.items() if key in priority]
+    context = [line for key, line in rows.items() if key not in priority]
+    for line in (*requested, *citations, *context):
         cost = len(line) + (3 if selected else 0)
         if cost + 2 <= limit:
             selected.append(line)

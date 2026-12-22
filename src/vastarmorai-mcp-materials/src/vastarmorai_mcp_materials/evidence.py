@@ -10,8 +10,8 @@ from .documents import (
     _product_content_view, _string_list,
 )
 from .passages import _truncate
-from .records import MaterialDocument, _Evidence, _Query
-from .support import FAULT_TERMS, WARRANTY_TERMS, driver_systems
+from .records import MaterialDocument, ReviewedField, _Evidence, _Query
+from .support import FAULT_TERMS, WARRANTY_TERMS, driver_systems, hotline_line, official_hotline
 from .terms import (
     _BOARD_EDITION, _BOARD_SERIES, _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR, _COLOR_FIELD_LABELS,
     _DRIVER_VERSION, _GPU, _PRO_GPU, _SKU, _colors, _identities, _normalise, _search_text, _variants,
@@ -70,7 +70,9 @@ _COMPARISON_WORDS = re.compile(
 )
 
 
-def _requested_specs(text: str) -> tuple[frozenset[str], ...]:
+def _requested_specs(text: str, reviews: tuple[ReviewedField, ...] = ()) -> tuple[frozenset[str], ...]:
+    for condition in sorted({row.condition for row in reviews if row.condition}, key=len, reverse=True):
+        text = text.replace(condition, " ")
     text = re.sub(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])", "", text)
     for identity in (_SKU, _GPU, _PRO_GPU, _CAPACITY, _BOARD_EDITION, _BOARD_SERIES, _COLOR):
         text = identity.sub(" ", text)
@@ -86,6 +88,11 @@ def _requested_specs(text: str) -> tuple[frozenset[str], ...]:
     if "接口" in text:
         requests.extend((frozenset({"供电接口", "上行接口"}), frozenset({"输出接口", "拓展接口"})))
         text = text.replace("接口", " ")
+    # The spreadsheet can name a field not present in the site's HTML template.
+    for label in sorted({row.label for row in reviews if len(row.label) > 1}, key=len, reverse=True):
+        if label in text:
+            requests.append(frozenset({label}))
+            text = text.replace(label, " ")
     # A truncated page with only a matching model cannot establish an unknown
     # specification. An empty set means no known field can satisfy this part.
     if re.search(r"\w", _COMPARISON_WORDS.sub(" ", text)):
@@ -125,15 +132,55 @@ def _source_reference(source: dict[str, Any]) -> str:
     return f"可先参考《{title}》{attribution}：{links}。"
 
 
+def _applicable_reviews(document: MaterialDocument, query: _Query) -> tuple[ReviewedField, ...]:
+    """Retain stated conditions. Unresolved qualifiers cannot prove a conditional claim."""
+    if not document.reviews:
+        return ()
+    requested = {row.condition for row in document.reviews if row.condition and row.condition in query.text}
+    unspecified = not requested and frozenset() not in _requested_specs(query.text, document.reviews)
+    return tuple(
+        row for row in document.reviews
+        if (not query.skus or row.skus & query.skus)
+        and (not row.condition or unspecified or row.condition in requested)
+    )
+
+
+def _review_supports(document: MaterialDocument, labels: frozenset[str], query: _Query, content: str) -> bool:
+    if not document.reviews:
+        return False
+    # A shared document is one result for multiple scopes. Check the actual
+    # returned rows independently for each SKU, including when a passage is cut.
+    target = query.skus or document.skus
+    lines = set(content.splitlines())
+    values: dict[tuple[str, str], set[str]] = {}
+    returned = set()
+    for row in _applicable_reviews(document, query):
+        if (row.label not in labels or not row.line
+                or row.value in {"官网该字段留空", "未知", "暂无", "-", "—", "/"}):
+            continue
+        for sku in target & row.skus:
+            key = sku, row.condition
+            values.setdefault(key, set()).add(row.value)
+            if row.line in lines:
+                returned.add(key)
+    # Different applicable conditions can legitimately have different values.
+    # A shortened comparison must still show a complete citation for each.
+    return bool(target) and {sku for sku, _ in returned} == target and returned == values.keys() and all(
+        len(seen) == 1 for seen in values.values()
+    )
+
+
 def _has_specs(fields: tuple[str, ...], requests: tuple[frozenset[str], ...], *,
-               document: MaterialDocument, content: str) -> bool:
+               document: MaterialDocument, content: str, query: _Query | None = None) -> bool:
     # The catalogue often states the finish only in the product heading.
     # Never infer it from a SKU suffix, a related product or an omitted heading.
     return all(
         (labels == _COLOR_FIELD_LABELS and len(_colors(_first_heading(content))) == 1)
         or (labels == _FAN_SIZE_FIELDS and document.metadata.get("image_transcription_status") == "verified"
-            and len(set(_FAN_DIAMETER.findall(content))) == 1)
+            and len({size for line in content.splitlines() if "[官网原件](" not in line
+                     for size in _FAN_DIAMETER.findall(line)}) == 1)
         or any(value not in {"官网该字段留空", "未知", "暂无", "-"} for value in _explicit_field_values(fields, labels))
+        or (query is not None and _review_supports(document, labels, query, content))
         for labels in requests
     )
 
@@ -212,7 +259,7 @@ def _passage_supports(
             return False
         if not query.targets[0].variants <= _variants(series):
             return False
-        if not _has_specs(fields, spec_requests, document=document, content=passage):
+        if not _has_specs(fields, spec_requests, document=document, content=passage, query=query):
             return False
     if document.category == "ServiceSupport":
         for intent in query.intents:
@@ -246,15 +293,24 @@ def _split_invalidated(
     doc = item.hit.document
     fields = set(_string_list(doc.metadata.get("invalidated_fields")))
     sections = _string_list(doc.metadata.get("invalidated_sections"))
-    if not (fields or sections) or _evidence_status(doc.metadata) != "verified":
+    unavailable_phone = (doc.metadata.get("page_type") == "official_channels"
+                         and official_hotline(item.query.text) and not hotline_line(doc.body))
+    for row in _applicable_reviews(doc, item.query):
+        if not row.line and row.skus & (item.query.skus or doc.skus):
+            label = frozenset({row.label})
+            if not _has_specs(doc.specification_fields, (label,), document=doc, content=doc.body, query=item.query):
+                fields.add(row.label)
+    if not (fields or sections or unavailable_phone) or _evidence_status(doc.metadata) != "verified":
         return [item]
     text = item.query.text
     if multiple and requests:
-        requests = _requested_specs(text) or requests
+        requests = _requested_specs(text, doc.reviews) or requests
     blocked = [
         section for section in sections
         if section in text or section in _SECTION_QUERIES and re.search(_SECTION_QUERIES[section], text)
     ]
+    if unavailable_phone:
+        blocked.append("官网页脚服务热线")
     if item.query.colors and fields.intersection(_COLOR_FIELD_LABELS):
         blocked.append(_field_name(_COLOR_FIELD_LABELS))
     if item.query.capacities and fields.intersection(_CAPACITY_FIELD_LABELS):
@@ -262,7 +318,7 @@ def _split_invalidated(
     remaining = []
     for labels in requests:
         if labels:
-            if fields.intersection(labels):
+            if fields.intersection(labels) and not _review_supports(doc, labels, item.query, doc.body):
                 blocked.append(_field_name(labels))
             else:
                 remaining.append(labels)
@@ -288,7 +344,7 @@ def _apply_evidence_guidance(
     """Return whether a verified source itself lacks an explicitly requested fact."""
     # A single missing topic is already described by status=no_results. Several
     # requested topics keep one no_results scope each so none is silently lost.
-    if not required or not response["results"] and len(required) < 2:
+    if not required or (not response["results"] and len(required) < 2 and required[0].hit is None):
         return False
     returned = {result["relativePath"] for result in response["results"]}
     has_driver_system = any(
@@ -328,15 +384,19 @@ def _apply_evidence_guidance(
                     if item.fields is not None:
                         requests = item.fields
                     elif len(required) > 1:
-                        requests = _requested_specs(target) or spec_requests
+                        requests = _requested_specs(target, document.reviews) or spec_requests
                     if any(requests):
                         fields = document.specification_fields
                         if document.content_body:
                             fields = _extract_explicit_fields(document.content_body)[1]
                         absent = not _has_specs(
                             fields, tuple(labels for labels in requests if labels),
-                            document=document, content=document.content_body or document.body,
+                            document=document, content=document.content_body or document.body, query=query,
                         )
+                elif page_type == "official_channels" and official_hotline(query.text):
+                    absent = not hotline_line(document.body)
+                    if passage is not None and not hotline_line(passage):
+                        scope["returned"] = False
                 elif page_type == "driver_entry":
                     # Conditions are already bound to the individual board.
                     # Unknown user input cannot be supplied by another board or by the web.
@@ -368,7 +428,7 @@ def _apply_evidence_guidance(
             response["evidenceScopes"] = scopes
         return False
     response["evidenceScopes"] = scopes
-    if not response["results"]:
+    if not response["results"] and "unverified" not in statuses:
         return False
     if "verified" in statuses:
         response["responseMode"] = "partial_evidence"

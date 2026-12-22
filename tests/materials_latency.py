@@ -121,11 +121,12 @@ def _entries(logs: Path) -> dict[str, tuple[int, int, int, int]]:
     return entries
 
 
-def _events(logs: Path) -> list[tuple[int, str, int]]:
+def _events(logs: Path, source_name: str = "index") -> list[tuple[int, str, int]]:
     result = []
     for path in logs.glob("*/supervisor.log*"):
         source = path.read_text(encoding="utf-8", errors="replace")
-        for kind, stamp, pid in re.findall(r"materials-index (\w+) monotonic_ns=(\d+)(?: pid=(\d+))?", source):
+        pattern = rf"materials-{source_name} (\w+) monotonic_ns=(\d+)(?: pid=(\d+))?"
+        for kind, stamp, pid in re.findall(pattern, source):
             result.append((int(stamp), kind, int(pid or 0)))
     return sorted(result)
 
@@ -239,3 +240,75 @@ def preemption(client: httpx.Client, gateway: str, key: str, cache: Path, logs: 
         "incrementP95": busy - plain,
     }), flush=True)
     return busy - plain, idle_verified and overlap
+
+
+def _release_ms(events: list[tuple[int, str, int]], entered: int, previous: int) -> tuple[float, int]:
+    """Require a fresh dispatch before the request and an actual, confirmed slot release after it."""
+    recent = [(t, k) for t, k, _ in events if t > previous]
+    prior = [(t, k) for t, k in recent if t <= entered]
+    if not prior or prior[-1][1] != "dispatch":
+        raise AssertionError("No in-flight visual request when the foreground request started")
+    after = [(t, k) for t, k in recent if t > entered]
+    if [k for _, k in after[:2]] != ["cancel", "released"]:
+        raise AssertionError(f"Visual inference did not cancel and release its slot: {after[:2]}")
+    return (after[1][0] - after[0][0]) / 1_000_000, after[1][0]
+
+
+def _vision_state(client: httpx.Client, *, cancelled: int | None = None) -> dict:
+    deadline = time.monotonic() + (120 if cancelled is None else 60)
+    while time.monotonic() < deadline:
+        current = status(client)
+        phase, progress = current.get("visionStatus"), current.get("visionProgress", {})
+        if not phase or phase == "unavailable" or progress.get("unreleased", 0):
+            raise RuntimeError(f"Vision {phase}, progress {progress}")
+        if cancelled is None and phase == "processing":
+            return progress
+        if cancelled is not None and phase == "paused" and progress["cancelled"] > cancelled:
+            return progress
+        time.sleep(.05)
+    raise TimeoutError(f"No visual work or no foreground preemption, last state {phase}, progress {progress}")
+
+
+def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path) -> None:
+    """Use the managed worker and backlog from this live test. Do not inject fake visual tasks."""
+    if status(client)["hybridStatus"] not in ("disabled", "ready"):
+        raise ValueError("Wait for a ready index or use a lexical profile before measuring vision")
+    with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"},
+                      trust_env=False, timeout=60, limits=httpx.Limits(keepalive_expiry=30)) as chat:
+        _request(chat)
+        baseline = [_request(chat)[1] for _ in range(TRIALS)]
+        assert status(client)["visionStatus"] != "processing", "Vision active during baseline"
+        previous = time.monotonic_ns()
+        probes, releases = [], []
+        for number in range(TRIALS):
+            active = _vision_state(client)
+            if not number:
+                resumed = active["resumed"]
+            request_id, elapsed = _request(chat)
+            paused = _vision_state(client, cancelled=active["cancelled"])
+            # The pause flag is set before the model is asked to free the
+            # slot. Wait for the separate acknowledgement and gateway trace.
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                entries = _entries(logs)
+                events = _events(logs, "vision")
+                if request_id in entries and any(
+                        stamp > entries[request_id][0] and kind in ("released", "unreleased")
+                        for stamp, kind, _ in events):
+                    break
+                time.sleep(.1)
+            else:
+                raise TimeoutError("No matching gateway request and visual slot release trace")
+            release, previous = _release_ms(events, entries[request_id][0], previous)
+            probes.append(elapsed)
+            releases.append(release)
+            print(f"Vision {number + 1}/{TRIALS}, first token {elapsed:.1f} ms, slot released in {release:.1f} ms",
+                  flush=True)
+        plain, busy = sorted(baseline)[18], sorted(probes)[18]
+        print("SmartXH visual preemption (ms)", json.dumps({
+            "baseline": baseline, "preempting": probes, "baselineP95": plain, "preemptingP95": busy,
+            "incrementP95": busy - plain, "slotRelease": releases,
+            "resumed": paused["resumed"] - resumed, "unreleased": paused["unreleased"],
+        }), flush=True)
+        assert paused["resumed"] - resumed >= TRIALS - 1, "Vision did not resume between requests"
+        assert busy - plain <= 300 and not paused["unreleased"], "Visual preemption exceeded its budget"

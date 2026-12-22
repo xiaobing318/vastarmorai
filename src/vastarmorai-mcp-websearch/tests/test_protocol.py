@@ -35,6 +35,8 @@ async def _connect(client):
     server_info = response.json()["result"]["serverInfo"]
     instructions = response.json()["result"]["instructions"]
     assert "资料服务不可用" in instructions
+    assert "官网当前公开的对应业务页面为准" in instructions
+    assert "不得联网补答" in instructions
     assert instructions.index("先用 web_search") < instructions.index("再用 web_open 核对原文")
     assert server_info["name"] == "vastarmorai-mcp-websearch"
     icon, = server_info["icons"]
@@ -78,6 +80,9 @@ async def test_two_real_mcp_sessions_share_contract_but_isolate_pages(monkeypatc
         assert [tool["name"] for tool in tools] == list(TOOL_NAMES)
         descriptions = {tool["name"]: tool["description"] for tool in tools}
         assert "资料服务不可用" in descriptions["web_search"]
+        for tool in ("web_search", "web_open"):
+            assert "官网当前公开的对应业务页面为准" in descriptions[tool]
+            assert "不得联网补答" in descriptions[tool]
         assert "再用 web_open 核对原文" in descriptions["web_search"]
         assert all("outputSchema" not in tool and tool["inputSchema"]["type"] == "object" for tool in tools)
         search_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "web_search")

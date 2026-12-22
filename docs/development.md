@@ -78,7 +78,7 @@ flowchart TD
 
 开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
-项目 0.17.0 对应 Materials MCP 0.5.0、WebSearch MCP 0.2.4。启动、初始化、打包与配置编辑只接受 V5。程序拒绝 V4 配置和旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
+项目 0.18.0 对应 Materials MCP 0.5.1、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V5。如仍在使用 V4 配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
 
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
@@ -91,7 +91,7 @@ flowchart TD
 
 从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
-要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.17.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.18.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
 同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
@@ -140,7 +140,7 @@ flowchart TD
 | `scripts/` | 环境引导、前端调度、测试、原生打包、发布和 PyInstaller 入口 |
 | `packaging/windows/`、`packaging/linux/` | 平台安装定义、维护脚本及桌面入口 |
 | `src/vastarmorai_service_manager/` | CLI、GUI、监管器、网关、管理端、会话、统计、迁移及更新 |
-| `src/vastarmorai_service_manager/materials_sync/` | 在监管器内调度资料任务、同步和核验官网资料、协调版本发布、维护后台向量索引 |
+| `src/vastarmorai_service_manager/materials_sync/` | 在监管器内调度主站同步、官方外链补采、原件识别和审核，协调版本发布与向量索引 |
 | `src/vastarmorai-mcp-materials/`、`src/vastarmorai-mcp-websearch/` | 两个 MCP 子项目及各自的测试 |
 | `src/vastarmorai-materials/` | 内置资料库首次离线建库所用的五类资料、维护清单和原件 |
 | `ui/admin/`、`ui/chat/` | 管理端项目与聊天端上游补丁、扩展和测试 |
@@ -222,13 +222,61 @@ flowchart TD
 .venv/bin/python -B -m tests.check_gateway_capacity
 ```
 
-首条命令要求已构建前端，安装目录含 `bin/llama-server`，模型根下有 `SmartXH/SmartXH.gguf` 和 `SmartXH/mmproj-F16.gguf`。它通过隔离的本机网关和资料 MCP 验证 15 组双轮对话，禁用联网工具，包含一组不提供工具的对照。按每行 JSON 中的检查要点核对提问、调用参数、资料证据和最终答复。自动检查未报错仍需人工检查。模型可能省略工具调用或改写问题，尤其要检查长问题压缩后是否保留型号、主要现象、发生阶段和已试操作，以及多轮对话中是否重复建议。
+首条命令要求已构建前端，安装目录含 `bin/llama-server`，模型根的 `SmartXH/` 下有两个 [Qwen4-35B-A3B 主模型分片](../configure/SmartXH.ini) 和配套的 `mmproj-F32.gguf`。它通过隔离的本机网关和资料 MCP 验证 15 组双轮对话，禁用联网工具，包含一组不提供工具的对照。按每行 JSON 中的检查要点核对提问、调用参数、资料证据和最终答复。自动检查未报错仍需人工检查。模型可能省略工具调用或改写问题，尤其要检查长问题压缩后是否保留型号、主要现象、发生阶段和已试操作，以及多轮对话中是否重复建议。
 
 第二条命令分别向模型提供两组 MCP 工具和仅联网工具，模拟资料服务可用和离线。检查本地缺少对应型号或资料服务离线时，模型是否选择联网核对官方页面。记录模型选择后结束该轮，不向外部发送请求。搜索、打开正文及来源失败另用模拟网页验证。
 
 第三条命令使用真实 ASGI 网关和不缓存正文的模拟上游，测试默认模板或通过 `--config` 指定的运行配置。检查上下限、满载拒绝及三轮 30 秒后的正文引用和进程 RSS。测试不加载模型，也不包含公网反向代理的开销。峰值增量不得超过压测前可用内存的一半，不足时先调低并发或单次容量，再复测。默认配置需为正文预留约 2 GiB。
 
 ### 资料更新与退役
+
+**日常更新**由监管器写入配置对应的资料库。新增公开栏目先通过 `adapters/columns.py` 识别，`column_inventory.py` 核对归属、分页和详情。执行 `tests/test_materials_column_sync.py` 回放公开、修改、撤下和恢复。仅在现有解析不能核验字段时增加相应模板及测试。随包资料只用于初始化和历史核验。调整模板不会替代已部署资料库中的官网更新。源码中的 `docs/materials-audit.md` 列出了随包资料的统计口径和各模块的复核项目。
+
+开发时先区分两种计数。检查和更新的报告反映该轮实际发现、解析及核验的范围。管理后台的可引用正文数依据指定版本和当前限制计算。一个页面可产生多条业务记录，同一原件也可能关联多个产品。扩展栏目时，分别测试受限条目和不受影响的其他条目。
+
+内置资料的管理接口位于本机 `/vastarmorai/admin/api/materials-sync`，沿用管理员会话和写操作校验。下表的路径均相对此前缀。
+
+| 接口 | 使用约定 |
+| --- | --- |
+| `GET /status` | `coverage` 是使用中版本的分组统计。`lastCoverage` 是最近一次有统计的主站更新报告，可能包含未完成的采集，需同时查看 `lastCoverageComplete` 和任务结果。核对 `lastCheckedAt`、`lastCompleteUpdateAt` 和 `lastSupplementAt` 时保留空值。 |
+| `GET /documents` | `section` 选择分类，`q` 搜索正文，`source` 筛选来源。`status` 可按原始状态或 `citable`、`restricted`、`metadata_only`、`partial`、`conflict` 筛选。指定历史版本时成对传入 `version` 和 `revision`。 |
+| `GET /reviews` | 读取当前服务版本、修订和候选明细。状态为 `pending`、`approved`、`rejected` 或 `revoked`。 |
+| `POST /review` | 传入列表返回的 `version`、`revision` 和 1 至 50 个互不重复的候选 `ids`。`action` 取 `approve`、`reject` 或 `revoke`。客户端不能提交替换正文。 |
+| `POST /check`、`POST /update`、`POST /supplement` | 发送空对象，分别用于检查、主站更新和外链补采。 |
+| `GET /history`、`GET /report?id=任务ID` | 任务接口返回 HTTP 202 与 `taskId` 后按 ID 跟踪完成状态及实际发布版本。`pendingReviewCount` 统计目录待核验项，原件审核队列另见 `reviewCounts`。旧报告缺少字段时保留未知状态。 |
+
+收到 HTTP 409 时先区分已有任务和资料修订过期。前者等待任务结束，后者重新读取资料、核对原件和所选项目，不能直接用新修订重放旧决定。
+
+**回归验证**使用[同步指南中的测试命令](materials-sync.md#开发验证)。检查路径包括缺失后重新发布、外链受限时的主站发布、审核后无变化刷新、重启、导出迁入和切换历史版本。用两种检索核对已撤销事实及引用它的目录，同时核对后台统计与实际返回。真实官网核对和历史种子回放分别报告，不能把已更正的旧答案当作回归目标。
+
+### 实测本机资料库与官网发布流程
+
+在 Linux 上使用源码仓库中的交互脚本。先以 `--installed` 启动已安装程序，结束后再用待验证的 DEB 和已核对的 SHA-256 启动候选程序。两次各用独立临时配置和随机回环端口。保持同一候选会话直至全部变更及清理复核完成。脚本不会替换系统中的应用。
+
+```bash
+.venv/bin/python -B -m tests.materials_live --installed \
+  --llama-install "$LLAMA_INSTALL" --models-root "$MODELS_ROOT" --hybrid
+.venv/bin/python -B -m tests.materials_live --package "$DEB" --sha256 "$SHA256" \
+  --llama-install "$LLAMA_INSTALL" --models-root "$MODELS_ROOT" --hybrid
+```
+
+若已安装的旧程序仍随包提供单文件模型预设，本机已切换到 Qwen4 双分片，可在第一条命令中加 `--worktree-preset`。这会在临时配置中使用仓库的 SmartXH 预设，不修改日常配置。候选包始终使用自身预设。两种方式都检查实际运行的模型参数与投影路径。
+
+控制台显示隔离实例的 `admin` 地址、`configPath`、`runId` 和临时登录文件位置。在本机管理后台打开 **资料库**，点击 **立即更新**。等待任务结束后对照 `history`、`wait 任务ID`、`versions`。用 `sections` 检查各栏目的正常问题与边界追问，手动对照公开原文和工具返回，不能只看模型是否发起调用。完整命令见[多轮实际核对](materials-sync.md#多轮实际核对)。
+
+**官网后台写入需要站点管理方明确授权。** 常规开发仅做公开内容读取和隔离回放。获准进行单条新闻测试时，由站点管理员在内置浏览器中自行完成官网后台登录和验证码。官网后台负责发布或撤回记录，本机管理后台负责采集。不得把官网会话或凭据交给同步器。
+
+1. 先完成不含样例的整站基线更新。使用唯一随机标记和明确的测试标题，在官网产品新闻中新建独立样例，正文带第一段随机文本。记录新建 ID、公开 URL 和标记，不涉及产品承诺、价格、联系方式或政策。
+2. 核实[新闻目录](https://www.vastarmor.com.cn/news/)与详情均已公开可见，再在本机点击 **立即更新**。通过 `find`、`tool get_social_media_info 测试标题` 和 `ask` 核对资料库、工具及回答。提问时不要提前写入期望答案。
+3. 复核 ID 和标记，只替换该条新闻的正文。确认公开页变化后再次更新，检查新内容可引用、旧内容停止引用。分别用 `follow` 和 `ask` 检查追问和新会话。
+4. 可恢复地撤下同一条样例，再进行两次独立更新。首次即检查旧内容停止引用，后续按公开入口状态核对下架或目录待核验。切回仍保留的历史版本复查限制，再恢复服务版本。
+5. 无论测试结果如何，都核对官网样例已撤下、原有记录未修改。详情仍可公开访问时记录未清理状态。无法确认记录归属、强制上传或只允许不可恢复删除时暂停写入，交由站点管理员确认。不要批量操作或清空回收站。
+
+保留脱敏的任务 ID、时间、版本、修订、公开来源及验收结果。退出时脚本清理本机隔离资源，官网样例须单独复核。不要在报告中记录账号、验证码、登录文件内容或会话信息。
+
+### 随包文件退役
+
+**随包模板维护**只适用于内置初始资料。下面的文件退役机制与官网撤稿无关。
 
 只对已核验的来源更新正文和核验日期，保留未解决的来源冲突。通用显卡技术支持和保修资料声明 `applies_to = "graphics_cards"`。新增资料请补充覆盖索引和检索测试。未核验的正文和摘要不会通过 MCP 返回。
 
@@ -250,21 +298,21 @@ CI 在 Linux 和 Windows 分别用合成的中文资料和图片生成数据库�
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
-- Windows 发布 `vastarmorai-0.17.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.17.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
+- Windows 发布 `vastarmorai-0.18.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.18.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
 ### 隔离验包
 
-在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.17.0，传入 `--Tag` 时标签须与项目版本匹配。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.18.0，传入 `--Tag` 时标签须与项目版本匹配。
 
 ```powershell
 $Expected = Read-Host "请输入可信 SHA-256 值"
-.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.17.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.17.0
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.18.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.18.0
 ```
 
 ```bash
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.17.0-linux-x86_64.deb \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.17.0
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.18.0-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.18.0
 ```
 
 验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
@@ -295,7 +343,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。任一端失败时停止发布。CI 要求浏览器验证，也会检查文档中的 Mermaid 图。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.17.0`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.18.0`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
 安装版标签版本必须匹配 `pyproject.toml`，版本不低于 `0.12.0`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。

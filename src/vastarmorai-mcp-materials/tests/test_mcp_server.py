@@ -41,7 +41,7 @@ _DESCRIPTION_SECTIONS = ("【覆盖内容】", "【适合使用】", "【不要�
 _ROUTING_WORDS = {
     "get_products_info": ("VST3D01", "eGPU Dock", "SuperAlloy"),
     "get_service_support_info": ("Wallpapers", "SmartQA", "质保", "DriverDownload"),
-    "get_social_media_info": ("服务热线", "微博", "OfficialChannels"),
+    "get_social_media_info": ("客服电话", "客服热线", "服务热线", "官网首页页脚", "微博", "OfficialChannels"),
     "get_sales_network_info": ("经销商", "京东"),
     "get_about_vastarmor_info": ("隐私", "使用条款"),
 }
@@ -79,6 +79,9 @@ def _assert_tool_listing(tools: list[dict[str, Any]], *, max_limit: int, default
         assert "status=verified 且 returned=true" in description
         assert "本轮返回的证据" in description
         assert "追问、补充型号或反馈排查结果时也要重新查询" in description
+        assert "官网当前公开的对应业务页面为准" in description
+        assert "独立顶级栏目用 get_about_vastarmor_info" in description
+        assert "受限内容" in description and "materialsEpoch" in description
 
         schema = tool["inputSchema"]
         assert "required" not in schema or not {"query", "limit"} & set(schema["required"])
@@ -179,6 +182,7 @@ def test_mcp_2025_06_18_handshake_lists_and_calls_all_tools() -> None:
             assert "status=verified 且 returned=true" in instructions
             assert "recoveryHints" in instructions
             assert "交接摘要" in instructions
+            assert "先调用 get_social_media_info，query 填“服务热线”" in instructions
             for tool_name in TOOL_CATEGORIES:
                 assert f"| {tool_name} |" in instructions
             session_id = initialise.headers["mcp-session-id"]

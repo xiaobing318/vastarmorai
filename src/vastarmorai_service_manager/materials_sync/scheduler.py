@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from ..request_gate import Writes
     from .publisher import Publisher
     from .repository import Repository
+    from .vision import VisionRuntime
 
 
 def daily_slots(now: datetime, daily_at: str) -> tuple[datetime, datetime]:
@@ -85,6 +86,7 @@ class Scheduler:
         self.settings = settings
         self.log = logger
         self.embedding = EmbeddingRuntime(hybrid, logger)
+        self.vision: VisionRuntime | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._timer = threading.Thread(target=self._loop, name="materials-schedule", daemon=True)
@@ -105,6 +107,8 @@ class Scheduler:
     def start(self, writes: Writes) -> None:
         self._writes = writes
         self.embedding.start(self, writes)
+        if self.vision:
+            self.vision.start(writes)
         self._timer.start()
 
     def set_available(self, available: bool) -> None:
@@ -119,10 +123,11 @@ class Scheduler:
 
     def status(self) -> dict:
         index = self.embedding.snapshot()
+        vision = self.vision.snapshot() if self.vision else {}
         with self._lock:
             return {"running": bool(self._running), "taskId": self._running, "action": self._action,
                     "progress": dict(self._progress), "nextAt": self._next, "error": self._error,
-                    **index}
+                    **index, **vision}
 
     def _cancelled(self) -> bool:
         return (not self.available or not self._writes or self._writes.draining or self._writes.closed
@@ -131,7 +136,11 @@ class Scheduler:
     def stop(self) -> None:
         self._stop.set()
         try:
-            self.embedding.stop()
+            try:
+                if self.vision:
+                    self.vision.stop()
+            finally:
+                self.embedding.stop()
         finally:
             with self._lock:
                 worker = self._worker
@@ -192,18 +201,26 @@ class Scheduler:
                     raise RateConflict("资料任务结束后才能修改请求速率")
             return store.save_materials(revision, settings)
 
-    def submit(self, action: str, *, expected: tuple[int, int] | None = None, revision: str | None = None) -> str:
-        if action not in ("check", "update", "rollback"):
+    def submit(self, action: str, *, expected: tuple[int, int] | None = None, revision: str | None = None,
+               review: dict | None = None) -> str:
+        if action not in ("check", "update", "rollback", "review", "supplement") or (
+                (action == "review") != (review is not None)):
             raise ValueError("资料操作无效")
         with self._lock:
-            return self._submit(action, None, expected, revision, rate=self.settings().get("requestsPerSecond", 2))
+            return self._submit(action, None, expected, revision, review=review,
+                                rate=self.settings().get("requestsPerSecond", 2))
 
     def _submit(self, action: str, slot: str | None, expected: tuple[int, int] | None,
-                revision: str | None = None, *, rate: int) -> str:
+                revision: str | None = None, *, rate: int, review: dict | None = None) -> str:
         writes = self._writes
         if self._running or writes is None:
             raise RuntimeError("资料库忙或尚未就绪")
         target = None
+        if review is not None:
+            from . import reviews
+
+            review = {**review, "ids": list(review["ids"])}
+            reviews.validate(self.repository, **review)
         if action == "rollback":
             head = self.repository.head()
             if (head.pending is not None or not isinstance(expected, tuple) or len(expected) != 2
@@ -236,7 +253,7 @@ class Scheduler:
             self._rate = rate
             self._cancel_timer.clear()
             self._running, self._action, self._progress, self._error = task, action, {}, None
-            self._worker = threading.Thread(target=self._execute, args=(task, action, target, revision),
+            self._worker = threading.Thread(target=self._execute, args=(task, action, target, revision, review),
                                             name="materials-update", daemon=True)
             self._worker.start()
         except BaseException:
@@ -257,7 +274,8 @@ class Scheduler:
             self._writes.active -= 1
             self._writes.condition.notify_all()
 
-    def _execute(self, task: str, action: str, target: int | None, revision: str | None) -> None:
+    def _execute(self, task: str, action: str, target: int | None, revision: str | None,
+                 review: dict | None = None) -> None:
         result, report = "failed", {}
         error = None
         persisted: dict = {}
@@ -289,16 +307,24 @@ class Scheduler:
                 if target is None or revision != head.revision:
                     raise RuntimeError("资料版本已变化")
                 report = {"candidate": self.repository.prepare_rollback(target), "complete": True}
+            elif action == "review" and review is not None:
+                from . import reviews
+
+                progress({"phase": "review", "done": 0, "total": len(review["ids"])})
+                report = reviews.apply(self.repository, **review, cancelled=self._cancelled)
+                progress({"phase": "review", "done": len(review["ids"]), "total": len(review["ids"])})
+                flush()
             else:
                 def refresh(parent: int, **data) -> None:
                     if self._cancelled():
                         raise CancelledError
-                    if action != "update" or parent != head.active:
+                    if action not in ("update", "supplement") or parent != head.active:
                         raise RuntimeError("资料检查不能提交新状态")
                     self.publisher.refresh(targets, parent, **data)
 
                 try:
-                    report = engine.run(self.repository, check=action == "check", cancelled=self._cancelled,
+                    report = engine.run(self.repository, check=action == "check", supplement=action == "supplement",
+                                        cancelled=self._cancelled,
                                         progress=progress, refresh=refresh, requests_per_second=self._rate)
                 finally:
                     # Activation seals the report, so persist the last sample before publishing.
@@ -327,6 +353,14 @@ class Scheduler:
                 if pending is not None:
                     self.repository.discard(pending)
                 self.repository.finish(task, result, report)
+                if result == "success" and action in ("update", "supplement") and report.get("external"):
+                    # The cursor is private and expendable. A failed save repeats the same work next time.
+                    try:
+                        from . import external
+
+                        external.committed(self.repository, report)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        self.log.warning("外链进度未保存，下轮将重新核验。%s", exc)
             except Exception as exc:
                 error = f"资料任务状态保存失败：{exc}"
                 self.log.exception(error)

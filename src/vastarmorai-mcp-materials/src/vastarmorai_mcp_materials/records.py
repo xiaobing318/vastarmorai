@@ -59,6 +59,17 @@ class _Query:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewedField:
+    """A complete, scoped original citation. Withdrawals retain only their labels."""
+
+    skus: frozenset[str]
+    label: str
+    line: str = ""
+    value: str = ""
+    condition: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class MaterialDocument:
     title: str
     source_url: str
@@ -87,6 +98,7 @@ class MaterialDocument:
     # Only legacy collections use directory names to infer page roles.
     legacy_sections: tuple[str, ...] = ()
     managed: bool = False
+    reviews: tuple[ReviewedField, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

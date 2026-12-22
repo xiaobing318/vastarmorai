@@ -141,6 +141,7 @@ class EmbeddingRuntime:
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._vision_active = False
         self._placement("", "", 0, "")
         self._report("waiting" if enabled else "disabled", 0, 0, "等待资料服务启动" if enabled else "")
 
@@ -151,6 +152,7 @@ class EmbeddingRuntime:
 
     def _report(self, status: str, done: int, total: int, reason: str) -> None:
         with self._lock:
+            self._index_pending = status not in ("disabled", "ready", "unavailable")
             self.status = status
             self.progress = {"done": done, "total": total, "reason": reason}
 
@@ -179,9 +181,28 @@ class EmbeddingRuntime:
                 and not lifecycle_gate.maintenance_pending())
 
     def _idle(self, gate: IdleGate) -> bool:
-        return (self._allowed() and not self._writes.materials_busy
-                and gate.ready(self._scheduler.settings().get("idleSeconds", 30))
-                and self._allowed() and not self._writes.materials_busy)
+        if (not self._allowed() or self._writes.materials_busy
+                or not gate.ready(self._scheduler.settings().get("idleSeconds", 30))
+                or not self._allowed() or self._writes.materials_busy):
+            return False
+        # Signal the active vision stream before the first chunk of a new index.
+        with self._lock:
+            self._index_pending = True
+            return not self._vision_active
+
+    def vision_allowed(self, *, reserve: bool = False) -> bool:
+        with self._lock:
+            if self._stop.is_set() or self._index_pending:
+                return False
+            if reserve:
+                if self._vision_active:
+                    return False
+                self._vision_active = True
+            return True
+
+    def release_vision(self) -> None:
+        with self._lock:
+            self._vision_active = False
 
     def command(self, payload: dict) -> processes.ManagedProcess | None:
         """Serialize all child ownership changes on the supervisor command queue."""

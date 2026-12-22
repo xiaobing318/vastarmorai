@@ -45,8 +45,15 @@ def network(doc: HtmlElement, url: str) -> Page:
         platform = text(heading)
         descriptions.append("## " + platform)
         for item in items:
-            name, target = text(item), link(item, url)
+            name = text(item)
+            raw = item.get("href", "").strip()
+            target = link(item, url) if raw and not raw.lower().startswith(("#", "javascript:")) else ""
             entries.append({"platform": platform, "title": name, "url": target})
+            if not target:
+                note = f"{name}的官网入口为空，暂时无法提供店铺链接。"
+                conflicts.append(note)
+                descriptions.append(f"- {note}")
+                continue
             query = parse_qs(urlsplit(target).query, keep_blank_values=True)
             if "" in query.get("mall_id", []):
                 note = f"{name}的官网链接缺少 mall_id，无法据此确定店铺编号。"
@@ -60,7 +67,7 @@ def network(doc: HtmlElement, url: str) -> Page:
                "合作店铺与经销商服务", ".SalesNetwork", role="sales"),
         record("SalesNetwork/PartnerStores/index.md", url, "合作店铺", "partner_stores",
                "\n\n".join(descriptions), ".Hankai_list", facts={"stores": entries, "conflicts": conflicts},
-               related=(item["url"] for item in entries), resources=assets(stores, url)),
+               related=(item["url"] for item in entries if item["url"]), resources=assets(stores, url)),
         record("SalesNetwork/DistributorService/index.md", url, "经销商服务", "distributor_contacts",
                table(["区域", "覆盖省市", "联系人", "电话"], rows), ".HankaiDealer_list",
                facts={"contacts": rows}, resources=assets(dealers, url)),

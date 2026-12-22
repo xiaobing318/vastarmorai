@@ -29,7 +29,7 @@ from .config import AppConfig
 from .contract import SearchResponse
 from .database_index import DatabaseIndex
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
-from .support import WEB_FALLBACK
+from .support import OFFICIAL_PRIORITY, WEB_FALLBACK
 
 
 TOOL_CATEGORIES = {
@@ -66,6 +66,9 @@ _FRESHNESS = (
 _TURN_RULE = (
     "资料可能在对话期间更新或撤下。每轮涉及瀚铠资料时，先调用对应资料工具，再用本轮返回的证据回答。"
     "用户追问、补充型号或反馈排查结果时也要重新查询，结合上下文补全检索词。"
+    "同一资料库本轮若返回不同 materialsEpoch，重新核对受影响的主题。"
+    "官网新增栏目和文章按所属分类检索，独立顶级栏目用 get_about_vastarmor_info。可按栏目名、标题或正文关键词查询。"
+    f"{OFFICIAL_PRIORITY}"
 )
 _ANSWER_RULES = (
     "【回答规则】"
@@ -85,6 +88,7 @@ _ANSWER_RULES = (
 SERVER_INSTRUCTIONS = (
     "本服务检索瀚铠（VASTARMOR）官网知识资料。瀚铠是 VASTARMOR 的中文品牌名，不要编造其他品牌别名。"
     "凡是涉及瀚铠产品、驱动、售后、故障、新闻评测、购买渠道或品牌信息的问题，先调用对应工具，再依据返回内容回答。\n"
+    "询问官网客服电话、客服热线或服务热线时，先调用 get_social_media_info，query 填“服务热线”，核对首页页脚的完整号码。\n"
     f"{_TURN_RULE}\n"
     "工具路由：\n"
     "| 问题类型 | 工具 |\n"
@@ -92,9 +96,9 @@ SERVER_INSTRUCTIONS = (
     "| 型号与系列目录、参数规格、尺寸、接口、电源、显存与颜色版本、型号对比、eGPU Dock 扩展坞 | get_products_info |\n"
     "| 驱动下载与版本、安装卸载、说明书、质保送修与 RMA、掉驱动、无信号、黑屏、花屏（含画面出现色块或彩条）、支架安装、壁纸、智能问答入口 "
     "| get_service_support_info |\n"
-    "| 产品新闻与新品发布、评测、视频、社群、官方微信微博、服务热线 | get_social_media_info |\n"
+    "| 官网首页页脚客服电话、服务热线、产品新闻与新品发布、评测、视频、社群、官方微信微博 | get_social_media_info |\n"
     "| 购买渠道、电商店铺、经销商联系方式 | get_sales_network_info |\n"
-    "| 品牌介绍、愿景使命、官网隐私条款与使用条款 | get_about_vastarmor_info |\n"
+    "| 品牌介绍、愿景使命、官网隐私条款与使用条款、独立顶级栏目及其子栏目和文章 | get_about_vastarmor_info |\n"
     "资料不含实时价格、库存和促销信息，新闻中的起售价只代表发布当时的官网说法。"
     "驱动、说明书、质保和故障优先查 get_service_support_info，核对风扇启停等具体规格时查 get_products_info。"
     f"{_FRESHNESS}{_HANDOFF}\n"
@@ -102,7 +106,7 @@ SERVER_INSTRUCTIONS = (
     "1. 有可用的已核验正文时，先简短回答，再展开细节。故障排查每轮只问一个关键问题或给一步有依据且可逆的操作。"
     "只依据返回且已核验的内容回答，不补充资料以外的事实、参数、安装说明或排障步骤。\n"
     "2. 使用了结果的最终回答，末尾必须有“来源”部分，用可点击链接列出每条所用结果的精确 sourceUrl，不得省略。\n"
-    "3. 驱动版本是带日期的页面快照。写明页面记录的版本和 collectedAt 日期，并引导用户到 AMD 官方页面确认当前版本。\n"
+    "3. 驱动版本是带日期的页面快照。写明页面记录的版本和 collectedAt 日期，区分瀚铠适用记录和 AMD 发布信息。\n"
     "4. 所问主题缺少已核验正文时，引用可用来源并说明限制，不推断文章中的具体处理步骤。"
     "无关的未核验候选不影响已有依据的回答。\n"
     "5. responseMode=source_unverified 时，safeAnswer 是唯一允许的完整回答，先给可用来源再说明限制。"
@@ -158,9 +162,9 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "TechnicalSupport 官方技术文章目录及已核验的正文（掉驱动、黑屏、花屏、支架安装等，"
             "正文未核验的文章只能提供标题和可用来源链接）、"
             "Wallpapers 官网高清壁纸（按分辨率下载）、SmartQA 智能问答入口“智能小瀚”。\n"
-            "【适合使用】驱动下载与版本、怎样安装或卸载显卡和驱动、说明书内容、质保多久与怎样送修、售后联系方式、"
+            "【适合使用】驱动下载与版本、怎样安装或卸载显卡和驱动、说明书内容、质保多久与怎样送修、送修申请渠道、"
             "掉驱动、黑屏、花屏（包括屏幕出现色块或游戏画面有彩条）、点不亮、卡顿等故障、显卡支架安装、壁纸下载、在线智能问答入口。\n"
-            "【不要使用】只问参数规格时改用 get_products_info。新闻、评测、视频、官方微信微博改用 get_social_media_info。"
+            "【不要使用】只问参数规格时改用 get_products_info。官网客服电话、服务热线、新闻、评测、视频、官方微信微博改用 get_social_media_info。"
             "购买渠道和经销商改用 get_sales_network_info。品牌和官网条款改用 get_about_vastarmor_info。"
             "需要查风扇温控启停等具体规格时按完整型号使用 get_products_info。\n"
             "【query 写法】中文关键词，并尽量带上型号或完整产品编号，例如“RX 9070 XT 驱动下载”"
@@ -177,7 +181,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "驱动回滚后症状消失仅提示版本可能相关，不能据此确认唯一原因或排除硬件问题。"
             "每轮只追问一个影响判断的问题或给一步有资料依据且可逆的检查，不重复已试操作，不臆断故障原因。\n"
             "【驱动版本】核对完整型号与操作系统，驱动卡片是带日期的官网页面快照。回答时写明版本号及 collectedAt 日期，"
-            f"引导用户打开 relatedUrls 中的 AMD 官方页面确认当前版本。{_FRESHNESS}"
+            f"以瀚铠官网驱动下载页确认型号适用范围。relatedUrls 中的 AMD 官方页面另列厂商发布信息。{_FRESHNESS}"
         ),
         query_examples="“RX 9070 XT 驱动下载”“质保多久”“掉驱动怎么办”",
     ),
@@ -185,7 +189,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="SocialMedia",
         title="瀚铠新闻评测与官方渠道查询",
         description=(
-            "检索瀚铠（VASTARMOR）官网社群媒体资料和官方联系渠道。\n"
+            "查询瀚铠（VASTARMOR）官网客服电话、客服热线、服务热线时先调用本工具，query 填“服务热线”。"
+            "只按官网首页页脚核验的完整号码回答，附 sourceUrl。也检索社群媒体和官方联系渠道。\n"
             "【覆盖内容】SocialMedia 目录：ProductNews 官网产品新闻（发布日期、正文和已核验的新闻图片文字）、"
             "ProductReviews 产品评测（图文中的样卡、测试条件、图表与实测数据，以及纯视频的来源信息）、"
             "ProductVideos 产品视频（发布信息、播放器时长和随文活动）、CommunityService 社群服务入口、"
@@ -196,6 +201,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "参数规格以 get_products_info 为准，不要用新闻或评测标题代替规格。购买渠道改用 get_sales_network_info。"
             "品牌介绍和官网条款改用 get_about_vastarmor_info。\n"
             "【注意】transcriptionStatus=unverified 的微信评测、视频和社群条目只能提供标题、发布日期和原始链接，"
+            "问微信产品评测或产品视频专辑入口时，只复制对应官网导航的完整链接，不推测公众号菜单或专辑 ID。"
             "不得从标题推断评测结论、跑分成绩或视频内容。视频页可收录随文活动和播放器信息，"
             "询问片中表现时只引用该页明确写出的数据。新闻中的性能和价格表述只代表发布当时的官网说法。"
             "新品按 publishedDate 说明收录范围，日期未知的明确注明。区分新闻发布、资料采集、官网收录和在售状态，"
@@ -203,7 +209,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "【query 写法】中文关键词加型号，例如“RX 9070 XT 评测”“RX 7650 GRE 发布新闻”“产品视频目录”“服务热线”"
             "“官方微信”。query 传空字符串时返回新闻、评测、视频、社群和官方渠道概览。"
         ),
-        query_examples="“RX 9070 XT 评测”“服务热线”“官方微信”",
+        query_examples="“服务热线”“客服电话”“RX 9070 XT 评测”“官方微信”",
     ),
     "get_sales_network_info": ToolSpec(
         category="SalesNetwork",
@@ -227,7 +233,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         description=(
             "检索瀚铠（VASTARMOR）品牌介绍和官网条款资料。瀚铠是 VASTARMOR 的中文品牌名。\n"
             "【覆盖内容】AboutVASTARMOR 目录：About 关于瀚铠（品牌介绍、愿景、产品辨识、品牌使命）、BrandVision 品牌愿景、"
-            "Terms 官网“隐私条款”和“使用条款”两个页面。\n"
+            "Terms 官网“隐私条款”和“使用条款”两个页面，Columns 官网独立顶级栏目、子栏目及其文章。\n"
             "【适合使用】瀚铠是什么品牌、品牌愿景与使命、公司背景、官网隐私政策和使用条款的内容。\n"
             "【不要使用】参数规格改用 get_products_info。驱动和售后改用 get_service_support_info。"
             "新闻、评测和官方微信微博改用 get_social_media_info。购买渠道改用 get_sales_network_info。\n"
@@ -544,7 +550,7 @@ def _register_tool(
                 )
             elif result.get("responseMode") == "partial_evidence":
                 fallback = (
-                    "no_results 的缺项若需用户提供条件则先追问，否则先用 web_search 和 web_open 核对官方原文，外部证据单独标明。"
+                    "no_results 的缺项若需用户提供条件则先追问，否则先用 web_search 和 web_open 核对瀚铠官网当前原文。"
                     if any(scope["status"] == "no_results" for scope in result["evidenceScopes"]) else ""
                 )
                 text = (
