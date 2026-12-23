@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from functools import partial
 import json
 import math
 import re
@@ -125,14 +127,32 @@ def _views(image, location: str, context: str, records: list[dict], target: str 
             yield label, context, lambda x=x, y=y: png_bytes(image.copy(x, y, w, h)), []
 
 
+def chart_pair(overview: dict, detail: dict | None) -> bool:
+    """An adjacent illustration or a different GIF frame is not this chart's detail."""
+    label = overview["location"]
+    return bool(overview.get("records") and label.endswith(" 总览") and detail and not detail.get("records")
+                and detail["location"].startswith(label.removesuffix(" 总览") + " 局部 "))
+
+
+def _render(data, location, expected, label):
+    # A view retains only the compressed bytes and its exact position. Close
+    # the decoder (including its current full-resolution frame) before returning.
+    with _RASTER, closing(_decode(data, location, "", expected, label)) as views:
+        view = next(views, None)
+        if view is None:
+            raise ValueError("图像片段位置已变化")
+        return view[2]()
+
+
 def image_fragments(data: bytes, location: str, context: str = "", *, expected: str | None = None,
                     target: str | None = None, defer: bool = False):
-    # All three consumers share the supervisor process. A paused iterator still
-    # owns the full image. The worker never waits for a busy inference slot.
+    # Do not suspend a Qt decoder across a model request. Discover all positions
+    # together and rasterize only requested views, including after a checkpoint.
     with _RASTER:
-        for label, text, render, rows in _decode(data, location, context, expected, target):
-            yield label, text, render if defer else render(), rows
-            del render
+        positions = [(label, rows) for label, _, _, rows in _decode(data, location, context, expected, target)]
+    for label, rows in positions:
+        render = partial(_render, data, location, expected, label)
+        yield label, context, render if defer else render(), rows
 
 
 def _decode(data: bytes, location: str, context: str, expected: str | None, target: str | None):

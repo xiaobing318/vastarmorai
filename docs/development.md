@@ -78,7 +78,7 @@ flowchart TD
 
 开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
-项目 0.19.0 对应 Materials MCP 0.6.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V5。如仍在使用 V4 配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
+项目 0.19.2 对应 Materials MCP 0.6.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V5。如仍在使用 V4 配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
 
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
@@ -91,7 +91,7 @@ flowchart TD
 
 从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
-要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.19.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.19.2`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
 同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
@@ -100,6 +100,24 @@ flowchart TD
 聊天服务和嵌入服务只使用各自的 INI 预设。监管器通过 `--models-preset` 传入预设，每次启动时将两个进程的 `LLAMA_CACHE` 分别指向独立的空目录，避免从个人 Hugging Face 缓存发现模型。
 
 监管器启动聊天用的 `llama-server` 时，会清除可能改写模型来源、目录、预设、监听地址、端口、接口前缀、静态资源和 UI 开关的环境设置，并显式传入 `--ui` 和 `--metrics`。如需聊天模型鉴权，建议使用 `LLAMA_ARG_API_KEY_FILE` 指向密钥文件，使用绝对路径可避免相对于 llama-server 所在目录解析。`LLAMA_API_KEY` 可直接提供密钥。统计采集也会读取模型凭据。联网搜索的密钥独立保存在 `H/config/vastarmorai-secrets.json`。
+
+### llama.cpp 工具分工
+
+下表按本机 ROCm 构建的 `bin/` 目录和 llama.cpp 源码 `612546c44` 核对 15 个程序。其他构建可能只附带其中一部分。服务运行使用 `llama-server`，显存估算使用同目录的 `llama-fit-params`。其余工具无需随后台任务启动。
+
+| 程序 | 用途与使用边界 |
+| --- | --- |
+| `llama-server` | 提供受管模型路由、推理流和槽位信息。资料理解复用已加载的 SmartXH，嵌入服务单独受管。 |
+| `llama-fit-params` | 用 `--offline --fit-print on` 读取模型、上下文和计算缓冲的估算值。只解析数值，不执行工具返回的调参命令。 |
+| `llama` | 汇总多个子命令。监管器直接调用指定程序，避免引入下载或更新步骤。 |
+| `llama-cli`、`llama-completion` | 分别用于交互问答、文本续写排查。后台沿用受管路由的鉴权、取消和进程归属检查。 |
+| `llama-mtmd-cli`、`llama-tokenize` | 分别核对多模态输入与投影、文本分词。文字 token 数不能直接换算图像占用。 |
+| `llama-bench`、`llama-batched-bench` | 离线比较提示处理、生成及多序列批量解码。前台抢占仍须通过实际网关和受管模型测量。 |
+| `llama-results`、`llama-perplexity` | 分别检查输出回归、语料困惑度等质量指标。资料核准另用原件和正反例验证。 |
+| `llama-gguf-split`、`llama-imatrix`、`llama-quantize` | 用于 GGUF 拆分合并、生成重要性矩阵及量化，均属于模型准备工作。并发调度不改权重。 |
+| `llama-tts` | 语音合成，与后台图文理解和索引无关。 |
+
+上游入口见 `app/llama.cpp` 及 `tools/` 对应子目录。单独运行估算工具时，`tools/fit-params/fit-params.cpp` 调用 `common/fit.cpp` 中的 `common_fit_print`，逐设备和 `Host` 输出三列 MiB 数值。服务加载时还会处理投影和 MTP，见 `tools/server/server-context.cpp` 和 `common/common.cpp`。独立估算不能完整反映这些开销、统一 KV 布局或单条请求的增量峰值。
 
 ### 受管嵌入服务
 
@@ -122,7 +140,7 @@ flowchart TD
   READY --> IDLE{"业务连续空闲达标？"}
   IDLE -->|否| WAIT["保留模型，暂停处理新分块"]
   WAIT --> IDLE
-  IDLE -->|是| BUILD["逐段校验并写入缓存"]
+  IDLE -->|是| BUILD["按批请求，逐项校验并写入缓存"]
   BUILD -->|还有缺块| IDLE
   BUILD -->|活动版本的索引完整| QUERY["允许语义扩展"]
 ```
@@ -132,6 +150,18 @@ flowchart TD
 嵌入路由仅监听 `127.0.0.1`，使用独立随机密钥文件和独立空缓存目录，网关不暴露该路由。监管器过滤聊天鉴权及可能改变模型参数的环境变量。llama.cpp 原生模型子进程不继承路由密钥，启动时另核对进程归属、回环监听和浏览器来源限制。**仅在可信本机运行**，有权直接连接本机端口的进程仍可能绕过路由访问原生子进程。不要对外转发内部端口、分发运行目录或将临时连接信息当作外部 API。
 
 后台仅在索引完整并与当前版本匹配时启用语义扩展。模型失效时撤回连接信息并回收，索引暂停或不可用时保留关键词和结构化检索。配置、缓存失效条件与复测方法见[模型预设指南](../configure/README.md)和[混合检索指南](materials-retrieval.md)。
+
+### 后台推理调度
+
+并发调度沿用 V5 配置、格式 2 资料库和原有 MCP 工具接口。实现集中在 `src/vastarmorai_service_manager/materials_sync/`。面向管理员的说明见[后台资料怎样并行处理](materials-sync.md#后台资料怎样并行处理)。
+
+1. **核对设备和模型。** `vision_resources.py` 在隔离子进程中使用同一构建的 HIP 后端和相同的可见设备，按 `hipDeviceGetPCIBusId` 返回的 PCI 地址核对 Linux sysfs 中的驱动和显存容量。仅靠卡名或枚举顺序无法区分同型号显卡。虚拟设备、重复映射、无法确认有效模型参数或缺少可信校准结果时，保留单路处理。
+2. **计算本批路数。** 在通过本机校准的范围内，按独立任务数、可用槽、逐卡显存、共享 KV、主存及可用 CPU 核数取允许的最大值。默认 SmartXH 的 8 个槽共享 524,288 个上下文位置。多槽时至少留一槽给前台，单槽模型空闲时仍可工作。显存按卡减去前台峰值、波动余量与尚未反映在采样中的在途开销，已驻留的模型不再扣减。KV 另计缓存、输入和生成增长余量。主存与 CPU 同时考虑进程可用范围及 cgroup 限制。资源每 250 毫秒采样，超过 1 秒视为过期。遇压力先收缩，连续 3 次有效采样确认恢复后再提高并发。
+3. **按批派发和抢占。** `vision_dispatch.py` 优先选等待最久的请求，再从同一资料版本中选开销接近的任务。`vision_wave.py` 为同一批请求分配不同槽位，首发前检查模型身份、业务空闲、槽位和排队状态。前一请求出现有效思考或正文增量，或已经正常结束后，再核对活动和槽位并发送下一请求。本批结束前不向提前空出的槽补发新任务。用批次、请求、模型进程和槽号关联事件。`/slots` 的 `id_task` 仅辅助识别槽位复用，流式回复的 ID 与它不同。`requests_deferred` 只表示排队总数。
+4. **确认让出资源。** 业务活动检查与模型状态读取分开。前台、维护或切版触发整批停派，只关闭本批的后台请求。所有待取消请求共用从最后可信空闲采样起算的 5 秒，后续活动不重置计时。自有请求结束且连续两次观察到相关槽空闲后才确认释放，其他槽可继续前台工作。无法排除请求仍在排队、同槽归属不明或超时，均停止本次运行的自动识别。不得清空前台槽。
+5. **合并和发布。** `knowledge_intake.py`、`knowledge_worker.py` 按条目标识记录乱序完成和重试，进度仅推进到连续完成的位置。兼容原有 `verifying` 及官网复核的 `_cursor` 和证明。拆件或取消时，进度随原件在同一事务中迁移或失效。`official_understanding.py` 依原件顺序归并独立片段，`reviews.py` 按领取顺序提交转录结果。Qt 解码和文档迭代器由所属线程处理，推理期间不持有写事务。发布前复验版本、原件、位置、模型策略、取消状态与人工决定，丢弃过期结果。理解副本和核准结果原子发布。
+
+`embedding_runtime.py` 协调索引和视觉推理。文本向量可小批请求，图片分别请求。每项写入前校验目标版本及缓存代次。索引与视觉推理争用设备时优先索引。CPU 嵌入服务与 GPU 理解任务同时运行需要单独通过校准，当前校准表仅接受 `overlap=false`。前台查询和即时核读仍优先。
 
 ## 2. 环境、依赖和文件组织
 
@@ -246,7 +276,7 @@ flowchart TD
 | --- | --- |
 | `GET /settings` | 返回配置修订 `revision` 和补齐缺省值的 `settings`。加 `?options=1` 可同时读取 `options.ranges`、`options.presets` 和按进程可用 CPU 计算的 `options.autoThreads`。 |
 | `PUT /settings` | 提交同一修订的 `revision` 和 `settings`。后者须含 `enabled`、`dailyAt`，其他字段按需提交。只保存实际参数，不传档位名、范围或自动计算出的线程数。自动模式传 `"auto"`。 |
-| `GET /status` | `coverage` 是使用中版本的分组统计。`lastCoverage` 是最近一次有统计的主站更新报告，可能包含未完成的采集，需同时查看 `lastCoverageComplete` 和任务结果。核对 `lastCheckedAt`、`lastCompleteUpdateAt` 和 `lastSupplementAt` 时保留空值。 |
+| `GET /status` | `coverage` 是使用中版本的分组统计。`lastCoverage` 是最近一次有统计的主站更新报告，可能包含未完成的采集，需同时查看 `lastCoverageComplete` 和任务结果。核对 `lastCheckedAt`、`lastCompleteUpdateAt` 和 `lastSupplementAt` 时保留空值。`visionProgress` 可附带校准状态、并发上限、当前目标、在途数及调度原因，兼容旧响应时允许缺省。 |
 | `GET /documents` | `section` 选择分类，`q` 搜索正文，`source` 筛选来源。`status` 可按原始状态或 `citable`、`restricted`、`metadata_only`、`partial`、`conflict` 筛选。指定历史版本时成对传入 `version` 和 `revision`。 |
 | `GET /reviews` | 读取当前服务版本、修订和候选明细。状态为 `pending`、`approved`、`rejected` 或 `revoked`。 |
 | `POST /review` | 传入列表返回的 `version`、`revision` 和 1 至 50 个互不重复的候选 `ids`。`action` 取 `approve`、`reject` 或 `revoke`。客户端不能提交替换正文。 |
@@ -260,6 +290,38 @@ flowchart TD
 **性能对照**先运行[离线采集基准](materials-sync.md#离线采集基准)。保留 `99a2473`、`87cdd82` 历史对照，另用 `tests/materials_sync_benchmark.py --matrix` 与 `ded693e` 对比。主站冷、热检查和冷、热更新四项耗时中位数均须下降至少 20%，含慢图的微信补采须下降至少 15%。资源占用与首字延迟按[多轮实际核对](materials-sync.md#多轮实际核对)独立采样。
 
 **回归验证**使用[同步指南中的测试命令](materials-sync.md#开发验证)。检查路径包括缺失后重新发布、外链受限时的主站发布、审核后无变化刷新、重启、导出迁入和切换历史版本。用两种检索核对已撤销事实及引用它的目录，同时核对后台统计与实际返回。真实官网核对和历史种子回放分别报告，不能把已更正的旧答案当作回归目标。
+
+### 后台推理校准与验收
+
+校准用于确定前台仍可正常响应时，后台最多能同时处理多少个请求。建议先记录单路基线，验证中断、恢复和旧断点，再从 2 路起依次验证到设备可承受的上限。让日常实例和隔离实例分时使用显卡，避免同一套模型重复驻留。测量前核对模型分片、视觉投影、推理参数、嵌入服务设备、驱动与可见显卡。
+
+按[复测录入资料](materials-sync.md#复测录入资料)准备候选 DEB、摘要、模型和样本。在 `tests.knowledge_live` 的启动参数中使用 `--small --browser --hybrid --calibrate N`，以 1 至 7 的整数替换初始路数 `N`。测试宽度仅用于本次隔离会话。
+
+在 0.19.2 源码根目录运行。提前准备本项目开发环境和 Linux ROCm 构建。把 `DEB` 和 `SHA256` 设为受信任的本版安装包路径与校验值，`LLAMA` 指向含 `bin` 的安装目录，`MODELS` 指向模型根目录，`SAMPLES` 指向含 PDF 和图表的目录，`CONFIG` 是当前用户已登记且已停服的运行配置绝对路径。校准会实际占用显卡。若日常实例只启用常规检索，命令中去掉 `--hybrid`。
+
+```bash
+.venv/bin/python -B -m tests.knowledge_live --package "$DEB" --sha256 "$SHA256" \
+    --llama-install "$LLAMA" --models-root "$MODELS" --samples "$SAMPLES" \
+    --small --hybrid --browser --calibrate 1 --calibration-target "$CONFIG"
+```
+
+同版本重校在退出并检查完临时环境后写入有效结果。省略 `--calibration-target` 时仅输出报告。若专门从 0.19.1 升级，在上述启动命令末尾另加 `--upgrade-ticket "$TICKET"`，指定私有目录中尚不存在的交接文件。该文件仅保存本机度量和校验信息。验收通过后，先正常安装新 DEB，再于服务首次启动前运行 `.venv/bin/python -B -m tests.vision_calibrate --apply "$TICKET" --target "$CONFIG"`。核对安装代次、原实例和测量依据并成功应用后会删除交接文件。
+
+下列命令在隔离测试控制台中输入。逐档测量时，以 `width 2` 为例，先在 `status` 中确认上限，运行 `wave import 4`，等待索引就绪。运行 `latency prefill 2` 和 `latency wave 2`。还须让本档至少一批在真实重叠后全部完成，保留完整前台采样。若缺少复核样本，补充可辨认文字的扫描图并重做本档测量。失败的测量不能通过同一会话重试抵销。核对报告中的已通过档位再启用日常服务。
+
+| 操作 | 观察内容 |
+| --- | --- |
+| `width N` | 调整隔离测试的并发上限。通过 `status` 确认当前目标和实际在途数。 |
+| `wave import N` | 导入 N 张互相独立的合成扫描图。这里的 N 表示样本数，需为各轮抢占和复核留足样本。 |
+| `latency wave N` | 混合索引就绪后，测量 20 次空闲基线和 20 次 N 路请求实际同时生成时的抢占，覆盖理解和独立复核。 |
+| `latency prefill N` | 单独检查已接单且尚有请求处于预填阶段时的抢占，单次结果不计入常规 20 轮。 |
+| `quit` | 结束隔离服务并清理本次临时目录。 |
+
+**判定标准**　保持前台提示、样本和初始缓存状态一致。每个候选档的首个可见字符延迟 P95 增量须不超过 300 毫秒。从请求进入网关到本轮最后一个后台槽确认释放须不超过 5 秒，释放失败为零，至少恢复 19 轮。按运行、批次、请求及槽号核对重叠，单看派发计数不足以确认并行。另测官网转录、四图长短混排、资源允许 2 路时派发 2 路及降为 1 路后恢复的过程。记录逐卡显存、主存及 CPU 峰值、空槽等待、冷启动和首次派发至最终发布的总耗时。总耗时用于比较，不另设加速比例门槛。
+
+**故障验证**　未接单取消、积压、前台复用同槽、其他槽持续繁忙、单槽卡死、遥测过期、设备重排、校准文件损坏及断点迁移中断应单独验证。核对是否按规则停派或回退，前台请求不得被误取消。故障注入不得计入正常抢占成功次数。
+
+**应用范围**　仅接受从 2 路起连续通过验收的档位。`vision_calibration.py` 在受管实例停机时检查目标配置、归属和安装代次，将符合要求的结果原子写入该实例的 `vision-calibration.json` 私有缓存。下次启动按模型、推理参数、设备和驱动等指纹复核。缺失、失效或不匹配时按单路处理并显示原因。不要把隔离测试的宽度文件复制到日常实例。应用后重新查看 **资料理解并发**，确认生效上限。
 
 ### 实测本机资料库与官网发布流程
 
@@ -312,21 +374,21 @@ CI 在 Linux 和 Windows 分别用合成的中文资料和图片生成数据库�
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
-- Windows 发布 `vastarmorai-0.19.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.19.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
+- Windows 发布 `vastarmorai-0.19.2-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.19.2-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
 ### 隔离验包
 
-在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.19.0，传入 `--Tag` 时标签须与项目版本匹配。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.19.2，传入 `--Tag` 时标签须与项目版本匹配。
 
 ```powershell
 $Expected = Read-Host "请输入可信 SHA-256 值"
-.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.19.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.19.0
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.19.2-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.19.2
 ```
 
 ```bash
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.19.0-linux-x86_64.deb \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.19.0
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.19.2-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.19.2
 ```
 
 验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
@@ -357,7 +419,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。任一端失败时停止发布。CI 要求浏览器验证，也会检查文档中的 Mermaid 图。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.19.0`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.19.2`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
 安装版标签版本必须匹配 `pyproject.toml`，版本不低于 `0.12.0`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。

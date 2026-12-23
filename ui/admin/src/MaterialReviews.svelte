@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiError, type api, type Localize } from './api';
+  import { approvalLabel } from './knowledge';
   import MaterialDownload from './MaterialDownload.svelte';
   import { label, libraryError, root, type Edition, type ReviewDecision, type Reviews, type ReviewStatus } from './materials';
 
@@ -60,8 +61,8 @@
   <header class="panel-title">
     <div>
       <h2>{t('证据审核', 'Evidence review')} · {active.versionName}</h2>
-      <p class="quiet">{t('审核使用中的版本。请逐项对照官网原件，确认文字、型号与适用条件一致。每次最多选择 50 项。',
-        'Review the active edition. Check the text, model and scope against each official file. Select up to 50 items.')}</p>
+      <p class="quiet">{t('后台会对照原件自动复核多模态候选。你可以核对暂缓项，也可以在“已确认”中撤销核准。每次最多选择 50 项。',
+        'The service checks multimodal proposals against the originals. You can review deferred items or revoke approvals under Approved. Select up to 50 items.')}</p>
     </div>
     <button disabled={busy || (!items && !failure)} onclick={() => refresh++}>{t('刷新', 'Refresh')}</button>
   </header>
@@ -108,15 +109,17 @@
           {#if item.condition}<dt>{t('适用条件', 'Condition')}</dt><dd>{item.condition}</dd>{/if}
           <dt>{t('原件位置', 'Location')}</dt><dd>{item.locator || '—'}</dd>
           <dt>{t('提取方式', 'Method')}</dt><dd>{label(item.method, t)}</dd>
+          {#if item.status === 'approved' && (item.method === 'understanding' || item.automatic != null)}
+            <dt>{t('核准方式', 'Approval method')}</dt><dd>{approvalLabel(item.automatic === true, t)}</dd>
+          {/if}
           <dt>{item.method === 'understanding' ? t('模型候选事实', 'Proposed fact') : t('原件文字', 'Transcription')}</dt>
           <dd class="transcript">{item.text || '—'}</dd>
           <dt>{t('佐证', 'Corroboration')}</dt><dd>{item.basis || t('暂无独立佐证', 'No independent evidence')}</dd>
           <dt>{t('官网原件', 'Official file')}</dt>
           <dd>{item.url}<small class="mono">SHA-256 {item.sha256}</small></dd>
         </dl>
-        {#if item.method === 'understanding' && item.status === 'pending'}
-          <p class="quiet">{t('模型提取的候选事实须人工核准。请先下载原件核对，无法确认时不要发布。',
-            'Model suggestions require manual approval. Check the original before publishing and leave uncertain facts unapproved.')}</p>
+        {#if item.status === 'pending' && item.deferred}
+          <p class="feedback warning">{t('暂缓核准', 'Approval deferred')} · {item.deferred}</p>
         {/if}
         {#if item.error}
           <p class="feedback warning">{item.error} {#if decisionStatus === 'pending'}{t('此项无法确认。', 'Approval unavailable.')}{/if}</p>
@@ -148,7 +151,7 @@
       {t('请确认每项文字和适用范围均与官网原件一致。发布后，问答将能引用这些内容。',
         'Check each statement and its scope against the official file. Published evidence can be used in answers.')}
     {:else if action === 'reject'}
-      {t('同一证据和模型的候选将不再重复提交。', 'The same evidence and model will not produce another review request.')}
+      {t('拒绝后，这些候选将不能用于回答。', 'Rejected proposals will be excluded from answers.')}
     {:else}
       {t('撤销后，使用中和保留版本均会限制对应引用。', 'Revocation restricts this evidence in the active and retained editions.')}
     {/if}

@@ -1,6 +1,8 @@
 """Official pairing, preemption and recovery on an isolated managed SQLite library."""
+import asyncio
 from functools import partial
 from hashlib import sha256
+import threading
 
 import pytest
 
@@ -70,6 +72,37 @@ async def test_reopen_checkpoint_and_skip_drafts_on_source_change(worker, repo):
     assert await restarted.step(probe)
     assert _KEY in repo.snapshot().official
     assert not await restarted.step(probe)
+
+
+async def test_damaged_difference_row_does_not_block_other_documents(worker, repo, monkeypatch):
+    from tests.test_official_store import _DOC, _edit
+
+    engine, probe = worker
+    other = "Products/z.md"
+    sources = {_KEY: {"identityKey": "product_detail:sample"}, other: {"identityKey": "product_detail:other"}}
+    old = {_KEY: _DOC, other: _DOC.replace("vga/", "other/")}
+    _edit(repo, old, sources=sources)
+    _edit(repo, {p: text.replace("AH-TEST", "NEW") for p, text in old.items()}, sources=sources)
+
+    async def difference(client, slot, *, prompt):
+        assert "AH-TEST" in prompt and "NEW" in prompt
+        return "产品编号变化"
+
+    monkeypatch.setattr(official.vision_model, "deep_complete", difference)
+    official.request(engine.scheduler, repo.head().revision)
+    engine._reset(repo.head().revision, True)
+    assert set(engine.comparisons) == set(old)
+    with engine.queue._db() as db:
+        db.execute("UPDATE official_differences SET data='[]' WHERE path=?", (_KEY,))
+        db.executemany("INSERT INTO official_differences VALUES(?,?)",
+                       [("broken", "{"), ("partial", official._checkpoint({"epoch": "bad"}))])
+    restarted = official.OfficialWorker(engine.vision)
+    assert await restarted.step(probe)
+    assert restarted.comparisons == engine.comparisons
+    with restarted.queue._db() as db:
+        assert {p for p, in db.execute("SELECT path FROM official_differences")} == set(old)
+    assert await restarted.step(probe) and await restarted.step(probe) and await restarted.step(probe)
+    assert all(repo.snapshot().official[p]["difference"] == "产品编号变化" for p in old)
 
 
 async def test_fragment_recovery_comparison_and_missing_attachments(repo):
@@ -191,3 +224,602 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
     assert "BIRCH" in _body(repo, path)
     _publish(repo, _request(repo, "revoke", fact["id"]))
     assert not _body(repo, path)
+
+
+@pytest.fixture
+def manual(worker, repo, monkeypatch):
+    """A page with an archived manual but no verified page text or OCR record."""
+    import json
+    from tests.knowledge_samples import samples
+    from tests.test_materials_reviews import _prepare, ORIGIN
+    from vastarmorai_service_manager.materials_sync import adapters
+
+    repo.restrict({_KEY: "仅测试附件"})
+    path = "ServiceSupport/UserManual/index.md"
+    url = ORIGIN + "/static/upload/manual.pdf"
+    record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
+                             "# 使用说明", "user_manual:graphics_cards", ".manual",
+                             facts={"applies_to": "graphics_cards"}, asset_urls=(url,), source_only=True)
+    _prepare(repo, [record], samples()["manual.pdf"])
+    engine, probe = worker
+    official.request(engine.scheduler, repo.head().revision)
+    calls = []
+
+    async def read(client, slot, *, prompt, image=None, json_object=False):
+        assert image and json_object
+        assert "测试设备运行环境" not in prompt and "待核对的附加说明" not in prompt
+        if "编号" in prompt:
+            calls.append("text")
+            return json.dumps({"blocked": False, "selected": [0]})
+        calls.append("blind")
+        return json.dumps({"blocked": False, "facts": []})
+
+    monkeypatch.setattr(official.vision_model, "deep_complete", read)
+    return engine, probe, path, calls
+
+
+async def test_verified_manual_publication_is_atomic_current_and_revocable(manual, repo):
+    from tests.test_materials_reviews import _body, _publish, _request
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    engine, probe, path, calls = manual
+    original = repo.head()
+    assert await engine.step(probe)
+    assert calls == ["blind", "text"]
+    assert not _body(repo, path) and repo.head() == original
+    # A completed verification is resumed from the private queue after a crash.
+    engine = official.OfficialWorker(engine.vision)
+    assert await engine.step(probe) and await engine.step(probe)
+    assert calls == ["blind", "text"]
+    assert repo.head().active == original.active + 1
+    assert "BIRCH" in _body(repo, path) and "待核对" not in _body(repo, path)
+    copy = repo.snapshot().official[path]
+    assert all(not name.startswith("_") for name in copy)
+    fragment, = copy["fragments"]
+    assert "BIRCH" in fragment["automatic"][0] and fragment["deferred"]["待核对的附加说明"]
+    approved, pending = reviews.listing(repo)["items"]
+    assert approved["automatic"] and approved["status"] == "approved"
+    assert pending["status"] == "pending" and pending["deferred"]
+    # A second model generation must independently recheck the same excerpt.
+    engine.vision.identities["text"] += "-2"
+    assert await engine.step(probe) and await engine.step(probe)
+    new = next(row for row in reviews.listing(repo)["items"] if row["status"] == "approved")
+    assert new["id"] != approved["id"] and new["automatic"]
+    assert calls == ["blind", "text"] * 2
+    _publish(repo, _request(repo, "revoke", new["id"]))
+    assert not _body(repo, path)
+    engine.vision.identities["text"] += "-3"
+    assert await engine.step(probe) and await engine.step(probe)
+    assert calls == ["blind", "text"] * 2 + ["blind"]
+    assert not _body(repo, path)
+    assert any(row["status"] == "revoked" for row in reviews.listing(repo)["items"])
+
+
+@pytest.mark.parametrize("damage", ["[]", "{", "null", "checksum", "fragment", "cursor", "proof"])
+async def test_damaged_draft_never_reuses_verification(manual, repo, monkeypatch, damage):
+    from tests.test_materials_reviews import _body
+
+    engine, probe, path, calls = manual
+    assert await engine.step(probe)
+    draft = engine.batch[path]
+    assert draft["_proofs"] and calls == ["blind", "text"]
+    damaged = {
+        "checksum": official._checkpoint(draft).replace(draft["overview"], "过期说明"),
+        "fragment": official._checkpoint({**draft, "fragments": [[]]}),
+        "cursor": official._checkpoint({**draft, "_cursor": True}),
+        "proof": official._checkpoint({**draft, "_proofs": ["a" * 64]}),
+    }.get(damage, damage)
+    with engine.queue._db() as db:
+        db.execute("UPDATE official_drafts SET data=? WHERE path=?", (damaged, path))
+
+    async def defer(fragment, candidates, generate):
+        calls.append("fresh")
+        return dict.fromkeys(candidates, "本次独立复核未通过")
+
+    monkeypatch.setattr(official.evidence_review, "verify", defer)
+    restarted = official.OfficialWorker(engine.vision)
+    assert await restarted.step(probe) and await restarted.step(probe)
+    assert calls == ["blind", "text", "fresh"] and not _body(repo, path)
+    assert repo.sources()[path]["understanding"]["overview"] == draft["overview"]
+    assert not await restarted.step(probe)
+
+
+async def test_review_retry_is_durable_and_preserves_current_edition(manual, repo, monkeypatch):
+    from tests.test_materials_reviews import _body
+
+    engine, probe, path, _ = manual
+    assert await engine.step(probe) and await engine.step(probe)
+    original = repo.head()
+    engine.vision.identities["text"] += "-2"
+    calls = []
+
+    async def fail(*args, **kwargs):
+        calls.append("bad")
+        raise ValueError("模型结果截断")
+
+    monkeypatch.setattr(official.vision_model, "deep_complete", fail)
+    for _ in range(4):
+        engine = official.OfficialWorker(engine.vision)
+        assert await engine.step(probe)
+    assert calls == ["bad"] * 3
+    assert not await engine.step(probe)
+    assert "BIRCH" in _body(repo, path) and repo.head() == original
+    official.request(engine.scheduler, original.revision)
+    assert await engine.step(probe)
+    assert calls == ["bad"] * 4
+
+
+async def test_rejection_while_verified_draft_waits_for_publication(manual, repo, monkeypatch):
+    from tests.test_materials_reviews import _body, _publish, _request
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    engine, probe, path, _ = manual
+    with monkeypatch.context() as context:
+        async def defer(*args, **kwargs):
+            return '{"blocked": true, "facts": []}'
+
+        context.setattr(official.vision_model, "deep_complete", defer)
+        assert await engine.step(probe) and await engine.step(probe)
+    old = next(row for row in reviews.listing(repo)["items"] if "ECO" in row["text"])
+    engine.vision.identities["text"] += "-2"
+    assert await engine.step(probe)
+    rev = repo.head().revision
+    _publish(repo, _request(repo, "reject", old["id"]))
+    assert repo.head().revision == rev
+    assert await engine.step(probe)
+    assert not _body(repo, path)
+    new = next(row for row in reviews.listing(repo)["items"] if "ECO" in row["text"])
+    assert new["status"] == "rejected" and new["id"] != old["id"]
+    assert new["deferred"] and not new.get("automatic")
+
+
+async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_evidence(manual, repo, monkeypatch):
+    from tests.test_materials_reviews import _body, _publish, _request
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    engine, probe, path, _ = manual
+    assert await engine.step(probe) and await engine.step(probe)
+    new = next(row for row in reviews.listing(repo)["items"] if row["status"] == "pending")
+    _publish(repo, _request(repo, "approve", new["id"]))
+    engine.vision.identities["text"] += "-2"
+
+    async def no_proposals(client, slot, fragment, context):
+        return {**knowledge_understand.extract(fragment), "summary": "没有新的可核对提案"}
+
+    monkeypatch.setattr(knowledge_understand, "understand", no_proposals)
+    assert await engine.step(probe) and await engine.step(probe)
+    assert "待核对的附加说明" in _body(repo, path)
+    retained = next(row for row in reviews.listing(repo)["items"] if row["text"] == new["text"])
+    assert retained["id"] != new["id"] and retained["status"] == "approved" and not retained.get("automatic")
+
+
+async def test_untrusted_labels_cannot_publish_a_candidate(manual, repo):
+    from tests.test_materials_reviews import _body
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    engine, probe, path, _ = manual
+    assert await engine.step(probe)
+    copy = {key: value for key, value in engine.batch[path].items() if not key.startswith("_")}
+    part, = copy["fragments"]
+    part["automatic"] = list(part["pending"])
+    official.official_store.publish(repo, Publisher(repo), repo.head().revision, {path: copy}, lambda: False)
+    assert not _body(repo, path)
+    assert not repo.sources()[path]["understanding"]["fragments"][0].get("automatic")
+    assert all(row["status"] == "pending" for row in reviews.listing(repo)["items"])
+
+
+async def test_crash_after_activation_never_publishes_a_second_time(manual, repo):
+    engine, probe, path, calls = manual
+
+    class Interrupted(Publisher):
+        def publish(self, *args, **kwargs):
+            super().publish(*args, **kwargs)
+            raise RuntimeError("lost reply")
+
+    engine.scheduler.publisher = Interrupted(repo)
+    assert await engine.step(probe)
+    initial = repo.head().active
+    assert await engine.step(probe)
+    assert repo.head().active == initial + 1
+    assert path in repo.snapshot().official
+    assert not await engine.step(probe)
+    assert calls == ["blind", "text"]
+
+
+async def test_unavailable_reader_isolated_without_publishing_a_partial(manual, repo):
+    engine, probe, path, calls = manual
+
+    class Unavailable(Publisher):
+        def publish(self, *args, **kwargs):
+            raise RuntimeError("reader unavailable")
+
+    engine.scheduler.publisher = Unavailable(repo)
+    original = repo.head()
+    for _ in range(3):
+        engine = official.OfficialWorker(engine.vision)
+        assert await engine.step(probe)
+        assert await engine.step(probe)
+        assert repo.head().active == original.active and not repo.head().pending
+    engine = official.OfficialWorker(engine.vision)
+    assert await engine.step(probe)
+    assert not await engine.step(probe)
+    assert calls == ["blind", "text"]
+    assert path not in repo.snapshot().official
+
+
+async def test_chart_views_share_one_read_and_no_visual_fact_candidates(repo):
+    from tests.test_knowledge_files import _picture, _record
+
+    chart = _record(_picture(width=3400, height=900))
+    url = "https://www.vastarmor.com.cn/plot.png"
+    record = {"url": "https://www.vastarmor.com.cn/", "body": "", "title": "测试图",
+              "links": {url: repo.put_blob(chart)}, "source": {}}
+    calls = []
+
+    async def generate(request):
+        if request.func == knowledge_understand.synthesize:
+            return "说明"
+        assert request.func == knowledge_understand.understand_chart
+        top, local = request.keywords["overview"], request.keywords["detail"]
+        assert top["records"] and not local["records"]
+        calls.append("pair")
+        return [{**knowledge_understand.extract(page), "summary": page["location"],
+                 "pending": ["图表不能凭局部补出数字"]} for page in (top, local)]
+
+    draft = {"fragments": []}
+    run = partial(official.interpret, repo, record, True, generate, draft, lambda: None)
+    for _ in range(2):
+        result = await run()
+        first, second = result["fragments"]
+        assert first["summary"] != second["summary"] and not first["pending"] and not second["pending"]
+    assert calls == ["pair"]
+
+
+async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
+    from tests.test_materials_reviews import _body
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    engine, probe, path, _ = manual
+    assert await engine.step(probe)
+    copy = {k: v for k, v in engine.batch[path].items() if not k.startswith("_")}
+    part, = copy["fragments"]
+    safe = next(t for t in part["pending"] if "ECO" in t)
+    first = "型号\t双卡\t三卡\nBIRCH\t\t10"
+    second = "型号\t双卡\t三卡\nBIRCH\t10\t"
+    collapsed = "型号 双卡 三卡 BIRCH 10"
+    part["pending"] = [first, second, collapsed, safe, "\tBIRCH\t10", "BIRCH\t10"]
+    revision = repo.head().revision
+    record = official.official_store.read(repo, path, revision, review=True)
+    rows = [row for _, _, row, _, _ in reviews.proposals(record, copy)]
+    assert [row["text"] for row in rows] == part["pending"]
+    assert len({row["id"] for row in rows}) == len({row["claim"] for row in rows}) == len(rows)
+    # A positive proof for the first layout cannot approve the flattened text.
+    proofs = {path: {rows[0]["id"], rows[3]["id"]}}
+    official.official_store.publish(repo, Publisher(repo), revision, {path: copy}, lambda: False, proofs=proofs)
+    fragment, = repo.snapshot().official[path]["fragments"]
+    assert fragment["automatic"] == [safe] and fragment["deferred"][first] and fragment["deferred"][second]
+    assert [row["text"] for row in reviews.listing(repo)["items"] if row["status"] == "approved"] == [safe]
+    assert safe in _body(repo, path) and collapsed not in _body(repo, path)
+
+
+@pytest.mark.parametrize("when", ["selection", "publication"])
+async def test_broken_decision_cache_never_replaces_an_approved_copy(manual, repo, when):
+    from tests.test_materials_reviews import _body, _publish, _request
+    from vastarmorai_service_manager.materials_sync import reviews, reviews_cache
+
+    engine, probe, path, _ = manual
+    assert await engine.step(probe) and await engine.step(probe)
+    pending = next(row for row in reviews.listing(repo)["items"] if row["status"] == "pending")
+    _publish(repo, _request(repo, "approve", pending["id"]))
+    previous = repo.head()
+    approved = repo.sources()[path]["reviewedFacts"]
+    assert len(approved) == 2 and pending["text"] in _body(repo, path)
+    engine.vision.identities["text"] += "-2"
+    if when == "publication":
+        assert await engine.step(probe)
+        assert engine.batch[path]
+    with reviews_cache.reading(repo.path) as (db, head):
+        cache = reviews_cache.local(db, head).path
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text("{", encoding="utf-8")
+    for _ in range(6):
+        engine.retry = 0
+        if not await engine.step(probe):
+            break
+    else:
+        pytest.fail("未隔离审核缓存异常的官网资料")
+    assert engine.failures[engine.stamps[path]] == 3
+    assert repo.head() == previous and repo.sources()[path]["reviewedFacts"] == approved
+    assert pending["text"] in _body(repo, path)
+    cache.unlink()
+    official.request(engine.scheduler, repo.head().revision)
+    assert await engine.step(probe) and await engine.step(probe)
+    assert repo.head().active == previous.active + 1 and pending["text"] in _body(repo, path)
+
+
+@pytest.mark.parametrize("stage", ["read", "resume", "review"])
+async def test_document_sqlite_failures_never_starve_other_paths(worker, repo, monkeypatch, stage):
+    import sqlite3
+    from tests.test_knowledge_store import _DOC
+
+    engine, probe = worker
+    other = "Products/z.md"
+    raw = _DOC.replace("AH-TEST", "AH-Z").replace("vga/", "other/")
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, {other: raw}), parent)
+    official.request(engine.scheduler, repo.head().revision)
+    calls = []
+    read, resume, review = official.official_store.read, official.OfficialWorker._resume, official._review
+
+    def fail(path):
+        if path == _KEY:
+            calls.append(path)
+            raise sqlite3.OperationalError("injected read error")
+
+    def read_one(repository, path, *args, **kwargs):
+        fail(path)
+        return read(repository, path, *args, **kwargs)
+
+    def resume_one(worker, path, record):
+        fail(path)
+        return resume(worker, path, record)
+
+    async def review_one(repository, record, *args):
+        fail(record["path"])
+        return await review(repository, record, *args)
+
+    if stage == "read":
+        monkeypatch.setattr(official.official_store, "read", read_one)
+    elif stage == "resume":
+        monkeypatch.setattr(official.OfficialWorker, "_resume", resume_one)
+    else:
+        monkeypatch.setattr(official, "_review", review_one)
+    for _ in range(3):
+        engine = official.OfficialWorker(engine.vision)
+        assert await engine.step(probe)
+    assert calls == [_KEY] * 3
+    assert await engine.step(probe) and await engine.step(probe)
+    assert other in repo.snapshot().official and _KEY not in repo.snapshot().official
+    engine = official.OfficialWorker(engine.vision)
+    assert await engine.step(probe) and not await engine.step(probe)
+    assert calls == [_KEY] * 3
+    engine.vision.identities["text"] += "-2"
+    assert await engine.step(probe)
+    assert calls == [_KEY] * 4
+
+
+@pytest.fixture
+def parallel(worker, monkeypatch):
+    engine, probe = worker
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(lambda self: 2), raising=False)
+    return engine, probe
+
+
+@pytest.fixture
+def pair(parallel, repo):
+    from tests.test_knowledge_store import _DOC
+
+    engine, probe = parallel
+    other = "Products/z.md"
+    raw = _DOC.replace("AH-TEST", "AH-Z").replace("vga/", "other/")
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, {other: raw}), parent)
+    official.request(engine.scheduler, repo.head().revision)
+    return engine, probe, other
+
+
+async def test_documents_overlap_but_publish_once_in_source_order(pair, repo, monkeypatch):
+    engine, probe, other = pair
+    head = repo.head()
+    started, done = [], []
+    gate = asyncio.Event()
+    probes = []
+
+    async def ready(idle):
+        assert not started
+        probes.append(idle)
+        return True
+
+    async def answer(client, slot, fragment, context):
+        started.append(fragment["text"])
+        if "AH-TEST" in context:
+            await gate.wait()
+        else:
+            gate.set()
+        done.append(fragment["text"])
+        return {**knowledge_understand.extract(fragment), "summary": fragment["text"]}
+
+    probe.ready = ready
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    async with asyncio.timeout(5):
+        assert await engine.step(probe)
+    assert len(probes) == 1 and len(started) == 2 and "AH-Z" in done[0]
+    assert list(engine.batch) == [_KEY, other] and repo.head() == head
+    assert await engine.step(probe)
+    assert repo.head().active == head.active + 1
+    snapshot = repo.snapshot()
+    for path, sku in ((_KEY, "AH-TEST"), (other, "AH-Z")):
+        assert sku in snapshot.official[path]["fragments"][0]["summary"]
+
+
+@pytest.mark.parametrize("failure", ["inference", "publish"])
+async def test_failed_lane_isolated_and_healthy_copy_published(pair, repo, monkeypatch, failure):
+    engine, probe, other = pair
+    publish = official.official_store.publish
+    calls, retries = [], []
+
+    async def answer(client, slot, fragment, context):
+        calls.append(context)
+        if failure == "inference" and "AH-TEST" in context:
+            raise ValueError("断流")
+        return {**knowledge_understand.extract(fragment), "summary": fragment["text"]}
+
+    def reject(repository, publisher, revision, copies, cancelled, **kwargs):
+        if failure == "publish" and _KEY in copies:
+            retries.append(list(copies))
+            raise ValueError("资料发布故障")
+        return publish(repository, publisher, revision, copies, cancelled, **kwargs)
+
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    monkeypatch.setattr(official.official_store, "publish", reject)
+    for _ in range(18):
+        engine.retry = 0
+        if not await engine.step(probe):
+            break
+    else:
+        pytest.fail("未隔离失败文档")
+    assert engine.failures[engine.stamps[_KEY]] == 3
+    assert set(repo.snapshot().official) == {other}
+    assert sum("AH-Z" in context for context in calls) == 1
+    if failure == "publish":
+        assert retries == [[_KEY, other], [_KEY], [_KEY], [_KEY]]
+
+
+async def test_pause_drains_siblings_and_ignores_late_generation(pair, repo, monkeypatch):
+    engine, probe, _ = pair
+    gate, drained = asyncio.Event(), asyncio.Event()
+
+    async def answer(client, slot, fragment, context):
+        if "AH-TEST" in context:
+            gate.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                drained.set()
+        await gate.wait()
+        engine.queue.generation += 1
+        return {**knowledge_understand.extract(fragment), "summary": "迟到结果"}
+
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    async with asyncio.timeout(5):
+        with pytest.raises(_Pause):
+            await engine.step(probe)
+    assert drained.is_set() and not engine.failures and not engine.batch
+    with engine.queue._db() as db:
+        assert not db.execute("SELECT data FROM official_drafts").fetchall()
+    assert not repo.snapshot().official
+
+
+async def test_wave_failure_counts_only_bad_request_despite_sibling_pause(pair, repo, monkeypatch):
+    engine, probe, other = pair
+    barrier = asyncio.Barrier(2)
+
+    async def answer(client, slot, fragment, context):
+        await barrier.wait()
+        if "AH-TEST" in context:
+            raise ValueError("技术失败")
+        raise _Pause
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge_understand, "understand", answer)
+        async with asyncio.timeout(5):
+            for expected in range(1, 4):
+                engine = official.OfficialWorker(engine.vision)
+                with pytest.raises(_Pause):
+                    await engine.step(probe)
+                assert engine.failures == {engine.stamps[_KEY]: expected}
+                assert not engine.batch and not repo.snapshot().official
+    engine = official.OfficialWorker(engine.vision)
+    assert await engine.step(probe) and await engine.step(probe)
+    assert set(repo.snapshot().official) == {other}
+
+
+async def test_parallel_summary_and_difference_wait_for_all_fragments(repo):
+    record = {"body": "新条款" * 2200, "previousBody": "旧设备", "url": "https://www.vastarmor.com.cn/",
+              "title": "产品", "source": {}, "links": {}}
+    fragments = []
+    barrier = asyncio.Barrier(2)
+
+    async def generate(operation):
+        if operation.func == knowledge_understand.understand:
+            page = operation.keywords["fragment"]
+            await barrier.wait()
+            fragments.append(page["location"])
+            return {**knowledge_understand.extract(page), "summary": "片段"}
+        assert len(fragments) == 2
+        await barrier.wait()
+        if operation.func == knowledge_understand.synthesize:
+            assert [p["location"] for p in operation.keywords["fragments"]] == ["正文 第 1 段", "正文 第 2 段"]
+            return "全文"
+        assert "旧设备" in operation.keywords["prompt"]
+        return "变更"
+
+    async with asyncio.timeout(5):
+        result = await official.interpret(repo, record, True, generate, {"fragments": []}, lambda: None, width=2)
+    assert result["overview"] == "全文" and result["difference"] == "变更"
+
+
+@pytest.mark.parametrize("phase", ["read", "review"])
+@pytest.mark.parametrize("resume_width", [1, 2])
+async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
+        parallel, repo, monkeypatch, phase, resume_width):
+    from tests.test_knowledge_files import _pdf
+    from tests.test_materials_reviews import _prepare, ORIGIN
+    from vastarmorai_service_manager.materials_sync import adapters, knowledge_files
+
+    engine, probe = parallel
+    repo.restrict({_KEY: "仅测试分页附件"})
+    path, url = "ServiceSupport/UserManual/index.md", ORIGIN + "/static/upload/manual.pdf"
+    record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
+                             "# 使用说明", "user_manual:graphics_cards", ".manual",
+                             facts={"applies_to": "graphics_cards"}, asset_urls=(url,), source_only=True)
+    _prepare(repo, [record], _pdf())
+    official.request(engine.scheduler, repo.head().revision)
+    calls, renders = [], []
+    second = asyncio.Event()
+    blocked = True
+    render = knowledge_files._render
+
+    def render_page(document, page):
+        renders.append(threading.get_ident())
+        return render(document, page)
+
+    async def visit(stage, fragment):
+        location = fragment["location"]
+        calls.append((stage, location))
+        if blocked and stage == phase:
+            if "第 1 页" in location:
+                await second.wait()
+                raise _Pause
+            second.set()
+
+    async def answer(client, slot, fragment, context):
+        await visit("read", fragment)
+        return {**knowledge_understand.extract(fragment), "summary": fragment["location"],
+                "pending": ["候选来自" + fragment["location"]]}
+
+    async def verify(fragment, candidates, generate):
+        await visit("review", fragment)
+        return dict.fromkeys(candidates, "")
+
+    async def synthesize(client, slot, fragments):
+        assert [part["location"] for part in fragments] == ["PDF 第 1 页", "PDF 第 2 页"]
+        return "两页综合"
+
+    monkeypatch.setattr(knowledge_files, "_render", render_page)
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    monkeypatch.setattr(knowledge_understand, "synthesize", synthesize)
+    monkeypatch.setattr(official.evidence_review, "verify", verify)
+    async with asyncio.timeout(5):
+        with pytest.raises(_Pause):
+            await engine.step(probe)
+    assert len(set(renders)) == 1 and renders[0] != threading.get_ident()
+    assert not engine.batch and not engine.failures and not repo.sources()[path].get("reviewedFacts")
+    with engine.queue._db() as db:
+        checkpoint = official._restore(db.execute("SELECT data FROM official_drafts WHERE path=?", (path,)).fetchone()[0])
+    assert set(checkpoint["_ready" if phase == "read" else "_checked"]) == {"1"}
+    assert not checkpoint.get("_cursor") and not checkpoint.get("_proofs")
+    blocked = False
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(lambda self: resume_width))
+    restarted = official.OfficialWorker(engine.vision)
+    assert await restarted.step(probe) and await restarted.step(probe)
+    assert calls.count((phase, "PDF 第 1 页")) == 2
+    assert calls.count((phase, "PDF 第 2 页")) == 1
+    source = repo.sources()[path]
+    parts = source["understanding"]["fragments"]
+    assert [part["summary"] for part in parts] == ["PDF 第 1 页", "PDF 第 2 页"]
+    assert [(fact["locator"], fact["text"]) for fact in source["reviewedFacts"]] == [
+        ("PDF 第 1 页", "Hello"), ("PDF 第 1 页", "候选来自PDF 第 1 页"), ("PDF 第 2 页", "候选来自PDF 第 2 页"),
+    ]
+    assert not any(key.startswith("_") for key in source["understanding"])

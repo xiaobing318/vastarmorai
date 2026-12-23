@@ -1,0 +1,422 @@
+"""Static ROCm identity and nonblocking samples for the idle vision scheduler.
+
+Only the initial profile launches children. Keep HIP and the estimate tool out of
+the supervisor, and never interpret a fitted command as a launch configuration.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import psutil
+
+from ..config import LauncherConfig
+from ..preset import MODEL_PATH_KEYS, PRESET_LINE
+from . import embedding_model
+
+_PCI = Path("/sys/bus/pci/devices")
+_CPU = Path("/sys/devices/system/cpu")
+_CGROUP = Path("/sys/fs/cgroup")
+_MEMBERSHIP = Path("/proc/self/cgroup")
+_PCI_ID = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+_VERSION = re.compile(r"^version: ([a-zA-Z0-9.+_-]+ \(build [0-9]+, commit [0-9a-f]{7,40}\))$", re.M)
+_CAPACITY = ("ctx-size", "parallel", "batch-size", "ubatch-size")
+_MIB = 1024 * 1024
+_TIMEOUT = 10
+_OUTPUT_LIMIT = 64 * 1024
+type Estimate = tuple[tuple[str, int, int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Profile:
+    """Card tuples are in llama's device order. Only fit_mib uses MiB."""
+
+    fingerprint: str
+    build: str
+    driver: str
+    devices: tuple[str, ...]
+    pci: tuple[str, ...]
+    vram_total: tuple[int, ...]
+    ctx_size: int
+    parallel: int
+    kv_unified: bool
+    fit_mib: Estimate = ()
+    card_fingerprint: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Sample:
+    sampled_ns: int
+    vram_free: tuple[int, ...]
+    ram_free: int
+    cpu_cores: float
+    cpu_free: float
+
+
+def hip_probe() -> int:
+    """Private child role. Resolve HIP through the same ggml plugin as llama-server."""
+    import ctypes
+
+    backend = Path(os.environ.get("_VASTARMORAI_HIP_BACKEND", ""))
+    if (sys.platform != "linux" or backend.name != "libggml-hip.so" or not backend.is_absolute()
+            or backend.is_symlink() or not backend.with_name("llama-server").is_file()):
+        return 1
+    try:
+        hip = ctypes.CDLL(str(backend))
+
+        def integer(name: str) -> int:
+            func = getattr(hip, name)
+            func.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            value = ctypes.c_int()
+            if func(ctypes.byref(value)) or value.value <= 0:
+                raise ValueError
+            return value.value
+
+        count = integer("hipGetDeviceCount")
+        if count > 64:
+            return 1
+        bus_id = hip.hipDeviceGetPCIBusId
+        bus_id.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        cards = []
+        for i in range(count):
+            buf = ctypes.create_string_buffer(32)
+            if bus_id(buf, len(buf), i):
+                return 1
+            cards.append(buf.value.decode("ascii").lower())
+        print(integer("hipDriverGetVersion"), integer("hipRuntimeGetVersion"), *cards)
+        return 0
+    except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
+        return 1
+
+
+def _run(argv: list[str], cancelled: Callable[[], bool], *, backend: Path | None = None) -> str:
+    """Bound output and time, including a child holding the pipe open after its parent exited."""
+    if cancelled():
+        raise CancelledError
+    env = embedding_model.clean_environment(os.environ.copy())
+    for key in tuple(env):
+        if key.lstrip("_").startswith("VASTARMORAI_"):
+            del env[key]
+    if getattr(sys, "frozen", False):
+        env.pop("LD_LIBRARY_PATH", None)
+        if original := env.get("LD_LIBRARY_PATH_ORIG"):
+            env["LD_LIBRARY_PATH"] = original
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    if backend:
+        env["_VASTARMORAI_HIP_BACKEND"] = str(backend)
+    with tempfile.TemporaryDirectory(prefix="vastarmorai-probe-") as work:
+        env.update(HOME=work, LLAMA_CACHE=work, XDG_CACHE_HOME=work, TMPDIR=work, PYTHONDONTWRITEBYTECODE="1")
+        stderr = subprocess.STDOUT if "--version" in argv else subprocess.DEVNULL
+        deadline = time.monotonic() + _TIMEOUT
+        proc = subprocess.Popen(argv, cwd=work if backend else Path(argv[0]).parent, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+                                start_new_session=True)
+        output = bytearray()
+        try:
+            with proc.stdout, selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    if cancelled():
+                        raise CancelledError
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError("本机设备探测超时")
+                    if not selector.select(min(0.1, remaining)):
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 8192)
+                    if not chunk:
+                        try:
+                            proc.wait(timeout=min(0.1, remaining))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    output.extend(chunk)
+                    if len(output) > _OUTPUT_LIMIT:
+                        raise ValueError("设备探测输出超限")
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=1)
+        if proc.returncode:
+            raise ValueError("无法运行本机设备探测工具")
+        return output.decode("utf-8")
+
+
+def _version(tool: Path, cancelled: Callable[[], bool]) -> str:
+    if tool.is_symlink() or not tool.is_file():
+        raise ValueError("缺少同目录本机工具")
+    matches = _VERSION.findall(_run([str(tool), "--version"], cancelled))
+    if len(matches) != 1:
+        raise ValueError("无法识别推理工具构建版本")
+    return matches[0]
+
+
+def _number(value: str, limit: int = 2**63 - 1) -> int:
+    if not re.fullmatch("[0-9]{1,20}", value) or int(value) > limit:
+        raise ValueError("设备或系统资源数值无效")
+    return int(value)
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="ascii").strip()
+
+
+def _card_fingerprint(pci: tuple[str, ...]) -> str:
+    identities = [(_read(_PCI / bus / "device"), _read(_PCI / bus / "unique_id")) for bus in pci]
+    return hashlib.sha256(json.dumps(identities).encode()).hexdigest()
+
+
+def _cards(executable: Path, cancelled: Callable[[], bool]):
+    from ..supervisor import role_command
+
+    if os.environ.get("GGML_CUDA_DEVICES") or os.environ.get("GGML_BACKEND_PATH"):
+        raise ValueError("无法验证虚拟或外部设备的独占映射")
+    backend = executable.with_name("libggml-hip.so")
+    if backend.is_symlink() or not backend.is_file():
+        raise ValueError("缺少本机 HIP 后端")
+    command = role_command("_vision_hip")
+    if not getattr(sys, "frozen", False):
+        command[1:1] = ["-I", "-B"]
+    report = _run(command, cancelled, backend=backend).split()
+    if not 3 <= len(report) <= 66 or not all(_number(v, 2**31 - 1) for v in report[:2]):
+        raise ValueError("HIP 设备报告无效")
+    pci = tuple(report[2:])
+    if len(set(pci)) != len(pci) or not all(_PCI_ID.fullmatch(bus) for bus in pci):
+        raise ValueError("HIP 物理设备重复或地址无效")
+    # GGML names ROCm devices by HIP ordinal. The sysfs enumeration order can be different.
+    names = tuple(f"ROCm{i}" for i in range(len(pci)))
+    totals = {}
+    for line in _run([str(executable), "--list-devices"], cancelled).splitlines():
+        if not line.strip() or line.strip() == "Available devices:":
+            continue
+        match = embedding_model._DEVICE.fullmatch(line.strip())
+        if not match:
+            raise ValueError("无法识别推理设备列表")
+        name, total, free = match.groups()
+        if name in totals or _number(free) > _number(total):
+            raise ValueError("推理设备重复或显存无效")
+        totals[name] = int(total)
+    if totals.keys() != set(names):
+        raise ValueError("推理设备与 HIP 映射不一致")
+    capacities = []
+    for name, bus in zip(names, pci, strict=True):
+        card = _PCI / bus
+        size = _number(_read(card / "mem_info_vram_total"))
+        if (not size or size // _MIB != totals[name] or _read(card / "vendor") != "0x1002"
+                or (card / "driver").resolve(strict=True).name != "amdgpu"):
+            raise ValueError("无法按 PCI 地址核对显卡及容量")
+        capacities.append(size)
+    driver = "/".join([*report[:2], _read(_PCI / pci[0] / "driver/module/version")])
+    return names, pci, tuple(capacities), driver, _card_fingerprint(pci)
+
+
+def _settings(config: LauncherConfig) -> tuple[dict[str, str], list[str]]:
+    # Only support pinned pool sizes. Ambiguous aliases, inherited presets or
+    # overrides must not cause us to treat a requested size as measured capacity.
+    values = {}
+    section = ""
+    found = False
+    for line in config.render_preset(validate_files=False).splitlines():
+        line = re.split(r"[#;]", line, maxsplit=1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            section = line
+            if section == "[*]" or section == "[SmartXH]" and found:
+                raise ValueError("无法唯一确认 SmartXH 预设")
+            found |= section == "[SmartXH]"
+        elif section == "[SmartXH]":
+            entry = PRESET_LINE.fullmatch(line)
+            if not entry or entry[1] in values:
+                raise ValueError("SmartXH 参数无效或重复")
+            values[entry[1]] = entry[3]
+    if (not values.get("model") or values.get("n-gpu-layers") != "all"
+            or values.get("fit") != "off" or values.get("kv-unified") not in {"true", "false"}
+            or not all(_number(values.get(k, ""), 2**31 - 1) for k in _CAPACITY)):
+        raise ValueError("无法确认 SmartXH 的固定 GPU 容量")
+    overrides = {"-c", "--ctx-size", "-np", "--parallel", "-kvu", "--kv-unified", "-no-kvu",
+                 "--no-kv-unified", "--kv-unified-per-slot", "-ngl", "--gpu-layers", "--n-gpu-layers"}
+    env_keys = {"LLAMA_ARG_CTX_SIZE", "LLAMA_ARG_N_PARALLEL", "LLAMA_ARG_KV_UNIFIED",
+                "LLAMA_ARG_KV_UNIFIED_PER_SLOT", "LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_FIT"}
+    if env_keys.intersection(os.environ):
+        raise ValueError("无法核对环境覆盖的模型容量")
+    if (env_keys | {"c", "np", "kvu", "no-kvu", "no-kv-unified", "ngl", "gpu-layers"}).intersection(values):
+        raise ValueError("SmartXH 容量参数有歧义")
+    args = []
+    options = iter(config.raw["llamaServer"]["arguments"])
+    for item in options:
+        flag, sep, _ = item.partition("=")
+        flag = flag.replace("_", "-")
+        if flag in overrides:
+            raise ValueError("无法核对启动参数覆盖的模型容量")
+        if flag in {"--api-key", "--api-key-file", "--log-file"}:
+            if not sep:
+                next(options, None)
+            continue
+        args.append(item)
+    return values, args
+
+
+def _estimate(executable: Path, build: str, devices: tuple[str, ...], values: dict[str, str],
+              cancelled: Callable[[], bool]) -> Estimate:
+    tool = executable.with_name("llama-fit-params")
+    if _version(tool, cancelled) != build:
+        raise ValueError("推理工具与显存估算工具版本不一致")
+    model = embedding_model._weights(Path(values["model"]))[0]
+    split, flash = values.get("split-mode"), values.get("flash-attn")
+    if (split != "layer" or flash not in {"on", "off", "auto"} or "tensor-split" in values
+            or "device" in values):
+        raise ValueError("当前设备分配不适用于显存估算")
+    # Standalone fit does not accept mmproj, speculative decoding or unified KV.
+    argv = [str(tool), "--offline", "--fit-print", "on", "--model", str(model),
+            "--device", ",".join(devices), "--split-mode", split, "--n-gpu-layers", "all",
+            "--flash-attn", flash]
+    for key in _CAPACITY:
+        argv.extend(["--" + key, str(_number(values[key], 2**31 - 1))])
+    rows = {}
+    for line in _run(argv, cancelled).splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) != 4 or fields[0] in rows:
+            raise ValueError("设备估算结果不完整")
+        rows[fields[0]] = tuple(_number(v, 2**31 - 1) for v in fields[1:])
+    expected = (*devices, "Host")
+    if set(rows) != set(expected) or not any(rows[d][0] for d in devices):
+        raise ValueError("无法验证估算设备或模型大小")
+    return tuple((name, *rows[name]) for name in expected)
+
+
+def profile(config: LauncherConfig, cancelled: Callable[[], bool], *, estimate: bool = False) -> Profile:
+    """One-time probe, called off the event loop. Calibration alone requests the advisory fit."""
+    if cancelled():
+        raise CancelledError
+    if sys.platform != "linux" or config.executable.name != "llama-server" or not config.executable.is_absolute():
+        raise ValueError("当前平台缺少可核验的本机 ROCm 资源探测")
+    try:
+        values, args = _settings(config)
+        build = _version(config.executable, cancelled)
+        names, pci, total, driver, cards = _cards(config.executable, cancelled)
+        tuning = {k: v for k, v in values.items() if k not in MODEL_PATH_KEYS and k not in
+                  {"api-key", "api-key-file", "log-file"}}
+        data = [build, driver, names, pci, total, cards, tuning, args]
+        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        fit = ()
+        if estimate:
+            try:
+                fit = _estimate(config.executable, build, names, values, cancelled)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Absence of this approximate figure cannot grant any extra capacity.
+                pass
+        if cancelled():
+            raise CancelledError
+        return Profile(fingerprint, build, driver, names, pci, total, int(values["ctx-size"]),
+                       int(values["parallel"]), values["kv-unified"] == "true", fit, cards)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ValueError("无法核实本机设备、驱动或模型预设") from exc
+
+
+def _cgroup_limits(ram: int) -> tuple[int, dict[Path, tuple[float, int]]]:
+    """A child's own unlimited settings do not override a parent's cgroup v2 limits."""
+    membership = _read(_MEMBERSHIP)
+    if not membership.startswith("0::/") or "\n" in membership or ".." in membership.split("/"):
+        raise ValueError("无法确认统一 cgroup 层级")
+    group = _CGROUP / membership[4:]
+    if not group.is_relative_to(_CGROUP) or not group.is_dir() or not (_CGROUP / "cgroup.controllers").is_file():
+        raise ValueError("无法定位当前 cgroup")
+    quotas = {}
+    # In a container the visible root itself can be a constrained subgroup.
+    while True:
+        if group != _CGROUP or (group / "memory.max").is_file():
+            limits = [_read(group / f"memory.{name}") for name in ("max", "high")]
+            bounded = [_number(v) for v in limits if v != "max"]
+            if bounded:
+                ram = min(ram, max(0, min(bounded) - _number(_read(group / "memory.current"))))
+        if group != _CGROUP or (group / "cpu.max").is_file():
+            quota, period = _read(group / "cpu.max").split()
+            if not _number(period):
+                raise ValueError("无效的 CPU 配额周期")
+            if quota != "max":
+                usage = re.findall(r"^usage_usec ([0-9]+)$", _read(group / "cpu.stat"), re.M)
+                if len(usage) != 1:
+                    raise ValueError("缺少 CPU 配额计数")
+                quotas[group] = (_number(quota) / int(period), _number(usage[0]))
+        if group == _CGROUP:
+            break
+        group = group.parent
+    return ram, quotas
+
+
+@lru_cache(maxsize=1)
+def _siblings(count: int) -> tuple[tuple[int, ...], ...]:
+    """A busy SMT sibling consumes part of the same physical core, even outside our affinity."""
+    groups = {}
+    for i in range(count):
+        key = _read(_CPU / f"cpu{i}/topology/thread_siblings_list")
+        if not re.fullmatch(r"[0-9,-]+", key):
+            raise ValueError("CPU 核心拓扑不可用")
+        groups.setdefault(key, []).append(i)
+    return tuple(tuple(group) for group in groups.values())
+
+
+def _memory(bus: str, total: int) -> int:
+    card = _PCI / bus
+    if _number(_read(card / "mem_info_vram_total")) != total:
+        raise ValueError("显卡容量已变化")
+    return total - _number(_read(card / "mem_info_vram_used"), total)
+
+
+class Sampler:
+    """One owner polls every 250 ms. CPU deltas belong to this instance, never to a thread pool."""
+
+    def __init__(self, profile: Profile):
+        self.profile = profile
+        self._previous = None
+
+    def sample(self) -> Sample:
+        previous, self._previous = self._previous, None
+        now = time.monotonic_ns()
+        try:
+            if self.profile.card_fingerprint != _card_fingerprint(self.profile.pci):
+                raise ValueError("显卡身份已变化，请重新校准")
+            devices = zip(self.profile.pci, self.profile.vram_total, strict=True)
+            vram = tuple(_memory(bus, size) for bus, size in devices)
+            ram, quotas = _cgroup_limits(psutil.virtual_memory().available)
+            times = psutil.cpu_times(percpu=True)
+            affinity = os.sched_getaffinity(0)
+            groups = [g for g in _siblings(len(times)) if not affinity.isdisjoint(g)]
+            if not groups or max(affinity) >= len(times) or ram < 0:
+                raise ValueError("无法核对可用物理核和主存")
+            # user includes guest on Linux. Count IO wait and steal time as unavailable.
+            busy = tuple(t.user + t.system + t.nice + t.irq + t.softirq + t.steal + t.iowait for t in times)
+            capacity = min([float(len(groups)), *(q for q, _ in quotas.values())])
+            free = 0.0
+            if previous is not None:
+                stamp, old_busy, old_quotas = previous
+                elapsed = (now - stamp) / 1e9
+                if (0 < elapsed <= 1 and len(busy) == len(old_busy) and quotas.keys() == old_quotas.keys()
+                        and all(used >= old_quotas[g][1] for g, (_, used) in quotas.items())):
+                    free = sum(max(0.0, 1 - sum(max(0.0, busy[i] - old_busy[i]) for i in group) / elapsed)
+                               for group in groups)
+                    for group, (quota, used) in quotas.items():
+                        free = min(free, max(0.0, quota - (used - old_quotas[group][1]) / (elapsed * 1e6)))
+            self._previous = now, busy, quotas
+            return Sample(now, vram, ram, capacity, free)
+        except (OSError, psutil.Error, UnicodeError) as exc:
+            raise ValueError("读取主机或显卡资源失败") from exc

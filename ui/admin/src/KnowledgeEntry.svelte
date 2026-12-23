@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { adminApiPrefix, knowledgeRoot as root, type api, type Localize } from './api';
-  import { caption, type EntryDetail } from './knowledge';
+  import { approvalLabel, caption, deferredReason, type EntryDetail } from './knowledge';
   import { libraryError, type Edition } from './materials';
   import MaterialDownload from './MaterialDownload.svelte';
 
@@ -100,6 +100,7 @@
         <summary>{t('原件与处理信息', 'Original and processing details')}</summary>
         <p class="mono">SHA-256 {item.digest}</p>
         <p>{t('模型', 'Model')} · {item.model ? 'SmartXH · ' + item.model.slice(0, 8) : t('尚未处理', 'Not processed')}</p>
+        {#if item.processor}<p class="mono">{t('处理指纹', 'Processor fingerprint')} · {item.processor}</p>{/if}
         {#each item.relatedDigests ?? [] as related}
           <p>{related.name} · <span class="mono">{related.digest}</span></p>
           {#if related.digest && active?.version === item.version}
@@ -107,7 +108,7 @@
           {/if}
         {/each}
       </details>
-      {#if item.overview}
+      {#if item.overview && (item.fragments.length > 1 || item.overview !== fragment?.summary)}
         <h3>{t('全文理解', 'Document analysis')}</h3>
         <p class="transcript">{item.overview}</p>
       {/if}
@@ -117,15 +118,17 @@
             {#each item.fragments as part, i}
               <option value={i}>
                 {i + 1} · {part.location}
+                {#if part.approved?.length} · {t('已核准', 'Approved')} {part.approved.length}{/if}
                 {#if part.pending?.length} · {t('待审核', 'Pending')} {part.pending.length}{/if}
               </option>
             {/each}
           </select>
         </label>
         {#key index}
+          {@const excerpts = fragment.facts?.filter(fact => !fragment.approved?.includes(fact))}
           <div class="compare">
             <section>
-              <h3>{t('原本', 'Original')}</h3>
+              <h3>{t('原本', 'Original')} · {fragment.location}</h3>
               {#if /\.(png|jpe?g)$/i.test(item.name) && !missing}
                 <img src={original + '&inline=1'} alt={t('原图预览', 'Original image preview')}
                   onerror={() => missing = true} />
@@ -147,11 +150,11 @@
               {#if fragment.uncertain}
                 <p class="feedback warning">{t('待核实', 'Uncertain')} · {fragment.uncertain}</p>
               {/if}
-              <p class="quiet">{t('模型说明用于检索。只有已核实的事实和记录可用于回答。', 'Analysis helps retrieval. Answers use verified facts and records only.')}</p>
-              {#if fragment.facts?.length}
+              <p class="quiet">{t('模型说明用于检索。问答依据有效原文、实测记录和已核准事实。', 'Analysis helps retrieval. Answers use source passages, valid measurements and approved facts.')}</p>
+              {#if excerpts?.length}
                 <details open>
-                  <summary>{t('可回答事实', 'Verified facts')} · {fragment.facts.length}</summary>
-                  <ul>{#each fragment.facts as fact}<li>{fact}</li>{/each}</ul>
+                  <summary>{t('原文摘录', 'Source passages')} · {excerpts.length}</summary>
+                  <ul>{#each excerpts as fact}<li class="transcript">{fact}</li>{/each}</ul>
                 </details>
               {/if}
             </section>
@@ -159,8 +162,12 @@
           {#if fragment.pending?.length}
             <h3>{t('待审核', 'Pending review')} · {fragment.pending.length}</h3>
             {#each fragment.pending as text, i}
+              {@const reason = deferredReason(fragment, text)}
               <div class="decision">
-                <span>{text}</span>
+                <div class="claim">
+                  <p class="transcript">{text}</p>
+                  {#if reason}<p class="feedback warning">{t('暂缓核准', 'Approval deferred')} · {reason}</p>{/if}
+                </div>
                 <div class="actions compact">
                   <button disabled={controlsDisabled} onclick={() => ask({action: 'reject', fragment: index, fact: i, text})}>{caption('reject', t)}</button>
                   <button disabled={controlsDisabled} onclick={() => ask({action: 'approve', fragment: index, fact: i, text})}>{caption('approve', t)}</button>
@@ -169,10 +176,13 @@
             {/each}
           {/if}
           {#if fragment.approved?.length}
-            <h3>{t('人工核准', 'Manually approved')}</h3>
+            <h3>{t('已核准事实', 'Approved facts')} · {fragment.approved.length}</h3>
             {#each fragment.approved as text, i}
               <div class="decision">
-                <span>{text}</span>
+                <div class="claim">
+                  <strong>{approvalLabel(fragment.automatic?.includes(text) ?? false, t)}</strong>
+                  <p class="transcript">{text}</p>
+                </div>
                 <button disabled={controlsDisabled} onclick={() => ask({action: 'revoke', fragment: index, fact: i, text})}>{caption('revoke', t)}</button>
               </div>
             {/each}
@@ -237,6 +247,9 @@
   .transcript, pre { white-space: pre-wrap; }
   img { width: 100%; height: auto; max-height: 40vh; object-fit: contain; }
   .decision { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .claim { flex: 1 1 18rem; min-width: 0; }
+  .claim strong { color: var(--green); font-size: 13px; }
+  .claim .feedback { margin-top: 6px; }
   .decision .actions { margin: 0; }
   ul { margin: 8px 0; padding-left: 20px; }
   @media (max-width: 680px) {

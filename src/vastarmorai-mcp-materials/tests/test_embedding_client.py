@@ -1,4 +1,5 @@
 """Private queries may only be sent to the embedding process that accepted the socket."""
+from base64 import b64decode
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -102,6 +103,16 @@ def test_embeddings_refuse_stale_or_unowned_socket(local_embeddings, monkeypatch
     with pytest.raises(ConnectionError):
         request_embeddings(service, ["机密信息"], timeout=3)
     assert not requests
+
+
+def test_image_observer_marks_only_its_own_transport(local_embeddings):
+    service, _ = local_embeddings
+    png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+    events = []
+    with embedding_client.observe_image(events.append):
+        embedding_client.request_image(service, png, timeout=3)
+    request_embeddings(service, ["other"], timeout=3)
+    assert events == ["sent", "headers"]
 
 
 def test_trickling_headers_cannot_extend_total_budget(local_embeddings):
@@ -214,3 +225,18 @@ def test_malformed_response_cannot_supply_vectors(service, monkeypatch, result):
     monkeypatch.setattr(embedding_client, "_request", Mock(return_value=result))
     with pytest.raises(ValueError):
         request_embeddings(service, ["提问"])
+
+
+def test_multi_prompt_rows_require_matching_explicit_indices(service, monkeypatch):
+    service = replace(service, dimensions=2)
+    assert embedding_client.text_batch_limit(service) == 8
+    assert embedding_client.text_batch_limit(replace(service, dimensions=16384)) == 7
+    rows = [{"index": 0, "embedding": [1, 0]}, {"index": 1, "embedding": [0, 1]}]
+    send = Mock(return_value={"data": rows})
+    monkeypatch.setattr(embedding_client, "_request", send)
+    assert [list(row) for row in request_embeddings(service, ["甲", "乙"])] == [[1, 0], [0, 1]]
+    assert send.call_args.args[3]["input"] == ["甲", "乙"]
+    for wrong in (rows[::-1], [rows[0], rows[0]], [rows[0], {"embedding": [0, 1]}]):
+        send.return_value = {"data": wrong}
+        with pytest.raises(ValueError, match="响应行"):
+            request_embeddings(service, ["甲", "乙"])

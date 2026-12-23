@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.materials import parse_document
 
-from . import catalog, reviews_cache as cache, xlsx
+from . import catalog, evidence_review, reviews_cache as cache, xlsx
 from .verification import Rendered
 
 if TYPE_CHECKING:
@@ -179,41 +179,103 @@ def listing(repository: Repository) -> dict:
 
 def next_image(repository: Repository, model: str) -> dict | None:
     """Return one immutable raster to the visual worker, releasing the DB before inference."""
-    if not model or model != repository.vision_model:
-        return None
+    items = _images(repository, model, 1, reserve=False)
+    return items[0] if items else None
+
+
+def next_images(repository: Repository, model: str, limit: int) -> list[dict]:
+    """Reserve an ordered prefix. Always release the window in the caller's finally block."""
+    return _images(repository, model, limit, reserve=True)
+
+
+def release_images(repository: Repository, items: list[dict]) -> None:
+    """Abandon unfinished work without reopening a potentially replaced database."""
+    if items and (window := items[0].get("_window")) and window.path == repository.path:
+        window.close()
+
+
+def _images(repository: Repository, model: str, limit: int, *, reserve: bool) -> list[dict]:
+    if not model or model != repository.vision_model or type(limit) is not int or limit <= 0:
+        return []
     with database.reader(repository.path) as db:
         head = database.read_head(db)
         if head.pending is not None:
-            return None
+            return []
         with cache.lock:
             slot = cache.local(db, head)
             if slot.data.get("error"):
                 raise ValueError(slot.data["error"])
+            window = slot.window
+            if window and not window.closed and (window.revision, window.model) == (head.revision, model):
+                return []
             queue = cache.collect(db, head, slot, model)
-            item = queue.peek()
-            if not item:
+            start = queue.cursor
+            if not queue.peek():
                 slot.flush()
-                return None
-            done = queue.total - len(queue.images) + queue.cursor
-        return {**item, "id": cache.key(item["input"], model), "version": head.active, "revision": head.revision,
-                "data": cache.original(db, item["sha256"]), "done": done, "total": queue.total}
+                return []
+            done = queue.total - len(queue.images) + start
+            window = slot.window = cache.ImageWindow(repository.path, head.revision, model) if reserve else None
+
+        # Load detached bytes outside the cache lock. Check the remaining budget
+        # before materializing another BLOB, including repeated bytes for distinct owners.
+        items = []
+        remaining = cache.MAX_ORIGINAL_BYTES
+        try:
+            for item in queue.images[start:start + limit]:
+                identifier = cache.key(item["input"], model)
+                if window and identifier in window.keys:
+                    break
+                if items and not db.execute("SELECT 1 FROM blobs WHERE sha256=? AND length(data)<=?",
+                                            (item["sha256"], remaining)).fetchone():
+                    break
+                try:
+                    data = cache.original(db, item["sha256"])
+                except ValueError:
+                    # Let the valid prefix finish. A bad original still fails at the head.
+                    if items:
+                        break
+                    raise
+                remaining -= len(data)
+                entry = {**item, "id": identifier, "version": head.active, "revision": head.revision,
+                         "data": data, "done": done + len(items), "total": queue.total}
+                if window:
+                    window.keys.add(identifier)
+                    entry["_window"] = window
+                items.append(entry)
+            return items
+        except BaseException:
+            if window:
+                window.close()
+            raise
 
 
 def submit_image(repository: Repository, item: dict, model: str, text: str, *, error: str = "") -> None:
     """Drop stale results if the model, epoch, original or active edition changed during inference."""
     if not model or model != repository.vision_model:
         return
+    window = item.get("_window")
+    if window and cache.fingerprint(item["data"]) != item["sha256"]:
+        return
     with cache.reading(repository.path) as (db, head):
         if head.pending is not None or head.revision != item["revision"]:
             return
         slot = cache.local(db, head)
+        if window:
+            if window is not slot.window or window.closed or item["id"] not in window.keys:
+                return
+        elif slot.window and not slot.window.closed:
+            return
         queue = cache.collect(db, head, slot, model)
         current = queue.peek()
-        if not current or item["id"] != cache.key(current["input"], model) or item["version"] != head.active:
+        if (not current or item["id"] != cache.key(current["input"], model) or item["version"] != head.active
+                or any(item.get(k) != v for k, v in current.items())):
             return
         if len(text) > 4096 or any(ord(c) < 32 and c not in "\t\n\r" for c in text):
             error = "识别内容过长或包含控制字符，需人工核验原件。"
         cache.complete(db, slot, queue, {**current, "id": item["id"], "version": head.active}, text, error)
+        if window:
+            window.keys.remove(item["id"])
+            window.closed = not window.keys
 
 
 def flush(repository: Repository) -> None:
@@ -244,7 +306,10 @@ def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
         raise ValueError("审核请求无效")
     if head.active != version or head.revision != revision or head.pending is not None:
         raise catalog.StaleRevision("资料版本已变化，请刷新后重试")
-    items = cache.collect(db, head, cache.local(db, head), model, fresh=True).items
+    slot = cache.local(db, head)
+    if slot.data.get("error") and action != "revoke":
+        raise ValueError(slot.data["error"])
+    items = cache.collect(db, head, slot, model, fresh=True).items
     before, after = _ACTIONS[action]
     result = []
     for identifier in ids:
@@ -270,6 +335,155 @@ def validate(repository: Repository, **request) -> None:
         _select(db, head, repository.vision_model, **request)
 
 
+def _original_checker(repository: Repository):
+    """Validate each immutable attachment once per publication, including SKU and variant rules."""
+    checked = set()
+    sheets = {}
+
+    def check(row: dict, source: dict) -> None:
+        sheet = (row["method"] == "understanding" and row["owner"].startswith("product_detail:")
+                 and urlsplit(row["url"]).path.lower().endswith(".xlsx"))
+        if row["method"] == "xlsx" or sheet:
+            token = (row["path"], row["url"], row["sha256"])
+            if token not in sheets:
+                with database.reader(repository.path) as db:
+                    data = cache.original(db, row["sha256"])
+                fields = xlsx.candidates(data, source.get("facts", {}))
+                sheets[token] = [field for field in fields if field["status"] == "pending"]
+            # A model excerpt must not bypass a qualified worksheet column.
+            expected = "claim" if sheet else "id"
+            if not any(cache.candidate(row, field)[expected] == row[expected] for field in sheets[token]):
+                raise ValueError("参数表中的字段、定位或适用型号已变化")
+        elif row["sha256"] not in checked:
+            if not repository.has_blob(row["sha256"]):
+                raise ValueError("核验原件缺失或内容已变化")
+            checked.add(row["sha256"])
+        if row["method"] == "vision" and row["model"] != repository.vision_model:
+            raise catalog.StaleRevision("视觉模型已变化，请重新识别")
+
+    return check
+
+
+def location(part: dict) -> tuple:
+    return tuple(part.get(k) for k in ("url", "sha256", "name", "location", "text", "visual"))
+
+
+def review_context(db, head, path: str, title: str, raw: str, source: dict, links: dict) -> dict:
+    """Bind previous proposals and manual decisions only to the same original and fragment."""
+    prior = official_copies.current(path, raw, source, links, private=True)
+    reviewed = source.get("reviewedFacts", [])
+    decisions = {row["id"]: row for row in reviewed if row["method"] == "understanding"
+                 and row["status"] == "approved" and not row.get("automatic")}
+    manual, pending = {}, defaultdict(list)
+    for part, text, row in cache.proposals(path, title, raw, source, links):
+        if not isinstance(part.get("text"), str) or type(part.get("visual")) is not bool:
+            continue
+        pending[location(part)].append(text)
+        if row["id"] in decisions and not row.get("error"):
+            manual[location(part), text, row["claim"]] = decisions[row["id"]]["date"]
+    with cache.lock:
+        data = cache.local(db, head).data
+        if data.get("error"):
+            # An unreadable rejection list is not a decision on any proposal.
+            # Keep the published edition and retry the document as a whole.
+            raise ValueError(data["error"])
+        blocked = set(data["rejected"])
+    return {"prior": pending,
+            "reviewed": reviewed, "manual": manual, "blocked": blocked | set(cache.revoked(db)),
+            "stamp": cache.key(prior, reviewed, source.get("conflicts", []))}
+
+
+def proposals(record: dict, copy: dict):
+    """Check provenance at selection and again under the scheduler publication gate."""
+    source = {**record["source"], "understanding": copy}
+    rows = cache.proposals(record["path"], record["title"], record["raw"], source, record["links"])
+    for part, text, row in rows:
+        reason = row.get("error")
+        if not source.get("fingerprint"):
+            reason = "官网来源缺少可核验的指纹"
+        if row["id"] in record["blocked"] or row["claim"] in record["blocked"]:
+            reason = "该条证据已被拒绝或撤销"
+        date = record["manual"].get((location(part), text, row["claim"]))
+        yield part, text, row, reason, date
+
+
+def _conflicting(copy, candidates, verified, records):
+    """Compare pages together, including retained OCR and table decisions for the same original."""
+    def identity(row):
+        return tuple(row.get(key, "") for key in ("owner", "sha256", "scope", "condition"))
+
+    eligible = [(text, row) for _, text, row, reason, date in candidates
+                if not reason and (date or row["id"] in verified)]
+    evidence = [p["text"] for p in copy["fragments"] if p.get("text")]
+    checked = [text for text, _ in eligible]
+    disputed = evidence_review.conflicts([*evidence, *checked], checked)
+    blocked = {row["id"] for text, row in eligible if text in disputed}
+    # Older OCR and spreadsheet decisions have a narrower scope than page text.
+    # An unrelated candidate in a second attachment cannot change that scope.
+    retained, grouped = defaultdict(list), defaultdict(list)
+    for row in records:
+        if row["status"] == "approved":
+            retained[identity(row)].append(row["text"])
+    for text, row in eligible:
+        if identity(row) in retained:
+            grouped[identity(row)].append((text, row["id"]))
+    for binding, rows in grouped.items():
+        claims = [text for text, _ in rows]
+        disputed = evidence_review.conflicts([*retained[binding], *claims], claims)
+        blocked.update(identifier for text, identifier in rows if text in disputed)
+    return blocked
+
+
+def render_copy(repository, record, copy, verified, cancelled):
+    """Rebuild approvals from local proof IDs and retained manual decisions, never display flags."""
+    source = record["source"]
+    prior = record["reviewed"]
+    records = [row for row in prior if row["method"] != "understanding"]
+    check = _original_checker(repository)
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    seen = set()
+    for part in copy["fragments"]:
+        part.pop("automatic", None)
+    # A proof for one page cannot overrule a contrary reading on another
+    # page. Include manual decisions in the comparison but never replace them.
+    candidates = list(proposals(record, copy))
+    conflicts = _conflicting(copy, candidates, verified, records)
+    for part, text, row, reason, date in candidates:
+        if cancelled():
+            raise CancelledError
+        if not reason and not date and row["id"] in conflicts:
+            reason = "同一资料的其他原文或复核结果存在冲突"
+        if not reason and (date or row["id"] in verified):
+            try:
+                check(row, source)
+            except ValueError as exc:
+                reason = str(exc)
+        if reason:
+            part.setdefault("deferred", {})[text] = reason
+        elif date or row["id"] in verified:
+            part.get("deferred", {}).pop(text, None)
+            row.pop("deferred", None)
+            if not date:
+                part.setdefault("automatic", []).append(text)
+                member = f"压缩包内的 {part['name']}。" if urlsplit(row["url"]).path.lower().endswith(".zip") else ""
+                row.update(automatic=True, basis=member + "独立复核与原件一致。")
+            if row["id"] not in seen:
+                records.append({**row, "status": "approved", "date": date or today})
+                seen.add(row["id"])
+    if records == prior:
+        if prior:
+            source["reviewedFacts"] = prior
+        return record["raw"]
+    doc = parse_document(record["path"], record["raw"])
+    base = _base(doc, source, prior)
+    if doc.metadata.get("page_type") == "product_detail":
+        kept = {row["claim"] for row in records}
+        removed = [row for row in prior if row["claim"] not in kept]
+        if removed:
+            source["retiredFields"] = _labels(source.get("retiredFields", ()), removed)
+    return _append(base, source, records).raw
+
+
 def apply(repository: Repository, *, version: int, revision: str, ids: list[str], action: str,
           cancelled: Callable[[], bool] = lambda: False) -> dict:
     """Accept identifiers only. The client never supplies text, scope, source or model."""
@@ -285,7 +499,9 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
         report["counts"]["records"] = len(selected)
         if action == "reject":
             slot = cache.local(db, head)
-            slot.data["rejected"].update({row["id"]: date for row in selected})
+            # The candidate ID changes with the processor. The claim also binds
+            # the owner, original bytes, scope, condition and normalized text.
+            slot.data["rejected"].update({key: date for row in selected for key in (row["id"], row["claim"])})
             slot.queue = None
             slot.save(flush=True)
             return report
@@ -300,6 +516,7 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             base = _base(doc, source, list(facts.values()))
             for row in rows:
                 if action == "approve":
+                    row.pop("deferred", None)
                     facts[row["id"]] = {**row, "status": "approved", "date": date}
                 else:
                     facts[row["id"]].update(status="revoked", revokedAt=date)
@@ -308,33 +525,11 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             report["changes"].append({"path": path, "kind": "changed", "source": doc.source_url,
                                       "detail": "核准官网原件摘录" if action == "approve" else "撤销官网原件摘录"})
     if action == "approve":
-        checked = set()
-        sheet_ids = {}
+        check = _original_checker(repository)
         for row in selected:
             if cancelled():
                 raise CancelledError
-            # Re-read and parse the archived table instead of trusting the
-            # disposable candidate cache as the authority on a cell or SKU.
-            sheet = (row["method"] == "understanding" and row["owner"].startswith("product_detail:")
-                     and urlsplit(row["url"]).path.lower().endswith(".xlsx"))
-            if row["method"] == "xlsx" or sheet:
-                token = (row["path"], row["url"], row["sha256"])
-                if token not in sheet_ids:
-                    with database.reader(repository.path) as db:
-                        data = cache.original(db, row["sha256"])
-                    fields = xlsx.candidates(data, sources[row["path"]]["facts"])
-                    sheet_ids[token] = [field for field in fields if field["status"] == "pending"]
-                # An interpretation must not bypass SKU or variant checks. A qualified column
-                # remains reviewable through its original worksheet candidate.
-                expected = "claim" if sheet else "id"
-                if not any(cache.candidate(row, field)[expected] == row[expected] for field in sheet_ids[token]):
-                    raise ValueError("参数表中的字段、定位或适用型号已变化")
-            elif row["sha256"] not in checked:
-                if not repository.has_blob(row["sha256"]):
-                    raise ValueError("核验原件缺失或内容已变化")
-                checked.add(row["sha256"])
-            if row["method"] == "vision" and row["model"] != repository.vision_model:
-                raise catalog.StaleRevision("视觉模型已变化，请重新识别")
+            check(row, sources[row["path"]])
     else:
         revision = repository.revoke_reviews(revision, {row["claim"]: row["owner"] for row in selected})
     if cancelled():

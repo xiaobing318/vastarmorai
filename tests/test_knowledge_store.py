@@ -311,3 +311,25 @@ def test_rebase_review_and_withdraw_only_for_unmodified_pairs(repo):
     repo.rollback()
     with pytest.raises(catalog.StaleRevision):
         store.rebase(repo, stale)
+
+
+def test_automatic_review_metadata_requires_a_matching_decision(repo):
+    source = _request(repo)
+    part = source["fragments"][0]
+    part["automatic"] = ["建议"]
+    with pytest.raises(ValueError, match="不匹配"):
+        _publish(repo, source)
+    part.update(automatic=["核准事实"], deferred={"保留": "待复核"})
+    with pytest.raises(ValueError, match="不匹配"):
+        _publish(repo, source)
+    part.update(deferred={"建议": "待复核"})
+    _publish(repo, source)
+    current = _request(repo)
+    current["revoke"] = [{"location": "第一段", "fact": value} for value in ("核准事实", "建议")]
+    current["fragments"] = [part]
+    _publish(repo, current)
+    for inspect in (lambda: None, repo.rollback):
+        inspect()
+        stored, = store.entry(repo, _ID)["fragments"]
+        assert not stored["approved"] and not stored["automatic"] and not stored["deferred"]
+        assert set(stored["rejected"]) == {"核准事实", "建议"}

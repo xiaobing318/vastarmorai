@@ -561,6 +561,12 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
+        if arguments == ["_vision_hip"]:
+            # A short-lived device probe needs no application home or runtime lease.
+            from .materials_sync.vision_resources import hip_probe
+
+            return hip_probe()
+
         from .lifecycle_gate import runtime_lease
 
         if arguments and arguments[0] == "_maintenance_stop":

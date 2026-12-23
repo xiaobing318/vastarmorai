@@ -10,6 +10,9 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+import httpx
+import psutil
+
 from .. import lifecycle_gate
 from . import vision_model as model
 from .activity import ActivityProbe
@@ -31,6 +34,9 @@ class _Unreleased(Exception):
 
 class VisionRuntime:
     def __init__(self, manager: Supervisor, scheduler: Scheduler):
+        from .vision_capacity import Capacity
+        from .vision_dispatch import Dispatcher
+
         self.manager = manager
         self.scheduler = scheduler
         self.repository = scheduler.repository
@@ -39,7 +45,8 @@ class VisionRuntime:
         self._lock = threading.Lock()
         self._status = "waiting"
         self._progress = dict(done=0, total=0, reason="等待资料服务启动", cancelled=0,
-                              releaseMs=0, unreleased=0, resumed=0)
+                              releaseMs=0, unreleased=0, resumed=0, purpose="", streaming=False,
+                              reasoningEffort="")
         self._resume = False
         self._batch = 0
         self._review_task: str | None = None
@@ -48,7 +55,31 @@ class VisionRuntime:
         self._retry_at = 0.0
         self.unreleased = False
         self.identities: dict[str, str] = {}
+        self._resident: tuple[int, int, float] | None = None
+        self._weights_worker: tuple[int, int, float] | None = None
+        self._weights: dict[str, str] = {}
+        self._ocr_turn = False
+        self._level = ""
+        self._dispatches = 0
         self.backfill = threading.Event()
+        self.dispatch = Dispatcher(self)
+        self.capacity = Capacity(self)
+        self.capacity.publish()
+
+    @property
+    def parallelism(self):
+        return self.capacity.width()
+
+    @property
+    def embedding_parallelism(self):
+        return self.capacity.index_grant()[0]
+
+    def embedding_width(self, limit: int) -> int:
+        return self.capacity.index_grant(limit)[0]
+
+    @property
+    def allow_embedding_overlap(self):
+        return self.capacity.index_grant()[1]
 
     def start(self, writes: Writes) -> None:
         if self._worker is not None or self._stop.is_set():
@@ -72,21 +103,21 @@ class VisionRuntime:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"visionStatus": self._status, "visionProgress": dict(self._progress)}
+            progress = dict(self._progress)
+            if progress["parallelTarget"] > 1 and self.capacity.stale():
+                progress.update(parallelTarget=1, parallelReason="资源遥测已过期，使用单路")
+            return {"visionStatus": self._status, "visionProgress": progress}
 
     def _report(self, status: str, reason: str = "", **updates) -> None:
         with self._lock:
             self._status = status
             self._progress.update(reason=reason, **updates)
 
-    def _trace(self, event: str) -> None:
-        self.scheduler.log.debug("materials-vision %s monotonic_ns=%d", event, time.monotonic_ns())
-
     def _allowed(self) -> bool:
         writes = self.writes
         return (not self.unreleased and not self._stop.is_set() and self.scheduler.available
                 and not (writes.draining or writes.closed or writes.materials_busy)
-                and self.scheduler.embedding.vision_allowed()
+                and self.scheduler.embedding.vision_allowed(background=True)
                 and not lifecycle_gate.maintenance_pending())
 
     @contextmanager
@@ -94,7 +125,7 @@ class VisionRuntime:
         # A drain waits for stream cancellation and the short private cache
         # transaction. The update slot stays free so a switch can preempt us.
         with self.writes.condition:
-            if not self._allowed() or not self.scheduler.embedding.vision_allowed(reserve=True):
+            if not self._allowed() or not self.scheduler.embedding.vision_allowed(reserve=True, background=True):
                 raise _Pause
             self.writes.active += 1
         try:
@@ -105,100 +136,82 @@ class VisionRuntime:
                 self.writes.active -= 1
                 self.writes.condition.notify_all()
 
-    async def _stream(self, probe: ActivityProbe, client, image: str, slot: int, revision: str, *,
-                      generate=None, cancelled=None):
-        if self._resume:
-            self._resume = False
-            self._report("processing", resumed=self._progress["resumed"] + 1)
-        else:
-            self._report("processing")
-        self._trace("dispatch")
-        task = asyncio.create_task(generate(client, slot) if generate else model.transcribe(client, image, slot))
-        try:
-            async with asyncio.timeout(60):
-                check_version = time.monotonic() + 0.25
-                while not task.done():
-                    done, _ = await asyncio.wait([task], timeout=0.05)
-                    if done:
-                        break
-                    if not self._allowed() or (cancelled and cancelled()) or not await probe.ready(0):
-                        raise _Pause
-                    # A fast switch may start and finish between activity probes.
-                    if time.monotonic() >= check_version:
-                        if self.repository.head().revision != revision:
-                            raise _Pause
-                        check_version = time.monotonic() + 0.25
-                text = task.result()
-        except BaseException as failure:
-            started = time.monotonic_ns()
-            self._trace("cancel")
-            self._report("paused", "等待推理槽释放", cancelled=self._progress["cancelled"] + 1)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            try:
-                await model.released(client, slot)
-            except Exception as exc:
-                self.unreleased = True
-                self._trace("unreleased")
-                self._report("unavailable", "未能确认视觉推理槽释放，已停止自动识别", unreleased=1)
-                raise _Unreleased from exc
-            self._trace("released")
-            self._resume = True
-            self._report("paused", "等待恢复识别", releaseMs=round((time.monotonic_ns() - started) / 1e6, 2))
-            if isinstance(failure, TimeoutError):
-                # The model accepted this input but did not finish it within
-                # its budget. Keep it for review and let the queue advance.
-                raise model.InvalidImage from failure
-            raise
-        self._trace("complete")
-        return text
-
     async def generate(self, probe, request, cancelled):
-        """One bounded inference, with a fresh worker and version check on each side."""
+        """Run only on the same worker that supplied the current processing fingerprint."""
+        queue = self.scheduler.intake
+        generation = queue.generation
+
+        def interrupted():
+            return generation != queue.generation or cancelled()
+
+        return await self.dispatch.submit(probe, request, interrupted)
+
+    def current(self) -> bool:
+        return self._resident is not None and model.alive(self._resident)
+
+    async def prepare(self, probe: ActivityProbe) -> dict[str, str]:
+        """Probe a resident worker only while idle. Detection failures never select a lower level."""
+        from .knowledge_understand import fingerprints
+
         sampler = self.manager.sampler
-        with self._reserve():
-            revision = self.repository.head().revision
-            worker = await model.resident(sampler)
-            if not worker:
-                raise _Pause
-            async with model.connection(sampler) as client:
-                states = await model.slots(client)
-                if any(states.values()) or cancelled() or not self._allowed() or not await probe.ready(0):
+        idle = self.scheduler.settings().get("idleSeconds", 30)
+        if not await probe.ready(idle):
+            raise _Pause
+        try:
+            with self._reserve():
+                worker = await model.resident(sampler)
+                if worker and worker == self._resident:
+                    return self.identities
+                await self.capacity.close()
+                self._resident = None
+                self.identities = {}
+                self._report("waiting", "等待 SmartXH 就绪", reasoningEffort="")
+                if not worker:
                     raise _Pause
-                result = await self._stream(probe, client, "", max(states), revision,
-                                            generate=request, cancelled=cancelled)
-            if (cancelled() or not self._allowed() or self.repository.head().revision != revision
-                    or await model.resident(sampler) != worker):
-                raise _Pause
-            return result
-
-    def identify(self):
-        if not self.identities:
-            from .knowledge_understand import fingerprints
-
-            self._report("waiting", "校验 SmartXH 模型与视觉投影")
-            self.identities = fingerprints(self.manager.directory / "models.ini", self._stop.is_set)
-            self.repository.vision_model = self.identities["transcription"]
+                # Capabilities can be temporarily unavailable. Keep the expensive
+                # local shard verification and the independent OCR cache usable.
+                if worker != self._weights_worker:
+                    self.repository.vision_model = ""
+                    self._report("waiting", "校验 SmartXH 模型与视觉投影")
+                    self._weights = fingerprints(self.manager.directory / "models.ini", self._stop.is_set)
+                    self._weights_worker = worker
+                    self.repository.vision_model = self._weights["transcription"]
+                if not self._allowed() or not await probe.ready(idle):
+                    raise _Pause
+                async with model.connection(sampler) as client:
+                    if any((await model.slots(client)).values()):
+                        raise _Pause
+                    level = await model.effort(client)
+                if (await model.resident(sampler) != worker or not self._allowed()
+                        or not await probe.ready(idle)):
+                    raise _Pause
+        except (OSError, httpx.HTTPError, psutil.Error, ValueError, RuntimeError, RecursionError) as exc:
+            self._ocr_turn = bool(self.repository.vision_model)
+            raise _Pause(f"等待重新核验 SmartXH 模型能力 ({type(exc).__name__})") from None
+        identities = self._weights.copy()
+        for key in ("text", "visual"):
+            if identities[key]:
+                identities[key] = sha256((identities[key] + ":reasoning:" + level).encode()).hexdigest()
+        self.identities = identities
+        self._ocr_turn = False
+        self._level = level
+        self._resident = worker
+        if getattr(getattr(self.manager, "config", None), "path", None) is not None:
+            await self.capacity.start()
+        self._report("waiting", reasoningEffort=level or "webui-max")
+        self.scheduler.log.debug("materials-vision reasoning=%s", level or "webui-max")
         return self.identities
 
     async def _infer(self, probe: ActivityProbe, item: dict) -> str:
         if sha256(item["data"]).hexdigest() != item["sha256"]:
             raise ValueError("原件摘要不一致")
         image = model.raster(item["data"])
-        sampler = self.manager.sampler
-        worker = await model.resident(sampler)
-        if not worker:
-            raise RuntimeError("SmartXH 未就绪")
-        async with model.connection(sampler) as client:
-            states = await model.slots(client)
-            if (any(states.values()) or not await probe.ready(0) or not self._allowed()
-                    or self.repository.head().revision != item["revision"]):
-                raise _Pause
-            # Explicitly use a free slot so cancellation can verify that slot.
-            text = await self._stream(probe, client, image, max(states), item["revision"])
-        if await model.resident(sampler) != worker:
-            raise _Pause
-        return text
+        result, = await self.dispatch.ocr(probe, item["revision"], [image])
+        if isinstance(result, BaseException):
+            raise result
+        if not isinstance(result, str):
+            raise ValueError("图片转录结果无效")
+        return result
 
     def _review_busy(self, revision: str) -> bool:
         """A task ID acknowledges admission. Only the stored outcome confirms publication."""
@@ -230,19 +243,28 @@ class VisionRuntime:
 
         repository = self.repository
         with self._reserve():
-            item = reviews.next_image(repository, repository.vision_model)
-            if item:
-                self._report("waiting", "准备核验图片", done=item["done"], total=item["total"])
-                text, error = "", ""
-                try:
-                    text = await self._infer(probe, item)
-                except model.InvalidImage:
-                    error = "图片格式、尺寸或转录内容不符合自动核验要求，请查看原件"
-                if not self._allowed() or repository.head().revision != item["revision"]:
-                    raise _Pause
-                reviews.submit_image(repository, item, repository.vision_model, text, error=error)
-                self._report("waiting", "等待下一张图片", done=item["done"] + 1)
-                self._batch += 1
+            if self.parallelism > 1 and self.current():
+                from . import vision_ocr
+
+                item = await vision_ocr.batch(self, probe)
+            else:
+                identity = repository.vision_model
+                item = reviews.next_image(repository, identity)
+                if item:
+                    self._report("waiting", "准备核验图片", done=item["done"], total=item["total"])
+                    text, error = "", ""
+                    try:
+                        text = await self._infer(probe, item)
+                    except model.ContextOverflow as exc:
+                        error = str(exc)
+                    except model.InvalidImage:
+                        error = "图片格式、尺寸或转录内容不符合自动核验要求，请查看原件"
+                    if (not self._allowed() or repository.vision_model != identity
+                            or repository.head().revision != item["revision"]):
+                        raise _Pause
+                    reviews.submit_image(repository, item, identity, text, error=error)
+                    self._report("waiting", "等待下一张图片", done=item["done"] + 1)
+                    self._batch += 1
             if not item or self._batch >= 20 or self._retry_delay:
                 request = reviews.automatic(repository)
                 if request:
@@ -266,26 +288,40 @@ class VisionRuntime:
         knowledge = KnowledgeWorker(self) if getattr(self.scheduler, "intake", None) else None
         official = OfficialWorker(self) if knowledge else None
         official_turn = True
+        rotate = False
         finished = None
         while not self._stop.is_set():
             try:
-                if knowledge and self.scheduler.available and await knowledge.step(probe):
-                    continue
+                # Offer one turn to the other queues after each generated document.
+                # Plain imports and urgent safety decisions never wait for model readiness.
+                urgent_only, rotate = rotate or self._ocr_turn, False
+                if knowledge and self.scheduler.available:
+                    before = self._dispatches
+                    if await knowledge.step(probe, urgent_only=urgent_only):
+                        rotate = before != self._dispatches
+                        continue
                 if not self._allowed():
                     raise _Pause
                 revision = self.repository.head().revision
                 if self._review_busy(revision):
                     await asyncio.sleep(0.5)
                     continue
-                if finished == revision and not self.backfill.is_set():
+                if self._ocr_turn:
+                    self._ocr_turn = False
+                    if await probe.ready(self.scheduler.settings().get("idleSeconds", 30)):
+                        await self._step(probe)
+                    continue
+                if knowledge and not self.current():
+                    await self.prepare(probe)
+                    continue  # Both queues must rescan with the newly resolved model identity.
+                if finished == (revision, self._resident) and not self.backfill.is_set():
+                    if urgent_only:
+                        continue
                     self._report("ready")
                     await asyncio.sleep(1)
                     continue
                 if not await probe.ready(self.scheduler.settings().get("idleSeconds", 30)):
                     raise _Pause
-                if not self.identities and not self.repository.vision_model:
-                    self.identify()
-                    continue  # Recheck foreground activity after hashing the weights.
                 # Alternate the original transcription queue and document understanding.
                 # A long legacy image backlog must not starve a newly updated page.
                 if official and (official_turn or not self.repository.vision_model or self.backfill.is_set()):
@@ -300,9 +336,11 @@ class VisionRuntime:
                 if not await self._step(probe):
                     if official and (official.paths or official.batch or official.revision != revision):
                         continue
-                    finished = revision
-            except (_Pause, StaleRevision):
-                self._report("paused", "等待业务空闲、索引或资料任务完成")
+                    finished = (revision, self._resident)
+            except (_Pause, StaleRevision) as exc:
+                if not self.unreleased:
+                    reason = str(exc) if isinstance(exc, _Pause) else ""
+                    self._report("paused", reason or "等待业务空闲、索引或资料任务完成")
                 await asyncio.sleep(0.5)
             except _Unreleased:
                 self.scheduler.log.warning("未能确认视觉推理槽释放，已停止自动识别")
@@ -323,6 +361,9 @@ class VisionRuntime:
             try:
                 await self._loop(probe)
             finally:
+                if self.dispatch.runner:
+                    await asyncio.gather(self.dispatch.runner, return_exceptions=True)
+                await self.capacity.close()
                 await probe.close()
 
         try:

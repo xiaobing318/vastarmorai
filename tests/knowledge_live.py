@@ -4,6 +4,12 @@
     --llama-install DIR --models-root DIR --samples DIR --hybrid
 
 --samples 指向含 SystemInfo.pdf 及性能测试图表子目录的目录。
+--small 只导入一份 PDF 和七张指定图表，单独核验这八份资料的记录与测量条件。
+--small --browser 下用 import 自动录入，summaries 查看理解，endpoints 查看本机端点。
+--deep 在该隔离会话中加载合成官网样本，deep start 提交测试，deep 查看结果。
+模型驻留后用 model 诊断档位与预算，verify 强制核对候选包的实际档位，latency deep 验证抢占。
+--browser 下用 wave import N 导入 N 张隔离扫描图，latency wave N 验收 N 路流式抢占。
+latency prefill N 单测预填阶段，独立于常规二十轮。--calibrate N 启用 width N 动态切换校准宽度。
 已通过管理页导入时，可以在 tests.materials_live 会话中直接调用 check。
 使用 --browser 时，先在 97 件资料完成索引后运行 recall，再运行 formats 或 formats 8k。
 两者均可追加 start 仅提交、status 查看进度和结果、retry 恢复暂停或失败的测试任务。
@@ -13,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -21,34 +28,52 @@ import re
 import secrets
 import signal
 import sys
+from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlsplit
 import zlib
 
 import httpx
+import psutil
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
 from scripts.temporary_workspace import temporary_workspace
-from tests import customer_stack, frozen_smoke as smoke, materials_installed, materials_live
+from tests import customer_stack, frozen_smoke as smoke, materials_installed, materials_latency, materials_live
 from tests.materials_versions import API
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
+from vastarmorai_service_manager import processes
+from vastarmorai_service_manager.analytics_sampler import loaded_workers
 
 
 _BASE = API + "/knowledge/"
 _OPEN = "是否有 R9700 性能测试数据，详细解释说明一下"
 _EXACT = "R9700 双卡和三卡 Qwen4-35B-A3B Q6_K 原生批量总吞吐，输入2048 生成128 上下文98304 并发8"
 _VERIFY = "请核对原件，R9700 测试环境使用什么操作系统和处理器？"
+_SMALL_CHARTS = (
+    "across-hardwares/Qwen4-35B-A3B/02-decode.png",
+    "across-hardwares/Qwen4-35B-A3B/03-batched.png",
+    "across-hardwares/Qwen4-35B-A3B/03-batched-p02.png",
+    "across-hardwares/Qwen4-35B-A3B/04-fixed.png",
+    "across-models/01-prefill-p03.png",
+    "across-models/03-batched-p06.png",
+    "across-models/07-speed-latency-p03.png",
+)
 _GAPS = {
     ("R9600D", 2, "GLM-4.7-Flash-Q8_0"), ("R9600D", 2, "GLM-4.7-Flash-Q4_K_M"),
     ("R9600D", 1, "GLM-4.7-Flash-Q4_K_M"), ("8060S", 1, "GLM-4.7-Flash-Q4_K_M"),
 }
 
 
-def _files(root: Path) -> dict[str, Path]:
+def _files(root: Path, *, small: bool = False) -> dict[str, Path]:
     charts = root / "性能测试图表"
     files = {"SystemInfo.pdf": root / "SystemInfo.pdf"}
+    if small:
+        files.update({name: charts / name for name in _SMALL_CHARTS})
+        missing = [name for name, path in files.items() if not path.is_file()]
+        assert len(files) == 8 and not missing, f"缺少小样本资料 {missing}"
+        return files
     files.update({p.relative_to(charts).as_posix(): p for p in sorted(charts.rglob("*.png"))})
     assert files["SystemInfo.pdf"].is_file() and len(files) == 97, "需要 1 份 PDF 和 96 张测试图"
     assert Counter(p.split("/")[0] for p in files if p.endswith(".png")) == {
@@ -71,16 +96,23 @@ def _records(data: bytes) -> list[dict]:
     raise AssertionError("测试图缺少 Records")
 
 
-def _counts(rows: list[dict]) -> dict:
+def _counts(rows: list[dict], *, small: bool = False) -> dict:
     counts = Counter(json.dumps(row, sort_keys=True) for row in rows)
-    assert len(rows) == 2648 and len(counts) == 1324 and set(counts.values()) == {2}
+    if small:
+        assert len(rows) == 400 and len(counts) == 392 and Counter(counts.values()) == {1: 384, 2: 8}
+    else:
+        assert len(rows) == 2648 and len(counts) == 1324 and set(counts.values()) == {2}
     unique = [json.loads(k) for k in counts]
     assert {r["rounds"] for r in unique} == {1}
     assert {r["sample_count"] for r in unique} == {1, 2, 4, 8}
     devices = {r["gpu"] for r in unique}
     groups = {(r["gpu"], r["cards"], r["model"], r["quantization"]) for r in unique}
-    assert len(groups) == 37 and len(devices) == 3
-    for metric in ("latency_s", "output_tps"):
+    assert len(groups) == (23 if small else 37) and len(devices) == 3
+    if small:
+        assert Counter(r["metric"] for r in unique) == {
+            "prompt_tps": 168, "decode_tps": 16, "total_tps": 108, "output_tps": 16, "latency_s": 84,
+        }
+    for metric in (() if small else ("latency_s", "output_tps")):
         actual = {(r["gpu"], r["cards"], r["model"], r["quantization"]) for r in unique
                   if r["split"] == "throughput_8k" and r["metric"] == metric}
         missing = {(next(k for k in ("R9700", "R9600D", "8060S") if k in gpu), cards, model)
@@ -88,21 +120,21 @@ def _counts(rows: list[dict]) -> dict:
         assert missing == _GAPS
     tested = [r for r in unique if "R9700" in r["gpu"]]
     coverage = [len({(r["model"], r["quantization"]) for r in tested if r["cards"] == n}) for n in (1, 2, 3)]
-    assert len(tested) == 756 and coverage == [3, 9, 9]
+    assert len(tested) == (360 if small else 756) and coverage == [3, 9, 9]
     values = sorted((r["cards"], r["median"]) for r in tested
                     if r["model"] == "Qwen4-35B-A3B" and r["quantization"] == "Q6_K"
                     and r["metric"] == "total_tps" and r["mode"] == "native" and r["channel"] == "batched"
                     and (r["pp"], r["tg"], r["ctx"], r["concurrency"]) == (2048, 128, 98304, 8))
     assert values == [(2, 1737.015747), (3, 1698.837158)]
     return {"raw": len(rows), "unique": len(unique), "combinations": len(groups), "R9700": len(tested),
-            "coverage": coverage, "missing8k": len(_GAPS), "throughput": values}
+            "coverage": coverage, "missing8k": None if small else len(_GAPS), "throughput": values}
 
 
-def _pairs(db: Path, head: database.Head, files: dict[str, Path], entries: list[dict]) -> dict:
+def _pairs(db: Path, head: database.Head, files: dict[str, Path], entries: list[dict], *, small: bool = False) -> dict:
     originals = {sha256(path.read_bytes()).hexdigest(): name for name, path in files.items()}
-    assert len(originals) == 97
+    assert len(originals) == (8 if small else 97)
     matches = [i for i in entries if i["digest"] in originals and not i["restricted"]]
-    assert len(matches) == 97 and len({i["dataset"] for i in matches}) == 1
+    assert len(matches) == len(originals) and len({i["dataset"] for i in matches}) == 1
     linked = {i["id"]: i["digest"] for i in matches}
     rows, models = [], set()
     projections = {"across-hardwares": Counter(), "across-models": Counter()}
@@ -138,8 +170,12 @@ def _pairs(db: Path, head: database.Head, files: dict[str, Path], entries: list[
                 models.add(item["model"])
                 ready += 1
     assert not originals and not linked
-    assert projections["across-hardwares"] == projections["across-models"]
-    return {"verifiedOriginals": len(matches), "understood": ready, "models": len(models), **_counts(rows)}
+    if small:
+        assert sum((projections["across-hardwares"] & projections["across-models"]).values()) == 8
+    else:
+        assert projections["across-hardwares"] == projections["across-models"]
+    return {"verifiedOriginals": len(matches), "fragments": 2 * len(matches), "understood": ready,
+            "models": len(models), **_counts(rows, small=small)}
 
 
 def _verification_events(logs: Path) -> list[str]:
@@ -178,7 +214,8 @@ async def _recall_answers(ask) -> dict:
     return matched
 
 
-async def _questions(gateway: str, head: database.Head, logs: Path, strict: bool, *, recall: bool = False) -> dict:
+async def _questions(gateway: str, head: database.Head, logs: Path, strict: bool, *,
+                     recall: bool = False, small: bool = False) -> dict:
     async with customer_stack.connect(gateway, "SmartXH") as chat:
         async def ask(question, *, first_only=False):
             reply = await chat.session.call_tool(KNOWLEDGE_TOOL, {"query": question})
@@ -193,13 +230,17 @@ async def _questions(gateway: str, head: database.Head, logs: Path, strict: bool
             return "\n".join(i["content"] for i in result["results"])
 
         broad = await ask(_OPEN)
-        assert "756" in broad and all(f"× {n} 覆盖 {k}" in broad for n, k in enumerate((3, 9, 9), 1)), broad
+        assert ("360" if small else "756") in broad and all(
+            f"× {n} 覆盖 {k}" in broad for n, k in enumerate((3, 9, 9), 1)), broad
         exact = await ask(_EXACT)
         for n, value in ((2, "1737.015747"), (3, "1698.837158")):
             assert any(f"× {n}" in line and value in line for line in exact.splitlines()), exact
-        for gpu, cards, model in sorted(_GAPS):
-            for metric in ("输出吞吐", "延迟"):
-                assert not await ask(f"{gpu} {cards}卡 {model} SPEED-Bench throughput_8k {metric}")
+        if small:
+            assert not await ask(_EXACT.replace("双卡和三卡", "四卡"))
+        else:
+            for gpu, cards, model in sorted(_GAPS):
+                for metric in ("输出吞吐", "延迟"):
+                    assert not await ask(f"{gpu} {cards}卡 {model} SPEED-Bench throughput_8k {metric}")
         outcomes = []
         for attempt in range(3 if strict else 1):
             if attempt:
@@ -227,7 +268,7 @@ async def _questions(gateway: str, head: database.Head, logs: Path, strict: bool
                 charts.append({"cards": cards, "verified": bool(timings) and expected in answer,
                                "verifyMs": timings, "exact": expected in answer})
                 assert charts[-1]["verified"], f"图表原件核读未确认成功 {charts}"
-        return {"overview": True, "exact": True, "missingQueries": 8, "verification": outcomes,
+        return {"overview": True, "exact": True, "missingQueries": 1 if small else 8, "verification": outcomes,
                 "chartVerification": charts, "recall": await _recall_answers(ask) if recall else None}
 
 
@@ -247,7 +288,8 @@ def _indexed(status: dict) -> bool:
     )
 
 
-def check(client: httpx.Client, gateway: str, db: Path, samples: Path, *, require_ready: bool = False) -> dict:
+def check(client: httpx.Client, gateway: str, db: Path, samples: Path, *, require_ready: bool = False,
+          small: bool = False, release: str = "", key: str = "") -> dict:
     """Check an already imported data set, leaving the operator's session intact."""
     db = Path(db)
     assert urlsplit(gateway).hostname == client.base_url.host == "127.0.0.1"
@@ -257,33 +299,38 @@ def check(client: httpx.Client, gateway: str, db: Path, samples: Path, *, requir
     status = _status(client)
     head = database.head(db)
     assert current["revision"] == status["revision"] == head.revision
-    result = _pairs(db, head, _files(Path(samples)), status["entries"])
+    result = _pairs(db, head, _files(Path(samples), small=small), status["entries"], small=small)
     result.update(version=head.active, hybrid=current["hybridStatus"], index=status.get("knowledgeIndex"))
+    logs = db.parents[2] / "state/logs"
     if require_ready:
-        assert result["understood"] == 97 and result["models"] == 1
+        assert result["understood"] == result["verifiedOriginals"] and result["models"] == 1
         if current["hybridStatus"] != "disabled":
             assert _indexed(status), "当前版本的图文向量尚未就绪"
-    logs = db.parents[2] / "state/logs" / runtime["runId"]
-    recall = require_ready and len(status["entries"]) == 97 and current["hybridStatus"] != "disabled"
-    result["mcp"] = asyncio.run(_questions(gateway, head, logs, require_ready, recall=recall))
+        if release != "0.19.0":
+            result["model"] = _model(runtime, logs, current.get("visionProgress", {}), key=key)
+    recall = not small and require_ready and len(status["entries"]) == 97 and current["hybridStatus"] != "disabled"
+    result["mcp"] = asyncio.run(_questions(gateway, head, logs / runtime["runId"], require_ready,
+                                          recall=recall, small=small))
     assert database.head(db).revision == head.revision, "核验过程中资料已切版，请重新核验"
     return result
 
 
-def _import(client: httpx.Client, root: Path) -> None:
+def _import(client: httpx.Client, root: Path, *, small: bool = False) -> None:
     assert client.base_url.host == "127.0.0.1"
     initial = _status(client)
-    assert not initial["entries"], "只能在空的临时资料库中运行自动导入"
+    assert all(re.fullmatch(r"隔离并发验收-[0-9A-F]{6}", row["dataset"]) for row in initial["entries"]), (
+        "只能在空的临时资料库或仅含校准扫描图的隔离实例中运行自动导入"
+    )
     post = {"dataset": "AMDGPU 大模型性能测试", "revision": initial["revision"]}
     uid = client.post(_BASE + "create", json=post).raise_for_status().json()["id"]
-    for name, path in _files(root).items():
+    for name, path in _files(root, small=small).items():
         row = client.post(_BASE + "upload", params={"id": uid, "name": name}, content=path.read_bytes(),
                           headers={"Content-Type": "application/octet-stream"}).raise_for_status().json()
         assert row["name"] == name and row["change"] == "new" and not row["warnings"]
     client.post(_BASE + "commit", json={"id": uid}).raise_for_status()
 
 
-def _wait(client: httpx.Client, hybrid: bool) -> None:
+def _wait(client: httpx.Client, hybrid: bool, *, small: bool = False) -> None:
     notice = 0
     started = time.monotonic()
     while True:
@@ -299,26 +346,128 @@ def _wait(client: httpx.Client, hybrid: bool) -> None:
         for job in jobs:
             if job["status"] in ("failed", "cancelled", "paused"):
                 raise RuntimeError(f"{job['action']} 任务中断 {job['message']}")
-        if ready == 97 and (not hybrid or _indexed(status)):
+        if ready == (8 if small else 97) and (not hybrid or _indexed(status)):
             return
         time.sleep(2)
 
 
-def _browser(client, gateway, db, password, samples):
+def _summaries(db: Path) -> None:
+    with database.reader(db) as conn:
+        version = database.read_head(conn).active
+        for source, in conn.execute(
+                "SELECT source FROM documents WHERE version=? AND section='Knowledge' AND restriction='' "
+                "ORDER BY path", (version,)):
+            item = json.loads(source)["knowledge"]
+            fragments = item["fragments"]
+            materials_live.show({
+                "name": item["name"], "state": item["state"], "overview": item["overview"],
+                "fragments": [{key: p[key] for key in ("location", "summary", "uncertain", "automatic", "deferred")
+                               if p.get(key)} for p in fragments],
+            })
+
+
+def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = False, key: str = "") -> dict:
+    """Report only the local worker's public capabilities and numeric budgets."""
+    origin = runtime["endpoints"]["llama"]
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", origin)
+    router, port = runtime["processes"]["llama"], urlsplit(origin).port
+    if key:
+        assert processes.listener_ownership("127.0.0.1", port, router, expected_pid=router["pid"]) == "owned"
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    with httpx.Client(base_url=origin, headers=headers, timeout=5, trust_env=False) as client:
+        models = client.get("/models").raise_for_status().json()
+        workers = loaded_workers(router, port, models)
+        _, pid, created = workers["SmartXH"]
+        props = client.get("/props", params={"model": "SmartXH", "autoload": "false"}).raise_for_status().json()
+    process = psutil.Process(pid)
+    assert process.create_time() == created
+    command = process.cmdline()
+    flags = {}
+    for index, option in enumerate(command):
+        name, sep, value = option.partition("=")
+        if name.replace("_", "-") in ("-n", "--predict", "--n-predict", "--reasoning-budget", "--thinking-budget"):
+            flags[name] = int(value if sep else command[index + 1])
+    for name, value in process.environ().items():
+        if name in ("LLAMA_ARG_N_PREDICT", "LLAMA_ARG_THINK_BUDGET", "LLAMA_ARG_REASONING_BUDGET"):
+            flags[name] = int(value)
+    defaults = props["default_generation_settings"]["params"]
+    bounds = ("max_tokens", "max_completion_tokens", "n_predict", "reasoning_budget_tokens", "thinking_budget_tokens")
+    limits = {k: defaults[k] for k in bounds if k in defaults}
+    assert limits, "模型未报告默认生成上限"
+    assert all(v == -1 for v in (*flags.values(), *limits.values())), "存在额外的后台任务上限"
+    caps = props.get("chat_template_caps", {})
+    levels, rejected = caps.get("reasoning_effort_levels", []), caps.get("reasoning_effort_rejected", [])
+    ignored = {"none", "off", "disabled", "default", *rejected}
+    expected = next((v for v in reversed(levels) if v not in ignored), "webui-max")
+    effort = progress.get("reasoningEffort")
+    if not diagnostic or effort:
+        assert effort, "未观察到实际的后台推理档位"
+        assert effort == expected, f"实际推理档位 {effort} 与最高有效档位 {expected} 不一致"
+    seconds = materials_latency.stream_durations(logs, runtime["runId"])
+    return {"workerPid": pid, "budgets": flags, "defaults": limits, "levels": levels, "rejected": rejected,
+            "expected": expected, "observed": effort, "longestCompletedStreamSeconds": seconds,
+            "supervisorPeakBytes": materials_latency.supervisor_peak(runtime)}
+
+
+def _calibration_width(workspace: Path, width: int) -> None:
+    if not 1 <= width <= 7:
+        raise ValueError("校准宽度必须为 1 到 7")
+    with TemporaryDirectory(dir=workspace) as directory:
+        marker = Path(directory) / "calibration-width"
+        marker.write_text(str(width), encoding="ascii")
+        marker.chmod(0o600)
+        marker.replace(workspace / marker.name)
+
+
+def _wave_import(client, gateway, db, count: int) -> dict:
+    """Submit only rendered pixels. Each run has a new dataset and distinct scan labels."""
+    from tests.deep_samples import _page
+    from tests.knowledge_formats import _isolated, _upload
+    from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
+    from vastarmorai_service_manager.materials_sync.knowledge_intake import _MAX_COUNT
+
+    if not 1 <= count <= _MAX_COUNT:
+        raise ValueError(f"单批可导入 1 到 {_MAX_COUNT} 张扫描图")
+    _isolated(client, gateway, db)
+    batch = secrets.token_hex(3).upper()
+    dataset = f"隔离并发验收-{batch}"
+    files = {}
+    for n in range(1, count + 1):
+        text = f"{batch}-{n:03d} ECO flow: {20 + n % 70} L/min"
+        scan, = iter_fragments("scan.pdf", _page(text))
+        files[f"{n:03d}.png"] = scan["image"]
+    _upload(client, dataset, _status(client)["revision"], files)
+    return {"dataset": dataset, "submitted": count}
+
+
+def _browser(client, gateway, db, password, args):
     """Keep only the temporary localhost profile alive while the operator uses the UI."""
     login = db.parents[4] / "browser-login"
     with open(login, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
         file.write(password)
     print(f"临时后台登录文件 {login}", flush=True)
     baseline = None
-    print("status | check | verify | recall | formats [8k] [start|status|retry] | "
-          "latency idle | latency crawl [ID] | import | quit", flush=True)
+    print("status | endpoints | model | summaries | check | verify | recall | formats [8k] [start|status|retry] | "
+          "latency idle | latency vision | latency deep | latency crawl [ID] | import | quit | "
+          "wave import N | latency wave N | latency prefill N"
+          + (" | width N" if args.calibrate else "")
+          + (" | deep start | deep" if args.deep else ""), flush=True)
     for line in sys.stdin:
         cmd = line.strip()
         try:
             if cmd == "quit":
                 return
-            if cmd == "status":
+            if cmd == "endpoints":
+                _, runtime = materials_live._runtime(db, gateway)
+                materials_live.show({"endpoints": runtime["endpoints"], "version": runtime.get("version"),
+                                     "runId": runtime["runId"], "logs": str(db.parents[2] / "state/logs")})
+            elif cmd == "model":
+                _, runtime = materials_live._runtime(db, gateway)
+                materials_live.show(_model(runtime, db.parents[2] / "state/logs",
+                                           materials_live.status(client).get("visionProgress", {}), diagnostic=True))
+            elif cmd == "summaries":
+                _summaries(db)
+            elif cmd == "status":
                 state = _status(client)
                 current = materials_live.status(client)
                 fields = ("hybridStatus", "indexProgress", "visionStatus", "visionProgress",
@@ -328,7 +477,17 @@ def _browser(client, gateway, db, password, samples):
                                      "index": state.get("knowledgeIndex"),
                                      **{k: current.get(k) for k in fields}})
             elif cmd in ("check", "verify"):
-                materials_live.show(check(client, gateway, db, samples, require_ready=cmd == "verify"))
+                materials_live.show(check(client, gateway, db, args.samples, require_ready=cmd == "verify",
+                                          small=args.small, release=args.release))
+            elif args.deep and cmd in ("deep", "deep start"):
+                from tests import deep_samples
+
+                result = deep_samples.run(client, gateway, db, start=cmd == "deep start")
+                if result.get("verified"):
+                    _, runtime = materials_live._runtime(db, gateway)
+                    result["model"] = _model(runtime, db.parents[2] / "state/logs",
+                                              materials_live.status(client).get("visionProgress", {}))
+                materials_live.show(result)
             elif cmd == "recall":
                 from tests.knowledge_recall import measure
 
@@ -336,9 +495,38 @@ def _browser(client, gateway, db, password, samples):
             elif cmd == "formats" or cmd.startswith("formats "):
                 from tests.knowledge_formats import run
 
-                materials_live.show(run(client, gateway, db, samples, cmd))
+                materials_live.show(run(client, gateway, db, args.samples, cmd))
             elif cmd == "import":
-                _import(client, samples)
+                _import(client, args.samples, small=args.small)
+                print("已提交录入任务", flush=True)
+            elif cmd.startswith("width "):
+                from tests.knowledge_formats import _isolated
+
+                if not args.calibrate:
+                    raise ValueError("需要在启动时指定 --calibrate")
+                _isolated(client, gateway, db)
+                width = int(cmd[6:])
+                _calibration_width(db.parents[4], width)
+                materials_live.show({"calibrationWidth": width})
+            elif cmd.startswith("wave import "):
+                materials_live.show(_wave_import(client, gateway, db, int(cmd[12:])))
+            elif cmd.startswith(("latency wave ", "latency prefill ")):
+                _, mode, width = cmd.split()
+                _, runtime = materials_live._runtime(db, gateway)
+                width = int(width)
+                try:
+                    result = materials_latency.wave_preemption(
+                        client, gateway, "", runtime, db.parents[2] / "state/logs", width, prefill=mode == "prefill")
+                    if args.calibrate:
+                        args.session.record(width, mode == "prefill", result)
+                except Exception:
+                    if args.calibrate:
+                        args.session.failed(width)
+                    raise
+                materials_live.show({"passed": cmd, **result})
+            elif cmd == "latency deep":
+                materials_latency.vision_preemption(client, gateway, "", db.parents[2] / "state/logs", deep=True)
+                materials_live.show({"passed": cmd})
             elif cmd.startswith("latency "):
                 baseline = materials_live.latency(client, gateway, db, "", cmd[8:], baseline)
         except Exception as exc:
@@ -353,11 +541,28 @@ def main() -> None:
     parser.add_argument("--hybrid", action="store_true")
     parser.add_argument("--database", type=Path, help="复制已导出的测试库，验证迁回和派生索引重建")
     parser.add_argument("--browser", action="store_true", help="等待在本机管理后台导入，并交互核验")
-    parser.set_defaults(installed=False, live=True, latency=False, full_update=False, manual_update=False)
+    parser.add_argument("--small", action="store_true", help="仅验证指定的八份资料")
+    parser.add_argument("--deep", action="store_true", help="仅在小样本交互模式加载合成官网样本")
+    parser.add_argument("--calibrate", type=int, choices=range(1, 8), default=0,
+                        help="在交互会话中启用多槽校准并指定初始宽度")
+    parser.add_argument("--calibration-target", type=Path, help="已停服的本机受管配置，省略时仅输出报告")
+    parser.add_argument("--upgrade-ticket", type=Path, help="仅供 0.19.1 升级到 0.19.2，合格记录暂存至安装后应用")
+    parser.set_defaults(installed=False, live=True, latency=False, full_update=False, manual_update=False,
+                        materials_only=True)
     args = parser.parse_args()
     if not __debug__ or sys.platform != "linux":
         parser.error("需要启用断言的 Linux 环境")
-    _files(args.samples)
+    if args.deep and (not args.small or not args.browser or args.database):
+        parser.error("--deep 需配合 --small --browser 使用，不能传入外部资料库")
+    if args.calibrate and not args.browser:
+        parser.error("--calibrate 需配合 --browser 使用")
+    if args.upgrade_ticket and not args.calibration_target or args.calibration_target and not args.calibrate:
+        parser.error("校准应用需要 --calibrate 及 --calibration-target")
+    _files(args.samples, small=args.small)
+    if args.calibrate:
+        from tests.vision_calibrate import Calibration
+
+        args.session = Calibration(args.calibration_target, upgrade=bool(args.upgrade_ticket))
 
     def stop(sig, _frame):
         signal.alarm(0)
@@ -369,17 +574,36 @@ def main() -> None:
     try:
         with temporary_workspace(smoke.PROJECT / "build", "knowledge-live-") as root, \
                 verified_bundle(args.package.absolute(), args.sha256) as bundle:
-            stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
+            args.release = (bundle / "VERSION.txt").read_text().strip()
+            stage_test_launchers(bundle, args.release)
             key = "" if args.browser else secrets.token_urlsafe(24)
+            if args.calibrate:
+                if args.release != "0.19.2":
+                    raise ValueError("校准程序与安装包版本不匹配")
+                _calibration_width(Path(root), args.calibrate)
+            if args.deep:
+                from tests import deep_samples
+
+                args.database = deep_samples.snapshot(Path(root) / "deep-fixture")
             with materials_installed.deployment(bundle / "bin/vastarmorai-cli", Path(root) / "stack", args,
                                                 args.database, key=key) as (client, gateway, db, password):
                 if args.browser:
-                    _browser(client, gateway, db, password, args.samples)
-                    return
-                if not args.database:
-                    _import(client, args.samples)
-                _wait(client, args.hybrid)
-                materials_live.show(check(client, gateway, db, args.samples, require_ready=True))
+                    with args.session.observe_index(db, gateway) if args.calibrate and args.hybrid else nullcontext():
+                        _browser(client, gateway, db, password, args)
+                else:
+                    if not args.database:
+                        _import(client, args.samples, small=args.small)
+                    _wait(client, args.hybrid, small=args.small)
+                    if args.small:
+                        _summaries(db)
+                    materials_live.show(check(client, gateway, db, args.samples, require_ready=True, small=args.small,
+                                              release=args.release, key=key))
+            if args.calibrate:
+                args.session.collect(Path(root))
+        if args.upgrade_ticket:
+            args.session.export(args.upgrade_ticket)
+        elif args.calibration_target:
+            args.session.apply()
     finally:
         signal.alarm(0)
 

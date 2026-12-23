@@ -112,6 +112,7 @@ export interface Reviews {
   items: {
     id: string; path: string; title: string; url: string; sha256: string; scope: string;
     text: string; locator: string; method: string; status: ReviewStatus; basis: string; error?: string; condition?: string;
+    automatic?: boolean; deferred?: string;
   }[];
 }
 export interface ReviewDecision {
@@ -142,6 +143,10 @@ export interface Overview extends Versions {
   visionProgress?: {
     done: number; total: number; reason: string;
     cancelled: number; releaseMs: number; unreleased: number; resumed: number;
+    parallelLimit?: number; parallelTarget?: number; active?: number; waiting?: number;
+    parallelReason?: string;
+    calibration?: 'ready' | 'missing' | 'invalid' | 'unsupported' | 'testing' | 'checking';
+    recalibrate?: string;
   };
   running: boolean;
   taskId: string | null;
@@ -184,7 +189,11 @@ export interface MaterialDetail extends MaterialRow {
   identityReview: boolean;
   htmlArchive: 'stored' | 'digest' | 'none';
   metadata: Record<string, unknown>;
-  source: Record<string, unknown> & { understanding?: OfficialUnderstanding };
+  source: Record<string, unknown> & {
+    understanding?: OfficialUnderstanding;
+    facts?: { skus?: string[]; applies_to?: string };
+    seed?: { model?: string }[];
+  };
   assets: { url: string; sha256: string; mime: string; size: number }[];
   restriction: string;
 }

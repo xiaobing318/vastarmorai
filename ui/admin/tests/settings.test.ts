@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createServer } from 'vite';
 import { canEditSettings, canRunAction, copySettings, passwordError, sameSettings, type Service } from '../src/api.ts';
@@ -64,6 +67,41 @@ test('changing the configured type leaves only the old running instance stoppabl
   assert.equal(canEditSettings(previous), false);
   assert.deepEqual((['start','stop','restart'] as const).filter(a => canRunAction(previous, a)), ['stop']);
   assert.deepEqual((['start','stop','restart'] as const).filter(a => canRunAction({...previous, status:'stopped'}, a)), []);
+});
+
+test('analysis concurrency is optional, localized and read-only even before settings load', async context => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-schedule-'));
+  let vite: Awaited<ReturnType<typeof createServer>> | undefined;
+  context.after(async () => {
+    try { await vite?.close(); }
+    finally { await rm(cacheDir, { recursive: true, force: true }); }
+  });
+  vite = await createServer({ cacheDir, server: { middlewareMode: true, watch: null, hmr: false } });
+  const { render } = await vite.ssrLoadModule('svelte/server');
+  const { default: MaterialSchedule } = await vite.ssrLoadModule('/src/MaterialSchedule.svelte');
+  function schedule(fields: Record<string, unknown>, language = 'en') {
+    return render(MaterialSchedule, { props: {
+      t: (zh: string, en: string) => language === 'zh' ? zh : en,
+      overview: { visionStatus: 'paused', visionProgress: { done: 1, total: 3, reason: 'Idle', ...fields } },
+    } }).body;
+  }
+  const legacy = schedule({});
+  assert.match(legacy, /Paused.*1 \/ 3.*Idle/s);
+  assert.doesNotMatch(legacy, /Analysis concurrency|Recalibrate/);
+  for (const [calibration, label] of Object.entries({
+    ready: 'Calibrated', missing: 'Not calibrated', invalid: 'Calibration invalid',
+    unsupported: 'Calibration unsupported', testing: 'Testing concurrency', checking: 'Checking calibration',
+  })) {
+    const partial = schedule({ calibration, recalibrate: '  ', parallelReason: '  ' });
+    assert.ok(partial.includes(label), calibration);
+    assert.doesNotMatch(partial, /In flight|Concurrency limit|Current target|Waiting in this batch|Scheduling reason|<code/);
+  }
+  const full = schedule({ calibration: 'ready', parallelLimit: 4, parallelTarget: 2, active: 0, waiting: 3,
+    parallelReason: 'Idle', recalibrate: 'vai --test <example>' }, 'zh');
+  assert.match(full, /资料理解并发.*已校准.*并发上限.*4.*当前目标.*2.*在途.*0.*本批等待.*3/s);
+  assert.equal(full.split('Idle').length, 2);
+  assert.match(full, /<code[^>]*>vai --test &lt;example/);
+  assert.doesNotMatch(full, /<example>|<input|<select/);
 });
 
 test('the MCP workspace lists every instance in API order and renders editable or read-only details', async (context) => {

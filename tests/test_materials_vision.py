@@ -4,6 +4,7 @@ import asyncio
 import base64
 from concurrent.futures import CancelledError
 from contextlib import asynccontextmanager
+from functools import partial
 from hashlib import sha256
 import json
 import logging
@@ -15,8 +16,9 @@ import httpx
 import pytest
 
 from tests.test_materials_reviews import CURRENT, site as reviewed_site
+from tests.test_vision_wave import server as wave_server
 from vastarmorai_service_manager import materials_sync
-from vastarmorai_service_manager.materials_sync import vision, vision_model as model
+from vastarmorai_service_manager.materials_sync import vision, vision_model as model, vision_wave
 from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
 from vastarmorai_service_manager.preset import render_preset
 from vastarmorai_service_manager.request_gate import Writes
@@ -98,6 +100,12 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch):
         assert request.extensions["trace"] is sampler._verify_peer
         assert request.headers["Authorization"] == "Bearer sample"
         assert request.url.params["autoload"] == "false"
+        if request.url.path == "/props":
+            assert request.url.params["model"] == "SmartXH"
+            return httpx.Response(200, json={"chat_template_caps": {"reasoning_effort_levels": ["high", "xhigh"]}})
+        if request.url.path == "/metrics":
+            assert request.url.params["model"] == "SmartXH"
+            return httpx.Response(200, text="llamacpp:requests_deferred 0\n")
         if request.url.path == "/slots":
             return httpx.Response(200, json=[{"id": 2, "is_processing": False}])
         payload = json.loads(request.content)
@@ -109,16 +117,113 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch):
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(execute), **kw))
     async with model.connection(sampler) as client:
-        for target in ("/impossible", "https://else.invalid/slots", "http://127.0.0.1:8080/slots"):
+        for target in ("/impossible", "https://else.invalid/slots", "http://127.0.0.1:8080/slots",
+                       "/props", "/metrics", "/slots?model=other&autoload=false", "/metrics?model=SmartXH",
+                       "/props?model=other&autoload=false", "/props?model=SmartXH&autoload=true",
+                       "/props?model=SmartXH&autoload=false&autoload=true"):
             with pytest.raises(ValueError):
                 await client.get(target)
         assert await model.slots(client) == {2: False}
+        assert not await model.deferred(client)
+        assert await model.effort(client) == "xhigh"
         assert await model.transcribe(client, "raster", 2) == "接口 HDMI"
-    assert calls == ["/slots", "/v1/chat/completions"]
+    assert calls == ["/slots", "/metrics", "/props", "/v1/chat/completions"]
     sampler.url = "http://else.invalid"
     with pytest.raises(ValueError):
         async with model.connection(sampler):
             pytest.fail("foreign destination accepted")
+
+
+@pytest.mark.parametrize("props, expected", [
+    ({"chat_template_caps": {"reasoning_effort_levels": ["off", "low", "high", "xhigh", "max"],
+                             "reasoning_effort_rejected": ["max"]}}, "xhigh"),
+    ({"chat_template_caps": {"reasoning_effort_levels": ["high", "max"]}}, "max"),
+    ({"chat_template_caps": {"reasoning_effort_levels": ["none", "off"]}}, ""),
+    ({"chat_template_caps": {}}, ""),
+    ({"default_generation_settings": {}, "model_alias": "SmartXH"}, ""),
+    ({"chat_template_caps": {"reasoning_effort_levels": "xhigh"}}, None),
+    ({"chat_template_caps": {"reasoning_effort_rejected": [False]}}, None),
+    ({"role": "router", "default_generation_settings": {}, "model_alias": "llama-server"}, None),
+    ({"error": "unavailable"}, None),
+    ({}, None),
+])
+async def test_template_effort_order_and_error_boundary(props, expected):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=props))
+    async with httpx.AsyncClient(transport=transport, base_url="http://unit") as client:
+        if expected is None:
+            with pytest.raises(ValueError):
+                await model.effort(client)
+        else:
+            assert await model.effort(client) == expected
+
+
+@pytest.mark.parametrize("level", ["xhigh", ""])
+async def test_deep_request_is_scoped_and_discards_reasoning(level):
+    bodies = []
+    private = "不应公开的推理" * 6000
+
+    def execute(request):
+        bodies.append(json.loads(request.content))
+        thought = json.dumps({"choices": [{"delta": {"reasoning_content": private}}]})
+        return httpx.Response(200, text="data: " + thought + "\n\n" + _stream('{"visible": true}'))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(execute), base_url="http://unit") as client:
+        started = Mock()
+        with model.reasoning(level, started):
+            assert await model.deep_complete(client, 1, "read", json_object=True) == '{"visible": true}'
+        started.assert_called_once_with()
+        await model.complete(client, 1, "check", max_tokens=128)
+        await model.transcribe(client, "image", 1)
+    deep, check, ocr = bodies
+    assert deep["chat_template_kwargs"] == {"enable_thinking": True}
+    assert deep["reasoning_control"] is True and deep["reasoning_format"] == "auto"
+    assert deep.get("reasoning_effort") == (level or None)
+    assert not {"thinking_budget_tokens", "reasoning_budget_tokens", "max_tokens"}.intersection(deep)
+    assert deep["response_format"] == {"type": "json_object"}
+    for body, limit in ((check, 128), (ocr, 1200)):
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert body["max_tokens"] == limit and "reasoning_effort" not in body
+
+
+@pytest.mark.parametrize("stream", [
+    _stream('{"answer": "截断"}', "length"),
+    _stream('{"answer": "ok"}').replace("[DONE]", ""),
+    _stream('{"answer": "重复", "answer": "覆盖"}'),
+    _stream('{"answer":"<think>private</think>"}'),
+    _stream(r'{"answer":"\u003cthink>hidden"}'),
+    _stream('{"answer":NaN}'),
+    _stream('["invalid"]'),
+    'data: {"choices":[{"delta":{"tool_calls":[{}]}}]}\n' + _stream("{}"),
+    'data: {"choices":[{"delta":{"reasoning_content":1}}]}\n' + _stream("{}"),
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n' + _stream("{}"),
+])
+async def test_deep_protocol_rejects_ambiguous_responses(stream):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=stream))
+    async with httpx.AsyncClient(transport=transport, base_url="http://unit") as client:
+        with pytest.raises(model.InvalidImage):
+            await model.deep_complete(client, 1, "read", json_object=True)
+
+
+@pytest.mark.parametrize("delta", [None, {"content": ""}, {"reasoning_content": " "},
+                                   {"reasoning_content": "思考"}, {"content": "正文"}])
+async def test_deep_stream_uses_only_real_increments_to_renew_deadline(monkeypatch, delta):
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", clock)
+
+    async def lines():
+        for _ in range(5):
+            clock.return_value += 40
+            yield ": heartbeat" if delta is None else "data: " + json.dumps({"choices": [{"delta": delta}]})
+        for line in _stream("结束").splitlines():
+            yield line
+
+    response = SimpleNamespace(aiter_lines=lines)
+    if delta and next(iter(delta.values())).strip():
+        text = await model._read(response, True, False)
+        assert text == ("正文" * 5 if "content" in delta else "") + "结束"
+    else:
+        with pytest.raises(TimeoutError):
+            await model._read(response, True, False)
 
 
 async def test_empty_incomplete_and_truncated_answers():
@@ -209,11 +314,200 @@ def pipeline(monkeypatch):
 
     monkeypatch.setattr(model, "connection", connection)
     monkeypatch.setattr(model, "slots", AsyncMock(return_value={2: False}))
+    rows = {i: {"id": i, "is_processing": False} for i in range(3)}
+    monkeypatch.setattr(model, "slot_snapshot", AsyncMock(return_value=rows))
+    monkeypatch.setattr(model, "deferred", AsyncMock(return_value=False))
+    monkeypatch.setattr(model, "alive", Mock(return_value=True))
     monkeypatch.setattr(model, "resident", AsyncMock(return_value=(10, 123, 1.5)))
     monkeypatch.setattr(model, "raster", Mock(return_value="image"))
     monkeypatch.setattr(model, "transcribe", AsyncMock(return_value="HDMI"))
-    monkeypatch.setattr(model, "released", AsyncMock())
     return _runtime(), SimpleNamespace(ready=AsyncMock(return_value=True)), reviews
+
+
+async def test_worker_identity_and_effective_level_bind_both_processors(pipeline, monkeypatch, tmp_path):
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
+
+    runtime, probe, _ = pipeline
+    runtime.manager.directory = tmp_path
+    base = {"text": "text", "visual": "picture", "transcription": "ocr"}
+    weights = Mock(side_effect=lambda *_: base.copy())
+    monkeypatch.setattr(knowledge_understand, "fingerprints", weights)
+    monkeypatch.setattr(model, "effort", AsyncMock(side_effect=["xhigh", httpx.ConnectError("missing"), ""]))
+    probe.ready.return_value = False
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    model.effort.assert_not_called()
+    probe.ready.return_value = True
+    first = await runtime.prepare(probe)
+    assert first == await runtime.prepare(probe)
+    model.effort.assert_awaited_once()
+    assert runtime.snapshot()["visionProgress"]["reasoningEffort"] == "xhigh"
+    model.resident.return_value = (10, 124, 1.6)
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    assert not runtime.identities and not runtime.writes.active
+    second = await runtime.prepare(probe)
+    assert weights.call_count == 2
+    assert first["transcription"] == second["transcription"] == "ocr"
+    assert first["text"] != second["text"] and first["visual"] != second["visual"]
+    assert runtime.snapshot()["visionProgress"]["reasoningEffort"] == "webui-max"
+
+
+async def test_failed_deep_probe_still_allows_independent_ocr(pipeline, monkeypatch, tmp_path):
+    from vastarmorai_service_manager.materials_sync import knowledge_understand, knowledge_worker
+
+    runtime, probe, reviews = pipeline
+    runtime.manager.directory = tmp_path
+    runtime.scheduler.intake = SimpleNamespace(generation=1)
+    monkeypatch.setattr(knowledge_worker.KnowledgeWorker, "step", AsyncMock(return_value=False))
+    monkeypatch.setattr(knowledge_understand, "fingerprints",
+                        lambda *_: {"text": "text", "visual": "picture", "transcription": "ocr"})
+    monkeypatch.setattr(model, "effort", AsyncMock(side_effect=ValueError("unsupported")))
+    reviews.submit_image.side_effect = lambda *_a, **_kw: runtime._stop.set()
+    async with asyncio.timeout(3):
+        await runtime._loop(probe)
+    model.transcribe.assert_awaited_once()
+    assert not runtime.identities and runtime.repository.vision_model == "ocr"
+    assert runtime._resident is None and runtime._weights_worker == model.resident.return_value
+    assert runtime.snapshot()["visionProgress"]["width"] == 1
+    model.deferred.assert_awaited_once()
+
+
+@pytest.mark.parametrize("purpose", ["understand", "verify", "ocr"])
+@pytest.mark.parametrize("scenario", ["queued", "unacknowledged", "reuse", "deadline", "preempt", "success"])
+async def test_single_lane_uses_wave_protocol_without_calibration(wave_server, monkeypatch, purpose, scenario):
+    server = wave_server
+    runtime = server.vision = _runtime()
+    runtime._level = "xhigh"
+    runtime.scheduler.intake = SimpleNamespace(generation=1)
+    server.progress = scenario != "unacknowledged"
+    server.deferred = scenario == "queued"
+
+    @asynccontextmanager
+    async def connection(_):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server.respond), base_url="http://local") as client:
+            yield client
+
+    monkeypatch.setattr(model, "connection", connection)
+    assert runtime.parallelism == 1 and runtime.capacity.task is None
+    if purpose == "ocr":
+        # The effort probe may have failed after the OCR weights were verified.
+        runtime._weights_worker = server.worker
+        item = dict(data=b"original", sha256=sha256(b"original").hexdigest(), revision="rev", done=0, total=2)
+        reviews = SimpleNamespace(next_image=Mock(return_value=item), submit_image=Mock())
+        monkeypatch.setattr(materials_sync, "reviews", reviews, raising=False)
+        monkeypatch.setattr(model, "raster", lambda _: "image")
+        job = runtime._step(server)
+    else:
+        runtime._resident = server.worker
+        generate = partial(model.deep_complete, prompt="read")
+        generate.purpose = purpose
+        job = runtime.generate(server, generate, lambda: False)
+    task = asyncio.create_task(job)
+    try:
+        if scenario == "success":
+            server.streaming[3].set()
+            server.finish[3].set()
+            assert await asyncio.wait_for(task, 2) == (True if purpose == "ocr" else "3")
+            if purpose == "ocr":
+                reviews.submit_image.assert_called_once_with(runtime.repository, item, "model", "3", error="")
+        else:
+            if not server.deferred:
+                await server.wait(lambda: server.issued)
+                if server.progress:
+                    await server.wait(lambda: server.status()["requests"][0]["accepted"])
+                assert server.status()["purpose"] == purpose and server.status()["width"] == 1
+                assert runtime.writes.active == 1
+                if scenario == "reuse":
+                    server.rows[3]["id_task"] += 1
+                if scenario == "deadline":
+                    monkeypatch.setattr(vision_wave, "_DRAIN", .25)
+                    server.paused_slots = asyncio.Event()
+                server.idle = False
+            unsafe = scenario in ("unacknowledged", "reuse", "deadline")
+            with pytest.raises(vision._Unreleased if unsafe else vision._Pause):
+                await asyncio.wait_for(task, 2)
+            assert runtime.unreleased == unsafe
+            if purpose == "ocr":
+                reviews.submit_image.assert_not_called()
+            if scenario == "preempt":
+                assert server.observations[-2:] == [[], []]
+        assert server.issued == ([] if server.deferred else [3])
+        assert not runtime.writes.active and not runtime.dispatch.queue
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_ocr_fallback_rejects_changed_worker_after_effort_probe_failed(pipeline):
+    runtime, probe, reviews = pipeline
+    runtime._weights_worker = (10, 121, 1.4)
+    with pytest.raises(vision._Pause):
+        await runtime._step(probe)
+    model.transcribe.assert_not_awaited()
+    reviews.submit_image.assert_not_called()
+    assert not runtime.writes.active
+
+
+@pytest.mark.parametrize("reason", ["queue", "worker", "foreground", "timeout"])
+async def test_long_review_stream_releases_slot_on_preemption(pipeline, reason):
+    runtime, probe, _ = pipeline
+    runtime._resident = model.resident.return_value
+    runtime.scheduler.intake = SimpleNamespace(generation=3)
+
+    async def lines():
+        yield 'data: {"choices":[{"delta":{"reasoning_content":"正在思考"}}]}'
+        status = runtime.snapshot()["visionProgress"]
+        assert status["purpose"] == "verify" and status["streaming"]
+        if reason == "queue":
+            runtime.scheduler.intake.generation += 1
+        elif reason == "worker":
+            model.alive.return_value = False
+        elif reason == "foreground":
+            probe.ready.return_value = False
+        elif reason == "timeout":
+            raise TimeoutError
+        await asyncio.Future()
+
+    async def verify(_client, _slot):
+        return await model._read(SimpleNamespace(aiter_lines=lines), True, False)
+
+    verify.purpose = "verify"
+    expected = {"timeout": ValueError, "worker": vision._Unreleased}.get(reason, vision._Pause)
+    with pytest.raises(expected):
+        await runtime.generate(probe, verify, lambda: False)
+    assert runtime.snapshot()["visionProgress"]["cancelled"] == 1
+    assert runtime.unreleased == (reason == "worker")
+    assert not runtime.writes.active
+    assert not runtime.snapshot()["visionProgress"]["streaming"]
+
+
+async def test_rotation_gives_official_worker_a_turn_during_bulk_import(pipeline, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_worker, official_understanding
+
+    runtime, probe, _ = pipeline
+    runtime.scheduler.intake = SimpleNamespace(generation=1)
+    monkeypatch.setattr(runtime, "current", lambda: True)
+    order = []
+
+    async def manual(_, _probe, *, urgent_only):
+        order.append("urgent" if urgent_only else "manual")
+        assert len(order) <= 3
+        if not urgent_only:
+            runtime._dispatches += 1
+            return True
+        return False
+
+    async def official(_, _probe):
+        order.append("official")
+        runtime._stop.set()
+        return True
+
+    monkeypatch.setattr(knowledge_worker.KnowledgeWorker, "step", manual)
+    monkeypatch.setattr(official_understanding.OfficialWorker, "step", official)
+    async with asyncio.timeout(3):
+        await runtime._loop(probe)
+    assert order == ["manual", "urgent", "official"]
 
 
 async def test_vision_independent_of_hybrid_and_publishes_only_review_batches(pipeline):
@@ -334,6 +628,9 @@ async def test_preemption_never_commits_partial_content(pipeline, reason):
     interrupted = asyncio.Event()
 
     async def stream(*_):
+        model.slot_snapshot.reset_mock()
+        if reason == "release_timeout":
+            model.slot_snapshot.side_effect = TimeoutError
         if reason == "update":
             runtime.writes.materials_busy = True
         elif reason == "version":
@@ -350,12 +647,10 @@ async def test_preemption_never_commits_partial_content(pipeline, reason):
             interrupted.set()
 
     model.transcribe.side_effect = stream
-    if reason == "release_timeout":
-        model.released.side_effect = TimeoutError
     with pytest.raises(vision._Unreleased if reason == "release_timeout" else vision._Pause):
         await runtime._step(probe)
     assert interrupted.is_set()
-    model.released.assert_awaited_once_with(None, 2)
+    assert model.slot_snapshot.await_count == (1 if reason == "release_timeout" else 2)
     reviews.submit_image.assert_not_called()
     runtime.scheduler.submit.assert_not_called()
     assert not runtime.writes.active
@@ -373,10 +668,14 @@ async def test_preemption_never_commits_partial_content(pipeline, reason):
 
 async def test_stale_revision_worker_change_and_oversize_image(pipeline):
     runtime, probe, reviews = pipeline
-    model.resident.side_effect = [(10, 123, 1.5), (10, 124, 1.6)]
+
+    def worker_replaced(*_):
+        model.resident.return_value = (10, 124, 1.6)
+        return "HDMI"
+
+    model.transcribe.side_effect = worker_replaced
     with pytest.raises(vision._Pause):
         await runtime._step(probe)
-    model.resident.side_effect = None
     runtime.repository.head().revision = "new revision"
     with pytest.raises(vision._Pause):
         await runtime._step(probe)
@@ -393,7 +692,8 @@ async def test_timed_out_image_cannot_block_other_inputs(pipeline):
     runtime, probe, reviews = pipeline
     model.transcribe.side_effect = TimeoutError
     assert await runtime._step(probe)
-    model.released.assert_awaited_once()
+    assert runtime.snapshot()["visionProgress"]["cancelled"] == 1
+    assert not runtime.unreleased
     assert reviews.submit_image.call_args.kwargs["error"]
     assert not runtime.writes.active
 

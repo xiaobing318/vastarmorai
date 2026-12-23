@@ -18,6 +18,15 @@
   const index = $derived(overview?.knowledgeIndex);
   const progressReason = $derived(hybridStatus !== 'ready' ? indexProgress?.reason : '');
   const vision = $derived(overview?.visionProgress);
+  const calibrationLabels = $derived({
+    ready: t('已校准', 'Calibrated'), missing: t('尚未校准', 'Not calibrated'),
+    invalid: t('校准结果已失效', 'Calibration invalid'), unsupported: t('不支持校准', 'Calibration unsupported'),
+    testing: t('正在测试并发能力', 'Testing concurrency'), checking: t('正在检查校准结果', 'Checking calibration'),
+  });
+  const calibration = $derived(vision?.calibration && Object.hasOwn(calibrationLabels, vision.calibration)
+    ? calibrationLabels[vision.calibration] : '');
+  const parallelReason = $derived(vision?.parallelReason?.trim());
+  const recalibrate = $derived(vision?.recalibrate?.trim());
   const stale = $derived(failure instanceof ApiError && failure.code === 'stale_revision');
   const disabled = $derived(stale || pending);
   const choices = [...presets, 'custom'] as const;
@@ -215,8 +224,30 @@
         {#if progressReason}<span>{progressReason}</span>{/if}
       </span>
     {/if}
-    {#if vision?.reason}<span class="quiet">{vision.reason}</span>{/if}
+    {#if vision && (calibration || parallelReason || vision.parallelLimit != null || vision.parallelTarget != null
+      || vision.active != null || vision.waiting != null)}
+      <span class="parallel quiet">
+        <span>{t('资料理解并发', 'Analysis concurrency')}{#if calibration} <strong>{calibration}</strong>{/if}</span>
+        {#if vision.parallelLimit != null}
+          <span>{t('并发上限', 'Concurrency limit')} <strong>{vision.parallelLimit}</strong></span>
+        {/if}
+        {#if vision.parallelTarget != null}
+          <span>{t('当前目标', 'Current target')} <strong>{vision.parallelTarget}</strong></span>
+        {/if}
+        {#if vision.active != null}<span>{t('在途', 'In flight')} <strong>{vision.active}</strong></span>{/if}
+        {#if vision.waiting != null}<span>{t('本批等待', 'Waiting in this batch')} <strong>{vision.waiting}</strong></span>{/if}
+        {#if parallelReason}<span>{t('调度原因', 'Scheduling reason')} · {parallelReason}</span>{/if}
+      </span>
+    {/if}
+    {#if vision?.reason && vision.reason !== parallelReason}<span class="quiet">{vision.reason}</span>{/if}
   </summary>
+  {#if recalibrate}
+    <div class="recalibrate">
+      <h3>{t('重新校准资料理解并发', 'Recalibrate analysis concurrency')}</h3>
+      <p class="quiet">{t('如需重新校准，请在本机终端运行以下命令。', 'To recalibrate, run this command in a local terminal.')}</p>
+      <code class="mono">{recalibrate}</code>
+    </div>
+  {/if}
   <form onsubmit={(event) => { event.preventDefault(); void load(true); }} oninput={() => saved = null}>
     {#if draft}
       <section>
@@ -319,15 +350,19 @@
   summary { padding-block: 15px; gap: 6px 16px; }
   summary::-webkit-details-marker { display: none; }
   strong { margin-left: 6px; }
-  .limits, .embedding { display: flex; flex-wrap: wrap; gap: 4px 18px; flex-basis: 100%; overflow-wrap: anywhere; }
-  .limits { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .limits, .embedding, .parallel { display: flex; flex-wrap: wrap; gap: 4px 18px; flex-basis: 100%; overflow-wrap: anywhere; }
+  .limits, .parallel { color: var(--muted); font-variant-numeric: tabular-nums; }
   .limits strong { color: var(--green); }
-  .embedding strong { color: var(--ink); }
+  .embedding strong, .parallel strong { color: var(--ink); }
+  .recalibrate code {
+    display: block; margin-top: 8px; padding: 10px 12px; border-radius: 6px; background: var(--wash);
+    overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; font-size: 13px;
+  }
   .edit { color: var(--green); font-weight: 600; margin-left: auto; }
   .chevron { margin: 0 3px 2px 5px; }
   details[open] .chevron { transform: rotate(45deg); }
   form { padding-bottom: 18px; font-size: 14px; }
-  section { border-top: 1px solid var(--line); padding-block: 18px; }
+  section, .recalibrate { border-top: 1px solid var(--line); padding-block: 18px; }
   .actions { gap: 10px 24px; margin-top: 10px; }
   .actions p { flex: 1 1 18rem; }
   .heading, .caption { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }

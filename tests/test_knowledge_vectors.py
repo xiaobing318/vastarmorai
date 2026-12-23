@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
 import json
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -59,9 +60,9 @@ transcription_status = "not_required"
     return repository
 
 
-def _publish(repository, data: bytes, *, visual=True):
+def _publish(repository, data: bytes, *, visual=True, counts=(15, 17)):
     entries = []
-    for i, count in enumerate((15, 17)):
+    for i, count in enumerate(counts):
         item = {"id": str(i) * 32, "name": f"sample{i}.png", "dataset": "test", "model": "reader",
                 "digest": sha256(data).hexdigest(), "data": data, "expected": "",
                 "baseRevision": repository.head().revision, "fragments": [
@@ -77,9 +78,176 @@ def _publish(repository, data: bytes, *, visual=True):
     knowledge_store.publish(repository, SimpleNamespace(capture=lambda: None, publish=publish), entries, lambda: False)
 
 
-def _worker(repository, settings, report, *, visual=True):
+def _worker(repository, settings, report, *, visual=True, parallelism=None):
     return knowledge_embeddings.KnowledgeIndex(repository, replace(settings.embedding, vision=visual), Writes(),
-                                               lambda: False, report.append)
+                                               lambda: False, report.append, parallelism=parallelism)
+
+
+def test_parallel_image_results_keep_source_order_and_one_writer(settings, repository, monkeypatch):
+    _publish(repository, b"unused")
+    events = []
+    worker = _worker(repository, settings, events, parallelism=lambda: 2)
+    first, second = retrieval.checked_vector([1, 0, 0]), retrieval.checked_vector([0, 1, 0])
+    owner = threading.current_thread()
+    prepared, finished, stored, batches = [], [], [], []
+    second_ready = threading.Event()
+    rendezvous = threading.Barrier(2, timeout=3)
+
+    def text(service, prompts, *, timeout):
+        assert 0 < timeout <= 1.95
+        batches.append(prompts)
+        return [first] * len(prompts)
+
+    def view(repo, revision, item, index, official):
+        assert threading.current_thread() is owner
+        prepared.append(item["id"])
+        return item["id"].encode()
+
+    def image(service, png, *, timeout):
+        assert threading.current_thread() is not owner and not worker.writes.active
+        assert 0 < timeout <= 1.95
+        rendezvous.wait()
+        if png.decode() == prepared[0]:
+            assert second_ready.wait(3)
+            finished.append(png.decode())
+            return first
+        finished.append(png.decode())
+        second_ready.set()
+        return second
+
+    put = knowledge_embeddings.vector_cache.put
+
+    def write(path, target, generation, key, value):
+        assert threading.current_thread() is owner and worker.writes.active == 1
+        if key in worker.images:
+            stored.append((worker.images[key][0], value))
+        put(path, target, generation, key, value)
+
+    monkeypatch.setattr(client, "request_embeddings", text)
+    monkeypatch.setattr(client, "request_image", image)
+    monkeypatch.setattr(knowledge_embeddings, "_view", view)
+    monkeypatch.setattr(knowledge_embeddings.vector_cache, "put", write)
+    for _ in range(4):
+        if worker.due():
+            worker.advance(lambda: True)
+    assert [len(batch) for batch in batches] == [2, 2]
+    assert finished == prepared[::-1]
+    assert stored == [(prepared[0], first), (prepared[1], second)]
+    assert not worker.due() and events[-1]["imageDone"] == 2 and events[-1]["textDone"] == 4
+
+
+@pytest.mark.parametrize("result", ["timeout", "reject", "stale"])
+def test_two_image_wave_retires_transport_or_isolates_rejection(settings, repository, monkeypatch, result):
+    _publish(repository, b"unused")
+    events = []
+    query = retrieval.checked_vector([1, 0, 0])
+    text = Mock(side_effect=lambda s, prompts, **kw: [query] * len(prompts))
+    worker = _worker(repository, settings, events, parallelism=lambda: 2)
+    rendezvous = threading.Barrier(2, timeout=3)
+    finished = threading.Event()
+
+    def image(service, png, *, timeout):
+        rendezvous.wait()
+        if png.startswith(b"0"):
+            if result == "timeout":
+                raise TimeoutError
+            if result == "reject":
+                raise ValueError("unavailable")
+            repository.restrict({"AboutVASTARMOR/brand.md": "已变更"})
+        finished.set()
+        return query
+
+    monkeypatch.setattr(client, "request_embeddings", text)
+    monkeypatch.setattr(client, "request_image", image)
+    monkeypatch.setattr(knowledge_embeddings, "_view", lambda repo, revision, item, *_: item["id"].encode())
+
+    def run():
+        for _ in range(4):
+            worker.advance(lambda: True)
+            if finished.is_set():
+                break
+
+    if result == "timeout":
+        with pytest.raises(knowledge_embeddings.ImageInferenceFailed):
+            run()
+    else:
+        run()
+    assert finished.is_set() and worker.writes.active == 0
+    assert events[-1]["imageDone"] == (1 if result == "reject" else 0)
+    if result == "stale":
+        assert worker.due() and worker.revision != repository.head().revision
+    if result == "reject":
+        assert not worker.due() and len(worker.pending) == 1
+    recovered = _worker(repository, settings, events, parallelism=lambda: 2)
+    image_retry = Mock(return_value=query)
+    monkeypatch.setattr(client, "request_image", image_retry)
+    recovered.advance(lambda: True)
+    assert text.call_count == 2
+    assert image_retry.call_count == (1 if result == "reject" else 2)
+    assert not recovered.due() and events[-1]["imageDone"] == 2
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_image_preparation_rechecks_activity_and_width_before_dispatch(settings, repository, monkeypatch, blocked):
+    _publish(repository, b"unused")
+    events, prepared = [], []
+    query = retrieval.checked_vector([1, 0, 0])
+    image = Mock(return_value=query)
+    worker = _worker(repository, settings, events, parallelism=lambda: 1 if len(prepared) == 2 else 2)
+    monkeypatch.setattr(client, "request_embeddings", lambda s, prompts, **kw: [query] * len(prompts))
+    monkeypatch.setattr(client, "request_image", image)
+
+    def render(*args):
+        prepared.append(args[2]["id"])
+        return b"png"
+
+    monkeypatch.setattr(knowledge_embeddings, "_view", render)
+    for _ in range(4):
+        worker.advance(lambda: not blocked or not prepared)
+        if prepared:
+            break
+    assert len(prepared) == (1 if blocked else 2)
+    assert image.call_count == events[-1]["imageDone"] == (0 if blocked else 1)
+    assert worker.due()
+
+
+@pytest.mark.parametrize("size,bad,expected", [
+    (2, None, [1, 1]), (3, 0, [1, 1]), (3, 1, [1, 1]), (3, 2, [1, 1]),
+    (3, None, [3]), (4, None, [3, 1]),
+])
+def test_sparse_widths_recheck_text_tail_and_decoded_images(settings, repository, monkeypatch, size, bad, expected):
+    _publish(repository, b"unused", counts=range(15, 15 + size))
+    worker = _worker(repository, settings, [], parallelism=lambda limit: 3 if limit >= 3 else 1)
+    vector = retrieval.checked_vector([1, 0, 0])
+    text, waves, prepared = [], [], []
+
+    def view(repo, revision, item, *args):
+        png = item["id"].encode()
+        if png not in prepared:
+            prepared.append(png)
+        if prepared.index(png) == bad:
+            raise ValueError
+        return png
+
+    def embed_text(_, prompts, **kwargs):
+        text.append(len(prompts))
+        return [vector] * len(prompts)
+
+    def embed_images(images):
+        waves.append(images)
+        return [vector] * len(images)
+
+    monkeypatch.setattr(client, "request_embeddings", embed_text)
+    monkeypatch.setattr(knowledge_embeddings, "_view", view)
+    monkeypatch.setattr(worker, "_infer_images", embed_images)
+    for _ in range(10):
+        if not worker.due():
+            break
+        worker.advance(lambda: True)
+    assert text == [3] * (2 * size // 3) + [1] * (2 * size % 3)
+    assert list(map(len, waves)) == expected
+    assert [p for wave in waves for p in wave] == [p for i, p in enumerate(prepared) if i != bad]
+    assert worker.progress["imageDone"] == sum(expected) and not worker.pending
 
 
 def test_projector_fingerprint_preserves_legacy_identity_and_reads_each_weight_once(settings, monkeypatch):

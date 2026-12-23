@@ -68,7 +68,10 @@
       const candidate = { id: 'abc', title: doc.title, path: doc.path, url: asset.url, sha256: asset.sha256, scope: '样例型号',
         text: '<b id="untrusted">测试</b>', locator: 'A2', method: 'vision', status: 'pending', basis: '样例原件',
         condition: '短背板' };
-      const candidates = [candidate, { ...candidate, id: 'def', locator: 'A3', method: 'understanding', error: '文件无法解析' }];
+      const candidates = [candidate,
+        { ...candidate, id: 'def', locator: 'A3', method: 'understanding', error: '文件无法解析', deferred: '单位缺失' },
+        { ...candidate, id: 'ghi', locator: 'A4', method: 'understanding', status: 'approved', automatic: true },
+        { ...candidate, id: 'jkl', locator: 'A5', method: 'understanding', status: 'approved' }];
       const group = '.switcher [role=group] button:nth-child';
       const status = {
         available: true, version: 7, latestVersion: 6, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
@@ -82,7 +85,7 @@
         coverage: { ServiceSupport: { ...counts, documents: 21, verified: 20, citable: 19, metadataOnly: 1, unavailable: 0 } },
         discovery: {...discovery, columns},
         external: {...external, issueCount: 107, issues: Array(100).fill(external.issues[0])},
-        reviewCounts: {pending: 2, approved: 0, rejected: 0, revoked: 0}, pendingReviewCount: 3,
+        reviewCounts: {pending: 2, approved: 2, rejected: 0, revoked: 0}, pendingReviewCount: 3,
         visionStatus: 'paused', visionProgress: {
           done: 23, total: 42, cancelled: 5, resumed: 4, releaseMs: 231, unreleased: 0, reason: '前台问答优先',
         },
@@ -288,23 +291,30 @@
         await click('dialog[open] .download button');
         expect(downloads[0] === base + 'b'.repeat(64), 'Missing asset download');
         expect($('dialog[open]').scrollWidth <= $('dialog[open]').clientWidth, 'Long URL overflow');
+        // Reopen the same path only after the close handler clears the previous selection.
+        const closedDetail = new Promise(resolve => $('dialog[open]').addEventListener('close', resolve, { once: true }));
         await click('dialog[open] header button');
+        await closedDetail;
         const excerpt = { url: source, sha256: 'c'.repeat(64), location: '第 1 段', visual: false,
           text: '原始条款', summary: '<b id="untrusted-copy">条款说明</b>', pending: [], uncertain: '' };
         doc.source.understanding = { binding: 'x'.repeat(64), processor: 'y'.repeat(64), state: 'partial',
           errors: ['图例不完整'], overview: '全文概述', difference: '适用范围有变化',
           fragments: [excerpt, { ...excerpt, ...asset, location: '附图', name: '封面.jpg', visual: true,
-            summary: '图例说明', text: '', pending: ['型号候选'], uncertain: '需确认型号' }] };
+            summary: '图例说明', text: '', pending: ['型号候选', '容量'], uncertain: '需确认型号',
+            automatic: ['容量'], deferred: {'型号候选': '归属不明'} }] };
         await click('.catalog tbody button');
         const panel = $('dialog[open] .understanding');
-        expect(panel && ['部分理解', '全文概述', '图例不完整', '适用范围有变化', '原始条款', '条款说明']
-          .every(word => panel.textContent.includes(word)) && !$('#untrusted-copy') && !panel.querySelector('.download'),
+        expect(panel, 'Missing website analysis panel');
+        for (const word of ['部分理解', '全文概述', '图例不完整', '适用范围有变化', '原始条款', '条款说明'])
+          expect(panel.textContent.includes(word), 'Missing website analysis text: ' + word);
+        expect(!$('#untrusted-copy') && !panel.querySelector('.download'),
           'Untrusted analysis rendered as HTML or paired to the wrong original');
         const picker = panel.querySelector('select');
         picker.selectedIndex = 1;
         picker.dispatchEvent(new Event('change', { bubbles: true }));
         await settle();
-        expect(panel.querySelector('.download') && ['图例说明', '型号候选', '需确认型号', '封面.jpg', asset.sha256]
+        expect(panel.querySelector('.download') && ['图例说明', '型号候选', '需确认型号', '封面.jpg', asset.sha256,
+          '生成时自动核准', '暂缓核准', '归属不明']
           .every(word => panel.textContent.includes(word)) && !panel.textContent.includes('条款说明'),
           'Fragment selection did not update the evidence pair');
         expect($('dialog[open]').scrollWidth <= $('dialog[open]').clientWidth, 'Website analysis overflow');
@@ -385,6 +395,7 @@
           .every(control => control.disabled) && Object.keys(conservative).every(key => $('#' + key).disabled);
         expect(summary().includes('保守') && summary().includes('2 次请求/秒') && summary().includes('在途上限 4')
           && summary().includes('每轮时限 45 分钟'), 'Collapsed performance summary');
+        expect(!$('.schedule .parallel') && !$('.schedule .recalibrate'), 'Old status showed invented concurrency data');
         await click('.schedule summary');
         expect(!$(enable).checked && $(time).value === '03:00' && activePreset() === '保守'
           && $('.schedule select').value === 'manual' && $(save).disabled, 'Initial settings');
@@ -499,12 +510,20 @@
         await settle();
         expect(writes.at(-1).path === '/update' && config.settings.requestsPerSecond === 1, 'Rate lock bypassed by form submission');
         editions.unshift({ ...editions[0], version: 9, versionName: published, createdAt: '2026-12-17T22:00:04Z' });
+        const legacyVision = status.visionProgress;
+        const command = 'vai --calibrate <b id="fake-calibration">' + 'x'.repeat(190);
+        status.visionProgress = {...legacyVision, calibration: 'ready', parallelLimit: 4, parallelTarget: 2,
+          active: 0, waiting: 3, parallelReason: '显存有限', recalibrate: command};
         Object.assign(status, { running: false, taskId: null, version: 9, latestVersion: 9, revision: 'library:2',
           versionName: published, latestVersionName: published, embeddingModel: 'EmbeddingGemma 2 F16',
           embeddingDevice: 'CPU', embeddingReason: '显存不足，使用 CPU', embeddingDimensions: 768,
           knowledgeIndex: {revision: 'library:2', officialImageDone: 12, officialImageTotal: 34},
           hybridStatus: 'paused', indexProgress: { done: 2, total: 18, reason: 'Busy' } });
         await refresh();
+        expect(['已校准', '并发上限 4', '当前目标 2', '在途 0', '本批等待 3', '显存有限']
+          .every(value => $('.schedule .parallel').textContent.includes(value)) &&
+          $('.schedule code').textContent === command && !$('#fake-calibration') &&
+          document.documentElement.scrollWidth <= innerWidth, 'Missing, unsafe or overflowing analysis concurrency details');
         expect($('.selection select').value === '7' && parameters.at(-1).version === '7'
           && parameters.at(-1).revision === status.revision && text().includes('已暂停') && text().includes('2 / 18')
           && text().includes('官网图像索引') && text().includes('12 / 34'),
@@ -517,8 +536,9 @@
         expect(suggestions.at(-2) === 'materials-' + sameSecond + '.sqlite3'
           && suggestions.at(-1) === 'materials-all-' + published + '.sqlite3', 'Export names confused selected and latest versions');
         Object.assign(status, { embeddingModel: 'Local-Embedding', embeddingDimensions: 384,
-          hybridStatus: 'ready', indexProgress: { done: 18, total: 18, reason: '' } });
+          hybridStatus: 'ready', indexProgress: { done: 18, total: 18, reason: '' }, visionProgress: legacyVision });
         await refresh();
+        expect(!$('.schedule .parallel') && !$('.schedule code'), 'Old calibration results survived a status update');
         expect(text().includes('已就绪') && text().includes('Local-Embedding') && text().includes('384')
           && text().includes(status.embeddingReason) && !text().includes('EmbeddingGemma 2 F16'), 'CPU fallback disappeared when ready');
         const missing = '缺少嵌入预设、目录或模型文件';
@@ -622,7 +642,7 @@
         await click('button[lang=zh-CN]');
         await click(group + '(3)');
         expect(text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
-          && text().includes('文件无法解析') && text().includes('多模态理解') && text().includes('须人工核准')
+          && text().includes('文件无法解析') && text().includes('多模态理解') && text().includes('暂缓核准 · 单位缺失')
           && !$('#untrusted'), 'Missing evidence or raw candidate injection');
         expect(document.documentElement.scrollWidth <= innerWidth, 'Review overflow');
         const first = '.reviews article input[type=checkbox]', last = '.reviews article:last-child input[type=checkbox]';
@@ -646,6 +666,8 @@
         expect(candidates[1].status === 'rejected', 'Candidate rejection did not persist');
         input('.reviews select', 'approved', 'change');
         await settle();
+        expect(text().includes('自动核准') && text().includes('人工核准') && !text().includes('单位缺失'),
+          'Approval origin missing or stale deferral');
         await click(first);
         await click('.reviews .revoke');
         await click('dialog[open] .primary');

@@ -7,12 +7,14 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from inspect import signature
+from itertools import islice
 from pathlib import Path
 
 from vastarmorai_mcp_materials import vector_store as store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_mcp_materials.embedding_client import request_embeddings
+from vastarmorai_mcp_materials.embedding_client import request_embeddings, text_batch_limit
 
 from ..request_gate import Writes
 from . import vector_cache
@@ -22,6 +24,20 @@ _LOG = logging.getLogger(__name__)
 
 type Reporter = Callable[[str, int, int, str], None]
 type Cancelled = Callable[[], bool]
+type Parallelism = Callable[[int], int] | Callable[[], int] | None
+
+
+def _width(parallelism: Parallelism, limit: int) -> int:
+    """Select a measured width for the actual number of usable inputs."""
+    if limit <= 1 or parallelism is None:
+        return min(1, limit)
+    try:
+        signature(parallelism).bind(limit)
+    except TypeError:  # Legacy zero-argument ceilings described all smaller widths.
+        value = parallelism()
+        return min(limit, value) if type(value) is int and value > 0 else 1
+    value = parallelism(limit)
+    return value if type(value) is int and 1 <= value <= limit else 1
 
 
 class _Pause(Exception):
@@ -50,7 +66,8 @@ def _commit(repository: Repository, revision: str, writes: Writes, cancelled: Ca
 
 
 def _refresh(repository: Repository, settings: EmbeddingSettings, cancelled: Cancelled, writes: Writes,
-             report: Reporter, idle: Callable[[], bool], log: logging.Logger = _LOG) -> tuple[str, store.Stamp]:
+             report: Reporter, idle: Callable[[], bool], log: logging.Logger = _LOG, *,
+             parallelism: Parallelism = None) -> tuple[str, store.Stamp]:
     source = repository.snapshot()
     revision = source.head.revision
     target = store.manifest(revision, build_snapshot(source).documents, settings)
@@ -59,30 +76,35 @@ def _refresh(repository: Repository, settings: EmbeddingSettings, cancelled: Can
         generation, completed = vector_cache.prepare(path, target)
     total = len(target.prompts)
     report("building", len(completed), total, "")
-    for key, text in target.prompts.items():
-        if key in completed:
-            continue
+    pending = (key for key in target.prompts if key not in completed)
+    while len(completed) < total:
         if (cancelled() or repository.head().revision != revision or not idle()
                 or writes.draining or writes.closed or writes.materials_busy or cancelled()):
             raise _Pause
+        remaining = min(total - len(completed), text_batch_limit(settings))
+        keys = list(islice(pending, _width(parallelism, remaining)))
+        prompts = [target.prompts[key] for key in keys]
         dispatched = time.monotonic_ns()
-        log.debug("materials-index dispatch monotonic_ns=%d", dispatched)
+        log.debug(f"materials-index dispatch monotonic_ns=%d kind=text count={len(keys)}", dispatched)
         try:
             # The two-second limit includes waking the timer and closing the
             # socket. Leave 25 ms for those steps, including diagnostic output.
             remaining = 1.975 - (time.monotonic_ns() - dispatched) / 1_000_000_000
             if remaining <= 0:
                 raise _Pause
-            vector, = request_embeddings(settings, [text], timeout=remaining)
+            rows = request_embeddings(settings, prompts, timeout=remaining)
+            if len(rows) != len(keys):
+                raise ValueError("嵌入服务响应数量无效")
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
-            log.debug("materials-index interrupted monotonic_ns=%d", time.monotonic_ns())
+            log.debug(f"materials-index interrupted monotonic_ns=%d kind=text count={len(keys)}", time.monotonic_ns())
             # A client timeout does not imply that the accelerator has stopped.
             # The lifecycle owner revokes the identity and waits for process exit.
             raise InferenceFailed(f"嵌入请求失败 ({type(exc).__name__})") from exc
-        log.debug("materials-index complete monotonic_ns=%d", time.monotonic_ns())
-        with _commit(repository, revision, writes, cancelled):
-            vector_cache.put(path, target, generation, key, vector)
-        completed.add(key)
+        log.debug(f"materials-index complete monotonic_ns=%d kind=text count={len(keys)}", time.monotonic_ns())
+        for key, vector in zip(keys, rows, strict=True):
+            with _commit(repository, revision, writes, cancelled):
+                vector_cache.put(path, target, generation, key, vector)
+            completed.add(key)
         report("building", len(completed), total, "")
     if not idle():
         raise _Pause
@@ -90,13 +112,13 @@ def _refresh(repository: Repository, settings: EmbeddingSettings, cancelled: Can
         stamp = vector_cache.finish(path, target, generation)
     if repository.head().revision != revision:
         raise _Pause
-    report("ready", total, total, "")
     return revision, stamp
 
 
 def run_index(path: Path, settings: EmbeddingSettings, cancelled: Cancelled, writes: Writes,
               report: Reporter, idle: Callable[[], bool], *, log: logging.Logger = _LOG,
-              monitor: Callable[[], None] | None = None) -> None:
+              monitor: Callable[[], None] | None = None, parallelism: Parallelism = None,
+              indexed_revision: Callable[[str], None] | None = None) -> None:
     """One worker per supervisor. Model errors escape to its lifecycle owner."""
     repository = Repository(path)
     cache = store.cache_path(path)
@@ -123,7 +145,13 @@ def run_index(path: Path, settings: EmbeddingSettings, cancelled: Cancelled, wri
             if indexed is None:
                 if writes.draining or writes.closed or writes.materials_busy or not idle():
                     raise _Pause
-                indexed = _refresh(repository, settings, cancelled, writes, progress, idle, log)
+                indexed = _refresh(repository, settings, cancelled, writes, progress, idle, log,
+                                   parallelism=parallelism)
+                # The repository can switch again before the next polling cycle.
+                # Bind readiness to the snapshot actually indexed, never to a new head.
+                if indexed_revision is not None:
+                    indexed_revision(indexed[0])
+                progress("ready", total, total, "")
         except _Pause:
             if status != "paused" and not cancelled():
                 log.debug("materials-index suspended monotonic_ns=%d", time.monotonic_ns())

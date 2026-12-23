@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import http.client
+import logging
 import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice, takewhile
 
 from vastarmorai_mcp_materials import database, embedding_client as client, knowledge_vectors as vectors, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
+from vastarmorai_mcp_materials.retrieval import Vector
 
 from ..request_gate import Writes
 from . import vector_cache
-from .embeddings import InferenceFailed, _Pause, _commit
+from .embeddings import InferenceFailed, Parallelism, _Pause, _commit, _width
 from .repository import Repository
 
 
@@ -73,9 +77,12 @@ class KnowledgeIndex:
     """Track a separate cache and progress with the same supervised embedding child."""
 
     def __init__(self, repository: Repository, settings: EmbeddingSettings, writes: Writes,
-                 cancelled: Callable[[], bool], report: Callable[[dict], None], *, image_retry: float = 0):
+                 cancelled: Callable[[], bool], report: Callable[[dict], None], *, image_retry: float = 0,
+                 parallelism: Parallelism = None, log: logging.Logger = logging.getLogger(__name__)):
         self.repository, self.settings, self.writes = repository, settings, writes
         self.cancelled, self.report, self.image_retry = cancelled, report, image_retry
+        self.parallelism = parallelism
+        self.log = log
         self.revision = ""
         self.retry = 0.0
         self.pending = deque()
@@ -128,69 +135,140 @@ class KnowledgeIndex:
         except (ValueError, OSError, sqlite3.Error):
             return True
 
+    def _admitted(self, idle: Callable[[], bool]) -> bool:
+        writes = self.writes
+        return (not self.cancelled() and idle() and self.repository.head().revision == self.revision
+                and not (writes.draining or writes.closed or writes.materials_busy) and not self.cancelled())
+
+    def _store(self, key: str, vector: Vector) -> None:
+        # The index thread alone advances the ordered cursor and touches SQLite.
+        with _commit(self.repository, self.revision, self.writes, self.cancelled):
+            vector_cache.put(self.path, self.target, self.generation, key, vector)
+            self.pending.popleft()
+            field = "imageDone" if key in self.images else "textDone"
+            if key in self.official_keys:
+                field = "officialImageDone"
+            self.progress[field] += 1
+            done = (self.progress["imageDone"] + self.progress["textDone"]
+                    + self.progress.get("officialImageDone", 0))
+            if done == len(self.target.prompts):
+                self.stamp = vector_cache.finish(self.path, self.target, self.generation)
+                self.progress["reason"] = ""
+
+    def _texts(self) -> None:
+        candidates = islice(self.pending, client.text_batch_limit(self.settings))
+        keys = list(takewhile(lambda k: k not in self.images, candidates))
+        del keys[_width(self.parallelism, len(keys)):]
+        self.log.debug("materials-index dispatch monotonic_ns=%d kind=text count=%d", time.monotonic_ns(), len(keys))
+        try:
+            rows = client.request_embeddings(self.settings, [self.target.prompts[k] for k in keys], timeout=1.95)
+            if len(rows) != len(keys):
+                raise ValueError("资料文字向量响应数量无效")
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+            self.log.debug("materials-index interrupted monotonic_ns=%d kind=text count=%d", time.monotonic_ns(), len(keys))
+            raise InferenceFailed(f"资料嵌入请求失败 ({type(exc).__name__})") from exc
+        self.log.debug("materials-index complete monotonic_ns=%d kind=text count=%d", time.monotonic_ns(), len(keys))
+        for key, vector in zip(keys, rows, strict=True):
+            self._store(key, vector)
+
+    def _pictures(self, idle: Callable[[], bool]) -> None:
+        if time.monotonic() < self.image_retry:
+            self.retry = self.image_retry
+            self.progress["reason"] = "图像请求中断，保留文字检索，稍后重试"
+            return
+
+        # Render on the owning thread. Only bounded, immutable PNGs cross
+        # the worker boundary. Check activity and capacity again after I/O.
+        views = []
+        for key in islice(self.pending, _width(self.parallelism, len(self.pending))):
+            identity, index = self.images[key]
+            official = identity if key in self.official_keys else None
+            item = self.official[identity] if official is not None else self.items[identity]
+            try:
+                png = _view(self.repository, self.revision, item, index, official)
+            except (OSError, ImportError, ValueError, RuntimeError):
+                png = None
+            views.append((key, png))
+            if not self._admitted(idle):
+                return
+            width = _width(self.parallelism, len(self.pending))
+            if len(views) >= width:
+                del views[width:]
+                break
+
+        images = [png for _, png in views if png is not None]
+        # Unreadable views and pressure changes can leave a width for which
+        # no calibration exists. Retain all unissued keys for the next turn.
+        del images[_width(self.parallelism, len(images)):]
+        rows = deque(self._infer_images(images)) if images else deque()
+        for key, png in views:
+            if png is None:
+                self.pending.popleft()
+                self.progress["reason"] = "部分图像无法读取，稍后重试"
+            elif not rows:
+                break
+            elif (vector := rows.popleft()) is not None:
+                self._store(key, vector)
+            else:
+                self.pending.rotate(-1)
+                self.retry = time.monotonic() + 30
+                self.progress["reason"] = "嵌入服务未接受图像，已保留文字向量，稍后重试"
+
+    def _infer_images(self, images: list[bytes]) -> list[Vector | None]:
+        wave = time.monotonic_ns()
+        count = len(images)
+        self.log.debug("materials-index dispatch monotonic_ns=%d kind=image count=%d", wave, count)
+
+        def request(i: int) -> Vector | None:
+            def trace(event: str) -> None:
+                self.log.debug("materials-embedding %s monotonic_ns=%d pid=%d wave=%d request=%d count=%d",
+                               event, time.monotonic_ns(), self.settings.pid, wave, i, count)
+
+            try:
+                remaining = 1.95 - (time.monotonic_ns() - wave) / 1_000_000_000
+                if remaining <= 0:
+                    raise TimeoutError
+                with client.observe_image(trace):
+                    vector = client.request_image(self.settings, images[i], timeout=remaining)
+            except ValueError:
+                # A rejected view does not invalidate text or its siblings.
+                trace("rejected")
+                return None
+            except Exception:
+                trace("interrupted")
+                raise
+            trace("complete")
+            return vector
+
+        try:
+            if count == 1:
+                rows = [request(0)]
+            else:
+                with ThreadPoolExecutor(count, thread_name_prefix="materials-image") as pool:
+                    rows = list(pool.map(request, range(count)))
+        except (OSError, http.client.HTTPException, KeyError, TypeError, OverflowError, RuntimeError) as exc:
+            # Drain siblings before retiring this generation. No result
+            # from an interrupted wave is published.
+            self.log.debug("materials-index interrupted monotonic_ns=%d kind=image count=%d", time.monotonic_ns(), count)
+            raise ImageInferenceFailed("图像嵌入请求中断") from exc
+        self.log.debug("materials-index complete monotonic_ns=%d kind=image count=%d", time.monotonic_ns(), count)
+        return rows
+
     def advance(self, idle: Callable[[], bool]) -> None:
-        """Return the foreground reservation after one image or a short burst of text."""
+        """Return the reservation after one image wave or a short burst of text."""
         try:
             if self.repository.head().revision != self.revision or not self.pending:
                 self._prepare()
             started = time.monotonic()
             while self.pending and time.monotonic() < started + 0.35:
-                if self.cancelled() or self.repository.head().revision != self.revision:
+                if not self._admitted(idle):
                     return
-                key = self.pending[0]
-                picture = key in self.images
-                if picture:
-                    if time.monotonic() < self.image_retry:
-                        self.retry = self.image_retry
-                        self.progress["reason"] = "图像请求中断，保留文字检索，稍后重试"
-                        self.report(dict(self.progress))
-                        return
-                    identity, index = self.images[key]
-                    official = identity if key in self.official_keys else None
-                    item = self.official[identity] if official is not None else self.items[identity]
-                    try:
-                        png = _view(self.repository, self.revision, item, index, official)
-                    except (OSError, ImportError, ValueError, RuntimeError):
-                        self.pending.popleft()
-                        self.progress["reason"] = "部分图像无法读取，稍后重试"
-                        self.report(dict(self.progress))
-                        break
-                if not idle() or self.repository.head().revision != self.revision:
-                    return
-                try:
-                    if picture:
-                        vector = client.request_image(self.settings, png, timeout=1.95)
-                    else:
-                        vector, = client.request_embeddings(self.settings, [self.target.prompts[key]], timeout=1.95)
-                except ValueError as exc:
-                    if not picture:
-                        raise InferenceFailed("资料文字向量响应无效") from exc
-                    # A completed but rejected image request does not invalidate text.
-                    self.progress["reason"] = "嵌入服务未接受图像，已保留文字向量，稍后重试"
+                if self.pending[0] in self.images:
+                    self._pictures(idle)
                     self.report(dict(self.progress))
-                    self.pending.rotate(-1)
-                    self.retry = time.monotonic() + 30
-                    return
-                except (OSError, http.client.HTTPException, KeyError, TypeError, OverflowError, RecursionError) as exc:
-                    # The lifecycle owner must confirm process exit before resuming.
-                    if picture:
-                        raise ImageInferenceFailed("图像嵌入请求中断") from exc
-                    raise InferenceFailed(f"资料嵌入请求失败 ({type(exc).__name__})") from exc
-                with _commit(self.repository, self.revision, self.writes, self.cancelled):
-                    vector_cache.put(self.path, self.target, self.generation, key, vector)
-                    self.pending.popleft()
-                    field = "imageDone" if picture else "textDone"
-                    if key in self.official_keys:
-                        field = "officialImageDone"
-                    self.progress[field] += 1
-                    done = (self.progress["imageDone"] + self.progress["textDone"]
-                            + self.progress.get("officialImageDone", 0))
-                    if done == len(self.target.prompts):
-                        self.stamp = vector_cache.finish(self.path, self.target, self.generation)
-                        self.progress["reason"] = ""
-                self.report(dict(self.progress))
-                if picture:
                     break
+                self._texts()
+                self.report(dict(self.progress))
             if not self.pending:
                 self.items = self.images = self.official = {}
                 self.official_keys.clear()

@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 
 _RESTRICTED = "录入资料已撤下"
-_AUX = {"data", "related", "expected", "expectedStamp", "baseRevision", "version", "revision", "restriction",
+_AUX = {"data", "related", "expected", "expectedStamp", "baseRevision", "version", "revision", "restriction", "binding",
         "relatedDigests", "stamp", "revoke", "publishedAt"}
 _STALE = "资料版本、原件或核准状态已变化，请重新核对"
 _SUMMARY = ("id", "name", "dataset", "model", "digest", "stamp", "relatedDigests", "publishedAt",
@@ -48,6 +48,12 @@ def _hash(value: object) -> str:
     return fingerprint(encode(value).encode())
 
 
+def _claim(item: dict, location: str, fact: str) -> str:
+    from .evidence_review import visual_key
+
+    return _hash([item["id"], item["digest"], location, visual_key(fact)])
+
+
 def _source(item: dict) -> dict:
     item["stamp"] = database.pair_stamp(item)
     return {"sourceKind": "manual", "knowledge": item}
@@ -62,12 +68,17 @@ def _fragment(part: dict) -> bool:
     if (not isinstance(part, dict) or not isinstance(part.get("location"), str)
             or not isinstance(part.get("records", []), list)):
         return False
-    for key in ("facts", "approved", "pending", "rejected"):
+    for key in ("facts", "approved", "pending", "rejected", "automatic"):
         values = part.get(key, [])
         if not isinstance(values, list) or not all(isinstance(t, str) and t for t in values):
             return False
     facts = set(part.get("facts", ()))
-    return not facts.intersection(part.get("rejected", ())) and set(part.get("approved", ())) <= facts
+    pending = set(part.get("pending", ()))
+    deferred = part.get("deferred", {})
+    return (not (facts | pending).intersection(part.get("rejected", ()))
+            and set(part.get("automatic", ())) <= set(part.get("approved", ())) <= facts
+            and isinstance(deferred, dict) and deferred.keys() <= pending
+            and all(isinstance(reason, str) and reason.strip() for reason in deferred.values()))
 
 
 def fields(path: str, raw: str, source: dict) -> tuple:
@@ -211,12 +222,12 @@ def _remove(item: dict, holds: dict[str, int] | set[str]) -> bool:
     changed = False
     for part in item["fragments"]:
         for fact in set(part.get("facts", ())) | set(part.get("pending", ())):
-            key = _hash([item["id"], item["digest"], part["location"], fact])
-            if key not in holds:
+            if _claim(item, part["location"], fact) not in holds:
                 continue
-            for field in ("approved", "pending", "facts"):
+            for field in ("approved", "automatic", "pending", "facts"):
                 if field in part:
                     part[field] = [value for value in part[field] if value != fact]
+            part.get("deferred", {}).pop(fact, None)
             rejected = part.setdefault("rejected", [])
             if fact not in rejected:
                 rejected.append(fact)
@@ -366,7 +377,7 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         for row in request.get("revoke", ()):
             if not current or current["digest"] != item["digest"]:
                 raise catalog.StaleRevision(_STALE)
-            revocations.add(_hash([identifier, item["digest"], row["location"], row["fact"]]))
+            revocations.add(_claim(item, row["location"], row["fact"]))
         if holds or revocations:
             item["fragments"] = deepcopy(item["fragments"])
             _remove(item, holds.keys() | revocations)

@@ -1,7 +1,12 @@
 """Integration of the durable queue, review policy and two-step activation."""
 
+import asyncio
+from collections import Counter
 from concurrent.futures import CancelledError
+from copy import deepcopy
+import json
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +26,7 @@ def service(repo, monkeypatch):
     scheduler.intake = Intake(repo)
     scheduler.set_available(True)
     vision = VisionRuntime(None, scheduler)
+    monkeypatch.setattr(VisionRuntime, "parallelism", 1, raising=False)
     vision.writes = scheduler._writes
     vision.identities = {"text": "text-v1", "visual": "visual-v1"}
     vision.ready_for_model = True
@@ -33,11 +39,20 @@ def service(repo, monkeypatch):
         assert not scheduler._writes.materials_busy
         return await operation(None, 0)
 
+    async def prepare(probe):
+        return vision.identities
+
+    async def defer(client, slot, **request):
+        return '{"blocked": false, "facts": []}'
+
     async def answer(client, slot, fragment, context):
         return {**worker.understand.extract(fragment), "summary": "测试设备运行环境",
                 "pending": ["待核对的附加说明"]}
 
     monkeypatch.setattr(worker.understand, "understand", answer)
+    monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", defer)
+    monkeypatch.setattr(vision, "prepare", prepare)
+    monkeypatch.setattr(vision, "current", lambda: True)
     monkeypatch.setattr(vision, "generate", generate)
     scheduler.vision = vision
     return worker.KnowledgeWorker(vision), SimpleNamespace(ready=ready)
@@ -52,6 +67,7 @@ def submit(queue, data=b"system", name="readme.txt"):
 
 async def drain(runner, probe):
     for i in range(10):
+        runner.retry_at = 0
         if not await runner.step(probe):
             assert not runner.vision.writes.materials_busy and runner.vision.writes.active == 0
             return
@@ -224,7 +240,7 @@ async def test_checkpoint_survives_isolation_but_withdrawal_wins_over_retry(serv
     assert batch["action"] == "enrich"
     first, second = (item["id"] for item in batch["items"])
     queue.save(batch, 0, {"fragments": [{"summary": "已处理片段"}]})
-    queue.isolate_failure(batch, "测试中断")
+    queue.failure(batch, "测试中断")
     isolated, = [row for row in queue.status() if row["status"] == "failed"]
     await drain(runner, probe)
     assert store.entry(repo, second)["state"] == "ready"
@@ -338,11 +354,12 @@ async def test_replacement_pdf_resumes_after_restart_at_the_unfinished_page(serv
         patch.setattr(worker.understand, "understand", pause_on_second)
         with pytest.raises(_Pause):
             await runner.step(probe)
-    assert rendered == [0, 1]
+    # The proposal on the first page was independently reopened.
+    assert rendered == [0, 0, 1]
     assert store.original(repo, current["id"])[0] == data
     runner.scheduler.intake = Intake(repo)
     await drain(worker.KnowledgeWorker(runner.vision), probe)
-    assert rendered == [0, 1, 1]
+    assert rendered == [0, 0, 1, 1, 1]
     updated = store.entry(repo, current["id"])
     assert [p["text"] for p in updated["fragments"]] == ["World", ""]
     assert "layout" not in updated
@@ -429,3 +446,513 @@ async def test_withdrawal_interrupts_running_replacement_before_publication(serv
     assert next(row["status"] for row in runner.queue.status() if row["id"] == replacement) == "failed"
     assert store.original(repo, current["id"], allow_restricted=True)[0] == b"system"
     assert not repo.snapshot().knowledge
+
+
+async def test_visual_verification_resumes_without_repeating_understanding_and_reopens_source(service, repo, monkeypatch):
+    from tests.test_knowledge_files import _picture
+    from vastarmorai_service_manager.materials_sync import knowledge_images
+
+    runner, probe = service
+    submit(runner.queue, _picture(), "sample.png")
+    calls = []
+
+    async def blind(client, slot, *, prompt, image, json_object):
+        assert image and json_object and not knowledge_images._RASTER.locked()
+        assert "待核对的附加说明" not in prompt and "测试设备运行环境" not in prompt
+        calls.append(image)
+        if len(calls) == 1:
+            raise _Pause
+        return '{"blocked": false, "facts": ["待核对的附加说明"]}'
+
+    monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", blind)
+    assert await runner.step(probe)
+    assert await runner.step(probe)
+    current, = store.list_entries(repo)
+    with pytest.raises(_Pause):
+        await runner.step(probe)
+    assert store.list_entries(repo) == [current]
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("已生成的候选应从复核阶段恢复")
+
+    monkeypatch.setattr(worker.understand, "understand", forbidden)
+    runner.scheduler.intake = Intake(repo)
+    runner = worker.KnowledgeWorker(runner.vision)
+    await drain(runner, probe)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    item = store.entry(repo, current["id"])
+    part, = item["fragments"]
+    assert part["automatic"] == part["approved"] == part["facts"] == ["待核对的附加说明"]
+    assert not part["pending"] and not part["deferred"]
+    assert "binding" not in item and "verifying" not in item
+    assert repo.head().active == current["version"] + 1
+
+
+async def test_automatic_decisions_rechecked_even_when_omitted_and_revocation_wins(service, repo, monkeypatch):
+    from tests.test_knowledge_files import _picture
+
+    runner, probe = service
+    submit(runner.queue, _picture(), "read.png")
+    candidates = ["型号：A", "额定功耗：20 W"]
+    reads = iter(['["型号：A"]', '["额定功耗：20 W"]'])
+
+    async def answer(client, slot, fragment, context):
+        return {**worker.understand.extract(fragment), "summary": "图中有两项参数", "pending": list(candidates)}
+
+    async def blind(client, slot, **kwargs):
+        return '{"blocked": false, "facts": ' + next(reads) + '}'
+
+    monkeypatch.setattr(worker.understand, "understand", answer)
+    monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", blind)
+    await drain(runner, probe)
+    entry, = store.list_entries(repo)
+    identifier = entry["id"]
+    part, = store.entry(repo, identifier)["fragments"]
+    assert part["automatic"] == part["facts"] == ["型号：A"]
+    assert part["deferred"]["额定功耗：20 W"] and part["pending"] == ["额定功耗：20 W"]
+    candidates.clear()
+    runner.vision.identities["visual"] = "visual-v2"
+    assert not await runner.step(probe)
+    await drain(runner, probe)
+    part, = store.entry(repo, identifier)["fragments"]
+    assert part["automatic"] == part["facts"] == ["额定功耗：20 W"]
+    assert part["pending"] == ["型号：A"] and part["deferred"]["型号：A"]
+    for action in ("revoke", "reject"):
+        runner.queue.enqueue([identifier], repo.head().revision, action, fragment=0, fact=0)
+        await drain(runner, probe)
+    candidates.extend(["型号: A", "额定功耗 : 20 W"])
+    runner.queue.enqueue([identifier], repo.head().revision, "reprocess")
+    await drain(runner, probe)
+    part, = store.entry(repo, identifier)["fragments"]
+    assert not part["approved"] and not part["pending"] and not part["facts"]
+    assert set(part["rejected"]) == {"额定功耗：20 W", "型号：A"}
+
+
+async def test_staged_result_rewound_on_new_processor_and_no_publish_after_worker_exit(service, repo, monkeypatch):
+    runner, probe = service
+    submit(runner.queue)
+    for _ in range(3):
+        assert await runner.step(probe)
+    assert not await runner.step(probe, urgent_only=True)
+    row, = store.list_entries(repo)
+    assert row["state"] == "pending" and runner.queue.next_job()["done"] == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.vision, "current", lambda: False)
+        with pytest.raises(_Pause):
+            await runner.step(probe)
+    assert repo.head().revision == row["revision"]
+    runner.vision.identities["text"] = "text-v2"
+    assert await runner.step(probe)
+    assert runner.queue.next_job()["done"] == 0 and repo.head().revision == row["revision"]
+    await drain(runner, probe)
+    assert store.entry(repo, row["id"])["model"] == "text-v2"
+
+
+async def test_model_exit_after_preloading_discards_the_candidate_before_cutover(service, repo, monkeypatch):
+    from vastarmorai_service_manager.materials_sync.publisher import Publisher
+
+    runner, probe = service
+    submit(runner.queue)
+    for _ in range(3):
+        assert await runner.step(probe)
+    before = repo.head()
+    waits = []
+
+    def command(payload):
+        assert "report" not in payload, "不得激活已退出模型的处理结果"
+        return before
+
+    def wait(targets, head, cancelled, *, final):
+        assert head.pending and not cancelled()
+        waits.append(final)
+
+    with monkeypatch.context() as patch:
+        publisher = Publisher(repo, command)
+        patch.setattr(runner.scheduler, "publisher", publisher)
+        patch.setattr(publisher, "_wait", wait)
+        patch.setattr(runner.vision, "current", lambda: True not in waits)
+        with pytest.raises(CancelledError):
+            await runner.step(probe)
+    assert waits == [False, True]
+    assert repo.head().pending is None and repo.head().revision == before.revision
+    await drain(runner, probe)
+    assert store.list_entries(repo)[0]["state"] == "ready"
+
+
+async def test_three_verification_failures_survive_restarts_until_policy_change(service, repo, monkeypatch):
+    from tests.test_knowledge_files import _picture
+
+    runner, probe = service
+    submit(runner.queue, _picture(), "image.png")
+    for _ in range(2):
+        assert await runner.step(probe)
+    row, = store.list_entries(repo)
+
+    async def fail(client, slot, **kwargs):
+        raise ValueError("测试复核中断")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.evidence_review.vision_model, "deep_complete", fail)
+        for _ in range(3):
+            runner.scheduler.intake = Intake(repo)
+            runner = worker.KnowledgeWorker(runner.vision)
+            assert await runner.step(probe)
+    assert any(t["status"] == "failed" for t in runner.queue.status())
+    assert not await runner.step(probe) and not runner.queue.next_job()
+    assert store.list_entries(repo) == [row]
+    runner.vision.identities["visual"] = "visual-v2"
+    assert not await runner.step(probe)
+    assert runner.queue.next_job()["action"] == "enrich"
+    await drain(runner, probe)
+    assert store.entry(repo, row["id"])["model"] == "visual-v2"
+
+
+@pytest.mark.parametrize("kind", ["html", "docx"])
+async def test_multiple_embedded_charts_resume_in_pairs_and_synthesize(kind):
+    from tests.test_knowledge_files import _office, _picture, _record, _R
+
+    png = _record(_picture(width=2600, height=300))
+    if kind == "html":
+        data = b'<p>chart context</p><img src="a.png"><img src="b.png">'
+        related = {"a.png": png, "b.png": png}
+    else:
+        data = _office({
+            "word/document.xml": f'<document {_R}><p><t>chart context</t></p><p><blip r:embed="a"/>'
+                                 '<blip r:embed="b"/></p></document>',
+            "word/_rels/document.xml.rels": '<rl><Relationship Id="a" Target="media/a.png"/>'
+                                            '<Relationship Id="b" Target="media/b.png"/></rl>',
+            "word/media/a.png": png, "word/media/b.png": png,
+        })
+        related = {}
+    item = {"name": "report." + kind, "data": data, "related": related}
+    previous = worker.initial(item, lambda: False)
+    previous["fragments"][2].update(automatic=["误读：80 W"], approved=["误读：80 W"], pending=["误读：60 W"])
+    checkpoint, seen = {}, []
+
+    def save(value):
+        checkpoint.update(deepcopy(value))
+
+    async def generate(request):
+        if request.func is worker.understand.understand_chart:
+            overview, crop = request.keywords["overview"], request.keywords["detail"]
+            assert worker.chart_pair(overview, crop)
+            seen.append(overview["location"])
+            if len(seen) == 2:
+                raise _Pause
+            return [{**worker.understand.extract(part), "summary": part["location"]} for part in (overview, crop)]
+        if request.func is worker.understand.synthesize:
+            assert len(request.keywords["fragments"]) == 5
+            return "报告正文与两张图的综合说明"
+        assert request.func is worker.understand.understand
+        fragment = request.keywords["fragment"]
+        assert fragment["image"] is None
+        return {**worker.understand.extract(fragment), "summary": "正文说明"}
+
+    async def read():
+        return await worker.interpret(item, previous, deepcopy(checkpoint), {"visual": "v1"}, generate, save,
+                                      lambda: False)
+
+    with pytest.raises(_Pause):
+        await read()
+    assert len(checkpoint["fragments"]) == 3
+    result = await read()
+    assert seen[0] != seen[1] == seen[2]
+    assert result["overview"] == "报告正文与两张图的综合说明"
+    assert [len(part["records"]) for part in result["fragments"]] == [0, 1, 0, 1, 0]
+    assert all(not part.get("automatic") and not part["pending"] for part in result["fragments"])
+
+
+async def test_conflicting_visual_power_is_withheld_even_if_blind_read_agrees(service, monkeypatch, repo):
+    from tests.test_knowledge_files import _picture
+
+    runner, probe = service
+    uid = runner.queue.create("owner", "one", repo.head().revision)
+    runner.queue.upload(uid, "owner", "report.html", '<p>额定功耗：20 W</p><img src="a.png">'.encode(),
+                        web={"a.png": _picture()})
+    runner.queue.commit(uid, "owner")
+
+    async def propose(client, slot, fragment, context):
+        candidates = ["额定功耗：30 W"] if fragment["image"] else []
+        return {**worker.understand.extract(fragment), "summary": "功耗参数", "pending": candidates}
+
+    async def blind(client, slot, **kwargs):
+        return '{"blocked":false,"facts":["额定功耗：30 W"]}'
+
+    async def synthesize(client, slot, fragments):
+        return "功耗参数存在歧义"
+
+    monkeypatch.setattr(worker.understand, "understand", propose)
+    monkeypatch.setattr(worker.understand, "synthesize", synthesize)
+    monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", blind)
+    await drain(runner, probe)
+    item, = repo.snapshot().knowledge.values()
+    image = item["fragments"][1]
+    assert image["deferred"]["额定功耗：30 W"] and not image["automatic"]
+    assert all("额定功耗：30 W" not in part["facts"] for part in item["fragments"])
+
+
+async def test_recheck_reads_many_images_in_one_independent_pass(monkeypatch):
+    from tests.test_knowledge_files import _picture
+
+    related = {f"{i}.png": _picture(width=i + 10) for i in range(6)}
+    item = {"name": "report.html", "related": related,
+            "data": "".join(f'<img src="{name}">' for name in related).encode()}
+    previous = worker.initial(item, lambda: False)
+    opens, iterator = [], worker.iter_fragments
+
+    def observe(*args, **kwargs):
+        opens.append(kwargs)
+        return iterator(*args, **kwargs)
+
+    async def generate(request):
+        if request.func is worker.understand.synthesize:
+            return "综合说明"
+        if request.func is worker.understand.understand:
+            return {**worker.understand.extract(request.keywords["fragment"]), "pending": ["型号：A"]}
+        assert request.purpose == "verify"
+        return '{"blocked":false,"facts":["型号：A"]}'
+
+    monkeypatch.setattr(worker, "iter_fragments", observe)
+    result = await worker.interpret(item, previous, {}, {"visual": "v1"}, generate, lambda _: None, lambda: False)
+    assert len(opens) == 2
+    assert len(result["fragments"]) == len(related)
+    assert all(part["automatic"] == ["型号：A"] for part in result["fragments"])
+
+
+async def test_cross_page_disputes_withhold_automatic_readings_after_synthesis_restart():
+    from tests.test_knowledge_files import _picture
+
+    disputed = ("BIRCH ECO flow: 26 L/min", "BIRCH ECO flow: 76 L/min")
+    other = "BIRCH BOOST flow: 76 L/min"
+    manual = "CEDAR ECO flow: 21 L/min"
+    contradicts_manual = "CEDAR ECO flow: 76 L/min"
+    reports = [*disputed, other, contradicts_manual]
+    related = {f"{i}.png": _picture(width=i + 10) for i in range(len(reports))}
+    item = {"name": "report.html", "related": related,
+            "data": "".join(f'<img src="{name}">' for name in related).encode()}
+    previous = worker.initial(item, lambda: False)
+    previous["fragments"][0].update(facts=[manual], approved=[manual])
+    checkpoint, proposed, confirmed, syntheses = {}, [], [], []
+
+    def save(value):
+        checkpoint.update(deepcopy(value))
+
+    async def generate(request):
+        if request.func is worker.understand.understand:
+            fact = reports[len(proposed)]
+            proposed.append(fact)
+            return {**worker.understand.extract(request.keywords["fragment"]), "pending": [fact]}
+        if request.func is worker.understand.synthesize:
+            syntheses.append(deepcopy(request.keywords["fragments"]))
+            if len(syntheses) == 1:
+                raise _Pause
+            return "测试记录的适用条件不同"
+        assert request.purpose == "verify"
+        fact = reports[len(confirmed)]
+        confirmed.append(fact)
+        return json.dumps({"blocked": False, "facts": [fact]})
+
+    async def read():
+        return await worker.interpret(item, previous, deepcopy(checkpoint), {"visual": "v1"}, generate, save,
+                                      lambda: False)
+
+    with pytest.raises(_Pause):
+        await read()
+    parts = (await read())["fragments"]
+    assert syntheses == [parts, parts]
+    assert proposed == confirmed == reports
+    assert parts[0]["approved"] == parts[0]["facts"] == [manual]
+    assert parts[2]["approved"] == parts[2]["facts"] == parts[2]["automatic"] == [other]
+    for i in (0, 1, 3):
+        assert parts[i]["pending"] == [reports[i]]
+        assert "冲突" in parts[i]["deferred"][reports[i]]
+        assert not parts[i]["automatic"] and reports[i] not in parts[i]["facts"] + parts[i]["approved"]
+
+
+async def _parallel_batch(runner, probe, names, width):
+    runner.vision.parallelism = width
+    queue = runner.queue
+    uid = queue.create("owner", "one", queue.repository.head().revision)
+    for name in names:
+        queue.upload(uid, "owner", name + ".txt", name.encode())
+    queue.commit(uid, "owner")
+    for _ in range((len(names) + width - 1) // width + 1):
+        assert await runner.step(probe)
+    job = queue.next_job()
+    assert job["action"] == "enrich" and job["done"] == 0
+    return job
+
+
+async def test_parallel_read_gap_survives_pause_and_publishes_once(service, repo, monkeypatch):
+    runner, probe = service
+    job = await _parallel_batch(runner, probe, ["a", "b", "c"], 2)
+    original = repo.head()
+    visits = Counter()
+    released = asyncio.Event()
+    prepared = []
+    completed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    save = runner.queue.save
+
+    def observe(job, index, value, **kwargs):
+        save(job, index, value, **kwargs)
+        if index == 1 and kwargs.get("complete"):
+            loop.call_soon_threadsafe(completed.set)
+
+    async def prepare(_probe):
+        assert not visits
+        prepared.append(True)
+        return runner.vision.identities
+
+    async def read(client, slot, fragment, context):
+        text = fragment["text"]
+        visits[text] += 1
+        if text == "a" and visits[text] == 1:
+            try:
+                await completed.wait()
+                raise _Pause
+            finally:
+                released.set()
+        if text == "b":
+            assert visits["a"] == 1 and not released.is_set()
+        return {**worker.understand.extract(fragment), "summary": text}
+
+    monkeypatch.setattr(worker.understand, "understand", read)
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.vision, "prepare", prepare)
+        patch.setattr(runner.queue, "save", observe)
+        async with asyncio.timeout(5):
+            with pytest.raises(_Pause):
+                await runner.step(probe)
+    assert prepared == [True] and released.is_set()
+    assert runner.queue.read(job, 1)["state"] == "ready"
+    assert runner.queue.next_job()["done"] == 0 and repo.head() == original
+    runner.scheduler.intake = Intake(repo)
+    restarted = worker.KnowledgeWorker(runner.vision)
+    assert await restarted.step(probe)
+    assert visits == {"a": 2, "b": 1, "c": 1}
+    assert restarted.queue.next_job()["done"] == 3 and repo.head() == original
+    await drain(restarted, probe)
+    assert repo.head().active == original.active + 1
+    assert {item["state"] for item in store.list_entries(repo)} == {"ready"}
+
+
+async def test_parallel_distinct_failures_quarantine_only_actual_items_across_restart(service, repo, monkeypatch):
+    runner, probe = service
+    await _parallel_batch(runner, probe, ["a", "b", "c", "d"], 4)
+    visits = Counter()
+
+    async def read(client, slot, fragment, context):
+        text = fragment["text"]
+        visits[text] += 1
+        if text in ("a", "c"):
+            raise ValueError(text)
+        return {**worker.understand.extract(fragment), "summary": text}
+
+    monkeypatch.setattr(worker.understand, "understand", read)
+    for _ in range(3):
+        runner.scheduler.intake = Intake(repo)
+        runner = worker.KnowledgeWorker(runner.vision)
+        await runner.step(probe)
+    assert visits == {"a": 3, "b": 1, "c": 3, "d": 1}
+    failed = [row for row in runner.queue.status() if row["status"] == "failed"]
+    assert len(failed) == 2 and all(row["total"] == 1 and row["done"] == 0 for row in failed)
+    assert {row["message"].split()[0] for row in failed} == {"a.txt", "c.txt"}
+    job = runner.queue.next_job()
+    assert job["done"] == len(job["items"]) == 2
+    await drain(runner, probe)
+    assert {row["name"] for row in store.list_entries(repo) if row["state"] == "ready"} == {"b.txt", "d.txt"}
+
+
+async def test_error_lane_and_pause_lane_are_drained_and_accounted_separately(service, repo, monkeypatch):
+    runner, probe = service
+    await _parallel_batch(runner, probe, ["a", "b", "c"], 3)
+    active = set()
+    entered = asyncio.Event()
+    failed = asyncio.Event()
+
+    async def read(client, slot, fragment, context):
+        text = fragment["text"]
+        active.add(text)
+        if len(active) == 3:
+            entered.set()
+        try:
+            await entered.wait()
+            if text == "b":
+                failed.set()
+                raise ValueError("仅第二份失败")
+            if text == "a":
+                await failed.wait()
+                raise _Pause
+            await asyncio.Future()
+        finally:
+            active.remove(text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.understand, "understand", read)
+        for _ in range(3):
+            entered.clear()
+            failed.clear()
+            runner.retry_at = 0
+            async with asyncio.timeout(5):
+                with pytest.raises(_Pause):
+                    await runner.step(probe)
+            assert not active
+    failed_job, = [row for row in runner.queue.status() if row["status"] == "failed"]
+    assert "b.txt" in failed_job["message"]
+    await drain(runner, probe)
+    assert {row["name"] for row in store.list_entries(repo) if row["state"] == "ready"} == {"a.txt", "c.txt"}
+
+
+async def test_cancelled_wave_closes_iterators_on_decoder_thread(service, repo, monkeypatch):
+    runner, probe = service
+    job = await _parallel_batch(runner, probe, ["a", "b"], 2)
+    entered = asyncio.Event()
+    tasks = set()
+    opened, closed = [], []
+    original = worker.iter_fragments
+    event_thread = threading.get_ident()
+
+    def observe(*args, **kwargs):
+        opened.append(threading.get_ident())
+        try:
+            yield from original(*args, **kwargs)
+        finally:
+            closed.append(threading.get_ident())
+
+    async def read(client, slot, fragment, context):
+        tasks.add(asyncio.current_task())
+        if len(tasks) == 2:
+            entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(worker, "iter_fragments", observe)
+    monkeypatch.setattr(worker.understand, "understand", read)
+    async with asyncio.timeout(5):
+        wave = asyncio.create_task(runner.step(probe))
+        await entered.wait()
+        runner.queue.control(job["id"], "owner", "cancel")
+        wave.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wave
+    assert len(opened) == 2 and opened == closed and len(set(closed)) == 1 and event_thread not in closed
+    assert all(task.done() for task in tasks)
+    assert not runner.queue.next_job() and not runner.queue.read(job, 0)
+    assert {item["state"] for item in store.list_entries(repo)} == {"pending"}
+
+
+async def test_parallel_model_change_reopens_stale_items_together(service, repo, monkeypatch):
+    runner, probe = service
+    job = await _parallel_batch(runner, probe, ["a", "b", "c"], 3)
+    assert await runner.step(probe)
+    assert runner.queue.next_job()["done"] == 3
+    original = repo.head()
+    runner.vision.identities["text"] = "new-model"
+    assert await runner.step(probe)
+    assert runner.queue.cancelled(job) and runner.queue.next_job()["ready"] == []
+    assert repo.head() == original
+    assert await runner.step(probe)
+    assert runner.queue.next_job()["done"] == 3
+    await drain(runner, probe)
+    assert {row["model"] for row in store.list_entries(repo)} == {"new-model"}
+    assert repo.head().active == original.active + 1

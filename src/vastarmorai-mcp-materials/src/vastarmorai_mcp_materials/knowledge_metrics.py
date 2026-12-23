@@ -9,6 +9,13 @@ import re
 from .terms import _normalise
 
 
+MEASUREMENT = re.compile(
+    r"(?<![a-z0-9_.+-])([+-]?\d+(?:\.\d+)?)\s*"
+    r"(tokens?/s|t/s|[kmg]?l/min|[kmgt]?i?b(?:/s)?|[kmgt]?hz|[muμ]?s|[km]?w|[cm]?m|%|℃|年|个月|天)"
+    r"(?=\s*[。.!！]?\s*$)", re.I,
+)
+
+
 GPU_PATTERN = (
     r"(?<![a-z0-9])(?:(?:r|rx|rtx|gtx|mi|a|b|h)[ -]*\d{3,5}(?:[ -]*(?:xtx|xt|gre|d|ti|x))?|\d{4}s)"
     r"(?![a-z0-9])"
@@ -256,6 +263,13 @@ def describe(row: dict) -> str:
             f"{metric}中位数 {row['median']} {unit}，{row['rounds']} 轮，{row['sample_count']} 个样本。")
 
 
+def sample_note(rows: list[dict]) -> list[str]:
+    """Keep optional context after the readings so it cannot displace a comparison."""
+    if rows and all(row["rounds"] == row["sample_count"] == 1 for row in rows):
+        return ["各组仅一轮、一个样本。仅凭这些读数无法判断差异成因、正常波动范围或长期性能优劣。"]
+    return []
+
+
 def report(rows: list[dict], query: Conditions) -> list[str]:
     """Compute full coverage before selecting homogeneous comparison examples."""
     devices, comparisons = defaultdict(set), defaultdict(list)
@@ -292,4 +306,4 @@ def report(rows: list[dict], query: Conditions) -> list[str]:
             if i < len(by_metric[metric]):
                 group = by_metric[metric][i]
                 lines.extend(describe(row) for row in sorted(group, key=lambda row: row["cards"]))
-    return lines
+    return lines + sample_note(rows)

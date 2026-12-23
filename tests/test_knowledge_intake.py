@@ -297,8 +297,110 @@ def test_mixed_replacement_transfers_related_images_on_split_and_failure(queue):
     queue.finish(fresh)
     job = queue.next_job()
     assert queue.load(job, 0)["related"] == {"chart.png": _PNG}
-    queue.isolate_failure(job, "失败")
+    queue.failure(job, "失败")
     queue.finish(job)
     failed, = [row for row in queue.status() if row["status"] == "failed"]
     queue.control(failed["id"], "owner", "retry")
     assert queue.load(queue.next_job(), 0)["related"] == {"chart.png": _PNG}
+
+
+def test_changed_related_image_cannot_reuse_staged_evidence(queue):
+    uid = _draft(queue)
+    queue.upload(uid, "owner", "index.html", b'<img src="a.png">', web={"a.png": _PNG})
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    assert queue.load(job, 0)["related"] == {"a.png": _PNG}
+    with queue._db() as db:
+        db.execute("UPDATE images SET data=? WHERE job=?", (_PNG + b"changed", uid))
+    with pytest.raises(ValueError, match="关联图"):
+        queue.load(job, 0)
+
+
+def test_cancelled_processing_not_restarted_after_history_rollover(queue):
+    identifier = _publish(queue, b"hello")
+    revision = queue.repository.head().revision
+    uid = queue.enqueue([identifier], revision)
+    assert queue.next_job(urgent_only=True) is None
+    assert queue.status()[0]["status"] == "queued"
+    queue.control(uid, "owner", "cancel")
+    with queue._db() as db:
+        db.executemany("INSERT INTO jobs(id,action,dataset,baseRevision,status,owner,updated,args) "
+                       "VALUES(?,'import','资料集',?,'completed','',?,'{}')",
+                       [(str(i), revision, 1e10 + i) for i in range(110)])
+    queue = intake.Intake(queue.repository)
+    assert queue.next_job() is None
+    assert queue.active_ids(knowledge_store.list_entries(queue.repository), {identifier: "other"}) == {identifier}
+
+
+def test_out_of_order_prefix_is_transactional_and_old_claims_cannot_write(queue, monkeypatch):
+    uid = _draft(queue)
+    for name in ("a", "b", "c"):
+        queue.upload(uid, "owner", name + ".txt", name.encode())
+    queue.commit(uid, "owner")
+    first = queue.next_job()
+    queue.save(first, 2, {"state": "pending"}, complete="第三项")
+    assert queue.status()[0]["done"] == 0
+    restarted = intake.Intake(queue.repository)
+    current = restarted.next_job()
+    assert restarted.window(current, 3) == [0, 1]
+    queue.save(first, 0, {"late": True}, complete="过期")
+    queue.failure(first, "过期")
+    queue.finish(first)
+    assert restarted.read(current, 0) is None
+    assert restarted.read(current, 2) == {"state": "pending"}
+    restarted.save(current, 1, {"state": "pending"}, complete="第二项")
+    with monkeypatch.context() as patch:
+        def interrupt(*_args):
+            raise RuntimeError("模拟进度更新前中断")
+
+        patch.setattr(restarted, "_progress", interrupt)
+        with pytest.raises(RuntimeError, match="中断"):
+            restarted.save(current, 0, {"state": "pending"}, complete="第一项")
+    assert restarted.read(current, 0) is None and restarted.status()[0]["done"] == 0
+    restarted.save(current, 0, {"state": "pending"}, complete="第一项")
+    assert restarted.status()[0]["done"] == 3
+    restarted.control(uid, "owner", "cancel")
+    with restarted._db() as db:
+        assert db.execute("SELECT count(*) FROM pieces").fetchone()[0] == 0
+        assert db.execute("SELECT args FROM jobs WHERE id=?", (uid,)).fetchone()[0] == '{"cancelled":{}}'
+
+
+def test_serial_cursor_and_retry_upgrade_preserves_remaining_checkpoint(queue):
+    uid = _draft(queue)
+    for name in ("a", "b", "c"):
+        queue.upload(uid, "owner", name + ".txt", name.encode())
+    queue.commit(uid, "owner")
+    old = queue.next_job()
+    queue.save(old, 0, {"state": "pending"})
+    queue.save(old, 1, {"verifying": {"location": "正文"}})
+    second = old["items"][1]["id"]
+    with queue._db() as db:
+        db.execute("UPDATE jobs SET done=1,args=json_object('attempt',?,'attempts',2,'policy','v1') WHERE id=?",
+                   (second, uid))
+    restarted = intake.Intake(queue.repository)
+    job = restarted.next_job()
+    assert restarted.window(job, 3) == [1, 2]
+    restarted.save(job, 2, {"state": "pending"}, complete="第三项")
+    assert restarted.failure(job, "三次错误", "v1") == 0
+    parent = restarted.next_job()
+    assert parent["done"] == 2 and parent["id"] == uid
+    assert restarted.cancelled(job)
+    restarted.finish(parent)
+    failed, = [x for x in restarted.status() if x["status"] == "failed"]
+    restarted.control(failed["id"], "owner", "retry")
+    child = restarted.next_job()
+    assert child["items"][0]["id"] == second
+    assert restarted.read(child, 0) == {"verifying": {"location": "正文"}}
+
+
+def test_window_keeps_oldest_then_matches_type_and_limits_referenced_bytes(queue, monkeypatch):
+    uid = _draft(queue)
+    for name in ("a.txt", "b.png", "c.txt", "d.txt"):
+        queue.upload(uid, "owner", name, b"123456")
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    monkeypatch.setattr(intake, "MAX_BYTES", 7)
+    assert queue.window(job, 4) == [0, 2]
+    queue.save(job, 0, {"state": "pending"}, complete="第一项")
+    queue.save(job, 2, {"state": "pending"}, complete="第三项")
+    assert queue.window(queue.next_job(), 4) == [1, 3]

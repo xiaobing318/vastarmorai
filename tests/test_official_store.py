@@ -260,12 +260,12 @@ async def test_automatic_comparisons_survive_worker_restart_without_copying_old_
     original_version = repo.head().active
     _edit(repo, {p: body.replace("OLD-", "NEW-") for p, body in old.items()}, sources=sources)
 
-    async def difference(client, slot, *, prompt, max_tokens):
+    async def difference(client, slot, *, prompt):
         assert "OLD-" in prompt and "NEW-" in prompt
         return "产品编号变化"
 
     runner.scheduler.publisher = ThreeEditions(repo)
-    monkeypatch.setattr(official.vision_model, "complete", difference)
+    monkeypatch.setattr(official.vision_model, "deep_complete", difference)
     monkeypatch.setattr(official, "_BATCH", 1)
     official.request(runner.scheduler, repo.head().revision)
     for _ in range(12):

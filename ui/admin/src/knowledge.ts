@@ -1,4 +1,5 @@
 import type { Localize } from './api';
+import type { MaterialDetail } from './materials';
 
 export interface Entry {
   id: string;
@@ -22,14 +23,38 @@ export interface Fragment {
   facts: string[];
   pending: string[];
   approved?: string[];
+  automatic?: string[];
+  deferred?: Record<string, string>;
   rejected?: string[];
   revoked?: string[];
 }
 
-export interface OfficialFragment extends Pick<Fragment, 'location' | 'text' | 'visual' | 'summary' | 'uncertain' | 'pending'> {
+export interface OfficialFragment extends Pick<Fragment,
+  'location' | 'text' | 'visual' | 'summary' | 'uncertain' | 'pending' | 'automatic' | 'deferred'> {
   url: string;
   sha256: string;
   name?: string;
+}
+
+export function deferredReason({ deferred }: Pick<Fragment, 'deferred'>, fact: string) {
+  // A fact can be any text, including the name of a property on Object.prototype.
+  return deferred && Object.hasOwn(deferred, fact) && typeof deferred[fact] === 'string' ? deferred[fact] : '';
+}
+
+export function approvalLabel(automatic: boolean, t: Localize) {
+  return automatic ? t('自动核准', 'Automatically approved') : t('人工核准', 'Manually approved');
+}
+
+export function officialScope({ source, metadata, identityReview }: Pick<MaterialDetail,
+  'source' | 'metadata' | 'identityReview'>, t: Localize) {
+  if (identityReview) return '';
+  const models = source.facts?.skus ?? (!source.facts && Array.isArray(source.seed)
+    ? source.seed.map(row => row?.model) : []);
+  if (Array.isArray(models) && models.length && models.every(name => typeof name === 'string' && name.trim()))
+    return [...new Set(models)].join(' / ');
+  const scope = source.facts?.applies_to ?? metadata.applies_to;
+  if (scope === 'graphics_cards') return t('显卡', 'Graphics cards');
+  return typeof scope === 'string' ? scope : '';
 }
 
 export interface OfficialUnderstanding {
@@ -63,6 +88,7 @@ export interface EntryDetail extends Omit<Entry, 'pending' | 'fragments'> {
   version: number;
   restriction: string;
   overview?: string;
+  processor?: string;
   relatedDigests?: { name: string; digest: string }[];
 }
 

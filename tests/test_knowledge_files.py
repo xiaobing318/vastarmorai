@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from io import BytesIO
 import json
 import struct
+from weakref import ref
 from zipfile import ZIP_DEFLATED, ZipFile
 import zlib
 
@@ -126,6 +127,21 @@ def test_resuming_a_raster_skips_encoding_completed_tiles(monkeypatch):
     tail = list(iter_fragments("big.png", data, completed=2))
     assert [p["location"] for p in tail] == [p["location"] for p in layout[2:]]
     assert encoded == [1536, 1536]
+
+
+def test_open_views_do_not_hold_a_decoded_raster(monkeypatch):
+    data = _picture(width=3400, height=720)
+    original = knowledge_images._views
+    decoded = []
+
+    def track(image, *args):
+        decoded.append(ref(image))
+        yield from original(image, *args)
+
+    monkeypatch.setattr(knowledge_images, "_views", track)
+    for fragment in iter_fragments("wide.png", data):
+        assert fragment["image"] and decoded
+        assert not knowledge_images._RASTER.locked() and not any(view() is not None for view in decoded)
 
 
 @pytest.mark.parametrize("bad", [{"median": float("nan")}, {"maximum": 30}, {"gpu": "file:///path"},

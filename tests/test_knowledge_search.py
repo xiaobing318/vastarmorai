@@ -44,6 +44,37 @@ def _search(items, query, *, settings=SETTINGS, limit=5):
     return "\n".join(row["content"] for row in result["results"])
 
 
+def test_measurement_preserves_precision_and_guides_the_answer():
+    query = "R9700 双卡和三卡运行 Qwen4-35B-A3B Q6_K，输入 2048、生成 128、上下文 98304、并发 8 时的批量总吞吐量分别是多少？"
+    rows = [_record(2, 1737.015747), _record(3, 1698.837158)]
+    reply = knowledge.search(SETTINGS, HEAD, {"chart": _entry(records=rows)}, query, 5)
+    assert "全部小数位" in reply["answerGuidance"]
+    content = reply["results"][0]["content"]
+    assert "1737.015747 tokens/s" in content and "1698.837158 tokens/s" in content
+    assert "全部小数位" not in knowledge.search(SETTINGS, HEAD, {}, query, 5)["answerGuidance"]
+
+
+def test_single_measurement_does_not_establish_variation_or_cause():
+    query = "R9700 双卡和三卡的批量吞吐量为什么有差异"
+    data = {"chart": _entry(records=[_record(), _record(3, 142.8)])}
+    reply = knowledge.search(SETTINGS, HEAD, data, query, 5)
+    assert "原因无法确定" in reply["answerGuidance"]
+    content = reply["results"][0]["content"]
+    assert "无法判断差异成因、正常波动范围" in content and "143.1" in content and "142.8" in content
+    data["chart"]["fragments"][0]["records"][1]["sample_count"] = 8
+    assert "各组仅一轮" not in _search(data, query)
+    assert "正常波动范围" not in _search({"chart": _entry(records=[_record(rounds=2)])}, query)
+    assert "原因无法确定" not in knowledge.search(SETTINGS, HEAD, {}, query, 5)["answerGuidance"]
+
+
+@pytest.mark.parametrize(("limit", "count"), [(256, 1), (400, 2)])
+def test_sample_note_never_displaces_measurements_in_small_results(limit, count):
+    data = {"chart": _entry(records=[_record(), _record(3, 142.8)])}
+    settings = MaterialSettings(Path("."), 5, 10, limit, 24000)
+    answer = _search(data, "R9700 双卡和三卡批量吞吐量", settings=settings)
+    assert answer.count("中位数") >= count
+
+
 def test_all_conditions_are_checked_before_merging_projections():
     a, b = _record(), _record(3, 141.8)
     data = {"a": _entry(records=[a, b]), "b": _entry(records=[a, b, _record(1, 0.37, pp=512)]),
@@ -101,6 +132,10 @@ def test_record_verification_uses_one_eligible_fragment_and_only_matched_rows(mo
     reply = _search(data, query)
     assert calls == [(data["b"], 0, [0, 1, 2])]
     assert "141.8" in reply and "143.1" not in reply and "190" not in reply
+    assert "无法判断差异成因、正常波动范围" in reply
+    pair[1]["sample_count"] = 8
+    assert "各组仅一轮" not in _search(data, query)
+    pair[1]["sample_count"] = 1
     monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, **kwargs: [])
     assert not _search(data, query)
     monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, **kwargs: None)
@@ -172,8 +207,10 @@ def managed():
 async def test_managed_tool_is_partitioned_and_rechecks_epoch(managed, monkeypatch):
     repo, publisher, private = managed
     mcp, index = create_mcp(load_server_config(CONFIG, database=repo.path))
-    tools = {tool.name for tool in await mcp.list_tools()}
-    assert tools == set(TOOL_CATEGORIES) | {KNOWLEDGE_TOOL}
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    assert set(tools) == set(TOOL_CATEGORIES) | {KNOWLEDGE_TOOL}
+    assert "核对原件" in tools[KNOWLEDGE_TOOL].inputSchema["properties"]["query"]["description"]
+    assert "不声称已重新核读" in tools[KNOWLEDGE_TOOL].description
     reply = await mcp.call_tool(KNOWLEDGE_TOOL, {"query": "海马项目"})
     assert json.loads(reply.content[0].text) == reply.structuredContent
     assert reply.structuredContent["results"] == [{"content": "海马计划由技术团队发起"}]

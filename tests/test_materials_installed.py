@@ -17,6 +17,35 @@ from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
+@pytest.mark.parametrize("materials_only", [True, False])
+def test_materials_only_starts_with_local_runtime_settings(monkeypatch, tmp_path, materials_only):
+    private = ("AWS_SECRET_ACCESS_KEY", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+               "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DBUS_SESSION_BUS_ADDRESS", "HF_TOKEN", "CUSTOM_CREDENTIAL",
+               "HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy")
+    for name in (*private, "LLAMA_API_KEY", "LLAMA_ARG_N_PREDICT", "LLAMA_API_KEY_FILE"):
+        monkeypatch.setenv(name, "external")
+    runtime = {"HIP_VISIBLE_DEVICES": "1", "ROCR_VISIBLE_DEVICES": "1", "LD_LIBRARY_PATH": "/opt/rocm/lib"}
+    for name, value in runtime.items():
+        monkeypatch.setenv(name, value)
+
+    def inspect(cli, command, root, env):
+        assert command == ["--Initialize"]
+        names = {name.upper() for name in env}
+        assert all((name.upper() in names) != materials_only for name in private)
+        assert all(env[name] == value for name, value in runtime.items())
+        assert env["LLAMA_API_KEY"] == "temporary"
+        assert "LLAMA_ARG_N_PREDICT" not in env and "LLAMA_API_KEY_FILE" not in env
+        for name in ("HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "VASTARMORAI_HOME", "LLAMA_CACHE"):
+            assert Path(env[name]).is_relative_to(tmp_path)
+        raise InterruptedError("before launch")
+
+    monkeypatch.setattr(installed.smoke, "command", inspect)
+    args = SimpleNamespace(materials_only=materials_only)
+    with pytest.raises(InterruptedError, match="before launch"):
+        with installed.deployment(tmp_path / "cli", tmp_path, args, None, key="temporary"):
+            pytest.fail("Unexpected launch")
+
+
 def test_installed_crawl_defaults_distinguish_old_profiles_and_new_packages():
     template = json.loads((installed.smoke.PROJECT / "vastarmorai.json").read_bytes())["materialsSync"]
     installed._check_crawl_defaults(template, legacy=False)

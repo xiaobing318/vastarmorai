@@ -1,6 +1,7 @@
 """The optional model can start, fail and restart without restarting MCP."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, replace
 import logging
 from pathlib import Path
@@ -56,6 +57,123 @@ def test_disabled_worker_is_inert():
     assert worker.snapshot()["hybridStatus"] == "disabled"
     assert not worker.arguments() and worker._worker is None
     worker.stop()
+
+
+def test_embedding_width_follows_calibrated_snapshot_and_reserves_a_query_slot():
+    engine = EmbeddingRuntime(True, Mock())
+    engine._scheduler = SimpleNamespace(vision=SimpleNamespace())
+    preset = SimpleNamespace(options={"parallel": "8"})
+    assert engine._parallelism(preset) == 1
+    for value, expected in ((2, 2), (1, 1), (7, 7), (8, 7), (True, 1), (None, 1), (-1, 1)):
+        engine._scheduler.vision.embedding_parallelism = value
+        assert engine._parallelism(preset) == expected
+    engine._scheduler.vision.embedding_parallelism = 4
+    preset.options["parallel"] = "1"
+    assert engine._parallelism(preset) == 1
+
+
+def test_sparse_embedding_widths_are_selected_after_slot_and_queue_limits():
+    engine = EmbeddingRuntime(True, Mock())
+    approved = {1, 3}
+    select = Mock(side_effect=lambda limit: max(n for n in approved if n <= limit))
+    engine._scheduler = SimpleNamespace(vision=SimpleNamespace(embedding_parallelism=3, embedding_width=select))
+    preset = SimpleNamespace(options={"parallel": "8"})
+    assert engine._parallelism(preset) == 3
+    assert engine._parallelism(preset, 2) == 1
+    select.assert_called_with(2)
+    preset.options["parallel"] = "3"  # Exactly two idle slots after reserving one.
+    assert engine._parallelism(preset, 7) == 1
+    select.assert_called_with(2)
+    approved.add(2)
+    assert engine._parallelism(preset, 7) == 2
+    select.side_effect = None
+    select.return_value = 3
+    assert engine._parallelism(preset, 7) == 1
+
+
+async def test_only_owning_task_can_release_a_vision_lease():
+    engine = EmbeddingRuntime(False, Mock())
+    assert engine.vision_allowed(reserve=True, background=True)
+
+    async def competing():
+        engine.release_vision()
+        return engine.vision_allowed(reserve=True)
+
+    assert not await asyncio.create_task(competing())
+    await asyncio.to_thread(engine.release_vision)
+    assert not engine.vision_allowed(reserve=True)
+    engine.release_vision()
+    assert engine.vision_allowed(reserve=True)
+    engine.release_vision()
+
+
+def test_reloading_waits_for_a_turn_taken_during_unavailability(monkeypatch):
+    engine = EmbeddingRuntime(True, Mock())
+    engine._writes = Writes()
+    engine._scheduler = SimpleNamespace(available=True, vision=SimpleNamespace(allow_embedding_overlap=True))
+    engine._report("unavailable", 0, 0, "")
+    assert engine.vision_allowed(reserve=True, background=True)
+    engine._placement("local", "CPU", 0, "")
+    engine._report("starting", 0, 0, "")
+    assert not engine.vision_allowed(background=True)
+    with monkeypatch.context() as patch:
+        wait = Mock(side_effect=lambda _: engine.release_vision())
+        patch.setattr(engine._stop, "wait", wait)
+        assert engine._await_vision_release()
+        wait.assert_called_once()
+    assert not engine.vision_allowed(reserve=True, background=True)
+    engine._stop.set()
+    assert not engine._await_vision_release()
+
+
+@pytest.mark.parametrize("device,allow,background,overlap", [
+    ("ROCm0", True, True, False), ("CPU", False, True, False), ("CPU", True, False, False),
+    ("CPU", True, True, True),
+])
+def test_only_calibrated_cpu_index_and_background_gpu_vision_overlap(device, allow, background, overlap):
+    engine = EmbeddingRuntime(True, Mock())
+    engine._writes = Writes()
+    vision = SimpleNamespace(allow_embedding_overlap=allow)
+    engine._scheduler = SimpleNamespace(available=True, settings=lambda: {}, vision=vision)
+    engine._placement("local", device, 3, "")
+    engine._report("ready", 2, 2, "")
+    gate, index = Mock(), Mock()
+    gate.ready.return_value = True
+    assert engine.vision_allowed(reserve=True, background=background)
+    engine._advance_knowledge(index, gate)
+    assert index.advance.called is overlap
+    assert engine._idle(gate) is overlap
+    assert engine.vision_allowed(background=background) is overlap
+    engine.release_vision()
+    assert engine._idle(gate)
+    assert not engine.vision_allowed(reserve=True)
+    assert engine.vision_allowed(reserve=True, background=True) is (allow and device == "CPU")
+    vision.allow_embedding_overlap = False
+    assert not engine.vision_allowed(background=True)
+    engine.release_vision()
+
+
+def test_knowledge_lease_survives_unrelated_release_and_rechecks_overlap_between_chunks():
+    engine = EmbeddingRuntime(True, Mock())
+    engine._writes = Writes()
+    vision = SimpleNamespace(allow_embedding_overlap=True)
+    engine._scheduler = SimpleNamespace(available=True, settings=lambda: {}, vision=vision)
+    engine._placement("local", "CPU", 3, "")
+    engine._report("ready", 1, 1, "")
+    gate, index = Mock(), Mock()
+    gate.ready.return_value = True
+
+    def advance(idle):
+        assert idle() and engine.vision_allowed(reserve=True, background=True)
+        vision.allow_embedding_overlap = False
+        assert not idle()
+        engine.release_vision()
+        assert not engine.vision_allowed(reserve=True)
+
+    index.advance.side_effect = advance
+    engine._advance_knowledge(index, gate)
+    assert engine.vision_allowed(reserve=True)
+    engine.release_vision()
 
 
 def test_only_indexing_waits_for_idle_and_hot_settings(monkeypatch):
@@ -187,7 +305,11 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         retired.set()
         acknowledged.wait(5)
 
-    def run_index(path, embedding, cancelled, writes, report, idle, *, log, monitor):
+    def run_index(path, embedding, cancelled, writes, report, idle, *, log, monitor, parallelism, indexed_revision):
+        assert parallelism() == 1
+        assert worker.capacity_identity() == [
+            "ROCm1" if counter == 1 else "CPU", "custom", 1024, embedding.digest
+        ]
         trace.append(("started", embedding.pid, current_embedding(settings)))
         if counter == 1:
             report("ready", 1, 1, "")
@@ -217,7 +339,8 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
 
     monkeypatch.setattr(embedding_runtime, "_resident", check_resident)
     monkeypatch.setattr(embedding_runtime, "probe_embeddings", lambda s: replace(s, dimensions=1024))
-    monkeypatch.setattr(embedding_model, "read_preset", lambda _: SimpleNamespace(name="custom", input_bytes_limit=512))
+    preset = SimpleNamespace(name="custom", input_bytes_limit=512, options={"parallel": "8"})
+    monkeypatch.setattr(embedding_model, "read_preset", lambda _: preset)
     fingerprints = Mock(side_effect=["a" * 64, "b" * 64])
     monkeypatch.setattr(embedding_model, "fingerprint", fingerprints)
     monkeypatch.setattr(embedding_model, "server_args", lambda *_: ["llama-server"])
@@ -230,6 +353,8 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         assert retired.wait(5)
         assert counter == 1 and current_embedding(settings) is None
         assert worker.snapshot()["hybridStatus"] == "unavailable"
+        assert worker.capacity_identity() == ["", "", 0, ""]
+        assert not worker.vision_allowed(reserve=True, background=True)
         assert "materials-index retired" not in caplog.text
         acknowledged.set()
         assert resumed.wait(6)
@@ -246,6 +371,8 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         assert current_embedding(settings).digest == "b" * 64
         assert len(set(caches)) == 2
         assert worker.snapshot()["embeddingDevice"] == "CPU"
+        assert worker.capacity_identity() == ["CPU", "custom", 1024, "b" * 64]
+        assert "b" * 64 not in str(worker.snapshot())
         assert len(set(keys)) == 2 and not any(key in caplog.text for key in keys)
     finally:
         acknowledged.set()

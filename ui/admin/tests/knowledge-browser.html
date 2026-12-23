@@ -53,8 +53,10 @@
           expect(pathname.startsWith(base + '/'), 'Wrong route');
           if (op === 'status') return apiResponse(data);
           if (op === 'entry') return apiResponse({revision: data.revision, entry: {
-            ...record, version: 1, overview: '测试说明', fragments: [{location: 'P1', visual: false, facts: [],
-              summary: '<b id="bad">测试</b>', pending: ['有待确认的内容'], approved: ['已核准文字'], text: '原文'}],
+            ...record, version: 1, overview: '测试说明', fragments: [{location: 'P1', visual: true,
+              facts: ['原文', '已核准文字', '实测参数'], text: '原文', summary: '<b id="bad">测试</b>',
+              pending: ['有待确认的内容'], deferred: {'有待确认的内容': '<b id="bad">数值模糊</b>'},
+              approved: ['已核准文字', '实测参数'], automatic: ['实测参数']}],
           }});
           expect(options.headers.get('X-CSRF-Token') === 'csrf' && options.method === 'POST', 'Missing CSRF');
           if (op === 'upload') {
@@ -103,6 +105,15 @@
         await settle();
         await click('button.instance-toggle', record.name);
         expect(!$('dialog #bad') && $('.pair').textContent.includes('测试说明'), 'Unsafe or missing analysis');
+        const decisions = [...document.querySelectorAll('.pair .decision')];
+        expect(decisions[0].textContent.includes('暂缓核准') && decisions[0].textContent.includes('数值模糊') &&
+          decisions[1].textContent.includes('人工核准') && decisions[2].textContent.includes('自动核准') &&
+          !$('.pair .compare').textContent.includes('实测参数'), 'Incorrect review attribution');
+        expect($('.pair').scrollWidth <= $('.pair').clientWidth, 'Entry overflow');
+        decisions[2].querySelector('button').click();
+        await settle();
+        expect($('dialog[open]:not(.pair)').textContent.includes('实测参数'), 'Wrong revocation target');
+        await click('dialog[open]:not(.pair) button', '取消');
         await click('.pair button', '确认并发布');
         await click('dialog:not(.pair) button', '确认并发布');
         const decision = calls.at(-1);

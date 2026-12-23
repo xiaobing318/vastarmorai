@@ -209,6 +209,44 @@ def _refresh(repository, *, writes=None, cancelled=lambda: False, idle=lambda: T
     return embeddings._refresh(repository, settings, cancelled, writes or Writes(), Mock(), idle)
 
 
+def test_text_index_uses_calibrated_batches_and_rechecks_width(repository, monkeypatch):
+    settings = replace(SETTINGS, input_bytes=4, query_template="{query}", document_template="{text}")
+    target = _target(repository, settings)
+    expected = list(target.prompts.values())
+    calls = []
+
+    def send(service, prompts, *, timeout):
+        assert 0 < timeout <= 1.975
+        calls.append(prompts)
+        return [VECTOR] * len(prompts)
+
+    monkeypatch.setattr(embeddings, "request_embeddings", send)
+    embeddings._refresh(repository, settings, lambda: False, Writes(), Mock(), lambda: True,
+                        parallelism=lambda: 1 if len(calls) == 1 else 2)
+    assert [len(batch) for batch in calls[:3]] == [2, 1, 2]
+    assert [text for batch in calls for text in batch] == expected
+    assert vector_store.load(vector_store.cache_path(repository.path), target)
+
+
+def test_missing_text_batch_row_never_marks_cache_ready(repository, monkeypatch):
+    monkeypatch.setattr(embeddings, "request_embeddings", Mock(return_value=[VECTOR]))
+    with pytest.raises(embeddings.InferenceFailed):
+        embeddings._refresh(repository, SETTINGS, lambda: False, Writes(), Mock(), lambda: True,
+                            parallelism=lambda: 2)
+    assert not vector_store.load(vector_store.cache_path(repository.path), _target(repository))
+
+
+def test_two_remaining_texts_do_not_imply_an_approved_pair(repository, monkeypatch):
+    target = _target(repository)
+    assert len(target.prompts) == 2
+    send = Mock(side_effect=lambda _, prompts, **kwargs: [VECTOR] * len(prompts))
+    monkeypatch.setattr(embeddings, "request_embeddings", send)
+    embeddings._refresh(repository, SETTINGS, lambda: False, Writes(), Mock(), lambda: True,
+                        parallelism=lambda limit: 3 if limit >= 3 else 1)
+    assert [call.args[1] for call in send.call_args_list] == [[p] for p in target.prompts.values()]
+    assert vector_store.load(vector_store.cache_path(repository.path), target)
+
+
 def test_long_title_does_not_block_index_or_change_document_title(repository, monkeypatch):
     title = "显卡🎮" * 40
     raw = repository.snapshot().documents[FIRST].replace("品牌愿景", title)
@@ -406,6 +444,7 @@ def test_busy_request_pauses_after_one_inflight_chunk_and_resume_skips_it(reposi
     started, release, foreground, paused, done, stop = (Event() for _ in range(6))
     calls, errors = [], []
     writes = Writes()
+    revisions = []
 
     def generate(settings, prompts, *, timeout):
         assert 0 < timeout <= 1.975 and len(prompts) == 1 and not writes.active
@@ -420,12 +459,13 @@ def test_busy_request_pauses_after_one_inflight_chunk_and_resume_skips_it(reposi
             paused.set()
         if phase == "ready":
             assert count == total == 2
+            assert revisions == [repository.head().revision]
             done.set()
 
     def worker():
         try:
             embeddings.run_index(repository.path, SETTINGS, stop.is_set, writes, report,
-                                 lambda: not foreground.is_set())
+                                 lambda: not foreground.is_set(), indexed_revision=revisions.append)
         except BaseException as exc:
             errors.append(exc)
 

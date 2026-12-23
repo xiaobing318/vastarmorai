@@ -119,3 +119,253 @@ def test_linux_peak_is_the_supervisors_own_high_water_mark(runtime, tmp_path, mo
     (tmp_path / "10").mkdir()
     (tmp_path / "10/status").write_text("VmRSS: 4 kB\nVmHWM:\t100 kB\n", encoding="ascii")
     assert latency.supervisor_peak(runtime) == 102400
+
+
+def test_deep_trace_requires_one_matching_stream_through_release(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "supervisor.log").write_text("".join(
+        f"materials-vision {kind} monotonic_ns={stamp} purpose=verify\n"
+        for stamp, kind in [(1, "dispatch"), (2, "streaming"), (5, "cancel"), (1_000_005, "released")]
+    ), encoding="ascii")
+    events = latency._events(tmp_path, "vision")
+    assert latency._release_ms(events, 3, 0, purpose="verify") == (1, 1_000_005)
+    for purpose in ("understand", "ocr"):
+        with pytest.raises(AssertionError):
+            latency._release_ms(events, 3, 0, purpose=purpose)
+    for changed in (events[1:], [events[0], *events[2:]], [*events[:-1], (1_000_005, "released", "ocr")]):
+        with pytest.raises(AssertionError):
+            latency._release_ms(changed, 3, 0, purpose="verify")
+
+
+def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys):
+    start = latency.time.monotonic_ns() + 30_000_000_000
+    events, entries = [], {}
+    requests = []
+    state = {"purpose": "ocr", "cancelled": 0}
+
+    def request(chat):
+        number = len(requests) - latency.TRIALS - 1
+        requests.append(number)
+        if number < 0:
+            return "warm", 100
+        stamp = start + 100 * number
+        entries[str(number)] = (stamp + 10,)
+        events.extend((stamp + t, kind, state["purpose"]) for t, kind in (
+            (0, "dispatch"), (5, "streaming"), (20, "cancel"), (40, "released")))
+        return str(number), 101
+
+    def observe(client, *, cancelled=None, purposes=()):
+        if cancelled is None:
+            state["purpose"] = purposes[0]
+        else:
+            state["cancelled"] += 1
+        return {**state, "unreleased": 0, "resumed": max(0, state["cancelled"] - int(cancelled is not None))}
+
+    monkeypatch.setattr(latency, "_request", request)
+    monkeypatch.setattr(latency, "_vision_state", observe)
+    monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
+    monkeypatch.setattr(latency, "_entries", lambda logs: entries)
+    monkeypatch.setattr(latency, "_events", lambda logs, kind: events)
+    latency.vision_preemption(None, "http://localhost", "", tmp_path, deep=True)
+    result = json.loads(capsys.readouterr().out.splitlines()[-1].split("(ms) ")[1])
+    assert result["purposes"][:2] == ["understand", "verify"]
+    assert len(result["baseline"]) == len(result["preempting"]) == len(result["purposes"]) == 20
+    assert result["incrementP95"] == 1 and result["resumed"] == 19
+
+
+def test_wave_markers_and_isolated_unique_scans(monkeypatch, tmp_path):
+    from tests import knowledge_formats, knowledge_live
+    from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
+
+    width = tmp_path / "calibration-width"
+    for n in (1, 7):
+        knowledge_live._calibration_width(tmp_path, n)
+        assert width.read_bytes() == str(n).encode("ascii")
+        assert width.stat().st_mode & 0o777 == 0o600
+    for n in (-1, 0, 8):
+        with pytest.raises(ValueError):
+            knowledge_live._calibration_width(tmp_path, n)
+    assert width.read_bytes() == b"7" and list(tmp_path.iterdir()) == [width]
+    with pytest.raises(FileNotFoundError):
+        knowledge_live._wave_import(None, "", tmp_path / "stack/home/data/id/db", 4)
+    calls = []
+    monkeypatch.setattr(knowledge_formats, "_isolated", lambda *_: None)
+    monkeypatch.setattr(knowledge_formats, "_upload", lambda *args: calls.append(args[1:]))
+    monkeypatch.setattr(knowledge_live, "_status", lambda _: {"revision": "current"})
+    ids = iter(("fa32db", "012abc"))
+    monkeypatch.setattr(knowledge_live.secrets, "token_hex", lambda n: next(ids))
+    for n in (0, 513):
+        with pytest.raises(ValueError):
+            knowledge_live._wave_import(None, "", tmp_path, n)
+    for _ in range(2):
+        assert knowledge_live._wave_import(None, "", tmp_path, 3)["submitted"] == 3
+    assert calls[0][0] != calls[1][0] and len({b for _, _, files in calls for b in files.values()}) == 6
+    for _, revision, files in calls:
+        assert revision == "current"
+        for name, data in files.items():
+            part, = iter_fragments(name, data)
+            assert part["image"] and not part["text"] and not part["records"]
+
+
+def test_completed_durations_are_independent_by_request_and_run(tmp_path):
+    for name in ("current", "old"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "old/supervisor.log").write_text(
+        "materials-vision streaming monotonic_ns=1 purpose=ocr\n"
+        "materials-vision complete monotonic_ns=1000000000 purpose=ocr\n")
+    (tmp_path / "current/supervisor.log.1").write_text(
+        "materials-vision streaming monotonic_ns=1000000000 purpose=verify wave=9 request=1 slot=7\n"
+        "materials-vision streaming monotonic_ns=3000000000 purpose=verify wave=9 request=2 slot=6\n")
+    (tmp_path / "current/supervisor.log").write_text(
+        "materials-vision complete monotonic_ns=5000000000 purpose=verify wave=9 request=2 slot=6\n"
+        "materials-vision complete monotonic_ns=62000000000 purpose=verify wave=9 request=1 slot=7\n"
+        "materials-vision streaming monotonic_ns=63000000000 purpose=understand\n"
+        "materials-vision complete monotonic_ns=64000000000 purpose=understand\n")
+    assert latency.stream_durations(tmp_path, "current") == {"verify": 61, "understand": 1}
+    with pytest.raises(ValueError, match="后台槽位"):
+        latency._check_quiet(tmp_path, "current", 6_000_000_000, 7_000_000_000)
+    latency._check_quiet(tmp_path, "current", 65_000_000_000, 66_000_000_000)
+
+
+def _active(wave, *, prefill=False, mixed=True):
+    requests = [
+        dict(slot=7, request=wave * 10, purpose="understand", accepted=True, streaming=True),
+        dict(slot=6, request=wave * 10 + 1, purpose="verify" if mixed else "understand", accepted=True,
+             streaming=not prefill),
+    ]
+    return dict(active=2, width=2, requests=requests, wave=wave, cancelled=wave - 1, resumed=wave - 1, unreleased=0)
+
+
+def _trace(progress, start):
+    events = []
+    for i, row in enumerate(progress["requests"]):
+        for delta, kind in ((1, "dispatch"), (2, "prefill"), (3, "streaming"), (20, "cancel"), (140, "released")):
+            if kind == "streaming" and not row["streaming"]:
+                continue
+            offset = delta + (3 if delta <= 3 else 1) * i
+            events.append(latency._VisionEvent(start + offset * 1_000_000, kind, row["purpose"],
+                                               progress["wave"], row["request"], row["slot"]))
+    return sorted(events)
+
+
+def test_wave_waits_for_overlapping_accepted_streams_and_missing_purpose(monkeypatch):
+    active = _active(15)
+    prefill = _active(12, prefill=True)
+    assert latency._overlap(prefill, 2, True, set())
+    assert not latency._overlap(active, 2, True, set())
+    assert not latency._overlap(active, 1, False, set())
+    incomplete = _active(13)
+    incomplete["requests"][1]["accepted"] = False
+    values = iter([_active(9), dict(active, active=1), prefill, incomplete, _active(14, mixed=False), active])
+    monkeypatch.setattr(latency, "status", lambda _: {"visionStatus": "processing", "visionProgress": next(values)})
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert latency._next_wave(None, 2, 9, False, {"verify"}) == active
+    for field in ("slot", "request"):
+        other = _active(1)
+        other["requests"][1][field] = other["requests"][0][field]
+        with pytest.raises(AssertionError):
+            latency._overlap(other, 2, False, set())
+
+
+def test_warmup_does_not_interrupt_unconfirmed_slot(monkeypatch):
+    active = _active(3)
+    unconfirmed = _active(2, prefill=True)
+    unconfirmed["requests"][1]["accepted"] = False
+    values = iter([dict(active, active=1), unconfirmed, _active(2, prefill=True), active])
+    monkeypatch.setattr(latency, "status", lambda _: {"visionStatus": "processing", "visionProgress": next(values),
+                                                     "running": False, "hybridStatus": "disabled"})
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    assert latency._warmup_ready(None) == active
+
+
+def test_wave_trace_requires_every_slot_at_gateway_entry():
+    active = _active(9)
+    events = _trace(active, 0)
+    entered = 10_000_000
+    report = latency._measure_wave(active, events, entered, 0, prefill=False)
+    assert report["lastSlot"] == 6 and report["slotReleaseMs"] == 120
+    assert report["cancelMs"] == 11 and report["entryToReleaseMs"] == 131
+    for changes in ({"slot": 7}, {"purpose": "understand"}, {"kind": "unreleased"}, {"wave": 10}, {"request": 90}):
+        with pytest.raises(AssertionError):
+            latency._measure_wave(active, [*events[:-1], events[-1]._replace(**changes)], entered, 0, prefill=False)
+    for first, last in ((2_000_000, 0), (entered, 1_000_000), (20_000_000, 0)):
+        with pytest.raises(AssertionError):
+            latency._measure_wave(active, events, first, last, prefill=False)
+    with pytest.raises(AssertionError):
+        latency._measure_wave(_active(9, prefill=True), events, entered, 0, prefill=True)
+    simultaneous = sorted(e._replace(stamp=2_500_000) if e.slot == 6 and e.kind == "dispatch" else e for e in events)
+    with pytest.raises(AssertionError, match="上一槽"):
+        latency._measure_wave(active, simultaneous, entered, 0, prefill=False)
+
+
+@pytest.mark.parametrize(("prefill", "extra"), [(True, 301), (False, 300), (False, 301)])
+def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_path, monkeypatch, capsys,
+                                                                  prefill, extra):
+    from tests import knowledge_live
+    from tests.vision_calibrate import Calibration
+
+    run = tmp_path / "run"
+    run.mkdir()
+    monkeypatch.setattr(knowledge_live, "_model", lambda *args, **kwargs: {"workerPid": 21})
+    monkeypatch.setattr(latency.processes, "identity", lambda pid: {"pid": pid})
+    start = latency.time.monotonic_ns() + 30_000_000_000
+    initial = 1 if prefill else 21
+    rounds = 1 if prefill else 20
+    calls, wave, paused = 0, 0, False
+
+    def observe(_):
+        nonlocal paused
+        phase, progress = "waiting", {"active": 0, "unreleased": 0}
+        if paused or wave == rounds:
+            phase, progress, paused = "paused", dict(progress, cancelled=wave), False
+        elif calls >= initial and (not prefill or waiting.pop()):
+            phase = "processing"
+            progress = _active(wave + 1, prefill=prefill, mixed=wave == rounds - 1)
+        return {"running": False, "hybridStatus": "disabled", "visionStatus": phase, "visionProgress": progress}
+
+    waiting = [True, False]
+
+    def request(_):
+        nonlocal calls, wave, paused
+        calls += 1
+        if calls <= initial:
+            return str(calls), 100
+        wave += 1
+        paused = True
+        time_ns = start + wave * 1_000_000_000
+        active = _active(wave, prefill=prefill, mixed=wave == rounds)
+        with (run / "supervisor.log").open("a") as source:
+            for stamp, kind, purpose, w, request_id, slot in _trace(active, time_ns):
+                source.write(f"materials-vision {kind} monotonic_ns={stamp} purpose={purpose} "
+                             f"wave={w} request={request_id} slot={slot}\n")
+        with (run / "gateway.log").open("a") as source:
+            record = {"event": "http_request", "route": "llama_completion", "requestId": str(calls),
+                      "activityStartNs": time_ns + 10_000_000, "activityEndNs": time_ns + 40_000_000,
+                      "activityStartSequence": 2 * wave, "activityEndSequence": 2 * wave + 1}
+            source.write(json.dumps(record, separators=(",", ":")) + "\n")
+        return str(calls), 100 + extra
+
+    monkeypatch.setattr(latency, "_request", request)
+    monkeypatch.setattr(latency, "status", observe)
+
+    def run_probe():
+        return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill)
+
+    if not prefill and extra > 300:
+        with pytest.raises(AssertionError, match="抢占验收"):
+            run_probe()
+        return
+    result = run_probe()
+    Calibration(None).record(2, prefill, result)
+    assert calls == initial + rounds and result["purposes"] == ["understand", "verify"]
+    assert result["waves"] == list(range(1, rounds + 1)) and result["lastSlots"] == [6] * rounds
+    assert result["purposesByWave"] == [["understand"] * 2] * (rounds - 1) + [["understand", "verify"]]
+    assert result["preempting"] == [100 + extra] * rounds and result["maxEntryToReleaseMs"] == 131
+    assert result["resumed"] == rounds - 1 and result["unreleased"] == 0
+    lines = [json.loads(r) for r in capsys.readouterr().out.splitlines()]
+    assert len(lines) == rounds and all(len(line["lanes"]) == 2 for line in lines)
+    if prefill:
+        assert not result["baseline"] and "incrementP95" not in result
+    else:
+        assert len(result["baseline"]) == 20 and result["incrementP95"] == 300

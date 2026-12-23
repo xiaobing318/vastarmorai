@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -20,12 +20,14 @@ from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
 from . import xlsx
+from .evidence_review import visual_key
 from .schema import encode, fingerprint
 
 
 # A single supervisor owns the cache. The visual worker and review queue can
 # finish concurrently. Keep the read-modify-replace interval serialized.
 lock = RLock()
+MAX_ORIGINAL_BYTES = 32 << 20
 
 
 @contextmanager
@@ -90,6 +92,21 @@ def _stamp(path: Path) -> tuple | None:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+@dataclass(eq=False)
+class ImageWindow:
+    """One in-memory reservation. A retry gets a new identity even for identical keys."""
+    path: Path
+    revision: str
+    model: str
+    keys: set[str] = field(default_factory=set)
+    closed: bool = False
+
+    def close(self) -> None:
+        with lock:
+            self.closed = True
+            self.keys.clear()
+
+
 @dataclass
 class Local:
     path: Path
@@ -97,6 +114,7 @@ class Local:
     data: dict
     dirty: int = 0
     queue: Queue | None = None
+    window: ImageWindow | None = None
 
     def save(self, *, flush: bool = False) -> None:
         if self.data.get("error"):
@@ -144,7 +162,8 @@ def key(*fields) -> str:
 
 
 def original(db: sqlite3.Connection, digest: str) -> bytes:
-    row = db.execute("SELECT data FROM blobs WHERE sha256=? AND length(data)<=33554432", (digest,)).fetchone()
+    row = db.execute("SELECT data FROM blobs WHERE sha256=? AND length(data)<=?",
+                     (digest, MAX_ORIGINAL_BYTES)).fetchone()
     if not row or fingerprint(row[0]) != digest:
         raise ValueError("原件缺失或内容与摘要不符")
     return row[0]
@@ -239,9 +258,11 @@ def vision_basis(source: dict, text: str) -> tuple[str, bool, str]:
 
 def candidate(item: dict, row: dict, model: str = "") -> dict:
     # A model change may invalidate a proposal. It must never clear a revocation.
-    text = " ".join(row["text"].split())
+    # An empty cell or a line break can determine which heading owns a value.
+    # A proof must bind exactly the same text that will be shown to the reader.
+    text = row["text"] if item["method"] == "understanding" else " ".join(row["text"].split())
     condition = " ".join(row.get("condition", "").split())
-    parts = (item["owner"], item["sha256"], row["scope"], text)
+    parts = (item["owner"], item["sha256"], row["scope"], visual_key(text))
     claim = key(*parts, condition) if condition else key(*parts)
     locator = " ".join(row["locator"].split())
     identifier = key(item["input"], claim, model, locator)
@@ -282,6 +303,11 @@ def _product_error(facts: dict, title: str, url: str, text: str) -> str:
 
 
 def understanding_rows(path: str, title: str, raw: str, source: dict, links: dict[str, str]) -> Iterator[dict]:
+    for _, _, row in proposals(path, title, raw, source, links):
+        yield row
+
+
+def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, str]) -> Iterator[tuple[dict, str, dict]]:
     """Only explicit, located proposals on the current page's own archived attachments."""
     copy = official_copies.current(path, raw, source, links, private=True)
     owner = source.get("identityKey")
@@ -298,11 +324,11 @@ def understanding_rows(path: str, title: str, raw: str, source: dict, links: dic
                 or not isinstance(location, str) or not location.strip() or len(location) > 512
                 or not isinstance(part.get("pending"), list)):
             continue
-        for text in part["pending"]:
+        for original_text in part["pending"]:
+            text = original_text
             if (not isinstance(text, str) or not text.strip() or len(text) > 600
                     or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text)):
                 continue
-            text = " ".join(text.split())
             member = part.get("name", "") if urlsplit(url).path.lower().endswith(".zip") else ""
             token = key("understanding", path, owner, copy["binding"], copy["processor"],
                         url, digest, member, scope, location, text)
@@ -310,13 +336,20 @@ def understanding_rows(path: str, title: str, raw: str, source: dict, links: dic
                     "method": "understanding", "url": url, "sha256": digest}
             # Never promote the model's reading by matching its own summary or a prior transcript.
             basis, _, error = vision_basis(source, text)
+            if "\t" in text or "\r" in text:
+                # Plain Markdown excerpts cannot unambiguously render empty table cells.
+                error = "原件含表格或控制分隔符，无法在摘录中保留列对应关系，请核对原表。"
             if owner.startswith("product_detail:"):
                 error = error or _product_error(facts, title, url, text)
             if member:
                 basis = f"压缩包内的 {member}。{basis}"
             row = {"text": text, "scope": scope, "locator": location, "error": error,
                    "basis": "请对照原件及上下文核对理解副本的候选。 " + basis}
-            yield candidate(item, row, copy["processor"])
+            result = candidate(item, row, copy["processor"])
+            reason = part.get("deferred", {})
+            if isinstance(reason, dict) and isinstance(reason.get(original_text), str):
+                result["deferred"] = reason[original_text]
+            yield part, original_text, result
 
 
 def revoked(db: sqlite3.Connection) -> dict:
@@ -327,7 +360,7 @@ def revoked(db: sqlite3.Connection) -> dict:
 def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict) -> None:
     if row["claim"] in withdrawn:
         row["status"] = "revoked"
-    elif row["id"] in cache["rejected"]:
+    elif row["id"] in cache["rejected"] or row["claim"] in cache["rejected"]:
         row["status"] = "rejected"
     queue.add(row)
 

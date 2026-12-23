@@ -89,10 +89,22 @@ def wait_minutes(settings: dict) -> int:
 def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path | None, *,
                key: str = "", missing: bool = False, restart: tuple[str, str] | None = None):
     """Use independently enrolled profiles and the launchers from the authenticated payload."""
-    env = smoke.isolated_environment(root / "user")
-    for name in tuple(env):
-        if name.startswith("LLAMA_ARG_") or name == "LLAMA_API_KEY_FILE":
-            env.pop(name)
+    if getattr(args, "materials_only", False):
+        # Only inherit settings needed by the Linux loader, locale and local accelerators.
+        # Agent sockets and cloud credentials need not have any predictable suffix.
+        keep = {
+            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "LD_LIBRARY_PATH", "OMP_NUM_THREADS",
+            "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "CUDA_VISIBLE_DEVICES",
+            "GGML_VK_VISIBLE_DEVICES", "ROCM_PATH", "HIP_PATH", "HSA_OVERRIDE_GFX_VERSION",
+            "HSA_ENABLE_SDMA", "HSA_XNACK", "HIP_FORCE_DEV_KERNARG", "MTMD_BACKEND_DEVICE",
+        }
+        env = smoke.profile_environment(root / "user")
+        env.update({name: os.environ[name] for name in keep if name in os.environ})
+    else:
+        env = smoke.isolated_environment(root / "user")
+        for name in tuple(env):
+            if name.startswith("LLAMA_ARG_") or name == "LLAMA_API_KEY_FILE":
+                env.pop(name)
     if key:
         env["LLAMA_API_KEY"] = key
     elif getattr(args, "browser", False):
@@ -110,6 +122,9 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     smoke.command(cli, ["--Initialize"], root, env)
     config = smoke.profile_config(env)
     raw = json.loads(config.read_bytes())
+    if getattr(args, "materials_only", False):
+        raw["mcpServers"] = [s for s in raw["mcpServers"] if s["type"] == "materials"]
+        assert len(raw["mcpServers"]) == 1 and not args.full_update
     chat, admin, model, *ports = smoke.deployment_ports(3 + len(raw["mcpServers"]))
     gateway = f"http://127.0.0.1:{chat}"
     origin = f"http://127.0.0.1:{admin}"
@@ -123,7 +138,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     _check_crawl_defaults(sync, legacy=legacy_limits)
     # Keep the control lexical even if the final package defaults to hybrid.
     sync["hybrid"] = missing or bool((key or getattr(args, "browser", False)) and args.hybrid)
-    if sync["hybrid"]:
+    if sync["hybrid"] or getattr(args, "materials_only", False):
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
     if (args.latency or getattr(args, "live", False)) and not missing:
         raw["logging"]["level"] = "DEBUG"

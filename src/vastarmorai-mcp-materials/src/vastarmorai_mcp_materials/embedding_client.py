@@ -10,7 +10,9 @@ import socket
 import stat
 import struct
 import time
+from collections.abc import Callable
 from contextlib import closing, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from threading import Timer
@@ -23,6 +25,12 @@ from .config import MAX_DIMENSIONS, SPECIAL_TOKEN_RESERVE, EmbeddingSettings
 from .retrieval import Vector, checked_vector, document_prompts, query_prompt
 
 _MAX_RESPONSE = 4 * 1024 * 1024
+_IMAGE_OBSERVER: ContextVar[Callable[[str], None] | None] = ContextVar("embedding_image_observer", default=None)
+
+
+def observe_image(callback: Callable[[str], None]):
+    """Scope transport timestamps to one worker without exposing request content."""
+    return _IMAGE_OBSERVER.set(callback)
 
 
 def _remaining(deadline: float) -> float:
@@ -67,7 +75,7 @@ def _api_key(settings: EmbeddingSettings) -> str:
 
 
 def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None,
-             deadline: float, limit: int) -> dict:
+             deadline: float, limit: int, *, slots: bool = False) -> dict | list:
     """Bypass proxies, redirects and all ambient credentials for this local connection."""
     body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
     with closing(http.client.HTTPConnection("127.0.0.1", settings.port, timeout=_remaining(deadline))) as conn:
@@ -88,8 +96,13 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + _api_key(settings)}
             sock.settimeout(_remaining(deadline))
             conn.request(method, path, body=body, headers=headers)
+            observer = _IMAGE_OBSERVER.get()
+            if observer:
+                observer("sent")
             sock.settimeout(_remaining(deadline))
             with conn.getresponse() as response:
+                if observer:
+                    observer("headers")
                 if not 200 <= response.status < 300:
                     raise ValueError(f"嵌入服务返回 HTTP {response.status}")
                 if response.length is not None and response.length > limit:
@@ -113,10 +126,16 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
             timer.cancel()
     _remaining(deadline)
     result = json.loads(data) if data else {}
-    if not isinstance(result, dict):
+    if not isinstance(result, list if slots else dict):
         raise ValueError("嵌入服务响应格式无效")
     _remaining(deadline)
     return result
+
+
+def request_slots(settings: EmbeddingSettings, *, timeout: float = 0.25) -> list:
+    """Read the resident model's slots without triggering a model load."""
+    path = "/slots?" + urlencode({"model": settings.model, "autoload": "false"})
+    return _request(settings, "GET", path, None, time.monotonic() + timeout, _MAX_RESPONSE, slots=True)
 
 
 def router_request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None = None,
@@ -154,10 +173,18 @@ def request_image(settings: EmbeddingSettings, png: bytes, *, timeout: float = 2
     return _embeddings(settings, payload, 1, deadline)[0]
 
 
+def _row_bytes(settings: EmbeddingSettings) -> int:
+    # Allow decimal exponents and JSON framing even for chunked replies.
+    return 4096 + 32 * (settings.dimensions or MAX_DIMENSIONS)
+
+
+def text_batch_limit(settings: EmbeddingSettings) -> int:
+    """Keep a background batch small and within the response budget."""
+    return min(8, _MAX_RESPONSE // _row_bytes(settings))
+
+
 def _embeddings(settings: EmbeddingSettings, payload: dict, count: int, deadline: float) -> list[Vector]:
-    # Bound even a chunked reply. Allow decimal exponents and JSON framing.
-    row_bytes = 4096 + 32 * (settings.dimensions or MAX_DIMENSIONS)
-    limit = min(_MAX_RESPONSE, row_bytes * count)
+    limit = min(_MAX_RESPONSE, _row_bytes(settings) * count)
     result = _request(settings, "POST", "/v1/embeddings", payload, deadline, limit)
     if result.get("model", settings.model) != settings.model:
         raise ValueError("嵌入服务返回的模型不匹配")
@@ -168,6 +195,7 @@ def _embeddings(settings: EmbeddingSettings, payload: dict, count: int, deadline
     dimensions = settings.dimensions
     for index, row in enumerate(rows):
         if (not isinstance(row, dict) or not isinstance(row.get("embedding"), list)
+                or count > 1 and "index" not in row
                 or type(row.get("index", index)) is not int or row.get("index", index) != index):
             raise ValueError("嵌入服务响应行无效")
         vector = checked_vector(row["embedding"], dimensions)

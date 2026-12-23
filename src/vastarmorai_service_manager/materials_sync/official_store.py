@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.documents import _evidence_status
 
-from . import catalog, originals
+from . import catalog, originals, reviews, reviews_cache
 from .schema import fingerprint
 
 if TYPE_CHECKING:
@@ -23,7 +23,8 @@ if TYPE_CHECKING:
 _STALE = "官网资料或可用原件已变化，请刷新后重试"
 
 
-def pending(repository: Repository, processor: str, *, retry: bool = False) -> tuple[str, list[str]]:
+def pending(repository: Repository, processor: str, *, retry: bool = False,
+            stamps: dict[str, str] | None = None) -> tuple[str, list[str]]:
     """Select one pass. Incomplete results need a new input, processor or an explicit retry."""
     with catalog._view(repository.path) as (db, head, version, eligibility):
         if head.pending is not None:
@@ -48,6 +49,11 @@ def pending(repository: Repository, processor: str, *, retry: bool = False) -> t
             available = official_copies.available(source, links)
         elif not (available := official_copies.reviewable(meta, source, links)):
             continue
+        if stamps is not None:
+            # Register a retry identity even when reading a document's private
+            # decisions or checkpoint will subsequently fail.
+            stamps[path] = reviews_cache.key(processor, official_copies.binding(path, raw, source, links),
+                                             source.get("reviewedFacts", []), source.get("conflicts", []))
         ordered.append((meta.get("page_type") != "product_detail", not available, path))
     return head.revision, [path for _, _, path in sorted(ordered)]
 
@@ -115,7 +121,7 @@ def comparisons(repository: Repository, revision: str, paths: list[str], saved: 
     return result
 
 
-def read(repository: Repository, path: str, revision: str) -> dict:
+def read(repository: Repository, path: str, revision: str, *, review: bool = False) -> dict:
     """Keep evidence, attachment order and any previous text in one pinned view."""
     with catalog._view(repository.path, revision=revision) as (db, head, version, eligibility):
         if head.pending is not None:
@@ -137,30 +143,44 @@ def read(repository: Repository, path: str, revision: str) -> dict:
             if not (links := official_copies.reviewable(meta, source, links)):
                 raise catalog.StaleRevision(_STALE)
             body = ""
+        elif source.get("reviewBase"):
+            # An approved excerpt did not verify the page's former placeholder body.
+            body = ""
         previous = _previous(db, head, path, url, source, body)
+        context = reviews.review_context(db, head, path, title, raw, source, links) if review else {}
     source.pop("reviewedFacts", None)
     source.pop("understanding", None)
-    return {"raw": raw, "body": body, "previousBody": previous.get("excerpt", ""), "title": title, "url": url,
+    return {**context, "path": path, "raw": raw, "body": body, "previousBody": previous.get("excerpt", ""),
+            "title": title, "url": url,
             "comparisonOffset": previous.get("offset", 0),
             "source": source, "links": links, "archived": bool(archived),
             "binding": stamp}
 
 
 def publish(repository: Repository, publisher: Publisher, revision: str, copies: dict[str, dict],
-            cancelled: Callable[[], bool]) -> dict:
+            cancelled: Callable[[], bool], *, proofs: dict[str, set[str]] | None = None) -> dict:
     if cancelled():
         raise CancelledError
     if not copies:
         raise ValueError("缺少待发布的官网理解副本")
-    with catalog._view(repository.path, revision=revision) as (_, head, parent, eligibility):
-        if head.pending is not None:
+    changes, sources = {}, {}
+    for path, copy in copies.items():
+        if cancelled():
+            raise CancelledError
+        # Rejections don't change the revision. Re-read them while publication
+        # excludes other review writers, before replacing any paired Markdown.
+        record = read(repository, path, revision, review=True)
+        if record["binding"] != copy.get("binding"):
             raise catalog.StaleRevision(_STALE)
-    for path in copies:
-        if eligibility.get(path) != "verified":
-            read(repository, path, revision)
+        changes[path] = reviews.render_copy(repository, record, copy, (proofs or {}).get(path, set()), cancelled)
+        sources[path] = record["source"]
+    head = repository.head()
+    if head.pending is not None or head.revision != revision:
+        raise catalog.StaleRevision(_STALE)
+    parent = head.active
     targets = publisher.capture()
     report = {"complete": True, "counts": {"records": len(copies)}}
-    version = repository.stage(parent, {}, expected_revision=revision, understandings=copies)
+    version = repository.stage(parent, changes, sources=sources, expected_revision=revision, understandings=copies)
     try:
         if cancelled():
             raise CancelledError

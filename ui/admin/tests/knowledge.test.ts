@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { adminApiPrefix, api, knowledgeRoot, setCsrf } from '../src/api.ts';
-import { batchIssue, fileIssue, jobControls, matchingOriginal, officialState, targetName, uploadOrder,
-  type Upload } from '../src/knowledge.ts';
+import { approvalLabel, batchIssue, deferredReason, fileIssue, jobControls, matchingOriginal, officialScope,
+  officialState, targetName, uploadOrder, type Upload } from '../src/knowledge.ts';
 
 const t = (_zh: string, en: string) => en;
 const item = (name: string, size = 42): Upload => ({ name, file: { size } as File });
@@ -68,11 +68,32 @@ test('only live or resumable jobs offer controls', () => {
   assert.deepEqual(jobControls('cancelled'), []);
 });
 
+test('review outcomes distinguish approval methods and match only the exact candidate', () => {
+  const deferred = { '256 GB': '单位不符', ['__proto__']: '归属不明' };
+  assert.equal(deferredReason({ deferred }, '256 GB'), '单位不符');
+  assert.equal(deferredReason({ deferred }, '256 Gb'), '');
+  assert.equal(deferredReason({ deferred }, 'constructor'), '');
+  assert.equal(deferredReason({ deferred }, '__proto__'), '归属不明');
+  assert.equal(deferredReason({}, '256 GB'), '');
+  assert.equal(approvalLabel(true, t), 'Automatically approved');
+  assert.equal(approvalLabel(false, t), 'Manually approved');
+});
+
 test('archived website details distinguish missing originals from editions without analysis', () => {
   assert.equal(officialState(undefined, t), 'No analysis available');
   assert.equal(officialState('missing', t), 'Original missing');
   assert.equal(officialState('partial', t), 'Partial analysis');
   assert.equal(officialState('ready', t), 'Analysis complete');
+});
+
+test('website scope uses this edition’s source and omits uncertain identities', () => {
+  const source = { seed: [{model: 'Seed'}] };
+  const detail = { source, metadata: {}, identityReview: false };
+  assert.equal(officialScope(detail, t), 'Seed');
+  assert.equal(officialScope({...detail, identityReview: true}, t), '');
+  assert.equal(officialScope({...detail, source: {...source, facts: {skus: ['A', 'B']}}}, t), 'A / B');
+  assert.equal(officialScope({...detail, source: {...source, facts: {}}}, t), '');
+  assert.equal(officialScope({...detail, source: {}, metadata: {applies_to: 'graphics_cards'}}, t), 'Graphics cards');
 });
 
 test('website fragments can offer only the matching archived attachment for this edition', () => {

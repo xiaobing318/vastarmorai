@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { api, Localize } from './api';
-  import { matchingOriginal, officialState } from './knowledge';
+  import { deferredReason, matchingOriginal, officialScope, officialState } from './knowledge';
   import type { Edition, MaterialDetail } from './materials';
   import MaterialDownload from './MaterialDownload.svelte';
 
@@ -8,6 +8,7 @@
     t: Localize; request: typeof api; detail: MaterialDetail; edition: Edition; revision: string;
   } = $props();
   const analysis = $derived(detail.source.understanding);
+  const scope = $derived(officialScope(detail, t));
   let index = $state(0);
   const fragment = $derived(analysis?.fragments?.[index]);
 </script>
@@ -21,6 +22,7 @@
     </span>
   </div>
   {#if analysis}
+    {#if scope}<p>{t('适用范围', 'Applies to')} · {scope}</p>{/if}
     {#if analysis.state === 'missing'}
       <p class="quiet">{t('此版本缺少可处理的原件。请在官网更新后检查新版本。',
         'This edition lacks a usable original. Check the new edition after updating from the website.')}</p>
@@ -33,7 +35,10 @@
         {#each analysis.errors as error}<p>{error}</p>{/each}
       </div>
     {/if}
-    {#if analysis.overview}<p class="copy">{analysis.overview}</p>{/if}
+    {#if analysis.overview && (analysis.fragments.length > 1 || analysis.overview !== fragment?.summary)}
+      <h4>{t('全文理解', 'Document analysis')}</h4>
+      <p class="copy">{analysis.overview}</p>
+    {/if}
     {#if analysis.difference}
       <h4>{t('差异说明', 'Change summary')}</h4>
       <p class="copy">{analysis.difference}</p>
@@ -67,10 +72,22 @@
             <p class="feedback warning">{t('待核实', 'Uncertain')} · {fragment.uncertain}</p>
           {/if}
           {#if fragment.pending?.length}
-            <h4>{t('模型候选事实', 'Proposed facts')}</h4>
-            <ul>{#each fragment.pending as fact}<li>{fact}</li>{/each}</ul>
-            <p class="quiet">{t('可审核的候选及其当前状态见“待审核”。',
-              'See Review for eligible facts and their current status.')}</p>
+            <h4>{t('生成副本时的候选事实', 'Proposed facts at the time of analysis')}</h4>
+            <ul>
+              {#each fragment.pending as fact}
+                {@const reason = deferredReason(fragment, fact)}
+                <li>
+                  {fact}
+                  {#if reason}
+                    <p class="feedback warning">{t('暂缓核准', 'Approval deferred')} · {reason}</p>
+                  {:else if fragment.automatic?.includes(fact)}
+                    <strong>{t('生成时自动核准', 'Automatically approved at that time')}</strong>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+            <p class="quiet">{t('后续核准或撤销可能改变引用范围。请在“待审核”中查看当前服务版本的审核记录。',
+              'Later approvals and revocations can change what may be cited. Open Review for decisions in the active edition.')}</p>
           {/if}
         </div>
       </div>
@@ -97,5 +114,7 @@
   .pair > div { padding: 12px; background: #f7faf7; border-radius: 6px; }
   small { display: block; color: var(--muted); }
   ul { padding-left: 18px; margin: 4px 0; }
+  li { margin-top: 8px; white-space: pre-wrap; }
+  li strong { display: block; color: var(--green); font-size: 13px; }
   @media (max-width: 640px) { .pair { grid-template-columns: minmax(0, 1fr); } }
 </style>
