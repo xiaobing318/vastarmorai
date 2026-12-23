@@ -711,3 +711,68 @@ def test_foreground_enters_between_idle_observation_and_dispatch(repository, mon
         thread.join(5)
     assert not thread.is_alive() and not errors
     assert events == ["entered", "sent", "observed", "idle", "sent"]
+
+
+def test_official_interpretation_reranks_only_existing_evidence(repository):
+    from vastarmorai_mcp_materials.config import MaterialSettings
+    from vastarmorai_mcp_materials.database_index import DatabaseIndex
+
+    source = repository.snapshot()
+    index = DatabaseIndex(MaterialSettings(repository.path.parent, 3, 5, 2000, 6000, repository.path))
+    subject = "技术研发中心"
+    before = index.search("AboutVASTARMOR", subject)
+    assert len(before["results"]) == 2
+    second = before["results"][1]
+    owner = second["relativePath"]
+    copy = {"overview": "技术研发中心", "state": "ready",
+            "fragments": [{"summary": "非公开推断", "text": "禁止替代原文"}]}
+    enhanced = replace(source, official={owner: copy})
+    index._snapshot = loaded = build_snapshot(enhanced)
+    doc = next(d for d in loaded.documents if d.relative_path == owner)
+    assert "非公开推断" in doc.interpretation and "非公开推断" not in doc.searchable
+    after = index.search("AboutVASTARMOR", subject)
+    assert after["results"][0]["sourceUrl"] == second["sourceUrl"]
+    assert after["results"][0]["content"] == second["content"]
+    assert "非公开推断" not in str(after) and "禁止替代原文" not in str(after)
+    assert not index.search("AboutVASTARMOR", "非公开推断")["results"]
+    manifest = vector_store.manifest(source.head.revision, loaded.documents, SETTINGS)
+    prompts = [manifest.prompts[key] for key in manifest.documents[owner]]
+    assert len(prompts) == 2 and "非公开推断" in prompts[1] and "禁止替代原文" not in prompts[1]
+    withheld = build_snapshot(replace(enhanced, restrictions={owner: "原件变化"}))
+    assert not withheld.official and not any(d.interpretation for d in withheld.documents)
+    assert owner not in vector_store.manifest(source.head.revision, withheld.documents, SETTINGS).documents
+    missing = build_snapshot(replace(source, official={owner: {**copy, "state": "missing"}}))
+    assert not missing.official and not any(d.interpretation for d in missing.documents)
+
+
+def test_official_picture_scores_keep_the_same_scope_and_query_vector(repository, monkeypatch):
+    from vastarmorai_mcp_materials import database_index, knowledge_vectors
+    from vastarmorai_mcp_materials.config import MaterialSettings
+
+    source = repository.snapshot()
+    settings = replace(SETTINGS, vision=True)
+    index = database_index.DatabaseIndex(MaterialSettings(
+        repository.path.parent, 3, 5, 2000, 6000, repository.path, embedding=settings,
+    ))
+    subject = "技术研发"
+    owner = index.search("AboutVASTARMOR", subject)["results"][1]["relativePath"]
+    official = {owner: {"overview": "", "state": "ready", "fragments": [{"visual": True}]}}
+    index._snapshot = loaded = build_snapshot(replace(source, official=official))
+    index._ready = database_index._ReadyIndex(
+        loaded.version, loaded.epoch, retrieval.model_key(settings), 1,
+        {path: (SECOND,) for path in (FIRST, OTHER)},
+    )
+    monkeypatch.setattr(vector_store, "stamp", lambda _: 1)
+    encode = Mock(return_value=[VECTOR])
+    pictures = Mock(return_value={owner: 1.0, "unrelated": 1.0})
+    monkeypatch.setattr(database_index, "request_embeddings", encode)
+    monkeypatch.setattr(knowledge_vectors, "official_scores", pictures)
+    assert index.search("AboutVASTARMOR", subject)["results"][0]["relativePath"] == owner
+    encode.assert_called_once()
+    pictures.assert_called_once()
+    _, revision, vector, paths, copies, _ = pictures.call_args.args
+    assert revision == source.head.revision and vector is VECTOR and set(paths) == {FIRST, OTHER}
+    assert copies == official
+    for scoped in ("AH-TEST 技术研发", "R9700 技术研发", "无关气象"):
+        assert not index.search("AboutVASTARMOR", scoped)["results"]
+    assert pictures.call_count == encode.call_count == 1

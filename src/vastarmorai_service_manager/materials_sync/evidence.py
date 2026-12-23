@@ -59,6 +59,10 @@ def index_evidence(db: sqlite3.Connection, version: int, parent: int | None = No
     counts = Counter()
     for path, raw, value, url in db.execute("SELECT path,raw,source,url FROM documents WHERE version=?", (version,)):
         source = json.loads(value)
+        if path.startswith("Knowledge/"):
+            owner = source["knowledge"]["id"]
+            records[path] = "knowledge:" + owner, False, owner
+            continue
         official = urlsplit(url).hostname in {"www.vastarmor.com", "www.vastarmor.com.cn"}
         key = _alias(path, raw, source) if official else _wechat_alias(path, raw, url)
         stored = source.get("wechatIdentity")

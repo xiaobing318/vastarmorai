@@ -20,9 +20,39 @@ class InvalidOriginal(ValueError):
     """The server explicitly withdrew a file or served a different format."""
 
 
+def _check_pdf(data: bytes) -> None:
+    if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:] or len(data) > 32 << 20:
+        raise InvalidOriginal("PDF 原件不完整或超过 32 MiB")
+    try:
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtPdf import QPdfDocument
+    except ImportError as exc:
+        raise ValueError("缺少本机 PDF 读取组件") from exc
+    source = QBuffer()
+    source.setData(data)
+    source.open(QIODevice.OpenModeFlag.ReadOnly)
+    document = QPdfDocument()
+    try:
+        document.load(source)
+        if document.status() != QPdfDocument.Status.Ready or not 0 < document.pageCount() <= 256:
+            raise InvalidOriginal("PDF 原件无法读取、已加密或超过 256 页")
+    finally:
+        document.close()
+        source.close()
+
+
 def _mime(url: str, data: bytes) -> str:
-    # Inspect the payload as an opaque original, never execute or extract it.
-    if urlsplit(url).path.lower().endswith(".svg"):
+    path = urlsplit(url).path.lower()
+    if path.endswith(".pdf"):
+        _check_pdf(data)
+        return "application/pdf"
+    if path.endswith(".zip"):
+        from .product_images import iter_product_images
+
+        # The iterator checks the entire package before returning its first image.
+        next(iter_product_images(data))
+        return "application/zip"
+    if path.endswith(".svg"):
         from lxml import etree
 
         # Preserve the original bytes as a binary attachment. Never render
@@ -35,7 +65,7 @@ def _mime(url: str, data: bytes) -> str:
         if root.tag != "{http://www.w3.org/2000/svg}svg" or root.getroottree().docinfo.doctype:
             raise InvalidOriginal("SVG 图片命名空间无效或包含文档类型声明")
         return "image/svg+xml"
-    if urlsplit(url).path.lower().endswith(".xlsx"):
+    if path.endswith(".xlsx"):
         if data.startswith(b"PK\x03\x04") and b"xl/workbook.xml" in data and b"[Content_Types].xml" in data:
             return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         raise InvalidOriginal("参数附件不是有效的 XLSX 原件")
@@ -77,6 +107,8 @@ class Original:
 async def prepare(repository: Repository, fetcher: Fetcher, url: str, previous: dict,
                   now: datetime, *, check: bool, limiter: anyio.CapacityLimiter | None = None) -> Original:
     """并行核验原件，由调用方按发现顺序写入。"""
+    if urlsplit(url).path.lower().endswith(".zip") and url not in getattr(fetcher, "product_archives", ()):
+        raise ValueError("仅支持产品详情明确标记的站内产品图片包")
     # A validator from a previous redirect target belongs to that resource.
     conditional = {}
     if previous.get("finalUrl") == url:

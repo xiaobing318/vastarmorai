@@ -71,10 +71,17 @@ class Evidence:
         self.attached = defaultdict(set)
         self.sources = repository.sources(self.snapshot.version)
         self.originals = repository.assets(self.snapshot.version)
+        self.links = repository.links(self.snapshot.version)
+        # Do not let private uploads participate in website identity, citation or absence checks.
+        for path in self.sources.keys() - self.snapshot.documents.keys():
+            if path.startswith("Knowledge/"):
+                self.sources.pop(path)
+                self.by_identity.pop(self.identities.pop(path))
+                for url in self.links.pop(path, ()):
+                    self.originals.pop(url, None)
         self.digests = defaultdict(set)
         for url, original in self.originals.items():
             self.digests[asset_key(url)].add(original["sha256"])
-        self.links = repository.links(self.snapshot.version)
         endpoints = {}
         self.owners = defaultdict(set)
         self.page_urls = set()

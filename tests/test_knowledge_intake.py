@@ -1,0 +1,304 @@
+"""Exercise local binary uploads, durable resumable drafts and bounded public page acquisition."""
+
+from __future__ import annotations
+
+from concurrent.futures import CancelledError
+from contextlib import asynccontextmanager
+import hashlib
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from vastarmorai_service_manager import admin, admin_auth, state
+from vastarmorai_service_manager.materials_sync import knowledge_intake as intake, knowledge_store, knowledge_web
+from vastarmorai_service_manager.materials_sync.repository import Repository
+
+
+_ROOT = admin_auth.API_PATH + "/materials-sync/knowledge/"
+_ORIGIN = "http://127.0.0.1:31811"
+_PASSWORD = "local knowledge test"
+_BINARY = {"Content-Type": "application/octet-stream"}
+_PNG = b"\x89PNG\r\n\x1a\nopaque"
+_SEED = """+++
+title = "样例"
+section = "Products"
+source_url = "https://www.vastarmor.com.cn/vga/"
+source_status = "body_verified"
+verified_at = 2026-12-17
+transcription_status = "not_required"
+page_type = "product_detail"
++++
+
+# 样例
+"""
+
+
+@pytest.fixture
+def queue(tmp_path):
+    seed = tmp_path / "seed"
+    (seed / "Products").mkdir(parents=True)
+    (seed / "Products/sample.md").write_text(_SEED, encoding="utf-8")
+    repo = Repository(tmp_path / "user/materials.sqlite3")
+    repo.initialize(seed)
+    return intake.Intake(repo)
+
+
+def _draft(queue):
+    return queue.create("owner", "资料集", queue.repository.head().revision)
+
+
+def test_job_restart_controls_and_cleanup(queue):
+    with pytest.raises(admin_auth.AdminError):
+        queue.check("0" * 32, "owner")
+    uid = _draft(queue)
+    with pytest.raises(admin_auth.AdminError):
+        queue.upload(uid, "other", "doc.txt", b"hello")
+    queue.upload(uid, "owner", "docs/doc.txt", b"hello")
+    assert queue.next_job() is None
+    assert intake.owned_files(queue.repository.path) == {queue.path}
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    assert queue.load(job, 0)["data"] == b"hello"
+    queue.save(job, 0, {"read": 1})
+    queue.progress(job, 0, "第 1 页")
+    queue = intake.Intake(queue.repository)
+    job = queue.next_job()
+    assert queue.read(job, 0) == {"read": 1}
+    assert queue.status()[0]["message"] == "第 1 页"
+    queue.control(uid, "other", "pause")
+    assert queue.cancelled(job) and queue.next_job() is None
+    with pytest.raises(CancelledError), queue.publishing(job):
+        pytest.fail("A paused job cannot publish")
+    queue.control(uid, "other", "resume")
+    resumed = queue.next_job()
+    assert not queue.cancelled(resumed) and queue.cancelled(job)
+    queue.save(job, 0, {"late": True})
+    assert queue.read(resumed, 0) == {"read": 1}
+    queue.finish(resumed, "临时错误")
+    assert queue.status()[0]["status"] == "failed"
+    queue.control(uid, "other", "retry")
+    retry = queue.next_job()
+    assert queue.load(retry, 0)["data"] == b"hello"
+    with queue.publishing(retry):
+        with pytest.raises(admin_auth.AdminError, match="materials_busy"):
+            queue.control(uid, "other", "cancel")
+        queue.finish(retry)
+    assert queue.status()[0]["done"] == 1
+    assert queue.read(retry, 0) is None and queue.next_job() is None
+    assert b"hello" not in queue.path.read_bytes()
+    copy = queue.path.read_bytes()
+    queue.path.rename(queue.path.with_suffix(".bak"))
+    queue.path.write_bytes(copy)
+    assert not intake.owned_files(queue.repository.path)
+
+
+def test_name_size_and_draft_expiry(queue, monkeypatch):
+    uid = _draft(queue)
+    for invalid in ("../file.txt", "a/../file.txt", "/root/doc.txt", "C:/file.txt",
+                    "dir\\file.txt", "invalid.zip", "a//b.txt", "a/./b.txt", "x\0.txt"):
+        with pytest.raises(ValueError):
+            queue.upload(uid, "owner", invalid, b"hello")
+    queue.upload(uid, "owner", "a.txt", b"abc")
+    with pytest.raises(ValueError, match="同名"):
+        queue.upload(uid, "owner", "A.txt", b"abc")
+    monkeypatch.setattr(intake, "_MAX_BATCH", 4)
+    with pytest.raises(ValueError, match="512 MiB"):
+        queue.upload(uid, "owner", "b.txt", b"aa")
+    monkeypatch.setattr(intake, "_MAX_COUNT", 1)
+    with pytest.raises(ValueError, match="512 份"):
+        queue.upload(uid, "owner", "b.txt", b"a")
+    monkeypatch.setattr(intake, "_EXPIRY", -1)
+    with pytest.raises(admin_auth.AdminError):
+        queue.commit(uid, "owner")
+    assert intake.Intake(queue.repository).next_job() is None
+
+
+def test_local_images_are_batch_scoped_and_required(queue):
+    uid = _draft(queue)
+    page = b'<p>caption</p><img src="../pictures/a%20b.png"><img alt="" src="/decor.png">'
+    with pytest.raises(ValueError, match="配图"):
+        queue.upload(uid, "owner", "article/info.html", page)
+    queue.upload(uid, "owner", "pictures/a b.png", _PNG)
+    result = queue.upload(uid, "owner", "article/info.html", page)
+    assert result["change"] == "new" and result["warnings"]
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    assert queue.load(job, 1)["related"] == {"../pictures/a%20b.png": _PNG}
+
+
+def _publish(queue, data, name="first.txt"):
+    class Publisher:
+        def capture(self):
+            return repo.head()
+
+        def publish(self, targets, parent, version, cancelled, *, task, report):
+            repo.activate(version, parent, task=task, report=report, max_versions=5)
+
+    repo = queue.repository
+    item = {"name": name, "dataset": "资料集", "digest": hashlib.sha256(data).hexdigest(), "data": data,
+            "id": "1" * 32, "model": "example", "baseRevision": repo.head().revision, "expected": "",
+            "fragments": [{"location": "正文", "facts": ["甲"], "pending": ["乙"], "approved": ["甲"]}]}
+    knowledge_store.publish(repo, Publisher(), [item], lambda: False)
+    return item["id"]
+
+
+def test_unchanged_and_replacement_and_model_work(queue):
+    original = _publish(queue, b"hello")
+    revision = queue.repository.head().revision
+    uid = _draft(queue)
+    assert queue.upload(uid, "owner", "first.txt", b"hello")["change"] == "same"
+    queue.commit(uid, "owner")
+    assert queue.next_job() is None and queue.status()[0]["status"] == "completed"
+    model_id = queue.enqueue([original], revision)
+    assert queue.active_ids() == {original}
+    assert queue.load(queue.next_job(), 0)["data"] == b"hello"
+    uid = _draft(queue)
+    assert queue.upload(uid, "owner", "first.txt", b"new")["change"] == "replace"
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    item, = job["items"]
+    assert job["action"] == "import" and item["id"] == original
+    assert item["expectedStamp"] == knowledge_store.entry(queue.repository, original)["stamp"]
+    queue.control(model_id, "admin", "cancel")
+    assert queue.active_ids() == {original}
+    assert not queue.active_ids([{"id": original, "stamp": "updated"}])
+    queue.control(uid, "admin", "cancel")
+    assert queue.next_job() is None
+    uid = queue.enqueue([original], revision)
+    queue.finish(queue.next_job(), "失败")
+    assert queue.active_ids() == {original}
+    assert not queue.active_ids([{"id": original, "stamp": "更新"}])
+
+
+class _Pool:
+    def __init__(self, routes):
+        self.routes = routes
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    @asynccontextmanager
+    async def stream(self, method, url, *, headers, **options):
+        assert method == "GET" and set(headers) == {"accept-encoding", "user-agent"}
+        status, values, payload = self.routes[url]
+
+        async def stream():
+            yield payload
+
+        yield SimpleNamespace(status=status, headers=values, aiter_stream=stream)
+
+
+async def test_public_html_fetch_limits_and_redirects(monkeypatch):
+    site = "https://example.org/"
+    headers = [(b"content-type", b"text/html")]
+    routes = {site: (200, headers, b'<img src="/a.png"><img alt="" src="http://example.org/decor">'),
+              site + "a.png": (200, [], _PNG)}
+    monkeypatch.setattr(knowledge_web.network, "public_connection_pool", lambda: _Pool(routes))
+    name, _, related, warnings = await knowledge_web.fetch_page(site + "#fragment")
+    assert name == site and related == {"/a.png": _PNG} and warnings
+    for url in ("https://127.0.0.1/", "http://example.org/", "https://user:pass@example.org/"):
+        with pytest.raises(ValueError):
+            await knowledge_web.fetch_page(url)
+        routes[site + "a.png"] = (302, [(b"location", url.encode())], b"")
+        with pytest.raises(ValueError, match="配图"):
+            await knowledge_web.fetch_page(site)
+    routes[site] = (200, headers, b"".join(f'<img src="{i}">'.encode() for i in range(17)))
+    with pytest.raises(ValueError, match="16"):
+        await knowledge_web.fetch_page(site)
+    monkeypatch.setattr(knowledge_web.network, "BODY_LIMIT", 4)
+    with pytest.raises(ValueError, match="大小"):
+        await knowledge_web.fetch_page(site)
+
+
+@pytest.fixture
+async def server(queue, tmp_path, monkeypatch):
+    directory = tmp_path / "admin"
+    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
+    state.write_json(directory / "admin-auth.json", admin_auth.Credential.create(_PASSWORD.encode()).serialize())
+    scheduler = SimpleNamespace(repository=queue.repository, available=True, intake=queue,
+                                embedding=SimpleNamespace(snapshot=lambda: {"knowledgeIndex": {"textDone": 3}}))
+    app = admin.create_admin_app(SimpleNamespace(materials_sync=scheduler),
+                                 state.default_config_path(), directory, 31811, tmp_path)
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@asynccontextmanager
+async def _client(app):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=_ORIGIN,
+                                 headers={"Origin": _ORIGIN}) as client:
+        assert (await client.get(_ROOT + "status")).status_code == 401
+        login = await client.post(admin_auth.API_PATH + "/login", json={"password": _PASSWORD})
+        client.headers["X-CSRF-Token"] = login.json()["csrfToken"]
+        yield client
+
+
+async def test_binary_upload_requires_correct_api_session_and_csrf(queue, server, monkeypatch):
+    async with _client(server) as client, _client(server) as other:
+        current = (await client.get(_ROOT + "status")).raise_for_status().json()
+        assert current["knowledgeIndex"]["textDone"] == 3
+        uid = (await client.post(_ROOT + "create", json={"dataset": "测试", "revision": current["revision"]})).json()["id"]
+        target = _ROOT + "upload?id=" + uid + "&name=article.txt"
+        assert (await client.post(target, json={})).status_code == 415
+        assert (await other.post(target, content=b"hello", headers=_BINARY)).status_code == 409
+        for headers in ({"Origin": "https://example.org"}, {"X-CSRF-Token": "invalid"}):
+            assert (await client.post(target, content=b"hello", headers=_BINARY | headers)).status_code == 403
+        assert (await client.post(_ROOT + "commit", content=b"hello", headers=_BINARY)).status_code == 415
+        monkeypatch.setattr(knowledge_web, "MAX_BYTES", 5)
+        assert (await client.post(target, content=b"abcdef", headers=_BINARY)).status_code == 413
+        result = (await client.post(target, content=b"hello", headers=_BINARY)).raise_for_status().json()
+        assert result == {"name": "article.txt", "change": "new", "size": 5, "warnings": []}
+        assert (await client.post(_ROOT + "commit", json={"id": uid})).status_code == 200
+        assert queue.load(queue.next_job(), 0)["data"] == b"hello"
+
+
+async def test_entry_evidence_and_review_endpoints(queue, server):
+    uid = _publish(queue, b"<p>html</p>", "a.html")
+    async with _client(server) as client:
+        detail = (await client.get(_ROOT + "entry", params={"id": uid})).raise_for_status().json()
+        assert detail["entry"]["fragments"][0]["approved"] == ["甲"]
+        payload = {"id": uid, "revision": detail["revision"]}
+        original = await client.get(_ROOT + "original", params={**payload, "inline": 1})
+        assert original.status_code == 415 and b"<p>html</p>" not in original.content
+        review = {**payload, "action": "approve", "fragment": 0, "fact": 0}
+        assert (await client.post(_ROOT + "action", json={**review, "fact": -1})).status_code == 400
+        assert (await client.post(_ROOT + "action", json={**review, "revision": "old"})).status_code == 409
+        assert (await client.post(_ROOT + "action", json=review)).status_code == 200
+        job = queue.next_job()
+        assert job["action"] == "approve" and job["fragment"] == job["fact"] == 0
+        assert (await client.post(_ROOT + "control", json={"id": job["id"], "action": "pause"})).status_code == 200
+        assert queue.cancelled(job)
+
+
+async def test_image_preview_is_revision_bound(queue, server):
+    uid = _publish(queue, _PNG, "first.png")
+    async with _client(server) as client:
+        payload = {"id": uid, "revision": queue.repository.head().revision}
+        assert (await client.get(_ROOT + "original", params=payload)).status_code == 400
+        payload["inline"] = 1
+        preview = (await client.get(_ROOT + "original", params=payload)).raise_for_status()
+        assert preview.content == _PNG and preview.headers["content-type"] == "image/png"
+        payload["revision"] = "stale"
+        assert (await client.get(_ROOT + "original", params=payload)).status_code == 409
+
+
+def test_mixed_replacement_transfers_related_images_on_split_and_failure(queue):
+    _publish(queue, b"previous", "foo.html")
+    uid = _draft(queue)
+    queue.upload(uid, "owner", "chart.png", _PNG)
+    queue.upload(uid, "owner", "foo.html", b'<img src="chart.png">')
+    queue.commit(uid, "owner")
+    fresh = queue.next_job()
+    assert fresh["id"] == uid and [row["name"] for row in fresh["items"]] == ["chart.png"]
+    queue.finish(fresh)
+    job = queue.next_job()
+    assert queue.load(job, 0)["related"] == {"chart.png": _PNG}
+    queue.isolate_failure(job, "失败")
+    queue.finish(job)
+    failed, = [row for row in queue.status() if row["status"] == "failed"]
+    queue.control(failed["id"], "owner", "retry")
+    assert queue.load(queue.next_job(), 0)["related"] == {"chart.png": _PNG}

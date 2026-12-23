@@ -12,7 +12,7 @@ from hashlib import sha256
 from threading import Lock
 from urllib.parse import urljoin
 
-from . import database, retrieval, vector_store, wechat
+from . import database, knowledge_vectors, retrieval, vector_store, wechat
 from .config import MaterialSettings, current_embedding
 from .documents import _dated, _evidence_status, _in_category, _string_list
 from .embedding_client import request_embeddings
@@ -20,7 +20,7 @@ from .materials import (
     MaterialDocument, MaterialIndex, SearchHit, _MaterialSnapshot, _Query,
     _finalise_content_views, _inherit_driver_attributes, _is_catalog, parse_document,
 )
-from .terms import _URL
+from .terms import _URL, _normalise
 
 
 def _link_key(url: str) -> str:
@@ -110,9 +110,21 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
                 )
                 dependents.append(documents[i])
         blocked = dependents
+    official = {}
+    for i, doc in enumerate(documents):
+        copy = source.official.get(doc.relative_path)
+        if (not copy or copy.get("state") not in ("ready", "partial") or _is_catalog(doc)
+                or doc.metadata.get("page_type") == "driver_entry" or _evidence_status(doc.metadata) != "verified"):
+            continue
+        official[doc.relative_path] = copy
+        hints = [copy.get("overview"), *(part.get("summary") for part in copy.get("fragments", []))]
+        interpretation = "\n".join(dict.fromkeys(_normalise(h) for h in hints if isinstance(h, str) and h.strip()))
+        documents[i] = replace(doc, interpretation=interpretation)
     return _MaterialSnapshot(
         documents=tuple(_finalise_content_views(_inherit_driver_attributes(documents))),
         version=source.version, epoch=source.head.epoch, warnings=source.warnings,
+        knowledge=source.knowledge,
+        official=official,
         restricted_paths={
             doc.relative_path: f"{doc.category}/_restricted/{sha256(doc.relative_path.encode()).hexdigest()}.md"
             for doc in documents if doc.metadata.get("source_status") == "changed_unverified"
@@ -158,6 +170,23 @@ class DatabaseIndex(MaterialIndex):
         self._ready: _ReadyIndex | None = None
         self._building: vector_store.Manifest | None = None
 
+    def search_knowledge(self, query: str = "", limit: int | None = None) -> dict:
+        from .knowledge import search
+        from .query import MAX_QUERY_CHARACTERS
+
+        limit = self.settings.default_limit if limit is None else limit
+        if type(limit) is not int or not 1 <= limit <= self.settings.max_limit:
+            raise ValueError("录入资料的返回数量超出范围")
+        if not isinstance(query, str) or len(query) > MAX_QUERY_CHARACTERS:
+            raise ValueError("请缩短资料查询内容")
+        snapshot = self._current_snapshot()
+        head = self._head()
+        if (snapshot.version, snapshot.epoch) == (head.active, head.epoch):
+            result = search(self.settings, head, snapshot.knowledge, query, limit)
+            if self._still_current(snapshot):
+                return result
+        raise RuntimeError("资料已经变化，请重新查询")
+
     def _refresh_vectors(self, snapshot: _MaterialSnapshot, head: database.Head) -> None:
         # Loading and verification happen on the lifespan worker. Queries take
         # an immutable reference or use lexical retrieval without waiting.
@@ -191,6 +220,8 @@ class DatabaseIndex(MaterialIndex):
         self, snapshot: _MaterialSnapshot, candidates: list[MaterialDocument], scope: _Query,
     ) -> list[SearchHit]:
         lexical = super()._rank_single(snapshot, candidates, scope)
+        if snapshot.official:
+            lexical = retrieval.rank_interpretations(scope, lexical)
         ready = self._ready
         if (ready is None or not candidates or (ready.version, ready.epoch) != (snapshot.version, snapshot.epoch)
                 or not retrieval.can_expand(scope, lexical)):
@@ -210,7 +241,17 @@ class DatabaseIndex(MaterialIndex):
                 if remaining <= 0:
                     raise TimeoutError("向量评分超时")
                 vector, = request_embeddings(settings, [prompt], timeout=remaining)
-                return retrieval.vector_scores(vector, paths, ready.vectors, deadline=deadline)
+                eligible = tuple(paths)
+                scores = retrieval.vector_scores(vector, eligible, ready.vectors, deadline=deadline)
+                if snapshot.official and settings.vision:
+                    revision = f"{self._uuid}:{snapshot.version}:{snapshot.epoch}"
+                    images = knowledge_vectors.official_scores(
+                        self.settings, revision, vector, eligible, snapshot.official, deadline,
+                    )
+                    for path, score in images.items():
+                        if path in scores:
+                            scores[path] = max(scores[path], score)
+                return scores
 
             hits = retrieval.hybrid_hits(candidates, scope, lexical, score, settings.min_similarity, deadline=deadline)
             if (time.monotonic() < deadline and self._ready is ready and ready.stamp == vector_store.stamp(self._cache)

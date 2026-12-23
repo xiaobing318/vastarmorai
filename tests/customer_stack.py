@@ -31,7 +31,7 @@ from tests.frozen_smoke import (
     PROJECT, build_fake_llama, cleanup_stack, deployment_ports, isolated_environment,
     profile_config, remember_runtime, write_json,
 )
-from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
+from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES
 from vastarmorai_mcp_websearch import TOOL_NAMES as WEB_TOOLS
 from vastarmorai_service_manager.config import startup_timeout
 
@@ -196,7 +196,7 @@ class Chat:
                 return
             for call, step, params in zip(calls, steps, arguments, strict=True):
                 function = call["function"]
-                if function["name"] not in TOOL_CATEGORIES:
+                if function["name"] not in TOOL_CATEGORIES and function["name"] != KNOWLEDGE_TOOL:
                     raise ValueError("Network calls are disabled in the customer test")
                 result = await self.session.call_tool(function["name"], params)
                 text = "\n".join(item.text for item in result.content if item.type == "text")
@@ -217,7 +217,9 @@ async def connect(gateway: str, model: str, *, web: bool = False) -> AsyncIterat
     ):
         await session.initialize()
         listed = (await session.list_tools()).tools
-        if {tool.name for tool in listed} != set(WEB_TOOLS if web else TOOL_CATEGORIES):
+        expected = set(WEB_TOOLS if web else TOOL_CATEGORIES)
+        names = {tool.name for tool in listed}
+        if names != expected and (web or names != expected | {KNOWLEDGE_TOOL}):
             raise ValueError(f"Unexpected {service} tool catalog")
         tools = [{"type": "function", "function": {
             "name": tool.name, "description": tool.description, "parameters": tool.inputSchema,

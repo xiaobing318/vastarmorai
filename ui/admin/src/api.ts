@@ -95,6 +95,7 @@ export class ApiError extends Error {
   }
 }
 export const adminApiPrefix = '/vastarmorai/admin/api';
+export const knowledgeRoot = '/materials-sync/knowledge';
 let csrf = '';
 export function setCsrf(token?: string) {
   csrf = token ?? '';
@@ -103,8 +104,9 @@ export function setCsrf(token?: string) {
 export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers = new Headers({ Accept: 'application/json' });
   const readOnly = method === 'GET' || method === 'HEAD';
+  const upload = method === 'POST' && path.startsWith(knowledgeRoot + '/upload?') && body instanceof File;
   if (!readOnly) {
-    headers.set('Content-Type', 'application/json');
+    headers.set('Content-Type', upload ? 'application/octet-stream' : 'application/json');
     if (csrf) headers.set('X-CSRF-Token', csrf);
   }
   const response = await fetch(adminApiPrefix + path, {
@@ -113,7 +115,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
     credentials: 'same-origin',
     cache: 'no-store',
     signal,
-    body: readOnly ? undefined : JSON.stringify(body ?? {}),
+    redirect: 'error',
+    body: readOnly ? undefined : upload ? body : JSON.stringify(body ?? {}),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => null);

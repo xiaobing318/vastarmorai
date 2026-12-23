@@ -463,7 +463,10 @@ class Layout:
                 new_cache = "vectorCacheEnrolled" not in record
                 if new_cache:
                     record["vectorCacheEnrolled"] = _can_enroll_vectors(cache)
-                if legacy or new_cache or merged != record.get("protectedPaths"):
+                new_knowledge = "knowledgeCacheEnrolled" not in record
+                if new_knowledge:
+                    record["knowledgeCacheEnrolled"] = _can_enroll_vectors(cache / "knowledge")
+                if legacy or new_cache or new_knowledge or merged != record.get("protectedPaths"):
                     record["protectedPaths"] = merged
                     state.write_json(path, document)
                 return
@@ -478,7 +481,8 @@ class Layout:
             else:
                 previous[area] = []
         records.append({**entry, "preexisting": previous, "protectedPaths": sorted(protected),
-                        "materialsEnrolled": True, "vectorCacheEnrolled": _can_enroll_vectors(cache)})
+                        "materialsEnrolled": True, "vectorCacheEnrolled": _can_enroll_vectors(cache),
+                        "knowledgeCacheEnrolled": _can_enroll_vectors(cache / "knowledge")})
         state.write_json(path, document)
 
 

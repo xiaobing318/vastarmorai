@@ -26,7 +26,7 @@ from starlette.responses import JSONResponse
 
 from . import __version__
 from .config import AppConfig
-from .contract import SearchResponse
+from .contract import KnowledgeResponse, SearchResponse
 from .database_index import DatabaseIndex
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
 from .support import OFFICIAL_PRIORITY, WEB_FALLBACK
@@ -39,6 +39,13 @@ TOOL_CATEGORIES = {
     "get_sales_network_info": "SalesNetwork",
     "get_about_vastarmor_info": "AboutVASTARMOR",
 }
+KNOWLEDGE_TOOL = "get_knowledge_info"
+_KNOWLEDGE_RULES = (
+    "查询后台录入的文档、图片、表格和性能测试数据。有关大模型推理、显卡性能实测、并发吞吐、"
+    "测试环境和图表的提问及追问，优先用此工具。请结合上下文填写硬件、卡数、模型、量化和测试条件。"
+    "仅根据本轮返回的 content 回答，注明来自后台录入资料。区分官网信息，不提供文件名、路径、链接或内部标识。"
+    "没有对应条件的数据时说明无法确认，不推测。"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,7 +405,7 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
         database_index=index if isinstance(index, DatabaseIndex) else None,
         session_idle_timeout_seconds=config.server.session_idle_timeout_seconds,
         icons=[_server_icon()],
-        instructions=SERVER_INSTRUCTIONS,
+        instructions=SERVER_INSTRUCTIONS + ("\n" + _KNOWLEDGE_RULES if isinstance(index, DatabaseIndex) else ""),
         host=config.server.host,
         port=config.server.preferred_port,
         streamable_http_path=config.server.mcp_path,
@@ -424,6 +431,9 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
             title=spec.title,
             query_examples=spec.query_examples,
         )
+    if isinstance(index, DatabaseIndex):
+        _register_tool(mcp, KNOWLEDGE_TOOL, "Knowledge", index, _KNOWLEDGE_RULES,
+                       activity=activity, limiter=search_limiter, title="查询录入资料和性能测试")
 
     # The index worker probes before every dispatch. Do not read SQLite or
     # rescan standalone document trees just to sample in-flight tools.
@@ -517,11 +527,17 @@ def _register_tool(
     max_limit = index.settings.max_limit
     default_limit = index.settings.default_limit
     examples = f"，例如{query_examples}" if query_examples else ""
+    knowledge = name == KNOWLEDGE_TOOL and isinstance(index, DatabaseIndex)
     query_description = (
         f"使用中文关键词，涉及具体产品时加上官网标准型号或完整产品编号{examples}。"
         "一个 query 可包含多个型号或子问题，用逗号分隔。传空字符串返回本分类目录概览。"
         f"最多 {MAX_QUERY_CHARACTERS} 个字符。压缩长问题时保留型号、主要现象、发生阶段和已试操作。"
     )
+    if knowledge:
+        query_description = (
+            "资料主题和具体问题，例如“R9700 双卡和三卡推理性能测试”。追问时补全上下文。"
+            f"空字符串表示概览，最多 {MAX_QUERY_CHARACTERS} 个字符。"
+        )
     limit_description = (
         f"返回结果数量，取 1 到 {max_limit} 的整数，省略时默认 {default_limit}。"
         "对比多个型号或一次询问多个主题时可调大，单一问题保持默认。"
@@ -537,10 +553,14 @@ def _register_tool(
     async def run_search(query: str, limit: int | None) -> CallToolResult:
         started = time.perf_counter()
         try:
-            result = await anyio.to_thread.run_sync(
-                partial(index.search, category, query=query, limit=limit,
-                        report=observer.report if observer else None), limiter=limiter,
-            )
+            if knowledge:
+                result = await anyio.to_thread.run_sync(index.search_knowledge, query, limit, limiter=limiter)
+                result = KnowledgeResponse.model_validate(result).model_dump()
+            else:
+                result = await anyio.to_thread.run_sync(
+                    partial(index.search, category, query=query, limit=limit,
+                            report=observer.report if observer else None), limiter=limiter,
+                )
             if result.get("responseMode") == "source_unverified":
                 text = (
                     "RESPONSE CONTRACT: source_unverified\n"
@@ -585,6 +605,8 @@ def _register_tool(
                 resultCount=0, status="error", stage="tool_search",
                 errorCode="tool_search_failed",
             )
+            if knowledge:
+                raise ValueError("录入资料暂不可用，请稍后重试") from None
             raise
         _log_event(
             "mcp_tool", tool=name, category=category,
@@ -594,7 +616,7 @@ def _register_tool(
         return response
 
     search.__name__ = name
-    search.__doc__ = description + "\n" + _ANSWER_RULES
+    search.__doc__ = description if knowledge else description + "\n" + _ANSWER_RULES
     # This module uses postponed annotations, and the SDK evaluates string
     # annotations against module globals only. Assign real objects so that the
     # per-index limit bound and the descriptions reach the generated schemas.
@@ -606,7 +628,7 @@ def _register_tool(
             Annotated[int, Field(ge=1, le=max_limit)] | None,
             Field(description=limit_description),
         ],
-        "return": Annotated[CallToolResult, SearchResponse],
+        "return": Annotated[CallToolResult, KnowledgeResponse if knowledge else SearchResponse],
     }
     decorated: Callable[..., Any] = mcp.tool(
         name=name,

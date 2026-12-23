@@ -6,10 +6,15 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
+import json
 from pathlib import Path
+import re
 import sqlite3
 
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
+
+from . import official_copies
 
 
 APPLICATION_ID = 0x56414D53  # VAMS
@@ -40,6 +45,9 @@ class Snapshot:
     warnings: dict[str, str]
     checked_at: dict[str, str] = field(default_factory=dict)
     attempted_at: dict[str, str] = field(default_factory=dict)
+    # Only eligible pairs, never part of the five official document collections.
+    knowledge: dict[str, dict] = field(default_factory=dict)
+    official: dict[str, dict] = field(default_factory=dict)
 
 
 def attempt_date(checked: object, last_attempt: object) -> str:
@@ -93,9 +101,50 @@ def head(path: Path) -> Head:
         return read_head(db)
 
 
+def pair_stamp(item: dict) -> str:
+    """Fingerprint the full pair, excluding its own verification field."""
+    body = {k: v for k, v in item.items() if k != "stamp"}
+    encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return sha256(encoded.encode()).hexdigest()
+
+
+def pair_raw(item: dict) -> str:
+    """Canonical text for a manual document in a format 2 publication."""
+    rows = ["+++", 'source_kind = "manual"', f'id = "{item["id"]}"', f'digest = "{item["digest"]}"', "+++"]
+    for part in item["fragments"]:
+        rows.extend((part.get("text", ""), part.get("summary", ""), *part.get("facts", ())))
+    return "\n".join(rows)
+
+
+def _read_pair(db: sqlite3.Connection, version: int, path: str, raw: str, encoded: str) -> dict:
+    """Verify the same owner, identity and original references in one snapshot."""
+    entry = json.loads(encoded)
+    owner, digest = entry["id"], entry["digest"]
+    if (not re.fullmatch("[0-9a-f]{32}", owner) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or path != f"Knowledge/{owner}.md" or entry.get("stamp") != pair_stamp(entry)
+            or raw != pair_raw(entry)):
+        raise ValueError("录入资料与理解副本的身份不一致")
+    digests = [digest, *(asset["digest"] for asset in entry.get("relatedDigests", []))]
+    rows = db.execute(
+        "SELECT position,url,digest FROM links JOIN assets USING(version,url) "
+        "WHERE version=? AND path=? ORDER BY position", (version, path),
+    )
+    if list(rows) != [(i, f"knowledge:{owner}:{i}", value) for i, value in enumerate(digests)]:
+        raise ValueError("录入资料的原件引用与理解副本不一致")
+    return entry
+
+
+def link_digests(db: sqlite3.Connection, version: int, path: str) -> dict[str, str]:
+    return dict(db.execute(
+        "SELECT url,digest FROM links JOIN assets USING(version,url) "
+        "WHERE version=? AND path=? ORDER BY position", (version, path),
+    ))
+
+
 def snapshot(path: Path, version: int | None = None) -> Snapshot:
     """Read metadata and text in one short transaction. Never open a BLOB here."""
     documents, restrictions, warnings, checked_at, attempted_at = {}, {}, {}, {}, {}
+    knowledge, copies = {}, {}
     with reader(path) as db:
         current = read_head(db)
         if version is None:
@@ -107,13 +156,25 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
         rows = db.execute(
             "SELECT path,raw,restriction,json_extract(source,'$.warning'),json_extract(source,'$.verifiedDate'),"
             "json_extract(source,'$.checkedAt'),json_extract(source,'$.lastAttemptAt'),"
-            "json_extract(source,'$.albumFingerprint'),json_extract(source,'$.fingerprint') "
+            "json_extract(source,'$.albumFingerprint'),json_extract(source,'$.fingerprint'),"
+            "section,json_extract(source,'$.sourceKind'),json_extract(source,'$.knowledge'),"
+            "CASE WHEN json_type(source,'$.understanding')='object' THEN source END "
             "FROM documents WHERE version=? ORDER BY path", (version,),
         )
-        for key, raw, restriction, warning, verified_date, checked, last_attempt, roster, visible in rows:
+        for (key, raw, restriction, warning, verified_date, checked, last_attempt, roster, visible,
+             section, kind, pair, source) in rows:
+            if kind == "manual" or section == "Knowledge" or key.startswith("Knowledge/"):
+                if kind != "manual" or section != "Knowledge" or not pair:
+                    raise ValueError("录入资料来源不一致")
+                if not restriction:
+                    entry = _read_pair(db, version, key, raw, pair)
+                    knowledge[entry["id"]] = entry
+                continue
             documents[key] = raw
             if restriction:
                 restrictions[key] = restriction
+            elif source:
+                copies[key] = source, link_digests(db, version, key)
             if warning:
                 warnings[key] = str(warning)
             elif roster and roster != visible:
@@ -123,6 +184,10 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
                 checked_at[key] = verified_date
             if attempted := attempt_date(checked, last_attempt):
                 attempted_at[key] = attempted
-    if not documents:
+    if not documents and not knowledge:
         raise ValueError("资料库缺少文档")
-    return Snapshot(current, version, documents, restrictions, warnings, checked_at, attempted_at)
+    official = {
+        key: copy for key, (encoded, links) in copies.items()
+        if (copy := official_copies.current(key, documents[key], json.loads(encoded), links))
+    }
+    return Snapshot(current, version, documents, restrictions, warnings, checked_at, attempted_at, knowledge, official)

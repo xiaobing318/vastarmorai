@@ -9,7 +9,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -110,15 +110,19 @@ class _HealthMonitor:
     """Watch the exact model generation, including while indexing is paused."""
 
     def __init__(self, child: processes.ManagedProcess, settings: EmbeddingSettings,
-                 worker: tuple[int, int, float], gate: IdleGate):
+                 worker: tuple[int, int, float], gate: IdleGate,
+                 background: Callable[[], None] | None = None):
         self.child = child
         self.settings = settings
         self.worker = worker
         self.gate = gate
+        self.background = background
         self._next = time.monotonic() + 5
         self._failures = 0
 
     def __call__(self) -> None:
+        if self.background is not None:
+            self.background()
         now = time.monotonic()
         if now < self._next:
             return
@@ -142,6 +146,9 @@ class EmbeddingRuntime:
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
         self._vision_active = False
+        self._knowledge = {}
+        self._knowledge_waiting = 0.0
+        self._image_retry = 0.0
         self._placement("", "", 0, "")
         self._report("waiting" if enabled else "disabled", 0, 0, "等待资料服务启动" if enabled else "")
 
@@ -158,7 +165,12 @@ class EmbeddingRuntime:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"hybridStatus": self.status, "indexProgress": dict(self.progress), **self._details}
+            return {"hybridStatus": self.status, "indexProgress": dict(self.progress),
+                    "knowledgeIndex": dict(self._knowledge) or None, **self._details}
+
+    def _knowledge_progress(self, value: dict) -> None:
+        with self._lock:
+            self._knowledge = value
 
     def launch(self, manager: Supervisor) -> None:
         self._manager = manager
@@ -180,10 +192,13 @@ class EmbeddingRuntime:
                 and not (writes.draining or writes.closed)
                 and not lifecycle_gate.maintenance_pending())
 
+    def _business_idle(self, gate: IdleGate) -> bool:
+        return (self._allowed() and not self._writes.materials_busy
+                and gate.ready(self._scheduler.settings().get("idleSeconds", 30))
+                and self._allowed() and not self._writes.materials_busy)
+
     def _idle(self, gate: IdleGate) -> bool:
-        if (not self._allowed() or self._writes.materials_busy
-                or not gate.ready(self._scheduler.settings().get("idleSeconds", 30))
-                or not self._allowed() or self._writes.materials_busy):
+        if not self._business_idle(gate):
             return False
         # Signal the active vision stream before the first chunk of a new index.
         with self._lock:
@@ -195,7 +210,7 @@ class EmbeddingRuntime:
             if self._stop.is_set() or self._index_pending:
                 return False
             if reserve:
-                if self._vision_active:
+                if self._vision_active or self._knowledge_waiting > time.monotonic():
                     return False
                 self._vision_active = True
             return True
@@ -203,6 +218,22 @@ class EmbeddingRuntime:
     def release_vision(self) -> None:
         with self._lock:
             self._vision_active = False
+
+    def _advance_knowledge(self, index, gate: IdleGate) -> None:
+        if self.status != "ready" or not self._allowed() or not index.due() or not self._business_idle(gate):
+            return
+        with self._lock:
+            if self._vision_active:
+                # Let an in-flight request finish. Reserve one turn between
+                # consecutive vision requests, expiring it if activity resumes.
+                self._knowledge_waiting = time.monotonic() + 0.75
+                return
+            self._knowledge_waiting = 0.0
+            self._vision_active = True
+        try:
+            index.advance(lambda: self._business_idle(gate))
+        finally:
+            self.release_vision()
 
     def command(self, payload: dict) -> processes.ManagedProcess | None:
         """Serialize all child ownership changes on the supervisor command queue."""
@@ -283,17 +314,21 @@ class EmbeddingRuntime:
 
     def _generation(self, gate: IdleGate) -> None:
         from .embedding_model import fingerprint, read_preset
+        from .knowledge_embeddings import ImageInferenceFailed
 
         config = self._manager.config
         self._report("starting", 0, 0, "正在校验嵌入预设和模型文件")
         preset = read_preset(config)
         self._placement(preset.name, "", 0, "")
-        digest = fingerprint(config, preset, self._stop.is_set)
+        digest = fingerprint(config, preset, self._stop.is_set, True)
         device, reason = self._device(preset)
         if device:
             try:
                 self._serve(gate, preset, digest, device, reason)
                 return
+            except ImageInferenceFailed:
+                # A busy image decoding pass is not a GPU placement failure.
+                raise
             except Exception as exc:
                 if self._stop.is_set():
                     return
@@ -301,18 +336,21 @@ class EmbeddingRuntime:
                 reason = "GPU 加载、探测或运行失败，改用 CPU"
                 # A previously resident worker can fail long after its files were read.
                 preset = read_preset(config)
-                digest = fingerprint(config, preset, self._stop.is_set)
+                digest = fingerprint(config, preset, self._stop.is_set, True)
         self._serve(gate, preset, digest, None, reason)
 
-    def _serve(self, gate: IdleGate, preset: Preset, digest: str, device: str | None, reason: str) -> None:
+    def _serve(self, gate: IdleGate, preset: Preset, digest: str | tuple[str, str],
+               device: str | None, reason: str) -> None:
         from ..supervisor import reserve_listener
         from .embeddings import run_index
+        from .knowledge_embeddings import ImageInferenceFailed, KnowledgeIndex
 
         if not self._allowed():
             return
         manager = self._manager
         config = manager.config
         options = config.raw["embeddingServer"]
+        full, text = (digest, None) if isinstance(digest, str) else digest
         self._placement(preset.name, device or "CPU", 0, reason)
         self._report("starting", 0, 0, "正在加载嵌入模型")
         descriptor = manager.directory / "materials-embedding.json"
@@ -325,7 +363,8 @@ class EmbeddingRuntime:
                 if child is None:
                     return
                 settings = EmbeddingSettings(
-                    port, digest, child.record["pid"], child.record["createTime"], preset.name, str(key),
+                    port, full, child.record["pid"], child.record["createTime"], preset.name, str(key),
+                    text_digest=text,
                     query_template=options["queryTemplate"], document_template=options["documentTemplate"],
                     min_similarity=options["minSimilarity"],
                     input_bytes=min(options["inputBytes"], preset.input_bytes_limit),
@@ -339,16 +378,22 @@ class EmbeddingRuntime:
                     return
                 self.log.debug("materials-index loaded monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
                 self._placement(preset.name, device or "CPU", settings.dimensions, reason)
-                state.write_json(descriptor, asdict(settings))
+                state.write_json(descriptor, {k: v for k, v in asdict(settings).items() if v is not None})
 
                 def cancelled() -> bool:
                     return self._stop.is_set() or child.process.poll() is not None
 
+                knowledge = KnowledgeIndex(self._scheduler.repository, settings, self._writes, cancelled,
+                                           self._knowledge_progress, image_retry=self._image_retry)
+                monitor = _HealthMonitor(child, settings, worker, gate, lambda: self._advance_knowledge(knowledge, gate))
                 run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
                           self._report, lambda: self._idle(gate), log=self.log,
-                          monitor=_HealthMonitor(child, settings, worker, gate))
+                          monitor=monitor)
                 if not self._stop.is_set():
                     raise RuntimeError("嵌入服务已退出")
+            except ImageInferenceFailed:
+                self._image_retry = time.monotonic() + 120
+                raise
             finally:
                 # Revoke before retiring even after a timeout or a partial spawn.
                 try:

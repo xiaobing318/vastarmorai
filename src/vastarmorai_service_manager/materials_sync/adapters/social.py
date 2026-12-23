@@ -41,13 +41,13 @@ def homepage(doc: HtmlElement, url: str) -> Page:
     cards = box.xpath("./div")
     check_coverage(box, cards)
     for card in cards:
-        images = assets(card, url)
+        images = assets(card, url, images_only=True)
         codes.append([text(one(card, "txt")), images[0] if len(images) == 1 else ""])
     # Carousel templates can repeat the same slide for seamless scrolling.
     carousel = one(doc, "hoem-banner")
     anchors = nodes(carousel, ".//a")
     check_coverage(carousel, anchors)
-    slides = dict.fromkeys((link(a, url), assets(a, url), text(a, optional=True)) for a in anchors)
+    slides = dict.fromkeys((link(a, url), assets(a, url, images_only=True), text(a, optional=True)) for a in anchors)
     banners = [{"url": target, "images": list(images), **({"text": label} if label else {})}
                for target, images, label in slides]
     sections = doc.find_class("index_one")

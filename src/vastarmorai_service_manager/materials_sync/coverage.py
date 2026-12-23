@@ -120,8 +120,9 @@ def round_summary(crawl: _Round) -> dict[str, dict]:
 
 def published(db: sqlite3.Connection, version: int, eligibility: dict[str, str]) -> dict:
     """Count archived pages and business attachments by ownership, without reading any BLOBs."""
-    result = {s: dict(documents=0, verified=0, citable=0, restricted=0, unavailable=0, metadataOnly=0,
-                      conflicts=0, fields=0, partial=0) for s in CATEGORY_DIRECTORIES}
+    empty = dict(documents=0, verified=0, citable=0, restricted=0, unavailable=0, metadataOnly=0,
+                 conflicts=0, fields=0, partial=0)
+    result = {s: empty.copy() for s in CATEGORY_DIRECTORIES}
     pages = defaultdict(set)
     galleries = defaultdict(set)
     originals = defaultdict(dict)
@@ -133,6 +134,8 @@ def published(db: sqlite3.Connection, version: int, eligibility: dict[str, str])
         "LEFT JOIN source_pages USING(version,path) WHERE version=?", (version,),
     )
     for section, path, url, status, conflict, warning, references, archived, verified in rows:
+        if section == "Knowledge" and section not in result:
+            result[section] = empty.copy()
         item = result[section]
         item["documents"] += 1
         item["verified"] += status == "body_verified"

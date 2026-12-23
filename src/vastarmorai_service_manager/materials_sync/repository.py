@@ -17,12 +17,12 @@ from time import monotonic
 import tomllib
 from uuid import uuid4
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDocument, parse_document
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, comparison, evidence, originals, ownership
+from . import catalog, comparison, evidence, knowledge_store, originals, ownership
 from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
@@ -151,13 +151,21 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
                   "WHERE json_extract(source,'$.htmlSha256') IS NOT digest LIMIT 1").fetchone():
         raise ValueError("资料原始网页引用不一致")
     _validate_content(db, full=full)
+    knowledge_store.validate_links(db)
     return uid
 
 
 def _validate_content(db: sqlite3.Connection, *, full: bool) -> None:
     for path, raw, source, *fields in db.execute(
             "SELECT path,raw,source,section,title,url,status,verified FROM documents"):
-        if tuple(fields) != _fields(path, parse_document(path, raw)) or not isinstance(json.loads(source), dict):
+        metadata = json.loads(source)
+        if not isinstance(metadata, dict):
+            raise ValueError("资料来源记录无效")
+        if path.startswith("Knowledge/") or metadata.get("sourceKind") == "manual":
+            expected = knowledge_store.fields(path, raw, metadata)
+        else:
+            expected = _fields(path, parse_document(path, raw))
+        if tuple(fields) != expected:
             raise ValueError(f"资料索引或来源记录损坏：{path}")
     for digest, metadata in db.execute("SELECT digest,metadata FROM assets"):
         record = json.loads(metadata)
@@ -462,12 +470,23 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
     """Advance only successful, verified checks. Keep the prior date through a network outage."""
     needs_reload = False
     for path, source in sources.items():
+        if path.startswith("Knowledge/"):
+            if path not in changed or refresh:
+                raise ValueError("录入资料需随原件发布")
+            db.execute("UPDATE documents SET source=? WHERE version=? AND path=?", (_json(source), version, path))
+            continue
+        if source.get("sourceKind") == "manual":
+            raise ValueError("录入资料的路径与来源不符")
         row = db.execute("SELECT source,status,restriction FROM documents WHERE version=? AND path=?",
                          (version, path)).fetchone()
         if not row:
             continue
         previous = json.loads(row[0])
         result = dict(source)
+        result.pop("understanding", None)
+        if "understanding" in previous:
+            # Checked again after changing raw text and attachment links in this transaction.
+            result["understanding"] = previous["understanding"]
         if path not in changed and previous.get("reviewedFacts"):
             # Rechecking a date or archiving a missing original cannot edit
             # a transcript. Only a candidate can replace the paired raw text.
@@ -502,6 +521,54 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
             needs_reload |= _observed_date(previous) != _observed_date(result)
             db.execute("UPDATE documents SET source=? WHERE version=? AND path=?", (_json(result), version, path))
     return needs_reload
+
+
+def _sync_copies(db: sqlite3.Connection, version: int, paths: set[str], assets: dict,
+                 copies: dict[str, dict] | None = None) -> bool:
+    """Bind after all attachments have been resolved, including those shared between pages."""
+    copies = copies or {}
+    paths.update(copies)
+    if assets:
+        paths.update(path for path, url in db.execute(
+            "SELECT path,url FROM links WHERE version=? AND path NOT GLOB 'Knowledge/*'", (version,)
+        ) if url in assets)
+    changed = False
+    for path in paths:
+        if path.startswith("Knowledge/") and path not in copies:
+            continue
+        row = db.execute(
+            "SELECT raw,source,restriction FROM documents WHERE version=? AND path=? AND section<>'Knowledge'",
+            (version, path),
+        ).fetchone()
+        if not row:
+            if path in copies:
+                raise catalog.StaleRevision("待发布的官网资料已变化")
+            continue
+        raw, encoded, restriction = row
+        source = json.loads(encoded)
+        reviewed = any(r.get("method") == "understanding" for r in source.get("reviewedFacts", ()))
+        if not reviewed and path not in copies and "understanding" not in source:
+            continue
+        links = database.link_digests(db, version, path)
+        if path in copies:
+            source["understanding"] = copies[path]
+        if not official_copies.current(path, raw, source, links, private=True):
+            if path in copies:
+                raise catalog.StaleRevision("官网理解副本与当前原件不匹配")
+            source.pop("understanding", None)
+        if restriction and path in copies:
+            raise catalog.StaleRevision("官网资料已限制使用")
+        if reviewed:
+            from .reviews import prune_understanding
+
+            raw = prune_understanding(path, raw, source, links)
+        updated = _json(source)
+        if updated != encoded or raw != row[0]:
+            fields = _fields(path, parse_document(path, raw))
+            db.execute("UPDATE documents SET raw=?,source=?,section=?,title=?,url=?,status=?,verified=? "
+                       "WHERE version=? AND path=?", (raw, updated, *fields, version, path))
+            changed = True
+    return changed
 
 
 def _local_slot(db: sqlite3.Connection, marker: dict) -> str | None:
@@ -554,12 +621,18 @@ class Repository:
             slot = _local_slot(db, marker or {})
         with _writer(path) as db:
             _recover_activation(db)
+            holds = (marker or {}).get("knowledgeHolds", {})
+            if holds:
+                knowledge_store.apply_holds(db, holds)
             _finish_missing(db)
             _enforce_reviews(db)
             _normalize_missing(db)
             db.execute("UPDATE tasks SET status='interrupted',finished=? WHERE status='running'", (_now(),))
         owned = created or bool(registered and marker.get("owned") is True)
-        state.write_json(registration, {**ownership.identity(path), "uuid": uid, "owned": owned, "lastSlot": slot})
+        registered_data = {**ownership.identity(path), "uuid": uid, "owned": owned, "lastSlot": slot}
+        if holds:
+            registered_data["knowledgeHolds"] = holds
+        state.write_json(registration, registered_data)
         originals.prune_blobs(self.path)
 
     def head(self) -> database.Head:
@@ -663,17 +736,20 @@ class Repository:
             if _require_parent(db, parent).pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
             _check_version(db, parent)
-            if _update_sources(db, parent, sources, {}, refresh=True):
-                db.execute("UPDATE publication SET epoch=epoch+1")
+            reload = _update_sources(db, parent, sources, {}, refresh=True)
             originals.update_assets(db, parent, assets, links or {}, supplement=True)
+            if _sync_copies(db, parent, sources.keys() | (links or {}).keys(), assets) or reload:
+                db.execute("UPDATE publication SET epoch=epoch+1")
             _seal(db, parent)
             _backfill_pages(db)
             _defer_missing(db, missing)
 
     def stage(self, parent: int, changes: dict[str, str | None], *, sources: dict[str, dict] | None = None,
               assets: dict[str, dict] | None = None, links: dict[str, list[str]] | None = None,
-              missing: dict[str, int] | None = None, expected_revision: str | None = None) -> int:
-        fields = {path: _fields(path, parse_document(path, raw))
+              missing: dict[str, int] | None = None, expected_revision: str | None = None,
+              understandings: dict[str, dict] | None = None) -> int:
+        fields = {path: (knowledge_store.fields(path, raw, (sources or {}).get(path, {}))
+                         if path.startswith("Knowledge/") else _fields(path, parse_document(path, raw)))
                   for path, raw in changes.items() if raw is not None}
         with _writer(self.path) as db:
             if expected_revision is not None and database.read_head(db).revision != expected_revision:
@@ -688,6 +764,8 @@ class Repository:
             db.execute("INSERT INTO links SELECT ?,path,position,url FROM links WHERE version=?", (version, parent))
             for path, raw in changes.items():
                 if raw is None:
+                    if path.startswith("Knowledge/"):
+                        raise ValueError("录入资料须从全部保留版本撤下")
                     db.execute("DELETE FROM documents WHERE version=? AND path=?", (version, path))
                     continue
                 db.execute("INSERT INTO documents VALUES(?,?,?,'{}','',?,?,?,?,?) "
@@ -695,11 +773,14 @@ class Repository:
                            "section=excluded.section,title=excluded.title,url=excluded.url,"
                            "status=excluded.status,verified=excluded.verified", (version, path, raw, *fields[path]))
             _update_sources(db, version, sources or {}, changes)
-            _check_revocations(db, version)
             originals.update_assets(db, version, assets or {}, links or {}, supplement=False)
+            _sync_copies(db, version, changes.keys() | (sources or {}).keys() | (links or {}).keys(),
+                         assets or {}, understandings)
+            _check_revocations(db, version)
             if not db.execute("SELECT 1 FROM documents WHERE version=?", (version,)).fetchone():
                 raise ValueError("不能发布空资料库")
             _index_evidence(db, version, parent)
+            knowledge_store.validate_links(db, version)
             _seal(db, version)
             _enforce_reviews(db)
             _defer_missing(db, missing, version)
@@ -738,6 +819,8 @@ class Repository:
             if fresh:
                 _seal(db, version)
                 _remember_columns(db, version)
+            else:
+                _update_observations(db, "lastRollback", {"epoch": current.epoch + 1})
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
             editions = catalog.confirmed(db)

@@ -8,11 +8,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import sqlite3
 from threading import RLock
 from urllib.parse import urlsplit
 
-from vastarmorai_mcp_materials import database, vector_store
+from vastarmorai_mcp_materials import database, official_copies, vector_store
+from vastarmorai_mcp_materials.evidence import _requested_specs
+from vastarmorai_mcp_materials.terms import _MODEL_FIELD_LABELS, _identities, _normalise, _search_text
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
@@ -251,6 +254,71 @@ def candidate(item: dict, row: dict, model: str = "") -> dict:
     return result
 
 
+def _product_error(facts: dict, title: str, url: str, text: str) -> str:
+    """An interpretation may add a scoped field but cannot redefine the detail page."""
+    skus = facts.get("skus", ())
+    cited, gpus = _identities(_search_text(text))
+    if len(skus) != 1 or cited - {_normalise(skus[0])} or gpus - _identities(_search_text(title))[1]:
+        return "不能将该候选唯一归属到官网产品编号，请核对具体型号。"
+    if url in facts.get("gallery_images", ()):
+        return "产品展示图不能作为规格依据。"
+    if (url not in facts.get("description_images", ())
+            and not any(url == download for _, download in facts.get("downloads", ()))):
+        return "无法确认该原件属于产品说明或下载资料。"
+    pair = re.fullmatch(r"([^:：|]{1,40})[：:]\s*([^:：|]+)", text)
+    if not pair:
+        return "产品补充资料须为明确的单项字段与取值。"
+    label = _normalise(pair[1]).replace(" ", "")
+    protected = {"所属系列", *_MODEL_FIELD_LABELS}
+    protected.update(_normalise(k).rstrip(":") for panel in ("overview", "specifications")
+                     for k, _ in facts.get(panel, ()))
+    # Apply the same field aliases as retrieval, including 显存容量 and 显存大小.
+    normalized = _normalise(text)
+    if (not label or any(group & protected for group in _requested_specs(normalized))
+            or any(key and (key in normalized.replace(" ", "") or label in key)
+                   for key in (field.replace(" ", "") for field in protected))):
+        return "该规格由官网详情页提供，不能用附件说明覆盖。"
+    return ""
+
+
+def understanding_rows(path: str, title: str, raw: str, source: dict, links: dict[str, str]) -> Iterator[dict]:
+    """Only explicit, located proposals on the current page's own archived attachments."""
+    copy = official_copies.current(path, raw, source, links, private=True)
+    owner = source.get("identityKey")
+    if not copy or copy["state"] == "missing" or not owner or source.get("identityReview"):
+        return
+    usable = official_copies.available(source, links)
+    facts = source.get("facts", {})
+    scope = " / ".join(facts.get("skus", ())) or facts.get("applies_to") or title
+    scope = " ".join(scope.split())
+    for part in copy["fragments"]:
+        url, digest = part.get("url"), part.get("sha256")
+        location = part.get("location")
+        if (not isinstance(url, str) or not url.startswith("https://") or not digest or usable.get(url) != digest
+                or not isinstance(location, str) or not location.strip() or len(location) > 512
+                or not isinstance(part.get("pending"), list)):
+            continue
+        for text in part["pending"]:
+            if (not isinstance(text, str) or not text.strip() or len(text) > 600
+                    or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text)):
+                continue
+            text = " ".join(text.split())
+            member = part.get("name", "") if urlsplit(url).path.lower().endswith(".zip") else ""
+            token = key("understanding", path, owner, copy["binding"], copy["processor"],
+                        url, digest, member, scope, location, text)
+            item = {"input": token, "path": path, "title": title, "scope": scope, "owner": owner,
+                    "method": "understanding", "url": url, "sha256": digest}
+            # Never promote the model's reading by matching its own summary or a prior transcript.
+            basis, _, error = vision_basis(source, text)
+            if owner.startswith("product_detail:"):
+                error = error or _product_error(facts, title, url, text)
+            if member:
+                basis = f"压缩包内的 {member}。{basis}"
+            row = {"text": text, "scope": scope, "locator": location, "error": error,
+                   "basis": "请对照原件及上下文核对理解副本的候选。 " + basis}
+            yield candidate(item, row, copy["processor"])
+
+
 def revoked(db: sqlite3.Connection) -> dict:
     row = db.execute("SELECT content FROM maintenance WHERE name='revokedReviews'").fetchone()
     return json.loads(row[0]) if row else {}
@@ -305,13 +373,15 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
     images = []
     withdrawn = revoked(db)
     links = {}
-    for path, url, raw in db.execute(
-        "SELECT path,url,metadata FROM links JOIN assets USING(version,url) WHERE version=? ORDER BY path,position",
+    for path, url, raw, digest in db.execute(
+        "SELECT path,url,metadata,digest FROM links JOIN assets USING(version,url) "
+        "WHERE version=? AND path NOT GLOB 'Knowledge/*' ORDER BY path,position",
         (head.active,),
     ):
-        links.setdefault(path, {})[url] = json.loads(raw)
-    for path, title, value, status in db.execute(
-        "SELECT path,title,source,status FROM documents WHERE version=? AND restriction='' ORDER BY path",
+        links.setdefault(path, {})[url] = {**json.loads(raw), "sha256": digest}
+    for path, title, value, status, raw in db.execute(
+        "SELECT path,title,source,status,raw FROM documents "
+        "WHERE version=? AND restriction='' AND section<>'Knowledge' ORDER BY path",
         (head.active,),
     ):
         if path not in links:
@@ -322,6 +392,14 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
         by_input = {}
         for fact in source.get("reviewedFacts", ()):
             by_input.setdefault(fact["input"], []).append(fact)
+        if source.get("understanding"):
+            digests = {url: info["sha256"] for url, info in links[path].items()}
+            for row in understanding_rows(path, title, raw, source, digests):
+                for fact in by_input.get(row["input"], ()):
+                    if fact["claim"] in withdrawn:
+                        fact["status"] = "revoked"
+                    queue.add(fact)
+                _propose(queue, cache, withdrawn, row)
         for item in inputs(path, title, source, links[path]):
             token = item["input"]
             confirmed = by_input.get(token, ())

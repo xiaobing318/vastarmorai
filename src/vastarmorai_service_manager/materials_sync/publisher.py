@@ -89,7 +89,7 @@ class Publisher:
                     time.sleep(0.1)
 
     def publish(self, targets: Targets, parent: int, version: int, cancelled: Callable[[], bool],
-                *, task: str, report: dict) -> None:
+                *, task: str | None, report: dict) -> None:
         started = time.monotonic()
         head = self.repository.head()
         if (head.active, head.pending) != (parent, version):

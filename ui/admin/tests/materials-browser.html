@@ -68,7 +68,7 @@
       const candidate = { id: 'abc', title: doc.title, path: doc.path, url: asset.url, sha256: asset.sha256, scope: '样例型号',
         text: '<b id="untrusted">测试</b>', locator: 'A2', method: 'vision', status: 'pending', basis: '样例原件',
         condition: '短背板' };
-      const candidates = [candidate, { ...candidate, id: 'def', locator: 'A3', error: '文件无法解析' }];
+      const candidates = [candidate, { ...candidate, id: 'def', locator: 'A3', method: 'understanding', error: '文件无法解析' }];
       const group = '.switcher [role=group] button:nth-child';
       const status = {
         available: true, version: 7, latestVersion: 6, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
@@ -201,6 +201,10 @@
           case 'GET /tickets/export': return response({ status: 'ready', url: ticket });
           case 'POST /check':
             return response({ error: 'materials_busy' }, 409);
+          case 'POST /understand':
+            expect(Object.keys(body).join() === 'revision' && body.revision === status.revision,
+              'Analysis must target the active revision, regardless of the edition being browsed');
+            return response({ accepted: true }, 202);
           case 'POST /update':
             await startUpdate.promise;
             Object.assign(status, { running: true, action: 'update', taskId: 'active',
@@ -258,6 +262,9 @@
         expect(text().includes('1.0 MiB') && text().includes('仅提供来源'), 'Library summary');
         expect(text().includes('186') && text().includes('2026-12-13 02:05:00') && text().includes('2026-12-16 01:20:00')
           && text().includes('前台问答优先') && text().includes('23 / 42'), 'Missing citation, times or vision status');
+        await click('.materials .understand');
+        expect(text().includes('已提交补建请求') && writes.at(-1).path === '/understand'
+          && !$('.materials .page-heading .primary').disabled, 'Idle analysis treated as a completed website update');
         await click('.catalog footer button:last-child');
         expect(parameters.at(-1).page === '2', 'Pagination');
         input('.catalog input', 'late');
@@ -275,13 +282,34 @@
         expect(parameters.at(-1).source === source && parameters.at(-1).status === 'restricted', 'Source and state filters');
         await click('.catalog tbody button');
         expect(text().includes('仅限大陆地区') && text().includes('图片变更') && text().includes(source) && !$('#raw-text')
-          && text().includes('仅保存摘要') && text().includes('资料身份待核验'),
+          && text().includes('仅保存摘要') && text().includes('资料身份待核验') && text().includes('暂无理解副本'),
           'Missing restricted source or raw HTML injection');
         await click('dialog[open] summary');
         await click('dialog[open] .download button');
         expect(downloads[0] === base + 'b'.repeat(64), 'Missing asset download');
         expect($('dialog[open]').scrollWidth <= $('dialog[open]').clientWidth, 'Long URL overflow');
         await click('dialog[open] header button');
+        const excerpt = { url: source, sha256: 'c'.repeat(64), location: '第 1 段', visual: false,
+          text: '原始条款', summary: '<b id="untrusted-copy">条款说明</b>', pending: [], uncertain: '' };
+        doc.source.understanding = { binding: 'x'.repeat(64), processor: 'y'.repeat(64), state: 'partial',
+          errors: ['图例不完整'], overview: '全文概述', difference: '适用范围有变化',
+          fragments: [excerpt, { ...excerpt, ...asset, location: '附图', name: '封面.jpg', visual: true,
+            summary: '图例说明', text: '', pending: ['型号候选'], uncertain: '需确认型号' }] };
+        await click('.catalog tbody button');
+        const panel = $('dialog[open] .understanding');
+        expect(panel && ['部分理解', '全文概述', '图例不完整', '适用范围有变化', '原始条款', '条款说明']
+          .every(word => panel.textContent.includes(word)) && !$('#untrusted-copy') && !panel.querySelector('.download'),
+          'Untrusted analysis rendered as HTML or paired to the wrong original');
+        const picker = panel.querySelector('select');
+        picker.selectedIndex = 1;
+        picker.dispatchEvent(new Event('change', { bubbles: true }));
+        await settle();
+        expect(panel.querySelector('.download') && ['图例说明', '型号候选', '需确认型号', '封面.jpg', asset.sha256]
+          .every(word => panel.textContent.includes(word)) && !panel.textContent.includes('条款说明'),
+          'Fragment selection did not update the evidence pair');
+        expect($('dialog[open]').scrollWidth <= $('dialog[open]').clientWidth, 'Website analysis overflow');
+        await click('dialog[open] header button');
+        delete doc.source.understanding;
         ticket = 'https://example.invalid/redirect';
         await click('.switcher .download button');
         expect(downloads.length === 1 && text().includes('未能准备下载'), 'Untrusted export link');
@@ -464,7 +492,8 @@
         expect(locked() && $(save).disabled, 'Performance editable during task submission');
         startUpdate.resolve();
         await settle();
-        expect($('.materials .page-heading .primary').disabled && text().includes('检查原件') && text().includes('435'), 'Busy state');
+        expect($('.materials .page-heading .primary').disabled && $('.materials .understand').disabled
+          && text().includes('检查原件') && text().includes('435'), 'Busy state');
         expect(locked() && $(save).disabled, 'Performance editable during a task');
         $('.schedule form').requestSubmit();
         await settle();
@@ -473,10 +502,12 @@
         Object.assign(status, { running: false, taskId: null, version: 9, latestVersion: 9, revision: 'library:2',
           versionName: published, latestVersionName: published, embeddingModel: 'EmbeddingGemma 2 F16',
           embeddingDevice: 'CPU', embeddingReason: '显存不足，使用 CPU', embeddingDimensions: 768,
+          knowledgeIndex: {revision: 'library:2', officialImageDone: 12, officialImageTotal: 34},
           hybridStatus: 'paused', indexProgress: { done: 2, total: 18, reason: 'Busy' } });
         await refresh();
         expect($('.selection select').value === '7' && parameters.at(-1).version === '7'
-          && parameters.at(-1).revision === status.revision && text().includes('已暂停') && text().includes('2 / 18'),
+          && parameters.at(-1).revision === status.revision && text().includes('已暂停') && text().includes('2 / 18')
+          && text().includes('官网图像索引') && text().includes('12 / 34'),
           'Polling changed the manual selection or lost indexing progress');
         expect(!$(rate).disabled && !$('.schedule .primary').disabled && text().includes('EmbeddingGemma 2 F16')
           && text().includes(status.embeddingReason) && text().includes('768') && text().includes('Busy'), 'Embedding details or rate lock');
@@ -541,7 +572,8 @@
         editions.pop();
         status.revision = 'library:3';
         await refresh();
-        expect(text().includes('版本已轮换') && $(selectedExport).disabled && !$('.catalog'), 'Expired version silently replaced');
+        expect(text().includes('版本已轮换') && $(selectedExport).disabled && !$('.catalog')
+          && !text().includes('官网图像索引'), 'Expired version or stale image index silently retained');
         input('.selection select', '9', 'change');
         await settle();
         expect(parameters.at(-1).version === '9' && selection.options.length === editions.length, 'Duplicate latest edition');
@@ -590,7 +622,8 @@
         await click('button[lang=zh-CN]');
         await click(group + '(3)');
         expect(text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
-          && text().includes('文件无法解析') && !$('#untrusted'), 'Missing evidence or raw candidate injection');
+          && text().includes('文件无法解析') && text().includes('多模态理解') && text().includes('须人工核准')
+          && !$('#untrusted'), 'Missing evidence or raw candidate injection');
         expect(document.documentElement.scrollWidth <= innerWidth, 'Review overflow');
         const first = '.reviews article input[type=checkbox]', last = '.reviews article:last-child input[type=checkbox]';
         await click(last);

@@ -20,14 +20,14 @@ def policy(doc: HtmlElement, url: str, *, manual: bool) -> Page:
     section = one(node, "Quality-con")
     check_body(doc, heading, section)
     body = "\n\n".join(lines(section))
-    images = assets(section, url)
+    originals = assets(section, url)
     facts = {"applies_to": "graphics_cards"}
     if manual:
         require("说明" in title, "使用说明入口与页面标题不符")
-        require(images or body, "使用说明页面缺少正文和原件")
+        require(originals or body, "使用说明页面缺少正文和原件")
         # The bundled transcription stays usable only for an identical original.
         kind, directory = "user_manual", "UserManual"
-        facts["manual_images"] = list(images)
+        facts["manual_images"] = list(assets(section, url, images_only=True))
     else:
         require("显卡" in title and "保" in title and all(w in body for w in ("保修", "送修", "质保")),
                 "未找到完整的显卡保修政策")
@@ -82,7 +82,7 @@ def wallpapers(doc: HtmlElement, url: str) -> Page:
             require(option.tag == "li" and re.fullmatch(r"[0-9]+\s*[*×xX]\s*[0-9]+", label),
                     "壁纸下载项的尺寸标注不明确")
             target = http_link(url, option.get("data-img", ""))
-            require(target in assets(option, url), "壁纸原图未定位到站内文件")
+            require(target in assets(option, url, images_only=True), "壁纸原图未定位到站内文件")
             downloads.append({"label": label, "url": target})
         body = "\n".join(f"- [官网标注 {item['label']}]({item['url']})" for item in downloads)
         stem = sha256(title.encode()).hexdigest()[:16]

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import uuid
 from time import monotonic
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from ..admin_settings import AdminSettings
     from ..request_gate import Writes
     from .publisher import Publisher
+    from .knowledge_intake import Intake
     from .repository import Repository
     from .vision import VisionRuntime
 
@@ -84,6 +87,7 @@ class Scheduler:
         self.log = logger
         self.embedding = EmbeddingRuntime(hybrid, logger)
         self.vision: VisionRuntime | None = None
+        self.intake: Intake | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._timer = threading.Thread(target=self._loop, name="materials-schedule", daemon=True)
@@ -275,6 +279,24 @@ class Scheduler:
             self._writes.active -= 1
             self._writes.condition.notify_all()
 
+    @contextmanager
+    def knowledge_work(self, *, publish: bool = False):
+        """Drain local work at shutdown. Only final publication excludes other writers."""
+        writes = self._writes
+        if writes is None:
+            raise CancelledError
+        with writes.condition:
+            if (not self.available or writes.draining or writes.closed or lifecycle_gate.maintenance_pending()
+                    or publish and writes.materials_busy):
+                raise CancelledError
+            writes.active += 1
+            if publish:
+                writes.materials_busy = True
+        try:
+            yield
+        finally:
+            self._release(task=publish)
+
     def _execute(self, task: str, action: str, target: int | None, revision: str | None, limits: CrawlLimits,
                  review: dict | None = None) -> None:
         result, report = "failed", {}
@@ -354,6 +376,14 @@ class Scheduler:
                 if pending is not None:
                     self.repository.discard(pending)
                 self.repository.finish(task, result, report)
+                if result == "success" and action in ("update", "supplement") and self.intake and self.vision:
+                    try:
+                        from .official_understanding import enable
+
+                        enable(self, self.repository.head().epoch)
+                        self.vision.backfill.set()
+                    except (OSError, ValueError, sqlite3.Error):
+                        self.log.warning("已保留核验结果，官网理解任务需重新补建")
                 if result == "success" and action in ("update", "supplement") and report.get("external"):
                     # The cursor is private and expendable. A failed save repeats the same work next time.
                     try:

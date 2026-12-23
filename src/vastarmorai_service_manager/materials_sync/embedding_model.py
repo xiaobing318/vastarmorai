@@ -149,14 +149,20 @@ def _file_digest(path: Path, cancelled: Callable[[], bool]) -> str:
     return digest.hexdigest()
 
 
-def fingerprint(config: LauncherConfig, preset: Preset, cancelled: Callable[[], bool]) -> str:
-    """Content identity is independent of deployment paths, GPU placement and score filtering."""
+def fingerprint(config: LauncherConfig, preset: Preset, cancelled: Callable[[], bool],
+                include_text: bool = False) -> str | tuple[str, str]:
+    """Preserve the full content identity. Optionally derive a text identity in the same pass."""
     settings = config.raw["embeddingServer"]
     weights = [_file_digest(path, cancelled) for path in preset.model_files]
     projections = [_file_digest(path, cancelled) for path in preset.projection_files]
-    identity = [preset.name, preset.options, weights, projections,
-                settings["queryTemplate"], settings["documentTemplate"], settings["inputBytes"]]
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def identity(projectors: list[str]) -> str:
+        fields = [preset.name, preset.options, weights, projectors,
+                  settings["queryTemplate"], settings["documentTemplate"], settings["inputBytes"]]
+        return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    full = identity(projections)
+    return (full, identity([])) if include_text and projections else full
 
 
 def clean_environment(env: dict[str, str]) -> dict[str, str]:

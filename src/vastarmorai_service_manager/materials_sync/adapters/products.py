@@ -107,6 +107,16 @@ def catalog(doc: HtmlElement, url: str, series: str) -> Page:
     return Page(tuple(records), destinations)
 
 
+def picture_archives(facts: dict) -> tuple[str, ...]:
+    """Only a specifically labelled product download can authorize a ZIP."""
+    downloads = facts.get("downloads", ())
+    other = {target.partition("#")[0] for name, target in downloads if name != "产品图片"}
+    other.update(row["url"].partition("#")[0] for row in facts.get("drivers", ()))
+    return unique(target for name, target in downloads if name == "产品图片" and target.partition("#")[0] not in other
+                  and target.startswith((ORIGIN + "/", "https://www.vastarmor.com/"))
+                  and urlsplit(target).path.lower().endswith(".zip"))
+
+
 def product(doc: HtmlElement, url: str, series: str, stem: str) -> Page:
     head, tabs = one(doc, "Pro_con"), one(doc, "Pro-info-two")
     title_node = one(head, "tit_shell")
@@ -128,7 +138,7 @@ def product(doc: HtmlElement, url: str, series: str, stem: str) -> Page:
     if "型号" in labels:
         require(sku_list(dict(specs)["型号"]) == facts["skus"], "产品详情的型号与规格表不一致")
     intro = one(tabs, "Tab_onc_one")
-    facts.update(specifications=specs, description_images=list(assets(intro, url)))
+    facts.update(specifications=specs, description_images=list(assets(intro, url, images_only=True)))
     downloads = one(tabs, "Tab_onc_three")
     attachment_rows = []
     for item in downloads.find_class("ol"):
@@ -151,7 +161,7 @@ def product(doc: HtmlElement, url: str, series: str, stem: str) -> Page:
     facts["drivers"] = [] if series == "eGPU-Dock" else items
     facts["series"] = series
     # Gallery originals belong to this SKU, but their appearance cannot establish a specification.
-    facts["gallery_images"] = list(assets(one(doc, "Pro-info-one"), url))
+    facts["gallery_images"] = list(assets(one(doc, "Pro-info-one"), url, images_only=True))
     content = [
         f"## 产品身份\n\n- 产品编号：{facts['model']}\n- 所属系列：{series}",
         "## 官网概览\n\n" + table(["参数", "官网记录"], overview),
@@ -171,5 +181,5 @@ def product(doc: HtmlElement, url: str, series: str, stem: str) -> Page:
         f"{ROOT}/{_directory(series)}/{stem}.md", url, title, "product_detail",
         "\n\n".join(content), ".Pro_con, .Pro-info-two", facts=facts,
         related=(f"{ORIGIN}/{series}/", f"{ORIGIN}/download/", *links(tabs, url)),
-        resources=(*facts["gallery_images"], *assets(tabs, url)),
+        resources=(*facts["gallery_images"], *assets(tabs, url), *picture_archives(facts)),
     ),))

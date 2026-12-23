@@ -1,4 +1,4 @@
-"""Bounded raster input and one authenticated, cancellable SmartXH transcription."""
+"""Bounded media and cancellable SmartXH requests on the private router."""
 
 from __future__ import annotations
 
@@ -39,25 +39,47 @@ class InvalidImage(ValueError):
     """The original needs human inspection."""
 
 
-def fingerprint(preset: Path, cancelled: Callable[[], bool]) -> str:
-    """Bind private candidates to the deployed preset, both weights and the prompt."""
+def identities(preset: Path, cancelled: Callable[[], bool]) -> dict[str, str]:
+    """Hash all model shards once, even when both vision and text are enabled."""
     settings = checked_path(preset).read_text(encoding="utf-8-sig")
     section = ""
     paths = {}
+    options = []
     for line in settings.splitlines():
         line = re.split(r"[#;]", line, maxsplit=1)[0].strip()
         if line.startswith("["):
             section = line
         elif section == f"[{_MODEL}]" and (match := PRESET_LINE.fullmatch(line)):
-            if match[1] in ("model", "mmproj"):
-                paths[match[1]] = Path(match[3])
-    if paths.keys() != {"model", "mmproj"}:
+            if match[1] in ("model", "m", "LLAMA_ARG_MODEL"):
+                paths["model"] = Path(match[3])
+            elif match[1] in ("mmproj", "mm", "LLAMA_ARG_MMPROJ"):
+                paths["mmproj"] = Path(match[3])
+            else:
+                options.append((match[1], match[3]))
+    if "model" not in paths:
+        raise ValueError("缺少 SmartXH 模型预设")
+    model = hashlib.sha256(json.dumps(options).encode())
+    # Preserve the identity of the existing transcription cache.
+    transcription = hashlib.sha256((_PROMPT + settings).encode())
+    for part in _weights(paths["model"]):
+        digest = _file_digest(part, cancelled).encode("ascii")
+        transcription.update(digest)
+        model.update(digest)
+    result = {"text": model.hexdigest(), "visual": "", "transcription": ""}
+    if "mmproj" in paths:
+        for part in _weights(paths["mmproj"]):
+            digest = _file_digest(part, cancelled).encode("ascii")
+            transcription.update(digest)
+            model.update(digest)
+        result.update(visual=model.hexdigest(), transcription=transcription.hexdigest())
+    return result
+
+
+def fingerprint(preset: Path, cancelled: Callable[[], bool]) -> str:
+    identity = identities(preset, cancelled)["transcription"]
+    if not identity:
         raise ValueError("缺少 SmartXH 视觉预设")
-    digest = hashlib.sha256((_PROMPT + settings).encode())
-    for path in (paths["model"], paths["mmproj"]):
-        for part in _weights(path):
-            digest.update(_file_digest(part, cancelled).encode("ascii"))
-    return digest.hexdigest()
+    return identity
 
 
 def raster(data: bytes) -> str:
@@ -150,15 +172,46 @@ async def released(client: httpx.AsyncClient, slot: int) -> None:
 
 
 async def transcribe(client: httpx.AsyncClient, image: str, slot: int) -> str:
+    text = await _request(client, slot, _PROMPT, (image,), 1200, False)
+    return "" if text == "[无文字]" else text
+
+
+async def complete(client: httpx.AsyncClient, slot: int, prompt: str, image: bytes | None = None, *,
+                   detail: bytes | None = None, max_tokens: int = 512, json_object: bool = False) -> str:
+    """Accept only local PNG views already rendered by the document reader."""
+    if detail is not None and image is None:
+        raise InvalidImage
+    images = [png for png in (image, detail) if png is not None]
+    # Budget both views together before allocating their data URLs. A 2 KiB
+    # margin covers the fixed JSON envelope and both image content headers.
+    size = len(json.dumps(prompt, ensure_ascii=False).encode()) + 2048
+    pixels = 0
+    for png in images:
+        area = int.from_bytes(png[16:20]) * int.from_bytes(png[20:24])
+        size += 4 * ((len(png) + 2) // 3)
+        pixels += area
+        if (not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") or not area
+                or size > _MAX_BYTES or pixels > _MAX_PIXELS):
+            raise InvalidImage
+    urls = tuple("data:image/png;base64," + base64.b64encode(png).decode("ascii") for png in images)
+    return await _request(client, slot, prompt, urls, max_tokens, json_object)
+
+
+async def _request(client: httpx.AsyncClient, slot: int, prompt: str, urls: tuple[str, ...],
+                   max_tokens: int, json_object: bool) -> str:
+    content = [{"type": "text", "text": prompt}]
+    for url in urls:
+        content.append({"type": "image_url", "image_url": {"url": url}})
     body = {
-        "model": _MODEL, "stream": True, "temperature": 0, "max_tokens": 1200,
+        "model": _MODEL, "stream": True, "temperature": 0, "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": False}, "id_slot": slot, "tool_choice": "none",
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": _PROMPT}, {"type": "image_url", "image_url": {"url": image}},
-        ]}],
+        "messages": [{"role": "user", "content": content}],
     }
+    if json_object:
+        body["response_format"] = {"type": "json_object"}
     parts = []
     finish = None
+    length = 0
     async with client.stream("POST", "/v1/chat/completions", params={"autoload": "false"}, json=body) as response:
         response.raise_for_status()
         async for line in response.aiter_lines():
@@ -171,13 +224,18 @@ async def transcribe(client: httpx.AsyncClient, image: str, slot: int) -> str:
                 if finish != "stop":
                     break
                 text = "".join(parts).strip()
-                if not text or len(text) > 4096:
+                if not text:
                     raise InvalidImage
-                return "" if text == "[无文字]" else text
+                return text
             for choice in json.loads(data)["choices"]:
                 delta = choice.get("delta", {})
-                if delta.get("tool_calls"):
+                piece = delta.get("content") or ""
+                if not isinstance(piece, str) or delta.get("tool_calls"):
                     raise InvalidImage
-                parts.append(delta.get("content") or "")
+                length += len(piece)
+                if length > 4096:
+                    raise InvalidImage
+                if piece:
+                    parts.append(piece)
                 finish = choice.get("finish_reason") or finish
     raise ValueError("视觉识别未完整返回")

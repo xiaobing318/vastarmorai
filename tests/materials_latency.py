@@ -187,7 +187,7 @@ def crawl_latency(client: httpx.Client, gateway: str, key: str, runtime: dict, l
     model = runtime["processes"]["llama"]
     assert processes.is_alive(supervisor) and processes.is_alive(model), "请检查管理进程和模型进程"
     process = psutil.Process(supervisor["pid"])
-    with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"}, trust_env=False,
+    with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"} if key else {}, trust_env=False,
                       timeout=60, limits=httpx.Limits(keepalive_expiry=30)) as chat:
         _request(chat)
         points = [_crawl_point(status(client), task)]
@@ -352,7 +352,7 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path) 
     """Use the managed worker and backlog from this live test. Do not inject fake visual tasks."""
     if status(client)["hybridStatus"] not in ("disabled", "ready"):
         raise ValueError("Wait for a ready index or use a lexical profile before measuring vision")
-    with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"},
+    with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"} if key else {},
                       trust_env=False, timeout=60, limits=httpx.Limits(keepalive_expiry=30)) as chat:
         _request(chat)
         baseline = [_request(chat)[1] for _ in range(TRIALS)]

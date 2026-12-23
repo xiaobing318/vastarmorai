@@ -22,6 +22,8 @@ test('first setup, renewal and gateway edits preserve authentication and saved v
   t => runBrowserFixture(t, 'gateway-browser.html', { size: '390,844' }));
 test('materials browsing, synchronization, migration and rollback remain safe on a narrow viewport',
   t => runBrowserFixture(t, 'materials-browser.html', { size: '390,844' }));
+test('manual materials preview, import, progress and evidence review use the active edition',
+  t => runBrowserFixture(t, 'knowledge-browser.html', { size: '390,844' }));
 test('session branch graph selects true message paths and preserves ledger navigation',
   t => runBrowserFixture(t, 'sessions-browser.html', { size: '1440,1000' }));
 test('session ledger uses cards and respects reduced motion on a narrow viewport',

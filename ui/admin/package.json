@@ -1,12 +1,12 @@
 {
   "name": "vastarmorai-admin",
-  "version": "0.18.2",
+  "version": "0.19.0",
   "private": true,
   "type": "module",
   "scripts": {
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "npm run test:unit && node --test tests/mcp-browser.test.mjs",
-    "test:unit": "node --experimental-strip-types --test tests/usage.test.ts tests/settings.test.ts tests/session-tree.test.ts tests/logs.test.ts",
+    "test:unit": "node --experimental-strip-types --test tests/usage.test.ts tests/settings.test.ts tests/session-tree.test.ts tests/logs.test.ts tests/knowledge.test.ts",
     "build": "vite build"
   },
   "devDependencies": {

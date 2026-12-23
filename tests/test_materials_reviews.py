@@ -596,3 +596,163 @@ def test_dynamic_column_images_require_separate_review_per_owner(kind):
     assert first["input"] != second["input"] and first["method"] == second["method"] == "vision"
     source["withdrawn"] = [IMAGE]
     assert not list(inputs(KEY, "服务说明", source, assets))
+
+
+def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", **fragment):
+    from vastarmorai_mcp_materials import official_copies
+
+    source = repo.sources()[path]
+    raw = repo.snapshot().documents[path]
+    links = {u: repo.assets()[u]["sha256"] for u in repo.links()[path]}
+    source["understanding"] = {
+        "processor": processor, "state": "ready", "overview": "仅用于检索",
+        "binding": official_copies.binding(path, raw, source, links),
+        "fragments": [{"url": url, "sha256": links[url], "name": "image.png", "location": "原件局部", "text": "",
+                       "summary": "模型摘要不得直接回答", "visual": True, "uncertain": "",
+                       "pending": list(claims), **fragment}],
+    }
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, {}, understandings={path: source["understanding"]}), parent)
+
+
+@pytest.mark.parametrize("change", ["bytes", "withdraw", "revoke"])
+def test_pdf_only_manual_keeps_review_on_identical_recrawl_only(site, monkeypatch, change):
+    from tests.knowledge_samples import _pdf
+
+    repo, pages = site
+    page = ORIGIN + "/Manual/"
+    url = ORIGIN + "/static/upload/manual.pdf"
+    path = "ServiceSupport/UserManual/index.md"
+    html = ('<html><div class="Quality-box"><div class="Quality-title">使用说明</div>'
+            '<div class="Quality-con">{}</div></div></html>')
+    pages[page] = html.format(f'<a href="{url}"></a>').encode()
+    pages[url] = _pdf("BT /F 12 Tf 30 80 Td (ECO 25 L/min) Tj ET")
+    monkeypatch.setattr(adapters, "SEEDS", (BRAND, page))
+    assert _run(repo)["candidate"]
+    assert not _body(repo, path)
+    _copy(repo, "ECO 25 L/min", path=path, url=url, name="manual.pdf", location="第 1 页")
+    row, = (item for item in reviews.listing(repo)["items"] if item["path"] == path)
+    _publish(repo, _request(repo, "approve", row["id"]))
+    assert row["text"] in _body(repo, path)
+    assert _run(repo)["candidate"] is None
+    assert row["text"] in _body(repo, path)
+    assert any(item["id"] == row["id"] and item["status"] == "approved" for item in reviews.listing(repo)["items"])
+    if change == "bytes":
+        pages[url] = _pdf("BT /F 12 Tf 30 80 Td (ECO 42 L/min) Tj ET")
+    elif change == "withdraw":
+        pages[page] = html.format("<p>新版说明暂未提供</p>").encode()
+    else:
+        _publish(repo, _request(repo, "revoke", row["id"]))
+    _run(repo)
+    assert row["text"] not in repo.snapshot().documents[path]
+    assert not any(item["path"] == path and item["status"] == "approved" for item in reviews.listing(repo)["items"])
+
+
+def test_interpreted_attachment_explicit_approval_rejection_revoke_and_crawl(site, tmp_path):
+    repo, _ = site
+    _copy(repo, CURRENT, TRANSCRIPT)
+    same, new = reviews.listing(repo)["items"]
+    assert same["method"] == new["method"] == "understanding"
+    assert not reviews.automatic(repo) and TRANSCRIPT not in _body(repo)
+    assert _publish(repo, _request(repo, "reject", same["id"])) is None
+    _publish(repo, _request(repo, "approve", new["id"]))
+    assert TRANSCRIPT in _body(repo) and "模型摘要" not in _body(repo)
+    assert _run(repo)["candidate"] is None
+    assert [row["status"] for row in reviews.listing(repo)["items"]] == ["rejected", "approved"]
+    moved = _export(repo, tmp_path)
+    approved = next(row for row in reviews.listing(moved)["items"] if row["status"] == "approved")
+    assert approved["id"] == new["id"]
+    _publish(moved, _request(moved, "revoke", approved["id"]))
+    assert TRANSCRIPT not in _body(moved)
+    _copy(moved, TRANSCRIPT, processor="new-processor")
+    revoked, = reviews.listing(moved)["items"]
+    assert revoked["status"] == "revoked"
+
+
+def test_interpretation_does_not_inherit_transcription_or_obsolete_binding(site):
+    repo, pages = site
+    _image(repo, TRANSCRIPT)
+    old, = reviews.listing(repo)["items"]
+    _publish(repo, _request(repo, "approve", old["id"]))
+    claim = "新理解独有的表述"
+    _copy(repo, claim)
+    new = next(row for row in reviews.listing(repo)["items"] if row["method"] == "understanding")
+    _publish(repo, _request(repo, "approve", new["id"]))
+    assert claim in _body(repo) and TRANSCRIPT in _body(repo)
+    _copy(repo, claim, processor="updated")
+    assert claim not in _body(repo) and TRANSCRIPT in _body(repo)
+    pending = next(row for row in reviews.listing(repo)["items"] if row["method"] == "understanding")
+    assert pending["id"] != new["id"] and pending["status"] == "pending"
+    _publish(repo, _request(repo, "approve", pending["id"]))
+    pages[IMAGE] = PNG + b"changed"
+    assert _run(repo)["candidate"]
+    assert not reviews.listing(repo)["items"] and claim not in _body(repo) and TRANSCRIPT not in _body(repo)
+
+
+def test_revoking_transcript_revokes_same_interpreted_claim(site):
+    repo, _ = site
+    _image(repo)
+    _copy(repo, TRANSCRIPT)
+    proposals = {row["method"]: row["id"] for row in reviews.listing(repo)["items"]}
+    assert set(proposals) == {"vision", "understanding"}
+    _publish(repo, _request(repo, "approve", *proposals.values()))
+    assert TRANSCRIPT in _body(repo)
+    _publish(repo, _request(repo, "revoke", proposals["vision"]))
+    assert TRANSCRIPT not in _body(repo)
+    assert [row["status"] for row in reviews.listing(repo)["items"]] == ["revoked", "revoked"]
+
+
+def test_interpretation_excludes_page_only_and_missing_or_unrelated_assets(site):
+    from vastarmorai_mcp_materials import official_copies
+    from vastarmorai_service_manager.materials_sync.reviews_cache import understanding_rows
+
+    repo, _ = site
+    _copy(repo, TRANSCRIPT)
+    source = repo.sources()[KEY]
+    raw = repo.snapshot().documents[KEY]
+    copy = source["understanding"]
+    part, = copy["fragments"]
+    links = {IMAGE: part["sha256"]}
+    for fields in ({"pageAssets": [IMAGE]}, {"withdrawn": [IMAGE]}, {"missingAssets": [{"url": IMAGE}]}):
+        changed = {**source, **fields}
+        copy["binding"] = official_copies.binding(KEY, raw, changed, links)
+        assert not list(understanding_rows(KEY, "", raw, changed, links))
+    copy["binding"] = official_copies.binding(KEY, raw, source, links)
+    for fields in ({"url": BRAND}, {"url": IMAGE + "x"}, {"sha256": "b" * 64}, {"location": ""}):
+        copy["fragments"] = [{**part, **fields}]
+        assert not list(understanding_rows(KEY, "", raw, source, links))
+
+
+@pytest.mark.parametrize("suffix", ["pdf", "zip", "xlsx"])
+def test_new_official_file_approval_respects_explicit_product_fields(site, suffix):
+    from tests.test_materials_xlsx import workbook
+
+    repo, _ = site
+    url = ORIGIN + "/static/upload/panel." + suffix
+    name = {"pdf": "产品手册", "zip": "产品图片", "xlsx": "产品参数"}[suffix]
+    facts = {"skus": ["AH-01"], "downloads": [[name, url]], "specifications": [["显存大小", "16GB"]]}
+    record = adapters.Record("Products/AH-01.md", ORIGIN + "/Alloy/01.html", "产品", "product_detail",
+                             "# 产品\n\n- 产品编号：AH-01\n\n- 显存大小：16GB", "product_detail:01", ".product",
+                             facts=facts, asset_urls=(url,))
+    _prepare(repo, [record], workbook() if suffix == "xlsx" else b"archived")
+    _copy(repo, "显存大小：8GB", "显 存大小：32GB", "适配：AH-02", "适配：RX 9070", "显存容量：8GB",
+          "特点：显存大小8GB", "散热：涡轮散热",
+          path=record.path, url=url, name="sheet.png")
+    rows = [row for row in reviews.listing(repo)["items"] if row["method"] == "understanding"]
+    *invalid, ok = rows
+    assert len(invalid) == 6
+    for item in invalid:
+        assert item["error"]
+        with pytest.raises(ValueError):
+            reviews.validate(repo, **_request(repo, "approve", item["id"]))
+    if suffix == "zip":
+        assert "sheet.png" in ok["basis"]
+    _publish(repo, _request(repo, "approve", ok["id"]))
+    assert "散热：涡轮散热" in _body(repo, record.path)
+    assert "显存大小：16GB" in _body(repo, record.path) and "8GB" not in _body(repo, record.path)
+    if suffix == "xlsx":
+        _copy(repo, "散热：双风扇", path=record.path, url=url)
+        other = next(row for row in reviews.listing(repo)["items"] if row["method"] == "understanding")
+        with pytest.raises(ValueError, match="参数表"):
+            _publish(repo, _request(repo, "approve", other["id"]))
+        assert "双风扇" not in _body(repo, record.path)

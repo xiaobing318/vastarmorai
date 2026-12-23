@@ -12,7 +12,10 @@ from .. import state
 def registration(path: Path) -> dict | None:
     marker = state.read_json(path.with_suffix(".registration.json"))
     if marker is not None and not (
-            set(marker) - {"lastSlot", "reservation"} == {"uuid", "device", "inode", "owned"}
+            set(marker) - {"lastSlot", "reservation", "knowledgeHolds"} == {"uuid", "device", "inode", "owned"}
+            and isinstance(marker.get("knowledgeHolds", {}), dict)
+            and all(re.fullmatch("[0-9a-f]{64}", k) and type(v) is int and v > 0
+                    for k, v in marker.get("knowledgeHolds", {}).items())
             and (marker.get("lastSlot") is None or isinstance(marker["lastSlot"], str))
             and ("reservation" not in marker or (
                 isinstance(marker["reservation"], dict) and set(marker["reservation"]) == {"task", "slot"}

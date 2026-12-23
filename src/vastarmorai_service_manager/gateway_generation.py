@@ -19,6 +19,20 @@ MAX_EVENT_BYTES = 256 * 1024
 # SmartXH clients can send the tool schemas without the MCP server's instructions.
 _MATERIALS = {"get_products_info", "get_service_support_info", "get_sales_network_info",
               "get_social_media_info", "get_about_vastarmor_info"}
+_KNOWLEDGE = "get_knowledge_info"
+_OFFICIAL = re.compile(r"官网|官方网站|官方(?:资料|参数|规格|文档|信息|数据)")
+_MANUAL = re.compile(r"录入的?(?:资料|数据|文档)|后台(?:资料|数据|录入)|本地资料|知识库")
+_KNOWLEDGE_QUERY = re.compile(
+    r"资料库|测试环境|性能(?:测试|数据|实测|对比)|大模型推理|推理性能|"
+    r"吞吐量|并发推理|推理速度|tokens?\s*/\s*s|speed[- ]?bench", re.I,
+)
+_DOCUMENT_QUERY = re.compile(r"(?:根据|查询|查看|检索).{0,10}(?:资料|文档|表格|图表|报告)")
+_KNOWLEDGE_FOLLOW = re.compile(r"卡|并发|配置|模型|量化|差距|实测|延迟|速度|性能|测试|数据|提速|图表|核对|详细|复核|原件|更快")
+_KNOWLEDGE_RULE = (
+    "录入资料和实测数据用 get_knowledge_info，每轮补全硬件、模型及要求的测试条件重新查证。"
+    "只用本轮返回的 content，区分后台录入资料和官网信息。录入资料不附链接、文件名或内部标识。"
+    "所问条件没有数据时明确说明缺项。"
+)
 _LOOKUP = "为最后一个用户问题调用最匹配的资料工具。请用上下文补齐主语，保留本轮条件，直接发出工具调用。"
 _LOOKUP_LIMIT = 1024
 _WEB_CHECK = "完整型号在本轮资料中查无记录时，只用联网工具核对官网原文，不再并行重复检索同一缺项。"
@@ -42,20 +56,24 @@ _FOLLOW = re.compile(
 )
 
 
-def _requires_materials(messages: list[dict]) -> bool:
-    """Only the first generation of an identifiable brand enquiry needs a mandatory lookup."""
-    last = messages[-1]
+def _question(last: dict) -> str:
     text = last.get("content")
     if last.get("role") != "user":
-        return False
+        return ""
     if isinstance(text, list):
         text = " ".join(part["text"] for part in text if part.get("type") == "text")
-    if not isinstance(text, str):
-        return False
+    return text if isinstance(text, str) else ""
+
+
+def _requires_materials(messages: list[dict]) -> bool:
+    """Only the first generation of an identifiable brand enquiry needs a mandatory lookup."""
+    text = _question(messages[-1])
     if (re.search(r"翻译|润色|改写|写首|写一首|写一篇|设计一个|创作(?:一|个|首|篇)|写代码", text)
             and not re.search(r"核实|查证|核对", text)):
         return False
-    if _BRAND.search(text) or _SKU.search(_normalise(text)):
+    if (_BRAND.search(text) or _SKU.search(_normalise(text))
+            or re.match(r"^\s*(?:请)?(?:根据|查询|查看|检索|对照)\s*(?:官网|官方资料)", text)
+            or _OFFICIAL.search(text) and _MANUAL.search(text)):
         return True
     if not _FOLLOW.search(text):
         return False
@@ -64,9 +82,47 @@ def _requires_materials(messages: list[dict]) -> bool:
         if message.get("role") == "user":
             return False
         if message.get("role") == "assistant" and any(
-                call.get("function", {}).get("name") in _MATERIALS for call in message.get("tool_calls") or ()):
+                call.get("function", {}).get("name") in _MATERIALS
+                or _OFFICIAL.search(text) and call.get("function", {}).get("name") == _KNOWLEDGE
+                for call in message.get("tool_calls") or ()):
             return True
     return False
+
+
+def _requires_knowledge(messages: list[dict]) -> bool:
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, list) and any(part.get("type") != "text" for part in content):
+        return False
+    text = _question(last)
+    if _OFFICIAL.search(text) or re.search(r"翻译|润色|改写|写代码|写一篇|写首|创作", text):
+        return False
+    if _MANUAL.search(text) or _KNOWLEDGE_QUERY.search(text):
+        return True
+    if _DOCUMENT_QUERY.search(text) and not (_BRAND.search(text) or _SKU.search(_normalise(text))):
+        return True
+    if not (_FOLLOW.search(text) or _KNOWLEDGE_FOLLOW.search(text)):
+        return False
+    if re.search(r"官网|驱动|售后|质保|客服|经销商", text):
+        return False
+    for message in reversed(messages[:-1]):
+        if message.get("role") == "user":
+            break
+        if message.get("role") == "assistant" and any(
+                call.get("function", {}).get("name") == _KNOWLEDGE for call in message.get("tool_calls") or ()):
+            return True
+    return False
+
+
+def _needs_supplement(messages: list[dict], latest: int) -> bool:
+    """An explicit two-source question starts with the website, then requests local evidence once."""
+    text = _question(messages[latest])
+    if not (_OFFICIAL.search(text) and _MANUAL.search(text)):
+        return False
+    called = {call.get("function", {}).get("name")
+              for message in messages[latest + 1:] if message.get("role") == "assistant"
+              for call in message.get("tool_calls") or ()}
+    return bool(called & _MATERIALS and _KNOWLEDGE not in called)
 
 
 def _bound_lookup(request: dict) -> None:
@@ -93,7 +149,7 @@ def _omit_previous_evidence(messages: list[dict]) -> None:
             pending = {
                 call["id"] for call in message.get("tool_calls") or ()
                 if isinstance(call.get("id"), str) and call["id"]
-                and call.get("function", {}).get("name") in _MATERIALS
+                and call.get("function", {}).get("name") in _MATERIALS | {_KNOWLEDGE}
             }
         elif message.get("role") == "tool":
             if message.get("tool_call_id") in pending:
@@ -123,8 +179,8 @@ def _product_miss(messages: list[dict]) -> bool:
 
 
 def grounded_chat(body: bytes, limit: int) -> bytes | None:
-    """Scope the first automatic tool choice to official evidence. Never change explicit choices."""
-    if b'"tools"' not in body or b'get_social_media_info' not in body:
+    """Scope the first automatic tool choice without changing explicit choices."""
+    if b'"tools"' not in body or (b'get_social_media_info' not in body and b'get_knowledge_info' not in body):
         return None
     try:
         request = json.loads(body)
@@ -135,21 +191,30 @@ def grounded_chat(body: bytes, limit: int) -> bytes | None:
         if not isinstance(tools, list) or not isinstance(messages, list) or not messages:
             return None
         names = {item["function"]["name"] for item in tools if item.get("type") == "function"}
-        if not _MATERIALS <= names:
+        official = _MATERIALS <= names
+        if not official and _KNOWLEDGE not in names:
             return None
-        if (_requires_materials(messages) and not request.get("response_format")
+        latest = next((i for i in reversed(range(len(messages))) if messages[i].get("role") == "user"), 0)
+        supplement = official and messages[-1].get("role") == "tool" and _needs_supplement(messages, latest)
+        knowledge = _KNOWLEDGE in names and (supplement or _requires_knowledge(messages))
+        if ((knowledge or official and _requires_materials(messages)) and not request.get("response_format")
                 and not request.get("grammar") and not request.get("json_schema")):
-            # After the MCP client returns a tool result the normal catalogue,
-            # including web fallback, is available for the rest of this turn.
+            # An explicit two-source comparison gets one lookup per source
+            # before returning to the normal catalogue, including web fallback.
+            offered = {_KNOWLEDGE} if knowledge else _MATERIALS
             request["tools"] = [tool for tool in tools
-                                if tool.get("type") == "function" and tool["function"]["name"] in _MATERIALS]
+                                if tool.get("type") == "function" and tool["function"]["name"] in offered]
             request["tool_choice"] = "required"
             _bound_lookup(request)
-            _omit_previous_evidence(messages)
+            _omit_previous_evidence(messages[:latest])
             instruction = _LOOKUP
         else:
-            instruction = _GROUNDING
-            if "web_search" in names and messages[-1].get("role") == "tool":
+            instruction = (_GROUNDING if official else "") + (_KNOWLEDGE_RULE if _KNOWLEDGE in names else "")
+            if _KNOWLEDGE in names and messages[-1].get("role") == "tool":
+                # Tool selection and answer generation are separate requests.
+                # Earlier payloads may belong to entries that have since been withdrawn.
+                _omit_previous_evidence(messages[:latest])
+            if official and "web_search" in names and messages[-1].get("role") == "tool":
                 instruction += _WEB_CHECK
                 if _product_miss(messages):
                     request.setdefault("parallel_tool_calls", False)

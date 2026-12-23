@@ -95,6 +95,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             env.pop(name)
     if key:
         env["LLAMA_API_KEY"] = key
+    elif getattr(args, "browser", False):
+        env.pop("LLAMA_API_KEY", None)
     home = root / "home"
     env.update(VASTARMORAI_HOME=str(home), TMPDIR=str(root), TEMP=str(root), TMP=str(root),
                PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
@@ -120,7 +122,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     assert raw["configurationVersion"] == 5 and sync["hybrid"]
     _check_crawl_defaults(sync, legacy=legacy_limits)
     # Keep the control lexical even if the final package defaults to hybrid.
-    sync["hybrid"] = missing or bool(key and args.hybrid)
+    sync["hybrid"] = missing or bool((key or getattr(args, "browser", False)) and args.hybrid)
     if sync["hybrid"]:
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
     if (args.latency or getattr(args, "live", False)) and not missing:

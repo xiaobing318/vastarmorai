@@ -660,6 +660,8 @@ def verify_materials_tool(
 ) -> None:
     expected = {"get_products_info", "get_service_support_info", "get_social_media_info",
                 "get_sales_network_info", "get_about_vastarmor_info"}
+    if packaged_materials:
+        expected.add("get_knowledge_info")
     if names != expected:
         raise RuntimeError(f"Frozen MCP tools differ: {names}")
     query = ""

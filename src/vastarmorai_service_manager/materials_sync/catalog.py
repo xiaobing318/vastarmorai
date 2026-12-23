@@ -18,7 +18,8 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, parse_docu
 from . import coverage
 
 
-_SUMMARY = ("path,title,section,url,status,coalesce(json_extract(source,'$.verifiedDate'),verified),"
+_SUMMARY = ("path,title,section,CASE WHEN section='Knowledge' THEN '' ELSE url END,status,"
+            "coalesce(json_extract(source,'$.verifiedDate'),verified),"
             f"{coverage.WARNING},restriction,{coverage.CONFLICT}")
 _SUMMARY_KEYS = ("path", "title", "section", "sourceUrl", "sourceStatus", "verifiedAt", "warning")
 _TASK_KEYS = ("id", "kind", "status", "startedAt", "finishedAt", "progress", "report")
@@ -89,7 +90,14 @@ def _eligibility(path: Path, version: int, revision: str) -> dict[str, str]:
         raise
     if snapshot.head.revision != revision:
         raise StaleRevision("资料版本已变化，请刷新后再试")
-    return database_index.evidence_statuses(snapshot)
+    states = database_index.evidence_statuses(snapshot)
+    # The five public categories deliberately exclude even unrestricted manual pairs.
+    with database.reader(path) as db:
+        selection(db, version, revision)
+        for key, status, restriction in db.execute(
+                "SELECT path,status,restriction FROM documents WHERE version=? AND section='Knowledge'", (version,)):
+            states[key] = "restricted" if restriction else "verified" if status == "body_verified" else "unverified"
+    return states
 
 
 @contextmanager
@@ -248,7 +256,7 @@ def overview(path: Path) -> dict:
 
 def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,
               version: int | None = None, revision: str | None = None, status: str = "", source: str = "") -> dict:
-    if (page < 1 or not 1 <= page_size <= 100 or section and section not in CATEGORY_DIRECTORIES
+    if (page < 1 or not 1 <= page_size <= 100 or section and section not in CATEGORY_DIRECTORIES and section != "Knowledge"
             or status not in STATUS_FILTERS):
         raise ValueError("无效的资料分类或分页参数")
     with _view(path, version, revision) as (db, head, selected, eligibility):
@@ -289,9 +297,12 @@ def document(db_path: Path, path: str, *, version: int | None = None, revision: 
                       "JOIN assets USING(version,url) JOIN blobs ON sha256=digest "
                       "WHERE version=? AND path=? ORDER BY position", args)]
     raw = row[9]
-    parsed = parse_document(path, raw)
-    metadata = json.loads(json.dumps(parsed.metadata, default=lambda value: value.isoformat()))
     source = json.loads(row[10])
+    if source.get("sourceKind") == "manual":
+        metadata = {"section": "Knowledge", "source_kind": "manual", "dataset": source["knowledge"]["dataset"]}
+    else:
+        parsed = parse_document(path, raw)
+        metadata = json.loads(json.dumps(parsed.metadata, default=lambda value: value.isoformat()))
     if source.get("verifiedDate"):
         metadata.update(verified_at=source["verifiedDate"], last_checked_at=source["verifiedDate"])
     result = _summary(row, eligibility)

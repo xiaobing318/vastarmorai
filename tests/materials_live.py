@@ -28,7 +28,7 @@ from tests import materials_latency
 from tests.materials_versions import API, catalog, save_snapshot, status
 from vastarmorai_mcp_materials import database, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
-from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
+from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES
 from vastarmorai_service_manager import state
 
 
@@ -174,8 +174,9 @@ async def query(gateway: str, key: str, command: str, argument: str, messages: l
         raise ValueError("请先输入 ask 问题，或使用 tool 工具名 问题")
     if command == "tool":
         tool, _, question = argument.partition(" ")
-        if tool not in TOOL_CATEGORIES or not question.strip():
-            raise ValueError(f"请提供问题，支持的资料工具为 {', '.join(TOOL_CATEGORIES)}")
+        public_tools = (*TOOL_CATEGORIES, KNOWLEDGE_TOOL)
+        if tool not in public_tools or not question.strip():
+            raise ValueError(f"请提供问题，支持的资料工具为 {', '.join(public_tools)}")
     async with customer_stack.connect(gateway, "SmartXH") as chat:
         if command == "tool":
             reply = await chat.session.call_tool(tool, {"query": question.strip()})

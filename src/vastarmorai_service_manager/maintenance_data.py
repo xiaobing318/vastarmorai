@@ -113,6 +113,8 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
         keep.update(directory / _relative(name) for name in original)
         if area == "data" and entry.get("vectorCacheEnrolled") is True:
             known.update(_vector_cache_files(user.cache / directory.name))
+        if area == "data" and entry.get("knowledgeCacheEnrolled") is True:
+            known.update(_vector_cache_files(user.cache / directory.name / "knowledge"))
         if area == "data" and entry.get("materialsEnrolled") is True and "materials.activation.json" not in original:
             activation = directory / "materials.activation.json"
             try:
@@ -126,8 +128,11 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
             # Preserve migration and rollback files together until recovery is complete.
             pending = DATABASE_FILES - {database.name, "materials.registration.json"}
             if not any(os.path.lexists(directory / name) for name in pending) and is_owned(database):
+                from .materials_sync.knowledge_intake import owned_files
+
                 known.update((database, directory / "materials.registration.json"))
                 known.update(_materials_caches(user.cache / directory.name, database))
+                known.update(owned_files(database))
         if area != "logs":
             known.update(directory / name for name in (_DATA_FILES if area == "data" else _STATE_FILES))
         elif directory.is_dir():

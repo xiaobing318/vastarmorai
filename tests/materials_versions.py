@@ -217,9 +217,11 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
                 key = "id" if table == "versions" else "version"
                 query = f"SELECT * FROM {table} WHERE {key}=?"
                 assert sorted(src.execute(query, (version,))) == sorted(dst.execute(query, (version,))), table
-        excluded = {"localChanges", "unconfirmed", "missingDraft"}
+        # The rollback fence belongs to the source UUID and its local, unpublished jobs.
+        excluded = {"localChanges", "unconfirmed", "missingDraft", "lastRollback"}
         notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k not in excluded}
         extracted = {k: json.loads(v) for k, v in dst.execute("SELECT name,content FROM maintenance")}
+        assert "lastRollback" not in extracted
         assert notes.keys() == extracted.keys()
         if selected is not None:
             ids = dict(src.execute("SELECT path,identity FROM identities WHERE version=?", (selected,)))

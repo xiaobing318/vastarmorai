@@ -96,5 +96,16 @@ def get_provider(service_type: str) -> ServiceProvider:
         raise ValueError("Unsupported MCP service type") from None
 
 
+def instance_tools(path: Path, service: dict) -> list[str]:
+    tools = list(get_provider(service["type"]).tools())
+    if service["type"] == "materials":
+        from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
+        from .materials_sync.runtime import is_builtin
+
+        if is_builtin(path, service):
+            tools.append(KNOWLEDGE_TOOL)
+    return tools
+
+
 def run_service(service_type: str, argv: list[str]) -> None:
     get_provider(service_type).run(argv)

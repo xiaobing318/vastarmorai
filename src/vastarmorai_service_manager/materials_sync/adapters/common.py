@@ -11,7 +11,7 @@ from lxml.html import HtmlElement
 from .contracts import ORIGIN, Record, identify
 
 _BLOCK = frozenset("br div p h1 h2 h3 h4 h5 h6 li pre blockquote section td th tr figure figcaption".split())
-_ASSET = re.compile(r"\.(?:jpe?g|webp|png|bmp|ico|gif|svg|avif|xlsx)$", re.I)
+_IMAGE = re.compile(r"\.(?:jpe?g|webp|png|bmp|ico|gif|svg|avif)$", re.I)
 _BACKGROUND = re.compile(r"""url\(\s*['"]?([^)'"]+)""", re.I)
 
 
@@ -103,7 +103,7 @@ def links(node: HtmlElement, url: str) -> tuple[str, ...]:
                   and a.get("href", "").strip())
 
 
-def assets(node: HtmlElement, url: str) -> tuple[str, ...]:
+def assets(node: HtmlElement, url: str, *, images_only: bool = False) -> tuple[str, ...]:
     found = []
     for element in node.iter():
         if not isinstance(element.tag, str) or element.tag == "link":
@@ -114,7 +114,10 @@ def assets(node: HtmlElement, url: str) -> tuple[str, ...]:
         for key in ("srcset", "data-srcset"):
             values.extend(part.split()[0] for part in element.get(key, "").split(",") if part.strip())
         for raw in values:
-            if not raw or not _ASSET.search(urlsplit(raw.strip()).path):
+            if not raw:
+                continue
+            path = urlsplit(raw.strip()).path
+            if not _IMAGE.search(path) and (images_only or not path.lower().endswith((".xlsx", ".pdf"))):
                 continue
             target = http_link(url, raw)
             if urlsplit(target).netloc in {"www.vastarmor.com.cn", "www.vastarmor.com"}:

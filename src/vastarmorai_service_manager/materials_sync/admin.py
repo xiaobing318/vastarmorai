@@ -86,14 +86,17 @@ class MaterialsAdmin:
         self.downloads = Downloads(writes, api.db.parent)
 
     def routes(self) -> list[Route]:
+        from .knowledge_admin import routes as knowledge_routes
+
         return [
+            *knowledge_routes(self.api),
             Route(_BASE + "/settings", self.settings, methods=["GET", "PUT"]),
             Route(_BASE + "/tickets/{identifier}", self.ticket),
             Route(DOWNLOAD_PATH + "{token}", self.download),
             *(Route(_BASE + "/" + action, self.read)
               for action in ("status", "versions", "documents", "document", "history", "report", "reviews")),
             *(Route(_BASE + "/" + action, self.command, methods=["POST"])
-              for action in ("check", "update", "rollback", "export", "asset", "review", "supplement")),
+              for action in ("check", "update", "rollback", "export", "asset", "review", "supplement", "understand")),
         ]
 
     def _session(self, request: Request) -> Session:
@@ -195,6 +198,8 @@ class MaterialsAdmin:
         action = request.url.path.rsplit("/", 1)[1]
         if action == "rollback":
             body = await _object(request, required={"version"}, optional=("previousVersion", "targetVersion", "revision"))
+        elif action == "understand":
+            body = await _object(request, required={"revision"})
         elif action == "review":
             body = await _object(request, required={"version", "revision", "ids", "action"})
         elif action in ("asset", "export"):
@@ -205,6 +210,19 @@ class MaterialsAdmin:
         scheduler = getattr(self.api.controller, "materials_sync", None)
         if not scheduler or not scheduler.available:
             raise AdminError(503, "materials_unavailable")
+        if action == "understand":
+            from concurrent.futures import CancelledError
+            from .official_understanding import request as backfill
+
+            try:
+                await run_in_threadpool(backfill, scheduler, _revision(body["revision"]))
+            except catalog.StaleRevision:
+                raise AdminError(409, "stale_revision") from None
+            except (CancelledError, RuntimeError):
+                raise AdminError(409, "materials_busy") from None
+            except (OSError, ValueError, sqlite3.Error):
+                raise AdminError(503, "materials_unavailable") from None
+            return JSONResponse({"accepted": True}, status_code=202)
         if action in ("asset", "export"):
             digest = body.get("sha256")
             if action == "asset" and (not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):

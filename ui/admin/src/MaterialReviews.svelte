@@ -108,11 +108,16 @@
           {#if item.condition}<dt>{t('适用条件', 'Condition')}</dt><dd>{item.condition}</dd>{/if}
           <dt>{t('原件位置', 'Location')}</dt><dd>{item.locator || '—'}</dd>
           <dt>{t('提取方式', 'Method')}</dt><dd>{label(item.method, t)}</dd>
-          <dt>{t('原件文字', 'Transcription')}</dt><dd class="transcript">{item.text || '—'}</dd>
+          <dt>{item.method === 'understanding' ? t('模型候选事实', 'Proposed fact') : t('原件文字', 'Transcription')}</dt>
+          <dd class="transcript">{item.text || '—'}</dd>
           <dt>{t('佐证', 'Corroboration')}</dt><dd>{item.basis || t('暂无独立佐证', 'No independent evidence')}</dd>
           <dt>{t('官网原件', 'Official file')}</dt>
           <dd>{item.url}<small class="mono">SHA-256 {item.sha256}</small></dd>
         </dl>
+        {#if item.method === 'understanding' && item.status === 'pending'}
+          <p class="quiet">{t('模型提取的候选事实须人工核准。请先下载原件核对，无法确认时不要发布。',
+            'Model suggestions require manual approval. Check the original before publishing and leave uncertain facts unapproved.')}</p>
+        {/if}
         {#if item.error}
           <p class="feedback warning">{item.error} {#if decisionStatus === 'pending'}{t('此项无法确认。', 'Approval unavailable.')}{/if}</p>
         {/if}

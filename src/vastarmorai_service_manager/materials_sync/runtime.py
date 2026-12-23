@@ -35,6 +35,7 @@ def read_schedule(path: Path) -> dict:
 
 
 def create_scheduler(manager: Supervisor) -> Scheduler:
+    from .knowledge_intake import Intake
     from .repository import Repository
     from .vision import VisionRuntime
 
@@ -62,6 +63,7 @@ def create_scheduler(manager: Supervisor) -> Scheduler:
 
     scheduler = Scheduler(repository, publisher, settings, manager.log("supervisor"),
                           hybrid=manager.config.raw.get("materialsSync", {}).get("hybrid", True))
+    scheduler.intake = Intake(repository)
     scheduler.embedding.launch(manager)
     scheduler.vision = VisionRuntime(manager, scheduler)
     return scheduler

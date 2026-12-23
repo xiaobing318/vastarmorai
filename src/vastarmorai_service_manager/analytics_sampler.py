@@ -363,7 +363,8 @@ class UsageSampler:
             response = await client.get("/models")
             response.raise_for_status()
             payload = response.json()
-            workers = loaded_workers(self.router, self.router_port, payload)
+            # Foreground document verification shares the admin event loop.
+            workers = await asyncio.to_thread(loaded_workers, self.router, self.router_port, payload)
             if any(item["status"]["value"] == "loading" for item in payload["data"]):
                 return None
             return workers

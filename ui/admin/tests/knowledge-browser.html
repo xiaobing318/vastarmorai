@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Knowledge library regression</title>
+  </head>
+  <body>
+    <div id="app" style="--inset:16px;width:358px"></div>
+    <output id="result">pending</output>
+    <script type="module">
+      import { mount, unmount } from 'svelte';
+      import { adminApiPrefix, api, knowledgeRoot, setCsrf } from '../src/api';
+      import MaterialKnowledge from '../src/MaterialKnowledge.svelte';
+      import '../src/app.css';
+
+      const $ = selector => document.querySelector(selector);
+      const expect = (condition, note) => { if (!condition) throw Error(note); };
+      const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+      const click = async (selector, text) => {
+        const el = [...document.querySelectorAll(selector)].find(node => node.textContent.trim() === text);
+        expect(el && !el.disabled, 'Unavailable ' + text);
+        el.click();
+        await settle();
+      };
+      const input = (field, value) => {
+        field.value = value;
+        field.dispatchEvent(new Event('input', {bubbles: true}));
+      };
+      const add = (selector, file) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        const control = $(selector);
+        control.files = transfer.files;
+        control.dispatchEvent(new Event('change', {bubbles: true}));
+      };
+      const calls = [];
+      const base = adminApiPrefix + knowledgeRoot;
+      const record = {
+        id: 'record', dataset: 'Bench', name: 'x'.repeat(100) + '.txt', model: 'a'.repeat(64),
+        restricted: false, fragments: 1, pending: 1, state: 'ready',
+      };
+      const job = {id: 'job', dataset: record.dataset, status: 'running', total: 5, done: 2, action: 'enrich'};
+      const data = {revision: 'r1', entries: [record], jobs: [job],
+        knowledgeIndex: {revision: 'r1', textDone: 3, textTotal: 6, imageDone: 4, imageTotal: 8}};
+      const apiResponse = item => ({ok: true, status: 200, json: async () => structuredClone(item)});
+      const originalFetch = window.fetch;
+      let app;
+      try {
+        window.fetch = async (url, options) => {
+          const {pathname, searchParams} = new URL(url, location.href);
+          const op = pathname.slice(base.length + 1);
+          expect(pathname.startsWith(base + '/'), 'Wrong route');
+          if (op === 'status') return apiResponse(data);
+          if (op === 'entry') return apiResponse({revision: data.revision, entry: {
+            ...record, version: 1, overview: '测试说明', fragments: [{location: 'P1', visual: false, facts: [],
+              summary: '<b id="bad">测试</b>', pending: ['有待确认的内容'], approved: ['已核准文字'], text: '原文'}],
+          }});
+          expect(options.headers.get('X-CSRF-Token') === 'csrf' && options.method === 'POST', 'Missing CSRF');
+          if (op === 'upload') {
+            expect(options.headers.get('Content-Type') === 'application/octet-stream' &&
+              options.body instanceof File && searchParams.get('id') === 'draft', 'Wrong file body');
+            const name = searchParams.get('name');
+            calls.push({op, name});
+            return apiResponse({name, size: options.body.size, warnings: [], change: 'new'});
+          }
+          const body = JSON.parse(options.body);
+          calls.push({op, ...body});
+          if (op === 'create') return apiResponse({id:'draft'});
+          if (op === 'url') return apiResponse({name: body.url, size: 256, warnings: [], change: 'replace'});
+          if (op === 'control' && body.id === job.id) job.status = 'paused';
+          return apiResponse({ok: true});
+        };
+        setCsrf('csrf');
+        app = mount(MaterialKnowledge, {target: $('#app'), props: {
+          t: zh => zh, request: api, revision: 'r1', busy: false,
+          overview: {hybridStatus:'building'}, onrefresh: async () => {},
+        }});
+        await settle();
+        expect($('#app').textContent.includes('图像索引 4 / 8'), 'No image index progress');
+        expect($('#app').scrollWidth <= 359, 'Narrow screen overflow');
+        input($('input[placeholder*="AMDGPU"]'), 'Batch');
+        input($('input[type=url]'), 'https://example.org/x');
+        add('input[type=file]:not([webkitdirectory])', new File(['html'], 'site.html'));
+        const image = new File(['image'], 'a+b.png');
+        Object.defineProperty(image, 'webkitRelativePath', {value: 'Root/sub/a+b.png'});
+        add('input[webkitdirectory]', image);
+        await settle();
+        await click('button', '上传并预览');
+        expect(calls[0].dataset === 'Batch' && calls[0].revision === 'r1' && calls[1].name === 'sub/a+b.png' &&
+          calls[2].name === 'site.html' && calls[3].url === 'https://example.org/x', 'Incorrect upload batch');
+        expect(!calls.some(call => call.op === 'commit'), 'Published without preview');
+        await click('button', '返回修改');
+        expect(calls.at(-1).action === 'cancel', 'Draft not discarded');
+        await click('button', '上传并预览');
+        await click('button', '确认导入');
+        expect(calls.at(-1).op === 'commit', 'Missing commit');
+        await click('button', '暂停');
+        expect(calls.at(-1).action === 'pause' && $('#app').textContent.includes('继续'), 'Missing controls');
+        const list = $('select[aria-label="按资料集筛选"]');
+        list.value = '';
+        list.dispatchEvent(new Event('change', {bubbles:true}));
+        await settle();
+        await click('button.instance-toggle', record.name);
+        expect(!$('dialog #bad') && $('.pair').textContent.includes('测试说明'), 'Unsafe or missing analysis');
+        await click('.pair button', '确认并发布');
+        await click('dialog:not(.pair) button', '确认并发布');
+        const decision = calls.at(-1);
+        expect(decision.op === 'action' && decision.id === record.id && decision.action === 'approve'
+          && decision.fragment === 0 && decision.fact === 0 && decision.revision === 'r1', 'Wrong review target');
+        $('#result').textContent = 'passed';
+      } catch (error) {
+        $('#result').textContent = String(error);
+      } finally {
+        if (app) await unmount(app);
+        setCsrf();
+        window.fetch = originalFetch;
+      }
+    </script>
+  </body>
+</html>

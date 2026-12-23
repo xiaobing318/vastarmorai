@@ -1,7 +1,8 @@
 import { ApiError, readableError, type Localize } from './api';
+import type { KnowledgeStatus, OfficialUnderstanding } from './knowledge';
 
 export const root = '/materials-sync';
-export const sections = ['Products', 'ServiceSupport', 'SocialMedia', 'SalesNetwork', 'AboutVASTARMOR'];
+export const sections = ['Products', 'ServiceSupport', 'SocialMedia', 'SalesNetwork', 'AboutVASTARMOR', 'Knowledge'];
 export const performanceKeys = [
   'requestsPerSecond', 'maxInFlight', 'parserThreads', 'networkRetries', 'maxRoundMinutes', 'maxRequests',
 ] as const;
@@ -149,6 +150,7 @@ export interface Overview extends Versions {
   nextAt: string | null;
   hybridStatus?: 'disabled' | 'starting' | 'waiting' | 'paused' | 'building' | 'ready' | 'unavailable';
   indexProgress?: { done: number; total: number; reason: string };
+  knowledgeIndex?: KnowledgeStatus['knowledgeIndex'] | null;
   embeddingModel: string;
   embeddingDevice: string;
   embeddingDimensions: number;
@@ -182,7 +184,7 @@ export interface MaterialDetail extends MaterialRow {
   identityReview: boolean;
   htmlArchive: 'stored' | 'digest' | 'none';
   metadata: Record<string, unknown>;
-  source: Record<string, unknown>;
+  source: Record<string, unknown> & { understanding?: OfficialUnderstanding };
   assets: { url: string; sha256: string; mime: string; size: number }[];
   restriction: string;
 }
@@ -245,6 +247,7 @@ const labels: Record<string, [string, string]> = {
   SocialMedia: ['社交媒体', 'Social media'],
   SalesNetwork: ['销售网络', 'Sales network'],
   AboutVASTARMOR: ['关于瀚铠', 'About VASTARMOR'],
+  Knowledge: ['后台录入', 'Imported materials'],
   body_verified: ['正文已核验', 'Text verified'],
   metadata_unchanged: ['目录未变', 'Listing unchanged'],
   unavailable: ['访问失败', 'Unavailable'],
@@ -267,6 +270,7 @@ const labels: Record<string, [string, string]> = {
   revoked: ['已撤销', 'Revoked'],
   pending_review: ['目录待核验', 'Listing to verify'],
   vision: ['图片识别', 'Image recognition'],
+  understanding: ['多模态理解', 'Multimodal analysis'],
   xlsx: ['参数表解析', 'Spreadsheet'],
   checked: ['已核对', 'Checked'],
   parsed: ['已解析', 'Parsed'],

@@ -10,22 +10,22 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.18.2 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.19.0 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.18.2-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.18.2-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.18.2-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.19.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.19.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.19.0-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.18.2-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.19.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
 
 **首次安装**　在启动页选择“新建配置”，或执行 `vastarmorai-cli --Initialize`。按第 2 节准备模型。配置完整时自动启动，已有后台服务时直接连接。
 
-**沿用 V5**　升级至 0.18.2 时可继续使用原目录。原有资料采集设置保持不变，升级不会把新模板的性能参数写入已有配置。首次初始化或启动时仍会自动移除两项旧扫描设置。若自定义预设曾依靠目录匹配模型，请在 INI 中用 `model` 指定模型文件或首分片，并按需填写投影和草稿模型路径。
+**沿用 V5**　升级至 0.19.0 时可继续使用原目录。原有资料采集设置保持不变，升级不会把新模板的性能参数写入已有配置。首次初始化或启动时仍会自动移除两项旧扫描设置。若自定义预设曾依靠目录匹配模型，请在 INI 中用 `model` 指定模型文件或首分片，并按需填写投影和草稿模型路径。
 
-**从 V4 切换到 V5**　0.18.2 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
+**从 V4 切换到 V5**　0.19.0 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
 
 1. 用旧版记下数据根目录、配置路径和模型位置，确认需要保留的会话、资料、附件和密钥。停止服务，退出所有窗口和独立 MCP，备份完整数据目录、外部自定义文件及旧安装包。
 2. 如需卸载并清理旧数据，请在切换前用旧版的卸载工具操作，先核对目标目录。清理范围仅限已登记且能确认归属的文件。**没有备份时，删除的数据无法恢复。**
@@ -34,7 +34,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.18.2\` 或 Linux 的 `/usr/lib/vastarmorai/0.18.2/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.19.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.19.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -49,7 +49,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 2. 准备 llama.cpp 和模型
 
-默认预设 [SmartXH.ini](configure/SmartXH.ini) 使用 Qwen4-35B-A3B 的 UD-Q6_K_XL 两片主模型、F32 投影文件和内置 MTP。资料库默认使用 [embeddinggemma-2.ini](configure/embeddinggemma-2.ini) 生成文本向量。请单独准备兼容的 llama.cpp 构建、配套库及权重。以下是典型的外部资源布局，Ubuntu 下两个程序的文件名都不带 `.exe`。
+默认预设 [SmartXH.ini](configure/SmartXH.ini) 使用 Qwen4-35B-A3B 的 UD-Q6_K_XL 两片主模型、F32 投影文件和内置 MTP。资料库默认使用 [embeddinggemma-2.ini](configure/embeddinggemma-2.ini) 生成文本向量，支持视觉输入时还可为录入资料建立图像索引。请单独准备兼容的 llama.cpp 构建、配套库及权重。以下是典型的外部资源布局，Ubuntu 下两个程序的文件名都不带 `.exe`。
 
 ```text
 模型存储目录/
@@ -110,7 +110,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.18.2` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.19.0` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有 V5 配置会保留 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
 | `--Start`、`--Restart` | 前台启动或重启，增加 `--Detach` 切换为后台运行 |
@@ -238,13 +238,19 @@ V5 默认关闭定时更新，开启混合检索。自动模式下，监管器�
 
 新装和升级均以 `gateway.enableCorsProxy` 为准，缺省关闭。公网聊天、内置两个同源 MCP 和服务器侧联网搜索仍可用，系统代理不变。旧的 `--ui-mcp-proxy`、`--webui-mcp-proxy` 及其反向和下划线写法会被忽略。`--agent`、`-ag`、`--no-agent`、`-no-ag` 同时修改上游工具和代理开关，与受管设置冲突，启动前请从 `llamaServer.arguments` 移除。内置 MCP 无需启用 llama-server 的本机工具。
 
+### 录入本机资料
+
+在本机管理后台打开 **资料库 → 录入资料**，选择资料集或填写新名称。可以把测试环境 PDF 和图表目录加到同一批，也可以填写公开 HTTPS 网页。点击 **上传并预览**，核对替换范围后 **确认导入**。请只录入可以用于公开问答的内容。
+
+导入后，打开条目对照原件和 SmartXH 生成的理解副本。原文和有效记录可先供检索，模型提出的新事实需要核准。聊天时可问“是否有 R9700 性能测试数据”，再追问双卡和三卡的具体测试条件。录入资料与官网资料分开标注，共用备份和版本切换。详见[录入、审核与撤下](docs/materials-sync.md#录入和管理本机资料)及[资料检索](docs/materials-retrieval.md#录入资料如何检索)。
+
 ### 更新官网资料
 
 打开本机管理后台的 **资料库**。启动一个使用内置资料的实例后，可以分类浏览、搜索全文、查来源、下载原件和对照更新记录。首次使用从随包人工核验资料离线建库。同一运行配置的内置实例共享一份资料。自选目录和独立启动的 MCP 保留原有文件检索方式。
 
 1. **检查差异** 只生成报告，不保存新原件或改变检索内容。**立即更新** 采集、核验并在有有效变化时发布版本。首次下载图片和参数附件较多，请预留时间和磁盘空间。
 2. 在 **覆盖情况** 中对照最近一次主站采集和使用中的资料。核对[新增公开栏目及其内容](docs/materials-sync.md#新增公开栏目)、未适配入口、驱动分组差异及受限记录。外链暂时不可读时可稍后 **补采外链**。主站更新完成不代表每篇微信文章都已复核。
-3. 在 **待审核** 中对照官网原件、适用型号和提取位置。只确认能从原件核实的文字。未核准内容不会作为已核验事实供问答使用。
+3. 官网更新后会在空闲时生成[官网理解副本](docs/materials-sync.md#补建官网理解副本)。首次离线建库可点击 **补建官网理解副本**。在 **资料浏览** 中对照片段和原件，在 **待审核** 中核对适用型号和提取位置。多模态理解提出的补充事实须人工核准后才可用于问答。
 4. 在 **更新与检索设置** 中启用定时更新。默认关闭，开启后每天北京时间 03:00 执行，可调整时间，无需重启。停服期间错过多次时，下次启动补一次。
 5. 在 **采集性能** 中选择保守、均衡、高性能或自定义。新模板采用均衡档，每秒最多发起 4 次请求，最多 8 个请求同时进行。旧配置省略的参数逐项沿用保守档，每秒最多 2 次、同时最多 4 个。资料任务运行时锁定[六项采集设置](docs/materials-sync.md#官网请求如何限速)，任务结束后保存，下一轮生效，无需重启。
 6. **混合检索** 默认开启。更改开关需保存并重启整套服务。后台显示嵌入模型、设备、向量维度、索引进度和回退原因。默认连续空闲 30 秒后开始构建索引。模型缺失、索引过期或请求失败时继续使用关键词和结构化检索。

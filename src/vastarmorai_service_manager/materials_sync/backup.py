@@ -24,6 +24,10 @@ _SUFFIX = {
     "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
     "image/bmp": ".bmp", "image/x-icon": ".ico", "image/svg+xml": ".svg.bin",
     "image/avif": ".avif", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/pdf": ".pdf", "application/zip": ".zip", "text/html": ".html.bin",
+    "text/plain": ".txt", "text/markdown": ".md", "text/csv": ".csv",
 }
 
 
@@ -44,7 +48,7 @@ def _new_file(target: Path) -> Iterator[None]:
 
 def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single: bool) -> None:
     rows = dict(source.execute(
-        "SELECT name,content FROM maintenance WHERE name NOT IN ('localChanges','unconfirmed','missingDraft')"
+        "SELECT name,content FROM maintenance WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback')"
     ))
     if single:
         rows = scoped_records(copy, rows)

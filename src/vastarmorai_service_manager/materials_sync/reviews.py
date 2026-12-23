@@ -11,9 +11,10 @@ import logging
 import re
 import sqlite3
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.materials import parse_document
 
 from . import catalog, reviews_cache as cache, xlsx
@@ -53,7 +54,7 @@ def _append(base: Rendered, source: dict, records: list[dict]) -> Rendered:
         fields = ("source_status", "transcription_status", "coverage_notes", "verified_at")
         source["reviewBase"] = {key: metadata[key] for key in fields}
         metadata.update(source_status="body_verified", transcription_status="verified",
-                        coverage_notes="仅核验下列原图摘录，未核验的部分不可引用。",
+                        coverage_notes="仅核验下列原件摘录，未核验的部分不可引用。",
                         verified_at=max(row["date"] for row in approved))
     body = base.body + _section(approved)
     return _rendered(metadata, body)
@@ -90,6 +91,32 @@ def _rendered(metadata: dict, body: str) -> Rendered:
     return Rendered(raw, body, metadata["source_status"] != "body_verified", metadata)
 
 
+def _base(doc, source: dict, records: list[dict]) -> Rendered:
+    suffix = _section(records)
+    if not doc.body.endswith(suffix):
+        raise ValueError("已发布的核验摘录与来源记录不一致")
+    metadata = {**doc.metadata, **source.pop("reviewBase", {})}
+    metadata.pop("reviewed_fields", None)
+    return _rendered(metadata, doc.body.removesuffix(suffix))
+
+
+def prune_understanding(path: str, raw: str, source: dict, links: dict[str, str]) -> str:
+    """Remove stale approved excerpts even on an attachment-only or model-only update."""
+    records = source.get("reviewedFacts", ())
+    if not any(row["method"] == "understanding" for row in records):
+        return raw
+    doc = parse_document(path, raw)
+    valid = {row["id"] for row in cache.understanding_rows(path, doc.title, raw, source, links)
+             if not row.get("error")}
+    removed = [row for row in records if row["method"] == "understanding" and row["id"] not in valid]
+    if not removed:
+        return raw
+    base = _base(doc, source, source.pop("reviewedFacts"))
+    if doc.metadata.get("page_type") == "product_detail":
+        source["retiredFields"] = _labels(source.get("retiredFields", ()), removed)
+    return _append(base, source, [row for row in records if row not in removed]).raw
+
+
 def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, source: dict,
           available: dict[str, dict], *, check: bool = False) -> Rendered:
     """Carry a confirmed fact across recrawls only under the original binding."""
@@ -100,6 +127,15 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
             return rendered
         source["reviewableManual"] = True
     originals = {item["input"]: item for item in cache.inputs(path, rendered.metadata["title"], source, available)}
+    if prior.get("understanding"):
+        links = {url: info["sha256"] for url, info in available.items()}
+        proposal = {**source, "understanding": prior["understanding"]}
+        # A PDF-only manual is source-only again until its unchanged approved excerpts are restored.
+        if current := official_copies.current(path, rendered.raw, proposal, links, private=rendered.restricted):
+            source["understanding"] = current
+            for row in cache.understanding_rows(path, rendered.metadata["title"], rendered.raw, source, links):
+                if not row.get("error"):
+                    originals[row["input"]] = row
     if not check:
         tables = [item for item in originals.values() if item["method"] == "xlsx"]
         cache.prepare_tables(repository.path, tables, source.get("facts", {}))
@@ -261,12 +297,7 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             source = json.loads(value)
             doc = parse_document(path, raw)
             facts = {fact["id"]: fact for fact in source.pop("reviewedFacts", ())}
-            suffix = _section(list(facts.values()))
-            if not doc.body.endswith(suffix):
-                raise ValueError("已发布的核验摘录与来源记录不一致")
-            metadata = {**doc.metadata, **source.pop("reviewBase", {})}
-            metadata.pop("reviewed_fields", None)
-            base = _rendered(metadata, doc.body.removesuffix(suffix))
+            base = _base(doc, source, list(facts.values()))
             for row in rows:
                 if action == "approve":
                     facts[row["id"]] = {**row, "status": "approved", "date": date}
@@ -284,15 +315,19 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
                 raise CancelledError
             # Re-read and parse the archived table instead of trusting the
             # disposable candidate cache as the authority on a cell or SKU.
-            if row["method"] == "xlsx":
-                token = row["input"]
+            sheet = (row["method"] == "understanding" and row["owner"].startswith("product_detail:")
+                     and urlsplit(row["url"]).path.lower().endswith(".xlsx"))
+            if row["method"] == "xlsx" or sheet:
+                token = (row["path"], row["url"], row["sha256"])
                 if token not in sheet_ids:
                     with database.reader(repository.path) as db:
                         data = cache.original(db, row["sha256"])
                     fields = xlsx.candidates(data, sources[row["path"]]["facts"])
-                    sheet_ids[token] = {cache.candidate(row, field)["id"] for field in fields
-                                        if field["status"] == "pending"}
-                if row["id"] not in sheet_ids[token]:
+                    sheet_ids[token] = [field for field in fields if field["status"] == "pending"]
+                # An interpretation must not bypass SKU or variant checks. A qualified column
+                # remains reviewable through its original worksheet candidate.
+                expected = "claim" if sheet else "id"
+                if not any(cache.candidate(row, field)[expected] == row[expected] for field in sheet_ids[token]):
                     raise ValueError("参数表中的字段、定位或适用型号已变化")
             elif row["sha256"] not in checked:
                 if not repository.has_blob(row["sha256"]):

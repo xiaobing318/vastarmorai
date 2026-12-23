@@ -1,12 +1,14 @@
 """Private embeddings requests to the supervised llama.cpp process."""
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
 import re
 import socket
 import stat
+import struct
 import time
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -130,14 +132,37 @@ def request_embeddings(
                           or len(prompt.encode()) > settings.input_bytes for prompt in prompts):
         raise ValueError("嵌入输入为空或超过字节预算")
     payload = {"model": settings.model, "input": prompts[0] if len(prompts) == 1 else prompts}
+    return _embeddings(settings, payload, len(prompts), deadline)
+
+
+# This is a derived view, never an original or a remote URL. The JSON text
+# prompt limit is unrelated to the size of a Base64-encoded image.
+IMAGE_EDGE = 768
+IMAGE_BYTES = 3 * 1024 * 1024
+
+
+def request_image(settings: EmbeddingSettings, png: bytes, *, timeout: float = 2) -> Vector:
+    """Submit one bounded PNG through llama.cpp's multimodal input.content API."""
+    deadline = time.monotonic() + timeout
+    if (not isinstance(png, bytes) or not 33 <= len(png) <= IMAGE_BYTES
+            or not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            or not all(0 < edge <= IMAGE_EDGE for edge in struct.unpack_from(">II", png, 16))):
+        raise ValueError("图像嵌入需要受控尺寸的 PNG 视图")
+    url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    content = [{"type": "image_url", "image_url": {"url": url}}]
+    payload = {"model": settings.model, "input": {"content": content}}
+    return _embeddings(settings, payload, 1, deadline)[0]
+
+
+def _embeddings(settings: EmbeddingSettings, payload: dict, count: int, deadline: float) -> list[Vector]:
     # Bound even a chunked reply. Allow decimal exponents and JSON framing.
     row_bytes = 4096 + 32 * (settings.dimensions or MAX_DIMENSIONS)
-    limit = min(_MAX_RESPONSE, row_bytes * len(prompts))
+    limit = min(_MAX_RESPONSE, row_bytes * count)
     result = _request(settings, "POST", "/v1/embeddings", payload, deadline, limit)
     if result.get("model", settings.model) != settings.model:
         raise ValueError("嵌入服务返回的模型不匹配")
     rows = result.get("data")
-    if not isinstance(rows, list) or len(rows) != len(prompts):
+    if not isinstance(rows, list) or len(rows) != count:
         raise ValueError("嵌入服务响应数量无效")
     vectors = []
     dimensions = settings.dimensions
@@ -171,7 +196,9 @@ def probe_embeddings(settings: EmbeddingSettings, *, timeout: float = 2.0) -> Em
     query = query_prompt("问", settings)
     document = next(document_prompts("", "答", settings))
     vector, = request_embeddings(settings, [query], timeout=_remaining(deadline))
-    detected = replace(settings, dimensions=len(vector))
+    modalities = props.get("modalities")
+    visual = isinstance(modalities, dict) and modalities.get("vision") is True
+    detected = replace(settings, dimensions=len(vector), vision=visual)
     request_embeddings(detected, [document], timeout=_remaining(deadline))
     _remaining(deadline)
     return detected

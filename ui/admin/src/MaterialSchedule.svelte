@@ -15,6 +15,7 @@
   let saved = $state<'performance' | 'other' | null>(null);
   const hybridStatus = $derived(overview?.hybridStatus);
   const indexProgress = $derived(overview?.indexProgress);
+  const index = $derived(overview?.knowledgeIndex);
   const progressReason = $derived(hybridStatus !== 'ready' ? indexProgress?.reason : '');
   const vision = $derived(overview?.visionProgress);
   const stale = $derived(failure instanceof ApiError && failure.code === 'stale_revision');
@@ -183,7 +184,7 @@
       </span>
     {/if}
     {#if overview?.visionStatus}
-      <span>{t('图片识别', 'Image recognition')}
+      <span>{t('图片识别与资料理解', 'Image recognition & document analysis')}
         <strong>{overview.visionStatus === 'unavailable' ? t('不可用', 'Unavailable') : label(overview.visionStatus, t)}</strong>
         {#if vision?.total}<span class="quiet"> · {vision.done} / {vision.total}</span>{/if}
       </span>
@@ -202,6 +203,12 @@
         <span>{t('嵌入模型', 'Embedding model')} <strong>{overview.embeddingModel || '—'}</strong></span>
         <span>{t('设备', 'Device')} <strong>{overview.embeddingDevice || '—'}</strong></span>
         <span>{t('向量维度', 'Dimensions')} <strong>{overview.embeddingDimensions || t('未知', 'Unknown')}</strong></span>
+        {#if index && index.revision === overview.revision && index.officialImageTotal != null && index.officialImageDone != null}
+          <span>{t('官网图像索引', 'Official image index')} <strong>{index.officialImageDone} / {index.officialImageTotal}</strong></span>
+          {#if index.reason && index.reason !== progressReason && index.reason !== overview.embeddingReason}
+            <span>{index.reason}</span>
+          {/if}
+        {/if}
         {#if overview.embeddingReason && !progressReason?.includes(overview.embeddingReason)}
           <span>{overview.embeddingReason}</span>
         {/if}
@@ -281,7 +288,7 @@
           'Restart the service manager after switching search modes. Standard search is used if the embedding model or index is unavailable.')}</p>
         {#if vision}
           <p class="quiet hint">
-            {t('图片识别独立于混合检索，优先让出资源给问答和索引。', 'Image recognition runs independently and yields to chat and indexing.')}
+            {t('图片识别与资料理解独立于混合检索，优先让出资源给问答和索引。', 'Analysis runs independently of hybrid search and yields to chat and indexing.')}
             {t('已取消', 'Cancelled')} {vision.cancelled} · {t('已恢复', 'Resumed')} {vision.resumed}
             · {t('未确认释放', 'Unconfirmed releases')} {vision.unreleased}
             {#if vision.cancelled && vision.releaseMs != null} · {t('最近释放耗时', 'Last release')} {vision.releaseMs} ms{/if}

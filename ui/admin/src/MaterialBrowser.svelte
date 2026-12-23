@@ -4,6 +4,8 @@
   import { bytes, label, libraryError, root, sections, timestamp, type MaterialDetail, type MaterialList,
     type MaterialRow, type Edition, type Filters } from './materials';
   import MaterialDownload from './MaterialDownload.svelte';
+  import MaterialUnderstanding from './MaterialUnderstanding.svelte';
+  import type { EntryDetail } from './knowledge';
 
   let { t, request, data, revision, filters = $bindable() }: {
     t: Localize; request: typeof api; data: Edition; revision: string; filters: Filters;
@@ -154,29 +156,38 @@
   {#if detailError}
     <p class="feedback error" role="alert">{libraryError(detailError, t)}</p>
   {:else if detail}
+    {@const manual = detail.section === 'Knowledge' ? detail.source.knowledge as EntryDetail : undefined}
     <article>
       <div class="actions">
         {label(detail.section, t)} · {@render verification(detail)}
         {t('核验日期', 'Verified on')} {timestamp(detail.verifiedAt)}
       </div>
-      <p class="quiet">{t('官方来源', 'Source')} <span class="source">{detail.sourceUrl}</span></p>
-      <p class="quiet">
-        {t('原始网页', 'Source HTML')} ·
-        {detail.htmlArchive === 'stored' ? t('已存档', 'Archived')
-          : detail.htmlArchive === 'digest' ? t('仅保存摘要', 'Digest only') : t('无存档', 'Not archived')}
-        {#if detail.identityReview} · {t('资料身份待核验', 'Identity pending verification')}{/if}
-      </p>
+      {#if manual}
+        <p class="quiet">{t('资料集', 'Collection')} · {manual.dataset}</p>
+        {#if manual.overview}
+          <h3>{t('全文理解', 'Document analysis')}</h3>
+          <pre>{manual.overview}</pre>
+        {/if}
+      {:else}
+        <p class="quiet">{t('官方来源', 'Source')} <span class="source">{detail.sourceUrl}</span></p>
+        <p class="quiet">
+          {t('原始网页', 'Source HTML')} ·
+          {detail.htmlArchive === 'stored' ? t('已存档', 'Archived')
+            : detail.htmlArchive === 'digest' ? t('仅保存摘要', 'Digest only') : t('无存档', 'Not archived')}
+          {#if detail.identityReview} · {t('资料身份待核验', 'Identity pending verification')}{/if}
+        </p>
+      {/if}
       {#if detail.metadataOnly}
         <p class="feedback warning">{t('此条仅含元数据，不能据此推断视频内容。', 'This entry only contains metadata. It cannot support claims about video content.')}</p>
       {:else if detail.restricted || detail.citable === false}
         <p class="feedback warning">{t('此资料已限制检索。以下存档仅供核对。', 'This item is restricted. Its archive is shown for review only.')} {detail.restriction}</p>
       {/if}
       <details>
-        <summary>{t('图片和参数附件', 'Images and spreadsheets')} · {detail.assets.length}</summary>
+        <summary>{manual ? t('原件与配图', 'Original and images') : t('官网原件与附件', 'Official originals and attachments')} · {detail.assets.length}</summary>
         {#each detail.assets as asset, i (i + asset.sha256)}
           <div class="asset">
             <div>
-              <div class="source">{asset.url}</div>
+              <div class="source">{manual ? (i ? manual.relatedDigests?.[i - 1]?.name : manual.name) : asset.url}</div>
               <small>{asset.mime} · {bytes(asset.size)}</small>
               <small class="mono">SHA-256 {asset.sha256}</small>
             </div>
@@ -186,6 +197,9 @@
           <p class="quiet">{t('暂无归档原件。', 'No originals stored.')}</p>
         {/each}
       </details>
+      {#if detail.section !== 'Knowledge' && !detail.metadataOnly}
+        <MaterialUnderstanding {t} {request} {detail} {revision} edition={data} />
+      {/if}
       <details bind:open={metadataOpen}>
         <summary>{t('来源与核验记录', 'Provenance and verification')}</summary>
         {#if metadataOpen}

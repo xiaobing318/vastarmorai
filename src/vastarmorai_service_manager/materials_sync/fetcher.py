@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from time import monotonic, time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import anyio
 import httpcore
@@ -30,7 +30,9 @@ _PAGE = re.compile(
     r"useclause|Alloy|StarrySky|Explorer|superAlloy|Radeon-AI-PRO|eGPU-Dock)(?:_\d+)?/"
     r"(?:[\w.-]+\.html)?|list_[1-9]\d{0,7}(?:_\d+)?/(?:\d{1,10}\.html)?)?"
 )
-_ASSET = re.compile(r"/(?:static|uploadfiles|template)/[\w./ ()+-]+\.(?:jpe?g|png|gif|webp|bmp|avif|ico|svg|xlsx)", re.I)
+_ASSET_BASE = r"/(?:static|uploadfiles|template)/[\w./ ()+-]+\."
+_ASSET = re.compile(_ASSET_BASE + r"(?:jpe?g|png|gif|webp|bmp|avif|ico|svg|xlsx|pdf)", re.I)
+_PRODUCT_ARCHIVE = re.compile(_ASSET_BASE + "zip", re.I)
 _REDIRECTS = {301, 302, 303, 307, 308}
 _TRANSIENT = (httpcore.NetworkError, httpcore.TimeoutException, httpcore.ProtocolError, WebError, OSError)
 _ASSET_LIMIT = 32 * 1024 ** 2
@@ -53,16 +55,19 @@ class _Attempt:
     sent: bool = False
 
 
-def target(url: str, *, asset: bool, product_pages: set[str] | None = None) -> str:
+def target(url: str, *, asset: bool, product_pages: set[str] | None = None, product_archive: bool = False) -> str:
     """Check the decoded path and authority at every hop, before sending any headers."""
     try:
         parsed = checked_public_url(url)
     except WebError as exc:
         raise ValueError(exc.message) from None
     allowed = {"www.vastarmor.com.cn", "www.vastarmor.com"} if asset else {"www.vastarmor.com.cn"}
-    approved = (parsed.path == "/favicon.png" or _ASSET.fullmatch(parsed.path)) if asset else (
-        _PAGE.fullmatch(parsed.path) or product_pages and str(parsed) in product_pages
-    )
+    if product_archive:
+        approved = asset and _PRODUCT_ARCHIVE.fullmatch(parsed.path)
+    elif asset:
+        approved = parsed.path == "/favicon.png" or _ASSET.fullmatch(parsed.path)
+    else:
+        approved = _PAGE.fullmatch(parsed.path) or product_pages and str(parsed) in product_pages
     if (parsed.host not in allowed or parsed.scheme != "https" or parsed.port not in (None, 443)
             or ".." in parsed.path or "//" in parsed.path or not approved
             or (parsed.query and not ((asset and re.fullmatch(rb"(?:v=)?[\d.]+", parsed.query))
@@ -114,6 +119,7 @@ class Fetcher:
         self.attempted: set[str] = set()
         # A new product series may only extend the current round with its confirmed public URLs.
         self.product_pages: set[str] = set()
+        self.product_archives: set[str] = set()
         self.column_pages: set[str] = set()
 
     async def __aenter__(self):
@@ -275,7 +281,8 @@ class Fetcher:
 
     async def get(self, url: str, *, asset: bool = False, conditional: dict | None = None) -> Response:
         approved = self.column_pages if url in self.column_pages else self.product_pages
-        url = target(url, asset=asset, product_pages=approved)
+        archive = asset and url in self.product_archives
+        url = target(url, asset=asset, product_pages=approved, product_archive=archive)
         headers = {"user-agent": "VastarmorAI-Materials", "accept-encoding": "identity"}
         for key, value in (conditional or {}).items():
             if key in {"if-modified-since", "if-none-match"} and re.fullmatch(r"[ -~]{1,1024}", value):
@@ -293,8 +300,12 @@ class Fetcher:
                 if response.status in _REDIRECTS:
                     if redirects >= 5 or not response.headers.get("location"):
                         raise ValueError("无效的官网重定向")
-                    url = target(urljoin(url, response.headers["location"]), asset=asset,
-                                 product_pages=approved)
+                    destination = target(urljoin(url, response.headers["location"]), asset=asset,
+                                         product_pages=approved, product_archive=archive)
+                    # A host alias may preserve the exact download, but cannot authorize another ZIP.
+                    if archive and urlsplit(destination)[2:] != urlsplit(url)[2:]:
+                        raise ValueError("产品图片包跳转到未标明用途的文件")
+                    url = destination
                     headers.pop("if-none-match", None)
                     headers.pop("if-modified-since", None)
                     self.stats["redirects"] += 1

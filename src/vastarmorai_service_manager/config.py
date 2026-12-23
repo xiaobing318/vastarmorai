@@ -16,7 +16,7 @@ from vastarmorai_mcp_runtime.endpoints import http_origin, positive_timeout
 
 from .deployment_paths import CONFIGURATION_VERSION, resolve_path
 from .preset import render_preset
-from .providers import get_provider, is_service_id
+from .providers import get_provider, instance_tools, is_service_id
 
 
 MANAGED_ARGUMENTS = frozenset({
@@ -114,7 +114,7 @@ class LauncherConfig:
     origins: tuple[str, ...]
 
     def gateway_config(self) -> dict[str, Any]:
-        return _gateway_settings(self.raw, self.origins)
+        return _gateway_settings(self.path, self.raw, self.origins)
 
     def mcp_config(self, service: dict[str, Any], *, validate_files: bool = False) -> dict[str, Any]:
         settings = child_settings(self.path, service, validate_files=validate_files)
@@ -264,17 +264,17 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
 def gateway_configuration(path: str | Path) -> dict[str, Any]:
     """Load gateway-only settings without requiring llama or model files."""
     raw = validate_configuration(path)
-    return _gateway_settings(raw, _allowed_origins(raw))
+    return _gateway_settings(Path(path).expanduser().resolve(), raw, _allowed_origins(raw))
 
 
-def _gateway_settings(raw: dict[str, Any], origins: tuple[str, ...]) -> dict[str, Any]:
+def _gateway_settings(path: Path, raw: dict[str, Any], origins: tuple[str, ...]) -> dict[str, Any]:
     return {
         "gateway": {**raw["gateway"], "allowedOrigins": list(origins)},
         "managedMcpServers": [
             {
                 "id": service["id"], "type": service["type"], "displayName": service["id"],
                 "url": f"/{service['id']}/mcp", "enabled": service["enabled"], "useProxy": False,
-                "tools": list(get_provider(service["type"]).tools()),
+                "tools": instance_tools(path, service),
             }
             for service in raw["mcpServers"]
         ],

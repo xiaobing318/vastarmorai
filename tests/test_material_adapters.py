@@ -152,7 +152,7 @@ def test_products_conserve_units_empty_values_and_parse_only_originals():
     assert row.facts["drivers"][0]["description"] == "Adrenalin 25.8.1"
     assert "25.8.1" not in row.body
     assert page.assets == tuple(ORIGIN + "/static/upload/" + name for name in (
-        "a.jpg", "b.jpg", "c.webp", "d.webp", "a.xlsx",
+        "a.jpg", "b.jpg", "c.webp", "d.webp", "a.xlsx", "a.zip",
     ))
     assert ORIGIN + "/static/upload/a.zip" in row.related_urls
     assert fingerprint(row) == fingerprint(parse(PRODUCT, CARD.replace("750W以上", " 750W以上 ")).records[0])

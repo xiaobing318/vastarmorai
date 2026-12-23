@@ -10,6 +10,7 @@
   import MaterialDownload from './MaterialDownload.svelte';
   import MaterialCoverage from './MaterialCoverage.svelte';
   import MaterialReviews from './MaterialReviews.svelte';
+  import MaterialKnowledge from './MaterialKnowledge.svelte';
 
   let { t, request, onreload }: {
     t: Localize; request: typeof api; onreload: () => Promise<unknown>;
@@ -19,9 +20,10 @@
   let polling = false, attempt = 0;
   let readError = $state<unknown>(null), commandError = $state<unknown>(null);
   let submitting = $state(false), completed = $state(false);
-  let view = $state<'browse' | 'coverage' | 'reviews' | 'versions' | 'history'>('browse');
+  let view = $state<'browse' | 'coverage' | 'reviews' | 'versions' | 'history' | 'knowledge'>('browse');
   let filters = $state<Filters>({ section: '', status: '', q: '', source: '' });
   let submitted = $state(''), historyId = $state('');
+  let requestedRevision = $state('');
   let outcome = $state.raw<Task>();
   let reportError = $state<unknown>(null);
   let library = $state.raw<Library>();
@@ -102,7 +104,7 @@
     };
   });
 
-  async function run(action: 'check' | 'update' | 'rollback' | 'review' | 'supplement', review?: ReviewDecision) {
+  async function run(action: 'check' | 'update' | 'rollback' | 'review' | 'supplement' | 'understand', review?: ReviewDecision) {
     if (busy || !data || (action === 'rollback' && !target) || (action === 'review' && !review)) return;
     submitting = true;
     attempt++;
@@ -111,7 +113,18 @@
     outcome = undefined;
     historyId = '';
     commandError = null;
+    requestedRevision = '';
     try {
+      if (action === 'understand') {
+        // This queues idle work on the active library, without a synchronous task report.
+        const revision = data.revision;
+        const result = await request<{ accepted: boolean }>(root + '/understand', 'POST', { revision }, controller.signal);
+        if (!controller.signal.aborted) {
+          if (result.accepted) requestedRevision = revision;
+          await poll();
+        }
+        return;
+      }
       const body = action === 'rollback' && target ? {
         version: target.from.version, targetVersion: target.to.version, revision: target.snapshot.revision,
       } : review ?? {};
@@ -207,6 +220,20 @@
           <span>{t('最近外链补采', 'Last linked source fetch')} <b>{timestamp(data.lastSupplementAt ?? null)}</b></span>
           <span>{t('北京时间', 'Beijing time')}</span>
         </div>
+        <div class="backfill">
+          <button class="understand" disabled={busy} onclick={() => run('understand')}>
+            {t('补建官网理解副本', 'Analyze archived website materials')}
+          </button>
+          <span class="quiet" role="status">
+            {#if requestedRevision === library.revision}
+              {t('已提交补建请求。请查看资料理解进度和资料详情。',
+                'Request accepted. Check analysis progress and document details for results.')}
+            {:else}
+              {t('仅处理当前服务版本中已保存的官网资料。官网更新后会自动处理。',
+                'Uses official materials stored in the active version. Website updates trigger analysis automatically.')}
+            {/if}
+          </span>
+        </div>
       {:else}
         <p class="unavailable quiet">{t('内置资料库暂不可用。请检查资料服务是否启动并使用内置资料库。',
           'The built-in library is unavailable. Check that a running Materials service uses this library.')}</p>
@@ -293,12 +320,15 @@
         <button aria-pressed={view === 'reviews'} onclick={() => view = 'reviews'}>{t('待审核', 'Review')}</button>
         <button aria-pressed={view === 'history'} onclick={() => showHistory()}>{t('更新记录', 'History')}</button>
         <button aria-pressed={view === 'versions'} onclick={() => view = 'versions'}>{t('资料版本', 'Versions')}</button>
+        <button aria-pressed={view === 'knowledge'} onclick={() => view = 'knowledge'}>{t('录入资料', 'Imported materials')}</button>
       </div>
       {#if view === 'browse' || view === 'versions'}
         <MaterialDownload {t} {request} revision={library.revision} edition={selected} {latest} disabled={busy} />
       {/if}
     </div>
-    {#if view === 'history'}
+    {#if view === 'knowledge'}
+      <MaterialKnowledge {t} {request} revision={library.revision} {active} {busy} overview={data} onrefresh={poll} />
+    {:else if view === 'history'}
       {#key historyId}
         <MaterialHistory {t} {request} {data} {revision} items={library.items} initial={historyId} />
       {/key}
@@ -354,6 +384,9 @@
   .times { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: baseline; padding: 0 var(--inset) 16px;
     font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .times b { color: var(--ink); font-weight: 550; white-space: nowrap; }
+  .backfill { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 0 var(--inset) 16px; font-size: 13px; }
+  .backfill span { flex: 1 1 17rem; }
+  .understand { padding: 7px 12px; font-size: 14px; }
   .task-id { overflow-wrap: anywhere; }
   .evidence { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 10px 0 18px; }
   .evidence button { font-size: 13px; background: none; border-color: transparent; color: var(--muted); padding: 6px; }

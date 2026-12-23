@@ -113,6 +113,9 @@ def main(argv: list[str] | None = None, *, managed: bool = False) -> None:
             if args.materials_database is not None:
                 if not managed:
                     raise ValueError("The materials database requires a managed instance")
+                from . import knowledge_verify
+
+                knowledge_verify.initialize()
                 config = load_server_config(args.config, database=args.materials_database,
                                             embedding_state=args.materials_embedding_state)
             else:

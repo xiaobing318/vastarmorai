@@ -6,10 +6,28 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
-# Field names mirror the JSON keys emitted by MaterialIndex.search(). Every
-# model allows extra keys so that additive fields never turn a valid search
-# result into a tool error. Class docstrings and Field descriptions become
-# outputSchema descriptions, so they are written in Chinese for the model.
+class KnowledgeResult(BaseModel):
+    """录入资料仅返回可以公开回答的内容。"""
+
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(description="当前可用事实和限定条件。只能根据实际返回的内容作答。")
+
+
+class KnowledgeResponse(BaseModel):
+    """后台录入资料，不提供文件定位信息。"""
+
+    model_config = ConfigDict(extra="forbid")
+    category: Literal["Knowledge"]
+    source: Literal["后台录入资料"]
+    status: Literal["ok", "no_results"]
+    materialsVersion: int
+    materialsEpoch: int
+    results: list[KnowledgeResult]
+    truncated: bool
+    answerGuidance: str
+
+
+# Official tools retain their extensible result schema and public links.
 
 
 class EvidenceScope(BaseModel):

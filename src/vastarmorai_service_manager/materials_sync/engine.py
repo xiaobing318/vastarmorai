@@ -20,6 +20,7 @@ from vastarmorai_mcp_materials.materials import parse_document
 from . import adapters, assets, comparison, coverage, discovery, external, reviews, verification
 from .adapters.contracts import ORIGIN, wallpaper_filter
 from .adapters.columns import eligible, eligible_single
+from .adapters.products import picture_archives
 from .column_inventory import KINDS as COLUMN_KINDS
 from .fetcher import BudgetExceeded, Fetcher, target
 from .limits import CrawlLimits
@@ -828,6 +829,8 @@ class _Round:
         return before
 
     async def _originals(self, fetcher: Fetcher) -> None:
+        archives = {resource_url(url) for record in self.records.values() if record.page_type == "product_detail"
+                    for url in picture_archives(record.facts)}
         owners = defaultdict(list)
         for path, urls in self.resources.items():
             if path in self.deferred:
@@ -839,6 +842,10 @@ class _Round:
         scheduled = {asset_key(url) for url in owners}
         probes = {}
         for evidence in self.history:
+            for path, doc in evidence.docs.items():
+                if doc.metadata.get("page_type") == "product_detail":
+                    facts = evidence.sources[path].get("facts", {})
+                    archives.update(resource_url(u) for u in picture_archives(facts))
             for url, previous in evidence.originals_to_check(self.hashes):
                 key = asset_key(url)
                 if key not in scheduled:
@@ -850,7 +857,9 @@ class _Round:
         current = set()
         for url in (*owners, *probes):
             try:
-                address = target(url, asset=True)
+                address = target(url, asset=True, product_archive=url in archives)
+                if url in archives:
+                    fetcher.product_archives.add(address)
             except ValueError:
                 address = url  # The fetcher will report the rejected original as before.
             aliases[address].append(url)

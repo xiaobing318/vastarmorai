@@ -99,6 +99,8 @@ class MaterialDocument:
     legacy_sections: tuple[str, ...] = ()
     managed: bool = False
     reviews: tuple[ReviewedField, ...] = ()
+    # Retrieval hints are never part of the public body, title, or source metadata.
+    interpretation: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,3 +164,5 @@ class _MaterialSnapshot:
     epoch: int = 0
     warnings: dict[str, str] = field(default_factory=dict)
     restricted_paths: dict[str, str] = field(default_factory=dict)
+    knowledge: dict[str, dict] = field(default_factory=dict)
+    official: dict[str, dict] = field(default_factory=dict)

@@ -189,6 +189,7 @@ class Supervisor:
         self.root = state.state_dir(config.path)
         self.run_id = run_id or uuid.uuid4().hex
         self._live_key = secrets.token_hex(32)
+        self.knowledge_keys: dict[str, str] = {}
         self.directory = self.root / self.run_id
         self.stop_event = threading.Event()
         self.children: list[processes.ManagedProcess] = []
@@ -347,6 +348,11 @@ class Supervisor:
             environment["VASTARMORAI_SESSION_LIVE_KEY"] = self._live_key
         else:
             environment.pop("VASTARMORAI_SESSION_LIVE_KEY", None)
+        environment.pop("VASTARMORAI_KNOWLEDGE_PEER", None)
+        if not external and "--builtin-materials" in argv:
+            from .materials_sync.knowledge_verify import issue_peer
+
+            environment["VASTARMORAI_KNOWLEDGE_PEER"] = issue_peer(self, role)
         environment["PYTHONUNBUFFERED"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["PYTHONUTF8"] = "1"

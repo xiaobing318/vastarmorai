@@ -135,7 +135,7 @@ def fuse(lexical: Iterable[str], semantic: Iterable[str]) -> list[str]:
 def model_key(settings: EmbeddingSettings) -> str:
     if settings.dimensions is None:
         raise ValueError("嵌入模型尚未完成维度探测")
-    identity = [INDEX_VERSION, settings.digest, settings.model, settings.dimensions,
+    identity = [INDEX_VERSION, settings.text_digest or settings.digest, settings.model, settings.dimensions,
                 settings.query_template, settings.document_template, settings.input_bytes]
     return prompt_digest(json.dumps(identity, separators=(",", ":")))
 
@@ -152,6 +152,31 @@ def document_keys(document: MaterialDocument, settings: EmbeddingSettings | None
             body = column + "\n" + body
     for prompt in document_prompts(document.title, body, settings):
         yield prompt_digest(prompt), prompt
+    if interpretation := getattr(document, "interpretation", ""):
+        # Keep the independently verified body prompts stable across re-readings.
+        for prompt in document_prompts(document.title, interpretation, settings):
+            yield prompt_digest(prompt), prompt
+
+
+def rank_interpretations(query: _Query, lexical: list[SearchHit]) -> list[SearchHit]:
+    """Give already eligible originals a small bonus for matching concepts."""
+    from .materials import SearchHit
+
+    if len(lexical) < 2 or not can_expand(query, lexical):
+        return lexical
+    terms = {term for term in query.tokens if len(term) > 1}
+    if not terms:
+        return lexical
+    ranked = []
+    for hit in lexical:
+        doc = hit.document
+        if (doc.interpretation and any(term in doc.searchable for term in terms)):
+            # At most two original body matches. The original score threshold,
+            # product identity, topic and evidence filters have already run.
+            overlap = sum(term in doc.interpretation for term in terms)
+            hit = SearchHit(doc, hit.score + 3 * overlap / len(terms))
+        ranked.append(hit)
+    return sorted(ranked, key=lambda hit: -hit.score)
 
 
 def can_expand(query: _Query, lexical: Sequence[SearchHit]) -> bool:

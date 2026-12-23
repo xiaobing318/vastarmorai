@@ -65,10 +65,14 @@ class EmbeddingSettings:
     document_template: str = DOCUMENT_TEMPLATE
     min_similarity: float = MIN_SIMILARITY
     input_bytes: int = INPUT_BYTES
+    vision: bool = False  # Detected from the resident worker, not from a filename.
+    text_digest: str | None = None  # Omitted for older descriptors and unprojected models.
 
     def __post_init__(self) -> None:
-        if (type(self.port) is not int or not 0 < self.port < 65536
+        if (type(self.vision) is not bool or type(self.port) is not int or not 0 < self.port < 65536
                 or not isinstance(self.digest, str) or not re.fullmatch("[0-9a-f]{64}", self.digest)
+                or self.text_digest is not None and (
+                    not isinstance(self.text_digest, str) or not re.fullmatch("[0-9a-f]{64}", self.text_digest))
                 or not isinstance(self.model, str) or not MODEL_NAME.fullmatch(self.model)
                 or type(self.pid) is not int or self.pid <= 0
                 or type(self.started) not in (float, int) or not 0 < self.started <= sys.float_info.max):

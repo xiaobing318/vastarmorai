@@ -1,0 +1,251 @@
+"""Small in-memory fixtures for the multimodal document reader."""
+
+from base64 import b64decode
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from io import BytesIO
+import json
+import struct
+from zipfile import ZIP_DEFLATED, ZipFile
+import zlib
+
+import pytest
+
+from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_images
+from vastarmorai_service_manager.materials_sync.knowledge_files import html_image_sources, image_at, iter_fragments
+
+
+@pytest.mark.parametrize("name,encoding", [("a.txt", "utf-8-sig"), ("x.md", "utf-16"), ("a.markdown", "gb18030")])
+def test_paragraphs_preserve_original_text(name, encoding):
+    source = "型号 X\n" * 1100 + "散热方式"
+    parts = list(iter_fragments(name, source.encode(encoding)))
+    assert len(parts) == 2 and "".join(part["text"] for part in parts) == source
+    assert all(len(p["text"]) <= 4096 and not p["image"] and not p["records"] for p in parts)
+    assert parts[0]["location"] != parts[1]["location"] and parts[0]["text"].endswith("\n")
+
+
+def test_csv_preserves_quoted_cells():
+    part, = iter_fragments("values.CSV", b'GPU,score,condition\r\nA,42,"x,y"\r\n')
+    assert part["text"] == "GPU\tscore\tcondition\nA\t42\tx,y"
+
+
+@pytest.mark.parametrize("ext,payload", [
+    ("txt", b"\x00raw"), ("md", b""), ("txt", b" " * 120), ("txt", b"Z" * (4096 * 512 + 1)),
+    ("csv", b'a,b\nk,"unclosed'), ("html", b"<script>abc</script>"),
+    ("html", b"<html hidden>abc</html>"), ("html", b"x" * ((5 << 20) + 1)), ("xlsx", b"test"),
+    ("ppt", b"unsupported"), ("doc", b"unsupported"), ("xls", b"unsupported"), ("zip", b"PK"),
+    ("pdf", b"%PDF-1.7\n"), ("png", b"\x89PNG\r\n\x1a\n"), ("webp", b"RIFF"), ("gif", b"GIF89a"),
+    ("jpeg", b"not jpeg"), ("bmp", b"BM"),
+])
+def test_invalid_documents_cannot_claim_a_fragment(ext, payload):
+    with pytest.raises(ValueError):
+        list(iter_fragments("input." + ext, payload))
+
+
+def _picture(kind="PNG", width=30, height=20):
+    pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QImage
+
+    image = QImage(width, height, QImage.Format.Format_ARGB32)
+    image.fill(0x0080FF00)
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert image.save(buf, kind)
+    return bytes(buf.data())
+
+
+def test_static_html_local_and_https_share_only_supplied_images():
+    raw = ('<?xml version="1.0" encoding="utf-8"?><html><body>'
+           '<script>evil()</script><style>bad</style><div hidden>hidden<img src="ignore"/></div>'
+           '<span style="display: none">invisible</span><img src="logo.png" alt="">'
+           '<img src="icon.png" role="presentation"><p>数据<!--invisible-->说明</p>'
+           '<img src="chart.png" alt="曲线"><img src="data:image/png,inline"><p>条件</p></body></html>').encode()
+    assert html_image_sources(raw) == ["logo.png", "icon.png", "chart.png"]
+    assert html_image_sources(raw, required_only=True) == ["chart.png"]
+    images = {"chart.png": _picture()}
+    local = list(iter_fragments("test.htm", raw, images))
+    assert local == list(iter_fragments("https://example.org/", raw, images))
+    assert len(local) == 2 and local[1]["image"] and "曲线" in local[1]["text"]
+    assert local[0]["text"] == "数据说明\n曲线\n条件"
+
+
+@pytest.mark.parametrize("kind", ["JPEG", "BMP", "WEBP", "PNG", "GIF"])
+def test_rasters_are_passed_as_png_and_transparency_is_white(kind):
+    raw = b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==") if kind == "GIF" else _picture(kind)
+    pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtGui import QImage
+
+    part, = iter_fragments(f"x.{kind}", raw)
+    assert part["image"].startswith(b"\x89PNG")
+    if kind in ("WEBP", "PNG"):
+        assert QImage.fromData(part["image"]).pixelColor(0, 0).name() == "#ffffff"
+    with pytest.raises(ValueError):
+        list(iter_fragments("bad.jpg" if kind != "JPEG" else "bad.webp", raw))
+
+
+def test_jpeg_exif_orientation():
+    data = _picture("JPEG")
+    from PySide6.QtGui import QImage
+
+    exif = b"Exif\0\0II" + struct.pack("<HIHHHIHI", 42, 8, 1, 0x112, 3, 1, 6, 0) + bytes(2)
+    rotated = data[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + data[2:]
+    image = QImage.fromData(next(iter_fragments("x.jpg", rotated))["image"])
+    assert (image.width(), image.height()) == (20, 30)
+
+
+def _record(png, changes=None, *, corrupt=False):
+    row = dict(source="A", model="Q1", gpu="PRO R1", cards=2, quantization="Q4", channel="batched",
+               metric="total_tps", category="", mode="native", split="", pp=1024, tg=128, ctx=8192,
+               concurrency=2, rounds=1, sample_count=1, median=42, minimum=42, maximum=42)
+    chunk = b"tEXtRecords\0" + json.dumps([row | (changes or {})]).encode()
+    check = zlib.crc32(chunk) ^ int(corrupt)
+    return png[:-12] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", check) + png[-12:]
+
+
+def test_large_image_streams_views_and_keeps_checked_records_on_overview_only():
+    raster = _picture(width=3400, height=900)
+    from PySide6.QtGui import QImage
+
+    raw = list(iter_fragments("big.png", raster))
+    assert len(raw) == 4 and all(not p["records"] for p in raw)
+    assert QImage.fromData(raw[0]["image"]).width() == 1536
+    image = _record(raster)
+    overview, crop = iter_fragments("big.png", image)
+    assert overview["records"][0]["median"] == 42 and not crop["records"]
+    assert b"Records" not in overview["image"]
+    assert image_at("big.png", image, crop["location"]) == crop["image"]
+    assert image_at("big.png", image, "wrong") is None
+
+
+def test_resuming_a_raster_skips_encoding_completed_tiles(monkeypatch):
+    data = _picture(width=3400, height=900)
+    encoded = []
+    monkeypatch.setattr(knowledge_images, "png_bytes", lambda view: encoded.append(view.width()) or b"image")
+    layout = list(iter_fragments("big.png", data, outline=True))
+    assert not encoded and len(layout) == 4
+    tail = list(iter_fragments("big.png", data, completed=2))
+    assert [p["location"] for p in tail] == [p["location"] for p in layout[2:]]
+    assert encoded == [1536, 1536]
+
+
+@pytest.mark.parametrize("bad", [{"median": float("nan")}, {"maximum": 30}, {"gpu": "file:///path"},
+                                 {"cards": True}, {"pp": -1}, {"tg": "1024"}, {"model": ""}])
+def test_invalid_embedded_records_do_not_override_visual_evidence(bad):
+    data = _picture()
+    for png in (_record(data, bad), _record(data, corrupt=True)):
+        part, = iter_fragments("x.png", png)
+        assert part["image"] and not part["records"]
+
+
+def _pdf():
+    # A text page and a scan-like page containing only a raster. No desktop app or files required.
+    content = (b"BT /F1 14 Tf 10 40 Td (Hello) Tj ET", b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q")
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>"]
+    for part in (5, 6):
+        objects.append(b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> "
+                       b"/MediaBox [0 0 120 80] /Contents %d 0 R >>" % part)
+    objects.extend(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(chunk), chunk) for chunk in content)
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    data = b"%PDF-1.5\n"
+    xref = b"xref\n0 8\n0000000000 65535 f \n"
+    for number, obj in enumerate(objects, 1):
+        xref += b"%010d 00000 n \n" % len(data)
+        data += b"%d 0 obj\n%s\nendobj\n" % (number, obj)
+    return data + xref + b"trailer\n<< /Root 1 0 R /Size 8 >>\nstartxref\n%d\n%%%%EOF" % len(data)
+
+
+def test_pdf_both_text_and_scan_pages_in_worker():
+    pytest.importorskip("PySide6.QtPdf")
+    data = _pdf()
+    with ThreadPoolExecutor(1) as workers:
+        first, second = workers.submit(lambda: list(iter_fragments("a.pdf", data))).result()
+    assert first["text"] == "Hello" and first["image"]
+    assert second["text"] == "" and second["image"] != first["image"]
+    assert image_at("a.pdf", data, second["location"]) == second["image"]
+    assert image_at("a.pdf", data, "PDF 第 3 页") is None
+
+
+@pytest.mark.parametrize("completed", [1, 2])
+def test_pdf_resumes_by_page_without_losing_a_dense_page_tail(monkeypatch, completed):
+    pytest.importorskip("PySide6.QtPdf")
+    data = _pdf()
+    rendered = []
+    monkeypatch.setattr(knowledge_files, "_MAX_TEXT", 3)
+    monkeypatch.setattr(knowledge_files, "_render", lambda doc, page: rendered.append(page) or b"scan")
+    layout = list(iter_fragments("a.pdf", data, outline=True))
+    assert [p["visual"] for p in layout] == [True, False, True] and not rendered
+    tail = list(iter_fragments("a.pdf", data, completed=completed, resume_at=layout[completed]["location"]))
+    assert rendered == [1]
+    assert [p["location"] for p in tail] == [p["location"] for p in layout[completed:]]
+    assert [p["text"] for p in tail] == ["Hel", "lo", ""][completed:]
+    assert tail[-1]["image"] == b"scan"
+    rendered.clear()
+    pages = iter_fragments("a.pdf", data, cancelled=lambda: bool(rendered))
+    assert next(pages)["image"] == b"scan"
+    with pytest.raises(CancelledError):
+        next(pages)
+    assert rendered == [0]
+
+
+_R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+
+
+def _office(parts):
+    buf = BytesIO()
+    with ZipFile(buf, "w", ZIP_DEFLATED) as archive:
+        for name, data in ({"[Content_Types].xml": "<Types/>"} | parts).items():
+            archive.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_word_text_table_and_anchor_image():
+    data = _office({
+        "word/document.xml": f'<document {_R}><p><t>正文</t></p><tbl><tr><tc><p><t>型号</t></p></tc>'
+                             '<tc><p><t>Q1</t></p></tc></tr></tbl><p><blip r:embed="r1"/></p></document>',
+        "word/_rels/document.xml.rels": '<rl><Relationship Id="r1" Target="media/pic.png"/></rl>',
+        "word/media/pic.png": _picture(),
+    })
+    text, table, pic = iter_fragments("x.docx", data)
+    assert text["text"] == "正文" and table["text"] == "型号\tQ1"
+    assert pic["image"] and "Q1" in pic["text"] and pic["tableHeader"] == ""
+
+
+def test_presentation_uses_slide_order_and_chart_cache():
+    data = _office({
+        "ppt/presentation.xml": f'<presentation {_R}><sldId r:id="b"/><sldId r:id="a"/></presentation>',
+        "ppt/_rels/presentation.xml.rels": '<rl><Relationship Id="a" Target="slides/slide1.xml"/>'
+                                           '<Relationship Id="b" Target="slides/slide2.xml"/></rl>',
+        "ppt/slides/slide1.xml": '<sld><p><t>最后一页</t></p></sld>',
+        "ppt/slides/slide2.xml": f'<sld {_R}><p><t>市场数据</t></p><chart r:id="c"/></sld>',
+        "ppt/slides/_rels/slide2.xml.rels": '<rl><Relationship Id="c" Target="../charts/chart1.xml"/></rl>',
+        "ppt/charts/chart1.xml": '<chartSpace><ser><val><f>ignore</f><pt idx="2"><v>88</v></pt></val></ser></chartSpace>',
+    })
+    a, chart, b = iter_fragments("x.pptx", data)
+    assert (a["text"], b["text"]) == ("市场数据", "最后一页")
+    assert "2=88" in chart["text"] and "ignore" not in chart["text"]
+
+
+def test_workbook_cells_not_formula_results():
+    data = _office({
+        "xl/workbook.xml": f'<workbook {_R}><sheet name="价格" r:id="s"/></workbook>',
+        "xl/_rels/workbook.xml.rels": '<rl><Relationship Id="s" Target="/xl/worksheets/sheet2.xml"/></rl>',
+        "xl/worksheets/sheet2.xml": '<worksheet><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>12</v></c>'
+                                    '<c r="C1"><f>1+2</f><v>3</v></c></row>'
+                                    '<row hidden="1"><c r="C2"><v>secret</v></c></row></worksheet>',
+        "xl/sharedStrings.xml": "<sst><si><t>价格</t></si></sst>",
+    })
+    part, = iter_fragments("x.xlsx", data)
+    assert part["text"] == "A1=价格\tB1=12" and "价格" in part["location"]
+
+
+@pytest.mark.parametrize("suffix,extra", [
+    ("docx", {"word/vbaProject.bin": b"macro"}),
+    ("docx", {"../x": b"bad"}),
+    ("docx", {"word/document.xml": '<!DOCTYPE x [<!ENTITY a "ignored">]><document>&a;</document>'}),
+    ("pptx", {"ppt/presentation.xml": "<broken>"}),
+    ("xlsx", {"xl/workbook.xml": "<workbook/>"}),
+])
+def test_reject_non_static_or_invalid_office(suffix, extra):
+    data = _office({"word/document.xml": "<document><p><t>sample</t></p></document>"} | extra)
+    with pytest.raises(ValueError):
+        list(iter_fragments("file." + suffix, data))

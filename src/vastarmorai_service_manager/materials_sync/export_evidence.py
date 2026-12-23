@@ -61,9 +61,9 @@ class _Scope:
         self.pages = set()
         self.related = set()
         self.kinds = set()
-        self.assets = {asset_key(url) for url, in copy.execute("SELECT url FROM assets")}
-        self.files = set(copy.execute("SELECT digest,url FROM assets WHERE instr(url,'://')=0"))
-        for path, raw in copy.execute("SELECT path,raw FROM documents"):
+        self.assets = {asset_key(url) for url, in copy.execute("SELECT url FROM assets WHERE url NOT GLOB 'knowledge:*'")}
+        self.files = set(copy.execute("SELECT digest,url FROM assets WHERE instr(url,'://')=0 AND url NOT GLOB 'knowledge:*'"))
+        for path, raw in copy.execute("SELECT path,raw FROM documents WHERE section<>'Knowledge'"):
             # An older transcription may cite the original page after an official URL move.
             for body in {raw, reviewed.get(path, raw)}:
                 doc = parse_document(path, body)
