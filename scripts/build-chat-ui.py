@@ -20,7 +20,10 @@ from scripts.process_lock import writer_options
 
 WEBUI = ROOT / "ui/chat"
 LOCK = WEBUI / "source-lock.json"
-PATCHES = ("task-activity.patch", "build-version.patch", "session-hooks.patch", "archive-stream.patch", "live-hooks.patch")
+PATCHES = (
+    "task-activity.patch", "build-version.patch", "session-hooks.patch", "archive-stream.patch",
+    "live-hooks.patch", "material-previews.patch",
+)
 SERVICE_SOURCES = {
     "task-activity.ts": "vastarmor-task.ts",
     "session-archive.ts": "session-archive.ts",
@@ -30,6 +33,12 @@ SERVICE_SOURCES = {
     "archive-stream.ts": "session-archive-stream.ts",
     "session-live.ts": "session-live.ts",
     "session-live-binding.ts": "session-live-binding.ts",
+    "material-previews.ts": "material-previews.ts",
+    "material-history.ts": "material-history.ts",
+    "material-cards.ts": "material-cards.ts",
+    "MaterialAnswer.svelte": "MaterialAnswer.svelte",
+    "MaterialCards.svelte": "MaterialCards.svelte",
+    "MaterialViewer.svelte": "MaterialViewer.svelte",
 }
 UNIT_TESTS = {
     "edited-intent.test.ts": "vastarmor-edited-intent.test.ts",
@@ -42,6 +51,8 @@ UNIT_TESTS = {
     "session-live-binding.test.ts": "session-live-binding.test.ts",
     "session-live-stop.test.ts": "session-live-stop.test.ts",
     "session-live-delete.test.ts": "session-live-delete.test.ts",
+    "material-previews.test.ts": "material-previews.test.ts",
+    "material-cards.test.ts": "material-cards.test.ts",
 }
 BROWSER_TESTS = frozenset({
     "session-archive.test.ts",

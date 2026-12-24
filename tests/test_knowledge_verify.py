@@ -31,6 +31,12 @@ ENTRY = {"id": "a" * 32, "name": "private.txt", "restriction": "", "fragments": 
 ]}
 
 
+@pytest.fixture(autouse=True)
+def stub_original(monkeypatch):
+    monkeypatch.setattr(knowledge_store, "entry", Mock(return_value=dict(ENTRY)))
+    monkeypatch.setattr(knowledge_store, "original", Mock(return_value=(" ".join(FACTS).encode(), {})))
+
+
 @pytest.fixture
 def manager(monkeypatch):
     logger = logging.getLogger("test-knowledge-verify")
@@ -40,8 +46,6 @@ def manager(monkeypatch):
     manager = SimpleNamespace(knowledge_keys={}, database_readers={NAME}, materials_sync=scheduler,
                               route_generation=1, stop_event=threading.Event(), runtime={"status": "running"},
                               sampler=object(), instance_states={NAME: {"status": "running"}})
-    monkeypatch.setattr(knowledge_store, "entry", Mock(return_value=dict(ENTRY)))
-    monkeypatch.setattr(knowledge_store, "original", Mock(return_value=(" ".join(FACTS).encode(), {})))
 
     @asynccontextmanager
     async def connection(_sampler):

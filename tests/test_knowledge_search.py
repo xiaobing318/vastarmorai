@@ -44,6 +44,41 @@ def _search(items, query, *, settings=SETTINGS, limit=5):
     return "\n".join(row["content"] for row in result["results"])
 
 
+@pytest.mark.parametrize("address", [
+    "support+test@host.example", "工位@例子.公司", "a@xn--fsqu00a.xn--55qx5d",
+    "服务＠示例。公司", "office＠ＥＸＡＭＰＬＥ．ＣＯＭ", "service @ host . test",
+    "demo@उदाहरण.भारत", "sales=＠示例。公司", "help!@例子.公司", "1920x1080@60Hz.example",
+    "1080p@60Hz示例.公司", "1080p@60Hz例子。公司",
+    "1080p@60Hz。公司", "1080p@60Hz",
+])
+def test_no_email_addresses_in_manual_results_or_previews(address):
+    private = "晨曦联系方式 " + address
+    public = "晨曦供电要求为直流电"
+    assert not knowledge._public(private)
+    assert not knowledge._public("1080p@60Hz。公司")
+    assert knowledge._public("显示设置 1920×1080 @ 60 Hz")
+    assert knowledge._public("1920×1080@59.94Hz")
+    assert knowledge._public("晨曦显卡支持 1920×1080@60Hz。需开启同步。")
+    assert knowledge._public("4K@120Hz，1080p@60Hz")
+    assert not knowledge._public("1920×1080@60Hz。联系方式 " + address)
+    from vastarmorai_mcp_materials import knowledge_previews
+
+    assert ("entry", 0) in knowledge_previews.blocked({"entry": _entry([private])})
+    result = _search({"entry": _entry([private, public])}, "晨曦")
+    assert public in result and address not in result and "联系方式" not in result
+
+
+@pytest.mark.parametrize("separator", ["。", "。  ", "。\n", " 。", ". ", "． ", "  . "])
+def test_address_cannot_become_a_display_rate_after_passage_splitting(separator):
+    from vastarmorai_mcp_materials import knowledge_previews
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
+
+    part = knowledge_understand.extract({"location": "正文", "text": f"晨曦 1080p@60Hz{separator}公司"})
+    entries = {"entry": _entry(**part)}
+    assert ("entry", 0) in knowledge_previews.blocked(entries)
+    assert not _search(entries, "晨曦")
+
+
 def test_measurement_preserves_precision_and_guides_the_answer():
     query = "R9700 双卡和三卡运行 Qwen4-35B-A3B Q6_K，输入 2048、生成 128、上下文 98304、并发 8 时的批量总吞吐量分别是多少？"
     rows = [_record(2, 1737.015747), _record(3, 1698.837158)]
@@ -254,6 +289,15 @@ def test_gateway_requeries_knowledge_independently_of_official_catalog():
     body = json.dumps({"tools": tools, "model": "SmartXH", "messages": messages}).encode()
     answer = json.loads(grounded_chat(body, 65536))
     assert "作废内容" not in str(answer) and current == answer["messages"][-1]
+    visual = select("仅凭这幅图可以确定用途吗？", history=previous)
+    assert visual["tools"] == tools[-2:-1] and "不得提前回答" in visual["messages"][0]["content"]
+    assert "待推断的问题" in visual["messages"][0]["content"]
+    direct = select("请查询录入的图片资料，两扇窗之间悬挂的物体是什么颜色？")
+    assert "完整自然语言问句" in direct["messages"][0]["content"]
+    website = select("请查询官网图片，两扇窗之间悬挂的物体是什么颜色？")
+    assert website["tools"] == tools[:-2] and "完整自然语言问句" in website["messages"][0]["content"]
+    assert "完整自然语言问句" not in select("查询后台录入的实测数据")["messages"][0]["content"]
+    assert "tool_choice" not in select("这张图画得好吗？")
     assert select("瀚铠官网客服号码", history=previous)["tools"] == tools[:-2]
     assert select("根据官网资料查询瀚铠质保")["tools"] == tools[:-2]
     assert select("根据官网资料查询质保")["tools"] == tools[:-2]
@@ -279,6 +323,97 @@ def test_gateway_requeries_knowledge_independently_of_official_catalog():
     assert "本轮官网结果" in str(ready) and "本轮录入结果" in str(ready)
     assert select("具体的性能测试呢？", history=turns)["tools"] == tools[-2:-1]
     assert select("给我写首诗").get("tool_choice") is None
+
+
+@pytest.mark.parametrize("tool", ["get_products_info", "get_service_support_info", KNOWLEDGE_TOOL])
+@pytest.mark.parametrize("question", [
+    "仅凭这幅图能确认设备的型号、性能和实际用途吗？", "用途呢？", "它是做什么用的？", "那它是什么型号？",
+    "请根据这张图片判断用途", "有什么用途？", "能确定用途吗", "仅凭外观能确认用途吗？", "What is it used for?",
+])
+def test_visual_followup_reloads_original_service_before_answer(tool, question):
+    from vastarmorai_mcp_materials.preview_observations import OBSERVATION_PREFIX
+
+    tools = [{"type": "function", "function": {"name": name}} for name in [*TOOL_CATEGORIES, KNOWLEDGE_TOOL]]
+
+    def call(name, identifier):
+        return {"role": "assistant", "tool_calls": [{"id": identifier, "function": {"name": name}}]}
+
+    def route(history):
+        request = {"tools": tools, "model": "SmartXH", "messages": history}
+        return json.loads(grounded_chat(json.dumps(request).encode(), 65536))
+
+    other = "get_service_support_info" if tool == KNOWLEDGE_TOOL else KNOWLEDGE_TOOL
+    content = json.dumps({"results": [{"content": OBSERVATION_PREFIX + "旧标识"}]}, ensure_ascii=tool == KNOWLEDGE_TOOL)
+    history = [{"role": "user", "content": "查资料"}, call(tool, "photo"),
+               {"role": "tool", "tool_call_id": "photo", "content": [{"type": "text", "text": content}]},
+               call(other, "extra"), {"role": "tool", "tool_call_id": "extra", "content": "先前无图结果"},
+               {"role": "assistant", "content": "此处是画面说明"}]
+    asked = [*history, {"role": "user", "content": question}]
+    lookup = route(asked)
+    assert [t["function"]["name"] for t in lookup["tools"]] == [tool]
+    assert lookup["tool_choice"] == "required" and "不得提前回答" in lookup["messages"][0]["content"]
+    answer = route([*asked, call(tool, "now"), {"role": "tool", "tool_call_id": "now", "content": "本轮结果"}])
+    assert "tool_choice" not in answer and "本轮结果" in str(answer)
+    assert answer["messages"][-3] == asked[-1]
+    if "仅凭" in question:
+        last = lookup["messages"][-1]
+        assert last["role"] == "user" and last["content"].endswith(json.dumps(question, ensure_ascii=False))
+        assert "多幅图分别描述" in last["content"] and "多幅图分别描述" not in str(answer)
+        parts = [{"type": "text", "text": question}]
+        assert route([*history, {"role": "user", "content": parts}])["messages"][-1] == last
+    assert "禁止猜测" in answer["messages"][0]["content"] and "举例" in answer["messages"][0]["content"]
+    for sent in (lookup, answer):
+        assert sent["messages"][3]["content"] != history[2]["content"] and "先前无图结果" not in str(sent)
+    new_topic = [*history, {"role": "user", "content": "说明如何在电脑上截图"}]
+    assert "tool_choice" not in route(new_topic)
+    intervening = [*new_topic, {"role": "assistant", "content": "已答"}]
+    neutral = route([*intervening, {"role": "user", "content": "用途呢？"}])
+    assert "tool_choice" not in neutral and "先前无图结果" not in str(neutral)
+    assert "tool_choice" not in route([*intervening, {"role": "user", "content": "为什么电视剧的画面发黄？"}])
+    older = route([*intervening, {"role": "user", "content": "前面那张图中的物体在什么位置？"}])
+    assert older["tool_choice"] == "required" and [t["function"]["name"] for t in older["tools"]] == [tool]
+    assert older["messages"][3]["content"] != history[2]["content"] and "先前无图结果" not in str(older)
+    history[4]["content"] = content
+    both = route([*history, {"role": "user", "content": "这两张图分别能看出什么用途？"}])
+    assert both["tool_choice"] == "required" and {t["function"]["name"] for t in both["tools"]} == {tool, other}
+    plural = {"role": "user", "content": "两幅图有没有相同的用途？"}
+    comparison = route([*history, plural])
+    assert comparison["tools"] == both["tools"]
+    assert "分开描述每幅图" in comparison["messages"][0]["content"]
+    assert "tool_choice" not in route([*intervening, plural])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("same_turn", [False, True])
+@pytest.mark.parametrize("chart", [False, True])
+def test_picture_followup_keeps_unmarked_chart_or_pdf_alongside_ordinary_photo(reverse, same_turn, chart):
+    from vastarmorai_mcp_materials.preview_observations import OBSERVATION_PREFIX
+
+    tools = [{"type": "function", "function": {"name": name}} for name in [*TOOL_CATEGORIES, KNOWLEDGE_TOOL]]
+    official = "get_products_info"
+    query = "这张图的吞吐量是多少？" if chart else "这张图的文档内容是什么？"
+    if chart:
+        result = knowledge.search(SETTINGS, HEAD, {"chart": _entry(records=[_record(), _record(3)])}, "R9700 的吞吐量", 5)
+        assert result["results"]
+    else:
+        result = {"category": "Products", "results": [{"content": "PDF 证据"}]}
+
+    def exchange(name, payload):
+        return [{"role": "assistant", "tool_calls": [{"id": name, "function": {"name": name}}]},
+                {"role": "tool", "tool_call_id": name, "content": json.dumps(payload, ensure_ascii=False)}]
+
+    photo = exchange(official if chart else KNOWLEDGE_TOOL, {"results": [{"content": OBSERVATION_PREFIX + "旧观察"}]})
+    other = exchange(KNOWLEDGE_TOOL if chart else official, result)
+    first, last = (other, photo) if reverse else (photo, other)
+    history = [{"role": "user", "content": "先查资料"}, *first]
+    if not same_turn:
+        history.append({"role": "user", "content": "再查其他资料"})
+    messages = [*history, *last, {"role": "user", "content": query}]
+    request = {"tools": tools, "model": "SmartXH", "messages": messages}
+    lookup = json.loads(grounded_chat(json.dumps(request).encode(), 65536))
+    assert lookup["tool_choice"] == "required"
+    assert {t["function"]["name"] for t in lookup["tools"]} == {official, KNOWLEDGE_TOOL}
+    assert all("重新查询" in m["content"] for m in lookup["messages"] if m["role"] == "tool")
 
 
 def test_all_formats_respect_subject_and_mode_before_and_after_approval(monkeypatch):

@@ -206,7 +206,8 @@ async def test_deep_protocol_rejects_ambiguous_responses(stream):
 
 @pytest.mark.parametrize("delta", [None, {"content": ""}, {"reasoning_content": " "},
                                    {"reasoning_content": "思考"}, {"content": "正文"}])
-async def test_deep_stream_uses_only_real_increments_to_renew_deadline(monkeypatch, delta):
+@pytest.mark.parametrize("deep", [False, True])
+async def test_stream_uses_only_real_increments_to_renew_deadline(monkeypatch, delta, deep):
     clock = Mock(return_value=1000)
     monkeypatch.setattr(asyncio.get_running_loop(), "time", clock)
 
@@ -218,12 +219,12 @@ async def test_deep_stream_uses_only_real_increments_to_renew_deadline(monkeypat
             yield line
 
     response = SimpleNamespace(aiter_lines=lines)
-    if delta and next(iter(delta.values())).strip():
-        text = await model._read(response, True, False)
+    if delta and (deep or "content" in delta) and next(iter(delta.values())).strip():
+        text = await model._read(response, deep, False)
         assert text == ("正文" * 5 if "content" in delta else "") + "结束"
     else:
         with pytest.raises(TimeoutError):
-            await model._read(response, True, False)
+            await model._read(response, deep, False)
 
 
 async def test_empty_incomplete_and_truncated_answers():

@@ -1133,6 +1133,9 @@ def bootstrap_script(settings: GatewaySettings, active_routes=None) -> str:
     if (!Array.isArray(servers)) throw new Error('mcpServers is not an array')
 
     const desired = __SERVERS__
+    window.__vastarmoraiMaterials = desired
+      .filter(server => server.enabled && server.tools.includes('get_knowledge_info'))
+      .map(({id, url}) => ({id, url: window.location.origin + url}))
     const ids = desired.map(server => server.id)
     const previous = readKeys(ownersKey)
     const owned = new Set([...previous, ...ids])

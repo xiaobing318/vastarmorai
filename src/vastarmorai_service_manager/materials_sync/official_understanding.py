@@ -224,6 +224,10 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
                 part = {key: result[key] for key in ("location", "text", "summary", "pending", "uncertain")}
                 if fragment.get("records"):
                     part.update(chart=True, pending=[])
+                else:
+                    for key in ("_scene", "_observations"):
+                        if result.get(key):
+                            part[key] = result[key]
                 if source["name"].lower().endswith(".pdf") and record["source"].get("reviewableManual"):
                     # A PDF-only page needs the source passages checked, too.
                     part["pending"] = list(dict.fromkeys(result["facts"] + part["pending"]))
@@ -292,11 +296,18 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
     parts = draft["fragments"]
 
     async def verify(part):
-        previous = record["prior"].get(reviews.location(part), ())
+        location = reviews.location(part)
+        previous = record["prior"].get(location, ())
+        if part.pop("_scene", False) or part.get("_observations"):
+            # Keep earlier human decisions, but require a fresh, independent
+            # text proposal before rechecking a machine claim on this scene.
+            manual = {text for origin, text, _ in record.get("manual", {}) if origin == location}
+            current = {evidence_review.visual_key(text) for text in part["pending"]}
+            previous = [t for t in previous if t in manual or evidence_review.visual_key(t) in current]
         # Retain the exact spelling of earlier decisions even when this
         # generation used a different colon or spacing around a field.
         part["pending"] = list({evidence_review.visual_key(t): t for t in (*part["pending"], *previous)}.values())
-        if not part["pending"]:
+        if not part["pending"] and not part.get("_observations"):
             return []
         deferred = dict.fromkeys(part["pending"], "缺少可验证的官网归属、HTTPS 附件或原件定位")
         eligible = {}
@@ -308,13 +319,14 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
                 deferred.pop(text, None)
             else:
                 eligible[text] = row["id"]
-        if eligible:
+        if eligible or part.get("_observations"):
             try:
                 fragment = await _cpu(pool, _original, repository, part, visual)
             except ValueError:
                 deferred.update(dict.fromkeys(eligible, "无法重新读取同一位置的归档原件"))
+                part.pop("_observations", None)
             else:
-                decisions = await evidence_review.verify(fragment, list(eligible), generate)
+                decisions = await evidence_review.verify_part(part, fragment, visual, list(eligible), generate)
                 if decisions.keys() != eligible.keys():
                     raise ValueError("官网复核结果不完整")
                 for text, identifier in eligible.items():
@@ -330,6 +342,7 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
 
     async def review(index):
         part = parts[index].copy()
+        observing = bool(part.get("_observations"))
         proofs = [] if part.get("chart") else await verify(part)
         parts[index] = part
         checked[str(index)] = proofs
@@ -339,7 +352,7 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
                 draft.setdefault("_proofs", []).extend(ids)
             cursor += 1
         draft["_cursor"] = cursor
-        if part.get("pending"):
+        if part.get("pending") or observing:
             await _persist(pool, save, draft)
 
     while (start := draft.get("_cursor", 0)) < len(parts):
@@ -400,13 +413,26 @@ def _valid_draft(draft, record):
         positions.difference_update(str(int(key) + n) for n in range(len(group)))
         extra.extend(group)
     fields = ("location", "text", "summary", "uncertain", "url", "sha256", "name")
-    for part in [*parts, *extra]:
+    for i, part in enumerate([*parts, *extra]):
         if (not isinstance(part, dict) or not all(isinstance(part.get(k), str) for k in fields)
                 or type(part.get("visual")) is not bool or type(part.get("chart", False)) is not bool
                 or not isinstance(part.get("pending"), list) or not all(isinstance(t, str) for t in part["pending"])
                 or not isinstance(part.get("deferred", {}), dict)
                 or not all(isinstance(v, str) for v in part.get("deferred", {}).values())):
             return False
+        complete = i < cursor or str(i) in checked
+        if "_scene" in part and (complete or part["_scene"] is not True or not understand.scene_image(part)):
+            return False
+        if "_observations" in part and (complete or not understand.ordinary_image(part)
+                                        or understand.observation_rows(part["_observations"]) != part["_observations"]):
+            return False
+        if "observations" in part or "observationModel" in part:
+            lines = part.get("observations")
+            if (not complete or not understand.ordinary_image(part) or understand.visually_uncertain(part)
+                    or not isinstance(part.get("observationModel"), str) or not part["observationModel"]
+                    or not isinstance(lines, list) or not 0 < len(lines) <= 8
+                    or not all(map(understand.valid_observation, lines)) or len(set(lines)) != len(lines)):
+                return False
 
     def valid_proofs(completed, ids):
         if not isinstance(ids, list) or not all(isinstance(p, str) for p in ids):
@@ -651,7 +677,7 @@ class OfficialWorker:
             draft = await interpret(self.repository, record, bool(vision.identities["visual"]), generate,
                                     draft, save, width, pool)
             await _persist(pool, save, draft)
-        await _review(self.repository, record, bool(vision.identities["visual"]), generate,
+        await _review(self.repository, record, vision.identities["visual"], generate,
                       draft, save, width, pool)
         if vision._stop.is_set():
             raise CancelledError

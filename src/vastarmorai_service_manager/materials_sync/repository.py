@@ -612,27 +612,33 @@ class Repository:
             from .migration import upgrade
 
             upgrade(path)
-            marker = ownership.registration(path)
-        registered = marker is not None and ownership.registered(path, marker)
         with database.reader(path) as db:
             uid = _validate(db, full=not created)
-            if registered and marker.get("uuid") != uid:
-                registered = False
-            slot = _local_slot(db, marker or {})
         with _writer(path) as db:
+            # The same writer lease protects _record and the scheduler's reservations.
+            # Re-read after acquiring it so startup cannot overwrite a concurrent veto.
+            if database.read_head(db).uuid != uid:
+                raise ValueError("资料库登记已发生变化")
+            marker = ownership.registration(path) or {}
+            registered = marker.get("uuid") == uid and ownership.registered(path, marker)
+            slot = _local_slot(db, marker)
             _recover_activation(db)
-            holds = (marker or {}).get("knowledgeHolds", {})
-            if holds:
-                knowledge_store.apply_holds(db, holds)
+            holds = knowledge_store.local_holds(db, marker)
+            if holds or (not created and db.execute(
+                """SELECT 1 FROM documents WHERE section='Knowledge'
+                   AND (restriction<>'' OR instr(source,'"rejected"')>0) LIMIT 1"""
+            ).fetchone()):
+                knowledge_store.apply_holds(db, holds, recover_previews=True)
             _finish_missing(db)
             _enforce_reviews(db)
             _normalize_missing(db)
             db.execute("UPDATE tasks SET status='interrupted',finished=? WHERE status='running'", (_now(),))
-        owned = created or bool(registered and marker.get("owned") is True)
-        registered_data = {**ownership.identity(path), "uuid": uid, "owned": owned, "lastSlot": slot}
-        if holds:
-            registered_data["knowledgeHolds"] = holds
-        state.write_json(registration, registered_data)
+            owned = created or bool(registered and marker.get("owned") is True)
+            registered_data = {**ownership.identity(path), "uuid": uid, "owned": owned, "lastSlot": slot}
+            if holds:
+                _update_observations(db, knowledge_store.HOLD_RECORD, holds)
+                registered_data["knowledgeHolds"] = holds
+            state.write_json(registration, registered_data)
         originals.prune_blobs(self.path)
 
     def head(self) -> database.Head:

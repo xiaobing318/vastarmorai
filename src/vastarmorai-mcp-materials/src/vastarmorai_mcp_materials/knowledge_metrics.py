@@ -4,14 +4,49 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from operator import itemgetter
 import re
 
 from .terms import _normalise
 
 
+def visual_key(value: str) -> str:
+    """Blind approval preserves field boundaries, case, signs and units."""
+    if any(char in value for char in "\t\r\n"):
+        return value
+    return re.sub(r" *[:：] *", ":", re.sub(" +", " ", value.strip()))
+
+
+def veto_key(value: str) -> str:
+    """Match older space-delimited labels only for conflict checks and revocations."""
+    key = visual_key(value)
+    if " · " not in key or any(char in key for char in "\t\r\n"):
+        return key
+    label, colon, reading = key.partition(":")
+    # A middle dot inside a unit is not a field boundary.
+    return label.replace(" · ", " ") + colon + reading
+
+
+# Keep this grammar aligned with knowledge_understand.visual_fact. A unit
+# can itself contain spaces and middle dots, so only split the label.
+READING_NUMBER = re.compile(r"[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def is_reading(fact: str) -> bool:
+    """Recognise the complete five-field representation, never a flat caption."""
+    if not isinstance(fact, str) or any(char in fact for char in "\r\n\t"):
+        return False
+    label, _, reading = fact.partition(": ")
+    fields = label.split(" · ")
+    number, _, unit = reading.partition(" ")
+    return (len(fields) == 3 and ":" not in label and "：" not in label
+            and all(value and value == value.strip() for value in (*fields, unit))
+            and READING_NUMBER.fullmatch(number) is not None)
+
+
 MEASUREMENT = re.compile(
     r"(?<![a-z0-9_.+-])([+-]?\d+(?:\.\d+)?)\s*"
-    r"(tokens?/s|t/s|[kmg]?l/min|[kmgt]?i?b(?:/s)?|[kmgt]?hz|[muμ]?s|[km]?w|[cm]?m|%|℃|年|个月|天)"
+    r"(tokens?/s|t/s|[kmg]?l/min|[kmgt]?i?b(?:/s)?|[kmgt]?hz|[muμ]?s|[km]?w|[cm]?m|%|℃|°C|年|个月|天)"
     r"(?=\s*[。.!！]?\s*$)", re.I,
 )
 
@@ -52,7 +87,8 @@ METRICS = {
 CHANNELS = {"native": "原生", "batched": "批量", "fixed": "固定负载", "speed": "SPEED-Bench"}
 _DIMENSIONS = ("gpu", "model", "quantization", "channel", "metric", "mode", "split", "category",
                "pp", "tg", "ctx", "concurrency")
-_VALUES = ("minimum", "median", "maximum", "sample_count", "rounds")
+_IDENTITY = itemgetter("cards", *_DIMENSIONS)
+reading = itemgetter("minimum", "median", "maximum", "sample_count", "rounds")
 
 
 def _number(value: str) -> int | None:
@@ -230,7 +266,7 @@ def conditions(text: str) -> Conditions:
 
 
 def identity(row: dict) -> tuple:
-    return row["cards"], *(row[name] for name in _DIMENSIONS)
+    return _IDENTITY(row)
 
 
 def distinct(entries: dict[str, dict], query: Conditions) -> dict[str, list[dict]]:
@@ -247,7 +283,7 @@ def distinct(entries: dict[str, dict], query: Conditions) -> dict[str, list[dict
                 records = groups[entry["dataset"]]
                 if key not in records:
                     records[key] = row
-                elif (prior := records[key]) and any(prior[name] != row[name] for name in _VALUES):
+                elif (prior := records[key]) and reading(prior) != reading(row):
                     records[key] = None
     return {group: [value for value in rows.values() if value] for group, rows in groups.items()}
 
@@ -270,7 +306,7 @@ def sample_note(rows: list[dict]) -> list[str]:
     return []
 
 
-def report(rows: list[dict], query: Conditions) -> list[str]:
+def report(rows: list[dict], query: Conditions, *, samples: dict[int, dict] | None = None) -> list[str]:
     """Compute full coverage before selecting homogeneous comparison examples."""
     devices, comparisons = defaultdict(set), defaultdict(list)
     for row in rows:
@@ -305,5 +341,8 @@ def report(rows: list[dict], query: Conditions) -> list[str]:
         for metric in ("total_tps", "prompt_tps", "decode_tps", "output_tps", "latency_s"):
             if i < len(by_metric[metric]):
                 group = by_metric[metric][i]
-                lines.extend(describe(row) for row in sorted(group, key=lambda row: row["cards"]))
+                for row in sorted(group, key=lambda row: row["cards"]):
+                    if samples is not None:
+                        samples[len(lines)] = row
+                    lines.append(describe(row))
     return lines + sample_note(rows)

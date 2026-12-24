@@ -79,17 +79,24 @@ def _png(data: bytes) -> tuple[bytes, list[dict]]:
     raise ValueError("PNG 图块结构无效")
 
 
-def png_bytes(image) -> bytes:
-    from PySide6.QtCore import QBuffer, QIODevice, Qt
+def opaque(image):
+    """Flatten visible pixels on a fresh white canvas without copying source metadata."""
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage, QPainter
 
-    # A new opaque canvas also removes comments and embedded file names from the model input.
     canvas = QImage(image.size(), QImage.Format.Format_RGB32)
     if canvas.isNull():
         raise ValueError("无法分配图像缓冲区")
     canvas.fill(Qt.GlobalColor.white)
     with QPainter(canvas) as painter:
         painter.drawImage(0, 0, image)
+    return canvas
+
+
+def png_bytes(image) -> bytes:
+    from PySide6.QtCore import QBuffer, QIODevice
+
+    canvas = opaque(image)
     output = QBuffer()
     output.open(QIODevice.OpenModeFlag.WriteOnly)
     if not canvas.save(output, "PNG") or not 0 < output.size() <= 16 << 20:
@@ -134,10 +141,10 @@ def chart_pair(overview: dict, detail: dict | None) -> bool:
                 and detail["location"].startswith(label.removesuffix(" 总览") + " 局部 "))
 
 
-def _render(data, location, expected, label):
+def _render(data, location, expected, label, *, native=False):
     # A view retains only the compressed bytes and its exact position. Close
     # the decoder (including its current full-resolution frame) before returning.
-    with _RASTER, closing(_decode(data, location, "", expected, label)) as views:
+    with _RASTER, closing(_decode(data, location, "", expected, label, native=native)) as views:
         view = next(views, None)
         if view is None:
             raise ValueError("图像片段位置已变化")
@@ -145,7 +152,12 @@ def _render(data, location, expected, label):
 
 
 def image_fragments(data: bytes, location: str, context: str = "", *, expected: str | None = None,
-                    target: str | None = None, defer: bool = False):
+                    target: str | None = None, defer: bool = False, native: bool = False):
+    if native:
+        # Skip unrelated embedded pictures. The decoder checks the exact frame and crop once.
+        if target and target.startswith(location + " "):
+            yield target, context, partial(_render, data, location, expected, target), []
+        return
     # Do not suspend a Qt decoder across a model request. Discover all positions
     # together and rasterize only requested views, including after a checkpoint.
     with _RASTER:
@@ -155,7 +167,7 @@ def image_fragments(data: bytes, location: str, context: str = "", *, expected: 
         yield label, context, render if defer else render(), rows
 
 
-def _decode(data: bytes, location: str, context: str, expected: str | None, target: str | None):
+def _decode(data: bytes, location: str, context: str, expected: str | None, target: str | None, *, native=False):
     from PySide6.QtCore import QBuffer, QIODevice
     from PySide6.QtGui import QImageReader
 
@@ -185,5 +197,11 @@ def _decode(data: bytes, location: str, context: str, expected: str | None, targ
         if image.isNull() or image.width() * image.height() != area:
             raise ValueError("图片数据无效")
         frame = f"{location} 第 {i + 1} 帧" if frames > 1 else location
-        yield from _views(image, frame, context, records, target)
+        if native:
+            # A model crop identifies its parent frame, never a scaled or partial preview.
+            if any(_views(image, frame, context, records, target)):
+                yield target, context, partial(opaque, image), records
+                return
+        else:
+            yield from _views(image, frame, context, records, target)
         del image

@@ -16,7 +16,8 @@ from threading import Lock
 
 from vastarmorai_mcp_runtime.paths import ordinary_path
 
-from . import database, embedding_client, knowledge_metrics as metrics, retrieval, vector_store as store
+from . import database, embedding_client, knowledge_metrics as metrics, preview_candidates, preview_observations
+from . import retrieval, vector_store as store
 from .config import EmbeddingSettings, MaterialSettings, current_embedding
 
 CHANNELS = ("original", "copy", "image")
@@ -89,7 +90,9 @@ def _chart_conditions(rows: list[dict]) -> str:
 def _inputs(item: dict, index: int, settings: EmbeddingSettings,
             channels: Iterable[str]) -> Iterator[tuple[str, str]]:
     fragment = item["fragments"][index]
-    if not (fragment.get("facts") or fragment.get("records")):
+    factual = bool(fragment.get("facts") or fragment.get("records"))
+    observations = [] if factual or fragment.get("pending") else preview_observations.observations(fragment)
+    if not (factual or observations):
         return
     for channel in channels:
         if channel == "image":
@@ -101,9 +104,11 @@ def _inputs(item: dict, index: int, settings: EmbeddingSettings,
                 yield key, ""
             continue
         if channel == "original":
+            if not factual:
+                continue
             body = fragment.get("text", "") + "\n" + _chart_terms(fragment.get("records", []))
         elif channel == "copy":
-            body = "\n".join([fragment.get("summary", ""), *fragment.get("facts", [])])
+            body = "\n".join(observations or [fragment.get("summary", ""), *fragment.get("facts", [])])
         else:
             raise ValueError("未知的资料向量通道")
         for prompt in retrieval.document_prompts("", body, settings):
@@ -246,14 +251,17 @@ def official_scores(settings: MaterialSettings, revision: str, vector: retrieval
         if not requested.images:
             return {}
         vectors = _read(cache_path(settings.database), requested.target, deadline)
-        scores = {}
+        scores, fragments = {}, {}
         for key, value in retrieval.vector_scores(vector, vectors, vectors, deadline=deadline).items():
             if value >= embedding.min_similarity:
-                for path, _ in requested.owners[key]:
+                for path, index in requested.owners[key]:
                     scores[path] = max(scores.get(path, -1.0), value)
+                    fragments[path, index] = value
         if scores and embedding == current_embedding(settings) and time.monotonic() < deadline:
             with database.reader(settings.database, timeout=0.01) as db:
                 if database.read_head(db).revision == revision and time.monotonic() < deadline:
+                    if preview_candidates.enabled():
+                        preview_candidates.scores().update(fragments)
                     return scores
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         pass
@@ -326,13 +334,21 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
             if value >= embedding.min_similarity:
                 for owner in owners[key]:
                     scores[owner] = max(scores.get(owner, -1.0), value)
-        if not scores and len(channels) > 1 and (hint := language_prompt(query, embedding)):
+        # Observation-only scores must not disable the existing English fallback for factual evidence.
+        def factual(position: Fragment) -> bool:
+            owner, index = position
+            part = candidates[owner]["fragments"][index]
+            return bool(part.get("facts") or part.get("records"))
+
+        if (len(channels) > 1 and (hint := language_prompt(query, embedding)) and not any(map(factual, scores))
+                and (not scores or any(factual(pos) for group in owners.values() for pos in group))):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {}
             expanded, = embedding_client.request_embeddings(embedding, [hint], timeout=remaining)
             values = retrieval.vector_scores(expanded, vectors, vectors, deadline=deadline)
-            scores = _corroborated(candidates, owners, values, embedding, channels, deadline)
+            for position, value in _corroborated(candidates, owners, values, embedding, channels, deadline).items():
+                scores.setdefault(position, value)
         if (embedding == current_embedding(settings) and database.head(settings.database).revision == revision
                 and time.monotonic() < deadline):
             return scores

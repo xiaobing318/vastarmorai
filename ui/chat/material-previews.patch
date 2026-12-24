@@ -1,0 +1,306 @@
+diff --git a/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageAssistant/ChatMessageAssistant.svelte b/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageAssistant/ChatMessageAssistant.svelte
+index dac55ca..52eee4a 100644
+--- a/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageAssistant/ChatMessageAssistant.svelte
++++ b/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageAssistant/ChatMessageAssistant.svelte
+@@ -8,6 +8,7 @@
+ 		ChatMessageAssistantStatistics,
+ 		ChatMessageEditForm
+ 	} from '$lib/components/app';
++	import MaterialAnswer from '$lib/services/MaterialAnswer.svelte';
+ 	import { getChatMessageEditContext } from '$lib/contexts';
+ 	import { MessageRole } from '$lib/enums';
+ 	import { useProcessingState } from '$lib/hooks/use-processing-state.svelte';
+@@ -153,6 +154,12 @@
+ 				{message}
+ 				{toolMessages}
+ 			/>
++			{@const final = toolMessages.at(-1)}
++			{#if final?.role === MessageRole.ASSISTANT && !(isLastAssistantMessage && isActivelyProcessing)}
++				{#key final.id}
++					<MaterialAnswer first={message} {final} />
++				{/key}
++			{/if}
+ 		{/if}
+ 	{/if}
+ 
+diff --git a/tools/ui/src/lib/services/database.service.ts b/tools/ui/src/lib/services/database.service.ts
+index 2754eaa..6a2a059 100644
+--- a/tools/ui/src/lib/services/database.service.ts
++++ b/tools/ui/src/lib/services/database.service.ts
+@@ -6,6 +6,7 @@
+  * state; consumed by conversationsStore and the chat flows.
+  */
+ 
++import { pruneMaterials, removeMaterials } from './material-history';
+ import { IDXDB_STORES, IDXDB_TABLES, STORAGE_APP_NAME } from '$lib/constants';
+ import { MessageRole } from '$lib/enums';
+ import { removeLiveConversations, removeLiveMessages } from '$lib/services/session-live-binding';
+@@ -30,6 +31,7 @@ class LlamaUiDatabase extends Dexie {
+ }
+ 
+ export const db = new LlamaUiDatabase();
++db.on('ready', () => { void pruneMaterials(db).catch(() => {}); });
+ const archiveStores = ['archiveOriginals', 'archiveSessions', 'archiveDirty', 'archiveMeta'];
+ 
+ function writeChat<T>(tables: Table | Table[], action: () => Promise<T>, originals = false): Promise<T> {
+@@ -97,6 +99,7 @@ export class DatabaseService {
+ 			}
+ 		);
+ 		removeLiveConversations(cleanIds);
++		await removeMaterials('convId', cleanIds).catch(() => {});
+ 	}
+ 
+ 	/**
+@@ -325,6 +328,7 @@ export class DatabaseService {
+ 			}
+ 		);
+ 		removeLiveConversations(deleted);
++		await removeMaterials('convId', deleted).catch(() => {});
+ 	}
+ 
+ 	/**
+@@ -344,6 +348,7 @@ export class DatabaseService {
+ 			return message.convId;
+ 		});
+ 		if (convId) removeLiveMessages(convId, [messageId]);
++		await removeMaterials('members', [messageId]).catch(() => {});
+ 	}
+ 
+ 	/**
+@@ -375,6 +380,7 @@ export class DatabaseService {
+ 			return allToDelete;
+ 		});
+ 		removeLiveMessages(conversationId, deleted);
++		await removeMaterials('members', deleted).catch(() => {});
+ 		return deleted;
+ 	}
+ 
+diff --git a/tools/ui/src/lib/services/mcp.service.ts b/tools/ui/src/lib/services/mcp.service.ts
+index 7b857fd..369ed81 100644
+--- a/tools/ui/src/lib/services/mcp.service.ts
++++ b/tools/ui/src/lib/services/mcp.service.ts
+@@ -6,6 +6,7 @@
+  * formatting. No reactive state; consumed by mcpStore and its managers.
+  */
+ 
++import { isMaterialTransport, materialTransport, prioritizeTool, toolPreviews } from './material-previews';
+ import { Client } from '@modelcontextprotocol/sdk/client';
+ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+ import {
+@@ -114,13 +115,14 @@ export class MCPService {
+ 		throwIfAborted(signal);
+ 
+ 		try {
+-			const result = await connection.client.callTool(
++			const result = await prioritizeTool(connection, () => connection.client.callTool(
+ 				{ arguments: params.arguments, name: params.name },
+ 				undefined,
+ 				{ signal, timeout: connection.requestTimeoutMs }
+-			);
++			));
+ 
+ 			return {
++				materialPreviews: toolPreviews(connection, result),
+ 				content: this.formatToolResult(result as ToolCallResult),
+ 				isError: (result as ToolCallResult).isError ?? false
+ 			};
+@@ -271,7 +273,8 @@ export class MCPService {
+ 				return;
+ 			}
+ 
+-			console.error(`[MCPService][${serverName}] Protocol error after initialize:`, error);
++			console.error(`[MCPService][${serverName}] Protocol error after initialize:`,
++				isMaterialTransport(transport) ? 'Managed MCP request failed' : error);
+ 		};
+ 
+ 		client.onerror = (error) => {
+@@ -553,10 +556,9 @@ export class MCPService {
+ 
+ 			return {
+ 				stopPhaseLogging,
+-				transport: new StreamableHTTPClientTransport(url, {
+-					fetch: diagnosticFetch,
+-					requestInit
+-				}),
++				transport: materialTransport(serverName, url, useProxy, diagnosticFetch, (send) =>
++					new StreamableHTTPClientTransport(url, { fetch: send, requestInit })
++				),
+ 				type: MCPTransportType.STREAMABLE_HTTP
+ 			};
+ 		} catch (httpError) {
+@@ -796,6 +798,7 @@ export class MCPService {
+ 		uri: string
+ 	): Promise<MCPReadResourceResult> {
+ 		try {
++			if (uri.startsWith('vastarmorai://preview/')) return { contents: [] };
+ 			const result = await connection.client.readResource({ uri });
+ 
+ 			return {
+diff --git a/tools/ui/src/lib/stores/agentic/index.svelte.ts b/tools/ui/src/lib/stores/agentic/index.svelte.ts
+index 49f139d..da0dfc4 100644
+--- a/tools/ui/src/lib/stores/agentic/index.svelte.ts
++++ b/tools/ui/src/lib/stores/agentic/index.svelte.ts
+@@ -28,6 +28,7 @@ import {
+ 	MimeTypePrefix,
+ 	ToolCallType
+ } from '$lib/enums';
++import { PreviewTurn } from '$lib/services/material-history';
+ import { ChatService } from '$lib/services';
+ import { ReadMediaService } from '$lib/services/read-media.service';
+ import { SandboxService } from '$lib/services/sandbox.service';
+@@ -457,6 +458,7 @@ class AgenticStore {
+ 			onTurnComplete,
+ 			updateToolResultMessage
+ 		} = callbacks;
++		const previews = new PreviewTurn();
+ 		const sessionMessages: AgenticMessage[] = toAgenticMessages(messages);
+ 
+ 		let capturedTimings: ChatMessageTimings | undefined;
+@@ -504,7 +506,8 @@ class AgenticStore {
+ 
+ 			// For turns > 0, create a new assistant message via callback
+ 			if (turn > 0 && createAssistantMessage) {
+-				await createAssistantMessage();
++				const assistant = await createAssistantMessage();
++				previews.assistant(assistant.id);
+ 			}
+ 
+ 			let turnContent = '';
+@@ -675,7 +678,8 @@ class AgenticStore {
+ 					turnContent,
+ 					turnReasoningContent || undefined,
+ 					finalTimings,
+-					undefined
++					undefined,
++					previews
+ 				);
+ 
+ 				if (finalTimings) onTurnComplete?.(finalTimings);
+@@ -777,6 +781,7 @@ class AgenticStore {
+ 
+ 				let result = '';
+ 				let toolSuccess = true;
++				let previewItems: ToolExecutionResult['materialPreviews'];
+ 				let createdToolResultMessageId: string | null = null;
+ 
+ 				// Streaming tools (currently only exec_shell_command): mark
+@@ -862,6 +867,7 @@ class AgenticStore {
+ 								id: toolCall.id
+ 							};
+ 							const executionResult = await mcpStore.executeTool(mcpCall, signal);
++							previewItems = executionResult.materialPreviews;
+ 
+ 							result = executionResult.content;
+ 						}
+@@ -931,6 +937,7 @@ class AgenticStore {
+ 					);
+ 				}
+ 
++				previews.add(toolResultMessage?.id ?? '', toolCall.id, previewItems);
+ 				if (attachments.length > 0 && toolResultMessage) {
+ 					onAttachments?.(toolResultMessage.id, attachments);
+ 				}
+diff --git a/tools/ui/src/lib/stores/chat/index.svelte.ts b/tools/ui/src/lib/stores/chat/index.svelte.ts
+index 032f82c..71532a6 100644
+--- a/tools/ui/src/lib/stores/chat/index.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/index.svelte.ts
+@@ -20,7 +20,7 @@ import {
+ import { ChatService } from '$lib/services/chat.service';
+ import { archiveStream } from '$lib/services/session-archive-stream';
+ import { publishLiveMessage } from '$lib/services/session-live-binding';
+-import { DatabaseService } from '$lib/services/database.service';
++import { db, DatabaseService } from '$lib/services/database.service';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+ import { openIntent, finishTask, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { agenticStore } from '$lib/stores/agentic/index.svelte';
+@@ -989,7 +989,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				content: string,
+ 				reasoningContent: string | undefined,
+ 				timings: ChatMessageTimings | undefined,
+-				toolCalls: import('$lib/types/api').ApiChatCompletionToolCall[] | undefined
++				toolCalls: import('$lib/types/api').ApiChatCompletionToolCall[] | undefined,
++				previews?: import('$lib/services/material-history').PreviewTurn
+ 			) => {
+ 				const updateData: Record<string, unknown> = {
+ 					content,
+@@ -1001,6 +1002,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 				if (resolvedModel && !modelPersisted) updateData.model = resolvedModel;
+ 
+ 				await DatabaseService.updateMessage(currentMessageId, updateData);
++				void previews?.publish(db, assistantMessage, currentMessageId, content).catch(() => {});
+ 				progress.finish();
+ 				const idx = conversationsStore.findMessageIndex(currentMessageId);
+ 				const uiUpdate: Partial<DatabaseMessage> = {
+diff --git a/tools/ui/src/lib/stores/mcp/index.svelte.ts b/tools/ui/src/lib/stores/mcp/index.svelte.ts
+index 967288c..8118e83 100644
+--- a/tools/ui/src/lib/stores/mcp/index.svelte.ts
++++ b/tools/ui/src/lib/stores/mcp/index.svelte.ts
+@@ -14,6 +14,7 @@ import { browser } from '$app/environment';
+ import { SETTINGS_KEYS } from '$lib/constants';
+ import { CACHE, DEFAULT_MCP_CONFIG, MCP_RECONNECT, MCP_SERVER_ID_PREFIX } from '$lib/constants';
+ import { ColorMode, HealthCheckStatus, MCPConnectionPhase, MCPRefType } from '$lib/enums';
++import { configureMaterialReads } from '$lib/services/material-previews';
+ import { MCPService } from '$lib/services/mcp.service';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+ import { MCPHealthCheckManager, type McpHealthHost } from '$lib/stores/mcp/health.svelte';
+@@ -67,6 +68,20 @@ class MCPStore implements McpHealthHost {
+ 	private serversCache: { raw: unknown; servers: MCPServerSettingsEntry[] } | null = null;
+ 	private toolsIndex = new Map<string, string>();
+ 
++	constructor() {
++		configureMaterialReads({
++			ready: () => this.ensureInitialized(),
++			get: server => this.getExistingConnection(server),
++			recover: async (connection, error) => {
++				if (!MCPService.isSessionExpiredError(error)) return false;
++				if (this.getExistingConnection(connection.serverName) === connection) {
++					await this.reconnectServer(connection.serverName);
++				}
++				return true;
++			}
++		});
++	}
++
+ 	get availableTools(): string[] {
+ 		return Array.from(this.toolsIndex.keys());
+ 	}
+diff --git a/tools/ui/src/lib/types/agentic.d.ts b/tools/ui/src/lib/types/agentic.d.ts
+index ca40540..bb24532 100644
+--- a/tools/ui/src/lib/types/agentic.d.ts
++++ b/tools/ui/src/lib/types/agentic.d.ts
+@@ -118,7 +118,8 @@ export interface AgenticFlowCallbacks {
+ 		content: string,
+ 		reasoningContent: string | undefined,
+ 		timings: ChatMessageTimings | undefined,
+-		toolCalls: ApiChatCompletionToolCall[] | undefined
++		toolCalls: ApiChatCompletionToolCall[] | undefined,
++		previews?: import('$lib/services/material-history').PreviewTurn
+ 	) => Promise<void>;
+ 	/** Create a tool result message in the DB tree */
+ 	createToolResultMessage?: (
+diff --git a/tools/ui/src/lib/types/chat.d.ts b/tools/ui/src/lib/types/chat.d.ts
+index 068662a..5cff40a 100644
+--- a/tools/ui/src/lib/types/chat.d.ts
++++ b/tools/ui/src/lib/types/chat.d.ts
+@@ -134,7 +134,8 @@ export interface ChatStreamCallbacks {
+ 		content: string,
+ 		reasoningContent: string | undefined,
+ 		timings: ChatMessageTimings | undefined,
+-		toolCalls: ApiChatCompletionToolCall[] | undefined
++		toolCalls: ApiChatCompletionToolCall[] | undefined,
++		previews?: import('$lib/services/material-history').PreviewTurn
+ 	) => Promise<void>;
+ 	createToolResultMessage?: (
+ 		toolCallId: string,
+diff --git a/tools/ui/src/lib/types/mcp.d.ts b/tools/ui/src/lib/types/mcp.d.ts
+index b9e19c7..2aab2e3 100644
+--- a/tools/ui/src/lib/types/mcp.d.ts
++++ b/tools/ui/src/lib/types/mcp.d.ts
+@@ -281,6 +281,7 @@ export interface ToolCallParams {
+ }
+ 
+ export interface ToolExecutionResult {
++	materialPreviews?: import('$lib/services/material-previews').PreviewItem[] | null;
+ 	content: string;
+ 	isError: boolean;
+ }

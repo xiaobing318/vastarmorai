@@ -15,6 +15,7 @@ from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
 from .catalog import confirmed, ensure, selection
+from .knowledge_store import HOLD_RECORD
 from .repository import _seed_digest, _validate
 from .export_evidence import scoped_records
 from .schema import SCHEMA
@@ -48,7 +49,8 @@ def _new_file(target: Path) -> Iterator[None]:
 
 def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single: bool) -> None:
     rows = dict(source.execute(
-        "SELECT name,content FROM maintenance WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback')"
+        "SELECT name,content FROM maintenance "
+        "WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback',?)", (HOLD_RECORD,),
     ))
     if single:
         rows = scoped_records(copy, rows)

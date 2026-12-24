@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vastarmorai"
-version = "0.19.2"
+version = "0.20.0"
 description = "vastarmorai llama-server supervisor and knowledge gateway"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
-  "vastarmorai-mcp-materials>=0.6.0",
+  "vastarmorai-mcp-materials>=0.7.0",
   "vastarmorai-mcp-websearch>=0.2.5",
   "psutil>=7.0,<8",
   "jsonschema>=4.25,<5",

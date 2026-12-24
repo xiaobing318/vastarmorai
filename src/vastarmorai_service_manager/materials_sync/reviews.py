@@ -149,7 +149,7 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
     records = []
     for row in prior["reviewedFacts"]:
         if row["input"] in originals:
-            records.append({**row, "status": "revoked"} if row["claim"] in revoked else row)
+            records.append({**row, "status": "revoked"} if any(k in revoked for k in cache.veto_claims(row)) else row)
     return _append(rendered, source, records)
 
 
@@ -325,8 +325,9 @@ def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
     if action == "revoke" and result:
         # One claim may have several URLs or worksheet locators. A revocation
         # applies to every occurrence under the same owner, bytes and scope.
-        claims = {row["claim"] for row in result}
-        result = [row for row in items.values() if row["status"] == "approved" and row["claim"] in claims]
+        claims = {k for row in result for k in cache.veto_claims(row)}
+        result = [row for row in items.values()
+                  if row["status"] == "approved" and not claims.isdisjoint(cache.veto_claims(row))]
     return result
 
 
@@ -401,7 +402,7 @@ def proposals(record: dict, copy: dict):
         reason = row.get("error")
         if not source.get("fingerprint"):
             reason = "官网来源缺少可核验的指纹"
-        if row["id"] in record["blocked"] or row["claim"] in record["blocked"]:
+        if row["id"] in record["blocked"] or not cache.veto_claims(row).isdisjoint(record["blocked"]):
             reason = "该条证据已被拒绝或撤销"
         date = record["manual"].get((location(part), text, row["claim"]))
         yield part, text, row, reason, date
@@ -484,12 +485,28 @@ def render_copy(repository, record, copy, verified, cancelled):
     return _append(base, source, records).raw
 
 
+def _withdrawn(db: sqlite3.Connection, selected: list[dict]) -> tuple[dict[str, str], list[dict]]:
+    """Bind old labels to exact historical proof keys before protecting rollback versions."""
+    claims = {k: row["owner"] for row in selected for k in cache.veto_claims(row)}
+    origins = cache.revocation_origins(db, claims)
+    known = {row["id"] for row in origins}
+    origins.extend(dict(row, originalLocation="") for row in selected if row["id"] not in known)
+    claims.update({row["claim"]: row["owner"] for row in origins})
+    return claims, origins
+
+
 def apply(repository: Repository, *, version: int, revision: str, ids: list[str], action: str,
           cancelled: Callable[[], bool] = lambda: False) -> dict:
     """Accept identifiers only. The client never supplies text, scope, source or model."""
     report = {"candidate": None, "complete": True, "errors": [], "changes": [], "counts": {"records": 0}}
     changes, sources, grouped = {}, {}, defaultdict(list)
     date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    if action in ("reject", "revoke"):
+        from .knowledge_intake import Intake
+        from . import preview_store
+        # A separate intake uses its own lock. Capture its library identity
+        # before taking the shared cache lock, then commit the veto under it.
+        intake = Intake(repository)
     with cache.reading(repository.path) as (db, head):
         selected = _select(db, head, repository.vision_model, version=version, revision=revision, ids=ids, action=action)
         if cancelled():
@@ -499,11 +516,18 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
         report["counts"]["records"] = len(selected)
         if action == "reject":
             slot = cache.local(db, head)
+            # Record intent before replacing the cache. A partial write cannot
+            # silently restore previously denied pixels after a restart.
+            preview_store.remember_rejections(intake, selected)
             # The candidate ID changes with the processor. The claim also binds
             # the owner, original bytes, scope, condition and normalized text.
-            slot.data["rejected"].update({key: date for row in selected for key in (row["id"], row["claim"])})
+            slot.data["rejected"].update({k: date for row in selected for k in (row["id"], *cache.veto_claims(row))})
             slot.queue = None
             slot.save(flush=True)
+            persisted = cache._read(db, head)
+            if persisted.get("error") or not slot.data["rejected"].keys() <= persisted["rejected"].keys():
+                slot.stamp = ()
+                raise ValueError("拒绝记录尚未完整保存，请重新核验")
             return report
         for row in selected:
             grouped[row["path"]].append(row)
@@ -524,6 +548,9 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             sources[path] = source
             report["changes"].append({"path": path, "kind": "changed", "source": doc.source_url,
                                       "detail": "核准官网原件摘录" if action == "approve" else "撤销官网原件摘录"})
+        if action == "revoke":
+            withdrawn, origins = _withdrawn(db, selected)
+            preview_store.remember_revocations(intake, origins)
     if action == "approve":
         check = _original_checker(repository)
         for row in selected:
@@ -531,7 +558,7 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
                 raise CancelledError
             check(row, sources[row["path"]])
     else:
-        revision = repository.revoke_reviews(revision, {row["claim"]: row["owner"] for row in selected})
+        revision = repository.revoke_reviews(revision, withdrawn)
     if cancelled():
         raise CancelledError
     report["candidate"] = repository.stage(version, changes, sources=sources, expected_revision=revision)

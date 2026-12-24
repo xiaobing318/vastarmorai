@@ -166,3 +166,4 @@ class _MaterialSnapshot:
     restricted_paths: dict[str, str] = field(default_factory=dict)
     knowledge: dict[str, dict] = field(default_factory=dict)
     official: dict[str, dict] = field(default_factory=dict)
+    official_sources: dict[str, dict] = field(default_factory=dict, repr=False)

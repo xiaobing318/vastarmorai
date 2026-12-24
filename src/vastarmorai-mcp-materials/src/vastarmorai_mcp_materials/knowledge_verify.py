@@ -56,7 +56,16 @@ def initialize() -> None:
         pass  # Older launchers need only the database to provide direct retrieval.
 
 
-async def _request(peer: dict, payload: dict) -> dict | None:
+def configured() -> bool:
+    """Only a supervisor-launched reader receives a private descriptor."""
+    return bool(_peer)
+
+
+async def post(path: str, body: bytes, deadline: float, limit: int) -> tuple[int, str, bytes]:
+    """Use a fresh, authenticated loopback connection for each bounded request."""
+    peer = _peer
+    if not peer or time.monotonic() >= deadline:
+        raise ConnectionError("资料通道不可用")
     address = ("127.0.0.1", peer["port"])
     origin = f"http://127.0.0.1:{peer['port']}"
 
@@ -81,20 +90,30 @@ async def _request(peer: dict, payload: dict) -> dict | None:
             await stream.aclose()
             raise
 
-    headers = {"origin": origin, "authorization": "Bearer " + peer["key"],
+    headers = {"origin": origin, "authorization": "Bearer " + peer["key"], "content-type": "application/json",
                "x-materials-reader": peer["name"], "accept-encoding": "identity"}
-    async with asyncio.timeout(payload["deadline"] - time.monotonic()):
+    async with asyncio.timeout(deadline - time.monotonic()):
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=BUDGET) as client:
-            async with client.stream("POST", origin + VERIFY_PATH, headers=headers,
-                                     json=payload, extensions={"trace": check}) as reply:
+            async with client.stream("POST", origin + path, headers=headers,
+                                     content=body, extensions={"trace": check}) as reply:
                 if reply.status_code != 200:
-                    return None
+                    return reply.status_code, "", b""
                 raw = bytearray()
                 async for part in reply.aiter_raw():
-                    if len(raw) + len(part) > 1024:
-                        return None
+                    if len(raw) + len(part) > limit:
+                        raise ValueError("资料响应过大")
                     raw.extend(part)
-                return json.loads(raw)
+                mime = reply.headers.get("content-type", "").partition(";")[0].strip().lower()
+                return 200, mime, bytes(raw)
+
+
+def encode(payload: dict) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+async def _request(payload: dict) -> dict | None:
+    status, _, raw = await post(VERIFY_PATH, encode(payload), payload["deadline"], 1024)
+    return json.loads(raw) if status == 200 else None
 
 
 def record_facts(part: dict, query: str, indices: list[int]) -> list[str]:
@@ -127,7 +146,7 @@ def verify(settings: MaterialSettings, revision: str, entry: dict, index: int, q
         if not facts:
             return None
         # Run on the originating MCP request's event loop and cancellation scope.
-        reply = anyio.from_thread.run(_request, _peer, payload)
+        reply = anyio.from_thread.run(_request, payload)
         return None if reply is None else [facts[i] for i in selection(reply, len(facts))]
     except (KeyError, IndexError, OSError, RuntimeError, ValueError, TypeError, httpx.HTTPError, RecursionError):
         return None

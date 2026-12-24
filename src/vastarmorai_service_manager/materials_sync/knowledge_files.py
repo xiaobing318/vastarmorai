@@ -13,7 +13,7 @@ import re
 
 from lxml import etree, html
 
-from .knowledge_images import IMAGE_TYPES, image_fragments, png_bytes
+from .knowledge_images import IMAGE_TYPES, image_fragments, opaque, png_bytes
 
 SUPPORTED_SUFFIXES = frozenset(IMAGE_TYPES) | {
     ".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".pptx", ".xlsx", ".htm", ".html",
@@ -70,7 +70,7 @@ def html_image_sources(data: bytes, *, required_only: bool = False) -> list[str]
     return list(sources)
 
 
-def _web(data: bytes, related: dict[str, bytes]):
+def _web(data: bytes, related: dict[str, bytes], pictures):
     root = _html(data)
     lines = []
     images = {}
@@ -91,7 +91,7 @@ def _web(data: bytes, related: dict[str, bytes]):
     for i, (key, pos) in enumerate(images.items(), 1):
         # Only send complete neighbouring lines. Cutting a line can change a number or remove its unit.
         context = "\n".join(line for line in lines[max(0, pos - 3):pos + 3] if len(line) <= 512)
-        yield from image_fragments(related[key], f"网页插图 {i}", context, defer=True)
+        yield from pictures(related[key], f"网页插图 {i}", context)
 
 
 @dataclass(frozen=True)
@@ -158,7 +158,7 @@ def _csv(data: bytes):
     yield from table_parts(csv.reader(bounded_lines(), dialect, strict=True))
 
 
-def _render(document, page: int) -> bytes:
+def _render(document, page: int, *, native=False):
     points = document.pagePointSize(page)
     if points.isEmpty() or max(points.width(), points.height()) > 100000:
         raise ValueError("PDF 页面尺寸无效")
@@ -167,7 +167,7 @@ def _render(document, page: int) -> bytes:
     image = document.render(page, (points * scale).toSize())
     if image.isNull():
         raise ValueError(f"PDF 第 {page + 1} 页无法渲染")
-    return png_bytes(image)
+    return opaque(image) if native else png_bytes(image)
 
 
 def _pdf(data: bytes, target: str | None, first_page: int):
@@ -194,17 +194,19 @@ def _pdf(data: bytes, target: str | None, first_page: int):
         source.close()
 
 
-def _parts(suffix: str, data: bytes, related: dict[str, bytes], target: str | None, first_page: int):
+def _parts(suffix: str, data: bytes, related: dict[str, bytes], target: str | None, first_page: int, native: bool):
+    pictures = partial(image_fragments, defer=True, native=native,
+                       target=target if native or suffix in IMAGE_TYPES else None)
     if suffix in IMAGE_TYPES:
-        yield from image_fragments(data, "图片", expected=IMAGE_TYPES[suffix], target=target, defer=True)
+        yield from pictures(data, "图片", expected=IMAGE_TYPES[suffix])
     elif suffix == ".pdf":
         yield from _pdf(data, target, first_page)
     elif suffix in (".htm", ".html"):
-        yield from _web(data, related)
+        yield from _web(data, related, pictures)
     elif suffix in (".docx", ".pptx", ".xlsx"):
         from .knowledge_office import office_fragments
 
-        yield from office_fragments(suffix, data)
+        yield from office_fragments(suffix, data, pictures)
     elif suffix == ".csv":
         yield from _csv(data)
     else:
@@ -213,8 +215,9 @@ def _parts(suffix: str, data: bytes, related: dict[str, bytes], target: str | No
 
 def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = None, *,
                    target: str | None = None, outline: bool = False, completed: int = 0,
-                   resume_at: str = "", cancelled: Callable[[], bool] | None = None) -> Iterator[dict]:
-    """Read one original sequentially. Discard partial results when parsing raises ValueError."""
+                   resume_at: str = "", cancelled: Callable[[], bool] | None = None,
+                   native: bool = False) -> Iterator[dict]:
+    """Read one original sequentially. Native mode returns only the requested unscaled frame."""
     suffix = ".html" if name.lower().startswith("https://") else PurePosixPath(name).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
         raise ValueError("暂不支持该文件格式")
@@ -228,7 +231,7 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
     if cancelled and cancelled():
         raise CancelledError
     try:
-        for location, text, image, records in _parts(suffix, data, related or {}, target, first_page):
+        for location, text, image, records in _parts(suffix, data, related or {}, target, first_page, native):
             table = text if isinstance(text, _Table) else None
             if table:
                 text = table.text
@@ -255,7 +258,11 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
                 if count > completed:
                     label = location if len(text) <= _MAX_TEXT else f"{location} 第 {part + 1} 段"
                     view = image if not part else None
-                    if outline:
+                    if native:
+                        # Later text segments of a dense PDF still refer to the same page.
+                        if image and (target == label or not part and target == location):
+                            yield {"location": label, "image": image(native=True)}
+                    elif outline:
                         yield {"location": label, "visual": bool(view), "records": bool(records and not part)}
                     else:
                         fragment = {"location": label, "text": text[pos:end], "records": records if not part else [],

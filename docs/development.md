@@ -78,7 +78,7 @@ flowchart TD
 
 开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
-项目 0.19.2 对应 Materials MCP 0.6.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V5。如仍在使用 V4 配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
+项目 0.20.0 对应 Materials MCP 0.7.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V5。如仍在使用 V4 配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
 
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
@@ -91,7 +91,7 @@ flowchart TD
 
 从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
-要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.19.2`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.20.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
 同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
@@ -291,13 +291,32 @@ flowchart TD
 
 **回归验证**使用[同步指南中的测试命令](materials-sync.md#开发验证)。检查路径包括缺失后重新发布、外链受限时的主站发布、审核后无变化刷新、重启、导出迁入和切换历史版本。用两种检索核对已撤销事实及引用它的目录，同时核对后台统计与实际返回。真实官网核对和历史种子回放分别报告，不能把已更正的旧答案当作回归目标。
 
+### 相关资料端到端验收
+
+前端只修改 `ui/chat` 中的组件和补丁。构建脚本校验锁定的上游压缩包，在临时目录应用补丁、运行类型检查和测试，再生成 WebUI。请按顺序执行 `--BuildUi`、`--Test`、`--Build` 和 `--VerifyPackage`。
+
+准备经核验的本版 Linux 安装包及其可信摘要、llama.cpp 安装目录和模型根目录。下列测试会占用本机推理设备，使用临时数据根目录、端口、合成资料和本机双 MCP，不依赖外部样本。
+
+```bash
+.venv/bin/python -B -m tests.preview_live --package "$DEB" --sha256 "$SHA256" \
+  --llama-install "$LLAMA" --models-root "$MODELS" --full --restart --browser --latency
+```
+
+先去掉可选的四个开关可运行小样本。完整模式包含 8K 和 Office。浏览器模式先启动双 MCP，完成自动查询后停用隔离实例的 WebSearch。确认搜索路由已停止才打印浏览器验收提示，重启时继续停用。此设置只隔离测试中的联网搜索，不会更改系统网络。控制台等待输入时，`status` 查看状态，`continue` 继续。重启模式检查同一引用恢复和撤下后失效。独立抢占测量仅统计 `public_review`，使用 20 次空闲基线和 20 次真实抢占，判定阈值与下节相同，结果不写入旧版校准记录。
+
+将上述四个可选开关替换为 `--visuals --browser` 可单独验证普通图片。测试自动绘制 14 张图片，检查中英文问题、物体位置与数量、连接关系、屏幕状态、敏感内容和无匹配问题。
+
+从最多 48 个候选中分批递补，最多保留 12 个已通过的引用。登记每批至多 12 项，请求上限 32 KiB，总预算 250 毫秒。普通图片另有至多 15 秒的模型匹配预算，包含推理槽释放时间。输入只含问题和通过整图审查的图片所对应的核准文字或双读一致的描述，模型只能选择编号。每实例最多保留一万个引用。每次读取限时 5 秒，编码后小于 8 MiB，渲染最多同时执行 2 项，另有 8 个等待名额。超时或取消后须等原生解码实际结束再归还名额。
+
+在升级前运行 `.venv/bin/python -B -m tests.preview_upgrade "$OLD_DEB" "$OLD_SHA256" "$DEB" "$SHA256"`。演练只在隔离目录中使用两版冻结程序，验证暂停任务、会话、身份和原位恢复，不操作系统包管理器。系统升级前还需核对各实例的运行状态、停服备份和私有队列文件身份，Linux 不支持直接降级。
+
 ### 后台推理校准与验收
 
 校准用于确定前台仍可正常响应时，后台最多能同时处理多少个请求。建议先记录单路基线，验证中断、恢复和旧断点，再从 2 路起依次验证到设备可承受的上限。让日常实例和隔离实例分时使用显卡，避免同一套模型重复驻留。测量前核对模型分片、视觉投影、推理参数、嵌入服务设备、驱动与可见显卡。
 
 按[复测录入资料](materials-sync.md#复测录入资料)准备候选 DEB、摘要、模型和样本。在 `tests.knowledge_live` 的启动参数中使用 `--small --browser --hybrid --calibrate N`，以 1 至 7 的整数替换初始路数 `N`。测试宽度仅用于本次隔离会话。
 
-在 0.19.2 源码根目录运行。提前准备本项目开发环境和 Linux ROCm 构建。把 `DEB` 和 `SHA256` 设为受信任的本版安装包路径与校验值，`LLAMA` 指向含 `bin` 的安装目录，`MODELS` 指向模型根目录，`SAMPLES` 指向含 PDF 和图表的目录，`CONFIG` 是当前用户已登记且已停服的运行配置绝对路径。校准会实际占用显卡。若日常实例只启用常规检索，命令中去掉 `--hybrid`。
+在 0.20.0 源码根目录运行。提前准备本项目开发环境和 Linux ROCm 构建。把 `DEB` 和 `SHA256` 设为受信任的本版安装包路径与校验值，`LLAMA` 指向含 `bin` 的安装目录，`MODELS` 指向模型根目录，`SAMPLES` 指向含 PDF 和图表的目录，`CONFIG` 是当前用户已登记且已停服的运行配置绝对路径。校准会实际占用显卡。若日常实例只启用常规检索，命令中去掉 `--hybrid`。
 
 ```bash
 .venv/bin/python -B -m tests.knowledge_live --package "$DEB" --sha256 "$SHA256" \
@@ -305,7 +324,7 @@ flowchart TD
     --small --hybrid --browser --calibrate 1 --calibration-target "$CONFIG"
 ```
 
-同版本重校在退出并检查完临时环境后写入有效结果。省略 `--calibration-target` 时仅输出报告。若专门从 0.19.1 升级，在上述启动命令末尾另加 `--upgrade-ticket "$TICKET"`，指定私有目录中尚不存在的交接文件。该文件仅保存本机度量和校验信息。验收通过后，先正常安装新 DEB，再于服务首次启动前运行 `.venv/bin/python -B -m tests.vision_calibrate --apply "$TICKET" --target "$CONFIG"`。核对安装代次、原实例和测量依据并成功应用后会删除交接文件。
+同版本重校在退出并检查完临时环境后写入有效结果。省略 `--calibration-target` 时仅输出报告。0.19.1 到 0.19.2 的旧版交接票据仅适用于对应版本，0.20.0 需要按当前模型和设备重新校准。
 
 下列命令在隔离测试控制台中输入。逐档测量时，以 `width 2` 为例，先在 `status` 中确认上限，运行 `wave import 4`，等待索引就绪。运行 `latency prefill 2` 和 `latency wave 2`。还须让本档至少一批在真实重叠后全部完成，保留完整前台采样。若缺少复核样本，补充可辨认文字的扫描图并重做本档测量。失败的测量不能通过同一会话重试抵销。核对报告中的已通过档位再启用日常服务。
 
@@ -374,21 +393,21 @@ CI 在 Linux 和 Windows 分别用合成的中文资料和图片生成数据库�
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
-- Windows 发布 `vastarmorai-0.19.2-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.19.2-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
+- Windows 发布 `vastarmorai-0.20.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.20.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
 ### 隔离验包
 
-在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.19.2，传入 `--Tag` 时标签须与项目版本匹配。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.20.0，传入 `--Tag` 时标签须与项目版本匹配。
 
 ```powershell
 $Expected = Read-Host "请输入可信 SHA-256 值"
-.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.19.2-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.19.2
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.20.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.20.0
 ```
 
 ```bash
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.19.2-linux-x86_64.deb \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.19.2
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.20.0-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.20.0
 ```
 
 验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
@@ -419,7 +438,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。任一端失败时停止发布。CI 要求浏览器验证，也会检查文档中的 Mermaid 图。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.19.2`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.20.0`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
 安装版标签版本必须匹配 `pyproject.toml`，版本不低于 `0.12.0`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。

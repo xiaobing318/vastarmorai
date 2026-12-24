@@ -13,6 +13,7 @@ import time
 
 import httpx
 from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials.knowledge_metrics import veto_key, visual_key
 
 from . import evidence_review, knowledge_store as store, knowledge_understand as understand
 from ..admin_auth import AdminError
@@ -41,7 +42,7 @@ def review(item: dict, command: dict) -> None:
         raise ValueError("审核候选已变化，请刷新后重试") from None
     part.get("deferred", {}).pop(fact, None)
     if action == "approve":
-        if fact in part["facts"] or fact in part.get("rejected", ()):
+        if fact in part["facts"] or veto_key(fact) in {veto_key(x) for x in part.get("rejected", ())}:
             raise ValueError("该事实已处理")
         part.setdefault("approved", []).append(fact)
         part["facts"].append(fact)
@@ -60,23 +61,27 @@ def preserve_review(part: dict, previous: dict) -> None:
         return
     automatic = previous.get("automatic", ())
     part["rejected"] = list(previous.get("rejected", ()))
-    blocked = {evidence_review.visual_key(x) for x in part["rejected"]}
+    blocked = {veto_key(x) for x in part["rejected"]}
     part["approved"] = [x for x in previous.get("approved", ())
-                        if x not in automatic and evidence_review.visual_key(x) not in blocked]
+                        if x not in automatic and veto_key(x) not in blocked]
     part["facts"] = [x for x in dict.fromkeys(part["facts"] + part["approved"])
-                     if evidence_review.visual_key(x) not in blocked]
-    part["pending"].extend(previous.get("pending", ()))
-    part["pending"].extend(automatic)
+                     if veto_key(x) not in blocked]
+    # A new scene reading has already separated observations from literal
+    # text. Replaying omitted machine proposals would bypass that separation.
+    if not part.get("_scene") and not part.get("_observations"):
+        part["pending"].extend(previous.get("pending", ()))
+        part["pending"].extend(automatic)
 
 
 def _candidates(part: dict) -> list[str]:
     if not part["pending"]:
         return []
-    blocked = {evidence_review.visual_key(text) for text in (*part.get("rejected", ()), *part["facts"])}
+    existing = {visual_key(text) for text in part["facts"]}
+    vetoes = {veto_key(text) for text in part.get("rejected", ())}
     candidates = {}
     for text in part["pending"]:
-        key = evidence_review.visual_key(text)
-        if key not in blocked:
+        key = visual_key(text)
+        if key not in existing and veto_key(text) not in vetoes:
             candidates.setdefault(key, text)
     return list(candidates.values())
 
@@ -89,7 +94,7 @@ async def _verify(part, fragment, model, generate):
     if not model:
         fragment["image"] = None
     pending = part["pending"]
-    decisions = await evidence_review.verify(fragment, pending, generate)
+    decisions = await evidence_review.verify_part(part, fragment, model, pending, generate)
     if decisions.keys() != set(pending):
         raise ValueError("独立复核结果不完整")
     automatic = [fact for fact in pending if decisions[fact] == ""]
@@ -241,7 +246,7 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                 # Both views of a measured chart use the overview's records.
                 # A crop cannot grant an independent visual reading of a number.
                 part["pending"] = [] if measured else _candidates(part)
-                if part["pending"]:
+                if part["pending"] or part.get("_observations"):
                     # A foreground interruption during verification need not
                     # repeat the independent first reading of this page.
                     checkpoint["verifying"] = part
@@ -260,6 +265,7 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                     evidence = await cpu(next, (page for index, page in checks if index == i), None)
                     await _verify(part, evidence, model, generate)
                     checkpoint.pop("verifying")
+                part.pop("_scene", None)
                 parts.append(part)
             await cpu(save, checkpoint)
     finally:

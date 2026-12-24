@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import unicodedata
 
 from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials.knowledge_metrics import veto_key, visual_key
 
 from .. import state
 from . import catalog, originals, ownership
@@ -49,9 +50,105 @@ def _hash(value: object) -> str:
 
 
 def _claim(item: dict, location: str, fact: str) -> str:
-    from .evidence_review import visual_key
-
     return _hash([item["id"], item["digest"], location, visual_key(fact)])
+
+
+def _claims(item: dict, location: str, fact: str) -> set[str]:
+    """Keep the exact historical key alongside the legacy label when reading and writing holds."""
+    keys = {_claim(item, location, fact)}
+    if " · " in fact:
+        keys.add(_claim(item, location, veto_key(fact)))
+    return keys
+
+
+_PREVIEW_INDEX = _hash(["preview", "index-v1"])
+_UNKNOWN_ORIGIN = _hash(["preview", "unknown-origin"])
+HOLD_RECORD = "localKnowledgeHolds"
+
+
+def _index_stamp(holds: dict[str, int]) -> int:
+    # The v2 registration accepts positive integers only. Bind the complete local set so
+    # a later older writer cannot silently add an unmapped fact under an existing marker.
+    return int(_hash(sorted((key, value) for key, value in holds.items() if key != _PREVIEW_INDEX)), 16) + 1
+
+
+def _indexed(holds: dict[str, int]) -> bool:
+    return not holds or holds.get(_PREVIEW_INDEX) == _index_stamp(holds)
+
+
+def _saved_holds(db: sqlite3.Connection) -> dict[str, int]:
+    row = db.execute("SELECT content FROM maintenance WHERE name=?", (HOLD_RECORD,)).fetchone()
+    if not row:
+        return {}
+    saved = json.loads(row[0])
+    if (not isinstance(saved, dict) or _PREVIEW_INDEX not in saved
+            or any(not re.fullmatch("[0-9a-f]{64}", k) or type(v) is not int or v <= 0 for k, v in saved.items())
+            or not _indexed(saved)):
+        raise ValueError("本机画面撤销记录不完整")
+    return saved
+
+
+def local_holds(db: sqlite3.Connection, marker: dict) -> dict[str, int]:
+    """Either the database or its registration may have been restored from an older snapshot."""
+    registered = marker.get("knowledgeHolds", {})
+    saved = _saved_holds(db)
+    if not saved:
+        return registered.copy()
+    if saved == registered:
+        return saved
+    additions = {key: value for key, value in registered.items()
+                 if key != _PREVIEW_INDEX and value > saved.get(key, 0)}
+    if additions:
+        saved.update(additions)
+        if _indexed(registered):
+            saved[_PREVIEW_INDEX] = _index_stamp(saved)
+        # An older writer may have added unindexed facts. Keep the stale stamp
+        # until all confirmed editions have been examined by apply_holds.
+    return saved
+
+
+def preview_holds(path: Path, uid: str) -> frozenset[str]:
+    """Read local vetoes even when restoring a revision that never contained the rejected fact."""
+    with database.reader(path) as db:
+        marker = ownership.registration(path)
+        if (not marker or marker["uuid"] != uid or database.read_head(db).uuid != uid
+                or not ownership.registered(path, marker)):
+            raise ValueError("无法核验资料库的画面撤销记录")
+        holds = local_holds(db, marker)
+    return frozenset(holds) if _indexed(holds) else frozenset({_UNKNOWN_ORIGIN})
+
+
+def preview_hold(digest: str, scope: str | None) -> str:
+    return _hash(["preview", digest, scope])
+
+
+def preview_keys(digest: str, scope: str) -> set[str]:
+    """An empty scope vetoes the entire asset. None records that at least one part was vetoed."""
+    keys = {preview_hold(digest, scope)}
+    if scope:
+        keys.add(preview_hold(digest, None))
+    return keys
+
+
+def preview_scope_unknown(holds: frozenset[str]) -> bool:
+    """A local revocation could not be tied to its original bytes."""
+    return _UNKNOWN_ORIGIN in holds
+
+
+def preview_blocked(holds: frozenset[str], digest: str, scope: str) -> bool:
+    """When an alias cannot identify a page or frame, any veto on the asset applies."""
+    return bool(holds) and (preview_scope_unknown(holds) or preview_hold(digest, "") in holds
+                            or preview_hold(digest, scope or None) in holds)
+
+
+def _preview_veto(item: dict, label: str) -> set[str]:
+    from .preview_raster import location
+
+    keys = preview_keys(item["digest"], location(label))
+    # HTML image ordinals do not reliably identify the original attachment after a re-read.
+    for asset in item["relatedDigests"]:
+        keys.update(preview_keys(asset["digest"], ""))
+    return keys
 
 
 def _source(item: dict) -> dict:
@@ -221,8 +318,8 @@ def _remove(item: dict, holds: dict[str, int] | set[str]) -> bool:
         return False
     changed = False
     for part in item["fragments"]:
-        for fact in set(part.get("facts", ())) | set(part.get("pending", ())):
-            if _claim(item, part["location"], fact) not in holds:
+        for fact in dict.fromkeys((*part.get("facts", ()), *part.get("pending", ()))):
+            if not any(key in holds for key in _claims(item, part["location"], fact)):
                 continue
             for field in ("approved", "automatic", "pending", "facts"):
                 if field in part:
@@ -235,19 +332,39 @@ def _remove(item: dict, holds: dict[str, int] | set[str]) -> bool:
     return changed
 
 
-def apply_holds(db: sqlite3.Connection, holds: dict[str, int]) -> None:
+def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previews: bool = False) -> None:
     """A local revocation predating a restore must also apply to the imported, older evidence."""
     from .repository import _check_version, _seal
 
     changed = False
+    unmapped = set()
+    if recover_previews and not _indexed(holds):
+        # An old writer can renew the same owner key after replacing the source.
+        saved = _saved_holds(db)
+        unmapped = {key for key, stamp in holds.items() if key != _PREVIEW_INDEX and stamp > saved.get(key, 0)}
+    previews = set()
     for version in catalog.confirmed(db):
         dirty = False
         for path, source, restriction in db.execute(
             "SELECT path,source,restriction FROM documents WHERE version=? AND section='Knowledge'", (version,),
         ).fetchall():
             item = json.loads(source)["knowledge"]
-            block = not restriction and holds.get(_hash(item["id"]), 0) >= item["publishedAt"]
+            key = _hash(item["id"])
+            block = not restriction and holds.get(key, 0) >= item["publishedAt"]
             removed = _remove(item, holds)
+            if recover_previews:
+                if restriction or block:
+                    previews.update(_preview_veto(item, ""))
+                # A restored database can predate the registration. Legacy owner keys have no
+                # digest, and legacy HTML claims bind the page but omit its linked images.
+                linked = (item["relatedDigests"] or item["name"].startswith("https://")
+                          or item["name"].lower().endswith((".htm", ".html")))
+                for part in item["fragments"]:
+                    if part.get("rejected"):
+                        previews.update(_preview_veto(item, part["location"]))
+                        if unmapped and not linked:
+                            for fact in part["rejected"]:
+                                unmapped.difference_update(_claims(item, part["location"], fact))
             if not block and not removed:
                 continue
             if not dirty:
@@ -261,26 +378,41 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int]) -> None:
             changed = True
     if changed:
         db.execute("UPDATE publication SET epoch=epoch+1")
+    if recover_previews:
+        # Only claims bound to self-contained originals can narrow an unindexed legacy veto.
+        if unmapped - previews:
+            previews.add(_UNKNOWN_ORIGIN)
+        now = time_ns()
+        for key in previews:
+            holds.setdefault(key, now)
+        if holds:
+            holds[_PREVIEW_INDEX] = _index_stamp(holds)
 
 
 def _record(repository: Repository, revision: str, keys: set[str]) -> str:
-    from .repository import _local_state
+    from .repository import _local_state, _update_observations
 
     with writer(repository.path) as db:
         head, _ = catalog.selection(db, None, revision)
         if head.pending is not None:
             raise catalog.StaleRevision(_STALE)
         marker = _local_state(repository.path, db)
-        holds = marker.setdefault("knowledgeHolds", {})
+        holds = marker["knowledgeHolds"] = local_holds(db, marker)
+        if not _indexed(holds):
+            apply_holds(db, holds, recover_previews=True)
         # A clock correction must not leave a previously stored edition eligible.
         latest, = db.execute(
             "SELECT coalesce(max(json_extract(source,'$.knowledge.publishedAt')),0) FROM documents "
             "WHERE section='Knowledge'"
         ).fetchone()
         holds.update(dict.fromkeys(keys, max(time_ns(), latest)))
+        holds[_PREVIEW_INDEX] = _index_stamp(holds)
+        # The same owner can have different originals and attachments in retained editions.
+        # Collect all affected bytes before publishing either copy of the vetoes.
+        apply_holds(db, holds, recover_previews=True)
+        _update_observations(db, HOLD_RECORD, holds)
         # Write the local safety record before the commit. A restart can replay it after an interruption.
         state.write_json(repository.path.with_suffix(".registration.json"), marker)
-        apply_holds(db, holds)
         return database.read_head(db).revision
 
 
@@ -289,8 +421,9 @@ def withdraw(repository: Repository, publisher: Publisher, id: str, revision: st
     """Restriction, like an official withdrawal, must be effective even after rollback."""
     if cancelled():
         raise CancelledError
-    entry(repository, id, revision=revision)
-    return {"revision": _record(repository, revision, {_hash(id)}), "withdrawn": 1}
+    item = entry(repository, id, revision=revision)
+    keys = {_hash(id), *_preview_veto(item, "")}
+    return {"revision": _record(repository, revision, keys), "withdrawn": 1}
 
 
 def _check_base(item: dict, current: dict | None, head: database.Head, rollback: int) -> None:
@@ -347,9 +480,10 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
     """Rebase unrelated updates, commit withdrawals first, then use the normal two-stage cutover."""
     if cancelled():
         raise CancelledError
-    head = repository.head()
+    with database.reader(repository.path) as db:
+        head = database.read_head(db)
+        holds = local_holds(db, ownership.registration(repository.path) or {})
     rollback = repository.maintenance("lastRollback").get("epoch", 0)
-    holds = (ownership.registration(repository.path) or {}).get("knowledgeHolds", {})
     active = {row["id"]: row for row in list_entries(repository)}
     names = {(row["dataset"], name_key(row["name"])): row["id"] for row in active.values()}
     changes, sources, assets, links = {}, {}, {}, {}
@@ -377,7 +511,8 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         for row in request.get("revoke", ()):
             if not current or current["digest"] != item["digest"]:
                 raise catalog.StaleRevision(_STALE)
-            revocations.add(_claim(item, row["location"], row["fact"]))
+            revocations.update(_claims(item, row["location"], row["fact"]))
+            revocations.update(_preview_veto(current, row["location"]))
         if holds or revocations:
             item["fragments"] = deepcopy(item["fragments"])
             _remove(item, holds.keys() | revocations)

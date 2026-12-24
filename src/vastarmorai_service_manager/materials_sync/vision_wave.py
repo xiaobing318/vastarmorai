@@ -125,7 +125,9 @@ class _Wave:
         index = len(self.lanes)
         item = self.requests[index]
         slot = self.slots[index]
-        purpose = "verify" if getattr(item.generate, "purpose", "") == "verify" else "understand"
+        purpose = getattr(item.generate, "purpose", "")
+        if purpose not in ("verify", "public_review"):
+            purpose = "understand"
         lane = _Lane(index, slot, purpose if item.generate else "ocr", time.monotonic_ns(), rows[slot].get("id_task"))
         self.lanes[slot] = lane
         self.vision._dispatches += 1

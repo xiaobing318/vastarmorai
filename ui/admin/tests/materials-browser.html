@@ -6,6 +6,7 @@
     <title>Materials workspace regression</title>
   </head>
   <body>
+    <img src="./layout-complete" alt="" hidden>
     <div id="app"></div><output id="result">pending</output>
     <script type="module">
       import { mount, unmount } from 'svelte';
@@ -118,6 +119,9 @@
       const slow = Promise.withResolvers();
       const startUpdate = Promise.withResolvers();
       const writes = [], parameters = [], downloads = [];
+      const officialFile = {key: 'c'.repeat(64), owner: 'Products/Example.md', location: 'PDF 第 2 页',
+        name: '<b id="fake-file">chart</b>' + 'x'.repeat(90) + '.pdf', blocked: false};
+      let previewReads = 0;
       let ticket = '', expired = false, stale = false, target = '', size = 0, byteCount = 4;
       const suggestions = [], saved = [];
       let aborted = 0, closed = 0, oldRequest, inspections = 0, replaceOn = 0;
@@ -157,6 +161,16 @@
         }
         switch (options.method + ' ' + path) {
           case 'GET /status': return expired ? response({}, 401) : response(status);
+          case 'GET /official-previews':
+            previewReads++;
+            expect(params.get('revision') === status.revision, 'Preview list did not use the active revision');
+            return response({revision: status.revision, items: [officialFile,
+              {...officialFile, key: 'd'.repeat(64), name: 'other.png', location: '图片 总览', blocked: true}]});
+          case 'POST /official-previews':
+            expect(body.key === officialFile.key && body.revision === status.revision
+              && Object.keys(body).length === 2, 'Preview withdrawal was not bound to one original and revision');
+            officialFile.blocked = true;
+            return response({blocked: true});
           case 'GET /versions': return response({ items: editions, version: status.version,
             versionName: status.versionName, latestVersionName: status.latestVersionName,
             latestVersion: status.latestVersion, revision: status.revision });
@@ -396,6 +410,7 @@
         expect(summary().includes('保守') && summary().includes('2 次请求/秒') && summary().includes('在途上限 4')
           && summary().includes('每轮时限 45 分钟'), 'Collapsed performance summary');
         expect(!$('.schedule .parallel') && !$('.schedule .recalibrate'), 'Old status showed invented concurrency data');
+        expect(!$('.public-preview'), 'Old status showed invented public preview decisions');
         await click('.schedule summary');
         expect(!$(enable).checked && $(time).value === '03:00' && activePreset() === '保守'
           && $('.schedule select').value === 'manual' && $(save).disabled, 'Initial settings');
@@ -512,7 +527,8 @@
         editions.unshift({ ...editions[0], version: 9, versionName: published, createdAt: '2026-12-17T22:00:04Z' });
         const legacyVision = status.visionProgress;
         const command = 'vai --calibrate <b id="fake-calibration">' + 'x'.repeat(190);
-        status.visionProgress = {...legacyVision, calibration: 'ready', parallelLimit: 4, parallelTarget: 2,
+        status.publicPreview = {pending: 11, allowed: 7, denied: 2, retry: 4, unavailable: false};
+        status.visionProgress = {...legacyVision, purpose: 'public_review', calibration: 'ready', parallelLimit: 4, parallelTarget: 2,
           active: 0, waiting: 3, parallelReason: '显存有限', recalibrate: command};
         Object.assign(status, { running: false, taskId: null, version: 9, latestVersion: 9, revision: 'library:2',
           versionName: published, latestVersionName: published, embeddingModel: 'EmbeddingGemma 2 F16',
@@ -520,6 +536,12 @@
           knowledgeIndex: {revision: 'library:2', officialImageDone: 12, officialImageTotal: 34},
           hybridStatus: 'paused', indexProgress: { done: 2, total: 18, reason: 'Busy' } });
         await refresh();
+        const preview = () => $('.public-preview summary').textContent;
+        expect(['处理中 11', '允许展示 7', '暂缓展示 4', '禁止展示 2'].every(value => preview().includes(value))
+          && summary().includes('公开预览审核') && summary().includes('23 / 42'), 'Missing public preview or tile progress');
+        await click('.public-preview summary');
+        expect($('.public-preview').textContent.includes('有限次重试') && $('.public-preview').textContent.includes('无法收回'),
+          'Missing retry or withdrawal guidance');
         expect(['已校准', '并发上限 4', '当前目标 2', '在途 0', '本批等待 3', '显存有限']
           .every(value => $('.schedule .parallel').textContent.includes(value)) &&
           $('.schedule code').textContent === command && !$('#fake-calibration') &&
@@ -535,9 +557,14 @@
         await click(fullExport);
         expect(suggestions.at(-2) === 'materials-' + sameSecond + '.sqlite3'
           && suggestions.at(-1) === 'materials-all-' + published + '.sqlite3', 'Export names confused selected and latest versions');
+        status.publicPreview.unavailable = true;
         Object.assign(status, { embeddingModel: 'Local-Embedding', embeddingDimensions: 384,
           hybridStatus: 'ready', indexProgress: { done: 18, total: 18, reason: '' }, visionProgress: legacyVision });
         await refresh();
+        expect(preview().includes('审核状态暂不可用') && !preview().includes('允许展示')
+          && $('.public-preview').textContent.includes('撤销范围')
+          && !summary().includes('公开预览审核'), 'Stale public preview counts or task survived an error');
+        status.publicPreview.unavailable = false;
         expect(!$('.schedule .parallel') && !$('.schedule code'), 'Old calibration results survived a status update');
         expect(text().includes('已就绪') && text().includes('Local-Embedding') && text().includes('384')
           && text().includes(status.embeddingReason) && !text().includes('EmbeddingGemma 2 F16'), 'CPU fallback disappeared when ready');
@@ -620,6 +647,8 @@
           && !$('#invalid-column'), 'Only public website sections should be navigable');
         expect($('.linked-issues summary').textContent.includes('100 / 107'), 'Truncated issue list hid the full count');
         await click('button[lang=en]');
+        expect(['Processing 11', 'Allowed 7', 'Deferred 4', 'Blocked 2'].every(value => preview().includes(value))
+          && $('.public-preview').textContent.includes('cannot be recalled'), 'Missing English preview status or instructions');
         expect(discovered.textContent.includes('Direct entries 42') && discovered.textContent.includes('Unsupported')
           && $('.linked-issues summary').textContent.includes('Details retained')
           && document.documentElement.scrollWidth <= innerWidth, 'Localized dynamic sections or issue count overflow');
@@ -677,6 +706,32 @@
         await click('[lang=en]');
         expect(text().includes('Hybrid search') && text().includes('Conflict'), 'Localization');
         expect(document.documentElement.scrollWidth <= innerWidth, 'Workspace overflow');
+        expect(!previewReads, 'Polling should not enumerate every file');
+        await click('.public-preview .manage');
+        const manager = '.official-previews[open]';
+        expect($(manager).textContent.includes('Official file previews') && !$('#fake-file')
+          && $(manager).scrollWidth <= $(manager).clientWidth, 'Unescaped name, incomplete translation or overflow');
+        await click(manager + ' .file .block');
+        expect($(manager).textContent.includes('all archive members') && $(manager).textContent.includes('other names'),
+          'Missing warning about aliases and archives');
+        status.revision = 'library:6';
+        await refresh();
+        expect(!$(manager) && !officialFile.blocked, 'Stale withdrawal remained actionable');
+        await click('[lang=zh-CN]');
+        await click('.public-preview .manage');
+        input(manager + ' input', 'PDF 第 2 页');
+        await settle();
+        expect($(manager).querySelectorAll('.file').length === 1 && $(manager).textContent.includes(officialFile.owner),
+          'The example page or parent document was not searchable');
+        await click(manager + ' .file .block');
+        await click(manager + ' .actions button');
+        expect(!officialFile.blocked, 'Cancel wrote a withdrawal');
+        await click(manager + ' .file .block');
+        await click(manager + ' .actions .block');
+        expect(officialFile.blocked && $(manager).textContent.includes('已手动停用') && !$(manager + ' .block'),
+          'Blocked original still offered a write action');
+        await click(manager + ' .actions button');
+        await click('[lang=en]');
         status.available = false;
         await refresh();
         expect(!$('.switcher') && text().includes('library is unavailable'), 'Unavailable workspace');
@@ -693,6 +748,7 @@
         HTMLAnchorElement.prototype.click = anchorClick;
         if (language === null) localStorage.removeItem('vastarmorai.admin.language');
         else localStorage.setItem('vastarmorai.admin.language', language);
+        navigator.sendBeacon('/tests/layout-complete');
       }
     </script>
   </body>

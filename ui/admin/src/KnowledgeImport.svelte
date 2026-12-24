@@ -123,7 +123,8 @@
 <section class="panel" aria-labelledby="import-heading">
   <header>
     <h2 id="import-heading">{t('录入资料', 'Import materials')}</h2>
-    <p class="quiet">{t('请只录入可用于公开问答的内容。原件保存在本机，问答不会提供原件链接。', 'Only add material suitable for public answers. Originals stay on this device and their links are omitted from answers.')}</p>
+    <p class="quiet">{t('请只录入可公开的资料。回答可能展示整张高清图片、整页 PDF、表格或文字摘录。模型可能漏判，请先移除隐私和内部信息。原件留在本机，问答不提供原件下载。',
+      'Only import public material. Answers may show full-resolution images, entire PDF pages, tables or excerpts. The model can miss sensitive details. Remove private and internal information first. Originals stay on this device and cannot be downloaded from chat.')}</p>
   </header>
   <fieldset class="form-shell" disabled={locked}>
     <div class="fields">

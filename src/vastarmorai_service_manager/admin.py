@@ -314,7 +314,8 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
                      live_peer=None, run_directory: Path | None = None,
                      effective_gateway: dict | None = None) -> Starlette:
     from .materials_sync.admin import MaterialsAdmin
-    from .materials_sync.knowledge_verify import verification_route
+    from .materials_sync.knowledge_verify import select_route, verification_route
+    from .materials_sync.preview_routes import preview_routes
     from .session_admin import session_routes
     from .session_live_routes import admin_live_routes
 
@@ -339,6 +340,8 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         Route(API_PATH + "/analytics", api.analytics),
         *materials.routes(),
         verification_route(controller),
+        select_route(controller),
+        *preview_routes(controller),
         *(log_routes(logs) if logs is not None else ()),
         *admin_live_routes(state_directory / "sessions.sqlite3", live_peer, api.auth, api.cookie_name),
         *session_routes(state_directory / "sessions.sqlite3"),

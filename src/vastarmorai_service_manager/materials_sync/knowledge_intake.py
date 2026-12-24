@@ -73,6 +73,9 @@ def owned_files(database_path: Path) -> set[Path]:
             with closing(sqlite3.connect(ordinary_path(path).as_uri() + "?mode=ro", uri=True)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 if db.execute("SELECT * FROM owner").fetchall() == [_owner(path, uid)]:
+                    from . import preview_continuity
+                    if preview_continuity.verify(db, path):
+                        return {path, preview_continuity.path(path)}
                     return {path}
     except (KeyError, ValueError, OSError, sqlite3.Error):
         pass
@@ -116,6 +119,8 @@ class Intake:
     def __init__(self, repository):
         self.repository = repository
         self._lock = threading.Lock()
+        self.preview_lock = threading.Lock()
+        self.preview_view = None
         self._running = {}
         self._publishing = set()
         self._sweep_at = 0.0
@@ -124,7 +129,7 @@ class Intake:
         self.path = _queue(repository.path, self.uid)
 
     @contextmanager
-    def _db(self):
+    def _db(self, *, timeout: float = 5.0):
         with self._lock:
             path = _queue(self.repository.path, self.uid)
             new = not path.exists()
@@ -132,7 +137,7 @@ class Intake:
                 with open(path, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)):
                     pass
             identity = _owner(path, self.uid)
-            with closing(sqlite3.connect(path)) as db, db:
+            with closing(sqlite3.connect(path, timeout=timeout)) as db, db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA secure_delete=ON")

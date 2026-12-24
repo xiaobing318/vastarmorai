@@ -25,8 +25,9 @@ def _require(condition, message="Office 文件结构或部件引用无效"):
 
 
 class _Package:
-    def __init__(self, archive: ZipFile):
+    def __init__(self, archive: ZipFile, pictures):
         self.archive = archive
+        self.pictures = pictures
         entries = archive.infolist()
         _require(len(entries) <= 1024 and sum(e.file_size for e in entries) <= 64 << 20, "Office 文件展开超限")
         _require(len({e.filename.casefold() for e in entries}) == len(entries), "Office 文件包含重复部件")
@@ -128,7 +129,7 @@ def _media(package, owner: str, root, label: str, lines: list[str], anchors=None
             # A few neighbouring rows may omit the relevant header. Only a full
             # table fragment can establish column bindings for publication.
             tabular = any(i in table_lines for i in nearby)
-            for location, text, image, records in image_fragments(package.read(path), f"{label} 插图 {n}", context):
+            for location, text, image, records in package.pictures(package.read(path), f"{label} 插图 {n}", context):
                 yield location, _Table(text, "") if tabular else text, image, records
         elif kind == "chart":
             chart = _chart(package.xml(path))
@@ -230,10 +231,10 @@ def _worksheet(package, owner, root, label, shared):
     yield from _media(package, owner, root, label, ["\t".join(row) for row in rows], table_lines=range(len(rows)))
 
 
-def office_fragments(suffix: str, data: bytes):
+def office_fragments(suffix: str, data: bytes, pictures=image_fragments):
     try:
         with ZipFile(BytesIO(data)) as archive:
-            package = _Package(archive)
+            package = _Package(archive, pictures)
             main = _MAIN[suffix]
             root = package.xml(main)
             if suffix == ".docx":

@@ -11,6 +11,8 @@ import type { DatabaseMessage } from '$lib/types/database';
 type Notice = { conv?: string; conversations?: string[]; ids?: string[]; inTransaction: boolean };
 declare global {
 	interface Window {
+		materialHistory: typeof import('$lib/services/material-history');
+		materialDB: typeof Dexie;
 		nativeDelete: { db: Dexie; service: typeof DatabaseService; notices: Notice[] };
 		waitingReply: { row: DatabaseMessage; stream: ReturnType<typeof archiveStream>; open: typeof archiveStream };
 	}
@@ -56,7 +58,11 @@ describe('native WebUI delete transactions', () => {
 			});
 			return built.outputFiles[0].text;
 		}
-		script = await bundle(bootstrap, modules);
+		script = await bundle(bootstrap + `
+			import Dexie from 'dexie';
+			import * as materialHistory from './services/material-history';
+			Object.assign(window, { materialHistory, materialDB: Dexie });
+		`, modules);
 		streamScript = await bundle(bootstrap + `
 			import { archiveStream } from './services/session-archive-stream';
 			import { installArchiveCapture } from './services/session-archive-db';
@@ -71,6 +77,111 @@ describe('native WebUI delete transactions', () => {
 		browser = await chromium.launch({ executablePath: executable, headless: true });
 	}, 30_000);
 	afterAll(async () => { await browser?.close(); });
+
+	it('isolates material references by answer, survives reload and removes them with the branch', async () => {
+		const page = await browser.newPage();
+		try {
+			await page.route('http://127.0.0.1/fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }));
+			await page.goto('http://127.0.0.1/fixture');
+			await page.addScriptTag({ content: script });
+			const ref = 'a'.repeat(32);
+			const native = await page.evaluate(async ref => {
+				const { db } = window.nativeDelete;
+				const { PreviewTurn } = window.materialHistory;
+				const messages = db.table<DatabaseMessage>('messages');
+				const row = (id: string, role: string, parent: string | null, content: string, children: string[]) =>
+					({ id, role, parent, children, content, convId: 'session' }) as DatabaseMessage;
+				const first = row('assistant', 'assistant', 'question', '', ['tool']);
+				await db.table('conversations').add({ id: 'session' });
+				await messages.bulkAdd([
+					row('question', 'user', null, 'Synthetic question', ['assistant']), first,
+					{ ...row('tool', 'tool', 'assistant', 'Evidence', ['middle', 'sibling']), toolCallId: 'call' },
+					row('middle', 'assistant', 'tool', 'Checking', ['second']),
+					{ ...row('second', 'tool', 'middle', 'More evidence', ['final']), toolCallId: 'second-call' },
+					row('final', 'assistant', 'second', 'Answer', []),
+					row('sibling', 'assistant', 'tool', 'Another answer', [])
+				]);
+				const item = { ref, server: 'vastarmorai-mcp-materials', caption: 'Do not store me' };
+				const turn = new PreviewTurn();
+				turn.add('tool', 'call', [item, item]);
+				turn.assistant('middle');
+				turn.add('second', 'second-call');
+				turn.assistant('final');
+				await turn.publish(db, first, 'final', 'Answer');
+				const side = await new window.materialDB('VastarmorAI.materials').open();
+				const bindings = side.table('bindings');
+				const valid = await bindings.get('final');
+				// Simulate a tab closing after the main delete, before the side database write.
+				await bindings.bulkPut(Array.from({ length: 40 }, (_, i) => ({
+					...valid, answer: 'lost-' + i, members: ['deleted-' + i]
+				})));
+				side.close();
+				const blocked = new PreviewTurn();
+				blocked.add('tool', 'call', [item]);
+				blocked.add('tool', 'call', null);
+				await blocked.publish(db, first, 'sibling', 'Another answer');
+				return JSON.stringify(await messages.toArray());
+			}, ref);
+			expect(native).not.toContain(ref);
+			await page.reload();
+			await page.addScriptTag({ content: script });
+			await page.evaluate(async () => { await window.nativeDelete.db.open(); });
+			await page.waitForFunction(async () => {
+				const side = await new window.materialDB('VastarmorAI.materials').open();
+				try { return await side.table('bindings').count() === 1; }
+				finally { side.close(); }
+			}, undefined, { timeout: 3000 });
+			const result = await page.evaluate(async () => {
+				const { db, service } = window.nativeDelete;
+				const { observeMaterials } = window.materialHistory;
+				const side = await new window.materialDB('VastarmorAI.materials').open();
+				const bindings = side.table('bindings');
+				const messages = db.table<DatabaseMessage>('messages');
+				const first = (await messages.get('assistant'))!;
+				async function items(id: string) {
+					const final = (await messages.get(id))!;
+					return new Promise<unknown[]>(resolve => {
+						const close = observeMaterials(db, first, final, data => { close(); resolve(data); });
+					});
+				}
+				const initial = await items('final');
+				const sibling = await items('sibling');
+				const saved = JSON.stringify(await bindings.toArray());
+				// Republish the same key after the scan, before the conditional deletion.
+				const current = await bindings.get('final');
+				await bindings.put({ ...current, members: ['missing'], generation: 'prior' });
+				const concurrent = {
+					table: db.table.bind(db),
+					transaction: async (...args: unknown[]) => {
+						const stale = await Reflect.apply(db.transaction, db, args);
+						await bindings.put(current);
+						return stale;
+					}
+				} as Dexie;
+				await window.materialHistory.pruneMaterials(concurrent);
+				const republished = await items('final');
+				await messages.update('middle', { content: 'Other topic' });
+				const changedTurn = await items('final');
+				await messages.update('middle', { content: 'Checking' });
+				const restored = await items('final');
+				await messages.update('question', { content: 'Edited question' });
+				const edited = await items('final');
+				await service.deleteMessage('middle');
+				const count = await bindings.count();
+				side.close();
+				return { saved, initial, sibling, republished, changedTurn, restored, edited, count };
+			});
+			expect(result.saved).not.toContain('Do not store me');
+			expect(result.saved).not.toContain('Synthetic question');
+			expect(result.initial).toEqual([{ server: 'vastarmorai-mcp-materials', ref }]);
+			expect(result.sibling).toEqual([]);
+			expect(result.republished).toEqual(result.initial);
+			expect(result.changedTurn).toEqual([]);
+			expect(result.restored).toEqual(result.initial);
+			expect(result.edited).toEqual([]);
+			expect(result.count).toBe(0);
+		} finally { await page.close(); }
+	});
 
 	it('an idle writer delivers a deletion after the deleting tab closes offline', async () => {
 		const context = await browser.newContext();

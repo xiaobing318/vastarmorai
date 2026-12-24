@@ -97,6 +97,7 @@ class Capacity:
         self.limit = self.target = self.index = 1
         self.overlap = False
         self.status = "checking"
+        self.testing = False
         self.measurement = self.latest = self.profile = self.root = self.task = None
         self.tiers = {}
         self.key = ""
@@ -136,6 +137,8 @@ class Capacity:
         config = self.vision.manager.config
         try:
             self.root = cache.testing(config.path)
+            # Keep the legacy calibration workload isolated even if telemetry fails.
+            self.testing = self.root is not None
             profile = await asyncio.to_thread(resources.profile, config, self.vision._stop.is_set,
                                               estimate=self.root is not None)
             self.profile = profile

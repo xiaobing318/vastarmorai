@@ -10,22 +10,22 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.19.2 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.20.0 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.19.2-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.19.2-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.19.2-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.20.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.20.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.20.0-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.19.2-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.20.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
 
 **首次安装**　在启动页选择“新建配置”，或执行 `vastarmorai-cli --Initialize`。按第 2 节准备模型。配置完整时自动启动，已有后台服务时直接连接。
 
-**沿用 V5**　升级至 0.19.2 时可继续使用原目录、格式 2 资料库和已保存的处理进度。后台并行处理无需新增配置项。原有资料采集设置保持不变，升级不会把新模板的性能参数写入已有配置。首次初始化或启动时仍会自动移除两项旧扫描设置。若自定义预设曾依靠目录匹配模型，请在 INI 中用 `model` 指定模型文件或首分片，并按需填写投影和草稿模型路径。
+**沿用 V5**　升级至 0.20.0 时可继续使用原目录、格式 2 资料库和已保存的处理进度。后台并行处理无需新增配置项。原有资料采集设置保持不变，升级不会把新模板的性能参数写入已有配置。首次初始化或启动时仍会自动移除两项旧扫描设置。若自定义预设曾依靠目录匹配模型，请在 INI 中用 `model` 指定模型文件或首分片，并按需填写投影和草稿模型路径。
 
-**从 V4 切换到 V5**　0.19.2 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
+**从 V4 切换到 V5**　0.20.0 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
 
 1. 用旧版记下数据根目录、配置路径和模型位置，确认需要保留的会话、资料、附件和密钥。停止服务，退出所有窗口和独立 MCP，备份完整数据目录、外部自定义文件及旧安装包。
 2. 如需卸载并清理旧数据，请在切换前用旧版的卸载工具操作，先核对目标目录。清理范围仅限已登记且能确认归属的文件。**没有备份时，删除的数据无法恢复。**
@@ -34,7 +34,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.19.2\` 或 Linux 的 `/usr/lib/vastarmorai/0.19.2/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.20.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.20.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -110,7 +110,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.19.2` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.20.0` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有 V5 配置会保留 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
 | `--Start`、`--Restart` | 前台启动或重启，增加 `--Detach` 切换为后台运行 |
@@ -243,6 +243,10 @@ V5 默认关闭定时更新，开启混合检索。嵌入服务使用自动模�
 ### 录入本机资料
 
 在本机管理后台打开 **资料库 → 录入资料**，选择资料集或填写新名称。可以把测试环境 PDF 和图表目录加到同一批，也可以填写公开 HTTPS 网页。点击 **上传并预览**，核对替换范围后 **确认导入**。请只录入可以用于公开问答的内容。
+
+**在回答下方看资料**　正常提问即可。命中已核验的证据后，WebUI 会显示最多三项相关资料，其余可展开。点击图片可缩放、平移和查看原像素，PDF 只展示相关页，表格和正文只展示相关内容。刷新或重新打开聊天时，服务会再次校验引用。若资料已撤下、替换或引用已失效，请重新提问。
+
+**公开范围**　后台会自动判断图片、插图和整页能否公开。即使问题只涉及一个数字，访客也可能看到同一画面上的其他内容。模型可能漏判，已发送的画面无法收回。请在录入前去除隐私、内部标识和其他不可公开的信息。参见[公开预览审核](docs/materials-sync.md#公开预览审核)。
 
 导入后，打开条目对照原件和 SmartXH 生成的理解副本。原文和有效记录可先供检索。后台会重新读取原件，自动核准证据充分的新事实，并在条目中说明其他候选暂缓的原因。聊天时可问“是否有 R9700 性能测试数据”，再追问双卡和三卡的具体测试条件。录入资料与官网资料分开标注，共用备份和版本切换。详见[录入、审核与撤下](docs/materials-sync.md#录入和管理本机资料)及[资料检索](docs/materials-retrieval.md#录入资料如何检索)。
 

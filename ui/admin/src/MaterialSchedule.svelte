@@ -193,7 +193,8 @@
       </span>
     {/if}
     {#if overview?.visionStatus}
-      <span>{t('图片识别与资料理解', 'Image recognition & document analysis')}
+      <span>{vision?.purpose === 'public_review' ? t('公开预览审核', 'Public preview checks')
+        : t('图片识别与资料理解', 'Image recognition & document analysis')}
         <strong>{overview.visionStatus === 'unavailable' ? t('不可用', 'Unavailable') : label(overview.visionStatus, t)}</strong>
         {#if vision?.total}<span class="quiet"> · {vision.done} / {vision.total}</span>{/if}
       </span>

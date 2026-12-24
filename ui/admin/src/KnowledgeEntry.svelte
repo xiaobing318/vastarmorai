@@ -212,7 +212,8 @@
       {#if stale}
         {t('资料版本已变化，请返回重新核对。', 'The library changed. Go back and review again.')}
       {:else if decision.action === 'withdraw'}
-        {t('撤下后，当前和保留版本都将停止引用该资料及其关联结论。', 'Withdrawal restricts this material and dependent claims in the active and retained versions.')}
+        {t('撤下后，当前和保留版本都将停止引用该资料及其关联结论。用户将无法重新加载预览，已发到浏览器的画面无法收回。',
+          'Withdrawal restricts this material and dependent claims in the active and retained versions. Users cannot reload its previews. Images already sent to a browser cannot be recalled.')}
       {:else if decision.action === 'reprocess'}
         {t('后台会使用当前模型重新分析原件。', 'The current model will analyze this original again.')}
       {:else if decision.action === 'approve'}

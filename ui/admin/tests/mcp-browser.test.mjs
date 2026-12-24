@@ -46,7 +46,7 @@ test('reading the start of a 70,000-byte log line preserves its visible characte
 async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {}) {
   // On Linux Chromium creates a Unix socket under TMPDIR. The build directory can exceed its path limit.
   const linux = process.platform === 'linux';
-  const waitForLayout = fixture.startsWith('session') || fixture.startsWith('logs-');
+  const waitForLayout = fixture.startsWith('session') || fixture.startsWith('logs-') || fixture === 'materials-browser.html';
   const override = process.env.VASTARMORAI_BROWSER_TMPDIR;
   const roots = override ? [override] : [tmpdir(), linux && process.env.XDG_RUNTIME_DIR];
   // Allow for the random suffix, Chromium's nested socket directory and the NUL terminator.

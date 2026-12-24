@@ -48,6 +48,7 @@ class Snapshot:
     # Only eligible pairs, never part of the five official document collections.
     knowledge: dict[str, dict] = field(default_factory=dict)
     official: dict[str, dict] = field(default_factory=dict)
+    official_sources: dict[str, dict] = field(default_factory=dict, repr=False)
 
 
 def attempt_date(checked: object, last_attempt: object) -> str:
@@ -158,11 +159,12 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
             "json_extract(source,'$.checkedAt'),json_extract(source,'$.lastAttemptAt'),"
             "json_extract(source,'$.albumFingerprint'),json_extract(source,'$.fingerprint'),"
             "section,json_extract(source,'$.sourceKind'),json_extract(source,'$.knowledge'),"
-            "CASE WHEN json_type(source,'$.understanding')='object' THEN source END "
+            "json_type(source,'$.understanding')='object' OR json_type(source,'$.reviewedFacts')='array',"
+            "CASE WHEN section<>'Knowledge' AND restriction='' THEN source END "
             "FROM documents WHERE version=? ORDER BY path", (version,),
         )
         for (key, raw, restriction, warning, verified_date, checked, last_attempt, roster, visible,
-             section, kind, pair, source) in rows:
+             section, kind, pair, has_reviews, source) in rows:
             if kind == "manual" or section == "Knowledge" or key.startswith("Knowledge/"):
                 if kind != "manual" or section != "Knowledge" or not pair:
                     raise ValueError("录入资料来源不一致")
@@ -174,7 +176,8 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
             if restriction:
                 restrictions[key] = restriction
             elif source:
-                copies[key] = source, link_digests(db, version, key)
+                links = link_digests(db, version, key) if has_reviews else {}
+                copies[key] = source, links
             if warning:
                 warnings[key] = str(warning)
             elif roster and roster != visible:
@@ -186,8 +189,17 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
                 attempted_at[key] = attempted
     if not documents and not knowledge:
         raise ValueError("资料库缺少文档")
-    official = {
-        key: copy for key, (encoded, links) in copies.items()
-        if (copy := official_copies.current(key, documents[key], json.loads(encoded), links))
-    }
-    return Snapshot(current, version, documents, restrictions, warnings, checked_at, attempted_at, knowledge, official)
+    official, sources = {}, {}
+    for key, (encoded, links) in copies.items():
+        record = json.loads(encoded)
+        if copy := official_copies.current(key, documents[key], record, links):
+            official[key] = copy
+        # These fields stay private, outside the searchable interpretation and prompt.
+        sources[key] = {name: record[name] for name in (
+            "identityKey", "identityReview", "wechatIdentity", "url", "finalUrl", "conflicts",
+            "reviewedFacts", "retiredFields", "fingerprint", "reviewBase",
+        ) if name in record}
+        if record.get("reviewedFacts"):
+            sources[key]["available"] = official_copies.available(record, links)
+    return Snapshot(current, version, documents, restrictions, warnings, checked_at, attempted_at, knowledge,
+                    official, sources)

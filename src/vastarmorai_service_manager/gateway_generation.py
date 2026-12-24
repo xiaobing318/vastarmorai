@@ -26,14 +26,47 @@ _KNOWLEDGE_QUERY = re.compile(
     r"资料库|测试环境|性能(?:测试|数据|实测|对比)|大模型推理|推理性能|"
     r"吞吐量|并发推理|推理速度|tokens?\s*/\s*s|speed[- ]?bench", re.I,
 )
-_DOCUMENT_QUERY = re.compile(r"(?:根据|查询|查看|检索).{0,10}(?:资料|文档|表格|图表|报告)")
+_DOCUMENT_QUERY = re.compile(r"(?:根据|查询|查看|检索).{0,10}(?:资料|文档|表格|图表|报告|照片|图片|示意图|截图)")
 _KNOWLEDGE_FOLLOW = re.compile(r"卡|并发|配置|模型|量化|差距|实测|延迟|速度|性能|测试|数据|提速|图表|核对|详细|复核|原件|更快")
+_PICTURE_REFERENCE = re.compile(
+    r"(?:[这那该](?:些|[一二两三四五六七八九十\d]*[张幅个])?|[上前第][一二两三四五六七八九十\d]*[张幅个])"
+    r"(?:图|照片|画面|示意图|截图)|图中|画面[里中上]|图里|图上|照片[里中上]|"
+    r"\b(?:this|that|the previous) (?:picture|image|photo|diagram|screenshot)\b", re.I,
+)
+_PICTURE_ATTRIBUTE = re.compile(
+    r"(?:它|这个|那个|上述|刚才).{0,15}(?:型号|身份|用途|做什么|用来|干什么|什么用|性能)|"
+    r"^\s*(?:请问|那么?)?[两二三四五六七八九十\d]+[幅张](?:图片?|照片|示意图|截图).{0,15}(?:用途|身份|型号|性能)|"
+    r"^\s*(?:请问|那么?|还有|具体)?(?:仅凭外观)?(?:(?:能否?|可以)(?:确认|确定|看出|判断)?)?(?:设备的?)?(?:有什么|有|是什么|什么|实际)?"
+    r"(?:用途|型号|身份|性能|用来做什么|做什么用|干什么用|什么用)(?:是?什么|如何|怎样|怎么样|多少)?[啊呢吗呀的？?。！! ]*$|"
+    r"\b(?:its|it is|is it|it's|it be)\b.{0,32}\b(?:model|purpose|used|use|performance|identity|for)\b", re.I,
+)
 _KNOWLEDGE_RULE = (
     "录入资料和实测数据用 get_knowledge_info，每轮补全硬件、模型及要求的测试条件重新查证。"
     "只用本轮返回的 content，区分后台录入资料和官网信息。录入资料不附链接、文件名或内部标识。"
-    "所问条件没有数据时明确说明缺项。"
+    "先给结论，列出对应条件、精确数值、单位和样本限制。比较时说明比较依据，区分实测与推断。不同对象只在用户要求时比较。多组数据优先合并成一张列数一致的表。"
+    "画面观察只描述直接可见的内容，不据此猜测型号、身份、性能或用途。"
+    "所问条件没有数据时明确说明缺项。无需生成图片链接或承诺展示原件。"
 )
 _LOOKUP = "为最后一个用户问题调用最匹配的资料工具。请用上下文补齐主语，保留本轮条件，直接发出工具调用。"
+_RECHECK = (
+    "你只负责检索。用上下文补全最后一个问题，对图表、实测和文档保留对象、条件和所问指标。"
+    "查找先前照片或示意图时，保留用户指定的位置、方向、连接关系等限定，不要改换视角或新增限定。"
+    "若询问仅凭外观能否做推断，只用上次回答中各物体的数量、颜色和名称作为检索线索。"
+    "多幅图用‘请分别找出并比较……和……这几张图片’，分开描述每幅图，禁止把不同图的特征合并到一张图。"
+    "单幅图才用‘请找出同时包含……的图片’。"
+    "不要补充用户未指定的方向，不要加入待推断的问题。"
+    "立即调用资料工具，即使预计查不到也要检索。不得提前回答或举例，只输出工具调用。"
+)
+_LOCATE_PICTURE = (
+    "请查找与上次回答相符的图片。检索时只写上次回答中各物体的具体名称、颜色和数量，保留用户指定的关系。"
+    "多幅图分别描述。不要加入用户想推断的内容。若查的是图表或文档，请照常查询对应对象、条件和所问指标。"
+    "原问题仅供定位所指对象："
+)
+_FOLLOWUP_LIMITS = (
+    "仅凭外观不能确认型号、身份、性能或用途。遇到这类追问，只用一句话说明无法确认用户所问的哪些属性和缺少的依据，"
+    "不要复述外观、检索过程或另加建议。"
+    "禁止猜测，包括在否定回答中举例或列举可能的答案。"
+)
 _LOOKUP_LIMIT = 1024
 _WEB_CHECK = "完整型号在本轮资料中查无记录时，只用联网工具核对官网原文，不再并行重复检索同一缺项。"
 _GROUNDING = (
@@ -89,7 +122,7 @@ def _requires_materials(messages: list[dict]) -> bool:
     return False
 
 
-def _requires_knowledge(messages: list[dict]) -> bool:
+def _requires_knowledge(messages: list[dict], called: set[str]) -> bool:
     last = messages[-1]
     content = last.get("content")
     if isinstance(content, list) and any(part.get("type") != "text" for part in content):
@@ -105,13 +138,62 @@ def _requires_knowledge(messages: list[dict]) -> bool:
         return False
     if re.search(r"官网|驱动|售后|质保|客服|经销商", text):
         return False
-    for message in reversed(messages[:-1]):
+    return _KNOWLEDGE in called
+
+
+def _picture_history(history: list[dict]) -> tuple[set[str], set[str], set[str]]:
+    """Use the tool call, never a source name supplied by the model, for follow-up routing."""
+    from vastarmorai_mcp_materials.preview_observations import OBSERVATION_PREFIX
+
+    called, pictures, earlier, returned = set(), set(), set(), set()
+    pending = {}
+    escaped = json.dumps(OBSERVATION_PREFIX)[1:-1]
+    for message in history:
         if message.get("role") == "user":
-            break
-        if message.get("role") == "assistant" and any(
-                call.get("function", {}).get("name") == _KNOWLEDGE for call in message.get("tool_calls") or ()):
-            return True
-    return False
+            # Charts, tables and PDF pages have ordinary result text. Their
+            # references are intentionally absent from the model's history.
+            earlier.update((pictures | returned) or called)
+            called.clear()
+            pictures.clear()
+            returned.clear()
+            pending.clear()
+        elif message.get("role") == "assistant":
+            pending = {}
+            for call in message.get("tool_calls") or ():
+                name = call.get("function", {}).get("name")
+                if name in _MATERIALS or name == _KNOWLEDGE:
+                    called.add(name)
+                    if call.get("id"):
+                        pending[call["id"]] = name
+        elif message.get("role") == "tool" and (name := pending.get(message.get("tool_call_id"))):
+            content = message.get("content")
+            if isinstance(content, list):
+                content = "\n".join(p.get("text", "") for p in content if p.get("type") == "text")
+            if isinstance(content, str) and (OBSERVATION_PREFIX in content or escaped in content):
+                pictures.add(name)
+            elif isinstance(content, str) and re.search(r'"results"\s*:\s*\[\s*\{', content):
+                returned.add(name)
+    # When there is a visual observation, other results in the same turn
+    # may also have a card, even though their text has no observation prefix.
+    return called, (pictures | returned if pictures else pictures), earlier
+
+
+def _picture_lookup(message: dict, called: set[str], pictures: set[str], earlier: set[str]) -> set[str]:
+    """Only resolve the source. The managed model selects the pictures and their relationships."""
+    text = _question(message)
+    content = message.get("content")
+    if (isinstance(content, list) and any(p.get("type") != "text" for p in content)
+            or _OFFICIAL.search(text) or _MANUAL.search(text) or _BRAND.search(text) or _SKU.search(_normalise(text))
+            or re.search(r"翻译|润色|改写|写代码|写一?篇|写一?首|创作|如何截图|怎么截图", text)):
+        return set()
+    if _PICTURE_REFERENCE.search(text):
+        # For explicit references across turns let the model disambiguate
+        # among previously observed sources without passing stale evidence.
+        sources = earlier | (pictures or called)
+        if sources and _KNOWLEDGE_QUERY.search(text):
+            sources.add(_KNOWLEDGE)
+        return sources
+    return pictures if _PICTURE_ATTRIBUTE.search(text) else set()
 
 
 def _needs_supplement(messages: list[dict], latest: int) -> bool:
@@ -195,22 +277,35 @@ def grounded_chat(body: bytes, limit: int) -> bytes | None:
         if not official and _KNOWLEDGE not in names:
             return None
         latest = next((i for i in reversed(range(len(messages))) if messages[i].get("role") == "user"), 0)
+        called, pictures, earlier = _picture_history(messages[:latest])
+        picture = _picture_lookup(messages[latest], called, pictures, earlier) & names
+        recheck = bool(picture)
         supplement = official and messages[-1].get("role") == "tool" and _needs_supplement(messages, latest)
-        knowledge = _KNOWLEDGE in names and (supplement or _requires_knowledge(messages))
-        if ((knowledge or official and _requires_materials(messages)) and not request.get("response_format")
+        knowledge = _KNOWLEDGE in names and (supplement or _requires_knowledge(messages, called))
+        repeat = picture if latest == len(messages) - 1 else set()
+        if ((repeat or knowledge or official and _requires_materials(messages)) and not request.get("response_format")
                 and not request.get("grammar") and not request.get("json_schema")):
             # An explicit two-source comparison gets one lookup per source
             # before returning to the normal catalogue, including web fallback.
-            offered = {_KNOWLEDGE} if knowledge else _MATERIALS
+            offered = repeat or ({_KNOWLEDGE} if knowledge else _MATERIALS)
             request["tools"] = [tool for tool in tools
                                 if tool.get("type") == "function" and tool["function"]["name"] in offered]
             request["tool_choice"] = "required"
             _bound_lookup(request)
             _omit_previous_evidence(messages[:latest])
-            instruction = _LOOKUP
+            instruction = _RECHECK if repeat else _LOOKUP
+            question = _question(messages[latest])
+            if repeat and pictures and (re.search(r"仅凭|凭借|单凭|外观", question) or _PICTURE_ATTRIBUTE.search(question)):
+                # In the selector request alone, keep the unsupported inference out of the search criteria.
+                # Quote the question at user priority. The answer request receives the original unchanged.
+                messages[latest]["content"] = _LOCATE_PICTURE + json.dumps(question, ensure_ascii=False)
+            if not repeat and re.search(r"照片|图片|示意图|截图", question):
+                instruction += "查询图片时保留用户描述可见内容的完整自然语言问句，不要压缩成关键词。"
         else:
             instruction = (_GROUNDING if official else "") + (_KNOWLEDGE_RULE if _KNOWLEDGE in names else "")
-            if _KNOWLEDGE in names and messages[-1].get("role") == "tool":
+            if recheck:
+                instruction += _FOLLOWUP_LIMITS
+            if earlier or pictures or recheck or _KNOWLEDGE in names and messages[-1].get("role") == "tool":
                 # Tool selection and answer generation are separate requests.
                 # Earlier payloads may belong to entries that have since been withdrawn.
                 _omit_previous_evidence(messages[:latest])
@@ -228,7 +323,7 @@ def grounded_chat(body: bytes, limit: int) -> bytes | None:
                 part.get("type") == "text" and isinstance(part.get("text"), str)
                 and instruction not in part["text"] for part in content):
             content.append({"type": "text", "text": instruction})
-        elif instruction != _LOOKUP:
+        elif instruction not in (_LOOKUP, _RECHECK):
             return None
         encoded = json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         return encoded if len(encoded) <= limit else None

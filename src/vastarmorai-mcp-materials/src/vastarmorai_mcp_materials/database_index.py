@@ -12,7 +12,7 @@ from hashlib import sha256
 from threading import Lock
 from urllib.parse import urljoin
 
-from . import database, knowledge_vectors, retrieval, vector_store, wechat
+from . import database, knowledge_vectors, official_copies, preview_candidates, retrieval, vector_store, wechat
 from .config import MaterialSettings, current_embedding
 from .documents import _dated, _evidence_status, _in_category, _string_list
 from .embedding_client import request_embeddings
@@ -110,11 +110,16 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
                 )
                 dependents.append(documents[i])
         blocked = dependents
-    official = {}
+    official, sources = {}, {}
     for i, doc in enumerate(documents):
+        if (_is_catalog(doc) or doc.metadata.get("page_type") == "driver_entry"
+                or _evidence_status(doc.metadata) != "verified"):
+            continue
+        record = source.official_sources.get(doc.relative_path)
+        if record is not None and official_copies.eligible(doc.source_url, record):
+            sources[doc.relative_path] = record
         copy = source.official.get(doc.relative_path)
-        if (not copy or copy.get("state") not in ("ready", "partial") or _is_catalog(doc)
-                or doc.metadata.get("page_type") == "driver_entry" or _evidence_status(doc.metadata) != "verified"):
+        if not copy or copy.get("state") not in ("ready", "partial"):
             continue
         official[doc.relative_path] = copy
         hints = [copy.get("overview"), *(part.get("summary") for part in copy.get("fragments", []))]
@@ -124,7 +129,7 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
         documents=tuple(_finalise_content_views(_inherit_driver_attributes(documents))),
         version=source.version, epoch=source.head.epoch, warnings=source.warnings,
         knowledge=source.knowledge,
-        official=official,
+        official=official, official_sources=sources,
         restricted_paths={
             doc.relative_path: f"{doc.category}/_restricted/{sha256(doc.relative_path.encode()).hexdigest()}.md"
             for doc in documents if doc.metadata.get("source_status") == "changed_unverified"
@@ -257,9 +262,10 @@ class DatabaseIndex(MaterialIndex):
             if (time.monotonic() < deadline and self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
                     and settings == current_embedding(self.settings) and time.monotonic() < deadline):
                 return hits
-            return lexical
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError):
-            return lexical
+            pass
+        preview_candidates.scores().clear()
+        return lexical
 
     def _head(self, head: database.Head | None = None) -> database.Head:
         head = head or database.head(self.path)

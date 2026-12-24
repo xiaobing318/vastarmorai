@@ -353,9 +353,9 @@ async def _read(response: httpx.Response, deep: bool, json_object: bool) -> str:
     loop = asyncio.get_running_loop()
     _, started, observe = _INFERENCE.get()
     prefill = False
-    async with asyncio.timeout(_STALL_SECONDS if deep else None) as deadline:
+    async with asyncio.timeout(_STALL_SECONDS) as deadline:
         async for line in response.aiter_lines():
-            if deep and loop.time() >= deadline.when():
+            if loop.time() >= deadline.when():
                 raise TimeoutError
             if not line.startswith("data:"):
                 continue
@@ -404,8 +404,11 @@ async def _read(response: httpx.Response, deep: bool, json_object: bool) -> str:
             thought = delta.get("reasoning_content")
             if any(v is not None and not isinstance(v, str) for v in (piece, thought)):
                 break
-            if (piece and piece.strip()) or (thought and thought.strip()):
-                if deep:
+            # Any real token ends prefill. Only expected output can extend
+            # the deadline, so stray reasoning on a plain stream cannot stall it.
+            visible = piece and piece.strip()
+            if visible or (thought and thought.strip()):
+                if visible or deep:
                     deadline.reschedule(loop.time() + _STALL_SECONDS)
                 if started:
                     started()

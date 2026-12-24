@@ -80,6 +80,8 @@
         }});
         await settle();
         expect($('#app').textContent.includes('图像索引 4 / 8'), 'No image index progress');
+        expect($('#app').textContent.includes('整页 PDF') && $('#app').textContent.includes('模型可能漏判'),
+          'The import form must explain public previews and privacy risks before selecting files');
         expect($('#app').scrollWidth <= 359, 'Narrow screen overflow');
         input($('input[placeholder*="AMDGPU"]'), 'Batch');
         input($('input[type=url]'), 'https://example.org/x');
@@ -110,6 +112,9 @@
           decisions[1].textContent.includes('人工核准') && decisions[2].textContent.includes('自动核准') &&
           !$('.pair .compare').textContent.includes('实测参数'), 'Incorrect review attribution');
         expect($('.pair').scrollWidth <= $('.pair').clientWidth, 'Entry overflow');
+        await click('.pair button', '撤下');
+        expect($('dialog[open]:not(.pair)').textContent.includes('无法收回'), 'Missing withdrawal limitations');
+        await click('dialog[open]:not(.pair) button', '取消');
         decisions[2].querySelector('button').click();
         await settle();
         expect($('dialog[open]:not(.pair)').textContent.includes('实测参数'), 'Wrong revocation target');

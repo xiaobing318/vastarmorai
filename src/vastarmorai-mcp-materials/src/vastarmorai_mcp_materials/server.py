@@ -14,17 +14,18 @@ from typing import Annotated, Any, Callable
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings as FastMCPSettings
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_mcp_runtime.icons import svg_icon
 from vastarmorai_mcp_runtime.sessions import DeletedSessionCleanup as _DeletedSessionCleanup
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, Icon, TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import AnyUrl, Field
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__
+from . import __version__, knowledge_verify, preview_candidates, preview_client
 from .config import AppConfig
 from .contract import KnowledgeResponse, SearchResponse
 from .database_index import DatabaseIndex
@@ -43,9 +44,11 @@ KNOWLEDGE_TOOL = "get_knowledge_info"
 _KNOWLEDGE_RULES = (
     "查询后台录入的文档、图片、表格和性能测试数据。有关大模型推理、显卡性能实测、并发吞吐、"
     "测试环境和图表的提问及追问，优先用此工具。请结合上下文填写硬件、卡数、模型、量化和测试条件。"
+    "询问图片中可见内容时，保留完整的对象、数量和关系。不可根据外观推断型号、身份、性能或用途。"
     "用户明确要求核对原件时，query 必须以“核对原件”开头，以便触发原件核读。"
     "若结果未明确确认本次核读，只说明资料记载的内容，不声称已重新核读。"
     "仅根据本轮返回的 content 回答，注明来自后台录入资料。区分官网信息，不提供文件名、路径、链接或内部标识。"
+    "先给结论，再说明测试条件、完整数值、单位和样本限制。仅比较条件一致的记录，区分实测差异与原因。"
     "没有对应条件的数据时说明无法确认，不推测。"
 )
 
@@ -272,6 +275,10 @@ class _ConfiguredFastMCP(FastMCP):
         super().__init__(*args, **kwargs)
         self._session_idle_timeout_seconds = session_idle_timeout_seconds
         self._database_index = database_index
+
+    async def read_resource(self, uri: AnyUrl | str) -> list[ReadResourceContents]:
+        # Keep private references out of resource listings and SDK template logs.
+        return [await preview_client.read(str(uri), managed=self._database_index is not None)]
 
     def streamable_http_app(self) -> Starlette:
         app = super().streamable_http_app()
@@ -549,7 +556,38 @@ def _register_tool(
     async def search(query: str = "", limit: int | None = None) -> CallToolResult:
         activity.enter()
         try:
-            return await run_search(query, limit)
+            if not isinstance(index, DatabaseIndex):
+                return await run_search(query, limit)
+
+            async def current_head():
+                try:
+                    return await anyio.to_thread.run_sync(index._head, limiter=limiter)
+                except Exception:
+                    raise ValueError("无法核验资料版本，请稍后重新查询") from None
+
+            head = await current_head()
+            for attempt in range(2):
+                if not attempt and query.strip() and knowledge_verify.configured():
+                    with preview_candidates.capture() as candidates:
+                        response = await run_search(query, limit)
+                    response.meta = await preview_client.register(
+                        index, head, response.structuredContent, candidates, limiter, query=query, limit=limit,
+                    )
+                    if response.meta and response.structuredContent:
+                        text = json.dumps(response.structuredContent, ensure_ascii=False)
+                        response.content = [TextContent(type="text", text=text)]
+                else:
+                    response = await run_search(query, limit)
+
+                # A withdrawal during selection invalidates the original text too.
+                # Discard both projections and retry once without optional previews.
+                result = response.structuredContent or {}
+                current = await current_head()
+                if (head.revision == current.revision and result.get("materialsVersion") == current.active
+                        and result.get("materialsEpoch") == current.epoch):
+                    return response
+                head = current
+            raise ValueError("资料已变化，请重新查询")
         finally:
             activity.leave()
 

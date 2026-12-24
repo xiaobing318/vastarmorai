@@ -139,8 +139,12 @@ export interface Overview extends Versions {
   discovery?: Discovery | null;
   external?: ExternalCoverage | null;
   reviewCounts?: Record<ReviewStatus, number> & { queued: number; failed: number; done: number; total: number } | null;
+  publicPreview?: {
+    unavailable: boolean; pending: number; allowed: number; retry: number; denied: number;
+  };
   visionStatus?: 'waiting' | 'processing' | 'paused' | 'ready' | 'unavailable';
   visionProgress?: {
+    purpose?: string;
     done: number; total: number; reason: string;
     cancelled: number; releaseMs: number; unreleased: number; resumed: number;
     parallelLimit?: number; parallelTarget?: number; active?: number; waiting?: number;

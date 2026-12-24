@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+from . import preview_candidates
 from .config import MaterialSettings
 from .directory import DirectoryIndex, _material_diagnostic
 from .documents import (
@@ -74,10 +75,20 @@ class MaterialIndex(DirectoryIndex):
 
         for _ in range(2):
             snapshot = self._current_snapshot()
-            response = self._search_snapshot(snapshot, category, query, prepared, requested_limit)
+            evidence = []
+            preview_candidates.scores().clear()
+            response = self._search_snapshot(snapshot, category, query, prepared, requested_limit, evidence)
             if self._still_current(snapshot):
                 if report is not None:
                     report((len(snapshot.documents), snapshot.diagnostics))
+                if preview_candidates.enabled() and snapshot.official_sources:
+                    try:
+                        from .official_previews import collect
+
+                        collect(snapshot, response, evidence, prepared)
+                    except Exception:
+                        # Optional private metadata must not change the verified tool answer.
+                        pass
                 return response
         raise RuntimeError("资料正在更新，请稍后重新检索")
 
@@ -92,6 +103,7 @@ class MaterialIndex(DirectoryIndex):
 
     def _search_snapshot(
         self, snapshot: _MaterialSnapshot, category: str, query: str, prepared: _Query, requested_limit: int,
+        evidence: list[_Evidence],
     ) -> dict[str, Any]:
         normalised_query = prepared.text
         candidates = [
@@ -99,7 +111,6 @@ class MaterialIndex(DirectoryIndex):
             for document in snapshot.documents if _in_category(document, category)
         ]
         hits: list[SearchHit]
-        evidence: list[_Evidence] = []
         needs_model = False
         phone, remainder = hotline_topics(prepared.text)
         split_album = category == "SocialMedia" and phone and latest_request(remainder or normalised_query)

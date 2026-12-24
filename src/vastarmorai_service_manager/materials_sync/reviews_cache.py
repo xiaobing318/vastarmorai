@@ -6,6 +6,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date
 import json
 from pathlib import Path
 import re
@@ -15,12 +16,12 @@ from urllib.parse import urlsplit
 
 from vastarmorai_mcp_materials import database, official_copies, vector_store
 from vastarmorai_mcp_materials.evidence import _requested_specs
+from vastarmorai_mcp_materials.knowledge_metrics import veto_key, visual_key
 from vastarmorai_mcp_materials.terms import _MODEL_FIELD_LABELS, _identities, _normalise, _search_text
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
 from . import xlsx
-from .evidence_review import visual_key
 from .schema import encode, fingerprint
 
 
@@ -54,7 +55,10 @@ def _read(db: sqlite3.Connection, head: database.Head) -> dict:
     except (OSError, ValueError):
         data = {}
     if data is None:
-        return {"cache": "materials-reviews", "uuid": head.uuid, "images": {}, "tables": {}, "rejected": {}}
+        # Mark a freshly built cache throughout its lifetime. It cannot
+        # stand in for lost rejection records from before preview support.
+        return {"cache": "materials-reviews", "uuid": head.uuid, "generated": True,
+                "images": {}, "tables": {}, "rejected": {}}
     if (data.get("uuid") != head.uuid or data.get("cache") != "materials-reviews"
             or any(not isinstance(data.get(k), dict) for k in ("images", "tables", "rejected"))):
         # Protect unrelated files. Versioned confirmations and revocations
@@ -256,14 +260,26 @@ def vision_basis(source: dict, text: str) -> tuple[str, bool, str]:
     return "请逐字对照官网原件，确认型号、适用范围及条件。", False, ""
 
 
+def _claim(item: dict, scope: str, text_key: str, condition: str) -> str:
+    parts = (item["owner"], item["sha256"], scope, text_key)
+    return key(*parts, condition) if condition else key(*parts)
+
+
+def veto_claims(row: dict) -> set[str]:
+    """A hold follows the older space-delimited label. Approval still requires the exact proof."""
+    keys = {row["claim"]}
+    if " · " in row["text"]:
+        keys.add(_claim(row, row["scope"], veto_key(row["text"]), row.get("condition", "")))
+    return keys
+
+
 def candidate(item: dict, row: dict, model: str = "") -> dict:
     # A model change may invalidate a proposal. It must never clear a revocation.
     # An empty cell or a line break can determine which heading owns a value.
     # A proof must bind exactly the same text that will be shown to the reader.
     text = row["text"] if item["method"] == "understanding" else " ".join(row["text"].split())
     condition = " ".join(row.get("condition", "").split())
-    parts = (item["owner"], item["sha256"], row["scope"], visual_key(text))
-    claim = key(*parts, condition) if condition else key(*parts)
+    claim = _claim(item, row["scope"], visual_key(text), condition)
     locator = " ".join(row["locator"].split())
     identifier = key(item["input"], claim, model, locator)
     result = {**item, "id": identifier, "claim": claim, "text": text, "locator": locator,
@@ -357,10 +373,74 @@ def revoked(db: sqlite3.Connection) -> dict:
     return json.loads(row[0]) if row else {}
 
 
+def _direct_revocation(row: dict) -> bool:
+    # A recrawl can carry a withdrawal onto another page's approval. Only
+    # the original decision records when that specific proof was revoked.
+    if row["status"] != "revoked":
+        return False
+    try:
+        when = date.fromisoformat(row.get("revokedAt"))
+        return when.isoformat() == row["revokedAt"] and when >= date.fromisoformat(row.get("date"))
+    except (ValueError, TypeError):
+        return False
+
+
+def revocation_origins(db: sqlite3.Connection, withdrawn: dict[str, str]) -> list[dict]:
+    """Recover every matching reviewed occurrence, including restricted rollback editions."""
+    # A new withdrawal resolves the selected proofs before writing maintenance.
+    # During migration an existing claim alone cannot tell us which page was
+    # revoked. The same bytes and wording may have been approved elsewhere.
+    recorded = revoked(db)
+    unlocated = {claim for claim, owner in withdrawn.items() if recorded.get(claim) == owner}
+    origins = {}
+    for version, path, title, raw, encoded in db.execute(
+        "SELECT version,path,title,raw,source FROM documents JOIN versions ON version=id "
+        "WHERE confirmed=1 AND section<>'Knowledge' AND json_array_length(source,'$.reviewedFacts')>0 "
+        "AND json_extract(source,'$.identityKey') IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(set(withdrawn.values()))),),
+    ):
+        source = json.loads(encoded)
+        owner = source["identityKey"]
+        parts = None
+        for row in source["reviewedFacts"]:
+            if (row.get("owner") != owner or row.get("path") != path or row.get("status") not in ("approved", "revoked")
+                    or not re.fullmatch("[0-9a-f]{64}", row.get("sha256", ""))
+                    or not any(withdrawn.get(k) == owner for k in veto_claims(row))
+                    or row["claim"] != _claim(row, row["scope"], visual_key(row["text"]), row.get("condition", ""))):
+                continue
+            # The claim binds the bytes even when no original location can be proven.
+            # Only the exact matching proposal may narrow that veto to one physical view.
+            identifier = row["id"]
+            origin = origins.setdefault((identifier, row["claim"]), dict(row, originalLocation=""))
+            direct = _direct_revocation(row)
+            if (origin["originalLocation"] and not direct or row["method"] != "understanding"
+                    or identifier != key(row["input"], row["claim"], row["model"], row["locator"])):
+                continue
+            if parts is None:
+                parts = {}
+                links = database.link_digests(db, version, path)
+                for part, _, proposal in proposals(path, title, raw, source, links):
+                    token = proposal["id"]
+                    parts[token] = part if token not in parts else None
+            part = parts.get(identifier)
+            if part and (row["url"], row["sha256"]) == (part["url"], part["sha256"]):
+                origin["originalLocation"] = part["location"]
+                if direct:
+                    unlocated.difference_update(veto_claims(row))
+                if urlsplit(row["url"]).path.lower().endswith(".zip"):
+                    origin["member"] = part["name"]
+    if unlocated:
+        for origin in origins.values():
+            if not unlocated.isdisjoint(veto_claims(origin)):
+                origin["originalLocation"] = ""
+    return list(origins.values())
+
+
 def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict) -> None:
-    if row["claim"] in withdrawn:
+    claims = veto_claims(row)
+    if any(k in withdrawn for k in claims):
         row["status"] = "revoked"
-    elif row["id"] in cache["rejected"] or row["claim"] in cache["rejected"]:
+    elif row["id"] in cache["rejected"] or any(k in cache["rejected"] for k in claims):
         row["status"] = "rejected"
     queue.add(row)
 
@@ -429,7 +509,7 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
             digests = {url: info["sha256"] for url, info in links[path].items()}
             for row in understanding_rows(path, title, raw, source, digests):
                 for fact in by_input.get(row["input"], ()):
-                    if fact["claim"] in withdrawn:
+                    if any(k in withdrawn for k in veto_claims(fact)):
                         fact["status"] = "revoked"
                     queue.add(fact)
                 _propose(queue, cache, withdrawn, row)
@@ -437,7 +517,7 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
             token = item["input"]
             confirmed = by_input.get(token, ())
             for fact in confirmed:
-                if fact["claim"] in withdrawn:
+                if any(k in withdrawn for k in veto_claims(fact)):
                     fact["status"] = "revoked"
                 queue.add(fact)
             if item["method"] == "xlsx":

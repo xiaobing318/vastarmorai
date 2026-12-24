@@ -267,6 +267,55 @@ async def export_server(server):
     return scheduler, app
 
 
+async def test_admin_can_only_disable_current_official_previews_even_without_claims(export_server):
+    from tests.test_official_previews import KEY, _search, _site
+    from vastarmorai_service_manager.materials_sync import catalog, preview_refs, preview_store
+    from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
+
+    scheduler, app = export_server
+    repo = scheduler.repository
+    _site(repo)
+    copy = repo.snapshot().official[KEY]
+    copy["fragments"][0].update(pending=[], observations=["树枝上有花朵"], observationModel="viewer")
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, {}, understandings={KEY: copy}), parent)
+    scheduler.intake = queue = Intake(repo)
+    revision = repo.head().revision
+    target, = preview_store.targets(queue, revision, "viewer")
+    preview_store.save_review(queue, revision, "viewer", target, 1, "allowed")
+    items = [i for i in _search(repo, "实际工作环境记录")[0] if "visual" in i["proof"]]
+    item, = preview_refs.register(queue, "reader", "viewer", revision, items)
+    path = BASE + "/official-previews"
+    params = {"revision": revision}
+    async with _browser(app) as client:
+        assert (await client.get(path, params=params)).status_code == 401
+        assert (await client.post(path, json={})).status_code == 401
+        await _login(client)
+        for query in ("", "?revision=", "?revision=1&revision=2", "?revision=1&key=unknown"):
+            assert (await client.get(path + query)).status_code == 400
+        assert (await client.get(path, params={"revision": "old"})).status_code == 409
+        result = (await client.get(path, params=params)).raise_for_status().json()
+        original, = result["items"]
+        assert result["revision"] == revision
+        assert original == dict(key=original["key"], owner=KEY, name="poster.png", location="图片 总览", blocked=False)
+        body = {**params, "key": original["key"]}
+        assert (await client.post(path, json=body, headers={"X-CSRF-Token": "wrong"})).status_code == 403
+        for invalid in ({"action": "allow"}, {"revision": None}, {"key": None}, {"key": "path/to/file"}):
+            assert (await client.post(path, json=body | invalid)).status_code == 400
+        for invalid in ({"revision": "old"}, {"key": "0" * 64}):
+            assert (await client.post(path, json=body | invalid)).status_code == 409
+        assert app.state.writes.drain()
+        assert (await client.post(path, json=body)).status_code == 503
+        app.state.writes.resume()
+        renderer = preview_refs.Renderer()
+        assert renderer.read(queue, "reader", "viewer", item["ref"], "info", 0, 0)["width"] == 30
+        assert (await client.post(path, json=body)).raise_for_status().json() == {"blocked": True}
+        assert (await client.get(path, params=params)).json()["items"] == [original | {"blocked": True}]
+        assert not preview_refs.register(queue, "reader", "viewer", revision, items)
+        with pytest.raises(catalog.StaleRevision):
+            renderer.read(Intake(repo), "reader", "viewer", item["ref"], "info", 0, 0)
+
+
 @pytest.mark.parametrize("asset", [False, True])
 @pytest.mark.parametrize("endpoint", ["ticket", "claim"])
 async def test_legacy_requests_bind_revision_and_reject_withdrawal(export_server, asset, endpoint):

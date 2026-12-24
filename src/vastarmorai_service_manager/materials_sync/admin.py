@@ -91,6 +91,7 @@ class MaterialsAdmin:
         return [
             *knowledge_routes(self.api),
             Route(_BASE + "/settings", self.settings, methods=["GET", "PUT"]),
+            Route(_BASE + "/official-previews", self.official_previews, methods=["GET", "POST"]),
             Route(_BASE + "/tickets/{identifier}", self.ticket),
             Route(DOWNLOAD_PATH + "{token}", self.download),
             *(Route(_BASE + "/" + action, self.read)
@@ -110,6 +111,32 @@ class MaterialsAdmin:
 
     async def download(self, request: Request) -> Response:
         return await self.downloads.claim(self._session(request), request)
+
+    async def official_previews(self, request: Request) -> JSONResponse:
+        from . import preview_store
+
+        scheduler = getattr(self.api.controller, "materials_sync", None)
+        intake = getattr(scheduler, "intake", None)
+        if intake is None or not scheduler.available:
+            raise AdminError(503, "materials_unavailable")
+        try:
+            if request.method == "POST":
+                body = await _object(request, required={"revision", "key"})
+                key = body["key"]
+                if request.query_params or not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+                    raise AdminError(400, "invalid_fields")
+                await run_in_threadpool(preview_store.disable_official, intake, _revision(body["revision"]), key)
+                return JSONResponse({"blocked": True})
+            query = request.query_params
+            if set(query) != {"revision"} or len(query.getlist("revision")) != 1:
+                raise AdminError(400, "invalid_fields")
+            revision = _revision(query["revision"])
+            items = await run_in_threadpool(preview_store.official_images, intake, revision)
+            return JSONResponse({"revision": revision, "items": items})
+        except catalog.StaleRevision:
+            raise AdminError(409, "stale_revision") from None
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            raise AdminError(503, "materials_unavailable") from None
 
     async def settings(self, request: Request) -> JSONResponse:
         write = request.method == "PUT"
@@ -159,6 +186,18 @@ class MaterialsAdmin:
                 # A finished task must never be paired with a snapshot taken before its commit.
                 status = scheduler.status()
                 result = {"available": True, **repository.overview(), **status}
+                if (intake := getattr(scheduler, "intake", None)) is not None:
+                    from . import preview_store
+
+                    identities = getattr(getattr(scheduler, "vision", None), "identities", None) or {}
+                    try:
+                        counts = preview_store.stats(intake, identities.get("visual", ""))
+                        if repository.head().revision != result["revision"]:
+                            raise catalog.StaleRevision
+                    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                        # A private queue error must not hide the library or prevent a withdrawal.
+                        counts = dict(unavailable=True, pending=0, allowed=0, retry=0, denied=0)
+                    result["publicPreview"] = counts
             elif action == "versions":
                 result = catalog.versions(repository.path)
             elif action == "reviews":

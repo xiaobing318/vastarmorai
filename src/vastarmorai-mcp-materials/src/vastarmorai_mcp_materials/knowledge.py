@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import re
 from unicodedata import normalize
 
 from . import knowledge_metrics as metrics, knowledge_vectors, knowledge_verify
 from .config import MaterialSettings
 from .database import Head
+from .preview_observations import has_contact
 from .query import _query_tokens
 from .terms import _normalise
 
@@ -47,7 +48,7 @@ _FILLER = {"如何", "数据", "资料", "是否", "可以", "一下", "说明",
 def _public(text: str) -> bool:
     # Withhold the entire claim rather than splice together qualifiers from
     # either side of a private location. Only allow known slashes in units.
-    return bool(text.strip()) and not _PRIVATE.search(_UNIT.sub("", normalize("NFKC", text)))
+    return bool(text.strip()) and not has_contact(text) and not _PRIVATE.search(_UNIT.sub("", normalize("NFKC", text)))
 
 
 def _label(text: str, name: str) -> bool:
@@ -142,7 +143,8 @@ def _id_matches(title: str, value: str, codes: set[str], scope: metrics.Conditio
     return False
 
 
-def _table(lines: list[str], selection: _Selection) -> Iterable[str]:
+def _table(lines: list[str], selection: _Selection) -> Iterable[tuple[str, int, set]]:
+    """Keep the source row and omitted columns alongside the answer projection."""
     query = selection.query
     columns = _cells(lines[0])
     roles = _roles(columns)
@@ -186,7 +188,7 @@ def _table(lines: list[str], selection: _Selection) -> Iterable[str]:
             dimensions.add(key)
         elif name and (_label(query, name) or (name.endswith("吞吐量") and name[:-1] in query)):
             requested.add(key)
-    for line in lines[1:]:
+    for number, line in enumerate(lines[1:], 1):
         cells = _cells(line)
         if any(not any(_id_matches(columns[key], cells.get(key, ""), values, selection.scope)
                        for key in identifiers if field is None or _normalise(columns[key]) == field)
@@ -198,16 +200,20 @@ def _table(lines: list[str], selection: _Selection) -> Iterable[str]:
         if requested and not all(cells.get(key) for key in requested):
             continue
         fields = []
+        omitted = set()
         for key, title in columns.items():
             value = cells.get(key, "")
-            if not value or (requested and key not in requested and key not in dimensions and _NUMBER.search(value)):
+            if not value:
+                continue
+            if requested and key not in requested and key not in dimensions and _NUMBER.search(value):
+                omitted.add(key)
                 continue
             unit = re.search(r"[（(]([^()（）]+)[）)]", title)
             if unit and _NUMBER.fullmatch(value):
                 value += " " + unit[1]
             fields.append(f"{title} {value}")
         if fields:
-            yield "\t".join(fields)
+            yield "\t".join(fields), number, omitted
 
 
 @dataclass(frozen=True)
@@ -222,11 +228,24 @@ class _Selection:
 
     @classmethod
     def parse(cls, query: str, entries: dict | None = None) -> _Selection:
+        original = normalize("NFKC", query)
+        query = _normalise(query)
         subjects, modes = _SUBJECT.findall(query), _MODE.findall(query)
         subject = subjects[0] if len(subjects) == 1 else ""
         mode = modes[0] if len(modes) == 1 else ""
         scope = metrics.conditions(query)
         labels, titles = _row_labels(query, entries or {}, subject, mode)
+        # A named station before a known mode or after "at" must constrain
+        # all sources, even if its reading is on a page outside the tables.
+        if (not subject and "station" not in labels and len(labels.get("mode", ())) == 1
+                and not (scope.devices or scope.models or scope.quant or scope.fields)):
+            operating = next(iter(labels["mode"]))
+            pattern = (rf"(?<![a-zA-Z0-9_-])([A-Z]{{2,32}})\s+(?i:{re.escape(operating)})(?![a-zA-Z0-9_-])"
+                       r"|(?i:\bat\s+)([A-Z]{2,32})(?![a-zA-Z0-9_-])")
+            names = {(left or right).casefold() for left, right in re.findall(pattern, original)}
+            if len(names) == 1 and operating not in names:
+                subject, mode = next(iter(names)), operating
+                labels["station"] = names
         return cls(query, scope, subject, mode, labels, _bindings(query, titles))
 
     def focus(self, text: str) -> str:
@@ -259,7 +278,7 @@ class _Selection:
         if table:
             # Conditions such as “卡数 2” only exist after binding each cell to
             # its column. Never reject the flattened header and body up front.
-            rows = _table(lines, self)
+            rows = (line for line, _, _ in _table(lines, self))
         else:
             rows = (_CELL.sub("", row) for row in lines[int(heading):])
         matches = []
@@ -351,30 +370,80 @@ def _rank(entries: dict, query: str, semantic: dict, topic: str = "") -> list[tu
     return sorted(ranked, key=lambda hit: -hit[0])
 
 
+def _measurement(line: str) -> tuple[str, str, str, bool] | None:
+    """Keep unknown units only as counterparts of a complete five-field reading."""
+    text = metrics.visual_key(normalize("NFKC", line)).replace("−", "-")
+    label, _, reading = text.partition(":")
+    if label and (number := metrics.READING_NUMBER.match(reading)):
+        unit = reading[number.end():].strip()
+        if unit:
+            # An arbitrary sentence after a number is not by itself a unit.
+            complete = metrics.is_reading(line) or metrics.MEASUREMENT.fullmatch(reading.rstrip("。.!！")) is not None
+            return label, unit.rstrip("。.!！").rstrip() or unit, number[0], complete
+    if (match := metrics.MEASUREMENT.search(text)) and (label := text[:match.start()].strip()):
+        return label, match[2], match[1], True
+    return None
+
+
 def _conflicts(entries: dict) -> set[tuple[str, str]]:
     """Only compare like-for-like statements with one differing terminal measurement."""
     values = {}
+    standalone = set()
     blocked = set()
+
+    def record(dataset, fact, line):
+        if not (measurement := _measurement(line)):
+            return
+        label, unit, number, complete = measurement
+        key = dataset, label, unit
+        # A full five-field line carries its own subject and condition even
+        # inside a paragraph. A flat row may still depend on the heading.
+        if complete and (line == fact or metrics.is_reading(line)):
+            standalone.add(key)
+        try:
+            value = Decimal(number)
+        except InvalidOperation:
+            # An exponent outside Decimal's range must not abort retrieval.
+            value = number
+        choices = values.setdefault(key, {})
+        choices.setdefault(value, set()).add(fact)
+
     for entry in entries.values():
         dataset = entry["dataset"]
         for part in entry["fragments"]:
             for fact in part.get("facts", ()):
-                text = normalize("NFKC", fact).casefold()
-                match = metrics.MEASUREMENT.search(text)
-                if not match or not (prefix := text[:match.start()].strip()):
-                    continue
-                key = dataset, prefix, match[2]
-                value = Decimal(match[1])
-                choices = values.setdefault(key, {})
-                choices.setdefault(value, set()).add(fact)
-    for (dataset, _, _), choices in values.items():
-        if len(choices) > 1:
-            blocked.update((dataset, fact) for texts in choices.values() for fact in texts)
+                record(dataset, fact, fact)
+                if "\n" in fact and "\t" not in fact:
+                    for line in fact.splitlines():
+                        record(dataset, fact, line)
+    # Look up legacy counterparts only after indexing all documents.
+    for dataset, label, unit in standalone:
+        choices = values[dataset, label, unit]
+        # Distinct five-field readings cannot exchange words between subject
+        # and condition. Only compare the flattened label with legacy text.
+        alias = metrics.veto_key(label)
+        legacy = values.get((dataset, alias, unit), {}) if alias != label else {}
+        if len(choices.keys() | legacy.keys()) > 1:
+            for group in (choices, legacy):
+                blocked.update((dataset, fact) for texts in group.values() for fact in texts)
     return blocked
 
 
+@dataclass
+class _Block:
+    """The origins of answer lines stay local to this search, including during truncation."""
+    lines: list[str]
+    dataset: str = ""
+    samples: dict[int, dict] = field(default_factory=dict)
+    owner: str = ""
+    index: int = 0
+    facts: list[str] = field(default_factory=list)
+    verified: bool = False
+    related: bool = False
+
+
 def _facts(entries: dict, ranked: list, selection: _Selection, query: str,
-           settings: MaterialSettings, revision: str, groups: set[str], verify: bool) -> Iterable[list[str]]:
+           settings: MaterialSettings, revision: str, groups: set[str], verify: bool) -> Iterable[_Block]:
     # A chart query can use the original test environment from the same
     # collection. No derived cross-file result survives a revision change.
     scope = selection.scope
@@ -415,20 +484,22 @@ def _facts(entries: dict, ranked: list, selection: _Selection, query: str,
             facts.append(fact)
         if not facts:
             continue
+        selected = None
         if verify:
             verify = False
             selected = knowledge_verify.verify(settings, revision, entry, index, query)
             if selected is not None:
                 facts = [fact for fact in facts if fact in selected]
         if facts:
-            facts = [selection.focus(fact) for fact in facts]
+            lines = [selection.focus(fact) for fact in facts]
             if context:
-                facts[0] = qualifier + "\n" + facts[0]
-            yield facts
+                lines[0] = qualifier + "\n" + lines[0]
+            yield _Block(lines, owner=owner, index=index, facts=facts, verified=selected is not None,
+                         related=context and not ambiguous)
 
 
 def _verify_chart(entries: dict, records: dict, ranked: list, query: str,
-                  settings: MaterialSettings, revision: str) -> list[str] | None:
+                  settings: MaterialSettings, revision: str) -> _Block | None:
     """Pick one fragment covering the most requested card counts and measurements."""
     targets = {name: {metrics.identity(row) for row in rows} for name, rows in records.items()}
     scores = {(owner, index): score for score, owner, index in ranked}
@@ -450,29 +521,34 @@ def _verify_chart(entries: dict, records: dict, ranked: list, query: str,
             indices = [i for group in by_size for i in group.values()][:knowledge_verify.FACT_LIMIT]
             priority = (len({rows[i]["cards"] for i in indices}), len(indices), scores.get((owner, index), 0))
             if best is None or priority > best[0]:
-                best = priority, entry, index, indices
+                best = priority, owner, index, indices
     if best is None:
         return None
-    _, entry, index, indices = best
+    _, owner, index, indices = best
+    entry = entries[owner]
     selected = knowledge_verify.verify(settings, revision, entry, index, query, records=indices)
     if selected is None:
         return None
     rows = entry["fragments"][index]["records"]
     confirmed = {line: rows[i] for i in indices if (line := metrics.describe(rows[i])) in selected}
-    return [*confirmed, *metrics.sample_note(list(confirmed.values()))]
+    samples = dict(enumerate(confirmed.values(), 1))
+    lines = ["本次仅核读一处原件，以下为选中的已确认记录。", *confirmed, *metrics.sample_note(list(confirmed.values()))]
+    return _Block(lines, entry["dataset"], samples, owner, index, verified=True)
 
 
-def _results(blocks: Iterable[list[str]], settings: MaterialSettings, limit: int) -> tuple[list[dict], bool]:
+def _results(blocks: Iterable[_Block], settings: MaterialSettings, limit: int,
+             retained: list | None = None) -> tuple[list[dict], bool]:
     results = []
     remaining = settings.total_character_limit
     truncated = False
-    for lines in blocks:
+    for block in blocks:
         if len(results) >= limit or remaining <= 0:
             truncated = True
             break
         body = []
+        kept = []
         left = min(remaining, settings.per_result_character_limit)
-        for line in lines:
+        for number, line in enumerate(block.lines):
             if not _public(line):
                 continue
             if len(line) + bool(body) > left:
@@ -480,20 +556,30 @@ def _results(blocks: Iterable[list[str]], settings: MaterialSettings, limit: int
                 break
             left -= len(line) + bool(body)
             body.append(line)
+            kept.append(number)
         if body:
             content = "\n".join(body)
             results.append({"content": content})
             remaining -= len(content)
+            if retained is not None:
+                retained.append((block, kept))
     return results, truncated
 
 
 def search(settings: MaterialSettings, head: Head, entries: dict[str, dict], query: str, limit: int) -> dict:
     """Use raw and interpreted material for ranking, never for composing answers."""
-    text = _normalise(query)
-    selection = _Selection.parse(text, entries)
+    from . import preview_candidates
+
+    selection = _Selection.parse(query, entries)
+    text = selection.query
     scope = selection.scope
     eligible = {key: entry for key, entry in entries.items() if selection.eligible(entry)}
-    semantic = knowledge_vectors.score(settings, head.revision, query, eligible) if text else {}
+    visual = {}
+    if text and preview_candidates.enabled():
+        visual = {key: entry for key, entry in entries.items()
+                  if any(part.get("observations") for part in entry["fragments"])}
+    pool = eligible | visual if visual else eligible
+    semantic = knowledge_vectors.score(settings, head.revision, query, pool) if text else {}
     ranked = _rank(eligible, text, semantic, scope.topic)
     records = {} if selection.subject or selection.mode else metrics.distinct(eligible, scope)
     # Rank collections by their strongest matching chart, keeping all rows
@@ -514,16 +600,33 @@ def search(settings: MaterialSettings, head: Head, entries: dict[str, dict], que
             if groups and verify:
                 selected = _verify_chart(eligible, records, ranked, query, settings, head.revision)
                 if selected is not None:
-                    if selected:
-                        yield ["本次仅核读一处原件，以下为选中的已确认记录。", *selected]
+                    if selected.samples:
+                        yield selected
                     return
                 verify = False
-            for rows in records.values():
+            for dataset, rows in records.items():
                 if rows:
-                    yield metrics.report(rows, scope)
+                    samples = {}
+                    yield _Block(metrics.report(rows, scope, samples=samples), dataset, samples)
         yield from _facts(eligible, ranked, selection, query, settings, head.revision, groups if text else set(), verify)
 
-    results, truncated = _results(evidence(), settings, limit)
+    retained = [] if text and preview_candidates.enabled() else None
+    results, truncated = _results(evidence(), settings, limit, retained)
+    if retained:
+        try:
+            from .knowledge_previews import candidates
+
+            batch = candidates(entries, retained, ranked, selection)
+        except Exception:
+            # A malformed or stale preview must not replace verified text.
+            batch = []
+        for candidate in batch:
+            preview_candidates.add(candidate)
+    if visual:
+        from . import preview_observations
+
+        # Retained factual results take precedence under the shared candidate limit.
+        preview_observations.collect(visual, text, semantic)
     guidance = _GUIDANCE
     if groups and results and (not environment or precise):
         guidance += _MEASUREMENT_GUIDANCE

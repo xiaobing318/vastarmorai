@@ -87,9 +87,10 @@ def wait_minutes(settings: dict) -> int:
 
 @contextmanager
 def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path | None, *,
-               key: str = "", missing: bool = False, restart: tuple[str, str] | None = None):
+               key: str = "", missing: bool = False, restart: tuple[str, str | None] | None = None):
     """Use independently enrolled profiles and the launchers from the authenticated payload."""
-    if getattr(args, "materials_only", False):
+    previews = getattr(args, "preview_suite", False)
+    if previews or getattr(args, "materials_only", False):
         # Only inherit settings needed by the Linux loader, locale and local accelerators.
         # Agent sockets and cloud credentials need not have any predictable suffix.
         keep = {
@@ -125,7 +126,15 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     if getattr(args, "materials_only", False):
         raw["mcpServers"] = [s for s in raw["mcpServers"] if s["type"] == "materials"]
         assert len(raw["mcpServers"]) == 1 and not args.full_update
-    chat, admin, model, *ports = smoke.deployment_ports(3 + len(raw["mcpServers"]))
+    if previews and restart:
+        # IndexedDB belongs to the original browser origin.
+        chat, admin = raw["gateway"]["port"], raw["admin"]["port"]
+        model = raw["llamaServer"]["preferredPort"]
+        ports = [service["preferredPort"] for service in raw["mcpServers"]]
+    else:
+        chat, admin, model, *ports = smoke.deployment_ports(3 + len(raw["mcpServers"]))
+    if previews:
+        raw["gateway"]["maxConcurrentMcpRequests"] = 1
     gateway = f"http://127.0.0.1:{chat}"
     origin = f"http://127.0.0.1:{admin}"
     raw["publicUrl"] = gateway + "/"
@@ -146,7 +155,11 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         last = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=2)
         sync.update(enabled=True, dailyAt=last.strftime("%H:%M"))
     for service, port in zip(raw["mcpServers"], ports, strict=True):
-        service.update(enabled=True, preferredPort=port)
+        # An open browser tab can reconnect as soon as the same origin returns.
+        offline = previews and restart is not None and args.browser and service["type"] == "websearch"
+        if offline:
+            assert service["enabled"] is False, "浏览器验收前停止的联网搜索未持久停用"
+        service.update(enabled=not offline, preferredPort=port)
     raw["llamaServer"].update(installDirectory=str(args.llama_install.resolve()),
                               modelsRoot=str(args.models_root.resolve()), preferredPort=model)
     reference = Path(__file__).resolve().parents[1] / "configure/SmartXH.ini"
@@ -165,7 +178,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         if device == "auto":
             options["modelsPreset"] = str(weight_pair(root, args.models_root,
                                                       config.parent / options["modelsPreset"], False))
-        options["device"] = device
+        if device is not None:
+            options["device"] = device
     if missing:
         # Refer to the original chat weights by absolute path from a private
         # rendered preset. The model root itself contains no embedding pair.
@@ -205,7 +219,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         smoke.remember_runtime(runtime, tracked)
         assert runtime["status"] == "running" and Path(runtime["configPath"]) == config
         assert runtime["endpoints"]["gateway"] == gateway and runtime["endpoints"]["admin"] == origin
-        assert all(s["id"] in runtime["endpoints"] for s in raw["mcpServers"])
+        assert all((s["id"] in runtime["endpoints"]) == s["enabled"] for s in raw["mcpServers"])
         setup = state.state_dir(config, base=home / "state") / runtime["runId"] / "admin-setup.code"
         rendered = (setup.parent / "models.ini").read_text(encoding="utf-8-sig")
         expected = render_preset(reference, args.models_root)

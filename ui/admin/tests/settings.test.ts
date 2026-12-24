@@ -88,6 +88,8 @@ test('analysis concurrency is optional, localized and read-only even before sett
   const legacy = schedule({});
   assert.match(legacy, /Paused.*1 \/ 3.*Idle/s);
   assert.doesNotMatch(legacy, /Analysis concurrency|Recalibrate/);
+  assert.match(schedule({ purpose: 'public_review' }), /Public preview checks.*Paused.*1 \/ 3/s);
+  assert.match(schedule({ purpose: 'public_review' }, 'zh'), /公开预览审核.*已暂停.*1 \/ 3/s);
   for (const [calibration, label] of Object.entries({
     ready: 'Calibrated', missing: 'Not calibrated', invalid: 'Calibration invalid',
     unsupported: 'Calibration unsupported', testing: 'Testing concurrency', checking: 'Checking calibration',

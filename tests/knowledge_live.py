@@ -578,7 +578,7 @@ def main() -> None:
             stage_test_launchers(bundle, args.release)
             key = "" if args.browser else secrets.token_urlsafe(24)
             if args.calibrate:
-                if args.release != "0.19.2":
+                if args.release != ("0.19.2" if args.upgrade_ticket else "0.20.0"):
                     raise ValueError("校准程序与安装包版本不匹配")
                 _calibration_width(Path(root), args.calibrate)
             if args.deep:

@@ -282,11 +282,13 @@ class VisionRuntime:
 
     async def _loop(self, probe: ActivityProbe) -> None:
         from .knowledge_worker import KnowledgeWorker
-
         from .official_understanding import OfficialWorker
+        from .public_review import PublicReviewWorker
 
         knowledge = KnowledgeWorker(self) if getattr(self.scheduler, "intake", None) else None
         official = OfficialWorker(self) if knowledge else None
+        public = PublicReviewWorker(self) if knowledge else None
+        public_turn = True
         official_turn = True
         rotate = False
         finished = None
@@ -313,7 +315,18 @@ class VisionRuntime:
                     continue
                 if knowledge and not self.current():
                     await self.prepare(probe)
-                    continue  # Both queues must rescan with the newly resolved model identity.
+                    continue  # Rescan with the newly resolved model identity.
+                # Private decisions can change without a publication. Check the
+                # review queue even when OCR and understanding finished earlier.
+                if public and self.backfill.is_set():
+                    public.invalidate()
+                elif public and public_turn:
+                    # A paused large frame can need more context than the next
+                    # transcription. Give the other queues a turn on pause too.
+                    public_turn = False
+                    if await public.step(probe, revision):
+                        continue
+                public_turn = True
                 if finished == (revision, self._resident) and not self.backfill.is_set():
                     if urgent_only:
                         continue
