@@ -103,7 +103,7 @@
     try {
       return await api<T>(path, method, body, signal);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401 && version === authVersion) signedOut();
+      if (e instanceof ApiError && e.status === 401 && version === authVersion && !signal?.aborted) signedOut();
       throw e;
     }
   }

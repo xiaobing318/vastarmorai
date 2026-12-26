@@ -15,11 +15,11 @@ from time import time_ns
 from typing import TYPE_CHECKING
 import unicodedata
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, evidence_projection
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key, visual_key
 
 from .. import state
-from . import catalog, originals, ownership
+from . import catalog, knowledge_decisions, knowledge_transfer, originals, ownership, review_overlap, review_safety
 from .schema import encode, fingerprint, writer
 
 if TYPE_CHECKING:
@@ -29,10 +29,10 @@ if TYPE_CHECKING:
 
 _RESTRICTED = "录入资料已撤下"
 _AUX = {"data", "related", "expected", "expectedStamp", "baseRevision", "version", "revision", "restriction", "binding",
-        "relatedDigests", "stamp", "revoke", "publishedAt"}
+        "relatedDigests", "stamp", "revoke", "publishedAt", "restrictionGuard", "publicationReceipt"}
 _STALE = "资料版本、原件或核准状态已变化，请重新核对"
 _SUMMARY = ("id", "name", "dataset", "model", "digest", "stamp", "relatedDigests", "publishedAt",
-            "state", "processor", "hasVisual", "overview")
+            "state", "processor", "executionProcessor", "reasoningEffort", "hasVisual", "overview", "skipped")
 
 
 def _path(identifier: str) -> str:
@@ -157,13 +157,17 @@ def _source(item: dict) -> dict:
 
 
 def _status(item: dict) -> str:
-    return ("body_verified" if any(f.get("facts") or f.get("records") for f in item["fragments"])
+    view = database.serving_pair(item)
+    return ("body_verified" if any(f.get("facts") or f.get("records") for f in view["fragments"])
             else "unavailable")
 
 
 def _fragment(part: dict) -> bool:
     if (not isinstance(part, dict) or not isinstance(part.get("location"), str)
-            or not isinstance(part.get("records", []), list)):
+            or not isinstance(part.get("records", []), list) or not evidence_projection.valid_inputs(part)):
+        return False
+    if ("safety" in part and part["safety"] not in ("allowed", "blocked", "unknown")
+            or review_safety.held(part) and (part.get("automatic") or part.get("observations"))):
         return False
     for key in ("facts", "approved", "pending", "rejected", "automatic"):
         values = part.get(key, [])
@@ -178,6 +182,60 @@ def _fragment(part: dict) -> bool:
             and all(isinstance(reason, str) and reason.strip() for reason in deferred.values()))
 
 
+def _skip_details(item: dict, skipped: list[str]) -> bool:
+    # Historical pairs can lack reasons. Never infer a reason from the position alone.
+    if "skipLayout" in item and not re.fullmatch("[a-f0-9]{64}", item["skipLayout"]):
+        return False
+    details = item.get("skipDetails", [])
+    if not isinstance(details, list):
+        return False
+    remaining = set(skipped)
+    if len(remaining) != len(skipped):
+        return False
+    for entry in details:
+        if (not isinstance(entry, dict) or set(entry) - {"safety"} != {"location", "reason", "attempts"}
+                or "safety" in entry and entry["safety"] not in ("blocked", "unknown")
+                or entry["location"] not in remaining
+                or entry["reason"] not in ("empty", "missing", "unsupported", "detail")
+                or type(entry["attempts"]) is not int
+                or entry["attempts"] < (0 if entry["reason"] == "unsupported" else 1)):
+            return False
+        remaining.remove(entry["location"])
+    return True
+
+
+def _parts(item: dict) -> bool:
+    parts = item["fragments"]
+    if not isinstance(parts, list):
+        return False
+    skipped = item.get("skipped", [])
+    if not isinstance(skipped, list) or not all(isinstance(label, str) and label for label in skipped):
+        return False
+    if not _skip_details(item, skipped):
+        return False
+    if not parts:
+        # The first issue binds only the original bytes. No caller may attach
+        # an overview or evidence to a document without a single accepted part.
+        return (item.get("state") in ("pending", "skipped") and item["model"] == ""
+                and item.get("overview") == "" and type(item.get("hasVisual")) is bool
+                and item.keys() <= {*_SUMMARY, "fragments", "skipDetails", "skipLayout", "reviewVetoes",
+                                    "reviewPositions"})
+    if item.get("state") == "skipped" or not all(_fragment(part) for part in parts):
+        return False
+    for part in parts:
+        if "owner" in part and part["owner"] != item["id"]:
+            return False
+        if "proofs" not in part:
+            continue
+        if not isinstance(part["proofs"], list):
+            return False
+        count = sum(len(evidence_projection.decisions(part, item.get("skipLayout"), kind))
+                    for kind in ("fact", "record", "observation"))
+        if count != len(part["proofs"]):
+            return False
+    return not set(skipped).intersection(part["location"] for part in parts)
+
+
 def fields(path: str, raw: str, source: dict) -> tuple:
     """Manual logical paths are never accepted as aliases for a public HTTP document."""
     item = source.get("knowledge")
@@ -187,8 +245,7 @@ def fields(path: str, raw: str, source: dict) -> tuple:
                  and all(isinstance(item[k], str) and item[k].strip() and "\0" not in item[k]
                          for k in ("name", "dataset"))
                  and isinstance(item["model"], str) and type(item["publishedAt"]) is int and item["publishedAt"] > 0
-                 and isinstance(item["fragments"], list) and bool(item["fragments"])
-                 and all(_fragment(f) for f in item["fragments"])
+                 and _parts(item) and knowledge_decisions.valid(item)
                  and re.fullmatch("[a-f0-9]{64}", item["digest"])
                  and isinstance(item["relatedDigests"], list)
                  and all(isinstance(r["name"], str) and r["name"] and re.fullmatch("[a-f0-9]{64}", r["digest"])
@@ -243,6 +300,27 @@ def entry(repository: Repository, id: str, *, revision: str | None = None) -> di
         return _entry(db, head, id)
 
 
+def _pending_count(part, original):
+    if "proofs" not in part:
+        return (len(part.get("candidates", part.get("pending", ()))) + len(part.get("records", ()))
+                + len(evidence_projection.values(part, "observation")))
+    total = 0
+    for kind in ("fact", "record", "observation"):
+        decisions = evidence_projection.decisions(part, original, kind)
+        total += len(evidence_projection.values(part, kind)) - sum(
+            p.get("manual") == "rejected" or evidence_projection.supported(p) for p in decisions.values())
+    return total
+
+
+def _unverified_count(part):
+    """Count candidates without a bound decision separately from reviewable proposals."""
+    facts = len(part.get("candidates", ()))
+    if "proofs" not in part:
+        facts = max(0, facts - len(part.get("pending", ())))
+    return (facts + len(part.get("records", ())) + len(evidence_projection.values(part, "observation"))
+            - len(part.get("proofs", ())))
+
+
 @lru_cache(maxsize=2)
 def _summaries(path: Path, revision: str) -> list[dict]:
     """Repeated progress polls need only compact summaries from one confirmed revision."""
@@ -257,12 +335,50 @@ def _summaries(path: Path, revision: str) -> list[dict]:
             parts = item["fragments"]
             result.append({**{k: item[k] for k in _SUMMARY if k in item}, "restriction": restriction, "revision": head.revision,
                            "version": head.active, "fragments": len(parts),
-                           "pending": sum(len(f.get("pending", ())) for f in parts)})
+                           "unreviewedTextCount": sum(len(f.get("unreviewedText", ())) for f in parts),
+                           "unverifiedCount": sum(_unverified_count(f) for f in parts),
+                           "pending": sum(_pending_count(f, item.get("skipLayout")) for f in parts)})
     return result
 
 
 def list_entries(repository: Repository) -> list[dict]:
     return deepcopy(_summaries(repository.path, repository.head().revision))
+
+
+@lru_cache(maxsize=2)
+def _text_gaps(path: Path, revision: str):
+    """Index only source coordinates for this revision. Never return text in the queue."""
+    with database.reader(path) as db:
+        head, _ = catalog.selection(db, None, revision)
+        rows = db.execute("""
+            SELECT d.section='Knowledge', d.path, d.title, json_extract(d.source,'$.knowledge.dataset'),
+                   json_extract(d.source,'$.knowledge.name'), f.key, json_extract(f.value,'$.name'),
+                   json_extract(f.value,'$.location'), json_extract(f.value,'$.unreviewedText')
+            FROM documents AS d, json_each(d.source, CASE WHEN d.section='Knowledge'
+                THEN '$.knowledge.fragments' ELSE '$.understanding.fragments' END) AS f
+            WHERE d.version=? AND instr(d.source,'"unreviewedText"')
+                AND json_array_length(f.value,'$.unreviewedText')>0
+            ORDER BY d.path, f.key
+        """, (head.active,))
+        gaps = []
+        counts = {"official": 0, "manual": 0}
+        for manual, key, title, dataset, name, index, member, location, spans in rows:
+            source = "manual" if manual else "official"
+            for start, end in json.loads(spans):
+                gaps.append(dict(source=source, path=key, title=name or title, dataset=dataset or "",
+                                 fragment=index, member=member or "", location=location, start=start, end=end))
+                counts[source] += 1
+        return gaps, counts
+
+
+def text_gaps(repository: Repository, revision: str, page: int, size: int) -> dict:
+    if page < 1 or not 1 <= size <= 100:
+        raise ValueError("无效的分页参数")
+    gaps, counts = _text_gaps(repository.path, revision)
+    catalog.ensure(repository.path, revision=revision)
+    start = (page - 1) * size
+    return dict(revision=revision, page=page, pageSize=size, total=len(gaps), **counts,
+                items=[row.copy() for row in gaps[start:start + size]])
 
 
 def batches(repository: Repository, ids: list[str], revision: str, *,
@@ -312,31 +428,43 @@ def original(repository: Repository, id: str, *, revision: str | None = None,
     return data, related
 
 
-def _remove(item: dict, holds: dict[str, int] | set[str]) -> bool:
-    """Reprocessing an identical source cannot grant the same rejected fact again."""
-    if not holds:
-        return False
-    changed = False
+def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None) -> bool:
+    """Apply exact vetoes before checking the remaining machine approvals for overlap."""
+    changed = knowledge_decisions.restore(item, evidence) if evidence is not None else False
+    changed |= knowledge_decisions.apply_positions(item, holds, evidence)
     for part in item["fragments"]:
+        rejected_keys = {veto_key(value) for value in part.get("rejected", ())}
+        if not holds and not rejected_keys:
+            continue
         for fact in dict.fromkeys((*part.get("facts", ()), *part.get("pending", ()))):
-            if not any(key in holds for key in _claims(item, part["location"], fact)):
+            claim = veto_key(fact)
+            if claim not in rejected_keys and not any(
+                    key in holds for key in _claims(item, part["location"], fact)):
                 continue
             for field in ("approved", "automatic", "pending", "facts"):
                 if field in part:
                     part[field] = [value for value in part[field] if value != fact]
             part.get("deferred", {}).pop(fact, None)
-            rejected = part.setdefault("rejected", [])
-            if fact not in rejected:
-                rejected.append(fact)
+            if claim not in rejected_keys:
+                part.setdefault("rejected", []).append(fact)
+                rejected_keys.add(claim)
+            changed = True
+        # A retained edition can already contain the rejection with no new exact hit.
+        automatic = len(part.get("automatic", ()))
+        review_overlap.defer(part)
+        if len(part.get("automatic", ())) != automatic:
             changed = True
     return changed
 
 
-def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previews: bool = False) -> None:
+def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previews: bool = False,
+                decisions=()) -> None:
     """A local revocation predating a restore must also apply to the imported, older evidence."""
     from .repository import _check_version, _seal
 
+    evidence = knowledge_decisions.history(db, decisions, holds=holds)
     changed = False
+    moves = {}
     unmapped = set()
     if recover_previews and not _indexed(holds):
         # An old writer can renew the same owner key after replacing the source.
@@ -351,7 +479,7 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
             item = json.loads(source)["knowledge"]
             key = _hash(item["id"])
             block = not restriction and holds.get(key, 0) >= item["publishedAt"]
-            removed = _remove(item, holds)
+            removed = _remove(item, holds, evidence)
             if recover_previews:
                 if restriction or block:
                     previews.update(_preview_veto(item, ""))
@@ -359,18 +487,24 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
                 # digest, and legacy HTML claims bind the page but omit its linked images.
                 linked = (item["relatedDigests"] or item["name"].startswith("https://")
                           or item["name"].lower().endswith((".htm", ".html")))
-                for part in item["fragments"]:
-                    if part.get("rejected"):
-                        previews.update(_preview_veto(item, part["location"]))
-                        if unmapped and not linked:
-                            for fact in part["rejected"]:
-                                unmapped.difference_update(_claims(item, part["location"], fact))
+                for label, keys in item.get("reviewPositions", {}).items():
+                    previews.update(_preview_veto(item, label))
+                    unmapped.difference_update(keys)
+                for part in knowledge_decisions.rows(item):
+                    previews.update(_preview_veto(item, part["location"]))
+                    if unmapped and not linked:
+                        for fact in part["rejected"]:
+                            unmapped.difference_update(_claims(item, part["location"], fact))
             if not block and not removed:
                 continue
             if not dirty:
                 _check_version(db, version)
+            stamp = item["stamp"]
+            source = _source(item)
+            if removed:
+                moves[stamp] = (item["id"], item["stamp"])
             db.execute("UPDATE documents SET restriction=?,source=?,raw=?,status=? WHERE version=? AND path=?",
-                       (_RESTRICTED if block else restriction, encode(_source(item)), database.pair_raw(item), _status(item),
+                       (_RESTRICTED if block else restriction, encode(source), database.pair_raw(item), _status(item),
                         version, path))
             dirty = True
         if dirty:
@@ -378,6 +512,7 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
             changed = True
     if changed:
         db.execute("UPDATE publication SET epoch=epoch+1")
+        knowledge_transfer.remember(db, moves, database.read_head(db).epoch)
     if recover_previews:
         # Only claims bound to self-contained originals can narrow an unindexed legacy veto.
         if unmapped - previews:
@@ -389,7 +524,7 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
             holds[_PREVIEW_INDEX] = _index_stamp(holds)
 
 
-def _record(repository: Repository, revision: str, keys: set[str]) -> str:
+def _record(repository: Repository, revision: str, keys: set[str], *, decisions=()) -> str:
     from .repository import _local_state, _update_observations
 
     with writer(repository.path) as db:
@@ -405,11 +540,14 @@ def _record(repository: Repository, revision: str, keys: set[str]) -> str:
             "SELECT coalesce(max(json_extract(source,'$.knowledge.publishedAt')),0) FROM documents "
             "WHERE section='Knowledge'"
         ).fetchone()
-        holds.update(dict.fromkeys(keys, max(time_ns(), latest)))
+        # A renewed veto must invalidate a replacement preview even if the clock moved backwards.
+        recorded = max(time_ns(), latest)
+        for key in keys:
+            holds[key] = max(recorded, holds.get(key, 0) + 1)
         holds[_PREVIEW_INDEX] = _index_stamp(holds)
         # The same owner can have different originals and attachments in retained editions.
         # Collect all affected bytes before publishing either copy of the vetoes.
-        apply_holds(db, holds, recover_previews=True)
+        apply_holds(db, holds, recover_previews=True, decisions=decisions)
         _update_observations(db, HOLD_RECORD, holds)
         # Write the local safety record before the commit. A restart can replay it after an interruption.
         state.write_json(repository.path.with_suffix(".registration.json"), marker)
@@ -426,16 +564,39 @@ def withdraw(repository: Repository, publisher: Publisher, id: str, revision: st
     return {"revision": _record(repository, revision, keys), "withdrawn": 1}
 
 
-def _check_base(item: dict, current: dict | None, head: database.Head, rollback: int) -> None:
+def _restriction_guard(item: dict, holds: dict[str, int]) -> str | None:
+    if item["restriction"]:
+        return _hash([item["id"], item["restriction"], holds.get(_hash(item["id"]), 0)])
+    return None
+
+
+def bind_restrictions(repository: Repository, revision: str, prior: dict[str, dict]) -> None:
+    """Freeze the local withdrawal behind each restricted replacement offered by the draft."""
+    restricted = [item for item in prior.values() if item["restriction"]]
+    if restricted:
+        with database.reader(repository.path) as db:
+            catalog.selection(db, None, revision)
+            holds = local_holds(db, ownership.registration(repository.path) or {})
+        for item in restricted:
+            item["restrictionGuard"] = _restriction_guard(item, holds)
+
+
+def _check_base(item: dict, current: dict | None, head: database.Head, rollback: int, *,
+                replacement_holds: dict[str, int] | None = None) -> None:
     try:
         uid, version, epoch = item["baseRevision"].split(":")
         valid = uid == head.uuid and 0 < int(version) <= head.active and rollback <= int(epoch) <= head.epoch
     except (ValueError, KeyError, AttributeError):
         valid = False
+    if replacement_holds is not None:
+        if (not current or item.get("expectedStamp") != current["stamp"]
+                or (item["id"], item["dataset"], item["name"]) != (current["id"], current["dataset"], current["name"])
+                or item.get("restrictionGuard") != _restriction_guard(current, replacement_holds)):
+            raise catalog.StaleRevision(_STALE)
     if (not valid or head.pending is not None or item.get("expected") != (current["digest"] if current else "")
             or current and item.get("expectedStamp", current["stamp"]) != current["stamp"]
             or current and item["baseRevision"] != head.revision
-            and (current["restriction"] or not item.get("expectedStamp"))):
+            and (current["restriction"] and replacement_holds is None or not item.get("expectedStamp"))):
         raise catalog.StaleRevision(_STALE)
 
 
@@ -446,15 +607,33 @@ def _check_original(item: dict, current: dict | None) -> None:
         raise catalog.StaleRevision(_STALE)
 
 
-def rebase(repository: Repository, item: dict) -> str:
+def rebase(repository: Repository, item: dict, *, replacement: bool = False) -> str:
     """An unrelated cutover may advance the revision without changing this exact pair."""
     with database.reader(repository.path) as db:
         head = database.read_head(db)
         current = _entry(db, head, item["id"])
         row = db.execute("SELECT json_extract(content,'$.epoch') FROM maintenance WHERE name='lastRollback'").fetchone()
-        _check_base(item, current, head, row[0] if row else 0)
-        _check_original(item, current)
+        holds = None
+        if replacement:
+            holds = local_holds(db, ownership.registration(repository.path) or {}) if current["restriction"] else {}
+        _check_base(item, current, head, row[0] if row else 0, replacement_holds=holds)
+        if not replacement:
+            _check_original(item, current)
         return head.revision
+
+
+def _check_withdrawals(repository: Repository, items: list[dict], version: int) -> None:
+    # A renewed veto on an already withdrawn original need not advance the
+    # revision. Once staged, _record cannot change a hold until the cutover.
+    guards = {item["id"]: item["restrictionGuard"] for item in items if "restrictionGuard" in item}
+    if guards:
+        with database.reader(repository.path) as db:
+            head = database.read_head(db)
+            holds = local_holds(db, ownership.registration(repository.path) or {})
+            if head.pending != version or any(
+                _restriction_guard(_entry(db, head, uid), holds) != guard for uid, guard in guards.items()
+            ):
+                raise catalog.StaleRevision(_STALE)
 
 
 def _attachments(item: dict, request: dict, assets: dict, blobs: dict) -> list[str]:
@@ -476,18 +655,22 @@ def _attachments(item: dict, request: dict, assets: dict, blobs: dict) -> list[s
 
 
 def publish(repository: Repository, publisher: Publisher, items: list[dict], cancelled: Callable[[], bool],
-            *, task: str | None = None) -> dict:
+            *, task: str | None = None, intent: Callable | None = None) -> dict:
     """Rebase unrelated updates, commit withdrawals first, then use the normal two-stage cutover."""
     if cancelled():
         raise CancelledError
     with database.reader(repository.path) as db:
         head = database.read_head(db)
         holds = local_holds(db, ownership.registration(repository.path) or {})
+        # A replacement or deletion can separate two readings of the same original.
+        # Pin retained denials to the same revision that stage checks before preload.
+        evidence = knowledge_decisions.history(db, owners=(item["id"] for item in items))
     rollback = repository.maintenance("lastRollback").get("epoch", 0)
     active = {row["id"]: row for row in list_entries(repository)}
     names = {(row["dataset"], name_key(row["name"])): row["id"] for row in active.values()}
     changes, sources, assets, links = {}, {}, {}, {}
     revocations = set()
+    decisions = []
     originals_by_digest = {}
     for request in items:
         if cancelled():
@@ -495,7 +678,8 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         identifier = request["id"]
         path = _path(identifier)
         current = active.get(identifier)
-        _check_base(request, current, head, rollback)
+        replacing = "data" in request and ("restrictionGuard" in request or intent is not None and current is not None)
+        _check_base(request, current, head, rollback, replacement_holds=holds if replacing else None)
         if path in changes or current and (request["dataset"], request["name"]) != (current["dataset"], current["name"]):
             raise ValueError("同一条录入资料不能重复提交或改变归属")
         if names.setdefault((request["dataset"], name_key(request["name"])), identifier) != identifier:
@@ -508,14 +692,34 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
             # A re-read or review only replaces the interpretation. Stage inherits the original links.
             _check_original(request, current)
             item["relatedDigests"] = current["relatedDigests"]
+        # Keep only decisions proven by the sealed original. A replacement can release an
+        # entire-item withdrawal without cancelling independent decisions about that same view.
+        item.pop("reviewVetoes", None)
+        item.pop("reviewPositions", None)
+        if ("data" in request and current and item["digest"] == current["digest"]
+                and item["relatedDigests"] == current["relatedDigests"]):
+            previous = entry(repository, identifier, revision=head.revision)
+            if knowledge_decisions.same(item, previous):
+                item["fragments"] = deepcopy(item["fragments"])
+                if "skipDetails" in item:
+                    item["skipDetails"] = deepcopy(item["skipDetails"])
+                review_safety.seal(item, previous, manual=True)
         for row in request.get("revoke", ()):
             if not current or current["digest"] != item["digest"]:
                 raise catalog.StaleRevision(_STALE)
-            revocations.update(_claims(item, row["location"], row["fact"]))
+            if "kind" in row:
+                revocations.update(knowledge_decisions.revoke_keys(item, row))
+            else:
+                revocations.update(_claims(item, row["location"], row["fact"]))
             revocations.update(_preview_veto(current, row["location"]))
-        if holds or revocations:
-            item["fragments"] = deepcopy(item["fragments"])
-            _remove(item, holds.keys() | revocations)
+        if request.get("revoke"):
+            decisions.append(item)
+        if (holds or revocations or evidence.owners or evidence.positions or any(knowledge_decisions.rows(item))
+                or any(map(review_safety.held, item["fragments"]))):
+            if item["fragments"] is request["fragments"]:
+                item["fragments"] = deepcopy(item["fragments"])
+            review_safety.apply(item["fragments"], manual=True)
+            _remove(item, holds.keys() | revocations, evidence)
         sources[path] = _source(item)
         changes[path] = database.pair_raw(item)
         fields(path, changes[path], sources[path])
@@ -524,7 +728,8 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
     targets = publisher.capture()
     revision = head.revision
     if revocations:
-        revision = _record(repository, revision, revocations)
+        revision = _record(repository, revision, revocations, decisions=decisions)
+    guard = {"activation": intent(sources, revision, cancelled)} if intent else {}
     version = None
     report = {"complete": True, "counts": {"records": len(changes)}}
     try:
@@ -533,7 +738,8 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
             raise CancelledError
         version = repository.stage(head.active, changes, sources=sources, links=links, assets=assets,
                                    expected_revision=revision)
-        publisher.publish(targets, head.active, version, cancelled, task=task, report=report)
+        _check_withdrawals(repository, items, version)
+        publisher.publish(targets, head.active, version, cancelled, task=task, report=report, **guard)
     except BaseException:
         if version is not None:
             repository.discard(version)

@@ -19,10 +19,14 @@ from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import ordinary_path
 
 from ..admin_auth import AdminError
-from . import catalog, knowledge_store, ownership
+from . import (
+    catalog, knowledge_batch, knowledge_retained, knowledge_store, knowledge_summary, knowledge_transfer, ownership,
+    review_safety,
+)
 from .knowledge_files import SUPPORTED_SUFFIXES
 from .knowledge_store import name_key
 from .knowledge_web import MAX_BYTES, local_images
+from .summary_policy import MissingSummary
 
 
 _MAX_BATCH = 512 * 1024 * 1024
@@ -113,12 +117,15 @@ def _item(dataset: str, name: str, digest: str, revision: str, old: dict) -> dic
             "baseRevision": revision}
 
 
-class Intake:
+class Intake(knowledge_batch.BatchQueue):
     """One worker per profile. No network, model requests or publication while the queue is locked."""
 
     def __init__(self, repository):
         self.repository = repository
         self._lock = threading.Lock()
+        self._batch_gate = threading.Lock()
+        self._recover_batches = True
+        self._schema_identity = None
         self.preview_lock = threading.Lock()
         self.preview_view = None
         self._running = {}
@@ -143,25 +150,53 @@ class Intake:
                 db.execute("PRAGMA secure_delete=ON")
                 if new:
                     db.execute("PRAGMA auto_vacuum=FULL")
-                    db.executescript("BEGIN IMMEDIATE;" + _SCHEMA)
+                    db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + knowledge_batch.SCHEMA)
                     db.execute("INSERT INTO owner VALUES(?,?,?)", identity)
+                    knowledge_transfer.initialize(db)
                     # A rejected first request must not roll back the queue's schema.
                     db.commit()
                 if db.execute("SELECT * FROM owner").fetchall() != [identity]:
                     raise ValueError("导入队列与当前资料库不匹配")
+                if identity != self._schema_identity:
+                    if not new:
+                        db.executescript("BEGIN IMMEDIATE;" + knowledge_batch.SCHEMA)
+                        knowledge_transfer.initialize(db)
+                        db.commit()
+                    self._schema_identity = identity
                 db.row_factory = sqlite3.Row
                 yield db
 
-    def _sweep(self, db) -> None:
+    @staticmethod
+    def _draft_cutoff() -> float:
+        return time.time() - _EXPIRY
+
+    def _discard(self, uid: str, owner: str) -> None:
+        # A zero timestamp is a durable tombstone. It never becomes a visible
+        # job, even after a crash between two pieces of the same draft.
+        while True:
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("SELECT 1 FROM jobs WHERE id=? AND owner=? AND status='draft' AND updated=0",
+                                  (uid, owner)).fetchone():
+                    return
+                if not db.execute("DELETE FROM pieces WHERE rowid=(SELECT rowid FROM pieces WHERE job=? LIMIT 1)",
+                                  (uid,)).rowcount:
+                    db.execute("DELETE FROM jobs WHERE id=?", (uid,))
+                    return
+
+    def _sweep(self) -> None:
         if time.monotonic() < self._sweep_at:
             return
-        db.execute("DELETE FROM jobs WHERE status='draft' AND updated<?", (time.time() - _EXPIRY,))
-        # Cancelling a read is a decision about a specific copy. Do not lose
-        # that decision when the UI history of unrelated jobs rolls over.
-        db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status IN ('completed','cancelled') "
-                   "AND coalesce(json_extract(args,'$.cancelled'),'{}')='{}' "
-                   "ORDER BY updated DESC LIMIT -1 OFFSET 100)")
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE jobs SET updated=0 WHERE status='draft' AND updated<?", (self._draft_cutoff(),))
+            stale = db.execute("SELECT id,owner FROM jobs WHERE status='draft' AND updated=0").fetchall()
+            db.executemany("INSERT OR IGNORE INTO abandoned VALUES(?,?,?)",
+                           ((owner, uid, time.time() + _EXPIRY) for uid, owner in stale))
+            knowledge_batch.sweep(db)
         self._sweep_at = time.monotonic() + 30
+        for uid, owner in stale:
+            self._discard(uid, owner)
 
     def _entries(self, revision: str) -> list[dict]:
         entries = knowledge_store.list_entries(self.repository)
@@ -171,23 +206,48 @@ class Intake:
             raise catalog.StaleRevision("资料版本已变化，请刷新后重试")
         return entries
 
-    def create(self, owner: str, dataset: str, revision: str) -> str:
+    def create(self, owner: str, dataset: str, revision: str, *, operationId: str | None = None,
+               mode: str | None = None) -> str:
         dataset = _label(dataset, dataset=True)
+        if mode not in (None, "new", "append") or operationId is not None and (
+                not isinstance(operationId, str) or not re.fullmatch("[0-9a-f]{32}", operationId)):
+            raise ValueError("录入方式或操作标识无效")
+        uid = operationId or secrets.token_hex(16)
+        self._sweep()
         fields = ("id", "name", "digest", "relatedDigests", "restriction", "stamp")
         prior = {name_key(e["name"]): {k: e[k] for k in fields}
                  for e in self._entries(revision) if e["dataset"] == dataset}
-        uid = secrets.token_hex(16)
-        with self._db() as db:
-            self._sweep(db)
-            db.execute("INSERT INTO jobs(id,action,dataset,baseRevision,status,owner,updated,args) "
-                       "VALUES(?,'import',?,?,'draft',?,?,?)",
-                       (uid, dataset, revision, owner, time.time(), _encode(prior)))
+        knowledge_store.bind_restrictions(self.repository, revision, prior)
+        with self._batch_gate:
+            if self.repository.head().revision != revision:
+                raise catalog.StaleRevision
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM abandoned WHERE owner=? AND id=? AND expires>?",
+                              (owner, uid, time.time())).fetchone():
+                    raise AdminError(409, "invalid_upload", "本次录入已取消")
+                if db.execute("SELECT 1 FROM jobs WHERE id=?", (uid,)).fetchone():
+                    draft = self._draft(db, uid, owner)
+                    if draft["dataset"] != dataset or draft["baseRevision"] != revision:
+                        raise AdminError(409, "invalid_upload", "操作标识已用于其他资料")
+                    return uid
+                if db.execute("SELECT 1 FROM batches WHERE id=?", (uid,)).fetchone():
+                    raise AdminError(409, "invalid_upload", "本次录入已提交")
+                if mode == "new" and (prior or db.execute(
+                        "SELECT 1 FROM jobs WHERE dataset=? AND action='import' AND status NOT IN ('completed','cancelled') "
+                        "AND (status<>'draft' OR updated>?)", (dataset, self._draft_cutoff())).fetchone()):
+                    raise AdminError(409, "dataset_exists", "已有同名资料集，请选择追加资料")
+                if mode == "append" and not prior:
+                    raise AdminError(409, "dataset_missing", "资料集已变化，请重新选择")
+                db.execute("INSERT INTO jobs(id,action,dataset,baseRevision,status,owner,updated,args) "
+                           "VALUES(?,'import',?,?,'draft',?,?,?)",
+                           (uid, dataset, revision, owner, time.time(), _encode(prior)))
         return uid
 
     @staticmethod
     def _draft(db, uid: str, owner: str):
         draft = db.execute("SELECT * FROM jobs WHERE id=? AND owner=? AND status='draft' AND updated>?",
-                           (uid, owner, time.time() - _EXPIRY)).fetchone()
+                           (uid, owner, Intake._draft_cutoff())).fetchone()
         if draft is None:
             raise AdminError(409, "invalid_upload", "上传会话无效或已过期，请重新选择资料")
         return draft
@@ -231,6 +291,10 @@ class Intake:
             before = {e["name"]: e["digest"] for e in old.get("relatedDigests", [])}
             same = not old.get("restriction") and digest == old.get("digest") and before == links
             item = _item(draft["dataset"], name, digest, draft["baseRevision"], old)
+            if old.get("restriction"):
+                if not old.get("restrictionGuard"):
+                    raise catalog.StaleRevision("受限资料的撤下记录需重新确认，请重新创建录入")
+                item["restrictionGuard"] = old["restrictionGuard"]
             item["relatedDigests"] = [{"name": src, "digest": digest} for src, digest in links.items()]
             db.execute("INSERT INTO pieces(job,name,item,data,changed) VALUES(?,?,?,?,?)",
                        (uid, key, _encode(item), data, not same))
@@ -240,19 +304,22 @@ class Intake:
             db.execute("UPDATE jobs SET size=size+?,total=total+?,updated=? WHERE id=?",
                        (size, not same, time.time(), uid))
         return {"name": name, "size": size, "warnings": warnings or [],
+                **({"restricted": True} if old.get("restriction") else {}),
                 "change": "same" if same else "replace" if old else "new"}
 
     @staticmethod
-    def _split(db, job, names: list[str], *, replacement: bool, error: str = "", policy: str = "") -> None:
+    def _split(db, job, names: list[str], *, replacement: bool, error: str = "", policy: str = "",
+               progress: dict | None = None) -> None:
         """Move originals, related images and checkpoints atomically. Keep the parent cursor intact."""
         child = secrets.token_hex(16)
         now = time.time()
         uid = job["id"]
-        args = _encode({"replacement": replacement, "policy": policy})
+        args = _encode({"replacement": replacement, "policy": policy, **(progress or {})})
         db.execute("INSERT INTO jobs(id,action,dataset,baseRevision,status,owner,updated,args,total,message) "
                    "VALUES(?,?,?,?,?,'',?,?,?,?)",
                    (child, job["action"], job["dataset"], job["baseRevision"], "failed" if error else "queued",
                     now, args, len(names), error or "等待理解成功后替换原件"))
+        db.execute("INSERT INTO batch_jobs SELECT ?,batch FROM batch_jobs WHERE job=?", (child, uid))
         db.execute("PRAGMA defer_foreign_keys=ON")
         keys = [(child, uid, name_key(name)) for name in names]
         db.executemany("UPDATE images SET job=? WHERE job=? AND name=?", keys)
@@ -260,52 +327,66 @@ class Intake:
             raise ValueError("待处理的资料已变化")
         db.execute("UPDATE jobs SET total=total-?,updated=? WHERE id=?", (len(names), now, uid))
 
-    def commit(self, uid: str, owner: str) -> None:
-        with self._db() as db:
+    def commit(self, uid: str, owner: str) -> str:
+        with self._batch_gate, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM batches WHERE id=? AND owner=?", (uid, owner)).fetchone():
+                return uid
             draft = self._draft(db, uid, owner)
             if not draft["size"]:
                 raise ValueError("尚未选择任何可导入资料")
+            knowledge_summary.check_duplicate(db, (json.loads(raw) for raw, in db.execute(
+                "SELECT item FROM pieces WHERE job=? AND changed=1", (uid,))))
+            knowledge_batch.start(db, draft)
             replacements = [row[0] for row in db.execute(
                 "SELECT name FROM pieces WHERE job=? AND changed=1 AND json_extract(item,'$.expected')<>''", (uid,))]
             mixed = 0 < len(replacements) < draft["total"]
             if mixed:
                 # New material can be read while the model is busy preparing replacements.
                 self._split(db, draft, replacements, replacement=True)
-            if not draft["total"]:
-                db.execute("DELETE FROM pieces WHERE job=?", (uid,))
             args = _encode({"replacement": True}) if replacements and not mixed else "{}"
             db.execute("UPDATE jobs SET updated=?,owner='',args=?,status=?,message=? WHERE id=?",
                        (time.time(), args, "queued" if draft["total"] else "completed",
                         "" if draft["total"] else "全部资料未变化", uid))
             self.generation += 1
+        if not draft["total"]:
+            self.cleanup_batches()
+        return uid
 
-    def enqueue(self, item_ids: list[str], revision: str, action: str = "enrich", **review: int) -> str:
+    def enqueue(self, item_ids: list[str], revision: str, action: str = "enrich", **review: int | str) -> str:
         if not item_ids or len(item_ids) > _MAX_COUNT or action not in _ACTIONS - {"import"}:
             raise ValueError("无效的资料任务")
         entries = {e["id"]: e for e in self._entries(revision)}
-        items = []
-        for identifier in item_ids:
-            entry = entries.get(identifier)
-            if not entry or entry["restriction"]:
-                raise ValueError("条目不存在或已受限")
-            items.append(_item(entry["dataset"], entry["name"], entry["digest"], revision, entry))
-        datasets = {item["dataset"] for item in items}
-        if len(datasets) != 1 or len(set(item_ids)) != len(items):
+        if any(uid not in entries or entries[uid]["restriction"] for uid in item_ids):
+            raise ValueError("条目不存在或已受限")
+        with self._batch_gate:
+            if self.repository.head().revision != revision:
+                raise catalog.StaleRevision
+            with self._db() as db:
+                uid = self._enqueue(db, [entries[uid] for uid in item_ids], revision, action, review)
+                if action in _URGENT:
+                    self._preempt(db)
+                self.generation += 1
+        return uid
+
+    @staticmethod
+    def _enqueue(db, entries, revision, action, review, *, batch=None):
+        items = [_item(e["dataset"], e["name"], e["digest"], revision, e) for e in entries]
+        if len({e["dataset"] for e in items}) != 1 or len({e["id"] for e in items}) != len(items):
             raise ValueError("必须选择同一资料集的不同条目")
+        if not batch and action in ("enrich", "reprocess"):
+            knowledge_summary.check_duplicate(db, items)
         args = dict(review)
         if len(items) > 1 and action in ("enrich", "reprocess"):
-            args["costs"] = {uid: [entries[uid].get("hasVisual", False), entries[uid]["fragments"]]
-                             for uid in item_ids}
+            args["costs"] = {e["id"]: [e.get("hasVisual", False), e["fragments"]] for e in entries}
         uid = secrets.token_hex(16)
-        with self._db() as db:
-            db.execute("INSERT INTO jobs(id,action,dataset,baseRevision,status,owner,updated,args,total) "
-                       "VALUES(?,?,?,?,'queued','',?,?,?)",
-                       (uid, action, items[0]["dataset"], revision, time.time(), _encode(args), len(items)))
-            db.executemany("INSERT INTO pieces(job,name,item,changed) VALUES(?,?,?,1)",
-                           ((uid, name_key(item["name"]), _encode(item)) for item in items))
-            if action in _URGENT:
-                self._preempt(db)
-            self.generation += 1
+        db.execute("INSERT INTO jobs(id,action,dataset,baseRevision,status,owner,updated,args,total) "
+                   "VALUES(?,?,?,?,'queued','',?,?,?)",
+                   (uid, action, items[0]["dataset"], revision, time.time(), _encode(args), len(items)))
+        db.executemany("INSERT INTO pieces(job,name,item,changed) VALUES(?,?,?,1)",
+                       ((uid, name_key(item["name"]), _encode(item)) for item in items))
+        if batch:
+            db.execute("INSERT INTO batch_jobs VALUES(?,?)", (uid, batch))
         return uid
 
     def _preempt(self, db) -> None:
@@ -320,53 +401,137 @@ class Intake:
         if not self.path.exists():
             return []
         with self._db() as db:
-            return [dict(row) for row in db.execute(
-                "SELECT id,action,dataset,status,total,done,message FROM jobs WHERE status<>'draft' "
-                "ORDER BY status NOT IN ('queued','running','paused','failed'),updated DESC")]
+            return self._jobs(db)
+
+    def progress_snapshot(self, batch_id: str | None) -> dict:
+        """A cancellation or split must not separate the job list from its batch state."""
+        if not self.path.exists():
+            return {"jobs": [], "batches": []}
+        with self._db() as db:
+            db.execute("BEGIN")
+            return {"jobs": self._jobs(db), "batches": self._batches(db, batch_id)}
+
+    @staticmethod
+    def _jobs(db) -> list[dict]:
+        jobs = []
+        for row in db.execute(
+            "SELECT id,action,dataset,status,total,done,message,batch AS batchId,"
+            "CASE WHEN status='failed' THEN json_extract(args,'$.summaryWait') END AS summaryWait "
+            "FROM jobs LEFT JOIN batch_jobs ON job=id WHERE status<>'draft' "
+            "ORDER BY status NOT IN ('queued','running','paused','failed'),updated DESC"
+        ):
+            job = dict(row)
+            if wait := job.pop("summaryWait"):
+                job["summaryWait"] = json.loads(wait)
+            jobs.append(job)
+        return jobs
 
     def active_ids(self, entries: list[dict] | None = None, policies: dict[str, str] | None = None) -> set[str]:
         """Respect paused, failed and deliberately cancelled model work during automatic discovery."""
-        if not self.path.exists():
-            return set()
         stamps = {row["id"]: row["stamp"] for row in entries or ()}
+        imported = knowledge_transfer.imported(self.repository) if stamps else {}
+        held = {uid for uid, stamp in stamps.items() if stamp in imported}
+        if not self.path.exists():
+            return held
         with self._db() as db:
-            active = set()
-            for uid, stamp, status, policy in db.execute(
+            active = {uid for uid, stamp in db.execute(
+                "SELECT entry,expected FROM batch_items JOIN batches ON batch=id "
+                "WHERE (status IN ('conflict','cancelling') OR (status='open' AND ?)) AND expected IS NOT NULL",
+                (policies is not None,))
+                if stamps.get(uid, stamp) == stamp}
+            # Receipt or snapshot conflicts can leave the saved stamp absent or untrusted.
+            # Freeze the independent member IDs, never all automatic work in their dataset.
+            active.update(uid for uid, in db.execute(
+                "SELECT entry FROM batch_manifest JOIN batches ON batch=id WHERE status='conflict'"))
+            active.update(held)
+            active.update(uid for uid, stamp in db.execute("SELECT entry,stamp FROM summary_outcomes")
+                          if stamps.get(uid) == stamp)
+            retries = set()
+            for uid, stamp, status, policy, batch, job in db.execute(
                 "SELECT json_extract(item,'$.id'),json_extract(item,'$.expectedStamp'),status,"
-                "CASE WHEN done=total THEN json_extract(checkpoint,'$.processor') ELSE json_extract(args,'$.policy') END "
-                "FROM pieces JOIN jobs ON job=id WHERE action IN ('enrich','reprocess')",
+                "CASE WHEN done=total THEN json_extract(checkpoint,'$.processor') ELSE json_extract(args,'$.policy') END,"
+                "batch,pieces.job FROM pieces JOIN jobs ON pieces.job=id LEFT JOIN batch_jobs USING(job) "
+                "WHERE action IN ('enrich','reprocess') AND status NOT IN ('cancelled','completed')",
             ):
                 if status != "failed" or (stamps.get(uid, stamp) == stamp
                                           and (not policy or not policies or policies.get(uid) == policy)):
                     active.add(uid)
+                elif batch and stamps.get(uid) == stamp:
+                    # Retry the original claim on a new execution policy, never orphan a split batch.
+                    active.add(uid)
+                    retries.add(job)
+            if retries:
+                db.executemany("UPDATE jobs SET status='queued',message='',updated=?,"
+                               "args=json_remove(args,'$.policy','$.retries') WHERE id=? AND status='failed'",
+                               ((time.time(), uid) for uid in retries))
+                self.generation += 1
             for row in db.execute("SELECT args FROM jobs WHERE status='cancelled'"):
                 active.update(uid for uid, stamp in json.loads(row[0]).get("cancelled", {}).items()
                               if stamps.get(uid, stamp) == stamp)
             return active
 
-    def control(self, uid: str, owner: str, action: str) -> None:
+    def waiting_original(self, uid, wait_id, revision, *, check_only=False, attachment=None):
+        return knowledge_summary.original(self, uid, wait_id, revision, check_only, attachment=attachment)
+
+    def waiting_attachments(self, uid, wait_id, revision):
+        return knowledge_summary.original(self, uid, wait_id, revision, False, listing=True)
+
+    def control(self, uid: str, owner: str, action: str, *, wait_id=None, revision=None) -> None:
+        if wait_id is not None or revision is not None:
+            if action != "retry":
+                raise ValueError("只有待理解任务可指定重试轮次")
+            self.waiting_original(uid, wait_id, revision)
+        with self._batch_gate:
+            if revision is not None and revision != self.repository.head().revision:
+                raise catalog.StaleRevision("资料版本已变化")
+            self._control(uid, owner, action, wait_id)
+        if action == "cancel":
+            self._discard(uid, owner)
+
+    def _control(self, uid: str, owner: str, action: str, wait_id=None) -> None:
         targets = {"pause": ("paused", {"running", "queued"}), "resume": ("queued", {"paused"}),
                    "retry": ("queued", {"failed"}), "cancel": ("cancelled", {"running", "queued", "paused", "failed"})}
         if action not in targets:
             raise ValueError("不支持的任务操作")
         target, allowed = targets[action]
+        prior = knowledge_retained.before_cancel(self, job=uid) if action == "cancel" else ()
         with self._db() as db:
-            if uid in self._publishing:
+            db.execute("BEGIN IMMEDIATE")
+            if uid in self._publishing or db.execute("SELECT 1 FROM job_intents WHERE job=?", (uid,)).fetchone():
                 raise AdminError(409, "materials_busy", "资料正在发布，无法暂停或取消")
-            row = db.execute("SELECT status,action FROM jobs WHERE id=?", (uid,)).fetchone()
-            if row and row["status"] == "draft" and action == "cancel":
-                self._draft(db, uid, owner)
-                db.execute("DELETE FROM jobs WHERE id=?", (uid,))
+            row = db.execute("SELECT status,action,owner FROM jobs WHERE id=?", (uid,)).fetchone()
+            if action == "cancel" and (not row or row["status"] == "draft"):
+                if row:
+                    if row["owner"] != owner:
+                        raise AdminError(409, "invalid_upload", "上传会话无效或已过期")
+                    db.execute("UPDATE jobs SET updated=0 WHERE id=?", (uid,))
+                elif db.execute("SELECT 1 FROM batches WHERE id=?", (uid,)).fetchone():
+                    raise AdminError(409, "invalid_job", "请使用整批撤销")
+                db.execute("INSERT OR REPLACE INTO abandoned VALUES(?,?,?)", (owner, uid, time.time() + _EXPIRY))
                 return
+            batch = db.execute("SELECT status FROM batch_jobs JOIN batches ON batch=id WHERE job=?", (uid,)).fetchone()
+            if batch and (action == "cancel" or batch["status"] != "open"):
+                raise AdminError(409, "invalid_batch", "请使用整批撤销")
             if not row or row["status"] not in allowed:
                 raise AdminError(409, "invalid_job", "任务状态已变化，请刷新后重试")
             if target == "cancelled":
+                knowledge_retained.store(db, prior)
                 cancelled = dict(db.execute(
                     "SELECT json_extract(item,'$.id'),json_extract(item,'$.expectedStamp') "
                     "FROM pieces JOIN jobs ON job=id WHERE id=? AND action IN ('enrich','reprocess')", (uid,)))
                 db.execute("UPDATE jobs SET args=? WHERE id=?", (_encode({"cancelled": cancelled}), uid))
                 db.execute("DELETE FROM pieces WHERE job=?", (uid,))
             elif action == "retry":
+                if wait_id is not None:
+                    knowledge_summary._waiting(db, uid, wait_id)
+                    # Only an authenticated retry of this single original can open a new budget.
+                    db.execute("UPDATE jobs SET args=json_set(json_remove(args,'$.summaryWait','$.missing'),"
+                               "'$.retryReading',1) WHERE id=?", (uid,))
+                    checkpoint = review_safety.retry_checkpoint(db, uid)
+                    db.execute("UPDATE pieces SET checkpoint=? WHERE job=? AND changed=1", (checkpoint, uid))
+                elif db.execute("SELECT 1 FROM jobs WHERE id=? AND json_extract(args,'$.summaryWait') IS NOT NULL",
+                                (uid,)).fetchone():
+                    raise catalog.StaleRevision("请明确选择待理解任务后重试")
                 db.execute("UPDATE jobs SET args=json_remove(args,'$.attempt','$.attempts','$.policy','$.retries') "
                            "WHERE id=?", (uid,))
             db.execute("UPDATE jobs SET updated=?,status=?,message='' WHERE id=?", (time.time(), target, uid))
@@ -378,15 +543,16 @@ class Intake:
     def next_job(self, *, urgent_only: bool = False) -> dict | None:
         if not self.path.exists():
             return None
+        self._sweep()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._sweep(db)
-            row = db.execute("SELECT * FROM jobs WHERE status IN ('queued','running') "
+            row = db.execute("SELECT jobs.*,batch AS batchId FROM jobs LEFT JOIN batch_jobs ON job=id "
+                             "WHERE status IN ('queued','running') "
                              "AND (NOT ? OR action IN ('withdraw','revoke','reject')) ORDER BY CASE "
                              "WHEN action IN ('withdraw','revoke','reject') THEN 0 "
                              "WHEN action='enrich' THEN 3 "
                              "WHEN action='reprocess' OR json_extract(args,'$.replacement') THEN 2 "
-                             "ELSE 1 END, rowid LIMIT 1", (urgent_only,)).fetchone()
+                             "ELSE 1 END, jobs.rowid LIMIT 1", (urgent_only,)).fetchone()
             if not row:
                 return None
             uid = row["id"]
@@ -403,7 +569,7 @@ class Intake:
                     args["retries"] = {args.pop("attempt"): [args.pop("policy", ""), args.pop("attempts", 0)]}
                 db.execute("UPDATE jobs SET status='running',updated=?,args=? WHERE id=?",
                            (time.time(), _encode(args), uid))
-            return {**{k: row[k] for k in ("id", "action", "dataset", "baseRevision", "done")},
+            return {**{k: row[k] for k in ("id", "action", "dataset", "baseRevision", "done", "batchId")},
                     "token": token, "items": items, **args}
 
     def cancelled(self, job: dict) -> bool:
@@ -428,27 +594,36 @@ class Intake:
             if self._claim(db, job) is None:
                 raise CancelledError
             self._publishing.add(uid)
+            # A veto can already have updated the source before an intent is written.
+            if job["action"] in ("reject", "revoke"):
+                self._recover_batches = True
         try:
             yield
         finally:
             with self._lock:
                 self._publishing.discard(uid)
 
+    def staged(self, uid, item):
+        key = name_key(item["name"])
+        with self._db() as db:
+            row = db.execute("SELECT data FROM pieces WHERE job=? AND name=?", (uid, key)).fetchone()
+            if not row or _digest(row[0]) != item["digest"]:
+                raise ValueError("导入暂存原件缺失或已变化")
+            data = row[0]
+            related = dict(db.execute("SELECT source,data FROM images WHERE job=? AND name=?", (uid, key)))
+            manifest = item.get("relatedDigests", ())
+            expected = {x["name"]: x["digest"] for x in manifest}
+            if len(expected) != len(manifest) or {k: _digest(v) for k, v in related.items()} != expected:
+                raise ValueError("导入暂存关联图缺失或已变化")
+        return data, {src: related[src] for src in expected}
+
     def load(self, job: dict, i: int) -> dict:
         item = job["items"][i]
-        uid, key = job["id"], name_key(item["name"])
+        uid = job["id"]
         if self.cancelled(job):
             raise ValueError("任务已暂停或取消")
         if job["action"] == "import":
-            with self._db() as db:
-                row = db.execute("SELECT data FROM pieces WHERE job=? AND name=?", (uid, key)).fetchone()
-                if not row or _digest(row[0]) != item["digest"]:
-                    raise ValueError("导入暂存原件缺失或已变化")
-                data = row[0]
-                related = dict(db.execute("SELECT source,data FROM images WHERE job=? AND name=?", (uid, key)))
-                expected = {x["name"]: x["digest"] for x in item.get("relatedDigests", ())}
-                if {k: _digest(v) for k, v in related.items()} != expected:
-                    raise ValueError("导入暂存关联图缺失或已变化")
+            data, related = self.staged(uid, item)
         else:
             row = knowledge_store.entry(self.repository, item["id"])
             if row["restriction"] or row["stamp"] != item["expectedStamp"]:
@@ -509,10 +684,20 @@ class Intake:
         db.execute("UPDATE jobs SET done=?,message=?,updated=?,args=? WHERE id=?",
                    (done, message[:512], time.time(), _encode(args), job["id"]))
 
-    def save(self, job: dict, i: int, value: dict, *, complete: str = "") -> None:
+    def save(self, job: dict, i: int, value: dict, *, complete: str = "", holds=()) -> None:
         """One transaction binds the checkpoint to its original and advances the visible cursor."""
         checkpoint = _encode(value)
         item = job["items"][i]
+        published = None
+        if complete and value.get("state") == "retained" and value.get("skipLayout"):
+            # Read the issued pair before entering the queue transaction. A failed
+            # replacement can only bind a hold if these are the very same bytes.
+            current = knowledge_store.entry(self.repository, item["id"])
+            if job["action"] == "import":
+                if knowledge_retained.same(item, current):
+                    published = current
+            elif current["stamp"] == item["expectedStamp"]:
+                published = current
         with self._db() as db:
             args = self._claim(db, job)
             if args is None or item["id"] in args["ready"]:
@@ -521,7 +706,13 @@ class Intake:
                                  (checkpoint, job["id"], name_key(item["name"]), _encode(item)))
             if not changed.rowcount:
                 raise CancelledError
+            if holds:
+                knowledge_retained.store(db, holds)
             if complete:
+                knowledge_retained.remember(db, published, value)
+                if value.get("state") == "retained" and job["action"] != "import":
+                    db.execute("INSERT OR REPLACE INTO summary_outcomes VALUES(?,?,'retained')",
+                               (item["id"], item["expectedStamp"]))
                 args["ready"].append(item["id"])
                 args.get("retries", {}).pop(item["id"], None)
                 self._progress(db, job, args, complete)
@@ -555,7 +746,7 @@ class Intake:
     def failure(self, job: dict, error: str, policy: str = "") -> int:
         return self.failures(job, [(job["done"], error, policy)])
 
-    def failures(self, job: dict, errors: list[tuple[int, str, str]]) -> int:
+    def failures(self, job: dict, errors: list[tuple[int, str | MissingSummary, str]]) -> int:
         """Record one drained wave by stable item, then detach quarantined items and close gaps."""
         uid = job["id"]
         removed = set()
@@ -570,7 +761,19 @@ class Intake:
                 key = item["id"] if item else "publish"
                 if key in args["ready"] or key in removed:
                     continue
-                if policy:
+                if isinstance(error, MissingSummary):
+                    count = knowledge_summary.record(args, item, error)
+                    if count:
+                        delay = max(delay, 2 ** count)
+                        continue
+                    if job["action"] != "import":
+                        # Keep the original edition on hold even if a later manual retry
+                        # succeeds and that old edition is exported or selected again.
+                        db.execute("INSERT OR REPLACE INTO summary_outcomes VALUES(?,?,'waiting')",
+                                   (key, item["expectedStamp"]))
+                    error = "同一画面隔离后无可用内容，等待人工核查" if error.terminal else "三次未取得有效摘要，等待人工核查"
+                    policy = ""
+                elif policy:
                     old_policy, count = retries.get(key, ("", 0))
                     count = count + 1 if old_policy == policy else 1
                     retries[key] = [policy, count]
@@ -580,8 +783,14 @@ class Intake:
                 retries.pop(key, None)
                 if (item and job["action"] in ("import", "enrich", "reprocess")
                         and len(job["items"]) - len(removed) > 1):
+                    progress = {}
+                    if previous := args.get("missing", {}).pop(key, None):
+                        progress["missing"] = {key: previous}
+                    if "summaryWait" in args:
+                        progress["summaryWait"] = args.pop("summaryWait")
+                    label = progress.get("summaryWait", {}).get("name", item["name"])
                     self._split(db, job, [item["name"]], replacement=job["action"] == "import" and bool(item["expected"]),
-                                error=f"{item['name'][:160]} · {error[:340]}", policy=policy)
+                                error=f"{label[:160]} · {error[:340]}", policy=policy, progress=progress)
                     removed.add(key)
                     args.get("costs", {}).pop(key, None)
                 else:
@@ -605,10 +814,17 @@ class Intake:
         with self._db() as db:
             if self._claim(db, job) is None:
                 return
+            message = error[:512]
             if not error:
+                if knowledge_batch.record_outcomes(db, job.get("batchId"), uid):
+                    message = "模型未发现有效信息，已跳过并保留原资料"
                 db.execute("UPDATE jobs SET args='{}' WHERE id=?", (uid,))
                 db.execute("DELETE FROM pieces WHERE job=?", (uid,))
             db.execute("UPDATE jobs SET status=?,message=?,updated=?,done=CASE WHEN ? THEN done ELSE total END "
-                       "WHERE id=?", ("failed" if error else "completed", error[:512], time.time(), bool(error), uid))
+                       "WHERE id=?", ("failed" if error else "completed", message, time.time(), bool(error), uid))
+            if not error and job.get("batchId"):
+                knowledge_batch.close_completed(db, job["batchId"])
             self._running.pop(uid, None)
             self.generation += 1
+        if not error and job.get("batchId"):
+            self.cleanup_batches()

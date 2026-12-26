@@ -16,7 +16,7 @@ KEY = "a" * 64
 
 
 def tier(width=2):
-    return dict(width=width, vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
+    return dict(width=width, bindings=[KEY], vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
                 p95=-30.5, release=5000.0, recoveries=19, trials=20, prefill=True, embedding=width, overlap=False)
 
 
@@ -166,7 +166,7 @@ def offline(config, tmp_path, monkeypatch):
     (native / "runtime.lock").touch()
     monkeypatch.setattr(lifecycle_gate, "_package", lambda: native)
     monkeypatch.setattr(lifecycle_gate, "_catalog", lambda: native)
-    package = {"version": "0.19.1", "generation": "a" * 32}
+    package = {"version": "0.22.0", "generation": "a" * 32}
     monkeypatch.setattr(maintenance_system, "registration", lambda: maintenance_system.Installation(**package))
     return config, package, native
 
@@ -187,11 +187,22 @@ def test_offline_apply_requires_same_target_and_never_replays(offline):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
+def test_offline_recalibration_requires_matching_tool_before_and_after_measurement(offline, monkeypatch):
+    config, _, _ = offline
+    ticket = calibration.token(config)
+    monkeypatch.setattr(calibration, "__version__", "other")
+    with pytest.raises(ValueError, match="版本不匹配"):
+        calibration.token(config)
+    with pytest.raises(ValueError, match="版本不匹配"):
+        calibration.apply(config, KEY, [tier()], ticket)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
 def test_only_an_explicit_upgrade_accepts_an_install_change(offline):
     config, package, _ = offline
     regular = calibration.token(config)
     ticket = calibration.token(config, upgrade=True)
-    package["version"] = "0.19.2"
+    package["version"] = "0.22.1"
     with pytest.raises(ValueError):
         calibration.apply(config, KEY, [tier()], ticket)
     package["generation"] = "b" * 32

@@ -3,7 +3,7 @@
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import repo
 from tests.test_materials_reviews import IMAGE, KEY, MODEL, _copy, _publish, _request
-from tests.test_official_previews import _approve, _search, _site
+from tests.test_official_previews import _approve, _piece, _search, _site
 from tests.test_product_images import package
 from vastarmorai_mcp_materials import official_previews
 from vastarmorai_mcp_materials.database_index import build_snapshot
@@ -95,12 +95,12 @@ def test_archive_members_cannot_splice_proofs_but_crops_share_their_source(repo)
     url = IMAGE.replace(".png", ".zip")
     data = package(("front.png", _picture(width=36)), ("rear.png", _picture(width=54)))
     _site(repo, claim=_FIRST, name="front.png", url=url, data=data)
-    copy = repo.snapshot().official[KEY]
+    copy = repo.sources()[KEY]["understanding"]
     front, = copy["fragments"]
     rear = "北部站点流量测试图底部有红色长条"
     copy["fragments"].extend([
-        {**front, "location": "图片 局部 0,0,16,16", "pending": [_SECOND]},
-        {**front, "name": "rear.png", "pending": [rear]},
+        _piece(copy, front, _SECOND, location="图片 局部 0,0,16,16"),
+        _piece(copy, front, rear, name="rear.png"),
     ])
     parent = repo.head().active
     metadata = {**repo.assets()[url], "mime": "application/zip"}

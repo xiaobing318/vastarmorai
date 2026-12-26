@@ -25,6 +25,8 @@ _SUMMARY_KEYS = ("path", "title", "section", "sourceUrl", "sourceStatus", "verif
 _TASK_KEYS = ("id", "kind", "status", "startedAt", "finishedAt", "progress", "report")
 _TASK_FIELDS = "id,kind,status,started,finished,progress,report"
 _ELIGIBILITY_FILTERS = {"restricted": "restricted", "citable": "verified", "metadata_only": "metadata_only"}
+SECTIONS = frozenset(("", *CATEGORY_DIRECTORIES, "Knowledge"))
+ORIGINS = frozenset(("", "official", "manual"))
 STATUS_FILTERS = frozenset(("", "body_verified", "changed_unverified", "unavailable", "metadata_unchanged",
                             "partial", "conflict", *_ELIGIBILITY_FILTERS))
 
@@ -91,12 +93,15 @@ def _eligibility(path: Path, version: int, revision: str) -> dict[str, str]:
     if snapshot.head.revision != revision:
         raise StaleRevision("资料版本已变化，请刷新后再试")
     states = database_index.evidence_statuses(snapshot)
-    # The five public categories deliberately exclude even unrestricted manual pairs.
+    # A sealed pair can contain legacy pending text or facts withheld from the serving view.
+    eligible = {f"Knowledge/{owner}.md" for owner, item in snapshot.knowledge.items()
+                if any(part.get("facts") or part.get("records") for part in item["fragments"])}
     with database.reader(path) as db:
         selection(db, version, revision)
         for key, status, restriction in db.execute(
                 "SELECT path,status,restriction FROM documents WHERE version=? AND section='Knowledge'", (version,)):
-            states[key] = "restricted" if restriction else "verified" if status == "body_verified" else "unverified"
+            verified = status == "body_verified" and key in eligible
+            states[key] = "restricted" if restriction else "verified" if verified else "unverified"
     return states
 
 
@@ -255,14 +260,17 @@ def overview(path: Path) -> dict:
 
 
 def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,
-              version: int | None = None, revision: str | None = None, status: str = "", source: str = "") -> dict:
-    if (page < 1 or not 1 <= page_size <= 100 or section and section not in CATEGORY_DIRECTORIES and section != "Knowledge"
+              version: int | None = None, revision: str | None = None, status: str = "", source: str = "",
+              origin: str = "") -> dict:
+    if (page < 1 or not 1 <= page_size <= 100 or section not in SECTIONS or origin not in ORIGINS
             or status not in STATUS_FILTERS):
         raise ValueError("无效的资料分类或分页参数")
     with _view(path, version, revision) as (db, head, selected, eligibility):
         where = ("FROM documents WHERE version=? AND (?='' OR section=?) AND (?='' OR instr(lower(raw),lower(?))>0)"
                  " AND (?='' OR instr(lower(url), lower(?))>0)")
         args = (selected, section, section, q, q, source, source)
+        if origin:
+            where += " AND section='Knowledge'" if origin == "manual" else " AND section<>'Knowledge'"
         if status in _ELIGIBILITY_FILTERS:
             db.create_function("eligibility", 1, eligibility.get)
             where += " AND eligibility(path)=?"

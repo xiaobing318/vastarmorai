@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from tests.evidence_fixtures import reviewed
 from tests.knowledge_samples import _encode, _gif, _rotated
 from tests.test_knowledge_files import _R, _office, _pdf, _picture, _record
 from tests.test_knowledge_store import _ID, _KEY, _publish, _request, _withdraw, repo
@@ -154,7 +155,7 @@ def test_ambiguous_sheet_illustrations_are_never_resolved_by_position():
 def test_load_checks_related_digests_and_revision_even_after_decode(repo, monkeypatch):
     request = _request(repo, data=b'<img src="../image.png">')
     request["related"]["../image.png"] = _picture(width=87)
-    request["fragments"][0]["location"] = "网页插图 1 总览"
+    request["fragments"][0].update(location="网页插图 1 总览", visual=True, pending=[])
     _publish(repo, request)
     revision = repo.head().revision
     assert raster.load(repo, revision, _ID, 0).width() == 87
@@ -187,7 +188,9 @@ def test_load_current_official_original_and_exact_archive_member(repo, zipped):
     repo.refresh(repo.head().active, sources={}, assets={url: asset}, links={_KEY: [url]})
     copy = _copy(repo)
     copy["fragments"].append({"url": url, "location": "图片 总览", "visual": True,
-                              "name": name, "sha256": asset["sha256"]})
+                              "name": name, "sha256": asset["sha256"], "observations": ["图中有矩形"],
+                              "observationModel": "viewer"})
+    reviewed(copy, official=True)
     _install(repo, copy)
     revision = repo.head().revision
     assert raster.load(repo, revision, _KEY, 1).width() == 91

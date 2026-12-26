@@ -30,13 +30,16 @@ import shutil
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -44,17 +47,19 @@ import httpx
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
-from scripts.temporary_workspace import temporary_workspace
-from tests import customer_stack, frozen_smoke as smoke, materials_latency
+from scripts.temporary_workspace import _directory_id, _local, profile_environment, temporary_workspace
+from tests import customer_stack, frozen_smoke as smoke, materials_latency, materials_watch
+from tests.materials_rebuild import Rebuild
 from tests.materials_versions import API, catalog, save_snapshot, status, verify_admin
 from vastarmorai_mcp_materials import database, retrieval, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.embedding_client import request_embeddings
+from vastarmorai_mcp_runtime import paths as runtime_paths
 from vastarmorai_service_manager import processes, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.config import startup_timeout
 from vastarmorai_service_manager.materials_sync.limits import CrawlLimits, crawl_options
-from vastarmorai_service_manager.preset import render_preset
+from vastarmorai_service_manager.preset import portable_preset, render_preset
 
 
 PROBES = {
@@ -85,10 +90,194 @@ def wait_minutes(settings: dict) -> int:
     return CrawlLimits.from_settings(settings["settings"]).max_round_minutes + 15
 
 
+def _test_preset(config: Path, server: dict, name: str, context: int | None) -> Path:
+    """Point a private stack at a packaged model. Only override context in a separate copy."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        raise ValueError("模型名称必须是单个预设名称")
+    reference = smoke.PROJECT / "configure" / (name + ".ini")
+    server["modelsPreset"] = "./configure/" + reference.name
+    if context is None:
+        return reference
+    original = (config.parent / server["modelsPreset"]).read_text(encoding="utf-8-sig")
+    assert original == portable_preset(reference).replace("\r\n", "\n"), "安装包预设与候选预设不一致"
+    updated, count = re.subn(r"(?m)^ctx-size[ \t]*=[ \t]*\d+(?=[ \t]*([#;]|$))", f"ctx-size = {context}", original)
+    if count != 1 or context <= 0:
+        raise ValueError("需要唯一的预设上下文及正数 --context")
+    test = config.parent / f"{name}-acceptance-{context}.ini"
+    if not test.exists():
+        with test.open("x", encoding="utf-8") as stream:
+            stream.write(updated)
+    assert test.read_text(encoding="utf-8") == updated
+    server["modelsPreset"] = str(test)
+    print(f"Private {name} ctx-size = {context}", flush=True)
+    return test
+
+
+def _drain_log(home: Path, runtime: dict) -> None:
+    """Only report the owned run's scheduling evidence, never the model or MCP payload."""
+    from tests.materials_evidence import drain_diagnostics
+
+    run = runtime.get("runId")
+    if isinstance(run, str) and re.fullmatch("[0-9a-f]{32}", run):
+        drain_diagnostics(home / "state/logs" / run)
+
+
+# Reuse is restricted to the same private directories initialized in this process.
+_INITIALIZED: dict[Path, tuple] = {}
+_PRIMARY = "vastarmorai-mcp-materials"
+_SECOND = _PRIMARY + "-2"
+
+
+@contextmanager
+def workspace(parent: Path, prefix: str):
+    """Keep restart authority local to a single verified and fully reclaimed test workspace."""
+    with temporary_workspace(parent, prefix, strict=True, recover=materials_watch.recover) as folder:
+        root = Path(folder)
+        try:
+            yield root
+        finally:
+            for profile in tuple(_INITIALIZED):
+                if profile.parent == root:
+                    _INITIALIZED.pop(profile, None)
+    assert not root.exists()
+
+
+def _offline_services(raw: dict, home: Path, *, restart: bool, dual: bool) -> None:
+    """Accept only this package's built-in readers. Do not enable any network tools."""
+    services = raw["mcpServers"]
+    expected = [(_PRIMARY, "materials")]
+    if not restart:
+        expected.append(("vastarmorai-mcp-websearch", "websearch"))
+    elif dual:
+        expected.append((_SECOND, "materials"))
+    if [(s["id"], s["type"]) for s in services] != expected:
+        raise ValueError("隔离验收的 MCP 实例清单不符")
+    readers = [s for s in services if s["type"] == "materials"]
+    for service in readers:
+        path = runtime_paths.checked_path(Path(service["settings"]["root"]))
+        if path != home / "data/src/vastarmorai-materials":
+            raise ValueError("资料实例未指向当前测试目录中的内置资料")
+    if dual and not restart:
+        readers.append(dict(deepcopy(readers[0]), id=_SECOND))
+    raw["mcpServers"] = readers
+
+
+def _loopback_ports(ports: list[int]) -> None:
+    if len(ports) != len(set(ports)) or any(type(p) is not int or not 1024 <= p <= 65535 for p in ports):
+        raise ValueError("复用端口不符合隔离部署要求")
+    with ExitStack() as probes:
+        for port in ports:
+            probe = probes.enter_context(socket.socket())
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))
+            probe.listen()
+
+
+def _workspace(root: Path) -> str:
+    parent = runtime_paths.checked_path(root).parent
+    marker = parent / ".vastarmorai-test"
+    _local(marker)
+    owner = json.loads(marker.read_bytes())
+    if (not isinstance(owner, dict) or owner.get("path") != str(parent)
+            or owner.get("directory") != _directory_id(parent)
+            or owner.get("process") != processes.identity(os.getpid())
+            or not re.fullmatch("[0-9a-f]{32}", str(owner.get("id", "")))):
+        raise ValueError("Unverified installed-test workspace")
+    return owner["id"]
+
+
+def _check_tree(directory: Path) -> None:
+    for child in directory.iterdir():
+        runtime_paths.checked_path(child)
+        try:
+            if os.name == "posix" and child.lstat().st_uid != os.geteuid():
+                raise ValueError("Unexpected owner in installed-test profile")
+            if child.is_dir():
+                _check_tree(child)
+        except FileNotFoundError:
+            # An active stack can retire journals between listing and lstat.
+            # Required directories are independently pinned below.
+            if runtime_paths.checked_path(child).exists():
+                raise
+
+
+_AREAS = ("profile", "home", "home/config", "home/data", "home/state", "home/cache")
+
+
+def _identity(root: Path) -> tuple:
+    owner = _workspace(root)
+    _check_tree(root)
+    if (root / "profile/.config/vastarmorai/vastarmorai.conf").exists():
+        raise ValueError("Installed-test profile contains a fixed HOME registration")
+    return owner, _directory_id(root), *(_directory_id(root / area) for area in _AREAS)
+
+
+def _prepare_profile(root: Path, restart: bool) -> tuple:
+    owner = _workspace(root)
+    if restart and root not in _INITIALIZED:
+        raise ValueError("Unrecognized restart profile")
+    if not restart:
+        root.mkdir(mode=0o700)
+        for area in _AREAS:
+            runtime_paths.checked_path(root / area).mkdir(mode=0o700)
+    identity = _identity(root)
+    if owner != identity[0] or restart and _INITIALIZED.pop(root, None) != identity:
+        raise ValueError("Unrecognized or replaced restart profile")
+    return identity
+
+
+# Run the production resolver without importing the application, site hooks or
+# the parent interpreter's cached binding. The launcher receives this exact env.
+_PROBE = """
+import os, runpy, sys
+from pathlib import Path
+root = Path(sys.argv[2])
+api = runpy.run_path(sys.argv[1])
+if (Path.cwd() != root or Path.home() != root / "profile"
+        or "_VASTARMORAI_HOME_HANDOFF" in os.environ
+        or api["linux_home_file"]() != root / "profile/.config/vastarmorai/vastarmorai.conf"
+        or api["checked_path"](api["linux_home_file"]()).exists()):
+    sys.exit(1)
+expected = api["paths"](root / "home")
+areas = api["UserPaths"](*(root / "home" / name for name in ("config", "data", "state", "cache")))
+if expected != areas or api["paths"]() != expected:
+    sys.exit(1)
+with api["bind_home"]() as bound:
+    if bound != expected or api["paths"]() != expected:
+        sys.exit(1)
+print("verified")
+"""
+
+
+def _check_profile(root: Path, env: dict[str, str], identity: tuple, *, probe: bool = False) -> Path:
+    expected = profile_environment(root)
+    expected.update(VASTARMORAI_HOME=str(root / "home"), XDG_RUNTIME_DIR=str(root / "profile/runtime"),
+                    LLAMA_CACHE=str(root / "profile/llama-cache"), TMPDIR=str(root), TMP=str(root), TEMP=str(root))
+    config = root / "home/config/vastarmorai.json"
+
+    def validate() -> None:
+        if (not expected.items() <= env.items() or "_VASTARMORAI_HOME_HANDOFF" in env
+                or smoke.profile_config(env) != config or _identity(root) != identity):
+            raise ValueError("Installed-test profile changed")
+
+    validate()
+    if probe:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", "-c", _PROBE, runtime_paths.__file__, str(root)],
+            cwd=root, env=env, capture_output=True, timeout=15,
+        )
+        if result.returncode or result.stdout.strip() != b"verified":
+            raise ValueError("Installed-test child resolved an unexpected profile")
+        validate()
+    return config
+
+
 @contextmanager
 def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path | None, *,
-               key: str = "", missing: bool = False, restart: tuple[str, str | None] | None = None):
+               key: str = "", missing: bool = False, restart: tuple[str, str | None] | None = None,
+               model_name: str | None = None):
     """Use independently enrolled profiles and the launchers from the authenticated payload."""
+    identity = _prepare_profile(root, restart is not None)
     previews = getattr(args, "preview_suite", False)
     if previews or getattr(args, "materials_only", False):
         # Only inherit settings needed by the Linux loader, locale and local accelerators.
@@ -99,10 +288,10 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             "GGML_VK_VISIBLE_DEVICES", "ROCM_PATH", "HIP_PATH", "HSA_OVERRIDE_GFX_VERSION",
             "HSA_ENABLE_SDMA", "HSA_XNACK", "HIP_FORCE_DEV_KERNARG", "MTMD_BACKEND_DEVICE",
         }
-        env = smoke.profile_environment(root / "user")
+        env = smoke.profile_environment(root / "profile")
         env.update({name: os.environ[name] for name in keep if name in os.environ})
     else:
-        env = smoke.isolated_environment(root / "user")
+        env = smoke.isolated_environment(root / "profile")
         for name in tuple(env):
             if name.startswith("LLAMA_ARG_") or name == "LLAMA_API_KEY_FILE":
                 env.pop(name)
@@ -113,26 +302,37 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     home = root / "home"
     env.update(VASTARMORAI_HOME=str(home), TMPDIR=str(root), TEMP=str(root), TMP=str(root),
                PYINSTALLER_RESET_ENVIRONMENT="1", PYTHONDONTWRITEBYTECODE="1")
+    env.pop("_VASTARMORAI_HOME_HANDOFF", None)
     legacy = legacy_limits = False
     if getattr(args, "live", False):
+        _check_profile(root, env, identity, probe=True)
         version = smoke.command(cli, ["--Version"], root, env).strip()
         print(version, flush=True)
         release = tuple(map(int, version.split()[-1].split(".")))
         legacy = args.installed and release < (0, 18, 1)
         legacy_limits = args.installed and release < (0, 18, 2)
-    smoke.command(cli, ["--Initialize"], root, env)
-    config = smoke.profile_config(env)
+    config = _check_profile(root, env, identity, probe=True)
+    initialized = smoke.command(cli, ["--Initialize"], root, env)
+    if initialized.rstrip("\r\n") != str(config):
+        raise ValueError("Unexpected --Initialize result")
+    _check_profile(root, env, identity)
     raw = json.loads(config.read_bytes())
-    if getattr(args, "materials_only", False):
-        raw["mcpServers"] = [s for s in raw["mcpServers"] if s["type"] == "materials"]
-        assert len(raw["mcpServers"]) == 1 and not args.full_update
-    if previews and restart:
+    _INITIALIZED[root] = identity
+    offline = previews or getattr(args, "materials_only", False)
+    strict = offline or getattr(args, "strict_cleanup", False)
+    if offline:
+        assert not args.full_update
+        _offline_services(raw, home, restart=restart is not None, dual=previews or getattr(args, "dual_mcp", False))
+    if (previews or getattr(args, "same_origin", False)) and restart:
         # IndexedDB belongs to the original browser origin.
         chat, admin = raw["gateway"]["port"], raw["admin"]["port"]
         model = raw["llamaServer"]["preferredPort"]
         ports = [service["preferredPort"] for service in raw["mcpServers"]]
     else:
         chat, admin, model, *ports = smoke.deployment_ports(3 + len(raw["mcpServers"]))
+    if offline:
+        _loopback_ports([chat, admin, model, *ports])
+        raw["startup"]["llamaPortSearchLimit"] = 1
     if previews:
         raw["gateway"]["maxConcurrentMcpRequests"] = 1
     gateway = f"http://127.0.0.1:{chat}"
@@ -143,7 +343,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     sync = raw["materialsSync"]
     assert not sync["enabled"] and sync["dailyAt"] == "03:00"
     assert sync["maxVersions"] == 3 and sync["idleSeconds"] == (materials_latency.IDLE_SECONDS if restart else 30)
-    assert raw["configurationVersion"] == 5 and sync["hybrid"]
+    assert raw["configurationVersion"] == 5 and sync["hybrid"] == (args.hybrid if restart else True)
     _check_crawl_defaults(sync, legacy=legacy_limits)
     # Keep the control lexical even if the final package defaults to hybrid.
     sync["hybrid"] = missing or bool((key or getattr(args, "browser", False)) and args.hybrid)
@@ -155,16 +355,20 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         last = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(minutes=2)
         sync.update(enabled=True, dailyAt=last.strftime("%H:%M"))
     for service, port in zip(raw["mcpServers"], ports, strict=True):
-        # An open browser tab can reconnect as soon as the same origin returns.
-        offline = previews and restart is not None and args.browser and service["type"] == "websearch"
+        service.update(enabled=True, preferredPort=port)
         if offline:
-            assert service["enabled"] is False, "浏览器验收前停止的联网搜索未持久停用"
-        service.update(enabled=not offline, preferredPort=port)
+            service["portSearchLimit"] = 1
     raw["llamaServer"].update(installDirectory=str(args.llama_install.resolve()),
                               modelsRoot=str(args.models_root.resolve()), preferredPort=model)
-    reference = Path(__file__).resolve().parents[1] / "configure/SmartXH.ini"
+    _check_profile(root, env, identity)
+    if model_name is not None:
+        reference = _test_preset(config, raw["llamaServer"], model_name, args.context)
+    else:
+        model_name = "SmartXH"
+        reference = smoke.PROJECT / "configure/SmartXH.ini"
     if getattr(args, "worktree_preset", False):
-        assert args.installed and not args.package and config.resolve().is_relative_to(home.resolve())
+        assert model_name == "SmartXH" and args.installed and not args.package
+        assert config.resolve().is_relative_to(home.resolve())
         preset = config.parent / "SmartXH-comparison.ini"
         with reference.open("rb") as source, preset.open("xb") as out:
             shutil.copyfileobj(source, out)
@@ -189,15 +393,21 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         llama = raw["llamaServer"]
         preset.write_text(render_preset(config.parent / llama["modelsPreset"], args.models_root), encoding="utf-8")
         llama.update(modelsRoot=str(empty), modelsPreset=str(preset))
+    _check_profile(root, env, identity)
+    data = state.data_dir(config, base=home / "data")
+    if data.parent != home / "data" or data != state.state_dir(config, base=home / "data"):
+        raise ValueError("Unexpected installed-test data directory")
+    db = state.checked_database(data / "materials.sqlite3")
     smoke.write_json(config, raw)
-    db = state.data_dir(config, base=home / "data") / "materials.sqlite3"
-    assert vector_store.cache_path(db).exists() == bool(restart)
+    assert vector_store.cache_path(db).exists() == bool(restart and sync["hybrid"])
     if snapshot:
         if any(snapshot.with_name(snapshot.name + suffix).exists() for suffix in ("-journal", "-wal", "-shm")):
             raise ValueError("Supply a stopped or exported database without sidecars")
-        db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _check_profile(root, env, identity)
+        runtime_paths.checked_path(db).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with snapshot.open("rb") as source, db.open("xb") as target:
             shutil.copyfileobj(source, target)
+    _check_profile(root, env, identity, probe=True)
     tracked = {}
     runtime = {}
     if not restart:
@@ -220,27 +430,34 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         assert runtime["status"] == "running" and Path(runtime["configPath"]) == config
         assert runtime["endpoints"]["gateway"] == gateway and runtime["endpoints"]["admin"] == origin
         assert all((s["id"] in runtime["endpoints"]) == s["enabled"] for s in raw["mcpServers"])
+        if offline:
+            expected = {"llama": model, **{s["id"]: s["preferredPort"] for s in raw["mcpServers"]}}
+            assert set(runtime["endpoints"]) == {"gateway", "admin", "public", *expected}
+            assert runtime["endpoints"]["public"] == gateway + "/"
+            for name, port in expected.items():
+                address = urlsplit(runtime["endpoints"][name])
+                assert address.hostname == "127.0.0.1" and address.port == port
         setup = state.state_dir(config, base=home / "state") / runtime["runId"] / "admin-setup.code"
         rendered = (setup.parent / "models.ini").read_text(encoding="utf-8-sig")
         expected = render_preset(reference, args.models_root)
         def effective(text: str) -> list[str]:
             return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(("#", ";"))]
 
-        assert effective(rendered) == effective(expected), "实际运行的 SmartXH 模型或参数与候选预设不同"
-        for file in customer_stack.SMARTXH_FILES:
-            assert (args.models_root / file).is_file()
+        assert effective(rendered) == effective(expected), f"实际运行的 {model_name} 模型或参数与候选预设不同"
+        if model_name == "SmartXH":
+            assert all((args.models_root / file).is_file() for file in customer_stack.SMARTXH_FILES)
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=15) as chat:
             items = chat.get("/models").raise_for_status().json()["data"]
         names = [entry["id"] for entry in items]
         if legacy:
-            assert "SmartXH" in names
+            assert model_name in names
             print("Legacy chat model list:", names, flush=True)
         else:
-            assert names == ["SmartXH"], "聊天模型列表含有预设外的条目"
-            print("Verified preset-only chat model list: SmartXH", flush=True)
+            assert names == [model_name], "聊天模型列表与所选预设不一致"
+            print("Verified preset-only chat model list:", model_name, flush=True)
         if getattr(args, "live", False):
-            print("Verified runtime preset", *customer_stack.SMARTXH_FILES, flush=True)
+            print("Verified runtime preset", reference.name, flush=True)
         with httpx.Client(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=60) as client:
             assert client.get(API + "/status").status_code == 401
             if restart:
@@ -252,9 +469,21 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             login = client.post(API_PATH + "/login", json={"password": password}).raise_for_status().json()
             assert client.post(API + "/export", json={}).status_code == 403
             client.headers["X-CSRF-Token"] = login["csrfToken"]
-            print(f"Private SmartXH {gateway} and admin {origin} ready", flush=True)
-            yield client, gateway, db, password
-    except Exception:
+            print(f"Private {model_name} {gateway} and admin {origin} ready", flush=True)
+            if strict:
+                from tests import materials_resources
+
+                with materials_watch.watching(root, env, runtime), materials_resources.monitor(runtime):
+                    yield client, gateway, db, password
+            else:
+                yield client, gateway, db, password
+    except Exception as exc:
+        if getattr(args, "materials_only", False) and getattr(args, "model", None):
+            try:
+                _drain_log(home, runtime)
+            except OSError as failure:
+                exc.add_note(f"资料验收诊断读取失败 {type(failure).__name__}")
+            raise
         # Leave a brief diagnostic before the temporary profile is removed.
         for log in (home / "state/logs").glob("*/*.log"):
             failures = [
@@ -268,9 +497,20 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     finally:
         original = sys.exception()
         try:
-            smoke.cleanup_stack(config, tracked, lambda run: smoke.command(
-                cli, ["--Stop", "--RunId", run], root, env, timeout=90))
+            def stop(run):
+                if strict:
+                    _check_profile(root, env, identity)
+                    assert not runtime or run == runtime["runId"], "运行实例已变化，无法确认验收停机目标"
+                smoke.command(cli, ["--Stop", "--RunId", run], root, env, timeout=90)
+                if strict:
+                    smoke.require_stopped([tracked[run]])
+
+            smoke.cleanup_stack(config, tracked, stop)
             _check_cleanup(home, db, runtime, key)
+            if strict and runtime and db.is_file():
+                from tests import materials_resources
+
+                print(json.dumps(materials_resources.audit(db, home / "state/logs", runtime["runId"])), flush=True)
         except Exception as exc:
             if original is None:
                 raise
@@ -319,12 +559,18 @@ def verify_auth(gateway: str, key: str) -> None:
         assert response.raise_for_status().json()["choices"]
 
 
-async def probe_search(gateway: str) -> set[str]:
+async def probe_search(gateway: str, *, head: database.Head | None = None, model: str = "SmartXH",
+                       reader: str = "") -> set[str]:
     found = set()
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+    async with customer_stack.connect(gateway, model, **({"reader": reader} if reader else {})) as chat:
         for question, path in PROBES.items():
             reply = await chat.session.call_tool("get_sales_network_info", {"query": question})
             assert not reply.isError
+            if head is not None:
+                data = reply.structuredContent
+                revision = data.get("materialsVersion"), data.get("materialsEpoch")
+                if any(type(n) is not int for n in revision) or revision != (head.active, head.epoch):
+                    raise ValueError("Retrieval came from a different materials publication")
             if any(r["relativePath"] == path and r["content"] for r in reply.structuredContent["results"]):
                 found.add(question)
     return found
@@ -363,51 +609,53 @@ def _index_ready(client: httpx.Client, gateway: str, db: Path) -> tuple[str, int
     return generation, total
 
 
-def _probe_hybrid(gateway: str, lexical: set[str]) -> None:
+def _probe_hybrid(gateway: str, lexical: set[str], *, head: database.Head | None = None) -> set[str]:
     # Each managed MCP refreshes independently after the ready transaction.
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        semantic = asyncio.run(probe_search(gateway))
+        semantic = asyncio.run(probe_search(gateway, head=head))
         if semantic > lexical:
             print(f"Same-database retrieval probes: lexical {len(lexical)}, hybrid {len(semantic)}", flush=True)
-            return
+            return semantic
         time.sleep(0.5)
     raise AssertionError(f"No retrieval gain over {len(lexical)} lexical hits on the frozen deployment")
+
+
+def rebuild_target(client: httpx.Client, gateway: str, db: Path) -> Rebuild:
+    def profile() -> tuple:
+        root = db.parents[3]
+        if root not in _INITIALIZED or root / "home" != db.parents[2] or _identity(root) != _INITIALIZED[root]:
+            raise ValueError("Unverified rebuild profile")
+        return _INITIALIZED[root]
+
+    profile()
+    return Rebuild(db, gateway, str(client.base_url).rstrip("/"), profile, lambda: status(client),
+                   _index_ready(client, gateway, db))
 
 
 def verify_hybrid(client: httpx.Client, gateway: str, db: Path, lexical: set[str], key: str,
                   args: argparse.Namespace) -> int:
     home = db.parents[2]
-    generation, count = _index_ready(client, gateway, db)
-    directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
-    runtime = state.read_state(directory)
-    assert runtime["endpoints"]["gateway"] == gateway
-    assert processes.is_alive(runtime["supervisor"]) and processes.is_alive(runtime["processes"]["llama"])
-    service = runtime["processes"]["embedding"]
-    port = service["port"]
-    assert "embedding" not in runtime["endpoints"]
-    assert processes.listener_ownership("127.0.0.1", port, service) == "owned"
-    _probe_hybrid(gateway, lexical)
-    descriptor = directory / runtime["runId"] / "materials-embedding.json"
-    settings = EmbeddingSettings(**state.read_json(descriptor))
-    assert settings.pid == service["pid"] and settings.port == port
+    window = rebuild_target(client, gateway, db)
+    settings = window.target.settings
+    hits = _probe_hybrid(gateway, lexical, head=window.target.head)
     snapshot = status(client)
     assert snapshot["embeddingModel"] == settings.model and snapshot["embeddingDimensions"] == settings.dimensions
     assert snapshot["embeddingDevice"] and settings.dimensions
     print("Loaded", settings.model, snapshot["embeddingDevice"], settings.dimensions, snapshot["embeddingReason"],
           flush=True)
     prompt = retrieval.query_prompt(next(iter(PROBES)), settings)
-    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as embedding:
+    with httpx.Client(base_url=f"http://127.0.0.1:{settings.port}", trust_env=False, timeout=5) as embedding:
         request = {"model": settings.model, "input": prompt}
         assert embedding.post("/v1/embeddings", json=request).status_code in (401, 403)
     vector, = request_embeddings(settings, [prompt], timeout=2)
     assert len(vector) == settings.dimensions
-    cache = vector_store.cache_path(db)
+    replacement = None
     failed = 0
     if args.latency:
         logs = home / "state/logs"
         failed |= int(not materials_latency.startup_verified(logs, args.start_request, settings.pid))
-        increment, observed = materials_latency.preemption(client, gateway, key, cache, logs, settings)
+        increment, observed = materials_latency.preemption(client, gateway, key, window, logs)
         failed |= int(not observed)
         if increment > 300:
             print(f"SmartXH first-token P95 increase {increment:.2f} ms exceeds 300 ms", file=sys.stderr)
@@ -415,13 +663,18 @@ def verify_hybrid(client: httpx.Client, gateway: str, db: Path, lexical: set[str
         if args.probe_timeout:
             from tests.materials_recovery import probe_timeout
 
-            failed |= int(not probe_timeout(home, runtime))
+            replacement = probe_timeout(home, window.runtime)
+            if not replacement:
+                return 1
     else:
-        cache.unlink()
-    rebuilt, total = _index_ready(client, gateway, db)
-    assert generation != rebuilt and total == count
-    _probe_hybrid(gateway, lexical)
-    print("Live cache deletion, automatic rebuild and hybrid MCP retrieval verified", flush=True)
+        window.remove()
+    ready = _index_ready(client, gateway, db)
+    window.verify(ready, replacement)
+    current = _probe_hybrid(gateway, lexical, head=window.target.head)
+    assert current >= hits, "Missing original retrieval hits"
+    window.verify(ready, replacement)
+    mode = "Embedding fault recovery" if replacement else "Same-runtime cache rebuild"
+    print(f"{mode} and same-publication hybrid MCP retrieval verified", flush=True)
     return failed
 
 
@@ -606,6 +859,7 @@ def main() -> int:
     trigger.add_argument("--manual-update", action="store_true", help="Run a full update using the admin API")
     trigger.add_argument("--full-update", action="store_true", help="Run a full scheduled official update from the seed")
     parser.add_argument("--save-database", type=Path, help="New export path for a successful --full-update")
+    parser.set_defaults(strict_cleanup=True)
     args = parser.parse_args()
     args.full_update |= args.manual_update
     if sys.platform != "linux" or not __debug__:
@@ -630,9 +884,8 @@ def main() -> int:
                  *(args.models_root / name for name in customer_stack.SMARTXH_FILES)):
         if not path.is_file():
             parser.error(f"Real model test requires {path}")
-    with (temporary_workspace(smoke.PROJECT / "build", "materials-installed-") as temporary,
+    with (workspace(smoke.PROJECT / "build", "materials-installed-") as root,
           verified_bundle(args.package.absolute(), args.sha256) as bundle):
-        root = Path(temporary)
         stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
         cli = bundle / "bin/vastarmorai-cli"
         failed = 0
@@ -716,5 +969,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
+    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda sig, _: sys.exit(128 + sig))
     raise SystemExit(main())

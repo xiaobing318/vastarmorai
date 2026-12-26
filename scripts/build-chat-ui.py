@@ -22,7 +22,7 @@ WEBUI = ROOT / "ui/chat"
 LOCK = WEBUI / "source-lock.json"
 PATCHES = (
     "task-activity.patch", "build-version.patch", "session-hooks.patch", "archive-stream.patch",
-    "live-hooks.patch", "material-previews.patch",
+    "live-hooks.patch", "material-previews.patch", "task-recovery.patch",
 )
 SERVICE_SOURCES = {
     "task-activity.ts": "vastarmor-task.ts",
@@ -42,6 +42,7 @@ SERVICE_SOURCES = {
 }
 UNIT_TESTS = {
     "edited-intent.test.ts": "vastarmor-edited-intent.test.ts",
+    "task-recovery.test.ts": "vastarmor-task-recovery.test.ts",
     "session-archive.test.ts": "session-archive.test.ts",
     "session-archive-wire.test.ts": "session-archive-wire.test.ts",
     "session-archive-db.test.ts": "session-archive-db.test.ts",

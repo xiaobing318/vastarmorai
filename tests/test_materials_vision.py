@@ -60,29 +60,38 @@ def test_deployed_smartxh_fingerprint_checks_both_qwen4_shards(tmp_path):
         model.fingerprint(preset, lambda: False)
 
 
-def test_only_bounded_rasters_are_passed_to_llama(monkeypatch):
+def test_non_image_data_is_rejected():
     for bad in (b"", b"<svg/>", b"%PDF", b"\x00\x00\x01\x00", b"\x00\x00\x00\x00ftypavif"):
         with pytest.raises(model.InvalidImage):
             model.raster(bad)
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG"])
+@pytest.mark.parametrize("size,expected", [
+    ((2048, 1024), (1536, 768)), ((1024, 2048), (768, 1536)), ((57, 31), (57, 31)),
+])
+def test_only_bounded_rasters_are_passed_to_llama(monkeypatch, fmt, size, expected):
     pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtCore import QBuffer, QIODevice
     from PySide6.QtGui import QImage
 
-    root = Path(__file__).resolve().parents[1] / "src/vastarmorai-materials"
-    for suffix in ("png", "jpg"):
-        raw = next(root.rglob(f"*.{suffix}")).read_bytes()
-        url = model.raster(raw)
-        assert url.startswith("data:image/jpeg;base64,")
-        image = QImage.fromData(base64.b64decode(url.split(",")[1]))
-        assert not image.isNull() and max(image.width(), image.height()) <= 1024
     with pytest.raises(model.InvalidImage):
         model.raster(b"\x89PNG\r\n\x1a\n")
-    with monkeypatch.context() as bounds:
-        bounds.setattr(model, "_MAX_PIXELS", 1)
-        with pytest.raises(model.InvalidImage):
-            model.raster(raw)
-    monkeypatch.setattr(model, "_MAX_BYTES", len(raw) - 1)
-    with pytest.raises(model.InvalidImage):
-        model.raster(raw)
+    source = QImage(*size, QImage.Format.Format_RGB32)
+    source.fill(0xff337799)
+    encoded = QBuffer()
+    assert encoded.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert source.save(encoded, fmt)
+    raw = bytes(encoded.data())
+    url = model.raster(raw)
+    assert url.startswith("data:image/png;base64,")
+    image = QImage.fromData(base64.b64decode(url.split(",")[1], validate=True), "PNG")
+    assert not image.isNull() and (image.width(), image.height()) == expected
+    for key, bound in (("_MAX_PIXELS", expected[0] * expected[1] - 1), ("_MAX_BYTES", len(raw) - 1)):
+        with monkeypatch.context() as bounds:
+            bounds.setattr(model, key, bound)
+            with pytest.raises(model.InvalidImage):
+                model.raster(raw)
 
 
 def _stream(text, finish="stop"):
@@ -116,7 +125,7 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch):
 
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(execute), **kw))
-    async with model.connection(sampler) as client:
+    async with model.connection(model.Target(sampler, "SmartXH")) as client:
         for target in ("/impossible", "https://else.invalid/slots", "http://127.0.0.1:8080/slots",
                        "/props", "/metrics", "/slots?model=other&autoload=false", "/metrics?model=SmartXH",
                        "/props?model=other&autoload=false", "/props?model=SmartXH&autoload=true",
@@ -125,12 +134,12 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch):
                 await client.get(target)
         assert await model.slots(client) == {2: False}
         assert not await model.deferred(client)
-        assert await model.effort(client) == "xhigh"
+        assert await model.capabilities(client, True) == ("high", "xhigh")
         assert await model.transcribe(client, "raster", 2) == "接口 HDMI"
     assert calls == ["/slots", "/metrics", "/props", "/v1/chat/completions"]
     sampler.url = "http://else.invalid"
     with pytest.raises(ValueError):
-        async with model.connection(sampler):
+        async with model.connection(model.Target(sampler, "SmartXH")):
             pytest.fail("foreign destination accepted")
 
 
@@ -149,12 +158,14 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch):
 ])
 async def test_template_effort_order_and_error_boundary(props, expected):
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json=props))
-    async with httpx.AsyncClient(transport=transport, base_url="http://unit") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://unit",
+                                 params={"model": "SmartXH"}) as client:
         if expected is None:
             with pytest.raises(ValueError):
-                await model.effort(client)
+                await model.capabilities(client, True)
         else:
-            assert await model.effort(client) == expected
+            levels = await model.capabilities(client, True)
+            assert (levels[-1] if levels else "") == expected
 
 
 @pytest.mark.parametrize("level", ["xhigh", ""])
@@ -180,28 +191,45 @@ async def test_deep_request_is_scoped_and_discards_reasoning(level):
     assert deep.get("reasoning_effort") == (level or None)
     assert not {"thinking_budget_tokens", "reasoning_budget_tokens", "max_tokens"}.intersection(deep)
     assert deep["response_format"] == {"type": "json_object"}
-    for body, limit in ((check, 128), (ocr, 1200)):
-        assert body["chat_template_kwargs"] == {"enable_thinking": False}
-        assert body["max_tokens"] == limit and "reasoning_effort" not in body
+    assert check["chat_template_kwargs"] == {"enable_thinking": False}
+    assert check["max_tokens"] == 128 and "reasoning_effort" not in check
+    assert ocr["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "max_tokens" not in ocr and "reasoning_effort" not in ocr
 
 
-@pytest.mark.parametrize("stream", [
-    _stream('{"answer": "截断"}', "length"),
-    _stream('{"answer": "ok"}').replace("[DONE]", ""),
-    _stream('{"answer": "重复", "answer": "覆盖"}'),
-    _stream('{"answer":"<think>private</think>"}'),
-    _stream(r'{"answer":"\u003cthink>hidden"}'),
-    _stream('{"answer":NaN}'),
-    _stream('["invalid"]'),
-    'data: {"choices":[{"delta":{"tool_calls":[{}]}}]}\n' + _stream("{}"),
-    'data: {"choices":[{"delta":{"reasoning_content":1}}]}\n' + _stream("{}"),
-    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n' + _stream("{}"),
+@pytest.mark.parametrize("stream, completed", [
+    (_stream('{"answer": "截断"}', "length"), False),
+    (_stream('{"answer": "ok"}').replace("[DONE]", ""), False),
+    (_stream('{"answer": "重复", "answer": "覆盖"}'), True),
+    (_stream('{"answer":"<think>private</think>"}'), True),
+    (_stream(r'{"answer":"\u003cthink>hidden"}'), True),
+    (_stream('{"answer":NaN}'), True),
+    (_stream('["invalid"]'), True),
+    (_stream(''), True),
+    ('data: {"choices":[{"delta":{"tool_calls":[{}]}}]}\n' + _stream("{}"), False),
+    ('data: {"choices":[{"delta":{"reasoning_content":1}}]}\n' + _stream("{}"), False),
+    ('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n' + _stream("{}"), False),
 ])
-async def test_deep_protocol_rejects_ambiguous_responses(stream):
+async def test_deep_protocol_rejects_ambiguous_responses(stream, completed):
     transport = httpx.MockTransport(lambda _: httpx.Response(200, text=stream))
     async with httpx.AsyncClient(transport=transport, base_url="http://unit") as client:
-        with pytest.raises(model.InvalidImage):
+        with pytest.raises(model.InvalidImage) as error:
             await model.deep_complete(client, 1, "read", json_object=True)
+        assert isinstance(error.value, model.InvalidReply) is completed
+
+
+async def test_screen_escalates_an_unusable_answer_only_after_normal_stream_completion():
+    from vastarmorai_service_manager.materials_sync.pipeline.assessment import screen
+
+    view = {"location": "原件首页", "text": "浅色说明"}
+    stream = _stream("没有按要求返回 JSON")
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=stream))
+    async with httpx.AsyncClient(transport=transport, base_url="http://unit") as client:
+        assert await screen(client, 1, view) == "uncertain"
+        stream = stream.replace("[DONE]", "")
+        with pytest.raises(model.InvalidImage) as error:
+            await screen(client, 1, view)
+        assert not isinstance(error.value, model.InvalidReply)
 
 
 @pytest.mark.parametrize("delta", [None, {"content": ""}, {"reasoning_content": " "},
@@ -306,7 +334,7 @@ def test_stop_flushes_short_batch_after_join_once(monkeypatch):
 def pipeline(monkeypatch):
     item = dict(data=b"original", sha256=sha256(b"original").hexdigest(), revision="rev", done=0, total=2)
     reviews = SimpleNamespace(next_image=Mock(return_value=item), submit_image=Mock(),
-                              automatic=Mock(return_value=None))
+                              flush=Mock())
     monkeypatch.setattr(materials_sync, "reviews", reviews, raising=False)
 
     @asynccontextmanager
@@ -322,27 +350,32 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(model, "resident", AsyncMock(return_value=(10, 123, 1.5)))
     monkeypatch.setattr(model, "raster", Mock(return_value="image"))
     monkeypatch.setattr(model, "transcribe", AsyncMock(return_value="HDMI"))
-    return _runtime(), SimpleNamespace(ready=AsyncMock(return_value=True)), reviews
+    runtime = _runtime()
+    runtime._resident = model.resident.return_value
+    return runtime, SimpleNamespace(ready=AsyncMock(return_value=True)), reviews
 
 
-async def test_worker_identity_and_effective_level_bind_both_processors(pipeline, monkeypatch, tmp_path):
+async def test_effort_changes_only_execution_identity_for_both_processors(pipeline, monkeypatch, tmp_path):
     from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     runtime, probe, _ = pipeline
+    runtime._resident = None
     runtime.manager.directory = tmp_path
-    base = {"text": "text", "visual": "picture", "transcription": "ocr"}
+    (tmp_path / "models.ini").write_text("[Example]\nmodel=example.gguf")
+    base = {"text": "text", "visual": "picture", "transcription": "ocr", "model": "a" * 64}
     weights = Mock(side_effect=lambda *_: base.copy())
     monkeypatch.setattr(knowledge_understand, "fingerprints", weights)
-    monkeypatch.setattr(model, "effort", AsyncMock(side_effect=["xhigh", httpx.ConnectError("missing"), ""]))
+    monkeypatch.setattr(model, "capabilities", AsyncMock(side_effect=[("xhigh",), httpx.ConnectError("missing"), ()]))
     probe.ready.return_value = False
     with pytest.raises(vision._Pause):
         await runtime.prepare(probe)
-    model.effort.assert_not_called()
+    model.capabilities.assert_not_called()
     probe.ready.return_value = True
     first = await runtime.prepare(probe)
     assert first == await runtime.prepare(probe)
-    model.effort.assert_awaited_once()
+    model.capabilities.assert_awaited_once()
     assert runtime.snapshot()["visionProgress"]["reasoningEffort"] == "xhigh"
+    execution = runtime.execution
     model.resident.return_value = (10, 124, 1.6)
     with pytest.raises(vision._Pause):
         await runtime.prepare(probe)
@@ -350,28 +383,30 @@ async def test_worker_identity_and_effective_level_bind_both_processors(pipeline
     second = await runtime.prepare(probe)
     assert weights.call_count == 2
     assert first["transcription"] == second["transcription"] == "ocr"
-    assert first["text"] != second["text"] and first["visual"] != second["visual"]
+    assert first == second
+    assert all(execution[key] != runtime.execution[key] for key in ("text", "visual"))
     assert runtime.snapshot()["visionProgress"]["reasoningEffort"] == "webui-max"
 
 
-async def test_failed_deep_probe_still_allows_independent_ocr(pipeline, monkeypatch, tmp_path):
-    from vastarmorai_service_manager.materials_sync import knowledge_understand, knowledge_worker
+async def test_failed_deep_probe_also_suspends_ocr(pipeline, monkeypatch, tmp_path):
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     runtime, probe, reviews = pipeline
+    runtime._resident = None
     runtime.manager.directory = tmp_path
+    (tmp_path / "models.ini").write_text("[Example]\nmodel=example.gguf")
     runtime.scheduler.intake = SimpleNamespace(generation=1)
-    monkeypatch.setattr(knowledge_worker.KnowledgeWorker, "step", AsyncMock(return_value=False))
     monkeypatch.setattr(knowledge_understand, "fingerprints",
-                        lambda *_: {"text": "text", "visual": "picture", "transcription": "ocr"})
-    monkeypatch.setattr(model, "effort", AsyncMock(side_effect=ValueError("unsupported")))
-    reviews.submit_image.side_effect = lambda *_a, **_kw: runtime._stop.set()
-    async with asyncio.timeout(3):
-        await runtime._loop(probe)
-    model.transcribe.assert_awaited_once()
+                        lambda *_: {"text": "text", "visual": "picture", "transcription": "ocr", "model": "a" * 64})
+    monkeypatch.setattr(model, "capabilities", AsyncMock(side_effect=ValueError("unsupported")))
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    with pytest.raises(vision._Pause):
+        await runtime._step(probe)
+    model.transcribe.assert_not_awaited()
+    reviews.submit_image.assert_not_called()
     assert not runtime.identities and runtime.repository.vision_model == "ocr"
     assert runtime._resident is None and runtime._weights_worker == model.resident.return_value
-    assert runtime.snapshot()["visionProgress"]["width"] == 1
-    model.deferred.assert_awaited_once()
 
 
 @pytest.mark.parametrize("purpose", ["understand", "verify", "ocr"])
@@ -379,7 +414,7 @@ async def test_failed_deep_probe_still_allows_independent_ocr(pipeline, monkeypa
 async def test_single_lane_uses_wave_protocol_without_calibration(wave_server, monkeypatch, purpose, scenario):
     server = wave_server
     runtime = server.vision = _runtime()
-    runtime._level = "xhigh"
+    runtime.level = "xhigh"
     runtime.scheduler.intake = SimpleNamespace(generation=1)
     server.progress = scenario != "unacknowledged"
     server.deferred = scenario == "queued"
@@ -392,8 +427,7 @@ async def test_single_lane_uses_wave_protocol_without_calibration(wave_server, m
     monkeypatch.setattr(model, "connection", connection)
     assert runtime.parallelism == 1 and runtime.capacity.task is None
     if purpose == "ocr":
-        # The effort probe may have failed after the OCR weights were verified.
-        runtime._weights_worker = server.worker
+        runtime._resident = runtime._weights_worker = server.worker
         item = dict(data=b"original", sha256=sha256(b"original").hexdigest(), revision="rev", done=0, total=2)
         reviews = SimpleNamespace(next_image=Mock(return_value=item), submit_image=Mock())
         monkeypatch.setattr(materials_sync, "reviews", reviews, raising=False)
@@ -442,6 +476,7 @@ async def test_single_lane_uses_wave_protocol_without_calibration(wave_server, m
 
 async def test_ocr_fallback_rejects_changed_worker_after_effort_probe_failed(pipeline):
     runtime, probe, reviews = pipeline
+    runtime._resident = None
     runtime._weights_worker = (10, 121, 1.4)
     with pytest.raises(vision._Pause):
         await runtime._step(probe)
@@ -511,116 +546,20 @@ async def test_rotation_gives_official_worker_a_turn_during_bulk_import(pipeline
     assert order == ["manual", "urgent", "official"]
 
 
-async def test_vision_independent_of_hybrid_and_publishes_only_review_batches(pipeline):
+async def test_vision_independent_of_hybrid_and_rescans_without_manual_retry(pipeline):
     runtime, probe, reviews = pipeline
     assert runtime.scheduler.embedding.snapshot()["hybridStatus"] == "disabled"
     assert await runtime._step(probe)
     reviews.submit_image.assert_called_once_with(runtime.repository, reviews.next_image.return_value,
                                                   "model", "HDMI", error="")
-    runtime.scheduler.submit.assert_not_called()
+    assert not runtime.ocr_changed.is_set()
     reviews.next_image.return_value = None
-    request = {"ids": ["confirmed-by-independent-source"], "revision": "rev"}
-    reviews.automatic.return_value = request
-    runtime.scheduler.submit.return_value = "approval"
-    runtime.repository.report = Mock(side_effect=[{"status": "running"}, {"status": "success"}])
-    assert await runtime._step(probe)
-    assert runtime.snapshot()["visionStatus"] == "waiting"
-    assert runtime._review_busy("rev")
-    reviews.automatic.return_value = None
-    assert not runtime._review_busy("rev")
     assert not await runtime._step(probe)
-    runtime.scheduler.submit.assert_called_once_with("review", review=request)
-    runtime.repository.report.assert_called_with("approval")
+    reviews.flush.assert_called_once_with(runtime.repository)
+    assert runtime.ocr_changed.is_set() and not runtime.backfill.is_set()
+    runtime.scheduler.submit.assert_not_called()
     assert runtime.snapshot()["visionStatus"] == "ready"
     assert not runtime.writes.active
-
-
-async def test_automatic_publication_waits_for_success_and_reselects_eligible_ids(pipeline, monkeypatch):
-    runtime, probe, reviews = pipeline
-    reviews.next_image.return_value = None
-    reviews.automatic.side_effect = [
-        *({"ids": [str(i)], "revision": "rev"} for i in range(5)), None,
-    ]
-    outcomes = iter(["running", "failed", "cancelled", "interrupted", None, "success"])
-    calls = []
-    now = 0
-
-    def submit(action, *, review):
-        assert action == "review" and review["ids"] == [str(len(calls))]
-        calls.append(now)
-        return f"task-{len(calls)}"
-
-    def report(identifier):
-        assert identifier == f"task-{len(calls)}"
-        state = next(outcomes)
-        return {"status": state} if state else None
-
-    async def sleep(seconds):
-        nonlocal now
-        now += seconds
-        assert not runtime.writes.active
-        if runtime.snapshot()["visionStatus"] == "ready" or now > 100:
-            runtime._stop.set()
-
-    runtime.scheduler.submit.side_effect = submit
-    runtime.repository.report = report
-    monkeypatch.setattr(vision, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(vision, "asyncio", SimpleNamespace(sleep=sleep))
-    await runtime._loop(probe)
-    assert calls == [0, 5.5, 15.5, 35.5, 75.5]
-    assert runtime.snapshot()["visionStatus"] == "ready"
-    assert not runtime._retry_delay
-
-
-def test_new_revision_discards_old_review_delay():
-    runtime = _runtime()
-    runtime._review_task = "approval"
-    runtime._review_revision = "rev"
-    runtime.repository.report = Mock(return_value={"status": "cancelled"})
-    assert runtime._review_busy("rev")
-    assert not runtime._review_busy("another revision")
-    assert not runtime._retry_delay
-
-
-async def test_retry_after_discarded_publication_uses_actual_task_outcome(reviewed_site, monkeypatch):
-    from vastarmorai_service_manager.materials_sync import reviews
-
-    repo, _ = reviewed_site
-    runtime = _runtime()
-    runtime.repository = runtime.scheduler.repository = repo
-    probe = SimpleNamespace(ready=AsyncMock(return_value=True))
-    monkeypatch.setattr(runtime, "_infer", AsyncMock(return_value=CURRENT))
-    clock = Mock(return_value=0)
-    monkeypatch.setattr(vision, "time", SimpleNamespace(monotonic=clock))
-    original = repo.head()
-    attempts = []
-
-    def submit(action, *, review):
-        task = str(len(attempts))
-        repo.start(task, action)
-        attempts.append(review)
-        return task
-
-    runtime.scheduler.submit.side_effect = submit
-    assert await runtime._step(probe)  # Recognized, not yet approved.
-    assert await runtime._step(probe)
-    assert runtime._review_busy(original.revision)
-    failed = reviews.apply(repo, **attempts[0])
-    repo.discard(failed["candidate"])
-    repo.finish("0", "failed", failed)
-    assert original.revision == repo.head().revision
-    assert runtime._review_busy(original.revision)
-    clock.return_value = 5
-    assert not runtime._review_busy(original.revision)
-    assert await runtime._step(probe)
-    assert attempts == [attempts[0], attempts[0]]
-    succeeded = reviews.apply(repo, **attempts[1])
-    repo.activate(succeeded["candidate"], original.active, task="1", report=succeeded)
-    repo.finish("1", "success", succeeded)
-    assert not runtime._review_busy(repo.head().revision)
-    assert not await runtime._step(probe)
-    assert reviews.listing(repo)["items"][0]["status"] == "approved"
-    assert runtime._infer.await_count == 1 and len(attempts) == 2
 
 
 @pytest.mark.parametrize("reason", ["foreground", "update", "version", "drain", "stop", "release_timeout"])
@@ -658,6 +597,9 @@ async def test_preemption_never_commits_partial_content(pipeline, reason):
     assert runtime.snapshot()["visionProgress"]["cancelled"] == 1
     if reason == "release_timeout":
         assert runtime.snapshot()["visionProgress"]["unreleased"] == 1
+        assert runtime.snapshot()["visionProgress"]["reasonCode"] == "unreleased"
+        runtime.reasoning_changed()
+        assert runtime.snapshot()["visionProgress"]["reasonCode"] == "unreleased"
         assert runtime.snapshot()["visionStatus"] == "unavailable"
     elif reason == "foreground":
         model.transcribe.side_effect = None
@@ -706,18 +648,59 @@ async def test_actual_queue_requires_confirmation_before_publication(reviewed_si
     repository, _ = reviewed_site
     runtime = _runtime()
     runtime.repository = runtime.scheduler.repository = repository
+    runtime._resident = (10, 123, 1.5)
+    monkeypatch.setattr(model, "alive", lambda worker: worker == runtime._resident)
     probe = SimpleNamespace(ready=AsyncMock(return_value=True))
     text = CURRENT if matched else "仅图片存在，需核验"
     infer = AsyncMock(return_value=text)
     monkeypatch.setattr(runtime, "_infer", infer)
     original = repository.snapshot()
     assert await runtime._step(probe)
-    assert await runtime._step(probe) is matched
+    assert not await runtime._step(probe)
     assert repository.snapshot() == original
     assert infer.await_count == 1
     row, = reviews.listing(repository)["items"]
     assert row["text"] == text and row["status"] == "pending"
-    if matched:
-        runtime.scheduler.submit.assert_called_once_with("review", review=reviews.automatic(repository))
-    else:
-        runtime.scheduler.submit.assert_not_called()
+    assert runtime.ocr_changed.is_set() and not runtime.backfill.is_set()
+    runtime.scheduler.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("pending", ["retry", "publish"])
+async def test_explicit_backfill_after_idle_keeps_following_same_revision(pipeline, monkeypatch, pending):
+    from vastarmorai_service_manager.materials_sync import knowledge_worker, official_understanding, public_review
+
+    runtime, probe, _ = pipeline
+    runtime.scheduler.intake = SimpleNamespace(generation=1)
+    monkeypatch.setattr(runtime, "current", lambda: True)
+    monkeypatch.setattr(knowledge_worker.KnowledgeWorker, "step", AsyncMock(return_value=False))
+    monkeypatch.setattr(public_review.PublicReviewWorker, "step", AsyncMock(return_value=False))
+    monkeypatch.setattr(runtime, "_step", AsyncMock(return_value=False))
+    calls = []
+
+    async def advance(worker, _probe):
+        worker.revision = "rev"
+        if runtime.backfill.is_set():
+            runtime.backfill.clear()
+            calls.append("explicit")
+            if pending == "retry":
+                worker.paths.append("manual")
+            else:
+                worker.batch["manual"] = {}
+            return True
+        if worker.paths or worker.batch:
+            calls.append(pending)
+            runtime._stop.set()
+            return True
+        return False
+
+    async def idle(_seconds):
+        if calls:
+            runtime._stop.set()
+        else:
+            runtime.backfill.set()
+
+    monkeypatch.setattr(official_understanding.OfficialWorker, "step", advance)
+    monkeypatch.setattr(vision, "asyncio", SimpleNamespace(sleep=idle))
+    async with asyncio.timeout(3):
+        await runtime._loop(probe)
+    assert calls == ["explicit", pending]

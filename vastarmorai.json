@@ -63,7 +63,12 @@
     "maxRequests": 6000,
     "maxVersions": 3,
     "hybrid": true,
-    "idleSeconds": 30
+    "idleSeconds": 30,
+    "validityEffort": "auto",
+    "reasoningEffort": "auto",
+    "reviewEffort": "auto",
+    "previewEffort": "auto",
+    "reasoningModel": ""
   },
   "admin": {
     "host": "127.0.0.1",

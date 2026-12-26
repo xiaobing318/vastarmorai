@@ -1,5 +1,5 @@
-import { adminApiPrefix, ApiError, type api } from './api';
-import { root, type Edition } from './materials';
+import { adminApiPrefix, ApiError, knowledgeRoot, type api } from './api';
+import { readMaterial, writeMaterial, root, type Edition } from './materials';
 
 interface Ticket {
   status: 'pending' | 'failed' | 'ready';
@@ -98,18 +98,21 @@ async function writeDatabase(url: string, file: Destination, signal: AbortSignal
 }
 
 export async function download(
-  request: typeof api, signal: AbortSignal, selection: { revision: string; version?: number; sha256?: string },
+  request: typeof api, signal: AbortSignal,
+  selection: { revision: string; version?: number; sha256?: string } | { revision: string; id: string; waitId: string; attachment?: string },
   file?: Destination,
 ) {
   signal.throwIfAborted();
-  const { taskId } = await request<{ taskId: string }>(
-    root + (selection.sha256 ? '/asset' : '/export'), 'POST', selection, signal,
+  const { taskId } = await writeMaterial<{ taskId: string }>(request,
+    'waitId' in selection ? knowledgeRoot + '/waiting-original' : root + (selection.sha256 ? '/asset' : '/export'),
+    selection, signal,
   );
+  if (typeof taskId !== 'string' || !taskId.trim()) throw new ApiError(0, 'materials_write_unknown', '');
   const path = root + '/tickets/' + encodeURIComponent(taskId);
   const prefix = adminApiPrefix + root + '/download/';
   const limit = Date.now() + 300_000;
   while (!signal.aborted && Date.now() < limit) {
-    const ticket = await request<Ticket>(path, 'GET', undefined, signal);
+    const ticket = await readMaterial<Ticket>(request, path, signal);
     signal.throwIfAborted();
     if (ticket.status === 'ready' && ticket.url?.startsWith(prefix)
         && /^[0-9a-f]{64}$/.test(ticket.url.slice(prefix.length))) {

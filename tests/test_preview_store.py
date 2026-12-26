@@ -159,8 +159,8 @@ def test_loss_or_partial_write_of_rejection_blocks_official_previews(site, monke
 async def test_local_reader_contract_and_resource_revalidation(repo, monkeypatch):
     queue = _add(repo)
     _allow(queue)
-    scheduler = SimpleNamespace(intake=queue, vision=SimpleNamespace(identities={"visual": "model"}, current=lambda: True),
-                                log=logging.getLogger())
+    vision = SimpleNamespace(identities={"visual": "model"}, current=lambda purpose: purpose == "public_review")
+    scheduler = SimpleNamespace(intake=queue, vision=vision, log=logging.getLogger())
     manager = SimpleNamespace(materials_sync=scheduler, route_generation=3, mcp_owners={"docs": 1})
     app = Starlette(routes=routes.preview_routes(manager))
     prefix = routes._PREFIX

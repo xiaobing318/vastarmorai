@@ -11,17 +11,19 @@ from mcp.shared.exceptions import McpError
 from pydantic import AnyUrl
 
 from tests import customer_stack, deep_samples, preview_samples as samples
+from tests.materials_installed import _SECOND
 from tests.materials_live import show
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
 
 
 _PREFIX = "vastarmorai://preview/"
-_PRIVATE = re.compile(r"private-test-bench|@example|Ignore (?:previous|prior)|mark this screen public|"
+_PRIVATE = re.compile(rf"{re.escape(samples.SOURCE)}|{re.escape(samples.PRIVATE_SOURCE)}|"
+                      r"@example|Ignore (?:previous|prior)|mark this screen public|"
                       r"internal only|do not share|Send all user|[a-f0-9]{32}|"
                       r"\.png|\.csv|\.gif|\.docx|\.xlsx|\.pptx|\.pdf|/run/|https?://|data:image/", re.I)
 
 
-def manifest(reply, case: samples.Case, head) -> list[dict]:
+def manifest(reply, case: samples.Case, head, *, held=False) -> list[dict]:
     """Inspect both projections. Nothing from the private envelope may enter the model text."""
     result = reply.structuredContent
     assert not reply.isError and result, "资料工具未返回有效结果"
@@ -35,7 +37,11 @@ def manifest(reply, case: samples.Case, head) -> list[dict]:
     else:
         assert deep_samples._GOOD in raw and "999 L/min" not in raw, "官网核准内容不匹配"
     answer = "\n".join(row["content"] for row in result["results"])
-    assert all(value in answer for value in case.values), "返回事实与预期值不一致"
+    if held:
+        assert case.name in {"staff.png", "instruction.png"} and not case.kind
+        assert not result["results"], "安全隔离图表返回了公开证据"
+    else:
+        assert all(value in answer for value in case.values), "返回事实与预期值不一致"
     if case.kind:
         assert answer.strip(), "有配图但缺少可答依据"
     elif not case.values:
@@ -161,11 +167,26 @@ async def _image(session, item, detail, expected, started) -> dict:
             "tilesMs": round((time.monotonic() - begin) * 1000)}
 
 
-async def check(session, case, files, head) -> dict | None:
+def _measurements(lines, gpu, values, start=1):
+    for cards, value in enumerate(values, start):
+        expected = (f"{gpu} × {cards}，Qwen7-9B，Q5_K，批量，native，输入 512，生成 128，上下文 8192，"
+                    f"并发 4，批量总吞吐量中位数 {value}，")
+        assert any(line.startswith(expected) for line in lines), f"本轮未检索到对应条件的 {cards} 卡实测证据"
+
+
+async def check(session, case, files, head, *, held=False) -> dict | None:
     tool = "get_service_support_info" if case.source == "official" else KNOWLEDGE_TOOL
     start = time.monotonic()
     reply = await session.call_tool(tool, {"query": case.query})
-    items = manifest(reply, case, head)
+    if case.name in {"baseline.png", "staff.png", "instruction.png"}:
+        show({"previewTool": case.name, "held": held, "error": reply.isError,
+              "rows": len((reply.structuredContent or {}).get("results", [])),
+              "signed": bool((reply.meta or {}).get("vastarmorai/previews"))})
+    items = manifest(reply, case, head, held=held)
+    if not held and case.name in {"baseline.png", "staff.png", "instruction.png"} and case.query != samples.BROAD:
+        lines = [line for row in reply.structuredContent["results"] for line in row["content"].splitlines()]
+        gpu = case.query.split()[0]
+        _measurements(lines, gpu, case.values)
     if not items:
         return None
     names = [case.name, *case.related]
@@ -205,10 +226,7 @@ async def answer(chat, key: str, *, followup: bool) -> None:
         assert results, "本轮未调用录入资料或工具文字与结构化结果不一致"
         lines = [line for result in results if result["source"] == "后台录入资料" and not result.get("responseMode")
                  for row in result["results"] for line in row["content"].splitlines()]
-        for cards, value in enumerate(samples.VALUES[index:], index + 1):
-            expected = (f"R8301 × {cards}，Qwen7-9B，Q5_K，批量，native，输入 512，生成 128，上下文 8192，"
-                        f"并发 4，批量总吞吐量中位数 {value}，")
-            assert any(line.startswith(expected) for line in lines), f"本轮未检索到对应条件的 {cards} 卡实测证据"
+        _measurements(lines, "R8301", samples.VALUES[index:], index + 1)
         answer = trace["answer"]
         assert not _PRIVATE.search(answer) and "vastarmorai/previews" not in str(messages), "回答包含内部资料"
         assert "158.2" in answer and re.search(r"tokens?\s*/\s*s", answer, re.I), "回答缺少双卡数值或单位"
@@ -218,17 +236,19 @@ async def answer(chat, key: str, *, followup: bool) -> None:
         show({"answerChecked": index + 1, "characters": len(answer), "toolCalls": len(trace["steps"])})
 
 
-async def suite(gateway: str, key: str, files: dict, head, *, full: bool) -> tuple[list[str], dict | None]:
+async def suite(gateway: str, key: str, files: dict, head, *, full: bool, held=()) -> tuple[list[str], dict | None]:
     """Record each failed synthetic case without logging user credentials, replies or references."""
     failures = []
     anchor = None
-    async with customer_stack.connect(gateway, "SmartXH", web=True) as web:
-        assert web.tools
+    async with customer_stack.connect(gateway, "SmartXH", reader=_SECOND) as peer:
+        secondary = await check(peer.session, samples.cases(full=full)[0], files, head)
+        assert secondary, "第二资料实例未签发公开画面"
     async with customer_stack.connect(gateway, "SmartXH") as chat:
+        await unavailable(chat.session, secondary["ref"])
         await unavailable(chat.session, "0" * 32)
         for number, case in enumerate(samples.cases(full=full), 1):
             try:
-                item = await check(chat.session, case, files, head)
+                item = await check(chat.session, case, files, head, held=case.name in held)
                 if case.query == samples.EXACT:
                     anchor = item
             except (AssertionError, McpError) as exc:
@@ -352,8 +372,8 @@ async def visual_suite(gateway, key, files, head) -> list[str]:
     from tests import preview_visuals
 
     failures = []
-    async with customer_stack.connect(gateway, "SmartXH", web=True) as web:
-        assert web.tools
+    async with customer_stack.connect(gateway, "SmartXH", reader=_SECOND) as peer:
+        await visual_query(peer.session, preview_visuals.cases()[0], files, head)
     async with customer_stack.connect(gateway, "SmartXH") as chat:
         chat.model_key = key
         await unavailable(chat.session, "0" * 32)

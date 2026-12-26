@@ -198,6 +198,10 @@ def _verify_audit_subset(notes: dict, copied: dict, paths: set[str]) -> None:
 
 def validate_export(source: Path, target: Path, selected: int | None = None) -> None:
     """Read every original and match links, evidence, tasks and all selected revisions."""
+    from vastarmorai_service_manager.materials_sync import knowledge_retained, knowledge_transfer
+    from vastarmorai_service_manager.materials_sync.knowledge_store import HOLD_RECORD
+    from vastarmorai_service_manager.materials_sync.repository import RECEIPTS
+
     with database.reader(source) as src, database.reader(target) as dst:
         live, copy = database.read_head(src), database.read_head(dst)
         assert copy.uuid and live.uuid != copy.uuid and copy.epoch == live.epoch
@@ -218,10 +222,22 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
                 query = f"SELECT * FROM {table} WHERE {key}=?"
                 assert sorted(src.execute(query, (version,))) == sorted(dst.execute(query, (version,))), table
         # The rollback fence belongs to the source UUID and its local, unpublished jobs.
-        excluded = {"localChanges", "unconfirmed", "missingDraft", "lastRollback"}
+        excluded = {"localChanges", "unconfirmed", "missingDraft", "lastRollback", RECEIPTS, HOLD_RECORD,
+                    knowledge_transfer.REVIEWS}
         notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k not in excluded}
         extracted = {k: json.loads(v) for k, v in dst.execute("SELECT name,content FROM maintenance")}
-        assert "lastRollback" not in extracted
+        assert not excluded.intersection(extracted)
+        stamps = {r[0] for r in dst.execute(
+            "SELECT json_extract(source,'$.knowledge.stamp') FROM documents WHERE section='Knowledge'")}
+        inherited = notes.pop(knowledge_transfer.RECORD, {})
+        dispositions = extracted.pop(knowledge_transfer.RECORD, {})
+        assert dispositions.keys() <= stamps and set(dispositions.values()) <= {"waiting", "retained"}
+        assert {k: v for k, v in inherited.items() if k in stamps}.items() <= dispositions.items()
+        safety = extracted.pop(knowledge_retained.RECORD, {})
+        known = knowledge_retained.scope(dst, json.dumps(notes.pop(knowledge_retained.RECORD, {})))
+        assert safety.keys() <= known.keys()
+        assert all(group.items() <= safety.get(key, {}).items() for key, group in known.items())
+        assert all(group == knowledge_retained._checked(group) for group in safety.values())
         assert notes.keys() == extracted.keys()
         if selected is not None:
             ids = dict(src.execute("SELECT path,identity FROM identities WHERE version=?", (selected,)))

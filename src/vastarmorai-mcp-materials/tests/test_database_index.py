@@ -376,6 +376,8 @@ def test_shared_wechat_catalogs_follow_stable_identity_and_original_only(store, 
 
 
 def _reviewed_product(store, approved, revoked=()):
+    from vastarmorai_service_manager.materials_sync import reviews_cache
+
     raw = store.snapshot().documents[P].replace("AH-TEST", "AH-01 / AH-02")
     metadata = {"reviewed_fields": [], "revoked_fields": []}
     lines = []
@@ -392,7 +394,17 @@ def _reviewed_product(store, approved, revoked=()):
     raw = raw.replace("+++\n", "+++\n" + fields, 1)
     raw += "\n\n## 产品介绍\n\n" + "图文说明。" * 80 + "\n\n## 官网原件核验摘录\n\n"
     raw += "\n".join(lines)
-    store.activate(store.stage(1, {P: raw}), 1)
+    # Recreate the bound manual decisions behind these legacy attachment excerpts.
+    url = URL + "card.xlsx"
+    digest = store.put_blob("\n".join(lines).encode())
+    assets = {url: {"sha256": digest}}
+    source = {"identityKey": "product_detail:card", "fingerprint": digest,
+              "facts": {"downloads": [["产品参数", url]], "skus": ["AH-01", "AH-02"]}, "reviewedFacts": []}
+    original, = reviews_cache.inputs(P, "RX 9070 XT", source, assets)
+    for encoded in metadata["reviewed_fields"]:
+        item = reviews_cache.candidate(original, dict(json.loads(encoded), locator="A1", basis="人工核验"))
+        source["reviewedFacts"].append(dict(item, status="approved", date="2026-08-13", manual="approved"))
+    store.activate(store.stage(1, {P: raw}, sources={P: source}, links={P: [url]}, assets=assets), 1)
     return DatabaseIndex(config_for(store).materials)
 
 
@@ -402,6 +414,10 @@ def test_reviewed_specifications_follow_each_sku_and_actual_passage(store):
         response = index.search("Products", sku + " 风扇数量")
         assert "web_search" not in str(response) and "evidenceScopes" not in response
         assert f"风扇数量：{expected}" in response["results"][0]["content"]
+        assert "原文是简写时按原标签回答" in response["answerGuidance"]
+        assert "摘录同行的官网原件" in response["answerGuidance"]
+        assert "保留适用条件" in response["answerGuidance"]
+        assert "页面地址取该条结果的 sourceUrl" in response["answerGuidance"]
         assert f"风扇数量：{other}" not in str(response)
     query = "AH-01 和 AH-02 风扇数量"
     comparison = index.search("Products", query)

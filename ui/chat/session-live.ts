@@ -1,6 +1,7 @@
 /** Write-only, pre-archive stream from an actual WebUI message. Offsets are JS UTF‑16 units. */
 import type { DatabaseMessage } from '$lib/types/database';
 import { archiveRequest, ArchiveHttpError } from './session-archive-wire';
+import { taskRun } from './vastarmor-task';
 
 export interface LiveContext {
 	source: string;
@@ -46,7 +47,8 @@ export function liveWriter(
 		content: row.content || '', reasoningContent: row.reasoningContent || '', toolCalls: row.toolCalls || ''
 	};
 	let scope: LiveContext | undefined;
-	let archiveId: string | undefined, run: string | undefined;
+	let archiveId: string | undefined;
+	let run = taskRun(convId, messageId);
 	let seq = 0, contentOffset = 0, reasoningOffset = 0, sentTools = '';
 	let toolLength = 0;
 	type Watermarks = { content: number; reasoning: number; tools: number };
@@ -144,15 +146,19 @@ export function liveWriter(
 	}
 
 	function apply(frame: Frame, ack: Acknowledgement, sentAt: number) {
+		if (run && ack.run !== run) {
+			// A new gateway owns a different stream. Durable archive uploads continue separately.
+			stop();
+			return;
+		}
 		if (ack.superseded || ack.archived || (archiveId && archiveId !== ack.archiveId)) {
 			stop(ack.archived === true && !ack.superseded && (!archiveId || archiveId === ack.archiveId));
 			return;
 		}
-		const newRun = !!run && ack.run !== run;
 		archiveId = ack.archiveId;
 		run = ack.run;
-		if (newRun || (frame.op !== 'start' && ack.resetRequired && ack.seq === 0 &&
-			(frame.op === 'ping' || frame.seq !== 0))) {
+		if (frame.op !== 'start' && ack.resetRequired && ack.seq === 0 &&
+			(frame.op === 'ping' || frame.seq !== 0)) {
 			started = false;
 			restoreOnStart = true;
 			needSnapshot = false;

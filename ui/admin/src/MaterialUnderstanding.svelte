@@ -1,7 +1,9 @@
 <script lang="ts">
   import type { api, Localize } from './api';
-  import { deferredReason, matchingOriginal, officialScope, officialState } from './knowledge';
+  import MaterialProcessing from './MaterialProcessing.svelte';
+  import { unverifiedCount, deferredReason, matchingOriginal, officialScope, officialState, skipNote } from './knowledge';
   import type { Edition, MaterialDetail } from './materials';
+  import MaterialEvidence from './MaterialEvidence.svelte';
   import MaterialDownload from './MaterialDownload.svelte';
 
   let { t, request, detail, edition, revision }: {
@@ -30,11 +32,27 @@
       <p class="quiet">{t('以下内容用于核对。模型的分析和差异说明不能直接作为官网事实引用。',
         'Use this analysis and change summary for review only. They cannot be cited as official facts.')}</p>
     {/if}
+    {#if analysis.skipped?.length}
+      <details>
+        <summary>{t('已理解', 'Analyzed')} {analysis.fragments.length} · {t('未完成或跳过位置', 'Incomplete or skipped locations')} {analysis.skipped.length}</summary>
+        <ul>
+          {#each analysis.skipped as item}
+            <li>{item.name || item.url} · {item.location} · {skipNote(item, t)}
+              {#if matchingOriginal(item, detail.assets)}
+                <MaterialDownload {t} {request} {revision} {edition} sha256={item.sha256} />
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </details>
+    {/if}
     {#if analysis.errors?.length}
       <div class="feedback warning">
+        <strong>{t('处理提示', 'Processing notes')}</strong>
         {#each analysis.errors as error}<p>{error}</p>{/each}
       </div>
     {/if}
+    <MaterialProcessing {t} item={analysis} />
     {#if analysis.overview && (analysis.fragments.length > 1 || analysis.overview !== fragment?.summary)}
       <h4>{t('全文理解', 'Document analysis')}</h4>
       <p class="copy">{analysis.overview}</p>
@@ -47,7 +65,10 @@
       <label>{t('对照片段', 'Compare fragment')}
         <select bind:value={index}>
           {#each analysis.fragments as part, i}
-            <option value={i}>{i + 1} / {analysis.fragments.length} · {part.location}{part.name ? ' · ' + part.name : ''}</option>
+            <option value={i}>{i + 1} / {analysis.fragments.length} · {part.location}{part.name ? ' · ' + part.name : ''}
+              {#if part.unreviewedText?.length} · {t('待补原文', 'Unreviewed text')} {part.unreviewedText.length}{/if}
+              {#if unverifiedCount(part)} · {t('待补复核', 'Awaiting verification')} {unverifiedCount(part)}{/if}
+            </option>
           {/each}
         </select>
       </label>
@@ -71,7 +92,7 @@
           {#if fragment.uncertain}
             <p class="feedback warning">{t('待核实', 'Uncertain')} · {fragment.uncertain}</p>
           {/if}
-          {#if fragment.pending?.length}
+          {#if !fragment.proofs && fragment.pending?.length}
             <h4>{t('生成副本时的候选事实', 'Proposed facts at the time of analysis')}</h4>
             <ul>
               {#each fragment.pending as fact}
@@ -86,14 +107,17 @@
                 </li>
               {/each}
             </ul>
-            <p class="quiet">{t('后续核准或撤销可能改变引用范围。请在“待审核”中查看当前服务版本的审核记录。',
-              'Later approvals and revocations can change what may be cited. Open Review for decisions in the active edition.')}</p>
+            <p class="quiet">{t('后续核准或撤销可能改变引用范围。请在“任务与审核”中查看当前服务版本的审核记录。',
+              'Later approvals and revocations can change what may be cited. Open Tasks & review for decisions in the active edition.')}</p>
           {/if}
         </div>
       </div>
+      {#key index}<MaterialEvidence {t} part={fragment} />{/key}
     {/if}
     <small class="quiet">{t('原件关联标识', 'Source binding')} · {analysis.binding}
-      <br />{t('处理指纹', 'Processor fingerprint')} · {analysis.processor}</small>
+      <br />{t('处理指纹', 'Processor fingerprint')} · {analysis.processor}
+      {#if analysis.executionProcessor}<br />{t('执行指纹', 'Execution fingerprint')} · {analysis.executionProcessor}{/if}
+    </small>
   {:else}
     <p class="quiet">{t('仅补建当前服务版本中符合条件的官网资料。若缺少原件，请先从官网更新。',
       'Only eligible official sources in the active edition can be analyzed. Update from the website if originals are missing.')}</p>

@@ -15,7 +15,7 @@ from tests import test_materials_reviews as official
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
 from tests.test_materials_reviews import site
-from tests.test_official_previews import _approve, _search, _site
+from tests.test_official_previews import _approve, _piece, _search, _site
 from vastarmorai_mcp_materials import official_previews
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_intake, knowledge_store, preview_continuity, preview_refs as refs, preview_store as store,
@@ -347,8 +347,9 @@ def test_rejection_has_short_lock_budget_even_before_private_schema_creation(leg
 
 def test_revoked_original_stays_blocked_after_website_replaces_its_copy(copies):
     repo = copies.repo
-    for action in ("approve", "revoke"):
-        assert official._publish(repo, official._request(repo, action, copies.row["id"]))
+    assert copies.row["method"] == "vision"
+    assert official._legacy_publish(repo, official._request(repo, "approve", copies.row["id"]))
+    assert official._publish(repo, official._request(repo, "revoke", copies.row["id"]))
     copies.pages[official.IMAGE] = _picture(width=93)
     assert official._run(repo)["candidate"]
     revision = repo.head().revision
@@ -356,7 +357,11 @@ def test_revoked_original_stays_blocked_after_website_replaces_its_copy(copies):
     state = store.view(fresh, revision, "model")
     assert not state.snapshot.official and copies.row["sha256"] not in state.banned
     assert knowledge_store.preview_blocked(state.holds, copies.row["sha256"], "图片 总览")
-    assert refs.register(fresh, "A", "model", revision, copies.candidates) == [copies.other]
+    remaining, = refs.register(fresh, "A", "model", revision, copies.candidates)
+    assert remaining["ref"] != copies.other["ref"]
+    assert remaining == dict(copies.other, ref=remaining["ref"])
+    with pytest.raises(catalog.StaleRevision):
+        refs.Renderer().read(fresh, "A", "model", copies.other["ref"], "info", 0, 0)
 
 
 @pytest.mark.parametrize("suffix,label,member,scope,other", [
@@ -383,9 +388,9 @@ def _pre_upgrade(queue):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_active_pdf_revocation_only_blocks_the_verified_page(repo, legacy, monkeypatch):
     _site(repo, url=official.IMAGE.replace(".png", ".pdf"), name="poster.pdf", location="PDF 第 1 页", data=_pdf())
-    copy = repo.snapshot().official[official.KEY]
+    copy = repo.sources()[official.KEY]["understanding"]
     first, = copy["fragments"]
-    copy["fragments"].append({**first, "location": "PDF 第 2 页", "pending": ["南部站点流量测试为 38 L/min"]})
+    copy["fragments"].append(_piece(copy, first, "南部站点流量测试为 38 L/min", location="PDF 第 2 页"))
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={official.KEY: copy}), parent)
     approved = _approve(repo)
@@ -423,7 +428,8 @@ def _prune(repo):
 def _old_withdrawal(legacy, *, owner=None):
     repo, row = legacy.repo, legacy.row
     before = repo.head().active
-    confirmed = official._publish(repo, official._request(repo, "approve", row["id"]))
+    assert row["method"] == "vision"
+    confirmed = official._legacy_publish(repo, official._request(repo, "approve", row["id"]))
     # This is the durable 0.19.2 withdrawal step, before the cleaned
     # replacement can be staged. It restricts the edition containing the claim.
     repo.revoke_reviews(repo.head().revision, {row["claim"]: owner or row["owner"]})
@@ -489,18 +495,20 @@ def test_missing_legacy_digest_or_owner_mismatch_closes_images_without_repeated_
 def test_new_withdrawal_tracks_flattened_compatibility_claim_even_after_pruning(repo, monkeypatch):
     url = official.IMAGE.replace(".png", ".pdf")
     _site(repo, "ORIOLE · QUIET · 排量: +18.60 L/min", url=url, name="a.pdf", location="PDF 第 1 页", data=_pdf())
-    copy = repo.snapshot().official[official.KEY]
+    copy = repo.sources()[official.KEY]["understanding"]
     first, = copy["fragments"]
-    copy["fragments"].append({**first, "location": "PDF 第 2 页", "pending": ["北部站点流量测试图"]})
+    copy["fragments"].append(_piece(copy, first, "北部站点流量测试图", location="PDF 第 2 页"))
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={official.KEY: copy}), parent)
     revoked, = [r for r in _approve(repo) if r["locator"] == "PDF 第 1 页"]
     official._publish(repo, official._request(repo, "revoke", revoked["id"]))
     assert len(repo.maintenance("revokedReviews")) == 2
-    first["pending"] = []
+    copy = repo.sources()[official.KEY]["understanding"]
+    copy["fragments"][0] = _piece(copy, first)
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={official.KEY: copy}), parent, max_versions=1)
-    assert all(row["id"] != revoked["id"] for row in repo.sources()[official.KEY]["reviewedFacts"])
+    surviving, = repo.sources()[official.KEY]["reviewedFacts"]
+    assert surviving["id"] != revoked["id"] and surviving["locator"] == "PDF 第 2 页"
     monkeypatch.setattr(cache, "revocation_origins", lambda *_: pytest.fail("already recorded at withdrawal"))
     state = store.view(Intake(repo), repo.head().revision, "model")
     assert not state.unknown and state.frames[official.KEY, 0].key in state.blocked

@@ -11,6 +11,7 @@ import mimetypes
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import re
 import sqlite3
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -22,7 +23,7 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDo
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, comparison, evidence, knowledge_store, originals, ownership
+from . import catalog, comparison, evidence, knowledge_store, knowledge_transfer, originals, ownership
 from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
@@ -30,6 +31,7 @@ from .schema import SCHEMA as _SCHEMA, encode as _json, fingerprint as _digest, 
 
 
 _MAINTENANCE = ("source-manifest", "source-conflicts", "manual-downloads", "parameter-source-differences")
+RECEIPTS = "localKnowledgeReceipts"
 
 
 def _now() -> str:
@@ -132,6 +134,7 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
         raise ValueError("资料候选版本状态不一致")
     if db.execute("SELECT seed_digest FROM publication").fetchone()[0] != _seed_digest(db):
         raise ValueError("人工核验记录摘要不匹配")
+    _receipts(db)
     for version in versions:
         _check_version(db, version)
         _check_revocations(db, version)
@@ -266,7 +269,25 @@ def _require_parent(db: sqlite3.Connection, parent: int) -> database.Head:
     return current
 
 
-def _update_observations(db: sqlite3.Connection, name: str, changes: dict[str, int | bool | str]) -> None:
+def _receipts(db: sqlite3.Connection) -> dict[str, int]:
+    row = db.execute("SELECT content FROM maintenance WHERE name=?", (RECEIPTS,)).fetchone()
+    saved = json.loads(row[0]) if row else {}
+    if not isinstance(saved, dict) or any(
+        not re.fullmatch("[0-9a-f]{32}", key) or type(value) is not int or value < 1 for key, value in saved.items()
+    ):
+        raise ValueError("录入发布回执不完整")
+    return saved
+
+
+def knowledge_state(db: sqlite3.Connection) -> tuple[dict[str, int], database.Head, int]:
+    """Read sealed acknowledgements and the rollback boundary in the same snapshot."""
+    if db.execute("SELECT seed_digest FROM publication").fetchone()[0] != _seed_digest(db):
+        raise ValueError("录入发布回执摘要不匹配")
+    row = db.execute("SELECT json_extract(content,'$.epoch') FROM maintenance WHERE name='lastRollback'").fetchone()
+    return _receipts(db), database.read_head(db), row[0] if row else 0
+
+
+def _update_observations(db: sqlite3.Connection, name: str, changes: dict[str, int | bool | str | list]) -> None:
     """Checks survive a document rollback. Only a fresh observation can clear one."""
     if not changes:
         return
@@ -483,6 +504,9 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
             continue
         previous = json.loads(row[0])
         result = dict(source)
+        if "summaryDisposition" in previous and path not in changed:
+            # A date-only refresh cannot reopen a completed or suspended analysis.
+            result.setdefault("summaryDisposition", previous["summaryDisposition"])
         result.pop("understanding", None)
         if "understanding" in previous:
             # Checked again after changing raw text and attachment links in this transaction.
@@ -614,11 +638,20 @@ class Repository:
             upgrade(path)
         with database.reader(path) as db:
             uid = _validate(db, full=not created)
+            validated_head = database.read_head(db)
+            running = db.execute("SELECT id FROM tasks WHERE status='running'").fetchone()
         with _writer(path) as db:
             # The same writer lease protects _record and the scheduler's reservations.
             # Re-read after acquiring it so startup cannot overwrite a concurrent veto.
-            if database.read_head(db).uuid != uid:
+            current = database.read_head(db)
+            if current.uuid != uid:
                 raise ValueError("资料库登记已发生变化")
+            # A concurrent restriction can advance the epoch. Only abandon candidates
+            # and tasks that were present when this instance inspected the database.
+            active_task = db.execute("SELECT id FROM tasks WHERE status='running'").fetchone()
+            if (current.pending is not None and current != validated_head
+                    or active_task is not None and active_task != running):
+                raise ValueError("启动检查期间出现新的资料任务或候选版本")
             marker = ownership.registration(path) or {}
             registered = marker.get("uuid") == uid and ownership.registered(path, marker)
             slot = _local_slot(db, marker)
@@ -665,6 +698,22 @@ class Repository:
         with database.reader(self.path) as db:
             row = db.execute("SELECT content FROM maintenance WHERE name=?", (name.removesuffix(".json"),)).fetchone()
             return json.loads(row[0]) if row else {}
+
+    def knowledge_receipts(self) -> dict[str, int]:
+        """Read only sealed local acknowledgements, including those for pruned versions."""
+        with database.reader(self.path) as db:
+            return knowledge_state(db)[0]
+
+    def clear_receipts(self, ids: set[str]) -> None:
+        if ids:
+            with _writer(self.path) as db:
+                _update_observations(db, RECEIPTS, dict.fromkeys(ids, False))
+
+    def clear_reviews(self, moves: dict) -> None:
+        with _writer(self.path) as db:
+            current = knowledge_transfer._read(db, knowledge_transfer.REVIEWS)
+            _update_observations(db, knowledge_transfer.REVIEWS, {
+                stamp: False for stamp, move in moves.items() if current.get(stamp) == move})
 
     def missing_by_identity(self) -> dict[str, int]:
         with database.reader(self.path) as db:
@@ -754,6 +803,28 @@ class Repository:
               assets: dict[str, dict] | None = None, links: dict[str, list[str]] | None = None,
               missing: dict[str, int] | None = None, expected_revision: str | None = None,
               understandings: dict[str, dict] | None = None) -> int:
+        return self._stage(parent, changes, sources=sources, assets=assets, links=links, missing=missing,
+                           expected_revision=expected_revision, understandings=understandings)
+
+    def stage_removal(self, parent: int, changes: dict[str, str | None], *, expected_revision: str,
+                      datasets: dict[str, str], restrictions: dict[str, str], sources: dict[str, dict],
+                      assets: dict[str, dict], links: dict[str, list[str]]) -> int:
+        """Delete or restore existing manual pairs in a pinned candidate only."""
+        restored = {path for path, raw in changes.items() if raw is not None}
+        if (not changes or not expected_revision or datasets.keys() != changes.keys()
+                or sources.keys() != restored or links.keys() != restored or restrictions.keys() != restored
+                or any(not path.startswith("Knowledge/") for path in changes)
+                or any(not url.startswith("knowledge:") for url in assets)
+                or {url for values in links.values() for url in values} != assets.keys()):
+            raise ValueError("删除或恢复范围无效")
+        return self._stage(parent, changes, sources=sources, assets=assets, links=links, missing=None,
+                           expected_revision=expected_revision, understandings=None, removals=datasets,
+                           restrictions=restrictions)
+
+    def _stage(self, parent: int, changes: dict[str, str | None], *, sources: dict[str, dict] | None,
+               assets: dict[str, dict] | None, links: dict[str, list[str]] | None, missing: dict[str, int] | None,
+               expected_revision: str | None, understandings: dict[str, dict] | None,
+               removals: dict[str, str] | None = None, restrictions: dict[str, str] | None = None) -> int:
         fields = {path: (knowledge_store.fields(path, raw, (sources or {}).get(path, {}))
                          if path.startswith("Knowledge/") else _fields(path, parse_document(path, raw)))
                   for path, raw in changes.items() if raw is not None}
@@ -763,6 +834,16 @@ class Repository:
             if _require_parent(db, parent).pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
             _check_version(db, parent)
+            if removals is not None:
+                owners = dict(db.execute(
+                    "SELECT path,json_extract(source,'$.knowledge.dataset') FROM documents "
+                    "WHERE version=? AND path IN (SELECT value FROM json_each(?)) AND section='Knowledge'",
+                    (parent, _json(list(removals))),
+                ))
+                if any(not name or owners.get(path) != name
+                       or path in sources and sources[path]["knowledge"]["dataset"] != name
+                       for path, name in removals.items()):
+                    raise catalog.StaleRevision("录入资料归属已变化")
             version = db.execute("INSERT INTO versions(created,confirmed) VALUES('',0) RETURNING id").fetchone()[0]
             db.execute("INSERT INTO documents SELECT ?,path,raw,source,restriction,section,title,url,status,verified "
                        "FROM documents WHERE version=?", (version, parent))
@@ -770,14 +851,17 @@ class Repository:
             db.execute("INSERT INTO links SELECT ?,path,position,url FROM links WHERE version=?", (version, parent))
             for path, raw in changes.items():
                 if raw is None:
-                    if path.startswith("Knowledge/"):
-                        raise ValueError("录入资料须从全部保留版本撤下")
+                    if path.startswith("Knowledge/") and removals is None:
+                        raise ValueError("录入资料须通过专用入口删除或撤下")
                     db.execute("DELETE FROM documents WHERE version=? AND path=?", (version, path))
                     continue
                 db.execute("INSERT INTO documents VALUES(?,?,?,'{}','',?,?,?,?,?) "
                            "ON CONFLICT(version,path) DO UPDATE SET raw=excluded.raw,restriction='',"
                            "section=excluded.section,title=excluded.title,url=excluded.url,"
                            "status=excluded.status,verified=excluded.verified", (version, path, raw, *fields[path]))
+            if restrictions:
+                db.executemany("UPDATE documents SET restriction=? WHERE version=? AND path=?",
+                               ((reason, version, path) for path, reason in restrictions.items()))
             _update_sources(db, version, sources or {}, changes)
             originals.update_assets(db, version, assets or {}, links or {}, supplement=False)
             _sync_copies(db, version, changes.keys() | (sources or {}).keys() | (links or {}).keys(),
@@ -808,7 +892,8 @@ class Repository:
 
     def activate(self, version: int, parent: int, *, generation: int | None = None,
                  expected_epoch: int | None = None, max_versions: int = 3,
-                 task: str | None = None, report: dict | None = None) -> None:
+                 task: str | None = None, report: dict | None = None,
+                 receipt: str | knowledge_transfer.Review | None = None) -> None:
         """Publish once. Pointer, task outcome, retention and observations commit together."""
         started = monotonic()
         if type(max_versions) is not int or not 1 <= max_versions <= 10:
@@ -829,6 +914,14 @@ class Repository:
                 _update_observations(db, "lastRollback", {"epoch": current.epoch + 1})
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
+            if isinstance(receipt, knowledge_transfer.Review):
+                knowledge_transfer.reviewed(db, current, version, receipt)
+                receipt = receipt.key
+            if receipt is not None:
+                if (not fresh or not isinstance(receipt, str) or not re.fullmatch("[0-9a-f]{32}", receipt)
+                        or receipt in _receipts(db)):
+                    raise ValueError("录入发布回执无效或已存在")
+                _update_observations(db, RECEIPTS, {receipt: version})
             editions = catalog.confirmed(db)
             removed = _retain(db, editions, max_versions) if fresh else []
             summary = {**(report or {}), "published": version, "version": version, "versionName": editions[version].name,
@@ -866,6 +959,8 @@ class Repository:
 
     def start(self, task_id: str, kind: str, slot: str | None = None) -> None:
         with _writer(self.path) as db:
+            if database.read_head(db).pending is not None:
+                raise RuntimeError("已有待发布的资料版本")
             if db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone():
                 raise RuntimeError("更新任务正在运行")
             marker = _local_state(self.path, db)
@@ -880,7 +975,8 @@ class Repository:
         with _writer(self.path) as db:
             db.execute("UPDATE tasks SET progress=? WHERE id=? AND status='running'", (_json(progress), task_id))
 
-    def finish(self, task_id: str, status: str, report: dict) -> None:
+    def finish(self, task_id: str, status: str, report: dict) -> dict | None:
+        """Retire only the active task's draft. Return a durable publication if already committed."""
         if status not in ("success", "failed", "cancelled", "interrupted"):
             raise ValueError("更新结果无效")
         with _writer(self.path) as db:
@@ -896,6 +992,7 @@ class Repository:
                            (_now(), status, _json(report), task_id))
             db.execute("DELETE FROM tasks WHERE rowid NOT IN (SELECT rowid FROM tasks ORDER BY rowid DESC LIMIT 30)")
         originals.prune_blobs(self.path)
+        return json.loads(row[1]) if row[0] == "success" else None
 
     def last_slot(self) -> str | None:
         with database.reader(self.path) as db:
@@ -913,9 +1010,10 @@ class Repository:
         return catalog.overview(self.path)
 
     def documents(self, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,
-                  version: int | None = None, revision: str | None = None, status: str = "", source: str = "") -> dict:
+                  version: int | None = None, revision: str | None = None, status: str = "", source: str = "",
+                  origin: str = "") -> dict:
         return catalog.documents(self.path, section, q, page, page_size, version=version, revision=revision,
-                                 status=status, source=source)
+                                 status=status, source=source, origin=origin)
 
     def document(self, path: str, *, version: int | None = None, revision: str | None = None) -> dict | None:
         return catalog.document(self.path, path, version=version, revision=revision)

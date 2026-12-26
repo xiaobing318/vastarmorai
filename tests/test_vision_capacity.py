@@ -42,19 +42,33 @@ def slots():
                                  dict(ram_free=3000*M), dict(cpu_free=1.9)])
 def test_highest_supported_width_and_pressure_recovery(tmp_path, bad):
     control = runtime(tmp_path)
+    progress = control.vision._progress
     control.refresh(sample())
     assert control.width() == 3
+    assert progress["parallelReasonCode"] == "ready"
     control.refresh(sample(vram_free=(819*M, 2000*M)))
     assert control.width() == 2
     control.refresh(sample(**bad))
     assert control.width() == 1
+    assert progress["parallelReasonCode"] == "resource_pressure"
     for n in (1, 1, 3):
         control.refresh(sample())
         assert control.width() == n
+        assert progress["parallelReasonCode"] == ("ready" if n == 3 else "stabilizing")
     control.refresh(None)
+    assert progress["parallelReasonCode"] == "telemetry_stale" and progress["calibration"] == "ready"
     assert control.width() == control.index == 1
     control.latest = sample(sampled_ns=time.monotonic_ns() - 10**9 - 1)
     assert control.width() == 1
+
+
+def test_custom_scheduler_diagnostic_has_no_inferred_code(tmp_path):
+    control = runtime(tmp_path)
+    control.publish()
+    assert control.vision._progress["parallelReasonCode"] == "ready"
+    control.publish(reason="其他调度诊断")
+    assert control.vision._progress["parallelReason"] == "其他调度诊断"
+    assert not control.vision._progress["parallelReasonCode"]
 
 
 def test_idle_cache_and_shared_kv_growth(tmp_path):
@@ -66,6 +80,7 @@ def test_idle_cache_and_shared_kv_growth(tmp_path):
     assert not capacity.fits(profile, rows, [20000]*3, 8192)
     control.refresh(sample())
     assert control.begin(rows, [20000]*3) == 2
+    assert control.vision._progress["parallelReasonCode"] == "batch_pressure"
     rows[7].update(is_processing=True, n_prompt_tokens=20000, n_prompt_tokens_cache=19000,
                    n_prompt_tokens_processed=1000, next_token=[{"n_decoded": 1000}])
     assert control.guard(rows, [20000]*2)
@@ -112,6 +127,32 @@ def test_calibration_binding_and_aggregates(tmp_path):
     assert not path.stat().st_mode & 0o077
 
 
+async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_label(tmp_path, monkeypatch):
+    from tests.test_materials_vision import _runtime
+
+    vision = _runtime()
+    vision.manager.config = SimpleNamespace(path=tmp_path / "config")
+    vision.identities = vision.execution = {"visual": "picture", "text": "reader"}
+    measured = runtime(tmp_path)
+    tiers = [dict(tier, width=n) for n, tier in measured.tiers.items()]
+    monkeypatch.setattr(capacity.cache, "testing", lambda _: None)
+
+    def measured_tiers(*_):
+        binding = vision.capacity.binding("understand")
+        return "ready", [dict(t, bindings=[binding]) for t in tiers]
+
+    monkeypatch.setattr(capacity.cache, "read", measured_tiers)
+    monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: measured.profile)
+    monkeypatch.setattr(capacity.resources, "Sampler", lambda _: SimpleNamespace(sample=lambda: sample(cpu_free=1)))
+    try:
+        await vision.capacity.start()
+        state = vision.snapshot()["visionProgress"]
+        assert state["calibration"] == "ready" and state["parallelTarget"] == 1
+        assert state["parallelReasonCode"] == "resource_pressure" and "降档" in state["parallelReason"]
+    finally:
+        await vision.capacity.close()
+
+
 def test_stalled_sampler_revokes_index_and_ui_until_three_valid_samples(tmp_path, monkeypatch):
     from tests.test_materials_vision import _runtime
 
@@ -125,10 +166,13 @@ def test_stalled_sampler_revokes_index_and_ui_until_three_valid_samples(tmp_path
     now = first.sampled_ns + 1_100_000_000
     monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic_ns=lambda: now))
     assert vision.embedding_parallelism == vision.parallelism == 1 and not vision.allow_embedding_overlap
-    assert vision.snapshot()["visionProgress"]["parallelTarget"] == 1
+    expired = vision.snapshot()["visionProgress"]
+    assert expired["parallelTarget"] == 1 and expired["parallelReasonCode"] == "telemetry_stale"
+    assert "已过期" in expired["parallelReason"] and vision._progress["parallelReasonCode"] == "ready"
     for width in [1, 1, 3]:
         control.refresh(replace(first, sampled_ns=now))
         assert vision.parallelism == vision.embedding_parallelism == width
+        assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == ("ready" if width == 3 else "stabilizing")
         now += 250_000_000
 
 
@@ -168,14 +212,46 @@ def test_known_full_kv_pauses_even_one_request_and_stops_growth(tmp_path):
 
 
 @pytest.mark.parametrize("hybrid", [True, False])
-def test_recalibration_command_uses_active_index_policy(hybrid):
+@pytest.mark.parametrize("change", ["default", "manual", "other", "custom", "arguments", "device"])
+async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypatch, hybrid, change):
     from tests.test_materials_vision import _runtime
+    from vastarmorai_service_manager.installation import default_root
+    from vastarmorai_service_manager.preset import render_preset
 
     vision = _runtime(hybrid)
-    vision.capacity.status = "missing"
-    vision.capacity.publish()
-    command = vision.snapshot()["visionProgress"]["recalibrate"]
-    assert command and (" --hybrid" in command) == hybrid
+    root = default_root()
+    raw = json.loads((root / "vastarmorai.json").read_bytes())
+    vision.manager.directory = tmp_path
+    vision.manager.config = SimpleNamespace(path=tmp_path / "config", raw=raw, models_root=tmp_path,
+                                            embedding_preset=root / raw["embeddingServer"]["modelsPreset"])
+    vision._alias = "Ornith-1.5-35B-A3B" if change == "other" else "SmartXH"
+    rendered = render_preset(root / "configure" / (vision._alias + ".ini"), tmp_path, validate_files=False)
+    if change == "custom":
+        rendered += "\nparallel = 12\n"
+    if change == "arguments":
+        raw["llamaServer"]["arguments"].append("--no-mmap")
+    if change == "device":
+        raw["embeddingServer"]["device"] = "cpu"
+    (tmp_path / "models.ini").write_text(rendered, encoding="utf-8")
+    vision.levels = ("brief", "full")
+    vision.level = "brief" if change == "manual" else "full"
+    vision.identities = vision.execution = {"visual": "visual", "text": "text"}
+    monkeypatch.setattr(vision, "current", lambda: True)
+    monkeypatch.setattr(capacity.cache, "testing", lambda _: None)
+    monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: runtime(tmp_path).profile)
+    for status in ("missing", "invalid"):
+        monkeypatch.setattr(capacity.cache, "read", lambda *_: (status, []))
+        await vision.capacity.start()
+        state = vision.snapshot()["visionProgress"]
+        assert state["parallelTarget"] == 1 and "单路" in state["parallelReason"]
+        assert state["parallelReasonCode"] == status
+        command = state["recalibrate"]
+        if change == "default" or change == "device" and not hybrid:
+            assert command and (" --hybrid" in command) == hybrid
+        else:
+            assert not command
+    monkeypatch.setattr(vision, "current", lambda: False)
+    assert not vision.snapshot()["visionProgress"]["recalibrate"]
 
 
 def test_recovery_does_not_interchange_tiers(tmp_path):
@@ -214,16 +290,21 @@ async def test_serial_profile_keeps_known_kv_limit(tmp_path, monkeypatch, parall
     assert not control.guard(rows, [20000])
     assert not control.exceeds_empty_pool(rows, 20000)
     assert "等待" in vision.snapshot()["visionProgress"]["parallelReason"]
+    assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "context_wait"
     rows[0]["n_prompt_tokens"] = 0
     assert control.begin(rows, [20000]) == 1
     assert "等待" not in vision.snapshot()["visionProgress"]["parallelReason"]
+    assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "unsupported"
     assert control.guard(rows, [20000])
     assert control.exceeds_empty_pool(rows, 524288)
     assert not control.begin(rows, [524288])
     assert "单独记录失败" in vision.snapshot()["visionProgress"]["parallelReason"]
+    assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "context_exceeded"
     assert control.begin(rows, [20000]) == 1
     assert "单独记录失败" not in vision.snapshot()["visionProgress"]["parallelReason"]
+    assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "unsupported"
     await control.close()
+    assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "checking"
 
 
 def test_unknown_request_shape_cannot_claim_verified_multislot_capacity(tmp_path):

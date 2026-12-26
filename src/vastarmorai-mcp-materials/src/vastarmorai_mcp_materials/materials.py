@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
-from . import preview_candidates
+from . import official_metrics, preview_candidates
 from .config import MaterialSettings
 from .directory import DirectoryIndex, _material_diagnostic
 from .documents import (
@@ -166,7 +166,8 @@ class MaterialIndex(DirectoryIndex):
                 scopes = (_prepare_query(phone), *additional)
             merged: dict[str, SearchHit] = {}
             for scope in scopes:
-                if _missing_model(category, scope):
+                missing = _missing_model(category, scope)
+                if missing:
                     needs_model = True
                     group = []
                 elif (category == "ServiceSupport" and not (scope.intents or scope.skus or scope.gpus)
@@ -178,6 +179,8 @@ class MaterialIndex(DirectoryIndex):
                     group = _rank_hits(candidates, scope, releases=releases or (
                         bool(phone) and category == "SocialMedia" and _release_request(scope)
                     ))
+                if snapshot.measurements and not (phone or releases or missing):
+                    group = official_metrics.rank(snapshot, candidates, scope, prepared, group)
                 group = _primary_sources(category, scope, group)
                 if len(prepared.targets) > 1 or (scope.gpus or scope.skus) and any(
                     hit.document.metadata.get("page_type") in {"product_detail", "driver_entry"} for hit in group
@@ -200,7 +203,12 @@ class MaterialIndex(DirectoryIndex):
                 evidence.append(_Evidence(scope, primary, _candidate_skus(scope, group)))
                 for hit in group:
                     previous = merged.get(hit.document.relative_path)
-                    if previous is None or hit.score > previous.score:
+                    if previous and previous.measurements and hit.measurements:
+                        cells = {(m.locator, m.index): m for m in (*previous.measurements, *hit.measurements)}
+                        merged[hit.document.relative_path] = SearchHit(
+                            hit.document, max(previous.score, hit.score), tuple(cells.values()),
+                        )
+                    elif previous is None or hit.score > previous.score:
                         merged[hit.document.relative_path] = hit
             hits = list(merged.values())
             if len(scopes) > 1:

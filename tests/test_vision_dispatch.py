@@ -13,6 +13,7 @@ from tests.test_materials_reviews import site
 from tests.test_materials_review_windows import gallery
 from tests.test_materials_vision import _runtime
 from vastarmorai_service_manager.materials_sync import reviews, vision_model as model, vision_wave as wave
+from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 from vastarmorai_service_manager.materials_sync.vision import _Pause, _Unreleased
 
 
@@ -24,6 +25,7 @@ async def dispatch(monkeypatch):
     probe = SimpleNamespace(ready=AsyncMock(return_value=True))
     rows = {i: {"is_processing": False, "n_ctx": 32768} for i in range(5)}
     capacity = vision.capacity
+    capacity.testing = True
     capacity.task = asyncio.get_running_loop().create_future()
     capacity.profile = SimpleNamespace(parallel=5, kv_unified=False)
     capacity.limit = capacity.target = 4
@@ -34,7 +36,7 @@ async def dispatch(monkeypatch):
 
     @asynccontextmanager
     async def connection(sampler):
-        assert sampler is vision.manager.sampler
+        assert sampler == vision.target
         yield object()
         if state.on_close:
             await state.on_close()
@@ -64,20 +66,20 @@ async def dispatch(monkeypatch):
     assert not vision.snapshot()["visionProgress"].get("waiting")
 
 
-def _start(state, *lengths, offset=0):
+def _start(state, *lengths, offset=0, mixed=False):
     tasks = []
     for index, length in enumerate(lengths, offset):
         request = partial(model.deep_complete, prompt="x" * length, image=None)
         request.tag = index
-        request.purpose = "verify" if index % 2 else "understand"
+        request.purpose = "verify" if mixed and index % 2 else "understand"
         tasks.append(asyncio.create_task(state.vision.generate(state.probe, request, lambda: False)))
     return tasks
 
 
 async def test_four_mixed_inputs_keep_their_own_outputs(dispatch):
-    tasks = _start(dispatch, 5, 6000, 30, 4200)
+    tasks = _start(dispatch, 5, 6000, 30, 4200, mixed=True)
     assert await asyncio.gather(*tasks) == [f"result-{i}" for i in range(4)]
-    assert dispatch.waves == [[0, 2, 3, 1]]
+    assert dispatch.waves == [[0, 2], [1, 3]]
 
 
 async def test_new_revision_waits_for_the_index_before_submitting_even_one_prefill(dispatch):
@@ -290,7 +292,7 @@ async def test_oversized_ocr_marks_only_one_original_at_a_time(dispatch, gallery
     assert not dispatch.waves
     rows = reviews.listing(repo)["items"]
     assert all("上下文容量" in row["error"] and not row["text"] for row in rows[:2])
-    assert not reviews.automatic(repo)
+    assert all(row["status"] != "approved" for row in rows[:2])
 
 
 async def test_ocr_temporary_context_pressure_retains_unprocessed_input(dispatch, gallery, monkeypatch):
@@ -304,3 +306,25 @@ async def test_ocr_temporary_context_pressure_retains_unprocessed_input(dispatch
         await vision._step(dispatch.probe)
     assert not dispatch.waves and not vision._batch
     assert reviews.next_image(repo, repo.vision_model)["url"] == urls[0]
+
+
+@pytest.mark.parametrize("outcome", [EmptyMaterial, MissingSummary, model.InvalidImage])
+async def test_only_confirmed_business_outcomes_allow_later_waves_to_continue(dispatch, monkeypatch, outcome):
+    run = wave.run
+
+    async def first_result(*args):
+        results = await run(*args)
+        if len(dispatch.waves) == 1:
+            results[0] = outcome()
+        return results
+
+    monkeypatch.setattr(wave, "run", first_result)
+    results = await asyncio.gather(*_start(dispatch, *([30] * 8)), return_exceptions=True)
+    assert isinstance(results[0], outcome)
+    assert results[1:4] == [f"result-{i}" for i in range(1, 4)]
+    if outcome is model.InvalidImage:
+        assert all(isinstance(v, _Pause) for v in results[4:])
+        assert len(dispatch.waves) == 1
+    else:
+        assert results[4:] == [f"result-{i}" for i in range(4, 8)]
+        assert len(dispatch.waves) == 2

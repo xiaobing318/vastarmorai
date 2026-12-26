@@ -170,15 +170,21 @@ class Chat:
             # This HTTP client is also used by MCP. Never give it a default model credential.
             headers = {"Authorization": f"Bearer {self.model_key}"} if self.model_key else None
             reply = await self.client.post("/v1/chat/completions", json=body, headers=headers)
-            choice = reply.raise_for_status().json()["choices"][0]
+            payload = reply.raise_for_status().json()
+            choice = payload["choices"][0]
             message = choice["message"]
             if not isinstance(message, dict):
                 raise ValueError("Invalid assistant message")
             messages.append(message)
             calls = message.get("tool_calls")
             if not calls:
+                # The last choice must explicitly finish. Truncation wins even if another
+                # part of the reply also reports a normal stop.
+                trace["finish_reason"] = "stop" if choice.get("finish_reason") == "stop" else "incomplete"
+                trace["truncated"] = any(part.get("truncated", False) is not False
+                                         for part in (payload, choice, message))
                 trace["answer"] = message.get("content")
-                if (choice["finish_reason"] != "stop" or not isinstance(trace["answer"], str)
+                if (trace["finish_reason"] != "stop" or trace["truncated"] or not isinstance(trace["answer"], str)
                         or not trace["answer"].strip()):
                     raise ValueError("Missing or incomplete model answer")
                 return
@@ -208,11 +214,14 @@ class Chat:
 
 
 @asynccontextmanager
-async def connect(gateway: str, model: str, *, web: bool = False) -> AsyncIterator[Chat]:
+async def connect(gateway: str, model: str, *, web: bool = False, reader: str = "") -> AsyncIterator[Chat]:
     service = "websearch" if web else "materials"
+    if reader and (web or reader not in {"vastarmorai-mcp-materials", "vastarmorai-mcp-materials-2"}):
+        raise ValueError("Unexpected test MCP reader")
+    target = reader or f"vastarmorai-mcp-{service}"
     async with (
         httpx.AsyncClient(base_url=gateway, headers={"Origin": gateway}, trust_env=False, timeout=600) as client,
-        streamable_http_client(gateway + f"/vastarmorai-mcp-{service}/mcp", http_client=client) as (read, write, _),
+        streamable_http_client(gateway + f"/{target}/mcp", http_client=client) as (read, write, _),
         ClientSession(read, write, read_timeout_seconds=timedelta(seconds=45)) as session,
     ):
         await session.initialize()

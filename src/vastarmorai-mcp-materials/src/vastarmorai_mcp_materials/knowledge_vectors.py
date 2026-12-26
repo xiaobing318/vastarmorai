@@ -17,8 +17,9 @@ from threading import Lock
 from vastarmorai_mcp_runtime.paths import ordinary_path
 
 from . import database, embedding_client, knowledge_metrics as metrics, preview_candidates, preview_observations
-from . import retrieval, vector_store as store
+from . import pixel_access, retrieval, vector_store as store
 from .config import EmbeddingSettings, MaterialSettings, current_embedding
+from .fragment_scope import frame_key, safety_blocks, searchable, serving_copy, unavailable_frames
 
 CHANNELS = ("original", "copy", "image")
 type Fragment = tuple[str, int]
@@ -87,55 +88,65 @@ def _chart_conditions(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _omissions(item: dict) -> tuple[set[tuple], set[tuple]]:
+    # Missing views prevent image replays. Safety decisions also cover literal text and chart records.
+    return unavailable_frames(item), safety_blocks(item)
+
+
 def _inputs(item: dict, index: int, settings: EmbeddingSettings,
-            channels: Iterable[str]) -> Iterator[tuple[str, str]]:
+            channels: Iterable[str], omissions: tuple[set[tuple], set[tuple]], permit: str = ""
+            ) -> Iterator[tuple[str, str]]:
     fragment = item["fragments"][index]
+    blocked, denied = omissions
+    if denied and frame_key(fragment) in denied:
+        return
+    excluded = bool(blocked) and frame_key(fragment) in blocked
     factual = bool(fragment.get("facts") or fragment.get("records"))
-    observations = [] if factual or fragment.get("pending") else preview_observations.observations(fragment)
+    observations = ([] if factual or excluded or not permit or fragment.get("pending")
+                    else preview_observations.observations(fragment))
     if not (factual or observations):
         return
     for channel in channels:
         if channel == "image":
-            if fragment.get("visual"):
+            if permit and fragment.get("visual") and not excluded:
                 # Include the view and parser version. A replaced inline illustration
                 # must never reuse the embedding of its predecessor.
-                key = _digest(["png-1", settings.digest, embedding_client.IMAGE_EDGE, item["digest"],
+                key = _digest(["png-2", permit, settings.digest, embedding_client.IMAGE_EDGE, item["digest"],
                                item.get("relatedDigests", []), item["name"], index, fragment["location"]])
                 yield key, ""
             continue
         if channel == "original":
             if not factual:
                 continue
-            body = fragment.get("text", "") + "\n" + _chart_terms(fragment.get("records", []))
+            body = "\n".join([*fragment.get("literals", ()), _chart_terms(fragment.get("records", []))])
         elif channel == "copy":
-            body = "\n".join(observations or [fragment.get("summary", ""), *fragment.get("facts", [])])
+            body = "\n".join(observations or fragment.get("facts", ()))
         else:
             raise ValueError("未知的资料向量通道")
         for prompt in retrieval.document_prompts("", body, settings):
             yield retrieval.prompt_digest(prompt), prompt
-        if channel == "copy" and fragment.get("records") and fragment.get("summary"):
-            # Keep the original semantic summary for broad questions. A second
-            # view repeats the summary as a title on each budgeted block of axes.
-            summary = fragment["summary"]
-            conditions = _chart_conditions(fragment["records"])
-            if "{title}" not in settings.document_template:
-                conditions = summary + "\n" + conditions
-            for prompt in retrieval.document_prompts(summary, conditions, settings):
+        if channel == "copy" and fragment.get("records"):
+            for prompt in retrieval.document_prompts("", _chart_conditions(fragment["records"]), settings):
                 yield retrieval.prompt_digest(prompt), prompt
 
 
 def plan(revision: str, entries: dict[str, dict], settings: EmbeddingSettings,
          channels: Iterable[str] = CHANNELS, *, official: dict[str, dict] | None = None,
-         deadline: float | None = None) -> Plan:
+         deadline: float | None = None, permits: pixel_access.Permits = pixel_access.NONE) -> Plan:
     """Use only the active, eligible pairs, never filenames or other provenance in prompts."""
     prompts, paths, images, owners = {}, {}, {}, {}
     channels = tuple(channels)
     for identity, item in entries.items():
+        if not searchable(item):
+            continue
+        item = serving_copy(item)
+        omissions = _omissions(item)
         for index in range(len(item["fragments"])):
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError
             keys = {}
-            for key, text in _inputs(item, index, settings, channels):
+            permit = permits.key(revision, identity, item, index) if item["fragments"][index].get("visual") else ""
+            for key, text in _inputs(item, index, settings, channels, omissions, permit):
                 if key in keys:
                     continue
                 keys[key] = None
@@ -149,15 +160,20 @@ def plan(revision: str, entries: dict[str, dict], settings: EmbeddingSettings,
         for path, item in official.items():
             if item.get("state") not in ("ready", "partial"):
                 continue
+            item = serving_copy(item, official=True)
+            approved = {frame_key(p) for p in item["fragments"]
+                        if p.get("facts") or p.get("records") or p.get("observations")}
+            approved.difference_update(unavailable_frames(item))
             for index, fragment in enumerate(item["fragments"]):
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError
-                if (fragment.get("visual") is not True
+                if (fragment.get("visual") is not True or frame_key(fragment) not in approved
                         or not fragment.get("url", "").startswith(("https://", "http://"))):
                     continue
-                # Equal website attachments can share a view. A private upload of
-                # those same bytes has a distinct namespace and distinct owners.
-                key = _digest(["official-png-1", settings.digest, embedding_client.IMAGE_EDGE,
+                permit = permits.key(revision, path, item, index)
+                if not permit:
+                    continue
+                key = _digest(["official-png-2", permit, settings.digest, embedding_client.IMAGE_EDGE,
                                fragment["sha256"], fragment["name"], fragment["location"]])
                 prompts[key] = ""
                 images[key] = (path, index)
@@ -177,9 +193,11 @@ class _EntryKeys:
         self.entries = OrderedDict()
 
     def get(self, scope: tuple, identity: str, item: dict, settings: EmbeddingSettings,
-            channels: tuple[str, ...], deadline: float) -> tuple[tuple[int, str], ...]:
+            channels: tuple[str, ...], deadline: float, permits=pixel_access.NONE) -> tuple[tuple[int, str], ...]:
         # database._read_pair verifies the complete pair before the snapshot is
         # admitted. Unstamped, ad hoc inputs never populate or reuse this cache.
+        if not searchable(item):
+            return ()
         stamp = item.get("stamp")
         cacheable = identity == item.get("id") and isinstance(stamp, str) and len(stamp) == 64
         key = scope, identity, stamp
@@ -191,10 +209,14 @@ class _EntryKeys:
             if database.pair_stamp(item) != stamp:
                 raise ValueError("录入资料的理解副本修订不匹配")
         chunks = []
+        item = serving_copy(item)
+        omissions = _omissions(item)
         for index in range(len(item["fragments"])):
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            digests = dict.fromkeys(digest for digest, _ in _inputs(item, index, settings, channels))
+            permit = (permits.key(permits.revision, identity, item, index)
+                      if item["fragments"][index].get("visual") else "")
+            digests = dict.fromkeys(key for key, _ in _inputs(item, index, settings, channels, omissions, permit))
             chunks.extend((index, digest) for digest in digests)
         result = tuple(chunks)
         if cacheable and 0 < len(result) <= self.limit and time.monotonic() < deadline:
@@ -247,7 +269,10 @@ def official_scores(settings: MaterialSettings, revision: str, vector: retrieval
         eligible = {path: official[path] for path in paths if path in official}
         if not eligible:
             return {}
-        requested = plan(revision, {}, embedding, ("image",), official=eligible, deadline=deadline)
+        permits = pixel_access.fetch(revision, deadline)
+        if not permits.frames:
+            return {}
+        requested = plan(revision, {}, embedding, ("image",), official=eligible, deadline=deadline, permits=permits)
         if not requested.images:
             return {}
         vectors = _read(cache_path(settings.database), requested.target, deadline)
@@ -257,7 +282,8 @@ def official_scores(settings: MaterialSettings, revision: str, vector: retrieval
                 for path, index in requested.owners[key]:
                     scores[path] = max(scores.get(path, -1.0), value)
                     fragments[path, index] = value
-        if scores and embedding == current_embedding(settings) and time.monotonic() < deadline:
+        if (scores and pixel_access.fetch(revision, deadline).covers(permits)
+                and embedding == current_embedding(settings) and time.monotonic() < deadline):
             with database.reader(settings.database, timeout=0.01) as db:
                 if database.read_head(db).revision == revision and time.monotonic() < deadline:
                     if preview_candidates.enabled():
@@ -278,19 +304,22 @@ def language_prompt(query: str, settings: EmbeddingSettings) -> str | None:
         return None
 
 
-def _corroborated(candidates, owners, values, embedding, channels, deadline):
+def _corroborated(candidates, owners, values, embedding, channels, deadline, permits):
     # The language hint can inflate the score of unrelated Chinese documents.
     # Require independent views of the same eligible fragment above threshold.
     accepted = {key for key, value in values.items() if value >= embedding.min_similarity}
     matches = {owner for key in accepted for owner in owners[key]}
-    scores = {}
+    scores, omissions = {}, {}
     for identity, index in matches:
         if time.monotonic() >= deadline:
             raise TimeoutError
-        item = candidates[identity]
+        item = serving_copy(candidates[identity])
         evidence = {}
+        if identity not in omissions:
+            omissions[identity] = _omissions(item)
+        permit = permits.key(permits.revision, identity, item, index) if item["fragments"][index].get("visual") else ""
         for channel in channels:
-            for key, _ in _inputs(item, index, embedding, (channel,)):
+            for key, _ in _inputs(item, index, embedding, (channel,), omissions[identity], permit):
                 if key in accepted:
                     evidence.setdefault(key, set()).add(channel)
         if len(evidence) >= 2 and len(set().union(*evidence.values())) >= 2:
@@ -310,12 +339,16 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
             return {}
         channels = tuple(channel for channel in channels if embedding.vision or channel != "image")
         model = retrieval.model_key(embedding)
-        scope = revision, model, embedding.digest if "image" in channels else None, channels
+        permits = pixel_access.NONE
+        if (("image" in channels or "copy" in channels)
+                and any(p.get("visual") for item in candidates.values() for p in item["fragments"])):
+            permits = pixel_access.fetch(revision, deadline)
+        scope = revision, model, embedding.digest if "image" in channels else None, channels, permits.scope()
         owners = defaultdict(list)
         for identity, item in candidates.items():
             if time.monotonic() >= deadline:
                 return {}
-            for index, key in _entry_keys.get(scope, identity, item, embedding, channels, deadline):
+            for index, key in _entry_keys.get(scope, identity, item, embedding, channels, deadline, permits):
                 owners[key].append((identity, index))
         if not owners:
             return {}
@@ -337,7 +370,7 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
         # Observation-only scores must not disable the existing English fallback for factual evidence.
         def factual(position: Fragment) -> bool:
             owner, index = position
-            part = candidates[owner]["fragments"][index]
+            part = serving_copy(candidates[owner])["fragments"][index]
             return bool(part.get("facts") or part.get("records"))
 
         if (len(channels) > 1 and (hint := language_prompt(query, embedding)) and not any(map(factual, scores))
@@ -347,8 +380,17 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
                 return {}
             expanded, = embedding_client.request_embeddings(embedding, [hint], timeout=remaining)
             values = retrieval.vector_scores(expanded, vectors, vectors, deadline=deadline)
-            for position, value in _corroborated(candidates, owners, values, embedding, channels, deadline).items():
+            for position, value in _corroborated(candidates, owners, values, embedding, channels, deadline,
+                                                 permits).items():
                 scores.setdefault(position, value)
+        if permits.frames and not pixel_access.fetch(revision, deadline).covers(permits):
+            # A veto or policy change during the query invalidates all affected visual scores.
+            text = plan(revision, candidates, embedding, channels, deadline=deadline)
+            scores = {}
+            for key, value in retrieval.vector_scores(vector, vectors, vectors, deadline=deadline).items():
+                if value >= embedding.min_similarity:
+                    for position in text.owners.get(key, ()):
+                        scores[position] = max(scores.get(position, -1.0), value)
         if (embedding == current_embedding(settings) and database.head(settings.database).revision == revision
                 and time.monotonic() < deadline):
             return scores

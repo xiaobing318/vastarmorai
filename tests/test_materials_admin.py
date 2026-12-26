@@ -150,12 +150,12 @@ async def test_busy_settings_check_revision_then_validation_before_limit_conflic
         invalid = {**schedule, "parserThreads": True, "maxInFlight": 1}
         stale = await client.put(url, json={"revision": "old", "settings": invalid})
         assert stale.status_code == 409 and stale.json()["error"] == "stale_revision"
-        for settings in (invalid, {"dailyAt": "12:00"}, {**schedule, "unknown": 3}, {**schedule, "maxRequests": 99}):
+        for settings in (invalid, {}, {**schedule, "unknown": 3}, {**schedule, "maxRequests": 99}):
             response = await client.put(url, json={"revision": original["revision"], "settings": settings})
             assert response.status_code == 400 and response.json()["error"] == "invalid_settings"
         for key, value in (("requestsPerSecond", 2), ("maxInFlight", 10), ("parserThreads", 2),
                            ("networkRetries", 0), ("maxRoundMinutes", 60), ("maxRequests", 500)):
-            change = {"revision": original["revision"], "settings": {**schedule, key: value}}
+            change = {"revision": original["revision"], "settings": {key: value}}
             response = await client.put(url, json=change)
             assert response.status_code == 409 and response.json()["error"] == "materials_busy"
         assert path.read_bytes() == content
@@ -164,6 +164,11 @@ async def test_busy_settings_check_revision_then_validation_before_limit_conflic
         saved = (await client.put(url, json={"revision": original["revision"], "settings": change})).raise_for_status()
         assert saved.json()["settings"] == original["settings"] | change
         assert saved.json() == (await client.get(url)).json()
+        for patch in ({"dailyAt": "12:00"}, {"maxVersions": 2}, {"enabled": False}):
+            previous = saved.json()
+            update = {"revision": previous["revision"], "settings": patch}
+            saved = (await client.put(url, json=update)).raise_for_status()
+            assert saved.json()["settings"] == previous["settings"] | patch
 
 
 @pytest.mark.parametrize("content", ["{}", "not json"])
@@ -267,7 +272,67 @@ async def export_server(server):
     return scheduler, app
 
 
+@pytest.mark.parametrize("change", ["exit", "ambiguous", "worker", "effort", "identity", "visual",
+                                    "generation", "queue", "runtime", "library"])
+async def test_public_preview_stats_do_not_outlive_the_worker_or_generation(server, monkeypatch, change):
+    from tests.test_materials_vision import _runtime
+    from vastarmorai_service_manager.materials_sync import preview_store, vision_model
+
+    scheduler, app = server
+    runtime = scheduler.vision = _runtime()
+    runtime._resident = (1, 2, 3)
+    runtime._weights = {"model": "identity"}
+    runtime.identities = {"visual": "visual"}
+    runtime.preview_generation = "one"
+    queue = scheduler.intake = SimpleNamespace(preview_generation="one")
+    scheduler.status = lambda: scheduler.vision.snapshot()
+    scheduler.repository.overview = lambda: {"revision": "v1"}
+    head = SimpleNamespace(revision="v1")
+    scheduler.repository.head = lambda: head
+    monkeypatch.setattr(vision_model, "alive", lambda _: change != "exit")
+    if change == "ambiguous":
+        runtime._resident = None
+
+    def scan(intake, model):
+        assert model == "visual" and intake is queue and not runtime._lock.locked()
+        if change in ("exit", "ambiguous"):
+            pytest.fail("Statistics requested on an unverified worker")
+        if change == "worker":
+            runtime._resident = (2, 3, 4)
+        elif change == "effort":
+            runtime.reasoning_changed()
+        elif change == "identity":
+            runtime._weights["model"] = "other"
+        elif change == "visual":
+            runtime.identities["visual"] = "other"
+        elif change == "generation":
+            queue.preview_generation = runtime.preview_generation = "two"
+        elif change == "queue":
+            scheduler.intake = SimpleNamespace(preview_generation="one")
+        elif change == "runtime":
+            scheduler.vision = _runtime()
+        elif change == "library":
+            head.revision = "v2"
+        return {"allowed": 7, "unavailable": False}
+
+    monkeypatch.setattr(preview_store, "stats", scan)
+    async with _browser(app) as client:
+        await _login(client)
+        result = (await client.get(BASE + "/status")).raise_for_status().json()
+        assert result["available"] and result["revision"] == "v1"
+        counts = result["publicPreview"]
+        assert counts["unavailable"] and counts["refreshing"] and not counts["allowed"]
+        scheduler.intake, scheduler.vision = queue, runtime
+        runtime._resident, runtime._bound_epoch = (3, 4, 5), runtime._policy_epoch
+        runtime.identities["visual"] = "visual"
+        head.revision = "v1"
+        change = "recovered"
+        result = (await client.get(BASE + "/status")).raise_for_status().json()
+        assert result["publicPreview"] == {"allowed": 7, "unavailable": False}
+
+
 async def test_admin_can_only_disable_current_official_previews_even_without_claims(export_server):
+    from tests.evidence_fixtures import reviewed
     from tests.test_official_previews import KEY, _search, _site
     from vastarmorai_service_manager.materials_sync import catalog, preview_refs, preview_store
     from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
@@ -275,8 +340,10 @@ async def test_admin_can_only_disable_current_official_previews_even_without_cla
     scheduler, app = export_server
     repo = scheduler.repository
     _site(repo)
-    copy = repo.snapshot().official[KEY]
-    copy["fragments"][0].update(pending=[], observations=["树枝上有花朵"], observationModel="viewer")
+    copy = repo.sources()[KEY]["understanding"]
+    copy["fragments"][0].update(pending=[], candidates=[], proofs=[],
+                                 observations=["树枝上有花朵"], observationModel="viewer")
+    reviewed(copy, official=True)
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={KEY: copy}), parent)
     scheduler.intake = queue = Intake(repo)
@@ -942,3 +1009,46 @@ def test_desktop_export_paths_and_managed_storage(tmp_path):
         assert not safe_download_target(alias, export=True)
     finally:
         alias.unlink()
+
+
+@pytest.mark.parametrize("field, stage", [
+    ("validityEffort", "validity"), ("reasoningEffort", "understand"),
+    ("reviewEffort", "verify"), ("previewEffort", "public_review"),
+])
+async def test_manual_reasoning_requires_an_active_model_and_serializes_concurrent_saves(server, monkeypatch,
+                                                                                      field, stage):
+    from vastarmorai_service_manager.materials_sync import preview_store, reasoning_policy
+
+    scheduler, app = server
+    url = BASE + "/settings"
+    async with _browser(app) as client:
+        await _login(client)
+        initial = (await client.get(url)).raise_for_status().json()
+        identity = "a" * 64
+
+        def update(level):
+            return {"revision": initial["revision"], "settings": {field: level, "reasoningModel": identity}}
+
+        denied = await client.put(url, json=update("quick"))
+        assert denied.status_code == 400 and denied.json()["error"] == "invalid_settings"
+        assert (await client.get(url)).json() == initial
+
+        def validate(model, level):
+            if model != identity or level not in ("quick", "steady"):
+                raise ValueError
+
+        invalidated, applied = [], []
+        levels = ["tiny", "quick", "steady", "deep"]
+        vision = SimpleNamespace(scheduler=SimpleNamespace(intake=object()), validate_reasoning=validate,
+                                 reasoning=lambda: dict(ready=True, levels=levels,
+                                                        effectiveByStage=reasoning_policy.effective({}, levels)),
+                                 reasoning_changed=lambda changed, settings: applied.append((changed, settings)))
+        monkeypatch.setattr(scheduler, "save_settings", lambda store, revision, settings:
+                            store.save_materials(revision, settings, vision=vision))
+        monkeypatch.setattr(preview_store, "invalidate_reasoning", invalidated.append)
+        first, second = await asyncio.gather(*(client.put(url, json=update(level)) for level in ("quick", "steady")))
+        assert {first.status_code, second.status_code} == {200, 409}
+        assert invalidated == ([vision.scheduler.intake] if stage == "public_review" else [])
+        committed = first if first.is_success else second
+        assert (await client.get(url)).json() == committed.json()
+        assert applied == [(frozenset({stage}), committed.json()["settings"])]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import PurePosixPath
 import re
@@ -10,9 +11,10 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from vastarmorai_mcp_materials import database, official_copies
+from vastarmorai_mcp_materials.fragment_scope import checked_part, location as frame_location
 
 from . import catalog, knowledge_images, reviews_cache
-from .knowledge_files import iter_fragments
+from .knowledge_files import image_at, iter_fragments
 from .product_images import product_image_at
 
 if TYPE_CHECKING:
@@ -21,28 +23,15 @@ if TYPE_CHECKING:
     from .repository import Repository
 
 
+location = frame_location
 EDGE = 1024
 _OVERLAP = 64
-_PAGE = re.compile(r"(PDF 第 [1-9][0-9]* 页)(?: 第 [1-9][0-9]* 段)?")
-_IMAGE = re.compile(
-    r"((?:图片|(?:网页|文档正文 |幻灯片 [1-9][0-9]* |工作表 .+ )插图 [1-9][0-9]*)"
-    r"(?: 第 [1-9][0-9]* 帧)?) (?:总览|局部 [0-9]+,[0-9]+,[0-9]+,[0-9]+)", re.DOTALL,
-)
-
-
-def location(label: str) -> str:
-    """Group model views of the same picture or PDF page, keeping frame and illustration numbers."""
-    if page := _PAGE.fullmatch(label):
-        return page[1]
-    if image := _IMAGE.fullmatch(label):
-        return image[1] + " 总览"
-    return ""
 
 
 def from_bytes(name: str, data: bytes, location: str, related: dict[str, bytes] | None = None) -> QImage:
     """Reproduce exactly the selected frame from bounded, local inputs."""
     if (not isinstance(name, str) or not isinstance(location, str)
-            or not (_PAGE.fullmatch(location) or _IMAGE.fullmatch(location))):
+            or not frame_location(location)):
         raise ValueError("缺少有效的图片位置")
     suffix = ".html" if name.lower().startswith("https://") else PurePosixPath(name).suffix.lower()
     if suffix in knowledge_images.IMAGE_TYPES or suffix in {".pdf", ".docx", ".xlsx", ".pptx", ".html", ".htm"}:
@@ -64,7 +53,7 @@ def _manual(db, version, owner, index):
     if not row:
         raise ValueError("录入资料已受限或撤下")
     item = database._read_pair(db, version, path, *row)
-    part = item["fragments"][index]
+    part = checked_part(item, index)
     data = reviews_cache.original(db, item["digest"])
     size = len(data)
     related = {}
@@ -74,7 +63,7 @@ def _manual(db, version, owner, index):
         if size > reviews_cache.MAX_ORIGINAL_BYTES or record["name"] in related:
             raise ValueError("关联图片超限或重复")
         related[record["name"]] = image
-    return item["name"], data, part["location"], related, False
+    return item["name"], data, part["location"], related, False, part.get("pixelDigest")
 
 
 def _official(db, version, path, index):
@@ -85,10 +74,10 @@ def _official(db, version, path, index):
     if not row:
         raise ValueError("官网资料已受限或撤下")
     links = database.link_digests(db, version, path)
-    copy = official_copies.current(path, row[0], json.loads(row[1]), links)
+    _, copy = official_copies.publication(path, row[0], json.loads(row[1]), links)
     if copy.get("state") not in ("ready", "partial"):
         raise ValueError("官网理解副本尚未就绪")
-    part = copy["fragments"][index]
+    part = checked_part(copy, index)
     url, name, digest = part["url"], part["name"], part["sha256"]
     mime = db.execute(
         "SELECT json_extract(metadata,'$.mime') FROM assets WHERE version=? AND url=? AND digest=?",
@@ -99,7 +88,7 @@ def _official(db, version, path, index):
     if (not mime or links.get(url) != digest or archive != (mime[0] == "application/zip")
             or not archive and asset.name != name):
         raise ValueError("官网原件与当前资料不匹配")
-    return name, reviews_cache.original(db, digest), part["location"], None, archive
+    return name, reviews_cache.original(db, digest), part["location"], None, archive, None
 
 
 def load(repository: Repository, revision: str, owner: str, index: int) -> QImage:
@@ -118,9 +107,13 @@ def load(repository: Repository, revision: str, owner: str, index: int) -> QImag
                 raise ValueError("官网资料已失效")
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError("原件与理解片段不匹配") from exc
-    name, data, label, related, archive = original
+    name, data, label, related, archive, pixel_digest = original
     if archive:
         data = product_image_at(data, name)
+    if pixel_digest:
+        sent = image_at(name, data, label, related)
+        if not sent or sha256(sent).hexdigest() != pixel_digest:
+            raise ValueError("待补画面与已审画面不符")
     image = from_bytes(name, data, label, related)
     if repository.head() != head:
         raise catalog.StaleRevision("资料版本已变化")

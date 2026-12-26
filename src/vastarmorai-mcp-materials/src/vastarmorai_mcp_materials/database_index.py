@@ -12,7 +12,7 @@ from hashlib import sha256
 from threading import Lock
 from urllib.parse import urljoin
 
-from . import database, knowledge_vectors, official_copies, preview_candidates, retrieval, vector_store, wechat
+from . import database, knowledge_vectors, official_copies, official_metrics, preview_candidates, retrieval, vector_store, wechat
 from .config import MaterialSettings, current_embedding
 from .documents import _dated, _evidence_status, _in_category, _string_list
 from .embedding_client import request_embeddings
@@ -21,6 +21,7 @@ from .materials import (
     _finalise_content_views, _inherit_driver_attributes, _is_catalog, parse_document,
 )
 from .terms import _URL, _normalise
+from .fragment_scope import frame_key, serving_copy, unavailable_frames
 
 
 def _link_key(url: str) -> str:
@@ -110,7 +111,7 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
                 )
                 dependents.append(documents[i])
         blocked = dependents
-    official, sources = {}, {}
+    official, sources, measurements = {}, {}, {}
     for i, doc in enumerate(documents):
         if (_is_catalog(doc) or doc.metadata.get("page_type") == "driver_entry"
                 or _evidence_status(doc.metadata) != "verified"):
@@ -121,15 +122,20 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
         copy = source.official.get(doc.relative_path)
         if not copy or copy.get("state") not in ("ready", "partial"):
             continue
-        official[doc.relative_path] = copy
-        hints = [copy.get("overview"), *(part.get("summary") for part in copy.get("fragments", []))]
+        official[doc.relative_path] = copy = serving_copy(copy, official=True)
+        if (doc.relative_path in sources and not doc.video_details and not doc.metadata.get("invalidated_fields")
+                and not doc.metadata.get("invalidated_sections") and (rows := official_metrics.collect(copy, record))):
+            measurements[doc.relative_path] = rows
+        blocked = unavailable_frames(copy)
+        hints = [line for part in copy["fragments"] if frame_key(part) not in blocked
+                 for line in part.get("observations", ())]
         interpretation = "\n".join(dict.fromkeys(_normalise(h) for h in hints if isinstance(h, str) and h.strip()))
         documents[i] = replace(doc, interpretation=interpretation)
     return _MaterialSnapshot(
         documents=tuple(_finalise_content_views(_inherit_driver_attributes(documents))),
         version=source.version, epoch=source.head.epoch, warnings=source.warnings,
         knowledge=source.knowledge,
-        official=official, official_sources=sources,
+        official=official, official_sources=sources, measurements=measurements,
         restricted_paths={
             doc.relative_path: f"{doc.category}/_restricted/{sha256(doc.relative_path.encode()).hexdigest()}.md"
             for doc in documents if doc.metadata.get("source_status") == "changed_unverified"

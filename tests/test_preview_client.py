@@ -225,7 +225,7 @@ async def test_supervisor_authenticates_each_request(repo, loopback, manager):
     manager.materials_sync.vision._resident = knowledge_verify.model.resident.return_value
     knowledge_verify.model.complete.return_value = '{"selected":[0]}'
     manager.materials_sync.vision.identities = {"visual": "model"}
-    manager.materials_sync.vision.current = lambda: True
+    manager.materials_sync.vision.current = lambda purpose: purpose == "public_review"
     _allow(queue)
     mcp, _ = create_mcp(load_server_config(CONFIG, database=repo.path))
 

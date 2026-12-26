@@ -5,19 +5,25 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from contextlib import closing
 from datetime import datetime
 import json
 import logging
+from pathlib import PurePosixPath
 import re
 import sqlite3
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from vastarmorai_mcp_materials import database, official_copies
+from vastarmorai_mcp_materials import database, evidence_projection, official_copies
 from vastarmorai_mcp_materials.materials import parse_document
 
-from . import catalog, evidence_review, reviews_cache as cache, xlsx
+from . import catalog, evidence_review, review_overlap, review_safety, reviews_cache as cache, xlsx
+from .knowledge_files import iter_fragments
+from .knowledge_images import IMAGE_TYPES
+from .pipeline import official_evidence
+from .pipeline.official_evidence import attachment_candidates, attachment_rows, worksheet_evidence
 from .verification import Rendered
 
 if TYPE_CHECKING:
@@ -32,7 +38,7 @@ def _append(base: Rendered, source: dict, records: list[dict]) -> Rendered:
     """Render only the fact itself with its scope and a traceable source."""
     if records:
         source["reviewedFacts"] = records
-    approved = [row for row in records if row["status"] == "approved"]
+    approved = [row for row in records if row["status"] == "approved" and row.get("kind", "fact") == "fact"]
     metadata = base.metadata.copy()
     product = metadata.get("page_type") == "product_detail"
     if product:
@@ -67,6 +73,8 @@ def _scope(row: dict) -> dict:
 def _labels(previous, rows: list[dict]) -> list[str]:
     labels = dict.fromkeys(previous)
     for row in rows:
+        if row.get("kind", "fact") != "fact":
+            continue
         match = re.match(r"([^：:|\n]{1,40})[：:]", row["text"])
         if match:
             labels[json.dumps({**_scope(row), "label": match[1].strip()}, ensure_ascii=False)] = None
@@ -76,7 +84,7 @@ def _labels(previous, rows: list[dict]) -> list[str]:
 def _section(records: list[dict]) -> str:
     rows = []
     for row in records:
-        if row["status"] != "approved":
+        if row["status"] != "approved" or row.get("kind", "fact") != "fact":
             continue
         condition = f"适用条件【{row['condition']}】 " if row.get("condition") else ""
         rows.append(f"- {row['scope']}（{row['locator']}，{row['date']} 核验） "
@@ -106,15 +114,29 @@ def prune_understanding(path: str, raw: str, source: dict, links: dict[str, str]
     if not any(row["method"] == "understanding" for row in records):
         return raw
     doc = parse_document(path, raw)
-    valid = {row["id"] for row in cache.understanding_rows(path, doc.title, raw, source, links)
-             if not row.get("error")}
-    removed = [row for row in records if row["method"] == "understanding" and row["id"] not in valid]
+    valid = {row["id"]: row for row in cache.understanding_rows(path, doc.title, raw, source, links)}
+    removed = [row for row in records if row["method"] == "understanding" and not _retained(row, valid.get(row["id"]))]
     if not removed:
         return raw
     base = _base(doc, source, source.pop("reviewedFacts"))
     if doc.metadata.get("page_type") == "product_detail":
         source["retiredFields"] = _labels(source.get("retiredFields", ()), removed)
     return _append(base, source, [row for row in records if row not in removed]).raw
+
+
+def _retained(row: dict, candidate: dict | None) -> bool:
+    if not candidate or candidate.get("error"):
+        return False
+    if row["status"] == "revoked":
+        return True
+    if row["method"] != "understanding":
+        return not row.get("automatic")
+    if row["id"] != candidate["id"]:
+        return False
+    proof = candidate.get("proof")
+    if row.get("automatic"):
+        return bool(proof and "manual" not in proof and proof == row.get("proof") and evidence_projection.supported(proof))
+    return "proof" not in row or bool(proof and proof == row["proof"] and proof.get("manual") == "approved")
 
 
 def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, source: dict,
@@ -127,6 +149,7 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
             return rendered
         source["reviewableManual"] = True
     originals = {item["input"]: item for item in cache.inputs(path, rendered.metadata["title"], source, available)}
+    readings = {}
     if prior.get("understanding"):
         links = {url: info["sha256"] for url, info in available.items()}
         proposal = {**source, "understanding": prior["understanding"]}
@@ -136,6 +159,7 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
             for row in cache.understanding_rows(path, rendered.metadata["title"], rendered.raw, source, links):
                 if not row.get("error"):
                     originals[row["input"]] = row
+                    readings[row["id"]] = row
     if not check:
         tables = [item for item in originals.values() if item["method"] == "xlsx"]
         cache.prepare_tables(repository.path, tables, source.get("facts", {}))
@@ -148,7 +172,9 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
     revoked = repository.maintenance("revokedReviews")
     records = []
     for row in prior["reviewedFacts"]:
-        if row["input"] in originals:
+        candidate = readings.get(row["id"]) if row["method"] == "understanding" else originals.get(row["input"])
+        if _retained(row, candidate) or official_copies.retained_transcript(
+                path, source, row, available.get(row.get("url"), {}).get("sha256")):
             records.append({**row, "status": "revoked"} if any(k in revoked for k in cache.veto_claims(row)) else row)
     return _append(rendered, source, records)
 
@@ -162,7 +188,11 @@ def stats(db: sqlite3.Connection) -> dict:
         waiting = len(queue.images) - queue.cursor
         return {**{status: counts[status] for status in ("pending", "approved", "rejected", "revoked")},
                 "queued": waiting, "done": queue.total - waiting, "total": queue.total,
+                "unverifiedCount": counts["unverified"],
                 "failed": counts["failed"] + int(bool(slot.data.get("error")))}
+
+
+_reviewed = cache.reviewed
 
 
 def listing(repository: Repository) -> dict:
@@ -170,10 +200,13 @@ def listing(repository: Repository) -> dict:
         queue = cache.collect(db, head, cache.local(db, head), repository.vision_model)
         private = {"model", "input", "claim", "owner"}
         items = [{k: v for k, v in row.items() if k not in private} for row in queue.items.values()]
-        if not repository.vision_model:
-            for row in items:
-                if row["status"] == "pending" and row["method"] == "vision":
-                    row.setdefault("error", "请等待本机视觉模型就绪后核验。")
+        for row in items:
+            if row["status"] != "pending":
+                continue
+            if not repository.vision_model and row["method"] == "vision":
+                row.setdefault("error", "请等待本机视觉模型就绪后核验。")
+            elif not _reviewed(row) and not row.get("error"):
+                row["error"] = "请等待后台模型完成独立复核。如处理已结束，请重新理解原件。"
         return {"version": head.active, "revision": head.revision, "items": items}
 
 
@@ -287,17 +320,6 @@ def flush(repository: Repository) -> None:
         logging.getLogger(__name__).warning("本地识别缓存未能保存，后续将重新识别未核准的原件")
 
 
-def automatic(repository: Repository) -> dict | None:
-    if not repository.vision_model:
-        return None
-    view = listing(repository)
-    ids = [row["id"] for row in view["items"] if row["status"] == "pending" and row.get("matched")
-           and not row.get("error")]
-    if ids:
-        return {"version": view["version"], "revision": view["revision"], "ids": ids[:50], "action": "approve"}
-    return None
-
-
 def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
             version: int, revision: str, ids: list[str], action: str) -> list:
     if (type(version) is not int or not isinstance(revision, str) or not isinstance(ids, list)
@@ -318,8 +340,7 @@ def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
             raise catalog.StaleRevision("原件或核验状态已变化")
         if row["status"] == after:
             continue
-        if action == "approve" and (row.get("error") or not row["text"]
-                                    or row["method"] == "vision" and row["model"] != model):
+        if action == "approve" and (row.get("error") or not row["text"] or not _reviewed(row)):
             raise ValueError("当前原件、模型或佐证不符合确认条件")
         result.append(row)
     if action == "revoke" and result:
@@ -340,8 +361,9 @@ def _original_checker(repository: Repository):
     """Validate each immutable attachment once per publication, including SKU and variant rules."""
     checked = set()
     sheets = {}
+    entries = {}
 
-    def check(row: dict, source: dict) -> None:
+    def check(row: dict, source: dict, part: dict | None = None) -> None:
         sheet = (row["method"] == "understanding" and row["owner"].startswith("product_detail:")
                  and urlsplit(row["url"]).path.lower().endswith(".xlsx"))
         if row["method"] == "xlsx" or sheet:
@@ -352,9 +374,20 @@ def _original_checker(repository: Repository):
                 fields = xlsx.candidates(data, source.get("facts", {}))
                 sheets[token] = [field for field in fields if field["status"] == "pending"]
             # A model excerpt must not bypass a qualified worksheet column.
-            expected = "claim" if sheet else "id"
-            if not any(cache.candidate(row, field)[expected] == row[expected] for field in sheets[token]):
+            fields = ("locator", "scope", "condition", "fieldIndex")
+            if not any(all(row.get(k) == field[k] for k in fields)
+                       and row["text"] == " ".join(field["text"].split()) for field in sheets[token]):
                 raise ValueError("参数表中的字段、定位或适用型号已变化")
+        elif part is not None and (row["kind"] == "record" or row.get("row")):
+            token = location(part), row["kind"]
+            if token not in entries:
+                with database.reader(repository.path) as db:
+                    data = cache.original(db, row["sha256"])
+                entries[token] = official_evidence.original_entries(data, part, row["kind"])
+            original = entries[token]
+            index = row["index"]
+            if not 0 <= index < len(original) or not original[index].items() <= row["proof"].items():
+                raise ValueError("原生记录或表格行与归档原件不符")
         elif row["sha256"] not in checked:
             if not repository.has_blob(row["sha256"]):
                 raise ValueError("核验原件缺失或内容已变化")
@@ -369,43 +402,127 @@ def location(part: dict) -> tuple:
     return tuple(part.get(k) for k in ("url", "sha256", "name", "location", "text", "visual"))
 
 
-def review_context(db, head, path: str, title: str, raw: str, source: dict, links: dict) -> dict:
+def review_context(db, head, path: str, title: str, raw: str, source: dict, links: dict, model: str) -> dict:
     """Bind previous proposals and manual decisions only to the same original and fragment."""
     prior = official_copies.current(path, raw, source, links, private=True)
     reviewed = source.get("reviewedFacts", [])
     decisions = {row["id"]: row for row in reviewed if row["method"] == "understanding"
                  and row["status"] == "approved" and not row.get("automatic")}
-    manual, pending = {}, defaultdict(list)
+    manual, observations, pending, previous = {}, {}, defaultdict(list), {}
     for part, text, row in cache.proposals(path, title, raw, source, links):
         if not isinstance(part.get("text"), str) or type(part.get("visual")) is not bool:
             continue
-        pending[location(part)].append(text)
-        if row["id"] in decisions and not row.get("error"):
+        if row["kind"] == "fact":
+            pending[location(part)].append(text)
+        previous[row["id"]] = row
+        if row["id"] in decisions and _retained(decisions[row["id"]], row):
             manual[location(part), text, row["claim"]] = decisions[row["id"]]["date"]
+            if row["kind"] == "observation":
+                observations[location(part)] = evidence_projection.values(part, "observation")
+    revoked = cache.revoked(db)
+    withdrawn = cache.withdrawn_readings(db, path, source.get("identityKey"), revoked)
     with cache.lock:
-        data = cache.local(db, head).data
+        slot = cache.local(db, head)
+        data = slot.data
         if data.get("error"):
             # An unreadable rejection list is not a decision on any proposal.
             # Keep the published edition and retry the document as a whole.
             raise ValueError(data["error"])
         blocked = set(data["rejected"])
-    return {"prior": pending,
-            "reviewed": reviewed, "manual": manual, "blocked": blocked | set(cache.revoked(db)),
+        readings = cache.rejection_proofs(slot, path, previous, withdrawn, revoked)
+        attachments = [row for row in cache.collect(db, head, slot, model).attachments.get(path, ())
+                       if row["method"] == "xlsx" or model and row["model"] == model]
+    return {"prior": pending, "deniedReadings": readings, "manualObservations": observations,
+            "reviewed": reviewed, "manual": manual, "blocked": blocked | set(revoked),
+            "attachments": attachments, "supplement": official_evidence.supplement(prior, attachments),
             "stamp": cache.key(prior, reviewed, source.get("conflicts", []))}
 
 
-def proposals(record: dict, copy: dict):
+def proposals(record: dict, copy: dict, *, native: bool = False):
     """Check provenance at selection and again under the scheduler publication gate."""
     source = {**record["source"], "understanding": copy}
-    rows = cache.proposals(record["path"], record["title"], record["raw"], source, record["links"])
+    rows = cache.proposals(record["path"], record["title"], record["raw"], source, record["links"], native=native)
     for part, text, row in rows:
         reason = row.get("error")
         if not source.get("fingerprint"):
             reason = "官网来源缺少可核验的指纹"
-        if row["id"] in record["blocked"] or not cache.veto_claims(row).isdisjoint(record["blocked"]):
+        if row["id"] in record["blocked"] or not cache.prior_claims(row).isdisjoint(record["blocked"]):
             reason = "该条证据已被拒绝或撤销"
         date = record["manual"].get((location(part), text, row["claim"]))
+        if not reason and not date:
+            key = row["url"], row["sha256"], row["locator"]
+            prior = record.get("deniedReadings", {}).get(key, ())
+            if any(review_overlap.same_reading_overlap(text, old)
+                   for old in cache.confirmed_at(row, part, copy["binding"], prior)):
+                reason = review_overlap.REASON
         yield part, text, row, reason, date
+
+
+def _attachment(part):
+    url = part.get("url", "")
+    member = part.get("name") if urlsplit(url).path.lower().endswith(".zip") else ""
+    return url, part.get("sha256"), member
+
+
+def _omitted_text(copy):
+    """Image members have no separate literal page to recover from the original."""
+    omitted = defaultdict(set)
+    for gap in copy.get("skipped", ()):
+        key = _attachment(gap)
+        url, _, member = key
+        if not member and PurePosixPath(urlsplit(url).path).suffix.lower() not in IMAGE_TYPES:
+            omitted[key].add(gap["location"])
+    return omitted
+
+
+def _page_evidence(copy):
+    evidence = defaultdict(list)
+    for part in copy["fragments"]:
+        if part.get("text"):
+            evidence[_attachment(part)].append(part["text"])
+        if part.get("_counter"):
+            evidence[_attachment(part)].extend(part["_counter"])
+    return evidence
+
+
+def omitted_conflicts(repository, record, copy, verified, cancelled):
+    """Use locally extractable text from omitted positions only to veto machine approvals."""
+    omitted, proposed = _omitted_text(copy), defaultdict(list)
+    evidence = _page_evidence(copy)
+    for part, text, row, reason, manual in proposals(record, copy):
+        key = _attachment(part)
+        if key in omitted and not reason:
+            if manual:
+                evidence[key].append(text)
+            elif row["id"] in verified:
+                proposed[key].append((text, row["id"]))
+    blocked = set()
+    for key, rows in proposed.items():
+        url, digest, _ = key
+        path = PurePosixPath(urlsplit(url).path)
+        if cancelled():
+            raise CancelledError
+        with database.reader(repository.path) as db:
+            data = cache.original(db, digest)
+        remaining = omitted[key]
+        claims = [text for text, _ in rows]
+        # The decoder limits a file to 512 fragments of 4096 characters each.
+        # Release this single attachment before visiting the next one.
+        passages = []
+        with closing(iter_fragments(path.name, data, outline=True, outline_text=True, cancelled=cancelled)) as pages:
+            for page in pages:
+                if page["location"] in remaining:
+                    remaining.remove(page["location"])
+                    passages.append(page["text"])
+                    if not remaining:
+                        break
+        del data
+        if remaining:
+            raise catalog.StaleRevision("缺少待核对的官网原件位置")
+        # Only this pass sees the complete set of possible field boundaries.
+        disputed = evidence_review.conflicts([*claims, *passages], claims, retained=evidence[key])
+        blocked.update(identifier for text, identifier in rows if text in disputed)
+    return blocked
 
 
 def _conflicting(copy, candidates, verified, records):
@@ -413,12 +530,19 @@ def _conflicting(copy, candidates, verified, records):
     def identity(row):
         return tuple(row.get(key, "") for key in ("owner", "sha256", "scope", "condition"))
 
-    eligible = [(text, row) for _, text, row, reason, date in candidates
-                if not reason and (date or row["id"] in verified)]
-    evidence = [p["text"] for p in copy["fragments"] if p.get("text")]
-    checked = [text for text, _ in eligible]
-    disputed = evidence_review.conflicts([*evidence, *checked], checked)
-    blocked = {row["id"] for text, row in eligible if text in disputed}
+    eligible = []
+    evidence, proposed = _page_evidence(copy), defaultdict(list)
+    omitted = _omitted_text(copy)
+    for part, text, row, reason, date in candidates:
+        if not reason and (date or row["id"] in verified):
+            eligible.append((text, row))
+            proposed[_attachment(part)].append((text, row["id"]))
+    blocked = set()
+    for attachment, rows in proposed.items():
+        checked = [text for text, _ in rows]
+        disputed = evidence_review.conflicts([*evidence[attachment], *checked], checked,
+                                             grouped=attachment not in omitted)
+        blocked.update(identifier for text, identifier in rows if text in disputed)
     # Older OCR and spreadsheet decisions have a narrower scope than page text.
     # An unrelated candidate in a second attachment cannot change that scope.
     retained, grouped = defaultdict(list), defaultdict(list)
@@ -430,42 +554,74 @@ def _conflicting(copy, candidates, verified, records):
             grouped[identity(row)].append((text, row["id"]))
     for binding, rows in grouped.items():
         claims = [text for text, _ in rows]
-        disputed = evidence_review.conflicts([*retained[binding], *claims], claims)
+        disputed = evidence_review.conflicts([*retained[binding], *claims], claims, grouped=False)
         blocked.update(identifier for text, identifier in rows if text in disputed)
     return blocked
 
 
-def render_copy(repository, record, copy, verified, cancelled):
-    """Rebuild approvals from local proof IDs and retained manual decisions, never display flags."""
+def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
+    """Require the numbered independent proof as well as any worker checkpoint."""
     source = record["source"]
     prior = record["reviewed"]
-    records = [row for row in prior if row["method"] != "understanding"]
+    records = [row for row in prior if row["method"] != "understanding"
+               and (not row.get("automatic") or row["status"] == "revoked")]
     check = _original_checker(repository)
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     seen = set()
+    review_safety.apply(copy["fragments"])
     for part in copy["fragments"]:
         part.pop("automatic", None)
+        # Keep the original indices when a later reading omitted a human-reviewed scene.
+        previous = record.get("manualObservations", {}).get(location(part))
+        if (previous and not review_safety.held(part) and not part.get("records")
+                and not evidence_projection.values(part, "observation")):
+            part["observationCandidates"] = previous.copy()
     # A proof for one page cannot overrule a contrary reading on another
     # page. Include manual decisions in the comparison but never replace them.
     candidates = list(proposals(record, copy))
-    conflicts = _conflicting(copy, candidates, verified, records)
-    for part, text, row, reason, date in candidates:
+    native = list(proposals(record, copy, native=True))
+    previous = {row["id"]: row for row in prior if row.get("automatic")}
+    supported = set()
+    for part, _, row, reason, date in (*candidates, *native):
+        proof = row.get("proof")
+        if (not reason and not date and proof and "manual" not in proof and part.get("safety") == "allowed"
+                and evidence_projection.supported(proof)
+                and (row["id"] in verified or row["kind"] != "fact"
+                     or previous.get(row["id"], {}).get("proof") == proof)):
+            supported.add(row["id"])
+    conflicts = _conflicting(copy, candidates, supported, records)
+    for part in copy["fragments"]:
+        part.pop("_counter", None)
+    conflicts.update(vetoes)
+    for part, text, row, reason, date in (*candidates, *native):
         if cancelled():
             raise CancelledError
+        if not reason and not date and review_safety.held(part):
+            reason = review_safety.REASON
         if not reason and not date and row["id"] in conflicts:
             reason = "同一资料的其他原文或复核结果存在冲突"
-        if not reason and (date or row["id"] in verified):
+        if not reason and (date or row["id"] in verified or row["id"] in supported):
             try:
                 check(row, source)
             except ValueError as exc:
                 reason = str(exc)
+        if not reason and not date and row["id"] not in supported:
+            reason = row.get("deferred") or "尚无与本条原件对应的独立复核确认证明"
         if reason:
-            part.setdefault("deferred", {})[text] = reason
-        elif date or row["id"] in verified:
-            part.get("deferred", {}).pop(text, None)
+            if row["kind"] == "fact":
+                part.setdefault("deferred", {})[text] = reason
+            if proof := row.get("proof"):
+                proof["withheld"] = True
+                proof.pop("manual", None)
+        else:
+            if row["kind"] == "fact":
+                part.get("deferred", {}).pop(text, None)
             row.pop("deferred", None)
-            if not date:
-                part.setdefault("automatic", []).append(text)
+            if date:
+                row.update(manual="approved", proof=official_evidence.decide(part, copy["binding"], row, "approved"))
+            else:
+                if row["kind"] == "fact":
+                    part.setdefault("automatic", []).append(text)
                 member = f"压缩包内的 {part['name']}。" if urlsplit(row["url"]).path.lower().endswith(".zip") else ""
                 row.update(automatic=True, basis=member + "独立复核与原件一致。")
             if row["id"] not in seen:
@@ -499,7 +655,8 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
           cancelled: Callable[[], bool] = lambda: False) -> dict:
     """Accept identifiers only. The client never supplies text, scope, source or model."""
     report = {"candidate": None, "complete": True, "errors": [], "changes": [], "counts": {"records": 0}}
-    changes, sources, grouped = {}, {}, defaultdict(list)
+    changes, sources, copies, grouped = {}, {}, {}, defaultdict(list)
+    approvals = []
     date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     if action in ("reject", "revoke"):
         from .knowledge_intake import Intake
@@ -522,10 +679,12 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             # The candidate ID changes with the processor. The claim also binds
             # the owner, original bytes, scope, condition and normalized text.
             slot.data["rejected"].update({k: date for row in selected for k in (row["id"], *cache.veto_claims(row))})
+            cache.remember_rejected(slot, selected)
             slot.queue = None
             slot.save(flush=True)
             persisted = cache._read(db, head)
-            if persisted.get("error") or not slot.data["rejected"].keys() <= persisted["rejected"].keys():
+            if (persisted.get("error") or not slot.data["rejected"].keys() <= persisted["rejected"].keys()
+                    or slot.data.get("rejectedReadings") != persisted.get("rejectedReadings")):
                 slot.stamp = ()
                 raise ValueError("拒绝记录尚未完整保存，请重新核验")
             return report
@@ -536,14 +695,32 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
                                     (version, path)).fetchone()
             source = json.loads(value)
             doc = parse_document(path, raw)
+            located = {}
+            if any(row["method"] == "understanding" for row in rows):
+                links = database.link_digests(db, version, path)
+                located = {item["id"]: (part, text, item) for part, text, item in
+                           cache.proposals(path, doc.title, raw, source, links)}
+                copies[path] = source["understanding"]
             facts = {fact["id"]: fact for fact in source.pop("reviewedFacts", ())}
             base = _base(doc, source, list(facts.values()))
-            for row in rows:
+            for selected_row in rows:
+                row = dict(selected_row, manual="approved" if action == "approve" else "rejected")
+                part = None
+                if row["method"] == "understanding":
+                    if row["id"] not in located:
+                        raise catalog.StaleRevision("核验的原件位置已变化")
+                    part, text, item = located[row["id"]]
+                    row["proof"] = official_evidence.decide(part, copies[path]["binding"], item, row["manual"])
+                    if row["kind"] == "fact":
+                        part.get("deferred", {}).pop(text, None)
+                        if text in part.get("automatic", ()):
+                            part["automatic"].remove(text)
                 if action == "approve":
+                    approvals.append((row, part))
                     row.pop("deferred", None)
                     facts[row["id"]] = {**row, "status": "approved", "date": date}
                 else:
-                    facts[row["id"]].update(status="revoked", revokedAt=date)
+                    facts[row["id"]].update(row, status="revoked", revokedAt=date)
             changes[path] = _append(base, source, list(facts.values())).raw
             sources[path] = source
             report["changes"].append({"path": path, "kind": "changed", "source": doc.source_url,
@@ -553,13 +730,14 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             preview_store.remember_revocations(intake, origins)
     if action == "approve":
         check = _original_checker(repository)
-        for row in selected:
+        for row, part in approvals:
             if cancelled():
                 raise CancelledError
-            check(row, sources[row["path"]])
+            check(row, sources[row["path"]], part)
     else:
         revision = repository.revoke_reviews(revision, withdrawn)
     if cancelled():
         raise CancelledError
-    report["candidate"] = repository.stage(version, changes, sources=sources, expected_revision=revision)
+    report["candidate"] = repository.stage(version, changes, sources=sources, expected_revision=revision,
+                                             understandings=copies)
     return report

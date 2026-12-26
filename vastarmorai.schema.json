@@ -2,6 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://www.vastarmor.com.cn/schemas/vastarmorai.schema.json",
   "title": "vastarmorai configuration v5",
+  "$defs": {
+    "nativeEffort": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,32}(?![\\s\\S])",
+      "not": {"enum": ["none", "off", "default", "disabled"]}
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "description": "作用：配置启动器管理的主模型和嵌入服务、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V5 对象必须包含 configurationVersion、publicUrl、llamaServer、embeddingServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
@@ -294,7 +301,7 @@
     "materialsSync": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：设置内置资料库的官网更新、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定下列任意字段。影响：新安装模板采用均衡档，省略的采集参数沿用 V5 原有上限。检查差异、立即更新、定时更新和外链补采在每轮开始时读取采集参数，任务结束后可在后台修改。自定义资料目录不受影响。",
+      "description": "作用：设置内置资料库的官网更新、资料理解、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定下列字段。手选推理档位须同时保存模型身份。影响：新安装模板采用均衡档，省略的采集参数沿用 V5 原有上限。检查差异、立即更新、定时更新和外链补采在每轮开始时读取采集参数，任务结束后可在后台修改。自定义资料目录不受影响。",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -368,7 +375,33 @@
           "minimum": 5,
           "maximum": 3600,
           "default": 30,
-          "description": "作用：设置后台构建向量索引前需连续空闲的秒数。候选值：5 至 3600 的整数，省略时为 30。影响：后台保存后即时调整等待时间。混合检索开启时，值越小越早开始或继续构建，值越大越能减少与用户请求的资源竞争。关闭混合检索时仅保存设置。"
+          "description": "作用：设置后台构建向量索引与处理资料前需连续空闲的秒数。候选值：5 至 3600 的整数，省略时为 30。影响：后台保存后即时调整等待时间。值越小越早开始或继续处理，值越大越能减少与用户请求的资源竞争。关闭混合检索后仍用于资料理解。"
+        },
+        "validityEffort": {
+          "$ref": "#/$defs/nativeEffort",
+          "default": "auto",
+          "description": "作用：设置官网与录入资料的有效性初筛强度。候选值：auto 或当前驻留模型支持且未拒绝的原生档位，省略时为 auto。影响：auto 优先选 low，否则取最低有效档。无原生档时沿用模型默认思考。初筛仅作分流，可疑或不确定时以最高有效档重读原件，初筛本身不能跳过资料或核准事实。"
+        },
+        "reasoningEffort": {
+          "$ref": "#/$defs/nativeEffort",
+          "default": "auto",
+          "description": "作用：设置官网与录入资料的理解、转录、综合和差异分析强度。候选值：auto 或当前驻留模型支持且未拒绝的原生档位，省略时为 auto。影响：auto 取最高有效档，无原生档时沿用模型默认思考。低档可能漏读，判空时须以最高有效档确认。调档不重算已完成的理解副本。"
+        },
+        "reviewEffort": {
+          "$ref": "#/$defs/nativeEffort",
+          "default": "auto",
+          "description": "作用：设置事实自动核准时独立重读原件及比对候选证据的推理强度。候选值：auto 或当前驻留模型支持且未拒绝的原生档位，省略时为 auto。影响：auto 取最高有效档，无原生档时沿用模型默认思考。低档可能降低核验准确性，仍须独立核验。调档保留已完成的核准和公开审图结果。"
+        },
+        "previewEffort": {
+          "$ref": "#/$defs/nativeEffort",
+          "default": "auto",
+          "description": "作用：设置公开预览的整图与分块审查强度。候选值：auto 或当前驻留模型支持且未拒绝的原生档位，省略时为 auto。影响：auto 取最高有效档，无原生档时沿用模型默认思考。低档可能漏判风险。实际档位变化时先停用旧许可再重新审图，同效切换保留现有结果。"
+        },
+        "reasoningModel": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{64})?(?![\\s\\S])",
+          "default": "",
+          "description": "作用：将四个阶段的手选档位绑定到同一个受管模型。候选值：全部自动时留空或省略，任一阶段手选时填后台核验的 64 位小写十六进制模型身份。影响：探测期间保留选择。确认换模后全部恢复自动，同一模型仅将失效档位恢复自动。单改上下文保留有效选择。"
         }
       }
     },

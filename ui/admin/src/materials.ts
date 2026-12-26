@@ -1,7 +1,70 @@
-import { ApiError, readableError, type Localize } from './api';
-import type { KnowledgeStatus, OfficialUnderstanding } from './knowledge';
+import { ApiError, readableError, type api, type Localize } from './api';
+import type { KnowledgeStatus, OfficialUnderstanding, Proof } from './knowledge';
 
 export const root = '/materials-sync';
+export const materialReadTimeoutMs = 12_000;
+export const materialWriteTimeoutMs = 30_000;
+
+// The deadline includes response.json(). A transport can still deliver a buffered reply after abort.
+async function bounded<T>(request: typeof api, path: string, lifetime: AbortSignal, method: string, body: unknown, read: boolean) {
+  lifetime.throwIfAborted();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([lifetime, controller.signal]);
+  const timer = setTimeout(() => controller.abort(new ApiError(408,
+    read ? 'materials_read_timeout' : 'materials_write_unknown', '')), read ? materialReadTimeoutMs : materialWriteTimeoutMs);
+  let rejectRead: (reason: unknown) => void;
+  const stopped = new Promise<never>((_, reject) => { rejectRead = reject; });
+  const abort = () => rejectRead(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    const result = await Promise.race([request<T>(path, method, body, signal), stopped]);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+export function readMaterial<T>(request: typeof api, path: string, lifetime: AbortSignal, body?: unknown) {
+  return bounded<T>(request, path, lifetime, body === undefined ? 'GET' : 'POST', body, true);
+}
+
+export function unknownWrite(error: unknown) {
+  return error instanceof ApiError && error.code === 'materials_write_unknown';
+}
+
+export async function writeMaterial<T>(request: typeof api, path: string, body: unknown, signal: AbortSignal, method = 'POST') {
+  try {
+    return await bounded<T>(request, path, signal, method, body, false);
+  } catch (error) {
+    if (signal.aborted || error instanceof ApiError && (error.status >= 400 && error.status < 500 && error.status !== 408
+        || ['settings_write_failed', 'materials_unavailable', 'maintenance'].includes(error.code))) throw error;
+    throw new ApiError(0, 'materials_write_unknown', '');
+  }
+}
+
+export async function readReport(request: typeof api, id: string, signal: AbortSignal) {
+  const task = await readMaterial<Task>(request, root + '/report?id=' + encodeURIComponent(id), signal);
+  if (!id || task?.id !== id || !task.status) throw new ApiError(409, 'materials_report_mismatch', '');
+  return task;
+}
+
+// Supersede only earlier reads owned by the same view.
+export function materialReader(lifetime: AbortSignal) {
+  let active: AbortController | undefined;
+  return async function read<T>(request: typeof api, path: string) {
+    lifetime.throwIfAborted();
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
+    try {
+      return await readMaterial<T>(request, path, AbortSignal.any([lifetime, controller.signal]));
+    } finally {
+      if (active === controller) active = undefined;
+    }
+  };
+}
 export const sections = ['Products', 'ServiceSupport', 'SocialMedia', 'SalesNetwork', 'AboutVASTARMOR', 'Knowledge'];
 export const performanceKeys = [
   'requestsPerSecond', 'maxInFlight', 'parserThreads', 'networkRetries', 'maxRoundMinutes', 'maxRequests',
@@ -19,6 +82,11 @@ export interface Schedule {
     hybrid: boolean;
     maxVersions: number;
     idleSeconds: number;
+    validityEffort?: string;
+    reasoningEffort?: string;
+    reviewEffort?: string;
+    previewEffort?: string;
+    reasoningModel?: string;
   };
 }
 
@@ -112,7 +180,7 @@ export interface Reviews {
   items: {
     id: string; path: string; title: string; url: string; sha256: string; scope: string;
     text: string; locator: string; method: string; status: ReviewStatus; basis: string; error?: string; condition?: string;
-    automatic?: boolean; deferred?: string;
+    automatic?: boolean; deferred?: string; proof?: Proof;
   }[];
 }
 export interface ReviewDecision {
@@ -120,6 +188,29 @@ export interface ReviewDecision {
   revision: string;
   ids: string[];
   action: 'approve' | 'reject' | 'revoke';
+}
+
+export const stageKeys = {
+  validity: 'validityEffort', understand: 'reasoningEffort', verify: 'reviewEffort', public_review: 'previewEffort',
+} as const;
+export type Stage = keyof typeof stageKeys;
+export type EffortKey = typeof stageKeys[Stage];
+export type Efforts = Partial<Record<Stage, string>>;
+export const stages = Object.keys(stageKeys) as Stage[];
+
+export interface Reasoning {
+  model: string;
+  identity: string;
+  ready: boolean;
+  multimodal: boolean;
+  levels: string[];
+  effective: string;
+  effectiveByStage?: Efforts;
+  savedByStage?: Efforts;
+  actualByStage?: Efforts;
+  confirmation?: { effort: string; reason: string } | null;
+  reason: string;
+  notice?: string;
 }
 
 export interface Overview extends Versions {
@@ -138,17 +229,20 @@ export interface Overview extends Versions {
   pendingReviewCount?: number | null;
   discovery?: Discovery | null;
   external?: ExternalCoverage | null;
-  reviewCounts?: Record<ReviewStatus, number> & { queued: number; failed: number; done: number; total: number } | null;
+  reviewCounts?: Record<ReviewStatus, number> & { unverifiedCount?: number; queued: number; failed: number; done: number; total: number } | null;
   publicPreview?: {
-    unavailable: boolean; pending: number; allowed: number; retry: number; denied: number;
+    unavailable: boolean; refreshing?: boolean; pending: number; allowed: number; retry: number; denied: number;
   };
   visionStatus?: 'waiting' | 'processing' | 'paused' | 'ready' | 'unavailable';
+  reasoning?: Reasoning;
   visionProgress?: {
     purpose?: string;
+    reasonCode?: 'no_projection' | 'unreleased';
     done: number; total: number; reason: string;
     cancelled: number; releaseMs: number; unreleased: number; resumed: number;
     parallelLimit?: number; parallelTarget?: number; active?: number; waiting?: number;
     parallelReason?: string;
+    parallelReasonCode?: string;
     calibration?: 'ready' | 'missing' | 'invalid' | 'unsupported' | 'testing' | 'checking';
     recalibrate?: string;
   };
@@ -252,6 +346,27 @@ export interface Task {
     errors?: string[];
     error?: string;
   };
+}
+
+const schedulingReasons: Record<string, [string, string]> = {
+  checking: ['等待核对模型和设备', 'Waiting to verify the model and hardware'],
+  missing: ['尚无本机校准记录，使用单路', 'No local calibration record. Using one slot.'],
+  invalid: ['校准记录失效，使用单路', 'Calibration is no longer valid. Using one slot.'],
+  unsupported: ['无法核实 GPU 容量或槽位配置，使用单路', 'GPU capacity or slot configuration could not be verified. Using one slot.'],
+  testing: ['隔离测量中', 'Measuring concurrency in isolation'],
+  ready: ['按已验证的最高可用并发调度', 'Using the highest verified concurrency available'],
+  stage_limit: ['按当前阶段和实际档位的校准结果限制并发', 'Concurrency is limited by calibration for the current stage and reasoning level'],
+  telemetry_stale: ['资源遥测已过期，使用单路', 'Resource telemetry has expired. Using one slot.'],
+  stabilizing: ['等待连续三次稳定采样', 'Waiting for three consecutive stable samples'],
+  resource_pressure: ['按显存、主存和可用处理器余量降档', 'Reduced concurrency based on available GPU memory, RAM and CPU capacity'],
+  batch_pressure: ['按本批实测开销和上下文余量降档', 'Reduced concurrency based on measured batch usage and remaining context'],
+  context_exceeded: ['当前片段超过模型上下文容量，单独记录失败', 'This segment exceeds the model context limit. Its failure is recorded separately.'],
+  context_wait: ['等待共享上下文释放，保留前台余量', 'Waiting for shared context to free up while reserving space for chat'],
+};
+
+export function schedulingReason(progress: Overview['visionProgress'], t: Localize) {
+  const code = progress?.parallelReasonCode;
+  return code && Object.hasOwn(schedulingReasons, code) ? t(...schedulingReasons[code]) : progress?.parallelReason?.trim();
 }
 
 const labels: Record<string, [string, string]> = {

@@ -104,9 +104,18 @@ class MaterialDocument:
 
 
 @dataclass(frozen=True, slots=True)
+class OfficialMeasurement:
+    record: dict
+    locator: str
+    index: int
+    date: str
+
+
+@dataclass(frozen=True, slots=True)
 class SearchHit:
     document: MaterialDocument
     score: float
+    measurements: tuple[OfficialMeasurement, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,3 +176,4 @@ class _MaterialSnapshot:
     knowledge: dict[str, dict] = field(default_factory=dict)
     official: dict[str, dict] = field(default_factory=dict)
     official_sources: dict[str, dict] = field(default_factory=dict, repr=False)
+    measurements: dict[str, tuple[OfficialMeasurement, ...]] = field(default_factory=dict, repr=False)

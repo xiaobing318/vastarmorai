@@ -9,7 +9,6 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
 
 from ..admin import AdminAPI, _object
 from ..admin_auth import API_PATH, AdminError, Session
@@ -89,7 +88,7 @@ class MaterialsAdmin:
         from .knowledge_admin import routes as knowledge_routes
 
         return [
-            *knowledge_routes(self.api),
+            *knowledge_routes(self.api, self.downloads),
             Route(_BASE + "/settings", self.settings, methods=["GET", "PUT"]),
             Route(_BASE + "/official-previews", self.official_previews, methods=["GET", "POST"]),
             Route(_BASE + "/tickets/{identifier}", self.ticket),
@@ -165,7 +164,7 @@ class MaterialsAdmin:
             if write:
                 raise AdminError(400, "invalid_settings") from None
             raise AdminError(503, "settings_unavailable") from None
-        except (RuntimeError, OSError):
+        except (RuntimeError, OSError, sqlite3.Error):
             if write:
                 request.scope.setdefault("state", {})["persistenceFailed"] = True
                 raise AdminError(503, "settings_write_failed") from None
@@ -189,11 +188,25 @@ class MaterialsAdmin:
                 if (intake := getattr(scheduler, "intake", None)) is not None:
                     from . import preview_store
 
-                    identities = getattr(getattr(scheduler, "vision", None), "identities", None) or {}
-                    try:
-                        counts = preview_store.stats(intake, identities.get("visual", ""))
-                        if repository.head().revision != result["revision"]:
+                    vision = getattr(scheduler, "vision", None)
+
+                    def binding():
+                        if (self.api.controller.materials_sync is not scheduler or not scheduler.available
+                                or scheduler.intake is not intake or getattr(scheduler, "vision", None) is not vision
+                                or scheduler.repository is not repository or repository.head().revision != result["revision"]):
                             raise catalog.StaleRevision
+                        if not vision:
+                            return ("",)
+                        return vision.preview_binding(status.get("reasoning", {}),
+                                                      getattr(intake, "preview_generation", None))
+
+                    try:
+                        before = binding()
+                        counts = preview_store.stats(intake, before[0])
+                        if binding() != before:
+                            raise catalog.StaleRevision
+                    except catalog.StaleRevision:
+                        counts = dict(unavailable=True, pending=0, allowed=0, retry=0, denied=0, refreshing=True)
                     except (OSError, RuntimeError, ValueError, sqlite3.Error):
                         # A private queue error must not hide the library or prevent a withdrawal.
                         counts = dict(unavailable=True, pending=0, allowed=0, retry=0, denied=0)
@@ -207,11 +220,13 @@ class MaterialsAdmin:
             elif action == "documents":
                 section, text = query.get("section", ""), query.get("q", "").strip()
                 status, source = query.get("status", ""), query.get("source", "").strip()
-                if ((section and section not in CATEGORY_DIRECTORIES) or status not in catalog.STATUS_FILTERS
+                origin = query.get("origin", "")
+                if (section not in catalog.SECTIONS or origin not in catalog.ORIGINS
+                        or status not in catalog.STATUS_FILTERS
                         or any(len(v) > 512 or "\x00" in v for v in (text, source))
-                        or any(len(query.getlist(key)) > 1 for key in ("status", "source"))):
+                        or any(len(query.getlist(key)) > 1 for key in ("section", "status", "source", "origin"))):
                     raise AdminError(400, "invalid_fields")
-                filters = {k: v for k, v in (("status", status), ("source", source)) if v}
+                filters = {k: v for k, v in (("status", status), ("source", source), ("origin", origin)) if v}
                 result = repository.documents(section, text, _integer(query.get("page", "1"), 1_000_000),
                                               _integer(query.get("pageSize", "20"), 100),
                                               **filters, **_query_selection(request))

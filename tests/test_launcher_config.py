@@ -375,7 +375,9 @@ def test_embedding_paths_and_options_do_not_require_model_files(tmp_path, monkey
 def test_v5_materials_sync_defaults_and_overrides(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    schedule = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30}
+    schedule = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+                "validityEffort": "auto", "reasoningEffort": "auto", "reviewEffort": "auto",
+                "previewEffort": "auto", "reasoningModel": ""}
     conservative = {
         "requestsPerSecond": 2, "maxInFlight": 4, "parserThreads": 2,
         "networkRetries": 2, "maxRoundMinutes": 45, "maxRequests": 2000,
@@ -397,7 +399,10 @@ def test_v5_materials_sync_defaults_and_overrides(tmp_path):
     for partial in ({}, {"enabled": True}, {"dailyAt": "00:00"}, {"dailyAt": "23:59"}, {"hybrid": True},
                     {"enabled": False, "dailyAt": "21:00", "hybrid": False, "requestsPerSecond": 1},
                     {"maxVersions": 1, "idleSeconds": 5}, {"maxVersions": 10, "idleSeconds": 3600},
-                    {"networkRetries": 0, "maxRequests": 100}, {"parserThreads": "auto"}):
+                    {"networkRetries": 0, "maxRequests": 100}, {"parserThreads": "auto"},
+                    {"reasoningEffort": "novel-model_level4", "reasoningModel": "f" * 64},
+                    {"validityEffort": "low", "reviewEffort": "medium", "reasoningModel": "e" * 64},
+                    {"previewEffort": "custom", "reasoningModel": "d" * 64}):
         effective = validate_configuration_data({**raw, "materialsSync": partial})["materialsSync"]
         assert effective == defaults | partial
         assert CrawlLimits.from_settings(partial) == CrawlLimits.from_settings(effective)
@@ -441,6 +446,13 @@ def test_auto_parser_threads_and_immutable_snapshot(monkeypatch, cpus, expected)
     *({"parserThreads": value} for value in (" auto", "auto ", "2", "")),
     *({"maxVersions": value} for value in (None, True, 0, 11, 1.5, "3")),
     *({"idleSeconds": value} for value in (None, True, 4, 3601, 10.5, "30")),
+    {"reasoningModel": "f" * 64},
+    *({field: "high"} for field in ("validityEffort", "reasoningEffort", "reviewEffort", "previewEffort")),
+    *({field: value, "reasoningModel": "f" * 64}
+      for field in ("validityEffort", "reasoningEffort", "reviewEffort", "previewEffort") for value in (
+        None, True, "auto", "none", "off", "disabled", "default", "", " High", "high\n", "a" * 33)),
+    *({"reasoningEffort": "high", "reasoningModel": value} for value in (
+        "", None, "z" * 64, "f" * 63, "f" * 64 + "\n")),
     *({"dailyAt": value} for value in (None, 300, "3:00", "24:00", "23:60", "１２:００", "00:00\n")),
 ])
 def test_materials_sync_rejects_invalid_fields_and_noncanonical_times(settings):

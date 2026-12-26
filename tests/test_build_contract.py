@@ -1145,7 +1145,14 @@ def test_build_failure_retains_child_diagnostics(tmp_path: Path, monkeypatch: py
     assert "diagnostic marker" in log.read_text(encoding="utf-8")
 
 
-def test_verify_isolates_and_removes_only_its_temporary_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("custom", [False, True])
+def test_verify_isolates_and_removes_only_its_temporary_directory(tmp_path: Path, monkeypatch, custom) -> None:
+    parent = tmp_path / ("独立 测试卷" if custom else "build")
+    if custom:
+        parent.mkdir()
+        monkeypatch.setenv("VASTARMORAI_TEST_ROOT", str(parent))
+    else:
+        monkeypatch.delenv("VASTARMORAI_TEST_ROOT", raising=False)
     spec = importlib.util.spec_from_file_location("vastarmor_verify_contract", build.ROOT / "scripts/run-python-tests.py")
     assert spec is not None and spec.loader is not None
     verify = importlib.util.module_from_spec(spec)
@@ -1163,6 +1170,7 @@ def test_verify_isolates_and_removes_only_its_temporary_directory(tmp_path: Path
     def fake_run(command, env):
         recorded["env"] = env
         isolated = Path(env["TEMP"])
+        assert isolated.parent == parent.resolve() and "VASTARMORAI_TEST_ROOT" not in env
         (isolated / "test-output").write_text("temporary", encoding="utf-8")
         assert env["TMP"] == env["TMPDIR"] == str(isolated)
         assert Path(env["PYINSTALLER_CONFIG_DIR"]).is_relative_to(isolated)
@@ -1244,7 +1252,7 @@ def test_freezing_holds_committed_ui_pair_read_lock(tmp_path, monkeypatch, deplo
     assert not list((root / "build").iterdir())
 
 
-def test_ci_digest_identifies_original_staged_bytes_only(tmp_path, monkeypatch):
+def test_build_digest_identifies_original_staged_bytes_only(tmp_path, monkeypatch, capsys):
     staged = tmp_path / "staged.deb"
     output = tmp_path / "output"
     staged.write_bytes(b"original")
@@ -1252,11 +1260,12 @@ def test_ci_digest_identifies_original_staged_bytes_only(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     build.record_package_digest(staged)
+    digest = hashlib.sha256(b"original").hexdigest()
+    assert capsys.readouterr().out == f"Package SHA-256: {digest}  staged.deb\n"
     assert output.read_bytes() == b"other=value\n"
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     build.record_package_digest(staged)
     staged.write_bytes(b"after switch")
-    digest = hashlib.sha256(b"original").hexdigest()
     assert output.read_bytes() == f"other=value\npackage_sha256={digest}\n".encode()
 
 

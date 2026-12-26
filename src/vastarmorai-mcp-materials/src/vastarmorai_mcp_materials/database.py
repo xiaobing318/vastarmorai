@@ -15,6 +15,7 @@ import sqlite3
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
 from . import official_copies
+from .fragment_scope import serving_copy, searchable
 
 
 APPLICATION_ID = 0x56414D53  # VAMS
@@ -109,21 +110,36 @@ def pair_stamp(item: dict) -> str:
     return sha256(encoded.encode()).hexdigest()
 
 
+def serving_pair(entry: dict) -> dict:
+    """Bind proofs and cached prompt keys to the view after checking the original sealed pair."""
+    projected = serving_copy(entry)
+    if projected is not entry or "stamp" not in projected:
+        projected["stamp"] = pair_stamp(projected)
+    return projected
+
+
 def pair_raw(item: dict) -> str:
     """Canonical text for a manual document in a format 2 publication."""
-    rows = ["+++", 'source_kind = "manual"', f'id = "{item["id"]}"', f'digest = "{item["digest"]}"', "+++"]
-    for part in item["fragments"]:
-        rows.extend((part.get("text", ""), part.get("summary", ""), *part.get("facts", ())))
+    return _pair_raw(item, serving_pair(item))
+
+
+def _pair_raw(item: dict, view: dict) -> str:
+    rows = ["+++", 'source_kind = "manual"', f'id = "{item["id"]}"', f'digest = "{item["digest"]}"']
+    if any("proofs" in part or "factRefs" in part for part in item["fragments"]):
+        # Native measurements and visual observations have no body line of their own.
+        rows.append(f'projection = "{view["stamp"]}"')
+    rows.append("+++")
+    for part in view["fragments"]:
+        rows.extend(part.get("facts", ()))
     return "\n".join(rows)
 
 
-def _read_pair(db: sqlite3.Connection, version: int, path: str, raw: str, encoded: str) -> dict:
+def _private_pair(db: sqlite3.Connection, version: int, path: str, encoded: str) -> dict:
     """Verify the same owner, identity and original references in one snapshot."""
     entry = json.loads(encoded)
     owner, digest = entry["id"], entry["digest"]
     if (not re.fullmatch("[0-9a-f]{32}", owner) or not re.fullmatch("[0-9a-f]{64}", digest)
-            or path != f"Knowledge/{owner}.md" or entry.get("stamp") != pair_stamp(entry)
-            or raw != pair_raw(entry)):
+            or path != f"Knowledge/{owner}.md" or entry.get("stamp") != pair_stamp(entry)):
         raise ValueError("录入资料与理解副本的身份不一致")
     digests = [digest, *(asset["digest"] for asset in entry.get("relatedDigests", []))]
     rows = db.execute(
@@ -133,6 +149,17 @@ def _read_pair(db: sqlite3.Connection, version: int, path: str, raw: str, encode
     if list(rows) != [(i, f"knowledge:{owner}:{i}", value) for i, value in enumerate(digests)]:
         raise ValueError("录入资料的原件引用与理解副本不一致")
     return entry
+
+
+def _checked_pair(entry: dict, raw: str) -> dict:
+    view = serving_pair(entry)
+    if raw != _pair_raw(entry, view):
+        raise ValueError("录入资料与公开证据不一致")
+    return view
+
+
+def _read_pair(db: sqlite3.Connection, version: int, path: str, raw: str, encoded: str) -> dict:
+    return _checked_pair(_private_pair(db, version, path, encoded), raw)
 
 
 def link_digests(db: sqlite3.Connection, version: int, path: str) -> dict[str, str]:
@@ -145,7 +172,8 @@ def link_digests(db: sqlite3.Connection, version: int, path: str) -> dict[str, s
 def snapshot(path: Path, version: int | None = None) -> Snapshot:
     """Read metadata and text in one short transaction. Never open a BLOB here."""
     documents, restrictions, warnings, checked_at, attempted_at = {}, {}, {}, {}, {}
-    knowledge, copies = {}, {}
+    pairs, copies = [], {}
+    has_pair = False
     with reader(path) as db:
         current = read_head(db)
         if version is None:
@@ -169,8 +197,8 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
                 if kind != "manual" or section != "Knowledge" or not pair:
                     raise ValueError("录入资料来源不一致")
                 if not restriction:
-                    entry = _read_pair(db, version, key, raw, pair)
-                    knowledge[entry["id"]] = entry
+                    pairs.append((_private_pair(db, version, key, pair), raw))
+                    has_pair = True
                 continue
             documents[key] = raw
             if restriction:
@@ -187,12 +215,19 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
                 checked_at[key] = verified_date
             if attempted := attempt_date(checked, last_attempt):
                 attempted_at[key] = attempted
-    if not documents and not knowledge:
+    if not documents and not has_pair:
         raise ValueError("资料库缺少文档")
+    # Filtering and rehashing old copies need no database lock.
+    knowledge = {}
+    for entry, raw in pairs:
+        view = _checked_pair(entry, raw)
+        if searchable(view):
+            knowledge[entry["id"]] = view
     official, sources = {}, {}
     for key, (encoded, links) in copies.items():
         record = json.loads(encoded)
-        if copy := official_copies.current(key, documents[key], record, links):
+        documents[key], copy = official_copies.publication(key, documents[key], record, links)
+        if copy:
             official[key] = copy
         # These fields stay private, outside the searchable interpretation and prompt.
         sources[key] = {name: record[name] for name in (

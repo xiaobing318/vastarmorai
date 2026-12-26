@@ -944,3 +944,28 @@ page_type = "product_review_entry"
     store.activate(v4, parent=v3)
     assert store.identities()[article] != store.identities()[updated]
     assert store.document(article)["identityReview"] and store.document(updated)["identityReview"]
+
+
+@pytest.mark.parametrize("stage", ["new_task", "new_candidate"])
+def test_startup_cannot_reap_concurrent_work(store, monkeypatch, tmp_path, stage):
+    from vastarmorai_service_manager.materials_sync import repository
+
+    writer = repository._writer
+
+    def interleave(path):
+        monkeypatch.setattr(repository, "_writer", writer)
+        if stage == "new_task":
+            store.start("live", "update")
+        else:
+            store.stage(1, {})
+        return writer(path)
+
+    monkeypatch.setattr(repository, "_writer", interleave)
+    with pytest.raises(ValueError, match="启动检查"):
+        store.initialize(tmp_path)
+    if stage == "new_task":
+        assert store.report("live")["status"] == "running"
+    else:
+        assert store.head().pending is not None
+        with pytest.raises(RuntimeError, match="待发布"):
+            store.start("foreign", "check")

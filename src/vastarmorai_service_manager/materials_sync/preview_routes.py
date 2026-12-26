@@ -9,7 +9,7 @@ import re
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from . import knowledge_verify, preview_refs
+from . import knowledge_verify, pixel_access, preview_refs
 
 
 _PREFIX = "/vastarmorai/internal/knowledge/previews/"
@@ -66,6 +66,7 @@ def preview_routes(manager):
 
     async def handle(request):
         reading = request.url.path == _PREFIX + "read"
+        pixels = request.url.path == _PREFIX + "pixels"
         generation = getattr(manager, "route_generation", None)
         try:
             async with asyncio.timeout(5 if reading else 0.250):
@@ -73,24 +74,36 @@ def preview_routes(manager):
                 if not name:
                     return Response(status_code=403)
                 fields = {"ref", "view", "x", "y"} if reading else {"revision", "candidates"}
+                if pixels:
+                    fields = {"revision"}
                 payload = await _object(request, required=fields)
-                if not _valid(payload, reading):
+                if pixels:
+                    if not isinstance(payload["revision"], str) or not 0 < len(payload["revision"]) <= 128:
+                        return Response(status_code=400)
+                elif not _valid(payload, reading):
                     return Response(status_code=400)
                 scheduler = manager.materials_sync
                 intake, vision = scheduler.intake, scheduler.vision
                 model = vision.identities.get("visual", "") if vision else ""
-                owner = manager.mcp_owners.get(name)
+                policy = getattr(vision, "preview_generation", None)
+                peer = knowledge_verify._reader(manager, name)
 
                 def active():
-                    return (intake is not None and scheduler.intake is intake and scheduler.vision is vision
-                            and manager.mcp_owners.get(name) == owner
+                    return (manager.materials_sync is scheduler and intake is not None
+                            and scheduler.intake is intake and scheduler.vision is vision
+                            and knowledge_verify._reader(manager, name) == peer
                             and knowledge_verify._active(manager, name, generation)
-                            and vision.identities.get("visual", "") == model and (not model or vision.current()))
+                            and getattr(vision, "preview_generation", None) == policy
+                            and vision.identities.get("visual", "") == model
+                            and (not model or vision.current("public_review")))
 
                 if not active():
                     return Response(status_code=503)
                 args = intake, name, model
-                if reading:
+                if pixels:
+                    grants = await registration.run(partial(pixel_access.current, scheduler, payload["revision"]))
+                    result = grants.packet()
+                elif reading:
                     result = await render.run(partial(renderer.read, *args, **payload))
                 else:
                     items = await registration.run(partial(preview_refs.register, *args, **payload))
@@ -111,4 +124,4 @@ def preview_routes(manager):
             manager.materials_sync.log.debug("资料展示暂不可用 (%s)", type(exc).__name__)
             return Response(status_code=503)
 
-    return [Route(_PREFIX + operation, handle, methods=["POST"]) for operation in ("register", "read")]
+    return [Route(_PREFIX + operation, handle, methods=["POST"]) for operation in ("register", "read", "pixels")]

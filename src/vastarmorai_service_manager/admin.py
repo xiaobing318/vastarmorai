@@ -325,7 +325,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         static_directory = admin_ui_dir()
     api = AdminAPI(controller, config_path, state_directory, port, run_directory,
                    effective_gateway=effective_gateway, live_peer=live_peer)
-    writes = Writes()
+    writes = Writes(run_directory.name if run_directory else "")
     materials = MaterialsAdmin(api, writes)
     routes = [
         Route(API_PATH + "/session", api.session),

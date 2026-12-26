@@ -28,6 +28,7 @@ _HISTORY = {
     "preview_disabled": ("digest",),
 }
 _TABLES = (_HISTORY.keys() - {"owner"}) | {"preview_reviews", "preview_refs"}
+_POLICY = ("id", "barrier", "generation", "model", "effort", "levels")
 _BATCH = 4096
 
 
@@ -43,8 +44,16 @@ def _proof(db) -> dict:
     # nonempty table. Batch by primary key to bound aggregation memory
     # and recheck every row in this transaction, even for cached images.
     digest = sha256()
-    for table, fields in _HISTORY.items():
+    # Old queues keep their exact v1 proof until the first generation is
+    # recorded. From then on, losing that row or table fails verification.
+    history = _HISTORY
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='preview_policy'").fetchone():
+        history = {**history, "preview_policy": (*_POLICY, "managed")}
+    for table, fields in history.items():
         columns = db.execute(f"PRAGMA main.table_xinfo({table})").fetchall()
+        # Verify the exact earlier layout before any migration in the writer.
+        if table == "preview_policy" and len(columns) == len(_POLICY):
+            fields = _POLICY
         key = fields[0]
         # Keyset pagination requires a unique, non-null first column.
         # Intake has already verified exactly one owner row.
@@ -81,7 +90,7 @@ def verify(db, queue: Path) -> dict | None:
         try:
             info = marker.stat()
         except FileNotFoundError:
-            if not tables.intersection(_TABLES):
+            if not tables.intersection(_TABLES | {"preview_policy"}):
                 return None
             raise
         if (tables >= _TABLES and info.st_size <= 512 and info.st_nlink == 1

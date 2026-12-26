@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from . import preview_candidates, preview_observations
 from .documents import _LABELLED_LIST_ITEM, _REVIEW_SECTION, _is_table_separator
 from .evidence import _FAN_SIZE_FIELDS, _applicable_reviews, _requested_specs
+from .fragment_scope import unavailable_frames, frame_key
 from .knowledge import _Selection, _public
 from .knowledge_verify import FACT_LIMIT
 from .query import _query_tokens
@@ -47,6 +48,9 @@ def _valid(row: dict, source: dict, path: str, *, status="approved") -> bool:
         text = re.sub(r" *[:：] *", ":", re.sub(" +", " ", text.strip()))
     fields = row["owner"], row["sha256"], row["scope"], text
     claim = _key(*fields, row["condition"]) if row.get("condition") else _key(*fields)
+    kind = row.get("kind", "fact")
+    if row.get("row") or kind != "fact" or row.get("method") == "xlsx" and "fieldIndex" in row:
+        claim = _key(claim, kind, row["locator"])
     return row["claim"] == claim and row["id"] == _key(row["input"], claim, row["model"], row["locator"])
 
 
@@ -55,8 +59,9 @@ def _locations(path: str, source: dict, copy: dict, body: str, *,
     """A review on one page, member or frame cannot authorize a different one."""
     parts = copy.get("fragments", ())
     approvals, assets, proposals = defaultdict(list), defaultdict(list), defaultdict(list)
-    denied = set()
-    published = set(body.partition(_REVIEW_SECTION)[2].splitlines())
+    omitted = unavailable_frames(copy)
+    denied = {i for i, part in enumerate(parts) if omitted and frame_key(part) in omitted}
+    published = "\n" + body.partition(_REVIEW_SECTION)[2].strip() + "\n"
     for i, part in enumerate(parts):
         origin = part["url"], part["sha256"]
         assets[origin].append(i)
@@ -64,6 +69,8 @@ def _locations(path: str, source: dict, copy: dict, body: str, *,
             proposals[origin, " ".join(part["location"].split()), text].append(i)
 
     def positions(origin, row):
+        if "proof" in row:
+            return [i for i in assets.get(origin, ()) if row["id"] in parts[i].get("reviewIds", ())]
         return [i for i in proposals.get((origin, row["locator"], row["text"]), ())
                 if row["model"] == copy["processor"] and _part_key(path, copy, parts[i], row) == row["input"]]
 
@@ -74,14 +81,18 @@ def _locations(path: str, source: dict, copy: dict, body: str, *,
             # The withdrawn line must be absent. Narrow its veto only when
             # the complete original proof still identifies one exact fragment.
             if (row["method"] == "understanding" and _valid(row, source, path, status="revoked")
-                    and _published(row) not in published and len(matches := positions(origin, row)) == 1):
+                    and f"\n{_published(row)}\n" not in published and len(matches := positions(origin, row)) == 1):
                 denied.add(matches[0])
                 if located_revocations is not None:
                     located_revocations.add((row["id"], row["sha256"]))
             else:
                 denied.update(indices)
             continue
-        if (not _valid(row, source, path) or _published(row) not in published
+        if row.get("kind", "fact") != "fact":
+            if not _valid(row, source, path) or len(positions(origin, row)) != 1:
+                denied.update(indices)
+            continue
+        if (not _valid(row, source, path) or f"\n{_published(row)}\n" not in published
                 or not _public(row["text"]) or not _public(row["scope"])
                 or row.get("condition") and not _public(row["condition"])):
             denied.update(indices)
@@ -100,7 +111,7 @@ def _locations(path: str, source: dict, copy: dict, body: str, *,
             approvals[indices[0]].append(row)
     for i, part in enumerate(parts):
         approved = {row["text"] for row in approvals.get(i, ())}
-        if part.get("deferred") or set(part.get("pending", ())) - approved:
+        if part.get("deferred") or "reviewIds" not in part and set(part.get("pending", ())) - approved:
             denied.add(i)
     return approvals, denied
 
@@ -354,16 +365,15 @@ def _matches(doc: MaterialDocument, query: _Query, prepared: _Query, snapshot: _
             continue
         owner = doc.relative_path
         identity = owner, candidate["kind"]
-        summary = vector = 0
+        vector = 0
         if candidate["kind"] == "table":
             identity += (item.line,)
         elif not item.payload:
             part = snapshot.official[owner]["fragments"][item.index]
             location = re.sub(r"( 总览| 局部 [0-9,]+| 第 \d+ 段)$", "", part["location"])
             identity = part["sha256"], part["name"], location
-            summary = len(focus & _query_tokens(_search_text(part.get("summary", "")[:2048])))
             vector = preview_candidates.scores().get((owner, item.index), 0)
-        rank = (relevance, not item.payload, summary, vector)
+        rank = (relevance, not item.payload, vector)
         yield rank, identity, candidate
 
 

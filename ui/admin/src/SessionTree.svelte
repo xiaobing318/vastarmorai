@@ -255,7 +255,7 @@
 </div>
 <div class="session-tree-scroll" style:height={initialHeight + 'rem'} bind:this={scroller} bind:clientWidth={width} bind:clientHeight={height}
   role="tree" aria-label={t('会话分支', 'Conversation branches')} tabindex="-1"
-  onscroll={() => { left = scroller.scrollLeft; top = scroller.scrollTop; }}>
+  onscroll={event => { left = event.currentTarget.scrollLeft; top = event.currentTarget.scrollTop; }}>
   <span class="rem-unit" aria-hidden="true" bind:clientWidth={rem}></span>
   <div class="tree-canvas" role="presentation" style:width={canvasWidth + 'px'} style:height={canvasHeight + 'px'}>
     {#if width && height && rem}

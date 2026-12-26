@@ -8,6 +8,34 @@ import pytest
 from tests import knowledge_live as live
 
 
+def test_calibration_checks_the_current_version_unless_exporting_for_upgrade(monkeypatch):
+    monkeypatch.setattr(live, "__version__", "1.2.3")
+    monkeypatch.setattr(live, "UPGRADE_TO", "1.2.4")
+    for upgrade, expected, rejected in ((False, "1.2.3", "1.2.4"), (True, "1.2.4", "1.2.3")):
+        live._calibration_release(expected, upgrade=upgrade)
+        with pytest.raises(ValueError, match="校准程序"):
+            live._calibration_release(rejected, upgrade=upgrade)
+
+
+def test_verified_images_require_a_complete_current_manifest_after_review(tmp_path, monkeypatch):
+    from tests import materials_visuals
+
+    index = dict(revision="r", textDone=2, textTotal=2, imageDone=1, imageTotal=1)
+    state = dict(revision="r", knowledgeIndex=index)
+    preview = dict(pending=0, unavailable=False, retry=0)
+    current = dict(revision="r", hybridStatus="ready", publicPreview=preview)
+    monkeypatch.setattr(live.database, "head", lambda _: "head")
+    monkeypatch.setattr(materials_visuals, "index_ready", lambda *args: args == (tmp_path, "head", index))
+    assert live._indexed(state, tmp_path, current)
+    for field in preview:
+        assert not live._indexed(state, tmp_path, dict(current, publicPreview=preview | {field: 1}))
+    assert not live._indexed(state, tmp_path, dict(current, revision="old"))
+    assert not live._indexed(state, tmp_path / "unverified", current)
+    index.update(imageTotal=0, imageDone=0)
+    with pytest.raises(RuntimeError, match="无法验证图像检索"):
+        live._indexed(state, tmp_path, current)
+
+
 def test_small_import_uses_exactly_eight_sources_and_keeps_full_oracle_strict(tmp_path):
     (tmp_path / "SystemInfo.pdf").write_bytes(b"pdf")
     charts = tmp_path / "性能测试图表"
@@ -94,6 +122,40 @@ def test_model_diagnostic_checks_worker_limits_without_dumping_secrets(tmp_path,
         live._model(runtime, tmp_path, {"reasoningEffort": "xhigh"})
 
 
+@pytest.mark.parametrize(("levels", "selection", "expected"), [
+    (["off", "light", "future", "light", "disabled", "invalid"], "auto", "future"),
+    (["off", "light", "future", "default", "invalid"], "light", "light"),
+    ([], "auto", "webui-max"),
+])
+def test_actual_preset_and_manual_or_automatic_level(tmp_path, monkeypatch, levels, selection, expected):
+    model = "另一个模型"
+    runtime = {"runId": "id", "endpoints": {"llama": "http://127.0.0.1:5000"}, "processes": {"llama": {"pid": 1}}}
+
+    def request(req):
+        if req.url.path == "/models":
+            return httpx.Response(200, json={})
+        assert req.url.path == "/props" and dict(req.url.params) == {"model": model, "autoload": "false"}
+        return httpx.Response(200, json={
+            "chat_template_caps": {"reasoning_effort_levels": levels, "reasoning_effort_rejected": ["invalid"]},
+            "default_generation_settings": {"params": {"n_predict": -1}},
+            "model_alias": model, "modalities": {"vision": True},
+        })
+
+    worker = SimpleNamespace(create_time=lambda: 4, cmdline=lambda: [], environ=lambda: {})
+    transport = httpx.MockTransport(request)
+    monkeypatch.setattr(live, "httpx", SimpleNamespace(Client=lambda **kw: httpx.Client(transport=transport, **kw)))
+    monkeypatch.setattr(live, "loaded_workers", lambda *_: {model: (1, 2, 4)})
+    monkeypatch.setattr(live, "psutil", SimpleNamespace(Process=lambda _: worker))
+    monkeypatch.setattr(live.materials_latency, "supervisor_peak", lambda _: 20)
+    progress = {"reasoningEffort": expected}
+    result = live._model(runtime, tmp_path, progress, model=model, requested=selection)
+    assert result["model"] == model and result["vision"] and result["aliasMatches"]
+    assert result["valid"] == (["light", "future"] if levels else [])
+    assert result["expected"] == expected
+    with pytest.raises(AssertionError, match="手选"):
+        live._model(runtime, tmp_path, progress, model=model, requested="invalid")
+
+
 def test_final_package_check_requires_observation_except_on_old_baseline(tmp_path, monkeypatch):
     gateway = "http://127.0.0.1:1234"
     runtime = {"runId": "run", "endpoints": {"admin": gateway}}
@@ -124,3 +186,20 @@ def test_final_package_check_requires_observation_except_on_old_baseline(tmp_pat
         current["visionProgress"] = {"reasoningEffort": "xhigh"}
         result = live.check(*args, require_ready=True, release="0.19.1", key="token")
         assert result["model"] == {"observed": "xhigh"}
+
+        partial = {"verifiedOriginals": 8, "understood": 6, "models": 1, "originalsOnly": 2}
+        monkeypatch.setattr(live, "_pairs", lambda *_, **kw: partial.copy())
+        assert not live.check(*args, require_ready=False)["mcp"]["covered"]
+        with pytest.raises(AssertionError):
+            live.check(*args, require_ready=True)
+
+
+def test_official_check_distinguishes_stale_revision_waits_and_skipped_documents():
+    replies = iter([httpx.Response(409), httpx.Response(200, json={"count": 0, "total": 0}),
+                    httpx.Response(200, json={"count": 0, "total": 1})])
+    transport = httpx.MockTransport(lambda _: next(replies))
+    with httpx.Client(base_url="http://unit", transport=transport) as client:
+        assert not live._official_idle(client, "old")
+        assert live._official_idle(client, "current")
+        with pytest.raises(RuntimeError, match="被跳过"):
+            live._official_idle(client, "new")

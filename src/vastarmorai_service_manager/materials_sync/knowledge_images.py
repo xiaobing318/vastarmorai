@@ -6,37 +6,20 @@ from contextlib import closing
 from functools import partial
 import json
 import math
-import re
 import struct
 import threading
 import zlib
+
+from vastarmorai_mcp_materials.knowledge_metrics import valid_record as _valid_record
 
 from .assets import _mime
 
 
 IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif", ".bmp": "bmp"}
 _MAX_PIXELS = 40_000_000
+_OCR_PIXELS = 24_000_000
 _VIEW = 1536
 _RASTER = threading.Lock()
-_LABELS = {"source", "model", "gpu", "quantization", "channel", "metric", "category", "mode", "split"}
-_COUNTS = {"cards", "pp", "tg", "ctx", "concurrency", "rounds", "sample_count"}
-_VALUES = {"minimum", "median", "maximum"}
-
-
-def _valid_record(row) -> bool:
-    if not isinstance(row, dict) or row.keys() != _LABELS | _COUNTS | _VALUES:
-        return False
-    for field in _LABELS:
-        value = row[field]
-        if (not isinstance(value, str) or not re.fullmatch(r"[\w.+() -]{0,128}", value)
-                or (not value.strip() and field not in {"category", "split"})):
-            return False
-    for field in _COUNTS:
-        if type(row[field]) is not int or not (0 if field in {"pp", "tg"} else 1) <= row[field] <= 2**31 - 1:
-            return False
-    if any(type(row[k]) not in (int, float) or not 0 <= row[k] <= 1e15 for k in _VALUES):
-        return False
-    return row["minimum"] <= row["median"] <= row["maximum"]
 
 
 def _records(payload: bytes) -> list[dict]:
@@ -104,7 +87,7 @@ def png_bytes(image) -> bytes:
     return bytes(output.data())
 
 
-def _views(image, location: str, context: str, records: list[dict], target: str | None):
+def _views(image, location: str, records: list[dict], target: str | None):
     from PySide6.QtCore import Qt
 
     width, height = image.width(), image.height()
@@ -117,7 +100,7 @@ def _views(image, location: str, context: str, records: list[dict], target: str 
         return png_bytes(overview)
 
     if not target or target == f"{location} 总览":
-        yield f"{location} 总览", context, render_overview, records
+        yield f"{location} 总览", "", render_overview, records
     if max(width, height) <= 2048:
         return
     w, h = min(width, _VIEW), min(height, _VIEW)
@@ -131,7 +114,7 @@ def _views(image, location: str, context: str, records: list[dict], target: str 
     for x, y in positions:
         label = f"{location} 局部 {x},{y},{w},{h}"
         if not target or target == label:
-            yield label, context, lambda x=x, y=y: png_bytes(image.copy(x, y, w, h)), []
+            yield label, "", lambda x=x, y=y: png_bytes(image.copy(x, y, w, h)), []
 
 
 def chart_pair(overview: dict, detail: dict | None) -> bool:
@@ -141,33 +124,42 @@ def chart_pair(overview: dict, detail: dict | None) -> bool:
                 and detail["location"].startswith(label.removesuffix(" 总览") + " 局部 "))
 
 
+def raster(data: bytes) -> bytes:
+    """The transcription queue only accepts a single, metadata-free overview."""
+    with _RASTER, closing(_decode(data, "图片", None, "图片 总览", single=True)) as views:
+        overview = next(views, None)
+        if overview is None:
+            raise ValueError("原件缺少可转录的静态画面")
+        return overview[2]()
+
+
 def _render(data, location, expected, label, *, native=False):
     # A view retains only the compressed bytes and its exact position. Close
     # the decoder (including its current full-resolution frame) before returning.
-    with _RASTER, closing(_decode(data, location, "", expected, label, native=native)) as views:
+    with _RASTER, closing(_decode(data, location, expected, label, native=native)) as views:
         view = next(views, None)
         if view is None:
             raise ValueError("图像片段位置已变化")
         return view[2]()
 
 
-def image_fragments(data: bytes, location: str, context: str = "", *, expected: str | None = None,
+def image_fragments(data: bytes, location: str, *, expected: str | None = None,
                     target: str | None = None, defer: bool = False, native: bool = False):
     if native:
         # Skip unrelated embedded pictures. The decoder checks the exact frame and crop once.
         if target and target.startswith(location + " "):
-            yield target, context, partial(_render, data, location, expected, target), []
+            yield target, "", partial(_render, data, location, expected, target), []
         return
     # Do not suspend a Qt decoder across a model request. Discover all positions
     # together and rasterize only requested views, including after a checkpoint.
     with _RASTER:
-        positions = [(label, rows) for label, _, _, rows in _decode(data, location, context, expected, target)]
+        positions = [(label, rows) for label, _, _, rows in _decode(data, location, expected, target)]
     for label, rows in positions:
         render = partial(_render, data, location, expected, label)
-        yield label, context, render if defer else render(), rows
+        yield label, "", render if defer else render(), rows
 
 
-def _decode(data: bytes, location: str, context: str, expected: str | None, target: str | None, *, native=False):
+def _decode(data: bytes, location: str, expected: str | None, target: str | None, *, native=False, single=False):
     from PySide6.QtCore import QBuffer, QIODevice
     from PySide6.QtGui import QImageReader
 
@@ -188,6 +180,8 @@ def _decode(data: bytes, location: str, context: str, expected: str | None, targ
     if size.isEmpty() or max(size.width(), size.height()) > 32768 or area > _MAX_PIXELS:
         raise ValueError("图片无法解码或超过 4000 万像素")
     frames = reader.imageCount() if reader.supportsAnimation() else 1
+    if single and (frames != 1 or area > _OCR_PIXELS):
+        raise ValueError("转录仅支持不超过 2400 万像素的单帧图片")
     if frames != 1 and fmt != "gif":
         raise ValueError("暂不支持此动画格式")
     # Qt decodes GIF frames in sequence. Bound cumulative canvas work as well as frame count.
@@ -199,9 +193,9 @@ def _decode(data: bytes, location: str, context: str, expected: str | None, targ
         frame = f"{location} 第 {i + 1} 帧" if frames > 1 else location
         if native:
             # A model crop identifies its parent frame, never a scaled or partial preview.
-            if any(_views(image, frame, context, records, target)):
-                yield target, context, partial(opaque, image), records
+            if any(_views(image, frame, records, target)):
+                yield target, "", partial(opaque, image), records
                 return
         else:
-            yield from _views(image, frame, context, records, target)
+            yield from _views(image, frame, records, target)
         del image

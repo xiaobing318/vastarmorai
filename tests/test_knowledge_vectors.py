@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
@@ -14,6 +15,9 @@ from zipfile import ZipFile
 
 import pytest
 
+from tests import pixel_permissions
+from tests.evidence_fixtures import reviewed
+from tests.test_knowledge_search import _record
 from vastarmorai_mcp_materials import (
     database, embedding_client as client, knowledge_vectors as vectors, official_copies, retrieval,
 )
@@ -68,9 +72,9 @@ def _publish(repository, data: bytes, *, visual=True, counts=(15, 17)):
                 "baseRevision": repository.head().revision, "fragments": [
                     {"location": "未审核", "text": "", "visual": True, "facts": [], "summary": "猜测"},
                     {"location": "图片 总览", "text": f"散热目标 {count}", "visual": visual,
-                     "facts": [f"散热目标 {count}"], "summary": f"风扇 {count}"},
+                     "facts": [f"散热目标 {count}", f"风扇 {count}"], "literalCount": 1, "summary": "背景摘要"},
                 ]}
-        entries.append(item)
+        entries.append(reviewed(item))
 
     def publish(targets, parent, version, cancelled, **kwargs):
         repository.activate(version, parent)
@@ -79,8 +83,10 @@ def _publish(repository, data: bytes, *, visual=True, counts=(15, 17)):
 
 
 def _worker(repository, settings, report, *, visual=True, parallelism=None):
-    return knowledge_embeddings.KnowledgeIndex(repository, replace(settings.embedding, vision=visual), Writes(),
-                                               lambda: False, report.append, parallelism=parallelism)
+    return knowledge_embeddings.KnowledgeIndex(
+        repository, replace(settings.embedding, vision=visual), Writes(), lambda: False, report.append,
+        parallelism=parallelism, permits=lambda revision: pixel_permissions.fixture(repository, revision),
+    )
 
 
 def test_parallel_image_results_keep_source_order_and_one_writer(settings, repository, monkeypatch):
@@ -98,7 +104,7 @@ def test_parallel_image_results_keep_source_order_and_one_writer(settings, repos
         batches.append(prompts)
         return [first] * len(prompts)
 
-    def view(repo, revision, item, index, official):
+    def view(repo, revision, item, index, official, permissions):
         assert threading.current_thread() is owner
         prepared.append(item["id"])
         return item["id"].encode()
@@ -311,7 +317,9 @@ def _official(repository, png, *, archive):
     binding = official_copies.binding(path, snapshot.documents[path], repository.sources()[path], {url: digest})
     copy = {"binding": binding, "processor": "reader", "state": "partial", "overview": "测试图",
             "fragments": [{"visual": True, "location": "图片 总览", "sha256": digest, "url": url, "name": name,
-                           "text": "", "summary": "未公开资料"}]}
+                           "text": "", "summary": "未公开资料", "observationModel": "viewer",
+                           "observations": ["架子上有一把扳手"]}]}
+    reviewed(copy, official=True)
     parent = snapshot.head.active
     version = repository.stage(parent, {}, assets={url: {"sha256": digest, "size": len(data), "mime": mime}},
                                links={path: [url]}, understandings={path: copy})
@@ -321,6 +329,7 @@ def _official(repository, png, *, archive):
 
 @pytest.mark.parametrize("archive", [False, True])
 def test_website_view_reranks_only_filtered_paths(settings, repository, monkeypatch, archive):
+    pixel_permissions.peer(monkeypatch, repository)
     png = _png(240)
     path = _official(repository, png, archive=archive)
     snapshot = repository.snapshot()
@@ -368,14 +377,17 @@ def test_private_and_public_image_views_are_separate_even_for_identical_original
     fragment, = snapshot.official[path]["fragments"]
     manual = {"name": fragment["name"], "digest": fragment["sha256"],
               "fragments": [{**fragment, "facts": ["已核准"]}]}
-    plan = vectors.plan(snapshot.head.revision, {"a" * 32: manual}, settings.embedding, ["image"],
-                        official=snapshot.official)
+    entries = {"a" * 32: reviewed(manual)}
+    permits = pixel_permissions.allowed(snapshot.head.revision, entries, snapshot.official)
+    plan = vectors.plan(snapshot.head.revision, entries, settings.embedding, ["image"],
+                        official=snapshot.official, permits=permits)
     assert len(plan.images) == 2
     assert set(plan.images.values()) == {("a" * 32, 0), (path, 0)}
     assert all(not prompt for prompt in plan.target.prompts.values())
 
 
 def test_shared_cache_preserves_manual_vectors_when_public_attachment_changes(settings, repository, monkeypatch):
+    pixel_permissions.peer(monkeypatch, repository)
     png = _png(128)
     _publish(repository, png)
     path = _official(repository, png, archive=False)
@@ -410,6 +422,7 @@ def test_shared_cache_preserves_manual_vectors_when_public_attachment_changes(se
 
 
 def test_replacing_only_projector_rebuilds_public_and_manual_images_but_reuses_text(settings, repository, monkeypatch):
+    pixel_permissions.peer(monkeypatch, repository)
     png = _png(160)
     _publish(repository, png)
     path = _official(repository, png, archive=False)
@@ -469,7 +482,8 @@ def test_cached_digests_keep_current_candidate_scope_and_enforce_bounds(settings
     assert inputs.call_count == 6 and cache.count <= 4
     assert vectors.score(settings, revision, "再查询", {other: both[other]}) == {(other, 1): 1}
     assert inputs.call_count == 8
-    changed = {**both[first], "dataset": "new"}
+    changed = deepcopy(both[first])
+    changed["dataset"] = "new"
     changed["stamp"] = database.pair_stamp(changed)
     assert vectors.score(settings, revision, "测试", {first: changed}) == {(first, 1): 1}
     assert inputs.call_count == 10
@@ -505,6 +519,7 @@ def test_image_payload_owns_its_budget_and_checks_the_reply(monkeypatch, setting
 
 
 def test_each_channel_scores_only_eligible_fragments_and_obeys_withdrawal(settings, repository, monkeypatch):
+    pixel_permissions.peer(monkeypatch, repository)
     _publish(repository, _png(1200))
     source = repository.snapshot()
     revision, items = source.head.revision, source.knowledge
@@ -609,41 +624,42 @@ def test_chart_index_contains_compact_axis_labels_without_claiming_measurements(
     row = {"channel": "batched", "metric": "total_tps", "gpu": "R9700", "cards": 2, "model": "Example",
            "quantization": "Q6_K", "mode": "native", "split": "", "category": "", "median": 9.8765,
            "pp": 512, "tg": 128, "ctx": 98304, "concurrency": 8}
-    entry = {"fragments": [{"records": [row] * 500, "summary": "生成的说明", "visual": True}]}
-    target = vectors.plan("rev", {"chart": entry}, settings.embedding, ["original"]).target
+    row = {**_record(2, row["median"]), **row}
+    entry = {"fragments": [{"location": "图片 总览", "records": [row] * 500, "summary": "生成的说明", "visual": True}]}
+    target = vectors.plan("rev", {"chart": reviewed(entry)}, settings.embedding, ["original"]).target
     prompt, = target.prompts.values()
     assert prompt.count("R9700") == 1 and "批量总吞吐量" in prompt and "tokens/s" in prompt
     assert "9.8765" not in prompt and "生成的说明" not in prompt
     assert "输入512 生成128 上下文98304 并发8" in prompt
     entry["fragments"][0]["records"] = [{**row, "pp": 2048, "concurrency": n} for n in (8, 1, 4, 2)]
-    other = vectors.plan("rev", {"chart": entry}, settings.embedding, ["original"]).target
+    other = vectors.plan("rev", {"chart": reviewed(entry)}, settings.embedding, ["original"]).target
     assert not target.prompts.keys() & other.prompts.keys()
     assert "输入2048 生成128 上下文98304 并发1、2、4、8" in next(iter(other.prompts.values()))
     entry["fragments"][0]["records"] = [{**row, "pp": n * 512} for n in range(1, 101)]
     small = replace(settings.embedding, input_bytes=160)
-    chunks = vectors.plan("rev", {"chart": entry}, small, ["original"]).target.prompts.values()
+    chunks = vectors.plan("rev", {"chart": reviewed(entry)}, small, ["original"]).target.prompts.values()
     assert len(chunks) > 1 and all(len(item.encode()) <= 160 for item in chunks)
     assert all(f"输入{n * 512} " in "\n".join(chunks) for n in range(1, 101))
 
 
-def test_chart_copy_retains_summary_and_actual_axis_combinations_without_measurements(settings):
+def test_chart_copy_excludes_summary_and_retains_actual_axis_combinations_without_measurements(settings):
     first = {"channel": "batched", "metric": "total_tps", "gpu": "A100", "cards": 2, "model": "Orchid",
              "quantization": "Q8", "mode": "native", "split": "", "category": "", "pp": 320, "tg": 64,
              "ctx": 8192, "concurrency": 4, "median": 123.45, "minimum": 98.7, "maximum": 456.78}
+    first = {**_record(), **first}
     second = {**first, "gpu": "B200", "cards": 3, "model": "Maple", "channel": "fixed", "metric": "latency_s",
               "pp": 640, "tg": 128, "ctx": 16384, "concurrency": 8}
     rows = [second, first, {**first, "concurrency": 2}, first]
-    fragment = {"records": rows, "summary": "按配置比较", "text": "仅原文可见", "facts": []}
+    fragment = {"location": "图片 总览", "records": rows, "summary": "按配置比较", "text": "仅原文可见", "facts": []}
     entry = {"fragments": [fragment]}
 
     def prompts(channel, embedding=settings.embedding):
-        return vectors.plan("v", {"chart": entry}, embedding, [channel]).target.prompts
+        return vectors.plan("v", {"chart": reviewed(entry)}, embedding, [channel]).target.prompts
 
     copies = prompts("copy")
     assert copies.keys().isdisjoint(prompts("original"))
-    summary, detail = copies.values()
-    assert "按配置比较" in summary and "A100" not in summary
-    assert "按配置比较" in detail and "仅原文可见" not in detail
+    detail, = copies.values()
+    assert "按配置比较" not in detail and "仅原文可见" not in detail
     assert detail.count("A100") == detail.count("B200") == 1
     assert "A100 2卡 Orchid Q8 原生 批量总吞吐量 tokens/s 输入320 生成64 上下文8192 并发2、4" in detail
     assert "B200 3卡 Maple Q8 原生 固定负载 延迟 秒 输入640 生成128 上下文16384 并发8" in detail
@@ -653,10 +669,10 @@ def test_chart_copy_retains_summary_and_actual_axis_combinations_without_measure
     fragment["records"] = [{**first, "pp": n * 16} for n in range(1, 65)]
     small = replace(settings.embedding, input_bytes=256)
     chunks = list(prompts("copy", small).values())
-    assert len(chunks) > 2 and all(len(s.encode()) <= 256 and "按配置比较" in s for s in chunks)
+    assert len(chunks) > 2 and all(len(s.encode()) <= 256 and "按配置比较" not in s for s in chunks)
     assert all(f"输入{n * 16} " in "\n".join(chunks) for n in range(1, 65))
     fragment["summary"] = ""
-    assert not prompts("copy")
+    assert prompts("copy")
 
 
 def test_timed_out_image_releases_router_before_retry_and_keeps_completed_rows(settings, repository, monkeypatch):
@@ -672,7 +688,7 @@ def test_timed_out_image_releases_router_before_retry_and_keeps_completed_rows(s
         worker.advance(lambda: True)
     assert image.call_count == 1
     restarted = knowledge_embeddings.KnowledgeIndex(repository, settings.embedding, Writes(), lambda: False,
-                                                    events.append, image_retry=float("inf"))
+                                                    events.append, image_retry=float("inf"), permits=worker._permits)
     restarted.advance(lambda: True)
     assert image.call_count == 1 and events[-1]["textDone"] == 4
     source = repository.snapshot()
@@ -731,14 +747,15 @@ def test_language_hint_requires_two_independent_views_of_the_same_fragment(setti
     assert not vectors.language_prompt("R9700 GPU", model)
     assert not vectors.language_prompt("many English words " * 2048, model)
     inputs = {"original": ["a", "b"], "copy": ["a", "c"], "image": ["d"]}
-    monkeypatch.setattr(vectors, "_inputs", lambda item, i, settings, channels:
+    monkeypatch.setattr(vectors, "_inputs", lambda item, i, settings, channels, blocked, permit:
                         ((key, "") for key in inputs[channels[0]]))
     owner = ("item", 0)
     owners = {key: [owner] for key in "abcd"}
     deadline = time.monotonic() + 2
 
     def check(values):
-        return vectors._corroborated({"item": {}}, owners, values, model, vectors.CHANNELS, deadline)
+        return vectors._corroborated({"item": {"fragments": [{"location": "正文"}]}}, owners, values,
+                                     model, vectors.CHANNELS, deadline, vectors.pixel_access.NONE)
 
     assert not check({"a": 1.0, "c": 0.1})
     assert check({"a": 0.82, "d": 0.9}) == {owner: 0.9}

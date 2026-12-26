@@ -1,8 +1,9 @@
 <script lang="ts">
   import { ApiError, type api, type Localize } from './api';
-  import { approvalLabel } from './knowledge';
+  import { approvalLabel, proofLabel, proofResult } from './knowledge';
+  import { displayEffort } from './material-settings';
   import MaterialDownload from './MaterialDownload.svelte';
-  import { label, libraryError, root, type Edition, type ReviewDecision, type Reviews, type ReviewStatus } from './materials';
+  import { readMaterial, label, libraryError, root, type Edition, type ReviewDecision, type Reviews, type ReviewStatus } from './materials';
 
   let { t, request, active, revision, busy, onreview, pending }: {
     t: Localize; request: typeof api; active: Edition; revision: string; busy: boolean;
@@ -19,7 +20,9 @@
     [item.title, item.url, item.text, item.scope, item.condition ?? '', item.path]
       .some(value => value.toLowerCase().includes(search.trim().toLowerCase()))));
   const chosen = $derived(filtered.filter(item => selection.includes(item.id)));
-  const blocked = $derived(chosen.some(item => !!item.error));
+  const unverified = (item: Reviews['items'][number]) => item.status === 'pending' &&
+    (item.method !== 'understanding' || item.proof?.stage !== 'verify');
+  const blocked = $derived(chosen.some(item => !!item.error || unverified(item)));
   const disabled = $derived(busy || !chosen.length || chosen.length > 50);
 
   function reset() {
@@ -33,7 +36,7 @@
     items = undefined;
     failure = null;
     reset();
-    request<Reviews>(root + '/reviews', 'GET', undefined, signal)
+    readMaterial<Reviews>(request, root + '/reviews', signal)
       .then(result => {
         if (signal.aborted) return;
         if (result.revision !== revision || result.version !== active.version) {
@@ -61,8 +64,8 @@
   <header class="panel-title">
     <div>
       <h2>{t('证据审核', 'Evidence review')} · {active.versionName}</h2>
-      <p class="quiet">{t('后台会对照原件自动复核多模态候选。你可以核对暂缓项，也可以在“已确认”中撤销核准。每次最多选择 50 项。',
-        'The service checks multimodal proposals against the originals. You can review deferred items or revoke approvals under Approved. Select up to 50 items.')}</p>
+      <p class="quiet">{t('后台会独立重读原件，逐条复核候选事实。你可以核对暂缓项，也可以在“已确认”中撤销核准。每次最多选择 50 项。',
+        'The service independently checks each proposed fact against the original. You can review deferred items or revoke approvals under Approved. Select up to 50 items.')}</p>
     </div>
     <button disabled={busy || (!items && !failure)} onclick={() => refresh++}>{t('刷新', 'Refresh')}</button>
   </header>
@@ -72,6 +75,10 @@
     {#if pending != null && pending !== items.filter(item => item.status === 'pending').length}
       <p class="feedback warning" role="status">{t('待审核队列已变化。刷新可查看最新候选，当前勾选将清空。',
         'New queue available. Refreshing clears the current selection.')}</p>
+    {/if}
+    {#if decisionStatus === 'pending' && filtered.some(unverified)}
+      <p class="feedback warning">{t('待补复核', 'Awaiting verification')} · {filtered.filter(unverified).length}
+        {t('缺少独立复核记录，不能核准。', 'A verification record is required for approval.')}</p>
     {/if}
     <div class="toolbar">
       <label>{t('审核状态', 'Review status')}
@@ -108,6 +115,11 @@
           <dt>{t('适用范围', 'Applies to')}</dt><dd>{item.scope || '—'}</dd>
           {#if item.condition}<dt>{t('适用条件', 'Condition')}</dt><dd>{item.condition}</dd>{/if}
           <dt>{t('原件位置', 'Location')}</dt><dd>{item.locator || '—'}</dd>
+          {#if item.proof}
+            <dt>{t('独立复核', 'Verification')}</dt>
+            <dd>{proofLabel(item.proof, t)} · {proofResult(item.proof, t)}
+              {#if item.proof.effort} · {displayEffort(item.proof.effort, t)}{/if}</dd>
+          {/if}
           <dt>{t('提取方式', 'Method')}</dt><dd>{label(item.method, t)}</dd>
           {#if item.status === 'approved' && (item.method === 'understanding' || item.automatic != null)}
             <dt>{t('核准方式', 'Approval method')}</dt><dd>{approvalLabel(item.automatic === true, t)}</dd>
@@ -120,6 +132,9 @@
         </dl>
         {#if item.status === 'pending' && item.deferred}
           <p class="feedback warning">{t('暂缓核准', 'Approval deferred')} · {item.deferred}</p>
+        {/if}
+        {#if unverified(item)}
+          <p class="feedback warning">{t('此项待补复核，不能核准。', 'Verification pending. Approval unavailable.')}</p>
         {/if}
         {#if item.error}
           <p class="feedback warning">{item.error} {#if decisionStatus === 'pending'}{t('此项无法确认。', 'Approval unavailable.')}{/if}</p>

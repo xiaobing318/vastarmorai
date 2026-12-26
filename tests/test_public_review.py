@@ -38,7 +38,7 @@ def audit(monkeypatch):
     monkeypatch.setattr(preview_raster, "load", load)
     runtime = _runtime()
     runtime.identities = dict(visual="model")
-    runtime.current = lambda: True
+    runtime.current = lambda *args: True
     runtime.scheduler.knowledge_work = nullcontext
     queue = runtime.scheduler.intake = SimpleNamespace(generation=1)
     probe = SimpleNamespace(ready=AsyncMock(return_value=True))
@@ -81,6 +81,7 @@ async def test_overview_then_all_native_crops_are_charged_and_checkpointed(audit
         probe, task, cancelled = call.args
         assert probe is audit.probe and not cancelled()
         assert task.purpose == "public_review"
+        assert task.location == ["private", 3, index]
         _, _, prompt, urls, limit, structured = wire.args
         assert structured and limit is None
         expected = [images[0], picture] if index else [picture]
@@ -213,7 +214,7 @@ async def test_real_queue_recovers_after_pause_and_rejects_late_writes(repo, res
     vision.scheduler.knowledge_work = nullcontext
     vision.scheduler.intake = Intake(repo)
     vision.identities = dict(visual="model")
-    vision.current = lambda: True
+    vision.current = lambda *args: True
     vision.generate = AsyncMock(side_effect=[_ALLOW, _Pause(), _ALLOW, resume, late])
     probe = SimpleNamespace(ready=AsyncMock(return_value=True))
     old = public_review.PublicReviewWorker(vision)
@@ -238,7 +239,7 @@ async def test_real_queue_recovers_after_pause_and_rejects_late_writes(repo, res
     assert prior["key"] != target["key"] and prior["cursor"] == 0
 
 
-@pytest.mark.parametrize("change", ["revision", "worker", "model", "queue", "maintenance"])
+@pytest.mark.parametrize("change", ["revision", "worker", "model", "policy", "queue", "maintenance"])
 async def test_invalidation_before_commit_cannot_grant_the_last_crop(audit, change):
     audit.target["cursor"] = 2
 
@@ -246,9 +247,11 @@ async def test_invalidation_before_commit_cannot_grant_the_last_crop(audit, chan
         if change == "revision":
             audit.vision.repository.head().revision = "other"
         elif change == "worker":
-            audit.vision.current = lambda: False
+            audit.vision.current = lambda *args: False
         elif change == "model":
             audit.vision.identities["visual"] = "new"
+        elif change == "policy":
+            audit.vision.preview_generation = "changed"
         elif change == "queue":
             audit.queue.generation += 1
             assert cancelled()
@@ -341,7 +344,7 @@ async def test_review_uses_slot_acceptance_and_drain_without_retry(audit, server
     caplog.set_level(logging.DEBUG, logger="test-vision")
     vision = server.vision = audit.vision
     vision._resident = server.worker
-    vision._level = "xhigh"
+    vision.level = "xhigh"
 
     @asynccontextmanager
     async def connection(_):

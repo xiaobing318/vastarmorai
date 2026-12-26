@@ -138,21 +138,37 @@ def test_deep_trace_requires_one_matching_stream_through_release(tmp_path):
             latency._release_ms(changed, 3, 0, purpose="verify")
 
 
-def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys):
+def test_single_lane_probe_rejects_an_active_baseline_or_concurrent_wave(monkeypatch, tmp_path):
+    monkeypatch.setattr(latency, "_request", lambda *_: ("id", 100))
+    monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
+    monkeypatch.setattr(latency, "_vision_state", lambda _: {"width": 2})
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "supervisor.log").write_text("materials-vision dispatch monotonic_ns=5\n")
+    with pytest.raises(ValueError, match="vision"):
+        latency.vision_preemption(None, "http://localhost", "", tmp_path, run_id="run")
+    with pytest.raises(AssertionError, match="并发波次"):
+        latency.vision_preemption(None, "http://localhost", "", tmp_path, run_id="new")
+
+
+@pytest.mark.parametrize("total_ms", [5000, 5001])
+def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys, total_ms):
     start = latency.time.monotonic_ns() + 30_000_000_000
     events, entries = [], {}
     requests = []
     state = {"purpose": "ocr", "cancelled": 0}
 
-    def request(chat):
+    def request(chat, model):
+        assert model == "test-model"
         number = len(requests) - latency.TRIALS - 1
         requests.append(number)
         if number < 0:
             return "warm", 100
-        stamp = start + 100 * number
-        entries[str(number)] = (stamp + 10,)
-        events.extend((stamp + t, kind, state["purpose"]) for t, kind in (
-            (0, "dispatch"), (5, "streaming"), (20, "cancel"), (40, "released")))
+        stamp = start + 6_000_000_000 * number
+        entries[str(number)] = (stamp + 10_000_000,)
+        # Both phases individually fit within five seconds, even in the failing case.
+        events.extend((stamp + t * 1_000_000, kind, state["purpose"]) for t, kind in (
+            (0, "dispatch"), (5, "streaming"), (110, "cancel"), (10 + total_ms, "released")))
         return str(number), 101
 
     def observe(client, *, cancelled=None, purposes=()):
@@ -165,13 +181,20 @@ def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, ca
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "_vision_state", observe)
     monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
-    monkeypatch.setattr(latency, "_entries", lambda logs: entries)
-    monkeypatch.setattr(latency, "_events", lambda logs, kind: events)
-    latency.vision_preemption(None, "http://localhost", "", tmp_path, deep=True)
+    monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id: entries if run_id == "run" else {})
+    monkeypatch.setattr(latency, "_events", lambda logs, kind, *, run_id: events if run_id == "run" else [])
+    if total_ms > 5000:
+        with pytest.raises(AssertionError, match="超过 5 秒"):
+            latency.vision_preemption(None, "http://localhost", "", tmp_path,
+                                      deep=True, model="test-model", run_id="run")
+        return
+    latency.vision_preemption(None, "http://localhost", "", tmp_path, deep=True, model="test-model", run_id="run")
     result = json.loads(capsys.readouterr().out.splitlines()[-1].split("(ms) ")[1])
     assert result["purposes"][:2] == ["understand", "verify"]
     assert len(result["baseline"]) == len(result["preempting"]) == len(result["purposes"]) == 20
     assert result["incrementP95"] == 1 and result["resumed"] == 19
+    assert result["cancel"] == [100] * 20 and result["slotRelease"] == [4900] * 20
+    assert result["entryToRelease"] == [5000] * 20 and result["maxEntryToReleaseMs"] == 5000
 
 
 def test_wave_markers_and_isolated_unique_scans(monkeypatch, tmp_path):
@@ -299,9 +322,10 @@ def test_wave_trace_requires_every_slot_at_gateway_entry():
         latency._measure_wave(active, simultaneous, entered, 0, prefill=False)
 
 
+@pytest.mark.parametrize("purpose", [None, "align"])
 @pytest.mark.parametrize(("prefill", "extra"), [(True, 301), (False, 300), (False, 301)])
 def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_path, monkeypatch, capsys,
-                                                                  prefill, extra):
+                                                                  prefill, extra, purpose):
     from tests import knowledge_live
     from tests.vision_calibrate import Calibration
 
@@ -314,6 +338,13 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
     rounds = 1 if prefill else 20
     calls, wave, paused = 0, 0, False
 
+    def sample(number):
+        active = _active(number, prefill=prefill, mixed=number == rounds)
+        if purpose:
+            for lane in active["requests"]:
+                lane.update(purpose=purpose, stage="verify", effort="high", generation=3, calibration="a" * 64)
+        return active
+
     def observe(_):
         nonlocal paused
         phase, progress = "waiting", {"active": 0, "unreleased": 0}
@@ -321,7 +352,7 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
             phase, progress, paused = "paused", dict(progress, cancelled=wave), False
         elif calls >= initial and (not prefill or waiting.pop()):
             phase = "processing"
-            progress = _active(wave + 1, prefill=prefill, mixed=wave == rounds - 1)
+            progress = sample(wave + 1)
         return {"running": False, "hybridStatus": "disabled", "visionStatus": phase, "visionProgress": progress}
 
     waiting = [True, False]
@@ -334,7 +365,7 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
         wave += 1
         paused = True
         time_ns = start + wave * 1_000_000_000
-        active = _active(wave, prefill=prefill, mixed=wave == rounds)
+        active = sample(wave)
         with (run / "supervisor.log").open("a") as source:
             for stamp, kind, purpose, w, request_id, slot in _trace(active, time_ns):
                 source.write(f"materials-vision {kind} monotonic_ns={stamp} purpose={purpose} "
@@ -350,17 +381,25 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
     monkeypatch.setattr(latency, "status", observe)
 
     def run_probe():
-        return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill)
+        return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill,
+                                       purpose=purpose)
 
     if not prefill and extra > 300:
         with pytest.raises(AssertionError, match="抢占验收"):
             run_probe()
         return
     result = run_probe()
-    Calibration(None).record(2, prefill, result)
-    assert calls == initial + rounds and result["purposes"] == ["understand", "verify"]
+    if purpose:
+        Calibration(None).record(2, prefill, result)
+        assert result["purposes"] == [purpose] and result["purposesByWave"] == [[purpose] * 2] * rounds
+        assert result["calibrationByWave"] == [["a" * 64] * 2] * rounds
+    else:
+        with pytest.raises(ValueError):
+            Calibration(None).record(2, prefill, result)
+        assert result["purposes"] == ["understand", "verify"]
+        assert result["purposesByWave"] == [["understand"] * 2] * (rounds - 1) + [["understand", "verify"]]
+    assert calls == initial + rounds
     assert result["waves"] == list(range(1, rounds + 1)) and result["lastSlots"] == [6] * rounds
-    assert result["purposesByWave"] == [["understand"] * 2] * (rounds - 1) + [["understand", "verify"]]
     assert result["preempting"] == [100 + extra] * rounds and result["maxEntryToReleaseMs"] == 131
     assert result["resumed"] == rounds - 1 and result["unreleased"] == 0
     lines = [json.loads(r) for r in capsys.readouterr().out.splitlines()]
@@ -369,3 +408,142 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
         assert not result["baseline"] and "incrementP95" not in result
     else:
         assert len(result["baseline"]) == 20 and result["incrementP95"] == 300
+
+
+def _early_trials(monkeypatch, tmp_path, deltas, *, total=5_000_000_000, fault=""):
+    """One real log pair per simulated foreground request, with no private stream content."""
+    run = tmp_path / "trial"
+    run.mkdir()
+    attempts, now = [], [0.0]
+    statuses = []
+    for i, delta in enumerate(deltas):
+        wave = 2**54 + (i + 1) * 8_000_000_000  # A float timestamp would lose the one-nanosecond boundaries.
+        row = dict(request=wave + 1, slot=7, purpose="verify", accepted=True, streaming=False)
+        active = dict(wave=wave, width=1, active=1, requests=[row], resumed=i + 1, cancelled=i, unreleased=0)
+        final = dict(active, active=0, requests=[], cancelled=i + 1)
+        if fault == "stale" and i:
+            active["resumed"] -= 1
+        if fault == "duplicate":
+            final["cancelled"] += 1
+        if fault == "unreleased":
+            final["unreleased"] = 1
+        statuses.extend([dict(visionStatus="processing", visionProgress=active),
+                         dict(visionStatus="paused", visionProgress=final)])
+    states = iter(statuses)
+
+    def request(_, model):
+        assert model == "sample"
+        delta = deltas[len(attempts)]
+        p = statuses[len(attempts) * 2]["visionProgress"]
+        wave, row = p["wave"], p["requests"][0]
+        attempts.append(wave)
+        request_id = f"redact-foreground-id-{wave}"
+        entered = wave + 50
+        markers = [("dispatch", wave + 2), ("prefill", wave + 3)]
+        if fault == "missing-prefill":
+            markers.pop()
+        if delta is not None:
+            markers.append(("streaming", entered + delta))
+        markers.extend([("cancel", entered + 20), ("released", entered + total)])
+        if fault == "duplicate-release":
+            markers.append(markers[-1])
+        if fault == "missing-release":
+            markers.pop()
+        with (run / "supervisor.log").open("a") as stream:
+            for kind, stamp in markers:
+                slot = 5 if fault == "slot" and kind == "released" else row["slot"]
+                stream.write(f"materials-vision {kind} monotonic_ns={stamp} purpose=verify wave={wave} "
+                             f"request={row['request']} slot={slot}\n")
+        with (run / "gateway.log").open("a") as stream:
+            record = dict(event="http_request", route="llama_completion", requestId=request_id,
+                          activityStartNs=entered, activityEndNs=entered + 100,
+                          activityStartSequence=1, activityEndSequence=1 if fault == "gateway" else 2)
+            if fault == "rounded":
+                record["activityStartNs"] = float(entered)
+            stream.write((json.dumps(record, separators=(",", ":")) + "\n") * (2 if fault == "double-entry" else 1))
+        return request_id, 82
+
+    def observe(_):
+        if fault == "deadline" and attempts:
+            now[0] += latency._WAVE_WAIT / 2
+        if fault == "missing-release" and attempts:
+            now[0] += 7
+        return next(states)
+
+    monkeypatch.setattr(latency, "_request", request)
+    monkeypatch.setattr(latency, "status", observe)
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
+    latency._early_preemption(None, None, "sample", tmp_path, "trial", 14, dict(cancelled=0, resumed=0))
+
+
+def _early_reports(capsys):
+    output = capsys.readouterr().out
+    assert "redact-foreground-id" not in output
+    return [json.loads(line) for line in output.splitlines()]
+
+
+def test_confirmed_early_trial_is_separate_and_retains_each_missed_window(monkeypatch, tmp_path, capsys):
+    _early_trials(monkeypatch, tmp_path, [-1, 0, 1])
+    rows = _early_reports(capsys)
+    assert [r["outcome"] for r in rows] == ["missedWindow", "missedWindow", "prefill"]
+    assert [r["attempt"] for r in rows] == [1, 2, 3]
+    assert [r["lanes"][0]["stage"] for r in rows] == ["streaming", "streaming", "prefill"]
+    for i, report in enumerate(rows):
+        assert report["trial"] == "prefill" and report["accepted"] and not report["streaming"]
+        assert report["entryToReleaseNs"] == 5_000_000_000 and report["entryToReleaseMs"] == 5000
+        assert report["lanes"][0]["cancelNs"] - report["enteredNs"] == 20
+        assert report["resumed"] == report["after"]["cancelled"] == i + 1
+        if i:
+            assert rows[i - 1]["releasedNs"] < report["wave"]
+
+
+def test_prefill_with_no_delta_at_cancellation(monkeypatch, tmp_path, capsys):
+    _early_trials(monkeypatch, tmp_path, [None])
+    report, = _early_reports(capsys)
+    assert report["outcome"] == "prefill" and report["lanes"][0]["streamingNs"] is None
+
+
+@pytest.mark.parametrize("delta", [None, -1, 0])
+def test_prefill_timeout_is_fatal_even_at_a_missed_window(monkeypatch, tmp_path, capsys, delta):
+    with pytest.raises(AssertionError, match="超过 5 秒"):
+        _early_trials(monkeypatch, tmp_path, [delta], total=5_000_000_001)
+    report, = _early_reports(capsys)
+    assert report["outcome"] == "failed" and report["entryToReleaseNs"] == 5_000_000_001
+    assert report["releasedNs"] - report["enteredNs"] == 5_000_000_001
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("slot", "槽位"), ("duplicate", "多波取消"), ("unreleased", "释放失败"),
+    ("missing-prefill", "预填事件"), ("duplicate-release", "取消与释放"), ("gateway", "时序无效"),
+    ("double-entry", "重复入口"), ("rounded", "整数"),
+])
+def test_prefill_requires_intact_evidence_before_any_retry(monkeypatch, tmp_path, capsys, fault, reason):
+    with pytest.raises(AssertionError, match=reason):
+        _early_trials(monkeypatch, tmp_path, [-1], fault=fault)
+    report, = _early_reports(capsys)
+    assert report["outcome"] == "failed"
+
+
+def test_missing_release_times_out_without_retry(monkeypatch, tmp_path, capsys):
+    with pytest.raises(TimeoutError, match="未确认波次"):
+        _early_trials(monkeypatch, tmp_path, [-1], fault="missing-release")
+    report, = _early_reports(capsys)
+    assert report["outcome"] == "failed" and report["events"][-1][1] == "cancel"
+
+
+def test_early_probe_caps_attempts(monkeypatch, tmp_path, capsys):
+    with pytest.raises(AssertionError, match="未命中预填"):
+        _early_trials(monkeypatch, tmp_path, [0] * 3)
+    assert [r["outcome"] for r in _early_reports(capsys)] == ["missedWindow"] * 3
+
+
+@pytest.mark.parametrize(("fault", "failure", "reason"), [
+    ("deadline", TimeoutError, "总时限"), ("stale", AssertionError, "未确认上一波取消后恢复"),
+])
+def test_early_probe_requires_recovery_inside_the_original_deadline(monkeypatch, tmp_path, capsys,
+                                                                    fault, failure, reason):
+    with pytest.raises(failure, match=reason):
+        _early_trials(monkeypatch, tmp_path, [-1, None], fault=fault)
+    first, second = _early_reports(capsys)
+    assert first["outcome"] == "missedWindow" and second["outcome"] == "failed"
+    assert "firstTokenMs" not in second

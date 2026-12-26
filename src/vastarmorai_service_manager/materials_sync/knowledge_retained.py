@@ -1,0 +1,248 @@
+"""Non-authorizing frame decisions bound to verified, published manual originals."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials.fragment_scope import frame_key
+
+from . import catalog, knowledge_decisions, review_safety
+from .schema import encode, fingerprint
+
+
+RECORD = "manualRetainedSafety"
+SCHEMA = """CREATE TABLE IF NOT EXISTS retained_safety(
+    original TEXT, frame TEXT, verdict TEXT NOT NULL CHECK(verdict IN ('unknown','blocked')),
+    PRIMARY KEY(original,frame)) STRICT"""
+_DIGEST = re.compile("[0-9a-f]{64}")
+
+
+def _original(item):
+    # The edition stamp changes on review and compensation. Neither changes these bytes.
+    attachments = [[r["name"], r["digest"]] for r in item.get("relatedDigests", ())]
+    return fingerprint(encode([item["id"], item["dataset"], item["name"], item["digest"], attachments]).encode())
+
+
+def same(item, published):
+    return (item["expectedStamp"] == published["stamp"]
+            and all(item.get(key) == published[key] for key in ("id", "dataset", "name", "digest"))
+            and item.get("relatedDigests", []) == published["relatedDigests"])
+
+
+def _frame(layout, key):
+    return fingerprint(encode([layout, *key]).encode())
+
+
+def store(db, rows):
+    db.executemany("INSERT INTO retained_safety VALUES(?,?,?) ON CONFLICT(original,frame) DO UPDATE "
+                   "SET verdict=excluded.verdict WHERE verdict='unknown'", rows)
+
+
+def remember(db, published, result):
+    if not published or not (layout := result.get("skipLayout")):
+        return
+    # A retained edition has no new text to publish. Only the actual holds survive cleanup.
+    original = _original(published)
+    store(db, ((original, _frame(layout, key), verdict)
+               for key, verdict in review_safety.restrictions(result).items()))
+
+
+class Capture:
+    """One verified source per reading. Only new decisions cross each checkpoint boundary."""
+
+    def __init__(self, published, item):
+        self.changes = {}
+        self.published = published
+        if published:
+            links = [{"name": name, "digest": fingerprint(data)} for name, data in item["related"].items()]
+            if (not same({**item, "relatedDigests": links}, published)
+                    or fingerprint(item["data"]) != published["digest"]):
+                raise catalog.StaleRevision("原件或附件已变化")
+            self.original = _original(published)
+
+    def observe(self, source, verdict):
+        if self.published and verdict in ("blocked", "unknown"):
+            key = frame_key(source)
+            if self.changes.get(key) != "blocked":
+                self.changes[key] = verdict
+
+    def flush(self, repository, layout):
+        if not self.changes:
+            return ()
+        # Never take a publication reader while holding the private queue.
+        if repository.head().revision != self.published["revision"]:
+            from .knowledge_store import entry
+
+            current = entry(repository, self.published["id"])
+            if (current["stamp"], current["restriction"]) != (
+                    self.published["stamp"], self.published["restriction"]):
+                raise catalog.StaleRevision("原件或审核状态已变化")
+            self.published = current
+        rows = [(self.original, _frame(layout, key), value) for key, value in self.changes.items()]
+        self.changes.clear()
+        return rows
+
+
+def _merge(rows, key, verdict):
+    if not _DIGEST.fullmatch(key) or verdict not in ("unknown", "blocked"):
+        raise ValueError("保旧资料的安全记录无效")
+    if rows.get(key) != "blocked":
+        rows[key] = verdict
+
+
+def _checked(rows):
+    if not isinstance(rows, dict):
+        raise ValueError("保旧资料的安全记录无效")
+    result = {}
+    for key, verdict in rows.items():
+        _merge(result, key, verdict)
+    return result
+
+
+def history(repository, owners):
+    """Look up the target bytes even when an intervening replacement is serving."""
+    records = repository.maintenance(RECORD)
+    if not isinstance(records, dict):
+        raise ValueError("保旧资料的安全记录无效")
+    with database.reader(repository.path) as db:
+        for item in knowledge_decisions.confirmed(db, owners):
+            if not item.get("skipLayout") or not (decisions := review_safety.restrictions(item)):
+                continue
+            original = _original(item)
+            limited = records[original] = _checked(records.get(original, {}))
+            for key, verdict in decisions.items():
+                _merge(limited, _frame(item["skipLayout"], key), verdict)
+    return records
+
+
+def read(queue, published, history=None):
+    if not published:
+        return {}
+    original = _original(published)
+    inherited = queue.repository.maintenance(RECORD) if history is None else history
+    if not isinstance(inherited, dict):
+        raise ValueError("保旧资料的安全记录无效")
+    limits = _checked(inherited.get(original, {}))
+    with queue._db() as db:
+        for key, verdict in db.execute("SELECT frame,verdict FROM retained_safety WHERE original=?", (original,)):
+            _merge(limits, key, verdict)
+    return limits
+
+
+def evidence(limits, layout, parts):
+    if not limits or not layout:
+        return {}
+    frames = {}
+    for part in parts:
+        key = frame_key(part)
+        if verdict := limits.get(_frame(layout, key)):
+            frames[key] = verdict
+    return {"_holds": review_safety.pack(frames)}
+
+
+def seal(queue, published, item, history=None):
+    """Check again after a restart, including a previously completed private draft."""
+    if not published:
+        return
+    layout = item.get("skipLayout")
+    parts = [*item["fragments"], *item.get("skipDetails", ())]
+    saved = evidence(read(queue, published, history), layout, parts)
+    if published.get("skipLayout") == layout:
+        saved.update(published)
+    review_safety.seal(item, saved, manual=True)
+
+
+def scope(copy, raw):
+    records = json.loads(raw)
+    if not isinstance(records, dict):
+        raise ValueError("保旧资料的安全记录无效")
+    retained = {}
+    for uid, dataset, name, digest, links in copy.execute(
+        "SELECT DISTINCT identity,json_extract(source,'$.knowledge.dataset'),json_extract(source,'$.knowledge.name'),"
+        "json_extract(source,'$.knowledge.digest'),json_extract(source,'$.knowledge.relatedDigests') "
+        "FROM documents JOIN identities USING(version,path) WHERE section='Knowledge'"
+    ):
+        original = _original(dict(id=uid, dataset=dataset, name=name, digest=digest, relatedDigests=json.loads(links)))
+        if original not in retained:
+            retained[original] = _checked(records.get(original, {}))
+    return retained
+
+
+def collect(db, retained):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retained_safety'").fetchone():
+        for original, key, verdict in db.execute("SELECT original,frame,verdict FROM retained_safety"):
+            if original in retained:
+                _merge(retained[original], key, verdict)
+
+
+def drafts(db, *, job=None, batch=None):
+    """Extract only verifiable restriction candidates from pre-upgrade checkpoints."""
+    from .knowledge_worker import _binding
+
+    query = """SELECT action,item,checkpoint FROM pieces JOIN jobs ON jobs.id=pieces.job
+               WHERE changed=1 AND action IN ('enrich','reprocess','import')
+               AND status IN ('running','queued','paused','failed') AND checkpoint IS NOT NULL
+               AND (instr(checkpoint,'"blocked"') OR instr(checkpoint,'"unknown"'))"""
+    args = ()
+    if job is not None:
+        query += " AND job=?"
+        args = (job,)
+    elif batch is not None:
+        query += " AND job IN (SELECT job FROM batch_jobs WHERE batch=?)"
+        args = (batch,)
+    rows = {}
+    for action, raw, saved in db.execute(query, args):
+        item, draft = json.loads(raw), json.loads(saved)
+        layout = draft.get("skipLayout")
+        if (not layout or item.get("expected") != item.get("digest")
+                or not item.get("expectedStamp") or draft.get("binding") != _binding(item)):
+            continue
+        if limits := review_safety.restrictions(draft):
+            rows.setdefault(item["id"], []).append((item, action, layout, limits))
+    return rows
+
+
+def _positions(db, issued, layout):
+    # A sealed layout includes ordered assets, all positions, text, visual and table roles.
+    if issued.get("skipLayout") == layout:
+        return ({frame_key(part) for part in issued["fragments"]} |
+                {frame_key({"location": label}) for label in issued.get("skipped", ())})
+    # Pending first editions may not yet have a layout. Rebuild once, without
+    # borrowing any private interpretation or holding the queue transaction.
+    from .knowledge_files import iter_fragments
+    from .knowledge_projection import layout_id
+    from .reviews_cache import original
+
+    data = original(db, issued["digest"])
+    assets = {a["name"]: original(db, a["digest"]) for a in issued["relatedDigests"]}
+    outline = list(iter_fragments(issued["name"], data, assets, outline=True, outline_text=True))
+    if layout_id(issued["digest"], issued["relatedDigests"], outline) != layout:
+        return set()
+    return {frame_key(part) for part in outline}
+
+
+def recover(path, rows):
+    if not rows:
+        return
+    checked = set()
+    with database.reader(path) as db:
+        for issued in knowledge_decisions.confirmed(db, rows):
+            if issued["stamp"] in checked:
+                continue
+            checked.add(issued["stamp"])
+            for item, action, layout, limits in rows.get(issued["id"], ()):
+                if action != "import":
+                    item = dict(item, relatedDigests=issued["relatedDigests"])
+                if not same(item, issued):
+                    continue
+                original = _original(issued)
+                for key in _positions(db, issued, layout) & limits.keys():
+                    yield original, _frame(layout, key), limits[key]
+
+
+def before_cancel(queue, **selection):
+    with queue._db() as db:
+        pending = drafts(db, **selection)
+    return list(recover(queue.repository.path, pending))

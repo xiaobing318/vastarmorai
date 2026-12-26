@@ -1,22 +1,23 @@
-"""Idle SmartXH worker shared by document understanding and official transcription."""
+"""Idle model worker shared by document understanding and official transcription."""
 
 from __future__ import annotations
 
 import asyncio
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import threading
-import time
 from typing import TYPE_CHECKING
 
 import httpx
 import psutil
+from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import lifecycle_gate
-from . import vision_model as model
+from . import reasoning_policy, vision_model as model
 from .activity import ActivityProbe
 from .catalog import StaleRevision
+from .vision_execution import Execution, capture, digest
 
 if TYPE_CHECKING:
     from ..request_gate import Writes
@@ -46,22 +47,37 @@ class VisionRuntime:
         self._status = "waiting"
         self._progress = dict(done=0, total=0, reason="等待资料服务启动", cancelled=0,
                               releaseMs=0, unreleased=0, resumed=0, purpose="", streaming=False,
-                              reasoningEffort="")
+                              reasoningEffort="", stage="")
         self._resume = False
         self._batch = 0
-        self._review_task: str | None = None
-        self._review_revision = ""
-        self._retry_delay = 0
-        self._retry_at = 0.0
         self.unreleased = False
         self.identities: dict[str, str] = {}
+        self.execution: dict[str, str] = {}
+        self.levels: tuple[str, ...] = ()
         self._resident: tuple[int, int, float] | None = None
         self._weights_worker: tuple[int, int, float] | None = None
         self._weights: dict[str, str] = {}
-        self._ocr_turn = False
-        self._level = ""
+        self.context = 0
+        self.level = ""
+        self._inputs: dict[str, str] = {}
+        self._effective: dict[str, str] = {}
+        config = getattr(getattr(manager, "config", None), "raw", {})
+        self._saved = reasoning_policy.saved(config["materialsSync"]) if "materialsSync" in config else {}
+        self._actual: dict[str, str] = {}
+        self._confirmation: dict[str, str] | None = None
+        self._stage_epoch = dict.fromkeys((*reasoning_policy.FIELDS, "confirm"), 0)
+        self.preview_generation: str | None = None
+        self._policy_epoch = self._bound_epoch = 0
+        self._notice = ""
+        self._alias = ""
+        if getattr(manager, "directory", None):
+            try:
+                self._alias = self._read_name()
+            except (OSError, ValueError):
+                pass  # Report a missing or ambiguous preset on the worker, without blocking startup.
         self._dispatches = 0
         self.backfill = threading.Event()
+        self.ocr_changed = threading.Event()
         self.dispatch = Dispatcher(self)
         self.capacity = Capacity(self)
         self.capacity.publish()
@@ -105,20 +121,147 @@ class VisionRuntime:
         with self._lock:
             progress = dict(self._progress)
             if progress["parallelTarget"] > 1 and self.capacity.stale():
-                progress.update(parallelTarget=1, parallelReason="资源遥测已过期，使用单路")
-            return {"visionStatus": self._status, "visionProgress": progress}
+                progress.update(parallelTarget=1, **self.capacity.reason("telemetry_stale"))
+            elif progress.get("purpose") and progress["parallelTarget"] > 1:
+                width = self.capacity.width(progress["purpose"])
+                if width < progress["parallelTarget"]:
+                    progress.update(parallelTarget=width, **self.capacity.reason("stage_limit"))
+            reasoning = self._reasoning_locked()
+            if not reasoning["ready"]:
+                progress["recalibrate"] = ""
+            if progress.get("reasonCode") == "no_projection":
+                # A worker may disappear between the last report and this snapshot.
+                if (self._status == "unavailable" and reasoning["ready"] and reasoning["identity"]
+                        and self.identities.get("text") and self.identities.get("visual") == ""
+                        and self.scheduler.available and not self.unreleased and not progress["unreleased"]
+                        and progress["purpose"] != "public_review"):
+                    progress["reason"] = "当前预设未配置视觉投影，仍可处理文字"
+                else:
+                    progress.pop("reasonCode")
+            return {"visionStatus": self._status, "visionProgress": progress, "reasoning": reasoning}
 
-    def _report(self, status: str, reason: str = "", **updates) -> None:
+    def _read_name(self) -> str:
+        preset = checked_path(self.manager.directory / "models.ini")
+        return model.preset_name(preset.read_text(encoding="utf-8-sig"))
+
+    @property
+    def target(self) -> model.Target:
+        return model.Target(self.manager.sampler, self._alias)
+
+    def reasoning(self) -> dict:
+        with self._lock:
+            return self._reasoning_locked()
+
+    def _reasoning_locked(self) -> dict:
+        ready = self.current()
+        return dict(ready=ready, model=self._alias, identity=self._weights.get("model", "") if ready else "",
+                    levels=list(self.levels) if ready else [], effective=self.level if ready else "",
+                    savedByStage=dict(self._saved), effectiveByStage=dict(self._effective) if ready else {},
+                    actualByStage=dict(self._actual), confirmation=self._confirmation and dict(self._confirmation),
+                    multimodal=ready and bool(self.identities.get("visual")), notice=self._notice,
+                    reason="" if ready else self._progress["reason"] or "等待重新核验模型能力")
+
+    def preview_binding(self, reported: dict, generation: str | None) -> tuple:
+        """Bracket statistics with short observations of the worker behind the reported status."""
+        with self._lock:
+            visual = self.identities.get("visual", "")
+            if visual:
+                if (not reported.get("ready") or not reported.get("identity") or self.preview_generation != generation
+                        or self._reasoning_locked() != reported):
+                    raise StaleRevision("视觉模型尚未核验")
+                if not generation:
+                    raise RuntimeError("请核验本机画面审核记录")
+            elif reported.get("multimodal"):
+                raise StaleRevision("视觉模型已变化")
+            return visual, self._resident, self._stage_epoch["public_review"], generation
+
+    def live_levels(self) -> tuple[str, ...] | None:
+        """Compare equivalent edits while the previous policy is being drained."""
+        with self._lock:
+            if self._resident is not None and not self._stop.is_set() and model.alive(self._resident):
+                return self.levels
+            return None
+
+    def validate_reasoning(self, identity: str, effort: str) -> None:
+        state = self.reasoning()
+        if (not self.scheduler.available or not state["ready"] or not identity
+                or identity != state["identity"] or effort not in state["levels"]):
+            raise ValueError("模型或推理档位已变化，请刷新后再保存")
+
+    def reasoning_changed(self, changed: frozenset[str] | None = None, *, settings: dict | None = None) -> None:
+        """Retire only affected lanes. Rebinding still waits for the owner to drain."""
+        with self._lock:
+            if settings is not None:
+                self._saved = reasoning_policy.saved(settings)
+            changed = self._stage_epoch.keys() if changed is None else changed
+            if not changed:
+                return
+            self._policy_epoch += 1
+            for stage in changed:
+                self._stage_epoch[stage] = self._policy_epoch
+                self._actual.pop(stage, None)
+            self._notice = ""
+            if "understand" in changed:
+                self._progress["reasoningEffort"] = ""
+            if not self.unreleased:
+                self._progress.pop("reasonCode", None)
+                self._progress["reason"] = "等待应用新的推理强度"
+
+    def effort(self, purpose: str) -> str:
+        stage = reasoning_policy.stage(purpose)
+        if stage == "confirm":
+            return self.levels[-1] if self.levels else ""
+        return self._effective.get(stage, self.level)
+
+    def execution_for(self, purpose: str) -> dict[str, str]:
+        return reasoning_policy.execution(self._inputs, self.effort(purpose), purpose=purpose)
+
+    def outbound(self, execution: Execution, actual: str) -> None:
+        with self._lock:
+            if self.superseded(execution) or actual != (execution.effort or "webui-max"):
+                raise _Pause
+            self._progress.update(reasoningEffort=actual, stage=execution.stage)
+            if execution.stage == "confirm":
+                self._confirmation = dict(effort=actual, reason=execution.reason or "使用最高档复查原件是否有有效信息")
+            else:
+                self._actual[execution.stage] = actual
+
+    def superseded(self, execution: Execution) -> bool:
+        return (execution.generation != self._stage_epoch[execution.stage]
+                or execution.generation > self._bound_epoch
+                or execution.worker != self._resident or execution.model != self._weights.get("model", "")
+                or execution.projection != self.identities.get("visual", "")
+                or execution.effort != self.effort(execution.purpose)
+                or execution.execution != self.execution_for(execution.purpose).get(execution.channel, "")
+                or execution.calibration != self.capacity.binding(execution.purpose))
+
+    def _report(self, status: str, reason: str = "", *, reason_code: str = "", **updates) -> None:
         with self._lock:
             self._status = status
+            self._progress.pop("reasonCode", None)
+            if reason_code:
+                self._progress["reasonCode"] = reason_code
             self._progress.update(reason=reason, **updates)
 
     def _allowed(self) -> bool:
+        return not self._block_reason()
+
+    def _block_reason(self, *, ongoing_review=False) -> str:
         writes = self.writes
-        return (not self.unreleased and not self._stop.is_set() and self.scheduler.available
-                and not (writes.draining or writes.closed or writes.materials_busy)
-                and self.scheduler.embedding.vision_allowed(background=True)
-                and not lifecycle_gate.maintenance_pending())
+        if self.unreleased:
+            return "unreleased"
+        if self._stop.is_set() or not self.scheduler.available:
+            return "service"
+        if writes.draining or writes.closed or lifecycle_gate.maintenance_pending():
+            return "maintenance"
+        if writes.materials_busy:
+            if not getattr(self.scheduler, "registering_backfill", False):
+                return "publication"
+            if not ongoing_review:
+                return "backfill"
+        if not self.scheduler.embedding.vision_allowed(background=True):
+            return "index"
+        return ""
 
     @contextmanager
     def _reserve(self):
@@ -140,110 +283,171 @@ class VisionRuntime:
         """Run only on the same worker that supplied the current processing fingerprint."""
         queue = self.scheduler.intake
         generation = queue.generation
+        execution = capture(self, self.repository.head().revision, request)
+        if (self.superseded(execution) or not self.current(execution.purpose)
+                or self.identities and execution.channel != "text" and not execution.projection):
+            raise _Pause
+        return await self.dispatch.submit(
+            probe, request, cancelled, execution=execution, policy_changed=lambda: self.superseded(execution),
+            queue_changed=lambda: generation != queue.generation)
 
-        def interrupted():
-            return generation != queue.generation or cancelled()
+    def current(self, purpose: str | None = None) -> bool:
+        epoch = self._policy_epoch if purpose is None else self._stage_epoch[reasoning_policy.stage(purpose)]
+        return (self._bound_epoch >= epoch and self._resident is not None
+                and not self._stop.is_set() and model.alive(self._resident))
 
-        return await self.dispatch.submit(probe, request, interrupted)
+    def _check_preference(self, settings: dict) -> None:
+        """Catch profile edits made outside the admin process without polling during generation."""
+        if self._resident is None or self._policy_epoch != self._bound_epoch:
+            with self._lock:
+                if self._resident is None and self._policy_epoch == self._bound_epoch:
+                    self._saved = reasoning_policy.saved(settings)
+            return
+        effective = reasoning_policy.effective(settings, self.levels)
+        stale = reasoning_policy.invalid(settings, self._weights.get("model", ""), self.levels)
+        changed = frozenset(k for k, v in effective.items()
+                            if v != self.effort(k) or reasoning_policy.FIELDS[k] in stale)
+        if changed or self._saved != reasoning_policy.saved(settings):
+            self.reasoning_changed(changed, settings=settings)
 
-    def current(self) -> bool:
-        return self._resident is not None and model.alive(self._resident)
+    def _bind(self, worker, levels: tuple[str, ...], context: int = 0) -> None:
+        """Commit a fresh selection and its preview generation under the settings lock."""
+        from . import preview_continuity, preview_store
+
+        store = getattr(self.manager, "store", None)
+        settings = self.scheduler.settings()
+        saved = settings.get("reasoningModel", "")
+        identity = self._weights["model"]
+        notice = ""
+        if stale := reasoning_policy.invalid(settings, identity, levels):
+            notice = ("已切换模型，推理强度恢复自动" if saved != identity else "模型已不支持原档位，失效档位恢复自动")
+            if store is None or not store.reset_reasoning(
+                    saved, stale, current=lambda: model.alive(worker) and self._allowed()):
+                raise _Pause("推理设置已变化，等待重新读取")
+        with store._locked() if store is not None else nullcontext():
+            settings = self.scheduler.settings()
+            if reasoning_policy.invalid(settings, identity, levels):
+                raise _Pause("推理设置已变化，等待重新读取")
+            if not model.alive(worker) or not self._allowed():
+                raise _Pause
+            effective = reasoning_policy.effective(settings, levels)
+            identities = {k: self._weights[k] for k in ("text", "visual", "transcription")}
+            preset = self._weights.get("preset", "")
+            inputs = {k: digest("materials-v2", identity, preset, str(context), self._weights.get(k + "Execution", v))
+                      if v else "" for k, v in identities.items()}
+            preview = None
+            if queue := getattr(self.scheduler, "intake", None):
+                level = effective["public_review"]
+                execution = reasoning_policy.execution(inputs, level, purpose="public_review")
+                try:
+                    preview = preview_store.bind_reasoning(queue, identities["visual"], level, levels,
+                                                           managed=identity, execution=execution["visual"])
+                except preview_continuity.Unavailable:
+                    self.scheduler.log.warning("公开预览不可用，请修复审核记录并重启服务")
+                queue.preview_generation = preview
+            with self._lock:
+                if self._inputs != inputs or self.levels != levels:
+                    self._actual.clear()
+                    self._confirmation = None
+                self.preview_generation = preview
+                self._saved = reasoning_policy.saved(settings)
+                self._effective = effective
+                self.identities, self._inputs = identities, inputs
+                self.level, self.levels = effective["understand"], levels
+                self.context = context
+                self.execution = self.execution_for("understand")
+                self._notice = notice or self._notice
+                self._bound_epoch = self._policy_epoch
+                self._resident = worker
+                self._progress.update(reasoningEffort=self.level or "webui-max", stage="understand")
 
     async def prepare(self, probe: ActivityProbe) -> dict[str, str]:
-        """Probe a resident worker only while idle. Detection failures never select a lower level."""
+        """Probe a resident worker only while idle. A failed probe never downgrades a preference."""
         from .knowledge_understand import fingerprints
 
-        sampler = self.manager.sampler
-        idle = self.scheduler.settings().get("idleSeconds", 30)
+        settings = self.scheduler.settings()
+        self._check_preference(settings)
+        idle = settings.get("idleSeconds", 30)
         if not await probe.ready(idle):
             raise _Pause
         try:
             with self._reserve():
-                worker = await model.resident(sampler)
-                if worker and worker == self._resident:
+                alias = self._read_name()
+                if alias != self._alias:
+                    with self._lock:
+                        self._resident = self._weights_worker = None
+                        self._alias = alias
+                    self.repository.vision_model = ""
+                target = self.target
+                worker = await model.resident(target)
+                if worker and worker == self._resident and self.current():
                     return self.identities
+                with self._lock:
+                    if worker != self._weights_worker:
+                        self._actual.clear()
+                        self._confirmation = None
+                    self._resident = None
+                    self.identities = {}
+                    self.execution = {}
                 await self.capacity.close()
-                self._resident = None
-                self.identities = {}
-                self._report("waiting", "等待 SmartXH 就绪", reasoningEffort="")
+                # A drained preview wave can retain its purpose and counts until the next binding.
+                self._report("waiting", "等待驻留模型就绪", reasoningEffort="", purpose="", done=0, total=0)
                 if not worker:
-                    raise _Pause
-                # Capabilities can be temporarily unavailable. Keep the expensive
-                # local shard verification and the independent OCR cache usable.
+                    raise _Pause("等待驻留模型就绪")
+                # A policy edit does not require hashing the same resident model again.
                 if worker != self._weights_worker:
                     self.repository.vision_model = ""
-                    self._report("waiting", "校验 SmartXH 模型与视觉投影")
+                    self._report("waiting", "校验模型与视觉投影")
+                    if self._alias != self._read_name():
+                        raise _Pause("运行预设已变化，请重启模型服务")
                     self._weights = fingerprints(self.manager.directory / "models.ini", self._stop.is_set)
                     self._weights_worker = worker
                     self.repository.vision_model = self._weights["transcription"]
                 if not self._allowed() or not await probe.ready(idle):
                     raise _Pause
-                async with model.connection(sampler) as client:
-                    if any((await model.slots(client)).values()):
+                async with model.connection(target) as client:
+                    rows = await model.slot_snapshot(client)
+                    if any(row["is_processing"] for row in rows.values()):
                         raise _Pause
-                    level = await model.effort(client)
-                if (await model.resident(sampler) != worker or not self._allowed()
+                    context = min(row.get("n_ctx", 0) for row in rows.values())
+                    levels = await model.capabilities(client, bool(self._weights["visual"]))
+                if (await model.resident(target) != worker or not self._allowed()
                         or not await probe.ready(idle)):
                     raise _Pause
+                self._bind(worker, levels, context)
         except (OSError, httpx.HTTPError, psutil.Error, ValueError, RuntimeError, RecursionError) as exc:
-            self._ocr_turn = bool(self.repository.vision_model)
-            raise _Pause(f"等待重新核验 SmartXH 模型能力 ({type(exc).__name__})") from None
-        identities = self._weights.copy()
-        for key in ("text", "visual"):
-            if identities[key]:
-                identities[key] = sha256((identities[key] + ":reasoning:" + level).encode()).hexdigest()
-        self.identities = identities
-        self._ocr_turn = False
-        self._level = level
-        self._resident = worker
+            with self._lock:
+                self._resident = None
+                self._progress["reasoningEffort"] = ""
+            raise _Pause(f"等待重新核验驻留模型、预设与推理能力 ({type(exc).__name__})") from None
         if getattr(getattr(self.manager, "config", None), "path", None) is not None:
             await self.capacity.start()
-        self._report("waiting", reasoningEffort=level or "webui-max")
-        self.scheduler.log.debug("materials-vision reasoning=%s", level or "webui-max")
+        if not self.current():
+            raise _Pause
+        self._report("waiting")
+        self.scheduler.log.debug("materials-vision reasoning=%s", self.level or "webui-max")
         return self.identities
 
     async def _infer(self, probe: ActivityProbe, item: dict) -> str:
         if sha256(item["data"]).hexdigest() != item["sha256"]:
             raise ValueError("原件摘要不一致")
         image = model.raster(item["data"])
-        result, = await self.dispatch.ocr(probe, item["revision"], [image])
+        result, = await self.dispatch.ocr(probe, item["revision"], [image], positions=[item.get("id", item["sha256"])])
         if isinstance(result, BaseException):
             raise result
         if not isinstance(result, str):
             raise ValueError("图片转录结果无效")
         return result
 
-    def _review_busy(self, revision: str) -> bool:
-        """A task ID acknowledges admission. Only the stored outcome confirms publication."""
-        if self._review_task is not None:
-            task = self.repository.report(self._review_task)
-            status = task["status"] if task else "missing"
-            if status == "running":
-                self._report("waiting", "等待自动核准任务完成")
-                return True
-            self._review_task = None
-            if status == "success":
-                self._retry_delay = 0
-            elif revision == self._review_revision:
-                # A retry must re-select eligible candidates. A manual rejection
-                # may have changed the private queue without changing revision.
-                self._retry_delay = min(300, max(5, self._retry_delay * 2))
-                self._retry_at = time.monotonic() + self._retry_delay
-                self.scheduler.log.warning("自动核准未完成 (%s)，%d 秒后重新核验", status, self._retry_delay)
-        if revision != self._review_revision:
-            self._retry_delay = 0
-        if self._retry_delay and time.monotonic() < self._retry_at:
-            self._report("waiting", "自动核准未完成，稍后重新核验")
-            return True
-        return False
-
     async def _step(self, probe: ActivityProbe) -> bool:
-        """Return false only if neither the image queue nor the review publisher needs another check."""
+        """OCR contributes private candidates. Only independent review can publish them."""
         from . import reviews
 
         repository = self.repository
         with self._reserve():
-            if self.parallelism > 1 and self.current():
+            if not self.current("ocr"):
+                raise _Pause
+            if self.capacity.width("ocr") > 1:
                 from . import vision_ocr
 
                 item = await vision_ocr.batch(self, probe)
@@ -259,26 +463,19 @@ class VisionRuntime:
                         error = str(exc)
                     except model.InvalidImage:
                         error = "图片格式、尺寸或转录内容不符合自动核验要求，请查看原件"
-                    if (not self._allowed() or repository.vision_model != identity
+                    if (not self._allowed() or not self.current("ocr") or repository.vision_model != identity
                             or repository.head().revision != item["revision"]):
                         raise _Pause
                     reviews.submit_image(repository, item, identity, text, error=error)
                     self._report("waiting", "等待下一张图片", done=item["done"] + 1)
                     self._batch += 1
-            if not item or self._batch >= 20 or self._retry_delay:
-                request = reviews.automatic(repository)
-                if request:
-                    if not await probe.ready(0) or not self._allowed():
-                        raise _Pause
-                    self._review_task = self.scheduler.submit("review", review=request)
-                    self._review_revision = request["revision"]
-                    self._report("waiting", "等待自动核准任务完成")
-                else:
-                    self._retry_delay = 0
+            if (not item or self._batch >= 20) and self._batch:
+                reviews.flush(repository)
+                self.ocr_changed.set()
                 self._batch = 0
-            if not item and self._review_task is None:
+            if not item:
                 self._report("ready")
-            return bool(item) or self._review_task is not None
+            return bool(item)
 
     async def _loop(self, probe: ActivityProbe) -> None:
         from .knowledge_worker import KnowledgeWorker
@@ -296,8 +493,9 @@ class VisionRuntime:
             try:
                 # Offer one turn to the other queues after each generated document.
                 # Plain imports and urgent safety decisions never wait for model readiness.
-                urgent_only, rotate = rotate or self._ocr_turn, False
+                urgent_only, rotate = rotate, False
                 if knowledge and self.scheduler.available:
+                    self._check_preference(self.scheduler.settings())
                     before = self._dispatches
                     if await knowledge.step(probe, urgent_only=urgent_only):
                         rotate = before != self._dispatches
@@ -305,14 +503,6 @@ class VisionRuntime:
                 if not self._allowed():
                     raise _Pause
                 revision = self.repository.head().revision
-                if self._review_busy(revision):
-                    await asyncio.sleep(0.5)
-                    continue
-                if self._ocr_turn:
-                    self._ocr_turn = False
-                    if await probe.ready(self.scheduler.settings().get("idleSeconds", 30)):
-                        await self._step(probe)
-                    continue
                 if knowledge and not self.current():
                     await self.prepare(probe)
                     continue  # Rescan with the newly resolved model identity.
@@ -327,12 +517,20 @@ class VisionRuntime:
                     if await public.step(probe, revision):
                         continue
                 public_turn = True
-                if finished == (revision, self._resident) and not self.backfill.is_set():
+                if official and self.ocr_changed.is_set():
+                    # Rescan for new private candidates without reopening exhausted manual-only jobs.
+                    self.ocr_changed.clear()
+                    official.revision = ""
+                    official_turn = True
+                    finished = None
+                if finished == (revision, self._resident, self._bound_epoch) and not self.backfill.is_set():
                     if urgent_only:
                         continue
                     self._report("ready")
                     await asyncio.sleep(1)
                     continue
+                # A new backfill can consume its event and still have unpublished work on this revision.
+                finished = None
                 if not await probe.ready(self.scheduler.settings().get("idleSeconds", 30)):
                     raise _Pause
                 # Alternate the original transcription queue and document understanding.
@@ -342,14 +540,14 @@ class VisionRuntime:
                         official_turn = False
                         continue
                 if not self.repository.vision_model:
-                    self._report("unavailable", "当前预设未配置视觉投影，仍可处理文字")
+                    self._report("unavailable", reason_code="no_projection")
                     await asyncio.sleep(1)
                     continue
                 official_turn = True
                 if not await self._step(probe):
                     if official and (official.paths or official.batch or official.revision != revision):
                         continue
-                    finished = (revision, self._resident)
+                    finished = (revision, self._resident, self._bound_epoch)
             except (_Pause, StaleRevision) as exc:
                 if not self.unreleased:
                     reason = str(exc) if isinstance(exc, _Pause) else ""

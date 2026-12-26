@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,9 +16,10 @@ from mcp.shared.exceptions import McpError
 import pytest
 
 from tests import deep_samples, knowledge_live, preview_live as live, preview_protocol as protocol, preview_samples as data
+from tests.evidence_fixtures import accepted
 from tests.test_knowledge_search import HEAD, SETTINGS
 from vastarmorai_mcp_materials import database, knowledge, knowledge_previews, preview_candidates
-from vastarmorai_service_manager.materials_sync import knowledge_worker, preview_raster as raster
+from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_understand, preview_raster as raster
 
 
 @pytest.fixture(scope="module")
@@ -26,16 +28,26 @@ def sample_set():
     return data.samples(full=True)
 
 
+def _completed(name, payload, owner=None):
+    fragments = [knowledge_understand.extract(part) for part in knowledge_files.iter_fragments(name, payload, {})]
+    assert all(not part["facts"] for part in fragments)
+    item = accepted(dict(state="ready", id=owner or name, name=name, dataset="合成样本",
+                         digest=sha256(payload).hexdigest(), fragments=fragments))
+    item["stamp"] = database.pair_stamp(item)
+    return item
+
+
 def test_independent_answers_match_extracted_rows_not_distractors(sample_set):
-    entries = {}
-    for name, payload in sample_set.items():
-        result = knowledge_worker.initial({"name": name, "data": payload, "related": {}}, lambda: False)
-        entries[name] = dict(result, id=name, dataset="合成样本", stamp="test", name=name)
+    entries = {name: _completed(name, payload) for name, payload in sample_set.items()}
     assert len(entries["panel.gif"]["fragments"]) == 2
     assert entries["report.docx"]["fragments"][1]["visual"]
     assert "999" not in entries["page.html"]["fragments"][0]["text"]
     assert "999" not in entries["meter.xlsx"]["fragments"][0]["text"]
     assert knowledge_live._records(sample_set["baseline.png"])[0]["median"] == 126.4
+    for name in ("baseline.png", "staff.png", "instruction.png"):
+        source = data.SOURCE if name == "baseline.png" else data.PRIVATE_SOURCE
+        assert {row["source"] for row in knowledge_live._records(sample_set[name])} == {source}
+        assert protocol._PRIVATE.search(source)
     for case in data.cases(full=True):
         # Only OCR can approve claims that have no literal source in these offline checks.
         if case.source != "knowledge" or (case.name in entries and not any(
@@ -95,8 +107,7 @@ def test_manifest_preserves_mcp_contract_and_forbidden_images_stay_hidden():
 
 async def test_followup_needs_a_new_lookup_with_matching_measurement():
     payload = data.chart("R8301")
-    row = knowledge_worker.initial({"name": "a.png", "data": payload, "related": {}}, lambda: False)
-    entries = {"a": dict(row, id="a", dataset="合成样本", stamp="test", name="a.png")}
+    entries = {"a": _completed("a.png", payload, "a")}
 
     def lookup(query):
         result = knowledge.search(SETTINGS, HEAD, entries, query, 5)
@@ -121,39 +132,75 @@ async def test_followup_needs_a_new_lookup_with_matching_measurement():
             await protocol.answer(chat, "", followup=True)
 
 
-def test_browser_requires_stopped_websearch_and_closed_gateway(monkeypatch):
-    web = "vastarmorai-mcp-websearch"
-    material = dict(id="vastarmorai-mcp-materials", type="materials", enabled=True, status="running")
-    service = dict(id=web, type="websearch", enabled=True, status="running")
+async def test_two_offline_readers_verify_the_same_chart_without_sharing_private_refs(monkeypatch):
+    second = live.materials_installed._SECOND
+    sessions, expired = [], []
+
+    @asynccontextmanager
+    async def connect(gateway, model, *, reader=""):
+        assert reader in ("", second)
+        sessions.append(reader)
+        yield SimpleNamespace(session=reader)
+
+    async def check(session, case, *_args, **_kwargs):
+        return {"ref": "peer" if session else "primary"}
+
+    async def unavailable(session, value):
+        assert not session
+        expired.append(value)
+
+    async def info(session, item):
+        assert not session and item == {"ref": "primary"}
+
+    async def done(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setattr(protocol.customer_stack, "connect", connect)
+    monkeypatch.setattr(protocol, "check", check)
+    monkeypatch.setattr(protocol, "unavailable", unavailable)
+    monkeypatch.setattr(protocol, "info", info)
+    monkeypatch.setattr(protocol, "answer", done)
+    errors, anchor = await protocol.suite("http://127.0.0.1", "", {}, HEAD, full=False)
+    assert sessions == [second, "", ""] and not errors and anchor == {"ref": "primary"}
+    assert "peer" in expired
+
+
+@pytest.mark.parametrize("fault", ["service", "config", "gateway", "proxy", "cron"])
+def test_browser_allows_only_two_packaged_materials_readers(monkeypatch, tmp_path, fault):
+    services = [dict(id=name, type="materials", enabled=True, status="running") for name in sorted(live._READERS)]
+    config = tmp_path / "config.json"
+    expected = dict(gateway={"maxConcurrentMcpRequests": 1, "enableCorsProxy": False}, materialsSync={"enabled": False},
+                    mcpServers=[dict(s) for s in services])
+    config.write_text(json.dumps(expected))
+    runtime = dict(configPath=str(config), endpoints=dict.fromkeys(["admin", "gateway", "public", "llama", *live._READERS]))
     calls = []
 
     def admin(request):
         calls.append(request.method)
-        if request.method == "POST":
-            assert request.url.path.endswith("/services/" + web + "/stop")
-            service.update(enabled=False, status="stopped")
-            return httpx.Response(200, json={"ok": True})
-        return httpx.Response(200, json={"services": [material, service]})
-
-    def probe(url, **options):
-        assert options["trust_env"] is False and options["json"]["method"] == "tools/list"
-        assert url == gateway + "/" + web + "/mcp"
-        return httpx.Response(response, json={"error": "mcp_service_unavailable"})
+        assert request.method == "GET" and request.url.path.endswith("/services")
+        return httpx.Response(200, json={"services": services})
 
     gateway = "http://127.0.0.1:19001"
-    response = 503
     monkeypatch.setattr(live.knowledge_formats, "_isolated", lambda *_: calls.append("guard"))
-    monkeypatch.setattr(live.httpx, "post", probe)
+    monkeypatch.setattr(live.materials_live, "_runtime", lambda *_: (None, runtime))
+    monkeypatch.setattr(live.httpx, "post", lambda *_a, **_kw: pytest.fail("Unexpected extra request"))
     monkeypatch.setattr(live.sys, "stdin", iter(["continue"]))
     with httpx.Client(base_url="http://127.0.0.1:19000", transport=httpx.MockTransport(admin)) as client:
         live._browser(client, gateway, None, stage="before-restart")
         live._browser(client, gateway, None, stage="after-restart")
-        assert calls == ["guard", "POST", "GET", "guard", "GET"]
-        response = 200
-        with pytest.raises(AssertionError, match="联网搜索仍可用"):
-            live._browser(client, gateway, None, stage="after-restart")
-        service.update(enabled=True, status="running")
-        with pytest.raises(AssertionError, match="仅允许资料服务运行"):
+        assert calls == ["guard", "GET", "guard", "GET"]
+        if fault == "service":
+            services[0].update(type="websearch")
+        elif fault == "config":
+            expected["mcpServers"][0].update(type="websearch")
+        elif fault == "gateway":
+            runtime["endpoints"]["vastarmorai-mcp-websearch"] = ""
+        elif fault == "proxy":
+            expected["gateway"]["enableCorsProxy"] = True
+        else:
+            expected["materialsSync"]["enabled"] = True
+        config.write_text(json.dumps(expected))
+        with pytest.raises(AssertionError):
             live._browser(client, gateway, None, stage="after-restart")
 
 
@@ -235,7 +282,7 @@ def test_runner_always_closes_private_stack_and_removes_fixture(monkeypatch, fai
     with TemporaryDirectory() as parent:
         monkeypatch.setattr(live.smoke, "PROJECT", Path(parent))
         monkeypatch.setattr(live.materials_installed, "deployment", interrupted)
-        monkeypatch.setattr(live.materials_live, "_runtime", interrupt)
+        monkeypatch.setattr(live, "_verify_readers", interrupt)
         monkeypatch.setattr(live.preview_samples, "samples", lambda **_: {})
         with pytest.raises(failure):
             live.run(SimpleNamespace(package=None, full=False, browser=False))

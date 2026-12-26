@@ -14,14 +14,16 @@ import sys
 
 from vastarmorai_mcp_runtime.paths import checked_path, home_lease
 
-from .. import lifecycle_gate, maintenance_system, state
+from .. import __version__, lifecycle_gate, maintenance_system, state
 from ..config import load_config
 from ..deployment_paths import catalog_profiles
 
 
 _FORMAT = "vision-calibration-v1"
 _KEY = re.compile("[0-9a-f]{64}")
-_FIELDS = {"width", "vram", "foreground", "ram", "cpu", "tokens", "p95", "release",
+UPGRADE_FROM = "0.22.0"
+UPGRADE_TO = "0.22.1"
+_FIELDS = {"bindings", "width", "vram", "foreground", "ram", "cpu", "tokens", "p95", "release",
            "recoveries", "trials", "prefill", "embedding", "overlap"}
 _LIMIT = 64 * 1024
 
@@ -110,6 +112,7 @@ def validate_tiers(tiers: list[dict]) -> None:
     if type(tiers) is not list or not 1 <= len(tiers) <= 6:
         raise ValueError("缺少有效的校准档位")
     count = 0
+    previous = None
     for n, row in enumerate(tiers, 2):
         if (type(row) is not dict or row.keys() != _FIELDS or not _integer(row["width"], n, n)
                 or not _integer(row["ram"]) or not _number(row["cpu"]) or row["cpu"] < 0
@@ -119,6 +122,12 @@ def validate_tiers(tiers: list[dict]) -> None:
                 or not _integer(row["recoveries"], 19, 20) or not _integer(row["trials"], 20, 20)
                 or row["prefill"] is not True or row["overlap"] is not False):
             raise ValueError("校准档位不连续或未通过资源和抢占验收")
+        bindings = row["bindings"]
+        if (type(bindings) is not list or not 1 <= len(bindings) <= 128
+                or any(type(v) is not str or not _KEY.fullmatch(v) for v in bindings)
+                or bindings != sorted(set(bindings)) or previous is not None and not previous.issuperset(bindings)):
+            raise ValueError("校准阶段或档位未经连续验证")
+        previous = set(bindings)
         for name in ("vram", "foreground"):
             values = row[name]
             if (type(values) is not list or not 1 <= len(values) <= 64 or count and len(values) != count
@@ -166,7 +175,10 @@ def write(config_path: Path, key: str, tiers: list[dict]) -> None:
     path = _cache(config_path)
     if os.path.lexists(path):
         _document(path)
-    state.write_json(path, {"cache": _FORMAT, "profile": path.parent.name, "key": key, "tiers": tiers})
+    document = {"cache": _FORMAT, "profile": path.parent.name, "key": key, "tiers": tiers}
+    if len(json.dumps(document, ensure_ascii=False, indent=2).encode()) + 1 > _LIMIT:
+        raise ValueError("校准记录过大")
+    state.write_json(path, document)
 
 
 @contextmanager
@@ -217,9 +229,11 @@ def _digest(config: Path, version: str, generation: str, upgrade: bool) -> str:
 
 def token(config_path: Path, *, upgrade: bool = False) -> str:
     with _offline(config_path) as installed:
-        if upgrade and installed.version != "0.19.1":
-            raise ValueError("跨版本校准仅支持从 0.19.1 升级")
-        prefix = f"0.19.1/{installed.generation}/" if upgrade else ""
+        if upgrade and installed.version != UPGRADE_FROM:
+            raise ValueError(f"跨版本校准仅支持从 {UPGRADE_FROM} 升级")
+        if not upgrade and installed.version != __version__:
+            raise ValueError("校准程序与已安装版本不匹配")
+        prefix = f"{UPGRADE_FROM}/{installed.generation}/" if upgrade else ""
         return prefix + _digest(config_path, installed.version, installed.generation, upgrade)
 
 
@@ -227,10 +241,12 @@ def apply(config_path: Path, key: str, tiers: list[dict], token: str) -> None:
     """Recheck the same idle instance. An explicit upgrade may change the installed generation."""
     with _offline(config_path) as installed:
         version, generation = installed.version, installed.generation
-        if match := re.fullmatch(r"0\.19\.1/([0-9a-f]{32})/([0-9a-f]{64})", token):
-            if version != "0.19.2" or generation == match[1]:
+        if match := re.fullmatch(re.escape(UPGRADE_FROM) + r"/([0-9a-f]{32})/([0-9a-f]{64})", token):
+            if version != UPGRADE_TO or generation == match[1]:
                 raise ValueError("校准目标未完成预期升级")
-            version, generation, token = "0.19.1", match[1], match[2]
+            version, generation, token = UPGRADE_FROM, match[1], match[2]
+        elif version != __version__:
+            raise ValueError("校准程序与已安装版本不匹配")
         if token != _digest(config_path, version, generation, match is not None):
             raise ValueError("校准后实例、安装代次或配置已变化")
         write(config_path, key, tiers)

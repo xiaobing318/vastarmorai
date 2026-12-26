@@ -29,12 +29,15 @@ from vastarmorai_service_manager import state
 from vastarmorai_service_manager.materials_sync import vision_calibration
 
 
-_FORMAT = "vision-trials-v1"
+_FORMAT = "vision-trials-v2"
 _LIMIT = 16 << 20
 _TRIALS = 20
-_WAVE = {"key", "width", "elapsedMs", "success", "vram", "ram", "cpu", "tokens", "tailMs", "peak", "purposes"}
+_PURPOSES = {"validity", "understand", "verify", "align", "ocr", "confirm", "synthesize", "diff", "public_review"}
+_WAVE = {"key", "binding", "width", "elapsedMs", "success", "vram", "ram", "cpu",
+         "tokens", "tailMs", "peak", "purposes"}
 _PROBE = {"width", "prefill", "purposes", "resumed", "unreleased", "baseline", "preempting", "cancel",
-          "slotRelease", "entryToRelease", "maxEntryToReleaseMs", "waves", "lastSlots", "purposesByWave"}
+          "slotRelease", "entryToRelease", "maxEntryToReleaseMs", "waves", "lastSlots",
+          "purposesByWave", "calibrationByWave"}
 _PERCENTILES = {"baselineP95", "preemptingP95", "incrementP95"}
 
 
@@ -82,15 +85,19 @@ def _probe(row: dict) -> None:
              and all(_integer(n) for n in row["lastSlots"]))
     groups = row["purposesByWave"]
     _require(type(groups) is list and len(groups) == count and all(
-        type(g) is list and len(g) == row["width"] and all(p in ("understand", "verify", "ocr") for p in g)
-        for g in groups), "未确认每波全部请求重叠")
+        type(g) is list and len(g) == row["width"] and all(type(p) is str and p in _PURPOSES for p in g)
+        and len(set(g)) == 1 for g in groups), "未确认同一阶段每波全部请求重叠")
+    bindings = row["calibrationByWave"]
+    _require(type(bindings) is list and len(bindings) == count and all(
+        type(g) is list and len(g) == row["width"]
+        and all(type(v) is str and re.fullmatch("[0-9a-f]{64}", v) for v in g) and len(set(g)) == 1
+        for g in bindings), "同一波次的阶段或档位指纹不一致")
     purposes = {p for group in groups for p in group}
     _require(row["purposes"] == sorted(purposes))
     if not prefill:
-        _require({"understand", "verify"} <= purposes, "抢占未覆盖理解与独立复核")
         plain, busy = sorted(row["baseline"])[18], sorted(row["preempting"])[18]
         _require(all(_number(row[k]) for k in _PERCENTILES) and row["baselineP95"] == plain
-                 and row["preemptingP95"] == busy and row["incrementP95"] == busy - plain <= 300,
+                 and row["preemptingP95"] == busy and row["incrementP95"] == round(busy - plain, 6) <= 300,
                  "首字延迟 P95 增量超过 300 ms 或汇总与样本不符")
 
 
@@ -112,9 +119,11 @@ def _assess(documents: list[dict]) -> tuple[str, list[dict], dict]:
         blocked.update(doc["failed"])
         _require(type(doc["measurements"]) is list and doc["measurements"] and type(doc["probes"]) is list)
         complete, normal, prefill = set(), set(), set()
-        before = len(foreground)
+        measured = set()
         for row in doc["measurements"]:
-            _require(type(row) is dict and row.keys() in ({"key", "foreground"}, _WAVE))
+            _require(type(row) is dict and row.keys() in ({"key", "binding", "foreground"}, _WAVE))
+            binding = row["binding"]
+            _require(type(binding) is str and re.fullmatch("[0-9a-f]{64}", binding))
             _require(type(row["key"]) is str and re.fullmatch("[0-9a-f]{64}", row["key"]))
             key = key or row["key"]
             _require(row["key"] == key, "测量期间设备、模型或配置指纹发生变化")
@@ -124,48 +133,56 @@ def _assess(documents: list[dict]) -> tuple[str, list[dict], dict]:
             _require(len(memory) == devices, "测量期间显卡数量发生变化")
             if "foreground" in row:
                 foreground.append(memory)
+                measured.add(binding)
                 continue
             n = row["width"]
             _require(_integer(n, 1, 7) and _integer(row["peak"], 0, n) and type(row["success"]) is bool
                      and _integer(row["tokens"], 0, 524288) and _integer(row["ram"])
                      and all(_number(row[k]) and row[k] >= 0 for k in ("cpu", "elapsedMs", "tailMs"))
                      and row["tailMs"] <= row["elapsedMs"] and type(row["purposes"]) is list
-                     and all(p in ("understand", "verify", "ocr") for p in row["purposes"]))
+                     and len(row["purposes"]) <= 1
+                     and all(type(p) is str and p in _PURPOSES for p in row["purposes"]))
             waves[n].append(row)
             if row["success"] and row["peak"] == n and row["tokens"] and row["purposes"] and row["elapsedMs"]:
-                complete.add(n)
+                complete.add((n, binding, row["purposes"][0]))
         for row in doc["probes"]:
             _probe(row)
             _require(seen.isdisjoint(row["waves"]), "同一抢占波次不可重复计数")
             seen.update(row["waves"])
             n = row["width"]
             probes[n].append(row)
-            (prefill if row["prefill"] else normal).add(n)
-        if len(foreground) > before:
-            eligible.update(complete & normal & prefill)
-            if "index" in doc:
-                from tests.vision_index_probe import confirmed
-                indexed.update(complete & normal & prefill & confirmed(doc["index"]))
+            # A mixed session can measure latency but cannot qualify any purpose with a partial trial.
+            identities = {(g[0], p[0]) for g, p in zip(row["calibrationByWave"], row["purposesByWave"], strict=True)}
+            if len(identities) == 1:
+                binding, purpose = identities.pop()
+                (prefill if row["prefill"] else normal).add((n, binding, purpose))
+        passed = {(n, binding) for n, binding, _ in complete & normal & prefill if binding in measured}
+        eligible.update(passed)
+        if "index" in doc:
+            from tests.vision_index_probe import confirmed
+            indexed.update({n for n, _ in passed} & confirmed(doc["index"]))
 
-    eligible -= blocked
     tiers, report = [], []
     for n in sorted(waves.keys() | probes.keys() | blocked):
         done = [r for r in waves[n] if r["success"]]
         trials = [r for r in probes[n] if not r["prefill"]]
         elapsed, tail = sum(r["elapsedMs"] for r in done), sum(r["tailMs"] for r in done)
         _require(_number(elapsed) and _number(tail), "波次统计计时无效")
+        bindings = {binding for width, binding in eligible if width == n and n not in blocked}
+        if tiers:
+            bindings.intersection_update(tiers[-1]["bindings"])
         report.append(dict(width=n, completed=len(done), interrupted=len(waves[n]) - len(done),
                            peak=max((r["peak"] for r in done), default=0),
                            elapsedMs=elapsed, tailMs=tail, trials=len(trials) * _TRIALS,
                            prefill=len(probes[n]) > len(trials),
-                           failed=n in blocked, qualified=n in eligible))
-        if n not in eligible or n != 2 + len(tiers):
+                           failed=n in blocked, qualified=bool(bindings)))
+        if not bindings or n != 2 + len(tiers):
             continue
         # Reserve at least 8K, with 25% headroom on the observed peak. These
         # are admission estimates, never generation limits.
         high = max(r["tokens"] for r in done)
-        tiers.append(dict(width=n, vram=_peak(r["vram"] for r in done), foreground=_peak(foreground),
-                          ram=max(r["ram"] for r in done), cpu=max(r["cpu"] for r in done),
+        tiers.append(dict(width=n, bindings=sorted(bindings), vram=_peak(r["vram"] for r in done),
+                          foreground=_peak(foreground), ram=max(r["ram"] for r in done), cpu=max(r["cpu"] for r in done),
                           tokens=min(524288, max(8192, (high * 5 + 3) // 4)),
                           p95=max(r["incrementP95"] for r in trials),
                           release=max(r["maxEntryToReleaseMs"] for r in probes[n]),
@@ -211,10 +228,11 @@ class Calibration:
         with self._lock:
             _require(self._document is None and _integer(width, 1, 7))
             try:
-                _require(type(result) is dict and result.get("model") == "SmartXH" and result.get("width") == width
+                _require(type(result) is dict and type(result.get("model")) is str
+                         and re.fullmatch(r"[\w][\w./-]{0,127}", result["model"]) and result.get("width") == width
                          and result.get("prefill") is prefill and _integer(result.get("workerPid"), 1)
                          and type(result.get("runId")) is str and bool(result["runId"]))
-                worker = result["runId"], result["workerPid"]
+                worker = result["runId"], result["workerPid"], result["model"]
                 _require(self._worker in (None, worker), "校准期间运行实例或推理进程已变化")
                 row = deepcopy({k: v for k, v in result.items() if k in _PROBE | _PERCENTILES})
                 _probe(row)

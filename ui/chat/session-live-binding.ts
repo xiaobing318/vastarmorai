@@ -4,6 +4,7 @@ import type { DatabaseMessage } from '$lib/types';
 import { archiveDatabase, type ArchiveSession } from './session-archive-db';
 import { archiveDigest, archiveSource, exportedMessage, jsonBlob } from './session-archive-wire';
 import { liveWriter, removeLiveNode } from './session-live';
+import { forgetTask } from './vastarmor-task';
 
 type Fields = { content: string; reasoningContent?: string; toolCalls?: string };
 type Progress = Fields & { generation: string; completionId?: string };
@@ -443,9 +444,11 @@ function withdraw(conversations: Set<string>, messages?: Set<string>) {
 }
 
 export function removeLiveMessages(convId: string, ids?: string[]) {
+	forgetTask(convId, ids);
 	withdraw(new Set([convId]), ids && new Set(ids));
 }
 
 export function removeLiveConversations(convIds: string[]) {
+	for (const id of convIds) forgetTask(id);
 	withdraw(new Set(convIds));
 }

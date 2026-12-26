@@ -93,6 +93,7 @@ class Scheduler:
         self._timer = threading.Thread(target=self._loop, name="materials-schedule", daemon=True)
         self._worker: threading.Thread | None = None
         self._writes: Writes | None = None
+        self.registering_backfill = False
         self._running: str | None = None
         self._action: str | None = None
         self._progress: dict = {}
@@ -202,7 +203,7 @@ class Scheduler:
     def save_settings(self, store: AdminSettings, revision: str, settings: dict) -> dict:
         # Hold admission until the atomic replace so new tasks use the saved limits.
         with self._lock:
-            result = store.save_materials(revision, settings, busy=self._running is not None)
+            result = store.save_materials(revision, settings, busy=self._running is not None, vision=self.vision)
             if self._scheduled and not result["settings"]["enabled"]:
                 self._cancel_timer.set()
             return result
@@ -276,12 +277,14 @@ class Scheduler:
         with self._writes.condition:
             if task:
                 self._writes.materials_busy = False
+                self.registering_backfill = False
             self._writes.active -= 1
             self._writes.condition.notify_all()
 
     @contextmanager
-    def knowledge_work(self, *, publish: bool = False):
-        """Drain local work at shutdown. Only final publication excludes other writers."""
+    def knowledge_work(self, *, publish: bool = False, backfill: bool = False):
+        """Private backfill registration excludes writers without changing the serving version."""
+        publish = publish or backfill
         writes = self._writes
         if writes is None:
             raise CancelledError
@@ -291,6 +294,7 @@ class Scheduler:
                 raise CancelledError
             writes.active += 1
             if publish:
+                self.registering_backfill = backfill
                 writes.materials_busy = True
         try:
             yield
@@ -365,17 +369,21 @@ class Scheduler:
                 error = ("已发布核验通过的部分资料，请查看未完成项目" if version is not None
                          else "本轮官网检查未完成，请查看更新报告")
         except CancelledError:
-            result = "cancelled"
+            result = "interrupted" if self._stop.is_set() or self._writes.stopping else "cancelled"
         except Exception as exc:
             error = str(exc) or type(exc).__name__
-            self.log.exception("资料任务失败：%s", task)
+            self.log.exception("资料任务执行异常，正在核对发布状态：%s", task)
             report.setdefault("errors", []).append(error)
+            if self._stop.is_set() or self._writes.stopping:
+                result = "interrupted"
         finally:
             try:
-                pending = self.repository.head().pending
-                if pending is not None:
-                    self.repository.discard(pending)
-                self.repository.finish(task, result, report)
+                # The task may already have committed despite a lost supervisor response.
+                # A detached read of pending here could refer to a subsequent rollback.
+                committed = self.repository.finish(task, result, report)
+                if isinstance(committed, dict) and result != "success":
+                    result, report, error = "success", committed, None
+                    self.log.info("已确认资料任务发布成功：%s", task)
                 if result == "success" and action in ("update", "supplement") and self.intake and self.vision:
                     try:
                         from .official_understanding import enable

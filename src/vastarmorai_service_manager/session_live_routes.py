@@ -124,8 +124,8 @@ async def live_reservation_cleanup(path: Path):
         await asyncio.gather(task, return_exceptions=True)
 
 
-def gateway_live_routes(path: Path, origins, secret: str) -> list[Route]:
-    hub = LiveHub()
+def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "") -> list[Route]:
+    hub = LiveHub(run_id=run_id)
     withdrawals = LiveRemovalFence()
     allowed = frozenset(origins)
     writers = asyncio.Semaphore(12)
@@ -174,6 +174,8 @@ def gateway_live_routes(path: Path, origins, secret: str) -> list[Route]:
                         (not isinstance(archive_id, str) or not _ARCHIVE_ID.fullmatch(archive_id))):
                     raise ArchiveError(400, "invalid_live_request")
                 op = frame.get("op")
+                if run_id and frame.get("run", run_id) != run_id:
+                    raise ArchiveError(410, "live_generation_withdrawn")
                 if op == "start":
                     validate_start(frame)
                     scope = (source, conv, epoch, frame["messageId"])

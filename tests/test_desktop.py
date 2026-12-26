@@ -234,6 +234,37 @@ def test_webview_allows_only_the_verified_origin_and_safe_names():
     assert download_name("name\u202e.exe") == "name_.exe"
 
 
+def test_wayland_editor_transitions_do_not_restart_composition(monkeypatch):
+    from vastarmorai_service_manager import desktop_web
+
+    changes = []
+    proxy = SimpleNamespace(enabled=True, testAttribute=lambda _: proxy.enabled)
+    view = SimpleNamespace(focusProxy=lambda: proxy, _input_enabled=False)
+    notify = desktop_web.AdminView._sync_input_focus
+
+    def changed(target):
+        assert target is proxy
+        changes.append(target.enabled)
+        notify(view)  # A focus notification can itself move the caret.
+
+    window = SimpleNamespace(focusObjectChanged=SimpleNamespace(emit=changed))
+    app = SimpleNamespace(focusObject=lambda: proxy, focusWindow=lambda: window)
+    monkeypatch.setattr(desktop_web, "QApplication", app)
+    notify(view)
+    notify(view)
+    assert changes == [True]
+    proxy.enabled = False
+    notify(view)
+    assert changes == [True, False]
+    app.focusObject = lambda: object()
+    proxy.enabled = True
+    notify(view)
+    assert changes == [True, False]
+    app.focusObject = lambda: proxy
+    notify(view)
+    assert changes == [True, False, True]
+
+
 @pytest.fixture
 def window(config, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")

@@ -10,11 +10,18 @@ import time
 import httpx
 
 from . import vision_model as model
+from .summary_policy import EmptyMaterial, MissingSummary
 from .vision import _Pause, _Unreleased
+from .vision_execution import Execution
 
 
 _DRAIN = 5.0
 _POLL = 0.05
+_POLICY_WAIT = 2.0
+
+
+class _Superseded(Exception):
+    """This lane never submitted. A sibling may still need to establish ownership."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,36 +29,62 @@ class Request:
     generate: Callable | None
     cancelled: Callable[[], bool]
     image: str = ""
+    policy_changed: Callable[[], bool] | None = None
+    queue_changed: Callable[[], bool] | None = None
+    ticket_cancelled: Callable[[], bool] | None = None
+    caller_cancelled: Callable[[], bool] | None = None
+    execution: Execution | None = None
 
 
 @dataclass(slots=True)
 class _Lane:
     index: int
     slot: int
-    purpose: str
+    execution: Execution
     request: int
     previous: int | None
+    input_digest: str = ""
     task: asyncio.Task | None = None
     observed: int | None = None
     submitted: bool = False
     signalled: bool = False
     streaming: bool = False
     complete: bool = False
+    terminal: bool = False
+    signal_ns: int = 0
+    sample_ns: int = 0
+    sampled_ns: int = 0
+    samples: int = 0
+    accepted_ns: int = 0
+    late_busy: bool = False
+    changed_idle: bool = False
+
+    @property
+    def purpose(self):
+        return self.execution.purpose
 
     @property
     def accepted(self):
-        return self.signalled and self.observed is not None
+        return bool(self.accepted_ns)
 
-    def observe(self, row: dict) -> None:
+    def observe(self, row: dict, cancelling: bool) -> None:
         # An SSE completion ID is unrelated to the server's numeric task ID.
         # Only use this nonce to detect reuse of a previously observed slot.
         current = row.get("id_task")
         if self.observed is not None and self.observed != current:
             raise _Unreleased
+        if not row["is_processing"] and self.observed is None and current != self.previous:
+            # An idle slot may expose task_prev. A later busy task cannot prove it was ours.
+            self.changed_idle = True
         if row["is_processing"]:
-            if current is None or current == self.previous:
+            if current is None or current == self.previous or self.changed_idle:
                 raise _Unreleased
             self.observed = current
+            if cancelling:
+                self.late_busy = not self.accepted
+            elif (self.signalled and self.submitted and self.sampled_ns and self.task and not self.task.done()
+                  and not self.accepted):
+                self.accepted_ns = time.monotonic_ns()
 
 
 class _Wave:
@@ -68,16 +101,35 @@ class _Wave:
         self.changed = asyncio.Event()
         self.ready = asyncio.Event()
         self.failed = asyncio.Event()
-        self.uncertain = False
+        self.uncertain = ""
+        self.trigger = ""
+        self.cancel_ns = 0
+        self.phase = "cancel"
+        self.quiet = 0
+        self.residency = "unchecked"
+        self.queue = "unchecked"
+        self.managed = any(r.policy_changed is not None for r in requests)
+        self.invalidated = False
+        self.pause_ns = self.idle_ns = self.deadline_ns = 0
+        self.confirm_until = 0.0
+        self.policy_timer = None
+        self.policy_stop = asyncio.Event()
+        self.queue_changed = self.caller_cancelled = self.ticket_cancelled = False
+        self.foreground = self.hard_cancel = False
 
     def trace(self, lane, event):
         self.vision.scheduler.log.debug(
-            "materials-vision %s monotonic_ns=%d purpose=%s wave=%d request=%d slot=%d",
+            "materials-vision %s monotonic_ns=%d purpose=%s wave=%d request=%d slot=%d elapsedMs=%.2f",
             event, time.monotonic_ns(), lane.purpose, self.wave, lane.request, lane.slot,
+            (time.monotonic_ns() - lane.request) / 1e6,
         )
 
     def status(self):
-        active = [dict(request=i.request, slot=i.slot, purpose=i.purpose, streaming=i.streaming, accepted=i.accepted)
+        active = [dict(request=i.request, slot=i.slot, purpose=i.purpose, streaming=i.streaming, accepted=i.accepted,
+                       stage=i.execution.stage, generation=i.execution.generation,
+                       effort=i.execution.effort or "webui-max", input=i.input_digest,
+                       execution=i.execution.execution, position=i.execution.position,
+                       revision=i.execution.revision, calibration=i.execution.calibration)
                   for i in self.lanes.values() if not i.complete]
         resumed = self.vision._progress["resumed"] + int(self.vision._resume)
         self.vision._resume = False
@@ -87,10 +139,18 @@ class _Wave:
                             streaming=any(i["streaming"] for i in active))
 
     async def invoke(self, lane, item):
+        finished = False
+
         def update(event):
+            nonlocal finished
             if event in ("submitted", "rejected", "finished"):
+                if event == "submitted" and item.policy_changed:
+                    if not self.check_gate() or not lane.execution.matches(item.generate, item.image):
+                        raise _Superseded
                 lane.submitted = event == "submitted"
+                finished = lane.terminal = event == "finished"
                 return
+            lane.signal_ns = lane.signal_ns or time.monotonic_ns()
             lane.signalled = True
             if event == "streaming":
                 lane.streaming = True
@@ -98,13 +158,45 @@ class _Wave:
             self.trace(lane, event)
             self.status()
 
+        def outbound(level, wire_digest):
+            execution = lane.execution
+            try:
+                self.vision.outbound(execution, level)
+            except _Pause:
+                lane.submitted = False
+                self.check_gate()
+                raise _Superseded from None
+            lane.input_digest = wire_digest
+            if item.generate is not None and hasattr(item.generate, "keywords"):
+                item.generate.effort = execution.effort
+                item.generate.input_digest = wire_digest
+                item.generate.execution = execution.execution
+            self.status()
+            self.vision.scheduler.log.debug(
+                "materials-vision outbound model=%s purpose=%s reasoning=%s monotonic_ns=%d "
+                "wave=%d request=%d slot=%d field=%s stage=%s generation=%d revision=%s input=%s execution=%s "
+                "position=%s calibration=%s", self.vision.target.name, lane.purpose, level, time.monotonic_ns(),
+                self.wave, lane.request, lane.slot, "present" if execution.effort else "omitted",
+                execution.stage, execution.generation, execution.revision, wire_digest, execution.execution,
+                execution.position, execution.calibration,
+            )
+
         try:
-            with model.reasoning(self.vision._level, lambda: update("streaming"), observe=update):
+            if item.policy_changed and not self.check_gate():
+                raise _Superseded
+            with model.reasoning(lane.execution, lambda: update("streaming"), observe=update, outbound=outbound):
                 if item.generate is not None:
-                    result = await item.generate(self.client, lane.slot)
+                    try:
+                        result = await item.generate(self.client, lane.slot)
+                    except (EmptyMaterial, MissingSummary) as outcome:
+                        # Only a normally terminated stream can settle an input without stopping siblings.
+                        if not finished:
+                            raise model.InvalidImage("未确认模型完整响应") from None
+                        result = outcome
                 else:
-                    async with asyncio.timeout(60):
-                        result = await model.transcribe(self.client, item.image, lane.slot)
+                    result = await model.transcribe(self.client, item.image, lane.slot)
+        except _Superseded:
+            lane.complete = True
         except asyncio.CancelledError:
             self.failed.set()
             raise
@@ -122,38 +214,104 @@ class _Wave:
             self.changed.set()
 
     def dispatch(self, rows):
+        if not self.check_gate():
+            return
         index = len(self.lanes)
         item = self.requests[index]
         slot = self.slots[index]
-        purpose = getattr(item.generate, "purpose", "")
-        if purpose not in ("verify", "public_review"):
-            purpose = "understand"
-        lane = _Lane(index, slot, purpose if item.generate else "ocr", time.monotonic_ns(), rows[slot].get("id_task"))
+        lane = _Lane(index, slot, item.execution, time.monotonic_ns(), rows[slot].get("id_task"))
         self.lanes[slot] = lane
         self.vision._dispatches += 1
         self.trace(lane, "dispatch")
         self.status()
         lane.task = asyncio.create_task(self.invoke(lane, item))
 
-    def allowed(self):
-        return self.vision._allowed() and not any(r.cancelled() for r in self.requests)
+    def policy_log(self, event):
+        for lane in self.lanes.values():
+            self.vision.scheduler.log.debug(
+                "materials-vision-policy event=%s wave=%d request=%d slot=%d eventNs=%d submitted=%d accepted=%d "
+                "policyChanged=%d queueChanged=%d callerCancelled=%d ticketCancelled=%d hardCancel=%d "
+                "deadlineNs=%d resultDiscarded=%d normalTerminal=%d signalNs=%d sampleNs=%d sampledNs=%d "
+                "acceptedNs=%d pauseNs=%d cancelNs=%d foreground=%d lastIdleNs=%d purpose=%s",
+                event, self.wave, lane.request, lane.slot, time.monotonic_ns(), lane.submitted, lane.accepted,
+                self.invalidated, self.queue_changed, self.caller_cancelled, self.ticket_cancelled, self.hard_cancel,
+                self.deadline_ns, event == "discarded", lane.terminal and lane.complete,
+                lane.signal_ns, lane.sample_ns, lane.sampled_ns, lane.accepted_ns, self.pause_ns, self.cancel_ns,
+                self.foreground, self.idle_ns, lane.purpose)
+
+    def pause(self, reason):
+        self.trigger = self.trigger or reason
+        self.foreground |= reason in ("activity", "other-slot")
+        self.hard_cancel = True
+        raise _Pause
+
+    def expire_policy(self):
+        self.trigger = self.trigger or "policy-timeout"
+        self.policy_stop.set()
+
+    def unconfirmed(self):
+        return any(lane.submitted and not lane.accepted and not lane.complete and lane.task and not lane.task.done()
+                   for lane in self.lanes.values())
+
+    def check_gate(self, *, ongoing=False):
+        # Registering a private backfill cannot invalidate a running public review.
+        # New dispatches and all real publications still use the full exclusion gate.
+        review = ongoing and bool(self.lanes) and all(i.purpose == "public_review" for i in self.lanes.values())
+        reason = self.vision._block_reason(ongoing_review=review)
+        if self.managed and not reason and not self.vision.scheduler.embedding.vision_allowed(
+                background=True, revision=self.revision):
+            reason = "index-revision"
+        # A policy change must never short-circuit observation of an independent stop.
+        self.queue_changed |= any(r.queue_changed and r.queue_changed() for r in self.requests)
+        self.ticket_cancelled |= any(r.ticket_cancelled and r.ticket_cancelled() for r in self.requests)
+        self.caller_cancelled |= any((r.caller_cancelled or r.cancelled)() for r in self.requests)
+        hard = bool(reason or self.queue_changed or self.ticket_cancelled or self.caller_cancelled)
+        if not self.invalidated and any(r.policy_changed and r.policy_changed() for r in self.requests):
+            self.invalidated = True
+            self.hard_cancel |= hard
+            self.pause_ns = time.monotonic_ns()
+            # Freeze the original deadline and reserve time for the shared drain.
+            self.idle_ns = int(self.last_idle * 1e9)
+            self.deadline_ns = self.idle_ns + int(_DRAIN * 1e9)
+            self.confirm_until = min(time.monotonic() + _POLICY_WAIT, self.deadline_ns / 1e9 - min(1.0, _DRAIN / 4))
+            self.policy_log("invalidated")
+            self.changed.set()
+            if not hard and self.unconfirmed():
+                self.policy_timer = asyncio.get_running_loop().call_later(
+                    max(0, self.confirm_until - time.monotonic()), self.expire_policy)
+        if hard:
+            self.pause(reason or "request")
+        if self.invalidated:
+            if not self.unconfirmed():
+                self.policy_stop.set()
+            elif time.monotonic() >= self.confirm_until:
+                # A slow telemetry reply can resume before the timer callback runs.
+                self.expire_policy()
+                raise _Pause
+        return not self.invalidated
 
     async def activity(self):
         # Keep business probes independent of potentially slow model telemetry.
         while True:
             start = time.monotonic()
-            async with asyncio.timeout(0.25):
-                if not self.allowed() or not await self.probe.ready(0):
-                    raise _Pause
+            self.check_gate(ongoing=True)
+            try:
+                async with asyncio.timeout(0.25):
+                    if not await self.probe.ready(0):
+                        self.pause("activity")
+            except TimeoutError:
+                self.pause("activity-timeout")
             self.last_idle = start
             self.ready.set()
             await asyncio.sleep(max(0, start + _POLL - time.monotonic()))
 
     async def check_identity(self):
         async with asyncio.timeout(0.5):
-            if (not model.alive(self.worker)
-                    or (await asyncio.to_thread(self.vision.repository.head)).revision != self.revision):
-                raise _Pause
+            if not model.alive(self.worker):
+                self.uncertain = "process-changed"
+                raise _Unreleased
+            if (await asyncio.to_thread(self.vision.repository.head)).revision != self.revision:
+                self.pause("revision")
 
     async def identity(self):
         while True:
@@ -161,35 +319,66 @@ class _Wave:
             # During a large prefill even /slots can stall. Recheck fresh device
             # telemetry against the last verified KV snapshot independently.
             if self.latest and not self.guard(self.latest):
-                raise _Pause
+                self.pause("capacity")
             await self.check_identity()
             await asyncio.sleep(max(0, start + 0.25 - time.monotonic()))
 
     async def snapshot(self):
-        rows = await model.slot_snapshot(self.client)
+        # Start the read after the stream signal. Never credit a read returning after cancellation.
+        waiting = [lane for lane in self.lanes.values() if lane.signalled and not lane.complete and not lane.accepted]
+        for lane in waiting:
+            lane.sample_ns, lane.sampled_ns = time.monotonic_ns(), 0
+            lane.samples += 1
+        try:
+            rows = await model.slot_snapshot(self.client)
+        except ValueError:
+            self.uncertain = "invalid-slots"
+            raise
+        finally:
+            for lane in waiting:
+                lane.sampled_ns = time.monotonic_ns()
+        if self.cancel_ns:
+            self.pause("cancel")
+        if self.lanes and self.managed:
+            self.check_gate(ongoing=True)
         if not self.slots:
             if len(rows) < len(self.requests) or any(r["is_processing"] for r in rows.values()):
-                raise _Pause
+                self.pause("occupied")
             self.slots = sorted(rows, reverse=True)
-        if rows.keys() != set(self.slots) or not self.guard(rows):
-            raise _Pause
-        self.latest = rows
-        for slot, row in rows.items():
-            lane = self.lanes.get(slot)
-            if lane and not lane.complete:
+        if rows.keys() != set(self.slots):
+            self.uncertain = "slot-set-changed"
+            raise _Unreleased
+        # A foreground request can occupy an earlier slot in this same sample.
+        # Account for our own streaming lanes before pausing the whole wave.
+        for lane in self.lanes.values():
+            if not lane.complete:
                 accepted = lane.accepted
-                lane.observe(row)
+                self.observe(lane, rows)
                 if not accepted and lane.accepted:
                     self.status()
-            elif row["is_processing"]:
-                raise _Pause
+        if not self.guard(rows):
+            self.pause("capacity")
+        if any(row["is_processing"] and (slot not in self.lanes or self.lanes[slot].complete)
+               for slot, row in rows.items()):
+            self.pause("other-slot")
+        self.latest = rows
+        if self.invalidated and not self.unconfirmed():
+            self.policy_stop.set()
         return rows
+
+    def observe(self, lane, rows):
+        try:
+            lane.observe(rows[lane.slot], bool(self.cancel_ns))
+        except _Unreleased:
+            self.uncertain = "slot-reused"
+            raise
 
     async def sample(self):
         async with asyncio.timeout(3):
-            if (await model.resident(self.vision.manager.sampler) != self.worker
-                    or await model.deferred(self.client)):
-                raise _Pause
+            await self.confirm_resident()
+            self.queue = "deferred" if await model.deferred(self.client) else "clear"
+            if self.queue == "deferred":
+                self.pause("deferred")
             return await self.snapshot()
 
     async def schedule(self):
@@ -198,15 +387,27 @@ class _Wave:
             active = [lane for lane in self.lanes.values() if not lane.complete]
             remaining = len(self.lanes) < len(self.requests)
             if not active and not remaining:
+                if self.managed:
+                    self.check_gate(ongoing=True)
                 return
             # A busy slot alone can be a foreground task. A prefill event
             # alone cannot tell us whether the intended slot is still ours.
-            if any(lane.signalled and not lane.accepted for lane in active):
+            if self.invalidated:
+                if not self.unconfirmed():
+                    return
+                await self.sample()
+                if not self.unconfirmed():
+                    return
                 try:
-                    async with asyncio.timeout(3):
-                        await self.snapshot()
-                except httpx.ReadTimeout:
-                    continue
+                    await asyncio.wait_for(self.changed.wait(), _POLL)
+                except TimeoutError:
+                    pass
+                continue
+            if any(lane.signalled and not lane.accepted for lane in active):
+                # A stale idle sample can race the first prefill. Retry promptly only
+                # while that stream is live, never hold cancellation for telemetry.
+                async with asyncio.timeout(3):
+                    await self.snapshot()
             # Never issue a second prefill until the previous stream has returned
             # real output. Successful short calls may already have released their slot.
             if all(lane.streaming and lane.accepted for lane in active):
@@ -217,42 +418,103 @@ class _Wave:
                     # A publication may start and finish during the activity probe.
                     # Check the original and its index again for every new slot.
                     await self.check_identity()
-                    if (not self.allowed() or self.failed.is_set() or not model.alive(self.worker)
-                            or not self.vision.scheduler.embedding.vision_allowed(background=True,
-                                                                                revision=self.revision)
-                            or not self.guard(rows)):
-                        raise _Pause
+                    if self.failed.is_set() or not model.alive(self.worker):
+                        self.pause("worker")
+                    if not self.vision.scheduler.embedding.vision_allowed(background=True, revision=self.revision):
+                        self.pause("index-revision")
+                    if not self.guard(rows):
+                        self.pause("capacity")
                     self.dispatch(rows)
             if self.failed.is_set():
-                raise _Pause
+                self.pause("stream")
+            early = any(i.signalled and not i.accepted and i.samples < 3 for i in active)
             try:
-                await asyncio.wait_for(self.changed.wait(), 1)
+                await asyncio.wait_for(self.changed.wait(), _POLL if early else 1)
             except TimeoutError:
                 pass
 
-    async def released(self, targets):
-        quiet = 0
-        while quiet < 2:
-            await asyncio.sleep(_POLL)
-            try:
-                rows = await model.slot_snapshot(self.client)
-            except httpx.ReadTimeout:
-                quiet = 0
-                continue
-            if rows.keys() != set(self.slots) or not model.alive(self.worker):
-                raise _Unreleased
-            for lane in targets:
-                lane.observe(rows[lane.slot])
-            # Other slots may already be processing foreground work.
-            quiet = quiet + 1 if not any(rows[lane.slot]["is_processing"] for lane in targets) else 0
-        if await model.resident(self.vision.manager.sampler) != self.worker:
-            raise _Unreleased
+    def diagnostic(self, targets, deadline, event, error="none"):
+        log = self.vision.scheduler.log
+        write = log.warning if event in ("retry", "failed") else log.debug
+        for lane in targets:
+            write("materials-vision-drain event=%s stage=%s error=%s wave=%d request=%d slot=%d "
+                  "submitted=%d signalled=%d accepted=%d identity=%s resident=%s quiet=%d remainingMs=%d "
+                  "trigger=%s purpose=%s streaming=%d signalNs=%d sampleNs=%d sampledNs=%d samples=%d "
+                  "acceptedNs=%d cancelNs=%d lateBusy=%d lastQueue=%s eventNs=%d",
+                  event, self.phase, error, self.wave, lane.request, lane.slot,
+                  lane.submitted, lane.signalled, lane.accepted, self.uncertain or "unchanged",
+                  self.residency, self.quiet, max(0, int((deadline - time.monotonic()) * 1000)),
+                  self.trigger, lane.purpose, lane.streaming, lane.signal_ns, lane.sample_ns, lane.sampled_ns,
+                  lane.samples, lane.accepted_ns, self.cancel_ns, lane.late_busy, self.queue, time.monotonic_ns())
 
-    async def drain(self, monitors):
+    async def confirm_resident(self):
+        self.residency = "checking"
+        try:
+            resident = await model.resident(self.vision.target)
+        except ValueError:
+            self.uncertain = "invalid-resident"
+            raise
+        if resident != self.worker:
+            self.uncertain = "resident-changed"
+            self.residency = "changed"
+            raise _Unreleased
+        self.residency = "confirmed"
+
+    async def released(self, targets, deadline):
+        # Only an already attributed task can survive a transient read failure.
+        # Recheck its process before restarting the two-sample release proof.
+        retries = 0
+        while True:
+            try:
+                if retries:
+                    self.phase = "resident"
+                    await self.confirm_resident()
+                self.phase = "slots"
+                while self.quiet < 2:
+                    await asyncio.sleep(_POLL)
+                    rows = await model.slot_snapshot(self.client)
+                    if rows.keys() != set(self.slots):
+                        self.uncertain = "slot-set-changed"
+                        raise _Unreleased
+                    if not model.alive(self.worker):
+                        self.uncertain = "process-changed"
+                        raise _Unreleased
+                    for lane in targets:
+                        self.observe(lane, rows)
+                    # Other slots may already be processing foreground work.
+                    busy = any(rows[lane.slot]["is_processing"] for lane in targets)
+                    self.quiet = 0 if busy else self.quiet + 1
+                self.phase = "resident"
+                await self.confirm_resident()
+                return
+            except (httpx.ReadTimeout, httpx.ReadError) as exc:
+                if self.uncertain or retries >= 2 or not all(lane.accepted for lane in targets):
+                    raise
+                self.diagnostic(targets, deadline, "retry", type(exc).__name__)
+                self.quiet = 0
+                retries += 1
+                await asyncio.sleep(_POLL)
+
+    def cancel(self):
+        # Freeze ownership before yielding. Late busy samples are diagnostic only.
+        self.cancel_ns = time.monotonic_ns()
+        if self.policy_timer:
+            self.policy_timer.cancel()
+        self.hard_cancel |= bool(self.failed.is_set() or self.uncertain or self.trigger == "monitor")
+        if self.hard_cancel and self.managed:
+            self.policy_log("hard")
+        if self.invalidated and not self.hard_cancel:
+            self.trigger = self.trigger or "policy"
+        self.trigger = self.trigger or self.uncertain or ("stream" if self.failed.is_set() else "owner")
         targets = [lane for lane in self.lanes.values() if not lane.complete]
         for lane in targets:
+            if lane.submitted and not lane.accepted:
+                self.uncertain = self.uncertain or "unconfirmed"
             self.trace(lane, "cancel")
             lane.task.cancel()
+        return targets
+
+    async def drain(self, monitors, targets):
         if not targets:
             await asyncio.gather(*monitors, return_exceptions=True)
             return
@@ -261,23 +523,27 @@ class _Wave:
         try:
             # All cancellations and all release checks share this one absolute deadline.
             deadline = self.last_idle + _DRAIN
+            if self.invalidated:
+                deadline = min(deadline, self.deadline_ns / 1e9)
             async with asyncio.timeout(max(0, deadline - time.monotonic())):
                 await asyncio.gather(*monitors, *(i.task for i in targets), return_exceptions=True)
-                # Still drain confirmed siblings. An idle snapshot cannot
-                # prove the removal of an unacknowledged queued request.
-                uncertain = self.uncertain or any(i.submitted and not i.accepted for i in targets)
-                await self.released(targets)
-                if uncertain or time.monotonic() >= deadline:
+                # Still drain confirmed siblings even if one admission was unconfirmed.
+                self.residency = "unchecked"
+                self.diagnostic(targets, deadline, "start")
+                await self.released(targets, deadline)
+                if self.uncertain or time.monotonic() >= deadline:
                     raise _Unreleased
-        except Exception:
+        except Exception as exc:
+            self.diagnostic(targets, deadline, "failed", type(exc).__name__)
             vision.unreleased = True
             for lane in targets:
                 self.trace(lane, "unreleased")
                 if isinstance(self.results[lane.index], _Pause):
                     self.results[lane.index] = _Unreleased()
-            vision._report("unavailable", "无法确认所有后台推理槽已释放，已停止自动识别",
-                           unreleased=1, active=0, requests=[])
+            vision._report("unavailable", "无法确认后台推理槽归属或释放，自动识别已暂停。请停止服务后重新启动",
+                           reason_code="unreleased", unreleased=1, active=0, requests=[])
             return
+        self.diagnostic(targets, deadline, "confirmed")
         for lane in targets:
             self.trace(lane, "released")
         vision._resume = True
@@ -289,27 +555,40 @@ async def run(vision, probe, client, worker, revision, requests: list[Request], 
     """Caller owns one reservation and one authenticated connection for this entire wave."""
     if not requests:
         return []
+    expected = requests[0].execution
+    if (expected is None or expected.worker != worker or expected.revision != revision
+            or any(not r.execution or r.execution.batch() != expected.batch() for r in requests)):
+        raise _Pause
     wave = _Wave(vision, probe, client, worker, revision, requests, guard)
-    monitors = [asyncio.create_task(job) for job in (wave.activity(), wave.identity(), wave.schedule(), wave.failed.wait())]
+    monitors = [asyncio.create_task(job) for job in (
+        wave.activity(), wave.identity(), wave.schedule(), wave.failed.wait(), wave.policy_stop.wait())]
     try:
         done, _ = await asyncio.wait(monitors, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
+    except asyncio.CancelledError:
+        wave.hard_cancel = True
+        raise
     except _Unreleased:
-        wave.uncertain = True
+        wave.uncertain = wave.uncertain or "unconfirmed"
     except _Pause:
         pass
     except Exception as exc:
+        wave.trigger = wave.trigger or "monitor"
         vision.scheduler.log.warning("后台推理批次已暂停 (%s)", type(exc).__name__)
     finally:
+        targets = wave.cancel()
         for task in monitors:
             task.cancel()
         # An owner can be cancelled while another monitor is already draining.
         # Keep its reservation until the single release check has terminated.
-        drain = asyncio.create_task(wave.drain(monitors))
+        drain = asyncio.create_task(wave.drain(monitors, targets))
         try:
             await asyncio.shield(drain)
         except asyncio.CancelledError:
             await drain
             raise
+    if wave.invalidated:
+        wave.policy_log("discarded")
+        return [_Unreleased() if vision.unreleased else _Pause() for _ in requests]
     return wave.results

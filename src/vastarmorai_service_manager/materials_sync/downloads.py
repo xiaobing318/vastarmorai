@@ -108,6 +108,7 @@ class _Ticket:
     source: Path
     version: int | None
     revision: str
+    waiting: Callable | None = None
     stale: bool = False
     task: asyncio.Task | None = None
     folder: _Workspace | None = None
@@ -160,12 +161,13 @@ class Downloads:
         self.stopping = False
 
     def start(self, owner: Session, db: Path, digest: str | None, *, revision: str,
-              version: int | None = None) -> str:
+              version: int | None = None, waiting: Callable | None = None) -> str:
         # Bound disk use even if a client requests exports without consuming them.
-        if len(self.tickets) >= 4 or (digest is None and any(t.database for t in self.tickets.values())):
+        database = digest is None and waiting is None
+        if len(self.tickets) >= 4 or (database and any(t.database for t in self.tickets.values())):
             raise AdminError(409, "materials_busy")
         identifier = secrets.token_hex(16)
-        ticket = _Ticket(owner, digest is None, db, version, revision)
+        ticket = _Ticket(owner, database, db, version, revision, waiting)
         with self.writes.condition:
             if self.stopping or self.writes.draining or self.writes.closed:
                 raise AdminError(503, "maintenance")
@@ -189,7 +191,9 @@ class Downloads:
             ticket.folder = await run_in_threadpool(_Workspace.create, self.directory)
             target = ticket.folder.path / "snapshot"
             selection = {"version": ticket.version, "revision": ticket.revision}
-            if digest is None:
+            if ticket.waiting:
+                ticket.filename = await run_in_threadpool(backup.export_waiting, ticket.waiting, target)
+            elif digest is None:
                 ticket.filename = await run_in_threadpool(backup.export_database, ticket.source, target,
                                                           self._cancelled, **selection)
             else:
@@ -223,6 +227,8 @@ class Downloads:
     async def _verify(self, identifier: str, ticket: _Ticket) -> None:
         """Do not release a prepared snapshot if its safety revision is obsolete."""
         try:
+            if ticket.waiting:
+                await run_in_threadpool(ticket.waiting, check_only=True)
             await run_in_threadpool(catalog.ensure, ticket.source, version=ticket.version, revision=ticket.revision)
         except catalog.StaleRevision:
             if not ticket.transferring:

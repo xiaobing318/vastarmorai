@@ -10,6 +10,27 @@ import re
 from .terms import _normalise
 
 
+_LABELS = {"source", "model", "gpu", "quantization", "channel", "metric", "category", "mode", "split"}
+_COUNTS = {"cards", "pp", "tg", "ctx", "concurrency", "rounds", "sample_count"}
+_VALUES = {"minimum", "median", "maximum"}
+
+
+def valid_record(row) -> bool:
+    if not isinstance(row, dict) or row.keys() != _LABELS | _COUNTS | _VALUES:
+        return False
+    for field in _LABELS:
+        value = row[field]
+        if (not isinstance(value, str) or not re.fullmatch(r"[\w.+() -]{0,128}", value)
+                or (not value.strip() and field not in {"category", "split"})):
+            return False
+    for field in _COUNTS:
+        if type(row[field]) is not int or not (0 if field in {"pp", "tg"} else 1) <= row[field] <= 2**31 - 1:
+            return False
+    if any(type(row[k]) not in (int, float) or not 0 <= row[k] <= 1e15 for k in _VALUES):
+        return False
+    return row["minimum"] <= row["median"] <= row["maximum"]
+
+
 def visual_key(value: str) -> str:
     """Blind approval preserves field boundaries, case, signs and units."""
     if any(char in value for char in "\t\r\n"):
@@ -24,7 +45,7 @@ def veto_key(value: str) -> str:
         return key
     label, colon, reading = key.partition(":")
     # A middle dot inside a unit is not a field boundary.
-    return label.replace(" · ", " ") + colon + reading
+    return " ".join(v for v in label.split(" · ") if v != "—") + colon + reading
 
 
 # Keep this grammar aligned with knowledge_understand.visual_fact. A unit
@@ -32,16 +53,22 @@ def veto_key(value: str) -> str:
 READING_NUMBER = re.compile(r"[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
-def is_reading(fact: str) -> bool:
-    """Recognise the complete five-field representation, never a flat caption."""
+def reading_parts(fact: str) -> tuple[str, ...] | None:
+    """Parse one structured reading without inferring a label, condition or unit."""
     if not isinstance(fact, str) or any(char in fact for char in "\r\n\t"):
-        return False
+        return None
     label, _, reading = fact.partition(": ")
     fields = label.split(" · ")
-    number, _, unit = reading.partition(" ")
-    return (len(fields) == 3 and ":" not in label and "：" not in label
-            and all(value and value == value.strip() for value in (*fields, unit))
-            and READING_NUMBER.fullmatch(number) is not None)
+    number, space, unit = reading.partition(" ")
+    if (len(fields) == 3 and ":" not in label and "：" not in label
+            and all(value and value == value.strip() for value in fields) and any(v != "—" for v in fields)
+            and (not space or unit and unit == unit.strip()) and READING_NUMBER.fullmatch(number)):
+        return (*(v if v != "—" else "" for v in fields), number, unit)
+    return None
+
+
+def is_reading(fact: str) -> bool:
+    return reading_parts(fact) is not None
 
 
 MEASUREMENT = re.compile(
@@ -271,11 +298,13 @@ def identity(row: dict) -> tuple:
 
 def distinct(entries: dict[str, dict], query: Conditions) -> dict[str, list[dict]]:
     """Deduplicate two projections and withhold every conflicting measurement."""
+    from .fragment_scope import serving_copy
+
     if not query.benchmark:
         return {}
     groups = defaultdict(dict)
     for entry in entries.values():
-        for fragment in entry["fragments"]:
+        for fragment in serving_copy(entry)["fragments"]:
             for row in fragment.get("records", []):
                 if row["metric"] not in METRICS or row["channel"] not in CHANNELS or not query.matches(row):
                     continue

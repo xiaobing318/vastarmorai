@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import nullcontext
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -11,6 +13,7 @@ from threading import Event
 
 import pytest
 
+from tests.evidence_fixtures import reviewed
 from vastarmorai_service_manager.materials_sync import backup, catalog, history, knowledge_store as store
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
@@ -65,17 +68,26 @@ class _Publisher:
     def capture(self):
         return self.repo.head()
 
-    def publish(self, targets, parent, version, cancelled, *, task, report):
+    def publish(self, targets, parent, version, cancelled, *, task, report, activation=nullcontext):
         assert targets.active == parent == self.repo.head().active
         assert version == self.repo.head().pending
-        assert self.repo.snapshot(version).knowledge
+        if not self.repo.snapshot(version).knowledge and activation is nullcontext:
+            staged = [source["knowledge"] for source in self.repo.sources(version).values()
+                      if source.get("sourceKind") == "manual"]
+            assert staged and all(item["state"] in ("pending", "skipped") for item in staged)
         if self.fail:
             raise CancelledError
-        self.repo.activate(version, parent, task=task, report=report, max_versions=5)
+        with activation() as receipt:
+            self.repo.activate(version, parent, task=task, report=report, max_versions=5, receipt=receipt)
 
 
 def _publish(repo, *items, fail=False):
-    return store.publish(repo, _Publisher(repo, fail), list(items), lambda: False)
+    items = [deepcopy(item) for item in items]
+    for item in items:
+        parts = item["fragments"]
+        if parts and all("proofs" not in p and "candidates" not in p for p in parts):
+            reviewed(item)
+    return store.publish(repo, _Publisher(repo, fail), items, lambda: False)
 
 
 def _withdraw(repo):
@@ -94,7 +106,9 @@ def test_manual_pair_does_not_enter_official_pipeline(repo):
     assert old.originals == old.links == {}
     overview = repo.overview()
     assert overview["coverage"]["Knowledge"]["documents"] == 1
-    assert repo.documents("Knowledge", "理解副本")["items"][0]["citable"]
+    assert repo.documents("Knowledge", "核准事实")["items"][0]["citable"]
+    assert "理解副本" in store.entry(repo, _ID)["fragments"][0]["summary"]
+    assert "理解副本" not in str(repo.snapshot().knowledge)
     detail = repo.document(_PATH)
     assert detail["source"]["sourceKind"] == "manual"
     assert detail["metadata"]["dataset"] == item["dataset"]
@@ -333,3 +347,25 @@ def test_automatic_review_metadata_requires_a_matching_decision(repo):
         stored, = store.entry(repo, _ID)["fragments"]
         assert not stored["approved"] and not stored["automatic"] and not stored["deferred"]
         assert set(stored["rejected"]) == {"核准事实", "建议"}
+
+
+@pytest.mark.parametrize("state", ["pending", "skipped"])
+def test_staged_original_is_downloadable_without_business_content(repo, state):
+    item = dict(_request(repo), state=state, model="", overview="", fragments=[], hasVisual=True)
+    _publish(repo, item)
+    assert store.original(repo, _ID) == (item["data"], item["related"])
+    staged = store.entry(repo, _ID)
+    assert staged["fragments"] == [] and staged["state"] == state
+    assert not repo.snapshot().knowledge
+    assert store.list_entries(repo)[0]["fragments"] == 0
+
+
+@pytest.mark.parametrize("changes", [
+    {"state": "ready"}, {"model": "model"}, {"overview": "summary"}, {"facts": ["not verified"]},
+    {"skipped": "one"}, {"skipped": [""]}, {"state": "skipped", "model": "model"},
+])
+def test_empty_fragments_cannot_convey_evidence(repo, changes):
+    item = dict(_request(repo), state="pending", model="", overview="", fragments=[], hasVisual=True)
+    with pytest.raises(ValueError, match="不匹配"):
+        _publish(repo, item | changes)
+    assert not store.list_entries(repo)

@@ -5,12 +5,16 @@ import json
 import pytest
 
 from tests.deep_samples import _page
+from tests.evidence_fixtures import reviewed
+from tests.review_responses import response, supported
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import repo
 from tests.test_materials_reviews import ORIGIN, _body, _copy, _prepare, _publish, _request, site
 from tests.test_materials_xlsx import workbook
 from tests.test_official_understanding import Publisher
-from vastarmorai_service_manager.materials_sync import adapters, official_store, official_understanding, reviews
+from vastarmorai_service_manager.materials_sync import (
+    adapters, knowledge_understand, official_store, official_understanding, reviews,
+)
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
 
@@ -25,8 +29,13 @@ def _manual(repo, name, data, claims):
                              asset_urls=(url,), source_only=True)
     _prepare(repo, [record], data)
     fragment, = iter_fragments(name, data)
+    fields = {}
+    if "tableHeader" in fragment:
+        original = knowledge_understand.extract(fragment)
+        assert original["candidates"] == claims
+        fields["rows"] = original["rows"]
     _copy(repo, *claims, path=_MANUAL, url=url, name=name, location=fragment["location"],
-          text=fragment["text"], visual=bool(fragment["image"]))
+          text=fragment["text"], visual=bool(fragment["image"]), **fields)
 
 
 async def _review(repo, head, generate):
@@ -43,7 +52,7 @@ async def _review(repo, head, generate):
 ])
 async def test_one_invalid_sheet_does_not_abort_other_candidates(repo, count, data, error):
     claims = [f"第 {i:02d} 号设备的测试结果已归档。" for i in range(count)]
-    _manual(repo, "devices.txt", "\n\n".join(claims).encode(), claims)
+    _manual(repo, "devices.csv", "\n".join(claims).encode(), claims)
     url = ORIGIN + "/static/upload/board.xlsx"
     product = adapters.Record(_PRODUCT, ORIGIN + "/Alloy/01.html", "产品", "product_detail",
                               "# 产品\n\n- 产品编号：AH-01", "product_detail:01", ".product",
@@ -55,13 +64,13 @@ async def test_one_invalid_sheet_does_not_abort_other_candidates(repo, count, da
     batches = []
 
     async def generate(operation):
-        assert operation.purpose == "verify"
-        numbered = json.loads(operation.keywords["prompt"].splitlines()[-1])["编号"]
+        assert operation.purpose == "align" and operation.keywords.get("image") is None
+        numbered = json.loads(operation.keywords["prompt"].splitlines()[-1])["候选"]
         batches.append(list(numbered.values()))
-        return json.dumps({"blocked": False, "selected": list(range(len(numbered)))})
+        return supported(operation)
 
     manual, proofs = await _review(repo, head, generate)
-    assert batches == [claims[i:i + 50] for i in range(0, count, 50)]
+    assert len(batches) > 1 and [text for batch in batches for text in batch] == claims
     assert len(proofs) == count
     # Even a positive model decision cannot override an invalid archive or SKU.
     product = official_store.read(repo, _PRODUCT, head.revision, review=True)
@@ -106,13 +115,15 @@ async def test_conflicting_blind_readings_cannot_be_published(repo, mixed):
     calls = []
 
     async def generate(operation):
+        if operation.purpose == "align":
+            return supported(operation)
         assert operation.purpose == "verify" and operation.keywords["image"]
         assert all(text not in operation.keywords["prompt"] for text in claims)
         calls.append(json.loads(operation.keywords["prompt"].splitlines()[-1]))
         return json.dumps({"blocked": False, "facts": claims})
 
     manual, proofs = await _review(repo, head, generate)
-    assert calls == [{"原文": "Rated power: 20 W" if mixed else ""}]
+    assert calls == [{}]
     assert not proofs
     official_store.publish(repo, Publisher(repo), head.revision, {_MANUAL: manual},
                            lambda: False, proofs={_MANUAL: proofs})
@@ -143,6 +154,11 @@ async def test_conflicts_across_pages_of_one_original_do_not_reach_the_publicati
     rows = iter(([a], [b, c]))
 
     async def generate(operation):
+        if operation.purpose == "align":
+            payload = json.loads(operation.keywords["prompt"].splitlines()[-1])
+            # With the text layer excluded, only blind observations can be selected here.
+            assert payload["证据"] == payload["候选"]
+            return supported(operation)
         assert operation.purpose == "verify" and operation.keywords["image"]
         return json.dumps({"blocked": False, "facts": next(rows)})
 
@@ -166,11 +182,14 @@ def test_existing_ocr_approval_takes_precedence_over_conflicting_reading(site):
     old, new, other = "BIRCH ECO flow: 26 L/min", "BIRCH ECO flow: 76 L/min", "BIRCH BOOST flow: 76 L/min"
     _image(repo, text=old)
     pending, = reviews.listing(repo)["items"]
-    _publish(repo, _request(repo, "approve", pending["id"]))
+    from tests.test_materials_reviews import _legacy_publish
+    _legacy_publish(repo, _request(repo, "approve", pending["id"]))
     _copy(repo, new, other)
     head = repo.head()
     record = official_store.read(repo, KEY, head.revision, review=True)
     draft = repo.sources()[KEY]["understanding"]
+    draft["fragments"][0].update(facts=[new, other], automatic=[new, other])
+    reviewed(draft, official=True)
     proofs = {row["id"] for _, _, row, _, _ in reviews.proposals(record, draft)}
     assert len(proofs) == 2
     official_store.publish(repo, Publisher(repo), head.revision, {KEY: draft},

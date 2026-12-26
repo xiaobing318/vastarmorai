@@ -12,18 +12,23 @@ import pytest
 
 from scripts.temporary_workspace import temporary_workspace
 from tests import knowledge_formats as live
+from tests.evidence_fixtures import accepted, reviewed
 from vastarmorai_service_manager import processes, state
-from vastarmorai_service_manager.materials_sync import knowledge_worker
+from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_understand, knowledge_worker
 
 
 def test_all_synthetic_sources_and_conflicting_readings():
     pytest.importorskip("PySide6.QtPdf")
     for name, data in live.samples.samples().items():
         item = knowledge_worker.initial({"name": name, "data": data, "related": {}}, lambda: False)
-        item["name"] = name
-        part, = item["fragments"]
+        assert item["state"] == "pending" and not item["fragments"]
+        fragment, = knowledge_files.iter_fragments(name, data)
+        part = knowledge_understand.extract(fragment)
+        item = {"name": name, "fragments": [part]}
         rig, eco, boost = live.samples._CASES[name]
         part["summary"] = f"{rig} 的 ECO 和 BOOST 档分别为 {eco} L/min 和 {boost} L/min。"
+        assert not live._document(item)["answerable"]
+        accepted(item)
         result = live._document(item)
         assert result["reading"] == dict(rig=True, eco=True, boost=True, wrong=False)
         assert not result["wrongPublication"] and result["answerable"] == bool(part["text"])
@@ -32,6 +37,31 @@ def test_all_synthetic_sources_and_conflicting_readings():
         assert result["reading"]["wrong"] and not result["wrongPublication"]
         part["facts"] += part["pending"]
         assert live._document(item)["wrongPublication"]
+
+
+def test_format_report_counts_only_bound_visual_approvals():
+    fact = "CEDAR ECO 32 L/min，BOOST 76 L/min"
+    part = dict(location="图片 总览", text="", visual=True, summary=fact, records=[], pending=[],
+                facts=[fact], approved=[fact], automatic=[fact])
+    item = reviewed({"name": "chart.png", "fragments": [part]})
+    result = live._document(item)
+    assert result["automatic"] == result["approved"] == result["published"] == 1
+    assert result["answerable"] and not result["wrongPublication"]
+    part["witnesses"]["fact"][0] = "CEDAR ECO 76 L/min，BOOST 32 L/min"
+    result = live._document(item)
+    assert result["automatic"] == result["approved"] == result["published"] == 0
+    assert not result["answerable"] and result["wrongPublication"]
+
+
+def test_chart_report_keeps_each_approval_bound_to_its_view():
+    fact = "R9700 吞吐量 32 tokens/s"
+    parts = [dict(location=location, text="", visual=True, summary=fact, records=[], pending=[],
+                  facts=[fact], approved=[fact], automatic=[fact])
+             for location in ("图片 总览", "图片 局部 0,0,50,50")]
+    item = reviewed({"name": "unlabelled.png", "fragments": parts})
+    assert live._chart(item)["unexpectedPublished"] == 0
+    parts[1]["proofs"] = parts[0]["proofs"]
+    assert live._chart(item)["unexpectedPublished"] == 1
 
 
 def test_metadata_removed_without_modifying_the_file(tmp_path):
@@ -90,6 +120,12 @@ def test_only_disposable_local_profile_and_continue_after_timeout(tmp_path, monk
         assert "waiting" in live.run(client, gateway, db, tmp_path, timeout=0)
         job["status"] = "failed"
         assert live.run(client, gateway, db, tmp_path, "formats status")["tasks"][0][1] == "failed"
+        job["summaryWait"] = {"id": "private", "attempts": 3}
+        assert live.run(client, gateway, db, tmp_path, "formats retry")["tasks"][0][1] == "failed"
+        assert posts == ["create", "upload", "commit"]
+        del job["summaryWait"]
         assert "waiting" in live.run(client, gateway, db, tmp_path, "formats retry", timeout=0)
+        status.update(jobs=[], entries=[{"dataset": live._DOCS, "state": "skipped"}])
+        assert live.run(client, gateway, db, tmp_path, "formats retry")["ready"] == 0
         assert posts == ["create", "upload", "commit", "control"]
     assert not Path(directory).exists()

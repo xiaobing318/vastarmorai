@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { readableError, type api, type Localize } from './api';
-  import { bytes, editionHint, label, linkedIncomplete, linkedSummary, root, taskStatus, timestamp,
+  import { bytes, editionHint, label, linkedIncomplete, linkedSummary, readMaterial, readReport, root, taskStatus, timestamp,
     type Edition, type Overview, type Task } from './materials';
   import MaterialCoverage from './MaterialCoverage.svelte';
   import MaterialCollection from './MaterialCollection.svelte';
@@ -26,7 +26,7 @@
     void key;
     const controller = new AbortController(), { signal } = controller;
     listError = null;
-    request<{ items: Task[] }>(root + '/history', 'GET', undefined, signal)
+    readMaterial<{ items: Task[] }>(request, root + '/history', signal)
       .then(result => { if (!signal.aborted) tasks = result.items; })
       .catch(e => { if (!signal.aborted) listError = e; });
     return () => controller.abort();
@@ -40,7 +40,7 @@
     failure = null;
     type = '';
     limit = 25;
-    request<Task>(root + '/report?id=' + encodeURIComponent(selected), 'GET', undefined, signal)
+    readReport(request, selected, signal)
       .then(result => { if (!signal.aborted) report = result.report ?? {}; })
       .catch(e => { if (!signal.aborted) failure = e; });
     return () => controller.abort();
@@ -60,6 +60,12 @@
   {#if listError}
     <p class="feedback error" role="alert">{readableError(listError, t)}</p>
   {:else if tasks}
+    {#if selected && !tasks.some(task => task.id === selected)}
+      <p class="feedback warning" role="status">
+        {t('所选任务未列在最近记录中，请按任务号核对。', 'This task is outside the recent history. Check the task ID.')} · {selected}
+        {#if failure}{readableError(failure, t)}{/if}
+      </p>
+    {/if}
     {#each tasks as task (task.id)}
       {@const partial = task.report?.complete === false || linkedIncomplete(task.report?.external)}
       <article>

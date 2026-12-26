@@ -37,6 +37,18 @@ def _read(repo, key=_KEY):
     return official_store.read(repo, key, repo.head().revision)
 
 
+def _assert_copy(repo, expected):
+    assert repo.sources()[_KEY]["understanding"] == expected
+    visible = repo.snapshot().official
+    assert set(visible) == {_KEY}
+    public = visible[_KEY]
+    assert public["binding"] == expected["binding"] and public["processor"] == expected["processor"]
+    assert "overview" not in public
+    for part, raw in zip(public["fragments"], expected["fragments"], strict=True):
+        assert all(part[key] == raw[key] for key in ("url", "name", "sha256", "location"))
+        assert not {"summary", "text", "deferred", "witnesses", "proofs"} & part.keys()
+
+
 def _copy(repo, *, state="ready", processor="P1"):
     record = _read(repo)
     return {"binding": record["binding"], "state": state, "processor": processor,
@@ -67,7 +79,7 @@ def test_copy_is_derived_evidence_without_editing_or_recursively_reading_origina
     assert official_store.pending(repo, "P1") == (repo.head().revision, [_KEY])
     copy = _copy(repo)
     _install(repo, copy)
-    assert repo.snapshot().official == {_KEY: copy}
+    _assert_copy(repo, copy)
     assert repo.snapshot().knowledge == private
     assert repo.snapshot().documents == {_KEY: _DOC}
     assert _read(repo) == before
@@ -79,7 +91,7 @@ def test_copy_is_derived_evidence_without_editing_or_recursively_reading_origina
     dest = Repository(tmp_path / "export.sqlite3")
     backup.export_database(repo.path, dest.path)
     dest.initialize(Path("missing"))
-    assert dest.snapshot().official == {_KEY: copy}
+    _assert_copy(dest, copy)
     assert dest.snapshot().knowledge == private
     dest.rollback()
     assert not dest.snapshot().official
@@ -101,7 +113,7 @@ def test_reverification_review_and_clock_are_not_new_primary_evidence(repo):
     _install(repo, original)
     dated = _DOC.replace("2026-12-17", "2026-12-20")
     _edit(repo, {_KEY: dated}, sources={_KEY: {**source, "checkedAt": "2026-12-20"}})
-    assert repo.snapshot().official == {_KEY: original}
+    _assert_copy(repo, original)
     assert _read(repo)["previousBody"] == ""
     reviewed = dated.rstrip() + "\n\n## 官网原件核验摘录\n\n- 核准后的文本"
     assert official_copies.page(reviewed)[1] == captured["body"]
@@ -138,7 +150,7 @@ def test_usable_link_order_verification_and_shared_asset_update(repo):
             _install(repo, invalid)
     _install(repo, original)
     _edit(repo, {}, assets={images[2]: _asset(repo, b"other logo")})
-    assert repo.snapshot().official == {_KEY: original}
+    _assert_copy(repo, original)
     _edit(repo, {}, assets={_IMAGE: _asset(repo, b"new bytes")})
     assert not repo.snapshot().official and "understanding" not in repo.sources()[_KEY]
     assert official_store.pending(repo, "P1")[1] == [_KEY]
@@ -232,7 +244,8 @@ def test_unverified_manual_can_only_receive_private_copies_of_its_own_attachment
             self.repo.activate(version, parent)
 
     official_store.publish(repo, PrivatePublisher(repo), repo.head().revision, {key: copy}, lambda: False)
-    assert repo.sources()[key]["understanding"] == copy
+    expected = {**copy["fragments"][0], "deferred": {"必须复核": "尚无与本条原件对应的独立复核确认证明"}}
+    assert repo.sources()[key]["understanding"] == {**copy, "fragments": [expected]}
     assert key not in repo.snapshot().official
     assert key not in official_store.pending(repo, "P1")[1]
     assert "必须复核" not in repo.snapshot().documents[key]
@@ -277,7 +290,8 @@ async def test_automatic_comparisons_survive_worker_restart_without_copying_old_
         assert await publication.step(probe)
     assert original_version not in repo.confirmed_versions()
     for path in old:
-        copy = repo.snapshot().official[path]
+        copy = repo.sources()[path]["understanding"]
+        assert "difference" not in repo.snapshot().official[path]
         assert copy["difference"] == "产品编号变化"
         assert copy["comparison"]["version"] == original_version
         assert "OLD-" not in str(copy)

@@ -432,6 +432,7 @@ class EmbeddingRuntime:
                device: str | None, reason: str) -> None:
         from ..supervisor import reserve_listener
         from .embeddings import run_index
+        from . import pixel_access
         from .knowledge_embeddings import ImageInferenceFailed, KnowledgeIndex
 
         if not self._allowed():
@@ -479,6 +480,7 @@ class EmbeddingRuntime:
 
                 knowledge = KnowledgeIndex(self._scheduler.repository, settings, self._writes, cancelled,
                                            self._knowledge_progress, image_retry=self._image_retry,
+                                           permits=lambda revision: pixel_access.current(self._scheduler, revision),
                                            parallelism=parallelism, log=self.log)
                 monitor = _HealthMonitor(child, settings, worker, gate, lambda: self._advance_knowledge(knowledge, gate))
                 run_index(self._scheduler.repository.path, settings, cancelled, self._writes,

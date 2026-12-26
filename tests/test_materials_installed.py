@@ -41,8 +41,9 @@ def test_materials_only_starts_with_local_runtime_settings(monkeypatch, tmp_path
 
     monkeypatch.setattr(installed.smoke, "command", inspect)
     args = SimpleNamespace(materials_only=materials_only)
-    with pytest.raises(InterruptedError, match="before launch"):
-        with installed.deployment(tmp_path / "cli", tmp_path, args, None, key="temporary"):
+    with (installed.temporary_workspace(tmp_path, "test-environment-") as work,
+          pytest.raises(InterruptedError, match="before launch")):
+        with installed.deployment(tmp_path / "cli", Path(work) / "stack", args, None, key="temporary"):
             pytest.fail("Unexpected launch")
 
 

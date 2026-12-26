@@ -1,21 +1,23 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { type api, type Localize } from './api';
-  import { bytes, label, libraryError, root, sections, timestamp, type MaterialDetail, type MaterialList,
+  import { ApiError, type api, type Localize } from './api';
+  import { bytes, label, libraryError, readMaterial, root, sections, timestamp, type MaterialDetail, type MaterialList,
     type MaterialRow, type Edition, type Filters } from './materials';
   import MaterialDownload from './MaterialDownload.svelte';
   import MaterialUnderstanding from './MaterialUnderstanding.svelte';
-  import type { EntryDetail } from './knowledge';
+  import MaterialProcessing from './MaterialProcessing.svelte';
+  import { gapAction, gapReason, gapCount, rangeLabel, type EntryDetail } from './knowledge';
 
-  let { t, request, data, revision, filters = $bindable() }: {
-    t: Localize; request: typeof api; data: Edition; revision: string; filters: Filters;
+  let { t, request, data, revision, origin = 'official', filters = $bindable(), query = $bindable() }: {
+    t: Localize; request: typeof api; data: Edition; revision: string; origin?: 'official' | 'manual'; filters: Filters;
+    query: Pick<Filters, 'q' | 'source'>;
   } = $props();
   const statuses = ['citable', 'restricted', 'body_verified', 'changed_unverified', 'metadata_unchanged',
     'metadata_only', 'partial', 'unavailable', 'conflict'];
-  let search = $state(untrack(() => filters.q)), source = $state(untrack(() => filters.source)), page = $state(1);
+  let page = $state(1);
   let list = $state.raw<MaterialList | null>(null), listError = $state<unknown>(null);
   let selected = $state(''), dialog = $state<HTMLDialogElement>();
   let detail = $state.raw<MaterialDetail | null>(null), detailError = $state<unknown>(null);
+  let composing = $state(false);
   let metadataOpen = $state(false), retry = $state(0);
   const version = $derived(String(data.version));
   const pages = $derived(list ? Math.ceil(list.total / list.pageSize) : 0);
@@ -24,10 +26,10 @@
   $effect(() => {
     void retry;
     const controller = new AbortController(), { signal } = controller;
-    const params = new URLSearchParams({ version, revision, ...filters, page: String(page), pageSize: '20' });
+    const params = new URLSearchParams({ version, revision, ...filters, origin, page: String(page), pageSize: '20' });
     listError = null;
     list = null;
-    request<MaterialList>(root + '/documents?' + params, 'GET', undefined, signal)
+    readMaterial<MaterialList>(request, root + '/documents?' + params, signal)
       .then(result => {
         if (signal.aborted) return;
         if (result.page > 1 && !result.items.length) page = 1;
@@ -45,15 +47,19 @@
     detailError = null;
     metadataOpen = false;
     const params = new URLSearchParams({ version, revision, path: selected });
-    request<MaterialDetail>(root + '/document?' + params, 'GET', undefined, signal)
-      .then(result => { if (!signal.aborted) detail = result; })
+    readMaterial<MaterialDetail>(request, root + '/document?' + params, signal)
+      .then(result => {
+        if (signal.aborted) return;
+        if (result.path !== selected) throw new ApiError(409, 'materials_entry_mismatch', '');
+        detail = result;
+      })
       .catch(e => { if (!signal.aborted) detailError = e; });
     return () => controller.abort();
   });
 
   function filter(changes: Partial<Filters> = {}) {
     page = 1;
-    filters = { ...filters, q: search.trim(), source: source.trim(), ...changes };
+    filters = { ...filters, q: query.q.trim(), source: query.source.trim(), ...changes };
   }
   function open(path: string) {
     selected = path;
@@ -76,13 +82,17 @@
 {/snippet}
 
 <section class="panel catalog" aria-label={t('资料浏览', 'Browse materials')}>
-  <form class="panel-title" role="search" onsubmit={(event) => { event.preventDefault(); filter(); }}>
+  <form class="panel-title" role="search" onsubmit={(event) => { event.preventDefault(); if (!composing) filter(); }}>
     <select aria-label={t('资料分类', 'Category')} value={filters.section}
-      onchange={event => filter({section: event.currentTarget.value})}>
-      <option value="">{t('全部分类', 'All categories')} · {data.documentCount}</option>
-      {#each sections as category}
-        <option value={category}>{label(category, t)} · {data.sections[category] ?? 0}</option>
-      {/each}
+      disabled={origin === 'manual'} onchange={event => filter({section: event.currentTarget.value})}>
+      {#if origin === 'manual'}
+        <option value="Knowledge">{label('Knowledge', t)} · {data.sections.Knowledge ?? 0}</option>
+      {:else}
+        <option value="">{t('全部分类', 'All categories')} · {data.documentCount - (data.sections.Knowledge ?? 0)}</option>
+        {#each sections.filter(key => key !== 'Knowledge') as category}
+          <option value={category}>{label(category, t)} · {data.sections[category] ?? 0}</option>
+        {/each}
+      {/if}
     </select>
     <select aria-label={t('核验与引用状态', 'Verification and citation')} value={filters.status}
       onchange={event => filter({status: event.currentTarget.value})}>
@@ -90,14 +100,16 @@
       {#each statuses as status}<option value={status}>{label(status, t)}</option>{/each}
     </select>
     <div class="field">
-      <input type="search" maxlength="512" bind:value={search} aria-label={t('搜索资料', 'Search materials')}
+      <input type="search" maxlength="512"
+        oncompositionstart={() => composing = true} oncompositionend={() => composing = false} bind:value={query.q} aria-label={t('搜索资料', 'Search materials')}
         placeholder={t('搜索标题或正文', 'Search titles or text')}
-        oninput={event => { if (!event.currentTarget.value) filter({q: ''}); }} />
+        oninput={event => { if (!composing && !event.currentTarget.value) filter({q: ''}); }} />
     </div>
     <div class="field">
-      <input type="search" maxlength="512" bind:value={source} aria-label={t('筛选来源', 'Filter by source')}
+      <input type="search" maxlength="512"
+        oncompositionstart={() => composing = true} oncompositionend={() => composing = false} bind:value={query.source} aria-label={t('筛选来源', 'Filter by source')}
         placeholder={t('来源网址', 'Source URL')}
-        oninput={event => { if (!event.currentTarget.value) filter({source: ''}); }} />
+        oninput={event => { if (!composing && !event.currentTarget.value) filter({source: ''}); }} />
     </div>
     <button>{t('搜索', 'Search')}</button>
   </form>
@@ -164,6 +176,21 @@
       </div>
       {#if manual}
         <p class="quiet">{t('资料集', 'Collection')} · {manual.dataset}</p>
+        {#if manual.fragments}
+          <MaterialProcessing {t} item={manual} />
+          {#if gapCount(manual.fragments)}
+            <details>
+              <summary>{t('待补原文', 'Unreviewed text')}</summary>
+              <p>{gapReason(t)}</p>
+              <p>{gapAction('manual', t)}</p>
+              {#each manual.fragments as part, i}
+                {#each part.unreviewedText ?? [] as [start, end]}
+                  <p>{i + 1} · {part.location} · {rangeLabel(start, end, t)}</p>
+                {/each}
+              {/each}
+            </details>
+          {/if}
+        {/if}
         {#if manual.overview}
           <h3>{t('全文理解', 'Document analysis')}</h3>
           <pre>{manual.overview}</pre>

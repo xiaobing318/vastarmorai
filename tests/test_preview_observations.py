@@ -7,6 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests import pixel_permissions
+
+from tests.evidence_fixtures import reviewed
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_previews import _library
 from tests.test_knowledge_search import HEAD, SETTINGS, _entry
@@ -83,7 +86,8 @@ def test_private_inputs_enable_visual_only_vectors_and_rank_without_replacing_ex
     entries = _library(_entry([fact], approved=[fact], location="图片 总览"),
                        *(_image("画面中是螺丝刀") for _ in range(16)))
     first, *others = entries
-    plan = knowledge_vectors.plan("revision", entries, settings.embedding)
+    permits = pixel_permissions.allowed("revision", entries)
+    plan = knowledge_vectors.plan("revision", entries, settings.embedding, permits=permits)
     assert set(plan.images.values()) >= {(owner, 0) for owner in others}
     assert any("螺丝刀" in prompt for prompt in plan.target.prompts.values())
     assert not knowledge_vectors.plan("revision", {others[0]: entries[others[0]]}, settings.embedding,
@@ -101,8 +105,10 @@ def test_private_inputs_enable_visual_only_vectors_and_rank_without_replacing_ex
 
 def test_official_observations_require_a_returned_verified_page_and_current_copy(repo):
     _site(repo)
-    copy = repo.snapshot().official[KEY]
-    copy["fragments"][0].update(pending=[], observations=["树枝上有花朵"], observationModel="viewer")
+    copy = repo.sources()[KEY]["understanding"]
+    copy["fragments"][0].update(pending=[], candidates=[], proofs=[],
+                                 observations=["树枝上有花朵"], observationModel="viewer")
+    reviewed(copy, official=True)
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={KEY: copy}), parent)
     items, response = official_search(repo, "实际工作环境记录")
@@ -124,7 +130,7 @@ def test_observation_only_publication_has_no_public_text_and_expires_on_withdraw
     statement = "画面中有一座石桥"
     item = _request(repo, data=_picture())
     item.update(name="test.png", related={}, model="viewer", fragments=_image(statement)["fragments"])
-    _publish(repo, item)
+    _publish(repo, reviewed(item))
     snapshot = build_snapshot(repo.snapshot())
     assert statement not in database.pair_raw(snapshot.knowledge[_ID])
     answer, (candidate,) = _search(snapshot.knowledge, "沿途的风景")
@@ -134,6 +140,7 @@ def test_observation_only_publication_has_no_public_text_and_expires_on_withdraw
     monkeypatch.setattr(embedding_client, "request_embeddings",
                         lambda _, prompts, **kwargs: [vector for _ in prompts])
     settings = replace(settings, database=repo.path)
+    pixel_permissions.peer(monkeypatch, repo)
     _worker(repo, settings, []).advance(lambda: True)
     for channel in ("copy", "image"):
         assert knowledge_vectors.score(settings, repo.head().revision, "沿途的风景", snapshot.knowledge,

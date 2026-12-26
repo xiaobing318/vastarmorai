@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from vastarmorai_mcp_materials import vector_store
+from vastarmorai_mcp_materials import official_copies, vector_store
 from vastarmorai_mcp_materials.materials import parse_document
 
 from .. import state
@@ -786,7 +786,7 @@ class Batch:
                     available.pop(later, None)
                 break
         withdrawn = self.unavailable_images | (set(prior.get("withdrawn", ())) - available.keys())
-        gaps = [gap for gap in item.gaps if gap["url"] not in available]
+        gaps = [dict(gap) for gap in item.gaps if gap["url"] not in available]
         if not gaps:
             self.photos.pop(key, None)
         if gaps or article.unsupported:
@@ -796,10 +796,18 @@ class Batch:
                         blocked=bool(blocked))
         if (prior.get("fingerprint") == digest and path not in self.crawl.snapshot.restrictions
                 and path not in self.crawl.active.blocked):
+            retry = {gap["url"]: gap for gap in gaps}
+            visible = self.crawl.snapshot.official_sources.get(path, {})
+            dated = {row["url"]: row for row in visible.get("reviewedFacts", ())
+                     if row.get("method") == "vision" and row.get("status") == "approved"}
             for picture in article.images:
                 if (picture not in available and picture not in withdrawn
                         and picture in self.crawl.links.get(path, ())):
                     available[picture] = self.crawl.originals[picture]
+                    row = dated.get(picture)
+                    if (row and picture in retry and row["sha256"] == available[picture]["sha256"]
+                            and (receipt := official_copies.dated_image_review(prior, row))):
+                        retry[picture]["datedReview"] = receipt
         video_only = article.video and not article.text
         image_only = not article.text and not video_only
         status = "metadata_unchanged" if video_only else "changed_unverified" if image_only else "body_verified"

@@ -105,11 +105,11 @@ def _modes(text: str, name: str) -> dict:
 def _document(item: dict) -> dict:
     part, = item["fragments"]
     assert not part["records"] and "999" not in part["text"]
-    facts = part["facts"]
-    approved = part.get("approved", [])
-    automatic = [f for f in facts if f not in approved]
-    source = " ".join(part["text"].split())
-    unsupported = sum(" ".join(f.split()) not in source for f in automatic)
+    visible, = database.serving_pair(item)["fragments"]
+    facts = visible.get("facts", [])
+    approved = visible.get("approved", [])
+    automatic = visible.get("automatic", [])
+    unsupported = Counter(part["facts"]) - Counter(approved)
     published = _modes("\n".join(facts), item["name"])
     reading = _modes("\n".join([part["summary"], *part["pending"]]), item["name"])
     return {"summary": bool(part["summary"].strip()), "visual": part["visual"], "reading": reading,
@@ -120,6 +120,7 @@ def _document(item: dict) -> dict:
 
 def _chart(item: dict) -> dict:
     parts = item["fragments"]
+    visible = database.serving_pair(item)["fragments"]
     assert len(parts) > 1 and "总览" in parts[0]["location"] and all("局部" in p["location"] for p in parts[1:])
     assert all(p["visual"] and not p["records"] and not p["text"] for p in parts)
     signals = {"hardware": "R9700", "model": "Qwen4", "metric": "吞吐|Throughput", "unit": "tokens?/s|t/s"}
@@ -130,7 +131,8 @@ def _chart(item: dict) -> dict:
                        "signals": [s for s, pattern in signals.items() if re.search(pattern, text, re.I)]})
     return {"fragments": report, "understood": sum(bool(p["summary"]) for p in parts),
             "pending": sum(len(p["pending"]) for p in parts),
-            "unexpectedPublished": sum(len(set(p["facts"]) - set(p.get("approved", ()))) for p in parts)}
+            "unexpectedPublished": sum((Counter(p["facts"]) - Counter(view.get("approved", ()))).total()
+                                       for p, view in zip(parts, visible, strict=True))}
 
 
 async def _queries(gateway: str, head: database.Head, reports: dict) -> dict:
@@ -199,12 +201,12 @@ def run(client: httpx.Client, gateway: str, db: Path, root: Path, command: str =
                 _upload(client, dataset, status["revision"], files)
             elif action == "retry":
                 for job in jobs:
-                    if job["status"] in _RETRY:
+                    if job["status"] in _RETRY and job.get("summaryWait") is None:
                         client.post(_BASE + "control", json={"id": job["id"],
                                     "action": _RETRY[job["status"]]}).raise_for_status()
                 if not jobs:
                     for item in rows:
-                        if item.get("state") != "ready":
+                        if item.get("state") not in {"ready", "skipped"}:
                             client.post(_BASE + "action", json={"id": item["id"], "revision": status["revision"],
                                         "action": "reprocess"}).raise_for_status()
             first = False

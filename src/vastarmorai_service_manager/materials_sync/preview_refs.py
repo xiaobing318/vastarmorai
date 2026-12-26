@@ -10,7 +10,7 @@ import time
 
 from vastarmorai_mcp_materials import knowledge, knowledge_metrics, knowledge_previews, official_previews, preview_observations
 
-from . import preview_raster, preview_store as store
+from . import preview_policy, preview_raster, preview_store as store
 from .catalog import StaleRevision
 
 
@@ -28,8 +28,7 @@ class Evidence:
     context: str = ""
 
     def allowed(self, db):
-        return self.frame is None or (store._state(db, self.frame.key)[1] == "allowed"
-                                      and not self.frame.rejected(db))
+        return self.frame is None or self.frame.allowed(db)
 
 
 def _caption(snapshot, candidate, values, manual):
@@ -71,7 +70,7 @@ def _resolve(state, candidate):
         caption = statement.partition("。")[0]
         entry = (state.snapshot.knowledge if manual else state.snapshot.official)[owner]
         part = entry["fragments"][i]
-        if part.get("observationModel") != state.model:
+        if part.get("observationModel") not in state.models:
             return None
         values = {}
     elif manual:
@@ -114,7 +113,7 @@ def _resolve(state, candidate):
         entry = (state.snapshot.knowledge if manual else state.snapshot.official)[owner]
         part = entry["fragments"][frame.index]
         if part.get("observations"):
-            if part.get("observationModel") != state.model:
+            if part.get("observationModel") not in state.models:
                 return None
             lines = preview_observations.observations(part)
             proof = preview_observations._candidate(owner, frame.index, entry, part, list(range(len(lines))))
@@ -131,8 +130,23 @@ def _resolve(state, candidate):
                 context = combined
         if not context:
             return None
-    identity = store.fingerprint([candidate, frame and frame.key, info, statement, context])
+    # A rollback can restore identical bytes and positions. Require a fresh reference for this activation.
+    identity = store.fingerprint([state.revision, candidate, frame and frame.key, info, statement, context])
     return Evidence(candidate, frame, info, identity, statement, context)
+
+
+def invalidate(intake, owners):
+    """Retire every instance's manual references before activating a removal."""
+    targets = tuple(set(owners))
+    if not targets:
+        return
+    if any(not isinstance(owner, str) or len(owner) != 32 for owner in targets):
+        raise ValueError("录入资料标识无效")
+    with store.connection(intake, update=True) as db:
+        preview_policy.invalidate_refs(db)
+        # One pass regardless of upload and SQLite variable limits.
+        db.execute("DELETE FROM preview_refs WHERE json_extract(candidate,'$.owner') "
+                   "IN (SELECT value FROM json_each(?))", (store.encode(targets),))
 
 
 def _issue(db, instance, item):
@@ -154,6 +168,8 @@ def register(intake, instance, model, revision, candidates):
         return []
     issued, seen, covered = [], set(), set()
     with store.connection(intake) as db:
+        if not state.current(db):
+            return []
         for index, item in resolved:
             unit = item.frame.key if item.frame else item.identity
             coverage = set(item.candidate["proof"].get("coverage", ()))
@@ -177,6 +193,8 @@ def register(intake, instance, model, revision, candidates):
     if not issued or store.view(intake, revision, model) is not state:
         return []
     with store.connection(intake) as db:
+        if not state.current(db):
+            return []
         return [heading for heading, item in issued if item.allowed(db)]
 
 
@@ -192,6 +210,8 @@ def _lookup(intake, instance, model, ref, revision, *, touch=False):
 
 
 def _entry(db, state, instance, ref):
+    if not state.current(db):
+        raise StaleRevision("资料引用已失效")
     row = db.execute("SELECT identity,candidate FROM preview_refs WHERE instance=? AND ref=?",
                      (instance, ref)).fetchone()
     if row:

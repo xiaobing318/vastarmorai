@@ -187,10 +187,12 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
         "maxInFlight": 8, "parserThreads": "auto", "networkRetries": 3,
         "maxRoundMinutes": 120, "maxRequests": 6000,
         "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+        "validityEffort": "auto", "reasoningEffort": "auto", "reviewEffort": "auto",
+        "previewEffort": "auto", "reasoningModel": "",
     }
     template = json.loads((defaults / "vastarmorai.json").read_text(encoding="utf-8-sig"))
     if raw["materialsSync"] != sync or template.get("materialsSync") != sync:
-        raise ValueError("Unexpected default materials schedule, retention or retrieval settings")
+        raise ValueError("Unexpected default materials schedule, retention, retrieval or reasoning settings")
     if services[0]["settings"]["root"] != "./src/vastarmorai-materials" or "directory" in raw["logging"]:
         raise ValueError("Expected the standard materials path and HOME-managed logging")
     verify_default_references(defaults, services[1]["settings"].get("referencesFile", ""))

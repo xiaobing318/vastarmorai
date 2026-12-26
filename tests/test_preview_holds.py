@@ -6,7 +6,7 @@ import pytest
 
 from tests.preview_upgrade import _legacy_rollback, _sample_image as _image
 from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, _withdraw, repo
+from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _request, _withdraw, repo
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.materials_sync import (
@@ -16,8 +16,15 @@ from vastarmorai_service_manager.materials_sync import (
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
 
+def _review(repo, action, fragment, index):
+    item = store.entry(repo, _ID)
+    knowledge_worker.review(item, dict(action=action, fragment=fragment, kind="fact", fact=index))
+    _publish(repo, dict(item, expected=item["digest"], expectedStamp=item["stamp"], baseRevision=item["revision"]))
+
+
 @pytest.mark.parametrize("action", ["revoke", "reject"])
-def test_later_veto_blocks_earlier_reference_and_alias_but_preserves_text(repo, action):
+@pytest.mark.parametrize("same_layout", [True, False])
+def test_later_veto_blocks_earlier_reference_and_alias_but_preserves_text(repo, action, same_layout):
     data = _picture()
     _publish(repo, _image(repo, data), _image(repo, data, _OTHER))
     queue = Intake(repo)
@@ -35,8 +42,9 @@ def test_later_veto_blocks_earlier_reference_and_alias_but_preserves_text(repo, 
     for row in issued:
         assert reader.read(queue, "instance", "model", row["ref"], "info", 0, 0)["width"] == 30
 
-    # The first version has no trace of the second fact, even after replaying factual holds.
     later = _image(repo, data)
+    if not same_layout:
+        later["fragments"].append(dict(location="图片 局部 0,0,10,10", visual=True, facts=["另一处"]))
     part = later["fragments"][0]
     if action == "revoke":
         part["approved"].append("事实乙")
@@ -44,17 +52,18 @@ def test_later_veto_blocks_earlier_reference_and_alias_but_preserves_text(repo, 
     else:
         part["pending"].append("事实乙")
     _publish(repo, later)
-    later.update(expected=later["digest"], expectedStamp=repo.snapshot().knowledge[_ID]["stamp"],
-                 baseRevision=repo.head().revision)
-    knowledge_worker.review(later, {"action": action, "fragment": 0, "fact": int(action == "revoke")})
-    _publish(repo, later)
+    _review(repo, action, 0, 1)
     repo.rollback(original.active)
     state.write_json(repo.path.with_suffix(".registration.json"), old_marker)
     for candidate in candidates:
         item = repo.snapshot().knowledge[candidate["owner"]]
-        assert item["stamp"] == candidate["proof"]["stamp"]
+        held = same_layout and candidate["owner"] == _ID
+        assert (item["stamp"] != candidate["proof"]["stamp"]) == held
+        assert bool(item["fragments"][0].get("frameBlocked")) == held
         assert item["fragments"][0]["facts"] == ["事实甲"]
-        assert not item["fragments"][0].get("rejected")
+        assert "事实乙" not in str(item)
+        private = store.entry(repo, candidate["owner"])["fragments"][0]
+        assert private.get("rejected", []) == (["事实乙"] if held else [])
     for current in (queue, Intake(repo)):
         assert not refs.register(current, "instance", "model", repo.head().revision, candidates)
         for row in issued:
@@ -74,13 +83,11 @@ def test_later_pdf_segment_only_vetoes_the_same_page(repo):
     ]
     _publish(repo, item)
     original = repo.head()
-    for reviewing in (False, True):
-        later = dict(_request(repo, data=_pdf()), name="report.pdf", related={})
-        later["fragments"] = [*item["fragments"], {"location": "PDF 第 2 页 第 3 段", "text": "补充",
-                                                   "facts": ["事实乙"], "approved": ["事实乙"]}]
-        if reviewing:
-            knowledge_worker.review(later, {"action": "revoke", "fragment": 2, "fact": 0})
-        _publish(repo, later)
+    later = dict(_request(repo, data=_pdf()), name="report.pdf", related={})
+    later["fragments"] = [*item["fragments"], {"location": "PDF 第 2 页 第 3 段", "text": "补充",
+                                               "facts": ["事实乙"], "approved": ["事实乙"]}]
+    _publish(repo, later)
+    _review(repo, "revoke", 2, 0)
     repo.rollback(original.active)
     state = previews.view(Intake(repo), repo.head().revision, "model")
     assert state.frames[_ID, 0].key not in state.blocked
@@ -129,7 +136,9 @@ def test_upgrade_indexes_legacy_hold_on_non_active_version(repo, replayed):
     first = ownership.registration(repo.path)["knowledgeHolds"]
     assert key in first and store.preview_keys(digest, "图片 总览") <= first.keys()
     assert all(item["fragments"][0]["facts"] == ["事实甲"] for item in repo.snapshot().knowledge.values())
-    assert repo.snapshot(max(repo.confirmed_versions())).knowledge[_ID]["fragments"][0]["rejected"] == ["事实乙"]
+    latest = max(repo.confirmed_versions())
+    assert repo.sources(latest)[_PATH]["knowledge"]["fragments"][0]["rejected"] == ["事实乙"]
+    assert "事实乙" not in str(repo.snapshot(latest).knowledge[_ID])
     assert previews.stats(Intake(repo), "model")["denied"] == 2
     repo.initialize(repo.path.parent / "absent")
     assert ownership.registration(repo.path)["knowledgeHolds"] == first
@@ -296,9 +305,7 @@ def test_revocation_collects_all_restricted_editions_before_the_next_read(repo, 
     _publish(repo, edition(second))
     check_revoked = _issue_alias(repo, Intake(repo))
     if scenario == "linked-fact":
-        item = edition(second)
-        knowledge_worker.review(item, {"action": "revoke", "fragment": 0, "fact": 0})
-        _publish(repo, item)
+        _review(repo, "revoke", 0, 0)
     else:
         _withdraw(repo)
     check_revoked()

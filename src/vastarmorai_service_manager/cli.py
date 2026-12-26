@@ -336,6 +336,8 @@ def _stop(
         run_id = current["runId"]
         if expected_run_id is not None and run_id != expected_run_id:
             return 0
+        recovering = current.get("status") == "cleanup_failed" and (
+            processes.identity_state(current.get("supervisor")) == "dead")
         if maintenance_token is not None:
             state.request_maintenance_stop(root, run_id, maintenance_token)
         else:
@@ -379,10 +381,13 @@ def _stop(
         if not processes.is_alive(latest.get("supervisor")):
             if maintenance_token is not None:
                 raise RuntimeError("维护停机未确认，保留运行记录以便恢复")
+            if latest.get("status") == "cleanup_failed" and not recovering:
+                raise RuntimeError("停机或写入未完成，运行记录和日志已保留：" +
+                                   latest.get("cleanupError", "有进程尚待回收"))
             if stop_orphaned(root, latest):
-                print("服务已停止")
+                print("已回收遗留进程，请核对上次未完成的写入和日志")
                 return 0
-            raise RuntimeError("部分已登记进程无法停止，运行记录和日志已保留")
+            raise RuntimeError("进程回收或聊天任务恢复未完成，运行记录和日志已保留")
         time.sleep(0.1)
     raise RuntimeError("等待停止超时，停止请求和进程记录已保留，请查看日志后重试")
 

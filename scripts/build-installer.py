@@ -725,11 +725,12 @@ def build_manifest(python: Path, root: Path, platform_name: str, version: str) -
 
 
 def record_package_digest(package: Path) -> None:
-    """Pin the CI input before the package leaves the private staging directory."""
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        return
+    """Pin the installer bytes in the local build log and the CI output before publication."""
     with package.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    print(f"Package SHA-256: {digest}  {package.name}", flush=True)
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
         output.write(f"package_sha256={digest}\n")
 

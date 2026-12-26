@@ -43,6 +43,7 @@ const host = {
 } as unknown as ChatFlowsHost;
 
 const requests: Array<{ url: string; data: Record<string, unknown> }> = [];
+const run = 'a'.repeat(32);
 beforeEach(() => {
 	controller = new AbortController();
 	requests.length = 0;
@@ -50,7 +51,9 @@ beforeEach(() => {
 	stream.mockReset();
 	vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
 		requests.push({ url, data: JSON.parse(String(init.body)) });
-		return new Response(null, { status: 204 });
+		const headers = new Headers({ 'X-Vastarmor-Run': run });
+		if (url.endsWith('/start')) headers.set('X-Vastarmor-Receipt', 'b'.repeat(64));
+		return new Response(null, { status: 204, headers });
 	}));
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -66,14 +69,29 @@ it('opens a different trace for each edited submission that generates a new answ
 	expect(requests.every(request => request.url.endsWith('/tasks/start'))).toBe(true);
 });
 
-it('editing stored history or regenerating an existing answer does not start a new user intent', async () => {
+it('editing stored history makes no request, manual regeneration registers a fresh task', async () => {
 	const flows = new ChatMessageFlows(host);
 	await flows.editUserMessagePreserveResponses('user-1', 'corrected note');
 	expect(stream).not.toHaveBeenCalled();
+	expect(requests).toHaveLength(0);
 	await flows.regenerateMessage('assistant-1');
 	expect(stream).toHaveBeenCalledTimes(1);
-	expect(stream.mock.calls[0][6]).toBeUndefined();
-	expect(requests).toHaveLength(0);
+	expect(requests).toHaveLength(1);
+	expect(requests[0].url).toMatch(/\/tasks\/start$/);
+	expect(stream.mock.calls[0][6]).toMatchObject({ ...requests[0].data, runId: run, receipt: 'b'.repeat(64) });
+});
+
+it('a manual retry without a valid registration receipt cannot trigger an untracked generation', async () => {
+	const sender = globalThis.fetch;
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		const reply = await sender(url, init);
+		reply.headers.delete('X-Vastarmor-Receipt');
+		return reply;
+	});
+	await new ChatMessageFlows(host).regenerateMessageWithBranching('assistant-1');
+	expect(stream).not.toHaveBeenCalled();
+	expect(requests.map(({ url }) => url.split('/').at(-1))).toEqual(['start', 'finish']);
+	expect(requests[1].data).toMatchObject({ ...requests[0].data, state: 'incomplete' });
 });
 
 it('does not begin generation when Stop lands before the start receipt', async () => {

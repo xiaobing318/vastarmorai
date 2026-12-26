@@ -52,6 +52,13 @@ def test_projection_change_only_invalidates_visual_copies(tmp_path, monkeypatch)
     assert first["text"] == second["text"] == third["text"]
     assert len({first["visual"], second["visual"], third["visual"]}) == 3
     with monkeypatch.context() as patch:
+        patch.setattr(knowledge, "_COUNTER_VERSION", "counter-v3")
+        previous = identities()
+        assert previous["transcription"] == third["transcription"]
+        for kind in ("text", "visual"):
+            assert previous[kind] == third[kind]
+            assert previous[kind + "Execution"] != third[kind + "Execution"]
+    with monkeypatch.context() as patch:
         patch.setattr("vastarmorai_service_manager.materials_sync.evidence_review.FINGERPRINT", "changed")
         changed = identities()
         assert changed["text"] != third["text"] and changed["visual"] != third["visual"]
@@ -71,12 +78,12 @@ def test_literal_passages_preserve_conditions_and_do_not_clip_numbers():
     fragment = _fragment(f"仅限本次测试\r\n{row}\n{long}\n还需复核。")
     answer = knowledge.extract(fragment)
     assert answer["text"] == fragment["text"]
-    assert answer["facts"] == ["仅限本次测试\n" + row, "还需复核。"]
-    assert answer["summary"] == "" and answer["pending"] == [] and not answer["visual"]
+    assert answer["candidates"] == answer["pending"] == ["仅限本次测试\n" + row, long, "还需复核。"]
+    assert answer["summary"] == "" and answer["facts"] == [] and not answer["visual"]
 
 
 @pytest.mark.parametrize("image", [None, PNG])
-async def test_typed_inputs_and_only_source_evidence_automatically_admitted(image):
+async def test_typed_inputs_retain_literal_and_visual_candidates_without_granting_approval(image):
     original = "仅双卡测试，延迟 12 ms。"
     claim = "单卡测试，延迟 12 ms。"
     reply = {"summary": "这是性能测试", "facts": [original, claim, claim], "uncertain": "单卡样本待确认",
@@ -103,11 +110,12 @@ async def test_typed_inputs_and_only_source_evidence_automatically_admitted(imag
         return httpx.Response(200, text=_stream(json.dumps(reply, ensure_ascii=False)))
 
     fragment = _fragment(original, image)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(request), base_url="http://unit") as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request), base_url="http://unit",
+                                 params={"model": "SmartXH"}) as client:
         with model.reasoning("xhigh"):
             answer = await knowledge.understand(client, 6, fragment, "邻页型号")
     assert answer["summary"] == reply["summary"] and answer["uncertain"] == reply["uncertain"]
-    assert answer["facts"] == [original] and answer["pending"] == ([claim] if image else [])
+    assert not answer["facts"] and answer["pending"] == answer["candidates"] == ([original, claim] if image else [original])
     assert answer["visual"] == bool(image) and answer["records"] == []
     assert "image" not in answer and "approved" not in answer
     assert json.loads(json.dumps(answer)) == answer
@@ -123,9 +131,13 @@ async def test_checked_records_remain_exact_instead_of_regenerating_them(monkeyp
     result = await knowledge.understand(None, 2, _fragment(image=PNG, records=rows))
     assert result["records"] == rows and not result["facts"] and not result["pending"]
     assert result["uncertain"] == reply["uncertain"]
-    assert "柱形高度" in result["summary"] and "1700" not in result["summary"] and "一百秒" not in result["summary"]
+    caption, original = result["summary"].split("\n\n")
+    assert "未核实" in caption and reply["summary"] in caption
+    assert original == knowledge._example(rows) and "1700" not in original and "一百秒" not in original
+    assert result["safety"] == "unknown"
     prompt = complete.await_args.args[2]
     assert complete.await_args.kwargs["json_object"] and "max_tokens" not in complete.await_args.kwargs
+    assert "不写数字" not in prompt and "严格用以下" not in prompt
     for text in (prompt, result["summary"]):
         for field in ("1737.015747 tokens/s", "1698.837158 tokens/s", "Qwen4-35B-A3B", "R9700", "Q6_K",
                       "批量", "native", "输入 2048", "生成 128", "上下文 98304", "并发 8", "1 轮", "1 个样本"):
@@ -181,7 +193,8 @@ async def test_one_request_for_overview_and_detail_with_disjoint_evidence():
         assert "base64" not in parts[0]["text"]
         return httpx.Response(200, text=_stream(json.dumps({"summary": "吞吐量随并发变化", "detail": "纵轴为每秒处理量"})))
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(request), base_url="http://unit") as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request), base_url="http://unit",
+                                 params={"model": "SmartXH"}) as client:
         chart, crop = await knowledge.understand_chart(client, 6, overview, detail)
     assert len(calls) == 1
     assert chart["records"] == overview["records"] and not crop["records"]
@@ -190,12 +203,42 @@ async def test_one_request_for_overview_and_detail_with_disjoint_evidence():
     assert not chart["facts"] and not crop["facts"]
 
 
-@pytest.mark.parametrize("detail", [None, "", "横轴是并发数", "横轴 是 并发数。", "999 tokens/s"])
-async def test_missing_repeated_or_numeric_crop_cannot_replace_a_real_interpretation(monkeypatch, detail):
+@pytest.mark.parametrize("detail", [None, "", "横轴是并发数", "横轴 是 并发数。"])
+async def test_missing_or_repeated_crop_cannot_replace_a_real_interpretation(monkeypatch, detail):
     reply = {"summary": "横轴是并发数", "detail": detail}
     monkeypatch.setattr(model, "deep_complete", AsyncMock(return_value=json.dumps(reply)))
-    with pytest.raises(ValueError):
-        await knowledge.understand_chart(None, 0, _fragment(image=PNG, records=[_record()]), _fragment(image=PNG))
+    part, = await knowledge.understand_chart(None, 0, _fragment(image=PNG, records=[_record()]), _fragment(image=PNG))
+    assert part["summary"].startswith("图表总览 · 模型说明（未核实）\n横轴是并发数") and part["records"] == [_record()]
+
+
+@pytest.mark.parametrize("detail", ["999 tokens/s", "局部有3组曲线，标出了 X2 型号的结果。"])
+@pytest.mark.parametrize("blocked,expected", [(True, "blocked"), (False, "allowed"), (None, "unknown")])
+async def test_numeric_chart_notes_remain_descriptive(monkeypatch, detail, blocked, expected):
+    reply = {"summary": "X2 测试有 3 组曲线。", "uncertain": "第2组单位不清。", "detail": detail,
+             "facts": [{"value": "999"}], "blocked": blocked}
+    monkeypatch.setattr(model, "deep_complete", AsyncMock(return_value=json.dumps(reply)))
+    chart, crop = await knowledge.understand_chart(
+        None, 0, _fragment(image=PNG, records=[_record()]), _fragment(image=PNG))
+    assert reply["summary"] in chart["summary"] and chart["uncertain"] == reply["uncertain"]
+    assert crop["summary"].endswith(detail) and "未核实" in crop["summary"]
+    assert chart["records"] == [_record()] and not crop["records"]
+    for part in (chart, crop):
+        assert not part["facts"] and not part["pending"] and part["safety"] == expected
+
+
+async def test_new_pixels_do_not_repeat_an_excluded_text_read(monkeypatch):
+    read = AsyncMock(return_value=json.dumps({"summary": "柱状图有 2 组", "detail": "纵轴单位为秒", "blocked": False}))
+    monkeypatch.setattr(model, "deep_complete", read)
+    original = _fragment("跳过原文", PNG, [_record()])
+    crop = _fragment("跳过局部", PNG)
+    parts = await knowledge.understand_chart(None, 0, original, crop, pixels_only=True)
+    assert len(parts) == 2
+    for part in parts:
+        assert not part["text"] and not part["facts"] and not part["records"] and part["safety"] == "allowed"
+        assert "实测示例" not in part["summary"]
+    assert "跳过" not in read.await_args.args[2] and "记录示例" not in read.await_args.args[2]
+    assert read.await_args.args[3] == read.await_args.kwargs["detail"] == PNG
+    assert original == _fragment("跳过原文", PNG, [_record()])
 
 
 @pytest.mark.parametrize("limited", ["pixels", "bytes"])
@@ -213,8 +256,7 @@ async def test_two_views_share_one_pixel_and_encoded_transfer_budget(monkeypatch
 
 
 @pytest.mark.parametrize("result", ["bad", [], {}, {"summary": "", "facts": []},
-                                    {"summary": 123}, {"summary": "摘要", "facts": "12 ms"},
-                                    {"summary": "摘要", "facts": ["x" * 601]}, {"summary": "\ud800"}])
+                                    {"summary": 123}, {"summary": "\ud800"}])
 async def test_invalid_interpretations_do_not_replace_source(monkeypatch, result):
     monkeypatch.setattr(model, "deep_complete", AsyncMock(return_value=json.dumps(result)))
     source = _fragment("已确认的原文", PNG)
@@ -260,7 +302,9 @@ def test_evidence_preserves_blank_columns_and_table_rows():
     page, = iter_fragments("values.csv", b"station,ECO,BOOST\nA1,,10\nB2,20,\n")
     row = "station\tECO\tBOOST\nA1\t\t10\nB2\t20\t"
     assert page["text"] == row
-    assert knowledge.extract(page)["facts"] == [row]
+    part = knowledge.extract(page)
+    assert not part["facts"] and part["rows"] == [2, 3]
+    assert part["pending"] == ["station\tECO\tBOOST\nA1\t\t10", "station\tECO\tBOOST\nB2\t20\t"]
 
 
 async def test_long_document_explanation_keeps_complete_business_fields(monkeypatch):
@@ -270,5 +314,5 @@ async def test_long_document_explanation_keeps_complete_business_fields(monkeypa
     part = await knowledge.understand(None, 0, _fragment(image=PNG))
     assert part["summary"] == explanation
     assert await knowledge.synthesize(None, 0, [part, part]) == explanation * 2
-    with pytest.raises(ValueError):
-        await knowledge.synthesize(None, 0, [part, part])
+    excerpt = await knowledge.synthesize(None, 0, [part, part])
+    assert excerpt.startswith("有效片段说明节选") and explanation in excerpt and len(excerpt) <= 8192

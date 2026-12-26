@@ -213,7 +213,8 @@ def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch,
     entries = {}
     events = []
 
-    def request(chat):
+    def request(chat, model):
+        assert model == "SmartXH"
         number = len(requests) - latency.TRIALS - 1
         requests.append(number)
         if number < 0:
@@ -230,8 +231,8 @@ def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch,
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
     monkeypatch.setattr(latency, "_vision_state", state)
-    monkeypatch.setattr(latency, "_entries", lambda logs: entries)
-    monkeypatch.setattr(latency, "_events", lambda logs, kind: events if kind == "vision" else [])
+    monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id: entries)
+    monkeypatch.setattr(latency, "_events", lambda logs, kind, *, run_id: events if kind == "vision" else [])
     if extra > 300:
         with pytest.raises(AssertionError, match="budget"):
             latency.vision_preemption(None, "http://localhost", "secret", tmp_path)

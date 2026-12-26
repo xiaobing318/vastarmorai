@@ -9,10 +9,13 @@ import time
 
 from vastarmorai_mcp_runtime.paths import checked_path
 
+from . import reasoning_policy
 from . import vision_calibration as cache
 from . import vision_resources as resources
+from .vision_execution import digest
 
 _MIB = 1024**2
+_PURPOSES = (*reasoning_policy.FIELDS, "ocr", "align", "confirm", "synthesize", "diff")
 _RECALIBRATE = (
     '.venv/bin/python -B -m tests.knowledge_live --package "$DEB" --sha256 "$SHA256" '
     '--llama-install "$LLAMA" --models-root "$MODELS" --samples "$SAMPLES" '
@@ -21,16 +24,55 @@ _RECALIBRATE = (
 _REASONS = {
     "checking": "等待核对模型和设备",
     "missing": "尚无本机校准记录，使用单路",
-    "invalid": "校准记录失效，请重新校准",
+    "invalid": "校准记录失效，使用单路",
     "unsupported": "无法核实 GPU 容量或槽位配置，使用单路",
     "testing": "隔离测量中",
     "ready": "按已验证的最高可用并发调度",
+    "telemetry_stale": "资源遥测已过期，使用单路",
+    "stabilizing": "等待连续三次稳定采样",
+    "resource_pressure": "按显存、主存和可用处理器余量降档",
+    "stage_limit": "按当前阶段和实际档位的校准结果限制并发",
+    "batch_pressure": "按本批实测开销和上下文余量降档",
+    "context_exceeded": "当前片段超过模型上下文容量，单独记录失败",
+    "context_wait": "等待共享上下文释放，保留前台余量",
 }
 
 
+def _supports_calibration(vision) -> bool:
+    """Only offer the canned command if it can reproduce all selected native efforts."""
+    from ..config import read_json
+    from ..installation import default_root
+    from ..preset import render_preset
+
+    policy = vision.reasoning()
+    levels = policy["levels"]
+    if (not policy["ready"] or not policy["multimodal"]
+            or policy["effective"] != (levels[-1] if levels else "")
+            or policy["effectiveByStage"] and policy["effectiveByStage"] != reasoning_policy.effective({}, levels)):
+        return False
+    try:
+        config = vision.manager.config
+        root = default_root()
+        defaults = read_json(root / "vastarmorai.json")
+        expected = render_preset(root / defaults["llamaServer"]["modelsPreset"], config.models_root,
+                                 validate_files=False)
+        running = checked_path(vision.manager.directory / "models.ini").read_text(encoding="utf-8-sig")
+        if (running.splitlines() != expected.splitlines()
+                or config.raw["llamaServer"]["arguments"] != defaults["llamaServer"]["arguments"]):
+            return False
+        if not vision.scheduler.embedding.enabled:
+            return True
+        embedding = defaults["embeddingServer"]
+        return (config.raw["embeddingServer"]["device"] == embedding["device"]
+                and render_preset(config.embedding_preset, config.models_root, validate_files=False).splitlines()
+                == render_preset(root / embedding["modelsPreset"], config.models_root, validate_files=False).splitlines())
+    except (OSError, ValueError, RuntimeError, KeyError):
+        return False
+
+
 def _binding(profile, identities, embedding):
-    # Transcription includes temporary preset paths and unrelated model sections.
-    values = ["vision-1", profile.fingerprint, identities["text"], identities["visual"], embedding]
+    # A single cache holds per-purpose grants for this exact pool and embedding placement.
+    values = ["vision-2", profile.fingerprint, identities["text"], identities["visual"], embedding]
     return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -61,7 +103,8 @@ def fits(profile, rows, costs, growth):
 
 
 class Measurement:
-    def __init__(self, sample, width):
+    def __init__(self, sample, width, binding=""):
+        self.binding = binding
         self.start = time.monotonic()
         self.sample = sample
         self.vram = [0] * len(sample.vram_free)
@@ -84,7 +127,7 @@ class Measurement:
 
     def finish(self, success):
         end = time.monotonic()
-        return dict(width=self.width, elapsedMs=(end - self.start) * 1000, success=success,
+        return dict(width=self.width, binding=self.binding, elapsedMs=(end - self.start) * 1000, success=success,
                     vram=self.vram, ram=self.ram, cpu=self.cpu, tokens=self.tokens, peak=self.peak,
                     tailMs=(end - self.tail) * 1000 if self.tail else 0.0, purposes=sorted(self.purposes))
 
@@ -97,13 +140,25 @@ class Capacity:
         self.limit = self.target = self.index = 1
         self.overlap = False
         self.status = "checking"
+        self._reproducible = False
         self.testing = False
         self.measurement = self.latest = self.profile = self.root = self.task = None
         self.tiers = {}
         self.key = ""
+        self._bindings = {}
         self._streaks = None
         self._foreground = None
         self._index_grant = (0, frozenset(), False)
+
+    def binding(self, purpose):
+        return self._bindings.get(purpose, "")
+
+    def _bind_purposes(self):
+        for purpose in _PURPOSES:
+            execution = self.vision.execution_for(purpose)
+            self._bindings[purpose] = digest(self.key, purpose, self.vision.effort(purpose),
+                                             execution.get("text", ""), execution.get("visual", ""),
+                                             execution.get("transcription", "") if purpose == "ocr" else "")
 
     def index_grant(self, limit=None):
         deadline, widths, overlap = self._index_grant
@@ -111,16 +166,21 @@ class Capacity:
             return 1, False
         return max((n for n in widths if limit is None or n <= limit), default=1), overlap
 
+    @staticmethod
+    def reason(code):
+        # Keep the original diagnostic for older clients and pair it with the actual scheduling decision.
+        return {"parallelReasonCode": code if code in _REASONS else "", "parallelReason": _REASONS.get(code, code)}
+
     def publish(self, reason=""):
         command = ""
-        if self.status in ("invalid", "missing"):
+        if self.status in ("invalid", "missing") and self._reproducible:
             command = _RECALIBRATE
             if not self.vision.scheduler.embedding.enabled:
                 command = command.replace(" --hybrid", "")
         with self.vision._lock:
             self.vision._progress.update(parallelLimit=self.limit, parallelTarget=self.target,
-                                         parallelReason=reason or _REASONS[self.status], calibration=self.status,
-                                         recalibrate=command)
+                                         calibration=self.status, recalibrate=command,
+                                         **self.reason(reason or self.status))
 
     def placement(self):
         return self.vision.scheduler.embedding.capacity_identity()
@@ -145,7 +205,8 @@ class Capacity:
             if profile.parallel < 3 or not self.vision.identities.get("visual"):
                 raise ValueError
             self.embedding = self.placement()
-            self.key = _binding(profile, self.vision.identities, self.embedding)
+            self.key = _binding(profile, self.vision._inputs or self.vision.execution, self.embedding)
+            self._bind_purposes()
             if self.root:
                 self.status = "testing"
                 self.set_test_limit()
@@ -153,11 +214,14 @@ class Capacity:
                                                profile.devices, profile.pci, profile.fit_mib)
             else:
                 self.status, tiers = cache.read(config.path, self.key)
-                self.tiers = {t["width"]: t for t in tiers}
-                if tiers and (max(self.tiers) >= profile.parallel
+                supported = set(self._bindings.values())
+                self.tiers = {t["width"]: t for t in tiers if supported.intersection(t["bindings"])}
+                if tiers and (not self.tiers or max(self.tiers) >= profile.parallel
                               or any(len(t["vram"]) != len(profile.pci) for t in tiers)):
                     self.status, self.tiers = "invalid", {}
                 self.limit = max(self.tiers, default=1)
+                if self.status in ("invalid", "missing"):
+                    self._reproducible = await asyncio.to_thread(_supports_calibration, self.vision)
             if self.root or self.limit > 1:
                 sampler = resources.Sampler(profile)
                 await asyncio.to_thread(sampler.sample)
@@ -168,7 +232,9 @@ class Capacity:
             self.status = "unsupported"
             self.root = None
             self.limit = 1
-        self.publish()
+        # The first successful sample has already published its actual resource constraints.
+        if self.task is None:
+            self.publish()
         self.vision.scheduler.log.info("资料并发校准状态=%s 上限=%d", self.status, self.limit)
 
     def set_test_limit(self):
@@ -211,7 +277,7 @@ class Capacity:
             self._streaks = {}
             self.target = self.index = 1
             self.overlap = False
-            self.publish("资源遥测已过期，使用单路")
+            self.publish("telemetry_stale")
             return
         if self.measurement:
             self.measurement.update(sample, self.vision._progress.get("requests", []))
@@ -228,7 +294,7 @@ class Capacity:
         self.overlap = self.tiers.get(self.target, {}).get("overlap", False)
         self._index_grant = (sample.sampled_ns + 10**9, widths, self.overlap)
         self.publish("" if self.target == self.limit else
-                     "等待连续三次稳定采样" if self.target < max(safe, default=1) else "按显存、主存和可用处理器余量降档")
+                     "stabilizing" if self.target < max(safe, default=1) else "resource_pressure")
 
     async def poll(self, sampler):
         check = 0
@@ -250,7 +316,7 @@ class Capacity:
                 if self.root and self._foreground:
                     self._foreground.update(sample, [])
                     if time.monotonic() - self._foreground.start >= 4:
-                        self.record(foreground=self._foreground.vram)
+                        self.record(foreground=self._foreground.vram, binding=self._foreground.binding)
                         self._foreground = None
             except (OSError, ValueError, RuntimeError):
                 self.refresh(None)
@@ -258,10 +324,16 @@ class Capacity:
     def stale(self):
         return self.latest is None or time.monotonic_ns() - self.latest.sampled_ns >= 10**9
 
-    def width(self):
+    def width(self, purpose=None):
         if self.stale():
             return 1
-        return min(self.limit, self.target)
+        limit = min(self.limit, self.target)
+        if not purpose or self.testing:
+            return limit
+        binding = self.binding(purpose)
+        if not binding:
+            return 1
+        return max((n for n, tier in self.tiers.items() if n <= limit and binding in tier["bindings"]), default=1)
 
     def _fits(self, rows, costs):
         # Lack of a verified pool allows the compatibility path. A known
@@ -278,8 +350,8 @@ class Capacity:
         empty = {slot: {"n_ctx": row["n_ctx"], "is_processing": False} for slot, row in rows.items()}
         return not self._fits(empty, [cost])
 
-    def begin(self, rows, costs):
-        candidate = min(len(costs), self.width())
+    def begin(self, rows, costs, *, purpose=None):
+        candidate = min(len(costs), self.width(purpose))
         for width in range(candidate, 0, -1):
             # Independent measurements need not have monotonically rising peaks.
             if width > 1 and (self._streaks is not None and self._streaks.get(width) != 3
@@ -288,17 +360,17 @@ class Capacity:
             if not self._fits(rows, costs[:width]):
                 continue
             if width < candidate:
-                self.publish("按本批实测开销和上下文余量降档")
+                self.publish("batch_pressure")
             elif self.target == self.limit:
                 # Serial profiles have no polling task to clear an earlier KV wait.
                 self.publish()
             if self.latest:
-                self.measurement = Measurement(self.latest, width)
+                self.measurement = Measurement(self.latest, width, self.binding(purpose))
             return width
         if costs and self.exceeds_empty_pool(rows, costs[0]):
-            self.publish("当前片段超过模型上下文容量，单独记录失败")
+            self.publish("context_exceeded")
         else:
-            self.publish("等待共享上下文释放，保留前台余量")
+            self.publish("context_wait")
         return 0
 
     def guard(self, rows, costs):
@@ -321,4 +393,4 @@ class Capacity:
             if self.root:
                 self.record(**report)
                 if not success:
-                    self._foreground = Measurement(wave.sample, 0)
+                    self._foreground = Measurement(wave.sample, 0, wave.binding)

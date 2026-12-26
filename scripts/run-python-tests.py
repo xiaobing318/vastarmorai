@@ -53,22 +53,23 @@ def main(arguments: list[str] | None = None) -> int:
     if not python.is_file():
         print("Run vastarmorai-dev --Setup with dev and build dependency groups first.", file=sys.stderr)
         return 1
-    from scripts.temporary_workspace import temporary_workspace
+    from scripts.temporary_workspace import profile_environment, temporary_workspace
 
-    build_root = ROOT / "build"
     environment = os.environ.copy()
+    # Allow a fast, executable scratch volume without changing the project or nested test runs.
+    alternate = environment.pop("VASTARMORAI_TEST_ROOT", "")
+    build_root = Path(alternate) if alternate else ROOT / "build"
+    if alternate and (not build_root.is_absolute() or not build_root.is_dir()):
+        raise ValueError("VASTARMORAI_TEST_ROOT must be an existing absolute directory")
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["PYTHONUTF8"] = "1"
-    print("Tests use simulated services and temporary directories under vastarmorai/build.", flush=True)
+    print(f"Tests use simulated services and temporary directories under {build_root}.", flush=True)
     with temporary_workspace(build_root, "verification-") as temporary:
         isolated = Path(temporary)
         for name in ("TEMP", "TMP", "TMPDIR"):
             environment[name] = temporary
         environment.pop("_VASTARMORAI_HOME_HANDOFF", None)
-        environment["VASTARMORAI_HOME"] = str(isolated / "user")
-        environment["HOME"] = str(isolated / "profile")
-        for area in ("CONFIG", "DATA", "STATE", "CACHE"):
-            environment[f"XDG_{area}_HOME"] = str(isolated / "profile" / area.lower())
+        environment.update(profile_environment(isolated / "user"))
         environment["PYINSTALLER_CONFIG_DIR"] = str(isolated / "pyinstaller-cache")
         environment["UV_CACHE_DIR"] = str(isolated / "uv-cache")
         environment["UV_PROJECT_ENVIRONMENT"] = str(ROOT / ".venv")

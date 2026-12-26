@@ -7,12 +7,14 @@ import re
 from collections import OrderedDict
 
 from starlette.requests import Request
-from vastarmorai_mcp_materials.support import OFFICIAL_PRIORITY
-from vastarmorai_mcp_materials.terms import _SKU, _normalise
+from vastarmorai_mcp_materials.support import FAULT_TERMS, OFFICIAL_PRIORITY, driver_system_labels, support_intents
+from vastarmorai_mcp_materials.terms import _BOARD_SERIES, _SKU, _identities, _normalise, _search_text
 
 
 TASK_HEADER = "x-vastarmor-task"
+TURN_HEADER = "x-vastarmor-turn"
 TOKEN = re.compile(r"[0-9a-f]{64}")
+TURN = re.compile(r"[0-9a-f]{32}")
 MAX_EVENT_BYTES = 256 * 1024
 
 
@@ -43,11 +45,17 @@ _PICTURE_ATTRIBUTE = re.compile(
 _KNOWLEDGE_RULE = (
     "录入资料和实测数据用 get_knowledge_info，每轮补全硬件、模型及要求的测试条件重新查证。"
     "只用本轮返回的 content，区分后台录入资料和官网信息。录入资料不附链接、文件名或内部标识。"
-    "先给结论，列出对应条件、精确数值、单位和样本限制。比较时说明比较依据，区分实测与推断。不同对象只在用户要求时比较。多组数据优先合并成一张列数一致的表。"
+    "直接给出对应条件、精确数值、单位和原文明确的样本限制。所问读数齐全时，一组用一句，多组用一张表。"
+    "每个读数只列一次，表内数值后紧跟原单位。仅问录入读数且已完整作答时表后结束。"
+    "对照官网时分别标明两类来源，在末尾列出已用的官网链接。未提及的附加条件和限制无需评价。"
+    "比较时说明比较依据，区分实测与推断。不同对象只在用户要求时比较。"
     "画面观察只描述直接可见的内容，不据此猜测型号、身份、性能或用途。"
     "所问条件没有数据时明确说明缺项。无需生成图片链接或承诺展示原件。"
 )
-_LOOKUP = "为最后一个用户问题调用最匹配的资料工具。请用上下文补齐主语，保留本轮条件，直接发出工具调用。"
+_LOOKUP = (
+    "你只负责检索。立即为最后一个用户问题调用最匹配的资料工具，用上下文补齐主语，保留本轮条件。"
+    "即使预计查不到也要检索。只输出工具调用，禁止生成答复正文、链接、建议或示例。"
+)
 _RECHECK = (
     "你只负责检索。用上下文补全最后一个问题，对图表、实测和文档保留对象、条件和所问指标。"
     "查找先前照片或示意图时，保留用户指定的位置、方向、连接关系等限定，不要改换视角或新增限定。"
@@ -74,12 +82,53 @@ _GROUNDING = (
     "用上下文补全型号和问题，官网页脚、客服热线和官方社交账号用 get_social_media_info，说明书用 "
     "get_service_support_info。不能以旧对话中的工具结果代替本轮核验。"
     "只引用本轮工具返回的有效正文、链接和核验日期，明确区分历史记录和当期核验。"
+    "用户要求简短引用说明书读数时，按原顺序抄录匹配的整条读数和适用条件，另列出处。"
+    "原文与问题相同的简写标签可直接引用，不要一边引用标签一边否认原文有该标签。"
     "没有依据就明确说明无法确认。若确有未收录的资料且有联网工具，可再核对官网当前原文。"
     + OFFICIAL_PRIORITY
 )
 
 
 _BRAND = re.compile(r"瀚铠|瀚鎧|vastarmor", re.I)
+_TOPIC_SWITCH = re.compile(r"换(?:一)?个(?:话题|问题)|题外话|另外问|无关")
+_ORDINAL = r"第\s*[一二三四五六七八九十0-9]+\s*"
+_ORDINAL_MODEL = re.compile(_ORDINAL + r"(?:个\s*(?:型号|产品)|款显卡|张卡|块卡)")
+_ORDINAL_SHORT = re.compile(r"前者|后者|" + _ORDINAL + r"(?:个|款|张卡|块卡)")
+_MODEL_ORDER = (
+    "用户按序号或前后顺序追问时，优先按用户原问题中列出的型号和顺序逐一查询，包括未收录的型号。"
+    "不要把上次答复中展开的某一型号下的多个版本替代原比较对象。"
+    "若用户明确指向上次表格则以表格为准，指代不清时先确认，缺少依据不能判定高低。"
+)
+_OTHER_VENDOR = re.compile(
+    r"其他品牌|其它品牌|别家|友商|华硕|蓝宝石|技嘉|撼讯|讯景|迪兰|华擎|微星|盈通|七彩虹|"
+    r"英伟达|英特尔|微软|苹果公司|华为|小米|联想|"
+    r"(?<![a-z])(?:asus|sapphire|gigabyte|powercolor|xfx|asrock|msi|nvidia|geforce|gtx|rtx|intel|iphone)(?![a-z])"
+)
+_BOARD_TOPIC = re.compile(r"显卡|显存|板卡|供电|功耗|频率|接口|驱动|gpu|radeon|ai\s*pro|专业卡|系列型号")
+_PERSONAL_REPAIR = re.compile(
+    r"^(?:(?:请问|请教|想问|我想|一下|如何|怎样|怎么|办理|申请|可以|支持|是否|能否|显卡)[\s，,]*)*"
+    r"(?:个人(?:用户)?\s*(?:可以|支持|能否|如何|怎么|办理|申请)*(?:送保|送修|报修|寄修|返修|质保|rma)|工包卡|rma(?![a-z0-9]))"
+)
+_BOARD_DETAIL = re.compile(
+    r"供电|电源|机箱|挡片|显存|卡长|卡厚|插槽|频率|功耗|流处理器|散热器|风扇|"
+    r"质保|送保|保(?:多久|几年|多长|[一二两三四五六七八九十\d]+年)"
+)
+_MEASURE_UNIT = r"(?:毫米|厘米|瓦|mm|cm|w|pin)(?![a-z])"
+_MEASURE = re.compile(rf"\d\s*{_MEASURE_UNIT}", re.I)
+_FIT = re.compile(
+    r"限长|限高|限厚|余量|兼容|带得动|带不动|够不够|够用|够[吗么不]|"
+    r"(?:放|装|塞)(?:得|不)(?:下|进)|能否?(?:放|装|塞)(?:下|进)"
+)
+_SHORT_MEASURE = re.compile(
+    rf"(?:那(?:么)?|如果|只有|还剩|剩余|换成)?\s*\d+(?:\.\d+)?\s*{_MEASURE_UNIT}"
+    r"\s*(?:呢|行吗|行不行|可以吗|怎么样)[?？。!！\s]*"
+)
+_CALCULATION = re.compile(
+    r"换算|折合|周长|面积|体积|单位转换|(?:等于|折算|转换成|换成)\s*(?:多少|几)?\s*(?:毫米|厘米|米|英寸|瓦|千瓦|mm|cm|kw|w)",
+    re.I,
+)
+_REPAIR_DETAIL = re.compile(r"申请|审核|进度|转人工|人工客服|代办|寄出|寄到|修好|修完|修复|到货|凭证|发票")
+_FAULT_FEEDBACK = re.compile(r"回滚|回退|输入源|换线|复现|游戏|还是这样|没用|依旧|仍然|不再|恢复|解决|转人工")
 _FOLLOW = re.compile(
     r"[这那][篇份款项条]|它的|上述|刚才|之前|上面|"
     r"^\s*(?:请问|那么?|还有|[这那]个|能否?)?(?:从|确认|查到|核对|查一下|逐字复述)?"
@@ -98,28 +147,72 @@ def _question(last: dict) -> str:
     return text if isinstance(text, str) else ""
 
 
-def _requires_materials(messages: list[dict]) -> bool:
+def _customer_subject(text: str) -> bool:
+    # Use the materials index's normalization of compact model numbers and board variants.
+    if _PERSONAL_REPAIR.search(text) or re.search(r"(?<![a-z])egpu\s*dock(?![a-z])", text):
+        return True
+    _, gpus = _identities(text)
+    return (any(gpu.startswith("rx:") for gpu in gpus)
+            or bool(_BOARD_TOPIC.search(text) and (_BOARD_SERIES.search(text)
+                    or any(gpu.startswith("pro:") for gpu in gpus))))
+
+
+def _new_topic(text: str) -> bool:
+    return bool(_TOPIC_SWITCH.search(text) or
+                (_MEASURE.search(text) and _CALCULATION.search(text) and not _FIT.search(text)))
+
+
+def _board_followup(text: str, called: set[str]) -> bool:
+    if "get_products_info" not in called:
+        return False
+    return bool(_ORDINAL_MODEL.search(text) or _ORDINAL_SHORT.search(text) and _BOARD_TOPIC.search(text) or
+                _BOARD_DETAIL.search(text) or _SHORT_MEASURE.fullmatch(text) or
+                _MEASURE.search(text) and (_FIT.search(text) or re.search(r"显卡|板卡|[这那][张块]卡", text)))
+
+
+def _customer_followup(text: str, previous: str, called: set[str]) -> bool:
+    if _board_followup(text, called):
+        return True
+    if "get_service_support_info" not in called:
+        return False
+    prior = set(support_intents(_search_text(previous)))
+    if "warranty" in prior and ("warranty" in support_intents(text) or _REPAIR_DETAIL.search(text)):
+        return True
+    if prior.intersection(FAULT_TERMS) and (
+            _FAULT_FEEDBACK.search(text) or set(support_intents(text)).intersection(FAULT_TERMS)):
+        return True
+    if "driver" in prior and (systems := driver_system_labels(text)):
+        for system in systems:
+            text = text.replace(system, "", 1)
+        return bool(re.search(r"驱动|版本|兼容|下载|通用|适用|支持|能用", text)
+                    or re.fullmatch(r"(?:我用的?是?|系统是?|换成|那)?[\d.\s，,?？呢吗]*", text))
+    return False
+
+
+def _requires_materials(messages: list[dict], called: set[str]) -> bool:
     """Only the first generation of an identifiable brand enquiry needs a mandatory lookup."""
     text = _question(messages[-1])
     if (re.search(r"翻译|润色|改写|写首|写一首|写一篇|设计一个|创作(?:一|个|首|篇)|写代码", text)
             and not re.search(r"核实|查证|核对", text)):
         return False
-    if (_BRAND.search(text) or _SKU.search(_normalise(text))
+    if not text or re.search(r"(?:不是|并非|非)\s*(?:瀚铠|瀚鎧|vastarmor)", text, re.I):
+        return False
+    if _BRAND.search(text) or _SKU.search(_normalise(text)):
+        return True
+    text = _search_text(text)
+    if _OTHER_VENDOR.search(text):
+        return False
+    if (_customer_subject(text)
             or re.match(r"^\s*(?:请)?(?:根据|查询|查看|检索|对照)\s*(?:官网|官方资料)", text)
             or _OFFICIAL.search(text) and _MANUAL.search(text)):
         return True
-    if not _FOLLOW.search(text):
+    if _new_topic(text):
         return False
-    # A new topic without a materials call breaks the preceding question's scope.
-    for message in reversed(messages[:-1]):
-        if message.get("role") == "user":
-            return False
-        if message.get("role") == "assistant" and any(
-                call.get("function", {}).get("name") in _MATERIALS
-                or _OFFICIAL.search(text) and call.get("function", {}).get("name") == _KNOWLEDGE
-                for call in message.get("tool_calls") or ()):
-            return True
-    return False
+    # 'called' comes from the last user turn alone, never the entire conversation.
+    if _FOLLOW.search(text) and (_MATERIALS & called or _OFFICIAL.search(text) and _KNOWLEDGE in called):
+        return True
+    previous = next((_question(m) for m in reversed(messages[:-1]) if m.get("role") == "user"), "")
+    return bool(previous and _customer_followup(text, previous, called))
 
 
 def _requires_knowledge(messages: list[dict], called: set[str]) -> bool:
@@ -132,13 +225,18 @@ def _requires_knowledge(messages: list[dict], called: set[str]) -> bool:
         return False
     if _MANUAL.search(text) or _KNOWLEDGE_QUERY.search(text):
         return True
-    if _DOCUMENT_QUERY.search(text) and not (_BRAND.search(text) or _SKU.search(_normalise(text))):
+    document = _DOCUMENT_QUERY.search(text)
+    if not document and (_KNOWLEDGE not in called or _new_topic(text)
+                         or not (_FOLLOW.search(text) or _KNOWLEDGE_FOLLOW.search(text))):
+        return False
+    # A fresh product enquiry takes precedence over generic words such as 卡 or 配置
+    # inherited from a previous knowledge lookup. Explicit data requests won above.
+    subject = _search_text(text)
+    if _BRAND.search(text) or _SKU.search(subject) or _customer_subject(subject) or _OTHER_VENDOR.search(subject):
+        return False
+    if document:
         return True
-    if not (_FOLLOW.search(text) or _KNOWLEDGE_FOLLOW.search(text)):
-        return False
-    if re.search(r"官网|驱动|售后|质保|客服|经销商", text):
-        return False
-    return _KNOWLEDGE in called
+    return not (_board_followup(subject, called) or re.search(r"官网|驱动|售后|质保|客服|经销商", text))
 
 
 def _picture_history(history: list[dict]) -> tuple[set[str], set[str], set[str]]:
@@ -183,7 +281,8 @@ def _picture_lookup(message: dict, called: set[str], pictures: set[str], earlier
     text = _question(message)
     content = message.get("content")
     if (isinstance(content, list) and any(p.get("type") != "text" for p in content)
-            or _OFFICIAL.search(text) or _MANUAL.search(text) or _BRAND.search(text) or _SKU.search(_normalise(text))
+            or _TOPIC_SWITCH.search(text) or _OFFICIAL.search(text) or _MANUAL.search(text)
+            or _BRAND.search(text) or _SKU.search(_normalise(text))
             or re.search(r"翻译|润色|改写|写代码|写一?篇|写一?首|创作|如何截图|怎么截图", text)):
         return set()
     if _PICTURE_REFERENCE.search(text):
@@ -283,7 +382,7 @@ def grounded_chat(body: bytes, limit: int) -> bytes | None:
         supplement = official and messages[-1].get("role") == "tool" and _needs_supplement(messages, latest)
         knowledge = _KNOWLEDGE in names and (supplement or _requires_knowledge(messages, called))
         repeat = picture if latest == len(messages) - 1 else set()
-        if ((repeat or knowledge or official and _requires_materials(messages)) and not request.get("response_format")
+        if ((repeat or knowledge or official and _requires_materials(messages, called)) and not request.get("response_format")
                 and not request.get("grammar") and not request.get("json_schema")):
             # An explicit two-source comparison gets one lookup per source
             # before returning to the normal catalogue, including web fallback.
@@ -313,6 +412,10 @@ def grounded_chat(body: bytes, limit: int) -> bytes | None:
                 instruction += _WEB_CHECK
                 if _product_miss(messages):
                     request.setdefault("parallel_tool_calls", False)
+        if (official and "get_products_info" in called and not (repeat or knowledge)
+                and _ORDINAL_SHORT.search(_question(messages[latest]))
+                and _requires_materials(messages[:latest + 1], called)):
+            instruction += _MODEL_ORDER
         first = messages[0]
         content = first.get("content")
         if first.get("role") != "system":
@@ -336,31 +439,57 @@ class StreamBindings:
     """A replay can attest only the most recent tagged POST for that stream identity."""
 
     def __init__(self):
-        self.tokens: OrderedDict[str, tuple[str, bool]] = OrderedDict()
+        self.tokens: OrderedDict[str, tuple[str, str, bool]] = OrderedDict()
+
+    @staticmethod
+    def valid_turn(request: Request) -> bool:
+        turns = request.headers.getlist(TURN_HEADER)
+        if not turns:
+            return True
+        if len(turns) != 1 or not TURN.fullmatch(turns[0]) or TASK_HEADER not in request.headers:
+            return False
+        if request.method == "POST" and request.url.path == "/v1/chat/completions":
+            streams = request.headers.getlist("x-conversation-id")
+        elif request.method == "GET" and request.url.path == "/v1/stream":
+            streams = request.query_params.getlist("conv_id")
+        else:
+            return False
+        return len(streams) == 1 and 0 < len(streams[0]) <= 512
 
     def token_for(self, request: Request) -> str | None:
         token = request.headers.get(TASK_HEADER, "")
+        turn = request.headers.get(TURN_HEADER, "")
         valid = bool(TOKEN.fullmatch(token))
         if request.method == "POST" and request.url.path == "/v1/chat/completions":
             identity = request.headers.get("x-conversation-id", "")
             if identity and len(identity) <= 512:
                 self.tokens.pop(identity, None)
                 if valid:
-                    self.tokens[identity] = (token, False)
+                    self.tokens[identity] = (token, turn, False)
                     if len(self.tokens) > 2048:
                         self.tokens.popitem(last=False)
             return token if valid else None
         if valid and request.method == "GET" and request.url.path == "/v1/stream":
-            if self.tokens.get(request.query_params.get("conv_id", "")) == (token, True):
+            if self.tokens.get(request.query_params.get("conv_id", "")) == (token, turn, True):
                 return token
         return None
+
+    def pending(self, request: Request, token: str) -> bool:
+        turn = request.headers.get(TURN_HEADER, "")
+        return bool(turn) and self.tokens.get(request.query_params.get("conv_id", "")) == (token, turn, False)
 
     def accepted(self, request: Request, token: str) -> None:
         if request.method != "POST":
             return
         identity = request.headers.get("x-conversation-id", "")
-        if self.tokens.get(identity) == (token, False):
-            self.tokens[identity] = (token, True)
+        turn = request.headers.get(TURN_HEADER, "")
+        if self.tokens.get(identity) == (token, turn, False):
+            self.tokens[identity] = (token, turn, True)
+
+    def discard_pending(self, request: Request, token: str) -> None:
+        identity = request.headers.get("x-conversation-id", "")
+        if self.tokens.get(identity) == (token, request.headers.get(TURN_HEADER, ""), False):
+            self.tokens.pop(identity)
 
 
 class GenerationProof:

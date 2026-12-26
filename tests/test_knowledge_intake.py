@@ -163,7 +163,9 @@ def test_unchanged_and_replacement_and_model_work(queue):
     queue.control(model_id, "admin", "cancel")
     assert queue.active_ids() == {original}
     assert not queue.active_ids([{"id": original, "stamp": "updated"}])
-    queue.control(uid, "admin", "cancel")
+    with pytest.raises(admin_auth.AdminError, match="invalid_batch"):
+        queue.control(uid, "admin", "cancel")
+    queue.cancel_batch(uid, queue.batch_status(uid)[0]["revision"])
     assert queue.next_job() is None
     uid = queue.enqueue([original], revision)
     queue.finish(queue.next_job(), "失败")
@@ -260,6 +262,12 @@ async def test_entry_evidence_and_review_endpoints(queue, server):
     uid = _publish(queue, b"<p>html</p>", "a.html")
     async with _client(server) as client:
         detail = (await client.get(_ROOT + "entry", params={"id": uid})).raise_for_status().json()
+        url = _ROOT + "text-gaps"
+        params = {"revision": detail["revision"], "pageSize": 10}
+        assert (await client.get(url, params=params)).raise_for_status().json()["total"] == 0
+        for invalid in ({}, {**params, "page": 0}, {**params, "pageSize": 101}, {**params, "id": uid}):
+            assert (await client.get(url, params=invalid)).status_code == 400
+        assert (await client.get(url, params={"revision": "stale"})).status_code == 409
         assert detail["entry"]["fragments"][0]["approved"] == ["甲"]
         payload = {"id": uid, "revision": detail["revision"]}
         original = await client.get(_ROOT + "original", params={**payload, "inline": 1})
@@ -359,10 +367,10 @@ def test_out_of_order_prefix_is_transactional_and_old_claims_cannot_write(queue,
     assert restarted.read(current, 0) is None and restarted.status()[0]["done"] == 0
     restarted.save(current, 0, {"state": "pending"}, complete="第一项")
     assert restarted.status()[0]["done"] == 3
-    restarted.control(uid, "owner", "cancel")
+    restarted.cancel_batch(uid, restarted.batch_status(uid)[0]["revision"])
     with restarted._db() as db:
         assert db.execute("SELECT count(*) FROM pieces").fetchone()[0] == 0
-        assert db.execute("SELECT args FROM jobs WHERE id=?", (uid,)).fetchone()[0] == '{"cancelled":{}}'
+        assert db.execute("SELECT args FROM jobs WHERE id=?", (uid,)).fetchone()[0] == '{}'
 
 
 def test_serial_cursor_and_retry_upgrade_preserves_remaining_checkpoint(queue):
@@ -404,3 +412,70 @@ def test_window_keeps_oldest_then_matches_type_and_limits_referenced_bytes(queue
     queue.save(job, 0, {"state": "pending"}, complete="第一项")
     queue.save(job, 2, {"state": "pending"}, complete="第三项")
     assert queue.window(queue.next_job(), 4) == [1, 3]
+
+
+def test_draft_discard_releases_gate_and_resumes_after_interruption(queue, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    rev = queue.repository.head().revision
+    uid = queue.create("owner", "可重建", rev, mode="new")
+    for name in ("first.txt", "second.txt"):
+        queue.upload(uid, "owner", name, b"data")
+    entered, proceed = Event(), Event()
+    original = queue._db
+
+    @contextmanager
+    def pause_between_pieces():
+        with original() as db:
+            yield db
+            remaining = db.execute("SELECT count(*) FROM pieces WHERE job=?", (uid,)).fetchone()[0]
+        if remaining == 1 and not entered.is_set():
+            entered.set()
+            assert proceed.wait(5)
+            raise OSError("interrupted")
+
+    monkeypatch.setattr(queue, "_db", pause_between_pieces)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        cancel = workers.submit(queue.control, uid, "owner", "cancel")
+        try:
+            assert entered.wait(5)
+            with pytest.raises(admin_auth.AdminError):
+                queue.upload(uid, "owner", "late.txt", b"late")
+            assert not queue.status()
+            other = workers.submit(queue.create, "other", "可重建", rev, mode="new").result(timeout=3)
+            workers.submit(queue.control, other, "other", "cancel").result(timeout=3)
+        finally:
+            proceed.set()
+        with pytest.raises(OSError, match="interrupted"):
+            cancel.result()
+    fresh = intake.Intake(queue.repository)
+    assert fresh.next_job() is None
+    with fresh._db() as db:
+        for table in ("jobs", "pieces", "images"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+    with pytest.raises(admin_auth.AdminError):
+        fresh.create("owner", "可重建", rev, operationId=uid)
+
+
+def test_expired_drafts_swept_outside_gate(queue, monkeypatch):
+    for _ in range(3):
+        uid = _draft(queue)
+        queue.upload(uid, "owner", "sample.txt", b"raw")
+    with queue._db() as db:
+        db.execute("UPDATE jobs SET updated=1")
+    original = queue._discard
+    calls = []
+
+    def observe(uid, owner):
+        assert not queue._batch_gate.locked() and not queue._lock.locked()
+        calls.append(uid)
+        original(uid, owner)
+
+    monkeypatch.setattr(queue, "_discard", observe)
+    queue._sweep_at = 0
+    queue.create("owner", "资料集", queue.repository.head().revision, mode="new")
+    assert len(set(calls)) == 3
+    with queue._db() as db:
+        assert not db.execute("SELECT 1 FROM pieces").fetchone()

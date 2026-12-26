@@ -7,7 +7,8 @@ import json
 from operator import itemgetter
 import re
 
-from . import knowledge, knowledge_metrics as metrics, knowledge_verify, preview_candidates
+from .fragment_scope import unavailable_frames, frame_key, searchable, serving_copy
+from . import database, knowledge, knowledge_metrics as metrics, knowledge_verify, preview_candidates
 from .preview_candidates import CANDIDATE_LIMIT as _LIMIT
 from .terms import _normalise
 
@@ -15,23 +16,27 @@ _PAGE = re.compile(r"PDF 第 [1-9]\d* 页(?: 第 [1-9]\d* 段)?")
 _LABELS = itemgetter("gpu", "model", "quantization", "mode", "category", "split")
 
 
-def blocked(entries: dict) -> set[tuple[str, int]]:
+def blocked(entries: dict, *, conflicts: dict | None = None) -> set[tuple[str, int]]:
     """Check the whole collection, including measurements outside the user's filters.
 
     The supervisor maps these fragment positions to physical views. A second
     fragment of the same page or frame must not bypass a veto on the first.
     """
-    disputes = knowledge._conflicts(entries)
+    entries = {key: serving_copy(value) for key, value in entries.items()}
+    disputes = knowledge.disputes(entries) if conflicts is None else conflicts
     readings, labels = {}, {}
     disallowed = set()
     for owner, entry in entries.items():
         dataset = entry["dataset"]
+        omitted = unavailable_frames(entry)
         for index, part in enumerate(entry["fragments"]):
             position = (owner, index)
             facts = part.get("facts", ())
-            if (entry.get("restriction") or part.get("pending") or part.get("rejected") or part.get("deferred")
+            if (not searchable(entry) or omitted and frame_key(part) in omitted
+                    or part.get("frameBlocked") and not (facts or part.get("records"))
+                    or entry.get("restriction") or part.get("pending") or part.get("rejected") or part.get("deferred")
                     or not set(part.get("automatic", ())) <= set(part.get("approved", ())) <= set(facts)
-                    or any((dataset, fact) in disputes or not knowledge._public(fact) for fact in facts)):
+                    or position in disputes or any(not knowledge._public(fact) for fact in facts)):
                 disallowed.add(position)
             for row in part.get("records", ()):
                 # A chart may repeat the same labels across a thousand loads.
@@ -125,7 +130,7 @@ def _fact_kind(part: dict, fact: str) -> str | None:
         return "image" if fact in part.get("approved", ()) else None
     lines = fact.splitlines()
     header = knowledge._CELL.sub("", lines[0])
-    return "table" if len(lines) > 1 and "\t" in header and not knowledge._NUMBER.search(header) else "text"
+    return "table" if len(lines) > 1 and knowledge._table_heading(header) else "text"
 
 
 def _positions(fact, projection):
@@ -240,9 +245,10 @@ def _fact_candidate(entry, block, fact, selection):
     return _candidate(entry, block.index, kind, **proof)
 
 
-def candidates(entries: dict, retained: list, ranked: list, selection: knowledge._Selection) -> list[dict]:
+def candidates(entries: dict, retained: list, ranked: list, selection: knowledge._Selection,
+               *, conflicts: dict | None = None) -> list[dict]:
     """Prepare a bounded batch before adding anything to the request-local collector."""
-    exclusions = blocked(entries)
+    exclusions = blocked(entries, conflicts=conflicts)
     scores = {}
     for score, owner, index in ranked:
         scores.setdefault((owner, index), score)
@@ -315,9 +321,13 @@ def resolve(entries: dict, candidate: dict, *, exclusions: set | None = None) ->
     try:
         owner, index, kind, proof = (candidate[k] for k in ("owner", "index", "kind", "proof"))
         entry = entries[owner]
+        if entry.get("stamp") != database.pair_stamp(entry):
+            return None
+        entry = database.serving_pair(entry)
         if exclusions is None:
             exclusions = blocked(entries)
-        if (entry["id"] != owner or type(index) is not int or index < 0 or proof["stamp"] != entry["stamp"]
+        if (not searchable(entry) or entry["id"] != owner or type(index) is not int
+                or index < 0 or proof["stamp"] != entry["stamp"]
                 or (owner, index) in exclusions):
             return None
         part = entry["fragments"][index]

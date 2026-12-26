@@ -13,8 +13,9 @@ from tests import vision_calibrate as tool
 
 
 KEY = "a" * 64
-TOKEN = "0.19.1/" + "b" * 32 + "/" + "c" * 64
-FOREGROUND = {"key": KEY, "foreground": [12, 15]}
+TOKEN = "0.22.0/" + "b" * 32 + "/" + "c" * 64
+BINDING = "e" * 64
+FOREGROUND = {"key": KEY, "binding": BINDING, "foreground": [12, 15]}
 
 
 @pytest.fixture(autouse=True)
@@ -26,18 +27,19 @@ def managed(monkeypatch):
 
 
 def wave(width, **changes):
-    row = dict(key=KEY, width=width, vram=[8, 9], ram=10, cpu=1.5, peak=width, elapsedMs=20,
+    row = dict(key=KEY, binding=BINDING, width=width, vram=[8, 9], ram=10, cpu=1.5, peak=width, elapsedMs=20,
                tailMs=1.2, success=True, tokens=4096, purposes=["understand"])
     return {**row, **changes}
 
 
 def sample(width, prefill=False):
     count = 1 if prefill else 20
-    groups = [["understand" if (i + j) % 2 == 0 else "verify" for j in range(width)] for i in range(count)]
+    groups = [["understand"] * width for _ in range(count)]
     start = 100 * width + (50 if prefill else 0)
     total = 5000 if prefill else 200
     row = dict(runId="sample-run", workerPid=123, model="SmartXH", width=width, prefill=prefill,
                waves=list(range(start, start + count)), lastSlots=[0] * count, purposesByWave=groups,
+               calibrationByWave=[[BINDING] * width for _ in range(count)],
                purposes=sorted(set(sum(groups, []))), resumed=count - 1, unreleased=0, cancel=[30] * count,
                slotRelease=[total - 25] * count, entryToRelease=[total] * count, maxEntryToReleaseMs=total,
                baseline=[], preempting=[400] * count)
@@ -75,7 +77,7 @@ def test_dispatch_only_after_cleanup_and_recompute_peaks(tmp_path, managed, caps
         list(pool.map(lambda width: probe(session, width), (1, 2, 4)))
     with TemporaryDirectory(dir=tmp_path) as work:
         write(Path(work), wave(1), wave(2), wave(2, tokens=10001, vram=[9, 4], ram=7, cpu=2.5), wave(4),
-              wave(2, success=False, tokens=20000), FOREGROUND, {"key": KEY, "foreground": [13, 11]})
+              wave(2, success=False, tokens=20000), FOREGROUND, {**FOREGROUND, "foreground": [13, 11]})
         report = session.collect(Path(work))
         assert report["limit"] == 2 and report["foregroundSamples"] == 2
         assert report["widths"][1] == dict(width=2, completed=2, interrupted=1, peak=2, elapsedMs=40,
@@ -88,7 +90,7 @@ def test_dispatch_only_after_cleanup_and_recompute_peaks(tmp_path, managed, caps
     report["tiers"][0]["vram"][0] = 0
     session.apply()
     apply.assert_called_once_with(target, KEY, [
-        dict(width=2, vram=[9, 9], foreground=[13, 15], cpu=2.5, ram=10, tokens=12502, p95=300,
+        dict(width=2, bindings=[BINDING], vram=[9, 9], foreground=[13, 15], cpu=2.5, ram=10, tokens=12502, p95=300,
              release=5000, trials=20, recoveries=19, prefill=True, embedding=1, overlap=False)
     ], TOKEN)
     with pytest.raises(ValueError):
@@ -138,8 +140,9 @@ def test_no_partial_pass(missing, tmp_path, managed):
     {"incrementP95": 1}, {"baseline": [100] * 19}, {"preempting": [401] * 20, "preemptingP95": 401,
      "incrementP95": 301}, {"entryToRelease": [5001] * 20}, {"lastSlots": [False] * 20},
     {"waves": [1] * 20}, {"cancel": [0] * 20}, {"slotRelease": [1] * 20},
-    {"purposesByWave": [["understand"]] * 20}, {"purposesByWave": [["verify", "verify"]] * 20,
-     "purposes": ["verify"]}, {"baseline": [float("nan")] * 20},
+    {"purposesByWave": [["understand"]] * 20}, {"purposesByWave": [["verify", "understand"]] * 20,
+     "purposes": ["understand", "verify"]}, {"calibrationByWave": [[KEY, BINDING]] * 20},
+    {"baseline": [float("nan")] * 20},
 ])
 def test_probes_require_complete_consistent_samples(change):
     session = tool.Calibration(None)
@@ -259,3 +262,18 @@ def test_apply_does_not_remove_replacement_file(tmp_path, managed, capsys):
         tool.main(["--apply", str(path), "--target", str(tmp_path / "config")])
     assert "校准已应用" in capsys.readouterr().err
     assert path.read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("mismatch", ["stage", "effort", "mixed", "foreground"])
+def test_mismatched_stage_or_effective_level_cannot_grant_parallelism(tmp_path, mismatch):
+    session = tool.Calibration(None)
+    normal = sample(2)
+    if mismatch in ("effort", "mixed"):
+        count = 1 if mismatch == "mixed" else 20
+        normal["calibrationByWave"][-count:] = [[KEY] * 2] * count
+    if mismatch == "stage":
+        normal.update(purposesByWave=[["verify"] * 2] * 20, purposes=["verify"])
+    session.record(2, False, normal)
+    session.record(2, True, sample(2, True))
+    foreground = {**FOREGROUND, "binding": KEY} if mismatch == "foreground" else FOREGROUND
+    assert collect(session, tmp_path, wave(2), foreground)["limit"] == 1

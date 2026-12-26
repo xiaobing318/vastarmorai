@@ -8,10 +8,13 @@ import csv
 from dataclasses import dataclass
 from functools import partial
 from io import StringIO
+from itertools import chain, islice
 from pathlib import PurePosixPath
 import re
 
 from lxml import etree, html
+from vastarmorai_mcp_materials import table_columns
+from vastarmorai_mcp_materials.official_copies import MAX_TEXT as _MAX_TEXT, TABLE_READER as TABLE_READER
 
 from .knowledge_images import IMAGE_TYPES, image_fragments, opaque, png_bytes
 
@@ -19,7 +22,6 @@ SUPPORTED_SUFFIXES = frozenset(IMAGE_TYPES) | {
     ".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".pptx", ".xlsx", ".htm", ".html",
 }
 _MAX_FRAGMENTS = 512
-_MAX_TEXT = 4096
 
 
 def _decode(data: bytes) -> str:
@@ -73,6 +75,7 @@ def html_image_sources(data: bytes, *, required_only: bool = False) -> list[str]
 def _web(data: bytes, related: dict[str, bytes], pictures):
     root = _html(data)
     lines = []
+    has_text = False
     images = {}
     for event, node in etree.iterwalk(root, events=("start", "end")):
         if not isinstance(node.tag, str):
@@ -83,63 +86,76 @@ def _web(data: bytes, related: dict[str, bytes], pictures):
             if alt:
                 lines.append(alt)
             if key in related:
-                images.setdefault(key, len(lines))
+                images[key] = None
         text = (node.text if event == "start" else node.tail) or ""
-        if text.strip():
-            lines.append(" ".join(text.split()))
-    yield "网页正文", "\n".join(lines), None, []
-    for i, (key, pos) in enumerate(images.items(), 1):
-        # Only send complete neighbouring lines. Cutting a line can change a number or remove its unit.
-        context = "\n".join(line for line in lines[max(0, pos - 3):pos + 3] if len(line) <= 512)
-        yield from pictures(related[key], f"网页插图 {i}", context)
+        if text:
+            has_text = True
+            if words := text.split():
+                lines.append(" ".join(words))
+    # Alt text and captions belong to the body. A skipped passage must not
+    # become independent visual evidence through an adjacent illustration.
+    if has_text or lines:
+        yield "网页正文", "\n".join(lines), None, []
+    for i, key in enumerate(images, 1):
+        yield from pictures(related[key], f"网页插图 {i}")
 
 
 @dataclass(frozen=True)
 class _Table:
     text: str
-    # None preserves a complete short layout without headings. Empty marks raw-only fragments.
+    # None means complete rows with no reliable heading. Empty marks raw-only fragments.
     header: str | None
-
-
-TABLE_READER = "table-v3"
+    omissions: tuple[tuple[int, int], ...] = ()
 
 
 def table_parts(rows, label: str = "", *, addresses=False, reliable=True):
     """Pack whole rows. Repeat only unambiguous headings, never an arbitrary first data row."""
-    page, start, length, safe = [], 1, 0, reliable
-    header = ""
+    page, start, end, length = [], 1, 0, 0
+    header = heading = None
+    omissions = []
 
-    def emit(end, final=False):
+    def emit(final=False):
         location = label if label and final and start == 1 else f"{label or 'CSV'} 行 {start}–{end}"
-        heading = header if safe else ""
-        if safe and not header and start == 1 and final and length <= _MAX_TEXT:
-            heading = None
-        return location, _Table("\n".join(page), heading), None, []
+        title = None if heading and final and end == 1 else heading
+        return location, _Table("\n".join(page), title, tuple(omissions)), None, []
 
-    for i, row in enumerate(rows, 1):
-        if len(row) > 16384 or i > 100000:
+    def values(row):
+        return [cell.partition("=")[2] for cell in row] if addresses else row
+
+    # Capture the last physical line of each CSV record before looking at the next.
+    stream = ((i, row, getattr(rows, "line_num", i)) for i, row in enumerate(rows, 1))
+    initial = list(islice(stream, 2))
+    for i, row, last in chain(initial, stream):
+        if len(row) > 16384 or last > 100000:
             raise ValueError("表格行列数超限")
         line = "\t".join(row)
-        intact = all(not re.search(r"[\t\r\n]", cell) for cell in row)
+        nested = any(re.search(r"[\t\r\n\u0085\u2028\u2029]", cell) for cell in row)
+        intact = reliable and len(line) <= _MAX_TEXT and (addresses or not nested)
         if i == 1:
             width = len(row)
-            labels = [cell.partition("=")[2].strip() if addresses else cell.strip() for cell in row]
-            if (reliable and intact and len(line) < 384 and len(labels) > 1 and len(set(labels)) == len(labels)
-                    and all(name and not re.search(r"\d", re.sub(r"(?i)P\d{1,2}(?:\.\d+)?(?!\d)", "", name))
-                            for name in labels)):
+            sample = values(initial[1][1]) if len(initial) == 2 else []
+            if intact and not nested and table_columns.heading(values(row), sample):
                 header = line
-        if page and length + 1 + len(line) > _MAX_TEXT:
-            yield emit(i - 1)
-            page, start, length, safe = [], i, 0, reliable
-            if header and len(header) + 1 + len(line) <= _MAX_TEXT:
-                page, length = [header], len(header)
-            else:
-                safe = False
-        safe = safe and intact and (addresses or len(row) == width)
-        length += len(line) + bool(page)
+        mode = header if intact else ""
+        if mode and i > 1 and (not addresses and row and len(row) != width or len(mode) + 1 + len(line) > _MAX_TEXT):
+            mode = None
+        if page and (mode != heading or length + 1 + len(line) > _MAX_TEXT):
+            yield emit()
+            page, start, length = [], end + 1, 0
+            omissions = []
+        heading = mode
+        if not page and heading and i > 1:
+            page, length = [heading], len(heading)
+        length += bool(page)
+        # An addressed cell can contain line breaks. Keep its original sheet together for
+        # cell-specific verification without treating its internal lines as separate rows.
+        if nested and intact:
+            omissions.append((length, length + len(line)))
+        length += len(line)
         page.append(line)
+        end = last
     if page:
-        yield emit(i, final=True)
+        yield emit(final=True)
 
 
 def _csv(data: bytes):
@@ -213,11 +229,22 @@ def _parts(suffix: str, data: bytes, related: dict[str, bytes], target: str | No
         yield "正文", _decode(data), None, []
 
 
+def _cut(text: str, index: int) -> bool:
+    if not 0 < index < len(text) or text[index - 1] in "\n。！？" or text[index] in "\r\n":
+        return False
+    return not ((text[index - 1] in ".!?" and text[index].isspace())
+                or (index >= 2 and text[index - 1].isspace() and text[index - 2] in ".!?"))
+
+
 def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = None, *,
                    target: str | None = None, outline: bool = False, completed: int = 0,
                    resume_at: str = "", cancelled: Callable[[], bool] | None = None,
-                   native: bool = False) -> Iterator[dict]:
-    """Read one original sequentially. Native mode returns only the requested unscaled frame."""
+                   native: bool = False, skip: set[str] | None = None,
+                   outline_text: bool = False) -> Iterator[dict]:
+    """Read in source order. Sparse checkpoints skip rendering, never source numbering.
+
+    Outline mode includes all remaining positions. Native mode resolves the exact original frame.
+    """
     suffix = ".html" if name.lower().startswith("https://") else PurePosixPath(name).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
         raise ValueError("暂不支持该文件格式")
@@ -235,9 +262,8 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
             table = text if isinstance(text, _Table) else None
             if table:
                 text = table.text
-            text = text.strip("\r\n") if "\t" in text else text.strip()
-            if not text.strip() and not image:
-                continue
+            else:
+                text = text.strip("\r\n") if "\t" in text else text.strip()
             pos = part = 0
             while pos < len(text) or not part:
                 end = pos + _MAX_TEXT
@@ -263,12 +289,22 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
                         if image and (target == label or not part and target == location):
                             yield {"location": label, "image": image(native=True)}
                     elif outline:
-                        yield {"location": label, "visual": bool(view), "records": bool(records and not part)}
-                    else:
+                        entry = {"location": label, "visual": bool(view), "records": bool(records and not part)}
+                        if outline_text:
+                            entry["text"] = text[pos:end]
+                        yield entry
+                    elif not skip or label not in skip:
                         fragment = {"location": label, "text": text[pos:end], "records": records if not part else [],
                                     "image": view() if callable(view) else view}
                         if table:
                             fragment["tableHeader"] = table.header
+                            if table.omissions:
+                                fragment["tableOmissions"] = [list(span) for span in table.omissions]
+                        # A physical split can fall inside a number or separate it from its unit.
+                        if _cut(text, pos):
+                            fragment["continuedBefore"] = True
+                        if _cut(text, end):
+                            fragment["continuedAfter"] = True
                         yield fragment
                     del view
                     if cancelled and cancelled():

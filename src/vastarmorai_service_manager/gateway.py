@@ -35,7 +35,7 @@ from vastarmorai_mcp_websearch.network import WebError, checked_public_url
 
 from . import __version__, lifecycle_gate, state
 from .config import gateway_capacity, read_json
-from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER, grounded_chat
+from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER, TURN_HEADER, grounded_chat
 from .gateway_relay import PublicRelayTransport
 from .gateway_health import MaterialsHealth
 from .gateway_routes import LeasedRoutes, RouteRegistry
@@ -593,6 +593,7 @@ class GatewayProxy:
             raise ValueError("mcpUrls must contain one upstream for each managed MCP service")
         self.upstream_by_route = self.validate_upstreams(mcp_urls)
         self.usage_db: Path | None = None
+        self.writes: Writes | None = None
         self.chat_assets: ChatAssets | None = None
         self.registry: RouteRegistry | None = None
         self.bindings = StreamBindings()
@@ -731,7 +732,7 @@ class GatewayProxy:
         prefix = "x-llama-server-proxy-header-"
         headers = {name[len(prefix):]: value for name, value in request.headers.items()
                    if name.startswith(prefix) and len(name) > len(prefix)}
-        for name in HOP_BY_HOP_HEADERS | {"host", "content-length", TASK_HEADER, "accept-encoding",
+        for name in HOP_BY_HOP_HEADERS | {"host", "content-length", TASK_HEADER, TURN_HEADER, "accept-encoding",
                                           "x-vastarmor-live-key", "x-archive-source"}:
             headers.pop(name, None)
         remote_cookies = _safe_cookies([headers.pop("cookie", "")])
@@ -798,7 +799,24 @@ class GatewayProxy:
         if request.url.query:
             target = target + ("&" if "?" in target else "?") + request.url.query
         headers = _request_headers(request, accept_gzip=inject_html)
-        task_token = self.bindings.token_for(request) if inject_html and self.usage_db else None
+        task_token = None
+        if inject_html and self.usage_db:
+            token = request.headers.get(TASK_HEADER)
+            if not self.bindings.valid_turn(request):
+                return JSONResponse({"error": "invalid_turn"}, status_code=400)
+            if token is not None:
+                from .taskflow import generation_allowed
+                try:
+                    if (len(request.headers.getlist(TASK_HEADER)) != 1 or self.writes is None
+                            or not await asyncio.to_thread(generation_allowed, self.usage_db, token, self.writes)):
+                        return JSONResponse({"error": "task_inactive"}, status_code=409)
+                except (sqlite3.Error, OSError):
+                    return JSONResponse({"error": "telemetry_unavailable"}, status_code=503)
+            task_token = self.bindings.token_for(request)
+            if token is not None and request.url.path == "/v1/stream" and not task_token:
+                if self.bindings.pending(request, token):
+                    return JSONResponse({"error": "stream_pending"}, status_code=425)
+                return JSONResponse({"error": "task_inactive"}, status_code=409)
         content: bytes | AsyncIterator[bytes]
         if isinstance(body, BytesIO) and body.tell():
             headers["content-length"] = str(body.tell())
@@ -808,6 +826,7 @@ class GatewayProxy:
         upstream_request = client.build_request(request.method, target, headers=headers, content=content)
         if not inject_html and self.registry is not None:
             upstream_request.extensions["trace"] = self.registry.connection_trace(request.url.path)
+        upstream = None
         try:
             upstream = await client.send(upstream_request, stream=True)
         except httpx.HTTPError as exc:
@@ -823,6 +842,9 @@ class GatewayProxy:
                 {"error": "upstream_unavailable"},
                 status_code=502,
             )
+        finally:
+            if upstream is None and task_token and request.method == "POST":
+                self.bindings.discard_pending(request, task_token)
 
         try:
             if inject_html and not upstream.is_closed:
@@ -833,6 +855,9 @@ class GatewayProxy:
             with anyio.CancelScope(shield=True):
                 await upstream.aclose()
             raise
+        finally:
+            if task_token and request.method == "POST":
+                self.bindings.discard_pending(request, task_token)
 
     async def _response(self, request: Request, upstream: httpx.Response, inject_html: bool,
                         task_token: str | None) -> Response:
@@ -886,10 +911,14 @@ class GatewayProxy:
         if task_token and upstream.is_success:
             if content_type.startswith("text/event-stream"):
                 proof = GenerationProof(sse=True)
+                self.bindings.accepted(request, task_token)
+                if request.method == "GET" and TURN_HEADER in request.headers:
+                    if self.bindings.token_for(request) != task_token:
+                        await upstream.aclose()
+                        return JSONResponse({"error": "task_inactive"}, status_code=409)
+                    response_headers[TURN_HEADER] = request.headers[TURN_HEADER]
             elif content_type.startswith("application/json"):
                 proof = GenerationProof(sse=False)
-            if proof is not None:
-                self.bindings.accepted(request, task_token)
         decode_stream = bool(content_encoding) and not all(
             _accepts_encoding(request.headers.get("accept-encoding", ""), item.strip())
             for item in content_encoding.split(",")
@@ -920,7 +949,8 @@ class GatewayProxy:
             nonlocal observed, confirmed, retry_on_close
             from .taskflow import record_generation
             try:
-                identifier = await asyncio.to_thread(record_generation, self.usage_db, task_token, final=final_seen)
+                identifier = await asyncio.to_thread(
+                    record_generation, self.usage_db, task_token, final=final_seen, writes=self.writes)
                 if identifier:
                     request.scope.setdefault("state", {})["generationTask"] = identifier
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -995,13 +1025,22 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
                                  managed=raw_config["managedMcpServers"])
         proxy.registry = registry
     proxy.materials = MaterialsHealth(registry, proxy.upstream_by_route, raw_config["managedMcpServers"])
-    writes = Writes()
+    directory = Path(raw_config["routeFile"]).parent if dynamic else None
+    writes = Writes(directory.name if directory and raw_config.get("usageDb") else "")
+    proxy.writes = writes
     webui_endpoints = []
     if raw_config.get("usageDb"):
         from .session_archive import archive_routes
-        from .taskflow import task_routes
+        from .taskflow import activate_run, task_routes
         from .ui_assets import chat_ui_dir
         proxy.usage_db = Path(raw_config["usageDb"])
+        if writes.run_id:
+            try:
+                interrupted = activate_run(proxy.usage_db, writes.run_id)
+                if interrupted:
+                    _log_event("interrupted_tasks_recovered", runId=writes.run_id, count=interrupted)
+            except sqlite3.Error as exc:
+                raise RuntimeError("未能核验聊天任务归属，已保留原记录") from exc
         webui_endpoints.extend(task_routes(proxy.usage_db, settings.allowed_origins, writes=writes))
         webui_endpoints.extend(archive_routes(proxy.usage_db.with_name("sessions.sqlite3"),
                                                settings.allowed_origins))
@@ -1009,7 +1048,7 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
             from .session_live_routes import gateway_live_routes
 
             webui_endpoints.extend(gateway_live_routes(proxy.usage_db.with_name("sessions.sqlite3"),
-                                                       settings.allowed_origins, live_key))
+                                                       settings.allowed_origins, live_key, run_id=writes.run_id))
         folder = chat_ui_dir()
         if (folder / "index.html").is_file():
             proxy.chat_assets = ChatAssets(folder)
@@ -1093,8 +1132,15 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
         app.add_middleware(LeasedRoutes, registry=registry, managed=frozenset(settings.servers_by_route))
     app.state.writes = writes
     app.state.shutdown_complete = False
-    app.state.directory = Path(raw_config["routeFile"]).parent if dynamic else None
-    app.add_middleware(WriteGate, writes=app.state.writes)
+    app.state.directory = directory
+
+    def cancellable(scope: Scope) -> bool:
+        # Cancel proxy traffic including prefill and resumed GETs. Archive and task
+        # endpoints need to finish their database transactions before we close.
+        path = scope["path"]
+        return path in settings.servers_by_route or not path.startswith("/vastarmorai/")
+
+    app.add_middleware(WriteGate, writes=writes, stream=cancellable)
     app.add_middleware(RequestSummaryMiddleware, settings=settings, writes=writes)
     app.state.settings = settings
     app.state.proxy = proxy
@@ -1197,7 +1243,7 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes | None:
 def _request_headers(request: Request, *, accept_gzip: bool = True) -> dict[str, str]:
     excluded = HOP_BY_HOP_HEADERS | {
         "host", "content-length", "accept-encoding", "x-request-id", TASK_HEADER, "x-archive-source", "cookie",
-        "x-vastarmor-live-key",
+        "x-vastarmor-live-key", TURN_HEADER,
     }
     if accept_gzip and request.url.path in {"/", "/index.html"}:
         excluded |= {"if-none-match", "if-modified-since", "if-range", "range"}
@@ -1229,7 +1275,7 @@ def _is_admin_cookie(cookie: str) -> bool:
 
 
 def _response_headers(response: httpx.Response, *, modified: bool) -> dict[str, str]:
-    excluded = HOP_BY_HOP_HEADERS | {"set-cookie", "x-vastarmor-live-key"}
+    excluded = HOP_BY_HOP_HEADERS | {"set-cookie", "x-vastarmor-live-key", TURN_HEADER}
     if modified:
         excluded.update(
             {
@@ -1396,6 +1442,14 @@ def serve_gateway(app: Starlette, **options: Any) -> None:
         nonlocal committed, path_error
         while not finished.wait(0.2):
             try:
+                if state.read_json(directory / "gateway.quit") == {"runId": directory.name}:
+                    try:
+                        interrupted = preparation.writes.finish_stop()
+                        committed = {"runId": directory.name, "interruptedTasks": interrupted}
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        path_error = exc
+                    server.should_exit = True
+                    return
                 command = preparation.approved
                 if not command or state.read_json(directory / "gateway.stop") != command:
                     preparation.poll()
@@ -1428,7 +1482,7 @@ def serve_gateway(app: Starlette, **options: Any) -> None:
                 try:
                     preparation.check_paths()
                     checked_path(directory.parent / "launcher.lock")
-                    for name in ("gateway.stop", "gateway.failed", "gateway.accepted"):
+                    for name in ("gateway.stop", "gateway.failed", "gateway.accepted", "gateway.quit"):
                         checked_path(directory / name)
                 except ValueError as exc:
                     path_error = exc

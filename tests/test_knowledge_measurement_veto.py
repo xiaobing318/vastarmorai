@@ -2,16 +2,17 @@
 
 from pathlib import Path
 import shutil
-from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.evidence_fixtures import reviewed
+from tests.review_responses import paired
 from tests.test_knowledge_previews import _library, _search
 from tests.test_knowledge_readings import _blind, _reading, _source
 from tests.test_knowledge_search import _entry
 from tests.test_knowledge_store import _ID, _publish, _request, repo
 from vastarmorai_mcp_materials import knowledge, knowledge_metrics as metrics, knowledge_previews as previews
-from vastarmorai_service_manager.materials_sync import backup, evidence_review, ownership
+from vastarmorai_service_manager.materials_sync import backup, evidence_review, knowledge_decisions, ownership
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.knowledge_understand import visual_fact
 
@@ -42,12 +43,22 @@ def test_five_field_dispute_rejects_current_and_replayed_references(unit, first,
 
 
 @pytest.mark.parametrize("caption", [
-    "ORIOLE QUIET 排量: 65 FPS", "ORIOLE · QUIET 排量: 65 FPS", "ORIOLE · QUIET · 排量: 65",
+    "ORIOLE QUIET 排量: 65 FPS", "ORIOLE · QUIET 排量: 65 FPS", "— · — · —: 65",
     "ORIOLE · QUIET · 排量: 范围 FPS", "ORIOLE · QUIET · 排量: 1e+ FPS", "ORIOLE · · 排量: 65 FPS",
     "ORIOLE · QUIET · 排量: 65 FPS\n备注", "ORIOLE · QUIET · 排量: 65\tFPS", "工位共有 65 个部件",
 ])
 def test_non_measurement_captions_do_not_define_a_unit(caption):
     assert not metrics.is_reading(caption)
+
+
+def test_partial_readings_keep_field_boundaries_and_conflicts_without_guessing_units():
+    first = visual_fact(_reading(condition="", unit="", value="65"))
+    second = visual_fact(_reading(condition="", unit="", value="66"))
+    assert metrics.reading_parts(first) == ("ORIOLE", "", "排量", "65", "")
+    assert metrics.veto_key(first) == metrics.veto_key("ORIOLE 排量: 65")
+    assert metrics.visual_key(first) != metrics.visual_key(visual_fact(_reading(subject="", condition="ORIOLE",
+                                                                               unit="", value="65")))
+    assert knowledge._conflicts(_library(_entry([first, second]))) == {("本机", first), ("本机", second)}
 
 
 def test_conflict_checks_do_not_expand_public_unit_permissions():
@@ -162,7 +173,7 @@ def test_dispute_key_preserves_scope_and_does_not_promote_a_reading():
 
 async def test_legacy_reading_cannot_approve_structured_reading_or_vice_versa():
     for claim, confirmation in [(NEW, OLD), (OLD, _reading())]:
-        decision = await evidence_review.verify(_source(), [claim], AsyncMock(return_value=_blind(confirmation)))
+        decision = await evidence_review.verify(_source(), [claim], paired(_blind(confirmation)))
         assert decision[claim]
 
 
@@ -181,7 +192,7 @@ def test_existing_rejections_override_human_and_automatic_carryover(rejected, ch
 def _picture(repo, fact):
     item = _request(repo, fact=fact)
     item["fragments"][0].update(visual=True, pending=[], automatic=[fact])
-    return item
+    return reviewed(item)
 
 
 def test_legacy_hold_also_removes_unresolved_alias_but_not_another_location():
@@ -203,18 +214,23 @@ def test_rollback_restore_and_reimport_honor_both_rejection_formats(repo, origin
     backup.export_database(repo.path, before)
     _publish(repo, _picture(repo, changed))
     item = _picture(repo, changed)
-    worker.review(item, {"action": "revoke", "fragment": 0, "fact": 0})
+    worker.review(item, {"action": "revoke", "fragment": 0, "kind": "fact", "fact": 0})
     _publish(repo, item)
     holds = ownership.registration(repo.path)["knowledgeHolds"]
+    revocation, = item["revoke"]
+    keys = knowledge_decisions.revoke_keys(item, revocation)
+    assert store._claims(item, "第一段", changed) < keys <= holds.keys()
     for label in {metrics.visual_key(changed), metrics.visual_key(OLD)}:
-        assert store._hash([_ID, item["digest"], "第一段", label]) in holds
+        assert store._hash([_ID, item["digest"], "第一段", label]) in keys
 
     def check():
         snapshot = repo.snapshot().knowledge
         assert previews.resolve(snapshot, old_ref) is None
         part, = snapshot[_ID]["fragments"]
-        assert part["facts"] == ["保留"] and part["rejected"] in ([original], [changed])
-        assert not part["approved"] and not part["automatic"]
+        assert part["facts"] == ["保留"] and "rejected" not in part
+        assert set(part["approved"]) <= {"保留"} and not part.get("automatic")
+        private, = store.entry(repo, _ID)["fragments"]
+        assert private["rejected"] in ([original], [changed])
 
     check()
     repo.rollback()

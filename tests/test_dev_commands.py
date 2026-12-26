@@ -1,6 +1,7 @@
 """Exercise each native developer entry using the same public contract."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -184,6 +185,10 @@ def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, inte
     from vastarmorai_service_manager.ui_assets import directory_digest, ui_write_lock
 
     (cold / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
+    # Keep nested pytest discovery inside this checkout. The parent conftest
+    # cannot release an interrupted runner's profile before its child exits.
+    for name in ("pyproject.toml", "conftest.py"):
+        shutil.copyfile(ROOT / name, cold / name)
     for name in ("__init__.py", "dev-commands.py", "run-python-tests.py", "temporary_workspace.py"):
         shutil.copyfile(ROOT / "scripts" / name, cold / "scripts" / name)
     (cold / "scripts/ui_build.py").write_text("def validate_frontends(*args): pass\n")
@@ -198,9 +203,12 @@ def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, inte
         record.parent.mkdir()
         record.write_text(json.dumps(batch))
 
-    (cold / "test_child.py").write_text(
-        "import pathlib, subprocess, sys, time\n"
+    (cold / "tests").mkdir()
+    (cold / "tests/test_child.py").write_text(
+        "import pathlib, subprocess, sys, tempfile, time\n"
         "def test_sleep():\n"
+        "    work = pathlib.Path(tempfile.gettempdir())\n"
+        "    assert work.parent == pathlib.Path.cwd() / 'build' and work.name.startswith('verification-')\n"
         "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'])\n"
         "    pathlib.Path('worker').write_text(str(child.pid))\n"
         "    time.sleep(90)\n"
@@ -224,7 +232,7 @@ def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, inte
         outer.send_signal(getattr(signal, interrupt))
         assert outer.wait(timeout=30) == (130 if interrupt == "SIGINT" else 143)
         assert not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
-        assert not list((cold / "build").glob("verification-*"))
+        assert not list((cold / "build").iterdir())
         with ui_write_lock(cold):
             pass
     finally:
@@ -256,6 +264,20 @@ def test_ci_runner_fails_on_partial_collection_or_unexpected_skips() -> None:
     assert session.exitstatus == 1
 
 
+@contextmanager
+def _active_home(folder: Path):
+    with subprocess.Popen([sys.executable, "-IB", "-c", "import sys\nsys.stdin.read()"],
+                          stdin=subprocess.PIPE, env={**os.environ, "VASTARMORAI_HOME": str(folder)}) as service:
+        try:
+            yield service
+        finally:
+            service.stdin.close()
+            try:
+                service.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                service.kill()
+
+
 def test_recover_only_claimed_dead_workspaces(tmp_path: Path) -> None:
     from scripts.temporary_workspace import temporary_workspace
 
@@ -274,11 +296,125 @@ def test_recover_only_claimed_dead_workspaces(tmp_path: Path) -> None:
     unrelated = tmp_path / "verification-unrelated"
     unrelated.mkdir()
     shutil.copyfile(abandoned / ".vastarmorai-test", unrelated / ".vastarmorai-test")
+    incomplete = tmp_path / "verification-partial1"
+    incomplete.mkdir()
+    marker = json.loads((abandoned / ".vastarmorai-test").read_bytes())
+    info = incomplete.stat()
+    marker.update(path=str(incomplete.resolve()), directory=[info.st_dev, info.st_ino],
+                  process={"pid": marker["process"]["pid"]})
+    (incomplete / ".vastarmorai-test").write_text(json.dumps(marker), encoding="utf-8")
+    # A detached service can keep using its home after its launcher exits.
+    with _active_home(abandoned) as service, temporary_workspace(tmp_path, "verification-"):
+        assert service.poll() is None and abandoned.exists()
     with temporary_workspace(tmp_path, "verification-") as live:
         assert not abandoned.exists()
         with temporary_workspace(tmp_path, "verification-"):
             assert Path(live).exists()
-    assert list(tmp_path.iterdir()) == [unrelated]
+    assert set(tmp_path.iterdir()) == {unrelated, incomplete}
+
+
+@pytest.mark.parametrize("mode", ["default", "explicit", "nested"])
+def test_direct_pytest_outside_checkout_recovers_only_its_own_runs(cold: Path, mode: str) -> None:
+    for name in ("pyproject.toml", "conftest.py", "scripts/__init__.py", "scripts/temporary_workspace.py"):
+        shutil.copyfile(ROOT / name, cold / name)
+    probe = cold / "test_profile.py"
+    probe.write_text("""
+import os
+from pathlib import Path
+import signal
+import tempfile
+
+from scripts.temporary_workspace import profile_environment
+
+work = Path(tempfile.gettempdir())
+assert work.parent == Path(__file__).resolve().parent / "build"
+assert Path(os.environ["VASTARMORAI_HOME"]).is_relative_to(work)
+assert "_VASTARMORAI_HOME_HANDOFF" not in os.environ
+assert all(Path(os.environ[k]).is_relative_to(work) for k in
+           ("HOME", "APPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "PYINSTALLER_CONFIG_DIR", "UV_CACHE_DIR"))
+if os.environ["EXIT_CASE"] == "collection":
+    Path(os.environ["VASTARMORAI_HOME"]).mkdir(exist_ok=True)
+    Path(os.environ["VASTARMORAI_HOME"], "test").touch()
+    raise RuntimeError("collection probe")
+
+def test_isolated(tmp_path):
+    base = Path(os.environ["CALLER_BASE"]) if os.environ["CALLER_BASE"] else work
+    assert tmp_path.is_relative_to(base)
+    if base != work:
+        assert not work.is_relative_to(base)
+        (base / "pytest-owned").touch()
+    home = Path(os.environ["VASTARMORAI_HOME"])
+    assert home.is_relative_to(work)
+    assert all(os.environ[k] == v for k, v in profile_environment(home).items())
+    # Deliberately leave a file for the session owner to reclaim.
+    Path(tempfile.mkdtemp(), "output").write_bytes(b"temporary")
+    match os.environ["EXIT_CASE"]:
+        case "abort":
+            os._exit(17)
+        case "fail":
+            raise TimeoutError("test deadline")
+        case "interrupt":
+            os.kill(os.getpid(), signal.SIGTERM)
+""", encoding="utf-8")
+    profile = cold.parent / "用户 数据"
+    profile.mkdir()
+    sentinel = profile / "original"
+    sentinel.write_bytes(b"operator")
+    cases = {"abort": 17, "fail": 1, "pass": 0, "collection": pytest.ExitCode.INTERRUPTED}
+    if not WINDOWS:
+        cases["interrupt"] = pytest.ExitCode.INTERRUPTED
+    explicit = mode != "default"
+    caller = cold / "build/verification-original" if mode == "nested" else cold.parent
+    if mode == "nested":
+        caller.mkdir(parents=True)
+        (caller / "keep").touch()
+    for case, expected in cases.items():
+        base = caller / ("临时 根 " + case)
+        base.mkdir()
+        opts = ["--basetemp", str(base)] if explicit else []
+        result = subprocess.run(
+            [sys.executable, "-IB", "-X", "utf8", "-m", "pytest", "-q", *opts, str(probe)],
+            cwd=cold.parent, capture_output=True, encoding="utf-8", timeout=30,
+            env={**os.environ, "_VASTARMORAI_HOME_HANDOFF": "stale", "EXIT_CASE": case, "PYTEST_ADDOPTS": "",
+                 "VASTARMORAI_HOME": str(profile), "CALLER_BASE": str(base) if explicit else ""},
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        assert list(profile.iterdir()) == [sentinel] and sentinel.read_bytes() == b"operator"
+        if case == "collection":
+            assert "collection probe" in result.stdout and not list(base.iterdir())
+        elif explicit:
+            assert (base / "pytest-owned").is_file()
+        folders = [path for path in (cold / "build").iterdir() if path != caller]
+        if mode == "nested":
+            assert (caller / "keep").is_file()
+        if case == "abort":
+            assert len(folders) == 1 and (folders[0] / ".vastarmorai-test").is_file()
+            assert folders[0].name.startswith("collection-" if mode == "nested" else "verification-")
+        else:
+            assert not folders
+
+
+def test_parallel_workspaces_do_not_reap_each_other(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from scripts.temporary_workspace import temporary_workspace
+
+    root = tmp_path / ("测试 路径 " * 9).strip()
+    barrier = threading.Barrier(2, timeout=10)
+
+    def write_and_wait():
+        with temporary_workspace(root, "verification-") as folder:
+            marker = Path(folder, "output")
+            marker.touch()
+            barrier.wait()
+            assert marker.exists()
+        return folder
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(write_and_wait) for _ in range(2)]
+    assert len({future.result() for future in results}) == 2
+    assert not list(root.iterdir())
 
 
 @pytest.mark.skipif(WINDOWS, reason="Requires native POSIX signals")
@@ -307,3 +443,138 @@ def test_test_runner_grace_period_expiry_preserves_interruption(monkeypatch, int
     stop.assert_called_once_with(worker.record)
     worker.join_output.assert_called_once_with()
     job.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("interruption", ["exit", "partial", "first-exit"])
+def test_reclaim_survives_interruption_and_rechecks_identity(tmp_path, interruption):
+    from concurrent.futures import ThreadPoolExecutor
+
+    code = """
+import os, pathlib, sys
+sys.path[:0] = [sys.argv[1], str(pathlib.Path(sys.argv[1]) / "src")]
+from scripts import temporary_workspace as scratch
+root, mode = pathlib.Path(sys.argv[2]), sys.argv[3]
+if mode == "start":
+    with scratch.temporary_workspace(root, "verification-") as work:
+        pathlib.Path(work, "test").touch()
+        os._exit(17)
+if mode in ("exit", "partial", "first-exit"):
+    def interrupt(path):
+        if mode == "exit":
+            os._exit(18)
+        (path / ".vastarmorai-test").unlink()
+        if mode == "first-exit":
+            os._exit(19)
+        raise PermissionError("temporary lock")
+    scratch.shutil.rmtree = interrupt
+if mode == "first-exit":
+    with scratch.temporary_workspace(root, "verification-") as work:
+        pathlib.Path(work, "test").touch()
+else:
+    scratch._recover(root, "verification-")
+"""
+
+    def run(mode):
+        return subprocess.run([sys.executable, "-IB", "-c", code, str(ROOT), str(tmp_path), mode],
+                              timeout=30, capture_output=True, encoding="utf-8")
+
+    if interruption != "first-exit":
+        assert run("start").returncode == 17
+    result = run(interruption)
+    if interruption == "first-exit":
+        assert result.returncode == 19, result.stderr
+    elif interruption == "exit":
+        assert result.returncode == 18, result.stderr
+    else:
+        assert result.returncode == 0 and "temporary lock" in result.stderr
+    proof, = tmp_path.glob(".reclaim-*.json")
+    original = Path(json.loads(proof.read_bytes())["path"])
+    assert original.parent == tmp_path.resolve()
+    payload = proof.with_suffix("")
+    assert (payload / "test").exists() and not original.exists()
+    assert (payload / ".vastarmorai-test").exists() == (interruption == "exit")
+    original.mkdir()
+    (original / "keep").touch()
+    fake = tmp_path / (".reclaim-verification-" + "a" * 32)
+    fake.mkdir()
+    (fake / "keep").touch()
+    shutil.copyfile(proof, fake.with_suffix(".json"))
+    saved = tmp_path / "saved"
+    payload.rename(saved)
+    payload.mkdir()
+    (payload / "keep").touch()
+    assert "replaced" in run("recover").stderr
+    assert proof.exists() and (payload / "keep").exists()
+    payload.rename(tmp_path / "unrelated")
+    if not WINDOWS:
+        payload.symlink_to(saved, target_is_directory=True)
+        assert run("recover").returncode == 0 and payload.is_symlink() and proof.exists()
+        payload.unlink()
+    saved.rename(payload)
+    with _active_home(payload) as service:
+        assert run("recover").returncode == 0
+        assert service.poll() is None and proof.exists() and payload.exists()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run, ["recover", "recover"]))
+    assert all(r.returncode == 0 for r in results)
+    assert not proof.exists() and not payload.exists(), [r.stderr for r in results]
+    assert (fake / "keep").exists() and (original / "keep").exists()
+
+
+@pytest.mark.parametrize("replacement", ["directory", "file", "copied-marker", "missing-marker", "other-owner"])
+def test_first_exit_never_deletes_unverified_workspace(tmp_path, replacement):
+    from scripts.temporary_workspace import temporary_workspace
+
+    saved = tmp_path / "saved"
+    with temporary_workspace(tmp_path, "verification-") as work:
+        folder = Path(work)
+        marker = folder / ".vastarmorai-test"
+        if replacement in ("directory", "file", "copied-marker"):
+            folder.rename(saved)
+            if replacement != "file":
+                folder.mkdir()
+            if replacement == "copied-marker":
+                shutil.copyfile(saved / marker.name, marker)
+        elif replacement == "missing-marker":
+            marker.unlink()
+        else:
+            owner = json.loads(marker.read_bytes())
+            owner["id"] = "different"
+            marker.write_text(json.dumps(owner), encoding="utf-8")
+        foreign = folder if replacement == "file" else folder / "alien"
+        foreign.write_bytes(b"unrelated")
+    assert foreign.read_bytes() == b"unrelated"
+    assert not list(tmp_path.glob(".reclaim-*"))
+
+
+def test_first_exit_does_not_move_workspace_used_by_surviving_service(tmp_path):
+    from contextlib import ExitStack
+
+    from scripts.temporary_workspace import temporary_workspace
+
+    with ExitStack() as services:
+        with temporary_workspace(tmp_path, "verification-") as work:
+            folder = Path(work)
+            service = services.enter_context(_active_home(folder))
+        assert service.poll() is None and (folder / ".vastarmorai-test").exists()
+        assert not list(tmp_path.glob(".reclaim-*"))
+
+
+def test_first_exit_excludes_own_environment_and_scans_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts import temporary_workspace as scratch
+
+    scans = []
+    with scratch.temporary_workspace(tmp_path, "verification-") as work:
+        class Creator(SimpleNamespace):
+            def environ(self):
+                return {"TMPDIR": work, "VASTARMORAI_HOME": work}
+
+        def active_processes(attrs):
+            scans.append(attrs)
+            yield Creator(pid=os.getpid(), info={"username": scratch.psutil.Process().username()},
+                          create_time=lambda: float("inf"), cwd=lambda: str(tmp_path), cmdline=lambda: [])
+
+        monkeypatch.setattr(scratch.psutil, "process_iter", active_processes)
+    assert len(scans) == 1 and not list(tmp_path.iterdir())

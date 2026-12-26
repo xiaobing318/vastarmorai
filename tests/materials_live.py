@@ -26,8 +26,7 @@ from scripts.temporary_workspace import temporary_workspace
 from tests import customer_stack, frozen_smoke as smoke, materials_benchmark, materials_installed as installed
 from tests import materials_latency
 from tests.materials_versions import API, catalog, save_snapshot, status
-from vastarmorai_mcp_materials import database, vector_store
-from vastarmorai_mcp_materials.config import EmbeddingSettings
+from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES
 from vastarmorai_service_manager import state
 
@@ -131,7 +130,7 @@ def stats(task: dict, runtime: dict) -> dict:
 
 def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
             baseline: dict | None = None) -> dict | None:
-    directory, current = _runtime(db, gateway)
+    _, current = _runtime(db, gateway)
     logs = db.parents[2] / "state/logs"
     name, _, task = mode.partition(" ")
     if mode == "idle" or name == "crawl":
@@ -152,16 +151,14 @@ def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
     elif mode in ("vision", "index") and status(client)["running"]:
         raise ValueError("请等待资料任务结束")
     elif mode == "vision":
-        materials_latency.vision_preemption(client, gateway, key, logs)
+        materials_latency.vision_preemption(client, gateway, key, logs, run_id=current["runId"])
     elif mode == "index":
-        generation, total = installed._index_ready(client, gateway, db)
-        descriptor = directory / current["runId"] / "materials-embedding.json"
-        settings = EmbeddingSettings(**state.read_json(descriptor))
-        assert settings.pid == current["processes"]["embedding"]["pid"]
-        increment, overlap = materials_latency.preemption(
-            client, gateway, key, vector_store.cache_path(db), logs, settings)
-        rebuilt, count = installed._index_ready(client, gateway, db)
-        assert rebuilt != generation and total == count and overlap and increment <= 300
+        window = installed.rebuild_target(client, gateway, db)
+        increment, overlap = materials_latency.preemption(client, gateway, key, window, logs)
+        window.verify(installed._index_ready(client, gateway, db))
+        assert overlap and increment <= 300
+        show({"passed": name, "sameTarget": True, "retrievalChecked": False})
+        return baseline
     else:
         raise ValueError("请选择 latency idle、latency crawl [ID]、latency index 或 latency vision")
     show({"passed": name})

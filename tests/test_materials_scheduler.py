@@ -15,6 +15,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from tests.test_knowledge_store import repo as materials_database
 from vastarmorai_mcp_materials.database import Head
 from vastarmorai_service_manager import processes, state
 from vastarmorai_service_manager.admin_settings import AdminSettings, CrawlLimitsConflict
@@ -70,6 +71,113 @@ def _settings_store(service, **changes):
     state.write_json(path, document)
     service.settings = lambda: runtime.read_schedule(path)
     return AdminSettings(path)
+
+
+def test_reasoning_change_is_model_bound_and_only_retires_effective_changes(scheduler, materials_database, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import preview_policy, preview_store, vision
+    from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
+
+    service, _, _ = scheduler
+    service.repository = materials_database
+    store = _settings_store(service)
+    other = AdminSettings(store.path)
+    original = store.materials_snapshot()
+    identity = "b" * 64
+    manual = {"reasoningEffort": "fast", "reasoningModel": identity}
+    with pytest.raises(ValueError):
+        service.save_settings(store, original["revision"], manual)
+    service.intake = Intake(materials_database)
+    service.vision = worker = vision.VisionRuntime(SimpleNamespace(store=store), service)
+    worker.writes = service._writes
+    worker._weights = dict(model=identity, text="text", visual="visual", transcription="ocr")
+    monkeypatch.setattr(vision.model, "alive", lambda target: True)
+    levels = ("fast", "thorough")
+    worker._bind((1, 2, 3), levels)
+    assert worker.reasoning()["effective"] == "thorough"
+    initial = worker.preview_generation
+    assert initial
+    for invalid in ({"reasoningEffort": "bogus"}, {"reasoningModel": "a" * 64}, {"reasoningModel": ""}):
+        with pytest.raises(ValueError):
+            service.save_settings(store, original["revision"], manual | invalid)
+        assert other.materials_snapshot() == original
+    highest = service.save_settings(store, original["revision"], {
+        **manual, "validityEffort": "fast", "reasoningEffort": "thorough",
+        "reviewEffort": "thorough", "previewEffort": "thorough",
+    })
+    assert highest["settings"]["reasoningEffort"] == "thorough"
+    assert worker.current()
+    assert worker.reasoning()["savedByStage"] == worker.reasoning()["effectiveByStage"] == {
+        "validity": "fast", "understand": "thorough", "verify": "thorough", "public_review": "thorough",
+    }
+    with preview_store.connection(service.intake) as db:
+        assert preview_policy.read(db).generation == initial
+    with pytest.raises(ValueError):
+        service.save_settings(store, highest["revision"], {"reasoningEffort": "fast"})
+    saved = service.save_settings(store, highest["revision"], manual)
+    assert not worker.current()
+    with preview_store.connection(service.intake) as db:
+        assert preview_policy.read(db).generation == initial
+    assert not other.reset_reasoning(identity, {"reasoningEffort": "thorough"}, current=lambda: True)
+    assert not other.reset_reasoning("a" * 64, {"reasoningEffort": "fast"}, current=lambda: True)
+    assert other.materials_snapshot() == saved
+    later = service.save_settings(store, saved["revision"], {"idleSeconds": 40})
+    assert later["settings"] == saved["settings"] | {"idleSeconds": 40}
+    worker._bind((1, 2, 3), levels)
+    assert worker.reasoning()["effective"] == "fast"
+    assert worker.preview_generation == initial
+    review = service.save_settings(store, later["revision"], {"reviewEffort": "fast", "reasoningModel": identity})
+    worker._bind((1, 2, 3), levels)
+    assert worker.reasoning()["effectiveByStage"]["verify"] == "fast"
+    assert worker.preview_generation == initial
+    changed = service.save_settings(store, review["revision"], {
+        "validityEffort": "thorough", "previewEffort": "fast", "reasoningModel": identity,
+    })
+    with preview_store.connection(service.intake) as db:
+        assert not preview_policy.read(db).enabled("visual")
+    worker._bind((1, 2, 3), levels)
+    second = worker.preview_generation
+    assert second and second != initial
+    assert worker.reasoning()["effectiveByStage"] == {
+        "validity": "thorough", "understand": "fast", "verify": "fast", "public_review": "fast",
+    }
+    partial = service.save_settings(store, changed["revision"], {"reasoningEffort": "auto"})
+    assert partial["settings"]["reasoningModel"] == identity
+    worker._bind((1, 2, 3), levels)
+    assert worker.preview_generation == second
+    restored = service.save_settings(store, partial["revision"], {
+        "validityEffort": "auto", "reviewEffort": "auto", "previewEffort": "auto",
+    })
+    assert restored["settings"] == original["settings"] | {"idleSeconds": 40}
+    worker._bind((1, 2, 3), levels)
+    assert worker.reasoning()["effective"] == "thorough" and worker.preview_generation not in (initial, second)
+    service.save_settings(store, restored["revision"], manual)
+    worker._weights["model"] = "c" * 64
+    worker._bind((1, 2, 4), levels)
+    assert worker.reasoning()["effective"] == "thorough" and worker.reasoning()["notice"]
+    assert other.materials_snapshot() == restored
+
+
+@pytest.mark.parametrize("failure", ["retirement", "save"])
+def test_reasoning_write_failure_reprobes_without_saving(scheduler, monkeypatch, failure):
+    from vastarmorai_service_manager.materials_sync import preview_store
+
+    service, _, _ = scheduler
+    store = _settings_store(service)
+    original = store.materials_snapshot()
+    service.vision = Mock(scheduler=service)
+    service.vision.reasoning.return_value = {"ready": True, "effectiveByStage": {"public_review": "strong"},
+                                            "levels": ["quick", "strong"]}
+    retire = Mock(side_effect=OSError if failure == "retirement" else None)
+    write = Mock(side_effect=OSError)
+    monkeypatch.setattr(preview_store, "invalidate_reasoning", retire)
+    monkeypatch.setattr(state, "write_json", write)
+    with pytest.raises(OSError):
+        service.save_settings(store, original["revision"], {"previewEffort": "quick", "reasoningModel": "a" * 64})
+    assert write.call_count == int(failure == "save")
+    retire.assert_called_once()
+    service.vision.reasoning_changed.assert_called_once_with(
+        frozenset({"public_review"}), settings=original["settings"])
+    assert store.materials_snapshot() == original
 
 
 @pytest.mark.parametrize("action", ["scheduled", "update", "check", "supplement"])
@@ -421,16 +529,40 @@ def test_admission_single_flight_and_maintenance_cancellation(scheduler):
         service.submit("update")
 
 
-def test_failed_publication_discards_uncommitted_candidate(scheduler):
+@pytest.mark.parametrize("point", ["preload", "stop", "after_commit"])
+def test_publication_finalization_is_atomic_and_respects_a_lost_ack(scheduler, materials_database, point):
     service, _, engine = scheduler
-    service.repository.head.return_value.pending = 2
-    engine.run.return_value = {"complete": True, "candidate": 2}
-    service.publisher.publish.side_effect = RuntimeError("topology changed")
+    service.repository = repo = materials_database
+    parent = repo.head().active
+
+    def publish(targets, old, version, cancelled, *, task, report):
+        if point == "stop":
+            service._stop.set()
+            assert cancelled()
+            raise CancelledError
+        if point == "after_commit":
+            repo.activate(version, old, task=task, report=dict(report))
+            # A late completion must never discard the next operation.
+            repo.prepare_rollback(old)
+            raise RuntimeError("lost acknowledgement")
+        raise RuntimeError("topology changed")
+
+    engine.run.side_effect = lambda *a, **kw: {"complete": True, "candidate": repo.stage(parent, {})}
+    service.publisher.publish.side_effect = publish
     task = service.submit("update")
     service._worker.join(5)
-    service.repository.discard.assert_called_once_with(2)
-    assert service.repository.finish.call_args.args[:2] == (task, "failed")
-    assert service.status()["error"] == "topology changed"
+    assert not service._worker.is_alive() and not service._writes.failed
+    status = {"preload": "failed", "stop": "interrupted", "after_commit": "success"}[point]
+    assert repo.report(task)["status"] == status
+    if point == "after_commit":
+        assert repo.head().active == repo.report(task)["report"]["published"] != parent
+        assert repo.head().pending == parent
+        assert service.status()["error"] is None
+    else:
+        assert repo.head().pending is None and repo.head().active == parent
+        assert repo.confirmed_versions() == (parent,)
+        if point == "preload":
+            assert service.status()["error"] == "topology changed"
 
 
 def test_rollback_validates_displayed_pair(scheduler):
@@ -625,8 +757,8 @@ def test_reenabling_schedule_cannot_commit_a_cancelled_queued_command(scheduler,
         service._worker.join(5)
     service.repository.refresh.assert_not_called()
     service.repository.activate.assert_not_called()
-    if operation == "activate":
-        service.repository.discard.assert_called_once_with(2)
+    # The owner releases its candidate in the same transaction as finish.
+    service.repository.discard.assert_not_called()
     assert service.repository.finish.call_args.args[1] == "cancelled"
     external.committed.assert_not_called()
 
@@ -676,7 +808,7 @@ def test_publication_serializes_configuration_changes_and_drain(tmp_path, monkey
     repository.head.return_value = head
     runtime.publication_command(manager, confirm)
     repository.activate.assert_called_once_with(2, 1, generation=10, expected_epoch=6, max_versions=5,
-                                               task="abc", report=confirm["report"])
+                                               task="abc", report=confirm["report"], receipt=None)
 
 
 def test_two_readers_switch_history_and_publish_partial_update(scheduler, monkeypatch):

@@ -167,6 +167,61 @@ def test_replay_binding_requires_token_of_latest_post_to_that_stream():
     assert bindings.token_for(request("GET", "/v1/stream", second)) == second
 
 
+async def test_replay_requires_latest_accepted_turn_before_first_generation_id(tmp_path):
+    app = create_gateway_app({**_root_config(), "usageDb": str(tmp_path / "usage.sqlite3")},
+                             "http://127.0.0.1:8283", MCP_URLS)
+    sent = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    calls = []
+
+    async def upstream(request):
+        assert not {"x-vastarmor-task", "x-vastarmor-turn"}.intersection(request.headers)
+        calls.append(request.method)
+        if request.method == "POST":
+            index = calls.count("POST") - 1
+            if index == 2:
+                return httpx.Response(503)
+            sent[index].set()
+            await release[index].wait()
+        return httpx.Response(200, headers={"content-type": "text/event-stream",
+                                            "x-vastarmor-turn": "spoofed"}, content=b": prefill\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as internal:
+        _set_upstream_client(app, internal)
+        origin = "https://chat.example"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=origin,
+                                     headers={"origin": origin}) as browser:
+            task = {"id": str(uuid.uuid4()), "token": "a" * 64}
+            assert (await browser.post("/vastarmorai/tasks/start", json=task)).status_code == 204
+            token = {"x-vastarmor-task": task["token"]}
+            first, latest = ({**token, "x-vastarmor-turn": byte * 32} for byte in ("b", "c"))
+            replay = "/v1/stream?conv_id=thread&from=0"
+
+            async def generate(headers):
+                return await browser.post("/v1/chat/completions", headers={
+                    **headers, "x-conversation-id": "thread"}, json={"stream": True})
+
+            assert (await generate({**token, "x-vastarmor-turn": "bad"})).status_code == 400
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                previous = group.create_task(generate(first))
+                await sent[0].wait()
+                group.create_task(generate(latest))
+                await sent[1].wait()
+                release[0].set()
+                assert "x-vastarmor-turn" not in (await previous).headers
+                assert (await browser.get(replay, headers=latest)).status_code == 425
+                assert (await browser.get(replay, headers=first)).status_code == 409
+                release[1].set()
+            assert (await browser.get(replay, headers=first)).status_code == 409
+            assert (await browser.get(replay, headers=token)).status_code == 409
+            assert (await browser.get(replay + "&conv_id=other", headers=latest)).status_code == 400
+            accepted = await browser.get(replay, headers=latest)
+            assert accepted.status_code == 200 and accepted.headers["x-vastarmor-turn"] == "c" * 32
+            assert (await generate(first)).status_code == 503
+            assert (await browser.get(replay, headers=first)).status_code == 409
+            assert calls == ["POST", "POST", "GET", "POST"]
+
+
 async def test_official_chat_assets_and_real_generations_are_bound_to_one_task(tmp_path, monkeypatch):
     from vastarmorai_service_manager import ui_assets
 
@@ -256,11 +311,11 @@ async def test_generation_evidence_retries_once_after_transient_lock(
     attempts = []
     original = taskflow.record_generation
 
-    def record(path, token, *, final):
+    def record(path, token, *, final, writes):
         attempts.append(final)
         if len(attempts) - 1 in failures:
             raise sqlite3.OperationalError("database is locked")
-        original(path, token, final=final)
+        return original(path, token, final=final, writes=writes)
 
     monkeypatch.setattr(taskflow, "record_generation", record)
 

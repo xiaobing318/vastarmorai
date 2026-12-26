@@ -110,7 +110,7 @@ def _chart(root) -> str:
     return "\n".join(rows)
 
 
-def _media(package, owner: str, root, label: str, lines: list[str], anchors=None, table_lines=()):
+def _media(package, owner: str, root, label: str, line_count: int, anchors=None, table_lines=()):
     from .knowledge_files import _Table
 
     links = package.links(owner)
@@ -124,12 +124,11 @@ def _media(package, owner: str, root, label: str, lines: list[str], anchors=None
         n += 1
         if kind == "blip":
             pos = (anchors or {}).get(node, 0)
-            nearby = range(max(0, pos - 3), min(len(lines), pos + 4))
-            context = "\n".join(lines[i] for i in nearby if len(lines[i]) <= 512)
-            # A few neighbouring rows may omit the relevant header. Only a full
-            # table fragment can establish column bindings for publication.
+            nearby = range(max(0, pos - 3), min(line_count, pos + 4))
+            # Keep the table review restriction without copying nearby rows
+            # into the illustration. Only the table itself owns that text.
             tabular = any(i in table_lines for i in nearby)
-            for location, text, image, records in package.pictures(package.read(path), f"{label} 插图 {n}", context):
+            for location, text, image, records in package.pictures(package.read(path), f"{label} 插图 {n}"):
                 yield location, _Table(text, "") if tabular else text, image, records
         elif kind == "chart":
             chart = _chart(package.xml(path))
@@ -137,7 +136,8 @@ def _media(package, owner: str, root, label: str, lines: list[str], anchors=None
                 yield f"{label} 图表 {n}", package.charge(chart), None, []
         elif owner.startswith("xl/worksheets/"):
             _require(path.startswith("xl/drawings/"))
-            yield from _media(package, path, package.xml(path), f"{label} 绘图 {n}", lines, table_lines=range(len(lines)))
+            yield from _media(package, path, package.xml(path), f"{label} 绘图 {n}", line_count,
+                              table_lines=range(line_count))
 
 
 def _document(package, owner, root, label):
@@ -161,6 +161,9 @@ def _document(package, owner, root, label):
             anchors[image] = len(lines)
         lines.append(package.charge(line))
 
+    # Keep the original paragraph spacing and anchor offsets. A picture
+    # with no text runs has no separate passage.
+    has_text = False
     start = count = 0
     for node in root.iter("{*}p", "{*}tbl", "{*}tr"):
         if next(node.iterancestors("{*}tbl", "{*}tr", "{*}p"), None) is not None:
@@ -168,9 +171,11 @@ def _document(package, owner, root, label):
         kind = etree.QName(node).localname
         if kind == "p":
             append(node, _text(node))
+            has_text = has_text or node.find(".//{*}t") is not None
             continue
-        if start < len(lines):
+        if has_text:
             yield label if not count else f"{label} 表 {count} 后", "\n".join(lines[start:]), None, []
+        has_text = False
         count += 1
         rows = []
         # Word uses child elements and DrawingML uses attributes for merged cells.
@@ -188,9 +193,9 @@ def _document(package, owner, root, label):
             append(row, "\t".join(cells))
         yield from table_parts(rows, f"{label} 表 {count}", reliable=reliable)
         start = len(lines)
-    if start < len(lines):
+    if has_text:
         yield label if not count else f"{label} 表 {count} 后", "\n".join(lines[start:]), None, []
-    yield from _media(package, owner, root, label, lines, anchors, table_lines)
+    yield from _media(package, owner, root, label, len(lines), anchors, table_lines)
 
 
 def _worksheet(package, owner, root, label, shared):
@@ -228,7 +233,7 @@ def _worksheet(package, owner, root, label, shared):
         if cells:
             rows.append(cells)
     yield from table_parts(rows, label, addresses=True)
-    yield from _media(package, owner, root, label, ["\t".join(row) for row in rows], table_lines=range(len(rows)))
+    yield from _media(package, owner, root, label, len(rows), table_lines=range(len(rows)))
 
 
 def office_fragments(suffix: str, data: bytes, pictures=image_fragments):

@@ -8,9 +8,12 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from itertools import islice, takewhile
 
-from vastarmorai_mcp_materials import database, embedding_client as client, knowledge_vectors as vectors, vector_store
+from vastarmorai_mcp_materials import database, embedding_client as client, knowledge_vectors as vectors
+from vastarmorai_mcp_materials import pixel_access, vector_store
+from vastarmorai_mcp_materials.fragment_scope import checked_part
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_mcp_materials.retrieval import Vector
@@ -47,7 +50,8 @@ def _official_view(repository: Repository, revision: str, path: str, fragment: d
     return image_at(name, data, fragment["location"])
 
 
-def _view(repository: Repository, revision: str, item: dict, index: int, official_path: str | None = None) -> bytes:
+def _view(repository: Repository, revision: str, item: dict, index: int, official_path: str | None = None,
+          permits=pixel_access.NONE) -> bytes:
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
 
@@ -55,7 +59,9 @@ def _view(repository: Repository, revision: str, item: dict, index: int, officia
     from .knowledge_images import png_bytes
     from .knowledge_store import original
 
-    fragment = item["fragments"][index]
+    fragment = checked_part(item, index)
+    if not permits.key(revision, official_path or item["id"], item, index):
+        raise ValueError("原图未获当前审图许可")
     if official_path is not None:
         png = _official_view(repository, revision, official_path, fragment)
     else:
@@ -63,6 +69,8 @@ def _view(repository: Repository, revision: str, item: dict, index: int, officia
         png = image_at(item["name"], data, fragment["location"], related)
     if not png:
         raise ValueError("原件缺少对应图像")
+    if "pixelDigest" in fragment and sha256(png).hexdigest() != fragment["pixelDigest"]:
+        raise ValueError("原图与已核读画面不符")
     image = QImage.fromData(png, "PNG")
     if image.isNull():
         raise ValueError("无法读取图像片段")
@@ -78,6 +86,7 @@ class KnowledgeIndex:
 
     def __init__(self, repository: Repository, settings: EmbeddingSettings, writes: Writes,
                  cancelled: Callable[[], bool], report: Callable[[dict], None], *, image_retry: float = 0,
+                 permits: Callable[[str], pixel_access.Permits] | None = None,
                  parallelism: Parallelism = None, log: logging.Logger = logging.getLogger(__name__)):
         self.repository, self.settings, self.writes = repository, settings, writes
         self.cancelled, self.report, self.image_retry = cancelled, report, image_retry
@@ -87,6 +96,11 @@ class KnowledgeIndex:
         self.retry = 0.0
         self.pending = deque()
         self.stamp = None
+        self._permits = permits or (lambda revision: pixel_access.NONE)
+        self._access = pixel_access.NONE
+        self._has_images = False
+        self._check_after = 0.0
+        self._refresh = False
 
     def _prepare(self) -> None:
         source = self.repository.snapshot()
@@ -94,7 +108,12 @@ class KnowledgeIndex:
         self.official = build_snapshot(source).official if source.official else {}
         revision = source.head.revision
         self.path = vectors.cache_path(self.repository.path)
-        plan = vectors.plan(revision, self.items, self.settings, official=self.official)
+        self._has_images = any(part.get("visual") for source in (self.items, self.official)
+                               for item in source.values() for part in item["fragments"])
+        self._access = self._permits(revision) if self._has_images else pixel_access.NONE
+        self._check_after = time.monotonic() + 1
+        self._refresh = False
+        plan = vectors.plan(revision, self.items, self.settings, official=self.official, permits=self._access)
         self.target, self.images = plan.target, plan.images
         self.official_keys = {key for key, (owner, _) in self.images.items() if owner in self.official}
         self.pending.clear()
@@ -128,6 +147,12 @@ class KnowledgeIndex:
         try:
             if self.revision and self.repository.head().revision != self.revision:
                 return True
+            # An independent review can complete or be retired without a publication.
+            if self.revision and self._has_images and time.monotonic() >= self._check_after:
+                self._check_after = time.monotonic() + 1
+                self._refresh |= self._permits(self.revision) != self._access
+            if self._refresh:
+                return True
             if time.monotonic() < self.retry:
                 return False
             return (not self.revision or bool(self.pending)
@@ -143,6 +168,8 @@ class KnowledgeIndex:
     def _store(self, key: str, vector: Vector) -> None:
         # The index thread alone advances the ordered cursor and touches SQLite.
         with _commit(self.repository, self.revision, self.writes, self.cancelled):
+            if key in self.images:
+                self._authorize()
             vector_cache.put(self.path, self.target, self.generation, key, vector)
             self.pending.popleft()
             field = "imageDone" if key in self.images else "textDone"
@@ -179,13 +206,14 @@ class KnowledgeIndex:
 
         # Render on the owning thread. Only bounded, immutable PNGs cross
         # the worker boundary. Check activity and capacity again after I/O.
+        self._authorize()
         views = []
         for key in islice(self.pending, _width(self.parallelism, len(self.pending))):
             identity, index = self.images[key]
             official = identity if key in self.official_keys else None
             item = self.official[identity] if official is not None else self.items[identity]
             try:
-                png = _view(self.repository, self.revision, item, index, official)
+                png = _view(self.repository, self.revision, item, index, official, self._access)
             except (OSError, ImportError, ValueError, RuntimeError):
                 png = None
             views.append((key, png))
@@ -201,6 +229,7 @@ class KnowledgeIndex:
         # no calibration exists. Retain all unissued keys for the next turn.
         del images[_width(self.parallelism, len(images)):]
         rows = deque(self._infer_images(images)) if images else deque()
+        self._authorize()
         for key, png in views:
             if png is None:
                 self.pending.popleft()
@@ -214,6 +243,11 @@ class KnowledgeIndex:
                 self.retry = time.monotonic() + 30
                 self.progress["reason"] = "嵌入服务未接受图像，已保留文字向量，稍后重试"
 
+    def _authorize(self):
+        if not self._access.frames or not self._permits(self.revision).covers(self._access):
+            self._refresh = True
+            raise _Pause
+
     def _infer_images(self, images: list[bytes]) -> list[Vector | None]:
         wave = time.monotonic_ns()
         count = len(images)
@@ -225,6 +259,7 @@ class KnowledgeIndex:
                                event, time.monotonic_ns(), self.settings.pid, wave, i, count)
 
             try:
+                self._authorize()
                 remaining = 1.95 - (time.monotonic_ns() - wave) / 1_000_000_000
                 if remaining <= 0:
                     raise TimeoutError
@@ -257,7 +292,7 @@ class KnowledgeIndex:
     def advance(self, idle: Callable[[], bool]) -> None:
         """Return the reservation after one image wave or a short burst of text."""
         try:
-            if self.repository.head().revision != self.revision or not self.pending:
+            if self._refresh or self.repository.head().revision != self.revision or not self.pending:
                 self._prepare()
             started = time.monotonic()
             while self.pending and time.monotonic() < started + 0.35:

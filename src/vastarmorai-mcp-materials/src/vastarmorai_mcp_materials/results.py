@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from . import official_metrics
 from .config import MaterialSettings
 from .documents import (
     SITE_PAGES, _DRIVER_SECTION, _FULL_BODY_TERMS, _content_view, _evidence_status, _is_unverified, _string_list,
@@ -51,8 +52,9 @@ def build_response(
         for part in _split_invalidated(item, spec_requests, multiple=len(evidence) > 1)
     ]
     # A withheld SKU can impose an answer constraint without matching a requested variant.
-    matched_paths = {hit.document.relative_path for hit in hits}
-    coverage = [item.hit for item in evidence if item.hit and item.hit.document.relative_path in matched_paths]
+    matched = {hit.document.relative_path: hit for hit in hits}
+    coverage = [matched[item.hit.document.relative_path] if item.hit.measurements else item.hit
+                for item in evidence if item.hit and item.hit.document.relative_path in matched]
     mixed_support_evidence = len(evidence) > 1 and len({
         _evidence_status(hit.document.metadata) == "verified" for hit in coverage
     }) == 2
@@ -89,6 +91,10 @@ def build_response(
         "truncated": truncated,
     }
     missing_fields = _apply_evidence_guidance(response, evidence, passages, spec_requests)
+    if any(hit.measurements for hit in selected) and not response.get("safeAnswer"):
+        from .knowledge import _MEASUREMENT_GUIDANCE
+
+        response["answerGuidance"] += _MEASUREMENT_GUIDANCE
     if category == "SocialMedia" and album_request(prepared.text) and not response.get("safeAnswer"):
         response["answerGuidance"] = (
             "专辑入口只原样引用本轮官网导航中对应标签的完整链接，附官网 sourceUrl。"
@@ -174,7 +180,12 @@ def _render_results(
         verified = _evidence_status(document.metadata) == "verified"
         reviews = _applicable_reviews(document, prepared)
         view_body, omitted_sections = _content_view(document, prepared, reviews) if verified else ("", ())
-        if (verified and document.metadata.get("page_type") == "official_channels"
+        if verified and hit.measurements:
+            content, was_truncated = official_metrics.passage(hit.measurements, allowance)
+            if not content:
+                truncated = True
+                continue
+        elif (verified and document.metadata.get("page_type") == "official_channels"
                 and official_hotline(prepared.text)):
             line = hotline_line(view_body)
             # A partial phone number is unusable. Only include a complete field.
@@ -320,6 +331,15 @@ def _answer_guidance(
         guidance.append(
             "通用栏目按 column 区分归属。columnKind=list 仅提供目录，查询正文时按文章标题重新检索。"
             "产品规格、驱动、质保等业务事实只采用对应业务页面的核验结果。"
+        )
+    if any("[官网原件](" in row["content"] and not _result_unverified(row)
+           and row.get("bodyStatus") != "metadata_only" for row in results):
+        guidance.append(
+            "引用已核验的附件读数时，直接保留原文中的对象、档位、指标、数值和单位。"
+            "原文是简写时按原标签回答，不推测缩写含义。单行完整回答所问读数且证据一致时，"
+            "正文只引用匹配的那一行，保留适用条件，不要复述或补写缺项。"
+            "末尾另列来源，在同一行用“官网页面”和“官网原件”作两个 Markdown 链接的标题。"
+            "页面地址取该条结果的 sourceUrl，原件地址取摘录同行的官网原件链接。仅使用本轮返回的真实地址。"
         )
     if any("适用条件【" in result["content"] for result in results):
         guidance.append(

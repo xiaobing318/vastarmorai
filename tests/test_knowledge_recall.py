@@ -7,12 +7,13 @@ from types import SimpleNamespace
 import pytest
 
 from tests import knowledge_recall as recall
+from tests import pixel_permissions
+from tests.evidence_fixtures import reviewed
+from tests.test_knowledge_search import _record
 
 
 def _chart(pp, metric="total_tps"):
-    row = {"metric": metric, "channel": "batched", "gpu": "R9700", "model": "Qwen4-35B-A3B",
-           "mode": "native", "cards": 2, "quantization": "Q6_K", "split": "", "category": "",
-           "pp": pp, "tg": 128, "ctx": 98304, "concurrency": 8, "median": 123.4 if pp == 512 else 567.8}
+    row = _record(median=123.4 if pp == 512 else 567.8, pp=pp, metric=metric, gpu="R9700")
     return {"location": "总览", "facts": [], "records": [row], "summary": f"总览 {pp} {metric}", "visual": True}
 
 
@@ -26,9 +27,11 @@ def source():
     for i in range(93):
         parts[str(i)] = [_chart(512, "prompt_tps")]
     entries = {
-        key: {"dataset": "test", "state": "ready", "overview": "资料", "name": key + (".pdf" if key == "a" else ".png"),
-              "digest": key, "fragments": group} for key, group in parts.items()
+        key: reviewed({"dataset": "test", "state": "ready", "overview": "资料",
+                       "name": key + (".pdf" if key == "a" else ".png"), "digest": key, "fragments": group})
+        for key, group in parts.items()
     }
+    entries = {owner: recall.database.serving_pair(item) for owner, item in entries.items()}
     return recall.database.Snapshot(recall.database.Head(2, 1, None, 4, "1" * 32), 2, {}, {}, {}, knowledge=entries)
 
 
@@ -40,6 +43,15 @@ def test_no_false_top_one_credit_for_a_tie_or_below_threshold():
     assert recall._rank({}, {"a"}, .7)["firstRelevantRank"] is None
 
 
+def test_pdf_control_requires_a_reviewed_literal_passage(source):
+    entries = source.knowledge
+    assert recall._expected(entries)["platform"] == {("a", 0)}
+    part = entries["a"]["fragments"][0]
+    assert part["facts"] == part.pop("literals")
+    with pytest.raises(ValueError, match="缺少题组证据"):
+        recall._expected(entries)
+
+
 @pytest.fixture
 def service(tmp_path, source, monkeypatch):
     settings = recall.EmbeddingSettings(12345, "1" * 64, 100, 1.0, "local",
@@ -48,6 +60,8 @@ def service(tmp_path, source, monkeypatch):
     monkeypatch.setattr(recall, "_instance", lambda *_: ("run", settings))
     monkeypatch.setattr(recall.database, "snapshot", lambda *_: source)
     monkeypatch.setattr(recall.database, "head", lambda *_: source.head)
+    grants = pixel_permissions.allowed(source.head.revision, source.knowledge)
+    monkeypatch.setattr(pixel_permissions, "current", lambda *_: grants)
     monkeypatch.setattr(recall.vector_store, "stamp", lambda *_: 1)
     index = {("a", 0): 0, ("a", 1): 1, ("b", 0): 2, ("c", 0): 3, ("d", 0): 4}
 

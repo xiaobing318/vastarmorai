@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import CancelledError
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -114,6 +115,8 @@ def publication_command(manager: Supervisor, payload: dict) -> Targets:
         if "task" in payload:
             # Read the retention limit from the same bytes as the revision.
             settings = validate_configuration_data(json.loads(raw.decode("utf-8-sig")))["materialsSync"]
-            repository.activate(head.pending, head.active, generation=head.operation, expected_epoch=head.epoch,
-                                max_versions=settings["maxVersions"], task=payload["task"], report=payload["report"])
+            with payload.get("activation", nullcontext)() as receipt:
+                repository.activate(head.pending, head.active, generation=head.operation, expected_epoch=head.epoch,
+                                    max_versions=settings["maxVersions"], task=payload["task"],
+                                    report=payload["report"], receipt=receipt)
     return targets

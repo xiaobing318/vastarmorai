@@ -14,7 +14,9 @@ from .installation import check_link
 CREDENTIAL = "admin-auth.json"
 DATABASES = ("analytics.sqlite3", "sessions.sqlite3")
 TASKS = {
-    "webui_tasks": {"id", "token_hash", "started", "inference_started", "generated", "ended", "elapsed", "state"},
+    "webui_tasks": {"id", "token_hash", "run_id", "started", "inference_started", "generated", "ended",
+                    "elapsed", "state"},
+    "webui_task_run": {"singleton", "run_id", "owner", "closed"},
     "webui_task_maintenance": {"singleton", "last_cleanup"},
 }
 

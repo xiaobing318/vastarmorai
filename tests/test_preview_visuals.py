@@ -353,7 +353,6 @@ async def test_live_oracle_checks_every_preview_and_tile_without_passing_selecti
 
 def test_visual_mode_has_one_browser_pause_and_does_not_use_chart_fixtures(monkeypatch):
     from contextlib import contextmanager
-    import json
     from pathlib import Path
     from tempfile import TemporaryDirectory
     from types import SimpleNamespace
@@ -367,11 +366,6 @@ def test_visual_mode_has_one_browser_pause_and_does_not_use_chart_fixtures(monke
     def deployment(cli, root, args, snapshot, *, key):
         assert not key and args.visuals and not args.full
         root.mkdir()
-        config = root / "config.json"
-        config.write_text(json.dumps({"gateway": {"maxConcurrentMcpRequests": 1}}))
-        endpoints = {"vastarmorai-mcp-materials": "", "vastarmorai-mcp-websearch": ""}
-        runtime = {"configPath": str(config), "endpoints": endpoints}
-        monkeypatch.setattr(live.materials_live, "_runtime", lambda *_: (None, runtime))
         yield None, "http://127.0.0.1:20000", root, None
 
     def prepare(*args, official):
@@ -388,6 +382,7 @@ def test_visual_mode_has_one_browser_pause_and_does_not_use_chart_fixtures(monke
         monkeypatch.setattr(live.materials_installed, "deployment", deployment)
         monkeypatch.setattr(live.preview_samples, "samples", lambda **_: pytest.fail("unexpected chart input"))
         monkeypatch.setattr(live.materials_latency, "supervisor_peak", lambda *_: 0)
+        monkeypatch.setattr(live, "_verify_readers", lambda *_: {})
         monkeypatch.setattr(live, "_prepare", prepare)
         monkeypatch.setattr(live, "_wait", lambda *args, official: None if official else head)
         monkeypatch.setattr(live.preview_protocol, "visual_suite", suit)

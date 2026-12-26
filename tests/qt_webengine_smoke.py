@@ -12,8 +12,8 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QEvent, Qt, QUrl
-from PySide6.QtGui import QColor
-from PySide6.QtTest import QSignalSpy
+from PySide6.QtGui import QColor, QInputMethodEvent
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from vastarmorai_mcp_materials.database import reader, snapshot
@@ -74,16 +74,69 @@ def verify_resize(window, view) -> None:
         raise RuntimeError("Resizing reloaded the page or changed the signed-in administration site")
 
 
+def verify_collection_input(view) -> None:
+    """Keep the IME's preedit selection across a real status refresh in the desktop renderer."""
+    script(view, "document.querySelector('.materials button[data-view=knowledge]').click()")
+    create = ".knowledge button[data-action=create]"
+    wait_for(lambda: script(view, f"document.querySelector('{create}')?.disabled === false"),
+             "The collection creation action is unavailable")
+    script(view, f"document.querySelector('{create}').click()")
+    wait_for(lambda: script(view, "document.activeElement?.id === 'collection-name' && document.hasFocus()"),
+             "The new collection name did not receive focus")
+    target = QApplication.focusObject()
+    if target is None or target is not view.focusProxy():
+        raise RuntimeError("The WebEngine input method has no focus target")
+    script(view, """(() => {
+        const input = document.querySelector('dialog[open] input[type=file]')
+        const data = new DataTransfer()
+        data.items.add(new File(['中文资料'], '说明.txt', {type: 'text/plain'}))
+        input.files = data.files
+        input.dispatchEvent(new Event('change', {bubbles: true}))
+    })()""")
+    QApplication.sendEvent(target, QInputMethodEvent("zhongwen", []))
+    wait_for(lambda: script(view, "document.activeElement.value === 'zhongwen'"),
+             "Preedit text did not reach WebEngine")
+    poll = """performance.getEntriesByType('resource').filter(
+        item => new URL(item.name).pathname.endsWith('/knowledge/status')).length"""
+    before = script(view, poll)
+    script(view, "document.dispatchEvent(new Event('visibilitychange'))")
+    wait_for(lambda: script(view, poll) > before, "Missing collection status refresh during composition")
+    QTest.keyClick(target, Qt.Key.Key_Return)
+    if not script(view, """document.activeElement.id === 'collection-name'
+            && document.activeElement.value === 'zhongwen'
+            && document.querySelector('button[data-action=preview]')?.disabled"""):
+        raise RuntimeError("Preedit was interrupted or could be submitted while composing")
+    commit = QInputMethodEvent()
+    commit.setCommitString("中文")
+    QApplication.sendEvent(target, commit)
+    wait_for(lambda: script(view, "document.activeElement.value === '中文'"),
+             "The Chinese candidate did not replace preedit text")
+    QTest.keyClicks(target, "A3")
+    wait_for(lambda: script(view, """document.activeElement.value === '中文A3'
+             && !document.querySelector('button[data-action=preview]').disabled"""),
+             "The mixed collection name is not ready for preview")
+    script(view, "document.querySelector('button[data-action=preview]').click()")
+    wait_for(lambda: script(view, "document.querySelector('dialog[open] h3')?.textContent.includes('中文A3')"),
+             "Collection preview did not retain the committed name")
+    script(view, "document.querySelector('button[data-action=discard]').click()")
+    wait_for(lambda: script(view, "!document.querySelector('#collection-name')"),
+             "Cancelling the uploaded draft did not close the form")
+
+
 def verify_materials_export(view, root: Path) -> None:
     """Use the WebEngine session to obtain a different ticket after cancellation."""
     script(view, """Array.from(document.querySelectorAll('[role=tab]')).find(
         item => ['资料库', 'Materials'].includes(item.textContent.trim())).click()""")
     button = ".materials .switcher .download button:first-child"
     full = ".materials .switcher .download button:nth-child(2)"
-    wait_for(lambda: script(view, f"!!document.querySelector('{button}, .materials .unavailable')"),
+    navigation = ".materials button[data-view=knowledge], .materials .unavailable"
+    wait_for(lambda: script(view, f"!!document.querySelector('{navigation}')"),
              "Materials administration did not load")
     if script(view, "!!document.querySelector('.materials .unavailable')"):
         return  # A custom directory has no managed database.
+    verify_collection_input(view)
+    script(view, "document.querySelector('.materials button[data-view=versions]').click()")
+    wait_for(lambda: script(view, f"!!document.querySelector('{button}')"), "Missing export action")
     # Pick the oldest edition if multiple are retained. This must not activate it.
     version = script(view, """(() => {
         const select = document.querySelector('.materials .selection select')

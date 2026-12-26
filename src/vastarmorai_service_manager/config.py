@@ -15,6 +15,7 @@ from vastarmorai_mcp_runtime.paths import checked_path, paths
 from vastarmorai_mcp_runtime.endpoints import http_origin, positive_timeout
 
 from .deployment_paths import CONFIGURATION_VERSION, resolve_path
+from .materials_sync import reasoning_policy
 from .preset import render_preset
 from .providers import get_provider, instance_tools, is_service_id
 
@@ -222,6 +223,8 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
     schedule = raw.setdefault("materialsSync", {})
     for key, field in schema["properties"]["materialsSync"]["properties"].items():
         schedule.setdefault(key, field["default"])
+    if reasoning_policy.has_manual(schedule) != bool(schedule["reasoningModel"]):
+        raise ValueError("materialsSync.reasoningModel must be present only for manual effort selections")
     admin = raw.setdefault("admin", {})
     admin.setdefault("host", "127.0.0.1")
     admin.setdefault("port", 31811)

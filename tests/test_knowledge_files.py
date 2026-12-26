@@ -9,9 +9,10 @@ from weakref import ref
 from zipfile import ZIP_DEFLATED, ZipFile
 import zlib
 
+import httpx
 import pytest
 
-from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_images
+from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_images, knowledge_understand
 from vastarmorai_service_manager.materials_sync.knowledge_files import html_image_sources, image_at, iter_fragments
 
 
@@ -24,13 +25,21 @@ def test_paragraphs_preserve_original_text(name, encoding):
     assert parts[0]["location"] != parts[1]["location"] and parts[0]["text"].endswith("\n")
 
 
+@pytest.mark.parametrize("name,payload", [
+    ("p.txt", b" " * 120), ("p.md", b"\n"), ("p.csv", b'""\r\n'), ("p.html", b"<p>   </p>"),
+])
+def test_blank_text_units_are_still_model_inputs(name, payload):
+    part, = iter_fragments(name, payload)
+    assert part["location"] and part["text"] == "" and part["image"] is None
+
+
 def test_csv_preserves_quoted_cells():
     part, = iter_fragments("values.CSV", b'GPU,score,condition\r\nA,42,"x,y"\r\n')
     assert part["text"] == "GPU\tscore\tcondition\nA\t42\tx,y"
 
 
 @pytest.mark.parametrize("ext,payload", [
-    ("txt", b"\x00raw"), ("md", b""), ("txt", b" " * 120), ("txt", b"Z" * (4096 * 512 + 1)),
+    ("txt", b"\x00raw"), ("md", b""), ("txt", b"Z" * (4096 * 512 + 1)),
     ("csv", b'a,b\nk,"unclosed'), ("html", b"<script>abc</script>"),
     ("html", b"<html hidden>abc</html>"), ("html", b"x" * ((5 << 20) + 1)), ("xlsx", b"test"),
     ("ppt", b"unsupported"), ("doc", b"unsupported"), ("xls", b"unsupported"), ("zip", b"PK"),
@@ -66,7 +75,9 @@ def test_static_html_local_and_https_share_only_supplied_images():
     images = {"chart.png": _picture()}
     local = list(iter_fragments("test.htm", raw, images))
     assert local == list(iter_fragments("https://example.org/", raw, images))
-    assert len(local) == 2 and local[1]["image"] and "曲线" in local[1]["text"]
+    assert len(local) == 2 and local[1]["image"] and local[1]["text"] == ""
+    image, = iter_fragments("test.htm", raw, images, skip={"网页正文"})
+    assert image == local[1] and knowledge_understand.extract(image)["facts"] == []
     assert local[0]["text"] == "数据说明\n曲线\n条件"
 
 
@@ -153,21 +164,81 @@ def test_invalid_embedded_records_do_not_override_visual_evidence(bad):
         assert part["image"] and not part["records"]
 
 
-def _pdf():
-    # A text page and a scan-like page containing only a raster. No desktop app or files required.
-    content = (b"BT /F1 14 Tf 10 40 Td (Hello) Tj ET", b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q")
-    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>"]
-    for part in (5, 6):
-        objects.append(b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> "
-                       b"/MediaBox [0 0 120 80] /Contents %d 0 R >>" % part)
+def _pdf(content=None):
+    # A text page and a scan-like page by default. No desktop app or files required.
+    if content is None:
+        content = (b"BT /F1 14 Tf 10 40 Td (Hello) Tj ET",
+                   b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q")
+    count = len(content)
+    pages = b" ".join(b"%d 0 R" % (i + 3) for i in range(count))
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Count %d /Kids [%s] >>" % (count, pages)]
+    for i in range(count):
+        objects.append(b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 %d 0 R >> >> "
+                       b"/MediaBox [0 0 120 80] /Contents %d 0 R >>" % (2 * count + 3, count + 3 + i))
     objects.extend(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(chunk), chunk) for chunk in content)
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     data = b"%PDF-1.5\n"
-    xref = b"xref\n0 8\n0000000000 65535 f \n"
+    size = len(objects) + 1
+    xref = b"xref\n0 %d\n0000000000 65535 f \n" % size
     for number, obj in enumerate(objects, 1):
         xref += b"%010d 00000 n \n" % len(data)
         data += b"%d 0 obj\n%s\nendobj\n" % (number, obj)
-    return data + xref + b"trailer\n<< /Root 1 0 R /Size 8 >>\nstartxref\n%d\n%%%%EOF" % len(data)
+    return data + xref + b"trailer\n<< /Root 1 0 R /Size %d >>\nstartxref\n%d\n%%%%EOF" % (size, len(data))
+
+
+def _mixed_pdf():
+    # A white page, an inline raster without a text layer and a very light mark.
+    return _pdf([b"q Q", b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q",
+                 b"0.99 g 10 10 60 60 re f"])
+
+
+async def test_pdf_white_scan_and_faint_pages_reach_visual_request_in_order():
+    pytest.importorskip("PySide6.QtPdf")
+    from PySide6.QtGui import QImage
+
+    from tests.test_knowledge_understand import _stream
+
+    data = _mixed_pdf()
+    expected = [f"PDF 第 {i} 页" for i in range(1, 4)]
+    sent = []
+
+    def request(req):
+        body = json.loads(req.content)
+        assert body["response_format"] == {"type": "json_object"} and body["reasoning_effort"] == "low"
+        prompt, picture = body["messages"][0]["content"]
+        assert expected[len(sent)] in prompt["text"] and picture["type"] == "image_url"
+        prefix, payload = picture["image_url"]["url"].split(",", 1)
+        assert prefix == "data:image/png;base64"
+        sent.append(b64decode(payload, validate=True))
+        return httpx.Response(200, text=_stream(json.dumps({"summary": "模型对当前页的独立说明"})))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(request), base_url="http://unit",
+                                 params={"model": "test"}) as client:
+        with knowledge_understand.vision_model.reasoning("low"):
+            for part in iter_fragments("mixed.pdf", data):
+                assert not part["text"]
+                result = await knowledge_understand.understand(client, 0, part)
+                assert result["location"] == part["location"]
+    assert sent == [image_at("mixed.pdf", data, location) for location in expected]
+    images = [QImage.fromData(png) for png in sent]
+    assert all(view.size().toTuple() == (180, 120) for view in images)
+    blank, scan, faint = [view.pixelColor(60, 60).red() for view in images]
+    assert blank == 255 and scan == 0 and 250 <= faint < 255
+
+
+def test_sparse_retry_renders_only_requested_gap_and_retains_physical_limit(monkeypatch):
+    pytest.importorskip("PySide6.QtPdf")
+    data = _mixed_pdf()
+    rendered = []
+    monkeypatch.setattr(knowledge_files, "_render", lambda doc, page: rendered.append(page) or b"scan")
+    done = {"PDF 第 1 页", "PDF 第 3 页"}
+    layout = list(iter_fragments("a.pdf", data, skip=done, outline=True))
+    assert len(layout) == 3 and all(p["visual"] for p in layout) and not rendered
+    gap, = iter_fragments("a.pdf", data, skip=done)
+    assert gap["location"] == "PDF 第 2 页" and rendered == [1]
+    monkeypatch.setattr(knowledge_files, "_MAX_FRAGMENTS", 2)
+    with pytest.raises(ValueError, match="片段"):
+        list(iter_fragments("a.pdf", data, skip=done))
 
 
 def test_pdf_both_text_and_scan_pages_in_worker():
@@ -214,6 +285,13 @@ def _office(parts):
     return buf.getvalue()
 
 
+def test_word_preserves_blank_text_runs_and_paragraph_breaks():
+    for body, expected in (("<p><t>  </t></p>", ""), ("<p><t>A</t></p><p/><p><t>B</t></p>", "A\n\nB")):
+        data = _office({"word/document.xml": f"<document>{body}</document>"})
+        part, = iter_fragments("a.docx", data)
+        assert part["text"] == expected
+
+
 def test_word_text_table_and_anchor_image():
     data = _office({
         "word/document.xml": f'<document {_R}><p><t>正文</t></p><tbl><tr><tc><p><t>型号</t></p></tc>'
@@ -223,7 +301,9 @@ def test_word_text_table_and_anchor_image():
     })
     text, table, pic = iter_fragments("x.docx", data)
     assert text["text"] == "正文" and table["text"] == "型号\tQ1"
-    assert pic["image"] and "Q1" in pic["text"] and pic["tableHeader"] == ""
+    assert pic["image"] and pic["text"] == "" and pic["tableHeader"] == ""
+    alone, = iter_fragments("x.docx", data, skip={text["location"], table["location"]})
+    assert alone == pic and knowledge_understand.extract(alone)["facts"] == []
 
 
 def test_presentation_uses_slide_order_and_chart_cache():

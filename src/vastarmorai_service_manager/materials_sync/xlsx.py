@@ -200,7 +200,7 @@ def _reference(official) -> dict[str, str]:
 
 def _compare(fields, panels: dict[str, dict], sku: str, variant: str, conflicts: set[str]) -> list[dict]:
     result, seen = [], set()
-    for locator, label, value in fields:
+    for number, (locator, label, value) in enumerate(fields):
         key = _key(label)
         _require(key and key != "型号" and key not in seen and len(label) <= 128 and len(value) <= 1024,
                  "参数字段重复或过长")
@@ -219,9 +219,25 @@ def _compare(fields, panels: dict[str, dict], sku: str, variant: str, conflicts:
         else:
             status, basis = "conflict", f"与官网{panel}有差异，以官网记录为准（{current}）"
         result.append({"text": f"{label}：{value}", "scope": sku, "condition": variant,
-                       "locator": locator, "method": "xlsx",
+                       "locator": locator, "fieldIndex": number, "method": "xlsx",
                        "basis": f"{variant} {basis}".strip(), "status": status})
     return result
+
+
+def located(field: dict, part: dict) -> dict | None:
+    """Bind a vertical product field to the visible worksheet and its actual value cell."""
+    sheet, _, address = field["locator"].rpartition("!")
+    match = _CELL.fullmatch(address)
+    if not sheet or not match or part.get("visual"):
+        return None
+    if not re.fullmatch(r"工作表 " + re.escape(sheet) + r"(?: 行 \d+–\d+)?(?: 第 \d+ 段)?", part["location"]):
+        return None
+    if not re.search(r"(?:^|[\n\t])" + address + "=", part["text"]):
+        return None
+    values = (field["locator"], field["scope"], field["condition"], field["text"])
+    return {"text": " · ".join(filter(None, values)), "field": field["text"], "row": int(match[2]),
+            "locator": field["locator"], "scope": field["scope"], "condition": field["condition"],
+            "fieldIndex": field["fieldIndex"]}
 
 
 def candidates(data: bytes, facts: dict) -> list[dict]:

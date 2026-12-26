@@ -9,7 +9,7 @@ import pytest
 
 from tests.test_installation import NEXT_VERSION, sandbox
 from vastarmorai_service_manager import (
-    cli, installation, lifecycle_gate, maintenance_data, session_archive, state, taskflow, ui_assets,
+    cli, installation, lifecycle_gate, maintenance_data, migration, session_archive, state, taskflow, ui_assets,
 )
 from vastarmorai_service_manager.analytics import UsageStore
 from vastarmorai_service_manager.config import read_json
@@ -102,6 +102,21 @@ def test_upgrade_preserves_sessions_tasks_and_credentials(installed, monkeypatch
     with session_archive.open_db(data / "sessions.sqlite3") as session, closing(sqlite3.connect(usage)) as db:
         assert session.execute("SELECT data FROM archive_payloads").fetchone()["data"] == b"abc"
         assert db.execute("SELECT started FROM webui_tasks").fetchone() == (31,)
+
+
+@pytest.mark.parametrize("change", [
+    "ALTER TABLE webui_tasks DROP COLUMN run_id",
+    "ALTER TABLE webui_task_run DROP COLUMN owner",
+    "ALTER TABLE webui_task_run DROP COLUMN closed",
+])
+def test_task_database_requires_complete_ownership_schema(tmp_path, change):
+    path = tmp_path / "analytics.sqlite3"
+    taskflow.activate_run(path, "c" * 32)
+    migration.validate_data(tmp_path, full=True)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(change)
+    with pytest.raises(ValueError, match="表结构"):
+        migration.validate_data(tmp_path)
 
 
 @pytest.mark.parametrize("name", [

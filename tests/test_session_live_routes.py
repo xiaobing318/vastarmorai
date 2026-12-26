@@ -35,6 +35,19 @@ def start(conv="first"):
 
 
 @pytest.mark.asyncio
+async def test_live_rejects_old_start_before_reserving_a_fresh_archive(tmp_path):
+    db = tmp_path / "sessions.sqlite3"
+    run_id = "a" * 32
+    app = Starlette(routes=session_live_routes.gateway_live_routes(db, [CHAT], KEY, run_id=run_id))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=CHAT,
+                                 headers={"origin": CHAT, "x-archive-source": SOURCE}) as client:
+        stale = await client.post(WRITER, json={**start(), "run": "b" * 32})
+        assert stale.status_code == 410 and not db.exists()
+        current = await client.post(WRITER, json={**start(), "run": run_id})
+        assert current.status_code == 200 and current.json()["run"] == run_id
+
+
+@pytest.mark.asyncio
 async def test_private_gateway_role_registers_both_live_endpoints_with_its_run_key(tmp_path, monkeypatch):
     config, _ = managed_gateway(tmp_path, monkeypatch, allowedOrigins=[CHAT])
     apps = []

@@ -182,7 +182,10 @@ def test_document_request_filter_validation(store):
 
     result = read(b"status=citable&source=a.html")
     assert json.loads(result.body)["items"][0]["path"] == ARTICLE
-    for query in (b"status=unexpected", b"source=%00", b"source=" + b"x" * 513,
+    assert json.loads(read(b"section=Knowledge&origin=manual").body)["total"] == 0
+    assert json.loads(read(b"origin=official").body)["total"] == store.documents()["total"]
+    for query in (b"origin=invalid", b"origin=manual&origin=official", b"section=Knowledge&section=Products",
+                  b"section=unknown", b"status=unexpected", b"source=%00", b"source=" + b"x" * 513,
                   b"status=citable&status=restricted", b"source=ok&source=ignored"):
         with pytest.raises(AdminError) as exc:
             read(query)

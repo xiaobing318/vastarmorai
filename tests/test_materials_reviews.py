@@ -89,6 +89,14 @@ def _publish(repo, request):
     return candidate
 
 
+def _legacy_publish(repo, request):
+    """Recreate a pre-pipeline manual decision for rollback, retention and veto tests only."""
+    from unittest.mock import patch
+    assert request["action"] == "approve"
+    with patch.object(reviews, "_reviewed", lambda row: row["method"] in ("xlsx", "vision", "understanding")):
+        return _publish(repo, request)
+
+
 def _export(repo, tmp_path, version=None):
     dest = tmp_path / ("all" if version is None else str(version))
     dest.mkdir()
@@ -107,11 +115,12 @@ def test_refresh_reopen_export_and_revoke_without_resurrection(site, tmp_path):
     repo, pages = site
     _image(repo)
     pending, = reviews.listing(repo)["items"]
-    assert pending["status"] == "pending" and not reviews.automatic(repo)
+    assert pending["status"] == "pending" and "matched" not in pending
     assert TRANSCRIPT not in _body(repo)
     assert repo.overview()["reviewCounts"]["pending"] == 1
+    assert repo.overview()["reviewCounts"]["unverifiedCount"] == 1
     before = _request(repo, "approve", pending["id"])
-    assert _publish(repo, before) == 3
+    assert _legacy_publish(repo, before) == 3
     assert _body(repo).count(TRANSCRIPT) == 1
     assert reviews.next_image(repo, MODEL) is None
     with pytest.raises(catalog.StaleRevision):
@@ -175,18 +184,30 @@ def test_model_replacement_stale_revision_and_failed_recognition(site):
     changed = reviews.next_image(repo, MODEL)
     reviews.submit_image(repo, changed, MODEL, "", error="原件过大")
     failed, = reviews.listing(repo)["items"]
-    assert failed["error"] and not reviews.automatic(repo)
+    assert failed["error"] and "matched" not in failed
     with pytest.raises(ValueError):
         reviews.validate(repo, **_request(repo, "approve", failed["id"]))
     assert TRANSCRIPT not in _body(repo)
 
 
-def test_independent_match_authorizes_only_identical_current_text(site):
+def test_identical_body_and_transcript_still_need_independent_review(site):
     repo, pages = site
     _image(repo, CURRENT)
-    command = reviews.automatic(repo)
+    pending, = reviews.listing(repo)["items"]
+    assert pending["status"] == "pending" and "matched" not in pending
+    assert _body(repo).count(CURRENT) == 1 and not repo.sources()[KEY].get("reviewedFacts")
+    command = _request(repo, "approve", pending["id"])
+    assert "独立复核" in pending["error"]
+    with pytest.raises(ValueError):
+        reviews.apply(repo, **command)
+    assert not repo.head().pending
+    _copy(repo, CURRENT, location="图片 总览")
+    assessed, = reviews.listing(repo)["items"]
+    assert assessed["method"] == "understanding" and assessed["proof"]["stage"] == "verify"
+    command = _request(repo, "approve", assessed["id"])
     assert _publish(repo, command)
-    assert not reviews.automatic(repo)
+    approved, = repo.sources()[KEY]["reviewedFacts"]
+    assert approved["manual"] == "approved" and not approved.get("automatic")
     pages[BRAND] = _brand().replace(CURRENT.encode(), "品牌愿景已修改".encode())
     assert _run(repo)["candidate"]
     assert CURRENT not in _body(repo)
@@ -197,7 +218,7 @@ def test_independent_match_authorizes_only_identical_current_text(site):
 
 def test_candidate_replacement_cancel_and_database_switch(site):
     repo, _ = site
-    _image(repo)
+    _copy(repo, TRANSCRIPT)
     one, = reviews.listing(repo)["items"]
     with pytest.raises(CancelledError):
         reviews.apply(repo, **_request(repo, "approve", one["id"]), cancelled=lambda: True)
@@ -218,8 +239,8 @@ def test_candidate_replacement_cancel_and_database_switch(site):
 def test_cache_loss_and_full_rotation_cannot_clear_a_revocation(site):
     repo, _ = site
     _image(repo, CURRENT)
-    command = reviews.automatic(repo)
-    _publish(repo, command)
+    command = _request(repo, "approve", reviews.listing(repo)["items"][0]["id"])
+    _legacy_publish(repo, command)
     _publish(repo, _request(repo, "revoke", command["ids"][0]))
     # Simulate a new clean publication without any retained review transcripts.
     raw = repo.snapshot().documents[KEY]
@@ -230,7 +251,7 @@ def test_cache_loss_and_full_rotation_cannot_clear_a_revocation(site):
     shutil.rmtree(vector_store.cache_path(repo.path).parent)
     _image(repo, CURRENT)
     record, = reviews.listing(repo)["items"]
-    assert record["status"] == "revoked" and not reviews.automatic(repo)
+    assert record["status"] == "revoked" and "matched" not in record
 
 
 def _prepare(repo, records, data):
@@ -262,7 +283,7 @@ def test_same_image_bound_to_two_skus_is_reviewed_and_revoked_separately(site):
     _image(repo)
     a, b = reviews.listing(repo)["items"]
     assert a["id"] != b["id"] and a["sha256"] == b["sha256"] and a["scope"] != b["scope"]
-    assert _publish(repo, _request(repo, "approve", a["id"], b["id"])) == 4
+    assert _legacy_publish(repo, _request(repo, "approve", a["id"], b["id"])) == 4
     assert TRANSCRIPT in _body(repo, a["path"]) and TRANSCRIPT in _body(repo, b["path"])
     assert _publish(repo, _request(repo, "revoke", a["id"])) == 5
     assert TRANSCRIPT not in _body(repo, a["path"]) and TRANSCRIPT in _body(repo, b["path"])
@@ -282,7 +303,7 @@ def test_manual_approval_does_not_restore_unverified_material(site):
     _image(repo)
     item, = reviews.listing(repo)["items"]
     assert not _body(repo, path)
-    _publish(repo, _request(repo, "approve", item["id"]))
+    _legacy_publish(repo, _request(repo, "approve", item["id"]))
     assert TRANSCRIPT in _body(repo, path)
     _publish(repo, _request(repo, "revoke", item["id"]))
     assert not _body(repo, path)
@@ -304,7 +325,10 @@ def test_xlsx_candidates_require_matching_sku_and_nonconflicting_fields(site):
     assert missing["scope"] == "AH-02" and missing["error"]
     with pytest.raises(ValueError):
         reviews.validate(repo, **_request(repo, "approve", ready["id"], missing["id"]))
-    _publish(repo, _request(repo, "approve", ready["id"]))
+    with pytest.raises(ValueError):
+        reviews.apply(repo, **_request(repo, "approve", ready["id"]))
+    assert not repo.head().pending and "独立复核" in ready["error"]
+    _legacy_publish(repo, _request(repo, "approve", ready["id"]))
     assert "AH-01（参数1!B7" in _body(repo, record.path) and "涡轮散热" in _body(repo, record.path)
     with database.reader(repo.path) as db:
         assert reviews.stats(db)["approved"] == 1
@@ -335,7 +359,7 @@ def test_visual_claim_must_not_replace_a_product_field(site):
     _prepare(repo, [record], PNG)
     _image(repo, "显存大小：1 6GB")
     conflict, = reviews.listing(repo)["items"]
-    assert conflict["error"] and reviews.automatic(repo) is None
+    assert conflict["error"] and "matched" not in conflict
     with pytest.raises(ValueError):
         reviews.apply(repo, **_request(repo, "approve", conflict["id"]))
     assert "16GB" in _body(repo, record.path) and "1 6GB" not in _body(repo, record.path)
@@ -344,7 +368,7 @@ def test_visual_claim_must_not_replace_a_product_field(site):
 def test_pending_image_wrong_model_cannot_be_confirmed(site):
     repo, _ = site
     _image(repo, CURRENT)
-    request = reviews.automatic(repo)
+    request = _request(repo, "approve", reviews.listing(repo)["items"][0]["id"])
     repo.vision_model = ""
     disabled, = reviews.listing(repo)["items"]
     assert disabled["error"]
@@ -382,7 +406,7 @@ def test_one_claim_on_two_image_urls_revoke_all_proofs_before_activation(site):
     _image(repo)
     a, b = reviews.listing(repo)["items"]
     assert a["id"] != b["id"] and a["sha256"] == b["sha256"] and a["url"] != b["url"]
-    active = _publish(repo, _request(repo, "approve", a["id"], b["id"]))
+    active = _legacy_publish(repo, _request(repo, "approve", a["id"], b["id"]))
     old_raw, old_source = repo.snapshot().documents[KEY], repo.sources()[KEY]
     assert len({fact["claim"] for fact in old_source["reviewedFacts"]}) == 1
     assert TRANSCRIPT in _body(repo)
@@ -414,7 +438,7 @@ def test_image_only_article_approval_cannot_release_other_restrictions(site):
     item, = reviews.listing(repo)["items"]
     assert item["status"] == "pending" and item["path"] == path
     assert TRANSCRIPT not in _body(repo, path)
-    _publish(repo, _request(repo, "approve", item["id"]))
+    _legacy_publish(repo, _request(repo, "approve", item["id"]))
     assert TRANSCRIPT in _body(repo, path)
     prior = repo.sources()[path]
     for reason in ("官方目录缺失", "官网标题不一致"):
@@ -470,7 +494,7 @@ def test_product_review_scope_and_revoked_label_do_not_republish_old_value(site)
     _prepare(repo, [record], PNG)
     _image(repo, "风扇直径：108mm")
     row, = reviews.listing(repo)["items"]
-    _publish(repo, _request(repo, "approve", row["id"]))
+    _legacy_publish(repo, _request(repo, "approve", row["id"]))
     doc = parse_document(record.path, repo.snapshot().documents[record.path])
     assert json.loads(doc.metadata["reviewed_fields"][0]) == {"scope": "AH-01", "text": "风扇直径：108mm"}
     _publish(repo, _request(repo, "revoke", row["id"]))
@@ -513,7 +537,7 @@ def test_sheet_qualifier_binds_claim_body_metadata_and_cannot_reuse_old_proposal
     base = verification.render(record.path, record, None, repo.assets(), "2026-12-17", [], "")
     merged = reviews.merge(repo, record.path, base, prior, repo.sources()[record.path], repo.assets())
     assert "涡轮散热" not in merged.raw
-    _publish(repo, _request(repo, "approve", item["id"]))
+    _legacy_publish(repo, _request(repo, "approve", item["id"]))
     doc = parse_document(record.path, repo.snapshot().documents[record.path])
     assert "适用条件【短背板】 散热：涡轮散热" in doc.body
     assert json.loads(doc.metadata["reviewed_fields"][0])["condition"] == "短背板"
@@ -609,8 +633,11 @@ def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", **fragmen
         "binding": official_copies.binding(path, raw, source, links),
         "fragments": [{"url": url, "sha256": links[url], "name": "image.png", "location": "原件局部", "text": "",
                        "summary": "模型摘要不得直接回答", "visual": True, "uncertain": "",
-                       "pending": list(claims), **fragment}],
+                       "pending": list(claims), "safety": "allowed", **fragment}],
     }
+    if claims and "proofs" not in fragment:
+        from tests.evidence_fixtures import reviewed
+        reviewed(source["understanding"], official=True)
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={path: source["understanding"]}), parent)
 
@@ -653,7 +680,7 @@ def test_interpreted_attachment_explicit_approval_rejection_revoke_and_crawl(sit
     _copy(repo, CURRENT, TRANSCRIPT)
     same, new = reviews.listing(repo)["items"]
     assert same["method"] == new["method"] == "understanding"
-    assert not reviews.automatic(repo) and TRANSCRIPT not in _body(repo)
+    assert not same.get("matched") and TRANSCRIPT not in _body(repo)
     assert _publish(repo, _request(repo, "reject", same["id"])) is None
     _publish(repo, _request(repo, "approve", new["id"]))
     assert TRANSCRIPT in _body(repo) and "模型摘要" not in _body(repo)
@@ -673,7 +700,7 @@ def test_interpretation_does_not_inherit_transcription_or_obsolete_binding(site)
     repo, pages = site
     _image(repo, TRANSCRIPT)
     old, = reviews.listing(repo)["items"]
-    _publish(repo, _request(repo, "approve", old["id"]))
+    _legacy_publish(repo, _request(repo, "approve", old["id"]))
     claim = "新理解独有的表述"
     _copy(repo, claim)
     new = next(row for row in reviews.listing(repo)["items"] if row["method"] == "understanding")
@@ -695,7 +722,7 @@ def test_revoking_transcript_revokes_same_interpreted_claim(site):
     _copy(repo, TRANSCRIPT)
     proposals = {row["method"]: row["id"] for row in reviews.listing(repo)["items"]}
     assert set(proposals) == {"vision", "understanding"}
-    _publish(repo, _request(repo, "approve", *proposals.values()))
+    _legacy_publish(repo, _request(repo, "approve", *proposals.values()))
     assert TRANSCRIPT in _body(repo)
     _publish(repo, _request(repo, "revoke", proposals["vision"]))
     assert TRANSCRIPT not in _body(repo)
@@ -736,18 +763,28 @@ def test_new_official_file_approval_respects_explicit_product_fields(site, suffi
                              facts=facts, asset_urls=(url,))
     _prepare(repo, [record], workbook() if suffix == "xlsx" else b"archived")
     _copy(repo, "显存大小：8GB", "显 存大小：32GB", "适配：AH-02", "适配：RX 9070", "显存容量：8GB",
-          "特点：显存大小8GB", "散热：涡轮散热",
+          "特点：显存大小8GB", "散热：双风扇\n三个模式", "散热：\u2028双风扇", "散热：涡轮散热",
           path=record.path, url=url, name="sheet.png")
     rows = [row for row in reviews.listing(repo)["items"] if row["method"] == "understanding"]
     *invalid, ok = rows
-    assert len(invalid) == 6
+    assert len(invalid) == 8
     for item in invalid:
         assert item["error"]
         with pytest.raises(ValueError):
             reviews.validate(repo, **_request(repo, "approve", item["id"]))
     if suffix == "zip":
         assert "sheet.png" in ok["basis"]
-    _publish(repo, _request(repo, "approve", ok["id"]))
+    if suffix == "xlsx":
+        # Identical wording on an unrelated image does not identify a workbook cell.
+        with pytest.raises(ValueError, match="参数表"):
+            _publish(repo, _request(repo, "approve", ok["id"]))
+        ok, = [row for row in reviews.listing(repo)["items"] if row["method"] == "xlsx"]
+        assert ok["locator"] == "参数1!B7"
+        with pytest.raises(ValueError):
+            _publish(repo, _request(repo, "approve", ok["id"]))
+        _legacy_publish(repo, _request(repo, "approve", ok["id"]))
+    else:
+        _publish(repo, _request(repo, "approve", ok["id"]))
     assert "散热：涡轮散热" in _body(repo, record.path)
     assert "显存大小：16GB" in _body(repo, record.path) and "8GB" not in _body(repo, record.path)
     if suffix == "xlsx":

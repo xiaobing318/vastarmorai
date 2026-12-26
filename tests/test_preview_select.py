@@ -22,7 +22,7 @@ def select(manager, channel, monkeypatch):
     scheduler = manager.materials_sync
     scheduler.intake = object()
     scheduler.vision.identities = {"visual": "private-fingerprint"}
-    scheduler.vision.current = lambda: True
+    scheduler.vision.current = lambda purpose: purpose == "public_review"
     scheduler.vision._resident = server.model.resident.return_value
     monkeypatch.setattr(preview_refs, "statements", Mock(return_value=_LINES))
 

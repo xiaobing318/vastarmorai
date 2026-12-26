@@ -753,7 +753,7 @@ def test_foreground_enters_between_idle_observation_and_dispatch(repository, mon
     assert events == ["entered", "sent", "observed", "idle", "sent"]
 
 
-def test_official_interpretation_reranks_only_existing_evidence(repository):
+def test_private_official_summary_cannot_rerank_or_enter_embedding_prompts(repository):
     from vastarmorai_mcp_materials.config import MaterialSettings
     from vastarmorai_mcp_materials.database_index import DatabaseIndex
 
@@ -762,22 +762,20 @@ def test_official_interpretation_reranks_only_existing_evidence(repository):
     subject = "技术研发中心"
     before = index.search("AboutVASTARMOR", subject)
     assert len(before["results"]) == 2
-    second = before["results"][1]
-    owner = second["relativePath"]
+    owner = before["results"][1]["relativePath"]
     copy = {"overview": "技术研发中心", "state": "ready",
-            "fragments": [{"summary": "非公开推断", "text": "禁止替代原文"}]}
+            "fragments": [{"location": "正文", "summary": "非公开推断", "text": "禁止替代原文"}]}
     enhanced = replace(source, official={owner: copy})
     index._snapshot = loaded = build_snapshot(enhanced)
     doc = next(d for d in loaded.documents if d.relative_path == owner)
-    assert "非公开推断" in doc.interpretation and "非公开推断" not in doc.searchable
+    assert not doc.interpretation and "非公开推断" not in doc.searchable
     after = index.search("AboutVASTARMOR", subject)
-    assert after["results"][0]["sourceUrl"] == second["sourceUrl"]
-    assert after["results"][0]["content"] == second["content"]
+    assert after == before
     assert "非公开推断" not in str(after) and "禁止替代原文" not in str(after)
     assert not index.search("AboutVASTARMOR", "非公开推断")["results"]
     manifest = vector_store.manifest(source.head.revision, loaded.documents, SETTINGS)
-    prompts = [manifest.prompts[key] for key in manifest.documents[owner]]
-    assert len(prompts) == 2 and "非公开推断" in prompts[1] and "禁止替代原文" not in prompts[1]
+    baseline = vector_store.manifest(source.head.revision, build_snapshot(source).documents, SETTINGS)
+    assert manifest.prompts == baseline.prompts and manifest.documents == baseline.documents
     withheld = build_snapshot(replace(enhanced, restrictions={owner: "原件变化"}))
     assert not withheld.official and not any(d.interpretation for d in withheld.documents)
     assert owner not in vector_store.manifest(source.head.revision, withheld.documents, SETTINGS).documents
@@ -786,6 +784,7 @@ def test_official_interpretation_reranks_only_existing_evidence(repository):
 
 
 def test_official_picture_scores_keep_the_same_scope_and_query_vector(repository, monkeypatch):
+    from tests.evidence_fixtures import reviewed
     from vastarmorai_mcp_materials import database_index, knowledge_vectors
     from vastarmorai_mcp_materials.config import MaterialSettings
 
@@ -796,7 +795,10 @@ def test_official_picture_scores_keep_the_same_scope_and_query_vector(repository
     ))
     subject = "技术研发"
     owner = index.search("AboutVASTARMOR", subject)["results"][1]["relativePath"]
-    official = {owner: {"overview": "", "state": "ready", "fragments": [{"visual": True}]}}
+    official = {owner: reviewed({"overview": "私有摘要", "state": "ready", "fragments": [{
+        "visual": True, "location": "图片 总览", "observationModel": "model",
+        "observations": ["桌边放有陶瓷花瓶"],
+    }]}, official=True)}
     index._snapshot = loaded = build_snapshot(replace(source, official=official))
     index._ready = database_index._ReadyIndex(
         loaded.version, loaded.epoch, retrieval.model_key(settings), 1,
@@ -812,7 +814,8 @@ def test_official_picture_scores_keep_the_same_scope_and_query_vector(repository
     pictures.assert_called_once()
     _, revision, vector, paths, copies, _ = pictures.call_args.args
     assert revision == source.head.revision and vector is VECTOR and set(paths) == {FIRST, OTHER}
-    assert copies == official
+    assert copies == loaded.official and "私有摘要" not in str(copies)
+    assert copies[owner]["fragments"][0]["observations"] == ["桌边放有陶瓷花瓶"]
     for scoped in ("AH-TEST 技术研发", "R9700 技术研发", "无关气象"):
         assert not index.search("AboutVASTARMOR", scoped)["results"]
     assert pictures.call_count == encode.call_count == 1

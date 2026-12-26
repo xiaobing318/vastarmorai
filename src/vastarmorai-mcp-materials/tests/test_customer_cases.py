@@ -97,6 +97,15 @@ def test_driver_rollback_feedback_is_not_a_download_request(index: MaterialIndex
     assert {row["pageType"] for row in mixed["results"]} >= {"technical_support_article", "driver_entry"}
 
 
+@pytest.mark.parametrize("query", ["工包卡改过 BIOS 能保吗", "保修期内显卡有划痕一定能送保吗"])
+def test_eligibility_guidance_separates_policy_from_case_decisions(index: MaterialIndex, query: str) -> None:
+    response = index.search("ServiceSupport", query)
+    assert response["results"][0]["pageType"] == "warranty_policy"
+    guidance = response["answerGuidance"]
+    assert "首句先说明个案的实际认定由售后核实" in guidance
+    assert "全文不得直接判定个案" in guidance and "除外条件" in guidance
+
+
 def test_repair_progress_needs_official_handoff(index: MaterialIndex) -> None:
     response = index.search("ServiceSupport", "维修进度怎么查")
     first = response["results"][0]

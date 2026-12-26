@@ -12,10 +12,15 @@ import psutil
 
 from . import knowledge_metrics as metrics
 from .config import MaterialSettings
+from .database import pair_stamp
+from .evidence_projection import digest
+from .fragment_scope import searchable
+from .query import _query_tokens
 from .terms import _normalise
 
 VERIFY_PATH = "/vastarmorai/internal/knowledge/verify"
 FACT_LIMIT = 32
+FACT_CHARACTER_LIMIT = FACT_LIMIT * 600
 BUDGET = 15.0
 _peer: dict = {}
 
@@ -129,24 +134,81 @@ def record_facts(part: dict, query: str, indices: list[int]) -> list[str]:
     return [metrics.describe(rows[i]) for i in indices]
 
 
+def mapped(part: dict, refs: list[dict], *, chart: bool) -> list[int]:
+    """Translate immutable source numbers to current positions only after checking all digests."""
+    rows = part["records" if chart else "facts"]
+    expected = part["recordRefs" if chart else "factRefs"]
+    offsets = {ref["index"]: i for i, ref in enumerate(expected)}
+    if (not isinstance(refs, list) or not 0 < len(refs) <= FACT_LIMIT
+            or not len(offsets) == len(expected) == len(rows)):
+        raise ValueError("原件核读编号无效")
+    result = []
+    for ref in refs:
+        if (not isinstance(ref, dict) or type(ref.get("index")) is not int
+                or type(ref.get("row", 0)) is not int or ref["index"] not in offsets):
+            raise ValueError("核读证据未获准")
+        i = offsets[ref["index"]]
+        if i in result or ref != expected[i] or digest(rows[i]) != ref["digest"]:
+            raise ValueError("核读证据编号或摘要不匹配")
+        result.append(i)
+    return result
+
+
+def _bounded_facts(rows: list[str], query: str, indices: list[int] | None) -> list[int]:
+    """Keep explicit matches near the end of long tables within the single-request budget."""
+    if indices is None:
+        indices = list(range(len(rows)))
+    if (not isinstance(indices, list) or not 0 < len(indices) <= len(rows)
+            or any(type(i) is not int or not 0 <= i < len(rows) for i in indices)
+            or len(set(indices)) != len(indices)):
+        raise ValueError("原件核读候选编号无效")
+    if len(indices) <= FACT_LIMIT and sum(len(rows[i]) for i in indices) <= FACT_CHARACTER_LIMIT:
+        return indices
+    tokens = _query_tokens(_normalise(query))
+
+    def relevance(i: int) -> int:
+        return len(tokens & _query_tokens(_normalise(rows[i])))
+
+    remaining = FACT_CHARACTER_LIMIT
+    chosen = []
+    for i in sorted(indices, key=relevance, reverse=True):
+        if len(rows[i]) <= remaining:
+            chosen.append(i)
+            remaining -= len(rows[i])
+            if len(chosen) == FACT_LIMIT:
+                break
+    return chosen
+
+
 def verify(settings: MaterialSettings, revision: str, entry: dict, index: int, query: str,
-           *, records: list[int] | None = None) -> list[str] | None:
+           *, facts: list[int] | None = None, records: list[int] | None = None) -> list[str] | None:
     """Return only local approved facts. None preserves direct search on any outage."""
     if settings.database is None or not _peer:
         return None
     try:
+        if (not searchable(entry) or type(index) is not int or index < 0
+                or entry["stamp"] != pair_stamp(entry)):
+            return None
         part = entry["fragments"][index]
         payload = {"revision": revision, "id": entry["id"], "index": index, "query": query,
-                   "deadline": time.monotonic() + BUDGET}
+                   "deadline": time.monotonic() + BUDGET, "stamp": entry["stamp"]}
         if records is None:
-            facts = part["facts"]
+            indices = _bounded_facts(part["facts"], query, facts)
+            refs = [part["factRefs"][i] for i in indices]
+            if mapped(part, refs, chart=False) != indices:
+                return None
+            candidates = [part["facts"][i] for i in indices]
+            payload["facts"] = refs
         else:
-            facts = record_facts(part, query, records)
-            payload.update(records=records, stamp=entry["stamp"])
-        if not facts:
-            return None
+            if facts is not None:
+                return None
+            candidates = record_facts(part, query, records)
+            refs = [part["recordRefs"][i] for i in records]
+            if mapped(part, refs, chart=True) != records:
+                return None
+            payload["records"] = refs
         # Run on the originating MCP request's event loop and cancellation scope.
         reply = anyio.from_thread.run(_request, payload)
-        return None if reply is None else [facts[i] for i in selection(reply, len(facts))]
+        return None if reply is None else [candidates[i] for i in selection(reply, len(candidates))]
     except (KeyError, IndexError, OSError, RuntimeError, ValueError, TypeError, httpx.HTTPError, RecursionError):
         return None

@@ -3,10 +3,14 @@ import time
 
 import pytest
 
+from tests import pixel_permissions
+from tests.evidence_fixtures import reviewed
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _DOC, _KEY, repo
 from tests.test_knowledge_vectors import _worker
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _prepare, _publish, _request
+from tests.test_materials_reviews import (
+    BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _publish, _request,
+)
 from tests.test_materials_xlsx import workbook
 from tests.test_product_images import package
 from vastarmorai_mcp_materials import knowledge_vectors, official_previews, preview_candidates, retrieval
@@ -25,9 +29,16 @@ def _site(repo, claim="北部站点流量测试为 47 L/min", url=IMAGE, name="p
     _copy(repo, claim, name=name, url=url, location=location)
 
 
+def _piece(copy, source, *claims, **fields):
+    """Bind a pending assessment to the exact page, crop or archive member."""
+    part = dict(source, pending=list(claims), candidates=list(claims), proofs=[], **fields)
+    reviewed({"binding": copy["binding"], "fragments": [part]}, official=True)
+    return part
+
+
 def _approve(repo):
     rows = [row for row in reviews.listing(repo)["items"] if row["method"] == "understanding"]
-    assert rows
+    assert rows and all(not row.get("error") and row["proof"]["stage"] == "verify" for row in rows)
     _publish(repo, _request(repo, "approve", *(r["id"] for r in rows)))
     return repo.sources()[KEY]["reviewedFacts"]
 
@@ -126,8 +137,11 @@ def test_approved_worksheet_projects_only_returned_column_and_condition(repo):
                              facts=facts, asset_urls=(url,))
     _prepare(repo, [record], workbook(code="AH-01  长背板\nAH-02  短背板"))
     ready = [row for row in reviews.listing(repo)["items"] if row["scope"] == "AH-02"]
-    assert len(ready) == 1
-    _publish(repo, _request(repo, "approve", ready[0]["id"]))
+    assert len(ready) == 1 and ready[0]["method"] == "xlsx"
+    request = _request(repo, "approve", ready[0]["id"])
+    with pytest.raises(ValueError):
+        _publish(repo, request)
+    _legacy_publish(repo, request)
     candidate, = _search(repo, "AH-02 短背板 散热", "Products")[0]
     assert official_previews.resolve(build_snapshot(repo.snapshot()), candidate) == {
         "columns": ["产品编号", "适用条件", "散热"], "rows": [["AH-02", "短背板", "涡轮散热"]],
@@ -142,11 +156,11 @@ def test_pdf_second_piece_matches_only_its_page_and_respects_sibling_veto(repo, 
     monkeypatch.setattr(knowledge_files, "_MAX_TEXT", 3)
     data = _pdf().replace(b"/Kids [3 0 R 4 0 R]", b"/Kids [4 0 R 3 0 R]")
     _site(repo, url=IMAGE.replace(".png", ".pdf"), name="poster.pdf", location="PDF 第 2 页 第 2 段", data=data)
-    copy = repo.snapshot().official[KEY]
+    copy = repo.sources()[KEY]["understanding"]
     hit, = copy["fragments"]
-    first = {**hit, "location": "PDF 第 1 页", "pending": []}
-    sibling = {**first, "location": "PDF 第 2 页 第 1 段"}
-    copy["fragments"] = [first, sibling, {**hit, "visual": False}]
+    first = _piece(copy, hit, location="PDF 第 1 页")
+    sibling = _piece(copy, hit, location="PDF 第 2 页 第 1 段")
+    copy["fragments"] = [first, sibling, _piece(copy, hit, *hit["pending"], visual=False)]
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={KEY: copy}), parent)
     _approve(repo)
@@ -162,7 +176,8 @@ def test_pdf_second_piece_matches_only_its_page_and_respects_sibling_veto(repo, 
     assert issued["page"] == 2
     assert preview_refs.Renderer().read(intake, "reader", MODEL, issued["ref"], "info", 0, 0)["page"] == 2
 
-    copy["fragments"][1]["deferred"] = {"独立记录": "存在冲突"}
+    copy = repo.sources()[KEY]["understanding"]
+    copy["fragments"][1] = _piece(copy, sibling, "独立记录", deferred={"独立记录": "存在冲突"})
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={KEY: copy}), parent)
     view = preview_store.view(intake, repo.head().revision, MODEL)
@@ -177,9 +192,9 @@ def test_archive_member_and_fragment_vector_scores_keep_distinct_identities(repo
     data = package(("front.png", _picture(width=36)), ("rear.png", _picture(width=54)))
     url = IMAGE.replace(".png", ".zip")
     _site(repo, url=url, name="rear.png", data=data)
-    copy = repo.snapshot().official[KEY]
+    copy = repo.sources()[KEY]["understanding"]
     hit, = copy["fragments"]
-    copy["fragments"].insert(0, {**hit, "name": "front.png", "pending": ["南部站点流量测试为 38 L/min"]})
+    copy["fragments"].insert(0, _piece(copy, hit, "南部站点流量测试为 38 L/min", name="front.png"))
     parent = repo.head().active
     metadata = {**repo.assets()[url], "mime": "application/zip"}
     repo.activate(repo.stage(parent, {}, assets={url: metadata}, understandings={KEY: copy}), parent)
@@ -193,6 +208,7 @@ def test_archive_member_and_fragment_vector_scores_keep_distinct_identities(repo
     a, b = retrieval.checked_vector([1, 0, 0]), retrieval.checked_vector([0, 1, 0])
     monkeypatch.setattr(embedding_client, "request_image",
                         lambda _, payload, **kwargs: a if QImage.fromData(payload).width() == 36 else b)
+    pixel_permissions.peer(monkeypatch, repo)
     _worker(repo, settings, []).advance(lambda: True)
     with preview_candidates.capture():
         scores = knowledge_vectors.official_scores(settings, revision, a, [KEY], source.official, time.monotonic() + 2)

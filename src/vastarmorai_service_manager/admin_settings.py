@@ -6,9 +6,9 @@ import hmac
 import json
 import secrets
 from contextlib import contextmanager
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vastarmorai_mcp_runtime.paths import checked_path, home_lease
 from vastarmorai_mcp_websearch.config import installation_key_file, valid_provider_key
@@ -19,7 +19,11 @@ from .config import (
     GATEWAY_CAPACITY_FIELDS, gateway_capacity, gateway_ranges,
     child_settings, preset_config, read_json, validate_configuration_data,
 )
+from .materials_sync import reasoning_policy
 from .materials_sync.limits import CrawlLimits
+
+if TYPE_CHECKING:
+    from .materials_sync.vision import VisionRuntime
 
 
 PAID_PROVIDERS = ("brave", "tavily", "exa", "perplexity", "deepseek")
@@ -55,6 +59,44 @@ def _instance_edit(document: dict) -> dict:
     else:
         del config["materialsSync"]
     return config
+
+
+def _check_reasoning(vision: VisionRuntime | None, changes: dict, previous: dict,
+                     updated: dict) -> frozenset[str] | None:
+    """Return the stages to cancel, an empty set for equivalent edits, or None for unrelated edits."""
+    if changes.keys().isdisjoint(reasoning_policy.FIELDS.values()):
+        if "reasoningModel" in changes:
+            raise ValueError("materialsSync.reasoningModel requires an effort field")
+        return None
+    before, after = reasoning_policy.saved(previous), reasoning_policy.saved(updated)
+    identity = updated["reasoningModel"]
+    if previous["reasoningModel"] and identity and previous["reasoningModel"] != identity:
+        raise ValueError("Cannot rebind materialsSync preferences to another model")
+    edited = frozenset(stage for stage in after if before[stage] != after[stage])
+    if not edited:
+        return None
+    manual = {after[stage] for stage in edited if after[stage] != "auto"}
+    if manual:
+        if vision is None or "reasoningModel" not in changes:
+            raise ValueError("Select a native materialsSync effort on the current managed model")
+        for effort in manual:
+            vision.validate_reasoning(identity, effort)
+    if vision is None:
+        return None
+    capabilities = vision.reasoning()
+    if capabilities["ready"]:
+        levels = capabilities["levels"]
+        current = capabilities["effectiveByStage"]
+    else:
+        if manual:
+            raise ValueError("Model capabilities changed during materialsSync edit")
+        # Another stage may still be draining on this verified worker.
+        levels = vision.live_levels()
+        if levels is None:
+            return edited
+        current = reasoning_policy.effective(previous, levels)
+    target = reasoning_policy.effective(updated, levels)
+    return frozenset(stage for stage in edited if target[stage] != current[stage])
 
 
 class AdminSettings:
@@ -192,22 +234,45 @@ class AdminSettings:
         with self._locked():
             return self._materials_view(read_json(self.path), self._secrets())
 
-    def save_materials(self, revision: str, settings: dict, *, busy: bool = False) -> dict[str, Any]:
-        """Merge the schedule and any supplied changes without writing omitted defaults."""
+    def reset_reasoning(self, identity: str, stale: dict[str, str], *, current: Callable[[], bool]) -> bool:
+        """Clear only the unsupported stages observed before taking the config lock."""
+        with self._locked():
+            document = read_json(self.path)
+            settings = validate_configuration_data(document)["materialsSync"]
+            if (not stale or settings["reasoningModel"] != identity
+                    or any(field not in reasoning_policy.FIELDS.values() or effort == "auto"
+                           or settings[field] != effort for field, effort in stale.items())):
+                return False
+            section = document["materialsSync"]
+            section.update(dict.fromkeys(stale, "auto"))
+            if not reasoning_policy.has_manual(section):
+                section["reasoningModel"] = ""
+            if not current():
+                return False
+            state.write_json(self.path, document)
+            return True
+
+    def save_materials(self, revision: str, settings: dict, *, busy: bool = False,
+                       vision: VisionRuntime | None = None) -> dict[str, Any]:
+        """Merge a partial edit and verify the result without writing omitted defaults."""
         with self._locked():
             document = read_json(self.path)
             keys = self._secrets()
             if _revision(document, keys) != revision:
                 raise RevisionConflict("Settings changed. Refresh before saving.")
-            if not isinstance(settings, dict) or not {"enabled", "dailyAt"} <= settings.keys():
-                raise ValueError("Expected materialsSync.enabled and materialsSync.dailyAt")
+            if not isinstance(settings, dict) or not settings:
+                raise ValueError("Expected a nonempty materialsSync edit")
             section = document.setdefault("materialsSync", {})
             if not isinstance(section, dict):
                 raise ValueError("Invalid materialsSync configuration")
             previous = validate_configuration_data(document)["materialsSync"]
             section.update(settings)
+            if (previous["reasoningModel"] and "reasoningModel" not in settings
+                    and not reasoning_policy.has_manual(section)):
+                section["reasoningModel"] = ""
             result = self._materials_view(document, keys)
             updated = result["settings"]
+            recheck = _check_reasoning(vision, settings, previous, updated)
             if busy and CrawlLimits.from_settings(updated) != CrawlLimits.from_settings(previous):
                 raise CrawlLimitsConflict("资料任务结束后才能修改采集参数")
             if result["revision"] != revision:
@@ -220,7 +285,24 @@ class AdminSettings:
                                         previous_at=previous["dailyAt"] if previous["enabled"] else None)
                     except ValueError as exc:
                         raise RuntimeError("自动更新记录无法安全保存") from exc
-                state.write_json(self.path, document)
+                if recheck and "public_review" in recheck:
+                    from .materials_sync import preview_continuity, preview_store
+
+                    # Freeze before publishing the new setting. Even a failed save needs a fresh binding.
+                    saved = False
+                    try:
+                        preview_store.invalidate_reasoning(vision.scheduler.intake)
+                        state.write_json(self.path, document)
+                        saved = True
+                    except preview_continuity.Unavailable as exc:
+                        raise RuntimeError("公开预览审核记录无法核验") from exc
+                    finally:
+                        if not saved:
+                            vision.reasoning_changed(frozenset({"public_review"}), settings=previous)
+                else:
+                    state.write_json(self.path, document)
+                if recheck is not None:
+                    vision.reasoning_changed(recheck, settings=updated)
             return result
 
     def snapshot(self) -> dict[str, Any]:

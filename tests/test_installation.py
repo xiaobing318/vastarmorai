@@ -1028,6 +1028,8 @@ def test_upgrade_keeps_explicit_or_missing_materials_settings(user, monkeypatch,
     assert load_config(config, validate_files=False).raw["materialsSync"] == {
         "enabled": True, "dailyAt": "17:15", "hybrid": hybrid is not False, "maxVersions": 3,
         "idleSeconds": 30, "requestsPerSecond": 2 if rate is None else rate,
+        "validityEffort": "auto", "reasoningEffort": "auto", "reviewEffort": "auto",
+        "previewEffort": "auto", "reasoningModel": "",
         "maxInFlight": 4, "parserThreads": 2, "networkRetries": 2, "maxRoundMinutes": 45, "maxRequests": 2000,
     }
 

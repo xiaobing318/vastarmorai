@@ -413,6 +413,10 @@ def _apply_evidence_guidance(
                 if absent:
                     scope["returned"] = False
                     missing_fields = True
+                elif scope["returned"] and hit.measurements and passage is not None:
+                    from .official_metrics import line
+                    shown = set(passage.splitlines())
+                    scope["returned"] = any(line(cell) in shown for cell in hit.measurements)
                 elif scope["returned"] and passage is not None:
                     scope["returned"] = _passage_supports(query, document, passage, requests)
             if document.video_details is not None:

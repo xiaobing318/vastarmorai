@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from tests.evidence_fixtures import accepted, reviewed
 from tests.test_knowledge_search import _entry, _record, HEAD, SETTINGS
 from tests.test_knowledge_tables import _document, _fragments
 from vastarmorai_mcp_materials import database, knowledge, knowledge_previews as previews, preview_candidates
@@ -18,6 +19,8 @@ def _library(*items):
     for number, entry in enumerate(items, 1):
         owner = f"{number:032x}"
         entry.update(id=owner, digest=f"{number:064x}")
+        if "skipLayout" not in entry or any("proofs" not in part for part in entry["fragments"]):
+            reviewed(entry)
         entry["stamp"] = database.pair_stamp(entry)
         result[owner] = entry
     return result
@@ -119,7 +122,7 @@ def test_sparse_table_uses_exact_approved_rows_headers_units_and_omissions(suffi
         fragments = [extract(part) for part in iter_fragments("test." + suffix, _document(suffix, rows))]
     else:
         fragments = _fragments(suffix, rows)
-    entries = _library({"dataset": "测点", "fragments": fragments})
+    entries = _library(accepted({"dataset": "测点", "fragments": fragments}))
     _, (item,) = _search(entries, "A1 工位 ECO 模式的温度")
     assert item["kind"] == "table"
     assert previews.resolve(entries, item) == {"columns": list(rows[0]), "rows": [list(rows[2])]}
@@ -148,7 +151,7 @@ def test_visual_fact_requires_explicit_image_support_and_not_just_nearby_text(mo
     monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(next(iter(entries)), 0): .95})
     answer, candidates = _search(entries, "气流")
     assert answer["results"] and not candidates
-    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args: [fact])
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, facts: [fact])
     assert _search(entries, "核对原图中的气流")[1][0]["kind"] == "image"
 
 
@@ -210,7 +213,7 @@ def test_duplicate_literal_prefers_only_an_independently_approved_same_dataset_i
     answer, items = _search(entries, "前面板风扇")
     assert answer["results"] == [{"content": fact}]
     assert [(c["kind"], c["owner"]) for c in items] == [("image", owners[3]), ("text", owners[0])]
-    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args: [fact])
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, facts: [fact])
     _, (item,) = _search(entries, "核对原件前面板风扇")
     assert item["kind"] == "text"
 

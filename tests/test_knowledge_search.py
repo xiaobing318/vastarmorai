@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.evidence_fixtures import accepted, reviewed
 from vastarmorai_mcp_materials import database, knowledge
 from vastarmorai_mcp_materials.config import MaterialSettings, load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES, create_mcp
@@ -34,9 +35,9 @@ def _record(cards=2, median=143.1, **changes):
 
 
 def _entry(facts=(), *, dataset="本机", records=(), **part):
-    return {"dataset": dataset, "name": "private.pdf", "overview": "未核实概述", "fragments": [
+    return reviewed({"dataset": dataset, "name": "private.pdf", "overview": "未核实概述", "fragments": [
         {"facts": list(facts), "records": list(records), "visual": True, "location": "第一页", **part},
-    ]}
+    ]})
 
 
 def _search(items, query, *, settings=SETTINGS, limit=5):
@@ -74,7 +75,7 @@ def test_address_cannot_become_a_display_rate_after_passage_splitting(separator)
     from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     part = knowledge_understand.extract({"location": "正文", "text": f"晨曦 1080p@60Hz{separator}公司"})
-    entries = {"entry": _entry(**part)}
+    entries = {"entry": accepted(_entry(**part))}
     assert ("entry", 0) in knowledge_previews.blocked(entries)
     assert not _search(entries, "晨曦")
 
@@ -84,6 +85,8 @@ def test_measurement_preserves_precision_and_guides_the_answer():
     rows = [_record(2, 1737.015747), _record(3, 1698.837158)]
     reply = knowledge.search(SETTINGS, HEAD, {"chart": _entry(records=rows)}, query, 5)
     assert "全部小数位" in reply["answerGuidance"]
+    assert "同一读数只列一次" in reply["answerGuidance"]
+    assert "明确记载的限制" in reply["answerGuidance"]
     content = reply["results"][0]["content"]
     assert "1737.015747 tokens/s" in content and "1698.837158 tokens/s" in content
     assert "全部小数位" not in knowledge.search(SETTINGS, HEAD, {}, query, 5)["answerGuidance"]
@@ -97,7 +100,9 @@ def test_single_measurement_does_not_establish_variation_or_cause():
     content = reply["results"][0]["content"]
     assert "无法判断差异成因、正常波动范围" in content and "143.1" in content and "142.8" in content
     data["chart"]["fragments"][0]["records"][1]["sample_count"] = 8
-    assert "各组仅一轮" not in _search(data, query)
+    reviewed(data["chart"])
+    content = _search(data, query)
+    assert "142.8" in content and "各组仅一轮" not in content
     assert "正常波动范围" not in _search({"chart": _entry(records=[_record(rounds=2)])}, query)
     assert "原因无法确定" not in knowledge.search(SETTINGS, HEAD, {}, query, 5)["answerGuidance"]
 
@@ -165,12 +170,16 @@ def test_record_verification_uses_one_eligible_fragment_and_only_matched_rows(mo
 
     monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
     reply = _search(data, query)
-    assert calls == [(data["b"], 0, [0, 1, 2])]
+    assert calls == [(database.serving_pair(data["b"]), 0, [0, 1, 2])]
+    assert "未核实概述" not in str(calls)
     assert "141.8" in reply and "143.1" not in reply and "190" not in reply
     assert "无法判断差异成因、正常波动范围" in reply
     pair[1]["sample_count"] = 8
-    assert "各组仅一轮" not in _search(data, query)
+    reviewed(data["b"])
+    reply = _search(data, query)
+    assert "141.8" in reply and "各组仅一轮" not in reply
     pair[1]["sample_count"] = 1
+    reviewed(data["b"])
     monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, **kwargs: [])
     assert not _search(data, query)
     monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, **kwargs: None)
@@ -193,23 +202,24 @@ def test_qualified_rows_cannot_borrow_another_rows_mode_or_value(separator):
 def test_no_overlap_vector_match_and_allowed_original_verification(monkeypatch):
     data = {"a": _entry(["机箱内有两个风扇", "待机时停转"], summary="降温", text="散热"),
             "b": _entry(["R9700 适用于推理"])}
-    assert "两个风扇" in _search(data, "散热")
-    assert "两个风扇" in _search(data, "降温")
-    assert "两个风扇" in _search(data, "未核实概述")
+    for private in ("散热", "降温", "未核实概述"):
+        assert not _search(data, private)
+        assert "两个风扇" in _search({"a": _entry([private + "依靠两个风扇"])}, private)
     assert not _search(data, "气流")
     monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {("a", 0): 0.9})
     assert "两个风扇" in _search(data, "气流")
     assert not _search(data, "R9800")
     calls = []
 
-    def review(settings, revision, entry, index, query):
-        calls.append((revision, entry, index))
+    def review(settings, revision, entry, index, query, *, facts):
+        calls.append((revision, entry, index, facts))
         return ["机箱内有两个风扇", "新编的文字"]
 
     monkeypatch.setattr(knowledge.knowledge_verify, "verify", review)
     assert _search(data, "复核原图中的气流") == "机箱内有两个风扇"
-    assert calls == [(HEAD.revision, data["a"], 0)]
-    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args: None)
+    assert calls == [(HEAD.revision, database.serving_pair(data["a"]), 0, [0, 1])]
+    assert all(private not in str(calls) for private in ("散热", "降温", "未核实概述"))
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, facts: None)
     assert "待机时停转" in _search(data, "复核原图中的气流")
     assert not _search(data, "气流", settings=replace(SETTINGS, total_character_limit=3))
 
@@ -255,7 +265,7 @@ async def test_managed_tool_is_partitioned_and_rechecks_epoch(managed, monkeypat
         assert "海马" not in str(index.search(category, "技术"))
     owner, = repo.snapshot().knowledge
 
-    def withdraw(*args):
+    def withdraw(*args, facts):
         knowledge_store.withdraw(repo, publisher, owner, repo.head().revision, lambda: False)
         return None
 
@@ -289,6 +299,8 @@ def test_gateway_requeries_knowledge_independently_of_official_catalog():
     body = json.dumps({"tools": tools, "model": "SmartXH", "messages": messages}).encode()
     answer = json.loads(grounded_chat(body, 65536))
     assert "作废内容" not in str(answer) and current == answer["messages"][-1]
+    assert "每个读数只列一次" in answer["messages"][0]["content"]
+    assert "简短引用说明书读数" in answer["messages"][0]["content"]
     visual = select("仅凭这幅图可以确定用途吗？", history=previous)
     assert visual["tools"] == tools[-2:-1] and "不得提前回答" in visual["messages"][0]["content"]
     assert "待推断的问题" in visual["messages"][0]["content"]
@@ -320,6 +332,8 @@ def test_gateway_requeries_knowledge_independently_of_official_catalog():
                   {"role": "tool", "tool_call_id": "local", "content": "本轮录入结果"}])
     ready = next_step()
     assert ready["tools"] == tools and "tool_choice" not in ready
+    assert "仅问录入读数且已完整作答时" in ready["messages"][0]["content"]
+    assert "末尾列出已用的官网链接" in ready["messages"][0]["content"]
     assert "本轮官网结果" in str(ready) and "本轮录入结果" in str(ready)
     assert select("具体的性能测试呢？", history=turns)["tools"] == tools[-2:-1]
     assert select("给我写首诗").get("tool_choice") is None
@@ -426,11 +440,13 @@ def test_all_formats_respect_subject_and_mode_before_and_after_approval(monkeypa
     for name, data in samples().items():
         raw, = iter_fragments(name, data)
         part = extract(raw)
-        entries[name] = {"dataset": "计量", "fragments": [part]}
-        if not part["facts"]:
+        entries[name] = {"dataset": "计量", "digest": sha256(data).hexdigest(), "fragments": [part]}
+        assert not part["facts"]
+        if not part["candidates"]:
             rig, _, _ = _CASES[name]
             _, correct, wrong = QUESTIONS[name]
-            part["pending"] = [f"{rig} ECO {correct}", f"{rig} BOOST {wrong}"]
+            part["pending"] = part["candidates"] = [f"{rig} ECO {correct}", f"{rig} BOOST {wrong}"]
+            part["rows"] = [0, 0]
             part["summary"] = "，".join(part["pending"])
             images[name] = part
 
@@ -438,9 +454,9 @@ def test_all_formats_respect_subject_and_mode_before_and_after_approval(monkeypa
     monkeypatch.setattr(knowledge.knowledge_vectors, "score",
                         lambda *args: {(name, 0): 0.99 for name in entries})
     assert len(images) == 6
-    for name, part in images.items():
+    for name, item in entries.items():
         assert not _search(entries, QUESTIONS[name][0])
-        part["approved"] = part["facts"] = part.pop("pending")
+        accepted(item)
     for name, (question, correct, wrong) in QUESTIONS.items():
         result = _search(entries, question)
         assert correct in result and wrong not in result, (name, result)
@@ -485,7 +501,7 @@ def test_empty_or_omitted_cells_cannot_borrow_from_next_column(table, monkeypatc
     assert "26 ℃" in _search(data, "A1 工位 ECO 模式的温度")
     assert "52 L/min" in _search(data, "A1 工位 BOOST 模式的流量")
     assert "39" not in _search(data, "A1 工位 BOOST 模式的流量")
-    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args: [table])
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *args, facts: [table])
     assert "26" not in _search(data, "核对原件 A1 工位 BOOST 模式的流量")
 
 
@@ -561,7 +577,8 @@ def test_incidental_overview_word_does_not_publish_a_whole_technical_page():
     data = {"a": _entry(["Ubuntu 测试平台"])}
     data["a"]["overview"] = "不同设备之间的关系和趋势"
     assert not _search(data, "珊瑚礁生态恢复与海水酸化之间的关系")
-    assert "Ubuntu" in _search(data, "不同设备")
+    assert not _search(data, "不同设备")
+    assert "Ubuntu" in _search(data, "测试平台")
 
 
 @pytest.mark.parametrize("semantic", [0, 1])

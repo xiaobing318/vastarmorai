@@ -69,9 +69,10 @@ def _expected(entries: dict) -> dict:
         for i, part in enumerate(item["fragments"]):
             key = owner, i
             if item["name"].lower().endswith(".pdf"):
-                if "Ubuntu 26.04.1" in part["text"] and "7965WX" in part["text"]:
+                text = "\n".join(part.get("literals", ()))
+                if "Ubuntu 26.04.1" in text and "7965WX" in text:
                     groups["platform"].add(key)
-                if "模型测试覆盖情况" in part["text"] and "有实测" in part["text"]:
+                if "模型测试覆盖情况" in text and "有实测" in text:
                     groups["matrix"].add(key)
             for row in part.get("records", []):
                 if row["metric"] in ("total_tps", "latency_s"):
@@ -161,20 +162,25 @@ def measure(db: Path, gateway: str) -> dict:
     if (len(entries) != 97 or len({item["dataset"] for item in entries.values()}) != 1
             or sum(item["name"].lower().endswith(".png") for item in entries.values()) != 96):
         raise ValueError("召回题组要求独立的 97 件性能资料库")
-    understood = sum(e.get("state") == "ready" and bool(e.get("overview")) for e in entries.values())
+    understood = sum(e.get("state") == "ready" and any(p.get("facts") or p.get("records") for p in e["fragments"])
+                     for e in entries.values())
     if understood != len(entries):
         raise RuntimeError(f"理解副本尚未就绪，已完成 {understood}/{len(entries)} 件")
     path = knowledge_vectors.cache_path(db)
     stamp = vector_store.stamp(path)
+    from tests import pixel_permissions
+
+    permits = pixel_permissions.current(db, revision)
     plans, indexes = {}, {}
     for kind in knowledge_vectors.CHANNELS:
-        plan = knowledge_vectors.plan(revision, entries, settings, (kind,))
+        plan = knowledge_vectors.plan(revision, entries, settings, (kind,), permits=permits)
         rows = knowledge_vectors._read(path, plan.target, monotonic() + 5)
         if not rows or rows.keys() != plan.target.prompts.keys() or (kind == "image" and not settings.vision):
             raise RuntimeError(f"{kind} 索引未就绪，已找到 {len(rows)}/{len(plan.target.prompts)} 个向量")
         plans[kind], indexes[kind] = plan, rows
     result = _evaluate(entries, settings, plans, indexes)
-    if (database.head(db).revision != revision or stamp != vector_store.stamp(path)
+    if (database.head(db).revision != revision or permits != pixel_permissions.current(db, revision)
+            or stamp != vector_store.stamp(path)
             or (identity, settings) != _instance(db, gateway)):
         raise RuntimeError("核验期间实例、模型或资料版本已变化，结果无效")
     return {"version": source.head.active, "epoch": source.head.epoch, "threshold": settings.min_similarity,

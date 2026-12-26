@@ -164,6 +164,17 @@ describe('live writer', () => {
 		expect(frames().map(f => f.op)).toEqual(['start']);
 	});
 
+	it('does not republish a prior gateway generation as a running stream on restart', async () => {
+		const server = peer();
+		const done = vi.fn();
+		liveWriter(row, 2, context, true, false, done);
+		await advance(3);
+		Object.assign(server, { run: 'restarted', seq: 0, resetRequired: true });
+		await advance(8000);
+		expect(done).toHaveBeenCalledWith(false);
+		expect(frames().map(f => f.op)).toEqual(['start', 'ping']);
+	});
+
 	it('checks shared ownership before sending a new suffix when the withdrawing tab went offline', async () => {
 		peer();
 		const done = vi.fn();

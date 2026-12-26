@@ -25,7 +25,7 @@ import psutil
 
 from ..config import LauncherConfig
 from ..preset import MODEL_PATH_KEYS, PRESET_LINE
-from . import embedding_model
+from . import embedding_model, vision_model
 
 _PCI = Path("/sys/bus/pci/devices")
 _CPU = Path("/sys/devices/system/cpu")
@@ -231,25 +231,23 @@ def _settings(config: LauncherConfig) -> tuple[dict[str, str], list[str]]:
     # overrides must not cause us to treat a requested size as measured capacity.
     values = {}
     section = ""
-    found = False
-    for line in config.render_preset(validate_files=False).splitlines():
+    settings = config.render_preset(validate_files=False)
+    name = vision_model.preset_name(settings)
+    for line in settings.splitlines():
         line = re.split(r"[#;]", line, maxsplit=1)[0].strip()
         if not line:
             continue
         if line.startswith("["):
             section = line
-            if section == "[*]" or section == "[SmartXH]" and found:
-                raise ValueError("无法唯一确认 SmartXH 预设")
-            found |= section == "[SmartXH]"
-        elif section == "[SmartXH]":
+        elif section == f"[{name}]":
             entry = PRESET_LINE.fullmatch(line)
             if not entry or entry[1] in values:
-                raise ValueError("SmartXH 参数无效或重复")
+                raise ValueError("模型参数无效或重复")
             values[entry[1]] = entry[3]
     if (not values.get("model") or values.get("n-gpu-layers") != "all"
             or values.get("fit") != "off" or values.get("kv-unified") not in {"true", "false"}
             or not all(_number(values.get(k, ""), 2**31 - 1) for k in _CAPACITY)):
-        raise ValueError("无法确认 SmartXH 的固定 GPU 容量")
+        raise ValueError("无法确认模型的固定 GPU 容量")
     overrides = {"-c", "--ctx-size", "-np", "--parallel", "-kvu", "--kv-unified", "-no-kvu",
                  "--no-kv-unified", "--kv-unified-per-slot", "-ngl", "--gpu-layers", "--n-gpu-layers"}
     env_keys = {"LLAMA_ARG_CTX_SIZE", "LLAMA_ARG_N_PARALLEL", "LLAMA_ARG_KV_UNIFIED",
@@ -257,7 +255,7 @@ def _settings(config: LauncherConfig) -> tuple[dict[str, str], list[str]]:
     if env_keys.intersection(os.environ):
         raise ValueError("无法核对环境覆盖的模型容量")
     if (env_keys | {"c", "np", "kvu", "no-kvu", "no-kv-unified", "ngl", "gpu-layers"}).intersection(values):
-        raise ValueError("SmartXH 容量参数有歧义")
+        raise ValueError("模型容量参数有歧义")
     args = []
     options = iter(config.raw["llamaServer"]["arguments"])
     for item in options:

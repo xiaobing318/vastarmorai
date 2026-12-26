@@ -173,8 +173,9 @@ class LiveHub:
     """One instance per gateway event loop. All mutations run without an await point."""
 
     def __init__(self, *, max_sessions=MAX_LIVE_SESSIONS, max_nodes=2048, max_bytes=64 * 1024**2,
-                 page_units=_BLOCK_UNITS, lease_seconds=30, retention_seconds=300, clock=time.monotonic):
-        self.run = secrets.token_hex(16)
+                 page_units=_BLOCK_UNITS, lease_seconds=30, retention_seconds=300, clock=time.monotonic,
+                 run_id: str = ""):
+        self.run = run_id or secrets.token_hex(16)
         self._key = secrets.token_bytes(32)
         self._sessions: dict[str, _Session] = {}
         self._max_sessions, self._max_nodes, self._max_bytes = max_sessions, max_nodes, max_bytes

@@ -182,7 +182,9 @@ def test_competing_readers_cannot_claim_an_in_flight_prefix(gallery, monkeypatch
 @pytest.fixture
 def worker(gallery):
     repo, _, _ = gallery
-    return SimpleNamespace(repository=repo, parallelism=4, _batch=0, _allowed=lambda: True, _report=Mock(),
+    return SimpleNamespace(repository=repo, capacity=SimpleNamespace(width=lambda stage: 4 if stage == "ocr" else 1),
+                           _batch=0, _allowed=lambda: True, _report=Mock(),
+                           current=lambda stage: stage == "ocr",
                            dispatch=SimpleNamespace(ocr=AsyncMock()))
 
 
@@ -201,9 +203,12 @@ async def test_wave_maps_decode_and_transcription_errors_back_to_their_inputs(wo
     monkeypatch.setattr(vision_model, "raster", raster)
     worker.dispatch.ocr.return_value = ["首图", vision_model.InvalidImage(), "末图"]
     probe = object()
+    expected = reviews.next_images(repo, MODEL, 4)
+    reviews.release_images(repo, expected)
     assert await vision_ocr.batch(worker, probe)
     assert not await vision_ocr.batch(worker, probe)
-    worker.dispatch.ocr.assert_awaited_once_with(probe, repo.head().revision, ["image-1", "image-3", "image-4"])
+    worker.dispatch.ocr.assert_awaited_once_with(probe, repo.head().revision, ["image-1", "image-3", "image-4"],
+                                                 positions=[expected[i]["id"] for i in (0, 2, 3)])
     assert decoded == [PNG, PNG, PNG, PNG + b"new"]
     assert worker._batch == 4 and _progress(repo) == (4, 0)
     assert [call.kwargs["done"] for call in worker._report.call_args_list] == list(range(5))
@@ -225,7 +230,7 @@ async def test_invalid_only_wave_stops_at_the_review_boundary(worker, monkeypatc
 async def test_paused_wave_keeps_only_the_completed_prefix(worker, gallery, monkeypatch):
     repo, _, urls = gallery
     monkeypatch.setattr(vision_model, "raster", lambda data: "image")
-    worker.parallelism = 3
+    worker.capacity.width = lambda _: 3
     worker.dispatch.ocr.return_value = ["完成", _Pause(), "不能越过中断项"]
     with pytest.raises(_Pause):
         await vision_ocr.batch(worker, None)
@@ -234,6 +239,20 @@ async def test_paused_wave_keeps_only_the_completed_prefix(worker, gallery, monk
     worker.dispatch.ocr.return_value = ["恢复", "重新识别", "完成"]
     assert await vision_ocr.batch(worker, None)
     assert [row["text"] for row in reviews.listing(repo)["items"]] == ["完成", "恢复", "重新识别", "完成"]
+
+
+async def test_changed_ocr_effort_discards_results_before_saving(worker, monkeypatch):
+    monkeypatch.setattr(vision_model, "raster", lambda data: "image")
+
+    async def changed(*args, **kwargs):
+        worker.current = lambda stage: stage != "ocr"
+        return ["过期"] * 4
+
+    worker.dispatch.ocr.side_effect = changed
+    with pytest.raises(_Pause):
+        await vision_ocr.batch(worker, None)
+    assert _progress(worker.repository) == (0, 4)
+    assert not reviews.listing(worker.repository)["items"]
 
 
 @pytest.mark.parametrize("failure", ["digest", "response-count", "disconnect", "stale"])
@@ -256,7 +275,7 @@ async def test_failed_wave_returns_all_unsubmitted_images(worker, gallery, monke
         worker.dispatch.ocr.side_effect = ConnectionError
         expected = ConnectionError
     else:
-        async def replaced(*args):
+        async def replaced(*args, **kwargs):
             repo.vision_model = "replacement"
             return ["过期"] * 4
 

@@ -50,17 +50,19 @@ def _stall(home: Path, runtime: dict) -> int | None:
         os.close(fd)
 
 
-def _verify(events: list[tuple[int, str, int]], pid: int, stopped: int) -> bool:
+def _verify(events: list[tuple[int, str, int | str]], pid: int, stopped: int) -> int | None:
     """A new inference after interruption requires a different, ready child."""
     interrupt = next((t for t, kind, _ in events if kind == "interrupted" and t >= stopped), None)
     if interrupt is None:
         print("NOT VERIFIED: no timeout observed in the controlled stall", flush=True)
-        return False
+        return None
     dispatched = max(t for t, kind, _ in events if kind == "dispatch" and t < interrupt)
     following = [(t, kind, child) for t, kind, child in events if t > interrupt
                  and kind in ("retired", "loading", "loaded", "dispatch")]
     assert [kind for _, kind, _ in following[:4]] == ["retired", "loading", "loaded", "dispatch"], following[:4]
     assert following[0][2] == pid and following[1][2] == following[2][2] != pid
+    replacement = following[2][2]
+    assert type(replacement) is int and replacement > 0
     elapsed = (interrupt - dispatched) / 1_000_000
     print(f"Embedding client interrupted after {elapsed:.3f} ms, retirement and restart (ns) {following[:4]}",
           flush=True)
@@ -68,25 +70,27 @@ def _verify(events: list[tuple[int, str, int]], pid: int, stopped: int) -> bool:
     # A timeout must interrupt the call before the 2.2 second stall ends.
     if not (dispatched <= stopped and stopped < interrupt < stopped + 2_200_000_000 and 1950 <= elapsed <= 2000):
         print("NOT VERIFIED: interrupted outside the in-flight timeout scenario", flush=True)
-        return False
-    return True
+        return None
+    return replacement
 
 
-def probe_timeout(home: Path, runtime: dict) -> bool:
+def probe_timeout(home: Path, runtime: dict) -> int | None:
+    """Return only the PID verified by the retirement, loading and new dispatch sequence."""
     service = runtime["processes"]["embedding"]
     logs = home / "state/logs"
     stopped = _stall(home, runtime)
     if stopped is None:
         print("NOT VERIFIED: no live embedding request detected", flush=True)
-        return False
+        return None
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        events = _events(logs)
+        events = _events(logs, run_id=runtime["runId"])
         if any(kind == "dispatch" and t > stopped + 2_200_000_000 for t, kind, _ in events):
-            if not _verify(events, service["pid"], stopped):
-                return False
+            replacement = _verify(events, service["pid"], stopped)
+            if not replacement:
+                return None
             assert processes.identity_state(service) == "dead"
             assert processes.is_alive(runtime["processes"]["llama"]) and processes.is_alive(runtime["supervisor"])
-            return True
+            return replacement
         time.sleep(0.25)
     raise TimeoutError("No inference after the isolated embedding fault")

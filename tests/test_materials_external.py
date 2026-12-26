@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 import anyio
 import pytest
 
-from vastarmorai_mcp_materials import database
+from tests.test_materials_reviews import _legacy_publish, _publish, _request
+from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.config import MaterialSettings
 from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapshot
 from vastarmorai_mcp_materials.documents import _in_category
@@ -644,14 +645,16 @@ def test_retained_share_card_scope_shrinks_without_adding_synthesized_urls_or_ch
     assert "verified_at = 2026-01-01" in raw and path not in site.repo.snapshot(2).restrictions
 
 
-def _approve_images(repo):
+def _legacy_approved_images(repo):
     repo.vision_model = "offline"
     while item := reviews.next_image(repo, repo.vision_model):
         reviews.submit_image(repo, item, repo.vision_model, "共享图片摘录" if item["url"] == IMAGE else "附图摘录")
-    ids = [row["id"] for row in reviews.listing(repo)["items"]]
-    head = repo.head()
-    candidate = reviews.apply(repo, version=head.active, revision=head.revision, ids=ids, action="approve")["candidate"]
-    repo.activate(candidate, head.active)
+    rows = reviews.listing(repo)["items"]
+    assert rows and all(row["method"] == "vision" and row["status"] == "pending" for row in rows)
+    request = _request(repo, "approve", *(row["id"] for row in rows))
+    with pytest.raises(ValueError, match="不符合确认条件"):
+        reviews.validate(repo, **request)
+    assert _legacy_publish(repo, request)
 
 
 @pytest.mark.parametrize("interruption", [429, BudgetExceeded("无余量"), CancelledError()])
@@ -663,7 +666,7 @@ def test_buffered_picture_can_only_invalidate_old_shared_copies(site, monkeypatc
     site.pages[OTHER] = PNG + b"other"
     site.pages[THIRD] = PNG + b"third"
     site.run()
-    _approve_images(site.repo)
+    _legacy_approved_images(site.repo)
     a, b = site.leaf(), site.leaf(B)
     before = site.repo.snapshot()
     assert all("附图摘录" in before.documents[path] for path in (a, b))
@@ -755,7 +758,7 @@ def test_unavailable_transport_keeps_dated_pictures_without_refreshing_them(site
     site.pages[A] = article(f'甲<img src="{IMAGE}"><img src="{OTHER}">')
     site.pages[OTHER] = PNG + b"other"
     site.run()
-    _approve_images(site.repo)
+    _legacy_approved_images(site.repo)
     path = site.leaf()
     before = site.repo.snapshot()
     site.clock += timedelta(days=1)
@@ -895,7 +898,7 @@ def test_shared_success_cannot_jump_a_gap_in_another_article(site, mode):
     if mode == "changed":
         site.pages[OTHER] = PNG + b"old"
         site.run()
-        _approve_images(site.repo)
+        _legacy_approved_images(site.repo)
         old = site.repo.snapshot()
     site.pages[IMAGE] = 500
     site.pages[OTHER] = PNG + b"new"
@@ -939,7 +942,7 @@ def test_later_observation_of_shared_bytes_supersedes_early_borrowed_review(site
     site.pages[B] = article(f'<img data-src="{IMAGE}">乙', "次篇")
     site.pages[OTHER] = PNG + b"other"
     site.run()
-    _approve_images(site.repo)
+    _legacy_approved_images(site.repo)
     a, b = site.leaf(), site.leaf(B)
     previous = site.repo.snapshot()
     assert all("共享图片摘录" in previous.documents[path] for path in (a, b))
@@ -1008,7 +1011,7 @@ def test_conflict_between_albums_withholds_all_citations_until_reconciled(site, 
 def test_image_html_challenge_keeps_only_dated_review_and_marks_pending(site):
     site.pages[A] = article(f'<img data-src="{IMAGE}">正文')
     site.run()
-    _approve_images(site.repo)
+    _legacy_approved_images(site.repo)
     path = site.leaf()
     previous = site.repo.snapshot()
     site.clock += timedelta(days=1)
@@ -1021,6 +1024,81 @@ def test_image_html_challenge_keeps_only_dated_review_and_marks_pending(site):
     assert "共享图片摘录" in current.documents[path]
     assert current.checked_at.get(path) == previous.checked_at.get(path)
     assert site.repo.links()[path] == [IMAGE]
+
+
+def _retry_image(site, approved=True):
+    site.pages[A] = article(f'<img data-src="{IMAGE}">正文')
+    site.run()
+    if approved:
+        _legacy_approved_images(site.repo)
+    else:
+        site.repo.vision_model = "offline"
+        image = reviews.next_image(site.repo, "offline")
+        reviews.submit_image(site.repo, image, "offline", "待核的原图摘录")
+    row, = reviews.listing(site.repo)["items"]
+    site.clock += timedelta(days=1)
+    site.pages[IMAGE] = TimeoutError()
+    assert site.run(limits=CrawlLimits(network_retries=0))["external"]["pending"] == 1
+    return site.leaf(), row
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_picture_retry_only_preserves_a_revocable_dated_transcript(site, approved):
+    from vastarmorai_service_manager.materials_sync import catalog, preview_store
+    from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
+
+    path, row = _retry_image(site, approved)
+    repo = site.repo
+    snapshot = repo.snapshot()
+    assert (row["text"] in snapshot.documents[path]) == approved
+    assert IMAGE not in snapshot.official_sources[path].get("available", {})
+    assert not preview_store.targets(Intake(repo), snapshot.head.revision, "offline")
+    assert reviews.next_image(repo, "offline") is None
+    if not approved:
+        assert not reviews.listing(repo)["items"]
+        with pytest.raises(catalog.StaleRevision):
+            reviews.validate(repo, **_request(repo, "approve", row["id"]))
+        return
+    assert reviews.listing(repo)["items"] == [row]
+    assert _publish(repo, _request(repo, "approve", row["id"])) is None
+    assert _publish(repo, _request(repo, "revoke", row["id"]))
+    assert row["text"] not in repo.snapshot().documents[path]
+    site.pages[IMAGE] = PNG
+    site.run()
+    assert row["text"] not in repo.snapshot().documents[path]
+
+
+@pytest.mark.parametrize("change", [
+    "owner", "article", "image", "withdrawn", "automatic", "safety", "hold", "unconfirmed", "receipt",
+])
+def test_dated_transcript_is_scoped_to_the_original_manual_decision(site, change):
+    path, row = _retry_image(site)
+    raw = site.repo.snapshot().documents[path]
+    source = site.repo.sources()[path]
+    assert row["text"] in raw
+    links = {IMAGE: row["sha256"]}
+    if change == "owner":
+        source["identityKey"] = "wechat:" + B
+    elif change == "article":
+        source["fingerprint"] = "f" * 64
+    elif change == "image":
+        links[IMAGE] = "b" * 64
+    elif change == "withdrawn":
+        source["withdrawn"] = [IMAGE]
+    elif change == "automatic":
+        source["reviewedFacts"][0]["automatic"] = True
+    elif change == "safety":
+        source["understanding"] = {"fragments": [{"sha256": row["sha256"], "safety": "blocked"}]}
+    elif change == "hold":
+        source["summaryDisposition"] = {"_holds": [
+            {"url": IMAGE, "sha256": row["sha256"], "location": "图片 总览", "safety": "unknown"},
+        ]}
+    elif change == "unconfirmed":
+        source["reviewedFacts"][0]["status"] = "pending"
+    else:
+        source["missingAssets"][0].pop("datedReview")
+    public, copy = official_copies.publication(path, raw, source, links)
+    assert row["text"] not in public and not copy and not source["available"]
 
 
 @pytest.mark.parametrize("failure", ["home", "menu", "budget"])

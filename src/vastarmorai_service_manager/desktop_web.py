@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path, PureWindowsPath
 
-from PySide6.QtCore import QStandardPaths, Qt, QUrl
+from PySide6.QtCore import QStandardPaths, Qt, QUrl, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWebEngineCore import (
     QWebEngineDownloadRequest,
@@ -15,7 +15,7 @@ from PySide6.QtWebEngineCore import (
     QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QProgressDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QProgressDialog
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path, paths
 
 from . import processes
@@ -123,6 +123,24 @@ class AdminView(QWebEngineView):
         ):
             self.settings().setAttribute(getattr(QWebEngineSettings.WebAttribute, feature), False)
         self.downloads = {}
+        self._input_enabled = False
+        if QApplication.platformName().startswith("wayland"):
+            QApplication.inputMethod().cursorRectangleChanged.connect(self._sync_input_focus)
+
+    @Slot()
+    def _sync_input_focus(self) -> None:
+        # WebEngine keeps one Qt focus proxy when DOM focus enters or leaves an editor.
+        # Wayland text-input-v3 needs a focus notification to enable the new input context.
+        proxy = self.focusProxy()
+        window = QApplication.focusWindow()
+        if window is None or proxy is None or proxy is not QApplication.focusObject():
+            self._input_enabled = False
+            return
+        enabled = proxy.testAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled)
+        if enabled != self._input_enabled:
+            # Set the guard first. The notification can synchronously update the caret.
+            self._input_enabled = enabled
+            window.focusObjectChanged.emit(proxy)
 
     def shutdown(self) -> None:
         for request in list(self.downloads):

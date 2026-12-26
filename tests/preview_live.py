@@ -6,8 +6,8 @@
 已安装候选版本时可用 --installed 代替 --package FILE --sha256 HEX。
 --full 包含 8K、Office、稀疏表、反例和追问。--restart 在原地址重启，重验旧引用并撤下测试图。
 --visuals 只录入普通图片，独立验证画面关系及展示边界。可加 --browser 暂停一次。
---browser 在双 MCP 自动验收后关闭临时实例的联网搜索，再等待 Codex 内置浏览器核验。
-输入 status 查看状态，输入 continue 或关闭输入继续。浏览器回看重启后仍关闭联网搜索。
+--browser 在两个内置资料实例自动验收后等待 Codex 内置浏览器核验。启动前移除联网搜索实例。
+输入 status 查看状态，输入 continue 或关闭输入继续。重启时复核资料专用服务清单。
 --latency 在功能验证后独立测量公开审查抢占。所有模式都使用离线生成的资料，不抓取官网。
 """
 from __future__ import annotations
@@ -28,7 +28,6 @@ import httpx
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
-from scripts.temporary_workspace import temporary_workspace
 from tests import customer_stack, deep_samples, frozen_smoke as smoke, knowledge_formats, knowledge_live, materials_installed
 from tests import materials_latency, materials_live, preview_latency, preview_protocol, preview_samples
 from tests.materials_live import show
@@ -39,6 +38,7 @@ from vastarmorai_service_manager.admin_auth import API_PATH
 
 
 _DATASET = "隔离资料展示验收"
+_READERS = {materials_installed._PRIMARY, materials_installed._SECOND}
 
 
 def upload(client: httpx.Client, samples: dict[str, bytes], dataset: str) -> None:
@@ -65,6 +65,9 @@ def _prepare(client, gateway, db, files, *, official=True):
         return
     for _ in range(10):
         revision = knowledge_live._status(client)["revision"]
+        if not knowledge_live._official_idle(client, revision):
+            time.sleep(.5)
+            continue
         response = client.post(API + "/understand", json={"revision": revision})
         if response.status_code != 409:
             assert response.raise_for_status().json()["accepted"]
@@ -73,28 +76,38 @@ def _prepare(client, gateway, db, files, *, official=True):
     raise RuntimeError("无法启动官网样本理解任务")
 
 
-def _progress(client):
+def _progress(client, db):
     manual = knowledge_live._status(client)
     current = materials_live.status(client)
-    return manual, current, {
+    report = {
         "imported": len(manual["entries"]),
         "ready": sum(row.get("state") == "ready" for row in manual["entries"]),
-        "index": current["hybridStatus"], "indexed": knowledge_live._indexed(manual),
+        "index": current["hybridStatus"], "indexed": False,
         "vision": current["visionStatus"], "publicPreview": current["publicPreview"],
         "jobs": [(j["action"], j["status"], j["done"], j["total"]) for j in manual["jobs"]
                  if j["status"] != "completed"],
     }
+    if not report["jobs"] and report["ready"] == report["imported"] > 0 and not current["running"]:
+        report["indexed"] = knowledge_live._indexed(manual, db, current)
+    return manual, current, report
 
 
 def _wait(client, db, files, timeout, *, official=True):
     start, notice = time.monotonic(), 0
     retries_since = None
     while time.monotonic() - start < timeout:
-        manual, current, report = _progress(client)
+        manual, current, report = _progress(client, db)
         now = time.monotonic()
         if now >= notice:
             show({"seconds": round(now - start), **report})
             notice = now + 15
+        if any(j.get("summaryWait") is not None for j in manual["jobs"]):
+            raise RuntimeError("合成资料缺少有效摘要，需人工核查")
+        if any(e.get("state") == "skipped" for e in manual["entries"]):
+            raise RuntimeError("合成资料被跳过，未取得完整理解副本")
+        if official and not knowledge_live._official_idle(client, manual["revision"]):
+            time.sleep(.5)
+            continue
         if any(job[1] in ("failed", "paused", "cancelled") for job in report["jobs"]):
             raise RuntimeError("合成样本任务未完成")
         if current["visionProgress"].get("unreleased") or report["index"] == "unavailable":
@@ -102,14 +115,17 @@ def _wait(client, db, files, timeout, *, official=True):
         stats = report["publicPreview"]
         if (not current["running"] and report["ready"] == report["imported"] == len(files)
                 and manual["revision"] == current["revision"] and not report["jobs"]
-                and report["index"] == "ready" and report["indexed"] and report["vision"] == "ready"
+                and report["index"] == "ready" and report["vision"] == "ready"
                 and not stats["unavailable"] and not stats["pending"] and stats["allowed"] + stats["denied"]):
             if stats["retry"]:
-                # Allow all finite retries. Exhausted reviews must never grant access.
                 retries_since = retries_since or now
-                if now - retries_since < 30:
-                    time.sleep(1)
-                    continue
+                if now - retries_since >= 60:
+                    raise RuntimeError("公开审查重试后仍未取得完整结果")
+                time.sleep(1)
+                continue
+            if not report["indexed"]:
+                time.sleep(1)
+                continue
             snapshot = database.snapshot(db)
             if (snapshot.head.revision == current["revision"]
                     and (not official or deep_samples._PATH in snapshot.official)):
@@ -124,32 +140,39 @@ def _wait(client, db, files, timeout, *, official=True):
     raise TimeoutError("等待合成资料理解、图文索引及公开审查超时")
 
 
-def _browser(client, gateway, db, *, stage):
-    # Disabling provider fallback alone still permits web_open to fetch arbitrary public URLs.
+def _verify_readers(client, gateway, db):
     knowledge_formats._isolated(client, gateway, db)
-    web = "vastarmorai-mcp-websearch"
-    if stage in {"visuals", "inspection", "before-restart"}:
-        client.post(f"{API_PATH}/services/{web}/stop", json={}).raise_for_status()
+    _, runtime = materials_live._runtime(db, gateway)
+    config = json.loads(Path(runtime["configPath"]).read_bytes())
+    assert config["gateway"]["maxConcurrentMcpRequests"] == 1 and not config["gateway"]["enableCorsProxy"]
+    assert not config["materialsSync"]["enabled"]
+    assert set(runtime["endpoints"]) == {"gateway", "admin", "public", "llama", *_READERS}
+    configured = config["mcpServers"]
+    assert len(configured) == len(_READERS) and {(s["id"], s["type"], s["enabled"]) for s in configured} == {
+        (name, "materials", True) for name in _READERS}
     services = client.get(API_PATH + "/services").raise_for_status().json()["services"]
+    assert len(services) == len(_READERS)
     assert {(s["id"], s["type"], s["enabled"], s["status"]) for s in services} == {
-        (web, "websearch", False, "stopped"), ("vastarmorai-mcp-materials", "materials", True, "running"),
-    }, "浏览器验收仅允许资料服务运行"
-    probe = httpx.post(f"{gateway}/{web}/mcp", trust_env=False, timeout=5,
-                       json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert probe.status_code == 503 and probe.json().get("error") == "mcp_service_unavailable", "联网搜索仍可用"
+        (name, "materials", True, "running") for name in _READERS
+    }, "验收仅允许两个内置资料服务运行"
+    return runtime
+
+
+def _browser(client, gateway, db, *, stage):
+    _verify_readers(client, gateway, db)
     if stage == "visuals":
         from tests import preview_visuals
 
         queries = [case.query for case in preview_visuals.cases() if case.conversation]
     else:
         queries = [preview_samples.EXACT, preview_samples.BROAD, preview_samples.FLOW, preview_samples.MANUAL]
-    show({"phase": stage, "gateway": gateway, "webSearch": "stopped", "queries": queries,
+    show({"phase": stage, "gateway": gateway, "webSearch": "absent", "queries": queries,
           "commands": ["status", "continue"]})
     for line in sys.stdin:
         if line.strip() in ("continue", "quit"):
             return
         if line.strip() == "status":
-            show(_progress(client)[2])
+            show(_progress(client, db)[2])
 
 
 async def _reread(gateway, anchor, *, withdrawn=False):
@@ -187,7 +210,7 @@ def _withdraw(client, gateway, db, anchor):
 
 def run(args):
     with ExitStack() as stack:
-        root = Path(stack.enter_context(temporary_workspace(smoke.PROJECT / "build", "knowledge-live-")))
+        root = stack.enter_context(materials_installed.workspace(smoke.PROJECT / "build", "knowledge-live-"))
         cli = Path("/usr/bin/vastarmorai-cli")
         if args.package:
             bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256))
@@ -205,10 +228,7 @@ def run(args):
             files = preview_samples.samples(full=args.full)
         key = "" if args.browser else secrets.token_urlsafe(24)
         with materials_installed.deployment(cli, root / "stack", args, snapshot, key=key) as (client, gateway, db, pwd):
-            _, runtime = materials_live._runtime(db, gateway)
-            config = json.loads(Path(runtime["configPath"]).read_bytes())
-            assert config["gateway"]["maxConcurrentMcpRequests"] == 1
-            assert {"vastarmorai-mcp-materials", "vastarmorai-mcp-websearch"} <= runtime["endpoints"].keys()
+            runtime = _verify_readers(client, gateway, db)
             _prepare(client, gateway, db, files, official=not visuals)
             head = _wait(client, db, files, args.timeout, official=not visuals)
             before = materials_latency.supervisor_peak(runtime)
@@ -216,7 +236,10 @@ def run(args):
                 failures = asyncio.run(preview_protocol.visual_suite(gateway, key, files, head))
                 anchor = None
             else:
-                failures, anchor = asyncio.run(preview_protocol.suite(gateway, key, files, head, full=args.full))
+                from tests.materials_visuals import held_cases
+
+                held = held_cases(database.snapshot(db), {"staff.png", "instruction.png"} & files.keys())
+                failures, anchor = asyncio.run(preview_protocol.suite(gateway, key, files, head, full=args.full, held=held))
             assert database.head(db) == head, "验收期间资料切版"
             show({"failedCases": failures, "supervisorLifetimePeakBytesBefore": before,
                   "supervisorLifetimePeakBytes": materials_latency.supervisor_peak(runtime)})
@@ -229,6 +252,7 @@ def run(args):
             with materials_installed.deployment(cli, root / "stack", args, None, key=key,
                                                 restart=(pwd, None)) as (client, origin, current_db, _):
                 assert gateway == origin and current_db == db
+                _verify_readers(client, origin, db)
                 assert _wait(client, db, files, args.timeout) == head
                 if anchor:
                     asyncio.run(_reread(origin, anchor))
@@ -260,7 +284,8 @@ def main() -> None:
     parser.add_argument("--browser", action="store_true")
     parser.add_argument("--latency", dest="measure", action="store_true")
     parser.add_argument("--timeout", type=int, default=7200, help="每次启动后等待后台任务的最长秒数")
-    parser.set_defaults(live=True, hybrid=True, preview_suite=True, latency=False, full_update=False, installed=False)
+    parser.set_defaults(live=True, hybrid=True, preview_suite=True, latency=False, full_update=False, installed=False,
+                        materials_only=True, dual_mcp=True, same_origin=True)
     args = parser.parse_args()
     if not __debug__ or sys.platform != "linux" or args.timeout <= 0:
         parser.error("需要启用断言的 Linux 环境及正数超时")

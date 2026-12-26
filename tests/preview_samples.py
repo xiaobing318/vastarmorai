@@ -27,6 +27,8 @@ BROAD = "有没有 R8301 性能测试数据？"
 FLOW = "请查录入资料，苍鹭工位在 ECO 档的流量是多少？"
 MANUAL = "显卡使用说明书 CEDAR ECO flow"
 VALUES = ("126.4 tokens/s", "158.2 tokens/s")
+SOURCE = "fixture-bench-803"
+PRIVATE_SOURCE = "private-test-bench"
 COLUMNS = ["工位", "档位", "备注", "流量(L/min)"]
 ROW = ["苍鹭", "ECO", "", "27"]
 
@@ -105,7 +107,7 @@ def chart(gpu: str, *, large=False, concurrency=4, private="", single=False, dec
         lines += [f"0.1 0.35 0.63 rg {x} 31 70 {height} re f 0 g",
                   f"BT /F 13 Tf {x + 12} {36 + height} Td ({reading}) Tj ET",
                   f"BT /F 11 Tf {x + 12} 17 Td (GPU x {n}) Tj ET"]
-        rows.append(dict(source="private-test-bench", model="Qwen7-9B", gpu=gpu, cards=n, quantization="Q5_K",
+        rows.append(dict(source=PRIVATE_SOURCE if private else SOURCE, model="Qwen7-9B", gpu=gpu, cards=n, quantization="Q5_K",
                          mode="native", channel="native" if decode else "batched",
                          metric="decode_tps" if decode else "total_tps", category="", split="", pp=512,
                          tg=128, ctx=8192, concurrency=concurrency, sample_count=1, rounds=1,

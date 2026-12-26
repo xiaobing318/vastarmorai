@@ -46,7 +46,7 @@ async def test_selected_observation_and_picture_share_permissions(repo, channel,
     scheduler.repository = repo
     scheduler.intake = queue = Intake(repo)
     scheduler.vision.identities = {"visual": "visual-model"}
-    scheduler.vision.current = lambda: True
+    scheduler.vision.current = lambda purpose: purpose == "public_review"
     scheduler.vision._resident = knowledge_verify.model.resident.return_value
     mcp, _ = create_mcp(load_server_config(CONFIG, database=repo.path))
 
@@ -117,7 +117,7 @@ async def test_ordinary_image_with_a_text_hit_still_requires_model_selection(rep
     scheduler.repository = repo
     scheduler.intake = queue = Intake(repo)
     scheduler.vision.identities = {"visual": "visual-model"}
-    scheduler.vision.current = lambda: True
+    scheduler.vision.current = lambda purpose: purpose == "public_review"
     scheduler.vision._resident = knowledge_verify.model.resident.return_value
     mcp, _ = create_mcp(load_server_config(CONFIG, database=repo.path))
     revision = repo.head().revision
@@ -163,7 +163,7 @@ async def test_bind_picture_only_to_exact_retained_evidence(repo, channel, manag
     scheduler.repository = repo
     scheduler.intake = queue = Intake(repo)
     scheduler.vision.identities = {"visual": "visual-model"}
-    scheduler.vision.current = lambda: True
+    scheduler.vision.current = lambda purpose: purpose == "public_review"
     scheduler.vision._resident = knowledge_verify.model.resident.return_value
     mcp, _ = create_mcp(load_server_config(CONFIG, database=repo.path))
     revision = repo.head().revision
@@ -214,7 +214,7 @@ async def test_all_retained_picture_facts_reach_selection_independent_of_caption
     scheduler.repository = repo
     scheduler.intake = queue = Intake(repo)
     scheduler.vision.identities = {"visual": "visual-model"}
-    scheduler.vision.current = lambda: True
+    scheduler.vision.current = lambda purpose: purpose == "public_review"
     scheduler.vision._resident = knowledge_verify.model.resident.return_value
     mcp, _ = create_mcp(load_server_config(CONFIG, database=repo.path))
     revision = repo.head().revision

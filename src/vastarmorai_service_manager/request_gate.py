@@ -1,7 +1,8 @@
-"""Keep maintenance reversible until each instance has acknowledged durable writes."""
+"""Separate reversible maintenance preparation from a final, bounded service stop."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
@@ -17,12 +18,19 @@ from . import lifecycle_gate, state
 
 
 HEARTBEAT_TIMEOUT = 180.0
+STOP_GRACE = 2.0
+WRITE_TIMEOUT = 12.0
+
+
+class TaskClosed(RuntimeError):
+    """An operation racing shutdown cannot obtain or renew a task lease."""
 
 
 class Writes:
     """Block new work first. Seal the gate only after admitted tasks have finished."""
 
-    def __init__(self) -> None:
+    def __init__(self, run_id: str = "") -> None:
+        self.run_id = run_id
         self.condition = threading.Condition()
         self.task_commit = threading.Lock()
         self.active = 0
@@ -32,25 +40,69 @@ class Writes:
         self.business = BusinessActivity()
         self.tasks: dict[str, float] = {}
         self.expire: Callable[[], None] | None = None
+        self.interrupt: Callable[[], int] | None = None
+        self.streams: set[asyncio.Task] = set()
+        self.finish_by: float | None = None
         self.draining = False
         self.closed = False
         self.failed = False
+
+    @property
+    def stopping(self) -> bool:
+        return self.finish_by is not None
+
+    def allows_task(self, starting: bool) -> bool:
+        with self.condition:
+            return not self.closed and (self.finish_by is None or
+                                        not starting and time.monotonic() < self.finish_by)
 
     def commit_task(self, identifier: str | None, starting: bool, commit: Callable[[], None],
                     removed: tuple[str, ...] = ()) -> None:
         # Serialize task acknowledgements without holding HTTP admission across disk I/O.
         with self.task_commit:
+            if not self.allows_task(starting):
+                raise TaskClosed
             commit()
             with self.condition:
                 for expired in removed:
                     self.tasks.pop(expired, None)
                 if identifier and starting:
+                    # A heartbeat can already be committing when shutdown begins.
+                    if self.stopping:
+                        raise TaskClosed
                     self.tasks[identifier] = time.monotonic()
                 elif identifier:
                     self.tasks.pop(identifier, None)
                 if identifier:
                     self.business.touch()
                 self.condition.notify_all()
+
+    def begin_stop(self, grace: float = STOP_GRACE) -> None:
+        """Stop dispatch and lease renewals before asking admitted streams to close."""
+        with self.condition:
+            if self.stopping:
+                return
+            self.draining = True
+            self.finish_by = time.monotonic() + grace
+            for stream in self.streams:
+                stream.get_loop().call_soon_threadsafe(stream.cancel)
+
+    def finish_stop(self, timeout: float = WRITE_TIMEOUT) -> int:
+        """Allow authenticated finishes briefly. Never extend that deadline with traffic."""
+        self.begin_stop()
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            self.condition.wait_for(lambda: not self.tasks, min(self.finish_by, deadline) - time.monotonic())
+            self.closed = True
+            drained = self.condition.wait_for(
+                lambda: not self.active and not self.streams, deadline - time.monotonic())
+        # Never hold HTTP admission while waiting for SQLite or a task commit.
+        interrupted = self.interrupt() if self.interrupt else 0
+        if not drained:
+            raise RuntimeError("停机等待业务写入或流关闭超时")
+        if self.failed or self.tasks:
+            raise RuntimeError("停机期间有业务写入未能确认")
+        return interrupted
 
     def business_snapshot(self) -> dict[str, int]:
         """An abandoned browser task stops blocking once its last lease expires."""
@@ -87,7 +139,8 @@ class Writes:
 
     def resume(self) -> None:
         with self.condition:
-            self.draining = self.closed = self.failed = False
+            if not self.stopping:
+                self.draining = self.closed = self.failed = False
 
 
 class Preparation:
@@ -153,48 +206,83 @@ class Preparation:
 
 
 class WriteGate:
-    def __init__(self, app: ASGIApp, *, writes: Writes):
+    def __init__(self, app: ASGIApp, *, writes: Writes, stream: Callable[[Scope], bool] | None = None):
         self.app = app
         self.writes = writes
+        self.stream = stream
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        # Both exceptions require the existing task id and its original token.
         writes = self.writes
-        with writes.condition:
-            blocked = writes.closed or (
-                scope["path"] not in {"/vastarmorai/tasks/finish", "/vastarmorai/tasks/heartbeat"}
-                and (writes.draining or lifecycle_gate.maintenance_pending())
-            )
-            if not blocked:
-                writes.active += 1
-        if blocked:
-            await JSONResponse({"error": "maintenance"}, status_code=503)(scope, receive, send)
-            return
-
+        writing = scope["method"] not in {"GET", "HEAD", "OPTIONS"}
         status = 500
+        started = ended = False
 
         async def track(message: Message) -> None:
-            nonlocal status
+            nonlocal status, started, ended
             if message["type"] == "http.response.start":
                 status = message["status"]
+                started = True
+            elif message["type"] == "http.response.body":
+                ended = not message.get("more_body", False)
             await send(message)
+
+        stream = None
+        with writes.condition:
+            if writes.stopping:
+                blocked = (scope["method"] != "POST" or scope["path"] != "/vastarmorai/tasks/finish"
+                           or not writes.tasks or not writes.allows_task(False))
+            else:
+                # Maintenance can be cancelled. Keep existing leases alive until it commits.
+                blocked = writing and (writes.closed or (
+                    scope["path"] not in {"/vastarmorai/tasks/finish", "/vastarmorai/tasks/heartbeat",
+                                          "/vastarmorai/tasks/status"}
+                    and (writes.draining or lifecycle_gate.maintenance_pending())
+                ))
+            if not blocked:
+                if writing:
+                    writes.active += 1
+                if self.stream and self.stream(scope):
+                    stream = asyncio.create_task(self.app(scope, receive, track))
+                    writes.streams.add(stream)
+        if blocked:
+            reason = "stopping" if writes.stopping else "maintenance"
+            response = JSONResponse({"error": reason}, status_code=503, headers={"X-Vastarmor-Gate": reason})
+            await response(scope, receive, send)
+            return
 
         completed = False
         try:
-            await self.app(scope, receive, track)
+            if stream is None:
+                await self.app(scope, receive, track)
+            else:
+                try:
+                    await stream
+                except asyncio.CancelledError:
+                    if not writes.stopping or asyncio.current_task().cancelling():
+                        raise
+                    if not started:
+                        await JSONResponse({"error": "stopping"}, status_code=503)(scope, receive, send)
+                    elif not ended:
+                        # No synthetic completion marker on an interrupted SSE stream.
+                        await send({"type": "http.response.body", "body": b""})
             completed = True
         finally:
             with writes.condition:
                 details = scope.get("state", {})
                 # A long model stream may outlive the tab's last heartbeat. Give its
                 # authenticated finish a fresh window once the response is complete.
-                if (identifier := details.get("generationTask")) in writes.tasks:
+                if not writes.stopping and (identifier := details.get("generationTask")) in writes.tasks:
                     writes.tasks[identifier] = time.monotonic()
-                failed = not completed or status >= 500 or details.get("persistenceFailed")
+                if stream is not None:
+                    writes.streams.discard(stream)
+                aborted = writes.stopping and (stream is not None or details.get("taskClosed"))
+                failed = details.get("persistenceFailed") or (writing and (not completed or status >= 500)
+                                                           and not aborted)
                 if failed and (writes.draining or lifecycle_gate.maintenance_pending()):
                     writes.failed = True
-                writes.active -= 1
+                if writing:
+                    writes.active -= 1
                 writes.condition.notify_all()

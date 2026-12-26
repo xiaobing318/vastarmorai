@@ -1,0 +1,837 @@
+--- a/tools/ui/src/lib/stores/agentic/index.svelte.ts
++++ b/tools/ui/src/lib/stores/agentic/index.svelte.ts
+@@ -49,7 +49,7 @@
+ 	SettingsConfigType,
+ 	ToolExecutionResult
+ } from '$lib/types';
+-import { finishTask, type TaskTrace } from '$lib/services/vastarmor-task';
++import { currentTask, finishTask, hasTaskReceipt, type TaskTrace } from '$lib/services/vastarmor-task';
+ import type {
+ 	AgenticFlowCallbacks,
+ 	AgenticFlowOptions,
+@@ -316,6 +316,7 @@
+ 
+ 		// Clear any pending permissions/continue requests for this conversation when starting a new flow
+ 		this.gates.clear(conversationId);
++		if (!hasTaskReceipt(params.task)) return { handled: false };
+ 
+ 		// Ensure server tools are fetched before checking if agentic is enabled.
+ 		// A disabled /tools endpoint stays disabled for the life of the server,
+@@ -485,7 +486,7 @@
+ 				// Yield to allow Svelte to flush the UI update
+ 				await new Promise((r) => setTimeout(r, 0));
+ 
+-				if (!shouldContinue || signal?.aborted) {
++				if (!shouldContinue || !(await currentTask(params.task)) || signal?.aborted) {
+ 					onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
+ 
+ 					return;
+@@ -498,7 +499,7 @@
+ 			this.updateSession(conversationId, { currentTurn: turn + 1 });
+ 			agenticTimings.turns = turn + 1;
+ 
+-			if (signal?.aborted) {
++			if ((turn > 0 && !(await currentTask(params.task))) || signal?.aborted) {
+ 				onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
+ 
+ 				return;
+@@ -767,10 +768,10 @@
+ 					signal
+ 				);
+ 
+-				// Yield to allow Svelte to flush the UI update (hide permission dialog)
++				// A permission dialog can span a full service restart.
+ 				await new Promise((r) => setTimeout(r, 0));
+ 
+-				if (signal?.aborted) {
++				if (!(await currentTask(params.task)) || signal?.aborted) {
+ 					onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
+ 
+ 					return;
+--- a/tools/ui/src/lib/services/chat.service.ts
++++ b/tools/ui/src/lib/services/chat.service.ts
+@@ -43,7 +43,7 @@
+ } from '$lib/types/api';
+ import { isAbortError } from '$lib/utils/abort';
+ import { ApiError } from '$lib/utils/api-fetch';
+-import { observeCompletion, prepareTurn, taskHeaders, verifyEnd, type TaskTrace } from '$lib/services/vastarmor-task';
++import { currentTask, observeCompletion, prepareTurn, taskHeaders, verifyEnd, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { getAuthHeaders, getJsonHeaders } from '$lib/utils/api-headers';
+ import { formatAttachmentText } from '$lib/utils/formatters';
+ import { streamIdentity } from '$lib/utils/stream-identity';
+@@ -339,9 +339,10 @@
+ 	 * Fetch the full replay of a server-side stream from byte 0. Returns the raw Response so the
+ 	 * caller can pipe it through the SSE parser like a fresh stream.
+ 	 */
+-	static async fetchStreamReplay(streamId: string, task?: TaskTrace): Promise<Response> {
++	static async fetchStreamReplay(streamId: string, task?: TaskTrace, signal?: AbortSignal): Promise<Response> {
++		if (task?.closed) throw new DOMException('Interrupted', 'AbortError');
+ 		const resp = await fetch(ChatService.buildStreamUrl(streamId, 0), {
+-			headers: { ...getAuthHeaders(), ...taskHeaders(task) }
++			headers: { ...getAuthHeaders(), ...taskHeaders(task) }, signal
+ 		});
+ 
+ 		if (!resp.ok) {
+@@ -641,10 +642,20 @@
+ 									onModel?.(chunkModel);
+ 								}
+ 
+-								if (parsed.id && !idEmitted) {
++								if (parsed.id && (!idEmitted || task?.replaying)) {
++									if (!observeCompletion(task, parsed.id)) {
++										await reader.cancel().catch(() => {});
++										onError?.(new Error('Stream generation changed'));
++										return;
++									}
++									if (!idEmitted) onCompletionId?.(parsed.id);
+ 									idEmitted = true;
+-									observeCompletion(task, parsed.id);
+-									onCompletionId?.(parsed.id);
++								}
++								if (task?.replaying && !task.matched &&
++									(content || reasoningContent || toolCalls?.length || choice?.finish_reason)) {
++									await reader.cancel().catch(() => {});
++									onError?.(new Error('Stream generation is missing'));
++									return;
+ 								}
+ 
+ 								if (promptProgress) {
+@@ -916,7 +927,7 @@
+ 		model?: string | null,
+ 		task?: TaskTrace
+ 	): Promise<Response | null> {
+-		if (!conversationId) return null;
++		if (!conversationId || !(await currentTask(task)) || signal?.aborted) return null;
+ 
+ 		const state = ChatService.getStreamState(conversationId);
+ 		const from = state?.bytesReceived ?? 0;
+@@ -1227,6 +1238,7 @@
+ 		}
+ 
+ 		try {
++			if (task?.closed || signal?.aborted) return;
+ 			const headers: Record<string, string> = { ...getJsonHeaders() };
+ 
+ 			// tag streaming requests with the conversation id, this single header is the opt in for the
+@@ -1236,12 +1248,12 @@
+ 				const streamId = streamIdentity(conversationId, options.model);
+ 				headers[HEADERS.X_CONVERSATION_ID_HEADER] = streamId;
+ 				prepareTurn(task, streamId);
+-				Object.assign(headers, taskHeaders(task));
+ 				// persist the pending stream before the fetch: a reload during the model load or
+ 				// the prompt processing must still find its way back to the session once it exists
+ 				ChatService.saveStreamState(conversationId, 0, options.model ?? null);
+ 			}
+ 
++			Object.assign(headers, taskHeaders(task));
+ 			const response = await fetch(API_CHAT.COMPLETIONS, {
+ 				body: JSON.stringify(requestBody),
+ 				headers,
+--- a/tools/ui/src/lib/stores/chat/flows.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/flows.svelte.ts
+@@ -17,7 +17,7 @@
+ import { ChatService } from '$lib/services/chat.service';
+ import { archiveStream } from '$lib/services/session-archive-stream';
+ import { publishLiveMessage } from '$lib/services/session-live-binding';
+-import { finishTask, openIntent, type TaskTrace } from '$lib/services/vastarmor-task';
++import { bindTask, finishTask, openIntent, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { DatabaseService } from '$lib/services/database.service';
+ import type { ChatProcessingStore } from '$lib/stores/chat/processing.svelte';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+@@ -102,6 +102,7 @@
+ 			return this.continueAsNextAgenticTurn(intent.truncateAfter);
+ 		}
+ 
++		let task: TaskTrace | undefined;
+ 		try {
+ 			this.host.showErrorDialog(null);
+ 			this.host.setChatLoading(activeConv.id, true);
+@@ -118,6 +119,10 @@
+ 
+ 			const originalContent = dbMessage.content;
+ 			const originalReasoning = dbMessage.reasoningContent || '';
++			const abortController = this.host.getOrCreateAbortController(msg.convId);
++			task = await this.startTurn(msg.convId, abortController.signal);
++			if (!task) return;
++			bindTask(task, msg.convId, msg.id, abortController);
+ 			const progress = archiveStream(dbMessage);
+ 			// Hand the persisted DatabaseMessage straight to sendMessage so its
+ 			// internal converter preserves tool_calls and extras when present.
+@@ -137,7 +142,6 @@
+ 					content: fullContent
+ 				});
+ 			};
+-			const abortController = this.host.getOrCreateAbortController(msg.convId);
+ 
+ 			await ChatService.sendMessage(
+ 				contextWithContinue,
+@@ -156,6 +160,7 @@
+ 						reasoningContent?: string,
+ 						timings?: ChatMessageTimings
+ 					) => {
++						finishTask(task, abortController.signal.aborted ? 'cancelled' : 'completed');
+ 						const finalAppendedContent = hasReceivedContent ? appendedContent : finalContent || '';
+ 						const finalAppendedReasoning = hasReceivedContent
+ 							? appendedReasoning
+@@ -199,6 +204,7 @@
+ 					},
+ 					onError: async (error: Error) => {
+ 						progress.interrupt();
++						finishTask(task, isAbortError(error) ? 'cancelled' : 'failed');
+ 						if (isAbortError(error)) {
+ 							if (appendedContent || appendedReasoning) {
+ 								await DatabaseService.updateMessage(msg.id, {
+@@ -260,13 +266,17 @@
+ 				},
+ 
+ 				msg.convId,
+-				abortController.signal
++				abortController.signal,
++				task
+ 			);
+ 			progress.interrupt();
+ 		} catch (error) {
+ 			if (!isAbortError(error)) console.error('Failed to continue message:', error);
+ 
+ 			if (activeConv) this.host.setChatLoading(activeConv.id, false);
++		} finally {
++			finishTask(task, 'incomplete');
++			if (task?.interrupted) this.host.cleanupStreaming(msg.convId);
+ 		}
+ 	}
+ 
+@@ -576,7 +586,7 @@
+ 			const assistantMessage = await this.host.createAssistantMessage(parentMessageId);
+ 
+ 			conversationsStore.addMessageToActive(assistantMessage);
+-			await this.host.streamChatCompletion(
++			await this.streamNewIntent(
+ 				conversationsStore.activeMessages.slice(0, -1),
+ 				assistantMessage
+ 			);
+@@ -633,13 +643,7 @@
+ 			) as DatabaseMessage[];
+ 			const modelToUse = modelOverride || msg.model || undefined;
+ 
+-			await this.host.streamChatCompletion(
+-				conversationPath,
+-				newAssistantMessage,
+-				undefined,
+-				undefined,
+-				modelToUse
+-			);
++			await this.streamNewIntent(conversationPath, newAssistantMessage, undefined, modelToUse);
+ 		} catch (error) {
+ 			if (!isAbortError(error))
+ 				console.error('Failed to regenerate message with branching:', error);
+@@ -687,7 +691,7 @@
+ 
+ 			conversationsStore.addMessageToActive(assistantMessage);
+ 			await conversationsStore.updateCurrentNode(assistantMessage.id);
+-			await this.streamEditedIntent(
++			await this.streamNewIntent(
+ 				conversationsStore.activeMessages.slice(0, -1),
+ 				assistantMessage,
+ 				() => {
+@@ -754,7 +758,7 @@
+ 				false
+ 			) as DatabaseMessage[];
+ 
+-			await this.host.streamChatCompletion(conversationPath, newAssistantMessage);
++			await this.streamNewIntent(conversationPath, newAssistantMessage);
+ 		} catch (error) {
+ 			if (!isAbortError(error)) console.error('Failed to continue agentic turn:', error);
+ 
+@@ -762,18 +766,32 @@
+ 		}
+ 	}
+ 
+-	// Only an edited user submission that requests a new answer starts another task.
+-	// Replaying an old answer, continuing it or editing stored history does not.
+-	private async streamEditedIntent(
+-		messages: DatabaseMessage[], assistant: DatabaseMessage, onError?: (error: Error) => void
++	// A manual retry or continuation must never inherit the old task's authority.
++	private async startTurn(convId: string, signal: AbortSignal) {
++		const intent = await openIntent(signal);
++		if (!intent.task) {
++			this.host.setChatLoading(convId, false);
++			if (!intent.cancelled) this.host.showErrorDialog({
++				type: ErrorDialogType.SERVER,
++				message: navigator.language.startsWith('zh')
++					? '无法登记本次任务，请检查服务后手动重试。'
++					: 'Could not register this task. Check the service and retry manually.'
++			});
++		}
++		return intent.task;
++	}
++
++	private async streamNewIntent(
++		messages: DatabaseMessage[], assistant: DatabaseMessage, onError?: (error: Error) => void,
++		modelOverride?: string | null
+ 	): Promise<void> {
+ 		const controller = this.host.getOrCreateAbortController(assistant.convId);
+-		const intent = await openIntent(controller.signal);
+-		if (intent.cancelled) return;
+-		try {
+-			await this.host.streamChatCompletion(messages, assistant, undefined, onError, undefined, undefined, intent.task);
+-		} catch (error) {
+-			finishTask(intent.task, controller.signal.aborted ? 'cancelled' : 'failed');
++		const task = await this.startTurn(assistant.convId, controller.signal);
++		if (!task) return;
++		try {
++			await this.host.streamChatCompletion(messages, assistant, undefined, onError, modelOverride, undefined, task);
++		} catch (error) {
++			finishTask(task, controller.signal.aborted ? 'cancelled' : 'failed');
+ 			throw error;
+ 		}
+ 	}
+@@ -810,7 +828,7 @@
+ 
+ 			conversationsStore.addMessageToActive(assistantMessage);
+ 
+-			await this.streamEditedIntent(conversationPath, assistantMessage);
++			await this.streamNewIntent(conversationPath, assistantMessage);
+ 		} catch (error) {
+ 			console.error('Failed to generate response:', error);
+ 			this.host.setChatLoading(activeConv.id, false);
+--- a/tools/ui/src/lib/stores/chat/index.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/index.svelte.ts
+@@ -22,7 +22,7 @@
+ import { publishLiveMessage } from '$lib/services/session-live-binding';
+ import { db, DatabaseService } from '$lib/services/database.service';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+-import { openIntent, finishTask, type TaskTrace } from '$lib/services/vastarmor-task';
++import { bindTask, openIntent, finishTask, type FollowUp, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { agenticStore } from '$lib/stores/agentic/index.svelte';
+ import { chatActivityStore } from '$lib/stores/chat/activity.svelte';
+ import { type ChatFlowsHost, ChatMessageFlows } from '$lib/stores/chat/flows.svelte';
+@@ -609,10 +609,14 @@
+ 		this.pendingDraftMessage = message;
+ 		this.pendingDraftFiles = [...files];
+ 	}
+-	async sendMessage(content: string, extras?: DatabaseMessageExtra[], continuedTask?: TaskTrace): Promise<void> {
++	async sendMessage(content: string, extras?: DatabaseMessageExtra[], followUp?: FollowUp): Promise<void> {
+ 		if (!content.trim() && (!extras || extras.length === 0)) return;
+ 
+ 		const activeConv = conversationsStore.activeConversation;
++
++		// Late callbacks must not inject a queued question into another turn or conversation.
++		if (followUp && (!activeConv || (followUp.task && followUp.task.convId !== activeConv.id) ||
++			agenticStore.isRunning(activeConv.id) || this.isChatLoadingInternal(activeConv.id))) return;
+ 
+ 		// If agentic loop is running, inject as a steering message instead of starting a new flow
+ 		if (activeConv && agenticStore.isRunning(activeConv.id)) {
+@@ -651,8 +655,17 @@
+ 		this.setChatLoading(currentConv.id, true);
+ 		this.clearChatStreaming(currentConv.id);
+ 		const intentController = this.getOrCreateAbortController(currentConv.id);
+-		const intent = await openIntent(intentController.signal, continuedTask);
+-		if (intent.cancelled) return;
++		const intent = await openIntent(intentController.signal, followUp);
++		if (intent.cancelled) {
++			this.setChatLoading(currentConv.id, false);
++			if (followUp && !intentController.signal.aborted) this.showErrorDialog({
++				type: ErrorDialogType.SERVER,
++				message: navigator.language.startsWith('zh')
++					? '无法确认原任务仍属本次运行。排队的消息未发送，请手动重试。'
++					: 'Could not verify the original task. The queued message was not sent. Please retry manually.'
++			});
++			return;
++		}
+ 		const { task } = intent;
+ 		try {
+ 			let parentIdForUserMessage: string | undefined;
+@@ -824,6 +837,7 @@
+ 		task?: TaskTrace
+ 	): Promise<void> {
+ 		const abortController = this.getOrCreateAbortController(assistantMessage.convId);
++		bindTask(task, assistantMessage.convId, assistantMessage.id, abortController);
+ 		// the ::model suffix in the stream identity is only for router mode, where it routes to the
+ 		// owning child. in single-model mode the identity stays the bare conv id so that attach, stop
+ 		// and reattach all agree, regardless of fresh send vs regenerate passing a resolved model
+@@ -840,7 +854,8 @@
+ 				await modelsStore.props.fetchModelProps(effectiveModel);
+ 		}
+ 
+-		if (abortController.signal.aborted) {
++		if (abortController.signal.aborted || task?.closed) {
++			this.setChatLoading(assistantMessage.convId, false);
+ 			finishTask(task, 'cancelled');
+ 			return;
+ 		}
+@@ -849,7 +864,6 @@
+ 		let currentMessageId = assistantMessage.id;
+ 		let progress = archiveStream(assistantMessage);
+ 		let streamedTools: string | undefined;
+-		if (task) task.messageId = currentMessageId;
+ 		let streamedContent = '';
+ 		let streamedReasoningContent = '';
+ 		let resolvedModel: string | null = null;
+@@ -940,10 +954,10 @@
+ 				}
+ 
+ 				currentMessageId = msg.id;
++				bindTask(task, convId, msg.id, abortController);
+ 				progress = archiveStream(msg);
+ 				streamedTools = undefined;
+ 				completionIdRecorded = false;
+-				if (task) task.messageId = msg.id;
+ 				lastCreatedInFlow = msg.id;
+ 
+ 				return msg;
+@@ -1053,8 +1067,8 @@
+ 					// If aborted with a pending message (e.g. "Send immediately"), re-send it
+ 					const pending = this.consumePendingMessage(convId);
+ 
+-					if (pending) {
+-						this.sendMessage(pending.content, pending.extras);
++					if (pending && !task?.interrupted) {
++						this.sendMessage(pending.content, pending.extras, { kind: 'queue', task });
+ 					}
+ 
+ 					return;
+@@ -1090,6 +1104,7 @@
+ 
+ 				cleanupStreamingState();
+ 
++				if (task?.interrupted) return;
+ 				if (onComplete) onComplete(streamedContent);
+ 
+ 				if (serverStore.isRouterMode) modelsStore.fetchRouterModels().catch(console.error);
+@@ -1187,16 +1202,16 @@
+ 			if (agenticResult.handled) {
+ 				progress.interrupt();
+ 				// Generate LLM based title for new conversations after agentic flow completes
+-				if (firstUserMessageContent) {
++				if (firstUserMessageContent && !agenticResult.error && !task?.interrupted) {
+ 					await this.generateTitleWithLLM(firstUserMessageContent, streamedContent, convId);
+ 				}
+ 
+ 				// Check if there's a pending steering message to re-send
+ 				const pending = agenticStore.consumePendingSteeringMessage(convId);
+ 
+-				if (pending) {
++				if (pending && task && !task.interrupted && !agenticResult.error) {
+ 					// Queued steering explicitly continues this flow. A later independent submission gets its own trace.
+-					await this.sendMessage(pending.content, pending.extras, task);
++					await this.sendMessage(pending.content, pending.extras, { kind: 'steer', task });
+ 				} else {
+ 					finishTask(task, abortController.signal.aborted ? 'cancelled' : agenticResult.error ? 'failed' : 'incomplete');
+ 				}
+@@ -1246,13 +1261,17 @@
+ 					await conversationsStore.updateCurrentNode(currentMessageId);
+ 					cleanupStreamingState();
+ 
++					if (task?.interrupted) {
++						this.clearPendingMessage(convId);
++						return;
++					}
+ 					if (onComplete) await onComplete(content);
+ 
+ 					if (serverStore.isRouterMode) modelsStore.fetchRouterModels().catch(console.error);
+ 
+ 					// Generate LLM based title for new conversations (avoids stale reference
+ 					// issue when user switches conversations while streaming)
+-					if (firstUserMessageContent) {
++					if (task && firstUserMessageContent) {
+ 						await this.generateTitleWithLLM(firstUserMessageContent, streamedContent, convId);
+ 					}
+ 
+@@ -1260,7 +1279,7 @@
+ 					const pending = this.consumePendingMessage(convId);
+ 
+ 					if (pending) {
+-						await this.sendMessage(pending.content, pending.extras);
++						await this.sendMessage(pending.content, pending.extras, { kind: 'queue', task });
+ 					}
+ 				},
+ 				onCompletionId: streamCallbacks.onCompletionId,
+@@ -1284,6 +1303,7 @@
+ 			task
+ 		);
+ 		// The native client can resolve normally after AbortError or a missing final frame.
++		if (task?.interrupted) cleanupStreamingState();
+ 		progress.interrupt();
+ 		finishTask(task, abortController.signal.aborted ? 'cancelled' : 'incomplete');
+ 	}
+--- a/tools/ui/src/lib/stores/chat/streams.svelte.ts
++++ b/tools/ui/src/lib/stores/chat/streams.svelte.ts
+@@ -9,10 +9,11 @@
+  */
+ 
+ import { CONVERSATION_ID_SEPARATOR, STREAM_RESUME_RETRY_MS } from '$lib/constants';
+-import { MessageRole, MessageType, StreamConnectionState } from '$lib/enums';
++import { MessageRole, StreamConnectionState } from '$lib/enums';
++import { ApiError } from '$lib/utils/api-fetch';
+ import { ChatService } from '$lib/services/chat.service';
+ import { archiveStream } from '$lib/services/session-archive-stream';
+-import { finishTask, restoreTask } from '$lib/services/vastarmor-task';
++import { beginReplay, currentTask, finishTask, restoreTask, type TaskTrace } from '$lib/services/vastarmor-task';
+ import { DatabaseService } from '$lib/services/database.service';
+ import type { ChatActivityStore } from '$lib/stores/chat/activity.svelte';
+ import type { ChatProcessingStore } from '$lib/stores/chat/processing.svelte';
+@@ -20,7 +21,6 @@
+ import { conversationsStore } from '$lib/stores/conversations/index.svelte';
+ import { modelsStore } from '$lib/stores/models/index.svelte';
+ import type { ApiStreamSession, ChatMessageTimings, DatabaseMessage } from '$lib/types';
+-import { streamIdentity } from '$lib/utils';
+ import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+ 
+ /**
+@@ -94,70 +94,15 @@
+ 				localState,
+ 				modelsStore.selectedModelName
+ 			);
+-			// primary path: ask the server which sessions exist for this identity
+-			const serverTarget = await this.probeServerStream(streamId);
+-
+-			if (serverTarget) {
+-				// pass the full server side identity (may carry a ::model suffix) so the GET routes
+-				// straight to the owning session, no probe or fan out
+-				await this.attachServerStream(convId, serverTarget.conversation_id, !serverTarget.is_done);
+-
+-				return;
+-			}
+-
+-			// fallback: local state remembers an interrupted byte offset for this conv, the server may
+-			// still have a live session matching that identity (we just lost the bytes mid stream). retry
+-			// with the frozen identity, the server probe inside attachServerStream tells us if it exists
+-			if (!localState) {
+-				return;
+-			}
+-
+-			// quiet status probe first: a full attach flips the loading UI on every try, probing
+-			// keeps the retry loop invisible while the owning model is still loading (503)
+-			const status = await ChatService.probeResumeStatus(streamId);
+-
+-			if (status === 503) {
+-				// make the wait visible: the empty assistant row persisted at send time renders
+-				// the processing info, whose model load percentage flows from the models feed
+-				this.resumePendingConvs.add(convId);
+-				this.host.setChatLoading(convId, true);
+-
+-				if (!this.resumeRetryTimers.has(convId)) {
+-					this.resumeRetryTimers.set(
+-						convId,
+-						setTimeout(() => {
+-							this.resumeRetryTimers.delete(convId);
+-							void this.discoverActiveStream(convId);
+-						}, STREAM_RESUME_RETRY_MS)
+-					);
+-				}
+-
+-				return;
+-			}
+-
+-			if (this.resumePendingConvs.delete(convId) && status !== 200) {
+-				// the wait is over without a session to attach, drop the visible loading state
++			// Only the submitting tab can resume. The gateway checks the exact POST even
++			// when the server has yet to publish the first generation id.
++			const task = restoreTask(streamId);
++			if (this.resumePendingConvs.has(convId)) {
++				this.cancelResumeRetry(convId);
+ 				this.host.setChatLoading(convId, false);
+ 			}
+-
+-			if (status === 0) {
+-				// transient network failure, the next mount or visibility change retries
+-				return;
+-			}
+-
+-			if (status !== 200) {
+-				// the session is gone (stopped, TTL expired), nothing to resume anymore
+-				ChatService.clearStreamState(convId);
+-
+-				return;
+-			}
+-
+-			await this.attachServerStream(convId, streamId);
+-
+-			// if attachServerStream failed (session gone, TTL expired), clear the local state to avoid retrying forever
+-			if (!this.host.chatStreamingStates.has(convId) && !this.host.activity.isLocal(convId)) {
+-				ChatService.clearStreamState(convId);
+-			}
++			if (!task || task.convId !== convId) return;
++			await this.attachServerStream(convId, task);
+ 		} finally {
+ 			this.discoveringConvs.delete(convId);
+ 		}
+@@ -230,7 +175,7 @@
+ 		this.host.activity.applyRemoteSnapshot(running);
+ 	}
+ 
+-	private async attachServerStream(convId: string, streamId?: string, knownLive = false): Promise<void> {
++	private async attachServerStream(convId: string, task: TaskTrace): Promise<void> {
+ 		if (!convId) return;
+ 
+ 		if (this.host.chatStreamingStates.has(convId)) return;
+@@ -248,92 +193,43 @@
+ 			this.host.setChatLoading(convId, false);
+ 			this.host.clearChatStreaming(convId);
+ 		};
+-		// fetch the replay stream from byte 0, rebuild the assistant message from scratch.
+-		// resolve the server side identity, fall back to streamIdentity when the caller does not
+-		// pass a streamId. probeServerStream returns the full id (with ::model suffix when present)
+-		const id = streamId || streamIdentity(convId, modelsStore.selectedModelName);
+-
+-		const task = knownLive ? restoreTask(id) : undefined;
++		const id = task.streamId;
++		const abortController = this.host.getOrCreateAbortController(convId);
++		if (!(await currentTask(task)) || abortController.signal.aborted) {
++			unlock();
++			return;
++		}
++
+ 		let response: Response;
+-
+-		try {
+-			response = await ChatService.fetchStreamReplay(id, task);
++		let targetMessage: DatabaseMessage | undefined;
++		try {
++			const messages = await DatabaseService.getConversationMessages(convId);
++			targetMessage = messages.find(message => message.convId === convId &&
++				message.id === task.messageId && message.role === MessageRole.ASSISTANT);
++			if (!targetMessage || abortController.signal.aborted) {
++				unlock();
++				return;
++			}
++			response = await ChatService.fetchStreamReplay(id, task, abortController.signal);
+ 		} catch (e) {
+-			console.error(`attachServerStream replay failed for conv ${convId}:`, e);
++			if (e instanceof ApiError && e.status === 425 && !abortController.signal.aborted) {
++				// The same POST is pending upstream response headers. Retry only the GET.
++				this.resumePendingConvs.add(convId);
++				this.resumeRetryTimers.set(convId, setTimeout(() => {
++					this.resumeRetryTimers.delete(convId);
++					void this.discoverActiveStream(convId);
++				}, STREAM_RESUME_RETRY_MS));
++				return;
++			}
+ 			unlock();
+-
+-			return;
+-		}
+-
+-		// load the target conversation messages by id, not via the active store. when multiple
+-		// attaches run in parallel the active store may reflect another conv and writing through
+-		// its index mixes content across convs (CoT flicker, message bleed). by going through the
+-		// DB we stay isolated, and only mirror into the active store when the attached conv is
+-		// the one currently displayed
+-		let messages: DatabaseMessage[];
+-
+-		try {
+-			messages = await DatabaseService.getConversationMessages(convId);
+-		} catch (e) {
+-			console.error('attachServerStream load messages failed:', e);
++			return;
++		}
++
++		if (!beginReplay(task, response, abortController)) {
++			await response.body?.cancel().catch(() => {});
+ 			unlock();
+-
+-			return;
+-		}
+-
+-		// locate the slot to splice into, create a placeholder assistant message if there is none.
+-		// we use the conv-scoped findLastAssistantIdx helpers, they only depend on the array
+-		let targetIdx = this.findLastAssistantIdx(messages);
+-
+-		if (targetIdx === -1) {
+-			const lastUserIdx = this.findLastUserIdx(messages);
+-
+-			if (lastUserIdx === -1) {
+-				console.warn(
+-					`attachServerStream: conv ${convId} has no user or assistant message, cannot splice`
+-				);
+-				unlock();
+-
+-				return;
+-			}
+-
+-			try {
+-				const placeholder = await DatabaseService.createMessageBranch(
+-					{
+-						children: [],
+-						content: '',
+-						convId,
+-						parent: messages[lastUserIdx].id,
+-						role: MessageRole.ASSISTANT,
+-						timestamp: Date.now(),
+-						toolCalls: '',
+-						type: MessageType.TEXT
+-					} as Omit<DatabaseMessage, 'id'>,
+-					messages[lastUserIdx].id
+-				);
+-
+-				messages = [...messages, placeholder];
+-				targetIdx = messages.length - 1;
+-
+-				// only push into the active store when this conv is the one displayed right now
+-				if (convId === conversationsStore.activeConversation?.id) {
+-					conversationsStore.addMessageToActive(placeholder);
+-				}
+-			} catch (e) {
+-				console.error('attachServerStream placeholder creation failed:', e);
+-				unlock();
+-
+-				return;
+-			}
+-		}
+-
+-		if (targetIdx === -1) {
+-			unlock();
+-
+-			return;
+-		}
+-
+-		const targetMessage = messages[targetIdx];
++			return;
++		}
+ 		const targetMessageId = targetMessage.id;
+ 		const progress = archiveStream(targetMessage, true);
+ 		// when the assistant slot already has content, the running session is a continue or
+@@ -358,17 +254,12 @@
+ 			conversationsStore.updateMessageAtIndex(liveIdx, updates);
+ 		};
+ 
+-		if (!isAppendMode) {
+-			writeActive({ content: '', reasoningContent: undefined });
+-		}
+-
+ 		// extract the model suffix, the resume calls in handleStreamResponse must reuse the model
+ 		// the session was tagged with, not the live dropdown
+ 		const sepIdx = id.indexOf(CONVERSATION_ID_SEPARATOR);
+ 		const attachedModel: string | null = sepIdx === -1 ? null : id.slice(sepIdx + 2);
+ 
+ 		this.host.setChatStreaming(convId, existingContent, targetMessageId, attachedModel);
+-		const abortController = this.host.getOrCreateAbortController(convId);
+ 
+ 		let streamedContent = '';
+ 		let streamedReasoningContent = '';
+@@ -400,9 +291,12 @@
+ 					timings?: ChatMessageTimings,
+ 					toolCalls?: string
+ 				) => {
+-					if (task?.messageId === targetMessageId) {
+-						finishTask(task, abortController.signal.aborted ? 'cancelled' : 'completed');
++					if (!task.matched || task.closed || abortController.signal.aborted) {
++						finishTask(task, abortController.signal.aborted ? 'cancelled' : 'incomplete');
++						cleanup();
++						return;
+ 					}
++					finishTask(task, 'completed');
+ 					const streamed = streamedContent || finalContent || '';
+ 					const streamedR = streamedReasoningContent || reasoningContent || '';
+ 					const content = isAppendMode ? existingContent + streamed : streamed;
+@@ -452,63 +346,16 @@
+ 				attachedModel,
+ 				task
+ 			);
+-			if (abortController.signal.aborted) finishTask(task, 'cancelled');
++			if (abortController.signal.aborted) {
++				finishTask(task, 'cancelled');
++				cleanup();
++			}
+ 		} catch (e) {
++			finishTask(task, 'incomplete');
+ 			console.error('attachServerStream pipe crashed:', e);
+ 			cleanup();
+ 		} finally {
+ 			progress.interrupt();
+ 		}
+ 	}
+-
+-	private findLastAssistantIdx(messages: DatabaseMessage[]): number {
+-		for (let i = messages.length - 1; i >= 0; i--) {
+-			if (messages[i].role === MessageRole.ASSISTANT) return i;
+-		}
+-
+-		return -1;
+-	}
+-
+-	private findLastUserIdx(messages: DatabaseMessage[]): number {
+-		for (let i = messages.length - 1; i >= 0; i--) {
+-			if (messages[i].role === MessageRole.USER) return i;
+-		}
+-
+-		return -1;
+-	}
+-
+-	/**
+-	 * Server side stream discovery, split in three pieces:
+-	 *
+-	 * probeServerStream(convId) -> hits POST /v1/streams/lookup with the conv id, returns the session to attach
+-	 *   to or null. Pure read, no side effect, no UI lock. Safe to fire in parallel with anything.
+-	 *
+-	 * attachServerStream(convId) -> flips the spinner immediately, fetches the replay stream
+-	 *   from byte 0, finds the assistant slot to splice into (creates a placeholder if the conv has
+-	 *   no assistant message yet, for cross device or fresh local DB cases), and pipes the SSE bytes
+-	 *   into the message via handleStreamResponse.
+-	 *
+-	 * discoverActiveStream(convId) -> probe + attach in one call. Used by callers that do not need
+-	 *   to overlap the probe with other async work.
+-	 *
+-	 * The chat page in +page.svelte calls discoverActiveStream once the conversation is active
+-	 * (immediately if it already is, after loadConversation settles otherwise), and re-runs it on
+-	 * visibilitychange. Attaching only after the conversation is loaded gives the earliest
+-	 * possible time to spinner and avoids racing against an empty activeMessages array.
+-	 */
+-	private async probeServerStream(convId: string): Promise<ApiStreamSession | null> {
+-		if (!convId) return null;
+-
+-		let sessions: ApiStreamSession[];
+-
+-		try {
+-			sessions = await ChatService.lookupStreamSessions([convId]);
+-		} catch (e) {
+-			console.warn(`probeServerStream failed for conv ${convId}:`, e);
+-
+-			return null;
+-		}
+-
+-		return ChatService.selectActiveStream(sessions);
+-	}
+ }
+--- a/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageAssistant/ChatMessageAssistant.svelte
++++ b/tools/ui/src/lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageAssistant/ChatMessageAssistant.svelte
+@@ -9,6 +9,7 @@
+ 		ChatMessageEditForm
+ 	} from '$lib/components/app';
+ 	import MaterialAnswer from '$lib/services/MaterialAnswer.svelte';
++	import { watchTask } from '$lib/services/vastarmor-task';
+ 	import { getChatMessageEditContext } from '$lib/contexts';
+ 	import { MessageRole } from '$lib/enums';
+ 	import { useProcessingState } from '$lib/hooks/use-processing-state.svelte';
+@@ -46,6 +47,14 @@
+ 	let isRouter = $derived(serverStore.isRouterMode);
+ 
+ 	let showRawOutput = $state(false);
++	let interrupted = $state(false);
++	const lastTurn = $derived(toolMessages.findLast(row => row.role === MessageRole.ASSISTANT)?.id ?? message.id);
++
++	$effect(() => {
++		interrupted = false;
++		if (!isLastAssistantMessage) return;
++		return watchTask(message.convId, lastTurn, value => { interrupted = value; });
++	});
+ 
+ 	let displayedModel = $derived(message.model ?? null);
+ 
+@@ -167,6 +176,16 @@
+ 		<ChatMessageAssistantProcessingInfo {modelLoadingText} position="bottom" {processingState} />
+ 	{/if}
+ 
++	{#if interrupted}
++		<div class="my-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm" role="status">
++			<span>{navigator.language.startsWith('zh')
++				? '回答中断。重试前请核对已经执行的工具操作。'
++				: 'Answer interrupted. Check which tools have run before retrying.'}</span>
++			<button class="rounded px-2 py-1 font-medium underline" disabled={isActivelyProcessing}
++				onclick={() => onRegenerate()}>{navigator.language.startsWith('zh') ? '重试' : 'Retry'}</button>
++		</div>
++	{/if}
++
+ 	{#if displayedModel}
+ 		<div class="info my-6 grid gap-4 tabular-nums">
+ 			<div class="inline-flex flex-wrap items-start gap-2 text-xs text-muted-foreground">

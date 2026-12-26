@@ -10,6 +10,8 @@
     <output id="result">pending</output>
     <script type="module">
       import { mount, unmount } from 'svelte';
+      import { fromStore, writable } from 'svelte/store';
+      import { stallRead } from './material-read-checks';
       import { adminApiPrefix, api, knowledgeRoot, setCsrf } from '../src/api';
       import MaterialKnowledge from '../src/MaterialKnowledge.svelte';
       import '../src/app.css';
@@ -18,8 +20,8 @@
       const expect = (condition, note) => { if (!condition) throw Error(note); };
       const settle = () => new Promise(resolve => setTimeout(resolve, 0));
       const click = async (selector, text) => {
-        const el = [...document.querySelectorAll(selector)].find(node => node.textContent.trim() === text);
-        expect(el && !el.disabled, 'Unavailable ' + text);
+        const el = [...document.querySelectorAll(selector)].find(node => text === undefined || node.textContent.trim() === text);
+        expect(el && !el.disabled, 'Unavailable ' + (text ?? selector));
         el.click();
         await settle();
       };
@@ -40,50 +42,170 @@
         id: 'record', dataset: 'Bench', name: 'x'.repeat(100) + '.txt', model: 'a'.repeat(64),
         restricted: false, fragments: 1, pending: 1, state: 'ready',
       };
+      const english = fromStore(writable(false));
+      const held = {location: 'PDF 第 1 页', safety: 'allowed', frameSafety: 'blocked', pending: ['受限候选']};
       const job = {id: 'job', dataset: record.dataset, status: 'running', total: 5, done: 2, action: 'enrich'};
-      const data = {revision: 'r1', entries: [record], jobs: [job],
+      const empty = {...record, id: 'empty', name: '空白.pdf', dataset: '仅原件', state: 'skipped', model: '',
+        pending: 0, fragments: 0, skipped: ['第 1 页', '第 2 页'], digest: 'e'.repeat(64)};
+      const unresolved = {...empty, id: 'processing', name: '待处理.pdf', state: 'pending', skipped: [], digest: 'f'.repeat(64)};
+      const data = {revision: 'r1', entries: [record, empty, unresolved], jobs: [job],
         knowledgeIndex: {revision: 'r1', textDone: 3, textTotal: 6, imageDone: 4, imageTotal: 8}};
+      const batch = {id: 'batch', dataset: 'Batch', status: 'open', revision: 'v1', total: 3, done: 1};
+      let draft, createWaiting, failedCancel = false, lostCommit = false, statusQuery, delayedStatus, detailReads = 0;
+      let published = 0, delayedPage, heldTicket, cancelReply;
+      const images = [{position: 3, attachment: 'e'.repeat(32)}, {position: 1, attachment: '1'.repeat(32)}];
+      const longName = '长文件名'.repeat(45) + '.txt';
       const apiResponse = item => ({ok: true, status: 200, json: async () => structuredClone(item)});
       const originalFetch = window.fetch;
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      const downloads = [], ticket = adminApiPrefix + '/materials-sync/download/' + 'a'.repeat(64);
       let app;
       try {
+        HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href')); };
         window.fetch = async (url, options) => {
           const {pathname, searchParams} = new URL(url, location.href);
+          if (pathname === adminApiPrefix + '/materials-sync/tickets/check' && options.method === 'GET') {
+            if (heldTicket) await heldTicket.promise;
+            return apiResponse({status: 'ready', url: ticket});
+          }
           const op = pathname.slice(base.length + 1);
           expect(pathname.startsWith(base + '/'), 'Wrong route');
-          if (op === 'status') return apiResponse(data);
+          if (op === 'status') {
+            statusQuery = searchParams;
+            const result = {...data};
+            if (searchParams.get('revision') === data.revision) delete result.entries;
+            if (searchParams.get('batchId')) result.batches = data.batches?.filter(b => b.id === searchParams.get('batchId'));
+            if (delayedStatus) {
+              const delayed = delayedStatus;
+              delayedStatus = undefined;
+              await delayed.promise;
+              return apiResponse(delayed.snapshot);
+            }
+            return apiResponse(result);
+          }
+          if (op === 'batch') {
+            detailReads++;
+            const target = structuredClone(data.batches.find(item => item.id === searchParams.get('batchId')));
+            const page = Number(searchParams.get('page'));
+            expect(options.method === 'GET' && target.revision === searchParams.get('revision') &&
+              searchParams.get('pageSize') === '20', 'Unpinned batch preview');
+            const conflict = target.status === 'conflict';
+            const members = Array.from({length: target.total}, (_, i) => ({
+              id: 'entry-' + i, name: i === 0 ? longName : '样例-' + i + '.txt',
+              published: target.id === 'mixed' ? i !== 1 : i < published,
+              outcome: target.id === 'mixed' ? ['ready', 'retained', 'skipped', 'partial'][i] : '',
+              change: i === 1 ? 'replace' : 'new', reason: conflict ? ['missing', 'changed', 'restricted'][i] ?? '' : '',
+            }));
+            const response = apiResponse({batch: target, page, pageSize: 20, total: target.total,
+              added: target.total - 1, replaced: 1, published, conflicts: conflict ? 3 : 0,
+              issue: conflict ? 'items' : '', items: members.slice((page - 1) * 20, page * 20)});
+            if (delayedPage) {
+              const pending = delayedPage;
+              delayedPage = undefined;
+              await pending.promise;
+            }
+            return response;
+          }
+          if (op === 'entry' && searchParams.get('id') !== record.id) {
+            const item = data.entries.find(row => row.id === searchParams.get('id'));
+            const info = item.id === empty.id ? {skipDetails: [{location: '第 2 页', reason: 'empty', attempts: 1}]} :
+              {summaryDisposition: 'waiting'};
+            return apiResponse({revision: data.revision, entry: {...item, ...info, version: 1, fragments: []}});
+          }
           if (op === 'entry') return apiResponse({revision: data.revision, entry: {
-            ...record, version: 1, overview: '测试说明', fragments: [{location: 'P1', visual: true,
+            ...record, version: 1, summaryDisposition: 'retained', reasoningEffort: 'medium', executionProcessor: 'b'.repeat(64), overview: '测试说明', fragments: [{location: 'P1', visual: true,
               facts: ['原文', '已核准文字', '实测参数'], text: '原文', summary: '<b id="bad">测试</b>',
               pending: ['有待确认的内容'], deferred: {'有待确认的内容': '<b id="bad">数值模糊</b>'},
-              approved: ['已核准文字', '实测参数'], automatic: ['实测参数']}],
+              approved: ['已核准文字', '实测参数'], automatic: ['实测参数']}, held,
+              {location: 'PDF 第 1 页 第 2 段', frameSafety: 'blocked', pending: ['另一段']},
+              {location: 'PDF 第 2 页', frameSafety: 'unknown'},
+              {location: 'PDF 第 3 页', safety: 'allowed', pending: ['独立页']},
+              {location: '表格', safety: 'allowed', candidates: ['参数', '参数', '参数'], rows: [6, 7, 8],
+                pending: ['错误下标'], actualByStage: {validity:'low', confirm:'high'}, confirmReason: '初筛不确定',
+                proofs: [{kind:'fact',index:2,row:8,decision:'supported',stage:'verify',evidence:2,effort:'low',withheld:true},
+                  {kind:'fact',index:1,row:7,decision:'supported',stage:'verify',evidence:1},
+                  {kind:'fact',index:0,row:6,decision:'conflict',stage:'verify',evidence:-1,manual:'rejected'}]},
+              {location: '表格末页', candidates: ['已核', '遗漏'], rows: [41, 42], text: '整行。半行', unreviewedText: [[3, 5]],
+                actualByStage: {understand:'low'}, proofs: [{kind:'fact',index:0,row:41,stage:'verify',decision:'supported',evidence:0}]}],
           }});
           expect(options.headers.get('X-CSRF-Token') === 'csrf' && options.method === 'POST', 'Missing CSRF');
           if (op === 'upload') {
             expect(options.headers.get('Content-Type') === 'application/octet-stream' &&
-              options.body instanceof File && searchParams.get('id') === 'draft', 'Wrong file body');
+              options.body instanceof File && searchParams.get('id') === draft, 'Wrong file body');
             const name = searchParams.get('name');
             calls.push({op, name});
             return apiResponse({name, size: options.body.size, warnings: [], change: 'new'});
           }
           const body = JSON.parse(options.body);
           calls.push({op, ...body});
-          if (op === 'create') return apiResponse({id:'draft'});
-          if (op === 'url') return apiResponse({name: body.url, size: 256, warnings: [], change: 'replace'});
+          if (op === 'waiting-attachments') return apiResponse({items: images});
+          if (op === 'waiting-original') return apiResponse({taskId: 'check'});
+          if (op === 'create') {
+            draft = body.operationId;
+            if (createWaiting) await createWaiting.promise;
+            return apiResponse({id: body.operationId});
+          }
+          if (op === 'control' && failedCancel) throw Error('connection interrupted');
+          if (op === 'commit') {
+            const samePrefix = draft.slice(0, -1) + (draft.endsWith('0') ? '1' : '0');
+            const submitted = {...batch, dataset: '显卡é 01', id: draft};
+            data.batches = [{...submitted, id: samePrefix}, submitted];
+            if (lostCommit) throw Error('connection interrupted');
+            return apiResponse({ok: true, batchId: draft});
+          }
+          if (op === 'cancel-batch') {
+            const target = data.batches.find(item => item.id === body.batchId);
+            if (cancelReply) return cancelReply(target, body);
+            Object.assign(target, {lastAction: body.action, lastRevision: body.revision,
+              status: body.action === 'keep' ? 'kept' : 'conflict', revision: body.action === 'keep' ? 'v3' : 'v2'});
+            if (body.action === 'cancel') throw Error('lost cancellation response');
+            return apiResponse({ok: true, batch: target, replayed: true});
+          }
+          if (op === 'delete-preview') return apiResponse({count: body.scope === 'entry' ? 1 : 513});
+          if (op === 'url') return apiResponse({name: body.url, size: 256, warnings: [], change: 'replace', restricted: true});
           if (op === 'control' && body.id === job.id) job.status = 'paused';
           return apiResponse({ok: true});
         };
         setCsrf('csrf');
-        app = mount(MaterialKnowledge, {target: $('#app'), props: {
-          t: zh => zh, request: api, revision: 'r1', busy: false,
-          overview: {hybridStatus:'building'}, onrefresh: async () => {},
-        }});
+        const initial = await stallRead('knowledge/status', 'headers', async () => {
+          app = mount(MaterialKnowledge, {target: $('#app'), props: {
+            t: (zh, en) => english.current ? en : zh, request: api, revision: 'r1', busy: false, active: {version: 1},
+            overview: {hybridStatus:'building'}, onrefresh: async () => {},
+          }});
+          await settle();
+        });
+        await initial.timeout();
+        expect($('.knowledge [role=alert]').textContent.includes('资料库读取超时') && !$('.knowledge .center-state'),
+          'First import read did not offer recovery');
+        await click('.knowledge [role=alert] button', '重试');
+        initial.release({revision: 'old', entries: [], jobs: []});
         await settle();
         expect($('#app').textContent.includes('图像索引 4 / 8'), 'No image index progress');
+        expect(!$('#collection-name'), 'Import form should start collapsed');
+        const create = async () => { $('[data-action=create]').click(); await settle(); };
+        const refresh = async () => { await click('button', '刷新'); };
+        await create();
         expect($('#app').textContent.includes('整页 PDF') && $('#app').textContent.includes('模型可能漏判'),
           'The import form must explain public previews and privacy risks before selecting files');
         expect($('#app').scrollWidth <= 359, 'Narrow screen overflow');
-        input($('input[placeholder*="AMDGPU"]'), 'Batch');
+        const field = $('#collection-name');
+        field.focus();
+        field.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+        input(field, 'xian');
+        const waiting = await stallRead('knowledge/status', 'body', refresh);
+        await waiting.timeout();
+        expect($('.knowledge [role=alert]') && $('.records .filename') && $('#collection-name') === field &&
+          field.value === 'xian' && !calls.length, 'A slow response discarded an edit or modified the library');
+        await click('dialog[open] [role=alert] button', '重试读取');
+        waiting.release({revision: 'old', entries: [], jobs: []});
+        await settle();
+        expect(!$('.knowledge [role=alert]') && $('.records .filename'), 'Late imports replaced the recovered view');
+        field.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', isComposing: true, bubbles: true}));
+        await refresh();
+        expect($('#collection-name') === field && field.value === 'xian' && document.activeElement === field &&
+          statusQuery.get('revision') === 'r1' && !calls.length, 'Polling or Enter disturbed composition');
+        input(field, '  显卡e\u0301 01  ');
+        field.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}));
         input($('input[type=url]'), 'https://example.org/x');
         add('input[type=file]:not([webkitdirectory])', new File(['html'], 'site.html'));
         const image = new File(['image'], 'a+b.png');
@@ -91,22 +213,378 @@
         add('input[webkitdirectory]', image);
         await settle();
         await click('button', '上传并预览');
-        expect(calls[0].dataset === 'Batch' && calls[0].revision === 'r1' && calls[1].name === 'sub/a+b.png' &&
+        expect(calls[0].dataset === '显卡é 01' && calls[0].mode === 'new' &&
+          /^[a-f0-9]{32}$/.test(calls[0].operationId) && calls[0].revision === 'r1' && calls[1].name === 'sub/a+b.png' &&
           calls[2].name === 'site.html' && calls[3].url === 'https://example.org/x', 'Incorrect upload batch');
         expect(!calls.some(call => call.op === 'commit'), 'Published without preview');
+        const beforeCheck = calls.length;
+        const previewCheck = await stallRead('knowledge/status', 'body', refresh);
+        await previewCheck.timeout();
+        data.revision = 'r2';
+        await click('dialog[open] [role=alert] button', '重试读取');
+        previewCheck.release({revision: 'r1', entries: [], jobs: []});
+        await settle();
+        expect($('dialog[open]').textContent.includes('资料版本已变化') && $('dialog[open] .primary').disabled &&
+          calls.length === beforeCheck, 'Retry bypassed preview revision or replayed an upload');
+        data.revision = 'r1';
+        await refresh();
         await click('button', '返回修改');
         expect(calls.at(-1).action === 'cancel', 'Draft not discarded');
         await click('button', '上传并预览');
+        lostCommit = true;
         await click('button', '确认导入');
-        expect(calls.at(-1).op === 'commit', 'Missing commit');
+        expect(calls.at(-1).op === 'commit' && !$('#collection-name') &&
+          calls.filter(call => call.op === 'commit').length === 1, 'Lost response caused a double commit');
+        expect($('.batch.latest')?.id === 'batch-' + draft && $('.feedback.success').textContent.includes(draft),
+          'Recovered import did not identify the exact batch');
+        await click('button', '定位批次');
+        expect(document.activeElement.id === 'batch-' + draft, 'Wrong batch focused');
+        lostCommit = false;
+        const delayed = Promise.withResolvers();
+        delayedStatus = {...delayed, snapshot: structuredClone(data)};
+        await refresh();
+        await create();
+        input($('#collection-name'), '显卡é 01');
+        input($('input[type=url]'), 'https://example.org/x');
+        await settle();
+        await click('button', '上传并预览');
+        await click('button', '确认导入');
+        delayed.resolve();
+        await settle();
+        expect($('.batch.latest')?.id === 'batch-' + draft && $('.feedback.success').textContent.includes(draft),
+          'Normal import selected another batch after a late poll');
+        expect(detailReads === 0, 'Polling fetched private batch details');
+        Object.assign(batch, {total: 21, done: 0});
+        data.batches = [batch];
+        const child = {...job, id: 'child', batchId: batch.id, action: 'import', total: 1, done: 1};
+        data.jobs.push(child);
+        await refresh();
+        expect(!$('.batch').textContent.includes('取消任务'), 'Batch exposed a legacy cancellation');
+        expect($('.batch').textContent.includes('任务阶段进度 1 / 1') && $('.batch').textContent.includes('批次已结 0 / 21'),
+          'Extraction cursor mistaken for completed batch items');
+        await click('.batch button', '整批撤销');
+        const dialogText = () => $('dialog[open]').textContent;
+        expect(dialogText().includes(longName) && dialogText().includes('新增 20') && dialogText().includes('替换 1') &&
+          dialogText().includes('累计已发布 0') && dialogText().includes('批次已结 0 / 21') &&
+          Number.isFinite(Date.parse($('dialog[open] time').dateTime)), 'Wrong undo scope, progress or query time');
+        published = 2;
+        Object.assign(child, {action: 'enrich', total: 2, done: 1});
+        batch.done = 1;
+        await refresh();
+        expect(detailReads === 1 && $('.batch').textContent.includes('批次已结 1 / 21') &&
+          dialogText().includes('累计已发布 0') && dialogText().includes('批次已结 0 / 21'),
+          'Status poll mixed snapshots or reloaded members');
+        await click('dialog[open] button', '刷新本页');
+        expect(dialogText().includes('累计已发布 2') && dialogText().includes('批次已结 1 / 21') &&
+          $('dialog[open] li small').textContent === '已发布', 'Refresh did not update all fields together');
+        const latePage = Promise.withResolvers();
+        delayedPage = latePage;
+        await click('dialog[open] button', '下一页');
+        expect($('dialog[open] button.primary').disabled, 'Undo allowed before the page loaded');
+        published = 3;
+        batch.done = 2;
+        await click('dialog[open] button', '上一页');
+        latePage.resolve();
+        await settle();
+        expect(dialogText().includes(longName) && dialogText().includes('累计已发布 3') &&
+          dialogText().includes('批次已结 2 / 21') && !dialogText().includes('样例-20.txt'),
+          'Late detail replaced the selected page or reused a stale status summary');
+        await click('dialog[open] button', '下一页');
+        expect(dialogText().includes('样例-20.txt') && !dialogText().includes(longName), 'Wrong batch page');
+        published = 21;
+        await click('dialog[open] button', '刷新本页');
+        expect(dialogText().includes('样例-20.txt') && dialogText().includes('累计已发布 21') &&
+          $('dialog[open] li small').textContent === '已发布', 'Manual refresh did not stay on the current page');
+        await click('dialog[open] button', '确认撤销');
+        expect(!$('#app').textContent.includes('已提交，请在处理任务中查看进度'), 'Stale import message after undo');
+        expect(calls.at(-1).op === 'cancel-batch' && calls.at(-1).revision === 'v1' &&
+          calls.at(-1).batchId === 'batch' && calls.at(-1).action === 'cancel', 'Wrong batch undo');
+        expect($('#app').textContent.includes('该请求已受理') && $('#app').textContent.includes('撤销冲突') &&
+          calls.filter(call => call.op === 'cancel-batch').length === 1, 'Lost undo was not resolved exactly once');
+        const receipt = () => $('[aria-labelledby=job-title] .feedback[role=status]').textContent;
+        // A lagging list read cannot order two different unfinished revisions.
+        data.batches = [{...batch, status: 'cancelling', revision: 'earlier'}];
+        await refresh();
+        expect(receipt().includes('查询时状态') && receipt().includes('撤销冲突'), 'Nonterminal poll displaced a checked receipt');
+        data.batches = [batch];
+        await refresh();
+        await click('.batch button', '保留当前结果');
+        expect(['已缺失', '已被修改', '已受限', '冲突 3', '样例-3.txt', '批次已结 2 / 21'].every(value => dialogText().includes(value)),
+          'Missing item-specific conflict reasons or unaffected item');
+        await click('dialog[open] button', '确认保留');
+        expect(calls.at(-1).action === 'keep' && calls.at(-1).revision === 'v2', 'Conflict decision lost');
+        expect($('#app').textContent.includes('重复请求，未重复执行'), 'Keep replay feedback lost');
+        data.jobs.pop();
+        data.batches = [{...batch, id: 'mixed', status: 'completed', total: 4, done: 4,
+          understood: 1, skipped: 1, retained: 1, partial: 1}];
+        published = 3;
+        await refresh();
+        await click('[aria-labelledby=job-title] details button', '批次明细');
+        expect(['批次已结 4 / 4', '累计已发布 3', '已发布且已理解 1', '已发布且部分理解 1', '已跳过 1', '保留原资料 1']
+          .every(word => dialogText().includes(word)), 'Batch settlement and publication were conflated');
+        const outcomes = [...document.querySelectorAll('dialog[open] li')].map(row => row.textContent);
+        expect(outcomes[1].includes('未发布') && outcomes[1].includes('保留原资料') &&
+          outcomes[2].includes('已发布') && outcomes[2].includes('已跳过'), 'Lost per-item outcomes');
+        const closedBatch = new Promise(resolve => $('dialog[open]').addEventListener('close', resolve, {once: true}));
+        await click('dialog[open] button', '返回');
+        await closedBatch;
+        const undoCount = () => calls.filter(item => item.op === 'cancel-batch').length;
+        const beforeUndo = undoCount();
+        const current = {...batch, id: 'new-undo', total: 2, done: 0, status: 'open', revision: 'u1'};
+        data.batches = [current];
+        published = 1;
+        await refresh();
+        await click('.batch button', '整批撤销');
+        Object.assign(current, {status: 'completed', revision: 'u2'});
+        await refresh();
+        expect(dialogText().includes('批次状态已变化') && $('dialog[open] .primary').disabled &&
+          undoCount() === beforeUndo, 'A completed import accepted a stale confirmation');
+        const staleClosed = new Promise(resolve => $('dialog[open]').addEventListener('close', resolve, {once: true}));
+        await click('dialog[open] button', '返回');
+        await staleClosed;
+        Object.assign(current, {id: 'published-undo', status: 'open', revision: 'p1'});
+        await refresh();
+        const post = Promise.withResolvers();
+        cancelReply = (target, body) => {
+          Object.assign(target, {lastAction: body.action, lastRevision: body.revision, status: 'cancelling', revision: 'p2'});
+          return post.promise;
+        };
+        await click('.batch button', '整批撤销');
+        expect(dialogText().includes('累计已发布 1'), 'No publication before undo');
+        await click('dialog[open] button', '确认撤销');
+        const checked = structuredClone(current);
+        Object.assign(current, {status: 'cancelled', revision: 'p3'});
+        await refresh();
+        post.resolve(apiResponse({ok: true, batch: checked, replayed: true}));
+        await settle();
+        expect(receipt().includes('该请求已受理') && receipt().includes('重复请求') && receipt().includes('已取消')
+          && !receipt().includes('正在撤销'), 'Late response obscured a confirmed terminal state');
+        english.current = true;
+        await settle();
+        expect(receipt().includes('Current batch status') && receipt().includes('Cancelled') &&
+          receipt().includes('Duplicate request') && !receipt().includes('Undoing'), 'Wrong receipt after language switch');
+        english.current = false;
+        data.batches = [{...current, id: current.id + '-other'}];
+        await settle();
+        await refresh();
+        expect(receipt().includes('查询时状态') && receipt().includes('正在撤销'), 'Rotated receipt lost its historical context');
+        const unknown = {...current, id: 'unverified-undo', status: 'open', revision: 'a1'};
+        data.batches = [unknown];
+        await refresh();
+        cancelReply = target => {
+          Object.assign(target, {status: 'cancelling', revision: 'a2', lastRevision: 'different'});
+          throw Error('lost response');
+        };
+        await click('.batch button', '整批撤销');
+        await click('dialog[open] button', '确认撤销');
+        Object.assign(unknown, {status: 'cancelled', revision: 'a3'});
+        await refresh();
+        expect(receipt().includes('尚未核实') && receipt().includes('正在撤销'), 'Inferred acceptance from a terminal status');
+        await click('button', '查询处理结果');
+        expect(receipt().includes('尚未核实') && receipt().includes('已取消') && undoCount() === beforeUndo + 2,
+          'Receipt lookup replayed a write or attributed an unverified operation');
+        cancelReply = undefined;
+        data.batches = [];
+        await refresh();
         await click('button', '暂停');
         expect(calls.at(-1).action === 'pause' && $('#app').textContent.includes('继续'), 'Missing controls');
-        const list = $('select[aria-label="按资料集筛选"]');
-        list.value = '';
-        list.dispatchEvent(new Event('change', {bubbles:true}));
+        await create();
+        input($('#collection-name'), 'Bench');
+        input($('input[type=url]'), 'https://example.org/x');
         await settle();
-        await click('button.instance-toggle', record.name);
+        expect($('[data-action=preview]').disabled, 'Duplicate collection silently merged');
+        await click('dialog[open] button', '追加到此资料集');
+        await click('button', '上传并预览');
+        expect(calls.at(-2).mode === 'append', 'Append did not check for an existing collection');
+        expect($('dialog[open]').textContent.includes('即使内容相同') &&
+          $('dialog[open]').textContent.includes('历史版本的限制不变'), 'Missing restricted replacement warning');
+        failedCancel = true;
+        await click('button', '取消本次录入');
+        expect($('dialog[open] [role=alert]') && calls.at(-1).id === draft, 'Draft cancellation failure lost');
+        failedCancel = false;
+        await click('button', '重试取消');
+        expect(!$('dialog[open]') && calls.at(-1).action === 'cancel', 'Failed to retry cancellation');
+        await create();
+        expect(!$('#collection-name').value && !$('input[type=url]').value, 'Cancelled choices survived');
+        input($('#collection-name'), '新资料');
+        input($('input[type=url]'), 'https://example.org/new');
+        await settle();
+        createWaiting = Promise.withResolvers();
+        await click('button', '上传并预览');
+        await click('button', '取消本次录入');
+        createWaiting.resolve();
+        await settle();
+        expect(calls.at(-1).action === 'cancel' && calls.at(-1).id === draft && !$('dialog[open]'),
+          'Late draft creation resurrected an import');
+        input($('input[type=search]'), 'missing');
+        await settle();
+        await click('button', '删除资料集');
+        expect(calls.at(-1).op === 'delete-preview' && calls.at(-1).scope === 'dataset' &&
+          $('dialog[open]').textContent.includes('513') && $('dialog[open]').textContent.includes('历史版本'),
+          'Collection preview did not use server count');
+        await click('dialog[open] button', '取消');
+        expect(!$('#delete-title') && calls.at(-1).op === 'delete-preview', 'Cancelled deletion still active');
+        input($('input[type=search]'), '');
+        await settle();
+        await click('.records button', '删除');
+        await click('dialog[open] button', '确认删除');
+        expect(calls.at(-1).op === 'delete' && calls.at(-1).scope === 'entry' && calls.at(-1).dataset === record.dataset &&
+          calls.at(-1).id === record.id && calls.at(-1).revision === 'r1', 'Wrong deletion target');
+        const choose = async (selector, value) => {
+          const select = $(selector);
+          select.value = value;
+          select.dispatchEvent(new Event('change', {bubbles: true}));
+          await settle();
+        };
+        const closeEntry = async () => {
+          const closed = new Promise(resolve => $('.pair').addEventListener('close', resolve, {once: true}));
+          await click('.pair button', '关闭');
+          await closed;
+        };
+        await choose('.collections select', empty.dataset);
+        await choose('.filters select', 'skipped');
+        expect($('.records').textContent.includes(empty.name) && !$('.records').textContent.includes(unresolved.name),
+          'Skipped imports filter did not separate pending entries');
+        await click('.records button', '查看');
+        expect($('.pair .download') && !$('.pair .compare') && $('.pair').textContent.includes('跳过位置 2') &&
+          $('.pair').textContent.includes('第 2 页 · 模型未发现有效信息 · 尝试次数 1') &&
+          $('.pair').textContent.includes('第 1 页 · 原因未知 · 尝试次数 未知') && $('.pair').textContent.includes('仅保留原件'),
+          'A skipped original showed an invented segment or lost its review path');
+        await closeEntry();
+        await choose('.filters select', 'pending');
+        expect($('.records').textContent.includes(unresolved.name) && !$('.records').textContent.includes(empty.name),
+          'Pending imports filter did not select the pending original');
+        await click('.records button', '查看');
+        expect($('.pair').textContent.includes('待人工核查') && [...document.querySelectorAll('.pair button')]
+          .some(button => !button.disabled && button.textContent.trim() === '重新理解'), 'Migrated wait has no review action');
+        await closeEntry();
+        const wait = {entryId: unresolved.id, digest: unresolved.digest, name: unresolved.name, attempts: 3,
+          location: '第 2 页', id: 'before'};
+        const pendingBatch = {...batch, id: 'waiting-batch', dataset: empty.dataset, status: 'open', total: 1, done: 0};
+        const pendingJob = {...job, id: 'waiting', batchId: pendingBatch.id, dataset: empty.dataset, summaryWait: wait, status: 'failed'};
+        data.jobs.push(pendingJob);
+        data.batches = [pendingBatch];
+        await refresh();
+        expect($('.batch').textContent.includes('整批撤销') && !$('.batch').textContent.includes('取消任务'),
+          'Pending manual review bypassed the batch cancellation contract');
+        await click('.records button', '查看');
+        expect(!$('.pair .compare') && $('.pair .download') && $('.pair').textContent.includes('待理解') &&
+          !$('.pair').textContent.includes('待人工核查') &&
+          [...document.querySelectorAll('.pair button')].some(button => button.disabled && button.textContent.trim() === '重新理解'),
+          'Empty pending import lost original review or bypassed its wait token');
+        await closeEntry();
+        await click('button', '核查并重试');
+        expect(dialogText().includes('已尝试 3') && dialogText().includes('第 2 页'), 'Missing wait details');
+        pendingBatch.status = 'cancelling';
+        await refresh();
+        expect($('.analysis-check .primary').disabled && !$('.analysis-check .text-action'),
+          'Batch cancellation left manual retry or download enabled');
+        await click('dialog[open] button', '返回');
+        pendingBatch.status = 'open';
+        await refresh();
+        await click('button', '核查并重试');
+        wait.id = 'after';
+        await refresh();
+        expect($('.analysis-check .primary').disabled, 'Old retry remained enabled after a new wait');
+        await click('dialog[open] button', '返回');
+        await click('button', '核查并重试');
+        await click('dialog[open] button', '下载待核原件');
+        expect(calls.at(-1).op === 'waiting-original' && calls.at(-1).id === pendingJob.id &&
+          calls.at(-1).waitId === wait.id && calls.at(-1).revision === 'r1' &&
+          downloads.length === 1 && downloads[0] === ticket, 'Wrong pending original ticket');
+        await click('dialog[open] button', '确认重试');
+        expect(calls.at(-1).op === 'control' && calls.at(-1).action === 'retry' && calls.at(-1).id === pendingJob.id &&
+          calls.at(-1).waitId === wait.id && calls.at(-1).revision === 'r1', 'Wrong pending import retry');
+        Object.assign(wait, {web: true, name: 'https://example.org/report', location: '网页插图 3 总览', id: 'web',
+          reason: 'isolated', attempts: 1});
+        await refresh();
+        expect(!calls.some(call => call.op === 'waiting-attachments'), 'Polling or a non-web review requested private images');
+        await click('button', '核查并重试');
+        expect(dialogText().includes('隔离后无可用摘要') && dialogText().includes('已尝试 1') &&
+          !dialogText().includes('自动重试已结束'), 'An isolated import was labeled as three failed reads');
+        expect(calls.at(-1).op === 'waiting-attachments' && calls.at(-1).id === pendingJob.id &&
+          calls.at(-1).waitId === wait.id && calls.at(-1).revision === 'r1' &&
+          Object.keys(calls.at(-1)).sort().join() === 'id,op,revision,waitId', 'Wrong web review binding');
+        await click('dialog[open] button', '下载网页插图 3');
+        expect(calls.at(-1).op === 'waiting-original' && calls.at(-1).attachment === images[0].attachment &&
+          calls.at(-1).waitId === wait.id && calls.at(-1).id === pendingJob.id && calls.at(-1).revision === 'r1' &&
+          Object.keys(calls.at(-1)).sort().join() === 'attachment,id,op,revision,waitId' && downloads.length === 2,
+          'Image download used the list index, a raw path or a different wait');
+        heldTicket = Promise.withResolvers();
+        await click('dialog[open] button', '下载网页插图 1');
+        wait.id = 'after-review';
+        await refresh();
+        heldTicket.resolve();
+        await settle();
+        expect(downloads.length === 2 && !$('.analysis-check .text-action') && $('.analysis-check .primary').disabled,
+          'Late image ticket survived a new review');
+        await click('dialog[open] button', '返回');
+        await click('button', '核查并重试');
+        expect(calls.at(-1).waitId === wait.id, 'New review did not use the fresh wait token');
+        heldTicket = Promise.withResolvers();
+        await click('dialog[open] button', '下载网页插图 1');
+        pendingBatch.status = 'cancelling';
+        await refresh();
+        heldTicket.resolve();
+        await settle();
+        expect(downloads.length === 2 && $('.analysis-check .primary').disabled &&
+          calls.filter(call => call.op === 'waiting-attachments').length === 2, 'Late ticket survived batch cancellation');
+        await click('dialog[open] button', '返回');
+        data.jobs.pop();
+        data.batches = [];
+        await refresh();
+        await choose('.collections select', record.dataset);
+        const part = n => choose('.pair .field select', String(n));
+        const decide = async label => {
+          const closed = new Promise(resolve => $('.pair').addEventListener('close', resolve, {once: true}));
+          await click('dialog:not(.pair) button', label);
+          await closed;
+          await settle();
+        };
+        await click('.records button', '查看');
+        expect(!$('.frame-hold'), 'Legacy segment falsely held');
+        await part(1);
+        expect($('.frame-hold').textContent.includes('未通过安全审核') && $('.frame-hold').textContent.includes('当前仍不公开')
+          && !$('.pair').textContent.includes('确认并发布'), 'Same-frame restriction did not override local permission');
+        await click('.pair button', '记录核准');
+        expect($('dialog[open]:not(.pair)').textContent.includes('核准不能解除'), 'Missing hold on confirmation');
+        await decide('记录核准');
+        expect(calls.at(-1).action === 'approve' && calls.at(-1).fragment === 1 && calls.at(-1).fact === 0 &&
+          !$('#app').textContent.includes('确认并发布'), 'Held approval changed the target or promised publication');
+        held.approved = held.pending;
+        held.pending = [];
+        await click('.records button', '查看');
+        await part(1);
+        expect($('.frame-hold') && $('.pair .decision').textContent.includes('人工核准'), 'Approval hid the hold on reload');
+        await click('.pair button', '撤销核准');
+        await decide('撤销核准');
+        expect(calls.at(-1).action === 'revoke' && calls.at(-1).fragment === 1, 'Wrong revocation');
+        held.approved = [];
+        english.current = true;
+        await settle();
+        await click('.records button', 'View');
+        await part(1);
+        expect(!$('.pair .decision') && $('.frame-hold').textContent.includes('failed safety review'),
+          'Revoked segment without candidates lost its warning');
+        await part(2);
+        await click('.pair button', 'Record approval');
+        expect($('dialog[open]:not(.pair)').textContent.includes('Approval cannot lift'), 'English hold not confirmed');
+        await click('dialog:not(.pair) button', 'Cancel');
+        await part(3);
+        expect($('.frame-hold').textContent.includes('Safety is unconfirmed') && $('.pair').scrollWidth <= $('.pair').clientWidth,
+          'Unknown safety state missing or overflowing');
+        await part(4);
+        expect(!$('.frame-hold') && $('.pair .decision').textContent.includes('Approve and publish'), 'Independent page held');
+        const closedPair = new Promise(resolve => $('.pair').addEventListener('close', resolve, {once: true}));
+        await click('.pair button', 'Close');
+        await closedPair;
+        english.current = false;
+        await settle();
+        await click('.records button', '查看');
+        expect($('.pair').textContent.includes('已保留原结果'), 'A retained analysis lost its decision');
         expect(!$('dialog #bad') && $('.pair').textContent.includes('测试说明'), 'Unsafe or missing analysis');
+        expect($('.pair').textContent.includes('发布时的理解档设置 · medium') && !$('.pair').textContent.includes('SmartXH'),
+          'Stored effort was missing or the model identity was guessed');
         const decisions = [...document.querySelectorAll('.pair .decision')];
         expect(decisions[0].textContent.includes('暂缓核准') && decisions[0].textContent.includes('数值模糊') &&
           decisions[1].textContent.includes('人工核准') && decisions[2].textContent.includes('自动核准') &&
@@ -120,17 +598,37 @@
         expect($('dialog[open]:not(.pair)').textContent.includes('实测参数'), 'Wrong revocation target');
         await click('dialog[open]:not(.pair) button', '取消');
         await click('.pair button', '确认并发布');
-        await click('dialog:not(.pair) button', '确认并发布');
+        await decide('确认并发布');
         const decision = calls.at(-1);
         expect(decision.op === 'action' && decision.id === record.id && decision.action === 'approve'
           && decision.fragment === 0 && decision.fact === 0 && decision.revision === 'r1', 'Wrong review target');
+        await settle();
+        await click('.records button', '查看');
+        await part(5);
+        expect($('.pair').textContent.includes('原表行号 8') && $('.pair').textContent.includes('判空复查 · high')
+          && !$('.pair').textContent.includes('错误下标'), 'Filtered indices used instead of source occurrences');
+        await click('.pair button', '确认并发布');
+        await decide('确认并发布');
+        expect(calls.at(-1).kind === 'fact' && calls.at(-1).fact === 2 && calls.at(-1).fragment === 5,
+          'Manual approval lost the source row number');
+        await click('.records button', '查看');
+        await part(6);
+        await click('.unverified summary');
+        expect($('.pair').textContent.includes('混合') && $('.pair').textContent.includes('第 4–5 个字符') &&
+          $('.unverified').textContent.includes('原表行号 42') && !$('.unverified').textContent.includes('确认并发布'),
+          'Missing mixed levels or review coverage');
+        await click('.unverified button', '拒绝');
+        await decide('拒绝');
+        expect(calls.at(-1).kind === 'fact' && calls.at(-1).fact === 1 && calls.at(-1).fragment === 6 &&
+          calls.at(-1).action === 'reject', 'Unverified occurrence rejection used the wrong position');
         $('#result').textContent = 'passed';
       } catch (error) {
-        $('#result').textContent = String(error);
+        $('#result').textContent = error.stack || String(error);
       } finally {
         if (app) await unmount(app);
         setCsrf();
         window.fetch = originalFetch;
+        HTMLAnchorElement.prototype.click = anchorClick;
       }
     </script>
   </body>

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
+import os
+from pathlib import Path
 import shutil
 import sqlite3
 import sys
@@ -10,6 +13,7 @@ import pytest
 
 from tests import preview_upgrade as upgrade
 from tests.test_knowledge_intake import queue
+from tests.test_knowledge_store import repo
 from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager.materials_sync import preview_store
 
@@ -30,12 +34,12 @@ def test_restore_preserves_private_queue_and_new_data(queue, tmp_path):
     protected = (db, queue.path)
     fixture = _fixture(queue)
     with home_lease(home, exclusive=True):
-        assert upgrade._check_queue(db, fixture, upgrade.OLD, seed=True) == queue.path
+        assert upgrade._check_queue(db, fixture, seed=True, preview_ready=False) == queue.path
         before = upgrade._backup(home, tmp_path / "before", protected)
         with pytest.raises(ValueError, match="schema"):
-            upgrade._check_queue(db, fixture, upgrade.NEW)
+            upgrade._check_queue(db, fixture)
         assert {"pending", "allowed", "denied", "retry"} <= preview_store.stats(queue, "").keys()
-        assert upgrade._check_queue(db, fixture, upgrade.NEW) == queue.path
+        assert upgrade._check_queue(db, fixture) == queue.path
         with preview_store.connection(queue) as conn:
             record = ["frame", 1, "allowed", 0]
             conn.execute("INSERT INTO preview_reviews VALUES(?,?,?,?,?)", [*record, preview_store.fingerprint(record)])
@@ -45,7 +49,7 @@ def test_restore_preserves_private_queue_and_new_data(queue, tmp_path):
         (home / "new/session").write_bytes(b"after")
         after = upgrade._backup(home, tmp_path / "after", protected)
         upgrade._restore(home, before, after)
-        assert upgrade._check_queue(db, fixture, upgrade.OLD) == queue.path
+        assert upgrade._check_queue(db, fixture, preview_ready=False) == queue.path
         assert (after.backup / "new/session").read_bytes() == b"after"
         assert not (home / "new").exists()
     queue.control(fixture.job, "owner", "resume")
@@ -99,11 +103,11 @@ def test_snapshot_refuses_active_home(tmp_path):
 def test_queue_integrity_check_detects_lost_data(queue):
     fixture = _fixture(queue)
     db = queue.repository.path
-    upgrade._check_queue(db, fixture, upgrade.OLD, seed=True)
+    upgrade._check_queue(db, fixture, seed=True, preview_ready=False)
     with closing(sqlite3.connect(queue.path)) as conn, conn:
         conn.execute("UPDATE pieces SET data=x'00'")
     with pytest.raises(ValueError, match="uploaded data"):
-        upgrade._check_queue(db, fixture, upgrade.OLD)
+        upgrade._check_queue(db, fixture, preview_ready=False)
 
 
 def test_private_migration_checks_ownership_before_creating_tables(queue, tmp_path):
@@ -117,15 +121,83 @@ def test_private_migration_checks_ownership_before_creating_tables(queue, tmp_pa
 
 def test_stack_cleanup_runs_on_interruption(tmp_path, monkeypatch):
     config = tmp_path / "home/config/vastarmorai.json"
+    config.parent.mkdir(parents=True)
+    raw = {"gateway": {"port": 1}, "admin": {"port": 2}, "llamaServer": {"preferredPort": 3}, "mcpServers": []}
+    config.write_text(json.dumps(raw), encoding="utf-8")
     cleanups = []
 
     def command(cli, args, *other, **options):
+        if "--Initialize" in args:
+            return str(config)
         if "--Start" in args:
             raise KeyboardInterrupt()
 
     monkeypatch.setattr(upgrade.smoke, "command", command)
+    monkeypatch.setattr(upgrade.materials_installed, "_loopback_ports", lambda ports: None)
+    monkeypatch.setattr(upgrade.upgrade_recovery, "arm", lambda *args: None)
     monkeypatch.setattr(upgrade.smoke, "cleanup_stack", lambda path, tracked, stop: cleanups.append(path))
     with pytest.raises(KeyboardInterrupt):
         upgrade._exercise(tmp_path, tmp_path / "cli", {"VASTARMORAI_HOME": str(tmp_path / "home")},
-                          {}, "temporary", upgrade.OLD)
+                          raw, "temporary")
     assert cleanups == [config]
+
+
+def test_current_rejection_survives_rollback_and_reopen(repo):
+    key, digest = upgrade._rejected_image(repo)
+    repo.initialize(repo.path.parent / "missing")
+    upgrade._check_rejection(repo, key, digest)
+    assert preview_store.stats(upgrade.knowledge_intake.Intake(repo), "")["denied"] == 2
+
+
+def test_start_failure_restores_only_the_fake_server_and_cleans_up(tmp_path, monkeypatch):
+    executable = tmp_path / "llama.cpp-bin/bin/llama-server"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"fake")
+    cleanups = []
+
+    def interrupt(*args, **kwargs):
+        assert not executable.exists()
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(upgrade.subprocess, "run", interrupt)
+    monkeypatch.setattr(upgrade.upgrade_recovery, "arm", lambda *args: None)
+    monkeypatch.setattr(upgrade.smoke, "cleanup_stack", lambda path, tracked, stop: cleanups.append(path))
+    with pytest.raises(KeyboardInterrupt):
+        upgrade._failed_start(tmp_path, tmp_path / "cli", {"VASTARMORAI_HOME": str(tmp_path / "home")})
+    assert executable.read_bytes() == b"fake"
+    assert cleanups == [tmp_path / "home/config/vastarmorai.json"]
+
+
+def test_rehearsal_probes_private_profile_and_drops_external_settings(tmp_path, monkeypatch):
+    external = tmp_path / "outside"
+    monkeypatch.setenv("VASTARMORAI_HOME", str(external))
+    monkeypatch.setenv("_VASTARMORAI_HOME_HANDOFF", str(external))
+    monkeypatch.setenv("LLAMA_API_KEY", "external")
+    monkeypatch.setenv("https_proxy", "external")
+
+    def probe(root, old, new, base, version, env, identity):
+        assert {"_VASTARMORAI_HOME_HANDOFF", "LLAMA_API_KEY", "https_proxy"}.isdisjoint(env)
+        assert upgrade.materials_installed._check_profile(root, env, identity, probe=True) == (
+            root / "home/config/vastarmorai.json"
+        )
+        assert Path.home() == root / "profile"
+        assert Path(os.environ["VASTARMORAI_HOME"]) == root / "home"
+        raise InterruptedError("before CLI")
+
+    monkeypatch.setattr(upgrade, "_round_trip", probe)
+    with upgrade._workspace(tmp_path) as work:
+        with pytest.raises(InterruptedError, match="before CLI"):
+            upgrade._rehearse(work / "升级 演练", tmp_path / "before", tmp_path / "after", "base", "target")
+    assert not work.exists() and not external.exists()
+    assert os.environ["VASTARMORAI_HOME"] == os.environ["_VASTARMORAI_HOME_HANDOFF"] == str(external)
+
+
+def test_rehearsal_reports_deferred_cleanup_after_workspace_rename(tmp_path, monkeypatch):
+    def unavailable(path):
+        raise OSError("busy")
+
+    monkeypatch.setattr(shutil, "rmtree", unavailable)
+    with pytest.raises(RuntimeError, match="cleanup failed"), upgrade._workspace(tmp_path) as work:
+        (work / "private.deb").write_bytes(b"fixture")
+    assert not work.exists()
+    assert len(list(tmp_path.glob(".reclaim-preview-upgrade-*/private.deb"))) == 1

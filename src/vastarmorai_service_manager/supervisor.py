@@ -121,7 +121,7 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
     from .providers import is_service_id
 
     for name in (CODE_NAME, STAGING_NAME, "models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
-                 "gateway.accepted", "gateway.failed",
+                 "gateway.accepted", "gateway.failed", "gateway.quit",
                  "mcp-routes.json", "mcp-routes.ack.json", "materials-embedding.json", "materials-embedding.ini"):
         checked_path(directory / name).unlink(missing_ok=True)
     for path in checked_path(directory).glob("materials-embedding-*.key"):
@@ -148,6 +148,18 @@ def tree_stopped(record: dict[str, Any]) -> bool:
             and not record.get("unverifiedGroupPids"))
 
 
+def _recover_tasks(root: Path, runtime: dict[str, Any]) -> None:
+    from .taskflow import retire_dead_run
+
+    config = runtime.get("configPath")
+    if not config or "interruptedTasks" in runtime:
+        return
+    if state.state_dir(config) != root:
+        raise RuntimeError("无法核验遗留聊天任务的配置归属")
+    database = state.data_dir(config) / "analytics.sqlite3"
+    runtime["interruptedTasks"] = retire_dead_run(database, runtime["runId"])
+
+
 def stop_orphaned(root: Path, runtime: dict[str, Any], *, locked: bool = False) -> bool:
     """Called only when the recorded supervisor is no longer alive."""
     if not locked:
@@ -167,8 +179,16 @@ def stop_orphaned(root: Path, runtime: dict[str, Any], *, locked: bool = False) 
         runtime["status"] = "cleanup_failed"
         state.write_state(root, runtime)
         return False
+    try:
+        _recover_tasks(root, runtime)
+    except (RuntimeError, OSError, ValueError) as exc:
+        runtime.update(status="cleanup_failed", taskRecoveryError=str(exc))
+        state.write_state(root, runtime)
+        return False
     if runtime.get("exitCode") and runtime.get("status") == "cleanup_failed":
         runtime["supervisorExitCode"] = runtime["exitCode"]
+    if runtime.get("status") in {"running", "degraded", "stopping"}:
+        runtime.setdefault("cleanupError", "监管器退出前未确认写入完成，已回收遗留进程")
     runtime["status"] = "failed" if runtime.get("error") else "stopped"
     runtime["exitCode"] = int(runtime["status"] == "failed")
     runtime["stoppedAt"] = datetime.now(timezone.utc).isoformat()
@@ -936,14 +956,25 @@ class Supervisor:
                 checked_path(self.root / "stop-request.json").unlink(missing_ok=True)
         return False
 
-    def drain_gateway(self) -> None:
+    def drain_gateway(self, *, timeout: float = 20) -> None:
         child = next(child for child in self.children if child.record["name"] == "gateway")
         try:
-            code = child.process.wait(timeout=20)
+            code = child.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            if self.gateway_commit is None:
+                raise RuntimeError("网关未能按时退出，未确认写入完成") from exc
             raise RuntimeError("网关已确认排空，但未能按时退出，已中止维护") from exc
-        if code or state.read_json(self.directory / "gateway.closed") != self.gateway_commit:
+        reply = state.read_json(self.directory / "gateway.closed")
+        if code or not reply:
             raise RuntimeError("网关未确认数据持久化")
+        if self.gateway_commit is not None:
+            if reply != self.gateway_commit:
+                raise RuntimeError("网关未确认数据持久化")
+        else:
+            count = reply.get("interruptedTasks")
+            if type(count) is not int or count < 0 or reply != {"runId": self.run_id, "interruptedTasks": count}:
+                raise RuntimeError("网关返回的停机记录与当前运行不匹配")
+            self.runtime["interruptedTasks"] = count
 
     def shutdown(self) -> bool:
         with self.commands_lock:
@@ -955,12 +986,33 @@ class Supervisor:
         self.runtime["status"] = "stopping"
         maintaining = self.gateway_commit is not None or lifecycle_gate.maintenance_pending()
         failures = []
+        quit_gateway = False
+        deadline = time.monotonic() + 20
+        if not maintaining:
+            if self.preparation:
+                self.preparation.writes.begin_stop()
+            if any(child.record["name"] == "gateway" for child in self.children):
+                try:
+                    state.write_json(self.directory / "gateway.quit", {"runId": self.run_id})
+                    quit_gateway = True
+                except (OSError, ValueError) as exc:
+                    failures.append(f"无法通知网关停止接单：{exc}")
+            try:
+                self.persist(force=True)
+            except (OSError, ValueError) as exc:
+                failures.append(f"无法保存停机状态：{exc}")
         if self.materials_sync is not None:
             try:
                 self.materials_sync.stop()
             except Exception as exc:
                 failures.append(f"资料更新服务停止失败：{exc}")
                 self.log("supervisor").exception("资料更新线程未停止")
+        if not maintaining and self.preparation:
+            try:
+                self.preparation.writes.finish_stop(timeout=max(0, deadline - time.monotonic()))
+            except (RuntimeError, ValueError, OSError) as exc:
+                failures.append(f"管理服务未能确认写入完成：{exc}")
+                self.log("supervisor").exception("管理服务排空失败")
         if self.admin is not None:
             try:
                 self.admin.stop()
@@ -969,9 +1021,9 @@ class Supervisor:
             except Exception as exc:
                 failures.append(f"管理服务停止失败：{exc}")
                 self.log("supervisor").exception("admin 停止失败，继续回收子进程")
-        if self.gateway_commit is not None:
+        if self.gateway_commit is not None or quit_gateway:
             try:
-                self.drain_gateway()
+                self.drain_gateway(timeout=max(0, deadline - time.monotonic()) if quit_gateway else 20)
             except (OSError, RuntimeError, ValueError) as exc:
                 failures.append(str(exc))
                 self.log("supervisor").exception("网关停止失败，继续回收子进程")
@@ -1011,6 +1063,11 @@ class Supervisor:
         # kernel Job membership, including descendants retired by TerminateJobObject.
         cleaned = (all(tree_stopped(record) for record in self.runtime["processes"].values())
                    and all(not job.pids() for job in self.jobs.values()))
+        if cleaned and not maintaining and failures:
+            try:
+                _recover_tasks(self.root, self.runtime)
+            except (RuntimeError, OSError, ValueError) as exc:
+                failures.append(f"遗留聊天任务恢复失败：{exc}")
         if cleaned and self.sampler is not None:
             try:
                 self.sampler.confirm_stopped()
@@ -1022,8 +1079,7 @@ class Supervisor:
             failures.append("日志写入失败")
         if failures:
             self.runtime["cleanupError"] = "，".join(failures)
-            if maintaining or lifecycle_gate.maintenance_pending():
-                return False
+            return False
         return cleaned
 
     def run(self) -> int:

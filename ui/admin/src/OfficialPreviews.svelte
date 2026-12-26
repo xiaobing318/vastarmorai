@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { type api, type Localize } from './api';
-  import { libraryError, root } from './materials';
+  import { readMaterial, writeMaterial, libraryError, root } from './materials';
 
   type Original = { key: string; owner: string; name: string; location: string; blocked: boolean };
-  let { t, request, revision, onrefresh }: {
-    t: Localize; request: typeof api; revision: string; onrefresh: () => Promise<void>;
+  let { t, request, revision, onrefresh, disabled }: {
+    t: Localize; request: typeof api; revision: string; onrefresh: () => Promise<void>; disabled: boolean;
   } = $props();
   const path = root + '/official-previews';
   let dialog: HTMLDialogElement, controller: AbortController | undefined;
@@ -24,8 +24,7 @@
     failure = null;
     items = undefined;
     try {
-      const result = await request<{ items: Original[] }>(path + '?' + new URLSearchParams({ revision }),
-        'GET', undefined, signal);
+      const result = await readMaterial<{ items: Original[] }>(request, path + '?' + new URLSearchParams({ revision }), signal);
       if (!signal.aborted) items = result.items;
     } catch (error) {
       if (!signal.aborted) failure = error;
@@ -42,11 +41,11 @@
   }
 
   async function disable() {
-    if (!target || target.blocked || saving || !controller) return;
+    if (!target || target.blocked || disabled || saving || !controller) return;
     const { signal } = controller;
     saving = true;
     try {
-      await request(path, 'POST', { revision, key: target.key }, signal);
+      await writeMaterial(request, path, { revision, key: target.key }, signal);
       if (!signal.aborted) {
         saved = true;
         void load();
@@ -72,7 +71,7 @@
   </div>
 {/snippet}
 
-<button class="manage" onclick={open}>{t('管理官网原件预览', 'Manage official file previews')}</button>
+<button class="manage" {disabled} onclick={open}>{t('管理官网原件预览', 'Manage official file previews')}</button>
 <dialog class="account-dialog official-previews" bind:this={dialog} aria-labelledby="official-previews-title"
   oncancel={event => { if (saving) event.preventDefault(); }} onclose={() => controller?.abort()}>
   <h2 id="official-previews-title">{target ? t('停用此原件的所有预览？', 'Disable every preview of this file?')
@@ -83,7 +82,7 @@
       'This blocks every page, all archive members and identical copies under other names. Previous chats cannot reload these previews. You cannot undo this action or recall images already sent to browsers.')}</p>
     <div class="actions">
       <button disabled={saving} onclick={() => target = undefined}>{t('取消', 'Cancel')}</button>
-      <button class="block" disabled={saving} onclick={disable}>{t('确认停用', 'Confirm disable')}</button>
+      <button class="block" disabled={saving || disabled} onclick={disable}>{t('确认停用', 'Confirm disable')}</button>
     </div>
   {:else}
     <p class="quiet">{t('仅列出当前服务版本的官网原件，每件显示一个画面示例。未手动停用的画面仍须通过自动审核。停用预览不撤销文字事实。',
@@ -103,7 +102,7 @@
             {#if item.blocked}
               <span class="quiet">{t('已手动停用', 'Manually blocked')}</span>
             {:else}
-              <button class="block" onclick={() => { saved = false; target = item; }}>{t('停用预览', 'Disable previews')}</button>
+              <button class="block" {disabled} onclick={() => { saved = false; target = item; }}>{t('停用预览', 'Disable previews')}</button>
             {/if}
           </div>
         {:else}

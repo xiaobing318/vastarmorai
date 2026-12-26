@@ -29,7 +29,7 @@ async def batch(vision, probe) -> bool:
 
     repository = vision.repository
     identity = repository.vision_model
-    items = reviews.next_images(repository, identity, min(20 - vision._batch, vision.parallelism))
+    items = reviews.next_images(repository, identity, min(20 - vision._batch, vision.capacity.width("ocr")))
     if not items:
         return False
     try:
@@ -38,13 +38,14 @@ async def batch(vision, probe) -> bool:
         vision._report("waiting", "准备核验图片", done=first["done"], total=first["total"])
         images = {}
         for index, item in enumerate(items):
-            if not vision._allowed():
+            if not vision._allowed() or not vision.current("ocr"):
                 raise _Pause
             try:
                 images[index] = await _raster(item)
             except model.InvalidImage:
                 continue
-        replies = await vision.dispatch.ocr(probe, revision, list(images.values())) if images else []
+        positions = [items[index]["id"] for index in images]
+        replies = await vision.dispatch.ocr(probe, revision, list(images.values()), positions=positions) if images else []
         results = dict(zip(images, replies, strict=True))
         for index, item in enumerate(items):
             result = results.get(index)
@@ -59,7 +60,7 @@ async def batch(vision, probe) -> bool:
                 text, error = result, ""
             else:
                 raise ValueError("图片转录结果无效")
-            if (not vision._allowed() or repository.vision_model != identity
+            if (not vision._allowed() or not vision.current("ocr") or repository.vision_model != identity
                     or repository.head().revision != revision):
                 raise _Pause
             reviews.submit_image(repository, item, identity, text, error=error)

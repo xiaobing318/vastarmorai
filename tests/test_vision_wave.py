@@ -13,6 +13,7 @@ import pytest
 from vastarmorai_service_manager.materials_sync import vision_model as model, vision_wave as wave
 from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
 from vastarmorai_service_manager.materials_sync.vision import VisionRuntime, _Pause, _Unreleased
+from vastarmorai_service_manager.materials_sync.vision_execution import capture
 
 
 def _chunk(delta, finish=None, **extra):
@@ -29,6 +30,8 @@ class _Stream(httpx.AsyncByteStream):
         server, slot = self.server, self.slot
         try:
             if server.progress:
+                if slot in server.prefill:
+                    await server.prefill[slot].wait()
                 yield _chunk({"role": "assistant"}, prompt_progress={"total": 200, "processed": 0})
             await server.streaming[slot].wait()
             yield _chunk({"reasoning_content": "never log this"})
@@ -48,6 +51,10 @@ class _Server:
     def __init__(self):
         self.rows = {i: {"id": i, "is_processing": False, "prompt": "private", "n_ctx": 8192} for i in range(4)}
         self.issued = []
+        self.bodies = []
+        self.prefill = {}
+        self.expected_effort = "xhigh"
+        self.task_base = 0
         self.ended = []
         self.revision = "current"
         self.streaming = [asyncio.Event() for _ in self.rows]
@@ -61,8 +68,8 @@ class _Server:
                                          log=logging.getLogger("test-wave"))
         self.scheduler.embedding = EmbeddingRuntime(False, self.scheduler.log)
         self.vision = VisionRuntime(SimpleNamespace(sampler=object()), self.scheduler)
-        self.vision._allowed = lambda: self.allowed and not self.vision.unreleased
-        self.vision._level = "xhigh"
+        self.vision._block_reason = lambda **_: "" if self.allowed and not self.vision.unreleased else "service"
+        self.vision.level = "xhigh"
 
     async def ready(self, seconds):
         if self.block_probe:
@@ -80,14 +87,18 @@ class _Server:
             return httpx.Response(200, json=list(self.rows.values()))
         body = json.loads(request.content)
         assert body["return_progress"]
-        if body["chat_template_kwargs"]["enable_thinking"]:
-            assert body["reasoning_effort"] == "xhigh" and "max_tokens" not in body
+        self.bodies.append(body)
+        assert body["chat_template_kwargs"]["enable_thinking"]
+        assert body["reasoning_control"] and body["reasoning_format"] == "auto"
+        assert "max_tokens" not in body
+        if self.expected_effort:
+            assert body["reasoning_effort"] == self.expected_effort
         else:
-            assert body["max_tokens"] == 1200
+            assert "reasoning_effort" not in body
         slot = body["id_slot"]
         assert slot not in self.issued
         self.issued.append(slot)
-        self.rows[slot].update(is_processing=True, id_task=slot + 1)
+        self.rows[slot].update(is_processing=True, id_task=self.task_base + slot + 1)
         return httpx.Response(200, stream=_Stream(self, slot))
 
     def status(self):
@@ -99,11 +110,14 @@ class _Server:
                 await asyncio.sleep(.005)
 
     @asynccontextmanager
-    async def run(self, count=2, guard=lambda rows: True, *, json_object=False):
-        request = partial(model.deep_complete, prompt="private", json_object=json_object)
-        verify = partial(model.deep_complete, prompt="review")
-        verify.purpose = "verify"
-        requests = [wave.Request(fn, lambda: False, "image") for fn in [request, verify, None, request][:count]]
+    async def run(self, count=2, guard=lambda rows: True, *, json_object=False, purpose="understand"):
+        self.vision._resident = self.worker
+        requests = []
+        for index in range(count):
+            request = partial(model.deep_complete, prompt=f"private {index}", json_object=json_object)
+            request.purpose = purpose
+            execution = capture(self.vision, self.revision, request)
+            requests.append(wave.Request(request, lambda: False, execution=execution))
         async with httpx.AsyncClient(transport=httpx.MockTransport(self.respond), base_url="http://local") as client:
             task = asyncio.create_task(wave.run(self.vision, self, client, self.worker, self.revision, requests, guard))
             try:
@@ -141,7 +155,7 @@ async def test_fixed_wave_staggers_prefill_then_uses_distinct_slots_and_returns_
         await server.wait(lambda: server.status()["active"] == 3 and all(
             row["streaming"] for row in server.status()["requests"]))
         assert server.issued == [3, 2, 1]
-        assert [item["purpose"] for item in server.status()["requests"]] == ["understand", "verify", "ocr"]
+        assert [item["purpose"] for item in server.status()["requests"]] == ["understand"] * 3
         server.finish[2].set()
         await server.wait(lambda: server.status()["active"] == 2)
         server.finish[1].set()
@@ -351,3 +365,123 @@ async def test_duplicate_and_missing_busy_task_ids_fail_closed(server):
         del server.rows[3]["id_task"]
         with pytest.raises(ValueError, match="忙槽"):
             await model.slot_snapshot(client)
+
+
+async def test_foreground_slot_in_same_snapshot_does_not_hide_our_lane(server, monkeypatch):
+    original = model.slot_snapshot
+
+    async def concurrent(client):
+        if server.issued:
+            # Slot zero precedes the background lane in the actual /slots response.
+            server.rows[0].update(is_processing=True, id_task=12345)
+        return await original(client)
+
+    monkeypatch.setattr(model, "slot_snapshot", concurrent)
+    async with server.run(1) as task:
+        result, = await task
+    assert isinstance(result, _Pause)
+    assert server.issued == server.ended == [3] and not server.vision.unreleased
+    assert server.observations[-2:] == [[0], [0]]
+
+
+async def test_stream_before_blocked_slot_observation_never_grants_ownership(server, caplog):
+    caplog.set_level(logging.DEBUG, logger="test-wave")
+    server.progress = False
+    async with server.run(1) as task:
+        await server.wait(lambda: server.issued)
+        server.paused_slots = asyncio.Event()
+        server.streaming[3].set()
+        await server.wait(lambda: server.status()["streaming"])
+        assert not server.status()["requests"][0]["accepted"]
+        server.idle = False
+        await server.wait(lambda: server.ended)
+        server.paused_slots.set()
+        result, = await task
+    assert isinstance(result, _Unreleased) and server.vision.unreleased
+    assert "submitted=1 signalled=1 accepted=0 identity=unconfirmed" in caplog.text
+    assert "never log this" not in caplog.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["slots", "resident", "changed", "unknown", "persistent"])
+async def test_only_transient_attributed_reads_restart_complete_release_proof(server, monkeypatch, caplog, failure):
+    caplog.set_level(logging.DEBUG, logger="test-wave")
+    original = model.slot_snapshot
+    reads = checks = 0
+
+    async def slots(client):
+        nonlocal reads
+        if server.ended:
+            reads += 1
+            if failure == "persistent" or reads == 2 and failure in ("slots", "changed", "unknown"):
+                if failure == "unknown":
+                    raise ValueError("private")
+                raise httpx.ReadError("private")
+        return await original(client)
+
+    async def resident(_):
+        nonlocal checks
+        if server.ended:
+            checks += 1
+            if checks == 1 and failure == "resident":
+                raise httpx.ReadTimeout("private")
+            if failure == "changed":
+                return 10001, 901, 1235.0
+        return server.worker
+
+    monkeypatch.setattr(model, "slot_snapshot", slots)
+    monkeypatch.setattr(model, "resident", resident)
+    async with server.run(1) as task:
+        await server.wait(lambda: server.status().get("requests") and server.status()["requests"][0]["accepted"])
+        server.idle = False
+        result, = await task
+    assert server.issued == server.ended == [3] and "private" not in caplog.text
+    assert "remainingMs=" in caplog.text and "request=" in caplog.text
+    if failure in ("slots", "resident"):
+        assert not server.vision.unreleased and isinstance(result, _Pause)
+        assert reads == 4 and checks == (2 if failure == "slots" else 3)
+        assert "event=retry" in caplog.text and "resident=confirmed quiet=2" in caplog.text
+    else:
+        assert server.vision.unreleased and isinstance(result, _Unreleased)
+        assert "event=failed" in caplog.text
+        assert reads == (3 if failure == "persistent" else 2)
+        if failure == "unknown":
+            assert "event=retry" not in caplog.text
+        if failure == "changed":
+            assert "identity=resident-changed" in caplog.text
+
+
+async def test_unconfirmed_stream_does_not_retry_even_a_read_error(server, monkeypatch, caplog):
+    original = model.slot_snapshot
+    reads = 0
+
+    async def snapshot(client):
+        nonlocal reads
+        if server.ended:
+            reads += 1
+            raise httpx.ReadError("private")
+        return await original(client)
+
+    server.progress = False
+    monkeypatch.setattr(model, "slot_snapshot", snapshot)
+    async with server.run(1) as task:
+        await server.wait(lambda: server.issued)
+        server.idle = False
+        result, = await task
+    assert reads == 1 and isinstance(result, _Unreleased) and server.vision.unreleased
+    assert "event=failed stage=slots error=ReadError" in caplog.text
+    assert "identity=unconfirmed" in caplog.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize("field", ["stage", "generation", "effort", "worker", "projection", "revision", "execution"])
+async def test_wave_declines_incompatible_admission_before_opening_a_slot(server, field):
+    from dataclasses import replace
+
+    server.vision._resident = server.worker
+    request = partial(model.deep_complete, prompt="input")
+    plan = capture(server.vision, server.revision, request)
+    changed = {"generation": 2, "worker": (1, 3, 2.0)}.get(field, "other")
+    other = replace(plan, **{field: changed})
+    requests = [wave.Request(request, lambda: False, execution=execution) for execution in (plan, other)]
+    with pytest.raises(_Pause):
+        await wave.run(server.vision, server, None, server.worker, server.revision, requests, lambda _: True)
+    assert not server.issued

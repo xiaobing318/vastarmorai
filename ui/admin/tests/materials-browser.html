@@ -10,6 +10,7 @@
     <div id="app"></div><output id="result">pending</output>
     <script type="module">
       import { mount, unmount } from 'svelte';
+      import { stallRead } from './material-read-checks';
       import App from '../src/App.svelte';
       import '../src/app.css';
 
@@ -41,6 +42,12 @@
         identityReview: true, identity: 'product-key', htmlArchive: 'digest',
         metadata: {}, source: {}, assets: [asset], body: '<img id="raw-text" src="unknown"> 仅限大陆地区',
       };
+      const waits = [
+        {path: 'Products/wait.md', name: '待理解件', id: 'wait', location: '第 3 页', attempts: 3, skipped: false},
+        {path: 'Products/filter.md', name: '隔离样例', id: 'filter', location: '第 4 页', attempts: 2, skipped: false, reason: 'isolated'},
+        {path: 'Products/skip.md', name: '空白件', id: 'skip', location: '第 1 页', attempts: 1, skipped: true},
+      ];
+      let waitReads = 0;
       const sameSecond = '2026-12-17-03-00-00', published = '2026-12-18-06-00-04';
       const counts = { pages: 28, fields: 626, assets: 40, images: 25, spreadsheets: 15, restricted: 1, conflicts: 2 };
       const coverage = { ServiceSupport: { ...counts, discovered: 30, parsed: 127 } };
@@ -67,10 +74,10 @@
       const external = { complete: false, albums: 3, memberships: 99, articles: 90, verified: 44, images: 40, videos: 46,
         blocked: 18, pending: 1, issues: [{ url: source, reason: '等待访问验证' }], requests: 10, bytes: 2048 };
       const candidate = { id: 'abc', title: doc.title, path: doc.path, url: asset.url, sha256: asset.sha256, scope: '样例型号',
-        text: '<b id="untrusted">测试</b>', locator: 'A2', method: 'vision', status: 'pending', basis: '样例原件',
+        text: '<b id="untrusted">测试</b>', locator: 'A2', method: 'understanding', proof: {kind:'fact',index:0,stage:'verify',decision:'uncertain',evidence:-1}, status: 'pending', basis: '样例原件',
         condition: '短背板' };
       const candidates = [candidate,
-        { ...candidate, id: 'def', locator: 'A3', method: 'understanding', error: '文件无法解析', deferred: '单位缺失' },
+        { ...candidate, id: 'def', proof: undefined, locator: 'A3', method: 'understanding', error: '文件无法解析', deferred: '单位缺失' },
         { ...candidate, id: 'ghi', locator: 'A4', method: 'understanding', status: 'approved', automatic: true },
         { ...candidate, id: 'jkl', locator: 'A5', method: 'understanding', status: 'approved' }];
       const group = '.switcher [role=group] button:nth-child';
@@ -111,6 +118,7 @@
       };
       const config = { revision: 'one', settings: {
         enabled: false, dailyAt: '03:00', hybrid: false, idleSeconds: 30, maxVersions: 3, ...conservative,
+        validityEffort: 'auto', reasoningEffort: 'auto', reviewEffort: 'auto', previewEffort: 'auto', reasoningModel: '',
       } };
       const collection = {
         settings: balanced, effectiveThreads: 7, peakParsers: 3, peakInFlight: 7, retries: 4, redirects: 2, notModified: 15,
@@ -121,7 +129,7 @@
       const writes = [], parameters = [], downloads = [];
       const officialFile = {key: 'c'.repeat(64), owner: 'Products/Example.md', location: 'PDF 第 2 页',
         name: '<b id="fake-file">chart</b>' + 'x'.repeat(90) + '.pdf', blocked: false};
-      let previewReads = 0;
+      let previewReads = 0, loseCheck = false;
       let ticket = '', expired = false, stale = false, target = '', size = 0, byteCount = 4;
       const suggestions = [], saved = [];
       let aborted = 0, closed = 0, oldRequest, inspections = 0, replaceOn = 0;
@@ -161,6 +169,25 @@
         }
         switch (options.method + ' ' + path) {
           case 'GET /status': return expired ? response({}, 401) : response(status);
+          case 'GET /knowledge/text-gaps':
+            expect(params.get('revision') === status.revision, 'Wrong text coverage revision');
+            return response({revision: status.revision, page: 1, pageSize: 10, total: 1, official: 1, manual: 0,
+              items: [{source: 'official', title: doc.title, path: doc.path, fragment: 1, location: '附录', start: 3, end: 9}]});
+          case 'GET /knowledge/status':
+            return response({ revision: status.revision, entries: [{id: 'row', dataset: 'Bench', name: 'row.csv', pending: 4}],
+              jobs: [{id: 'test', status: 'failed', action: 'import', dataset: 'Bench'}] });
+          case 'GET /knowledge/official-wait':
+            waitReads++;
+            expect(params.get('revision') === status.revision && params.get('page') === '1' &&
+              params.get('pageSize') === '20', 'Wrong analysis queue revision or page');
+            return response({items: waits, count: waits.filter(item => !item.skipped).length, total: waits.length,
+              page: 1, pageSize: 20});
+          case 'POST /knowledge/official-retry': {
+            const index = waits.findIndex(item => item.path === body.path && item.id === body.waitId);
+            expect(index >= 0 && body.revision === status.revision, 'Wrong official retry target');
+            waits.splice(index, 1);
+            return response({ok: true});
+          }
           case 'GET /official-previews':
             previewReads++;
             expect(params.get('revision') === status.revision, 'Preview list did not use the active revision');
@@ -179,7 +206,7 @@
             return response({ ...config, options: scheduleOptions });
           case 'PUT /settings':
             expect(!parsed.search && Object.keys(body).sort().join() === 'revision,settings'
-              && typeof body.settings.enabled === 'boolean' && body.settings.dailyAt, 'Invalid settings payload');
+              && Object.keys(body.settings).length && Object.keys(body.settings).every(key => key in config.settings), 'Invalid settings payload');
             expect(body.revision === config.revision, 'Mismatched revision');
             if (body.revision === 'one') {
               config.revision = 'two';
@@ -199,6 +226,11 @@
             }
             return response({ items: [doc], total: 21, page: Number(params.get('page')), pageSize: 20 });
           case 'GET /document':
+            if (waits.some(item => item.path === params.get('path'))) {
+              expect(params.get('revision') === status.revision && params.get('version') === String(status.version),
+                'Official check used the browsing edition');
+              return response({...doc, path: params.get('path')});
+            }
             expect(params.get('path') === doc.path && params.get('revision') === status.revision, 'Incorrect document path');
             if (params.get('version') === '5') {
               oldRequest = options.signal;
@@ -217,6 +249,7 @@
           case 'GET /tickets/asset': return response({ status: 'ready', url: base + 'b'.repeat(64) });
           case 'GET /tickets/export': return response({ status: 'ready', url: ticket });
           case 'POST /check':
+            if (loseCheck) throw new TypeError('Response lost');
             return response({ error: 'materials_busy' }, 409);
           case 'POST /understand':
             expect(Object.keys(body).join() === 'revision' && body.revision === status.revision,
@@ -268,22 +301,66 @@
         localStorage.setItem('vastarmorai.admin.language', 'zh');
         app = mount(App, { target: $('#app') });
         await settle();
-        await click('#tab-3');
+        const readAgain = '.materials > .feedback.error button';
+        const held = await stallRead('status', 'headers', () => click('#tab-3'));
+        await refresh();
+        await held.timeout();
+        expect($(readAgain) && !$('.materials > .center-state') && text().includes('资料库读取超时'),
+          'First status request blocked polling or lost the retry button');
+        const blocked = await stallRead('versions', 'body', () => click(readAgain));
+        await blocked.timeout();
+        expect($(readAgain) && !$('.catalog'), 'Incomplete first version snapshot was used');
+        const settings = await stallRead('settings', 'headers', () => click(readAgain));
+        await settings.timeout();
+        expect($('.workbench') && !$('.catalog') && text().includes('最近任务') &&
+          text().includes('当前服务版本') && text().includes('最新创建版本') && text().includes('1.0 MiB') &&
+          text().includes('186') && text().includes('23 / 42') && $('.workbench .todo:nth-of-type(2) b').textContent === '4',
+          'Workbench did not distinguish versions or load pending records and recent tasks');
+        expect([...document.querySelectorAll('.sources button')].map(button => button.textContent.trim()).join() ===
+          '工作台,官网资料,后台录入,任务与审核,共用设置', 'Incorrect navigation');
+        await click('.text-gaps summary');
+        expect($('.text-gaps').textContent.includes('附录 · 第 4–9 个字符') && $('.text-gaps').textContent.includes('无法直接核准'), 'Missing text gap');
+        const home = $('[data-view=workbench]');
+        home.focus();
+        home.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true, isComposing: true}));
+        expect(document.activeElement === home, 'IME moved focus');
+        home.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
+        expect(document.activeElement === $('[data-view=settings]'), 'End did not move to Shared settings');
+        await click('.workbench .todo:nth-of-type(2)');
+        expect($('[data-view=importReviews][aria-pressed=true]') && text().includes('row.csv'), 'Import review not reachable across collections');
+        await click('[data-view=official]');
+        await click('[data-view=collection]');
+        const initialReload = '.schedule .form-actions button[type=button]';
+        expect(!$(initialReload).disabled && text().includes('资料库读取超时'), 'Missing first settings reload');
+        await click(initialReload);
+        held.release({available: false});
+        blocked.release({items: [], revision: 'ancient'});
+        settings.release({settings: {...config.settings, dailyAt: '20:00'}, options: scheduleOptions, revision: 'old'});
+        await settle();
+        expect(!writes.length && $('.schedule input[type=time]').value === '03:00', 'A late response won or triggered a write');
+        await click('[data-view=official]');
         expect(text().includes('2026-12-16 02:20:00') && text().includes('Products/local-only.md'), 'Time or migration warning');
         const selection = $('.selection select');
+        expect(parameters.at(-1).origin === 'official' && !$('.catalog option[value=Knowledge]'), 'Unexpected source');
         expect(parameters.at(-1).version === '6' && selection.value === '6'
           && [...selection.options].map(option => option.value).join() === '6,7,5'
           && selection.options[0].text.includes(sameSecond + ' · 同秒 2/2') && selection.options[0].text.includes('最新')
           && selection.options[1].text.includes(sameSecond + ' · 同秒 1/2') && selection.options[1].text.includes('使用中')
           && !selection.options[0].text.includes('使用中') && !/v\d+/.test(text()), 'Newest and active confused or timestamp collision');
-        expect(text().includes('1.0 MiB') && text().includes('仅提供来源'), 'Library summary');
-        expect(text().includes('186') && text().includes('2026-12-13 02:05:00') && text().includes('2026-12-16 01:20:00')
-          && text().includes('前台问答优先') && text().includes('23 / 42'), 'Missing citation, times or vision status');
+        expect(text().includes('仅提供来源') && text().includes('此版本只读'), 'Missing active-edition and restriction guidance');
+        expect(text().includes('2026-12-13 02:05:00') && text().includes('2026-12-16 01:20:00'), 'Missing check times');
         await click('.materials .understand');
         expect(text().includes('已提交补建请求') && writes.at(-1).path === '/understand'
-          && !$('.materials .page-heading .primary').disabled, 'Idle analysis treated as a completed website update');
+          && !$('.materials .official-tools .primary').disabled, 'Idle analysis treated as a completed website update');
         await click('.catalog footer button:last-child');
         expect(parameters.at(-1).page === '2', 'Pagination');
+        const beforeIme = parameters.length;
+        $('.catalog input').dispatchEvent(new CompositionEvent('compositionstart'));
+        input('.catalog input', '中文');
+        $('.catalog form').requestSubmit();
+        await settle();
+        expect(parameters.length === beforeIme, 'IME submitted search');
+        $('.catalog input').dispatchEvent(new CompositionEvent('compositionend'));
         input('.catalog input', 'late');
         await click('.catalog form button');
         input('.catalog input', 'a+b & c');
@@ -312,14 +389,17 @@
         const excerpt = { url: source, sha256: 'c'.repeat(64), location: '第 1 段', visual: false,
           text: '原始条款', summary: '<b id="untrusted-copy">条款说明</b>', pending: [], uncertain: '' };
         doc.source.understanding = { binding: 'x'.repeat(64), processor: 'y'.repeat(64), state: 'partial',
-          errors: ['图例不完整'], overview: '全文概述', difference: '适用范围有变化',
+          errors: ['图例不完整'], skipped: Array.from({length: 51}, (_, i) => ({
+            ...excerpt, location: '附录第 ' + (i + 1) + ' 页', ...(i === 50 ? {reason: 'missing', attempts: 3} : {}),
+          })), overview: '全文概述', difference: '适用范围有变化',
           fragments: [excerpt, { ...excerpt, ...asset, location: '附图', name: '封面.jpg', visual: true,
             summary: '图例说明', text: '', pending: ['型号候选', '容量'], uncertain: '需确认型号',
             automatic: ['容量'], deferred: {'型号候选': '归属不明'} }] };
         await click('.catalog tbody button');
         const panel = $('dialog[open] .understanding');
         expect(panel, 'Missing website analysis panel');
-        for (const word of ['部分理解', '全文概述', '图例不完整', '适用范围有变化', '原始条款', '条款说明'])
+        for (const word of ['部分理解', '全文概述', '图例不完整', '跳过位置 51',
+          '附录第 2 页 · 原因未知 · 尝试次数 未知', '附录第 51 页 · 未获得有效摘要 · 尝试次数 3', '适用范围有变化', '原始条款', '条款说明'])
           expect(panel.textContent.includes(word), 'Missing website analysis text: ' + word);
         expect(!$('#untrusted-copy') && !panel.querySelector('.download'),
           'Untrusted analysis rendered as HTML or paired to the wrong original');
@@ -403,17 +483,19 @@
         const reload = '.schedule .form-actions button[type=button]', save = '.schedule .primary';
         const preset = (index) => '.schedule .presets button:nth-child(' + index + ')';
         const activePreset = () => $('.schedule .presets [aria-pressed=true]').textContent;
-        const summary = () => $('.schedule summary').textContent;
+        const summary = () => $('.schedule summary').textContent + ($('.runtime summary')?.textContent ?? '');
         const submittedKeys = () => Object.keys(writes.at(-1).body.settings).sort().join();
-        const locked = () => [...document.querySelectorAll('.schedule .presets button, .schedule select')]
+        const threadMode = '.schedule .entry select';
+        const locked = () => [...document.querySelectorAll('.schedule .presets button, ' + threadMode)]
           .every(control => control.disabled) && Object.keys(conservative).every(key => $('#' + key).disabled);
         expect(summary().includes('保守') && summary().includes('2 次请求/秒') && summary().includes('在途上限 4')
           && summary().includes('每轮时限 45 分钟'), 'Collapsed performance summary');
-        expect(!$('.schedule .parallel') && !$('.schedule .recalibrate'), 'Old status showed invented concurrency data');
+        expect(!$('.runtime .parallel') && !$('.runtime .recalibrate'), 'Old status showed invented concurrency data');
         expect(!$('.public-preview'), 'Old status showed invented public preview decisions');
-        await click('.schedule summary');
-        expect(!$(enable).checked && $(time).value === '03:00' && activePreset() === '保守'
-          && $('.schedule select').value === 'manual' && $(save).disabled, 'Initial settings');
+        await click('.materials button[data-view=collection]');
+        expect(!$('.catalog') && !$('.official-tools'), 'Official actions leaked into processing settings');
+        expect($('.schedule').open && !$(enable).checked && $(time).value === '03:00' && activePreset() === '保守'
+          && $(threadMode).value === 'manual' && $(save).disabled, 'Initial settings');
         input(time, '');
         await settle();
         expect($(save).disabled && $(time).getAttribute('aria-invalid') === 'true' && text().includes('请选择每日时间'),
@@ -424,13 +506,170 @@
         await click(save);
         expect($(enable).checked && $(time).value === '06:00' && $(save).disabled && locked()
           && submittedKeys() === 'dailyAt,enabled' && text().includes('重新载入配置'), 'Stale settings lost draft or included defaults');
+        const retries = writes.length;
+        const stalled = await stallRead('settings', 'body', () => click(reload));
+        await stalled.timeout();
+        expect(!$(reload).disabled && locked() && $(save).disabled && $(enable).checked && $(time).value === '06:00' &&
+          text().includes('资料库读取超时'), 'Slow reload lost a stale edit or released the revision guard');
         await click(reload);
-        expect(!$(enable).checked && $(time).value === '03:00', 'Stale draft survived reload');
+        stalled.release({settings: {...config.settings, enabled: true}, options: scheduleOptions, revision: 'old'});
+        await settle();
+        expect(!$(enable).checked && $(time).value === '03:00' && writes.length === retries,
+          'Late settings request replayed a PUT or replaced a fresh snapshot');
+        const shared = () => click('[data-view=settings]');
+        const collect = async () => { await click('[data-view=official]'); await click('[data-view=collection]'); };
+        await shared();
+        expect(!$('.catalog') && !$(time) && !$(rate) && document.querySelectorAll('.reasoning select').length === 4,
+          'Shared settings included collection fields or lacked independent effort levels');
+        expect(summary().includes('前台问答优先') && summary().includes('23 / 42'), 'Missing analysis status');
+        const effort = '#reasoningEffort';
+        const pendingEffort = (level, note = '待核验') => {
+          const select = $(effort), option = select.selectedOptions[0];
+          expect(select.disabled && select.value === '' && option?.disabled && option.textContent.trim() === level + ' · ' + note &&
+            ![...select.options].some(item => item.value === level) &&
+            $('#reasoningEffort-status span:nth-child(2) b').textContent === '—', 'Unverified manual effort shown as automatic');
+        };
+        const native = {model: '示例', identity: '1'.repeat(64), ready: true, multimodal: true,
+          levels: ['low', 'high'], effective: 'low', reason: ''};
+        const verifying = {...native, ready: false, levels: [], effective: ''};
+        const savedBefore = writes.length;
+        expect($(effort).disabled && $(effort).options.length === 1 && $(effort).value === 'auto',
+          'Unavailable model offered manual levels');
+        Object.assign(config.settings, {reasoningEffort: 'low', reasoningModel: native.identity});
+        config.revision += '+';
+        await click(reload);
+        pendingEffort('low');
+        const initialVision = status.visionProgress;
+        status.visionStatus = 'unavailable';
+        status.reasoning = {...native, multimodal: false};
+        status.visionProgress = {...initialVision, reasonCode: 'no_projection', reason: '旧版提示',
+          calibration: 'unsupported', parallelReasonCode: 'unsupported', parallelReason: '无法核实 GPU 容量或槽位配置，使用单路'};
+        await refresh();
+        expect(summary().includes('图片识别不可用，资料理解仅文字') && text().includes('当前预设未配置视觉投影')
+          && summary().includes('无法核实 GPU 容量') && $('.reasoning .state').textContent.includes('模型能力已核验')
+          && $(effort).value === 'low',
+          'Verified text-only capabilities presented as a worker failure');
+        await click('button[lang=en]');
+        expect(summary().includes('Text analysis available') && text().includes('no visual projector')
+          && summary().includes('GPU capacity or slot configuration') && !summary().includes('无法核实 GPU')
+          && $('.reasoning .state').textContent.includes('Model capabilities verified') && !text().includes('旧版提示')
+          && $('.schedule').scrollWidth <= $('.schedule').clientWidth + 1, 'Text-only status translation or overflow');
+        status.visionProgress = {...initialVision, calibration: 'ready', parallelReasonCode: 'telemetry_stale',
+          parallelReason: '资源遥测已过期，使用单路'};
+        await refresh();
+        expect(summary().includes('telemetry has expired') && !summary().includes('highest verified concurrency'),
+          'Scheduling reason was guessed from calibration');
+        await click('button[lang=zh-CN]');
+        expect(summary().includes('资源遥测已过期') && !summary().includes('telemetry has expired'), 'Stale scheduling translation');
+        status.visionProgress = {...initialVision, reason: '模拟故障'};
+        await refresh();
+        expect(!summary().includes('资料理解仅文字') && text().includes('模拟故障'), 'Worker failure hidden by text-only status');
+        status.visionProgress = {...initialVision, unreleased: 1, reasonCode: 'unreleased'};
+        await refresh();
+        expect(!summary().includes('资料理解仅文字') && text().includes('无法确认后台推理槽归属或释放'), 'Unreleased slot hidden');
+        status.visionProgress = initialVision;
+        status.visionStatus = 'paused';
+        status.reasoning = native;
+        await refresh();
+        expect(summary().includes('已暂停') && !text().includes('未配置视觉投影')
+          && $('.reasoning').textContent.includes('文字与图片'), 'Projection warning outlived the worker');
+        expect([...$(effort).options].map(item => item.value).join() === 'auto,low,high' && $(effort).value === 'low',
+          'Native ordering changed or previous selection was lost');
+        input(effort, 'high', 'change');
+        await settle();
+        const latestStatus = await stallRead('status', 'body', refresh);
+        await latestStatus.timeout();
+        pendingEffort('high');
+        expect($(readAgain) && $(save).disabled, 'Slow status lost retry or enabled an unverified edit');
+        await click(readAgain);
+        status.revision = 'library:next';
+        const latestVersions = await stallRead('versions', 'headers', refresh);
+        await latestVersions.timeout();
+        expect($(readAgain) && $(effort).value === '' && $('.selection select').value === '7',
+          'Slow version read lost the prior selection or active draft');
+        await click(readAgain);
+        latestStatus.release({available: false});
+        latestVersions.release({items: [], revision: 'library:next'});
+        await settle();
+        expect($(effort).value === 'high' && !$(save).disabled && !$(readAgain) && writes.length === savedBefore,
+          'Late poll replaced a newer draft or triggered a write');
+        status.reasoning = verifying;
+        await refresh();
+        pendingEffort('high');
+        expect($(save).disabled && !text().includes('设置已保存。'), 'Unverified draft marked saved or submitted');
+        await click('button[lang=en]');
+        pendingEffort('high', 'Verifying');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'English effort control overflow');
+        await click('button[lang=zh-CN]');
+        status.reasoning = {...native, identity: '2'.repeat(64)};
+        await refresh();
+        expect($(save).disabled && $(effort).value === '' && text().includes('当前模型不再支持') &&
+          writes.length === savedBefore, 'Draft silently rebound or saved on model change');
+        const second = status.reasoning;
+        input(effort, 'high', 'change');
+        await settle();
+        status.reasoning = verifying;
+        await click(save);
+        pendingEffort('high');
+        expect(config.settings.reasoningEffort === 'high' && config.settings.reasoningModel === second.identity
+          && submittedKeys() === 'reasoningEffort,reasoningModel', 'Manual effort lost model binding');
+        await collect();
+        input(time, '04:00');
+        await settle();
+        await click(save);
+        expect(submittedKeys() === 'dailyAt', 'Unrelated save overwrote a verifying effort');
+        await shared();
+        pendingEffort('high');
+        status.reasoning = {...second, effective: 'high'};
+        await refresh();
+        expect(!$(effort).disabled && $(effort).value === 'high' && writes.length === savedBefore + 2,
+          'Verification did not restore the saved selection on the same page');
+        await collect();
+        input(time, '03:00');
+        await shared();
+        input(effort, 'low', 'change');
+        await settle();
+        status.reasoning = verifying;
+        await click(save);
+        pendingEffort('low');
+        expect(config.settings.reasoningEffort === 'low' && config.settings.reasoningModel === second.identity,
+          'Manual low was not saved');
+        status.reasoning = second;
+        await refresh();
+        expect($(effort).value === 'low' && writes.length === savedBefore + 3, 'Reconnection rewrote settings');
+        status.reasoning = verifying;
+        await refresh();
+        pendingEffort('low');
+        $(effort).closest('.controls').querySelector('button').focus();
+        expect(document.activeElement === $(effort).closest('.controls').querySelector('button'), 'Reset is unreachable while verification is pending');
+        await click('.reasoning .controls:has(#reasoningEffort) button');
+        await click(save);
+        expect(config.settings.reasoningEffort === 'auto' && !config.settings.reasoningModel && $(effort).value === 'auto',
+          'Model binding survived explicit reset');
+        status.reasoning = {...second, levels: [], effective: ''};
+        await refresh();
+        expect($(effort).disabled && $(effort).value === 'auto' && $(effort).options.length === 1 &&
+          text().includes('模型默认') && writes.length === savedBefore + 4, 'No-level model offered a placeholder or triggered a write');
+        status.reasoning = second;
+        await refresh();
+        for (const key of ['validityEffort', 'reviewEffort', 'previewEffort']) input('#' + key, 'low', 'change');
+        await settle();
+        await click(save);
+        expect(submittedKeys() === 'previewEffort,reasoningModel,reviewEffort,validityEffort' &&
+          config.settings.reasoningModel === second.identity && config.settings.dailyAt === '04:00',
+          'Stage settings overwrote collection draft');
+        input('#reviewEffort', 'auto', 'change');
+        await settle();
+        await click(save);
+        expect(submittedKeys() === 'reasoningModel,reviewEffort' && config.settings.reasoningModel === second.identity,
+          'Resetting one effort removed the binding for other stages');
+        await collect();
+        expect($(time).value === '03:00', 'Shared save erased the pending daily time');
         $(preset(1)).focus();
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
         await settle();
         expect(document.activeElement === $(preset(2)), 'Preset keyboard navigation did not follow selection');
-        expect($('.schedule select').value === 'auto' && $('#parserThreads').disabled && $('#parserThreads').value === '7'
+        expect($(threadMode).value === 'auto' && $('#parserThreads').disabled && $('#parserThreads').value === '7'
           && $(rate).value === '4' && $('#maxInFlight').value === '8' && activePreset() === '均衡'
           && summary().includes('保守') && !$(enable).checked, 'Balanced draft or server thread count');
         await click(save);
@@ -440,13 +679,13 @@
         await click(preset(3));
         expect(!text().includes('设置已保存。') && activePreset() === '高性能', 'High performance selection');
         await click(save);
-        expect(submittedKeys() === 'dailyAt,enabled,maxInFlight,requestsPerSecond' && config.settings.requestsPerSecond === 8
+        expect(submittedKeys() === 'maxInFlight,requestsPerSecond' && config.settings.requestsPerSecond === 8
           && config.settings.maxInFlight === 24, 'Preset payload included unchanged fields');
         await click(preset(4));
         expect(activePreset() === '自定义' && $(save).disabled && $(rate).value === '8', 'Custom selection changed values');
         await click(reload);
         expect(activePreset() === '高性能', 'Reload did not recognize matching limits');
-        input('.schedule select', 'manual', 'change');
+        input(threadMode, 'manual', 'change');
         await settle();
         expect(activePreset() === '自定义' && !$('#parserThreads').disabled, 'Manual mode did not select Custom');
         for (const [key, { minimum, maximum }] of Object.entries(scheduleOptions.ranges)) {
@@ -474,20 +713,27 @@
           && config.settings.maxRequests === 100 && summary().includes('自定义'), 'Manual limits lost integer values or zero retries');
         await click(preset(1));
         await click(enable);
-        await click('.schedule [name=hybrid]');
         input(time, '06:00');
+        await shared();
+        await click('.schedule [name=hybrid]');
         input('#maxVersions', '1');
         input('#idleSeconds', '4');
         await settle();
         expect(text().includes('无法回退') && $(save).disabled && !$('.schedule form').checkValidity(), 'Missing retention or idle bounds');
         input('#idleSeconds', '40');
+        await settle();
+        await click(save);
+        expect(submittedKeys() === 'hybrid,idleSeconds,maxVersions' && text().includes('重启整套服务后切换检索方式'),
+          'Shared save lost restart requirement or submitted unrelated changes');
+        await collect();
+        expect($(time).value === '06:00' && $(enable).checked, 'Lost unsaved schedule');
         input(rate, '1');
         await settle();
         expect(activePreset() === '自定义', 'Manual input did not select Custom');
         await click(save);
         expect(config.settings.maxVersions === 1 && config.settings.idleSeconds === 40 && config.settings.hybrid && config.settings.enabled
           && config.settings.dailyAt === '06:00' && config.settings.requestsPerSecond === 1 && config.settings.parserThreads === 2
-          && text().includes('下次运行') && text().includes('重启整套服务后切换检索方式'), 'Schedule not saved');
+          && text().includes('下次运行'), 'Schedule not saved');
         await click(reload);
         expect(activePreset() === '自定义' && summary().includes('自定义'), 'Custom settings reloaded as a preset');
         input('#networkRetries', '0');
@@ -505,20 +751,28 @@
         await click('.schedule button.text-action');
         expect($('#networkRetries').value === '2' && !$(enable).checked && !$(save).disabled, 'Discard lost the schedule toggle');
         await click(save);
-        expect(!config.settings.enabled && submittedKeys() === 'dailyAt,enabled' && !summary().includes('下次运行'),
+        expect(!config.settings.enabled && submittedKeys() === 'enabled' && !summary().includes('下次运行'),
           'Schedule could not be disabled independently during a task');
         Object.assign(status, { running: false, action: null, taskId: null });
         await refresh();
-        await click('.materials .page-heading button');
+        await click('.materials button[data-view=official]');
+        const beforeLost = writes.length;
+        loseCheck = true;
+        await click('.materials .official-tools button');
+        await refresh();
+        expect(text().includes('操作结果未知') && writes.length === beforeLost + 1 &&
+          !$('.materials > .feedback.actions'), 'Lost command was retried or matched to an unrelated task');
+        loseCheck = false;
+        await click('.materials .official-tools button');
         expect(text().includes('正在执行其他任务'), 'Missing conflict feedback');
         input(rate, '2');
         await settle();
         expect(!$(save).disabled && activePreset() === '自定义', 'A manual rate change should be savable as Custom');
-        await click('.materials .page-heading .primary');
+        await click('.materials .official-tools .primary');
         expect(locked() && $(save).disabled, 'Performance editable during task submission');
         startUpdate.resolve();
         await settle();
-        expect($('.materials .page-heading .primary').disabled && $('.materials .understand').disabled
+        expect($('.materials .official-tools .primary').disabled && $('.materials .understand').disabled
           && text().includes('检查原件') && text().includes('435'), 'Busy state');
         expect(locked() && $(save).disabled, 'Performance editable during a task');
         $('.schedule form').requestSubmit();
@@ -535,7 +789,19 @@
           embeddingDevice: 'CPU', embeddingReason: '显存不足，使用 CPU', embeddingDimensions: 768,
           knowledgeIndex: {revision: 'library:2', officialImageDone: 12, officialImageTotal: 34},
           hybridStatus: 'paused', indexProgress: { done: 2, total: 18, reason: 'Busy' } });
-        await refresh();
+        input('.catalog input', '未提交的搜索');
+        const delayedReport = await stallRead('report', 'body', refresh);
+        await delayedReport.timeout();
+        const unknown = $('.materials > .feedback.actions.warning');
+        expect(unknown.textContent.includes('active') && unknown.textContent.includes('结果未知') &&
+          $('.catalog input').value === '未提交的搜索', 'Task timeout lost its receipt or overwrote an unsaved search');
+        const beforeLookup = writes.length;
+        await click('.materials > .feedback.actions.warning button');
+        delayedReport.release({...task, id: 'foreign', status: 'failed'});
+        await settle();
+        expect(writes.length === beforeLookup && !text().includes('foreign'), 'Report query replayed a write or accepted a late response');
+        expect(!$(rate).disabled && !$('.schedule .primary').disabled, 'Rate lock outlived task');
+        await shared();
         const preview = () => $('.public-preview summary').textContent;
         expect(['处理中 11', '允许展示 7', '暂缓展示 4', '禁止展示 2'].every(value => preview().includes(value))
           && summary().includes('公开预览审核') && summary().includes('23 / 42'), 'Missing public preview or tile progress');
@@ -543,20 +809,32 @@
         expect($('.public-preview').textContent.includes('有限次重试') && $('.public-preview').textContent.includes('无法收回'),
           'Missing retry or withdrawal guidance');
         expect(['已校准', '并发上限 4', '当前目标 2', '在途 0', '本批等待 3', '显存有限']
-          .every(value => $('.schedule .parallel').textContent.includes(value)) &&
-          $('.schedule code').textContent === command && !$('#fake-calibration') &&
+          .every(value => $('.runtime .parallel').textContent.includes(value)) &&
+          $('.runtime code').textContent === command && !$('#fake-calibration') &&
           document.documentElement.scrollWidth <= innerWidth, 'Missing, unsafe or overflowing analysis concurrency details');
         expect($('.selection select').value === '7' && parameters.at(-1).version === '7'
           && parameters.at(-1).revision === status.revision && text().includes('已暂停') && text().includes('2 / 18')
           && text().includes('官网图像索引') && text().includes('12 / 34'),
           'Polling changed the manual selection or lost indexing progress');
-        expect(!$(rate).disabled && !$('.schedule .primary').disabled && text().includes('EmbeddingGemma 2 F16')
+        expect(text().includes('EmbeddingGemma 2 F16')
           && text().includes(status.embeddingReason) && text().includes('768') && text().includes('Busy'), 'Embedding details or rate lock');
+        await click('[data-view=versions]');
         target = '';
         await click(selectedExport);
         await click(fullExport);
         expect(suggestions.at(-2) === 'materials-' + sameSecond + '.sqlite3'
           && suggestions.at(-1) === 'materials-all-' + published + '.sqlite3', 'Export names confused selected and latest versions');
+        await shared();
+        status.reasoning.ready = false;
+        await refresh();
+        expect(!$('.runtime code') && !preview().includes('允许展示')
+          && $('.public-preview').textContent.includes('核验后自动更新'), 'Unverified worker retained approvals or command');
+        status.reasoning.ready = true;
+        status.publicPreview.refreshing = true;
+        await refresh();
+        expect(preview().includes('审核状态暂不可用') && !preview().includes('允许展示'),
+          'A generation change exposed old counts');
+        status.publicPreview.refreshing = false;
         status.publicPreview.unavailable = true;
         Object.assign(status, { embeddingModel: 'Local-Embedding', embeddingDimensions: 384,
           hybridStatus: 'ready', indexProgress: { done: 18, total: 18, reason: '' }, visionProgress: legacyVision });
@@ -565,7 +843,7 @@
           && $('.public-preview').textContent.includes('撤销范围')
           && !summary().includes('公开预览审核'), 'Stale public preview counts or task survived an error');
         status.publicPreview.unavailable = false;
-        expect(!$('.schedule .parallel') && !$('.schedule code'), 'Old calibration results survived a status update');
+        expect(!$('.runtime .parallel') && !$('.runtime code'), 'Old calibration results survived a status update');
         expect(text().includes('已就绪') && text().includes('Local-Embedding') && text().includes('384')
           && text().includes(status.embeddingReason) && !text().includes('EmbeddingGemma 2 F16'), 'CPU fallback disappeared when ready');
         const missing = '缺少嵌入预设、目录或模型文件';
@@ -604,9 +882,14 @@
         expect(!$('.report .collection'), 'Missing statistics must not render as zero');
         expect(text().includes('已切换至 ' + sameSecond) && $('.report .status').textContent === '同秒 1/2',
           'Rollback history omitted version name or same-second marker');
-        await click(group + '(5)');
+        await click('.materials button[data-view=versions]');
         expect(text().includes('190 篇正文已核验') && $('.editions article button:last-child').disabled,
           'Missing verification or active version');
+        await click('.materials button[data-view=archive]');
+        expect(parameters.at(-1).origin === 'manual' && parameters.at(-1).section === 'Knowledge' &&
+          parameters.at(-1).version === '7' && !parameters.at(-1).q && !$('.official-tools'),
+          'Version browser must show the selected edition’s imports independently of official filters');
+        await click('.materials button[data-view=archive]');
         await click('.editions article:last-child button:last-child');
         expect(writes.at(-1).path !== '/rollback' && $('dialog[open]').textContent.includes(published)
           && $('dialog[open]').textContent.includes(editions.at(-1).versionName), 'Premature rollback or missing names');
@@ -647,8 +930,6 @@
           && !$('#invalid-column'), 'Only public website sections should be navigable');
         expect($('.linked-issues summary').textContent.includes('100 / 107'), 'Truncated issue list hid the full count');
         await click('button[lang=en]');
-        expect(['Processing 11', 'Allowed 7', 'Deferred 4', 'Blocked 2'].every(value => preview().includes(value))
-          && $('.public-preview').textContent.includes('cannot be recalled'), 'Missing English preview status or instructions');
         expect(discovered.textContent.includes('Direct entries 42') && discovered.textContent.includes('Unsupported')
           && $('.linked-issues summary').textContent.includes('Details retained')
           && document.documentElement.scrollWidth <= innerWidth, 'Localized dynamic sections or issue count overflow');
@@ -669,7 +950,7 @@
         expect($('.task .summary').textContent.includes('Linked sources incomplete · Queued 1 · Blocked 18')
           && document.documentElement.scrollWidth <= innerWidth, 'External task localization or overflow');
         await click('button[lang=zh-CN]');
-        await click(group + '(3)');
+        await click('[data-view=reviews]');
         expect(text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
           && text().includes('文件无法解析') && text().includes('多模态理解') && text().includes('暂缓核准 · 单位缺失')
           && !$('#untrusted'), 'Missing evidence or raw candidate injection');
@@ -701,10 +982,15 @@
         await click('.reviews .revoke');
         await click('dialog[open] .primary');
         expect(candidate.status === 'revoked', 'Could not revoke an approved item');
-        await click(group + '(4)');
+        await click('[data-view=history]');
         await click('article:nth-of-type(2) .task');
         await click('[lang=en]');
-        expect(text().includes('Hybrid search') && text().includes('Conflict'), 'Localization');
+        expect(text().includes('Conflict'), 'Localization');
+        await shared();
+        expect(text().includes('Hybrid search'), 'Shared settings localization');
+        expect(['Processing 11', 'Allowed 7', 'Deferred 4', 'Blocked 2'].every(value => preview().includes(value))
+          && $('.public-preview').textContent.includes('cannot be recalled'), 'Missing English preview status or instructions');
+        await click('.public-preview summary');
         expect(document.documentElement.scrollWidth <= innerWidth, 'Workspace overflow');
         expect(!previewReads, 'Polling should not enumerate every file');
         await click('.public-preview .manage');
@@ -731,10 +1017,33 @@
         expect(officialFile.blocked && $(manager).textContent.includes('已手动停用') && !$(manager + ' .block'),
           'Blocked original still offered a write action');
         await click(manager + ' .actions button');
+        expect(waitReads === 0, 'Ordinary polling enumerated the analysis queue');
+        await click('[data-view=tasks]');
+        await click('[data-view=analysis]');
+        await settle();
+        expect($('.analysis-queue').textContent.includes('待理解 2') && $('.analysis-queue').textContent.includes('已跳过 1'),
+          'Missing pending and skipped official counts');
+        await click('.analysis-queue .record button');
+        expect($('.analysis-check').textContent.includes('第 3 页') && $('.analysis-check').textContent.includes('已尝试 3') &&
+          $('.analysis-check .download') && !$('#raw-text'), 'Missing or unsafe official review');
+        await click('.analysis-check .primary');
+        expect(writes.at(-1).path === '/knowledge/official-retry' && writes.at(-1).body.waitId === 'wait' &&
+          waits.length === 2, 'Retry did not bind just the selected waiting item');
         await click('[lang=en]');
+        await click('.analysis-queue .record button');
+        expect($('.analysis-check').textContent.includes('after filtering') &&
+          $('.analysis-check').textContent.includes('Attempts 2') &&
+          !$('.analysis-check').textContent.includes('Automatic retries'), 'Wrong reason or attempts for isolated official material');
+        await click('.analysis-check .primary');
+        expect(writes.at(-1).body.waitId === 'filter' && waits.length === 1, 'Wrong isolated retry');
+        await click('.analysis-queue .record button');
+        expect($('.analysis-check').textContent.includes('Confirm reanalysis') &&
+          $('.analysis-check').scrollWidth <= $('.analysis-check').clientWidth, 'Skipped review overflow or incorrect action');
+        await click('.analysis-check .primary');
+        expect(writes.at(-1).body.waitId === 'skip' && !waits.length, 'Skipped original could not be reanalyzed');
         status.available = false;
         await refresh();
-        expect(!$('.switcher') && text().includes('library is unavailable'), 'Unavailable workspace');
+        expect($(readAgain) && text().includes('last known state'), 'Unavailable workspace');
         expired = true;
         await refresh();
         expect(!$('nav'), 'Unauthorized polling did not sign out');

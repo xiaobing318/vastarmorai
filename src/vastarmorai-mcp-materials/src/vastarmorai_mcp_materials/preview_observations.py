@@ -10,6 +10,7 @@ from unicodedata import normalize
 
 from . import preview_candidates
 from .documents import _evidence_status
+from .fragment_scope import unavailable_frames, frame_key, searchable
 from .records import _MaterialSnapshot
 from .terms import _normalise
 
@@ -126,13 +127,14 @@ def resolve(snapshot: _MaterialSnapshot, candidate: dict) -> str | None:
             entry = snapshot.knowledge[owner]
             if (entry["id"] != owner or entry.get("restriction") or entry["stamp"] != database.pair_stamp(entry)):
                 return None
+            entry = database.serving_pair(entry)
         else:
             entry = snapshot.official[owner]
             if not (_official(snapshot, owner) and entry.get("state") in ("ready", "partial")
                     and entry.get("processor") and entry.get("binding")):
                 return None
         part = entry["fragments"][index]
-        if manual and part.get("pending"):
+        if not searchable(entry) or frame_key(part) in unavailable_frames(entry) or manual and part.get("pending"):
             return None
         lines = observations(part)
         if ids != list(range(len(lines))) or _candidate(owner, index, entry, part, ids) != candidate:
@@ -150,18 +152,18 @@ def _ranked(entries: dict, query: str, scores: dict, snapshot: _MaterialSnapshot
     manual = snapshot is None
     for owner, entry in entries.items():
         if manual:
-            if entry.get("restriction") or not entry.get("stamp") or entry.get("id") != owner:
+            if not searchable(entry) or entry.get("restriction") or not entry.get("stamp") or entry.get("id") != owner:
                 continue
         elif not _official(snapshot, owner):
             continue
+        omitted = unavailable_frames(entry)
         for index, part in enumerate(entry["fragments"]):
-            if not part.get("observations") or manual and part.get("pending"):
+            if (not part.get("observations") or manual and part.get("pending")
+                    or omitted and frame_key(part) in omitted):
                 continue
             if lines := observations(part):
                 direct = terms.intersection(_terms(_normalise("\n".join(lines))))
-                summary = part.get("summary")
-                hints = _terms(_normalise(summary[:2048])) if isinstance(summary, str) else set()
-                overlap = len(direct) + 0.85 * len(terms.intersection(hints) - direct)
+                overlap = len(direct)
                 yield overlap / max(1, len(terms)) + scores.get((owner, index), 0.0), owner, index
 
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests import isolated_settings
 from vastarmorai_service_manager import admin_settings, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_settings import AdminSettings, RevisionConflict
@@ -22,25 +23,27 @@ GATEWAY_API = API_PATH + "/gateway-settings"
 
 
 @pytest.fixture
-def deployment(tmp_path, monkeypatch):
-    from vastarmorai_service_manager import installation
-
-    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path))
-    path = installation.initialize()
+def deployment(tmp_path, tmp_path_factory, monkeypatch):
+    path, home, identity = isolated_settings.initialize(tmp_path, tmp_path_factory.getbasetemp(), monkeypatch)
     config = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     config["mcpServers"][0]["settings"]["root"] = "corpus"
+    isolated_settings.verify(home, identity, path)
     (path.parent / "corpus").mkdir()
     search = config["mcpServers"][1]
     search["settings"] = {"provider": "auto"}
     second = copy.deepcopy(search)
     second.update(id="vastarmorai-mcp-secondary", enabled=False, settings={"provider": "brave"})
     config["mcpServers"].append(second)
+    isolated_settings.verify(home, identity, path)
     state.write_json(path, config)
-    return AdminSettings(path)
+    store = AdminSettings(path)
+    store.test_root = (home, identity)
+    return store
 
 
 def _secondary_profile(store):
     path = store.path.parent / "profiles" / ("b" * 24) / store.path.name
+    isolated_settings.verify(*store.test_root, path)
     state.write_json(path, state.read_json(store.path))
     marker = store.path.parent / "layout.json"
     layout = state.read_json(marker)
@@ -50,6 +53,7 @@ def _secondary_profile(store):
                "data": str(state.data_dir(target)), "runtime": str(state.state_dir(target))}
         for name, target in (("a" * 24, store.path), ("b" * 24, path))
     })
+    isolated_settings.verify(*store.test_root, path)
     state.write_json(marker, layout)
     return path
 
@@ -97,6 +101,8 @@ def test_materials_schedule_uses_shared_revision_and_preserves_unrelated_fields(
     document = state.read_json(deployment.path)
     document.pop("materialsSync")
     defaults = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
+                "validityEffort": "auto", "reasoningEffort": "auto", "reviewEffort": "auto",
+                "previewEffort": "auto", "reasoningModel": "",
                 **CrawlLimits().as_dict()}
     document.pop("admin")
     state.write_json(deployment.path, document)
@@ -111,8 +117,7 @@ def test_materials_schedule_uses_shared_revision_and_preserves_unrelated_fields(
     assert state.read_json(deployment.path) == {**document, "materialsSync": settings}
     with pytest.raises(RevisionConflict):
         deployment.save_materials(snapshot["revision"], defaults)
-    # Older editors must not reset crawl, retention or indexing preferences.
-    changes = {"enabled": True, "dailyAt": "23:59", "maxInFlight": 7, "networkRetries": 0}
+    changes = {"maxInFlight": 7, "networkRetries": 0}
     result = deployment.save_materials(result["revision"], changes)
     assert result["settings"] == defaults | settings | changes
     result = deployment.save_materials(result["revision"], {"enabled": False, "dailyAt": "03:00"})
@@ -127,7 +132,7 @@ def test_materials_schedule_uses_shared_revision_and_preserves_unrelated_fields(
 
 def test_new_schedule_is_registered_before_restarting_can_observe_it(deployment, monkeypatch):
     current = deployment.materials_snapshot()
-    enabled = {**current["settings"], "enabled": True}
+    enabled = {"enabled": True}
     observed = []
     write = state.write_json
 
@@ -139,9 +144,9 @@ def test_new_schedule_is_registered_before_restarting_can_observe_it(deployment,
     monkeypatch.setattr(state, "write_json", observe)
     updated = deployment.save_materials(current["revision"], enabled)
     assert observed == [("03:00", False)]
-    updated = deployment.save_materials(updated["revision"], {**enabled, "hybrid": False, "requestsPerSecond": 1})
+    updated = deployment.save_materials(updated["revision"], {"hybrid": False, "requestsPerSecond": 1})
     assert len(observed) == 1
-    deployment.save_materials(updated["revision"], {**enabled, "dailyAt": "19:30"})
+    deployment.save_materials(updated["revision"], {"dailyAt": "19:30"})
     assert observed[-1] == ("19:30", True)
 
 
@@ -163,7 +168,7 @@ def test_mcp_edits_preserve_missing_materials_settings(deployment, section):
 def test_bad_materials_schedule_never_modifies_the_configuration(deployment):
     original = deployment.path.read_bytes()
     revision = deployment.materials_snapshot()["revision"]
-    for invalid in (None, {"enabled": True}, {"dailyAt": "08:00"}, {"enabled": False, "dailyAt": "24:00"},
+    for invalid in (None, {}, {"reasoningModel": ""}, {"enabled": False, "dailyAt": "24:00"},
                     {"enabled": 1, "dailyAt": "03:00"}, {"enabled": True, "dailyAt": "01:00", "extra": 0},
                     {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": True},
                     {"enabled": False, "dailyAt": "03:00", "requestsPerSecond": 9},
@@ -177,16 +182,43 @@ def test_bad_materials_schedule_never_modifies_the_configuration(deployment):
 def test_concurrent_materials_edits_commit_only_one_revision(deployment):
     other = AdminSettings(deployment.path)
     current = deployment.materials_snapshot()
-    schedule = {"enabled": False, "dailyAt": "03:00"}
-    changes = [{"maxInFlight": 7}, {"parserThreads": 13}]
+    changes = [{"maxInFlight": 7}, {"idleSeconds": 45}]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        edits = [pool.submit(store.save_materials, current["revision"], schedule | change)
+        edits = [pool.submit(store.save_materials, current["revision"], change)
                  for store, change in zip((deployment, other), changes)]
     failures = [edit.exception() for edit in edits if edit.exception()]
     assert len(failures) == 1 and isinstance(failures[0], RevisionConflict)
     saved = deployment.materials_snapshot()
     assert saved == next(edit.result() for edit in edits if not edit.exception())
     assert saved["settings"] in [current["settings"] | change for change in changes]
+
+
+def test_stale_probe_never_resets_an_intervening_choice_or_another_stage(deployment):
+    identity = "a" * 64
+    raw = state.read_json(deployment.path)
+    raw["materialsSync"] = dict(reasoningModel=identity, validityEffort="tiny", reviewEffort="quick")
+    state.write_json(deployment.path, raw)
+    stale = deployment.materials_snapshot()
+    current = deployment.save_materials(stale["revision"], {"dailyAt": "08:10"})
+    assert current["settings"] == stale["settings"] | {"dailyAt": "08:10"}
+    for change in ({"reasoningModel": "b" * 64}, {"reviewEffort": "deep"},
+                   {"reviewEffort": "auto", "reasoningModel": ""},
+                   {"reviewEffort": "auto", "reasoningModel": "b" * 64}):
+        with pytest.raises(ValueError, match="materialsSync"):
+            deployment.save_materials(current["revision"], change)
+    stale = {"validityEffort": "low", "reviewEffort": "quick"}
+    assert not deployment.reset_reasoning(identity, stale, current=lambda: True)
+    assert not deployment.reset_reasoning(identity, {"reviewEffort": "quick"}, current=lambda: False)
+    assert deployment.materials_snapshot() == current
+    assert deployment.reset_reasoning(identity, {"reviewEffort": "quick"}, current=lambda: True)
+    with pytest.raises(RevisionConflict):
+        deployment.save_materials(current["revision"], {"maxVersions": 1})
+    saved = state.read_json(deployment.path)["materialsSync"]
+    assert saved == {**raw["materialsSync"], "dailyAt": "08:10", "reviewEffort": "auto"}
+    assert deployment.reset_reasoning(identity, {"validityEffort": "tiny"}, current=lambda: True)
+    assert state.read_json(deployment.path)["materialsSync"] == {
+        **saved, "validityEffort": "auto", "reasoningModel": "",
+    }
 
 
 def test_pending_edit_cannot_overwrite_external_configuration(deployment, tmp_path):
@@ -563,8 +595,8 @@ def test_multiple_settings_objects_detect_concurrent_writes(deployment):
     assert other.snapshot()["instances"][1]["enabled"] is False
 
 
-def _rotate_installation_key(config_path, install_root, provider, barrier, results):
-    os.environ["VASTARMORAI_HOME"] = str(install_root.parent)
+def _rotate_installation_key(config_path, home, identity, provider, barrier, results):
+    isolated_settings.verify(home, identity, config_path)
     writer = AdminSettings(config_path)
     snapshot = writer.snapshot()
     barrier.wait(timeout=20)  # Both processes read the same initial key file.
@@ -584,9 +616,11 @@ def test_independent_processes_and_profiles_serialize_installation_key_writes(de
     other_config = _secondary_profile(store)
     context = multiprocessing.get_context("spawn")
     barrier, results = context.Barrier(2), context.Queue()
+    home, identity = store.test_root
+    isolated_settings.verify(home, identity, other_config)
     workers = [
         context.Process(target=_rotate_installation_key,
-                        args=(path, store.secrets_path.parent, provider, barrier, results))
+                        args=(path, home, identity, provider, barrier, results))
         for path, provider in ((store.path, "brave"), (other_config, "exa"))
     ]
     try:

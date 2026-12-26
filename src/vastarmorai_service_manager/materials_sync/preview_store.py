@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -14,8 +14,10 @@ from sys import getsizeof
 from urllib.parse import urlsplit
 
 from vastarmorai_mcp_materials import database, database_index, knowledge_previews
+from vastarmorai_mcp_materials.fragment_scope import blocked_frames, safety_blocks
+from vastarmorai_mcp_runtime.paths import ordinary_path
 
-from . import knowledge_store, preview_continuity, preview_raster, reviews_cache as cache
+from . import knowledge_store, preview_continuity, preview_policy, preview_raster, reviews_cache as cache
 from .catalog import StaleRevision
 
 
@@ -27,6 +29,25 @@ def connection(intake, *, veto=False, update=False):
             if initialize:
                 _initialize(db)
             yield db
+
+
+@contextmanager
+def reader(intake):
+    """Never create or migrate a private queue when checking a pixel grant."""
+    from .knowledge_intake import _owner, _queue
+
+    path = _queue(intake.repository.path, intake.uid)
+    identity = _owner(path, intake.uid)
+    with closing(sqlite3.connect(ordinary_path(path).as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        if (path != intake.path or db.execute("SELECT * FROM owner").fetchall() != [identity]
+                or not preview_continuity.verify(db, path)):
+            raise preview_continuity.Unavailable()
+        yield db
+        if identity != _owner(path, intake.uid):
+            raise preview_continuity.Unavailable()
 
 
 def _initialize(db):
@@ -42,6 +63,19 @@ def _initialize(db):
                "id INTEGER PRIMARY KEY CHECK(id=1), ready INTEGER NOT NULL CHECK(ready IN (0,1))) STRICT")
     db.execute("CREATE TABLE preview_revocations(key TEXT PRIMARY KEY) STRICT")
     db.execute("CREATE TABLE preview_disabled(digest TEXT PRIMARY KEY) STRICT")
+
+
+def invalidate_reasoning(intake):
+    """Suspend visual approvals before writing a changed reasoning setting."""
+    with connection(intake, update=True) as db:
+        preview_policy.change(db)
+
+
+def bind_reasoning(intake, model, level, levels=(), *, managed, execution=""):
+    """Restore the same generation after a restart only for the same execution policy."""
+    with connection(intake, update=True) as db:
+        identity = fingerprint([managed, execution]) if managed and execution else managed
+        return preview_policy.change(db, model, level, levels, managed=identity)
 
 
 def _disabled(intake) -> frozenset[str]:
@@ -178,7 +212,7 @@ def _recover(path, revision, missing):
     return frozenset(_revocation_keys(rows))
 
 
-def _rejections(intake, revision):
+def _rejections(intake, revision, *, read_only=False):
     repo = intake.repository
     current, digests, origins, withdrawals = set(), set(), {}, {}
     legacy = False
@@ -215,12 +249,15 @@ def _rejections(intake, revision):
     # Never take the intake lock while acquiring the materials reader or the cache lock.
     # The durable veto still applies to manual copies when the official cache
     # or the original official document is missing.
-    with connection(intake, update=True) as db:
+    with reader(intake) if read_only else connection(intake, update=True) as db:
+        policy = preview_policy.read(db)
         holds = _holds(db)
         known = dict(db.execute("SELECT key,digest FROM preview_rejections"))
         additions = [(key, origins.get(key, "")) for key in current
                      if key not in known or not known[key] and key in origins]
         if additions:
+            if read_only:
+                raise preview_continuity.Unavailable()
             # An older scan must not overwrite a concurrent rejection with a missing digest.
             db.executemany("INSERT INTO preview_rejections VALUES(?,?) ON CONFLICT(key) DO UPDATE "
                            "SET digest=excluded.digest WHERE preview_rejections.digest=''", additions)
@@ -232,6 +269,8 @@ def _rejections(intake, revision):
         # parsing and new decisions all write a marked replacement.
         sync = db.execute("SELECT ready FROM preview_rejection_sync WHERE id=1").fetchone()
         if not sync or not sync[0]:
+            if read_only:
+                raise preview_continuity.Unavailable()
             ready = trusted and (not sync or legacy)
             if ready or not sync:
                 db.execute("INSERT INTO preview_rejection_sync VALUES(1,?) ON CONFLICT(id) DO UPDATE "
@@ -241,6 +280,8 @@ def _rejections(intake, revision):
     # Never scan the portable database while holding the intake writer. Older
     # editions may be pruned after this point, so commit proof and scope together.
     if not expected <= holds:
+        if read_only:
+            raise preview_continuity.Unavailable()
         missing = tuple((key, owner) for key, owner in json.loads(content).items() if _seen(key, owner) not in holds)
         try:
             recovered = _recover(repo.path, revision, missing)
@@ -257,8 +298,8 @@ def _rejections(intake, revision):
                    if key not in holds or not knowledge_store.preview_blocked(holds, digest, ""))
     banned = frozenset(digests.union(known.values()))
     if not trusted or unknown or not known.keys() <= current:
-        return None, banned, unknown, holds
-    return (revoked if not current and not banned else revoked | current | banned), banned, False, holds
+        return None, banned, unknown, holds, policy
+    return (revoked if not current and not banned else revoked | current | banned), banned, False, holds, policy
 
 
 def encode(value):
@@ -278,15 +319,19 @@ class Frame:
     official: bool
     assets: tuple[str, ...]
     scope: str
-    review_assets: tuple[str, ...]
+    review_assets: tuple[tuple[str, ...], ...]
+
+    def allowed(self, db) -> bool:
+        return _state(db, self.key)[1] == "allowed" and not self.rejected(db)
 
     def rejected(self, db) -> bool:
         # Read in the same transaction as the reference or cursor. A different
         # owner may have failed its review since the view was assembled.
-        for digest in self.review_assets:
-            keys = (knowledge_store.preview_hold(digest, ""),
-                    knowledge_store.preview_hold(digest, self.scope or None))
-            if db.execute("SELECT 1 FROM preview_revocations WHERE key IN (?,?) LIMIT 1", keys).fetchone():
+        for aliases in self.review_assets:
+            keys = [knowledge_store.preview_hold(digest, scope) for digest in aliases
+                    for scope in ("", self.scope or None)]
+            if db.execute("SELECT 1 FROM preview_revocations WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1",
+                          (encode(keys),)).fetchone():
                 return True
         return False
 
@@ -295,6 +340,8 @@ class Frame:
 class View:
     revision: str
     model: str
+    policy: preview_policy.Policy
+    models: tuple[str, ...]
     rejected: frozenset | None
     banned: frozenset
     unknown: bool
@@ -304,24 +351,39 @@ class View:
     exclusions: set[tuple[str, int]]
     blocked: set[str]
 
+    def current(self, db):
+        return self.policy == preview_policy.read(db)
 
-def _frames(intake, snapshot, model):
+
+def _frames(intake, snapshot, model, *, generation="", models=()):
     from .public_review import POLICY
 
-    strategy = fingerprint([intake.uid, model, POLICY, "opaque-white-v1",
-                            preview_raster.EDGE, preview_raster._OVERLAP])
+    strategies = tuple(fingerprint([intake.uid, name, POLICY, "opaque-white-v1",
+                                    preview_raster.EDGE, preview_raster._OVERLAP])
+                       for name in models or (model,))
+    strategy = fingerprint([strategies[0], generation]) if generation else strategies[0]
+
+    # Multiple pages and HTML illustrations can share the same asset list.
+    @lru_cache(maxsize=64)
+    def aliases(digest):
+        return tuple(fingerprint(["visual-veto", alias, digest]) for alias in strategies)
+
     frames = {}
     for official, entries in ((False, snapshot.knowledge), (True, snapshot.official)):
         for owner, item in entries.items():
             source = ([item["binding"]] if official else
                       [item["dataset"], item["name"], item["digest"], item["relatedDigests"]])
             groups = {}
+            # A safety hold must reach _blocked_frames even when a sibling is missing.
+            # A plain omission alone does not veto an independent copy of those bytes.
+            omitted = blocked_frames(item) - safety_blocks(item)
             for i, part in enumerate(item["fragments"]):
                 label = preview_raster.location(part["location"])
                 if not label:
                     continue
                 origin = (part.get("url"), part.get("name"), part.get("sha256"), label)
-                groups.setdefault(origin, []).append(i)
+                if origin not in omitted:
+                    groups.setdefault(origin, []).append(i)
             for origin, indices in groups.items():
                 # A later text segment is still a projection of the first visual on the same page.
                 index = next((i for i in indices if item["fragments"][i].get("visual")), None)
@@ -336,9 +398,9 @@ def _frames(intake, snapshot, model):
                         # When the mapping is ambiguous, protect all its related bytes.
                         assets = tuple(a["digest"] for a in item["relatedDigests"]) or (item["digest"],)
                         scope = "" if item["relatedDigests"] else label
-                    # Approval stays owner-specific. A visual refusal applies to aliases
-                    # of these bytes under the same model and rendering policy.
-                    review_assets = tuple(fingerprint(["visual-veto", strategy, digest]) for digest in assets)
+                    # The first veto key uses the stable model. Read the old
+                    # effort-specific keys for each individual attachment too.
+                    review_assets = tuple(map(aliases, assets))
                     frame = Frame(owner, index, key, label, official, assets, scope, review_assets)
                     for i in indices:
                         frames[owner, i] = frame
@@ -364,33 +426,38 @@ def _blocked_frames(intake, revision, frames, exclusions, banned, holds):
             for asset in frame.assets:
                 scopes.setdefault(asset, set()).add(frame.scope)
     return {frame.key for frame in set(frames.values())
-            for digest, review in zip(frame.assets, frame.review_assets, strict=True)
-            if knowledge_store.preview_blocked(holds, review, frame.scope)
+            for digest, aliases in zip(frame.assets, frame.review_assets, strict=True)
+            if any(knowledge_store.preview_blocked(holds, alias, frame.scope) for alias in aliases)
             or digest in restricted or knowledge_store.preview_blocked(holds, digest, frame.scope)
             or digest in scopes and (
                 not frame.scope or "" in scopes[digest] or frame.scope in scopes[digest])}
 
 
-def view(intake, revision, model):
+def view(intake, revision, model, *, read_only=False):
     """Per-profile copy of the same filtered, immutable evidence used in MCP search."""
     from vastarmorai_mcp_materials import official_previews
     with intake.preview_lock:
+        # Read the verified barrier before taking the materials snapshot.
+        # Issuance rechecks it inside the private write transaction.
+        try:
+            rejected, banned, unknown, holds, policy = _rejections(intake, revision, read_only=read_only)
+        except preview_continuity.Unavailable:
+            rejected, banned, unknown, holds, policy = None, frozenset(), True, frozenset(), preview_policy.Policy()
         prior = intake.preview_view
-        if prior and (prior.revision, prior.model) == (revision, model):
-            snapshot, frames = prior.snapshot, prior.frames
+        if prior and (prior.revision, prior.model, prior.policy) == (revision, model, policy):
+            snapshot, frames, models = prior.snapshot, prior.frames, prior.models
         else:
             source = database.snapshot(intake.repository.path)
             if source.head.revision != revision or source.head.uuid != intake.uid or source.head.pending is not None:
                 raise StaleRevision("资料版本已变化")
             snapshot = database_index.build_snapshot(source)
-            frames = _frames(intake, snapshot, model)
-        try:
-            rejected, banned, unknown, holds = _rejections(intake, revision)
-        except preview_continuity.Unavailable:
-            rejected, banned, unknown, holds = None, frozenset(), True, frozenset()
+            models = policy.models(model)
+            frames = _frames(intake, snapshot, model, generation=policy.generation, models=models)
         if manual := knowledge_store.preview_holds(intake.repository.path, intake.uid):
             holds |= manual
             unknown |= knowledge_store.preview_scope_unknown(manual)
+        unknown |= not policy.enabled(model)
+        unknown |= getattr(intake, "preview_generation", policy.generation) != policy.generation
         if (prior and prior.snapshot is snapshot and rejected == prior.rejected
                 and banned == prior.banned and unknown == prior.unknown and holds == prior.holds):
             return prior
@@ -402,7 +469,7 @@ def view(intake, revision, model):
         blocked = _blocked_frames(intake, revision, frames, exclusions, banned, holds)
         if unknown:
             blocked.update(frame.key for frame in frames.values())
-        intake.preview_view = View(revision, model, rejected, banned, unknown, holds, snapshot, frames,
+        intake.preview_view = View(revision, model, policy, models, rejected, banned, unknown, holds, snapshot, frames,
                                    exclusions, blocked)
         return intake.preview_view
 
@@ -428,6 +495,8 @@ def _summary(intake, revision, model):
         counts["denied"] = len(set(state.frames.values()))
         return counts, work
     with connection(intake) as db:
+        if not state.current(db):
+            raise StaleRevision("画面审查策略已变化")
         for frame in dict.fromkeys(state.frames.values()):
             cursor, status, failures = _state(db, frame.key)
             if frame.key in state.blocked:
@@ -456,6 +525,8 @@ def save_review(intake, revision: str, model: str, target: dict, cursor: int, st
             or status in ("allowed", "pending") and cursor == target["cursor"]):
         raise StaleRevision("资料画面已变化")
     with connection(intake, update=status == "denied") as db:
+        if not state.current(db):
+            raise StaleRevision("画面审查策略已变化")
         if frame.rejected(db):
             raise StaleRevision("同一画面已被拒绝")
         before, previous, failures = _state(db, frame.key)
@@ -464,7 +535,7 @@ def save_review(intake, revision: str, model: str, target: dict, cursor: int, st
             raise StaleRevision("审查进度已变化")
         if status == "denied":
             db.executemany("INSERT OR IGNORE INTO preview_revocations VALUES(?)", (
-                (key,) for digest in frame.review_assets for key in knowledge_store.preview_keys(digest, frame.scope)
+                (key,) for aliases in frame.review_assets for key in knowledge_store.preview_keys(aliases[0], frame.scope)
             ))
         record = [frame.key, cursor, status, failures + int(status == "retry")]
         db.execute("INSERT OR REPLACE INTO preview_reviews VALUES(?,?,?,?,?)", [*record, fingerprint(record)])

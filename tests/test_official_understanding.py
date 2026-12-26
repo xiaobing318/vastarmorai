@@ -6,6 +6,8 @@ import threading
 
 import pytest
 
+from tests.pipeline_responses import staged
+
 from tests.test_knowledge_store import _KEY, repo
 from tests.test_knowledge_worker import service
 from tests.test_materials_reviews import site
@@ -47,10 +49,11 @@ async def test_explicit_backfill_does_not_mutate_or_feed_verified_evidence(worke
     assert await engine.step(probe)
     published = repo.snapshot()
     assert published.documents == original.documents
-    copy = published.official[_KEY]
+    copy = repo.sources()[_KEY]["understanding"]
+    assert not published.official[_KEY].get("overview")
     assert copy["state"] == "ready" and copy["overview"] == "测试设备运行环境"
     fragment, = copy["fragments"]
-    assert fragment["pending"] and "待核对" not in published.documents[_KEY]
+    assert not fragment["pending"] and "待核对" not in published.documents[_KEY]
     assert fragment["sha256"] == sha256(fragment["text"].encode()).hexdigest()
     assert not await engine.step(probe)
     assert not await official.OfficialWorker(engine.vision).step(probe)
@@ -102,7 +105,7 @@ async def test_damaged_difference_row_does_not_block_other_documents(worker, rep
     with restarted.queue._db() as db:
         assert {p for p, in db.execute("SELECT path FROM official_differences")} == set(old)
     assert await restarted.step(probe) and await restarted.step(probe) and await restarted.step(probe)
-    assert all(repo.snapshot().official[p]["difference"] == "产品编号变化" for p in old)
+    assert all(repo.sources()[p]["understanding"]["difference"] == "产品编号变化" for p in old)
 
 
 async def test_fragment_recovery_comparison_and_missing_attachments(repo):
@@ -112,6 +115,7 @@ async def test_fragment_recovery_comparison_and_missing_attachments(repo):
     draft = {"fragments": [], "overview": ""}
     calls = []
 
+    @staged
     async def generate(operation):
         if operation.func == knowledge_understand.understand:
             part = operation.keywords["fragment"]
@@ -135,16 +139,17 @@ async def test_fragment_recovery_comparison_and_missing_attachments(repo):
 
 
 async def test_image_without_projector_remains_private(repo, monkeypatch):
-    def images(repository, record, errors, completed):
-        yield {"name": "a.png", "url": record["url"], "sha256": "a" * 64}, {
+    def images(repository, record, errors, saved, gaps=None):
+        yield 0, {"name": "a.png", "url": record["url"], "sha256": "a" * 64}, {
             "text": "", "location": "总览", "image": b"png",
         }
 
     monkeypatch.setattr(official, "_parts", images)
     record = {"body": "", "title": "图", "source": {}, "url": "https://www.vastarmor.com.cn/"}
-    result = await official.interpret(repo, record, False, None, {"fragments": []}, lambda: None)
-    assert result["state"] == "partial" and "投影" in result["errors"][0]
-    assert result["fragments"][0]["pending"] == []
+    draft = {"fragments": []}
+    with pytest.raises(ValueError, match="投影"):
+        await official.interpret(repo, record, False, None, draft, lambda: None)
+    assert not draft["fragments"] and "state" not in draft
 
 
 async def test_pdf_checkpoint_skips_rendered_pages_and_rejects_changed_sources(repo, monkeypatch):
@@ -167,6 +172,7 @@ async def test_pdf_checkpoint_skips_rendered_pages_and_rejects_changed_sources(r
 
     monkeypatch.setattr(knowledge_files, "_render", count_render)
 
+    @staged
     async def generate(operation):
         if operation.func == knowledge_understand.synthesize:
             return "图文说明"
@@ -207,19 +213,30 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
     _prepare(repo, [record], samples()["manual.pdf"])
     revision, paths = official.official_store.pending(repo, "p1")
     assert path in paths and not _body(repo, path)
-    record = official.official_store.read(repo, path, revision)
+    record = official.official_store.read(repo, path, revision, review=True)
     draft = {"binding": record["binding"], "processor": "p1", "fragments": [], "overview": ""}
 
+    @staged
     async def generate(operation):
         if operation.func == knowledge_understand.synthesize:
             return "测试说明"
         return {**knowledge_understand.extract(operation.keywords["fragment"]), "summary": "测试"}
 
     copy = await official.interpret(repo, record, True, generate, draft, lambda: None)
-    official.official_store.publish(repo, Publisher(repo), revision, {path: copy}, lambda: False)
+    async def undecided(operation):
+        from tests.review_responses import response
+
+        if operation.purpose == "verify":
+            return '{"blocked":false,"facts":[]}'
+        return response((0, -1, "uncertain"))
+
+    await official._review(repo, record, "v1", undecided, copy, lambda: None)
+    private = {key: value for key, value in copy.items() if not key.startswith("_")}
+    official.official_store.publish(repo, Publisher(repo), revision, {path: private}, lambda: False)
     assert not _body(repo, path)
     fact = next(f for f in reviews.listing(repo)["items"] if f["path"] == path and "ECO" in f["text"])
     assert fact["method"] == "understanding" and fact["status"] == "pending"
+    assert fact["proof"]["decision"] == "uncertain"
     _publish(repo, _request(repo, "approve", fact["id"]))
     assert "BIRCH" in _body(repo, path)
     _publish(repo, _request(repo, "revoke", fact["id"]))
@@ -245,12 +262,18 @@ def manual(worker, repo, monkeypatch):
     official.request(engine.scheduler, repo.head().revision)
     calls = []
 
+    generate = engine.vision.generate
+
+    async def reading(probe, operation, cancelled):
+        if operation.purpose == "align":
+            calls.append("text")
+        return await generate(probe, operation, cancelled)
+
+    monkeypatch.setattr(engine.vision, "generate", reading)
+
     async def read(client, slot, *, prompt, image=None, json_object=False):
         assert image and json_object
         assert "测试设备运行环境" not in prompt and "待核对的附加说明" not in prompt
-        if "编号" in prompt:
-            calls.append("text")
-            return json.dumps({"blocked": False, "selected": [0]})
         calls.append("blind")
         return json.dumps({"blocked": False, "facts": []})
 
@@ -273,7 +296,7 @@ async def test_verified_manual_publication_is_atomic_current_and_revocable(manua
     assert calls == ["blind", "text"]
     assert repo.head().active == original.active + 1
     assert "BIRCH" in _body(repo, path) and "待核对" not in _body(repo, path)
-    copy = repo.snapshot().official[path]
+    copy = repo.sources()[path]["understanding"]
     assert all(not name.startswith("_") for name in copy)
     fragment, = copy["fragments"]
     assert "BIRCH" in fragment["automatic"][0] and fragment["deferred"]["待核对的附加说明"]
@@ -312,11 +335,11 @@ async def test_damaged_draft_never_reuses_verification(manual, repo, monkeypatch
     with engine.queue._db() as db:
         db.execute("UPDATE official_drafts SET data=? WHERE path=?", (damaged, path))
 
-    async def defer(fragment, candidates, generate):
+    async def defer(part, fragment, model, candidates, generate, **kwargs):
         calls.append("fresh")
         return dict.fromkeys(candidates, "本次独立复核未通过")
 
-    monkeypatch.setattr(official.evidence_review, "verify", defer)
+    monkeypatch.setattr(official.evidence_review, "verify_part", defer)
     restarted = official.OfficialWorker(engine.vision)
     assert await restarted.step(probe) and await restarted.step(probe)
     assert calls == ["blind", "text", "fresh"] and not _body(repo, path)
@@ -338,7 +361,7 @@ async def test_review_retry_is_durable_and_preserves_current_edition(manual, rep
         raise ValueError("模型结果截断")
 
     monkeypatch.setattr(official.vision_model, "deep_complete", fail)
-    for _ in range(4):
+    for _ in range(3):
         engine = official.OfficialWorker(engine.vision)
         assert await engine.step(probe)
     assert calls == ["bad"] * 3
@@ -456,6 +479,7 @@ async def test_chart_views_share_one_read_and_no_visual_fact_candidates(repo):
               "links": {url: repo.put_blob(chart)}, "source": {}}
     calls = []
 
+    @staged
     async def generate(request):
         if request.func == knowledge_understand.synthesize:
             return "说明"
@@ -496,7 +520,7 @@ async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
     # A positive proof for the first layout cannot approve the flattened text.
     proofs = {path: {rows[0]["id"], rows[3]["id"]}}
     official.official_store.publish(repo, Publisher(repo), revision, {path: copy}, lambda: False, proofs=proofs)
-    fragment, = repo.snapshot().official[path]["fragments"]
+    fragment, = repo.sources()[path]["understanding"]["fragments"]
     assert fragment["automatic"] == [safe] and fragment["deferred"][first] and fragment["deferred"][second]
     assert [row["text"] for row in reviews.listing(repo)["items"] if row["status"] == "approved"] == [safe]
     assert safe in _body(repo, path) and collapsed not in _body(repo, path)
@@ -622,7 +646,7 @@ async def test_documents_overlap_but_publish_once_in_source_order(pair, repo, mo
 
     async def answer(client, slot, fragment, context):
         started.append(fragment["text"])
-        if "AH-TEST" in context:
+        if "AH-TEST" in fragment["text"]:
             await gate.wait()
         else:
             gate.set()
@@ -639,18 +663,19 @@ async def test_documents_overlap_but_publish_once_in_source_order(pair, repo, mo
     assert repo.head().active == head.active + 1
     snapshot = repo.snapshot()
     for path, sku in ((_KEY, "AH-TEST"), (other, "AH-Z")):
-        assert sku in snapshot.official[path]["fragments"][0]["summary"]
+        assert sku in repo.sources()[path]["understanding"]["fragments"][0]["summary"]
 
 
 @pytest.mark.parametrize("failure", ["inference", "publish"])
-async def test_failed_lane_isolated_and_healthy_copy_published(pair, repo, monkeypatch, failure):
+async def test_failed_lane_isolated_and_healthy_copy_published(pair, repo, monkeypatch, failure, caplog):
+    caplog.set_level("DEBUG")
     engine, probe, other = pair
     publish = official.official_store.publish
     calls, retries = [], []
 
     async def answer(client, slot, fragment, context):
-        calls.append(context)
-        if failure == "inference" and "AH-TEST" in context:
+        calls.append(fragment["text"])
+        if failure == "inference" and "AH-TEST" in fragment["text"]:
             raise ValueError("断流")
         return {**knowledge_understand.extract(fragment), "summary": fragment["text"]}
 
@@ -669,8 +694,12 @@ async def test_failed_lane_isolated_and_healthy_copy_published(pair, repo, monke
     else:
         pytest.fail("未隔离失败文档")
     assert engine.failures[engine.stamps[_KEY]] == 3
+    diagnostics = [m for m in caplog.messages if m.startswith("materials-official failed")]
+    stage = "publish" if failure == "publish" else "understand"
+    assert any(f"stage={stage} error=ValueError attempt=3" in m for m in diagnostics)
+    assert all("AH-TEST" not in m and "断流" not in m and "资料发布故障" not in m for m in diagnostics)
     assert set(repo.snapshot().official) == {other}
-    assert sum("AH-Z" in context for context in calls) == 1
+    assert sum("AH-Z" in text for text in calls) == 1
     if failure == "publish":
         assert retries == [[_KEY, other], [_KEY], [_KEY], [_KEY]]
 
@@ -680,7 +709,7 @@ async def test_pause_drains_siblings_and_ignores_late_generation(pair, repo, mon
     gate, drained = asyncio.Event(), asyncio.Event()
 
     async def answer(client, slot, fragment, context):
-        if "AH-TEST" in context:
+        if "AH-TEST" in fragment["text"]:
             gate.set()
             try:
                 await asyncio.Future()
@@ -697,7 +726,8 @@ async def test_pause_drains_siblings_and_ignores_late_generation(pair, repo, mon
             await engine.step(probe)
     assert drained.is_set() and not engine.failures and not engine.batch
     with engine.queue._db() as db:
-        assert not db.execute("SELECT data FROM official_drafts").fetchall()
+        drafts = [official._restore(data) for data, in db.execute("SELECT data FROM official_drafts")]
+        assert drafts and all(d.get("_readings") and not d["fragments"] and not d.get("_ready") for d in drafts)
     assert not repo.snapshot().official
 
 
@@ -707,7 +737,7 @@ async def test_wave_failure_counts_only_bad_request_despite_sibling_pause(pair, 
 
     async def answer(client, slot, fragment, context):
         await barrier.wait()
-        if "AH-TEST" in context:
+        if "AH-TEST" in fragment["text"]:
             raise ValueError("技术失败")
         raise _Pause
 
@@ -731,6 +761,7 @@ async def test_parallel_summary_and_difference_wait_for_all_fragments(repo):
     fragments = []
     barrier = asyncio.Barrier(2)
 
+    @staged
     async def generate(operation):
         if operation.func == knowledge_understand.understand:
             page = operation.keywords["fragment"]
@@ -778,20 +809,29 @@ async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
     async def visit(stage, fragment):
         location = fragment["location"]
         calls.append((stage, location))
-        if blocked and stage == phase:
-            if "第 1 页" in location:
-                await second.wait()
-                raise _Pause
+        if blocked and stage == phase and "第 1 页" in location:
+            await second.wait()
+            raise _Pause
+
+    persist = official._persist
+
+    async def checkpointed(pool, save, draft):
+        await persist(pool, save, draft)
+        if "1" in draft.get("_ready" if phase == "read" else "_checked", {}):
             second.set()
+
+    monkeypatch.setattr(official, "_persist", checkpointed)
 
     async def answer(client, slot, fragment, context):
         await visit("read", fragment)
         return {**knowledge_understand.extract(fragment), "summary": fragment["location"],
                 "pending": ["候选来自" + fragment["location"]]}
 
-    async def verify(fragment, candidates, generate):
+    verify_part = official.evidence_review.verify_part
+
+    async def verify(part, fragment, model, candidates, generate, **kwargs):
         await visit("review", fragment)
-        return dict.fromkeys(candidates, "")
+        return await verify_part(part, fragment, model, candidates, generate, **kwargs)
 
     async def synthesize(client, slot, fragments):
         assert [part["location"] for part in fragments] == ["PDF 第 1 页", "PDF 第 2 页"]
@@ -800,7 +840,7 @@ async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
     monkeypatch.setattr(knowledge_files, "_render", render_page)
     monkeypatch.setattr(knowledge_understand, "understand", answer)
     monkeypatch.setattr(knowledge_understand, "synthesize", synthesize)
-    monkeypatch.setattr(official.evidence_review, "verify", verify)
+    monkeypatch.setattr(official.evidence_review, "verify_part", verify)
     async with asyncio.timeout(5):
         with pytest.raises(_Pause):
             await engine.step(probe)
@@ -820,6 +860,7 @@ async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
     parts = source["understanding"]["fragments"]
     assert [part["summary"] for part in parts] == ["PDF 第 1 页", "PDF 第 2 页"]
     assert [(fact["locator"], fact["text"]) for fact in source["reviewedFacts"]] == [
-        ("PDF 第 1 页", "Hello"), ("PDF 第 1 页", "候选来自PDF 第 1 页"), ("PDF 第 2 页", "候选来自PDF 第 2 页"),
+        ("PDF 第 1 页", "Hello"),
     ]
+    assert all("候选来自" + p["location"] in p["deferred"] for p in parts)
     assert not any(key.startswith("_") for key in source["understanding"])

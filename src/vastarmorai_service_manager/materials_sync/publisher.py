@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,7 +17,11 @@ from .. import processes
 if TYPE_CHECKING:
     from vastarmorai_mcp_materials.database import Head
 
+    from .knowledge_transfer import Review
     from .repository import Repository
+
+
+type Activation = Callable[[], AbstractContextManager[str | Review | None]]
 
 
 @dataclass(frozen=True)
@@ -89,7 +94,7 @@ class Publisher:
                     time.sleep(0.1)
 
     def publish(self, targets: Targets, parent: int, version: int, cancelled: Callable[[], bool],
-                *, task: str | None, report: dict) -> None:
+                *, task: str | None, report: dict, activation: Activation | None = None) -> None:
         started = time.monotonic()
         head = self.repository.head()
         if (head.active, head.pending) != (parent, version):
@@ -107,4 +112,8 @@ class Publisher:
         if "collection" in report:
             # Activation persists this report in the same transaction as the pointer.
             report["collection"]["durationMs"]["preload"] = round((time.monotonic() - started) * 1000)
+        if activation is not None:
+            # Only the final supervisor command may arbitrate a cancellation.
+            # Keep this process-local guard out of the persisted task report.
+            request = {**request, "activation": activation}
         self.command({**request, "task": task, "report": report})

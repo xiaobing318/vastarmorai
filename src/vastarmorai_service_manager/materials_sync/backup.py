@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
+import mimetypes
 import os
 import sqlite3
 import time
@@ -14,9 +15,10 @@ from uuid import uuid4
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
+from . import knowledge_retained, knowledge_transfer
 from .catalog import confirmed, ensure, selection
 from .knowledge_store import HOLD_RECORD
-from .repository import _seed_digest, _validate
+from .repository import RECEIPTS, _seed_digest, _validate
 from .export_evidence import scoped_records
 from .schema import SCHEMA
 
@@ -47,17 +49,21 @@ def _new_file(target: Path) -> Iterator[None]:
         raise
 
 
-def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single: bool) -> None:
+def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single: bool) -> tuple[str, str, str]:
     rows = dict(source.execute(
         "SELECT name,content FROM maintenance "
-        "WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback',?)", (HOLD_RECORD,),
+        "WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback',?,?)", (HOLD_RECORD, RECEIPTS),
     ))
+    inherited = (rows.pop(knowledge_transfer.RECORD, "{}"), rows.pop(knowledge_transfer.REVIEWS, "{}"),
+                 rows.pop(knowledge_retained.RECORD, "{}"))
     if single:
         rows = scoped_records(copy, rows)
     copy.executemany("INSERT INTO maintenance VALUES(?,?)", rows.items())
+    return inherited
 
 
-def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: database.Head, version: int | None) -> None:
+def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: database.Head,
+              version: int | None) -> tuple[str, str, str]:
     """Copy references first. Keep the original evidence seals for independent verification."""
     _validate(source, full=False)
 
@@ -71,13 +77,17 @@ def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: databa
     transfer("versions", where, bounds)
     for name in ("documents", "identities", "assets", "links", "source_pages"):
         transfer(name, f"version IN (SELECT id FROM versions WHERE {where})", bounds)
-    _maintenance(source, copy, single=version is not None)
+    inherited = _maintenance(source, copy, single=version is not None)
     if version is None:
         transfer("tasks", "finished IS NOT NULL AND status<>'running' ORDER BY rowid")
     # Never reuse a number already issued by the source, even after rolling back.
     high_water = source.execute("SELECT seq FROM sqlite_sequence WHERE name='versions'").fetchone()
     if high_water:
         copy.execute("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='versions'", high_water)
+    return inherited
+
+
+def _publication(copy: sqlite3.Connection, head: database.Head, version: int | None) -> None:
     active, previous = (head.active, head.previous) if version is None else (version, None)
     copy.execute(
         "INSERT INTO publication(id,uuid,active,previous,epoch,seed_digest) VALUES(1,?,?,?,?,?)",
@@ -117,7 +127,11 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
             with database.reader(db) as source:
                 head, _ = selection(source, version, revision)
                 progress()
-                _metadata(source, copy, head, version)
+                inherited = _metadata(source, copy, head, version)
+            # No source transaction while reading the private queue. Only published
+            # dispositions bound to the exported editions participate in the new seal.
+            knowledge_transfer.transfer(copy, db, head.uuid, *inherited)
+            _publication(copy, head, version)
             # Originals and HTML have immutable content addresses. Copy only
             # referenced bytes, one bounded read at a time, then check all hashes.
             uri = ordinary_path(database.checked_file(db)).as_uri() + "?mode=ro"
@@ -157,3 +171,12 @@ def export_asset(db: Path, digest: str, target: Path, *,
     with _new_file(target):
         target.write_bytes(row[0])
     return digest + _SUFFIX.get(row[1], ".bin")
+
+
+def export_waiting(read: Callable, target: Path) -> str:
+    """Use the same restricted suffixes for private replacements as for published originals."""
+    name, data = read()
+    mime = "text/html" if name.startswith("https://") else mimetypes.guess_type(name)[0]
+    with _new_file(target):
+        target.write_bytes(data)
+    return sha256(data).hexdigest() + _SUFFIX.get(mime, ".bin")

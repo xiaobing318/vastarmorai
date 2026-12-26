@@ -405,6 +405,165 @@ def test_first_official_lookup_excludes_web_then_restores_the_complete_catalog()
     assert "tool_choice" not in sent()
 
 
+def _customer_request(question, *, prior="", tool="get_products_info", **settings):
+    from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES
+
+    tools = [{"type": "function", "function": {"name": name}}
+             for name in [*TOOL_CATEGORIES, KNOWLEDGE_TOOL, "web_search"]]
+    history = []
+    if prior:
+        calls = [{"id": name, "function": {"name": name, "arguments": "{}"}}
+                 for name in ([tool] if isinstance(tool, str) else tool)]
+        history = [{"role": "user", "content": prior}, {"role": "assistant", "tool_calls": calls},
+            *({"role": "tool", "tool_call_id": call["id"], "content": "历史结果"} for call in calls),
+            {"role": "assistant", "content": "已答复"}]
+    history.append({"role": "user", "content": question})
+    return {"model": "SmartXH", "messages": history, "stream": False, "tools": tools, **settings}
+
+
+@pytest.mark.parametrize("question", [
+    "请问个人申请送保要哪些凭证？", "个人送修先联系谁？", "显卡个人送保的照片格式和大小",
+    "工包卡可以申请质保吗", "Radeon RX-7600-XT 外接供电", "ＲＸ６９００ＸＴ 驱动",
+    "7800XT 和 7900xtx 哪款显存大", "RX7900XTLP16GB 具体尺寸", "AI PRO R9700 的接口",
+    "StarrySky 系列显卡有哪些型号", "超合金显卡有哪些颜色？", "eGPU Dock 电源规格",
+])
+def test_graphics_and_personal_service_enquiries_request_only_evidence(question):
+    import json
+
+    request = _customer_request(question)
+    first = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+    assert first["tool_choice"] == "required" and first["tools"] == request["tools"][:-2]
+    assert first["max_tokens"] == 1024 and first["reasoning_effort"] == "low"
+    assert "只输出工具调用" in first["messages"][0]["content"]
+    assert first["messages"][-1]["content"] == question
+    request["messages"].extend([{"role": "assistant", "tool_calls": [
+        {"id": "result", "function": {"name": "get_service_support_info"}}]},
+        {"role": "tool", "tool_call_id": "result", "content": "本轮资料"}])
+    answer = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+    assert answer["tools"] == request["tools"] and answer["messages"][-1]["content"] == "本轮资料"
+    assert not {"tool_choice", "max_tokens", "reasoning_effort"}.intersection(answer)
+
+
+@pytest.mark.parametrize("question", [
+    "明天要下雨吗？", "苹果手机怎么送修", "我的快递运费是多少", "家里电视没有信号",
+    "星空的颜色", "能帮我探索合金的用途吗", "我坐的是 R1234 次列车", "RTX 4090 是几瓦",
+    "英伟达显卡个人送保流程", "华硕 RX 6800 能申请质保吗", "蓝宝石 7800XT 有没有个人送保",
+    "给 RX 7900 XT 写一首诗", "把 RX 7600 的规格翻译成英文", "这个算式 23+19 等于几",
+    "换个话题，Linux 怎么配置网络", "微软官网的驱动下载地址", "其他品牌的 RX 6700 呢",
+    "我问的是技嘉显卡，供电怎么接", "RX 6600 并非瀚铠，能不能申请售后",
+])
+def test_unrelated_topics_do_not_inherit_a_customer_lookup(question):
+    import json
+
+    for prior in ("", "RX 6800 如何安装驱动？"):
+        request = _customer_request(question, prior=prior, tool="get_service_support_info")
+        sent = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+        assert "tool_choice" not in sent and sent["tools"] == request["tools"]
+
+
+@pytest.mark.parametrize(("prior", "question", "category"), [
+    ("RX 7900 XT 电源要求", "650 W，剩余 285 mm，有几厘米余量？", "products"),
+    ("RX 6600 XT 规格", "机箱最长支持 220 mm，外接电源 500 瓦", "products"),
+    ("RX 7800 XT 能装进小机箱吗", "还剩 28 厘米，放得下吗？", "products"),
+    ("RX 6800 XT 尺寸", "那 23 cm 呢？", "products"),
+    ("RX 7900 XT 电源要求", "550 瓦够不够？", "products"),
+    ("RX 6800 XT 机箱空间", "供电是两个 8 pin 吗？", "products"),
+    ("eGPU Dock 有多少接口", "能保两年吗？", "products"),
+    ("RX 7600 和 7700 XT 规格比较", "第二个的核心频率呢？", "products"),
+    ("RX 6800 驱动", "Ubuntu 24.04 呢？", "service_support"),
+    ("RX 6800 驱动下载", "我用 Linux，Windows 版本通用吗？", "service_support"),
+    ("个人送保怎么申请", "能帮忙查一下维修进度吗？", "service_support"),
+    ("显卡保修几年", "工包呢？", "service_support"),
+    ("RX 6800 升级以后花屏", "回滚后还是这样", "service_support"),
+])
+def test_customer_followups_recheck_the_immediately_preceding_subject(prior, question, category):
+    import json
+
+    request = _customer_request(question, prior=prior, tool=f"get_{category}_info")
+    sent = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+    assert sent["tool_choice"] == "required" and sent["tools"] == request["tools"][:-2]
+    assert "历史结果" not in str(sent) and sent["messages"][-1]["content"] == question
+    request["messages"][-1:-1] = [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "您好"}]
+    sent = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+    assert "tool_choice" not in sent
+
+
+@pytest.mark.parametrize("question", [
+    "长方形长 30 厘米，宽 20 厘米，面积是多少？", "把 25 cm 换算成毫米",
+    "请问 50 mm 加上 12 厘米是多少", "一条绳子分成 12 cm 和 7 cm 两段，原长多少？",
+    "刚才的 280 毫米等于多少厘米", "这个电源 500W 换算成千瓦是多少？",
+    "一盏灯 25W，一天用多少度电", "屏幕对角线 80 cm 对应几英寸？",
+    "换个话题，测量余量 15 mm 能放下吗", "其他品牌显卡 550 W 足够吗",
+])
+def test_units_and_standalone_calculations_do_not_extend_a_product_lookup(question):
+    import json
+
+    request = _customer_request(question, prior="RX 7600 机箱和电源要求")
+    sent = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+    assert "tool_choice" not in sent and sent["tools"] == request["tools"]
+
+
+@pytest.mark.parametrize("prior_tools", [
+    ("get_knowledge_info",), ("get_products_info",), ("get_knowledge_info", "get_products_info"),
+])
+def test_explicit_topic_and_evidence_source_override_prior_tools(prior_tools):
+    import json
+
+    def select(text):
+        request = _customer_request(text, prior="官网资料与后台实测数据", tool=prior_tools)
+        return request, json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+
+    for text in ("换个话题，Linux 怎么配置网络", "题外话，如何检查手机的卡是否正常", "刚才的 230 mm 等于多少厘米？"):
+        request, sent = select(text)
+        assert "tool_choice" not in sent and sent["tools"] == request["tools"]
+    for text in ("换个话题，瀚铠 RX 7600 显卡外接供电规格", "RX 7700 XT 的显卡尺寸是多少",
+                 "瀚铠显卡的电源要求", "AH-TEST 这张卡需要多大电源"):
+        request, sent = select(text)
+        assert sent["tool_choice"] == "required" and sent["tools"] == request["tools"][:-2]
+    for text in ("换个话题，查询后台资料里的显卡配置", "瀚铠 RX 7600 的性能实测数据"):
+        request, sent = select(text)
+        assert sent["tool_choice"] == "required" and sent["tools"] == request["tools"][-2:-1]
+    if "get_products_info" in prior_tools:
+        request, sent = select("这张显卡能装进限长 300 mm 的机箱吗？")
+        assert sent["tool_choice"] == "required" and sent["tools"] == request["tools"][:-2]
+    if "get_knowledge_info" in prior_tools:
+        request, sent = select("双卡和三卡差距大吗？")
+        assert sent["tool_choice"] == "required" and sent["tools"] == request["tools"][-2:-1]
+    request, sent = select("换个话题，对照瀚铠官网规格和后台资料核对显卡配置")
+    assert sent["tools"] == request["tools"][:-2] and sent["tool_choice"] == "required"
+    request["messages"].extend([{"role": "assistant", "tool_calls": [
+        {"id": "fresh", "function": {"name": "get_products_info"}}]},
+        {"role": "tool", "tool_call_id": "fresh", "content": "新官网结果"}])
+    supplement = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+    assert supplement["tools"] == request["tools"][-2:-1] and supplement["tool_choice"] == "required"
+    assert "新官网结果" in str(supplement) and "历史结果" not in str(supplement)
+
+
+async def test_simultaneous_customer_questions_keep_their_own_lookup_scope():
+    import json
+
+    received = {}
+    ready = asyncio.Event()
+
+    async def upstream(request):
+        body = json.loads(request.content)
+        received[body["messages"][-1]["content"]] = body
+        if len(received) == 3:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        return httpx.Response(200, content=b"ok")
+
+    board, support, unrelated = "RX 7600 规格", "个人送保如何申请", "Linux 怎么创建用户"
+    requests = [_customer_request(board), _customer_request(support), _customer_request(unrelated)]
+    async with clients(upstream) as (_, browser):
+        await asyncio.gather(*(browser.post(MODEL, json=body) for body in requests))
+    assert received[board]["tool_choice"] == received[support]["tool_choice"] == "required"
+    assert "tool_choice" not in received[unrelated]
+    for override in ({"tools": []}, {"tool_choice": "none"}, {"tool_choice": "required"},
+                     {"tool_choice": {"type": "function", "function": {"name": "web_search"}}}):
+        assert gateway.grounded_chat(json.dumps({**requests[0], **override}).encode(), MIB) is None
+
+
 def test_live_section_followups_and_text_array_system_instructions():
     import json
     from tests.materials_live import SECTIONS
@@ -451,3 +610,31 @@ def test_single_product_miss_avoids_parallel_repeat_during_web_fallback():
     assert sent("RESPONSE CONTRACT: source_unverified") is None
     for extra in ({"status": "ok"}, {"responseMode": "source_unverified"}, {"clarification": "请给出完整型号"}):
         assert sent(json.dumps({**miss, **extra})) is None
+
+
+@pytest.mark.parametrize("question", [
+    "第二个型号的频率高吗", "后者的显存更大？", "表中第 2 款显卡的接口",
+    "第二个的核心频率呢？", "第二个型号呢？", "第一张卡呢？",
+])
+def test_product_followup_keeps_user_order_in_search_and_answer(question):
+    import json
+
+    request = _customer_request(question, prior="RX 7600 和 RX 7800 XT 比较")
+    request["messages"][-2]["content"] = "第一个型号有多个版本，第二个没有记录。"
+    for complete in (False, True):
+        if complete:
+            request["messages"].extend([
+                {"role": "assistant", "tool_calls": [{"id": "now", "function": {"name": "get_products_info"}}]},
+                {"role": "tool", "tool_call_id": "now", "content": "当前结果"},
+            ])
+        sent = json.loads(gateway.grounded_chat(json.dumps(request).encode(), MIB))
+        assert "用户原问题" in sent["messages"][0]["content"]
+        assert "表格为准" in sent["messages"][0]["content"]
+        assert ("tool_choice" in sent) != complete
+        assert [m["content"] for m in sent["messages"] if m["role"] == "user"] == [
+            "RX 7600 和 RX 7800 XT 比较", question,
+        ]
+    other = _customer_request("换个话题，写一首关于第二个产品的诗", prior="RX 7600 和 RX 7800 XT 比较")
+    ordinary = json.loads(gateway.grounded_chat(json.dumps(other).encode(), MIB))
+    assert "用户原问题" not in ordinary["messages"][0]["content"]
+    assert "tool_choice" not in ordinary

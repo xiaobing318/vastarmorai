@@ -90,10 +90,12 @@ class PublicReviewWorker:
         self.identity = None
         self.rescan = 0
 
-    def _current(self, identity):
+    def _current(self, identity, *, checkpoint=False):
         vision = self.vision
-        revision, model, generation = identity
-        if (generation != self.queue.generation or not vision._allowed() or not vision.current()
+        revision, model, generation, policy = identity
+        if (generation != self.queue.generation or vision._block_reason(ongoing_review=checkpoint)
+                or not vision.current("public_review")
+                or getattr(vision, "preview_generation", None) != policy
                 or vision.identities.get("visual") != model or vision.repository.head().revision != revision):
             raise _Pause
 
@@ -129,11 +131,11 @@ class PublicReviewWorker:
         from . import preview_raster, preview_store
 
         vision = self.vision
-        revision, model, generation = identity
+        revision, model, generation, _ = identity
         cursor = target["cursor"]
 
         async def checkpoint(position, status):
-            self._current(identity)
+            self._current(identity, checkpoint=True)
             await asyncio.to_thread(preview_store.save_review, self.queue, revision, model, target, position, status)
             target["cursor"] = position
             if status != "pending":
@@ -161,6 +163,8 @@ class PublicReviewWorker:
             end = 1 if not cursor else min(total, cursor + vision.parallelism)
             try:
                 requests = await asyncio.to_thread(_requests, image, overview, tiles, cursor, end)
+                for number, operation in enumerate(requests, cursor):
+                    operation.location = [target["owner"], target["index"], number]
                 if not requests or len(requests) != end - cursor:
                     raise ValueError("画面公开审查分块不完整")
             except _FAILURES:
@@ -182,7 +186,7 @@ class PublicReviewWorker:
         model = vision.identities.get("visual")
         if not model or vision.capacity.testing:
             return False
-        identity = revision, model, self.queue.generation
+        identity = revision, model, self.queue.generation, getattr(vision, "preview_generation", None)
         if self.identity != identity:
             self.invalidate()
             self.identity = identity
