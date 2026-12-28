@@ -33,10 +33,11 @@ def _raise_io_error(error: OSError) -> None:
     raise error
 
 
-def _run_ui(command: list[str], *, cwd: Path | None = None, capture: bool = False) -> bytes:
+def _run_ui(command: list[str], *, cwd: Path | None = None, capture: bool = False,
+            env: dict[str, str] | None = None) -> bytes:
     """Keep npm, the chat worker and their children in a private process group."""
     child = subprocess.Popen(
-        command, cwd=cwd, stdout=subprocess.PIPE if capture else None,
+        command, cwd=cwd, env=env, stdout=subprocess.PIPE if capture else None,
         start_new_session=os.name == "posix", **writer_options(),
     )
     try:
@@ -56,6 +57,19 @@ def _run_ui(command: list[str], *, cwd: Path | None = None, capture: bool = Fals
     return output or b""
 
 
+def _run_with_browser(command: list[str], *, cwd: Path | None = None) -> None:
+    # Node's test teardown may not run on interruption. Reap the group before releasing its profiles.
+    parent = os.environ.get("VASTARMORAI_BROWSER_TMPDIR")
+    if not parent and sys.platform == "linux":
+        # The private directory adds 11 bytes to Chromium's 44-byte temporary root budget.
+        roots = (tempfile.gettempdir(), os.environ.get("XDG_RUNTIME_DIR"), "/tmp")
+        parent = next((p for p in roots if p and len(os.fsencode(os.path.abspath(p))) <= 33
+                       and os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)), None)
+    with tempfile.TemporaryDirectory(prefix="v-", dir=parent or None) as work:
+        env = dict(os.environ, VASTARMORAI_BROWSER_TMPDIR=work, TMPDIR=work, TMP=work, TEMP=work)
+        _run_ui(command, cwd=cwd, env=env)
+
+
 def _inputs(root: Path, skip_browser: bool) -> dict[str, str]:
     ci = os.environ.get("GITHUB_ACTIONS") == "true"
     if skip_browser and (ci or os.environ.get("CI", "").lower() in {"1", "true"}):
@@ -71,6 +85,10 @@ def _inputs(root: Path, skip_browser: bool) -> dict[str, str]:
         # Never reuse an earlier workflow run's test results.
         shared.update(f"CI/{os.getenv('GITHUB_RUN_ID')}/{os.getenv('GITHUB_RUN_ATTEMPT')}".encode())
 
+    def file_input(path: Path) -> bytes:
+        relative = path.relative_to(root).as_posix().encode()
+        return relative + b"\0" + hashlib.sha256(_plain(path).read_bytes()).digest()
+
     results = {}
     for name in APPS:
         digest = shared.copy()
@@ -80,10 +98,9 @@ def _inputs(root: Path, skip_browser: bool) -> dict[str, str]:
         for base, folders, files in source.walk(on_error=_raise_io_error):
             folders[:] = sorted(set(folders) - GENERATED)
             for filename in sorted(files):
-                path = _plain(base / filename)
-                digest.update(path.relative_to(root).as_posix().encode() + b"\0")
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                digest.update(file_input(base / filename))
         if name == "chat":
+            digest.update(file_input(root / "ui/admin/tests/browser-path.ts"))
             digest.update((root / "scripts/build-chat-ui.py").read_bytes())
             if ci:
                 for relative in ("scripts/check-doc-diagrams.mjs", "README.md", "docs/development.md",
@@ -96,8 +113,9 @@ def _inputs(root: Path, skip_browser: bool) -> dict[str, str]:
 def _compile(root: Path, stage: Path, name: str, inputs: str, skip_browser: bool) -> None:
     destination = stage / name
     if name == "chat":
-        _run_ui([sys.executable, "-I", "-B", str(root / "scripts/build-chat-ui.py"),
-                 "--Stage", str(destination), "--Inputs", inputs, *(["--SkipBrowser"] if skip_browser else [])])
+        run = _run_ui if skip_browser else _run_with_browser
+        run([sys.executable, "-I", "-B", str(root / "scripts/build-chat-ui.py"),
+             "--Stage", str(destination), "--Inputs", inputs, *(["--SkipBrowser"] if skip_browser else [])])
         return
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
@@ -106,9 +124,13 @@ def _compile(root: Path, stage: Path, name: str, inputs: str, skip_browser: bool
     with tempfile.TemporaryDirectory(dir=stage, prefix="admin-") as temporary:
         checkout = Path(temporary) / "app"
         shutil.copytree(root / "ui/admin", checkout, ignore=shutil.ignore_patterns(*GENERATED))
-        for arguments in (["ci", "--prefer-offline", "--no-audit", "--no-fund"], ["run", "check"],
-                          ["run", "test:unit" if skip_browser else "test"], ["run", "build"]):
-            _run_ui([npm, *arguments], cwd=checkout)
+        _run_ui([npm, "ci", "--prefer-offline", "--no-audit", "--no-fund"], cwd=checkout)
+        _run_ui([npm, "run", "check"], cwd=checkout)
+        if skip_browser:
+            _run_ui([npm, "run", "test:unit"], cwd=checkout)
+        else:
+            _run_with_browser([npm, "run", "test"], cwd=checkout)
+        _run_ui([npm, "run", "build"], cwd=checkout)
         os.replace(checkout / "dist", destination)
 
 

@@ -44,14 +44,17 @@
     return () => controller.abort();
   });
 
-  function confirm() {
-    if (!action || disabled || stale || !detail) return;
+  function finish(confirmed: boolean) {
+    if (!dialog?.open || (confirmed && (!action || disabled || stale || !detail))) return;
+    // A queued close event could clear a later batch selection.
     dialog.close();
-    onconfirm();
+    if (confirmed) onconfirm();
+    else onclose();
   }
 </script>
 
-<dialog class="account-dialog" aria-labelledby="batch-title" bind:this={dialog} {onclose}>
+<dialog class="account-dialog" aria-labelledby="batch-title" bind:this={dialog}
+  oncancel={event => { event.preventDefault(); finish(false); }}>
   <h2 id="batch-title">{action === 'keep' ? t('保留当前结果', 'Keep current results') :
     action === 'cancel' ? t('整批撤销', 'Undo batch') : t('批次明细', 'Batch details')}</h2>
   <p>{batch.dataset} · {batch.id}</p>
@@ -102,9 +105,9 @@
     </div>
   {/if}
   <div class="actions">
-    <button onclick={() => dialog.close()}>{t('返回', 'Back')}</button>
+    <button onclick={() => finish(false)}>{t('返回', 'Back')}</button>
     {#if action}
-      <button class="primary" disabled={disabled || !detail || stale} onclick={confirm}>
+      <button class="primary" disabled={disabled || !detail || stale} onclick={() => finish(true)}>
         {action === 'keep' ? t('确认保留', 'Confirm keep') : t('确认撤销', 'Confirm undo')}
       </button>
     {/if}

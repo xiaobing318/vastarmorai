@@ -146,6 +146,7 @@ def build(output: Path, version: str, source: Path | None, *, skip_browser: bool
         ui = stage / "tools" / "ui"
         for source_name, target_name in SERVICE_SOURCES.items():
             shutil.copyfile(WEBUI / source_name, ui / "src/lib/services" / target_name)
+        shutil.copyfile(ROOT / "ui/admin/tests/browser-path.ts", ui / "tests/unit/browser-path.ts")
         test_paths = []
         for source_name, target_name in UNIT_TESTS.items():
             target = Path("tests/unit") / target_name

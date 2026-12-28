@@ -77,6 +77,13 @@ def test_chat_browser_flag_selects_exact_suites_even_with_chrome(skip, tmp_path,
 
     def simulate(command, **kwargs):
         commands.append(command)
+        if command[1:] == ["run", "check"]:
+            unit = kwargs["cwd"] / "tests/unit"
+            helper = chat_build.ROOT / "ui/admin/tests/browser-path.ts"
+            assert (unit / "browser-path.ts").read_bytes() == helper.read_bytes()
+            for name in chat_build.BROWSER_TESTS:
+                suite = unit / chat_build.UNIT_TESTS[name]
+                assert "from './browser-path'" in suite.read_text(encoding="utf-8")
         if command[1:] == ["run", "build"]:
             dist = kwargs["cwd"] / "dist"
             dist.mkdir()
@@ -86,8 +93,10 @@ def test_chat_browser_flag_selects_exact_suites_even_with_chrome(skip, tmp_path,
     monkeypatch.setattr(chat_build, "source_archive", lambda *args, **kwargs: source)
     monkeypatch.setattr(chat_build, "_run", simulate)
     chat_build.build(tmp_path / "out", "a" * 64, None, skip_browser=skip)
+    assert any(command[1:] == ["run", "check"] for command in commands)
     vitest, = [command for command in commands if "vitest" in command]
     ran = {Path(arg).name for arg in vitest if arg.startswith("tests/unit/")}
+    assert "browser-path.ts" not in ran
     browsers = {name for name in chat_build.UNIT_TESTS
                 if "chromium.launch(" in (chat_build.WEBUI / name).read_text(encoding="utf-8")}
     assert browsers == {"session-archive.test.ts", "session-archive-db.test.ts", "session-live-delete.test.ts"}

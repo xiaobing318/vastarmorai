@@ -1,10 +1,10 @@
 /** The actual browser replica and IndexedDB run against an in-memory archive peer. */
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { testBrowser } from './browser-path';
 import type Dexie from 'dexie';
 import type * as Archive from '$lib/services/session-archive';
 import type { DatabaseMessage } from '$lib/types/database';
@@ -20,15 +20,7 @@ declare global {
 	}
 }
 
-const executable = [
-	process.env.CHROME_BIN,
-	chromium.executablePath(),
-	path.join(process.env.ProgramFiles ?? '', 'Google/Chrome/Application/chrome.exe'),
-	path.join(process.env['ProgramFiles(x86)'] ?? '', 'Microsoft/Edge/Application/msedge.exe'),
-	'/usr/bin/google-chrome',
-	'/usr/bin/chromium',
-	'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-].find((p): p is string => !!p && existsSync(p));
+const executable = testBrowser(chromium.executablePath());
 if (!executable) throw new Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
 const origin = 'http://archive-fixture.test';
 const conv = 'session-from-v1';

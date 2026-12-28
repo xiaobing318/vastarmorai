@@ -10,7 +10,7 @@
 
 如需在当前仓库使用单独的 Node.js 24，可将可信的 Node 可执行文件放在 `.build-tools/ui/node/` 下，保留名称 `node` 或 `node.exe`，并确保 npm 可用。开发、前端、测试和构建操作会优先使用该目录，调用方的 PATH 保持不变。切换 Node 或 npm 版本后需重新执行 `--BuildUi`。
 
-若 Linux 上 Chromium 的套接字路径过长，可将 `VASTARMORAI_BROWSER_TMPDIR` 设为简短且可写的临时目录。浏览器测试会为每次执行创建独立子目录，结束后自动清理。
+若 Linux 上 Chromium 的套接字路径过长，可将 `VASTARMORAI_BROWSER_TMPDIR` 设为可写的临时目录，例如 `/tmp`。请将目录的绝对路径控制在 33 字节以内，为构建脚本创建的独立子目录留出空间。子进程退出后，脚本会自动清理该子目录。请为本地回环地址保留直连，外部依赖下载沿用开发环境的代理配置。
 
 | 平台 | 环境准备条件 |
 | --- | --- |
@@ -403,6 +403,18 @@ flowchart TD
 
 `--Dev` 运行环境检查并准备前端，已有环境可直接运行 `--BuildUi`。两端使用独立依赖和产物。
 
+**浏览器选择**
+
+管理端和聊天端测试共用 `ui/admin/tests/browser-path.ts`。构建时会把它复制到聊天端的临时测试目录，修改该文件会使两端的构建记录同时失效。实际运行浏览器测试时，日志中的 `Chromium (...)` 会列出选择来源和路径。查找过程不会下载浏览器。
+
+1. 设置了非空 `CHROME_BIN` 时，只用指定的绝对路径。文件缺失或不可执行会直接报错。Windows 上请使用带盘符的绝对路径或 UNC 路径，文件扩展名须为 `.exe` 或 `.com`。需要两端使用同一版本时，建议明确指定。
+2. 否则先查系统安装。Linux 检查 `/usr/bin` 下的 `google-chrome`、`chromium`、`chromium-browser`，Windows 检查常见安装目录中的 Chrome 和 Edge，macOS 检查应用目录中的 Google Chrome。聊天端也优先采用系统安装。
+3. 接着查 Playwright 的 `ms-playwright` 缓存。Linux 使用 `$XDG_CACHE_HOME` 或 `~/.cache`，Windows 使用 `%LOCALAPPDATA%`，macOS 使用 `~/Library/Caches`。聊天端优先使用缓存中与自身驱动匹配的版本，两端均可按修订号从高到低选择其他完整 Chromium。独立的 Headless Shell 不参与选择。驱动与浏览器版本不兼容时，请用 `CHROME_BIN` 指向兼容版本。
+
+自定义 `PLAYWRIGHT_BROWSERS_PATH` 时请使用缓存根目录的绝对路径。两端在不同临时目录里执行，查找缓存时会拒绝相对路径。值为 `0` 时不扫描全局缓存，聊天端仅尝试包内匹配版本。管理端没有 Playwright 包，需有系统浏览器或显式设置 `CHROME_BIN`。CI 仍由工作流先定位浏览器并设置 `CHROME_BIN`。
+
+**构建和回归验证**
+
 - 管理端使用 `ui/admin/package-lock.json`，执行类型检查、单元测试、浏览器验证和 Vite 构建。
 - 聊天端按 `ui/chat/source-lock.json` 校验上游提交及源码摘要，在隔离目录应用补丁、注入扩展、安装上游依赖并执行检查和测试。可将 `VASTARMORAI_LLAMA_SOURCE` 指向含锁定提交的本地 Git 检出，否则按锁定地址获取源码。上游许可随资源保留。
 - 更新聊天端时在预览补丁之后应用 `material-connection.patch`。用两个同名 MCP 工具检查声明、授权和实际执行是否始终指向同一服务。按配置顺序选用会话允许的首个工具。授权等待中禁用该项或更换其配置时，旧调用应停止。已有会话的 Streamable HTTP 请求收到 404 时可重连并重试一次，不能因超时自动重放调用。并发失效只应建立一个替代连接，旧请求的迟到响应不能移除新连接。
@@ -703,6 +715,8 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 | Python 安装目录被拒绝 | 核对相对路径、保留目录、链接和版本号 |
 | 缺少 pytest 或 PyInstaller | 启用 `dev`、`build` 两个组并重新初始化 |
 | 前端缺失、记录失效或验证模式变更 | 先确认工具和浏览器，再运行 `--BuildUi` |
+| 提示 `Chromium is required` 或 `CHROME_BIN` 无效 | 检查浏览器可执行文件和权限。修正路径或取消错误的覆盖值，再用 `--BuildUi` 复测 |
+| 知识资料浏览器测试停在 `pending` 或缺少完成信号 | 检查首个页面错误、回环访问和 `/tests/layout-complete` 请求。页面必须发送完成信号，且结果为 `passed` |
 | 构建锁被占用 | 等待已有写入和子进程结束，不要删除锁文件或批量终止进程 |
 | 构建中断 | 检查构建日志和 `dist/` 中的同版本文件。替换中断后若有 `.backup-*`，先核实归属和完整性再恢复 |
 | 安装包校验不通过 | 核对平台、版本、文件名、可信摘要和安装包类型，下载或重建后再试 |

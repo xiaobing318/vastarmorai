@@ -7,14 +7,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createServer } from 'vite';
+import { testBrowser } from './browser-path.ts';
 
-const browser = process.env.CHROME_BIN || [
-  path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
-  path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
-  '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-].find(existsSync);
-
+const browser = testBrowser();
 if (!browser) throw Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
 test('mounted MCP workspace reconciles polling, instance changes and read-only links',
   t => runBrowserFixture(t, 'mcp-browser.html'));
@@ -46,18 +41,20 @@ test('reading the start of a 70,000-byte log line preserves its visible characte
 async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {}) {
   // On Linux Chromium creates a Unix socket under TMPDIR. The build directory can exceed its path limit.
   const linux = process.platform === 'linux';
-  const waitForLayout = fixture.startsWith('session') || fixture.startsWith('logs-') || fixture === 'materials-browser.html';
+  const knowledge = fixture === 'knowledge-browser.html';
+  const waitForLayout = knowledge || fixture.startsWith('session') || fixture.startsWith('logs-') || fixture === 'materials-browser.html';
   const override = process.env.VASTARMORAI_BROWSER_TMPDIR;
   const roots = override ? [override] : [tmpdir(), linux && process.env.XDG_RUNTIME_DIR];
-  // Allow for the random suffix, Chromium's nested socket directory and the NUL terminator.
+  // Chromium creates its own socket subdirectory. The separate profile may have a longer path.
   const root = roots.find(dir => dir && existsSync(dir) &&
-    (!linux || Buffer.byteLength(path.resolve(dir, 'vai-XXXXXX')) <= 44));
+    (!linux || Buffer.byteLength(path.resolve(dir)) <= 44));
   if (!root) throw Error('Set VASTARMORAI_BROWSER_TMPDIR to a short, writable temporary directory.');
   const profile = await mkdtemp(path.resolve(root, 'vai-'));
   t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }));
   // Chromium's virtual clock skips some ResizeObserver deliveries. For layout tests
   // keep the load event open until the page has checked the painted frames.
   const done = Promise.withResolvers();
+  let receivedCompletion = false;
   const vite = await createServer({
     root: path.resolve(import.meta.dirname, '..'),
     configLoader: 'runner',
@@ -66,7 +63,10 @@ async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {
       name: 'browser-layout-test',
       configureServer(server) {
         server.middlewares.use('/tests/layout-complete', async (req, res) => {
-          if (req.method === 'POST') done.resolve();
+          if (req.method === 'POST') {
+            receivedCompletion = true;
+            done.resolve();
+          }
           await done.promise;
           res.writeHead(204).end();
         });
@@ -85,11 +85,12 @@ async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {
       ...(size ? ['--window-size=' + size] : []),
       '--user-data-dir=' + profile, '--dump-dom', ...(waitForLayout ? [] : ['--virtual-time-budget=5000']), url,
     ], {
-      env: linux ? { ...process.env, TMPDIR: profile } : process.env,
+      env: linux ? { ...process.env, TMPDIR: path.resolve(root) } : process.env,
       windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024,
     });
     const result = stdout.match(/<output id="result">([^<]*)<\/output>/)?.[1];
     assert.equal(result, 'passed', result || 'Test page did not run.');
+    if (knowledge) assert.ok(receivedCompletion, 'Knowledge page did not send layout-complete.');
   } finally {
     done.resolve();
     await vite.close();

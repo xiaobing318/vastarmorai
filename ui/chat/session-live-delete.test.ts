@@ -1,8 +1,8 @@
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { testBrowser } from './browser-path';
 import type Dexie from 'dexie';
 import type { DatabaseService } from '$lib/services/database.service';
 import type { archiveStream } from '$lib/services/session-archive-stream';
@@ -17,11 +17,7 @@ declare global {
 		waitingReply: { row: DatabaseMessage; stream: ReturnType<typeof archiveStream>; open: typeof archiveStream };
 	}
 }
-const executable = [process.env.CHROME_BIN, chromium.executablePath(),
-	path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
-	path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
-	'/usr/bin/chromium', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-].find((candidate): candidate is string => !!candidate && existsSync(candidate));
+const executable = testBrowser(chromium.executablePath());
 if (!executable) throw new Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
 
 describe('native WebUI delete transactions', () => {

@@ -6,10 +6,11 @@
     <title>Knowledge library regression</title>
   </head>
   <body>
+    <img src="./layout-complete" alt="" hidden>
     <div id="app" style="--inset:16px;width:358px"></div>
     <output id="result">pending</output>
     <script type="module">
-      import { mount, unmount } from 'svelte';
+      import { mount, tick, unmount } from 'svelte';
       import { fromStore, writable } from 'svelte/store';
       import { stallRead } from './material-read-checks';
       import { adminApiPrefix, api, knowledgeRoot, setCsrf } from '../src/api';
@@ -20,6 +21,13 @@
       const $ = selector => document.querySelector(selector);
       const expect = (condition, note) => { if (!condition) throw Error(note); };
       const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+      async function until(check, note) {
+        const deadline = performance.now() + 10000;
+        while (!check()) {
+          expect(performance.now() < deadline, note);
+          await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+      }
       const click = async (selector, text) => {
         const el = [...document.querySelectorAll(selector)].find(node => text === undefined || node.textContent.trim() === text);
         expect(el && !el.disabled, 'Unavailable ' + (text ?? selector));
@@ -61,6 +69,7 @@
       const anchorClick = HTMLAnchorElement.prototype.click;
       const downloads = [], ticket = adminApiPrefix + '/materials-sync/download/' + 'a'.repeat(64);
       let app;
+      let completed = false;
       try {
         HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href')); };
         window.fetch = async (url, options) => {
@@ -299,12 +308,28 @@
         await click('dialog[open] button', '刷新本页');
         expect(dialogText().includes('样例-20.txt') && dialogText().includes('累计已发布 21') &&
           $('dialog[open] li small').textContent === '已发布', 'Manual refresh did not stay on the current page');
-        await click('dialog[open] button', '确认撤销');
+        const undoCount = () => calls.filter(item => item.op === 'cancel-batch').length;
+        const lateClose = async (previous, target) => {
+          const active = $('dialog[open]');
+          expect(!previous.isConnected && active && active !== previous, 'Expected a new batch dialog for ' + target.id);
+          // Deliver the queued notification only after the next selection is mounted.
+          previous.dispatchEvent(new Event('close'));
+          await tick();
+          expect($('dialog[open]') === active && active.textContent.includes(target.dataset + ' · ' + target.id) &&
+            active.querySelector('button.primary:enabled'), 'Late close dismissed the batch dialog for ' + target.id);
+          return active;
+        };
+        const undoDialog = $('dialog[open]');
+        const confirmUndo = undoDialog.querySelector('button.primary');
+        expect(confirmUndo.textContent.trim() === '确认撤销' && !confirmUndo.disabled, 'Undo should be available');
+        confirmUndo.click();
+        confirmUndo.click();
+        await settle();
         expect(!$('#app').textContent.includes('已提交，请在处理任务中查看进度'), 'Stale import message after undo');
         expect(calls.at(-1).op === 'cancel-batch' && calls.at(-1).revision === 'v1' &&
           calls.at(-1).batchId === 'batch' && calls.at(-1).action === 'cancel', 'Wrong batch undo');
         expect($('#app').textContent.includes('该请求已受理') && $('#app').textContent.includes('撤销冲突') &&
-          calls.filter(call => call.op === 'cancel-batch').length === 1, 'Lost undo was not resolved exactly once');
+          undoCount() === 1, 'Lost undo was not resolved exactly once');
         const receipt = () => $('[aria-labelledby=job-title] .feedback[role=status]').textContent;
         // A lagging list read cannot order two different unfinished revisions.
         data.batches = [{...batch, status: 'cancelling', revision: 'earlier'}];
@@ -313,10 +338,16 @@
         data.batches = [batch];
         await refresh();
         await click('.batch button', '保留当前结果');
+        const keepDialog = await lateClose(undoDialog, batch);
+        // Let the real five-second poll update the list while the confirmation stays pinned.
+        batch.done = 3;
+        await until(() => $('.batch')?.textContent.includes('批次已结 3 / 21'), 'No status poll during batch confirmation');
+        expect($('dialog[open]') === keepDialog && undoCount() === 1, 'Polling displaced or submitted the new selection');
         expect(['已缺失', '已被修改', '已受限', '冲突 3', '样例-3.txt', '批次已结 2 / 21'].every(value => dialogText().includes(value)),
           'Missing item-specific conflict reasons or unaffected item');
         await click('dialog[open] button', '确认保留');
-        expect(calls.at(-1).action === 'keep' && calls.at(-1).revision === 'v2', 'Conflict decision lost');
+        expect(undoCount() === 2 && calls.at(-1).batchId === batch.id && calls.at(-1).action === 'keep' &&
+          calls.at(-1).revision === 'v2', 'Conflict decision lost or repeated');
         expect($('#app').textContent.includes('重复请求，未重复执行'), 'Keep replay feedback lost');
         data.jobs.pop();
         data.batches = [{...batch, id: 'mixed', status: 'completed', total: 4, done: 4,
@@ -332,12 +363,27 @@
         const closedBatch = new Promise(resolve => $('dialog[open]').addEventListener('close', resolve, {once: true}));
         await click('dialog[open] button', '返回');
         await closedBatch;
-        const undoCount = () => calls.filter(item => item.op === 'cancel-batch').length;
         const beforeUndo = undoCount();
         const current = {...batch, id: 'new-undo', total: 2, done: 0, status: 'open', revision: 'u1'};
         data.batches = [current];
         published = 1;
         await refresh();
+        const beforeDismiss = calls.length;
+        for (const action of ['返回', 'Esc']) {
+          await click('.batch button', '整批撤销');
+          const opened = $('dialog[open]');
+          expect(opened?.querySelector('.primary:enabled'), 'Cannot open batch confirmation before ' + action);
+          if (action === '返回') await click('dialog[open] button', action);
+          else {
+            let cancel;
+            opened.addEventListener('cancel', event => cancel = event, {once: true});
+            if (opened.requestClose) opened.requestClose();
+            else opened.dispatchEvent(new Event('cancel', {cancelable: true}));
+            expect(cancel?.defaultPrevented, 'Batch confirmation did not handle Escape');
+            await tick();
+          }
+          expect(!opened.open && !opened.isConnected && calls.length === beforeDismiss, action + ' did not dismiss without writing');
+        }
         await click('.batch button', '整批撤销');
         Object.assign(current, {status: 'completed', revision: 'u2'});
         await refresh();
@@ -355,7 +401,10 @@
         };
         await click('.batch button', '整批撤销');
         expect(dialogText().includes('累计已发布 1'), 'No publication before undo');
+        const publishedDialog = $('dialog[open]');
         await click('dialog[open] button', '确认撤销');
+        expect(undoCount() === beforeUndo + 1 && calls.at(-1).batchId === current.id && calls.at(-1).revision === 'p1' &&
+          calls.at(-1).action === 'cancel', 'Wrong published batch undo');
         const checked = structuredClone(current);
         Object.assign(current, {status: 'cancelled', revision: 'p3'});
         await refresh();
@@ -380,7 +429,11 @@
           throw Error('lost response');
         };
         await click('.batch button', '整批撤销');
+        await lateClose(publishedDialog, unknown);
+        expect(dialogText().includes('累计已发布 1') && undoCount() === beforeUndo + 1, 'Late close changed the next batch');
         await click('dialog[open] button', '确认撤销');
+        expect(undoCount() === beforeUndo + 2 && calls.at(-1).batchId === unknown.id && calls.at(-1).revision === 'a1' &&
+          calls.at(-1).action === 'cancel', 'Wrong or repeated undo after switching batches');
         Object.assign(unknown, {status: 'cancelled', revision: 'a3'});
         await refresh();
         expect(receipt().includes('尚未核实') && receipt().includes('正在撤销'), 'Inferred acceptance from a terminal status');
@@ -707,14 +760,21 @@
         await page('.unverified .text-action', '原生记录 44');
         await page('#app > .text-action', '原生记录 21');
         expect(!$('#app .text-action') && !$('#app button'), 'Read-only pagination created an action');
-        $('#result').textContent = 'passed';
+        completed = true;
       } catch (error) {
-        $('#result').textContent = error.stack || String(error);
+        $('#result').textContent = 'Test failed: ' + (error?.stack || String(error));
       } finally {
-        if (app) await unmount(app);
-        setCsrf();
-        window.fetch = originalFetch;
-        HTMLAnchorElement.prototype.click = anchorClick;
+        try {
+          window.fetch = originalFetch;
+          HTMLAnchorElement.prototype.click = anchorClick;
+          setCsrf();
+          if (app) await unmount(app);
+          if (completed) $('#result').textContent = 'passed';
+        } catch (error) {
+          $('#result').textContent += '\nCleanup failed: ' + (error?.stack || String(error));
+        } finally {
+          navigator.sendBeacon('/tests/layout-complete');
+        }
       }
     </script>
   </body>

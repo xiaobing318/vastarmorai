@@ -30,6 +30,8 @@ def checkout(tmp_path, monkeypatch):
         folder = root / "ui" / app
         folder.mkdir(parents=True)
         (folder / "test.ts").write_bytes(b"test")
+    (root / "ui/admin/tests").mkdir()
+    (root / "ui/admin/tests/browser-path.ts").write_bytes(b"browser")
     (root / "scripts").mkdir()
     (root / "scripts/build-chat-ui.py").touch()
     for key in ("CI", "GITHUB_ACTIONS", "CHROME_BIN"):
@@ -78,6 +80,25 @@ def test_cached_build_validates_each_side_and_test_mode(checkout, monkeypatch):
     ui_build.build_frontends(root, False)
     assert calls == ["admin", "chat"]
     ui_build.validate_frontends(root)
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_shared_browser_helper_invalidates_both_apps(checkout, skip):
+    root, calls = checkout
+    ui_build.build_frontends(root, skip)
+    calls.clear()
+    before = ui_build._inputs(root, skip)
+    (root / "ui/admin/tests/browser-path.ts").write_bytes(b"updated browser")
+    after = ui_build._inputs(root, skip)
+    assert all(before[name] != after[name] for name in ("admin", "chat"))
+    ui_build.build_frontends(root, skip)
+    assert calls == ["admin", "chat"]
+    calls.clear()
+    ui_build.build_frontends(root, skip)
+    assert not calls
+    (root / "ui/admin/test.ts").write_bytes(b"admin only")
+    ui_build.build_frontends(root, skip)
+    assert calls == ["admin"]
 
 
 @pytest.mark.parametrize("bad_metadata", [b"truncated", b"[]", b'{"batch":false}'])
@@ -252,9 +273,14 @@ def test_verified_stamp_can_be_used_under_existing_read_lease(checkout, monkeypa
 @pytest.mark.parametrize("skip", [True, False])
 def test_dispatch_browser_mode_to_each_ui(tmp_path, monkeypatch, skip):
     commands = []
+    workspaces = []
 
     def simulate_build(command, **kwargs):
         commands.append(command)
+        if env := kwargs.get("env"):
+            work = Path(env["VASTARMORAI_BROWSER_TMPDIR"])
+            assert work.is_dir() and work == Path(env["TMPDIR"])
+            workspaces.append(work)
         if command[1:] == ["run", "build"]:
             (kwargs["cwd"] / "dist").mkdir()
 
@@ -268,6 +294,26 @@ def test_dispatch_browser_mode_to_each_ui(tmp_path, monkeypatch, skip):
     assert ("--SkipBrowser" in commands[0]) == skip
     ui_build._compile(tmp_path, stage, "admin", "b" * 64, skip)
     assert ["run", "test:unit" if skip else "test"] in [command[1:] for command in commands]
+    assert len(set(workspaces)) == (0 if skip else 2)
+    assert all(not work.exists() for work in workspaces)
+
+
+def test_browser_profiles_cleaned_on_interrupt(tmp_path, monkeypatch):
+    monkeypatch.setenv("VASTARMORAI_BROWSER_TMPDIR", str(tmp_path))
+    sentinel = tmp_path / "keep"
+    sentinel.touch()
+
+    def interrupt(command, *, env, cwd):
+        work = Path(env["VASTARMORAI_BROWSER_TMPDIR"])
+        assert work.parent == tmp_path and work != tmp_path
+        (work / "unfinished-profile").mkdir()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ui_build, "_run_ui", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ui_build._run_with_browser(["node"])
+    assert list(tmp_path.iterdir()) == [sentinel]
+    assert os.environ["VASTARMORAI_BROWSER_TMPDIR"] == str(tmp_path)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires native POSIX signals")
