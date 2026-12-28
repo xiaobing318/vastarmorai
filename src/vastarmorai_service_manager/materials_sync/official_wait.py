@@ -12,10 +12,15 @@ from . import catalog, knowledge_files, reviews_cache
 from .summary_policy import MAX_ATTEMPTS, EmptyMaterial
 
 
-def origin(path, raw, source, links):
+def identities(path, raw, source, links):
     available = official_copies.available(source, links)
     # The copy binding canonicalizes dictionaries. The reader also depends on attachment order.
-    return reviews_cache.key(official_copies.binding(path, raw, source, available), list(available.items()))
+    binding = official_copies.binding(path, raw, source, available)
+    return reviews_cache.key(binding, list(available.items())), binding
+
+
+def origin(path, raw, source, links):
+    return identities(path, raw, source, links)[0]
 
 
 def layout_key(binding):
@@ -52,11 +57,15 @@ def _create(db):
                "attempts INTEGER NOT NULL,location TEXT NOT NULL) STRICT")
 
 
+def registered(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='official_attempts'").fetchone():
+        return {}
+    return {row["binding"]: dict(row) for row in db.execute("SELECT * FROM official_attempts")}
+
+
 def trials(queue):
     with queue._db() as db:
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='official_attempts'").fetchone():
-            return {}
-        return {row["binding"]: dict(row) for row in db.execute("SELECT * FROM official_attempts")}
+        return registered(db)
 
 
 def _current(db, binding):
@@ -105,13 +114,27 @@ def outcome(row):
     return marker
 
 
+_RETIRE = "DELETE FROM official_attempts WHERE binding=? AND id=?"
+
+
+def retire(queue, path, record, trial):
+    """A rollback removed the authorization. Park its holds before any new model call."""
+    from . import official_understanding
+
+    identities = record["origin"], record["binding"]
+    with queue._db() as db:
+        if not db.execute(_RETIRE, (record["origin"], trial["id"])).rowcount:
+            raise catalog.StaleRevision("官网理解轮次已变化")
+        official_understanding.park_saved(db, path, identities, "", reset=True)
+
+
 def settle(queue, successful, *, published=()):
     """Only retire the round whose usable copy has actually been activated."""
     if successful or published:
         with queue._db() as db:
             db.execute("BEGIN IMMEDIATE")
             if successful:
-                db.executemany("DELETE FROM official_attempts WHERE binding=? AND id=?", successful)
+                db.executemany(_RETIRE, successful)
             if published:
                 db.executemany(
                     "DELETE FROM official_drafts WHERE path=? AND json_valid(data) "
@@ -161,7 +184,7 @@ def status(scheduler, revision, page=1, size=20):
 
 
 def retry(scheduler, revision, path, wait_id):
-    from . import official_store
+    from . import official_store, official_understanding
 
     if not scheduler.vision or not scheduler.intake:
         raise RuntimeError("未启用资料处理服务")
@@ -180,10 +203,12 @@ def retry(scheduler, revision, path, wait_id):
             _create(db)
             if authorized(_current(db, binding), marker, rollback):
                 raise catalog.StaleRevision("该轮官网理解已重新启动")
-            _write(db, _trial(binding, reviews_cache.key(marker["id"], rollback)))
-            for table in ("official_drafts", "official_failures"):
-                if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone():
-                    db.execute(f"DELETE FROM {table} WHERE path=?", (path,))
+            base = reviews_cache.key(marker["id"], rollback)
+            _write(db, _trial(binding, base))
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='official_drafts'").fetchone():
+                official_understanding.park_saved(db, path, (binding, record["binding"]), base, reset=True)
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='official_failures'").fetchone():
+                db.execute("DELETE FROM official_failures WHERE path=?", (path,))
         if not scheduler.vision.backfill.is_set():
             queue.official_retry_only = True
         scheduler.vision.backfill.set()

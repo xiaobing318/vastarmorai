@@ -49,11 +49,14 @@ def pending(repository: Repository, processor: str, *, retry: bool = False,
         source = json.loads(encoded)
         if not official_copies.eligible(url, source):
             continue
-        binding = official_wait.origin(path, raw, source, links)
+        binding, copy_binding = official_wait.identities(path, raw, source, links)
         marker = official_wait.disposition(source, binding)
         trial = (trials or {}).get(binding)
         authorized = official_wait.authorized(trial, marker, rollback)
         if (marker or targeted_only) and not authorized:
+            # Rollback can restore a waiting edition while a later reader's hold is still private.
+            if marker and parked is not None:
+                parked[path] = (binding, copy_binding)
             continue
         copy = official_copies.current(path, raw, source, links, private=True)
         same_layout = "skipOrigin" not in copy or copy["skipOrigin"] == official_wait.layout_key(binding)

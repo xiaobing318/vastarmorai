@@ -347,14 +347,29 @@ def _saved(parts, ready, gaps, attempt, visual):
     return saved
 
 
-def _park(data, identities):
-    """When an active copy needs no work, retain only source-bound limits for a future pass."""
+def _bound_draft(data, identities, base, *, reset=False):
+    """Only a verified hold on this source and layout can cross a retry boundary."""
     draft = _restore(data)
     origin, binding = identities
-    record = {"origin": origin}
-    if (draft.get("_origin") != origin or draft.get("binding") != binding
-            or draft.get("_layout") != 2 and draft.get("_layoutKey") != _layout_key(record)):
+    if draft.get("_origin") != origin or draft.get("binding") != binding:
+        return {}
+    current = draft.get("_layoutKey") == official_wait.layout_key(origin)
+    if reset or base is not None and draft.get("_round") != base:
+        if not current or not (denied := review_safety.restrictions(draft)):
+            return {}
+        return {"_round": base, "_holds": review_safety.pack(denied)}
+    if current or draft.get("_layout") == 2 and "_layoutKey" not in draft:
+        return draft
+    return {}
+
+
+def _park(data, identities, *, base=None, reset=False):
+    """When an active copy needs no work, retain only source-bound limits for a future pass."""
+    draft = _bound_draft(data, identities, base, reset=reset)
+    if not draft:
         return None
+    origin, binding = identities
+    record = {"origin": origin}
     gaps = _terminal(record, draft)
     gaps.update(_unfinished(draft))
     denied = review_safety.restrictions(draft)
@@ -364,6 +379,18 @@ def _park(data, identities):
     positions = {key: {k: gap[k] for k in fields if k in gap} for key, gap in gaps.items()}
     return _checkpoint({"_origin": origin, "binding": binding, "_layoutKey": _layout_key(record),
                         "_round": draft.get("_round", ""), "_gaps": positions, "_holds": review_safety.pack(denied)})
+
+
+def park_saved(db, path, identities, base, *, reset=False):
+    """Compact the private row inside the transaction owning this round."""
+    row = db.execute("SELECT CAST(data AS BLOB) FROM official_drafts WHERE path=?", (path,)).fetchone()
+    if not row:
+        return
+    limits = _park(row[0], identities, base=base, reset=reset)
+    if not limits:
+        db.execute("DELETE FROM official_drafts WHERE path=?", (path,))
+    elif limits.encode() != row[0]:
+        db.execute("UPDATE official_drafts SET data=? WHERE path=?", (limits, path))
 
 
 def _miss(previous, outcome, image, visual):
@@ -983,10 +1010,8 @@ class OfficialWorker:
         denied = review_safety.restrictions(record)
         prior = record.get("supplement")
         if row:
-            draft = _restore(row[0])
-            if (draft.get("binding") == record["binding"] and draft.get("_origin") == record["origin"]
-                    and draft.get("_round") == base
-                    and (draft.get("_layout") == 2 or draft.get("_layoutKey") == _layout_key(record))):
+            draft = _bound_draft(row[0], (record["origin"], record["binding"]), base)
+            if draft:
                 same = (draft.get("processor") == self.processor
                         or draft.get("_supplement") and draft.get("processor") in self.aliases)
                 if same and draft.get("_stamp") == record["stamp"] and _valid_draft(draft, record):
@@ -1080,14 +1105,13 @@ class OfficialWorker:
                 obsolete = set()
                 if enabled:
                     obsolete = {r[0] for r in db.execute("SELECT path FROM official_drafts")} - set(paths)
-                for path in obsolete.intersection(parked):
-                    data, = db.execute("SELECT CAST(data AS BLOB) FROM official_drafts WHERE path=?",
-                                       (path,)).fetchone()
-                    limits = _park(data, parked[path])
-                    if limits:
-                        if limits.encode() != data:
-                            db.execute("UPDATE official_drafts SET data=? WHERE path=?", (limits, path))
-                        obsolete.remove(path)
+                if retained := obsolete.intersection(parked):
+                    # A retry may have registered after selection. Use the round under the queue lock.
+                    trials = official_wait.registered(db)
+                    for path in retained:
+                        origin, _ = parked[path]
+                        park_saved(db, path, parked[path], trials.get(origin, {}).get("base", ""))
+                    obsolete -= retained
                 db.executemany("DELETE FROM official_drafts WHERE path=?", ((p,) for p in obsolete))
             self.comparisons = official_store.comparisons(self.repository, revision, paths, saved)
             if saved != self.comparisons:
@@ -1219,7 +1243,7 @@ class OfficialWorker:
         if trial and trial["base"] and not official_wait.disposition(record["source"], binding):
             # A rollback or activation before private settlement removed the authorization.
             # Use the serving edition's exclusions instead of replaying the private round.
-            official_wait.settle(self.queue, [(binding, trial["id"])])
+            official_wait.retire(self.queue, path, record, trial)
             self.trials.pop(binding)
             trial = None
         draft = await _cpu(pool, self._resume, path, record)
