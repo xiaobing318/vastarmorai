@@ -250,7 +250,7 @@ def test_only_reconstructible_permitted_occurrences_are_eligible(stack, run, cha
 
 
 @pytest.mark.parametrize("change", [
-    "subject", "condition", "metric", "unit", "uncertain", "blocked", "summary", "conflict", "excess",
+    "subject", "condition", "metric", "unit", "uncertain", "blocked", "missing-facts", "conflict", "excess",
 ])
 def test_unscorable_replies_do_not_become_model_signals(stack, run, change):
     binding = _pin(stack, run)
@@ -261,7 +261,7 @@ def test_unscorable_replies_do_not_become_model_signals(stack, run, change):
         answer["facts"][0][change] = "other"
     elif change == "excess":
         answer["facts"] *= 11
-    elif change == "summary":
+    elif change == "missing-facts":
         answer.pop("facts")
     elif change == "conflict":
         answer["facts"].append(dict(answer["facts"][0], value="62"))
@@ -271,6 +271,30 @@ def test_unscorable_replies_do_not_become_model_signals(stack, run, change):
     counts = attribution.probe(binding, run, *sample)
     assert counts["insufficient"] == counts["unclearReply"] == 1 and len(stack.posts) == 1
     assert "model_signal" not in counts and "application_signal" not in counts
+
+
+@pytest.mark.parametrize("value", ["64", "67"])
+@pytest.mark.parametrize("summary", ["未知", "  ... ", "暂时\x00受限", pytest.param("示" * 4097, id="over-limit")])
+def test_invalid_caption_alone_makes_either_reading_unscorable(stack, run, value, summary):
+    binding = _pin(stack, run)
+    sample = _sample()
+    _trace(stack, binding, sample)
+    answer = dict(_response(value), summary=summary)
+    stack.answers = [answer, answer]
+    counts = attribution.probe(binding, run, *sample)
+    assert counts.get("insufficient") == counts.get("unclearReply") == 1
+    assert len(stack.posts) == 1
+    assert not counts.get("model_signal") and not counts.get("application_signal")
+
+
+def test_caption_with_unknown_attribute_and_full_length_still_admits_a_real_measurement(stack, run):
+    binding = _pin(stack, run)
+    sample = _sample()
+    _trace(stack, binding, sample)
+    answer = dict(_response("64"), summary="型号未知，表内标有工作频率。".ljust(4096))
+    stack.answers = [answer, answer]
+    counts = attribution.probe(binding, run, *sample)
+    assert counts == dict(targets=1, unresolved=1, directReplies=2)
 
 
 @pytest.mark.parametrize("count", [True, False])

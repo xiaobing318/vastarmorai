@@ -75,11 +75,14 @@ class _Control:
         if reply.get("noInformation") is True and reply == {"noInformation": True, "summary": ""}:
             return False
         self.unclear = True
+        # Apply the protocol's caption gate before comparing readings.
+        # Correctness of a value is scored independently of the parser below.
+        summary = knowledge_understand._string(reply.get("summary"), knowledge_understand._SUMMARY_LIMIT)
         facts = reply.get("facts", [])
         observations = reply.get("observations", [])
         if (reply.get("blocked") is not False or reply.get("uncertain", "") != ""
                 or reply.get("noInformation", False) is not False
-                or not isinstance(reply.get("summary"), str) or not reply["summary"].strip()
+                or not knowledge_understand._substantive(summary)
                 or not isinstance(facts, list) or len(facts) > 10
                 or not isinstance(observations, list) or len(observations) > 8):
             raise ValueError("Unscorable interpretation")
