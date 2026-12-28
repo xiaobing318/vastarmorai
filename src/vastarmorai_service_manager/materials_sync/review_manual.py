@@ -510,14 +510,30 @@ def _target(repository, plan, item_id):
     return point
 
 
-def unsafe(repository, plan, item_id, verdict):
+def unsafe(repository, plan, item_id, verdict, *, intake=None):
     """Record the independent safety veto even when the proposed correction cannot be published."""
+    from . import knowledge_receipt
+
     if verdict not in ("blocked", "unknown"):
         raise ValueError("无法识别画面安全限制")
+
+    def record(point, keys, denials=()):
+        review_safety.restrict(point.part, verdict)
+        return store._record(repository, plan.revision, keys, decisions=[knowledge_decisions.SafetyVeto(point.item)],
+                             denials=denials)
+
     point = _target(repository, plan, item_id)
-    review_safety.restrict(point.part, verdict)
     keys = store._preview_veto(point.item, point.part["location"])
-    return store._record(repository, plan.revision, keys, decisions=[knowledge_decisions.SafetyVeto(point.item)])
+    if intake is not None:
+        try:
+            if denials := knowledge_receipt.denials(intake, point.item, keys):
+                return record(point, keys, denials)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error):
+            # An unrelated command or receipt failure cannot discard a verified hold.
+            # Reopen the untouched pair. Recovery retires any unacknowledged intents.
+            point = _target(repository, plan, item_id)
+            keys = store._preview_veto(point.item, point.part["location"])
+    return record(point, keys)
 
 
 def _source(repository, item):

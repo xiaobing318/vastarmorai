@@ -142,11 +142,11 @@ def blocks_review(db, safety_owner=None) -> bool:
     """Compensation runs before sheets, but must never preempt itself as an urgent job."""
     if safety_owner is None:
         return urgent(db) or bool(db.execute("SELECT 1 FROM batches WHERE status='cancelling' LIMIT 1").fetchone())
-    # A verified safety hold can change only this manual original's stamp.
-    # Official frames never share a manual entry with an intake operation.
+    # A manual safety hold incorporates pending refusals on its own sealed pair.
+    # Whole-entry removal still takes priority over rewriting that pair.
     return bool(safety_owner and db.execute(
         "SELECT 1 FROM jobs JOIN pieces ON job=id WHERE status IN ('queued','running') "
-        "AND action IN ('withdraw','revoke','reject') AND json_extract(item,'$.id')=? "
+        "AND action='withdraw' AND json_extract(item,'$.id')=? "
         "UNION ALL SELECT 1 FROM batches JOIN batch_manifest ON batch=id "
         "WHERE status='cancelling' AND entry=? LIMIT 1", (safety_owner, safety_owner)).fetchone())
 

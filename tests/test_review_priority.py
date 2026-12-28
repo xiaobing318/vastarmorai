@@ -2,18 +2,20 @@
 
 import asyncio
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+import sqlite3
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from tests.test_knowledge_batch import restart
 from tests.test_knowledge_worker import service, submit
 from tests.test_review_ledger import _commit, _checked, _GUIDE, _OWNER
 from tests.test_review_manual import _graphic, _publish, _ID, _OTHER, _AUTO, _CLAIM, _Publisher, repo
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_store as store, publisher, review_guidance, review_ledger, review_sheets,
-    review_worker, schema, vision,
+    catalog, knowledge_receipt, knowledge_store as store, knowledge_worker, publisher,
+    review_guidance, review_ledger, review_sheets, review_worker, schema, vision,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
@@ -413,3 +415,129 @@ async def test_same_revision_refusals_follow_commit_order_and_retire_stale_waite
     assert review_ledger.commit(scheduler, _OWNER, later["operationId"], stamp) == failed
     assert not store.entry(repo, _ID)["fragments"][0]["facts"]
     assert store.entry(repo, _OTHER)["fragments"][0]["facts"] == [_AUTO]
+
+
+@pytest.mark.parametrize("action", ["reject", "revoke"])
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("fragment", [0, 1])
+async def test_unsafe_first_frame_and_factual_refusal_survive_restart_and_rollback(
+        repo, service, monkeypatch, action, interrupted, fragment):
+    runner, probe = service
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo, movie=True))
+    older = repo.head()
+    _publish(repo, _graphic(repo, movie=True))
+    worker, sheet = _submit(runner.scheduler, _ID, guided=True)
+    submitted = []
+
+    async def deny(runtime, activity, read, guide, position, cancelled):
+        assert position["fragment"] == 0
+        submitted.append(runner.queue.enqueue([_ID], repo.head().revision, action, kind="fact",
+                                              fragment=fragment, fact=int(action == "revoke")))
+        raise review_guidance.Unsafe(position["location"], "blocked")
+
+    monkeypatch.setattr(review_guidance, "generate", deny)
+    assert await worker.step(probe)
+    _checked(repo, sheet, "failed")
+    before = repo.head()
+    assert before.active == sheet["version"] and before.epoch == sheet["epoch"] + 1
+    assert list(repo.knowledge_receipts().values()) == [before.active]
+    if interrupted:
+        with schema.writer(repo.path) as db:
+            review_ledger.recover(db)
+        runner = restart(runner)
+    assert await runner.step(probe) and repo.head() == before
+    row, = [j for j in runner.queue.status() if j["id"] == submitted[0]]
+    assert row["status"] == "completed" and not repo.knowledge_receipts()
+
+    def restricted():
+        first, second = store.entry(repo, _ID)["fragments"]
+        assert second["safety"] == "allowed"
+        refused = (first, second)[fragment]
+        assert (_AUTO if action == "revoke" else _CLAIM) in refused["rejected"]
+        assert second["facts"] == ([] if fragment == 1 and action == "revoke" else [_AUTO])
+        assert first["safety"] == "blocked" and not first["facts"]
+
+    restricted()
+    repo.rollback(older.active)
+    restricted()
+
+
+async def test_same_pair_denials_have_distinct_receipts_only_for_applied_actions(repo, service, monkeypatch):
+    runner, probe = service
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo, movie=True))
+    worker, sheet = _submit(runner.scheduler, _ID, guided=True)
+    queue = runner.queue
+    accepted, excluded = set(), set()
+
+    def enqueue(fragment, fact, action):
+        return queue.enqueue([_ID], sheet["revision"], action, fragment=fragment, kind="fact", fact=fact)
+
+    async def deny(runtime, activity, read, guide, position, cancelled):
+        stale = enqueue(0, 1, "revoke")
+        with queue._db() as db:
+            db.execute("UPDATE pieces SET item=json_set(item,'$.expectedStamp',?) WHERE job=?", ("0" * 64, stale))
+        excluded.update([stale, enqueue(0, 0, "approve"), enqueue(1, 0, "revoke")])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(enqueue, 1, 0, "reject"), pool.submit(enqueue, 1, 1, "revoke")]
+            accepted.update(job.result(2) for job in pending)
+        raise review_guidance.Unsafe(position["location"], "blocked")
+
+    monkeypatch.setattr(review_guidance, "generate", deny)
+    assert await worker.step(probe)
+    _checked(repo, sheet, "failed")
+    with queue._db() as db:
+        receipts = dict(db.execute("SELECT receipt,job FROM job_intents"))
+    assert len(receipts) == len(accepted) == 2 and set(receipts.values()) == accepted
+    assert repo.knowledge_receipts().keys() == receipts.keys()
+    first, second = store.entry(repo, _ID)["fragments"]
+    assert first["safety"] == "blocked" and not first["facts"]
+    assert all("manual" not in p for p in first["proofs"])
+    assert not second["facts"] and set(second["rejected"]) == {_CLAIM, _AUTO}
+    runner = restart(runner)
+    assert await runner.step(probe)
+    assert not repo.knowledge_receipts()
+    jobs = {row["id"]: row["status"] for row in runner.queue.status()}
+    assert all(jobs[uid] == "completed" for uid in accepted)
+    assert all(jobs[uid] == "queued" for uid in excluded)
+
+
+async def test_receipt_failure_preserves_safety_without_claiming_an_unapplied_refusal(repo, service, monkeypatch):
+    runner, probe = service
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo, movie=True))
+    worker, sheet = _submit(runner.scheduler, _ID, guided=True)
+
+    async def deny(runtime, activity, read, guide, position, cancelled):
+        runner.queue.enqueue([_ID], sheet["revision"], "revoke", fragment=1, kind="fact", fact=1)
+        raise review_guidance.Unsafe(position["location"], "blocked")
+
+    def failed(*_):
+        raise sqlite3.OperationalError("receipt failure")
+
+    monkeypatch.setattr(review_guidance, "generate", deny)
+    monkeypatch.setattr(knowledge_receipt, "confirm_denials", failed)
+    assert await worker.step(probe)
+    _checked(repo, sheet, "failed")
+    first, second = store.entry(repo, _ID)["fragments"]
+    assert first["safety"] == "blocked" and not first["facts"]
+    assert second["facts"] == [_AUTO]
+    assert not repo.knowledge_receipts()
+    runner = restart(runner)
+    assert await runner.step(probe)
+    with runner.queue._db() as db:
+        assert not db.execute("SELECT 1 FROM job_intents").fetchone()
+        assert db.execute("SELECT status FROM jobs").fetchone()[0] != "completed"
+
+
+def test_intended_refusal_alone_cannot_acknowledge_the_unchanged_published_proof(repo):
+    _publish(repo, _graphic(repo, movie=True))
+    before = repo.head()
+    proposal = store.entry(repo, _ID)
+    knowledge_worker.review(proposal, dict(action="revoke", fragment=1, fact=1, kind="fact"))
+    row, = proposal["revoke"]
+    with schema.writer(repo.path) as db:
+        knowledge_receipt.confirm_denials(db, before, [(uuid4().hex, _ID, row)])
+    assert not repo.knowledge_receipts()
+    assert store.entry(repo, _ID)["fragments"][1]["facts"] == [_AUTO]

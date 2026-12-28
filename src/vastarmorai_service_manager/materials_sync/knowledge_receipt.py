@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
+from copy import deepcopy
 from functools import partial
 from hashlib import sha256
 import json
@@ -12,7 +13,7 @@ import time
 
 from vastarmorai_mcp_materials import database
 
-from . import catalog, knowledge_store, knowledge_summary, knowledge_transfer, review_safety
+from . import catalog, knowledge_decisions, knowledge_store, knowledge_summary, knowledge_transfer, review_safety
 from .schema import encode
 
 
@@ -40,6 +41,68 @@ def prepare(intake, job, sources, revision, cancelled):
         review = knowledge_transfer.Review(receipt, revision, {
             path: source["knowledge"]["stamp"] for path, source in sources.items()})
     return partial(_activation, intake, job, receipt, cancelled, review)
+
+
+def denials(intake, item, keys):
+    """The worker owns the admission gate. Fold only exact negative jobs into a safety rewrite."""
+    from .knowledge_worker import review
+
+    with intake._db() as db:
+        jobs = db.execute(
+            "SELECT id,action,args,item FROM jobs JOIN pieces ON job=id WHERE status='queued' "
+            "AND action IN ('reject','revoke') AND total=1 AND changed=1 AND baseRevision=? "
+            "AND CASE WHEN json_valid(item) THEN json_extract(item,'$.id') END=? "
+            "AND id NOT IN (SELECT job FROM batch_jobs) "
+            "AND id NOT IN (SELECT job FROM job_intents) ORDER BY jobs.rowid",
+            (item["revision"], item["id"])).fetchall()
+    intents = []
+    pending = []
+    for uid, action, args, raw in jobs:
+        try:
+            issued = json.loads(raw)
+            if issued["baseRevision"] != item["revision"] or issued["expected"] != item["digest"]:
+                continue
+            knowledge_store._check_original(issued, item)
+            command = dict(json.loads(args), action=action)
+            pos = command["fragment"]
+            # Isolate a failed command from the verified safety verdict and other positions.
+            change = dict(item, fragments=item["fragments"].copy())
+            change["fragments"][pos] = deepcopy(item["fragments"][pos])
+            review(change, command)
+            row, = change["revoke"]
+            vetoes = knowledge_decisions.revoke_keys(change, row)
+        except (IndexError, KeyError, TypeError, ValueError):
+            # Leave an invalid or stale operation for the normal queue error path.
+            continue
+        item["fragments"][pos] = change["fragments"][pos]
+        keys.update(vetoes)
+        keys.update(knowledge_store._preview_veto(item, row["location"]))
+        receipt = secrets.token_hex(16)
+        intents.append((receipt, uid))
+        pending.append((receipt, item["id"], row))
+    if intents:
+        with intake._db() as db:
+            db.executemany("INSERT INTO job_intents(receipt,job) VALUES(?,?)", intents)
+        intake._recover_batches = True
+    return pending
+
+
+def confirm_denials(db, head, pending):
+    """Acknowledge only refusals visible in the resealed, confirmed pair in this transaction."""
+    from .repository import RECEIPTS, _receipts, _update_observations
+
+    current = knowledge_store._entry(db, head, pending[0][1])
+    accepted = {}
+    existing = _receipts(db)
+    for receipt, owner, row in pending:
+        if owner != current["id"] or receipt in existing:
+            raise ValueError("录入审核回执与原件不符")
+        try:
+            knowledge_decisions.revoke_keys(current, row)
+        except ValueError:
+            continue
+        accepted[receipt] = head.active
+    _update_observations(db, RECEIPTS, accepted)
 
 
 @contextmanager

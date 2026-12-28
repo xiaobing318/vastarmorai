@@ -639,7 +639,7 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
             holds[_PREVIEW_INDEX] = _index_stamp(holds)
 
 
-def _record(repository: Repository, revision: str, keys: set[str], *, decisions=()) -> str:
+def _record(repository: Repository, revision: str, keys: set[str], *, decisions=(), denials=()) -> str:
     from . import veto
     from .repository import _local_state, _update_observations
 
@@ -671,6 +671,10 @@ def _record(repository: Repository, revision: str, keys: set[str], *, decisions=
             # The first hold still invalidates tickets when no public fact had to be rewritten.
             db.execute("UPDATE publication SET epoch=epoch+1")
         _update_observations(db, HOLD_RECORD, holds)
+        if denials:
+            from . import knowledge_receipt
+
+            knowledge_receipt.confirm_denials(db, head, denials)
         # Write the local safety record before the commit. A restart can replay it after an interruption.
         state.write_json(repository.path.with_suffix(".registration.json"), marker)
         return database.read_head(db).revision

@@ -147,7 +147,8 @@ class Worker:
             owner = self.plan.document if sheets.origin(self.current.sheet) == "manual" else ""
             with self._cutover(safety_owner=owner):
                 self._check(restricting=True)
-                self.processor.unsafe(self.repository, self.plan, key, exc.verdict)
+                options = {"intake": self.intake} if owner else {}
+                self.processor.unsafe(self.repository, self.plan, key, exc.verdict, **options)
             raise
         self._check()
         guidance.check(self.plan.positions[key], proposal)
