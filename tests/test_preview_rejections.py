@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import test_materials_reviews as official
+from tests.knowledge_samples import mock_upload
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
 from tests.test_materials_reviews import site
@@ -596,9 +597,12 @@ def test_legacy_partial_prune_cannot_substitute_an_approval_on_another_page(repo
     copies = []
     for owner, content in ((_ID, data), (_OTHER, data.replace(b"Hello", b"Other"))):
         item = _request(repo, identifier=owner, data=content)
-        item.update(name=owner + ".pdf", related={})
+        item.update(mock_upload(owner + ".pdf", content))
         item["fragments"][0].update(location="PDF 第 2 页", visual=True, pending=[])
         copies.append(item)
+    # Identical page-two pixels belong to two different original files.
+    assert copies[0]["digest"] != copies[1]["digest"]
+    assert copies[0]["frameSet"]["frames"][1] == copies[1]["frameSet"]["frames"][1]
     _publish(repo, *copies)
     first, = _approve(repo)
     first_version = repo.head().active

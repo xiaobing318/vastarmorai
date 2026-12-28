@@ -9,6 +9,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
+from tests.knowledge_samples import mock_upload
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import _ID, _publish, _request, _withdraw, repo
 from tests import test_materials_reviews as reviews
@@ -312,7 +313,7 @@ def test_denial_before_other_owner_approval_blocks_only_same_page(repo):
     items = []
     for owner in [_ID, _OTHER]:
         item = _request(repo, identifier=owner, data=_pdf())
-        item.update(name=owner + ".pdf", related={})
+        item.update(mock_upload(owner + ".pdf", item["data"]))
         item["fragments"] = [dict(item["fragments"][0], location=f"PDF 第 {n} 页", visual=True, pending=[])
                              for n in (1, 2)]
         items.append(item)
