@@ -336,7 +336,7 @@
           <span class="res-state" class:live={!servicesOld && ['ready', 'running'].includes(service.status ?? '')}>
             {status(service.status)}
           </span>
-          <span>{t('重启', 'Restarts')} {measure(service.restarts)}</span>
+          <span>{t('自动恢复尝试', 'Recovery attempts')} {measure(service.restarts)}</span>
         </div>
       {:else}
         <p class="res-empty">{t('暂无服务状态。', 'Service status unavailable.')}</p>

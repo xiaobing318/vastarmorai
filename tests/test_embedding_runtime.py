@@ -235,6 +235,38 @@ def test_only_fit_against_confirmed_stable_residents(monkeypatch, mode, states, 
     assert manager.sampler.loaded_models.await_count == len(states)
 
 
+def test_resources_use_verified_embedding_observation_and_expire_without_a_new_probe(monkeypatch):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(embedding_runtime, "time", SimpleNamespace(monotonic=clock, time=lambda: 100 + clock()))
+    resident = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(embedding_runtime, "_resident", resident)
+    gate = Mock()
+    gate.ready.return_value = False
+    runtime = EmbeddingRuntime(True, logging.getLogger(__name__))
+    worker = (12345, 101, 1.)
+    monitor = embedding_runtime._HealthMonitor(Mock(), Mock(), worker, gate, verified=runtime._verified)
+    runtime._placement("one", "GPU", 0, "", limits={"slots": 8})
+    runtime._placement("one", "GPU", 512, "", "observed")
+    first = runtime.resource_model()
+    assert first["status"] == "loaded" and first["slots"] == 8
+    for tick in (5, 10, 15):
+        clock.return_value = tick
+        monitor()
+        assert runtime.resource_model() == first
+    clock.return_value = 16
+    assert runtime.resource_model() == {**first, "status": "unavailable"}
+    assert resident.call_count == 3
+    clock.return_value = 20
+    resident.side_effect = None
+    resident.return_value = worker
+    monitor()
+    assert runtime.resource_model() == {**first, "at": 120}
+    runtime._placement("two", "", 0, "")
+    assert "slots" not in runtime.resource_model()
+    runtime._placement("two", "CPU", 0, "", limits={"slots": 1})
+    assert runtime.resource_model()["generation"] != first["generation"]
+
+
 def test_ready_health_checks_are_periodic_and_exclude_foreground_load(monkeypatch):
     clock = Mock(return_value=0)
     monkeypatch.setattr(embedding_runtime, "time", SimpleNamespace(monotonic=clock))

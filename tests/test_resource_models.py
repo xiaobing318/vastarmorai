@@ -223,6 +223,18 @@ async def test_slot_estimate_is_scoped_to_matching_generation_and_expires_indepe
     assert restarted["used"] is None
 
 
+async def test_slot_totals_distinguish_unknown_idle_cache_from_explicit_zero(router):
+    await router.sample()
+    reader = router.reader
+    worker = (9001, 202, 2.0)
+    unknown = {"is_processing": False}
+    idle = {**unknown, "n_prompt_tokens": 0}
+    for rows, expected in (([unknown, unknown], None), ([idle, unknown], None), ([idle, idle], 0),
+                           ([idle, {**idle, "n_prompt_tokens": 12}], 12)):
+        reader.observe_slots("owner/model", worker, dict(enumerate(rows)))
+        assert reader.resource_models()[0]["used"] == expected
+
+
 async def test_broken_optional_telemetry_never_aborts_usage_or_admission(router, monkeypatch):
     def broken(*_):
         raise RuntimeError("optional telemetry failed")

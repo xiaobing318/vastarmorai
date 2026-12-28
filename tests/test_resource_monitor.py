@@ -125,6 +125,7 @@ def test_bounded_window_and_clock_discontinuities(tmp_path, clock, counters):
     instance = monitor.ResourceMonitor(tmp_path, tmp_path, models=list, requests=lambda: rows, services=list)
     for _ in range(182):
         instance._sample()
+        instance._read_requests()
         clock.now += 5
     state = instance.snapshot()
     assert state["intervalSeconds"] == 5 and not state["stale"]
@@ -140,6 +141,24 @@ def test_bounded_window_and_clock_discontinuities(tmp_path, clock, counters):
     instance._sample()
     records = instance.snapshot()["samples"]
     assert len(records) == 1 and records[0]["cpuPercent"] is None
+    clock.now += 901
+    instance._sample()
+    assert len(instance.snapshot()["samples"]) == 1
+
+
+def test_late_gateway_result_is_discarded_even_if_it_returns_valid_rows(tmp_path, clock):
+    def delayed():
+        clock.now += 2.1
+        return [{"durationMs": 6}]
+
+    instance = monitor.ResourceMonitor(tmp_path, tmp_path, models=list, requests=delayed, services=list)
+    instance._read_requests()
+    view = instance.snapshot()
+    assert view["requestsStale"] and view["requestsAt"] is None and not view["requests"]
+    instance.stop()
+    instance._requests = lambda: [{"durationMs": 1}]
+    instance._read_requests()
+    assert instance.snapshot()["requestsAt"] is None
 
 
 def test_read_failures_are_independent_and_previous_success_is_dated(tmp_path, clock):
@@ -152,6 +171,7 @@ def test_read_failures_are_independent_and_previous_success_is_dated(tmp_path, c
     assert before["stale"] and before["requestsStale"] and before["servicesStale"]
     assert before["requestsAt"] is before["servicesAt"] is None
     instance._sample()
+    instance._read_requests()
     first = instance.snapshot()
     assert first["requestsAt"] == first["servicesAt"] == 11000
     assert not first["requestsStale"] and not first["servicesStale"]
@@ -163,6 +183,7 @@ def test_read_failures_are_independent_and_previous_success_is_dated(tmp_path, c
     instance._requests = instance._models = _unavailable
     clock.now += 5
     instance._sample()
+    instance._read_requests()
     second = instance.snapshot()
     previous, current = second["samples"]
     assert previous["volumes"][0]["roles"] == ["data", "models"]
@@ -174,6 +195,7 @@ def test_read_failures_are_independent_and_previous_success_is_dated(tmp_path, c
     instance._requests = lambda: None
     clock.now += 5
     instance._sample()
+    instance._read_requests()
     state = instance.snapshot()
     assert state["requestsStale"] and state["requestsAt"] == 11000
     clock.now += 15
@@ -183,12 +205,15 @@ def test_read_failures_are_independent_and_previous_success_is_dated(tmp_path, c
     instance._services = _unavailable
     instance._requests = list
     instance._sample()
+    instance._read_requests()
     restored = instance.snapshot()
     assert not restored["requestsStale"] and restored["requests"] == [] and restored["servicesStale"]
 
 
-def test_readers_run_only_in_one_worker_and_never_hold_the_snapshot_lock(tmp_path, counters):
+def test_slow_gateway_has_one_inflight_read_and_does_not_block_host(tmp_path, counters, monkeypatch):
+    monkeypatch.setattr(monitor, "_INTERVAL", .05)
     calls = []
+    reads = []
     entered, release = threading.Event(), threading.Event()
 
     def read():
@@ -196,23 +221,28 @@ def test_readers_run_only_in_one_worker_and_never_hold_the_snapshot_lock(tmp_pat
         return []
 
     def slow_requests():
+        reads.append(threading.current_thread())
         entered.set()
         release.wait(3)
-        return read()
+        return []
 
     instance = monitor.ResourceMonitor(tmp_path, tmp_path, models=read, requests=slow_requests, services=read)
     try:
         instance.start()
         instance.start()
         assert entered.wait(2)
-        for _ in range(20):
-            assert not instance.snapshot()["samples"]
+        deadline = time.monotonic() + 1.5
+        while len(instance.snapshot()["samples"]) < 3 and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert len(instance.snapshot()["samples"]) >= 3
+        assert instance.snapshot()["requestsStale"] and len(reads) == 1
+        assert calls == [instance._thread] * len(calls)
         release.set()
         deadline = time.monotonic() + 2
-        while not instance.snapshot()["samples"] and time.monotonic() < deadline:
+        while instance.snapshot()["requestsStale"] and time.monotonic() < deadline:
             time.sleep(.01)
-        assert not instance.snapshot()["stale"]
-        assert calls == [instance._thread] * 3
+        assert not instance.snapshot()["stale"] and not instance.snapshot()["requestsStale"]
+        assert len(set(reads)) == 1
     finally:
         release.set()
         instance.stop()

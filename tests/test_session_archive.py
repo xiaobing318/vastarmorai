@@ -810,8 +810,8 @@ def test_archive_stage_expiration_keeps_the_active_live_session(tmp_path, monkey
         stage(client, 1, 1, {"header": header()})
         clock[0] += session_archive.STAGE_TTL + 1
         assert session_archive.touch_live_archive(path, source, CONVERSATION, 1, identifier)
-        with session_archive.open_db(path) as db, session_archive._write(db):
-            session_archive._expire(db, clock[0])
+        session_archive.expire_live_reservations(path)
+        with session_archive.open_db(path) as db:
             assert db.execute("SELECT count(*) FROM archive_batches").fetchone()[0] == 0
         assert session_archive.live_archive_states(path, [identifier]) == {identifier: (1, 0)}
         publish(client, 1, 2, {"header": header()})

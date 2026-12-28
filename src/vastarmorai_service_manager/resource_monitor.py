@@ -60,18 +60,23 @@ class ResourceMonitor:
         self._last: float | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._requested = threading.Event()
         self._thread = threading.Thread(target=self._run, name="resource-monitor", daemon=True)
+        self._reader = threading.Thread(target=self._run_requests, name="resource-requests", daemon=True)
 
     def start(self) -> None:
         with self._lock:
             if self._thread.ident is None and not self._stop.is_set():
+                self._reader.start()
                 self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread.ident is not None and self._thread is not threading.current_thread():
-            # The loopback reader has a two-second budget. Never block shutdown indefinitely on a driver.
-            self._thread.join(timeout=3)
+        self._requested.set()
+        deadline = time.monotonic() + 3
+        for thread in (self._thread, self._reader):
+            if thread.ident is not None and thread is not threading.current_thread():
+                thread.join(timeout=max(0, deadline - time.monotonic()))
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -102,18 +107,34 @@ class ResourceMonitor:
             return
         services = _read(self._services)
         service_at, service_stamp = time.time(), time.monotonic()
-        if self._stop.is_set():
-            return
-        requests = _read(self._requests, _REQUESTS)
         with self._lock:
             if self._stop.is_set():
                 return
             if reset:
                 self._samples.clear()
+            while self._samples and at - self._samples[0]["at"] >= _HISTORY * _INTERVAL:
+                self._samples.popleft()
             self._samples.append(sample)
             self._last = started
             self._status.update(services, service_at, service_stamp)
-            self._recent.update(requests, time.time(), time.monotonic())
+
+    def _read_requests(self) -> None:
+        started = time.monotonic()
+        requests = _read(self._requests, _REQUESTS)
+        with self._lock:
+            if not self._stop.is_set():
+                now = time.monotonic()
+                self._recent.update(requests if now - started <= 2 else None, time.time(), now)
+
+    def _run_requests(self) -> None:
+        # A native socket ownership lookup can outlive the async HTTP timeout.
+        # Coalesce ticks until it returns, keeping the host history independent.
+        while not self._stop.is_set():
+            self._requested.wait()
+            if self._stop.is_set():
+                break
+            self._read_requests()
+            self._requested.clear()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -123,5 +144,7 @@ class ResourceMonitor:
             except Exception:
                 # An unavailable host probe must not stop the loop or produce recurring log writes.
                 pass
+            if not self._stop.is_set():
+                self._requested.set()
             remaining = started + _INTERVAL - time.monotonic()
             self._stop.wait(remaining if remaining > 0 else _INTERVAL)

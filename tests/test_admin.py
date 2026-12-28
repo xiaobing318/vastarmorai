@@ -124,6 +124,7 @@ async def test_resources_read_only_local_authenticated_snapshot(server, tmp_path
         assert (await client.get(path)).status_code == 401
         await sign_in(client)
         monitor._sample()
+        monitor._read_requests()
         async with browser(app, cookies=client.cookies) as second:
             replies = await asyncio.gather(client.get(path), second.get(path))
         for reply in replies:

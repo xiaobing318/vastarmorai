@@ -150,7 +150,7 @@ class ResourceModels:
     def observe_slots(self, name: str, worker: Worker, rows: dict[int, dict]) -> None:
         # slot_snapshot has validated and stripped these rows. Never retain the rows themselves.
         slots = None
-        if rows and all(not row["is_processing"] or "n_prompt_tokens" in row for row in rows.values()):
+        if rows and all("n_prompt_tokens" in row for row in rows.values()):
             total = sum(slot_usage(row) for row in rows.values())
             if type(total) is int and 0 <= total < 2**53:
                 slots = (monotonic(), len(rows), total)
