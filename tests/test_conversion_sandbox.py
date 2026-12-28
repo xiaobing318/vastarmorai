@@ -5,6 +5,7 @@ from __future__ import annotations
 from base64 import b64decode
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from io import BytesIO
 import json
 import os
@@ -333,6 +334,35 @@ def test_packaged_ffprobe_and_ffmpeg():
     assert _convert(tools, tool="ffmpeg", args=args).startswith(b"\x89PNG\r\n\x1a\n")
 
 
+@_probe
+@pytest.mark.skipif(sys.platform != "win32", reason="Tests Windows runtime loader")
+def test_windows_system_libraries(probe):
+    # The actual conversion below is the pass/fail criterion. Some Windows
+    # images resolve imports via KnownDLLs or side-by-side assemblies.
+    status = _convert(probe, args=["system-libraries"]).decode("ascii")
+    print(status)
+    assert "system libraries checked=40 " in status
+
+
+def _office_loader_report(probe, monkeypatch):
+    print(_convert(probe, args=["system-libraries"]).decode("ascii"))
+    stage = platform._stage
+
+    def inspect(job, root, data, sid, profile):
+        office = replace(job, tool="soffice", tools=Path(_BUNDLE).absolute())
+        executable, _, env = stage(office, root, data, sid, profile)
+        diagnostic = executable.with_name("office-probe.exe")
+        # New file in the disposable read-only program directory, inheriting
+        # exactly the same package ACE as soffice.bin. Never edit the bundle.
+        with (job.tools / job.executable).open("rb") as src, diagnostic.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        return diagnostic, ["program-libraries"], env
+
+    with monkeypatch.context() as patch:
+        patch.setattr(platform, "_stage", inspect)
+        print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
+
+
 def _presentation() -> bytes:
     """One slide with explicit Latin/CJK fonts and a linked in-package image."""
     target = BytesIO()
@@ -392,9 +422,14 @@ def _presentation() -> bytes:
 
 
 @_native
-def test_packaged_impress_renders_bilingual_pptx_and_picture():
-    data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
-                    source=_presentation(), suffix=".pptx", timeout=120)
+def test_packaged_impress_renders_bilingual_pptx_and_picture(probe, monkeypatch):
+    try:
+        data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
+                        source=_presentation(), suffix=".pptx", timeout=120)
+    except ConversionError:
+        if sys.platform == "win32":
+            _office_loader_report(probe, monkeypatch)
+        raise
     assert data.startswith(b"%PDF-")
     assert b"LiberationSans" in data and b"NotoSansCJKsc" in data
     assert b"/Subtype/Image" in data.replace(b" ", b"")

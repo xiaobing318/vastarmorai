@@ -136,6 +136,12 @@ jobs:
           VASTARMORAI_TEST_SANDBOX: '1'
         run: '"$PROJECT_PYTHON" -I -B -m pytest -q tests/test_conversion_sandbox.py -k test_real_ --tb=short'
 
+      - name: Check the restricted Windows system loader
+        if: runner.os == 'Windows'
+        env:
+          VASTARMORAI_TEST_SANDBOX: '1'
+        run: '"$PROJECT_PYTHON" -I -B -m pytest -q -s tests/test_conversion_sandbox.py -k test_windows_system_libraries --tb=short'
+
       - name: Exercise isolated native converters before freezing the application
         run: |
           "$PROJECT_PYTHON" -I -B - <<'PY'

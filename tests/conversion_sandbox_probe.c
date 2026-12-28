@@ -110,6 +110,53 @@ static int scratch(const wchar_t *out) {
     if (result) return result;
     return locations(0);
 }
+
+/* Static imports of the pinned Windows Impress build. Restrict lookups to the
+   Windows system directory and the read-only program directory. No caller paths. */
+static int library_report(int office) {
+    static const wchar_t *system[] = {
+        L"advapi32.dll", L"bcrypt.dll", L"comctl32.dll", L"crypt32.dll", L"d2d1.dll", L"d3d9.dll",
+        L"dbghelp.dll", L"fontsub.dll", L"gdi32.dll", L"gdiplus.dll", L"httpapi.dll", L"iphlpapi.dll",
+        L"kernel32.dll", L"mfplat.dll", L"mfplay.dll", L"mfreadwrite.dll", L"mpr.dll", L"ncrypt.dll",
+        L"netapi32.dll", L"ole32.dll", L"oleaut32.dll", L"oledlg.dll", L"propsys.dll", L"secur32.dll",
+        L"setupapi.dll", L"shell32.dll", L"shlwapi.dll", L"user32.dll", L"userenv.dll", L"usp10.dll",
+        L"version.dll", L"wer.dll", L"winhttp.dll", L"winmm.dll", L"ws2_32.dll",
+        L"winspool.drv", L"dwrite.dll", L"uxtheme.dll", L"imm32.dll", L"dwmapi.dll", NULL
+    };
+    static const wchar_t *program[] = {
+        L"vcruntime140.dll", L"vcruntime140_1.dll", L"msvcp140.dll", L"msvcp140_1.dll", L"msvcp140_2.dll",
+        L"sal3.dll", L"salhelper3msc.dll", L"cppu3.dll", L"cppuhelper3msc.dll", L"skialo.dll",
+        L"pdfiumlo.dll", L"libcurl.dll", L"ifbclient.dll", L"libxmlsec-mscng.dll", L"mergedlo.dll",
+        L"vclplug_winlo.dll", L"sdlo.dll", NULL
+    };
+    wchar_t path[32768];
+    const wchar_t **names = office ? program : system;
+    DWORD length = office ? GetCurrentDirectoryW(32768, path) : GetSystemDirectoryW(path, 32768);
+    if (!length || length >= 32700) return failure(50, GetLastError());
+    DWORD search = LOAD_LIBRARY_SEARCH_SYSTEM32 | (office ? LOAD_LIBRARY_SEARCH_APPLICATION_DIR : 0);
+    unsigned count = 0;
+    for (; names[count]; ++count) {
+        const wchar_t *name = names[count];
+        path[length] = L'\\';
+        wcscpy(path + length + 1, name);
+        HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD access = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        HMODULE image = LoadLibraryExW(name, NULL, search | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        DWORD mapping = image ? 0 : GetLastError();
+        if (image) FreeLibrary(image);
+        HMODULE module = LoadLibraryExW(name, NULL, search);
+        DWORD loading = module ? 0 : GetLastError();
+        if (access || mapping || loading || !wcscmp(name, L"mergedlo.dll")) {
+            printf("%ls read_execute=%lu image=%lu load=%lu\n", name, access, mapping, loading);
+            fflush(stdout);
+        }
+        if (module) FreeLibrary(module);
+    }
+    printf("%s libraries checked=%u directory_length=%lu\n", office ? "program" : "system", count, length);
+    return 0;
+}
 #else
 #include <arpa/inet.h>
 #include <sys/resource.h>
@@ -145,6 +192,8 @@ int ENTRY(int argc, ARG **argv) {
     const ARG *action = argv[argc - 1];
 #ifdef _WIN32
     if (!wcscmp(action, L"locations")) return locations(1);
+    if (!wcscmp(action, L"system-libraries")) return library_report(0);
+    if (!wcscmp(action, L"program-libraries")) return library_report(1);
 #endif
     if (!COMPARE(action, TEXT_ARG("sleep"))) {
         PAUSE();
