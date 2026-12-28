@@ -25,7 +25,7 @@ from .session_archive import (
 )
 from .session_live_hub import LiveHub, validate_start
 from .session_live_fence import LiveRemovalFence
-from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH
+from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH, RECENT_REQUESTS_PATH
 
 
 _ARCHIVE_ID = re.compile(r"[0-9a-f]{32}")
@@ -108,7 +108,8 @@ async def live_reservation_cleanup(path: Path):
         await asyncio.gather(task, return_exceptions=True)
 
 
-def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "") -> list[Route]:
+def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "",
+                        recent: deque[dict] | None = None) -> list[Route]:
     hub = LiveHub(run_id=run_id)
     withdrawals = LiveRemovalFence()
     allowed = frozenset(origins)
@@ -227,6 +228,22 @@ def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "") -
             return _reply({"error": "maintenance"}, 503)
         return _reply({**state.writes.business_snapshot(), "routeGeneration": registry.generation if registry else 0})
 
+    async def recent_requests(request: Request) -> Response:
+        # The supervisor makes a direct GET to a numeric loopback address. Refuse
+        # proxy, browser, cookie and body headers even if a tunnel terminates locally.
+        headers = request.headers
+        allowed_headers = {"host", "accept", "accept-encoding", "connection", "user-agent", LIVE_KEY_HEADER.lower()}
+        if (not authorized_peer(request) or any(key not in allowed_headers for key in headers)
+                or len(headers.getlist("host")) != 1
+                or not re.fullmatch(r"(?:127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", headers["host"])):
+            return _reply({"error": "live_private"}, 403)
+        if request.method != "GET" or request.scope.get("query_string"):
+            return _reply({"error": "invalid_live_request"}, 400)
+        writes = request.app.state.writes
+        if writes.draining or writes.closed:
+            return _reply({"error": "maintenance"}, 503)
+        return _reply({"requests": list(recent)})
+
     async def read(request: Request) -> Response:
         try:
             if not authorized_peer(request):
@@ -256,10 +273,13 @@ def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "") -
         except (sqlite3.Error, OSError):
             return _reply({"error": "live_unavailable"}, 503)
 
-    return [
+    routes = [
         Route(_SOURCE_PATH, publish, methods=["POST"]), Route(LIVE_READ_PATH, read, methods=["POST"]),
         Route(ACTIVITY_PATH, activity, methods=["GET"]),
     ]
+    if recent is not None:
+        routes.append(Route(RECENT_REQUESTS_PATH, recent_requests, methods=["GET"]))
+    return routes
 
 
 def admin_live_routes(path: Path, peer, auth, cookie_name: str) -> list[Route]:

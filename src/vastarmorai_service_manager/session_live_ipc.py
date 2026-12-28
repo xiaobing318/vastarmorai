@@ -14,6 +14,9 @@ from .gateway_health import read_health
 
 LIVE_READ_PATH = "/vastarmorai/internal/session-live/read"
 ACTIVITY_PATH = "/vastarmorai/internal/business-activity"
+RECENT_REQUESTS_PATH = "/vastarmorai/internal/recent-requests"
+RECENT_LIMIT = 20
+RECENT_FIELDS = ("route", "status", "outcome", "durationMs", "requestBytes", "responseBytes")
 LIVE_KEY_HEADER = "X-Vastarmor-Live-Key"
 MAX_REPLY = 8 * 1024 * 1024
 _PUBLIC_ERRORS = {
@@ -23,6 +26,20 @@ _PUBLIC_ERRORS = {
     (429, "live_busy"),
     (503, "live_unavailable"),
 }
+
+
+def _valid_summary(row: dict) -> bool:
+    # Reject the whole sample on a schema mismatch. No free-form strings or
+    # caller-controlled fields may pass through to an administrator's browser.
+    return (
+        isinstance(row, dict) and row.keys() == {"at", *RECENT_FIELDS}
+        and row["route"] in ("mcp", "llama_completion", "llama_embedding", "llama_other")
+        and row["outcome"] in ("complete", "incomplete", "error", "cancelled", "client_disconnected")
+        and type(row["status"]) is int and 100 <= row["status"] <= 599
+        and type(row["at"]) in (int, float) and 0 <= row["at"] < 253402300800
+        and type(row["durationMs"]) in (int, float) and 0 <= row["durationMs"] < 2**53
+        and all(type(row[key]) is int and 0 <= row[key] < 2**53 for key in ("requestBytes", "responseBytes"))
+    )
 
 
 class LivePeer:
@@ -114,6 +131,23 @@ class LivePeer:
             path, headers = "/health/activity", {}
         return await read_health(self._client, self._url.copy_with(path=path),
                                  self._verify_connection, headers=headers)
+
+    async def recent_requests(self) -> list[dict] | None:
+        """Return the newest completed requests first, or None if the peer is unavailable."""
+        if not self._secret:
+            return None
+        try:
+            # read_health bounds the identity-encoded response to 64 KiB.
+            async with asyncio.timeout(2):
+                data = await read_health(self._client, self._url.copy_with(path=RECENT_REQUESTS_PATH),
+                                         self._verify_connection, headers={LIVE_KEY_HEADER: self._secret})
+                rows = data.get("requests")
+                if (data.keys() == {"requests"} and isinstance(rows, list) and len(rows) <= RECENT_LIMIT
+                        and all(_valid_summary(row) for row in rows)):
+                    return rows
+        except (AdminError, httpx.HTTPError, OSError, ValueError, RecursionError, psutil.Error, RuntimeError):
+            pass
+        return None
 
     async def close(self) -> None:
         await self._client.aclose()

@@ -417,6 +417,7 @@ class VisionRuntime:
                         or not await probe.ready(idle)):
                     raise _Pause
                 self._bind(worker, levels, context)
+                model.observe_slots(self, worker, rows)
         except (OSError, httpx.HTTPError, psutil.Error, ValueError, RuntimeError, RecursionError) as exc:
             with self._lock:
                 self._resident = None

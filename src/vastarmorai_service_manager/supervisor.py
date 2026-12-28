@@ -220,6 +220,7 @@ class Supervisor:
         self.preparation = None
         self.gateway_commit = None
         self.sampler = None
+        self.resources = None
         self.materials_sync = None
         self.database_readers: set[str] = set()
         self.store = None
@@ -674,6 +675,23 @@ class Supervisor:
         with self.commands_lock:
             return copy.deepcopy(self.snapshot)
 
+    def resource_snapshot(self) -> dict:
+        if self.resources is None:
+            raise RuntimeError("资源采集尚未就绪")
+        return self.resources.snapshot()
+
+    def _resource_services(self) -> list[dict]:
+        with self.commands_lock:
+            return [{"id": name, "status": row["status"], "restarts": row.get("restarts", 0)}
+                    for name, row in self.snapshot.items()]
+
+    def _resource_models(self) -> list[dict]:
+        models = self.sampler.resource_models()
+        if self.materials_sync is not None:
+            if embedding := self.materials_sync.embedding.resource_model():
+                models.append(embedding)
+        return models
+
     def refresh_snapshot(self) -> None:
         with self.commands_lock:
             self.snapshot = {
@@ -810,6 +828,8 @@ class Supervisor:
         from .admin_settings import AdminSettings
         from .analytics import UsageSampler
         from .config import has_legacy_proxy_flags
+        from .resource_monitor import ResourceMonitor
+        from .resource_requests import recent_requests
         from .session_live_ipc import LivePeer
 
         raw = self.config.raw
@@ -894,6 +914,11 @@ class Supervisor:
             roles.append("embedding")
         run_logs = RunLogs(self.config.log_dir, self.run_id, roles, raw["logging"]["backupCount"])
         peer = LivePeer(gateway["host"], gateway["port"], gateway_child.record, self._live_key)
+        self.resources = ResourceMonitor(
+            data, self.config.models_root, models=self._resource_models, services=self._resource_services,
+            requests=lambda: recent_requests(gateway["host"], gateway["port"], gateway_child.record, self._live_key),
+        )
+        self.resources.start()
         app = create_admin_app(self, self.config.path, data, admin_port, logs=run_logs, live_peer=peer,
                                run_directory=self.directory, effective_gateway=self.config.raw["gateway"])
         from .request_gate import Preparation
@@ -1001,6 +1026,8 @@ class Supervisor:
                 self.persist(force=True)
             except (OSError, ValueError) as exc:
                 failures.append(f"无法保存停机状态：{exc}")
+        if self.resources is not None:
+            self.resources.stop()
         if self.materials_sync is not None:
             try:
                 self.materials_sync.stop()

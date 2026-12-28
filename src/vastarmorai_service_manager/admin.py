@@ -31,6 +31,7 @@ KNOWLEDGE_UPLOAD = API_PATH + "/materials-sync/knowledge/upload"
 
 class Controller(Protocol):
     def admin_snapshot(self) -> dict[str, dict[str, Any]]: ...
+    def resource_snapshot(self) -> dict: ...
     def admin_command(self, action: str, service_id: str, payload: dict) -> None: ...
 
 
@@ -269,6 +270,15 @@ class AdminAPI:
             "defaultAutoEngineOrder": list(engines.DEFAULT_AUTO_ORDER),
         })
 
+    async def resources(self, request: Request) -> Response:
+        # Never turn a browser refresh into a probe of the model or gateway.
+        if request.query_params:
+            raise AdminError(400, "invalid_fields")
+        try:
+            return await run_in_threadpool(lambda: JSONResponse(self.controller.resource_snapshot()))
+        except (RuntimeError, ValueError, OSError):
+            raise AdminError(503, "resources_unavailable") from None
+
     async def analytics(self, request: Request) -> Response:
         text = request.query_params.get("year")
         if text is not None and (not text.isascii() or not text.isdigit() or len(text) > 4 or int(text) < 1):
@@ -337,6 +347,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         Route(API_PATH + "/password", api.password, methods=["POST"]),
         Route(API_PATH + "/gateway-settings", api.gateway_settings, methods=["GET", "PUT"]),
         Route(API_PATH + "/services", api.services),
+        Route(API_PATH + "/resources", api.resources),
         Route(API_PATH + "/analytics", api.analytics),
         *materials.routes(),
         verification_route(controller),

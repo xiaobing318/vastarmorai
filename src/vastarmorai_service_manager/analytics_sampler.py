@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 
-from . import processes
+from . import processes, resource_models
 
 if TYPE_CHECKING:
     from .analytics import UsageStore
@@ -126,17 +126,24 @@ def _counts(text: str) -> tuple[tuple[int, int | None, int], tuple[int, int, int
             (rounding[_METRICS[0]], rounding.get(_METRICS[1], 0), rounding[_METRICS[2]]))
 
 
-def _model_ports(payload: object, *, sleeping: bool = True) -> dict[str, int | None]:
+def _model_statuses(payload: object) -> dict[str, dict]:
     """Router model IDs are canonical; aliases must not create a second series."""
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise ValueError("invalid llama model list")
-    ports: dict[str, int | None] = {}
+    statuses = {}
     for item in payload["data"]:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             raise ValueError("invalid llama model")
         status = item.get("status")
         if not isinstance(status, dict) or not isinstance(status.get("value"), str):
             raise ValueError("missing llama worker status")
+        statuses[item["id"]] = status
+    return statuses
+
+
+def _model_ports(statuses: dict[str, dict], *, sleeping: bool = True) -> dict[str, int | None]:
+    ports: dict[str, int | None] = {}
+    for name, status in statuses.items():
         if status["value"] != "loaded" and not (sleeping and status["value"] == "sleeping"):
             continue
         args = status.get("args")
@@ -147,7 +154,7 @@ def _model_ports(payload: object, *, sleeping: bool = True) -> dict[str, int | N
                 value = int(args[index])
                 if 0 < value <= 65535:
                     port = value
-        ports[item["id"]] = port
+        ports[name] = port
     return ports
 
 
@@ -177,7 +184,7 @@ def _listeners(router: dict, *, private: bool = False) -> dict[int, tuple[int, f
 
 def loaded_workers(router: dict, port: int, payload: dict, *, private: bool = False) -> dict[str, tuple[int, int, float]]:
     """Use only resident workers with a verified listener distinct from the router."""
-    ports = _model_ports(payload, sleeping=False)
+    ports = _model_ports(_model_statuses(payload), sleeping=False)
     listeners = _listeners(router, private=private)
     if listeners.get(port) != (router["pid"], router["createTime"]):
         raise ValueError("模型路由器监听进程已更改")
@@ -205,6 +212,8 @@ class UsageSampler:
         self.wakeup: asyncio.Event | None = None
         self.gaps: set[str] = set()
         self.previous: dict[str, str] = {}
+        self._resources = resource_models.ResourceModels()
+        self._resource_changes: set[str] = set()
         self.reopen = False
         self._auth_sources: list[tuple[str, str]] = []
         self._llama_cwd: Path | None = None
@@ -223,6 +232,16 @@ class UsageSampler:
 
     def start(self) -> None:
         self.thread.start()
+
+    def resource_models(self) -> list[dict]:
+        return self._resources.snapshot()
+
+    def observe_slots(self, name: str, worker: tuple[int, int, float], rows: dict[int, dict]) -> None:
+        """An optional observation must never affect admission, retries or inference."""
+        try:
+            self._resources.observe_slots(name, worker, rows)
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self.stopping.set()
@@ -352,6 +371,12 @@ class UsageSampler:
         status = data.get("status") if isinstance(data, dict) else None
         if kind == "model_remove" or status == "unloaded":
             self.gaps.add(model)
+        # A worker can briefly sleep and wake under the same PID between the
+        # two model listings. Its counters still count, but its gauges may be cached.
+        if kind == "models_reload":
+            self._resource_changes.add("")
+        elif kind == "model_remove" or status in ("loading", "sleeping", "unloaded"):
+            self._resource_changes.add(model)
         if not isinstance(data, dict) or "progress" not in data:
             self.wakeup.set()
 
@@ -369,19 +394,20 @@ class UsageSampler:
                 return None
             return workers
 
-    async def _models(self, client: httpx.AsyncClient) -> dict[str, int | None]:
+    async def _models(self, client: httpx.AsyncClient) -> dict[str, dict]:
         response = await client.get("/models")
         response.raise_for_status()
-        return _model_ports(response.json())
+        return _model_statuses(response.json())
 
     async def _read_model(self, client: httpx.AsyncClient, name: str):
         try:
             read_from = time.time()
             response = await client.get("/metrics", params={"model": name, "autoload": "false"})
             read_until = time.time()
+            stamp = resource_models.monotonic()
             response.raise_for_status()
             counts, rounding = _counts(response.text)
-            return counts, rounding, read_from, read_until
+            return counts, rounding, read_from, read_until, stamp, response.text
         except (ValueError, httpx.HTTPError):
             return None
 
@@ -389,31 +415,42 @@ class UsageSampler:
         from .analytics import SampleBatch, WorkerReading
 
         gaps, self.gaps = self.gaps, set()
+        changes, self._resource_changes = self._resource_changes, set()
         workers = {}
         ports = {}
+        statuses = {}
+        confirmed = {}
+        observations = {}
         healthy = True
         try:
             async with asyncio.timeout(_SAMPLE_BUDGET):
                 before = await asyncio.to_thread(_listeners, self.router)
                 if self.router_port not in before:
                     raise ValueError("llama router listener changed")
-                ports = await self._models(client)
+                statuses = await self._models(client)
+                ports = _model_ports(statuses)
                 names = [name for name, port in ports.items() if port in before and port != self.router_port]
                 readings = await asyncio.gather(*(self._read_model(client, name) for name in names))
                 # Check the mapping and ownership again. A router may evict and
                 # reload the same canonical name on a different port mid-scrape.
-                verified = await self._models(client) if names else ports
+                confirmed = await self._models(client) if names else statuses
+                verified = _model_ports(confirmed) if names else ports
                 after = await asyncio.to_thread(_listeners, self.router) if names else before
                 if after.get(self.router_port) != before[self.router_port]:
                     raise ValueError("llama router listener changed")
+                if before[self.router_port] != (self.router["pid"], self.router["createTime"]):
+                    confirmed = {}  # Do not expose model metadata from a child on the router port.
                 for name, reading in zip(names, readings, strict=True):
                     port = ports[name]
                     if reading is None or verified.get(name) != port or before[port] != after.get(port):
                         continue
                     pid, born_at = before[port]
                     generation = f"{self.run_id}:{pid}:{born_at}"
-                    counts, rounding, read_from, read_until = reading
+                    counts, rounding, read_from, read_until, stamp, text = reading
                     workers[name] = WorkerReading(generation, born_at, counts, rounding, read_from, read_until)
+                    if (pid != self.router["pid"] and "" not in self._resource_changes
+                            and name not in self._resource_changes):
+                        observations[name] = ((port, pid, born_at), stamp, text)
                 gaps.update(ports.keys() - workers.keys())
                 for name, generation in self.previous.items():
                     if name not in workers or workers[name].generation != generation:
@@ -424,10 +461,17 @@ class UsageSampler:
             healthy = False
         gaps.update(self.gaps)  # the event stream can report a lost worker during a scrape
         observed = bool(workers) or (healthy and not ports and not gaps)
+        stamp = resource_models.monotonic()
+        sample = SampleBatch(time.time(), workers, tuple(sorted(gaps)), healthy, final, observed)
         try:
-            self.store.submit(SampleBatch(time.time(), workers, tuple(sorted(gaps)), healthy, final, observed))
+            self.store.submit(sample)
         except (OSError, sqlite3.Error):
             self.gaps.update(gaps)
             self.gaps.add("")
             self.reopen = True
             _LOG.exception("Could not persist llama Token counters")
+        # Parse optional gauges only after accounting. Never persist raw metrics or arguments.
+        try:
+            self._resources.update(sample, stamp, statuses, confirmed, observations, changes)
+        except Exception:
+            self._resources.clear()

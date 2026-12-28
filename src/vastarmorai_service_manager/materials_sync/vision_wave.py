@@ -388,6 +388,7 @@ class _Wave:
         if rows.keys() != set(self.slots):
             self.uncertain = "slot-set-changed"
             raise _Unreleased
+        model.observe_slots(self.vision, self.worker, rows)
         # A foreground request can occupy an earlier slot in this same sample.
         # Account for our own streaming lanes before pausing the whole wave.
         for lane in self.lanes.values():
@@ -522,6 +523,7 @@ class _Wave:
                     if not model.alive(self.worker):
                         self.uncertain = "process-changed"
                         raise _Unreleased
+                    model.observe_slots(self.vision, self.worker, rows)
                     for lane in targets:
                         self.observe(lane, rows)
                     # Other slots may already be processing foreground work.

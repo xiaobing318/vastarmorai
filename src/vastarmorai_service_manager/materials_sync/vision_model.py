@@ -268,6 +268,13 @@ async def slot_snapshot(client: httpx.AsyncClient) -> dict[int, dict]:
     return result
 
 
+def observe_slots(vision, worker, rows) -> None:
+    """Forward counters already validated for the scheduler, without a second model request."""
+    observe = getattr(getattr(getattr(vision, "manager", None), "sampler", None), "observe_slots", None)
+    if observe is not None and getattr(vision, "_alias", ""):
+        observe(vision._alias, worker, rows)
+
+
 async def deferred(client: httpx.AsyncClient) -> bool:
     """A free slot does not exclude an earlier request queued for that specific slot."""
     reply = await client.get("/metrics", params={"autoload": "false"}, timeout=2)

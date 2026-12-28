@@ -9,6 +9,7 @@ import time
 
 from vastarmorai_mcp_runtime.paths import checked_path
 
+from ..resource_models import slot_usage
 from . import reasoning_policy
 from . import vision_calibration as cache
 from . import vision_resources as resources
@@ -76,14 +77,6 @@ def _binding(profile, identities, embedding):
     return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
-def _usage(row):
-    # n_prompt_tokens is the current token buffer, which may already include
-    # decoded text. Never add the buffer and the generated count twice.
-    decoded = row.get("next_token", [{}])[0].get("n_decoded", 0)
-    return max(row.get("n_prompt_tokens", 0),
-               row.get("n_prompt_tokens_processed", 0) + row.get("n_prompt_tokens_cache", 0) + decoded)
-
-
 def fits(profile, rows, costs, growth):
     """Reserve the input, future growth and one foreground turn in the shared KV pool."""
     if len(rows) != profile.parallel or len(costs) >= len(rows):
@@ -93,7 +86,7 @@ def fits(profile, rows, costs, growth):
         row = rows[slot]
         if row.get("n_ctx", 0) <= 0 or row["is_processing"] and "n_prompt_tokens" not in row:
             return False
-        used = _usage(row)
+        used = slot_usage(row)
         if i < len(costs):
             used = max(used + 4096, costs[i] + growth)
             if used > row["n_ctx"]:
@@ -375,7 +368,7 @@ class Capacity:
 
     def guard(self, rows, costs):
         if self.measurement:
-            active = [_usage(row) for row in rows.values() if row["is_processing"]]
+            active = [slot_usage(row) for row in rows.values() if row["is_processing"]]
             self.measurement.tokens = max(self.measurement.tokens, max(active, default=0))
         if len(costs) == 1:
             return self._fits(rows, costs)

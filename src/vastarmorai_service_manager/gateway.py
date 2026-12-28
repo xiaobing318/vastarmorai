@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -42,7 +43,7 @@ from .gateway_routes import LeasedRoutes, RouteRegistry
 from .gateway_ui import ChatAssets
 from .providers import is_service_id
 from .request_gate import Preparation, WriteGate, Writes
-from .session_live_ipc import ACTIVITY_PATH, LIVE_READ_PATH
+from .session_live_ipc import ACTIVITY_PATH, LIVE_READ_PATH, RECENT_FIELDS, RECENT_LIMIT, RECENT_REQUESTS_PATH
 
 
 LOGGER = logging.getLogger("vastarmorai.gateway")
@@ -195,13 +196,14 @@ def _business_request(scope: Scope, settings: GatewaySettings) -> bool:
 class RequestSummaryMiddleware:
     """Observe streaming ASGI responses without buffering request or response bodies."""
 
-    def __init__(self, app: ASGIApp, settings: GatewaySettings, writes: Writes):
+    def __init__(self, app: ASGIApp, settings: GatewaySettings, writes: Writes, recent: deque[dict] | None = None):
         self.app = app
         self.settings = settings
         self.activity = writes.business
+        self.recent = recent
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        if scope["type"] != "http" or scope["path"] == RECENT_REQUESTS_PATH:
             await self.app(scope, receive, send)
             return
         started = time.perf_counter()
@@ -276,9 +278,10 @@ class RequestSummaryMiddleware:
                 outcome = "cancelled"
             elif disconnected and not response_complete:
                 outcome = "client_disconnected"
+            path = scope.get("path", "")
             fields: dict[str, Any] = {
                 "requestId": request_id,
-                "route": _request_label(scope.get("path", ""), self.settings),
+                "route": _request_label(path.rstrip("/") if entered is not None else path, self.settings),
                 "method": method,
                 "status": status,
                 "durationMs": round((time.perf_counter() - started) * 1000, 2),
@@ -287,6 +290,9 @@ class RequestSummaryMiddleware:
                 "outcome": outcome,
             }
             if entered is not None:
+                if self.recent is not None:
+                    # Copy only fixed fields before adding log-only identifiers and exception details.
+                    self.recent.appendleft({"at": time.time(), **{key: fields[key] for key in RECENT_FIELDS}})
                 fields["activityStartNs"], fields["activityStartSequence"] = entered
                 fields["activityEndNs"], fields["activityEndSequence"] = ended
             if failure is not None:
@@ -1029,6 +1035,7 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
     writes = Writes(directory.name if directory and raw_config.get("usageDb") else "")
     proxy.writes = writes
     webui_endpoints = []
+    recent = None
     if raw_config.get("usageDb"):
         from .session_archive import archive_routes
         from .taskflow import activate_run, task_routes
@@ -1047,8 +1054,10 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
         if live_key:
             from .session_live_routes import gateway_live_routes
 
+            recent = deque(maxlen=RECENT_LIMIT)
             webui_endpoints.extend(gateway_live_routes(proxy.usage_db.with_name("sessions.sqlite3"),
-                                                       settings.allowed_origins, live_key, run_id=writes.run_id))
+                                                       settings.allowed_origins, live_key,
+                                                       run_id=writes.run_id, recent=recent))
         folder = chat_ui_dir()
         if (folder / "index.html").is_file():
             proxy.chat_assets = ChatAssets(folder)
@@ -1141,7 +1150,7 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
         return path in settings.servers_by_route or not path.startswith("/vastarmorai/")
 
     app.add_middleware(WriteGate, writes=writes, stream=cancellable)
-    app.add_middleware(RequestSummaryMiddleware, settings=settings, writes=writes)
+    app.add_middleware(RequestSummaryMiddleware, settings=settings, writes=writes, recent=recent)
     app.state.settings = settings
     app.state.proxy = proxy
     return app

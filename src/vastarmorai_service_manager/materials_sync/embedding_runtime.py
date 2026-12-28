@@ -160,6 +160,8 @@ class EmbeddingRuntime:
         self._knowledge_waiting = 0.0
         self._indexed_revision = None
         self._image_retry = 0.0
+        self._resource_limits: dict[str, int] = {}
+        self._resource_generation = 0
         self._placement("", "", 0, "")
         self._report("waiting" if enabled else "disabled", 0, 0, "等待资料服务启动" if enabled else "")
 
@@ -187,6 +189,21 @@ class EmbeddingRuntime:
         with self._lock:
             return {"hybridStatus": self.status, "indexProgress": dict(self.progress),
                     "knowledgeIndex": dict(self._knowledge) or None, **self._details}
+
+    def resource_model(self) -> dict | None:
+        """Use the embedding worker's verified placement, without scraping its private router."""
+        with self._lock:
+            if not self.enabled or self._stop.is_set():
+                return None
+            name = self._details["embeddingModel"] or "Embedding"
+            if self._digest and not self._retiring:
+                status = "loaded"
+            elif self.status == "starting":
+                status = "loading"
+            else:
+                status = "unavailable"
+            return {"name": name, "at": time.time(), "status": status,
+                    "generation": f"embedding-{self._resource_generation}", **self._resource_limits}
 
     def _knowledge_progress(self, value: dict) -> None:
         with self._lock:
@@ -441,6 +458,10 @@ class EmbeddingRuntime:
         config = manager.config
         options = config.raw["embeddingServer"]
         full, text = (digest, None) if isinstance(digest, str) else digest
+        with self._lock:
+            self._resource_generation += 1
+            self._resource_limits = {field: int(preset.options[key]) for field, key in
+                                     (("slots", "parallel"), ("context", "ctx-size")) if key in preset.options}
         self._placement(preset.name, device or "CPU", 0, reason)
         self._report("starting", 0, 0, "正在加载嵌入模型")
         if not self._await_vision_release():
