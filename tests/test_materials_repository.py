@@ -652,6 +652,36 @@ def test_same_second_versions_keep_exact_order_and_separate_identity(store, root
     assert database.snapshot(destination).version == 3
 
 
+@pytest.mark.parametrize("single", [False, True])
+def test_export_never_writes_private_task_or_maintenance_bytes(store, root, single):
+    from vastarmorai_service_manager.materials_sync import repository
+
+    secret = "TEST_PRIVATE_UNRELATED_CONTENT"
+    store.start(secret, "update")
+    store.progress(secret, {"done": 3, "title": secret})
+    store.finish(secret, "failed", {
+        "complete": False, "counts": {"pages": 9, "assets": True, "bytes": secret, secret: 7},
+        "external": {"complete": True, "pending": 4, "blocked": secret, "error": secret},
+        "errors": [secret], "changes": [{"path": secret}], "versionName": secret,
+    })
+    with repository._writer(store.path) as db:
+        repository._update_observations(db, "unrelatedFutureMetadata", {"data": secret})
+    destination = root / "portable.sqlite3"
+    backup.export_database(store.path, destination, version=1 if single else None)
+    assert secret.encode() not in destination.read_bytes()
+    with database.reader(destination) as db:
+        assert not db.execute("SELECT 1 FROM maintenance WHERE name='unrelatedFutureMetadata'").fetchone()
+        tasks = db.execute("SELECT id,kind,status,progress,report FROM tasks").fetchall()
+    if single:
+        assert tasks == []
+    else:
+        (ident, kind, status, progress, report), = tasks
+        assert len(ident) == 32 and (kind, status, json.loads(progress)) == ("update", "failed", {})
+        assert json.loads(report) == {"complete": False, "counts": {"pages": 9},
+                                     "external": {"complete": True, "pending": 4}}
+    assert store.report(secret)["report"]["errors"] == [secret]
+
+
 def test_reports_preserve_version_names_across_pruning_and_export(store, root, monkeypatch):
     from vastarmorai_service_manager.materials_sync import repository
 
@@ -669,12 +699,14 @@ def test_reports_preserve_version_names_across_pruning_and_export(store, root, m
     copy = Repository(root / "export")
     for repo in (store, copy):
         assert repo.confirmed_versions() == (3,)
-        assert repo.report("legacy")["report"]["versionName"] == seed
-        history = {row["id"]: row["report"] for row in repo.history()["items"]}
-        assert history["update"] == repo.report("update")["report"]
-        assert history["update"]["versionName"] == "2099-01-01-00-01-02"
-        assert history["update"]["prunedVersionNames"] == [seed]
-        assert history["next"]["prunedVersionNames"] == ["2099-01-01-00-01-02"]
+        latest, update, first = repo.history()["items"]
+        if repo is copy:
+            assert {latest["id"], update["id"], first["id"]}.isdisjoint({"next", "update", "legacy"})
+        assert first["report"]["versionName"] == seed
+        assert update["report"] == repo.report(update["id"])["report"]
+        assert update["report"]["versionName"] == "2099-01-01-00-01-02"
+        assert update["report"]["prunedVersionNames"] == [seed]
+        assert latest["report"]["prunedVersionNames"] == ["2099-01-01-00-01-02"]
 
 
 def test_lower_limit_waits_for_fresh_publication(store):

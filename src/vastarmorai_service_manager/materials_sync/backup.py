@@ -15,10 +15,9 @@ from uuid import uuid4
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
-from . import knowledge_retained, knowledge_transfer
+from . import export_history, knowledge_retained, knowledge_transfer
 from .catalog import confirmed, ensure, selection
-from .knowledge_store import HOLD_RECORD
-from .repository import RECEIPTS, _seed_digest, _validate
+from .repository import _MAINTENANCE, _seed_digest, _validate
 from .export_evidence import scoped_records
 from .schema import SCHEMA
 
@@ -50,9 +49,10 @@ def _new_file(target: Path) -> Iterator[None]:
 
 
 def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single: bool) -> tuple[str, str, str]:
+    allowed = (*_MAINTENANCE, "reviewed", "missing", "columnOrigins", "withdrawn", "revokedReviews",
+               knowledge_transfer.RECORD, knowledge_transfer.REVIEWS, knowledge_retained.RECORD)
     rows = dict(source.execute(
-        "SELECT name,content FROM maintenance "
-        "WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback',?,?)", (HOLD_RECORD, RECEIPTS),
+        "SELECT name,content FROM maintenance WHERE name IN (" + ",".join("?" for _ in allowed) + ")", allowed,
     ))
     inherited = (rows.pop(knowledge_transfer.RECORD, "{}"), rows.pop(knowledge_transfer.REVIEWS, "{}"),
                  rows.pop(knowledge_retained.RECORD, "{}"))
@@ -79,7 +79,7 @@ def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: databa
         transfer(name, f"version IN (SELECT id FROM versions WHERE {where})", bounds)
     inherited = _maintenance(source, copy, single=version is not None)
     if version is None:
-        transfer("tasks", "finished IS NOT NULL AND status<>'running' ORDER BY rowid")
+        export_history.transfer(source, copy)
     # Never reuse a number already issued by the source, even after rolling back.
     high_water = source.execute("SELECT seq FROM sqlite_sequence WHERE name='versions'").fetchone()
     if high_water:
@@ -148,6 +148,7 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
         copy.set_progress_handler(lambda: int(bool(cancelled and cancelled()) or time.monotonic() >= deadline), 5000)
         try:
             _validate(copy, full=True)
+            export_history.validate(copy)
         except sqlite3.OperationalError as error:
             if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
                 raise InterruptedError("资料导出已取消或超时") from error

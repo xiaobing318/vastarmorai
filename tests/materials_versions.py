@@ -327,10 +327,18 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
             if "source-manifest" in notes:
                 _verify_audit_subset(notes, extracted, set(ids))
         assert extracted == notes
+        from vastarmorai_service_manager.materials_sync import export_history
+
+        export_history.validate(dst)
         tasks = src.execute(
-            "SELECT * FROM tasks WHERE finished IS NOT NULL AND status!='running' ORDER BY id"
-        ).fetchall()
-        assert dst.execute("SELECT * FROM tasks ORDER BY id").fetchall() == (tasks if selected is None else [])
+            "SELECT * FROM tasks WHERE finished IS NOT NULL AND status!='running' ORDER BY rowid"
+        ).fetchall() if selected is None else []
+        exported = dst.execute("SELECT * FROM tasks ORDER BY rowid").fetchall()
+        assert {t[0] for t in tasks}.isdisjoint(t[0] for t in exported)
+        for original_task, copied_task in zip(tasks, exported, strict=True):
+            assert original_task[1:5] == copied_task[1:5]
+            assert copied_task[5] == "{}"
+            assert export_history.summary(json.loads(original_task[6])) == json.loads(copied_task[6])
         referenced = {row[0] for row in dst.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages")}
         for digest, data in dst.execute("SELECT sha256,data FROM blobs"):
             assert hashlib.sha256(data).hexdigest() == digest
