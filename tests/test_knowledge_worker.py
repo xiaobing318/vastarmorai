@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.pipeline_responses import staged
+from tests.review_responses import response
 
 from tests.test_knowledge_store import repo, _Publisher
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
@@ -42,6 +43,14 @@ def service(repo, monkeypatch):
         assert not scheduler._writes.materials_busy
         return await operation(None, 0)
 
+    async def generate_with_witness(probe, operation, cancelled):
+        if getattr(operation, "purpose", "") == "align":
+            data = json.loads(operation.keywords["prompt"].rsplit("\n", 1)[1])
+            if data["候选"] == {"0": "待核对的附加说明"} and data["证据"]:
+                # The synthetic reviewer located the reopened passage but deferred its interpretation.
+                return response((0, 0, "uncertain"))
+        return await generate(probe, operation, cancelled)
+
     async def prepare(probe):
         return vision.identities
 
@@ -56,7 +65,7 @@ def service(repo, monkeypatch):
     monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", defer)
     monkeypatch.setattr(vision, "prepare", prepare)
     monkeypatch.setattr(vision, "current", lambda *_: True)
-    monkeypatch.setattr(vision, "generate", generate)
+    monkeypatch.setattr(vision, "generate", generate_with_witness)
     scheduler.vision = vision
     return worker.KnowledgeWorker(vision), SimpleNamespace(ready=ready)
 

@@ -20,7 +20,7 @@ from . import catalog, knowledge_store, knowledge_transfer, knowledge_web, revie
 from .admin import _revision
 from .downloads import Downloads
 from .knowledge_intake import QueueMismatch
-from .pipeline.decisions import proof_for_action
+from .pipeline.decisions import proof_for_action, single_approval
 from .pipeline.worksheet import annotate
 
 
@@ -127,13 +127,18 @@ def _action(intake, body: dict) -> None:
         item = knowledge_store.entry(intake.repository, body["id"], revision=body["revision"])
         try:
             source = item["fragments"][review["fragment"]]
-            if "kind" in body:
+            if action == "approve":
+                review["kind"] = body["kind"]
+                single_approval(intake.repository, item, **review)
+            elif "kind" in body:
                 review["kind"] = body["kind"]
                 proof_for_action(source, action, review["kind"], review["fact"], item.get("skipLayout", ""))
             elif "proofs" in source:
                 raise AdminError(400, "invalid_fields")
             else:
                 source["approved" if action == "revoke" else "pending"][review["fact"]]
+        except catalog.StaleRevision:
+            raise
         except (IndexError, KeyError, ValueError):
             raise AdminError(400, "invalid_fields") from None
     elif action not in ("withdraw", "reprocess") or body.keys() & {"fragment", "fact", "kind"}:

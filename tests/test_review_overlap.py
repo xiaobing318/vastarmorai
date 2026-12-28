@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from tests.evidence_fixtures import reviewed
+from tests.evidence_fixtures import pending_reading, reviewed
 from tests.review_responses import supported
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_readings import _reading, _proposal, _blind
@@ -63,11 +63,12 @@ async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initi
         if "noInformation" in prompt:
             return _proposal(candidate)
         assert "ORIOLE" not in prompt
-        return _blind() if initial else _blind(candidate)
+        return _blind() if initial and source == "official" else _blind(candidate)
 
     repo.vision_model = model
     if source == "manual":
         worker, probe = service.__wrapped__(repo, monkeypatch)
+        pending_reading(worker.vision, lambda: initial or model == "inspect")
         monkeypatch.setattr(knowledge_understand, "understand", understand)
         worker.vision.identities["visual"] = model
     monkeypatch.setattr(vision_model, "deep_complete", read)

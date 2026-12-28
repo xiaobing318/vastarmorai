@@ -127,7 +127,15 @@ async def test_private_review_reports_frame_hold_across_approval_and_revocation(
             part = request["fragments"][0]
             assert candidate in part["pending" if action == "approve" else "approved"]
             command = dict(action=action, fragment=0, kind="fact", fact=part["candidates"].index(candidate))
-            knowledge_worker.review(request, command)
+            if action == "approve":
+                with pytest.raises(ValueError):
+                    knowledge_worker.review(request, command)
+                # Recreate an old private approval to verify it cannot override a sibling hold.
+                prior, = [p for p in part["proofs"] if p["kind"] == "fact" and p["index"] == command["fact"]]
+                prior["manual"] = "approved"
+                knowledge_worker.project_facts(part, request["skipLayout"], {})
+            else:
+                knowledge_worker.review(request, command)
             _publish(repo, request)
             outcome = await inspect()
             assert (candidate in outcome["approved"]) == (action == "approve")

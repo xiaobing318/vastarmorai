@@ -27,7 +27,7 @@ from .knowledge_files import TABLE_READER, iter_fragments
 from .knowledge_images import chart_pair
 from .knowledge_projection import binding as _binding
 from .pipeline import analysis, contracts, markdown, markdown_history, progress
-from .pipeline.decisions import project_facts, proof_for_action
+from .pipeline.decisions import opinion_key, project_facts, proof_for_action, single_approval
 from .pipeline.readers import cpu as _cpu
 from .schema import encode
 from .reasoning_policy import compatible
@@ -61,31 +61,30 @@ def review(item: dict, command: dict) -> None:
     try:
         part = item["fragments"][position]
         if "kind" in command:
-            _review_at(item, part, action, command["kind"], number)
+            _review_at(item, position, action, command["kind"], number)
             return
         if "proofs" in part:
             raise ValueError("请按原始编号审核证据")
+        if action == "approve":
+            raise ValueError("该事实已处理或缺少独立复核依据")
         fact = part["approved" if action == "revoke" else "pending"].pop(number)
     except (KeyError, IndexError):
         raise ValueError("审核候选已变化，请刷新后重试") from None
     part.get("deferred", {}).pop(fact, None)
-    if action == "approve":
-        if fact in part["facts"] or veto_key(fact) in {veto_key(x) for x in part.get("rejected", ())}:
-            raise ValueError("该事实已处理")
-        part.setdefault("approved", []).append(fact)
-        part["facts"].append(fact)
-    else:
-        part.setdefault("rejected", []).append(fact)
-        item["revoke"] = [{"location": part["location"], "fact": fact}]
-        if action == "revoke":
-            part["facts"].remove(fact)
-            if fact in part.get("automatic", ()):
-                part["automatic"].remove(fact)
+    part.setdefault("rejected", []).append(fact)
+    item["revoke"] = [{"location": part["location"], "fact": fact}]
+    if action == "revoke":
+        part["facts"].remove(fact)
+        if fact in part.get("automatic", ()):
+            part["automatic"].remove(fact)
 
 
-def _review_at(item, part, action, kind, number):
+def _review_at(item, position, action, kind, number):
+    part = item["fragments"][position]
     original = item["skipLayout"]
     proof = proof_for_action(part, action, kind, number, original)
+    if action == "approve" and evidence.is_inference(part, kind, number):
+        opinion_key(item, position, kind, number, proof)
     value = evidence.values(part, kind)[number]
     decision = "approved" if action == "approve" else "rejected"
     if decision == "approved" and kind == "fact" and any(
@@ -757,6 +756,15 @@ class KnowledgeWorker:
             raise StaleRevision("已跳过变化、撤下或重新审核的条目")
         return existing
 
+    def _approval(self, job):
+        if len(job["items"]) != 1 or job.get("batchId"):
+            raise ValueError("每次只能核准一条录入资料")
+        current = self._current(job["items"][0])
+        if current["revision"] != job["baseRevision"]:
+            raise StaleRevision("当前资料版本已变化，请刷新后重新确认")
+        key = single_approval(self.repository, current, job.get("fragment"), job.get("kind"), job.get("fact"))
+        return current, key
+
     @staticmethod
     def _refresh(job, previous):
         return (job["action"] == "enrich" and not job.get("batchId") and not job.get("retryReading")
@@ -805,10 +813,11 @@ class KnowledgeWorker:
             loaded = await cpu(self.queue.load, job, index)
             await cpu(knowledge_frames.prepare, self.queue, job, index, loaded, cancelled)
             result = await cpu(initial, loaded, cancelled)
-        elif action in ("approve", "reject", "revoke"):
+        elif action == "approve":
+            await cpu(self._approval, job)
+            result = {"state": "ready"}
+        elif action in ("reject", "revoke"):
             result = await cpu(self._current, item)
-            if action == "approve" and result["revision"] != job["baseRevision"]:
-                raise StaleRevision("当前资料版本已变化，请刷新后重新确认")
             review(result, job)
         else:
             # A confirmed replacement may lift the withdrawal, never grant an
@@ -976,6 +985,25 @@ class KnowledgeWorker:
         if not job.get("batchId") and knowledge_receipt.legacy_published(self.repository, job):
             self.checked = None
             return True
+        if action == "approve":
+            from . import review_manual
+
+            # A completed checkpoint may have been prepared under weaker rules.
+            # Rebuild from the original decision and issue the normal one-use receipt.
+            item, key = await asyncio.to_thread(self._approval, job)
+            intent = partial(knowledge_receipt.prepare, self.queue, job)
+            with self.scheduler.knowledge_work(publish=True):
+                if key:
+                    review_manual.apply(self.repository, self.scheduler.publisher, version=item["version"],
+                                        revision=job["baseRevision"], decisions={key: "accept"},
+                                        cancelled=cancelled, intent=intent)
+                else:
+                    review(item, job)
+                    item.update(expected=item["digest"], expectedStamp=item["stamp"], baseRevision=job["baseRevision"])
+                    store.publish(self.repository, self.scheduler.publisher, [item], cancelled, intent=intent,
+                                  expected_revision=job["baseRevision"])
+                knowledge_undo.recover(self.queue)
+            return False
         items = []
         identities = None
         stale = set()
@@ -1070,8 +1098,6 @@ class KnowledgeWorker:
         with self.scheduler.knowledge_work(publish=True):
             if identities and not self.vision.current():
                 raise _Pause
-            if action == "approve" and self.repository.head().revision != job["baseRevision"]:
-                raise StaleRevision("当前资料版本已变化，请刷新后重新确认")
             if job.get("batchId") and items:
                 store.publish(self.repository, self.scheduler.publisher, items, stop_publish,
                               intent=partial(knowledge_undo.prepare, self.queue, job))

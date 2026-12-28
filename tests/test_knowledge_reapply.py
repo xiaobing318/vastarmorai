@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from tests.evidence_fixtures import witnessed
 from tests.portable_materials import localize
 from tests.test_knowledge_batch import cancel, restart
 from tests.test_knowledge_files import _picture
@@ -40,7 +41,7 @@ def _pair(repo, action="revoke", *, reverse=False, human=False):
     request.update(name="同帧.png", related={}, fragments=[part], hasVisual=True)
     if request["expected"]:
         del request["data"], request["related"]
-    _publish(repo, request)
+    _publish(repo, witnessed(request) if human else request)
     return store.entry(repo, _ID)
 
 
@@ -223,9 +224,14 @@ async def test_batch_rechecks_old_pair_on_retry_and_settles_the_corrected_stamp(
     await _assert_veto(repo)
 
 
-async def test_batch_cannot_undo_a_later_human_decision(service, repo):
+async def test_batch_cannot_undo_a_later_human_decision(service, repo, monkeypatch):
     runner, probe = service
     _pair(repo)
+
+    async def blind(*args, **kwargs):
+        return '{"blocked": false, "facts": ["待核对的附加说明"]}'
+
+    monkeypatch.setattr(knowledge_worker.evidence_review.vision_model, "deep_complete", blind)
     uid = await _replace(repo, service)
     item = store.entry(repo, _ID)
     _publish(repo, _review(repo, "approve", item["fragments"][0]["pending"][0]))

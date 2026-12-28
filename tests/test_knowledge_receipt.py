@@ -7,6 +7,7 @@ import sqlite3
 
 import pytest
 
+from tests.evidence_fixtures import witnessed
 from tests.test_knowledge_batch import restart
 from tests.test_knowledge_store import repo, _ID, _PATH, _publish, _request
 from tests.test_knowledge_worker import drain, service, submit
@@ -93,7 +94,7 @@ async def test_upgrade_old_approved_pair_without_inheriting_receipt(service, rep
     worker, probe = service
     item = _request(repo)
     item["fragments"][0]["pending"] = ["第一条", "第二条"]
-    _publish(repo, item)
+    _publish(repo, witnessed(item))
     before = repo.head()
     first = _pending_fact(repo, _ID, 2, "第一条")
     uid = worker.queue.enqueue([_ID], before.revision, "approve", **first)
@@ -150,7 +151,7 @@ async def test_scoped_batch_settlement_keeps_unrelated_single_acknowledgement(se
 
 async def test_failed_private_write_does_not_lose_or_replay_single_receipt(service, repo, monkeypatch):
     worker, probe = service
-    _publish(repo, _request(repo))
+    _publish(repo, witnessed(_request(repo)))
     uid = worker.queue.enqueue([_ID], repo.head().revision, "approve", **_pending_fact(repo, _ID, 2, "建议"))
     assert await worker.step(probe)
     settle = knowledge_receipt.settle
@@ -173,7 +174,7 @@ async def test_failed_private_write_does_not_lose_or_replay_single_receipt(servi
 
 async def test_single_receipt_cleanup_resumes_after_private_completion(service, repo, monkeypatch):
     worker, probe = service
-    _publish(repo, _request(repo))
+    _publish(repo, witnessed(_request(repo)))
     worker.queue.enqueue([_ID], repo.head().revision, "approve", **_pending_fact(repo, _ID, 2, "建议"))
     assert await worker.step(probe)
 

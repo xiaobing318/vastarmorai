@@ -6,6 +6,7 @@ from hashlib import sha256
 
 import pytest
 
+from tests.evidence_fixtures import pending_reading
 from tests.knowledge_samples import mock_upload
 from tests.test_knowledge_decisions import _FULL, _LABEL, _search
 from tests.test_knowledge_files import _pdf, _picture
@@ -106,11 +107,12 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
         if "noInformation" in prompt:
             return _proposal(reading)
         assert "ORIOLE" not in prompt
-        return _blind(reading) if confirm else _blind()
+        return _blind(reading) if confirm or action == "revoke" else _blind()
 
     monkeypatch.setattr(knowledge_understand, "understand", understand)
     monkeypatch.setattr(vision_model, "deep_complete", generate)
     confirm = False
+    pending_reading(runner.vision, lambda: not confirm and action == "revoke")
     submit(runner.queue, data, _NAME)
     await drain(runner, probe)
     row, = store.list_entries(repo)

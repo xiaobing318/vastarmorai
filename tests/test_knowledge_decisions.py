@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from tests.evidence_fixtures import pending_reading
 from tests.test_knowledge_files import _pdf
 from tests.test_knowledge_projection import _EXTRA, _PAGE, _resume
 from tests.test_knowledge_readings import _blind, _proposal, _reading
@@ -49,12 +50,13 @@ async def test_recheck_original_after_a_gap_and_two_exports(repo, monkeypatch, t
         if not kw.get("json_object") and not image:
             return "设备说明"
         assert "ORIOLE" not in prompt
-        return _blind() if phase == "offer" else _blind(candidate)
+        return _blind() if phase == "offer" and action == "reject" else _blind(candidate)
 
     def start(repository):
         worker, probe = service.__wrapped__(repository, monkeypatch)
         worker.vision.identities["visual"] = "A"
         _select(worker.vision, "low")
+        pending_reading(worker.vision, lambda: phase == "offer" and action == "revoke")
         monkeypatch.setattr(knowledge_understand, "understand", understand)
         monkeypatch.setattr(vision_model, "deep_complete", complete)
         return worker, probe

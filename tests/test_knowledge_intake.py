@@ -16,6 +16,7 @@ import httpcore
 import httpx
 import pytest
 
+from tests.evidence_fixtures import witnessed
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync import knowledge_intake as intake, knowledge_store, knowledge_web
 from vastarmorai_service_manager.materials_sync.repository import Repository
@@ -298,7 +299,7 @@ async def test_local_html_upload_reports_reference_then_accepts_corrected_copy(q
         assert (await client.post(_ROOT + "control", json={"id": uid, "action": "cancel"})).status_code == 200
 
 
-def _publish(queue, data, name="first.txt"):
+def _publish(queue, data, name="first.txt", *, eligible=False):
     class Publisher:
         def capture(self):
             return repo.head()
@@ -310,6 +311,9 @@ def _publish(queue, data, name="first.txt"):
     item = {"name": name, "dataset": "资料集", "digest": hashlib.sha256(data).hexdigest(), "data": data,
             "id": "1" * 32, "model": "example", "baseRevision": repo.head().revision, "expected": "",
             "fragments": [{"location": "正文", "facts": ["甲"], "pending": ["乙"], "approved": ["甲"]}]}
+    if eligible:
+        item["state"] = "ready"
+        witnessed(item)
     knowledge_store.publish(repo, Publisher(), [item], lambda: False)
     return item["id"]
 
@@ -643,7 +647,7 @@ async def test_binary_upload_requires_correct_api_session_and_csrf(queue, server
 
 
 async def test_entry_evidence_and_review_endpoints(queue, server):
-    uid = _publish(queue, b"<p>html</p>", "a.html")
+    uid = _publish(queue, b"<p>html</p>", "a.html", eligible=True)
     async with _client(server) as client:
         detail = (await client.get(_ROOT + "entry", params={"id": uid})).raise_for_status().json()
         url = _ROOT + "text-gaps"
@@ -657,11 +661,13 @@ async def test_entry_evidence_and_review_endpoints(queue, server):
         original = await client.get(_ROOT + "original", params={**payload, "inline": 1})
         assert original.status_code == 415 and b"<p>html</p>" not in original.content
         review = {**payload, "action": "approve", "fragment": 0, "fact": 0}
+        assert (await client.post(_ROOT + "action", json=review)).status_code == 400
+        review.update(kind="fact", fact=1)
         assert (await client.post(_ROOT + "action", json={**review, "fact": -1})).status_code == 400
         assert (await client.post(_ROOT + "action", json={**review, "revision": "old"})).status_code == 409
         assert (await client.post(_ROOT + "action", json=review)).status_code == 200
         job = queue.next_job()
-        assert job["action"] == "approve" and job["fragment"] == job["fact"] == 0
+        assert job["action"] == "approve" and job["fragment"] == 0 and job["fact"] == 1
         assert (await client.post(_ROOT + "control", json={"id": job["id"], "action": "pause"})).status_code == 200
         assert queue.cancelled(job)
 

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.evidence_fixtures import witnessed
 from tests.test_knowledge_batch import restart
 from tests.test_knowledge_receipt import _interrupt
 from tests.test_knowledge_store import repo
@@ -375,7 +376,7 @@ async def test_renewal_checks_ordered_attachments_and_reissues_their_tokens(serv
     images = {"z.png": _picture(width=64), "a.png": _picture(width=72)}
     html = b'<img src="a.png"><img src="z.png">'
     item = dict(_request(repo, data=html), related=images)
-    _publish(repo, item)
+    _publish(repo, witnessed(item))
     runner, probe = service
 
     async def missing(*args, **kwargs):

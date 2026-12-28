@@ -478,10 +478,10 @@ class Intake(knowledge_batch.BatchQueue):
         # Invalidate running requests. The persistent cursor is resumed after the safety operation.
         self.urgent_generation += 1
         for row in db.execute("SELECT id FROM jobs WHERE status='running' "
-                              "AND action IN ('enrich','reprocess','import')"):
+                              "AND action IN ('enrich','reprocess','import','approve')"):
             self._running.pop(row[0], None)
         db.execute("UPDATE jobs SET args=json_remove(args,'$.claim') WHERE status='running' "
-                   "AND action IN ('enrich','reprocess','import')")
+                   "AND action IN ('enrich','reprocess','import','approve')")
 
     def urgent(self) -> bool:
         if not self.path.exists():
@@ -686,7 +686,7 @@ class Intake(knowledge_batch.BatchQueue):
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT args FROM jobs WHERE id=? AND status='running' AND json_extract(args,'$.claim')=?",
                          (job["id"], job["token"])).fetchone()
-        if not row:
+        if not row or (job.get("action") == "approve" and knowledge_batch.blocks_review(db)):
             self._running.pop(job["id"], None)
             return None
         return json.loads(row[0])

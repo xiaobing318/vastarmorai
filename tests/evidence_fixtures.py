@@ -1,6 +1,7 @@
 """Build synthetic reviewed copies for tests that start after evidence review."""
 
 from hashlib import sha256
+import json
 import re
 
 from vastarmorai_mcp_materials.evidence_projection import digest, manual
@@ -52,6 +53,42 @@ def accepted(item: dict) -> dict:
         part["approved"] = list(part["candidates"])
         part["pending"] = []
     return reviewed(item)
+
+
+def witnessed(item: dict) -> dict:
+    """A second reading located the pending facts, but left the decision to a reviewer."""
+    reviewed(item)
+    for part in item["fragments"]:
+        for proof in part["proofs"]:
+            if proof["kind"] == "fact" and "manual" not in proof and proof["decision"] == "uncertain":
+                lines = part.setdefault("witnesses", {}).setdefault("fact", [])
+                value = part["candidates"][proof["index"]]
+                proof.update(evidence=len(lines), evidenceDigest=digest(value))
+                lines.append(value)
+                if part.get("visual"):
+                    proof["blindInput"] = digest(["blind", part["location"], lines])
+    return item
+
+
+def pending_reading(vision, enabled):
+    """Retain the independent witness but leave alignment uncertain for a human decision."""
+    from vastarmorai_service_manager.materials_sync.pipeline.review import _TASKS
+
+    generate = vision.generate
+
+    async def align(probe, operation, cancelled):
+        reply = await generate(probe, operation, cancelled)
+        if getattr(operation, "purpose", "") != "align" or not enabled():
+            return reply
+        if _TASKS["fact"] in operation.keywords["prompt"]:
+            result = json.loads(reply)
+            for row in result["decisions"]:
+                if row["decision"] == "supported":
+                    row["decision"] = "uncertain"
+            return json.dumps(result)
+        return reply
+
+    vision.generate = align
 
 
 def assert_private_witness(repo, item: dict, text: str) -> None:
