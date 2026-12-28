@@ -1,8 +1,9 @@
-"""在本机隔离的候选 DEB 中验证外部性能测试资料。只调用本机录入和资料查询接口。
+"""在本机隔离的候选 DEB 或源码环境中验证外部性能测试资料。只调用本机录入和资料查询接口。
 
 .venv/bin/python -B -m tests.knowledge_live --package FILE --sha256 HEX \
     --llama-install DIR --models-root DIR --samples DIR --hybrid
 
+源码验收时将 --package 和 --sha256 换为 --cli .venv/bin/vastarmorai-cli。校准只接受候选包。
 --samples 指向含 SystemInfo.md 和两个图表目录的目录，也支持原 SystemInfo.pdf 与性能测试图表子目录。
 --small 只导入一份环境说明和七张指定图表，单独核验这八份资料的记录与测量条件。
 --small --browser 下用 import 自动录入，summaries 查看理解，endpoints 查看本机端点。
@@ -20,7 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -39,15 +40,13 @@ import psutil
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
-from scripts.temporary_workspace import temporary_workspace
-from tests import customer_stack, frozen_smoke as smoke, materials_installed, materials_latency, materials_live
-from tests import knowledge_recall, materials_stages as stages, materials_watch
+from tests import customer_stack, materials_installed, materials_latency, materials_live
+from tests import knowledge_recall, materials_stages as stages, model_presets
 from tests.materials_versions import API
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
 from vastarmorai_service_manager import __version__, processes
 from vastarmorai_service_manager.analytics_sampler import loaded_workers
-from vastarmorai_service_manager.materials_sync.vision_calibration import UPGRADE_FROM, UPGRADE_TO
 
 
 _BASE = API + "/knowledge/"
@@ -342,8 +341,8 @@ async def _recall_answers(ask, eligible: _Recall) -> dict:
 
 
 async def _questions(gateway: str, head: database.Head, logs: Path, strict: bool, *, eligible: dict,
-                     recall: bool = False, small: bool = False) -> dict:
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+                     recall: bool = False, small: bool = False, model: str = model_presets.DEFAULT) -> dict:
+    async with customer_stack.connect(gateway, model) as chat:
         async def call(question):
             reply = await chat.session.call_tool(KNOWLEDGE_TOOL, {"query": question})
             result = reply.structuredContent
@@ -381,9 +380,9 @@ async def _questions(gateway: str, head: database.Head, logs: Path, strict: bool
         if small:
             assert not await ask(_EXACT.replace("双卡和三卡", "四卡"))
         else:
-            for gpu, cards, model in sorted(_GAPS):
+            for gpu, cards, tested in sorted(_GAPS):
                 for metric in ("输出吞吐", "延迟"):
-                    assert not await ask(f"{gpu} {cards}卡 {model} SPEED-Bench throughput_8k {metric}")
+                    assert not await ask(f"{gpu} {cards}卡 {tested} SPEED-Bench throughput_8k {metric}")
         outcomes = []
         platform = eligible["recall"].lines["platform"]
         if not eligible.get("markdown"):
@@ -469,7 +468,7 @@ def _indexed(status: dict, db: Path, current: dict, *, release: str = "") -> boo
 
 
 def check(client: httpx.Client, gateway: str, db: Path, samples: Path, *, require_ready: bool = False,
-          small: bool = False, release: str = "", key: str = "") -> dict:
+          small: bool = False, release: str = "", key: str = "", model: str = model_presets.DEFAULT) -> dict:
     """Check an already imported data set, leaving the operator's session intact."""
     db = Path(db)
     assert urlsplit(gateway).hostname == client.base_url.host == "127.0.0.1"
@@ -487,11 +486,11 @@ def check(client: httpx.Client, gateway: str, db: Path, samples: Path, *, requir
         if current["hybridStatus"] != "disabled":
             assert _indexed(status, db, current, release=release), "当前版本的图文向量尚未就绪"
         if release != "0.19.0":
-            result["model"] = _model(runtime, logs, current.get("visionProgress", {}), key=key)
+            result["model"] = _model(runtime, logs, current.get("visionProgress", {}), key=key, model=model)
     recall = not small and require_ready and len(status["entries"]) == 97 and current["hybridStatus"] != "disabled"
     if result["understood"] == result["verifiedOriginals"]:
         result["mcp"] = asyncio.run(_questions(gateway, head, logs / runtime["runId"], require_ready,
-                                              eligible=result["eligible"], recall=recall, small=small))
+                                              eligible=result["eligible"], recall=recall, small=small, model=model))
     else:
         result["mcp"] = {"covered": False, "reason": "样本尚无完整理解副本"}
     assert database.head(db).revision == head.revision, "核验过程中资料已切版，请重新核验"
@@ -559,7 +558,7 @@ def _summaries(db: Path) -> None:
 
 
 def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = False, key: str = "",
-           model: str = "SmartXH", requested: str | dict[str, str] = "auto") -> dict:
+           model: str = model_presets.DEFAULT, requested: str | dict[str, str] = "auto") -> dict:
     """Report only the local worker's public capabilities and numeric budgets."""
     origin = runtime["endpoints"]["llama"]
     assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", origin)
@@ -604,9 +603,10 @@ def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = Fals
     if not diagnostic or effort:
         assert effort, "未观察到实际的后台推理档位"
         assert effort == budgets[actual_stage], f"{actual_stage} 实际推理档位 {effort} 与预期档位 {budgets[actual_stage]} 不一致"
+    assert props.get("model_alias") == model, "模型别名与所选模型不一致"
     seconds = materials_latency.stream_durations(logs, runtime["runId"])
     modalities = props.get("modalities")
-    return {"model": model, "aliasMatches": props.get("model_alias", model) == model,
+    return {"model": model, "aliasMatches": props["model_alias"] == model,
             "vision": modalities.get("vision") if isinstance(modalities, dict) else None,
             "workerPid": pid, "budgets": flags, "defaults": limits, "levels": levels,
             "rejected": rejected, "valid": valid,
@@ -625,10 +625,9 @@ def _calibration_width(workspace: Path, width: int) -> None:
         marker.replace(workspace / marker.name)
 
 
-def _calibration_release(release: str, *, upgrade: bool) -> None:
-    expected = UPGRADE_TO if upgrade else __version__
-    if release != expected:
-        raise ValueError(f"校准程序需要 {expected} 安装包")
+def _calibration_release(release: str) -> None:
+    if release != __version__:
+        raise ValueError(f"校准程序需要 {__version__} 安装包")
 
 
 def _wave_import(client, gateway, db, count: int) -> dict:
@@ -676,7 +675,8 @@ def _browser(client, gateway, db, password, args):
             elif cmd == "model":
                 _, runtime = materials_live._runtime(db, gateway)
                 materials_live.show(_model(runtime, db.parents[2] / "state/logs",
-                                           materials_live.status(client).get("visionProgress", {}), diagnostic=True))
+                                           materials_live.status(client).get("visionProgress", {}), diagnostic=True,
+                                           model=args.model))
             elif cmd == "summaries":
                 _summaries(db)
             elif cmd == "status":
@@ -690,22 +690,23 @@ def _browser(client, gateway, db, password, args):
                                      **{k: current.get(k) for k in fields}})
             elif cmd in ("check", "verify"):
                 materials_live.show(check(client, gateway, db, args.samples, require_ready=cmd == "verify",
-                                          small=args.small, release=args.release))
+                                          small=args.small, release=args.release, model=args.model))
             elif args.deep and cmd in ("deep", "deep start"):
                 from tests import deep_samples
 
-                result = deep_samples.run(client, gateway, db, start=cmd == "deep start")
+                result = deep_samples.run(client, gateway, db, start=cmd == "deep start", model=args.model)
                 if result.get("verified"):
                     _, runtime = materials_live._runtime(db, gateway)
                     result["model"] = _model(runtime, db.parents[2] / "state/logs",
-                                              materials_live.status(client).get("visionProgress", {}))
+                                              materials_live.status(client).get("visionProgress", {}),
+                                              model=args.model)
                 materials_live.show(result)
             elif cmd == "recall":
                 materials_live.show(knowledge_recall.measure(db, gateway))
             elif cmd == "formats" or cmd.startswith("formats "):
                 from tests.knowledge_formats import run
 
-                materials_live.show(run(client, gateway, db, args.samples, cmd))
+                materials_live.show(run(client, gateway, db, args.samples, cmd, model=args.model))
             elif cmd == "import":
                 _import(client, args.samples, small=args.small)
                 print("已提交录入任务", flush=True)
@@ -728,7 +729,7 @@ def _browser(client, gateway, db, password, args):
                 try:
                     result = materials_latency.wave_preemption(
                         client, gateway, "", runtime, db.parents[2] / "state/logs", width, prefill=mode == "prefill",
-                        purpose=purpose)
+                        purpose=purpose, model=args.model)
                     if args.calibrate and purpose:
                         args.session.record(width, mode == "prefill", result)
                 except Exception:
@@ -739,19 +740,23 @@ def _browser(client, gateway, db, password, args):
             elif cmd == "latency deep":
                 _, runtime = materials_live._runtime(db, gateway)
                 materials_latency.vision_preemption(client, gateway, "", db.parents[2] / "state/logs",
-                                                    deep=True, run_id=runtime["runId"])
+                                                    deep=True, run_id=runtime["runId"], model=args.model)
                 materials_live.show({"passed": cmd})
             elif cmd.startswith("latency "):
-                baseline = materials_live.latency(client, gateway, db, "", cmd[8:], baseline)
+                baseline = materials_live.latency(client, gateway, db, "", cmd[8:], baseline, model=args.model)
         except Exception as exc:
             print(type(exc).__name__, str(exc)[:1200], flush=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("package", "llama-install", "models-root", "samples"):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--package", type=Path)
+    source.add_argument("--cli", type=Path, help="使用源码环境的本地启动器")
+    for name in ("llama-install", "models-root", "samples"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--sha256")
+    model_presets.arguments(parser)
     parser.add_argument("--hybrid", action="store_true")
     parser.add_argument("--database", type=Path, help="复制已导出的测试库，验证迁回和派生索引重建")
     parser.add_argument("--browser", action="store_true", help="等待在本机管理后台导入，并交互核验")
@@ -762,7 +767,7 @@ def main() -> None:
     parser.add_argument("--calibrate", type=int, choices=range(1, 8), default=0,
                         help="在交互会话中启用多槽校准并指定初始宽度")
     parser.add_argument("--calibration-target", type=Path, help="已停服的本机受管配置，省略时仅输出报告")
-    parser.add_argument("--upgrade-ticket", type=Path, help=f"仅供 {UPGRADE_FROM} 升级到 {UPGRADE_TO}，合格记录暂存至安装后应用")
+    parser.add_argument("--calibration-ticket", type=Path, help="暂存合格记录，供同版同安装代次离线合并应用")
     parser.set_defaults(installed=False, live=True, latency=False, full_update=False, manual_update=False,
                         materials_only=True)
     args = parser.parse_args()
@@ -772,15 +777,18 @@ def main() -> None:
         parser.error("--timeout-hours 需要 1 至 24 的整数")
     if args.deep and (not args.small or not args.browser or args.database):
         parser.error("--deep 需配合 --small --browser 使用，不能传入外部资料库")
-    if args.calibrate and not args.browser:
-        parser.error("--calibrate 需配合 --browser 使用")
-    if args.upgrade_ticket and not args.calibration_target or args.calibration_target and not args.calibrate:
+    if bool(args.package) != bool(args.sha256):
+        parser.error("--package 与 --sha256 必须成对使用")
+    if args.calibrate and (not args.browser or not args.package):
+        parser.error("--calibrate 需要 --browser、--package 及 --sha256")
+    if args.calibration_ticket and not args.calibration_target or args.calibration_target and not args.calibrate:
         parser.error("校准应用需要 --calibrate 及 --calibration-target")
+    model_presets.preflight(parser, args)
     _files(args.samples, small=args.small)
     if args.calibrate:
         from tests.vision_calibrate import Calibration
 
-        args.session = Calibration(args.calibration_target, upgrade=bool(args.upgrade_ticket))
+        args.session = Calibration(args.calibration_target)
 
     def stop(sig, _frame):
         signal.alarm(0)
@@ -790,24 +798,30 @@ def main() -> None:
         signal.signal(sig, stop)
     signal.alarm(args.timeout_hours * 3600)
     try:
-        with temporary_workspace(smoke.PROJECT / "build", "knowledge-live-", strict=True,
-                                 recover=materials_watch.recover) as root, \
-                verified_bundle(args.package.absolute(), args.sha256) as bundle:
-            args.release = (bundle / "VERSION.txt").read_text().strip()
-            stage_test_launchers(bundle, args.release)
+        with ExitStack() as stack:
+            root = stack.enter_context(materials_installed.workspace(args.work_root, "knowledge-live-"))
+            cli, args.release = args.cli, __version__
+            if args.package:
+                bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256, work_root=root))
+                args.release = (bundle / "VERSION.txt").read_text().strip()
+                stage_test_launchers(bundle, args.release)
+                cli = bundle / "bin/vastarmorai-cli"
             key = "" if args.browser else secrets.token_urlsafe(24)
             if args.calibrate:
-                _calibration_release(args.release, upgrade=bool(args.upgrade_ticket))
+                _calibration_release(args.release)
                 _calibration_width(Path(root), args.calibrate)
             if args.deep:
                 from tests import deep_samples
 
                 args.database = deep_samples.snapshot(Path(root) / "deep-fixture")
-            with materials_installed.deployment(bundle / "bin/vastarmorai-cli", Path(root) / "stack", args,
+            with materials_installed.deployment(cli, root / "stack", args,
                                                 args.database, key=key) as (client, gateway, db, password):
                 if args.browser:
                     with args.session.observe_index(db, gateway) if args.calibrate and args.hybrid else nullcontext():
-                        _browser(client, gateway, db, password, args)
+                        try:
+                            _browser(client, gateway, db, password, args)
+                        finally:
+                            (root / "browser-login").unlink(missing_ok=True)
                 else:
                     if not args.database:
                         _import(client, args.samples, small=args.small)
@@ -815,11 +829,11 @@ def main() -> None:
                     if args.small:
                         _summaries(db)
                     materials_live.show(check(client, gateway, db, args.samples, require_ready=True, small=args.small,
-                                              release=args.release, key=key))
+                                              release=args.release, key=key, model=args.model))
             if args.calibrate:
                 args.session.collect(Path(root))
-        if args.upgrade_ticket:
-            args.session.export(args.upgrade_ticket)
+        if args.calibration_ticket:
+            args.session.export(args.calibration_ticket)
         elif args.calibration_target:
             args.session.apply()
     finally:

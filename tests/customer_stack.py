@@ -1,4 +1,4 @@
-"""Run isolated SmartXH customer conversations after --BuildUi.
+"""Run isolated customer conversations after --BuildUi.
 
 Use python -B -m tests.customer_stack --llama-install DIR --models-root DIR.
 Only the loopback gateway is contacted. This exercises the chat API and the
@@ -16,6 +16,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -27,15 +28,18 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from scripts.temporary_workspace import temporary_workspace
+from tests import model_presets
 from tests.frozen_smoke import (
-    PROJECT, build_fake_llama, cleanup_stack, deployment_ports, isolated_environment,
+    build_fake_llama, deployment_ports,
     profile_config, remember_runtime, write_json,
 )
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES
 from vastarmorai_mcp_websearch import TOOL_NAMES as WEB_TOOLS
+from vastarmorai_service_manager import state
 from vastarmorai_service_manager.config import startup_timeout
 
 
+# Fixture names for the dedicated default-preset CLI regressions.
 SMARTXH_FILES = (
     "SmartXH/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf",
     "SmartXH/SmartXH-UD-Q6_K_XL-00002-of-00002.gguf",
@@ -86,14 +90,18 @@ CASES = (
 
 
 @contextmanager
-def deployment(*, smartxh: tuple[Path, Path] | None, web_tools: bool = False) -> Iterator[str]:
+def deployment(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False,
+               model_name: str = model_presets.DEFAULT, work_root: Path | None = None) -> Iterator[str]:
     """Start only our own services and retire that run even on a failed assertion."""
-    with temporary_workspace(PROJECT / "build", "customer-stack-") as temporary:
-        root = Path(temporary)
-        env = isolated_environment(root / "user")
-        for key in list(env):
-            if key.startswith("LLAMA_ARG_"):
-                del env[key]
+    parent = work_root or Path(tempfile.gettempdir())
+    from tests import materials_watch
+
+    recovery = materials_watch.recover if sys.platform == "linux" else None
+    with temporary_workspace(parent, "customer-stack-p3_", strict=True, recover=recovery) as workspace:
+        root = Path(workspace) / "stack"
+        root.mkdir(mode=0o700)
+        temporary = str(root)
+        env = model_presets.environment(root / "profile")
         env.update(VASTARMORAI_HOME=str(root / "home"), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
                    TEMP=temporary, TMP=temporary, TMPDIR=temporary)
 
@@ -102,23 +110,25 @@ def deployment(*, smartxh: tuple[Path, Path] | None, web_tools: bool = False) ->
                                     cwd=root, env=env, text=True, encoding="utf-8", capture_output=True,
                                     timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             if result.returncode:
-                raise RuntimeError(f"{args[0]} failed: {result.stdout}{result.stderr}")
+                raise RuntimeError(f"{args[0]} failed ({result.returncode})")
             return result.stdout
 
-        launcher("--Initialize")
         config = profile_config(env)
+        if launcher("--Initialize").strip() != str(config) or config != root / "home/config/vastarmorai.json":
+            raise ValueError("Unexpected --Initialize result")
         raw = json.loads(config.read_bytes())
         if not web_tools:
             raw["mcpServers"] = [item for item in raw["mcpServers"] if item["type"] == "materials"]
         chat, admin, model, *ports = deployment_ports(3 + len(raw["mcpServers"]))
         raw["publicUrl"] = f"http://127.0.0.1:{chat}/"
-        raw["gateway"].update(port=chat, enableCorsProxy=False)
-        raw["admin"]["port"] = admin
+        raw["gateway"].update(host="127.0.0.1", port=chat, enableCorsProxy=False)
+        raw["admin"].update(host="127.0.0.1", port=admin)
+        raw["startup"]["llamaPortSearchLimit"] = 1
         for service, port in zip(raw["mcpServers"], ports, strict=True):
-            service.update(enabled=True, preferredPort=port)
+            service.update(enabled=True, preferredPort=port, portSearchLimit=1)
         llama = raw["llamaServer"]
         llama["preferredPort"] = model
-        if smartxh is None:
+        if model_paths is None:
             build_fake_llama(root, Path(__file__).with_name("fake-customer-model.py"))
             (root / "models").mkdir()
             (root / "qa.ini").write_text("[customer-qa]\nctx-size = 8192\n", encoding="utf-8")
@@ -126,9 +136,11 @@ def deployment(*, smartxh: tuple[Path, Path] | None, web_tools: bool = False) ->
                          modelsPreset=str(root / "qa.ini"), arguments=[])
             raw["startup"].update(llamaReadyTimeoutSeconds=30, pollIntervalMilliseconds=50)
         else:
-            install, models = smartxh
+            install, models = model_paths
+            preset = model_presets.packaged(config, model_name)
+            model_presets.expected(preset, models, model_name)
             llama.update(installDirectory=str(install.resolve()), modelsRoot=str(models.resolve()),
-                         modelsPreset="./configure/SmartXH.ini")
+                         modelsPreset="./configure/" + preset.name)
         write_json(config, raw)
         tracked = {}
         try:
@@ -139,9 +151,21 @@ def deployment(*, smartxh: tuple[Path, Path] | None, web_tools: bool = False) ->
                 service["id"] not in current["endpoints"] for service in raw["mcpServers"]
             ):
                 raise RuntimeError("Isolated customer stack or MCP failed to start")
-            yield current["endpoints"]["gateway"]
+            if current["endpoints"]["gateway"] != raw["publicUrl"].rstrip("/"):
+                raise ValueError("Unexpected test gateway")
+            model_presets.owned_runtime(config, current, root / "profile")
+            if model_paths is not None:
+                directory = state.state_dir(config, base=root / "home/state") / current["runId"]
+                model_presets.verify_chat(current, model_name, preset, models, directory / "models.ini", "",
+                                          raw["startup"]["llamaReadyTimeoutSeconds"])
+            if sys.platform == "linux":
+                with materials_watch.watching(root, env, current):
+                    yield current["endpoints"]["gateway"]
+            else:
+                yield current["endpoints"]["gateway"]
         finally:
-            cleanup_stack(config, tracked, lambda run_id: launcher("--Stop", "--RunId", run_id))
+            model_presets.stop_private(config, root / "profile", tracked,
+                                       lambda run_id: launcher("--Stop", "--RunId", run_id))
 
 
 def tool_arguments(function: dict) -> dict:
@@ -250,21 +274,24 @@ def check_turn(trace: dict, *, offline: bool) -> str | None:
     return None
 
 
-async def audit_case(gateway: str, slots: asyncio.Semaphore, number: int, case: Case, *, model_key: str = "") -> int:
+async def audit_case(gateway: str, slots: asyncio.Semaphore, number: int, case: Case, *,
+                     model: str = model_presets.DEFAULT, model_key: str = "") -> int:
     """Each case owns a fresh MCP session. Turns within one case remain sequential."""
     failed = 0
-    async with slots, connect(gateway, "SmartXH") as chat:
+    async with slots, connect(gateway, model) as chat:
         if model_key:
             chat.model_key = model_key
         messages = []
         for turn, question in enumerate((case.first, case.followup), 1):
-            trace = {"case": number, "turn": turn, "rubric": case.rubric, "offline": case.offline,
+            trace = {"model": model, "case": number, "turn": turn, "rubric": case.rubric, "offline": case.offline,
                      "user": question, "steps": []}
             try:
                 await chat.turn(messages, trace, offline=case.offline)
                 problem = check_turn(trace, offline=case.offline)
             except (KeyError, TypeError, ValueError, IndexError, httpx.HTTPError) as exc:
                 problem = f"{type(exc).__name__}: {exc}"
+                if model_key:
+                    problem = problem.replace(model_key, "[hidden]")
                 # A failed model or tool call leaves incomplete chat history.
                 # Continue with the next independent case, never a stale follow-up.
                 trace["incomplete"] = True
@@ -277,14 +304,14 @@ async def audit_case(gateway: str, slots: asyncio.Semaphore, number: int, case: 
     return failed
 
 
-async def audit_routing(gateway: str, model: str = "SmartXH", *, model_key: str = "") -> int:
+async def audit_routing(gateway: str, model: str = model_presets.DEFAULT, *, model_key: str = "") -> int:
     """Probe real tool choice with both catalogs and with Materials withheld."""
     failed = 0
     async with connect(gateway, model) as local, connect(gateway, model, web=True) as web:
         for available in (True, False):
             tools = local.tools + web.tools if available else web.tools
             chat = Chat(local.client, local.session, tools, model, model_key=model_key)
-            trace = {"user": "瀚铠 RX 9999 XT 规格有官方依据吗？", "materialsAvailable": available, "steps": []}
+            trace = {"model": model, "user": "瀚铠 RX 9999 XT 规格有官方依据吗？", "materialsAvailable": available, "steps": []}
             try:
                 await chat.turn([], trace, selection_only=True)
                 problem = None
@@ -296,19 +323,21 @@ async def audit_routing(gateway: str, model: str = "SmartXH", *, model_key: str 
                     problem = "未先核对本地资料"
             except (KeyError, TypeError, ValueError, IndexError, httpx.HTTPError) as exc:
                 problem = f"{type(exc).__name__}: {exc}"
+                if model_key:
+                    problem = problem.replace(model_key, "[hidden]")
             trace["error"] = problem
             failed += bool(problem)
             print(json.dumps(trace, ensure_ascii=False), flush=True)
     return int(bool(failed))
 
 
-async def audit(gateway: str, concurrency: int = 1, *, model_key: str = "") -> int:
+async def audit(gateway: str, concurrency: int = 1, *, model: str = model_presets.DEFAULT, model_key: str = "") -> int:
     slots = asyncio.Semaphore(concurrency)
     async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(audit_case(gateway, slots, n, case, model_key=model_key))
+        tasks = [group.create_task(audit_case(gateway, slots, n, case, model=model, model_key=model_key))
                  for n, case in enumerate(CASES, 1)]
     failed = sum(task.result() for task in tasks)
-    print(f"SmartXH 共 {len(CASES)} 组。自动检查失败 {failed} 轮。其余回答仍须逐条人工核验。", file=sys.stderr)
+    print(f"{model} 共 {len(CASES)} 组。自动检查失败 {failed} 轮。其余回答仍须逐条人工核验。", file=sys.stderr)
     return int(bool(failed))
 
 
@@ -316,20 +345,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llama-install", type=Path, required=True)
     parser.add_argument("--models-root", type=Path, required=True)
+    model_presets.arguments(parser)
     parser.add_argument("--check-routing", action="store_true",
                         help="Only probe tool selection. No web request will be executed.")
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=1,
-                        help="Concurrent independent SmartXH conversations (default 1)")
+                        help="Concurrent independent conversations (default 1)")
     args = parser.parse_args()
-    binary = "llama-server.exe" if os.name == "nt" else "llama-server"
-    for path in (args.llama_install / "bin" / binary,
-                 *(args.models_root / name for name in SMARTXH_FILES)):
-        if not path.is_file():
-            parser.error(f"SmartXH 未验证，缺少 {path}")
-    with deployment(smartxh=(args.llama_install, args.models_root), web_tools=args.check_routing) as gateway:
+    if not __debug__:
+        parser.error("需要启用断言")
+    model_presets.preflight(parser, args)
+    with deployment(model_paths=(args.llama_install, args.models_root), web_tools=args.check_routing,
+                    model_name=args.model, work_root=args.work_root) as gateway:
         if args.check_routing:
-            return asyncio.run(audit_routing(gateway))
-        return asyncio.run(audit(gateway, args.concurrency))
+            return asyncio.run(audit_routing(gateway, args.model))
+        return asyncio.run(audit(gateway, args.concurrency, model=args.model))
 
 
 if __name__ == "__main__":

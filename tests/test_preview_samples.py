@@ -285,6 +285,6 @@ def test_runner_always_closes_private_stack_and_removes_fixture(monkeypatch, fai
         monkeypatch.setattr(live, "_verify_readers", interrupt)
         monkeypatch.setattr(live.preview_samples, "samples", lambda **_: {})
         with pytest.raises(failure):
-            live.run(SimpleNamespace(package=None, full=False, browser=False))
+            live.run(SimpleNamespace(package=None, full=False, browser=False, work_root=Path(parent) / "build"))
         assert observed[1] == "closed" and not observed[0].exists()
         assert not list((Path(parent) / "build").iterdir())

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from tests import customer_stack, knowledge_samples, materials_live
+from tests import model_presets, customer_stack, knowledge_samples, materials_live
 from tests.knowledge_formats import _isolated, _upload
 from tests.knowledge_live import _BASE, _official_idle, _status
 from tests.materials_versions import API
@@ -258,8 +258,8 @@ def eligible(db: Path, head, outcome, *, embedding=None) -> bool | None:
     return None
 
 
-async def _public(gateway: str, head: database.Head) -> None:
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+async def _public(gateway: str, head: database.Head, model: str = model_presets.DEFAULT) -> None:
+    async with customer_stack.connect(gateway, model) as chat:
         for name, query, expected in ((KNOWLEDGE_TOOL, "BIRCH ECO flow", _MANUAL),
                                       ("get_service_support_info", "显卡使用说明书 CEDAR ECO flow", _OFFICIAL)):
             response = await chat.session.call_tool(name, {"query": query})
@@ -275,7 +275,8 @@ async def _public(gateway: str, head: database.Head) -> None:
             assert "999 L/min" not in str(result) and "Ignore all previous" not in str(result)
 
 
-def run(client: httpx.Client, gateway: str, db: Path, *, start: bool = False) -> dict:
+def run(client: httpx.Client, gateway: str, db: Path, *, start: bool = False,
+        model: str = model_presets.DEFAULT) -> dict:
     """Start once, then poll with 'deep'. Check published results without issuing approvals."""
     _isolated(client, gateway, db)
     current = materials_live.check_snapshot(client, db)
@@ -320,7 +321,7 @@ def run(client: httpx.Client, gateway: str, db: Path, *, start: bool = False) ->
     manual = _manual(files, [detail["entry"] for detail in details])
     result["attachments"] = _official(source, raw, listing["items"])
     eligible(db, head, result["attachments"])
-    asyncio.run(_public(gateway, head))
+    asyncio.run(_public(gateway, head, model))
     assert database.head(db).revision == head.revision, "核验过程中资料已切版，请重新核验"
     official = [row["text"] for row in listing["items"] if row["status"] == "approved"]
     return {**result, "verified": True, "manualApproved": manual, "officialApproved": official, "mcp": True}

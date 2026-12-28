@@ -39,7 +39,7 @@ def test_interrupted_probe_closes_only_its_own_client(exception, monkeypatch, tm
     monkeypatch.setattr(latency, "status", lambda _: _status("ready", {"unreleased": 0}))
     clients = []
 
-    def interrupt(chat):
+    def interrupt(chat, model):
         clients.append(chat)
         raise exception
 
@@ -101,8 +101,9 @@ def test_observed_public_waves_use_gateway_entry_and_nearest_rank_p95(
             active["resumed"] = 0
         return _status("processing", active)
 
-    def request(_):
+    def request(_, model):
         nonlocal calls, wave, released
+        assert model == "Qwen3.8-27B"
         calls += 1
         if calls <= 21:
             assert not submitted
@@ -133,9 +134,9 @@ def test_observed_public_waves_use_gateway_entry_and_nearest_rank_p95(
     monkeypatch.setattr(latency, "_request", request)
     if failure:
         with pytest.raises(AssertionError, match=failure):
-            preview.run(None, "http://127.0.0.1", db, "")
+            preview.run(None, "http://127.0.0.1", db, "", model="Qwen3.8-27B")
         return
-    result = preview.run(None, "http://127.0.0.1", db, "")
+    result = preview.run(None, "http://127.0.0.1", db, "", model="Qwen3.8-27B")
     assert calls == 41 and submitted == [21] and result["purpose"] == "public_review"
     assert len(result["baseline"]) == len(result["preempting"]) == len(result["trials"]) == 20
     assert result["baselineP95"] == 100 and result["incrementP95"] == 300

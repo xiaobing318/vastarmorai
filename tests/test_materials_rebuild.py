@@ -150,7 +150,8 @@ class _Scenario:
                     indexProgress=dict(total=self.total, done=self.total), embeddingModel=self.spec.model,
                     embeddingDimensions=self.spec.dimensions, embeddingDevice="cpu", embeddingReason="")
 
-    def request(self, _):
+    def request(self, _, model):
+        assert model == "Qwen3.8-27B"
         self.requests += 1
         if self.requests == 21:
             self.baseline()
@@ -181,9 +182,9 @@ class _Scenario:
         self.latency = route != "normal"
         client = SimpleNamespace(base_url=_ADMIN)
         if route == "live_index":
-            live.latency(client, _GATEWAY, self.db, "", "index")
+            live.latency(client, _GATEWAY, self.db, "", "index", model="Qwen3.8-27B")
             return 0
-        args = SimpleNamespace(latency=self.latency, start_request="test", probe_timeout=fault)
+        args = SimpleNamespace(model="Qwen3.8-27B", latency=self.latency, start_request="test", probe_timeout=fault)
         return installed.verify_hybrid(client, _GATEWAY, self.db, set(), "", args)
 
 

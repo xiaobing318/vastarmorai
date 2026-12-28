@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from tests import knowledge_formats, knowledge_live, materials_latency as latency, materials_live, preview_samples
+from tests import knowledge_formats, knowledge_live, materials_latency as latency, materials_live, model_presets, preview_samples
 
 
 def _sample(batch: str) -> dict[str, bytes]:
@@ -45,7 +45,8 @@ def _next_review(client: httpx.Client, last: int) -> dict:
     raise TimeoutError("未观察到新一批已接单并开始输出的 public_review 请求")
 
 
-def run(client: httpx.Client, gateway: str, db: Path, key: str) -> dict:
+def run(client: httpx.Client, gateway: str, db: Path, key: str, *,
+        model: str = model_presets.DEFAULT) -> dict:
     """The caller owns the disposable deployment and removes it even after an interrupt."""
     knowledge_formats._isolated(client, gateway, db)
     marker = db.parents[4] / "calibration-width"
@@ -57,12 +58,12 @@ def run(client: httpx.Client, gateway: str, db: Path, key: str) -> dict:
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
                       limits=httpx.Limits(keepalive_expiry=30)) as chat:
         latency._crawl_point(latency.status(client), None)
-        latency._request(chat)
+        latency._request(chat, model)
         progress = latency.status(client)["visionProgress"]
-        model = knowledge_live._model(runtime, logs, progress, diagnostic=True, key=key)
-        worker = latency.processes.identity(model["workerPid"])
+        detail = knowledge_live._model(runtime, logs, progress, diagnostic=True, key=key, model=model)
+        worker = latency.processes.identity(detail["workerPid"])
         start = time.monotonic_ns()
-        baseline = [latency._request(chat)[1] for _ in range(latency.TRIALS)]
+        baseline = [latency._request(chat, model)[1] for _ in range(latency.TRIALS)]
         previous = time.monotonic_ns()
         latency._crawl_point(latency.status(client), None)
         latency._check_quiet(logs, run_id, start, previous)
@@ -72,7 +73,7 @@ def run(client: httpx.Client, gateway: str, db: Path, key: str) -> dict:
         rows = []
         for number in range(latency.TRIALS):
             active = _next_review(client, rows[-1]["wave"] if rows else 0)
-            request_id, elapsed = latency._request(chat)
+            request_id, elapsed = latency._request(chat, model)
             trial = latency._wave_release(client, logs, run_id, active, request_id, previous, prefill=False)
             accepted = {row["request"]: row["accepted"] for row in active["requests"]}
             for lane in trial["lanes"]:
@@ -87,17 +88,17 @@ def run(client: httpx.Client, gateway: str, db: Path, key: str) -> dict:
 
     final = latency.status(client)["visionProgress"]
     assert all(latency.processes.is_alive(p) for p in (worker, runtime["supervisor"], runtime["processes"]["llama"]))
-    assert model["workerPid"] == knowledge_live._model(runtime, logs, final, key=key)["workerPid"]
+    assert detail["workerPid"] == knowledge_live._model(runtime, logs, final, key=key, model=model)["workerPid"]
     assert materials_live._runtime(db, gateway)[1]["runId"] == run_id
     measured = [row["firstTokenMs"] for row in rows]
     plain, busy = sorted(baseline)[18], sorted(measured)[18]
-    report = {"runId": run_id, "dataset": dataset, "purpose": "public_review", "workerPid": model["workerPid"],
+    report = {"runId": run_id, "model": model, "dataset": dataset, "purpose": "public_review", "workerPid": detail["workerPid"],
               "warmups": 1, "baseline": baseline, "preempting": measured, "baselineP95": plain,
-              "preemptingP95": busy, "incrementP95": busy - plain, "unreleased": final["unreleased"],
+              "preemptingP95": busy, "incrementP95": round(busy - plain, 6), "unreleased": final["unreleased"],
               "resumed": rows[-1]["resumed"] - rows[0]["resumed"], "trials": rows,
               "maxEntryToReleaseMs": max(row["entryToReleaseMs"] for row in rows),
               "supervisorPeakBytesBeforeReview": before, "supervisorPeakBytes": latency.supervisor_peak(runtime)}
-    if busy - plain > 300 or report["resumed"] < latency.TRIALS - 1 or report["unreleased"]:
+    if report["incrementP95"] > 300 or report["resumed"] < latency.TRIALS - 1 or report["unreleased"]:
         print(json.dumps({"failed": "public_review", **report}), flush=True)
         raise AssertionError("公开审查抢占验收未通过")
     return report

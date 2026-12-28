@@ -1,4 +1,4 @@
-"""Black-box assertions for the managed MCP resources and the public SmartXH answer."""
+"""Black-box assertions for the managed MCP resources and the public chat answer."""
 from __future__ import annotations
 
 import base64
@@ -10,7 +10,7 @@ import time
 from mcp.shared.exceptions import McpError
 from pydantic import AnyUrl
 
-from tests import customer_stack, deep_samples, preview_samples as samples
+from tests import customer_stack, deep_samples, model_presets, preview_samples as samples
 from tests.materials_installed import _SECOND
 from tests.materials_live import show
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
@@ -236,14 +236,15 @@ async def answer(chat, key: str, *, followup: bool) -> None:
         show({"answerChecked": index + 1, "characters": len(answer), "toolCalls": len(trace["steps"])})
 
 
-async def suite(gateway: str, key: str, files: dict, head, *, full: bool, held=()) -> tuple[list[str], dict | None]:
+async def suite(gateway: str, key: str, files: dict, head, *, full: bool, held=(),
+                model: str = model_presets.DEFAULT) -> tuple[list[str], dict | None]:
     """Record each failed synthetic case without logging user credentials, replies or references."""
     failures = []
     anchor = None
-    async with customer_stack.connect(gateway, "SmartXH", reader=_SECOND) as peer:
+    async with customer_stack.connect(gateway, model, reader=_SECOND) as peer:
         secondary = await check(peer.session, samples.cases(full=full)[0], files, head)
         assert secondary, "第二资料实例未签发公开画面"
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+    async with customer_stack.connect(gateway, model) as chat:
         await unavailable(chat.session, secondary["ref"])
         await unavailable(chat.session, "0" * 32)
         for number, case in enumerate(samples.cases(full=full), 1):
@@ -264,7 +265,7 @@ async def suite(gateway: str, key: str, files: dict, head, *, full: bool, held=(
             show({"answerFailure": str(exc)})
     # A fresh connection must revalidate the reference created on the first session.
     if anchor:
-        async with customer_stack.connect(gateway, "SmartXH") as fresh:
+        async with customer_stack.connect(gateway, model) as fresh:
             await info(fresh.session, anchor)
     return failures, anchor
 
@@ -367,14 +368,14 @@ async def _visual_turn(chat, case) -> None:
         show({"visualFollowup": "unconfirmed"})
 
 
-async def visual_suite(gateway, key, files, head) -> list[str]:
+async def visual_suite(gateway, key, files, head, *, model=model_presets.DEFAULT) -> list[str]:
     """Run all direct queries and a representative conversation from every picture family."""
     from tests import preview_visuals
 
     failures = []
-    async with customer_stack.connect(gateway, "SmartXH", reader=_SECOND) as peer:
+    async with customer_stack.connect(gateway, model, reader=_SECOND) as peer:
         await visual_query(peer.session, preview_visuals.cases()[0], files, head)
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+    async with customer_stack.connect(gateway, model) as chat:
         chat.model_key = key
         await unavailable(chat.session, "0" * 32)
         for number, case in enumerate(preview_visuals.cases(), 1):

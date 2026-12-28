@@ -35,6 +35,7 @@ _PROMPT = (
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_PIXELS = 24_000_000
 _CONTEXT_OPTIONS = {"c", "ctx-size", "LLAMA_ARG_CTX_SIZE"}
+_DRAFT_OPTIONS = {"spec-draft-model", "model-draft", "md", "LLAMA_ARG_SPEC_DRAFT_MODEL"}
 _STALL_SECONDS = 60
 _PRIVATE_TAG = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|reasoning|tool_call)\b|<\|(?:channel|im_start)\|>", re.I)
 
@@ -87,9 +88,28 @@ def preset_name(settings: str) -> str:
     return names[0]
 
 
+def _stamp(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _weight_digests(paths: dict[str, Path], cancelled: Callable[[], bool]) -> dict[str, tuple[bytes, ...]]:
+    # Resolve every shard before the first large read. Missing sidecars can otherwise make
+    # each idle retry read the whole main model. Reuse digests only within this one pass.
+    groups = {role: _weights(path) for role, path in paths.items()}
+    files = dict.fromkeys(part for parts in groups.values() for part in parts)
+    before = {path: _stamp(path) for path in files}
+    digests = {path: _file_digest(path, cancelled).encode("ascii") for path in files}
+    if any(_stamp(path) != stamp for path, stamp in before.items()):
+        raise ValueError("校验期间模型分片、视觉投影或草稿权重已变化")
+    return {role: tuple(digests[part] for part in parts) for role, parts in groups.items()}
+
+
 def identities(preset: Path, cancelled: Callable[[], bool]) -> dict[str, str]:
     """Hash all model shards once, even when both vision and text are enabled."""
-    settings = checked_path(preset).read_text(encoding="utf-8-sig")
+    preset = checked_path(preset)
+    before = _stamp(preset)
+    settings = preset.read_text(encoding="utf-8-sig")
     name = preset_name(settings)
     section = ""
     paths = {}
@@ -107,24 +127,34 @@ def identities(preset: Path, cancelled: Callable[[], bool]) -> dict[str, str]:
                 if "mmproj" in paths:
                     raise ValueError("重复的视觉投影路径")
                 paths["mmproj"] = Path(match[3])
+            elif match[1] in _DRAFT_OPTIONS:
+                if "draft" in paths:
+                    raise ValueError("重复的草稿模型路径")
+                paths["draft"] = Path(match[3])
             else:
                 options.append((match[1], match[3]))
     if "model" not in paths:
         raise ValueError("缺少模型预设")
+    weights = _weight_digests(paths, cancelled)
+    if _stamp(checked_path(preset)) != before:
+        raise ValueError("校验期间模型预设已变化")
     identity = hashlib.sha256(name.encode())
+    if "draft" in weights:
+        # Bind external speculative weights by content, independent of the path or CLI alias.
+        draft = hashlib.sha256(b"".join(weights["draft"])).hexdigest()
+        identity.update(b"draft:" + draft.encode("ascii"))
+        options.append(("spec-draft-model", draft))
     # A larger context changes execution and disclosure checks, never an archived reading.
     stable = json.dumps([pair for pair in options if pair[0] not in _CONTEXT_OPTIONS]).encode()
     model = hashlib.sha256(stable)
     transcription = hashlib.sha256(_PROMPT.encode() + stable)
-    for part in _weights(paths["model"]):
-        digest = _file_digest(part, cancelled).encode("ascii")
+    for digest in weights["model"]:
         identity.update(digest)
         transcription.update(digest)
         model.update(digest)
     result = {"text": model.hexdigest(), "visual": "", "transcription": ""}
-    if "mmproj" in paths:
-        for part in _weights(paths["mmproj"]):
-            digest = _file_digest(part, cancelled).encode("ascii")
+    if "mmproj" in weights:
+        for digest in weights["mmproj"]:
             identity.update(digest)
             transcription.update(digest)
             model.update(digest)

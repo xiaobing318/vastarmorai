@@ -29,7 +29,7 @@ import httpx
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
 from tests import customer_stack, deep_samples, frozen_smoke as smoke, knowledge_formats, knowledge_live, materials_installed
-from tests import materials_latency, materials_live, preview_latency, preview_protocol, preview_samples
+from tests import materials_latency, materials_live, model_presets, preview_latency, preview_protocol, preview_samples
 from tests.materials_live import show
 from tests.materials_versions import API
 from vastarmorai_mcp_materials import database
@@ -175,8 +175,8 @@ def _browser(client, gateway, db, *, stage):
             show(_progress(client, db)[2])
 
 
-async def _reread(gateway, anchor, *, withdrawn=False):
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+async def _reread(gateway, anchor, *, model, withdrawn=False):
+    async with customer_stack.connect(gateway, model) as chat:
         if withdrawn:
             await preview_protocol.unavailable(chat.session, anchor["ref"])
             # The single-card measurement also has a legal second source in the full set.
@@ -189,7 +189,7 @@ async def _reread(gateway, anchor, *, withdrawn=False):
             preview_protocol._png(await preview_protocol.resource(chat.session, anchor["ref"], "preview"))
 
 
-def _withdraw(client, gateway, db, anchor):
+def _withdraw(client, gateway, db, anchor, model):
     knowledge_formats._isolated(client, gateway, db)
     manual = knowledge_live._status(client)
     chart, = [row for row in manual["entries"] if row["dataset"] == _DATASET and row["name"] == "baseline.png"]
@@ -201,7 +201,7 @@ def _withdraw(client, gateway, db, anchor):
         after = knowledge_live._status(client)
         if (manual["revision"] != after["revision"]
                 and not any(row["id"] == chart["id"] and not row["restricted"] for row in after["entries"])):
-            asyncio.run(_reread(gateway, anchor, withdrawn=True))
+            asyncio.run(_reread(gateway, anchor, model=model, withdrawn=True))
             show({"withdrawal": "expired"})
             return
         time.sleep(.25)
@@ -210,10 +210,10 @@ def _withdraw(client, gateway, db, anchor):
 
 def run(args):
     with ExitStack() as stack:
-        root = stack.enter_context(materials_installed.workspace(smoke.PROJECT / "build", "knowledge-live-"))
-        cli = Path("/usr/bin/vastarmorai-cli")
+        root = stack.enter_context(materials_installed.workspace(args.work_root, "knowledge-live-"))
+        cli = getattr(args, "cli", None) or Path("/usr/bin/vastarmorai-cli")
         if args.package:
-            bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256))
+            bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256, work_root=root))
             release = (bundle / "VERSION.txt").read_text().strip()
             assert release == smoke.source_version(smoke.PROJECT), "验收包与仓库版本不一致"
             stage_test_launchers(bundle, release)
@@ -233,13 +233,14 @@ def run(args):
             head = _wait(client, db, files, args.timeout, official=not visuals)
             before = materials_latency.supervisor_peak(runtime)
             if visuals:
-                failures = asyncio.run(preview_protocol.visual_suite(gateway, key, files, head))
+                failures = asyncio.run(preview_protocol.visual_suite(gateway, key, files, head, model=args.model))
                 anchor = None
             else:
                 from tests.materials_visuals import held_cases
 
                 held = held_cases(database.snapshot(db), {"staff.png", "instruction.png"} & files.keys())
-                failures, anchor = asyncio.run(preview_protocol.suite(gateway, key, files, head, full=args.full, held=held))
+                failures, anchor = asyncio.run(preview_protocol.suite(
+                    gateway, key, files, head, full=args.full, held=held, model=args.model))
             assert database.head(db) == head, "验收期间资料切版"
             show({"failedCases": failures, "supervisorLifetimePeakBytesBefore": before,
                   "supervisorLifetimePeakBytes": materials_latency.supervisor_peak(runtime)})
@@ -247,7 +248,7 @@ def run(args):
                 stage = "visuals" if visuals else "before-restart" if args.restart else "inspection"
                 _browser(client, gateway, db, stage=stage)
             if args.measure and not args.restart:
-                show(preview_latency.run(client, gateway, db, key))
+                show(preview_latency.run(client, gateway, db, key, model=args.model))
         if args.restart:
             with materials_installed.deployment(cli, root / "stack", args, None, key=key,
                                                 restart=(pwd, None)) as (client, origin, current_db, _):
@@ -255,14 +256,14 @@ def run(args):
                 _verify_readers(client, origin, db)
                 assert _wait(client, db, files, args.timeout) == head
                 if anchor:
-                    asyncio.run(_reread(origin, anchor))
+                    asyncio.run(_reread(origin, anchor, model=args.model))
                     show({"restart": "restored"})
                 if args.browser:
                     _browser(client, origin, db, stage="after-restart")
                 if args.measure:
-                    show(preview_latency.run(client, origin, db, key))
+                    show(preview_latency.run(client, origin, db, key, model=args.model))
                 if anchor:
-                    _withdraw(client, gateway, db, anchor)
+                    _withdraw(client, gateway, db, anchor, args.model)
                     if args.browser:
                         _browser(client, origin, db, stage="after-withdrawal")
     assert not root.exists(), "临时工作区未回收"
@@ -273,10 +274,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--installed", action="store_true")
+    source.add_argument("--cli", type=Path, help="使用源码环境的本地启动器")
     source.add_argument("--package", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--llama-install", type=Path, required=True)
     parser.add_argument("--models-root", type=Path, required=True)
+    model_presets.arguments(parser)
     fixtures = parser.add_mutually_exclusive_group()
     fixtures.add_argument("--full", action="store_true")
     fixtures.add_argument("--visuals", action="store_true")
@@ -293,10 +296,7 @@ def main() -> None:
         parser.error("--package 与 --sha256 必须成对使用")
     if args.visuals and (args.restart or args.measure):
         parser.error("--visuals 单独验证普通图片，重启和抢占请分别运行")
-    for path in (args.llama_install / "bin/llama-server",
-                 *(args.models_root / name for name in customer_stack.SMARTXH_FILES)):
-        if not path.is_file():
-            parser.error(f"缺少本机运行文件 {path}")
+    model_presets.preflight(parser, args)
 
     def stop(sig, _frame):
         signal.alarm(0)

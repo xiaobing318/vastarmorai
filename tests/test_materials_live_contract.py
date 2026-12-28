@@ -274,10 +274,15 @@ def test_soak_distinguishes_installed_cli_from_verified_payload(
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin/llama-server").touch()
     (tmp_path / "VERSION.txt").write_text("0.22.0")
+    for name in installed.customer_stack.SMARTXH_FILES:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"GGUF")
     observed = []
 
     @contextmanager
-    def authenticated(path, checksum):
+    def authenticated(path, checksum, *, work_root):
+        assert work_root.parent == tmp_path and (work_root / ".vastarmorai-test").is_file()
         assert not installed_cli and (path, checksum) == (package, signature)
         observed.append("authenticated")
         yield tmp_path

@@ -37,13 +37,41 @@ def test_bad_live_deadline_is_rejected_before_any_test_setup(monkeypatch, hours,
     assert err.value.code == 2 and "--timeout-hours" in capsys.readouterr().err
 
 
-def test_calibration_checks_the_current_version_unless_exporting_for_upgrade(monkeypatch):
+def test_calibration_requires_exact_release(monkeypatch):
     monkeypatch.setattr(live, "__version__", "1.2.3")
-    monkeypatch.setattr(live, "UPGRADE_TO", "1.2.4")
-    for upgrade, expected, rejected in ((False, "1.2.3", "1.2.4"), (True, "1.2.4", "1.2.3")):
-        live._calibration_release(expected, upgrade=upgrade)
+    live._calibration_release("1.2.3")
+    for rejected in ("1.2.2", "1.2.4"):
         with pytest.raises(ValueError, match="校准程序"):
-            live._calibration_release(rejected, upgrade=upgrade)
+            live._calibration_release(rejected)
+
+
+@pytest.mark.skipif(live.sys.platform != "linux", reason="Requires Linux checkout launcher")
+def test_checkout_uses_selected_model_without_authorizing_calibration(monkeypatch, tmp_path, capsys):
+    model = "Muse-Glimmer-1.5-30B"
+    cli = tmp_path / "launcher"
+    args = ["test", "--cli", str(cli), "--model", model, "--work-root", str(tmp_path),
+            "--models-root", "models", "--samples", "samples", "--llama-install", "llama"]
+    calls = []
+
+    def launch(command, profile, options, database, *, key):
+        assert command == cli and options.model == model and key and profile.parent.parent == tmp_path
+        calls.append("launch")
+        return nullcontext((None, None, None, None))
+
+    monkeypatch.setattr(live.model_presets, "preflight", lambda *args: None)
+    monkeypatch.setattr(live.sys, "argv", args)
+    monkeypatch.setattr(live.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(live.signal, "alarm", lambda *a: None)
+    monkeypatch.setattr(live.materials_installed, "deployment", launch)
+    for name in ("_files", "_import", "_wait"):
+        monkeypatch.setattr(live, name, lambda *a, **kw: None)
+    monkeypatch.setattr(live, "check", lambda *a, **kw: calls.append(kw["model"]))
+    live.main()
+    monkeypatch.setattr(live.sys, "argv", [*args, "--calibrate", "2", "--browser"])
+    with pytest.raises(SystemExit) as exc:
+        live.main()
+    assert exc.value.code == 2 and "--package" in capsys.readouterr().err
+    assert calls == ["launch", model] and not list(tmp_path.iterdir())
 
 
 def test_verified_images_require_a_complete_current_manifest_after_review(tmp_path, monkeypatch):
@@ -466,13 +494,14 @@ def test_model_diagnostic_checks_worker_limits_without_dumping_secrets(tmp_path,
     runtime = {"runId": "run", "endpoints": {"llama": "http://127.0.0.1:5000"}, "processes": {"llama": {"pid": 1}}}
     props = {"chat_template_caps": {"reasoning_effort_levels": ["low", "xhigh", "max"],
                                     "reasoning_effort_rejected": ["max"]},
-             "default_generation_settings": {"params": {"n_predict": -1}}, "chat_template": "private"}
+             "default_generation_settings": {"params": {"n_predict": -1}}, "chat_template": "private",
+             "model_alias": live.model_presets.DEFAULT}
 
     def response(request):
         if request.url.path == "/models":
             return httpx.Response(200, json={})
         assert request.url.path == "/props"
-        assert dict(request.url.params) == {"model": "SmartXH", "autoload": "false"}
+        assert dict(request.url.params) == {"model": live.model_presets.DEFAULT, "autoload": "false"}
         return httpx.Response(200, json=props)
 
     def connect(**opts):
@@ -483,12 +512,16 @@ def test_model_diagnostic_checks_worker_limits_without_dumping_secrets(tmp_path,
     env = {"SECRET": "private"}
     worker = SimpleNamespace(create_time=lambda: 4, cmdline=lambda: args, environ=lambda: env)
     monkeypatch.setattr(live, "httpx", SimpleNamespace(Client=connect))
-    monkeypatch.setattr(live, "loaded_workers", lambda *_: {"SmartXH": (1, 2, 4)})
+    monkeypatch.setattr(live, "loaded_workers", lambda *_: {live.model_presets.DEFAULT: (1, 2, 4)})
     monkeypatch.setattr(live, "psutil", SimpleNamespace(Process=lambda _: worker))
     monkeypatch.setattr(live.materials_latency, "supervisor_peak", lambda _: 20)
     result = live._model(runtime, tmp_path, {"reasoningEffort": "xhigh"})
     assert "private" not in str(result)
     assert result["observed"] == result["expected"] == "xhigh"
+    del props["model_alias"]
+    with pytest.raises(AssertionError, match="模型别名"):
+        live._model(runtime, tmp_path, {"reasoningEffort": "xhigh"})
+    props["model_alias"] = live.model_presets.DEFAULT
     for progress in ({}, {"reasoningEffort": ""}):
         assert not live._model(runtime, tmp_path, progress, diagnostic=True)["observed"]
         with pytest.raises(AssertionError, match="未观察"):
@@ -563,9 +596,9 @@ def test_final_package_check_requires_observation_except_on_old_baseline(tmp_pat
     async def questions(*args, **opts):
         return True
 
-    def model(runtime, logs, progress, *, key):
+    def model(runtime, logs, progress, *, key, model):
         assert progress.get("reasoningEffort"), "missing effort"
-        assert key == "token"
+        assert key == "token" and model == "Muse-Glimmer-1.5-30B"
         return {"observed": progress["reasoningEffort"]}
 
     monkeypatch.setattr(live, "_questions", questions)
@@ -577,7 +610,7 @@ def test_final_package_check_requires_observation_except_on_old_baseline(tmp_pat
         with pytest.raises(AssertionError, match="missing effort"):
             live.check(*args, require_ready=True, release="0.19.1")
         current["visionProgress"] = {"reasoningEffort": "xhigh"}
-        result = live.check(*args, require_ready=True, release="0.19.1", key="token")
+        result = live.check(*args, require_ready=True, release="0.19.1", key="token", model="Muse-Glimmer-1.5-30B")
         assert result["model"] == {"observed": "xhigh"}
 
         partial = {"verifiedOriginals": 8, "understood": 6, "models": 1, "originalsOnly": 2}

@@ -215,7 +215,8 @@ def run(client, gateway, db: Path, args, key):
     cases._verify(client, gateway, db, args.model, key, selected, since=since,
                   required={"validity", "verify", "align"}, proofs=evidence.approvals(db, set(extra)))
     asyncio.run(_query(gateway, args.model, database.head(db), files))
-    show({"nativeLevels": len(info["levels"]), "switched": sorted(changed),
-          "validPositionsSkipped": 0, "conflictingValueLeaked": False})
-    if len(info["levels"]) > 1:
+    switchable = len(info["levels"]) > 1
+    if switchable:
         assert changed.keys() == stages.FIELDS.keys(), "未捕获所有四轮实际切档"
+    show({"model": args.model, "nativeLevels": len(info["levels"]), "switchable": switchable,
+          "switched": sorted(changed), "validPositionsSkipped": 0, "conflictingValueLeaked": False})

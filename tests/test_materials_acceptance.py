@@ -17,7 +17,7 @@ from vastarmorai_service_manager.admin_auth import API_PATH
 def test_context_is_limited_to_private_copy(tmp_path, monkeypatch):
     project = tmp_path / "校验 项目"
     config = tmp_path / "临时 配置/vastarmorai.json"
-    monkeypatch.setattr(live.smoke, "PROJECT", project)
+    monkeypatch.setattr(installed.smoke, "PROJECT", project)
     name = "Model-v2.2"
     original = "[Model-v2.2]\nmodel = folder/model.gguf\nctx-size = 65536\n"
     for root in [project, config.parent]:
@@ -70,12 +70,11 @@ def test_same_profile_restart_then_model_switch_or_cleanup(tmp_path, monkeypatch
 
     restored = []
     monkeypatch.setattr(live.sys, "stdin", console())
-    monkeypatch.setattr(live.smoke, "PROJECT", tmp_path)
     monkeypatch.setattr(live, "_isolated", lambda *args: None)
     monkeypatch.setattr(installed, "deployment", deployment)
     monkeypatch.setattr(cases, "exercise", exercise)
     monkeypatch.setattr(cases, "restart", lambda *args: restored.append((args[3], args[-1])))
-    args = SimpleNamespace(package=None, browser=True, model="A", switch_model="B")
+    args = SimpleNamespace(package=None, browser=True, model="A", switch_model="B", work_root=tmp_path / "build")
     if failure and failure != "chat":
         with pytest.raises(failure):
             live.run(args)

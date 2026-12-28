@@ -21,8 +21,6 @@ from ..deployment_paths import catalog_profiles
 
 _FORMAT = "vision-calibration-v1"
 _KEY = re.compile("[0-9a-f]{64}")
-UPGRADE_FROM = "0.22.0"
-UPGRADE_TO = "0.22.1"
 _FIELDS = {"bindings", "width", "vram", "foreground", "ram", "cpu", "tokens", "p95", "release",
            "recoveries", "trials", "prefill", "embedding", "overlap"}
 _LIMIT = 64 * 1024
@@ -146,8 +144,10 @@ def _cache(config: Path) -> Path:
 
 
 def _document(path: Path) -> dict:
+    """Check ownership separately so a fresh calibration can replace this profile's stale cache."""
     data = read_private(path, _LIMIT)
-    if (data.keys() != {"cache", "profile", "key", "tiers"} or data["cache"] != _FORMAT
+    if (data.keys() != {"cache", "profile", "key", "tiers"}
+            or not isinstance(data["cache"], str) or data["cache"].partition("/")[0] != _FORMAT
             or data["profile"] != path.parent.name):
         raise ValueError("校准缓存归属不明")
     return data
@@ -158,7 +158,7 @@ def read(config_path: Path, key: str) -> tuple[str, list[dict]]:
         return "invalid", []
     try:
         data = _document(_cache(config_path))
-        if data["key"] != key:
+        if data["cache"] != f"{_FORMAT}/{__version__}" or data["key"] != key:
             return "invalid", []
         validate_tiers(data["tiers"])
     except FileNotFoundError:
@@ -175,7 +175,7 @@ def write(config_path: Path, key: str, tiers: list[dict]) -> None:
     path = _cache(config_path)
     if os.path.lexists(path):
         _document(path)
-    document = {"cache": _FORMAT, "profile": path.parent.name, "key": key, "tiers": tiers}
+    document = {"cache": f"{_FORMAT}/{__version__}", "profile": path.parent.name, "key": key, "tiers": tiers}
     if len(json.dumps(document, ensure_ascii=False, indent=2).encode()) + 1 > _LIMIT:
         raise ValueError("校准记录过大")
     state.write_json(path, document)
@@ -207,6 +207,8 @@ def _offline(config_path: Path):
         installed = maintenance_system.registration()
         if not installed:
             raise RuntimeError("无法确认校准目标的安装代次")
+        if installed.version != __version__:
+            raise ValueError("校准程序与已安装版本不匹配")
         entries = catalog_profiles(state.read_json(user.config / "managed-configs.json") or {})
         records = [item for item in entries if item["config"] == str(config_path)]
         if (len(records) != 1 or records[0]["runtime"] != str(runtime)
@@ -215,7 +217,7 @@ def _offline(config_path: Path):
         yield installed
 
 
-def _digest(config: Path, version: str, generation: str, upgrade: bool) -> str:
+def _digest(config: Path, generation: str) -> str:
     settings = load_config(config, validate_files=False, validate_mcp_files=False)
     user = state.paths()
     data, runtime, cache = state.data_dir(config), state.state_dir(config), _cache(config)
@@ -223,30 +225,18 @@ def _digest(config: Path, version: str, generation: str, upgrade: bool) -> str:
              user.config / "layout.json", runtime / "last-run.json", data / "materials.registration.json", cache]
     identity = [(str(p), _stamp(p.lstat()) if checked_path(p).exists() else None) for p in files]
     folders = [_stamp(p.lstat())[:2] if p.exists() else None for p in (user.home, data, runtime, cache.parent)]
-    stamp = [_FORMAT, upgrade, version, generation, identity, folders]
+    stamp = [_FORMAT, __version__, generation, identity, folders]
     return sha256(json.dumps(stamp, separators=(",", ":")).encode()).hexdigest()
 
 
-def token(config_path: Path, *, upgrade: bool = False) -> str:
+def token(config_path: Path) -> str:
     with _offline(config_path) as installed:
-        if upgrade and installed.version != UPGRADE_FROM:
-            raise ValueError(f"跨版本校准仅支持从 {UPGRADE_FROM} 升级")
-        if not upgrade and installed.version != __version__:
-            raise ValueError("校准程序与已安装版本不匹配")
-        prefix = f"{UPGRADE_FROM}/{installed.generation}/" if upgrade else ""
-        return prefix + _digest(config_path, installed.version, installed.generation, upgrade)
+        return _digest(config_path, installed.generation)
 
 
 def apply(config_path: Path, key: str, tiers: list[dict], token: str) -> None:
-    """Recheck the same idle instance. An explicit upgrade may change the installed generation."""
+    """Only the same offline profile, application version and installation generation can apply."""
     with _offline(config_path) as installed:
-        version, generation = installed.version, installed.generation
-        if match := re.fullmatch(re.escape(UPGRADE_FROM) + r"/([0-9a-f]{32})/([0-9a-f]{64})", token):
-            if version != UPGRADE_TO or generation == match[1]:
-                raise ValueError("校准目标未完成预期升级")
-            version, generation, token = UPGRADE_FROM, match[1], match[2]
-        elif version != __version__:
-            raise ValueError("校准程序与已安装版本不匹配")
-        if token != _digest(config_path, version, generation, match is not None):
+        if token != _digest(config_path, installed.generation):
             raise ValueError("校准后实例、安装代次或配置已变化")
         write(config_path, key, tiers)

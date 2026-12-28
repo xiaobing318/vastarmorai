@@ -85,7 +85,8 @@ def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monke
         finally:
             closed.append(True)
 
-    def inside(client, gateway, db, key):
+    def inside(client, gateway, db, key, *, model):
+        assert model == "Qwen3.8-27B"
         login = db.parents[4] / "browser-login"
         assert login.read_text() == secret
         if os.name != "nt":
@@ -93,16 +94,15 @@ def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monke
         if exit_reason:
             raise exit_reason()
 
-    monkeypatch.setattr(live.smoke, "PROJECT", tmp_path)
     monkeypatch.setattr(live.installed, "deployment", fake_deployment)
     monkeypatch.setattr(live.state, "read_state", lambda _: runtime)
     monkeypatch.setattr(live, "check_snapshot", lambda *a: {})
     monkeypatch.setattr(live, "console", inside)
     if exit_reason:
         with pytest.raises(exit_reason):
-            live.run(SimpleNamespace(package=None))
+            live.run(SimpleNamespace(package=None, work_root=tmp_path / "build", model="Qwen3.8-27B"))
     else:
-        live.run(SimpleNamespace(package=None))
+        live.run(SimpleNamespace(package=None, work_root=tmp_path / "build", model="Qwen3.8-27B"))
     assert closed == [True]
     assert not list((tmp_path / "build").iterdir())
     assert secret not in capsys.readouterr().out
@@ -168,14 +168,15 @@ def test_vision_release_must_belong_to_fresh_foreground_preemption(entered, acce
 async def test_each_section_uses_a_fresh_pair_of_questions(monkeypatch, capsys):
     calls = []
 
-    async def probe(gateway, key, command, argument, messages, problems):
+    async def probe(gateway, key, command, argument, messages, problems, *, model):
+        assert model == "Muse-Glimmer-1.5-30B"
         calls.append((command, argument, messages))
         if command == "follow":
             problems.append({"question": argument, "reason": "没有调用资料工具"})
         return [argument]
 
     monkeypatch.setattr(live, "query", probe)
-    await live.sections("http://localhost", "private", "")
+    await live.sections("http://localhost", "private", "", model="Muse-Glimmer-1.5-30B")
     expected = []
     for primary, boundary in live.SECTIONS.values():
         expected.extend([("ask", primary, []), ("follow", boundary, [primary])])
@@ -202,10 +203,10 @@ def test_benchmark_runs_one_profile_at_a_time_and_cleans_snapshot(monkeypatch, t
         finally:
             events.append((root.name, "closed"))
 
-    async def measure(gateway, db):
+    async def measure(gateway, db, *, model):
+        assert model == "Qwen4-35B-A3B"
         return db.parents[3].name
 
-    monkeypatch.setattr(live.smoke, "PROJECT", tmp_path)
     monkeypatch.setattr(live.installed, "deployment", deployment)
     monkeypatch.setattr(live.state, "read_state", lambda _: runtime)
     monkeypatch.setattr(live, "check_snapshot", lambda *_: {"running": False, "hybridStatus": "ready"})
@@ -214,12 +215,12 @@ def test_benchmark_runs_one_profile_at_a_time_and_cleans_snapshot(monkeypatch, t
     monkeypatch.setattr(live, "save_snapshot", lambda client, db, dest: dest.write_bytes(b"export"))
     monkeypatch.setattr(live.materials_benchmark, "measure", measure)
     monkeypatch.setattr(live.materials_benchmark, "compare", lambda old, new: int((old, new) != ("control", "stack")))
-    live.run(SimpleNamespace(package=None, hybrid=True))
+    live.run(SimpleNamespace(package=None, hybrid=True, work_root=tmp_path / "build", model="Qwen4-35B-A3B"))
     assert events == [("stack", True), ("stack", "closed"), ("control", False), ("control", "closed")]
     assert not list((tmp_path / "build").iterdir())
 
 
-@pytest.mark.parametrize("extra", [300, 301])
+@pytest.mark.parametrize("extra", [300, 300.000001])
 def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch, capsys):
     start = latency.time.monotonic_ns() + 30_000_000_000
     requests = []
@@ -227,11 +228,11 @@ def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch,
     events = []
 
     def request(chat, model):
-        assert model == "SmartXH"
+        assert model == latency.model_presets.DEFAULT
         number = len(requests) - latency.TRIALS - 1
         requests.append(number)
         if number < 0:
-            return "warm", 100
+            return f"warm{number}", 100
         stamp = start + 100 * number
         entries[str(number)] = (stamp + 10, stamp + 50, 1, 2)
         events.extend(latency._VisionEvent(stamp + t, kind, "validity", number + 1, number + 71, 7)

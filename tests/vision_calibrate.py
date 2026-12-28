@@ -1,7 +1,7 @@
 """Collect local vision evidence after shutdown and apply it only after cleanup.
 
-For a planned upgrade, export from tests.knowledge_live first. On the same
-machine, before restarting the upgraded profile, run
+Export with tests.knowledge_live --calibration-ticket FILE. On the same machine,
+without changing the installation or restarting the target profile, run
 
     .venv/bin/python -B -m tests.vision_calibrate --apply FILE [FILE ...] --target CONFIG
 
@@ -25,11 +25,11 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 
 from vastarmorai_mcp_runtime.paths import checked_path
-from vastarmorai_service_manager import state
+from vastarmorai_service_manager import __version__, state
 from vastarmorai_service_manager.materials_sync import vision_calibration
 
 
-_FORMAT = "vision-trials-v2"
+_FORMAT = f"vision-trials-v2/{__version__}"
 _LIMIT = 16 << 20
 _TRIALS = 20
 _PURPOSES = {"validity", "understand", "verify", "align", "ocr", "confirm", "synthesize", "diff", "public_review"}
@@ -200,9 +200,9 @@ def _checksum(document: dict) -> str:
 class Calibration:
     """One session. Capture the intended instance before the isolated stack starts."""
 
-    def __init__(self, target: Path | None, upgrade: bool = False):
+    def __init__(self, target: Path | None):
         self._target = target
-        self._token = vision_calibration.token(target, upgrade=upgrade) if target else None
+        self._token = vision_calibration.token(target) if target else None
         self._lock = Lock()
         self._worker = None
         self._probes = []
@@ -308,7 +308,8 @@ def _apply(paths: list[Path], target: Path) -> dict:
         doc = packet.get("evidence")
         _require(packet.keys() == {"evidence", "checksum"} and type(doc) is dict
                  and packet["checksum"] == _checksum(doc), "校准交接文件校验失败")
-        _require(type(doc.get("token")) is str and (not docs or doc["token"] == docs[0]["token"]),
+        _require(type(doc.get("token")) is str and re.fullmatch("[0-9a-f]{64}", doc["token"])
+                 and (not docs or doc["token"] == docs[0]["token"]),
                  "校准交接目标不一致")
         docs.append(doc)
     key, tiers, report = _assess(docs)

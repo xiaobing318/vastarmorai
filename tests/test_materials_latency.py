@@ -1,4 +1,4 @@
-"""Offline paired SmartXH probes against simulated admin and streaming responses."""
+"""Offline paired chat probes against simulated admin and streaming responses."""
 
 import io
 import json
@@ -75,7 +75,7 @@ def test_paired_console_samples_pin_task_and_exclude_warmups(extra, command, run
 def test_crawl_rejects_interrupted_sample(bad, runtime, tmp_path, monkeypatch):
     statuses = iter([busy(0), busy(1), busy(2), busy(3, **bad)])
     monkeypatch.setattr(latency, "status", lambda _: next(statuses))
-    monkeypatch.setattr(latency, "_request", lambda _: ("id", 10))
+    monkeypatch.setattr(latency, "_request", lambda _, model: ("id", 10))
     with pytest.raises(ValueError):
         latency.crawl_latency(None, "http://localhost", "", runtime, tmp_path, "task")
 
@@ -84,7 +84,7 @@ def test_crawl_rejects_interrupted_sample(bad, runtime, tmp_path, monkeypatch):
 def test_no_progress_or_competing_workers_cannot_pass(worker, runtime, tmp_path, monkeypatch):
     statuses = iter(busy(i if worker else 1) for i in range(22))
     monkeypatch.setattr(latency, "status", lambda _: next(statuses))
-    monkeypatch.setattr(latency, "_request", lambda _: ("id", 10))
+    monkeypatch.setattr(latency, "_request", lambda _, model: ("id", 10))
     monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic_ns=iter([10, 20]).__next__))
     if worker:
         run = tmp_path / "run"
@@ -151,7 +151,8 @@ def test_wait_for_deep_purpose_reports_the_observed_work(monkeypatch):
 
 
 def test_single_lane_probe_rejects_an_active_baseline_or_concurrent_wave(monkeypatch, tmp_path):
-    monkeypatch.setattr(latency, "_request", lambda *_: ("id", 100))
+    calls = iter(range(42))
+    monkeypatch.setattr(latency, "_request", lambda *_: (str(next(calls)), 100))
     monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
     monkeypatch.setattr(latency, "_vision_state", lambda _: {"width": 2})
     run = tmp_path / "run"
@@ -163,8 +164,11 @@ def test_single_lane_probe_rejects_an_active_baseline_or_concurrent_wave(monkeyp
         latency.vision_preemption(None, "http://localhost", "", tmp_path, run_id="new")
 
 
-@pytest.mark.parametrize("total_ms", [5000, 5001])
-def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys, total_ms):
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("", None), ("late", "超过 5 秒"), ("unreleased", "释放失败"), ("stale", "未观察到后台恢复"),
+    ("repeated_base", "基线采样请求标识"), ("repeated_trial", "前台采样请求标识"),
+])
+def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys, fault, reason):
     start = latency.time.monotonic_ns() + 30_000_000_000
     events, entries = [], {}
     requests = []
@@ -175,32 +179,35 @@ def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, ca
         number = len(requests) - latency.TRIALS - 1
         requests.append(number)
         if number < 0:
-            return "warm", 100
+            return ("warm" if fault == "repeated_base" else f"warm{number}"), 100
         stamp = start + 6_000_000_000 * number
         entries[str(number)] = (stamp + 10_000_000, stamp + 140_000_000, 1, 2)
         # Both phases individually fit within five seconds, even in the failing case.
-        events.extend(latency._VisionEvent(stamp + t * 1_000_000, kind, state["purpose"], number + 1, number + 12, 7)
-                      for t, kind in ((0, "dispatch"), (5, "streaming"), (110, "cancel"),
-                                      (10 + total_ms, "released")))
+        release = 5_010_000_000 + int(fault == "late")
+        events.extend(latency._VisionEvent(stamp + t, kind, state["purpose"], number + 1, number + 12, 7)
+                      for t, kind in ((0, "dispatch"), (5_000_000, "streaming"), (110_000_000, "cancel"),
+                                      (release, "released")))
         state["cancelled"] += 1
-        return str(number), 101
+        return ("0" if fault == "repeated_trial" else str(number)), 101
 
     def observe(client, *, purposes):
         state["purpose"] = purposes[0]
         row = dict(request=state["cancelled"] + 12, purpose=purposes[0], slot=7, accepted=True, streaming=True)
-        return dict(**state, width=1, wave=state["cancelled"] + 1, requests=[row], resumed=state["cancelled"])
+        resumed = 0 if fault == "stale" else state["cancelled"]
+        return dict(**state, width=1, wave=state["cancelled"] + 1, requests=[row], resumed=resumed)
 
     def status(_):
         return dict(hybridStatus="ready", visionStatus="paused",
-                    visionProgress=dict(**state, active=0, unreleased=0, resumed=max(0, state["cancelled"] - 1)))
+                    visionProgress=dict(**state, active=0, unreleased=int(fault == "unreleased"),
+                                        resumed=max(0, state["cancelled"] - 1)))
 
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "_vision_state", observe)
     monkeypatch.setattr(latency, "status", status)
     monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id, unique: entries if run_id == "run" else {})
     monkeypatch.setattr(latency, "_vision_events", lambda logs, run_id: events if run_id == "run" else [])
-    if total_ms > 5000:
-        with pytest.raises(AssertionError, match="超过 5 秒"):
+    if reason:
+        with pytest.raises(AssertionError, match=reason):
             latency.vision_preemption(None, "http://localhost", "", tmp_path,
                                       deep=True, model="test-model", run_id="run")
         return
@@ -373,8 +380,9 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
 
     waiting = [True, False]
 
-    def request(_):
+    def request(_, model):
         nonlocal calls, wave, paused
+        assert model == "Qwen4-35B-A3B"
         calls += 1
         if calls <= initial:
             return str(calls), 100
@@ -398,7 +406,7 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
 
     def run_probe():
         return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill,
-                                       purpose=purpose)
+                                       purpose=purpose, model="Qwen4-35B-A3B")
 
     if not prefill and extra > 300:
         with pytest.raises(AssertionError, match="抢占验收"):

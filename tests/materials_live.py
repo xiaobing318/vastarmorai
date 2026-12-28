@@ -1,4 +1,4 @@
-"""在专用的 Linux 本机配置中反复核对管理后台、SQLite、MCP 和 SmartXH。
+"""在专用的 Linux 本机配置中反复核对管理后台、SQLite、MCP 和所选模型。
 
 .venv/bin/python -B -m tests.materials_live --installed --llama-install DIR --models-root DIR
 验证候选包时将 --installed 换为 --package FILE --sha256 HEX。加 --hybrid 启用混合检索。
@@ -22,9 +22,8 @@ import httpx
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
-from scripts.temporary_workspace import temporary_workspace
-from tests import customer_stack, frozen_smoke as smoke, materials_benchmark, materials_installed as installed
-from tests import materials_latency
+from tests import customer_stack, materials_benchmark, materials_installed as installed
+from tests import materials_latency, model_presets
 from tests.materials_versions import API, catalog, save_snapshot, status
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES
@@ -129,16 +128,17 @@ def stats(task: dict, runtime: dict) -> dict:
 
 
 def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
-            baseline: dict | None = None) -> dict | None:
+            baseline: dict | None = None, *, model: str = model_presets.DEFAULT) -> dict | None:
     _, current = _runtime(db, gateway)
     logs = db.parents[2] / "state/logs"
     name, _, task = mode.partition(" ")
     if mode == "idle" or name == "crawl":
         if name == "crawl" and (not baseline or baseline["runId"] != current["runId"]
-                                or baseline["modelPid"] != current["processes"]["llama"]["pid"]):
+                                or baseline["modelPid"] != current["processes"]["llama"]["pid"]
+                                or baseline.get("model") != model):
             raise ValueError("请在本次服务运行期间、启动更新之前先执行 latency idle")
         sample = materials_latency.crawl_latency(client, gateway, key, current, logs,
-                                                 task.strip() if name == "crawl" else None)
+                                                 task.strip() if name == "crawl" else None, model=model)
         if name == "idle":
             baseline = sample
         else:
@@ -151,10 +151,10 @@ def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
     elif mode in ("vision", "index") and status(client)["running"]:
         raise ValueError("请等待资料任务结束")
     elif mode == "vision":
-        materials_latency.vision_preemption(client, gateway, key, logs, run_id=current["runId"])
+        materials_latency.vision_preemption(client, gateway, key, logs, run_id=current["runId"], model=model)
     elif mode == "index":
         window = installed.rebuild_target(client, gateway, db)
-        increment, overlap = materials_latency.preemption(client, gateway, key, window, logs)
+        increment, overlap = materials_latency.preemption(client, gateway, key, window, logs, model=model)
         window.verify(installed._index_ready(client, gateway, db))
         assert overlap and increment <= 300
         show({"passed": name, "sameTarget": True, "retrievalChecked": False})
@@ -166,7 +166,7 @@ def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
 
 
 async def query(gateway: str, key: str, command: str, argument: str, messages: list,
-                problems: list | None = None) -> list:
+                problems: list | None = None, *, model: str = model_presets.DEFAULT) -> list:
     if not argument or command == "follow" and not messages:
         raise ValueError("请先输入 ask 问题，或使用 tool 工具名 问题")
     if command == "tool":
@@ -174,7 +174,7 @@ async def query(gateway: str, key: str, command: str, argument: str, messages: l
         public_tools = (*TOOL_CATEGORIES, KNOWLEDGE_TOOL)
         if tool not in public_tools or not question.strip():
             raise ValueError(f"请提供问题，支持的资料工具为 {', '.join(public_tools)}")
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+    async with customer_stack.connect(gateway, model) as chat:
         if command == "tool":
             reply = await chat.session.call_tool(tool, {"query": question.strip()})
             if reply.isError or not reply.structuredContent:
@@ -195,7 +195,7 @@ async def query(gateway: str, key: str, command: str, argument: str, messages: l
         return history
 
 
-async def sections(gateway: str, key: str, section: str) -> None:
+async def sections(gateway: str, key: str, section: str, *, model: str = model_presets.DEFAULT) -> None:
     if section and section not in SECTIONS:
         raise ValueError(f"可选栏目为 {', '.join(SECTIONS)}")
     failed, problems = [], []
@@ -204,15 +204,15 @@ async def sections(gateway: str, key: str, section: str) -> None:
             continue
         try:
             show({"section": name})
-            history = await query(gateway, key, "ask", primary, [], problems)
-            await query(gateway, key, "follow", boundary, history, problems)
+            history = await query(gateway, key, "ask", primary, [], problems, model=model)
+            await query(gateway, key, "follow", boundary, history, problems, model=model)
         except Exception as exc:
             failed.append(name)
             show({"failed": name, "error": type(exc).__name__})
     show({"incomplete": failed, "problems": problems, "needsReview": True})
 
 
-def console(client: httpx.Client, gateway: str, db: Path, key: str) -> bool:
+def console(client: httpx.Client, gateway: str, db: Path, key: str, *, model: str = model_presets.DEFAULT) -> bool:
     messages = []
     baseline = None
     print(HELP, flush=True)
@@ -251,14 +251,14 @@ def console(client: httpx.Client, gateway: str, db: Path, key: str) -> bool:
             elif command == "latency":
                 if args == "idle":
                     baseline = None
-                baseline = latency(client, gateway, db, key, args, baseline)
+                baseline = latency(client, gateway, db, key, args, baseline, model=model)
             elif command == "sections":
-                asyncio.run(sections(gateway, key, args))
+                asyncio.run(sections(gateway, key, args, model=model))
             elif command == "routing":
-                failed = asyncio.run(customer_stack.audit_routing(gateway, model_key=key))
+                failed = asyncio.run(customer_stack.audit_routing(gateway, model, model_key=key))
                 show({"routingPassed": not failed})
             elif command in ("ask", "follow", "tool"):
-                messages = asyncio.run(query(gateway, key, command, args, messages))
+                messages = asyncio.run(query(gateway, key, command, args, messages, model=model))
             else:
                 print(HELP, flush=True)
         except Exception as exc:
@@ -269,10 +269,10 @@ def console(client: httpx.Client, gateway: str, db: Path, key: str) -> bool:
 
 def run(args: argparse.Namespace) -> None:
     with ExitStack() as stack:
-        root = Path(stack.enter_context(temporary_workspace(smoke.PROJECT / "build", "materials-live-")))
-        cli = Path("/usr/bin/vastarmorai-cli")
+        root = stack.enter_context(installed.workspace(args.work_root, "materials-live-"))
+        cli = getattr(args, "cli", None) or Path("/usr/bin/vastarmorai-cli")
         if args.package:
-            bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256))
+            bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256, work_root=root))
             stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
             cli = bundle / "bin/vastarmorai-cli"
         key = secrets.token_urlsafe(24)
@@ -289,19 +289,19 @@ def run(args: argparse.Namespace) -> None:
                 show({"cli": str(cli), "runId": runtime["runId"], "configPath": str(config),
                       "admin": runtime["endpoints"]["admin"], "temporaryPasswordFile": str(login)})
                 show(check_snapshot(client, db))
-                if not console(client, gateway, db, key):
+                if not console(client, gateway, db, key, model=args.model):
                     return
             finally:
                 login.unlink(missing_ok=True)
             snapshot = root / "benchmark.sqlite3"
-            mixed = asyncio.run(materials_benchmark.measure(gateway, db))
+            mixed = asyncio.run(materials_benchmark.measure(gateway, db, model=args.model))
             assert status(client)["hybridStatus"] == "ready"
             save_snapshot(client, db, snapshot)
         # Close the hybrid stack before loading the control to avoid competing for GPU memory.
         control = argparse.Namespace(**{**vars(args), "hybrid": False})
         with installed.deployment(cli, root / "control", control, snapshot, key=key) as (client, gateway, db, _):
             assert status(client)["hybridStatus"] == "disabled"
-            lexical = asyncio.run(materials_benchmark.measure(gateway, db))
+            lexical = asyncio.run(materials_benchmark.measure(gateway, db, model=args.model))
             assert materials_benchmark.compare(lexical, mixed) == 0, "检索质量或延迟验收未通过"
 
 
@@ -309,12 +309,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--installed", action="store_true")
+    source.add_argument("--cli", type=Path, help="使用源码环境的本地启动器")
     source.add_argument("--package", type=Path)
     parser.add_argument("--worktree-preset", action="store_true",
-                        help="旧版对照时仅在临时配置内使用仓库的 SmartXH.ini")
+                        help="旧版对照时仅在临时配置内使用仓库所选的模型预设")
     parser.add_argument("--sha256")
     parser.add_argument("--llama-install", type=Path, required=True)
     parser.add_argument("--models-root", type=Path, required=True)
+    model_presets.arguments(parser)
     parser.add_argument("--hybrid", action="store_true")
     parser.set_defaults(live=True, latency=False, full_update=False, manual_update=False)
     args = parser.parse_args()
@@ -324,10 +326,7 @@ def main() -> int:
         parser.error("--package 与 --sha256 必须成对使用")
     if args.worktree_preset and not args.installed:
         parser.error("--worktree-preset 只适用于 --installed 旧版对照")
-    for path in (args.llama_install / "bin/llama-server",
-                 *(args.models_root / name for name in customer_stack.SMARTXH_FILES)):
-        if not path.is_file():
-            parser.error(f"缺少本机运行文件 {path}")
+    model_presets.preflight(parser, args)
 
     def stop(sig, _frame):
         signal.alarm(0)

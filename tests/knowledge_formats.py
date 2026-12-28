@@ -17,7 +17,7 @@ import time
 
 import httpx
 
-from tests import customer_stack, knowledge_samples as samples, materials_live
+from tests import customer_stack, knowledge_samples as samples, materials_live, model_presets
 from tests.knowledge_live import _BASE, _records, _sample_chart, _status
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
@@ -138,8 +138,9 @@ def _chart(item: dict) -> dict:
                                        for p, view in zip(parts, visible, strict=True))}
 
 
-async def _queries(gateway: str, head: database.Head, reports: dict) -> dict:
-    async with customer_stack.connect(gateway, "SmartXH") as chat:
+async def _queries(gateway: str, head: database.Head, reports: dict, *,
+                   model: str = model_presets.DEFAULT) -> dict:
+    async with customer_stack.connect(gateway, model) as chat:
         for name, (question, _, _) in samples.QUESTIONS.items():
             response = await chat.session.call_tool(KNOWLEDGE_TOOL, {"query": question})
             result = response.structuredContent
@@ -158,7 +159,7 @@ async def _queries(gateway: str, head: database.Head, reports: dict) -> dict:
             "pendingOnlyHits": sum(r["hit"] and not r["published"] for r in rows)}
 
 
-def _report(client, gateway, db, dataset, files, revision, rows):
+def _report(client, gateway, db, dataset, files, revision, rows, *, model=model_presets.DEFAULT):
     head = database.head(db)
     assert head.revision == revision
     report = {}
@@ -178,13 +179,13 @@ def _report(client, gateway, db, dataset, files, revision, rows):
         reading = [r["reading"] for r in report.values()]
         result.update(understoodModes=sum(r["eco"] and r["boost"] and not r["wrong"] for r in reading),
                       inconsistentReading=sum(r["wrong"] for r in reading),
-                      recall=asyncio.run(_queries(gateway, head, report)), documents=report)
+                      recall=asyncio.run(_queries(gateway, head, report, model=model)), documents=report)
     assert database.head(db).revision == revision, "核验期间已切版，请重新查看"
     return result
 
 
 def run(client: httpx.Client, gateway: str, db: Path, root: Path, command: str = "formats", *,
-        timeout: float = 600) -> dict:
+        timeout: float = 600, model: str = model_presets.DEFAULT) -> dict:
     """Reattach to the existing import after timeout, never duplicate or approve it."""
     if not re.fullmatch(r"formats( 8k)?( start| status| retry)?", command):
         raise ValueError("formats [8k] [start|status|retry]")
@@ -219,7 +220,7 @@ def run(client: httpx.Client, gateway: str, db: Path, root: Path, command: str =
                   "seconds": round(now - started, 1), "index": status.get("knowledgeIndex"),
                   "tasks": [[j["action"], j["status"], j["done"], j["total"]] for j in jobs]}
         if report["ready"] == len(files):
-            report.update(_report(client, gateway, db, dataset, files, status["revision"], rows))
+            report.update(_report(client, gateway, db, dataset, files, status["revision"], rows, model=model))
             return report
         if action in ("status", "start") or not jobs or any(j["status"] in _RETRY for j in jobs):
             return report

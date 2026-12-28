@@ -1,11 +1,11 @@
 """Run a real packaged model on synthetic data, using only an isolated localhost stack.
 
 .venv/bin/python -B -m tests.materials_acceptance --package FILE --sha256 HEX \
-    --llama-install DIR --models-root DIR --model SmartXH
+    --llama-install DIR --models-root DIR --model Qwen3.8-27B
 
-Use --installed in place of --package and --sha256 to test the installed package.
+Use --installed for the system package or --cli .venv/bin/vastarmorai-cli for a checkout.
 --browser waits for info, run or quit. It opens no external browsers.
---soak 30 uses either the installed CLI or a verified private DEB payload, with a separate profile.
+--soak 30 or --soak 480 uses a separate profile for the sustained load and restart checks.
 --hybrid compares both MCP readers before, during and after removal of the derived catalog.
 --hybrid --migrate also tests both backup formats, retraction and withdrawal on new profiles.
 --transitions changes live selections and tests scanned, blank and contradictory evidence.
@@ -19,13 +19,11 @@ from pathlib import Path
 import secrets
 import signal
 import sys
-import tempfile
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
-from scripts.temporary_workspace import temporary_workspace
-from tests import deep_samples, frozen_smoke as smoke, knowledge_live, materials_installed, materials_live
-from tests import materials_watch
+from tests import deep_samples, knowledge_live, materials_installed, materials_live
+from tests import model_presets
 from tests.knowledge_formats import _isolated
 
 
@@ -53,7 +51,7 @@ def _console(client, gateway, db, password, model) -> bool:
         login.unlink(missing_ok=True)
 
 
-def _exercise(cli, root: Path, args: argparse.Namespace) -> list[str]:
+def _exercise(cli, root: Path, args: argparse.Namespace) -> list[str] | None:
     from tests import materials_scenarios as cases
 
     key = "" if args.browser else secrets.token_urlsafe(24)
@@ -69,7 +67,7 @@ def _exercise(cli, root: Path, args: argparse.Namespace) -> list[str]:
                                         model_name=args.model) as (client, gateway, db, password):
         _isolated(client, gateway, db)
         if args.browser and not _console(client, gateway, db, password, args.model):
-            return []
+            return None
         if getattr(args, "transitions", False):
             from tests import materials_transitions
 
@@ -109,25 +107,22 @@ def _exercise(cli, root: Path, args: argparse.Namespace) -> list[str]:
 
 
 def run(args: argparse.Namespace) -> None:
-    parent = getattr(args, "work_root", None) or smoke.PROJECT / "build"
     with ExitStack() as stack:
-        root = Path(stack.enter_context(temporary_workspace(parent, "materials-live-", strict=True,
-                                                            recover=materials_watch.recover)))
-        cli = Path("/usr/bin/vastarmorai-cli")
+        root = stack.enter_context(materials_installed.workspace(args.work_root, "materials-live-"))
+        cli = getattr(args, "cli", None) or Path("/usr/bin/vastarmorai-cli")
         if args.package:
-            bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256))
+            bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256, work_root=root))
             stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
             cli = bundle / "bin/vastarmorai-cli"
-        materials_live.show({"deployment": "verifiedFrozenPackage" if args.package else "installed",
-                             "systemInstallation": not bool(args.package),
+        source = "verifiedFrozenPackage" if args.package else "checkout" if getattr(args, "cli", None) else "installed"
+        materials_live.show({"model": args.model, "contextOverride": getattr(args, "context", None),
+                             "deployment": source, "systemInstallation": source == "installed",
                              "packageSha256": args.sha256.lower() if args.package else None})
-        try:
-            query_failures = _exercise(cli, root, args)
-        finally:
-            for profile in tuple(materials_installed._INITIALIZED):
-                if profile.parent == root:
-                    materials_installed._INITIALIZED.pop(profile, None)
+        query_failures = _exercise(cli, root, args)
     assert not root.exists()
+    if query_failures is None:
+        print("浏览器会话已关闭，隔离服务已回收，未执行自动验收", flush=True)
+        return
     print("临时服务、端口与资料库已回收。MCP、聊天命中和重审覆盖见分项记录", flush=True)
     assert not query_failures, f"资料查询未通过 {query_failures}"
 
@@ -136,12 +131,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--installed", action="store_true")
+    source.add_argument("--cli", type=Path, help="使用源码环境的本地启动器")
     source.add_argument("--package", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--llama-install", type=Path, required=True)
     parser.add_argument("--models-root", type=Path, required=True)
-    parser.add_argument("--work-root", type=Path, default=Path(tempfile.gettempdir()), help="隔离验收临时目录的父目录")
-    parser.add_argument("--model", default="SmartXH", help="单模型预设名称，省略 .ini")
+    model_presets.arguments(parser)
     parser.add_argument("--switch-model", help="重启核验后，再用相同的隔离配置切至另一模型")
     parser.add_argument("--context", type=int, help="仅修改临时预设副本中的上下文大小")
     parser.add_argument("--switch-context", type=int, help="使用同模型、同源地址修改上下文并复核手选和已完成副本")
@@ -151,7 +146,7 @@ def main() -> None:
     probe.add_argument("--hybrid", action="store_true", help="开启嵌入并等待文本和图像索引")
     probe.add_argument("--latency", action="store_true", help="20 次基线、20 次后台深度推理抢占")
     probe.add_argument("--transitions", action="store_true", help="首次出站和流中切档，检查空白页、浅色扫描和冲突记录")
-    probe.add_argument("--soak", type=int, metavar="MINUTES", help="安装版或核验后的冻结包三类停机重启，持续负载至少 30 分钟")
+    probe.add_argument("--soak", type=int, metavar="MINUTES", help="三类停机重启，持续负载至少 30 分钟")
     parser.set_defaults(live=True, materials_only=True, full_update=False, manual_update=False)
     args = parser.parse_args()
     args.same_origin = True
@@ -169,10 +164,7 @@ def main() -> None:
         parser.error("--migrate 需要 --hybrid 以核验迁入后的图文向量")
     if (args.soak or args.latency or args.transitions) and (args.switch_model or args.switch_context):
         parser.error("长测、切档和延迟采样需保持同一模型与上下文")
-    if not args.work_root.is_absolute() or not args.work_root.is_dir() or args.work_root.resolve() != args.work_root:
-        parser.error("--work-root 需要已存在、无链接的绝对目录")
-    if not (args.llama_install / "bin/llama-server").is_file() or not args.models_root.is_dir():
-        parser.error("请核对 --llama-install 和 --models-root")
+    model_presets.preflight(parser, args)
 
     def stop(sig, _frame):
         signal.alarm(0)

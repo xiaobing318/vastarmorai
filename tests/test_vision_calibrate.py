@@ -13,7 +13,7 @@ from tests import vision_calibrate as tool
 
 
 KEY = "a" * 64
-TOKEN = "0.22.0/" + "b" * 32 + "/" + "c" * 64
+TOKEN = "c" * 64
 BINDING = "e" * 64
 FOREGROUND = {"key": KEY, "binding": BINDING, "foreground": [12, 15]}
 
@@ -72,7 +72,7 @@ def test_dispatch_only_after_cleanup_and_recompute_peaks(tmp_path, managed, caps
     token, apply = managed
     target = tmp_path / "target"
     session = tool.Calibration(target)
-    token.assert_called_once_with(target, upgrade=False)
+    token.assert_called_once_with(target)
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(lambda width: probe(session, width), (1, 2, 4)))
     with TemporaryDirectory(dir=tmp_path) as work:
@@ -192,7 +192,7 @@ def test_reject_nonfinite_aggregate_before_export(tmp_path):
 
 
 def ticket(tmp_path, width=2, key=KEY):
-    session = tool.Calibration(tmp_path / "config", upgrade=True)
+    session = tool.Calibration(tmp_path / "config")
     probe(session, width)
     collect(session, tmp_path, wave(width, key=key), {**FOREGROUND, "key": key})
     path = tmp_path / f"handoff-{width}"
@@ -200,11 +200,11 @@ def ticket(tmp_path, width=2, key=KEY):
     return path
 
 
-def test_merge_upgrade_sessions_and_remove_after_success(tmp_path, managed, capsys):
+def test_merge_same_installation_sessions_and_remove_after_success(tmp_path, managed, capsys):
     files = [ticket(tmp_path, width) for width in (3, 2)]
     token, apply = managed
     target = tmp_path / "config"
-    token.assert_called_with(target, upgrade=True)
+    token.assert_called_with(target)
     for path in files:
         assert os.name == "nt" or path.stat().st_mode & 0o777 == 0o600
         assert "sample-run" not in path.read_text(encoding="utf-8")
@@ -221,7 +221,9 @@ def test_merge_upgrade_sessions_and_remove_after_success(tmp_path, managed, caps
     assert apply.call_args.args == (target, KEY, report["tiers"], TOKEN)
 
 
-@pytest.mark.parametrize("problem", ["overwrite", "permissions", "checksum", "evidence", "token", "key", "replay"])
+@pytest.mark.parametrize("problem", [
+    "overwrite", "permissions", "checksum", "evidence", "token", "key", "replay", "old-format", "upgrade-token",
+])
 def test_refuse_invalid_handoff_without_cleanup(problem, tmp_path, managed):
     path = ticket(tmp_path)
     files = [path]
@@ -245,8 +247,13 @@ def test_refuse_invalid_handoff_without_cleanup(problem, tmp_path, managed):
         files.append(ticket(tmp_path, 3, "d" * 64 if problem == "key" else KEY))
     else:
         data = json.loads(path.read_text(encoding="utf-8"))
-        data["evidence"]["probes"][0]["resumed"] = 18
-        if problem == "evidence":
+        if problem == "old-format":
+            data["evidence"]["format"] = "vision-trials-v2"
+        elif problem == "upgrade-token":
+            data["evidence"]["token"] = "0.22.0/" + "b" * 32 + "/" + TOKEN
+        else:
+            data["evidence"]["probes"][0]["resumed"] = 18
+        if problem != "checksum":
             data["checksum"] = tool._checksum(data["evidence"])
         path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError):

@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import time
 
-from tests import customer_stack
+from tests import customer_stack, model_presets
 from tests.retrieval_benchmark import Case, questions, synchronized_cases
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
@@ -40,7 +40,7 @@ def _corpus(snapshot: database.Snapshot) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-async def measure(gateway: str, db: Path) -> Measurement:
+async def measure(gateway: str, db: Path, *, model: str = model_presets.DEFAULT) -> Measurement:
     before = database.snapshot(db)
     main = questions()
     cases = main + questions(holdout=True)
@@ -52,7 +52,7 @@ async def measure(gateway: str, db: Path) -> Measurement:
     tools = {category: name for name, category in TOOL_CATEGORIES.items()}
 
     async def worker(batch: list[tuple[Case, bool]], barrier: asyncio.Barrier) -> list[Sample]:
-        async with customer_stack.connect(gateway, "SmartXH") as chat:
+        async with customer_stack.connect(gateway, model) as chat:
             async def request(case: Case, holdout: bool) -> Sample:
                 start = time.perf_counter()
                 result = await chat.session.call_tool(tools[case.category], {"query": case.query, "limit": 5})

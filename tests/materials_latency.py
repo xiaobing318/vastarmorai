@@ -12,7 +12,7 @@ from typing import Literal, NamedTuple
 import httpx
 import psutil
 
-from tests import materials_stages as stages
+from tests import materials_stages as stages, model_presets
 from tests.materials_rebuild import Rebuild
 from tests.materials_versions import status
 from vastarmorai_mcp_materials.config import EmbeddingSettings
@@ -26,7 +26,7 @@ IDLE_SECONDS = 5
 SHORT_PROMPT = "请只回答一个汉字，好。"
 
 
-def _request(chat: httpx.Client, model: str = "SmartXH") -> tuple[str, float]:
+def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[str, float]:
     """Time the first visible token. Drain the stream to avoid overlapping trials."""
     body = {"model": model, "messages": [{"role": "user", "content": SHORT_PROMPT}],
             "stream": True, "temperature": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False}}
@@ -64,7 +64,8 @@ def _wait_for_chunk(client: httpx.Client, previous: int) -> int:
     raise TimeoutError(f"No new in-progress chunk after {previous}, phase {phase}, progress {progress}")
 
 
-def probe_model_start(gateway: str, key: str, home: Path, stop: threading.Event) -> str | None:
+def probe_model_start(gateway: str, key: str, home: Path, stop: threading.Event,
+                      model: str = model_presets.DEFAULT) -> str | None:
     """Observe this disposable profile as early as the launcher process starts."""
     directory = state.state_dir(home / "config/vastarmorai.json", base=home / "state")
     headers = {"Authorization": f"Bearer {key}"}
@@ -78,16 +79,17 @@ def probe_model_start(gateway: str, key: str, home: Path, stop: threading.Event)
             if "loaded" in events:
                 break
             if "loading" in events:
-                identifier, first = _request(chat)
-                print(f"SmartXH startup probe, run {runtime['runId']}, PID {child['pid']}, first token {first:.1f} ms",
+                model_presets.owned_runtime(home / "config/vastarmorai.json", runtime, home.parent / "profile")
+                identifier, first = _request(chat, model)
+                print(f"{model} startup probe, run {runtime['runId']}, PID {child['pid']}, first token {first:.1f} ms",
                       flush=True)
                 return identifier
     return None
 
 
-def _busy_stream(chat: httpx.Client, client: httpx.Client) -> tuple[int, str]:
+def _busy_stream(chat: httpx.Client, client: httpx.Client, model: str) -> tuple[int, str]:
     """Hold real generation past an idle window, then disconnect without draining."""
-    body = {"model": "SmartXH", "messages": [{"role": "user", "content": "依次逐个写出从1到3000的整数。"}],
+    body = {"model": model, "messages": [{"role": "user", "content": "依次逐个写出从1到3000的整数。"}],
             "stream": True, "temperature": 0, "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}}
     deadline = time.monotonic() + IDLE_SECONDS + 1
     paused = None
@@ -107,9 +109,9 @@ def _busy_stream(chat: httpx.Client, client: httpx.Client) -> tuple[int, str]:
                 last_check = now
             if now >= deadline:
                 assert paused is not None, "No pause under sustained generation"
-                print(f"Sustained SmartXH activity, disconnect at chunk {paused}", flush=True)
+                print(f"Sustained {model} activity, disconnect at chunk {paused}", flush=True)
                 return paused, stream.headers["x-request-id"]
-    raise RuntimeError("SmartXH stream finished before the sustained-activity check")
+    raise RuntimeError(f"{model} stream finished before the sustained-activity check")
 
 
 def _entries(logs: Path, *, run_id: str | None = None,
@@ -241,34 +243,34 @@ def _check_quiet(logs: Path, run_id: str, started: int, finished: int) -> None:
 
 
 def crawl_latency(client: httpx.Client, gateway: str, key: str, runtime: dict, logs: Path,
-                  task: str | None) -> dict:
+                  task: str | None, *, model: str = model_presets.DEFAULT) -> dict:
     """None selects idle. An empty task ID pins the current update before warmup."""
     current = status(client)
     if task == "":
         task = current.get("taskId") or ""
     _crawl_point(current, task, warmup=True)
     supervisor = runtime["supervisor"]
-    model = runtime["processes"]["llama"]
-    assert processes.is_alive(supervisor) and processes.is_alive(model), "请检查管理进程和模型进程"
+    router = runtime["processes"]["llama"]
+    assert processes.is_alive(supervisor) and processes.is_alive(router), "请检查管理进程和模型进程"
     process = psutil.Process(supervisor["pid"])
     with httpx.Client(base_url=gateway, headers={"Authorization": f"Bearer {key}"} if key else {}, trust_env=False,
                       timeout=60, limits=httpx.Limits(keepalive_expiry=30)) as chat:
-        _request(chat)
+        _request(chat, model)
         points = [_crawl_point(status(client), task)]
         peak = process.memory_info().rss
         samples = []
         started = time.monotonic_ns()
         for _ in range(TRIALS):
-            samples.append(_request(chat)[1])
+            samples.append(_request(chat, model)[1])
             points.append(_crawl_point(status(client), task))
             peak = max(peak, process.memory_info().rss)
         finished = time.monotonic_ns()
-    assert processes.is_alive(supervisor) and processes.is_alive(model), "采样期间管理进程或模型进程已更换"
+    assert processes.is_alive(supervisor) and processes.is_alive(router), "采样期间管理进程或模型进程已更换"
     _check_quiet(logs, runtime["runId"], started, finished)
     if task and not any(b["bytes"] > a["bytes"] or (b["phase"] == a["phase"] and b["done"] > a["done"])
                         for a, b in pairwise(points)):
         raise ValueError(f"任务 {task} 在采样期间没有采集进展，无法验证重叠")
-    return {"runId": runtime["runId"], "model": "SmartXH", "modelPid": model["pid"], "prompt": SHORT_PROMPT,
+    return {"runId": runtime["runId"], "model": model, "modelPid": router["pid"], "prompt": SHORT_PROMPT,
             "taskId": task, "phases": list(dict.fromkeys(p["phase"] for p in points)) if task else [],
             "start": points[0], "end": points[-1], "supervisorSamplePeakRssBytes": peak,
             "warmups": 1, "firstTokenMs": samples, "p95Ms": sorted(samples)[18]}
@@ -302,7 +304,7 @@ def _check_trace(logs: Path, ids: list[str]) -> bool:
         last_sequence = end
         resumed = left + IDLE_SECONDS * 1_000_000_000
         observed = next((t for t in suspensions if entered <= t < resumed), None)
-        assert observed is not None, "Worker did not observe SmartXH activity within idle window"
+        assert observed is not None, "Worker did not observe foreground activity within idle window"
         before = [t for t in dispatches if last_pause < t < entered]
         assert before, "No worker dispatch between trials"
         racing = [t for t in dispatches if entered <= t < observed]
@@ -339,20 +341,21 @@ def _server_idle(settings: EmbeddingSettings) -> bool:
         return True
 
 
-def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, logs: Path) -> tuple[float, bool]:
+def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, logs: Path, *,
+               model: str = model_presets.DEFAULT) -> tuple[float, bool]:
     """The target was captured before warmup. Check it again after the final idle sample."""
     settings = window.target.settings
     headers = {"Authorization": f"Bearer {key}"}
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
                       limits=httpx.Limits(keepalive_expiry=30)) as chat:
-        _request(chat)
-        baseline = [_request(chat)[1] for _ in range(TRIALS)]
+        _request(chat, model)
+        baseline = [_request(chat, model)[1] for _ in range(TRIALS)]
         window.remove()
         probes = []
         completed = 0
         for number in range(TRIALS):
             completed = _wait_for_chunk(client, completed)
-            probes.append(_request(chat))
+            probes.append(_request(chat, model))
             # A racing chunk can finish during the foreground call. Require a
             # pause before another completed chunk qualifies as a resumed trial.
             deadline = time.monotonic() + IDLE_SECONDS
@@ -369,7 +372,7 @@ def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, lo
             print(f"Preemption {number + 1}/{TRIALS}, chunk {completed}, first token {probes[-1][1]:.1f} ms",
                   flush=True)
         _wait_for_chunk(client, completed)
-        completed, stream_id = _busy_stream(chat, client)
+        completed, stream_id = _busy_stream(chat, client, model)
     ids, measured = zip(*probes, strict=True)
     # Await the last resumed chunk before reading the final suspension and gateway records.
     _wait_for_chunk(client, completed)
@@ -377,11 +380,11 @@ def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, lo
     entered, left, *_ = _entries(logs)[stream_id]
     assert left - entered >= IDLE_SECONDS * 1_000_000_000, "No continuous busy interval"
     plain, busy = sorted(baseline)[18], sorted(measured)[18]  # Nearest-rank P95 of 20.
-    print("SmartXH first visible token (ms)", json.dumps({
+    print(f"{model} first visible token (ms)", json.dumps({
         "baseline": baseline, "preempting": measured, "baselineP95": plain, "preemptingP95": busy,
-        "incrementP95": busy - plain,
+        "incrementP95": round(busy - plain, 6),
     }), flush=True)
-    return busy - plain, idle_verified and overlap
+    return round(busy - plain, 6), idle_verified and overlap
 
 
 def _vision_state(client: httpx.Client, *, purposes: tuple[str, ...] = ()) -> dict:
@@ -453,7 +456,7 @@ def _early_preemption(client, chat, model, logs, run_id, previous, paused):
 
 
 def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, *,
-                      run_id: str, deep: bool = False, model: str = "SmartXH",
+                      run_id: str, deep: bool = False, model: str = model_presets.DEFAULT,
                       early: bool = False) -> None:
     """Use the managed worker and backlog from this live test. Do not inject fake visual tasks."""
     if not run_id:
@@ -473,7 +476,10 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
                 raise TimeoutError("预热请求结束后仍有未释放的后台推理槽")
             time.sleep(.05)
         started = time.monotonic_ns()
-        baseline = [_request(chat, model)[1] for _ in range(TRIALS)]
+        samples = [_request(chat, model) for _ in range(TRIALS)]
+        seen_ids = {request_id for request_id, _ in samples if request_id}
+        assert len(seen_ids) == TRIALS, "基线采样请求标识缺失或重复"
+        baseline = [elapsed for _, elapsed in samples]
         assert status(client)["visionStatus"] != "processing", "Vision active during baseline"
         previous = time.monotonic_ns()
         _check_quiet(logs, run_id, started, previous)
@@ -489,6 +495,9 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
             assert active.get("width", 1) == 1, "并发波次请用 latency wave 检查所有槽位"
             if not number:
                 resumed = active["resumed"]
+            else:
+                assert active["resumed"] > last_resumed, "两次抢占间未观察到后台恢复"
+            last_resumed = active["resumed"]
             # Do not wait for acceptance here. Preserve early stream races in the original 20 trials.
             confirmed = _preemption_sample(active, number + 1)
             stable += int(confirmed)
@@ -497,6 +506,8 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
             if deep:
                 assert confirmed, "当前单路未确认受理或未开始流式输出"
             request_id, elapsed = _request(chat, model)
+            assert request_id and request_id not in seen_ids, "前台采样请求标识缺失或重复"
+            seen_ids.add(request_id)
             trial = _wave_release(client, logs, run_id, active, request_id, previous,
                                   prefill=False if deep else "any")
             print(json.dumps({"run": run_id, "trial": number + 1, "firstTokenMs": elapsed, **trial}), flush=True)
@@ -514,6 +525,7 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
         plain, busy = sorted(baseline)[18], sorted(probes)[18]
         increment = round(busy - plain, 6)
         print(f"{model} visual preemption (ms)", json.dumps({
+            "runId": run_id, "model": model, "warmups": 1,
             "baseline": baseline, "preempting": probes, "baselineP95": plain, "preemptingP95": busy,
             "incrementP95": increment, "slotRelease": releases, "cancel": cancellations, "purposes": purposes,
             "entryToRelease": totals, "maxEntryToReleaseMs": max(totals), "acceptedStreams": stable,
@@ -665,7 +677,7 @@ def _warmup_ready(client) -> dict:
 
 
 def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict, logs: Path, width: int, *,
-                    prefill: bool = False, purpose: str | None = None) -> dict:
+                    prefill: bool = False, purpose: str | None = None, model: str = model_presets.DEFAULT) -> dict:
     """Measure one worker in one deployment. Prefill has a separate, unscored probe."""
     from tests.knowledge_live import _model
 
@@ -679,15 +691,15 @@ def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict,
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
                       limits=httpx.Limits(keepalive_expiry=30)) as chat:
         progress = _warmup_ready(client)
-        _request(chat)
-        worker = _model(runtime, logs, progress, diagnostic=True, key=key)["workerPid"]
+        _request(chat, model)
+        worker = _model(runtime, logs, progress, diagnostic=True, key=key, model=model)["workerPid"]
         identity = processes.identity(worker)
         deadline = time.monotonic() + 6
         while (current := status(client))["visionProgress"].get("active") and time.monotonic() < deadline:
             time.sleep(.05)
         _crawl_point(current, None)
         started = time.monotonic_ns()
-        baseline = [] if prefill else [_request(chat)[1] for _ in range(TRIALS)]
+        baseline = [] if prefill else [_request(chat, model)[1] for _ in range(TRIALS)]
         previous = time.monotonic_ns()
         _check_quiet(logs, run_id, started, previous)
         rows, seen, bindings = [], set(), set()
@@ -702,7 +714,7 @@ def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict,
                 assert len(bindings) == 1, "校准过程中推理代次或档位改变"
             if not rows:
                 resumed = active["resumed"]
-            request_id, elapsed = _request(chat)
+            request_id, elapsed = _request(chat, model)
             trial = _wave_release(client, logs, run_id, active, request_id, previous, prefill=prefill)
             trial.update(trial=number + 1, firstTokenMs=elapsed, requestId=request_id)
             print(json.dumps(trial), flush=True)
@@ -712,9 +724,9 @@ def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict,
             rows.append(trial)
     final = status(client)["visionProgress"]
     assert all(processes.is_alive(p) for p in (identity, runtime["supervisor"], runtime["processes"]["llama"]))
-    assert worker == _model(runtime, logs, final, key=key)["workerPid"], "采样期间 SmartXH 进程已切换"
+    assert worker == _model(runtime, logs, final, key=key, model=model)["workerPid"], f"采样期间 {model} 进程已切换"
     measured = [r["firstTokenMs"] for r in rows]
-    report = {"runId": run_id, "model": "SmartXH", "workerPid": worker, "width": width, "prefill": prefill,
+    report = {"runId": run_id, "model": model, "workerPid": worker, "width": width, "prefill": prefill,
               "purposes": sorted(seen), "resumed": active["resumed"] - resumed, "unreleased": final["unreleased"],
               "waves": [r["wave"] for r in rows], "lastSlots": [r["lastSlot"] for r in rows],
               "purposesByWave": [[lane["purpose"] for lane in r["lanes"]] for r in rows],

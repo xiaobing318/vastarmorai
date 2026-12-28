@@ -13,7 +13,7 @@ from tests.customer_stack import CASES, check_turn, connect, deployment, main
 
 
 async def test_customer_tool_loop():
-    with deployment(smartxh=None) as gateway:
+    with deployment(model_paths=None) as gateway:
         async with connect(gateway, "customer-qa") as chat:
             async def ask(question, tool, *, history=None):
                 trace = {"user": question, "steps": []}
@@ -52,7 +52,7 @@ async def test_customer_tool_loop():
 
 
 async def test_routing_probe_exposes_both_catalogs_without_external_requests(monkeypatch, capsys):
-    with deployment(smartxh=None, web_tools=True) as gateway:
+    with deployment(model_paths=None, web_tools=True) as gateway:
         # The fake peer selects web tools only after the actual local lookup or when it is unavailable.
         original = customer_stack.httpx.AsyncClient.post
 

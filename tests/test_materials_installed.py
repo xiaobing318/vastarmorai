@@ -18,7 +18,7 @@ from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
 @pytest.mark.parametrize("materials_only", [True, False])
-def test_materials_only_starts_with_local_runtime_settings(monkeypatch, tmp_path, materials_only):
+def test_isolated_profiles_start_with_local_runtime_settings(monkeypatch, tmp_path, materials_only):
     private = ("AWS_SECRET_ACCESS_KEY", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
                "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DBUS_SESSION_BUS_ADDRESS", "HF_TOKEN", "CUSTOM_CREDENTIAL",
                "HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy")
@@ -31,7 +31,7 @@ def test_materials_only_starts_with_local_runtime_settings(monkeypatch, tmp_path
     def inspect(cli, command, root, env):
         assert command == ["--Initialize"]
         names = {name.upper() for name in env}
-        assert all((name.upper() in names) != materials_only for name in private)
+        assert not {name.upper() for name in private}.intersection(names)
         assert all(env[name] == value for name, value in runtime.items())
         assert env["LLAMA_API_KEY"] == "temporary"
         assert "LLAMA_ARG_N_PREDICT" not in env and "LLAMA_API_KEY_FILE" not in env

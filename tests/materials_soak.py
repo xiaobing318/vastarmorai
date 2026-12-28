@@ -316,9 +316,9 @@ def _sustain(client, gateway, db, model, key, run, minutes, data, expected):
 
 
 def run(cli: Path, root: Path, args, snapshot: Path, key: str):
-    assert args.installed != bool(args.package) and bool(args.package) == bool(args.sha256)
+    assert sum((args.installed, bool(args.package), bool(args.cli))) == 1 and bool(args.package) == bool(args.sha256)
     assert not args.browser and args.soak >= 30 and args.same_origin and args.dual_mcp
-    deployment = "installed" if args.installed else "verifiedFrozenPackage"
+    deployment = "installed" if args.installed else "checkout" if args.cli else "verifiedFrozenPackage"
     runs = []
     first = knowledge_samples.samples()[_NOTE]
     second = first.replace(b"23 L/min", b"29 L/min")
@@ -371,5 +371,5 @@ def run(cli: Path, root: Path, args, snapshot: Path, key: str):
             elif phase == "publication":
                 prepared = window.result()
                 assert prepared.active == latest.active
-    show({"recoveredRuns": runs, "sameOrigin": True, "deployment": deployment,
+    show({"model": args.model, "recoveredRuns": runs, "sameOrigin": True, "deployment": deployment,
           "systemInstallation": args.installed, "loadMinutes": args.soak})

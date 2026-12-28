@@ -372,7 +372,8 @@ def test_visual_mode_has_one_browser_pause_and_does_not_use_chart_fixtures(monke
         assert not official
         stages.append("upload")
 
-    async def suit(gateway, key, files, actual, **kwargs):
+    async def suit(gateway, key, files, actual, *, model):
+        assert model == "Qwen4-35B-A3B"
         assert files == preview_visuals.samples() and actual is head
         stages.append("visuals")
         return []
@@ -390,6 +391,7 @@ def test_visual_mode_has_one_browser_pause_and_does_not_use_chart_fixtures(monke
         # Snapshot creation uses the real database. Override only post-query head reads in the harness.
         monkeypatch.setattr(live, "database", SimpleNamespace(head=lambda _: head))
         live.run(SimpleNamespace(package=None, full=False, visuals=True, browser=True,
+                                 model="Qwen4-35B-A3B", work_root=Path(parent) / "build",
                                  restart=False, measure=False, timeout=30))
         assert stages == ["upload", "visuals", "pause-visuals"]
         assert not list((Path(parent) / "build").iterdir())
