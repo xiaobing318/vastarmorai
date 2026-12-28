@@ -377,11 +377,9 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     if sync["hybrid"] or getattr(args, "materials_only", False):
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
     if getattr(args, "capture_originals", False):
-        from tests.materials_capture import IDLE_SECONDS
+        from tests import materials_capture
 
-        if restart or snapshot or sync["enabled"] or sync["hybrid"] or not (offline and args.live):
-            raise ValueError("官网原件捕获仅允许新的隔离配置，关闭自动更新与混合索引")
-        sync["idleSeconds"] = IDLE_SECONDS
+        materials_capture.prepare(sync, args, snapshot, restart=restart is not None)
     if (args.latency or getattr(args, "live", False)) and not missing:
         raw["logging"]["level"] = "DEBUG"
     if args.full_update and not args.manual_update and snapshot is None and not restart:
@@ -440,6 +438,9 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         runtime_paths.checked_path(db).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with snapshot.open("rb") as source, db.open("xb") as target:
             shutil.copyfileobj(source, target)
+        if getattr(args, "capture_originals", False):
+            materials_capture.prepare(sync, args, db, restart=False)
+            materials_capture.inventory(db)
     _check_profile(root, env, identity, probe=True)
     tracked = {}
     runtime = {}

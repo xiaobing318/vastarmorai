@@ -3,12 +3,40 @@ from __future__ import annotations
 from contextlib import closing
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from tests import deep_samples, materials_capture as capture
 from tests.validation_report import Report
 from vastarmorai_service_manager.materials_sync import backup
+
+
+@pytest.mark.parametrize("fault", ("enabled", "hybrid", "context", "live", "full_update", "restart",
+                                    "materials_only", "unpinned", "modified", "missing", None))
+def test_schedule_requires_a_pinned_fresh_copy(tmp_path, fault):
+    snapshot = tmp_path / "frozen.sqlite3"
+    snapshot.write_bytes(b"original")
+    args = SimpleNamespace(live=True, materials_only=True, full_update=False,
+                           frozen_sha256=capture.digest_file(snapshot))
+    sync = {"enabled": False, "hybrid": False, "idleSeconds": 5}
+    if fault is None:
+        capture.prepare(sync, args, snapshot, restart=False)
+        assert sync["idleSeconds"] == 3600
+        return
+    if fault in sync:
+        sync[fault] = True
+    elif fault == "unpinned":
+        del args.frozen_sha256
+    elif fault == "modified":
+        snapshot.write_bytes(b"changed")
+    elif fault == "missing":
+        snapshot = None
+    elif fault != "restart":
+        setattr(args, fault, {"context": 4096, "full_update": True}.get(fault, False))
+    with pytest.raises(ValueError):
+        capture.prepare(sync, args, snapshot, restart=fault == "restart")
+    assert sync["idleSeconds"] == 5
 
 
 def test_capture_digest_is_portable_and_ignores_live_library_identity(tmp_path):

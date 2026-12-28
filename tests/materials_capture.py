@@ -26,6 +26,20 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
 IDLE_SECONDS = 3600
 
 
+def prepare(sync: dict, args, snapshot: Path | None, *, restart: bool) -> None:
+    """Permit a fresh capture or a scheduled recheck of an explicitly pinned, frozen copy."""
+    if (restart or sync["enabled"] or sync["hybrid"] or not (args.materials_only and args.live)
+            or args.full_update or getattr(args, "context", None) is not None):
+        raise ValueError("官网原件捕获仅允许新的隔离配置，关闭自动更新与混合索引")
+    expected = getattr(args, "frozen_sha256", None)
+    if snapshot is None:
+        if expected is not None:
+            raise ValueError("缺少定时复查所需的原件快照")
+    elif not expected or not snapshot.is_file() or snapshot.is_symlink() or digest_file(snapshot) != expected:
+        raise ValueError("待复查的冻结原件摘要不匹配")
+    sync["idleSeconds"] = IDLE_SECONDS
+
+
 @dataclass(frozen=True)
 class Inventory:
     fingerprint: str
