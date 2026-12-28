@@ -18,7 +18,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from playwright.async_api import async_playwright, expect
 import uvicorn
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +80,20 @@ def _publisher(repo):
     return LocalPublisher(repo, command)
 
 
+def _private_paths(work):
+    from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
+    from vastarmorai_service_manager import state
+
+    config = checked_path(state.default_config_path())
+    directory = state.data_dir(config)
+    # Windows uses extended-length I/O paths even under a short local profile.
+    home = ordinary_path(checked_path(work).resolve()) / "home"
+    if (ordinary_path(config.resolve()) != home / "config/vastarmorai.json"
+            or ordinary_path(directory.resolve()).parent != home / "data"):
+        raise ValueError("双会话审核测试的配置或数据目录不在当前隔离实例内")
+    return config, directory
+
+
 @asynccontextmanager
 async def _server(work, password):
     from tests.test_admin import existing_credential
@@ -90,9 +103,7 @@ async def _server(work, password):
     from vastarmorai_service_manager.materials_sync.scheduler import Scheduler
     from vastarmorai_service_manager.materials_sync.vision import VisionRuntime
 
-    config = state.default_config_path()
-    directory = state.data_dir(config)
-    assert config.resolve().is_relative_to(work) and directory.resolve().is_relative_to(work)
+    config, directory = _private_paths(work)
     state.write_json(config, state.read_json(ROOT / "vastarmorai.json"))
     existing_credential(directory, password)
     repo = _seed(work, directory)
@@ -128,6 +139,8 @@ async def _server(work, password):
 
 
 async def _login(browser, origin, password, errors):
+    from playwright.async_api import expect
+
     page = await browser.new_page(viewport={"width": 1440, "height": 1050}, locale="zh-CN", service_workers="block")
     page.set_default_timeout(10000)
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -156,6 +169,8 @@ async def _submit(page):
 
 
 async def _official(first, second, origin, repo, worker):
+    from playwright.async_api import expect
+
     from tests.test_materials_reviews import _body
     from vastarmorai_service_manager.admin_auth import API_PATH
     from vastarmorai_service_manager.materials_sync import review_official
@@ -239,6 +254,8 @@ async def _official(first, second, origin, repo, worker):
 
 
 async def _manual(page, repo, worker):
+    from playwright.async_api import expect
+
     from tests.test_review_manual import _AUTO, _CLAIM, _ID, _LITERAL
     from vastarmorai_service_manager.materials_sync import knowledge_store
 
@@ -267,6 +284,8 @@ async def _manual(page, repo, worker):
 
 
 async def _check(work, chrome):
+    from playwright.async_api import async_playwright
+
     password = secrets.token_hex(24)
     errors = []
     async with _server(work, password) as (origin, repo, worker), async_playwright() as driver:
