@@ -75,6 +75,33 @@ def _wait(client: httpx.Client, model: str, predicate, *, timeout: int = 65):
         time.sleep(.5)
 
 
+def _history(client, page, name, initial, run):
+    """Keep both authenticated tabs open across a real full window and its eviction."""
+    first = initial["samples"][0]["at"]
+    expiry = first + 15 * 60
+    deadline = time.monotonic() + 16 * 60
+    maximum, largest = 0, 0.0
+    while time.monotonic() < deadline:
+        report = client.get(API_PATH + "/resources").raise_for_status().json()
+        assert not report["stale"] and not report["requestsStale"] and not report["servicesStale"]
+        samples = report["samples"]
+        timestamps = [item["at"] for item in samples]
+        assert 1 <= len(samples) <= 180 and timestamps[-1] - timestamps[0] < 900
+        assert all(left < right for left, right in zip(timestamps, timestamps[1:]))
+        assert any(row["name"] == name and row["status"] == "loaded" for row in samples[-1]["models"])
+        maximum = max(maximum, len(samples))
+        largest = max(largest, max((b - a for a, b in zip(timestamps, timestamps[1:])), default=0))
+        if timestamps[-1] >= expiry + 10:
+            assert first < timestamps[0] and maximum == 180
+            assert largest < 15
+            run.event("history", samples=maximum, longestIntervalSec=round(largest, 3),
+                      seconds=round(timestamps[-1] - first, 3), evicted=True)
+            print(f"Observed {maximum} samples and eviction, longest gap {largest:.3f}s", flush=True)
+            return
+        page.wait_for_timeout(5000)
+    raise TimeoutError("未观察到完整 15 分钟资源趋势轮转")
+
+
 def _exercise(args, client, gateway, password, key, run):
     from playwright.sync_api import expect, sync_playwright
 
@@ -140,6 +167,8 @@ def _exercise(args, client, gateway, password, key, run):
                 assert secret not in text
             assert sample["at"] > before
             expect(page.locator(".res-requests tbody tr").first).to_be_visible(timeout=14_000)
+            if args.history:
+                _history(client, page, args.model, initial, run)
             for width in (1430, 390):
                 page.set_viewport_size({"width": width, "height": 950})
                 page.wait_for_function("document.documentElement.scrollWidth <= innerWidth + 1", timeout=5000)
@@ -162,6 +191,7 @@ def main():
     parser.add_argument("--reports", required=True, type=Path)
     parser.add_argument("--retry", default="none")
     parser.add_argument("--screenshots", action="store_true")
+    parser.add_argument("--history", action="store_true", help="Observe a complete 15 minute rolling window")
     parser.add_argument("--gpus", type=int)
     parser.set_defaults(materials_only=True, hybrid=True, full_update=False, latency=False, context=None)
     args = parser.parse_args()
