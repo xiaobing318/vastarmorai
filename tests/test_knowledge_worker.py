@@ -467,12 +467,23 @@ async def test_withdrawal_interrupts_running_replacement_before_publication(serv
 
 
 async def test_visual_verification_resumes_without_repeating_understanding_and_reopens_source(service, repo, monkeypatch):
+    from tests.pipeline_responses import matching
     from tests.test_knowledge_files import _picture
     from vastarmorai_service_manager.materials_sync import knowledge_images
 
     runner, probe = service
     submit(runner.queue, _picture(), "sample.png")
     calls = []
+    generate = runner.vision.generate
+
+    async def verify_match(probe, operation, cancelled):
+        if getattr(operation, "purpose", "") == "align":
+            # This case verifies automatic acceptance after a matching second reading.
+            assert not cancelled() and len(calls) == 2
+            return matching(operation)
+        return await generate(probe, operation, cancelled)
+
+    monkeypatch.setattr(runner.vision, "generate", verify_match)
 
     async def blind(client, slot, *, prompt, image, json_object):
         assert image and json_object and not knowledge_images._RASTER.locked()
