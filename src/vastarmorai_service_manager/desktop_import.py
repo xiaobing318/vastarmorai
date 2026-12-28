@@ -168,7 +168,7 @@ class ImportDialog(QDialog):
         else:
             # A cancellation request after the commit point must not hide a successful result.
             self.heading.setText("导入完成")
-            self.message.setText("新资料库已通过检查。")
+            self.message.setText("资料库已生效，请查看下方清理警告。" if task.result.cleanup_warning else "新资料库已通过检查。")
             self.details.appendPlainText(receipt(task.result))
             self.choose.hide()
 

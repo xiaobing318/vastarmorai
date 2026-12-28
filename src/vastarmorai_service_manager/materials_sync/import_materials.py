@@ -40,6 +40,7 @@ class Result:
     uuid: str
     active: int
     versions: tuple[int, ...]
+    cleanup_warning: str = ""
 
 
 def recover_import_locked(config: Path) -> None:
@@ -163,7 +164,7 @@ def import_materials(plan: Plan, *, replace: bool = False,
                 if import_idle.busy(plan.target, plan.target_uuid):
                     raise RuntimeError("资料任务尚未完成，请先在原实例处理")
                 check_cancelled()
-                backup, uid = import_backup.install(plan, progress, check_cancelled)
+                backup, uid, warning = import_backup.install(plan, progress, check_cancelled)
     except sqlite3.Error as exc:
         raise ValueError("资料库或私有队列无法验证，未完成导入") from exc
-    return Result(plan.target, backup, uid, plan.transfer.active, plan.transfer.versions)
+    return Result(plan.target, backup, uid, plan.transfer.active, plan.transfer.versions, warning)

@@ -79,6 +79,46 @@ def test_empty_inspection_and_import(profile):
         import_materials(plan)
 
 
+def deny_work_cleanup(monkeypatch, target):
+    rmdir = Path.rmdir
+
+    def deny(path):
+        if path.parent == target.parent and path.name.startswith("materials-backup-"):
+            assert not target.with_suffix(".import.json").exists() and not list(path.iterdir())
+            raise PermissionError("simulated cleanup failure")
+        return rmdir(path)
+
+    monkeypatch.setattr(Path, "rmdir", deny)
+
+
+@pytest.mark.parametrize("via_cli", [False, True])
+def test_empty_import_cleanup_warning_preserves_commit(profile, monkeypatch, capsys, via_cli):
+    from vastarmorai_service_manager import cli
+
+    config, target, transfer, _ = profile
+    plan = inspect_import(config, transfer)
+    with monkeypatch.context() as patch:
+        deny_work_cleanup(patch, target.path)
+        if via_cli:
+            assert cli.main(["--ImportMaterials", str(transfer)]) == 0
+            warning, err = capsys.readouterr()
+            assert not err and "导入完成" in warning and "已生效" in warning and "警告" in warning
+        else:
+            result = import_materials(plan)
+            assert result.backup is None and result.uuid == target.head().uuid
+            warning = result.cleanup_warning
+    work, = target.path.parent.glob("materials-backup-*")
+    assert str(work) in warning and "simulated cleanup failure" in warning and "手动" in warning
+    assert not target.path.with_suffix(".import.json").exists()
+    head = target.head()
+    assert head.uuid == ownership.registration(target.path)["uuid"] != plan.transfer.uuid
+    assert head.active == plan.transfer.active and KEY in target.snapshot().documents
+    with state.LauncherLock(state.state_dir(config)):
+        recover_import_locked(config)
+    assert target.head() == head
+    work.rmdir()
+
+
 def test_confirm_replace_keeps_complete_backup(profile):
     config, target, transfer = _original(profile)
     original = target.head()

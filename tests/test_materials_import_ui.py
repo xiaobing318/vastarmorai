@@ -27,7 +27,8 @@ def engine(tmp_path, monkeypatch):
     target = state.data_dir(path) / "materials.sqlite3"
     transfer = SimpleNamespace(complete=True, versions=(2, 5), active=5, uuid="c" * 32, sha256="f" * 64, size=7234)
     plan = SimpleNamespace(config=path, source=source, target=target, exists=True, run_id="a" * 32, transfer=transfer)
-    result = SimpleNamespace(target=target, backup=tmp_path / "原库备份", versions=(2, 5), active=5, uuid="c" * 32)
+    result = SimpleNamespace(target=target, backup=tmp_path / "原库备份", versions=(2, 5), active=5,
+                             uuid="c" * 32, cleanup_warning="")
     calls = []
 
     def inspect(config, file):
@@ -233,7 +234,10 @@ def test_running_service_is_checked_after_import_without_automatic_restart(engin
     assert checks == [False] and window.current is None
 
 
-def test_offline_desktop_imports_and_backs_up_without_models_or_automatic_start(engine, window, tmp_path):
+@pytest.mark.parametrize("deny_cleanup", [False, True])
+def test_offline_desktop_imports_and_backs_up_without_models_or_automatic_start(
+        engine, window, tmp_path, monkeypatch, deny_cleanup):
+    from tests.test_import_materials import deny_work_cleanup
     from tests.materials_exchange import _DOCUMENT, _IMAGE, _KEY
     from vastarmorai_mcp_runtime.paths import bind_home, home_lease
     from vastarmorai_service_manager.materials_sync.backup import export_database
@@ -251,6 +255,9 @@ def test_offline_desktop_imports_and_backs_up_without_models_or_automatic_start(
     repo.initialize(seed)
     engine.plan.source.unlink()
     export_database(repo.path, engine.plan.source)
+    target = state.data_dir(config) / "materials.sqlite3"
+    if deny_cleanup:
+        deny_work_cleanup(monkeypatch, target)
     with bind_home(), home_lease():
         for replace in (False, True):
             window.setup.import_materials.click()
@@ -264,8 +271,12 @@ def test_offline_desktop_imports_and_backs_up_without_models_or_automatic_start(
             assert dialog.heading.text() == "导入完成", dialog.details.toPlainText()
             if replace:
                 assert "原资料备份" in dialog.details.toPlainText()
+                assert "警告" not in dialog.details.toPlainText()
+            elif deny_cleanup:
+                work, = target.parent.glob("materials-backup-*")
+                assert "已生效" in dialog.message.text() and "警告" in dialog.message.text()
+                assert str(work) in dialog.details.toPlainText() and "手动" in dialog.details.toPlainText()
             dialog.close()
-    target = state.data_dir(config) / "materials.sqlite3"
     backup, = target.parent.glob("materials-backup-*/materials.sqlite3")
     assert Repository(target).snapshot().documents == Repository(backup).snapshot().documents == {_KEY: _DOCUMENT}
     assert not state.read_state(state.state_dir(config)) and window.command is None

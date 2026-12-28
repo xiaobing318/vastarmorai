@@ -269,7 +269,7 @@ def _commit(journal: Path, work: Path) -> None:
         raise
 
 
-def install(plan, progress, check_cancelled) -> tuple[Path | None, str]:
+def install(plan, progress, check_cancelled) -> tuple[Path | None, str, str]:
     target = plan.target
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     journal = checked_path(target.with_suffix(".import.json"))
@@ -324,6 +324,12 @@ def install(plan, progress, check_cancelled) -> tuple[Path | None, str]:
         except Exception as exc:
             raise RuntimeError(f"未能确认完整回滚，请保留现场并核查 {journal}") from exc
         raise
-    if not plan.exists:
+    if plan.exists:
+        return work, uid, ""
+    # The journal is retired. Failure to remove an empty directory cannot undo the import.
+    try:
         work.rmdir()
-    return work if plan.exists else None, uid
+    except OSError as exc:
+        warning = f"未能删除暂存目录 {work}（{exc.strerror or exc}）。请确认该目录为空后再手动删除。"
+        return None, uid, warning
+    return None, uid, ""

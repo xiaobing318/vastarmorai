@@ -34,6 +34,8 @@ def receipt(result: Result) -> str:
     lines = [f"资料库  {result.target}", f"共 {len(result.versions)} 个版本，生效版本 {result.active}"]
     if result.backup is not None:
         lines.append(f"原资料备份  {result.backup}")
+    if result.cleanup_warning:
+        lines.extend(["清理警告  资料库已生效，无需重复导入。", result.cleanup_warning])
     lines.append("请手动启动服务以使用新资料。")
     return "\n".join(lines)
 
