@@ -272,8 +272,10 @@ def _create(path: Path, root: Path, local: Path | None) -> None:
         staged.unlink()
 
 
-def _require_parent(db: sqlite3.Connection, parent: int) -> database.Head:
+def _require_parent(db: sqlite3.Connection, parent: int, expected_revision: str | None = None) -> database.Head:
     current = database.read_head(db)
+    if expected_revision is not None and current.revision != expected_revision:
+        raise catalog.StaleRevision("资料已变化，请重新核对原件")
     if current.active != parent:
         raise RuntimeError("资料库版本已变化")
     return current
@@ -801,7 +803,8 @@ class Repository:
                 links: dict[str, list[str]] | None = None, missing: dict[str, int] | None = None) -> None:
         """Refresh check timestamps, warnings and missing originals, retaining the previous revision."""
         with _writer(self.path) as db:
-            if _require_parent(db, parent).pending is not None:
+            current = _require_parent(db, parent)
+            if current.pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
             _check_version(db, parent)
             # The same warning count can move from a picture package to a parameter workbook.
@@ -810,6 +813,9 @@ class Repository:
             originals.update_assets(db, parent, assets, links or {}, supplement=True)
             if (_sync_copies(db, parent, sources.keys() | (links or {}).keys(), assets) or reload
                     or parameters != database.parameter_receipts(db, parent)):
+                from .review_ledger import check_publication
+
+                check_publication(db, current.revision)
                 db.execute("UPDATE publication SET epoch=epoch+1")
             _check_revocations(db, parent)
             _seal(db, parent)
@@ -842,14 +848,18 @@ class Repository:
                assets: dict[str, dict] | None, links: dict[str, list[str]] | None, missing: dict[str, int] | None,
                expected_revision: str | None, understandings: dict[str, dict] | None,
                removals: dict[str, str] | None = None, restrictions: dict[str, str] | None = None) -> int:
+        from .review_ledger import check_publication
+
         fields = {path: (knowledge_store.fields(path, raw, (sources or {}).get(path, {}))
                          if path.startswith("Knowledge/") else _fields(path, parse_document(path, raw)))
                   for path, raw in changes.items() if raw is not None}
         with _writer(self.path) as db:
-            if expected_revision is not None and database.read_head(db).revision != expected_revision:
-                raise catalog.StaleRevision("资料已变化，请重新核对原件")
-            if _require_parent(db, parent).pending is not None:
+            current = _require_parent(db, parent, expected_revision)
+            if current.pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
+            # Commit checks the inverse condition (no pending candidate) in its
+            # own writer transaction. No process lock is needed during preload.
+            check_publication(db, current.revision)
             _check_version(db, parent)
             if removals is not None:
                 owners = dict(db.execute(
@@ -899,6 +909,8 @@ class Repository:
         return version
 
     def prepare_rollback(self, target: int | None = None) -> int:
+        from .review_ledger import check_publication
+
         with _writer(self.path) as db:
             current = database.read_head(db)
             if target is None:
@@ -906,6 +918,7 @@ class Repository:
             if (type(target) is not int or current.pending is not None or target == current.active
                     or not db.execute("SELECT 1 FROM versions WHERE id=? AND confirmed=1", (target,)).fetchone()):
                 raise RuntimeError("没有可回退的版本或已有待发布的版本")
+            check_publication(db, current.revision)
             _check_version(db, target)
             _check_revocations(db, target)
             db.execute("UPDATE publication SET pending=?,operation=operation+1", (target,))

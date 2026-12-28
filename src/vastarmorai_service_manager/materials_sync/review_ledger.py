@@ -268,15 +268,24 @@ def validate(scheduler, op, items):
     _permitted(current, items.values())
 
 
+def check_publication(db, revision):
+    """Called before reserving a candidate or advancing a revision in place.
+
+    The veto itself moves the epoch, so its own subsequent publication is eligible.
+    """
+    if db.execute(
+        "SELECT 1 FROM review_operations WHERE state IN ('queued','processing') AND revision=? "
+        "AND (json_type(receipt,'$.original') IS NOT 'integer' OR json_extract(receipt,'$.original')<>0) "
+        "LIMIT 1", (revision,),
+    ).fetchone():
+        raise catalog.StaleRevision("有待执行的拒绝操作，请刷新后重新核对")
+
+
 def check_approval(repository, revision):
-    """Any cutover would invalidate an accepted refusal on this exact library epoch."""
     with database.reader(repository.path) as db:
-        if (database.read_head(db).revision != revision or db.execute(
-            "SELECT 1 FROM review_operations WHERE state IN ('queued','processing') AND revision=? "
-            "AND (json_type(receipt,'$.original') IS NOT 'integer' OR json_extract(receipt,'$.original')<>0) "
-            "LIMIT 1", (revision,),
-        ).fetchone()):
-            raise catalog.StaleRevision("资料已变化或有待执行的拒绝操作，请刷新后重新核对")
+        if database.read_head(db).revision != revision:
+            raise catalog.StaleRevision(_CHANGED)
+        check_publication(db, revision)
 
 
 def _counts(items):

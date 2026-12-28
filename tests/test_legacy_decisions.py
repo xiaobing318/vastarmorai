@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 import pytest
 
 from tests.test_knowledge_files import _picture, _record
+from tests.test_knowledge_store import _KEY
 from tests.test_knowledge_worker import service
 from tests.test_review_ledger import _checked, _OWNER
 from tests.test_review_manual import _copy, _publish, _request, _view, _AUTO, _CLAIM, _ID, _OTHER, _Publisher, repo
@@ -279,8 +280,7 @@ async def test_other_sheet_states_do_not_block_single_approval(repo, service, st
         if state == "failed":
             ledger.fail(repo, ledger.take(repo), "invalidated")
         elif state == "stale":
-            before = repo.head().active
-            repo.activate(repo.stage(before, {}), before)
+            repo.restrict({_KEY: "官网原件已撤下"})
     elif state == "expired":
         with schema.writer(repo.path) as db:
             db.execute("UPDATE review_operations SET changed=0")
@@ -359,7 +359,7 @@ async def test_recovery_does_not_resume_a_positive_or_obsolete_sheet(repo, servi
         ledger.commit(*command)
         assert ledger.take(repo).id == body["operationId"]
         if phase == "changed":
-            repo.activate(repo.stage(head.active, {}), head.active)
+            repo.restrict({_KEY: "官网原件已撤下"})
     current = repo.head()
     repo.initialize(repo.path.parent / "unused")
     _checked(repo, body, "expired" if phase == "preload" else "aborted")
