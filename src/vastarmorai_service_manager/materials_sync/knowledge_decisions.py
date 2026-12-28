@@ -243,12 +243,27 @@ class SafetyVeto(dict):
     """An explicit safety refusal for the confirmed original rechecked by review_manual."""
 
 
+def _sealed_positions(item):
+    """Match physical page numbers or timed frames, including re-rendered pixels."""
+    from vastarmorai_mcp_materials import manual_frames
+    from vastarmorai_mcp_materials.fragment_scope import frame_key
+
+    if "frameSet" not in item:
+        return
+    manual_frames.references(item)
+    manifest = item["frameSet"]
+    for frame in manifest["frames"]:
+        position = (manifest["policy"], frame.get("page"), frame.get("frame"), frame.get("atUs"))
+        yield frame_key(frame), position
+
+
 class PublishedSafety:
     """Only confirmed manual pairs may supply a cross-version restriction."""
 
     def __init__(self, path):
         self.path = path
         self._denied = {}
+        self._positions = {}
 
     def __bool__(self):
         return bool(self._denied)
@@ -262,6 +277,11 @@ class PublishedSafety:
         for frame, verdict in denied.items():
             if limits.get(frame) != "blocked":
                 limits[frame] = verdict
+        for frame, position in _sealed_positions(item):
+            if frame in denied:
+                positions = self._positions.setdefault(key[:-1], {})
+                if positions.get(position) != "blocked":
+                    positions[position] = denied[frame]
         return True
 
     def missing(self, item, data=None):
@@ -275,6 +295,12 @@ class PublishedSafety:
         if not layout or not (layouts := self._denied.get(key[:-1])):
             return {}
         denied = dict(layouts.get(layout, {}))
+        # Only a restriction can outlive the rendering of this exact original.
+        # Neither another page's identical pixels nor an old approval may follow it.
+        if positions := self._positions.get(key[:-1]):
+            for frame, position in _sealed_positions(item):
+                if position in positions and denied.get(frame) != "blocked":
+                    denied[frame] = positions[position]
         if markdown_history.applicable(item) and layouts.keys() - {layout}:
             sources = [{"skipLayout": seal, "_holds": review_safety.pack(rows)}
                        for seal, rows in layouts.items() if seal != layout]
