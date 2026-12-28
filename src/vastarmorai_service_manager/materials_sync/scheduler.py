@@ -326,9 +326,12 @@ class Scheduler:
         try:
             from . import engine
 
-            targets = self.publisher.capture()
+            # A missing reader must not prevent a verified denial from becoming effective.
+            # A rejection with no replacement version needs no reader reservation.
+            negative = action == "review" and review is not None and review["action"] in ("reject", "revoke")
+            targets = None if negative else self.publisher.capture()
             head = self.repository.head()
-            if not targets.readers or self._cancelled():
+            if (not negative and not targets.readers) or self._cancelled():
                 raise CancelledError
             if action == "rollback":
                 if target is None or revision != head.revision:
@@ -362,6 +365,10 @@ class Scheduler:
             if version is not None:
                 if action == "check":
                     raise RuntimeError("仅检查任务不得发布候选资料")
+                if negative:
+                    targets = self.publisher.capture()
+                    if not targets.readers or self._cancelled():
+                        raise CancelledError
                 self.publisher.publish(targets, head.active, version, self._cancelled, task=task, report=report)
             if version is not None or report.get("complete"):
                 result = "success"
