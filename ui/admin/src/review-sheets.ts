@@ -92,8 +92,14 @@ export function reviewPreview(path: string, page: SheetPage, item: SheetItem) {
   return path + '/preview?' + params;
 }
 
+export function guideIssue(value = '') {
+  // Check the full input before trimming, including format characters such as a leading BOM.
+  if (/(?![\n\t])[\p{Cc}\p{Cf}\p{Cs}]/u.test(value)) return 'character';
+  if (!value.trim() || Array.from(value).length > guideLimit) return 'length';
+}
+
 export function validGuide(value = '') {
-  return !!value.trim() && Array.from(value.trim()).length <= guideLimit;
+  return guideIssue(value) === undefined;
 }
 
 export function choiceLabel(choice: Choice, t: Localize) {

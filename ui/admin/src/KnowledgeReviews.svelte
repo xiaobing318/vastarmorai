@@ -15,6 +15,7 @@
   let scope = $derived<SheetFilter>(initial === 'unverified' ? 'restricted' : 'pending');
   let page = $state(1), retry = $state(0), failure = $state<unknown>();
   let list = $state.raw<Sheets>(), selected = $state.raw<Sheet>();
+  let editor = $state.raw<ReturnType<typeof ReviewSheet>>();
   let operation = $state(''), chunks = $state.raw<ReviewChunk[]>(), completed = $state.raw<Receipt>();
   let title = $state<HTMLHeadingElement>(), changed = $state(false), away = $state(false);
   const sessionKey = $derived('vastarmorai.admin.review.' + origin);
@@ -67,10 +68,17 @@
   function submit(parts: ReviewChunk[]) {
     if (operation || disabled || !selected || selected.sheetId !== parts[0].sheetId ||
         parts[0].version !== active.version || parts[0].revision !== revision) return;
-    selected = completed = undefined;
+    // Keep the closed editor in memory only until the first chunk is accepted.
+    completed = undefined;
     chunks = parts;
     remember(parts[0].operationId);
     void tick().then(() => title?.focus());
+  }
+
+  function correct(chunk: ReviewChunk) {
+    remember('');
+    chunks = undefined;
+    if (selected) editor?.correct(chunk);
   }
 
   async function refresh() {
@@ -80,6 +88,7 @@
 
   function finish(result?: Receipt) {
     remember('');
+    selected = undefined;
     chunks = undefined;
     completed = result;
     void refresh();
@@ -106,7 +115,8 @@
     </div>
   </header>
   {#if operation && !away}
-    <ReviewSubmission {t} {request} id={operation} {chunks} {stale} {disabled} onfinish={finish} />
+    <ReviewSubmission {t} {request} id={operation} {chunks} {stale} {disabled}
+      oninvalid={correct} onstaged={() => selected = undefined} onfinish={finish} />
   {:else if changed}
     <p class="feedback warning" role="alert">{t('资料版本已变化，旧选择已清空。请重新核对。', 'The library changed. Previous selections were cleared. Review again.')}</p>
   {:else if completed}
@@ -171,7 +181,7 @@
 </section>
 
 {#if selected && list}
-  <ReviewSheet {t} {request} {active} {revision} sheet={selected} epoch={list.epoch} {disabled}
+  <ReviewSheet bind:this={editor} {t} {request} {active} {revision} sheet={selected} epoch={list.epoch} {disabled}
     onclose={reload => { selected = undefined; if (reload) void refresh(); }} onsubmit={submit} />
 {/if}
 

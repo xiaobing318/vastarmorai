@@ -21,7 +21,7 @@ export function sheetFixture({ status, response, candidate, expect }) {
   const batches = [];
   const binding = () => ({version: status.version, revision: status.revision, epoch: 7});
   return {
-    batches, sheet, split: false,
+    batches, sheet, split: false, rejectFirst: false, failNext: false, aborts: 0, lookups: 0,
     async serve(path, params, body) {
       if (!body && !path.includes('operations')) {
         const n = Number(params.get('page')), size = Number(params.get('pageSize'));
@@ -41,28 +41,49 @@ export function sheetFixture({ status, response, candidate, expect }) {
         const {operationId, sheetId, seq, last} = body;
         expect(body.version === status.version && body.revision === status.revision && body.epoch === 7 &&
           body.snapshot === 'one' && sheetId === sheet.sheetId, 'Stage lost the document binding');
+        if (this.rejectFirst && seq === 0) {
+          this.rejectFirst = false;
+          return response({error: 'invalid_fields'}, 400);
+        }
         if (!seq) batches.push([]);
         const chunks = batches.at(-1);
         expect(chunks.length === seq && body.items.length <= 50 && new TextEncoder().encode(JSON.stringify(body)).length <= 32768,
           'Duplicate, oversized or out-of-order chunk');
         chunks.push(body);
         receipt = {operationId, sheetId, seq, state: last ? 'staged' : 'staging', digest: last ? 'digest' : undefined};
-        if (!seq) throw Error('lost stage acknowledgement');
+        if (!seq && !this.failNext) throw Error('lost stage acknowledgement');
         return response(receipt);
       }
       if (path === '/review-sheets/commit') {
         expect(body.operationId === receipt.operationId && body.digest === 'digest' && Object.keys(body).length === 2,
           'Wrong staged digest or operation');
+        if (this.failNext) {
+          this.failNext = false;
+          receipt = {operationId: body.operationId, sheetId: sheet.sheetId, state: 'failed'};
+          return response(receipt);
+        }
         candidate.status = 'approved';
         receipt = {operationId: body.operationId, sheetId: sheet.sheetId, state: 'processing'};
         throw Error('lost commit acknowledgement');
       }
       if (path === '/review-sheets/operations/' + receipt.operationId + '/abort') {
-        expect(body && !Object.keys(body).length && receipt.state === 'staged', 'Invalid abort');
+        expect(body && !Object.keys(body).length && ['staged', 'failed'].includes(receipt.state), 'Invalid abort');
+        if (receipt.state === 'failed') {
+          this.aborts++;
+          if (this.aborts === 1) {
+            this.offline = true;
+            throw Error('failed to send acknowledgement');
+          }
+          receipt.state = 'aborted';
+          if (this.aborts === 2) throw Error('lost acknowledgement after closing failure');
+        }
         receipt.state = 'aborted';
         return response(receipt);
       }
-      expect(!body && path === '/review-sheets/operations/' + receipt.operationId, 'Wrong receipt lookup');
+      this.lookups++;
+      if (this.offline) throw Error('offline');
+      if (path !== '/review-sheets/operations/' + receipt?.operationId) return response({error: 'review_missing'}, 404);
+      expect(!body, 'Wrong receipt lookup');
       const reply = {...receipt};
       if (receipt.state === 'processing') Object.assign(receipt, {state: 'done', accepted: 51, original: 1, guided: 1});
       return response(reply);

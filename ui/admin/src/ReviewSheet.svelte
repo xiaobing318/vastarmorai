@@ -4,7 +4,7 @@
   import { adminApiPrefix, ApiError, type api, type Localize } from './api';
   import { locationLabel, proofLabel, proofResult } from './knowledge';
   import { label, libraryError, readMaterial, root, type Edition } from './materials';
-  import { allowed, choiceLabel, choices, guideLimit, reviewChunks, reviewPageSize, reviewPreview, reviewReason, sheetCounts, validGuide,
+  import { allowed, choiceLabel, choices, guideIssue, guideLimit, reviewChunks, reviewPageSize, reviewPreview, reviewReason, sheetCounts, validGuide,
     type Draft, type ReviewChunk, type Sheet, type SheetItem, type SheetPage } from './review-sheets';
   import KnowledgeComparison from './KnowledgeComparison.svelte';
   import MaterialDownload from './MaterialDownload.svelte';
@@ -18,6 +18,7 @@
   let detail = $state.raw<SheetPage>(), error = $state<unknown>(), failed = $state(false);
   let page = $state(1), retry = $state(0), index = $state(0), leaving = $state(false);
   let snapshot: string | undefined, total: number | undefined;
+  let correction = $state('');
   const drafts = new SvelteMap<string, Draft>();
   const seen = new Map<string, number>();
   const path = $derived(root + '/review-sheets/' + encodeURIComponent(sheet.sheetId));
@@ -59,6 +60,15 @@
         total = reply.total;
         for (const item of reply.items) seen.set(item.itemId, page);
         detail = reply;
+        const target = correction ? reply.items.findIndex(item => item.itemId === correction) : -1;
+        if (target >= 0) {
+          index = target;
+          void tick().then(() => {
+            if (signal.aborted) return;
+            const row = dialog.querySelector('article.current');
+            (row?.querySelector('textarea') ?? row?.querySelector<HTMLInputElement>('input:checked'))?.focus();
+          });
+        }
       })
       .catch(reason => { if (!signal.aborted) error = reason; });
     return () => controller.abort();
@@ -67,7 +77,16 @@
   function choose(item: SheetItem, draft: Draft) {
     if (!detail || blocked || (draft.choice !== 'exclude' && !allowed(detail, item, draft.choice))) return;
     drafts.set(item.itemId, draft);
+    correction = '';
     failed = false;
+  }
+
+  export function correct(chunk: ReviewChunk) {
+    // A 400 identifies the rejected chunk, not an individual field. Start with its first guide.
+    correction = (chunk.items.find(item => item.choice === 'guide') ?? chunk.items[0]).itemId;
+    page = seen.get(correction) ?? page;
+    retry++;
+    dialog.showModal();
   }
 
   function decide(i: number, item: SheetItem, draft: Draft) {
@@ -192,6 +211,10 @@
               </button>
             </div>
             <p class="fact"><bdi>{item.text}</bdi></p>
+            {#if itemId === correction}
+              <p class="feedback error" role="alert">{t('首批审核内容未通过校验，尚未暂存。请从此处核对选择和指引。',
+                'The first batch was invalid and was not staged. Check decisions and guidance starting here.')} · <bdi>{location}</bdi></p>
+            {/if}
             {#if item.scope || item.condition}<p>{item.scope}{item.condition ? ' · ' + item.condition : ''}</p>{/if}
             {#if item.proof}<p class="quiet">{proofLabel(item.proof, t)} · {proofResult(item.proof, t)}</p>{/if}
             <p class="basis">{t('证据', 'Evidence')} · {item.basis || t('暂无独立佐证', 'No independent evidence')}</p>
@@ -215,15 +238,22 @@
                   {t('本次排除', 'Exclude from this submission')}
                 </label>
                 {#if draft?.choice === 'guide'}
+                  {@const issue = guideIssue(draft.guide)}
                   {#if item.state === 'restricted'}
                     <p class="reason">{t('本次仅申请重新理解，内容继续隔离。', 'This requests reanalysis only. The content stays restricted.')}</p>
                   {/if}
                   <label class="guidance">{t('仅指导模型重新理解此位置，不改原文，不直接进入答案或证据。新观点仍需独立核实。',
                     'Guidance applies only to reanalysis of this location. It does not change the source or become an answer or evidence. New findings require independent verification.')}
                     <textarea rows="3" autocomplete="off" spellcheck="false" value={draft.guide ?? ''}
-                      aria-invalid={!validGuide(draft.guide)} aria-label={t('自定义观点', 'Custom guidance') + ' · ' + location}
+                      aria-invalid={!!issue} aria-label={t('自定义观点', 'Custom guidance') + ' · ' + location}
                       oninput={event => decide(i, item, {itemId, choice: 'guide', guide: event.currentTarget.value})}></textarea>
-                    <span class:reason={!validGuide(draft.guide)}>{t('必填', 'Required')} · {Array.from(draft.guide?.trim() ?? '').length} / {guideLimit}</span>
+                    <span>{t('必填', 'Required')} · {Array.from(draft.guide ?? '').length} / {guideLimit}</span>
+                    {#if issue}
+                      <span class="reason" role="alert"><bdi>{location}</bdi> · {issue === 'character'
+                        ? t('请移除控制字符、格式字符或无效字符。可保留换行和制表符。',
+                            'Remove control, formatting or invalid characters. Line breaks and tabs are allowed.')
+                        : t('请填写 1 到 1000 字的自定义观点。', 'Enter 1 to 1,000 characters of guidance.')}</span>
+                    {/if}
                   </label>
                 {:else if draft?.choice === 'original'}
                   <p class="quiet">{t('仅采用可核实的原资料。无文字的图像不会生成替代事实。',
@@ -250,9 +280,6 @@
       </div>
     {/if}
     <div class="summary" aria-live="polite">{@render summary()}</div>
-    {#if invalid}
-      <span class="reason" role="alert">{t('请填写 1 到 1000 字的自定义观点。', 'Enter 1 to 1,000 characters of guidance.')}</span>
-    {/if}
     <button class="primary" disabled={!ready} onclick={() => ask(false)}>{t('提交本份审核', 'Submit review')}</button>
   </footer>
 </dialog>

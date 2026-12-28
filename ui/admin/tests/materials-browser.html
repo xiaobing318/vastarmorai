@@ -1168,6 +1168,10 @@
         await settle();
         expect($('.sheet .primary').disabled && $(nextFactPage).disabled && $('.sheet').textContent.includes('不直接进入答案'),
           'Missing guidance constraints');
+        input('.sheet textarea', guide + '\u200B');
+        await settle();
+        expect($('.sheet .primary').disabled && $(nextFactPage).disabled && $('.sheet [role=alert]').textContent.includes('P2')
+          && $('.sheet [role=alert]').textContent.includes('格式字符'), 'Invalid Unicode guide did not identify its location');
         input('.sheet textarea', guide);
         await settle();
         await click(fact(3) + 'input[type=checkbox]');
@@ -1182,13 +1186,24 @@
         await click('.sheet .accept-page');
         await click('.sheet .primary');
         expect($('[aria-labelledby=confirm-title]').textContent.includes('53'), 'Missing mixed-decision summary');
+        const operationKey = 'vastarmorai.admin.review.official';
+        const lookups = review.lookups;
+        review.rejectFirst = true;
+        await click(confirmSheet);
+        const rejectedId = writes.at(-1).body.operationId;
+        expect(review.lookups === lookups && !sessionStorage.getItem(operationKey) && $('.sheet[open] [role=alert]')?.textContent.includes('P2')
+          && document.activeElement === $('.sheet textarea') && $('.sheet textarea').value === guide && $(fact(3) + 'input[type=checkbox]').checked
+          && $('.sheet .summary').textContent.includes('53'), 'A first-chunk 400 lost the error, location or cross-page draft');
+        input('.sheet textarea', guide + ' ');
+        await settle();
+        await click('.sheet .primary');
         const send = $(confirmSheet);
         send.click();
         send.click();
         await settle();
-        const operationKey = 'vastarmorai.admin.review.official';
         expect($('.submission .primary') && review.batches[1].length === 1 && sessionStorage.getItem(operationKey) ===
-          review.batches[1][0].operationId && !JSON.stringify(sessionStorage).includes(guide), 'Receipt recovery or privacy failure');
+          review.batches[1][0].operationId && review.batches[1][0].operationId !== rejectedId
+          && !JSON.stringify(sessionStorage).includes(guide), 'Receipt recovery or privacy failure');
         await click('.submission .primary');
         const decisions = review.batches[1].flatMap(chunk => chunk.items);
         expect(review.batches[1].length === 2 && decisions.length === 53 && new Set(decisions.map(d => d.itemId)).size === 53
@@ -1200,6 +1215,39 @@
           'Lost commit acknowledgement was resubmitted or marked complete');
         await click('.submission button');
         expect(!sessionStorage.getItem(operationKey) && text().includes('审核已完成'), 'Receipt was not finalized');
+        review.failNext = true;
+        await click('.sheets .inspect');
+        await click(fact(2) + '[value=accept]');
+        await click('.sheet .primary');
+        await click(confirmSheet);
+        const failedId = sessionStorage.getItem(operationKey);
+        expect(failedId && $('.submission .primary')?.textContent.includes('确认失败并结束') &&
+          !$('.submission').textContent.includes('返回资料列表'), 'A failed receipt could be left open on the server');
+        const acknowledge = $('.submission .primary');
+        acknowledge.click();
+        acknowledge.click();
+        await settle();
+        expect(review.aborts === 1 && sessionStorage.getItem(operationKey) === failedId &&
+          $('.sheets .inspect').disabled && $('.submission [role=alert]'), 'Unconfirmed or double acknowledgement lost the operation');
+        review.offline = false;
+        await click('[data-view=workbench]');
+        await click('.workbench [data-review=pending]');
+        expect($('.submission .primary')?.textContent.includes('确认失败并结束') && sessionStorage.getItem(operationKey) === failedId,
+          'A failed receipt could not be resumed after leaving the sheet');
+        await click('.submission .primary');
+        expect(review.aborts === 2 && !sessionStorage.getItem(operationKey) && !$('.sheets .inspect').disabled
+          && writes.at(-1).path === '/review-sheets/operations/' + failedId + '/abort'
+          && writes.filter(w => w.path === '/review-sheets/commit').length === 2, 'Failure acknowledgement was not reconciled');
+        review.failNext = true;
+        await click('.sheets .inspect');
+        await click(fact(2) + '[value=accept]');
+        await click('.sheet .primary');
+        await click(confirmSheet);
+        const secondFailure = sessionStorage.getItem(operationKey);
+        await click('.submission .primary');
+        expect(secondFailure && secondFailure !== failedId && !sessionStorage.getItem(operationKey)
+          && writes.at(-1).path === '/review-sheets/operations/' + secondFailure + '/abort' && !$('.submission'),
+          'A successful failure acknowledgement did not close the matching operation');
         await click('.sheets .history');
         expect(text().includes('自动核准') && text().includes('人工核准') && !$('.reviews option[value=pending]'),
           'Approval origin missing or legacy queue still actionable');

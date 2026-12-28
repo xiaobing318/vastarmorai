@@ -4,8 +4,9 @@
   import { libraryError, readMaterial, root, unknownWrite, writeMaterial } from './materials';
   import { validReceipt, validStage, type Receipt, type ReviewChunk } from './review-sheets';
 
-  let { t, request, id, chunks, disabled, stale, onfinish }: {
+  let { t, request, id, chunks, disabled, stale, oninvalid, onstaged, onfinish }: {
     t: Localize; request: typeof api; id: string; chunks?: ReviewChunk[]; disabled: boolean; stale: boolean;
+    oninvalid: (chunk: ReviewChunk) => void; onstaged: () => void;
     onfinish: (receipt?: Receipt) => void;
   } = $props();
   const path = root + '/review-sheets';
@@ -15,11 +16,17 @@
   let progress = $state(0), conflict = $state(false), digest = '';
   const staged = $derived(receipt?.state === 'staging' || receipt?.state === 'staged');
   const running = $derived(receipt?.state === 'queued' || receipt?.state === 'processing');
+  const failed = $derived(receipt?.state === 'failed');
   const missing = $derived(failure instanceof ApiError && failure.status === 404 && !receipt);
   const blocked = $derived(stale || disabled || conflict);
 
   function store(reply: Receipt) {
     if (!validReceipt(id, reply, chunks)) throw new ApiError(0, 'materials_write_unknown', '');
+    const closed = reply.state === 'aborted' || reply.state === 'expired';
+    if (failed && (reply.sheetId !== receipt?.sheetId || (!closed && reply.state !== 'failed'))) {
+      throw new ApiError(0, 'materials_write_unknown', '');
+    }
+    if (chunks && !progress) onstaged();
     if (chunks && (reply.state === 'staged' || reply.state === 'staging')) {
       if (reply.seq! < progress - 1 || reply.seq! > progress || (digest && reply.digest !== digest)) {
         throw new ApiError(0, 'materials_write_unknown', '');
@@ -27,6 +34,7 @@
       progress = reply.seq! + 1;
       digest = reply.digest ?? '';
     }
+    if (failed && closed) return onfinish();
     receipt = reply;
     if (reply.state === 'done') onfinish(reply);
   }
@@ -37,14 +45,15 @@
       if (!signal.aborted) store(reply);
     } catch (error) {
       if (!signal.aborted) {
-        receipt = undefined;
+        // A failed operation still blocks migration until its owner acknowledges it.
+        if (!failed) receipt = undefined;
         failure = error;
       }
     }
   }
 
   async function run(action: 'send' | 'check' | 'abort') {
-    if (busy || signal.aborted || (action === 'abort' && !staged)) return;
+    if (busy || signal.aborted || (action === 'abort' && !staged && !failed)) return;
     busy = true;
     failure = undefined;
     try {
@@ -61,6 +70,7 @@
         const reply = await writeMaterial<Receipt>(request, path + '/stage', chunk, signal);
         signal.throwIfAborted();
         if (!validStage(chunk, reply)) throw new ApiError(0, 'materials_write_unknown', '');
+        if (!i) onstaged();
         progress = i + 1;
         digest = reply.digest ?? '';
       }
@@ -69,11 +79,15 @@
       if (!signal.aborted) store(reply);
     } catch (error) {
       if (signal.aborted) return;
+      if (action === 'send' && chunks && !progress && error instanceof ApiError && error.status === 400) {
+        oninvalid(chunks[0]);
+        return;
+      }
       failure = error;
       if (error instanceof ApiError && error.status === 409 && error.code !== 'materials_busy') conflict = true;
       // A response can be lost after any chunk or after commit. Resolve the exact id before offering a retry.
       await lookup();
-      if (receipt && (unknownWrite(error) || running)) failure = undefined;
+      if (receipt && !failed && (unknownWrite(error) || running)) failure = undefined;
     } finally {
       busy = false;
     }
@@ -125,10 +139,15 @@
       {/if}
       <button disabled={busy} onclick={() => run('abort')}>{t('放弃暂存', 'Discard staged decisions')}</button>
     {/if}
-    {#if running || staged || !receipt}
+    {#if failed}
+      <button class="primary" disabled={busy} onclick={() => run('abort')}>
+        {t('确认失败并结束', 'Acknowledge failure and close')}
+      </button>
+    {/if}
+    {#if running || staged || failed || !receipt}
       <button disabled={busy} onclick={() => run('check')}>{t('查询回执', 'Check receipt')}</button>
     {/if}
-    {#if missing || (receipt && !running && !staged)}
+    {#if missing || receipt?.state === 'aborted' || receipt?.state === 'expired'}
       <button disabled={busy} onclick={() => onfinish()}>{t('返回资料列表', 'Back to documents')}</button>
     {/if}
   </div>

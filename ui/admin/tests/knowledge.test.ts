@@ -349,13 +349,27 @@ test('sheet choices require both document and occurrence permission', () => {
   assert.equal(allowed(sheet, {...candidate, proof: conflict}, 'accept'), false);
 });
 
+test('guide validation follows the ledger on Unicode categories, whitespace and code point length', () => {
+  const page = {sheetId: 'sheet', version: 9, revision: 'r', epoch: 3, snapshot: 's'} as SheetPage;
+  const chunk = (guide: string) => reviewChunks(page, 'id', [{itemId: 'one', choice: 'guide', guide}]);
+  for (const guide of ['句\n子\t𠮷', '𠮷'.repeat(1000), '🌐'.repeat(999) + '\n']) {
+    assert.ok(validGuide(guide));
+    assert.equal(chunk(guide)[0].items[0].guide, guide.trim());
+  }
+  for (const guide of [' ', ' \t\n', '𠮷'.repeat(1001), ' ' + '𠮷'.repeat(1000), 'a\rb', '\u0000b',
+    'a\u0085b', '\uFEFFb', 'a\u200Bb', 'a\u200Db', 'a\u202Eb', 'a\uD800', '\uDC00b']) {
+    assert.equal(validGuide(guide), false, JSON.stringify(guide.slice(0, 10)));
+    assert.throws(() => chunk(guide));
+  }
+});
+
 test('mixed review chunks strip untrusted fields, omit exclusions and fit exact JSON byte and count limits', () => {
   const page = {sheetId: 'sheet', version: 9, revision: 'revision', epoch: 3, snapshot: 'snapshot', title: 'private'} as SheetPage;
   const ordinary = Array.from({length: 101}, (_, i) => ({itemId: 'id-' + i, choice: 'accept' as const, guide: 'unused'}));
   const full = reviewChunks(page, 'id', ordinary);
   assert.deepEqual(full.map(chunk => [chunk.seq, chunk.last, chunk.items.length]), [[0,false,50], [1,false,50], [2,true,1]]);
   const custom = '测🌀"\n'.repeat(250);
-  assert.ok(validGuide('  ' + custom + ' '));
+  assert.ok(validGuide(custom));
   assert.equal(validGuide(custom + '1'), false);
   assert.equal(validGuide(' \t\n'), false);
   const choices = Array.from({length: 190}, (_, i) => ({itemId: 'fact-' + i, choice: 'guide' as const, guide: custom}));
