@@ -487,11 +487,23 @@ class Intake(knowledge_batch.BatchQueue):
         db.execute("UPDATE jobs SET args=json_remove(args,'$.claim') WHERE status='running' "
                    "AND action IN ('enrich','reprocess','import','approve')")
 
-    def urgent(self) -> bool:
+    def urgent(self, *, decisions_only: bool = False) -> bool:
         if not self.path.exists():
             return False
         with self._db() as db:
-            return knowledge_batch.blocks_review(db)
+            return knowledge_batch.urgent(db) if decisions_only else knowledge_batch.blocks_review(db)
+
+    @contextmanager
+    def revision_cutover(self):
+        """Order rollback and official approvals against admitted restrictions.
+
+        Close the queue before switching the pointer. Ordinary batches, including
+        compensation, retain their own rollback checks.
+        """
+        with self._batch_gate:
+            if self.urgent(decisions_only=True):
+                raise CancelledError
+            yield
 
     @contextmanager
     def review_cutover(self, *, safety_owner=None):

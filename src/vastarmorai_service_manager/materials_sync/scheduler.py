@@ -339,6 +339,8 @@ class Scheduler:
             if action == "rollback":
                 if target is None or revision != head.revision:
                     raise RuntimeError("资料版本已变化")
+                if self.intake and self.intake.urgent(decisions_only=True):
+                    raise CancelledError
                 report = {"candidate": self.repository.prepare_rollback(target), "complete": True}
             elif action == "review" and review is not None:
                 from . import reviews
@@ -373,14 +375,16 @@ class Scheduler:
                     if not targets.readers or self._cancelled():
                         raise CancelledError
                 guard = {}
-                if review is not None and review["action"] == "approve" and self.intake:
+                if action == "rollback" and self.intake:
+                    guard["activation"] = self.intake.revision_cutover
+                elif review is not None and review["action"] == "approve" and self.intake:
                     from . import review_ledger
 
                     @contextmanager
                     def approval():
                         # Serialize the final pointer change with a sheet refusal,
                         # leaving both preload rounds free of the intake lock.
-                        with self.intake._batch_gate:
+                        with self.intake.revision_cutover():
                             review_ledger.check_approval(self.repository, review["revision"])
                             yield
 
