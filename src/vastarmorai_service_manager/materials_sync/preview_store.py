@@ -132,10 +132,12 @@ def disable_official(intake, revision: str, key: str) -> None:
     with intake.preview_lock:
         if not digest or intake.repository.head().revision != revision:
             raise StaleRevision("资料版本已变化")
-        with connection(intake, update=True) as db:
-            db.execute("INSERT OR IGNORE INTO preview_disabled VALUES(?)", (digest,))
+        # Advance the revision and persist the transferable denial before the
+        # private queue. A crash at either side of its commit must stay blocked.
         veto.disable_image(intake.repository, revision, digest)
         intake.preview_view = None
+        with connection(intake, update=True) as db:
+            db.execute("INSERT OR IGNORE INTO preview_disabled VALUES(?)", (digest,))
 
 
 @contextmanager

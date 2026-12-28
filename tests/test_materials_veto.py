@@ -1,5 +1,7 @@
 """Portable review denials never carry a proposal, a grant or a private cache."""
 
+from contextlib import contextmanager
+
 import pytest
 
 from tests.test_knowledge_files import _picture
@@ -210,6 +212,34 @@ def test_unfinished_image_opt_out_blocks_replacement(repo, tmp_path):
         db.execute("INSERT INTO preview_disabled VALUES(?)", (row["sha256"],))
     with pytest.raises(ValueError, match="无法对应"):
         _merge(repo, incoming)
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_image_opt_out_survives_interruption_between_databases(repo, tmp_path, monkeypatch, after):
+    _site(repo)
+    _approve(repo)
+    queue = Intake(repo)
+    revision = repo.head().revision
+    original, = preview_store.official_images(queue, revision)
+    connect = preview_store.connection
+
+    @contextmanager
+    def interrupt(queue, **options):
+        if not after and options.get("update"):
+            raise InterruptedError
+        with connect(queue, **options) as db:
+            yield db
+        if after and options.get("update"):
+            raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(preview_store, "connection", interrupt)
+        with pytest.raises(InterruptedError):
+            preview_store.disable_official(queue, revision, original["key"])
+    assert repo.head().revision != revision
+    assert preview_store.official_images(queue, repo.head().revision)[0]["blocked"]
+    moved = _export(repo, tmp_path)
+    assert preview_store.official_images(Intake(moved), moved.head().revision)[0]["blocked"]
 
 
 def test_unmapped_local_registration_cannot_be_ignored_on_replace(repo, tmp_path):

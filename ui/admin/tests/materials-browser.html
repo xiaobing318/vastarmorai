@@ -209,6 +209,7 @@
             expect(body.key === officialFile.key && body.revision === status.revision
               && Object.keys(body).length === 2, 'Preview withdrawal was not bound to one original and revision');
             officialFile.blocked = true;
+            status.revision = 'library:7';
             return response({blocked: true});
           case 'GET /versions': return response({ items: editions, version: status.version,
             versionName: status.versionName, latestVersionName: status.latestVersionName,
@@ -1179,7 +1180,10 @@
         expect(!officialFile.blocked, 'Cancel wrote a withdrawal');
         await click(manager + ' .file .block');
         await click(manager + ' .actions .block');
-        expect(officialFile.blocked && $(manager).textContent.includes('已手动停用') && !$(manager + ' .block'),
+        expect(officialFile.blocked && status.revision === 'library:7', 'Successful withdrawal did not advance the revision');
+        expect($(manager) && previewReads === 3, 'Did not reload the open list at the new revision');
+        expect(!$(manager + ' [role=alert]'), 'Preview list refresh failed after withdrawal');
+        expect($(manager).textContent.includes('已手动停用') && !$(manager + ' .block'),
           'Blocked original still offered a write action');
         await click(manager + ' .actions button');
         expect(waitReads === 0, 'Ordinary polling enumerated the analysis queue');

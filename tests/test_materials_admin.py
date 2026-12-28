@@ -377,8 +377,16 @@ async def test_admin_can_only_disable_current_official_previews_even_without_cla
         renderer = preview_refs.Renderer()
         assert renderer.read(queue, "reader", "viewer", item["ref"], "info", 0, 0)["width"] == 30
         assert (await client.post(path, json=body)).raise_for_status().json() == {"blocked": True}
-        assert (await client.get(path, params=params)).json()["items"] == [original | {"blocked": True}]
-        assert not preview_refs.register(queue, "reader", "viewer", revision, items)
+        assert (await client.get(path, params=params)).status_code == 409
+        assert (await client.post(path, json=body)).status_code == 409
+        latest = repo.head().revision
+        assert latest != revision
+        listed = (await client.get(path, params={"revision": latest})).raise_for_status().json()
+        current, = listed["items"]
+        assert current["key"] != original["key"]
+        assert current == original | {"blocked": True, "key": current["key"]}
+        assert (await client.post(path, json=body | {"revision": latest})).status_code == 409
+        assert not preview_refs.register(queue, "reader", "viewer", latest, items)
         with pytest.raises(catalog.StaleRevision):
             renderer.read(Intake(repo), "reader", "viewer", item["ref"], "info", 0, 0)
 
@@ -580,9 +588,9 @@ async def test_portable_export_rebuilds_only_requested_history_and_reachable_blo
     assert response.status_code == 200 and ticket["filename"] in response.headers["content-disposition"]
     assert ticket["filename"] == ("materials-2026-12-18-00-00-00.sqlite3" if single
                                   else "materials-all-2026-12-18-00-00-01.sqlite3")
-    for marker in (b"candidate-only", b"live-only", b"machine-only.txt", repo.head().uuid.encode()):
+    for marker in (b"candidate-only", b"live-only", b"report-only", b"machine-only.txt", repo.head().uuid.encode()):
         assert marker not in response.content
-    for marker in (b"body-only-3", b"page-only-3", b"image-only-3", b"report-only"):
+    for marker in (b"body-only-3", b"page-only-3", b"image-only-3"):
         assert (marker in response.content) == (not single)
     db = Repository(repo.path.parent / "target" / "materials.sqlite3")
     db.path.parent.mkdir()
@@ -594,7 +602,10 @@ async def test_portable_export_rebuilds_only_requested_history_and_reachable_blo
     assert db.confirmed_versions() == ((2,) if single else (3, 2, 1))
     assert db.snapshot(2).restrictions == {_DOC_PATH: "核验已撤回"} and db.withdrawn() == {"image"}
     assert not db.maintenance("localChanges") and not db.report("live-only")
-    assert bool(db.report("report-only")) == (not single)
+    assert not db.report("report-only")
+    with database.reader(db.path) as restored:
+        history = restored.execute("SELECT kind,status,progress,report FROM tasks").fetchall()
+        assert history == ([] if single else [("check", "success", "{}", '{"complete":true}')])
     for version in db.confirmed_versions():
         assert db.snapshot(version).documents == repo.snapshot(version).documents
         assert db.identities(version) == repo.identities(version)

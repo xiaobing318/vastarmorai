@@ -37,9 +37,7 @@
       'Uncertain results and processing errors defer the preview. The service retries a limited number of times. Blocked images and pages stay hidden. Approved text can still be used in answers.')}</p>
     <p class="quiet">{t('如发现敏感画面，可在下方停用官网原件预览，或在“后台录入”中撤下对应资料。要撤销官网事实的核准，请在“任务与审核”的“官网审核”中选择“已确认”。重新打开会话时会再次核验，已发到浏览器的画面无法收回。',
       'For sensitive images, disable previews of the official file below or withdraw the item in Imports. To revoke an official fact, select Approved under Website review. Reopening a chat checks access again. Images already sent to a browser cannot be recalled.')}</p>
-    {#key data.revision}
-      <OfficialPreviews {t} {request} revision={data.revision} disabled={!!readError} onrefresh={poll} />
-    {/key}
+    <OfficialPreviews {t} {request} revision={data.revision} disabled={!!readError} onrefresh={poll} />
   </details>
 {/if}
 
