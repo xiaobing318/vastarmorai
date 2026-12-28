@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import filecmp
 import hashlib
+from operator import itemgetter
 import os
 from pathlib import Path
 import runpy
@@ -132,7 +133,15 @@ def _download(previous: Package, current: Package, delta: updater.Delta | None, 
 def _check_cache(cache: Path, *packages: Package) -> None:
     expected = {p.path.name for p in packages}
     if packages:
-        assert state.read_json(cache / "managed-packages.json") == {"version": 1, "files": sorted(expected)}
+        records = []
+        for item in packages:
+            info = (cache / item.path.name).stat()
+            records.append({"version": item.version, "sha256": item.sha256,
+                            "size": info.st_size, "device": info.st_dev, "inode": info.st_ino})
+        inventory = state.read_json(cache / "managed-packages.json")
+        assert set(inventory) == {"version", "files"} and inventory["version"] == 2
+        by_version = itemgetter("version")
+        assert sorted(inventory["files"], key=by_version) == sorted(records, key=by_version)
         expected.add("managed-packages.json")
     assert {p.name for p in cache.iterdir()} == expected | {"launcher.lock"}
     for package in packages:
@@ -144,6 +153,7 @@ def _fixture(root: Path, version: str) -> Package:
     tree = root / version
     control = tree / "DEBIAN"
     control.mkdir(parents=True)
+    control.chmod(0o755)
     (control / "control").write_text(
         f"Package: vastarmorai\nArchitecture: amd64\nVersion: {version}\n"
         "Maintainer: Test <test@example.org>\nDescription: private patch fixture\n", encoding="ascii",

@@ -322,6 +322,7 @@ def test_real_patch_round_trip_from_release_script_to_client(github, tmp_path, m
 def test_native_deb_control_read_only(tmp_path, product, architecture, monkeypatch):
     control = tmp_path / "source" / "DEBIAN"
     control.mkdir(parents=True)
+    control.chmod(0o755)
     (control / "control").write_text(
         f"Package: {product}\nArchitecture: {architecture}\nVersion: {NEW}\n"
         "Maintainer: Test <test@example.org>\nDescription: fixture\n", encoding="ascii",
