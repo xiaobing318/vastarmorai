@@ -91,7 +91,7 @@ def _worker(client, gateway, db, model, key):
     _require(not current["running"] and current["nextAt"] is None
              and not current["visionProgress"]["unreleased"], "合成测试存在其他更新任务或槽释放异常")
     info = knowledge_live._model(runtime, db.parents[2] / "state/logs", current["visionProgress"],
-                                 diagnostic=True, key=key, model=model)
+                                 diagnostic=True, key=key, model=model, requested=current["reasoning"]["savedByStage"])
     return processes.identity(info["workerPid"])
 
 

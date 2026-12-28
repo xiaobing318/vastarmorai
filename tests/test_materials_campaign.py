@@ -75,6 +75,50 @@ def _official(client, gateway, db, model, key, *, run, selected):
     assert selected == ("eligible",) and run.info["model"] == model and run.digests["embedding"]
 
 
+@pytest.mark.parametrize("fault", ["none", "no-level", "switched", "dispatched", "revision", "idle"])
+def test_minimum_native_profile_is_pinned_before_first_dispatch(tmp_path, monkeypatch, fault):
+    from tests import materials_latency, materials_scenarios, materials_stages as stages
+
+    db = tmp_path / "home" / "data" / "profile" / "materials.sqlite3"
+    log = tmp_path / "home/state/logs/run/supervisor.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("materials-vision dispatch monotonic_ns=64 purpose=understand" if fault == "dispatched" else "")
+    info = dict(identity="a" * 64, levels=[] if fault == "no-level" else ["low", "xhigh"],
+                savedByStage=stages.selections("auto"))
+    requested = dict.fromkeys(stages.FIELDS, "low")
+    settings = dict(enabled=False, hybrid=True, idleSeconds=matrix.capture.IDLE_SECONDS,
+                    **stages.settings(requested, info["identity"]))
+    events = []
+    monkeypatch.setattr(materials_scenarios, "_capabilities", lambda client, model: info)
+    monkeypatch.setattr(matrix.installed, "sync_settings", lambda client: dict(revision=1, settings=settings))
+    monkeypatch.setattr(matrix.materials_versions, "status", lambda client: {"visionProgress": {}})
+
+    def save(client, source, chosen):
+        assert source == info and chosen == requested
+        events.append("save")
+        return dict(info, savedByStage=chosen, effectiveByStage=chosen,
+                    identity="b" * 64 if fault == "switched" else source["identity"])
+
+    def put(path, *, json):
+        assert path == matrix.materials_versions.API + "/settings"
+        assert json == dict(revision=1, settings={"idleSeconds": materials_latency.IDLE_SECONDS})
+        events.append("resume")
+        result = dict(settings=settings if fault == "idle" else settings | json["settings"],
+                      revision=1 if fault == "revision" else 2)
+        return SimpleNamespace(raise_for_status=lambda: SimpleNamespace(json=lambda: result))
+
+    monkeypatch.setattr(materials_scenarios, "_save", save)
+    args = SimpleNamespace(put=put), "model", db, "run", SimpleNamespace(event=lambda step, **kw: events.append(step))
+    if fault == "none":
+        matrix._select_minimum(*args)
+        assert events == ["save", "resume", "minimum-low"]
+    else:
+        with pytest.raises(ValueError):
+            matrix._select_minimum(*args)
+        assert ("resume" in events) == (fault in ("revision", "idle"))
+        assert "minimum-low" not in events
+
+
 def _synthetic(client, gateway, db, model, key, *, run, seed, converters, attribute):
     assert attribute is True
     assert seed == 791 and run.info["model"] == model and run.digests["file"]

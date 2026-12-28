@@ -405,6 +405,13 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     sync["hybrid"] = missing or args.hybrid
     if sync["hybrid"] or getattr(args, "materials_only", False):
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
+    if getattr(args, "select_effort", False):
+        from tests import materials_capture
+
+        if (restart or not args.live or not args.materials_only or not args.hybrid or args.full_update
+                or not snapshot or not args.frozen_sha256 or args.capture_originals or args.frozen_complete):
+            raise ValueError("对照档位仅允许在新建的隔离分层副本中设置")
+        sync["idleSeconds"] = materials_capture.IDLE_SECONDS
     if getattr(args, "capture_originals", False):
         from tests import materials_capture
 

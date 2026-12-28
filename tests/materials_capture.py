@@ -82,6 +82,10 @@ def check_idle(settings: dict, progress: dict, logs: Path, run_id: str) -> None:
     if (settings.get("enabled") is not False or settings.get("hybrid") is not False
             or settings.get("idleSeconds") != IDLE_SECONDS):
         raise ValueError("采集配置改变，丢弃本轮原件")
+    check_undispatched(progress, logs, run_id)
+
+
+def check_undispatched(progress: dict, logs: Path, run_id: str) -> None:
     if not (logs / run_id / "supervisor.log").is_file():
         raise ValueError("缺少独立监管进程的调度证据")
     if (progress.get("active") or progress.get("unreleased") or progress.get("done")

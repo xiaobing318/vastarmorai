@@ -53,6 +53,33 @@ def _highest(names, peaks) -> str:
     return max(names, key=peaks.__getitem__)
 
 
+def _select_minimum(client, model, db, run_id, report):
+    """Select the first supported native level before permitting any dispatch on the new copy."""
+    from tests import materials_latency, materials_scenarios, materials_stages
+
+    info = materials_scenarios._capabilities(client, model)
+    if info["savedByStage"] != materials_stages.selections("auto") or not info["levels"]:
+        raise ValueError("对比档位需要未修改且可选择推理档位的新配置")
+    requested = dict.fromkeys(materials_stages.FIELDS, info["levels"][0])
+    active = materials_scenarios._save(client, info, requested)
+    before = installed.sync_settings(client)
+    settings = before["settings"]
+    if (settings["enabled"] or not settings["hybrid"] or settings["idleSeconds"] != capture.IDLE_SECONDS
+            or active["identity"] != info["identity"] or active["levels"] != info["levels"]
+            or active["effectiveByStage"] != requested or active["savedByStage"] != requested
+            or not materials_stages.settings(requested, info["identity"]).items() <= settings.items()):
+        raise ValueError("隔离对照配置或实际档位未生效")
+    capture.check_undispatched(materials_versions.status(client)["visionProgress"],
+                               db.parents[2] / "state/logs", run_id)
+    changes = {"idleSeconds": materials_latency.IDLE_SECONDS}
+    result = client.put(materials_versions.API + "/settings", json={
+        "revision": before["revision"], "settings": changes}).raise_for_status().json()
+    if result["settings"] != settings | changes or result["revision"] == before["revision"]:
+        raise ValueError("未能恢复对比空闲时间")
+    report.event("minimum-" + info["levels"][0], digests={"identity": info["identity"]},
+                 supported=len(info["levels"]), stages=len(requested), idleSeconds=changes["idleSeconds"])
+
+
 def _hold(client, gateway, db, run_id, started, report):
     # Count wall time from this deployment's readiness, never add separate restarts.
     while True:
@@ -105,6 +132,7 @@ class Campaign:
         args.model = model
         args.hybrid = args.dual_mcp = evaluating
         args.capture_originals = not evaluating
+        args.select_effort = evaluating and getattr(args, "effort", "auto") == "minimum"
         args.frozen_sha256 = archive.checksum if archive else None
         args.frozen_complete = archive is self.source if archive else None
         args.record_peaks = record_peaks
@@ -149,12 +177,16 @@ class Campaign:
         if not self.sample or not self.source or not self.selected or model not in self.models or self.sustained:
             raise RuntimeError("需要冻结的分层样本和已验证的预设")
         self.peaks.pop(model, None)
-        with self._report("S9", "comparison", model, self.sample) as report:
+        minimum = getattr(self.args, "effort", "auto") == "minimum"
+        case = "comparison-minimum" if minimum else "comparison"
+        with self._report("S9", case, model, self.sample) as report:
             observed = []
             with self._deploy(model, report, self.sample, evaluating=True,
                               record_peaks=observed.append) as (client, gateway, db, key):
                 start = time.monotonic()
                 _, runtime = materials_live._runtime(db, gateway)
+                if minimum:
+                    _select_minimum(client, model, db, runtime["runId"], report)
                 inputs = (client, gateway, db, model, key)
                 # Keep independent measurements when a model missed evidence.
                 # Timeouts, identity changes and incomplete operations still abort.
@@ -210,6 +242,8 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--models", nargs=3, required=True)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--effort", choices=("auto", "minimum"), default="auto",
+                        help="分别执行自动档或在三套独立副本中用管理 API 选择各模型支持的首档")
     parser.set_defaults(installed=False, context=None, live=True, materials_only=True, full_update=False,
                         manual_update=False, latency=False, hybrid=True)
     args = parser.parse_args()

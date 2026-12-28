@@ -619,6 +619,8 @@ mkdir -p build/validation
 .venv/bin/python -IB tests/validation_report.py --reports "$PWD/build/validation" --summary
 ```
 
+默认按后台自动档运行。另做低档对照时可以在 `tests.materials_campaign` 命令末尾添加 `--effort minimum`。每个分层副本先延长空闲等待，通过管理接口把有效性、理解、复核和公开审图设为该模型支持的首档。检查尚未派发且身份、四档和配置修订一致后，恢复 5 秒等待。空结果确认仍遵循程序的最高档规则。预设文件、草稿和样本规模不随档位改变。按报告中的 `comparison` 与 `comparison-minimum` 分组，不混合两组的时间或覆盖率，跨次对照前还要核对原件及合成样本摘要。
+
 ```mermaid
 flowchart LR
   A[全量与增量复查] --> B{无理解记录且摘要一致}
