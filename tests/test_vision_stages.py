@@ -3,8 +3,6 @@
 import asyncio
 from dataclasses import FrozenInstanceError
 from functools import partial
-import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +12,7 @@ from tests.test_reasoning_policy import service
 from tests.test_vision_dispatch import dispatch
 from tests.test_vision_policy_wave import trial
 from tests.test_vision_wave import server
+from tests.vision_telemetry import LiveSample
 from vastarmorai_service_manager.materials_sync import reasoning_policy, vision_model as model
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 from vastarmorai_service_manager.materials_sync.vision_execution import capture, digest
@@ -145,7 +144,7 @@ async def test_only_matching_purposes_can_use_the_measured_tier(trial):
     vision = trial.vision
     capacity = vision.capacity
     capacity.key = "a" * 64
-    capacity.latest = SimpleNamespace(sampled_ns=time.monotonic_ns())
+    capacity.latest = LiveSample()
     capacity.limit = capacity.target = 3
     assert capacity.width("verify") == 1
     capacity._bind_purposes()
