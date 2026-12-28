@@ -1,0 +1,318 @@
+"""Set VASTARMORAI_TEST_CONVERTERS to a packaged tools directory to require native tests."""
+
+from __future__ import annotations
+
+from base64 import b64decode
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from zipfile import ZipFile
+
+import psutil
+import pytest
+
+from vastarmorai_service_manager.materials_sync import conversion_sandbox as sandbox
+from vastarmorai_service_manager.materials_sync.conversion_sandbox import ConversionError, run_converter
+
+if sys.platform == "linux":
+    from vastarmorai_service_manager.materials_sync import conversion_sandbox_linux as platform
+elif sys.platform == "win32":
+    from vastarmorai_service_manager.materials_sync import conversion_sandbox_windows as platform
+else:
+    pytest.skip("Ubuntu and Windows only", allow_module_level=True)
+
+_PDF = ["--convert-to", "pdf:impress_pdf_Export", "--outdir", "{outdir}", "{input}"]
+_GIF = b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+_BUNDLE = os.getenv("VASTARMORAI_TEST_CONVERTERS")
+_native = pytest.mark.skipif(not _BUNDLE, reason="requires packaged converters")
+
+
+def _tool(directory: Path, tool="ffprobe") -> Path:
+    job = sandbox.Job(tool, directory, (), ".gif", None, 1024, 0, None)
+    path = directory / job.executable
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    return path
+
+
+def _convert(tools, **changes):
+    options = dict(tool="ffprobe", source=_GIF, args=["{input}"], suffix=".gif", tools=tools)
+    try:
+        return run_converter(**(options | changes))
+    except ConversionError as exc:
+        if _BUNDLE and isinstance(exc.__context__, OSError):
+            # Expose OS diagnostics only for our synthetic fixtures in the native test job.
+            raise exc from exc.__context__
+        raise
+
+
+@pytest.mark.parametrize("options", [
+    {"tool": "sh"}, {"suffix": "/../secret"}, {"suffix": ".gif:secret"}, {"max_output": 0},
+    {"max_output": 256 << 20}, {"timeout": float("nan")}, {"output": "../input.pdf"},
+    {"tool": "soffice", "output": None}, {"args": ["-i", "a\0b"]},
+])
+def test_reject_unsafe_requests_without_starting_a_process(tmp_path, options):
+    with pytest.raises(ConversionError) as failure:
+        _convert(tmp_path, **options)
+    assert failure.value.reason == "invalid"
+
+
+def test_missing_or_unusable_sandbox_does_not_fall_back(tmp_path, monkeypatch):
+    with pytest.raises(ConversionError) as failure:
+        _convert(tmp_path)
+    assert failure.value.reason == "unavailable"
+
+    def unavailable(*args):
+        raise OSError(str(tmp_path / "secret"))
+
+    _tool(tmp_path)
+    monkeypatch.setattr(platform, "prepare", unavailable)
+    with pytest.raises(ConversionError) as failure:
+        _convert(tmp_path)
+    assert failure.value.reason == "unavailable"
+    assert str(tmp_path) not in str(failure.value)
+    with pytest.raises(CancelledError):
+        _convert(tmp_path, cancelled=lambda: True)
+
+
+def test_reject_oversized_and_aliased_input_before_launch(tmp_path, monkeypatch):
+    _tool(tmp_path)
+    monkeypatch.setattr(platform, "prepare", lambda *args: pytest.fail("started a converter"))
+    original = tmp_path / "original"
+    with original.open("wb") as stream:
+        stream.truncate((32 << 20) + 1)
+    with pytest.raises(ConversionError) as failure:
+        _convert(tmp_path, source=original)
+    assert failure.value.reason == "limit"
+    original.write_bytes(_GIF)
+    alias = tmp_path / "alias"
+    os.link(original, alias)
+    with pytest.raises(ConversionError):
+        _convert(tmp_path, source=alias)
+
+
+def test_single_lease_is_cancellable_and_released(tmp_path):
+    _tool(tmp_path)
+    job = sandbox.Job("ffprobe", tmp_path, (), ".gif", None, 1, time.monotonic() + 5, None)
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with platform.lease(job):
+            future = worker.submit(_convert, tmp_path, cancelled=stop.is_set)
+            time.sleep(0.06)
+            assert not future.done()
+            stop.set()
+            with pytest.raises(CancelledError):
+                future.result(timeout=3)
+        with platform.lease(job):
+            pass
+
+
+@pytest.mark.parametrize("case", ["restart", "repeat", "hardlink", "extra", "large", "missing"])
+def test_office_uses_one_disposable_profile_and_checks_outputs(tmp_path, monkeypatch, case):
+    _tool(tmp_path, "soffice")
+    seen = []
+    profile = []
+    canary = tmp_path / "private"
+    canary.write_bytes(b"secret")
+
+    @contextmanager
+    def prepare(job, root, data):
+        out = root / "out"
+        out.mkdir()
+
+        @contextmanager
+        def launch(stdout):
+            args = job.arguments(root / "input.pptx", out, root)
+            profile.append(args[0])
+            seen.append(root)
+            if case in ("restart", "repeat") and (len(seen) == 1 or case == "repeat"):
+                yield lambda: 81
+                return
+            target = out / "input.pdf"
+            if case == "hardlink":
+                os.link(canary, target)
+            elif case != "missing":
+                target.write_bytes(b"PDF" if case != "large" else bytes(33))
+            if case == "extra":
+                (out / "private.txt").write_bytes(b"extra")
+            yield lambda: 0
+
+        yield launch
+
+    monkeypatch.setattr(platform, "prepare", prepare)
+    options = dict(tool="soffice", suffix=".pptx", args=_PDF, output="input.pdf", max_output=32)
+    if case == "restart":
+        assert _convert(tmp_path, **options) == b"PDF"
+        assert profile[0] == profile[1] and profile[0].startswith("-env:UserInstallation=file:")
+    else:
+        with pytest.raises(ConversionError):
+            _convert(tmp_path, **options)
+    assert len(seen) == (2 if case in ("restart", "repeat") else 1)
+    assert all(not root.exists() for root in seen)
+    assert canary.read_bytes() == b"secret"
+
+
+@pytest.fixture(scope="module")
+def probe(tmp_path_factory):
+    tools = tmp_path_factory.mktemp("native") / "converters"
+    program = _tool(tools)
+    source = Path(__file__).with_name("conversion_sandbox_probe.c")
+    compiler = shutil.which("gcc") or shutil.which("clang")
+    if sys.platform == "win32":
+        gcc = Path(os.environ.get("MSYS2_ROOT", r"C:\msys64")) / "ucrt64/bin/gcc.exe"
+        if gcc.is_file():
+            compiler = str(gcc)
+    assert compiler, "a C compiler is required for the opt-in native security checks"
+    command = [compiler, str(source), "-o", str(program)]
+    if sys.platform == "win32":
+        command.append("-lws2_32")
+    env = os.environ.copy()
+    env["PATH"] = str(Path(compiler).parent) + os.pathsep + env["PATH"]
+    subprocess.run(command, check=True, cwd=tools, env=env)
+    return tools
+
+
+@_native
+def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_path, monkeypatch):
+    secret = tmp_path / "private.txt"
+    secret.write_bytes(b"secret")
+    source = tmp_path / "original.gif"
+    source.write_bytes(b"x")
+    monkeypatch.setenv("VAI_PROBE_SECRET", "secret")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        args = ["{input}", str(secret), str(listener.getsockname()[1]), "probe"]
+        assert _convert(probe, source=source, args=args) == b"isolated"
+    assert secret.read_bytes() == b"secret"
+    assert source.read_bytes() == b"x"
+
+
+@_native
+def test_real_startup_refuses_an_incomplete_sandbox(probe, monkeypatch, tmp_path):
+    if sys.platform == "linux":
+        monkeypatch.setattr(platform, "_LIBS", tmp_path)
+    else:
+        def reject_token(*args):
+            raise OSError("injected token verification failure")
+
+        monkeypatch.setattr(platform, "_verify", reject_token)
+    with pytest.raises(ConversionError) as failure:
+        _convert(probe, args=["sleep"], timeout=5)
+    assert failure.value.reason == "unavailable"
+
+
+@_native
+def test_real_limits_cancellation_and_cleanup(probe):
+    temporary = Path(tempfile.gettempdir())
+    before = set(temporary.glob("vai-convert-*"))
+    with pytest.raises(ConversionError) as failure:
+        _convert(probe, args=["flood"], max_output=128, timeout=5)
+    assert failure.value.reason == "limit"
+    with pytest.raises(ConversionError) as failure:
+        _convert(probe, args=["sleep"], timeout=0.2)
+    assert failure.value.reason == "timeout"
+    children = set()
+
+    def cancel():
+        for process in psutil.Process().children(recursive=True):
+            try:
+                if process.name().lower().startswith("ffprobe"):
+                    children.add(process)
+            except psutil.NoSuchProcess:
+                pass
+        return bool(children)
+
+    with pytest.raises(CancelledError):
+        _convert(probe, args=["sleep"], timeout=5, cancelled=cancel)
+    assert children
+    _, alive = psutil.wait_procs(children, timeout=3)
+    assert not alive
+    assert set(temporary.glob("vai-convert-*")) == before
+
+
+@_native
+def test_packaged_ffprobe_and_ffmpeg():
+    tools = Path(_BUNDLE)
+    args = ["-v", "error", "-of", "json", "-show_streams", "{input}"]
+    row = json.loads(_convert(tools, args=args))["streams"][0]
+    assert (row["codec_name"], row["width"], row["height"]) == ("gif", 1, 1)
+    args = ["-v", "error", "-i", "{input}", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"]
+    assert _convert(tools, tool="ffmpeg", args=args).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def _presentation() -> bytes:
+    """One slide with explicit Latin/CJK fonts and a linked in-package image."""
+    target = BytesIO()
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package = "http://schemas.openxmlformats.org/package/2006/relationships"
+    drawing = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    presentation = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    types = "application/vnd.openxmlformats-officedocument.presentationml"
+
+    def relationship(kind, path):
+        return (f'<Relationships xmlns="{package}"><Relationship Id="rId1" Type="{office}/{kind}" '
+                f'Target="{path}"/></Relationships>')
+
+    with ZipFile(target, "w") as archive:
+        archive.writestr("[Content_Types].xml", f"""
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+              <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+              <Default Extension="gif" ContentType="image/gif"/>
+              <Override PartName="/ppt/presentation.xml" ContentType="{types}.presentation.main+xml"/>
+              <Override PartName="/ppt/slides/slide1.xml" ContentType="{types}.slide+xml"/>
+            </Types>""")
+        archive.writestr("_rels/.rels", relationship("officeDocument", "ppt/presentation.xml"))
+        archive.writestr("ppt/presentation.xml", f"""
+            <p:presentation xmlns:p="{presentation}" xmlns:r="{office}">
+              <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+              <p:sldSz cx="9144000" cy="6858000"/>
+            </p:presentation>""")
+        archive.writestr("ppt/_rels/presentation.xml.rels", relationship("slide", "slides/slide1.xml"))
+        archive.writestr("ppt/slides/_rels/slide1.xml.rels", relationship("image", "../media/image.gif"))
+        archive.writestr("ppt/media/image.gif", _GIF)
+        archive.writestr("ppt/slides/slide1.xml", f"""
+            <p:sld xmlns:p="{presentation}" xmlns:r="{office}" xmlns:a="{drawing}">
+              <p:cSld><p:spTree>
+                <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+                <p:grpSpPr/>
+                <p:sp>
+                  <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+                  <p:spPr><a:xfrm><a:off x="100000" y="200000"/><a:ext cx="6000000" cy="1200000"/></a:xfrm>
+                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                  </p:spPr>
+                  <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r>
+                    <a:rPr lang="zh-CN" sz="2400"><a:latin typeface="Liberation Sans"/>
+                      <a:ea typeface="Noto Sans CJK SC"/></a:rPr>
+                    <a:t>中文 Example</a:t>
+                  </a:r></a:p></p:txBody>
+                </p:sp>
+                <p:pic>
+                  <p:nvPicPr><p:cNvPr id="3" name="Picture"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+                  <p:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+                  <p:spPr><a:xfrm><a:off x="100000" y="2200000"/><a:ext cx="300000" cy="300000"/></a:xfrm>
+                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                  </p:spPr>
+                </p:pic>
+              </p:spTree></p:cSld>
+            </p:sld>""")
+    return target.getvalue()
+
+
+@_native
+def test_packaged_impress_renders_bilingual_pptx_and_picture():
+    data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
+                    source=_presentation(), suffix=".pptx", timeout=120)
+    assert data.startswith(b"%PDF-")
+    assert b"LiberationSans" in data and b"NotoSansCJKsc" in data
+    assert b"/Subtype/Image" in data.replace(b" ", b"")

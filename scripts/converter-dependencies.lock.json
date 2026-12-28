@@ -1,0 +1,68 @@
+{
+  "libreoffice-linux": {
+    "version": "26.2.7.3",
+    "url": "https://download.documentfoundation.org/libreoffice/stable/26.2.7/deb/x86_64/LibreOffice_26.2.7_Linux_x86-64_deb.tar.gz",
+    "archive": "https://downloadarchive.documentfoundation.org/libreoffice/old/26.2.7.3/deb/x86_64/LibreOffice_26.2.7.3_Linux_x86-64_deb.tar.gz",
+    "sha256": "8cd04a88396a9230264ff784ec89cc090cbfd0960c192483ba2b80fa53939416",
+    "size": 218569368,
+    "license": "MPL-2.0 and bundled component licenses",
+    "sourceUrl": "https://downloadarchive.documentfoundation.org/libreoffice/old/26.2.7.3/src/libreoffice-26.2.7.3.tar.xz",
+    "sourceSha256": "61e16d05d18a55c9dcbca84836e1204d73a674fdda2cc62e8ca06032a0c7c4e4"
+  },
+  "libreoffice-windows": {
+    "version": "26.2.7.3",
+    "url": "https://download.documentfoundation.org/libreoffice/stable/26.2.7/win/x86_64/LibreOffice_26.2.7_Win_x86-64.msi",
+    "archive": "https://downloadarchive.documentfoundation.org/libreoffice/old/26.2.7.3/win/x86_64/LibreOffice_26.2.7.3_Win_x86-64.msi",
+    "sha256": "480fecf759fc6393bd614fbf43753eb95a8198fc1a065d41b727e3b664cd1e59",
+    "size": 373121024,
+    "license": "MPL-2.0 and bundled component licenses",
+    "sourceUrl": "https://downloadarchive.documentfoundation.org/libreoffice/old/26.2.7.3/src/libreoffice-26.2.7.3.tar.xz",
+    "sourceSha256": "61e16d05d18a55c9dcbca84836e1204d73a674fdda2cc62e8ca06032a0c7c4e4",
+    "vcRuntime": {
+      "version": "14.44.35211.0",
+      "license": "Microsoft C++ Redistributable (libreoffice/license.txt)",
+      "files": {
+        "msvcp140.dll": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+        "msvcp140_1.dll": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d",
+        "msvcp140_2.dll": "3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9",
+        "vcruntime140.dll": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+        "vcruntime140_1.dll": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+      }
+    }
+  },
+  "ffmpeg": {
+    "version": "8.1.4",
+    "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
+    "sha256": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac",
+    "size": 11782376,
+    "license": "LGPL-2.1-or-later"
+  },
+  "zlib": {
+    "version": "1.4",
+    "url": "https://zlib.net/fossils/zlib-1.4.tar.gz",
+    "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+    "size": 1507140,
+    "license": "Zlib"
+  },
+  "fonts-noto-cjk": {
+    "version": "1:20240730+repack1-1build1",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-noto-cjk/fonts-noto-cjk_20240730+repack1-1build1_all.deb",
+    "sha256": "be378a571b8f49b4b9146f7d13b31990950d35ee3e0bf1999f554c3ed5670dc0",
+    "size": 61175182,
+    "license": "OFL-1.1"
+  },
+  "fonts-liberation": {
+    "version": "1:2.1.5-3build1",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-liberation/fonts-liberation_2.1.5-3build1_all.deb",
+    "sha256": "47f156bc945cfc69cf2f2a0c19b8c82b67a685738d3846673462de6a73266e1b",
+    "size": 1604662,
+    "license": "OFL-1.1"
+  },
+  "fonts-crosextra-carlito": {
+    "version": "20230309-2",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/universe/f/fonts-crosextra-carlito/fonts-crosextra-carlito_20230309-2_all.deb",
+    "sha256": "c238087a909a4f1d1c5c1a5e1ed42ab9cb522f09ea2715e8deab6ee2751b9a01",
+    "size": 810902,
+    "license": "OFL-1.1"
+  }
+}
