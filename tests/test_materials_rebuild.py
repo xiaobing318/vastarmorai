@@ -153,9 +153,16 @@ class _Scenario:
     def request(self, _, model):
         assert model == "Qwen3.8-27B"
         self.requests += 1
-        if self.requests == 21:
+        if self.requests == latency.TRIALS + 1:
             self.baseline()
         return str(self.requests), 10.
+
+    def entries(self, _, *, run_id, unique=None):
+        assert run_id == "c" * 32
+        if unique is None:
+            return {"last": (0, latency.IDLE_SECONDS * 10**9, 1, 2)}
+        assert unique == {str(i) for i in range(2, latency.TRIALS + 2)}
+        return {str(i): (2*i, 2*i + 1, 2*i, 2*i + 1) for i in range(2, self.requests + 1)}
 
     def embedding(self, *_, **kw):
         width = self.spec.dimensions
@@ -208,8 +215,9 @@ def scenario(tmp_path, monkeypatch):
         monkeypatch.setattr(latency, "startup_verified", lambda *_: True)
         monkeypatch.setattr(latency, "status", lambda _: dict(hybridStatus="paused", indexProgress=dict(done=1)))
         monkeypatch.setattr(latency, "_busy_stream", lambda *_: (1, "last"))
-        monkeypatch.setattr(latency, "_check_trace", lambda *_: True)
-        monkeypatch.setattr(latency, "_entries", lambda _: {"last": (0, 10**10)})
+        monkeypatch.setattr(latency, "_check_trace", lambda _, ids, *, run_id, model: (
+            run_id == "c" * 32 and model == "Qwen3.8-27B" and ids[-1] == "last"))
+        monkeypatch.setattr(latency, "_entries", case.entries)
         yield case
 
 
