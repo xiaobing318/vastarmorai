@@ -303,16 +303,16 @@ async def _check(work, chrome):
 
 def main():
     from vastarmorai_service_manager.ui_assets import ui_read_lock
-    from scripts.chrome import find_chrome
+    from scripts.chrome import chrome_workspace, find_chrome
     from scripts.temporary_workspace import profile_environment
 
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
     chrome = find_chrome()
-    with tempfile.TemporaryDirectory(prefix="vai-r-", dir=os.environ.get("VASTARMORAI_BROWSER_TMPDIR")) as folder:
+    with chrome_workspace() as env:
+        folder = env["VASTARMORAI_BROWSER_TMPDIR"]
         work = Path(folder).resolve()
-        env = dict(profile_environment(work / "home"), TMPDIR=folder, TMP=folder, TEMP=folder,
-                   CHROME_BIN=str(chrome.path), NO_PROXY="127.0.0.1")
+        env.update(profile_environment(work / "home"), CHROME_BIN=str(chrome.path), NO_PROXY="127.0.0.1")
         with patch.dict(os.environ, env), patch.object(tempfile, "tempdir", folder):
             os.environ.pop("_VASTARMORAI_HOME_HANDOFF", None)
             Path.home().mkdir(parents=True)
