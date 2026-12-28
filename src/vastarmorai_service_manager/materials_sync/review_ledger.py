@@ -89,9 +89,24 @@ def _terminal(db, key, state, receipt):
 
 def recover(db):
     """The previous process had different sessions, leases and model identities."""
+    head = database.read_head(db)
     for key, status in db.execute("SELECT id,state FROM review_operations WHERE state IN "
                                   "('staging','staged','processing','failed')").fetchall():
         if status == "processing":
+            # Taking a refusal and writing its veto are separate transactions.
+            # Both publishers advance the epoch in the veto transaction itself.
+            op = _operation(db, key)
+            if op.revision == head.revision:
+                op.bound(head)
+                details = _counts(_contents(db, op))
+                _require(op.receipt == encode(details))
+                if details["original"]:
+                    # Preserve priority over later commits. The worker revalidates
+                    # the entire manifest, policy and original before any change.
+                    db.execute("UPDATE review_operations SET state='queued',changed=min(changed,coalesce(("
+                               "SELECT min(changed)-1 FROM review_operations WHERE state='queued'),changed)) "
+                               "WHERE id=?", (key,))
+                    continue
             _terminal(db, key, "aborted", {"message": "上次审核中断，已生效的限制仍然保留"})
         else:
             _terminal(db, key, "expired", {})
@@ -253,6 +268,22 @@ def validate(scheduler, op, items):
     _permitted(current, items.values())
 
 
+def check_approval(repository, revision):
+    """Any cutover would invalidate an accepted refusal on this exact library epoch."""
+    with database.reader(repository.path) as db:
+        if (database.read_head(db).revision != revision or db.execute(
+            "SELECT 1 FROM review_operations WHERE state IN ('queued','processing') AND revision=? "
+            "AND (json_type(receipt,'$.original') IS NOT 'integer' OR json_extract(receipt,'$.original')<>0) "
+            "LIMIT 1", (revision,),
+        ).fetchone()):
+            raise catalog.StaleRevision("资料已变化或有待执行的拒绝操作，请刷新后重新核对")
+
+
+def _counts(items):
+    counts = Counter(row["choice"] for row in items.values())
+    return dict(accepted=counts["accept"], original=counts["original"], guided=counts["guide"])
+
+
 def commit(scheduler, owner, key, stamp):
     _require(isinstance(stamp, str) and _SHA.fullmatch(stamp))
     path = scheduler.repository.path
@@ -266,12 +297,11 @@ def commit(scheduler, owner, key, stamp):
         items = _contents(db, op)
     validate(scheduler, op, items)
     # Do not hold a writer or the review cache lock while reading private originals.
-    counts = Counter(row["choice"] for row in items.values())
-    details = dict(accepted=counts["accept"], original=counts["original"], guided=counts["guide"])
+    details = _counts(items)
     intake = getattr(scheduler, "intake", None)
     # Order a validated refusal against both the first veto write and final activation.
     interrupted = None
-    with intake._batch_gate if intake and counts["original"] else nullcontext():
+    with intake._batch_gate if intake and details["original"] else nullcontext():
         with writer(path) as db:
             _expire(db)
             latest = _operation(db, key, owner)
@@ -279,7 +309,7 @@ def commit(scheduler, owner, key, stamp):
                 raise catalog.StaleRevision(_CHANGED)
             if latest.state == "staged":
                 latest.bound(database.read_head(db))
-                if counts["original"]:
+                if details["original"]:
                     # Keep an earlier refusal on the same revision first. Once its veto
                     # advances the revision, even its remaining model work must yield.
                     interrupted = db.execute(

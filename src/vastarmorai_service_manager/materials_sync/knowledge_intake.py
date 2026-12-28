@@ -445,7 +445,11 @@ class Intake(knowledge_batch.BatchQueue):
         if any(uid not in entries or entries[uid]["restriction"] for uid in item_ids):
             raise ValueError("条目不存在或已受限")
         with self._batch_gate:
-            if self.repository.head().revision != revision:
+            if action == "approve":
+                from . import review_ledger
+
+                review_ledger.check_approval(self.repository, revision)
+            elif self.repository.head().revision != revision:
                 raise catalog.StaleRevision
             with self._db() as db:
                 uid = self._enqueue(db, [entries[uid] for uid in item_ids], revision, action, review)

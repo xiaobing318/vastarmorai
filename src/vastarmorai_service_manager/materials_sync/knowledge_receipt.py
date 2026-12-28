@@ -30,6 +30,10 @@ def legacy_published(repository, job) -> bool:
 
 
 def prepare(intake, job, sources, revision, cancelled):
+    if job["action"] == "approve":
+        from . import review_ledger
+
+        review_ledger.check_approval(intake.repository, revision)
     receipt = secrets.token_hex(16)
     with intake._db() as db:
         if intake._claim(db, job) is None:
@@ -116,6 +120,12 @@ def _activation(intake, job, receipt, cancelled, review):
                 "SELECT 1 FROM job_intents WHERE receipt=? AND job=?", (receipt, job["id"]),
             ).fetchone():
                 raise CancelledError
+        if job["action"] == "approve":
+            # A sheet can commit between preparing this intent and staging.
+            # Share its gate, but never hold both database transactions.
+            from . import review_ledger
+
+            review_ledger.check_approval(intake.repository, job["baseRevision"])
         yield review or receipt
 
 
