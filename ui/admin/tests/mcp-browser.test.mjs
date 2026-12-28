@@ -20,7 +20,6 @@ const clean = dir => rm(dir, { recursive: true, force: true, maxRetries: 8, retr
 // Reuse transformed modules, never a Chrome profile or an assertion result.
 // The Svelte plugin already supplies its runtime entries to the optimizer.
 let vite, cacheDir;
-const launches = new Map();
 before(async () => {
   cacheDir = await mkdtemp(path.resolve(root, 'vai-vite-'));
   vite = await createServer({
@@ -33,17 +32,6 @@ before(async () => {
     plugins: [{
       name: 'browser-layout-test',
       configureServer(server) {
-        // Start Chrome at the fixture URL but withhold its HTML until the
-        // inspector can observe even the first script and layout beacon.
-        server.middlewares.use((req, res, next) => {
-          const pending = req.method === 'GET' && launches.get(req.url);
-          if (!pending) return next();
-          pending.then(ready => {
-            if (res.destroyed) return;
-            if (ready) next();
-            else res.writeHead(503).end();
-          });
-        });
         server.middlewares.use('/tests/layout-complete', (_req, res) => res.writeHead(204).end());
       },
     }],
@@ -96,19 +84,5 @@ async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {
   const waitForLayout = !['mcp-browser.html', 'gateway-browser.html'].includes(fixture);
   const env = linux ? { ...process.env, TMPDIR: path.resolve(root), HOME: profile,
     XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile } : process.env;
-  const args = [
-    '--headless', '--disable-gpu', '--no-first-run', '--disable-extensions', '--disable-background-networking',
-    '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-    // Set both cases explicitly. Headless Chrome otherwise inherits the desktop's accessibility settings.
-    reducedMotion ? '--force-prefers-reduced-motion' : '--force-prefers-no-reduced-motion',
-    ...(size ? ['--window-size=' + size] : []),
-  ];
-  const gate = Promise.withResolvers();
-  launches.set(route, gate.promise);
-  try {
-    await checkPage(browser, args, env, { url, profile, waitForLayout, release: gate.resolve });
-  } finally {
-    launches.delete(route);
-    gate.resolve(false);
-  }
+  await checkPage(browser, env, { url, profile, size, reducedMotion, waitForLayout });
 }
