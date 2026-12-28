@@ -149,11 +149,14 @@ jobs:
           from pathlib import Path
           sys.path.insert(0, str(Path.cwd()))
           from scripts.converter_bundle import stage_converters
-          with tempfile.TemporaryDirectory(prefix="converter-probe-") as work:
-              tools = stage_converters(Path(work) / "converters")
+          def check(tools, *selection):
               env = dict(os.environ, VASTARMORAI_TEST_CONVERTERS=str(tools))
-              subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "-q", "tests/test_conversion_sandbox.py"],
-                             env=env, check=True)
+              subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "-q", "--tb=short",
+                              "tests/test_conversion_sandbox.py", *selection], env=env, check=True)
+          with tempfile.TemporaryDirectory(prefix="converter-probe-") as work:
+              tools = stage_converters(Path(work) / "converters",
+                                       check_office=lambda root: check(root, "-k", "test_packaged_impress"))
+              check(tools, "-k", "not test_packaged_impress")
           PY
 
       - name: Test both UIs and render Mermaid diagrams

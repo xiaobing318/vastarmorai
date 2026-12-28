@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
@@ -328,7 +329,8 @@ def verify_converters(directory: Path, platform: str) -> None:
         raise ValueError("Converter notices or rebuild recipe differ from this checkout")
 
 
-def stage_converters(destination: Path, *, platform: str | None = None, offline: bool = False) -> Path:
+def stage_converters(destination: Path, *, platform: str | None = None, offline: bool = False,
+                     check_office: Callable[[Path], None] | None = None) -> Path:
     """Publish a complete converter directory after verifying all inputs and outputs."""
     target = platform or ("windows" if os.name == "nt" else sys.platform)
     pins = _pins(target)
@@ -350,6 +352,9 @@ def stage_converters(destination: Path, *, platform: str | None = None, offline:
             if name.startswith("fonts-"):
                 with path.open("rb") as stream:
                     _deb(stream, root, name)
+        if check_office is not None:
+            # Check the native loader and fonts before paying for a full media build.
+            check_office(root)
         _ffmpeg(inputs, root, target)
         shutil.copyfile(NOTICE, root / "licenses/NOTICE.md")
         (root / "manifest.json").write_text(json.dumps(_manifest(root, target), indent=2, sort_keys=True) + "\n",

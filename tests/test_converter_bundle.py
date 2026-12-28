@@ -181,3 +181,18 @@ def test_mismatched_manifest_and_preexisting_destination_are_rejected(tmp_path):
     with pytest.raises(FileExistsError):
         bundle.stage_converters(tmp_path, platform="linux", offline=True)
     assert binary.read_bytes() == b"changed"
+
+
+def test_office_probe_failure_cleans_staging_without_compiling_media(tmp_path, monkeypatch):
+    monkeypatch.setattr(bundle, "_pins", lambda target: {"libreoffice-windows": {}})
+    monkeypatch.setattr(bundle, "_acquire", lambda pin, offline: tmp_path / "office.msi")
+    monkeypatch.setattr(bundle, "_windows_office", lambda path, root, scratch: (root / "office").touch())
+    monkeypatch.setattr(bundle, "_ffmpeg", lambda *args: pytest.fail("early probe failed"))
+
+    def probe(root):
+        assert (root / "office").is_file()
+        raise RuntimeError("sandbox unavailable")
+
+    with pytest.raises(RuntimeError, match="sandbox unavailable"):
+        bundle.stage_converters(tmp_path / "release", platform="windows", check_office=probe)
+    assert not list(tmp_path.iterdir())
