@@ -157,6 +157,11 @@ def _peaks(row):
     if gpu is not None:
         _require(isinstance(gpu, dict) and all(re.fullmatch("[0-9]{1,10}", k) for k in gpu))
         result["peakTreeVramMiBByGpu"] = {k: _number(v) for k, v in gpu.items()}
+        if row.get("peakTreeVramMiB") is not None:
+            peak = _number(row["peakTreeVramMiB"])
+            totals = result["peakTreeVramMiBByGpu"].values()
+            _require(max(totals, default=0) <= peak <= sum(totals) + .05 * (len(gpu) + 1))
+            result["peakTreeVramMiB"] = peak
     return result
 
 

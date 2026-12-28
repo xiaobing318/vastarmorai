@@ -67,7 +67,7 @@ def _log(tmp_path, *, status="passed", model="Another.v2-XL", retry="none", incr
                      slotRelease=[released - 10] * 20, purposes=["understand", "verify"] * 10))
     rows.append(dict(sample("prefill", 21, 999), trial="prefill", attempt=1, planned=1, outcome="prefill"))
     rows.extend([dict(run=runtime, samples=20, skipped=1, sampleIntervalSeconds=1, secondsObserved=21.0,
-                      peakTreeRssMiB=100, peakTreeVramMiBByGpu={"471": 123.4, "302": 50.1}),
+                      peakTreeRssMiB=100, peakTreeVramMiB=160, peakTreeVramMiBByGpu={"471": 123.4, "302": 50.1}),
                  dict(run=runtime, integrity="ok", foreignKeyErrors=0, version=2, epoch=1,
                       vision={"verify": {"released": 19, "cancel": 19}, "understand": {"released": 2, "cancel": 2}})])
     return folder / (report.run + ".log"), report.path, rows
@@ -108,6 +108,7 @@ def test_comparison_separates_retries_and_never_copies_diagnostics(tmp_path):
     assert second["audit_released"] == 21 and second["integrityOk"] and second["maxPrefillReleaseMs"] == 5000
     assert second["baseline_cache_n"] == 200 and second["preempting_cache_n"] == 0
     assert second["preempting_predicted_n"] == 600 and second["peakTreeVramMiBByGpu"]["471"] == 123.4
+    assert second["peakTreeVramMiB"] == 160
     assert second["digests"]["log"] == validation_report.digest_file(retry[0])
     assert second["digests"]["report"] == validation_report.digest_file(retry[1])
     subset = [r for r in rows if r["run"] == second["run"] and r["event"] == "sample"]

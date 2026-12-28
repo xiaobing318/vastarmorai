@@ -518,10 +518,7 @@ class _Wave:
                 while self.quiet < 2:
                     # The stream is already closed. Read promptly, then confirm
                     # idle again on a separate server round before reusing slots.
-                    if self.quiet:
-                        await asyncio.sleep(_POLL)
-                    else:
-                        await asyncio.sleep(.01)
+                    await asyncio.sleep(.01)
                     rows = await model.slot_snapshot(self.client)
                     if rows.keys() != set(self.slots):
                         self.uncertain = "slot-set-changed"

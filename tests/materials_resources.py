@@ -22,6 +22,7 @@ class Peaks:
     samples: int = 0
     skipped: int = 0
     rss: int = 0
+    aggregate_vram: int = 0
     vram: dict[str, int] = field(default_factory=dict)
 
     def sample(self, owner: dict, devices: Path = Path("/sys/class/kfd/kfd/proc")) -> None:
@@ -47,6 +48,8 @@ class Peaks:
             return
         self.samples += 1
         self.rss = max(self.rss, rss)
+        # Per-device peaks can come from different sampling rounds.
+        self.aggregate_vram = max(self.aggregate_vram, sum(usage.values()))
         for gpu, value in usage.items():
             self.vram[gpu] = max(self.vram.get(gpu, 0), value)
 
@@ -75,6 +78,7 @@ def monitor(runtime: dict, interval: float = 1.0) -> Iterator[None]:
             "run": runtime["runId"], "secondsObserved": round(time.monotonic() - started, 3),
             "sampleIntervalSeconds": interval, "samples": peaks.samples, "skipped": peaks.skipped,
             "peakTreeRssMiB": round(peaks.rss / 2**20, 1) if peaks.samples else None,
+            "peakTreeVramMiB": round(peaks.aggregate_vram / 2**20, 1) if peaks.vram else None,
             "peakTreeVramMiBByGpu": {gpu: round(value / 2**20, 1) for gpu, value in peaks.vram.items()} or None,
         }), flush=True)
 

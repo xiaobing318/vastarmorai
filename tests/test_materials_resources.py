@@ -23,6 +23,7 @@ def test_peak_belongs_to_verified_process_only(tmp_path):
     (directory / "vram_2").write_text("42")
     sample.sample(owner, tmp_path)
     assert sample.samples == 2 and sample.rss > 0 and sample.vram == {"1": 128, "2": 42}
+    assert sample.aggregate_vram == 128
     (directory / "vram_1").write_text("500")
     sample.sample(dict(owner, createTime=0), tmp_path)
     assert sample.skipped == 1 and sample.vram["1"] == 128

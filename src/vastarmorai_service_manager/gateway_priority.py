@@ -8,7 +8,8 @@ class InferenceHandoff:
     """A single worker renews one lease. Only the gateway event loop accesses it."""
 
     # A stalled worker cannot put foreground callers behind a whole generation.
-    MAX_WAIT = .205
+    # Cover an entire activity tick and both slot snapshots on the local router.
+    MAX_WAIT = .265
     LEASE = .35
 
     def __init__(self) -> None:
