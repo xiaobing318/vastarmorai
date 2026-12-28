@@ -1,15 +1,52 @@
-import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
-import { promisify } from 'node:util';
+import test, { after, before } from 'node:test';
 import { createServer } from 'vite';
 import { testBrowser } from './browser-path.ts';
+import { checkPage } from './chrome-fixture.mjs';
 
 const browser = testBrowser();
+const linux = process.platform === 'linux';
+const override = process.env.VASTARMORAI_BROWSER_TMPDIR;
+const roots = override ? [override] : [tmpdir(), linux && process.env.XDG_RUNTIME_DIR];
+// On Linux, Chrome creates another Unix socket subdirectory below TMPDIR.
+const root = roots.find(dir => dir && existsSync(dir) && (!linux || Buffer.byteLength(path.resolve(dir)) <= 44));
+if (!root) throw Error('Set VASTARMORAI_BROWSER_TMPDIR to a short, writable temporary directory.');
+const clean = dir => rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+
+// Reuse transformed modules, never a Chrome profile or an assertion result.
+// The Svelte plugin already supplies its runtime entries to the optimizer.
+let vite, cacheDir;
+before(async () => {
+  cacheDir = await mkdtemp(path.resolve(root, 'vai-vite-'));
+  vite = await createServer({
+    root: path.resolve(import.meta.dirname, '..'),
+    configLoader: 'runner',
+    logLevel: 'error',
+    optimizeDeps: { noDiscovery: true },
+    server: { host: '127.0.0.1', watch: null, hmr: false },
+    cacheDir,
+    plugins: [{
+      name: 'browser-layout-test',
+      configureServer(server) {
+        server.middlewares.use('/tests/layout-complete', (_req, res) => res.writeHead(204).end());
+      },
+    }],
+  });
+  // Vite's listen(0) resolves to its default port. Let the OS select a
+  // loopback port for both HTTP and Vite's client connection instead.
+  const listening = once(vite.httpServer, 'listening');
+  vite.httpServer.listen(0, '127.0.0.1');
+  await listening;
+});
+after(async () => {
+  try { await vite?.close(); }
+  finally { if (cacheDir) await clean(cacheDir); }
+});
+
 test('mounted MCP workspace reconciles polling, instance changes and read-only links',
   t => runBrowserFixture(t, 'mcp-browser.html'));
 test('resources track live samples, keyboard inspection and paused reads at desktop and mobile widths',
@@ -40,62 +77,18 @@ test('reading the start of a 70,000-byte log line preserves its visible characte
   t => runBrowserFixture(t, 'logs-browser.html?wide', { size: '1440,1000' }));
 
 async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {}) {
-  // On Linux Chrome creates a Unix socket under TMPDIR. The build directory can exceed its path limit.
-  const linux = process.platform === 'linux';
-  const knowledge = fixture === 'knowledge-browser.html';
-  const waitForLayout = knowledge || fixture.startsWith('session') || fixture.startsWith('logs-')
-    || fixture === 'materials-browser.html' || fixture === 'resources-browser.html';
-  const override = process.env.VASTARMORAI_BROWSER_TMPDIR;
-  const roots = override ? [override] : [tmpdir(), linux && process.env.XDG_RUNTIME_DIR];
-  // Chrome creates its own socket subdirectory. The separate profile may have a longer path.
-  const root = roots.find(dir => dir && existsSync(dir) &&
-    (!linux || Buffer.byteLength(path.resolve(dir)) <= 44));
-  if (!root) throw Error('Set VASTARMORAI_BROWSER_TMPDIR to a short, writable temporary directory.');
   const profile = await mkdtemp(path.resolve(root, 'vai-'));
-  t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }));
-  // Chrome's virtual clock skips some ResizeObserver deliveries. For layout tests
-  // keep the load event open until the page has checked the painted frames.
-  const done = Promise.withResolvers();
-  let receivedCompletion = false;
-  const vite = await createServer({
-    root: path.resolve(import.meta.dirname, '..'),
-    configLoader: 'runner',
-    logLevel: 'error',
-    plugins: waitForLayout ? [{
-      name: 'browser-layout-test',
-      configureServer(server) {
-        server.middlewares.use('/tests/layout-complete', async (req, res) => {
-          if (req.method === 'POST') {
-            receivedCompletion = true;
-            done.resolve();
-          }
-          await done.promise;
-          res.writeHead(204).end();
-        });
-      },
-    }] : [],
-    server: { host: '127.0.0.1', port: 0, hmr: false },
-    cacheDir: path.join(profile, 'vite-cache'),
-  });
-  try {
-    await vite.listen();
-    const url = 'http://127.0.0.1:' + vite.httpServer.address().port + '/tests/' + fixture;
-    const { stdout } = await promisify(execFile)(browser, [
-      '--headless', '--disable-gpu', '--no-first-run', '--disable-extensions', '--disable-background-networking',
-      // Set both cases explicitly. Headless Chrome otherwise inherits the desktop's accessibility settings.
-      reducedMotion ? '--force-prefers-reduced-motion' : '--force-prefers-no-reduced-motion',
-      ...(size ? ['--window-size=' + size] : []),
-      '--user-data-dir=' + profile, '--dump-dom', ...(waitForLayout ? [] : ['--virtual-time-budget=5000']), url,
-    ], {
-      env: linux ? { ...process.env, TMPDIR: path.resolve(root), HOME: profile,
-        XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile } : process.env,
-      windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024,
-    });
-    const result = stdout.match(/<output id="result">([^<]*)<\/output>/)?.[1];
-    assert.equal(result, 'passed', result || 'Test page did not run.');
-    if (knowledge) assert.ok(receivedCompletion, 'Knowledge page did not send layout-complete.');
-  } finally {
-    done.resolve();
-    await vite.close();
-  }
+  t.after(() => clean(profile));
+  const url = 'http://127.0.0.1:' + vite.httpServer.address().port + '/tests/' + fixture;
+  const waitForLayout = !['mcp-browser.html', 'gateway-browser.html'].includes(fixture);
+  const env = linux ? { ...process.env, TMPDIR: path.resolve(root), HOME: profile,
+    XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile } : process.env;
+  await checkPage(browser, [
+    '--headless', '--disable-gpu', '--no-first-run', '--disable-extensions', '--disable-background-networking',
+    '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    // Set both cases explicitly. Headless Chrome otherwise inherits the desktop's accessibility settings.
+    reducedMotion ? '--force-prefers-reduced-motion' : '--force-prefers-no-reduced-motion',
+    ...(size ? ['--window-size=' + size] : []),
+    '--user-data-dir=' + profile,
+  ], env, url, waitForLayout);
 }

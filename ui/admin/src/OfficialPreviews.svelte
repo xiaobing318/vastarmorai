@@ -83,7 +83,8 @@
 
 <button class="manage" {disabled} onclick={open}>{t('管理官网原件预览', 'Manage official file previews')}</button>
 <dialog class="account-dialog official-previews" bind:this={dialog} aria-labelledby="official-previews-title"
-  oncancel={event => { if (saving) event.preventDefault(); }} onclose={() => { if (!dialog.open) controller?.abort(); }}>
+  oncancel={event => { if (saving) event.preventDefault(); }}
+  onclose={event => { if (!event.currentTarget.open) controller?.abort(); }}>
   <h2 id="official-previews-title">{target ? t('停用此原件的所有预览？', 'Disable every preview of this file?')
     : t('官网原件预览', 'Official file previews')}</h2>
   {#if target}
