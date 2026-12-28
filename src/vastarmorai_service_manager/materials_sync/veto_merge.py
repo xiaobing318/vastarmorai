@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from functools import partial
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.documents import parse_document
-from vastarmorai_mcp_materials.fragment_scope import frame_key, veto_scope
+from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
 
 from . import (
     catalog, comparison, export_projection, knowledge_decisions, knowledge_retained as retained,
@@ -248,10 +249,13 @@ def limits(db, records):
                 unresolved.discard(knowledge_store._hash(item["id"]))
                 unresolved.difference_update(knowledge_store._preview_veto(item, ""))
             _collect_safety(db, item, retained._original(item), review_safety.restrictions(item), published, safety)
-        elif denied := review_safety.restrictions(source.get("understanding", {}), source.get("summaryDisposition", {})):
+        elif denied := veto.attachment_holds(source, url):
             key = _original(db, version, name, url, raw, source)
             for frame, decision in denied.items():
-                retained._merge(official[key], proof.digest(frame), decision)
+                # Keep the locator only in this offline merge, so even a source-only
+                # edition can verify the member and position against its own bytes.
+                if official[key].get(frame) != "blocked":
+                    official[key][frame] = decision
     withdrawn = veto._read(db, "withdrawn")
     if unresolved or not isinstance(withdrawn, dict) or any(not url or v is not True for url, v in withdrawn.items()):
         raise ValueError(_UNMAPPED)
@@ -267,9 +271,9 @@ def _manual(item, key, published, evidence, safety):
         if retained.original_only(item):
             return False
         sites = retained.sites(item, load_original=evidence.safety.load_original)
-        if denied.keys() - {site for _, site in sites.values()}:
+        holds, missing = veto.safety_holds(item, denied, sites, evidence.safety.load_original)
+        if missing:
             raise ValueError(_UNMAPPED)
-        holds = {frame: denied[site] for frame, (_, site) in sites.items() if site in denied}
         # Persist only hashes of the incoming layouts. Obsolete layout hashes
         # would prevent a later replacement from proving the same restriction.
         applied = review_safety.restrictions(item)
@@ -280,19 +284,74 @@ def _manual(item, key, published, evidence, safety):
     return item["stamp"] != database.pair_stamp(item)
 
 
+def check_official_frames(db, version, path, frames, fragments=()):
+    """Resolve physical locations against the supplied edition, never a sibling's copy."""
+    from .knowledge_files import iter_fragments
+    from .product_images import iter_product_images
+
+    invalid = "官网附件安全限制无法对应到原件位置"
+    links = database.link_digests(db, version, path)
+    required = defaultdict(set)
+    for url, name, digest, label in frames:
+        if not url or not name or not digest or links.get(url) != digest or not label:
+            raise ValueError(invalid)
+        required[url].add((name, label))
+    paragraphs = defaultdict(set)
+    for part in fragments:
+        key = frame_key(part)
+        if key in frames and not location(key[-1]):
+            if part.get("visual"):
+                raise ValueError(invalid)
+            if part.get("text") or not review_safety.held(part):
+                paragraphs[key].add(part.get("text"))
+    for url, missing in required.items():
+        digest = links[url]
+        data = reviews_cache.original(db, digest)
+        filename = PurePosixPath(urlsplit(url).path).name
+        members = iter_product_images(data) if filename.lower().endswith(".zip") else [(filename, data)]
+        for name, contents in members:
+            if not any(member == name for member, _ in missing):
+                continue
+            for part in iter_fragments(name, contents, outline=True, outline_text=bool(paragraphs)):
+                frame = location(part["location"])
+                label = frame or part["location"]
+                if (name, label) not in missing or frame and not part["visual"]:
+                    continue
+                text = paragraphs.get((url, name, digest, label))
+                if text and text != {part.get("text")}:
+                    raise ValueError(invalid)
+                missing.remove((name, label))
+        if missing:
+            raise ValueError(invalid)
+
+
+def _pending_official(db, official, records):
+    """Prove missing copies before computing restrictions for all retained editions."""
+    pending = set()
+    if official:
+        for version, path, url, raw, source, _ in _documents(db):
+            if "knowledge" in source or "understanding" in source:
+                continue
+            key = _original(db, version, path, url, raw, source)
+            if key in official and key not in pending:
+                check_official_frames(db, version, path, official[key])
+                for part in review_safety.pack(official[key]):
+                    veto.add_unsafe(records, part)
+                pending.add(key)
+    return pending
+
+
 def _official(source, denied):
     # Require the same physical member and position. A different interpretation
     # with no corresponding frame cannot safely inherit an old exception.
     copy = source.get("understanding", {})
     existing = review_safety.restrictions(copy, source.get("summaryDisposition", {}))
-    present = {proof.digest(frame): value for frame, value in existing.items()}
-    if all(present.get(frame) in (value, "blocked") for frame, value in denied.items()):
+    if all(existing.get(frame) in (value, "blocked") for frame, value in denied.items()):
         return False
-    frames = {proof.digest(frame_key(p)): frame_key(p)
-              for name in ("fragments", "skipped") for p in copy.get(name, ())}
-    if denied.keys() - frames.keys():
+    frames = {frame_key(p) for name in ("fragments", "skipped") for p in copy.get(name, ())}
+    if denied.keys() - frames:
         raise ValueError(_UNMAPPED)
-    review_safety.seal(copy, {"_holds": review_safety.pack({frames[k]: v for k, v in denied.items()})})
+    review_safety.seal(copy, {"_holds": review_safety.pack(denied)})
     return True
 
 
@@ -335,6 +394,7 @@ def merge(db, target):
             raise ValueError(_UNMAPPED)
     matches = target["restricted"] | target["official"].keys() | published.keys()
     records = records.copy()
+    pending_official = _pending_official(db, target["official"], records)
     for original, rows in published.items():
         for site, verdict in rows.items():
             veto.add_safety(records, original, site, verdict)
@@ -370,7 +430,8 @@ def merge(db, target):
         else:
             sources[version][name] = comparison.with_endpoint(source, url)
             frames = target["official"].get(key)
-            stronger = bool(frames) and _official(source, frames)
+            pending = key in pending_official and "understanding" not in source
+            stronger = bool(frames) and not pending and _official(source, frames)
             deny |= stronger
             if stronger or veto._official_hit(source, evidence.denials):
                 # An incoming approval becomes private under the destination's decision.

@@ -28,6 +28,7 @@ from vastarmorai_mcp_materials import database, evidence_projection as proof, ma
 from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
 
 from . import catalog, knowledge_decisions, knowledge_retained, reading_conflicts, review_safety, reviews_cache
+from .pipeline import markdown_history
 from .schema import encode, writer
 
 
@@ -50,6 +51,32 @@ def _add(records, kind, anchor, value):
 
 def add_safety(records, original, site, verdict):
     _add(records, _SAFETY_KIND[verdict], original, site)
+
+
+def collect_safety(records, item, denied, positions):
+    """Record only the negative locations verified during the activation scan."""
+    sites = knowledge_retained.sites(item, load_original=None, positions=positions)
+    if denied.keys() - sites.keys():
+        raise ValueError(_INVALID)
+    original = knowledge_retained._original(item)
+    for frame, verdict in denied.items():
+        add_safety(records, original, sites[frame][1], verdict)
+
+
+def safety_holds(item, denied, sites, load_original):
+    """Resolve each restriction independently. Equal prose alone cannot identify an occurrence."""
+    holds = {key: denied[site] for key, (_, site) in sites.items() if site in denied}
+    missing = denied.keys() - {site for _, site in sites.values()}
+    if missing and sites and load_original and markdown_history.applicable(item):
+        data = load_original(item["digest"])
+        layout = item.get("skipLayout") or markdown_history.edition(item, data, legacy=False)[0]
+        mapped = {}
+        extra = markdown_history.restrictions(item, layout, data, (), denied, mapped=mapped)
+        # A range spanning several new cuts is resolved only when all of them
+        # are present in this layout, including explicitly skipped locations.
+        missing.difference_update(token for token, frames in mapped.items() if frames <= sites.keys())
+        holds = review_safety.frames(extra.get("_holds", ()), holds)
+    return holds, missing
 
 
 def _occurrences(records, item, kind, tokens):
@@ -145,6 +172,20 @@ def official_scope(part):
     return scope
 
 
+def _safety_scope(part):
+    """Never grant preview eligibility from a text label. Keep adjacent segments distinct."""
+    scope = official_scope(part)
+    if scope or part.get("visual") or not part.get("location"):
+        return scope
+    return proof.digest(["website-text", part["location"]])
+
+
+def attachment_holds(source, url):
+    # The separately verified website body never contributes attachment proposals.
+    holds = review_safety.restrictions(source.get("understanding", {}), source.get("summaryDisposition", {}))
+    return {k: verdict for k, verdict in holds.items() if k[:2] != (url, "正文.md")}
+
+
 def _site(row, part=None):
     member = ""
     if urlsplit(row["url"]).path.lower().endswith(".zip"):
@@ -194,9 +235,9 @@ class Index:
         if not self.safety or not (denied := self.safety.get(knowledge_retained._original(item))):
             return {}
         sites = knowledge_retained.sites(item, load_original=load_original, reopen=strict)
-        if strict and denied.keys() - {site for _, site in sites.values()}:
+        holds, missing = safety_holds(item, denied, sites, load_original)
+        if strict and missing:
             raise ValueError("资料安全限制无法对应到原件位置")
-        holds = {key: denied[site] for key, (_, site) in sites.items() if site in denied}
         for part in (*item["fragments"], *item.get("skipDetails", ())):
             verdict = holds.get(frame_key(part))
             if verdict and part.get("safety") not in ("blocked", verdict):
@@ -280,7 +321,7 @@ class Index:
         from .knowledge_store import preview_blocked
 
         digest = part.get("sha256")
-        return digest in self.unsafe and preview_blocked(self.unsafe[digest], digest, official_scope(part))
+        return digest in self.unsafe and preview_blocked(self.unsafe[digest], digest, _safety_scope(part))
 
     def unsafe_row(self, row, source):
         if not self.unsafe:
@@ -532,13 +573,15 @@ def _check_safety_sites(db, limits):
                 pending.append((original, item))
                 continue
             sites = knowledge_retained.sites(item, load_original=load_original)
-            remaining.difference_update(site for _, site in sites.values())
+            _, unresolved = safety_holds(item, limits.safety[original], sites, load_original)
+            remaining.intersection_update(unresolved)
     # Prefer a confirmed layout. Only reopen original bytes for a restriction
     # that could not be located in any interpretation of those exact inputs.
     for original, item in pending:
         if remaining := missing[original]:
             sites = knowledge_retained.sites(item, load_original=load_original, reopen=True)
-            remaining.difference_update(site for _, site in sites.values())
+            _, unresolved = safety_holds(item, limits.safety[original], sites, load_original)
+            remaining.intersection_update(unresolved)
     if any(missing.values()):
         raise ValueError("资料安全限制无法对应到原件位置")
 
@@ -608,17 +651,118 @@ def remember_official_opinions(db, rows):
         _revoke_reviews(db, {})
 
 
+def add_unsafe(records, part, limits=None):
+    from .knowledge_store import preview_keys
+
+    digest = part["sha256"]
+    for key in preview_keys(digest, _safety_scope(part)):
+        _add(records, "unsafe", digest, key)
+        if limits is not None:
+            limits.unsafe[digest].add(key)
+
+
+def _seal_website(db, version, limits, *, candidate):
+    """One pass per edition, including dependents of an earlier approved excerpt."""
+    from vastarmorai_mcp_materials.documents import parse_document
+
+    from . import comparison, reviews
+    from .repository import _check_version, _fields, _seal
+
+    updates, removed = [], set()
+    digests = sorted({digest for index in limits.values() for digest in index.unsafe})
+    # Dated transcripts can outlive a temporarily missing link. Recheck those too.
+    for path, raw, encoded in db.execute(
+        """SELECT path,raw,source FROM documents WHERE version=? AND section<>'Knowledge'
+           AND (instr(source,'"reviewedFacts"')>0 OR path IN (
+               SELECT path FROM assets JOIN links USING(version,url)
+               WHERE version=? AND digest IN (SELECT value FROM json_each(?))))""",
+        (version, version, encode(digests)),
+    ):
+        source = json.loads(encoded)
+        matched = False
+        if copy := source.get("understanding"):
+            for verdict, index in limits.items():
+                matched |= index.seal_unsafe(copy, verdict)
+        rows = [row for row in source.get("reviewedFacts", ()) if row["status"] == "approved"
+                and any(index.unsafe_row(row, source) for index in limits.values())]
+        if rows:
+            raw = reviews.remove_excerpts(parse_document(path, raw), source, rows)
+            removed.add(path)
+        if rows or matched:
+            updated = encode(source)
+            if updated != encoded:
+                fields = _fields(path, parse_document(path, raw))
+                updates.append((raw, updated, *fields, version, path))
+    if not updates:
+        return
+    if not candidate:
+        _check_version(db, version)
+    db.executemany("UPDATE documents SET raw=?,source=?,section=?,title=?,url=?,status=?,verified=? "
+                   "WHERE version=? AND path=?", updates)
+    if removed:
+        refs = db.execute(
+            """SELECT path,url,json_remove(source,'$.understanding','$.reviewedFacts','$.officialText')
+               FROM documents WHERE version=? AND section<>'Knowledge'""", (version,),
+        )
+        graph = comparison.dependents({path: comparison.with_endpoint(json.loads(raw), url)
+                                        for path, url, raw in refs})
+        affected = comparison.affected_paths(graph, {p for path in removed for p in graph.get(path, ())})
+        db.executemany("UPDATE documents SET restriction=? WHERE version=? AND path=? AND restriction=''",
+                       ((REVIEW_RESTRICTION, version, path) for path in affected))
+    if not candidate:
+        _seal(db, version)
+
+
+def website_safety(db, version, parent, *, candidate):
+    """Prepare the candidate before preload. Only activation may change the ledger or history."""
+    from .repository import _update_observations
+    from .veto_merge import check_official_frames
+
+    known = _read(db)
+    held = {digest for kind, digest, _ in known.values() if kind == "unsafe"}
+    records, limits = {}, {}
+    for path, url, raw in db.execute(
+        f"""SELECT path,url,source FROM documents AS d WHERE version=? AND section<>'Knowledge'
+            AND (? OR {knowledge_decisions.SAFETY_FILTER})
+            AND source IS NOT (SELECT p.source FROM documents AS p WHERE p.version=? AND p.path=d.path)""",
+        (version, candidate and bool(held), parent),
+    ):
+        source = json.loads(raw)
+        frames = attachment_holds(source, url)
+        if candidate:
+            fragments = source.get("understanding", {}).get("fragments", ())
+            checked = frames.keys() | {frame_key(p) for p in fragments if p.get("sha256") in held
+                                        and (p.get("url"), p.get("name")) != (url, "正文.md")}
+            if checked:
+                check_official_frames(db, version, path, checked, fragments)
+        for part in review_safety.pack(frames):
+            verdict = part["safety"]
+            if verdict not in limits:
+                limits[verdict] = Index()
+            add_unsafe(records, part, limits[verdict])
+    if not records.keys() - known.keys():
+        return
+    if candidate:
+        _seal_website(db, version, limits, candidate=True)
+    else:
+        _update_observations(db, RECORD, _checked(records))
+        return limits
+
+
+def seal_website_history(db, version, limits):
+    for historical in catalog.confirmed(db):
+        if historical != version:
+            _seal_website(db, historical, limits, candidate=False)
+
+
 def remember_unsafe(db, part, verdict):
     """Record the physical ban and strengthen matching copies before the epoch advances."""
-    from .knowledge_store import preview_keys
     from .repository import _check_version, _revoke_reviews, _seal, _update_observations
 
     digest = part["sha256"]
     records = {}
     limits = Index()
-    for key in preview_keys(digest, official_scope(part)):
-        _add(records, "unsafe", digest, key)
-        limits.unsafe[digest].add(key)
+    add_unsafe(records, part, limits)
     _update_observations(db, RECORD, _checked(records))
     for version in catalog.confirmed(db):
         changed = False

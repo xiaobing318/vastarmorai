@@ -285,7 +285,7 @@ def _up_to_date(item, processors, execution):
             and item.get("executionProcessor", item.get("processor")) == _policy(item, execution))
 
 
-def _resume(item, checkpoint, execution, cancelled, previous, identities):
+def _resume(item, checkpoint, execution, cancelled, previous, identities, retained=None):
     """Keep the source decisions separate from the current model's generated content."""
     binding = _binding(item)
     if not checkpoint or checkpoint.get("binding") != binding:
@@ -302,19 +302,25 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
     if synthesizing and item.get("digest") and sha256(item["data"]).hexdigest() != item["digest"]:
         raise ValueError("待综合的原件已变化，无法沿用已核准的内容")
     ready = False
+    reusable = None
     if (prior and checkpoint.get("skipLayout") and reader.items() <= checkpoint.items()
             and (checkpoint.get("projector") == projector or not any(p["visual"] for p in prior))):
         current = signature(prior, execution)
         same_reader = checkpoint.get("_reader") == signature(prior, identities)
         ready = synthesizing and same_reader and progress.valid_synthesis(checkpoint, checkpoint["skipLayout"])
         if checkpoint.get("processor") == current and (not synthesizing or ready):
-            return checkpoint
+            reusable = checkpoint
         complete = checkpoint["fragments"]
         # A gap being held for the next round is not a new page in flight.
         visited = len(complete) + sum(len(checkpoint.get(k, ())) for k in ("empty", "missing", "unavailable"))
         if (not synthesizing and same_reader and visited < len(prior)
                 and progress.review_started([*complete, checkpoint.get("verifying", {})])):
-            return {**checkpoint, "processor": current}
+            reusable = {**checkpoint, "processor": current}
+    sealed = isinstance(retained, knowledge_retained.PhysicalLimits)
+    if reusable is not None:
+        if not sealed or retained.bind(dict(item, skipLayout=checkpoint["skipLayout"], fragments=prior,
+                                            skipDetails=[]), checkpoint=True):
+            return reusable
 
     # Only the private checkpoint keeps the omitted text, for conflict checks. After
     # a cutover, recover it from the original without rendering or inferring again.
@@ -323,7 +329,13 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
     digest = item.get("digest") or sha256(item["data"]).hexdigest()
     assets = [{"name": k, "digest": sha256(v).hexdigest()} for k, v in item["related"].items()]
     layout_id = knowledge_projection.layout_id(digest, assets, layout, item.get("_frames"))
+    if sealed:
+        retained.bind(dict(item, relatedDigests=assets, skipLayout=layout_id, fragments=layout, skipDetails=[]))
     text = {part["location"]: part.pop("text") for part in layout}
+    if reusable is not None:
+        if layout != prior or layout_id != checkpoint["skipLayout"]:
+            raise ValueError("原件布局已变化，请核对后重新理解")
+        return reusable
     if ready and layout == prior and layout_id == checkpoint["skipLayout"]:
         return {**checkpoint, "processor": signature(layout, execution)}
     result = {**reader, "fragments": [], "processor": signature(layout, execution), "binding": binding, "layout": layout,
@@ -485,7 +497,8 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
     source = item["name"], item["data"], item["related"]
     cpu = partial(_cpu, pool)
     execution = execution or identities
-    resumed = await cpu(_resume, item, checkpoint, execution, cancelled, None if reprocess else previous, identities)
+    resumed = await cpu(_resume, item, checkpoint, execution, cancelled, None if reprocess else previous, identities,
+                        retained)
     column_reader = _column_reader(item, checkpoint, previous, replacement)
     if item["name"].lower().endswith(".xlsx"):
         resumed["columnReader"] = column_reader
@@ -776,6 +789,8 @@ class KnowledgeWorker:
         if not _up_to_date(previous, processors, self.vision.execution or identities):
             return False
         limits = knowledge_retained.read(self.queue, previous, history)
+        if isinstance(limits, knowledge_retained.PhysicalLimits):
+            limits.bind(previous, knowledge_decisions.PublishedSafety(self.repository.path).load_original)
         return knowledge_retained.covered(previous, draft, limits)
 
     def _replacement(self, item):
@@ -796,6 +811,8 @@ class KnowledgeWorker:
         if cancelled():
             raise CancelledError
         revision = (await cpu(self.repository.head)).revision if identities else None
+        if revision is not None and getattr(history, "revision", revision) != revision:
+            raise _Pause
         refresh = False
 
         def positions(draft):

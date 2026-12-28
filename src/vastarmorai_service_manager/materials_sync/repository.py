@@ -848,6 +848,7 @@ class Repository:
                assets: dict[str, dict] | None, links: dict[str, list[str]] | None, missing: dict[str, int] | None,
                expected_revision: str | None, understandings: dict[str, dict] | None,
                removals: dict[str, str] | None = None, restrictions: dict[str, str] | None = None) -> int:
+        from . import veto
         from .review_ledger import check_publication
 
         fields = {path: (knowledge_store.fields(path, raw, (sources or {}).get(path, {}))
@@ -896,6 +897,7 @@ class Repository:
             originals.update_assets(db, version, assets or {}, links or {}, supplement=False)
             _sync_copies(db, version, changes.keys() | (sources or {}).keys() | (links or {}).keys(),
                          assets or {}, understandings)
+            veto.website_safety(db, version, parent, candidate=True)
             _check_revocations(db, version)
             if not db.execute("SELECT 1 FROM documents WHERE version=?", (version,)).fetchone():
                 raise ValueError("不能发布空资料库")
@@ -948,7 +950,7 @@ class Repository:
                 _update_observations(db, "lastRollback", {"epoch": current.epoch + 1})
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
-            from . import review_ledger
+            from . import review_ledger, veto
 
             cutover = receipt if isinstance(receipt, review_ledger.Cutover) else None
             if cutover is not None:
@@ -966,9 +968,13 @@ class Repository:
                     raise ValueError("录入发布回执无效或已存在")
                 _update_observations(db, RECEIPTS, {receipt: version})
             editions = catalog.confirmed(db)
+            safety = knowledge_store.propagate_safety(db, version, parent) if fresh else None
+            website = veto.website_safety(db, version, parent, candidate=False) if fresh else None
             removed = _retain(db, editions, max_versions) if fresh else []
-            if fresh and previous is not None:
-                knowledge_store.propagate_safety(db, version, parent)
+            if safety and previous is not None:
+                knowledge_store.seal_retained_safety(db, version, *safety)
+            if website and previous is not None:
+                veto.seal_website_history(db, version, website)
             summary = {**(report or {}), "published": version, "version": version, "versionName": editions[version].name,
                        "prunedVersions": removed, "prunedVersionNames": [editions[v].name for v in removed]}
             if fresh:

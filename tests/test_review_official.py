@@ -400,9 +400,9 @@ def test_ocr_unverified_and_wrong_targets_cannot_gain_authority(site):
 
 
 @pytest.mark.parametrize("failure", ["missing", "digest", "conflict", "unsafe", "withheld", "blind"])
-def test_verify_stage_alone_cannot_authorize_untrusted_or_conflicting_text(site, failure):
-    repo, _ = site
-    _witnessed(repo, "未核对证据", "独立说明")
+def test_verify_stage_alone_cannot_authorize_untrusted_or_conflicting_text(repo, failure):
+    _site(repo)
+    _witnessed(repo, "未核对证据", "独立说明", name="poster.png", location="图片 总览")
     copy = repo.sources()[KEY]["understanding"]
     part, = copy["fragments"]
     proof = part["proofs"][0]

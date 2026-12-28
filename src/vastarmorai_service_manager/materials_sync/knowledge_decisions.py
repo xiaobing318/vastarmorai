@@ -336,11 +336,15 @@ class PublishedSafety:
     def __bool__(self):
         return bool(self._denied)
 
-    def add(self, item):
+    def add(self, item, *, records=None):
         # A title or the same fragment number alone does not prove the physical location.
         if not item.get("skipLayout") or not (denied := review_safety.restrictions(item)):
             return False
         sealed = tuple(_sealed_positions(item, load_original=self.load_original))
+        if records is not None:
+            from . import veto
+
+            veto.collect_safety(records, item, denied, sealed)
         key = _binding(item)
         limits = self._denied.setdefault(key[:-1], {}).setdefault(key[-1], {})
         for frame, verdict in denied.items():

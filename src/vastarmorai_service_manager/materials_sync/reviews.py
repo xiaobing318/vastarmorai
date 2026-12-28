@@ -118,7 +118,13 @@ def prune_understanding(path: str, raw: str, source: dict, links: dict[str, str]
     removed = [row for row in records if row["method"] == "understanding" and not _retained(row, valid.get(row["id"]))]
     if not removed:
         return raw
-    base = _base(doc, source, source.pop("reviewedFacts"))
+    return remove_excerpts(doc, source, removed)
+
+
+def remove_excerpts(doc, source, removed) -> str:
+    """Rebuild only the verified excerpt section, retaining unrelated approvals and original prose."""
+    records = source.pop("reviewedFacts")
+    base = _base(doc, source, records)
     if doc.metadata.get("page_type") == "product_detail":
         source["retiredFields"] = _labels(source.get("retiredFields", ()), removed)
     return _append(base, source, [row for row in records if row not in removed]).raw

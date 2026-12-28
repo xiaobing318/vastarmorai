@@ -546,21 +546,30 @@ def _rewrite(db, version, path, item, restriction, moves):
 
 
 def propagate_safety(db, version, parent):
-    """Commit new restrictions with the pointer, never during the two preload rounds."""
-    from .repository import _check_version, _seal
+    """Bind changed safety decisions while the parent and original are still available."""
+    from . import veto
+    from .repository import _update_observations
 
     limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]), db=db)
     paths = []
+    records = {}
     for path, source in db.execute(
         f"""SELECT path,source FROM documents AS d WHERE version=? AND section='Knowledge'
             AND {knowledge_decisions.SAFETY_FILTER}
             AND source IS NOT (SELECT p.source FROM documents AS p WHERE p.version=? AND p.path=d.path)""",
         (version, parent),
     ):
-        if limits.add(json.loads(source)["knowledge"]):
+        if limits.add(json.loads(source)["knowledge"], records=records):
             paths.append(path)
-    if not paths:
-        return
+    if paths:
+        _update_observations(db, veto.RECORD, records)
+        return limits, paths
+
+
+def seal_retained_safety(db, version, limits, paths):
+    """Apply the same decisions only to editions surviving the retention limit."""
+    from .repository import _check_version, _seal
+
     selected = json.dumps(paths)
     moves = {}
     for historical in catalog.confirmed(db):

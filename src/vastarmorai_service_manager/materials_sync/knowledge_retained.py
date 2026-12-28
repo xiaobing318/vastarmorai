@@ -63,7 +63,7 @@ def original_only(item):
             and not item.get("skipped") and not item.get("skipDetails"))
 
 
-def sites(item, *, load_original, reopen=False):
+def sites(item, *, load_original, reopen=False, positions=None):
     """Relate each frame hash to one physical location on the same ordered original."""
     layout = item.get("skipLayout")
     if not layout:
@@ -72,7 +72,9 @@ def sites(item, *, load_original, reopen=False):
         layout, outline = _outline(item, load_original)
         item = dict(item, fragments=outline, skipLayout=layout)
     sealed = {}
-    for frame, position in knowledge_decisions._sealed_positions(item, load_original=load_original):
+    if positions is None:
+        positions = knowledge_decisions._sealed_positions(item, load_original=load_original)
+    for frame, position in positions:
         if sealed.setdefault(frame, position) != position:
             raise ValueError("原件画面位置不唯一")
     frames = {frame_key(p) for p in (*item["fragments"], *item.get("skipDetails", ()))}
@@ -153,13 +155,50 @@ def _checked(rows):
     return result
 
 
+class _History(dict):
+    """One revision for both the layout-bound and the durable physical restrictions."""
+
+    def __init__(self, db):
+        from . import veto
+
+        records = veto._read(db, RECORD)
+        if not isinstance(records, dict):
+            raise ValueError("保旧资料的安全记录无效")
+        super().__init__(records)
+        self.revision = database.read_head(db).revision
+        self.safety = veto.index(db).safety
+
+
+class PhysicalLimits(dict):
+    """Resolve physical denials against this reading's own verified outline."""
+
+    def __init__(self, rows, original, physical):
+        super().__init__(rows)
+        self.original = original
+        self.physical = physical
+
+    def bind(self, item, load_original=None, *, checkpoint=False):
+        from . import veto
+
+        if _original(item) != self.original:
+            raise ValueError("安全限制与录入原件不符")
+        locations = sites(item, load_original=load_original)
+        holds, missing = veto.safety_holds(item, self.physical, locations, load_original)
+        if missing:
+            if checkpoint:
+                # A compact outline omits the text needed to distinguish slide XML passages.
+                return False
+            raise ValueError("资料安全限制无法对应到原件位置")
+        for key, verdict in holds.items():
+            _merge(self, locations[key][0], verdict)
+        return True
+
+
 def history(repository, owners):
     """Look up the target bytes even when an intervening replacement is serving."""
-    records = repository.maintenance(RECORD)
-    if not isinstance(records, dict):
-        raise ValueError("保旧资料的安全记录无效")
     with database.reader(repository.path) as db:
-        for item in knowledge_decisions.confirmed(db, owners):
+        records = _History(db)
+        for item in knowledge_decisions.confirmed(db, owners, denials=True):
             if not item.get("skipLayout") or not (decisions := review_safety.restrictions(item)):
                 continue
             original = _original(item)
@@ -173,13 +212,21 @@ def read(queue, published, history=None):
     if not published:
         return {}
     original = _original(published)
-    inherited = queue.repository.maintenance(RECORD) if history is None else history
-    if not isinstance(inherited, dict):
+    if history is None:
+        with database.reader(queue.repository.path) as db:
+            history = _History(db)
+    if not isinstance(history, dict):
         raise ValueError("保旧资料的安全记录无效")
-    limits = _checked(inherited.get(original, {}))
+    limits = _checked(history.get(original, {}))
     with queue._db() as db:
         for key, verdict in db.execute("SELECT frame,verdict FROM retained_safety WHERE original=?", (original,)):
             _merge(limits, key, verdict)
+    if physical := getattr(history, "safety", {}).get(original):
+        if "frameSet" in published:
+            return PhysicalLimits(limits, original, physical)
+        # Unsealed locations already use the layout-specific token.
+        for token, verdict in physical.items():
+            _merge(limits, token, verdict)
     return limits
 
 
@@ -214,6 +261,11 @@ def seal(queue, published, item, history=None):
     layout = item.get("skipLayout")
     parts = [*item["fragments"], *item.get("skipDetails", ())]
     limits = read(queue, published, history)
+    if isinstance(limits, PhysicalLimits):
+        source = knowledge_decisions.PublishedSafety(queue.repository.path)
+        limits.bind(dict(published, skipLayout=layout, fragments=item["fragments"],
+                         skipped=item.get("skipped", ()), skipDetails=item.get("skipDetails", ())),
+                    source.loader(published, published.get("data")))
     saved = evidence(limits, layout, parts)
     if (layout and markdown_history.applicable(published)
             and (limits or published.get("skipLayout", layout) != layout)):
