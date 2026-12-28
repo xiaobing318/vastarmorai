@@ -226,17 +226,10 @@ async def test_old_interrupted_draft_with_short_count_gets_only_the_remaining_at
     assert [d["attempts"] for d in pair["skipDetails"]] == [3, 3]
 
 
-def _old_schema(queue):
-    # 0.22.0 has the same private checkpoints, without the separate position ledger.
-    with queue._db() as db:
-        db.execute("DROP TABLE deferred_positions")
-
-
-@pytest.mark.parametrize("legacy", [False, True], ids=["current", "upgrade"])
 @pytest.mark.parametrize("rounds", [1, 2, 3])
 @pytest.mark.parametrize("next_model", ["other", "third"])
 async def test_retired_refresh_carries_only_unresolved_positions_and_counts(
-        repo, service, reads, rounds, next_model, legacy):
+        repo, service, reads, rounds, next_model):
     runner, probe = service
     counts, outcomes = reads
     outcomes.clear()
@@ -251,8 +244,6 @@ async def test_retired_refresh_carries_only_unresolved_positions_and_counts(
     assert not await runner.step(probe)
     await _advance(service, rounds)
     assert counts == {"blank": 1, "early": rounds, "valid": 1}
-    if legacy:
-        _old_schema(runner.queue)
 
     runner.vision.identities["text"] = "text-v1"
     _select(runner.vision, "high")
@@ -325,8 +316,7 @@ async def test_retired_gaps_follow_review_but_not_a_new_authorization(repo, serv
         assert counts == {"blank": 1, "early": 3, "valid": 2}
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["current", "upgrade"])
-async def test_retired_gaps_survive_mixed_activation(repo, service, reads, legacy):
+async def test_retired_gaps_survive_mixed_activation(repo, service, reads):
     runner, probe = service
     counts, outcomes = reads
     outcomes.clear()
@@ -344,8 +334,6 @@ async def test_retired_gaps_survive_mixed_activation(repo, service, reads, legac
     ids = [original["id"], next(p["id"] for p in repo.snapshot().knowledge.values() if p["name"] == "sibling.txt")]
     runner.queue.enqueue(ids, repo.head().revision)
     await _advance(service, 2)
-    if legacy:
-        _old_schema(runner.queue)
     before = repo.head()
     runner.vision.identities["text"] = "text-v1"
     _select(runner.vision, "low")
@@ -364,8 +352,7 @@ async def test_retired_gaps_survive_mixed_activation(repo, service, reads, legac
 
 @pytest.mark.parametrize("rounds", [1, 2, 3])
 @pytest.mark.parametrize("review", ["approve", "reject", "revoke"])
-@pytest.mark.parametrize("legacy", [False, True], ids=["current", "upgrade"])
-async def test_review_wins_before_retiring_the_backfill(repo, service, reads, rounds, review, legacy):
+async def test_review_wins_before_retiring_the_backfill(repo, service, reads, rounds, review):
     runner, probe = service
     counts, outcomes = reads
     outcomes.clear()
@@ -386,8 +373,6 @@ async def test_review_wins_before_retiring_the_backfill(repo, service, reads, ro
     runner.vision.identities["text"] = "text-v1"
     _select(runner.vision, "high")
     runner.queue.enqueue([owner], repo.head().revision, review, fragment=2, kind="fact", fact=1)
-    if legacy:
-        _old_schema(runner.queue)
     runner = restart(runner)
     assert runner.queue.next_job()["action"] == review
     await drain(runner, probe)

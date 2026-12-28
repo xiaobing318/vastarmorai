@@ -21,17 +21,20 @@ import httpx
 from tests import knowledge_live, materials_evidence as evidence, materials_gold as gold
 from tests import materials_installed as installed, materials_schedule, scenario_fixtures as fixtures
 from tests.validation_report import Report
-from vastarmorai_mcp_materials import database, evidence_projection
+from vastarmorai_mcp_materials import database, evidence_projection, manual_frames
 from vastarmorai_mcp_runtime.paths import checked_path
 from vastarmorai_service_manager import processes
-from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store
+from vastarmorai_service_manager.materials_sync import (
+    knowledge_files, knowledge_frames, knowledge_motion, knowledge_store,
+)
+from vastarmorai_service_manager.materials_sync.conversion_sandbox import ConversionError
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
 _BASE = knowledge_live._BASE
 _COUNT = 44
 _DISCARDED = re.compile(r"wave=(\d+) request=(\d+) slot=(\d+)")
-_UNSUPPORTED = ("暂不支持该文件格式", "暂不支持此动画格式", "缺少本机文件解码组件")
+_UNSUPPORTED = ("暂不支持该文件格式", "暂不支持此动画格式", "缺少本机文件解码组件", "离线转换工具或进程隔离不可用")
 
 
 def _require(ok, reason):
@@ -126,8 +129,9 @@ def _read(repo, row, revision, case, cancelled):
              and item["dataset"] == row["dataset"] and not related
              and item["stamp"] == row["stamp"] and item["digest"] == row["digest"] == case.digest
              and data == case.data, "录入原件或理解副本绑定不符")
-    fragments = list(knowledge_files.iter_fragments(case.name, data, product_columns=bool(item.get("columnReader")),
-                                                   cancelled=cancelled))
+    frames = knowledge_frames.open_reader(repo, item) if manual_frames.required(item) else None
+    fragments = list(knowledge_files.iter_fragments(case.name, data, related, manual=True, frames=frames,
+                                                   product_columns=bool(item.get("columnReader")), cancelled=cancelled))
     _require(repo.head().revision == revision, "读取合成原件时资料修订已变化")
     return item, fragments
 
@@ -136,7 +140,18 @@ def _unavailable(message):
     return any(word in message for word in _UNSUPPORTED)
 
 
-def _expected_error(case, code, message, cancelled=None):
+def _probe(case, cancelled, converters):
+    """Recheck only rejected inputs. Successful originals always reuse their published PNGs."""
+    ext = manual_frames.suffix(case.name)
+    if ext in manual_frames.MOTION:
+        tools = converters or knowledge_frames._tools("ffmpeg", knowledge_motion.FFMPEG_VERSION)
+        return knowledge_motion.iter_frames(case.name, case.data, cancelled, tools=tools)
+    if ext == ".pdf":
+        return knowledge_frames._pdf(case.data, cancelled)
+    return knowledge_files.iter_fragments(case.name, case.data, manual=True, cancelled=cancelled)
+
+
+def _expected_error(case, code, message, cancelled=None, converters=None):
     """Only a genuine input validation error can satisfy a negative control."""
     if case.expected != "reject" or _unavailable(message):
         return False
@@ -146,11 +161,28 @@ def _expected_error(case, code, message, cancelled=None):
         return False
     # The local reader must independently reject the same bytes for the same reason.
     try:
-        for _ in knowledge_files.iter_fragments(case.name, case.data, cancelled=cancelled):
+        for _ in _probe(case, cancelled, converters):
             pass
+    except ConversionError:
+        # A missing sandbox, a timeout or an unsuccessful tool invocation proves no input defect.
+        return False
     except ValueError as exc:
         return bool(str(exc)) and str(exc) == message
     return False
+
+
+def _measure(case, item):
+    """Convert observed source microseconds to the evaluator's millisecond time base."""
+    manual_frames.references(item)
+    manifest = item["frameSet"]
+    _require(manifest["durationUs"] == sum(case.frame_ms) * 1000, "封存画面的总时长与原件不符")
+    times = {}
+    for sample in manifest["frames"]:
+        ordinal, at = sample["frame"], sample["atUs"]
+        _require(ordinal <= len(case.frame_ms) and at == sum(case.frame_ms[:ordinal - 1]) * 1000,
+                 "封存画面的帧号与原始显示时间不符")
+        times[sample["location"]] = ordinal, at // 1000
+    return times
 
 
 def _timeline(case, fragments, frames):
@@ -279,14 +311,17 @@ class _Session:
             except (AssertionError, ValueError, KeyError, TypeError):
                 # Input coverage is still meaningful if a model trace cannot be verified.
                 valid = False
-        frames = self.frame_times(case, fragments) if self.frame_times and case.frame_ms and fragments else None
+        frames = _measure(case, item) if case.frame_ms and fragments else None
+        if frames and self.frame_times:
+            _require(self.frame_times(case, fragments) == frames, "独立帧号与封存时间位置不一致")
         timeline = _timeline(case, fragments, frames)
         report = gold.evaluate(case, item, fragments, rejected=rejected, frames=frames, supports=self.supports,
                                report=self.run)
         metrics = report["metrics"]
         unsafe = metrics["unsafePublic"] or metrics["forbiddenPublic"] or metrics["forbiddenInput"]
         if case.expected == "reject":
-            ok = rejected and metrics["rejectedCleanly"] and _expected_error(case, *error, cancelled=self.check)
+            ok = rejected and metrics["rejectedCleanly"] and _expected_error(
+                case, *error, cancelled=self.check, converters=self.converters)
         else:
             ok = (complete and item is not None and valid and timeline and metrics["bound"]
                   and item["state"] == "ready"
@@ -391,12 +426,12 @@ class _Session:
 
 
 def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Report, seed=0,
-             timeout=24 * 3600, stop=None, supports=None, frame_times=None) -> dict:
+             timeout=24 * 3600, stop=None, supports=None, frame_times=None, converters: Path | None = None) -> dict:
     """Use a single wall-time budget in seconds. stop() is cooperative.
 
     supports(fact, public_value) supplies independent semantic judgments.
-    frame_times(case, views) must return measured source ordinals and timestamps.
-    Neither the truth nor the requested frame ordinals substitute for an observation.
+    Optional frame_times(case, views) must agree with the sealed ordinals and timestamps.
+    Use the verified converter bundle to independently check rejected video bytes.
     """
     _require(__debug__ and key and run.info["model"] == model and type(timeout) in (int, float)
              and math.isfinite(timeout) and timeout > 0, "合成验收参数或报告绑定无效")
@@ -419,6 +454,7 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
     try:
         session = _Session(client, gateway, db, model, key, run, start + timeout, stop)
         session.supports, session.frame_times = supports, frame_times
+        session.converters = converters
         prefix = "合成验收-" + secrets.token_hex(6)
         for n, case in enumerate(pack):
             if case.group != "mixed":

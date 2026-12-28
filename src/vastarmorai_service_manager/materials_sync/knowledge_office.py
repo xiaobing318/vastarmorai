@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
+from functools import partial
 from io import BytesIO
+import math
 import posixpath
 import re
 from urllib.parse import unquote
@@ -11,7 +15,9 @@ from zlib import error as ZlibError
 
 from lxml import etree
 
+from . import knowledge_ooxml as ooxml
 from .knowledge_images import image_fragments
+from .knowledge_ooxml import SHEET, enabled, require as _require
 
 
 _MAIN = {".docx": "word/document.xml", ".pptx": "ppt/presentation.xml", ".xlsx": "xl/workbook.xml"}
@@ -19,15 +25,12 @@ _REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _MAX_TEXT = 2 << 20
 
 
-def _require(condition, message="Office 文件结构或部件引用无效"):
-    if not condition:
-        raise ValueError(message)
-
-
 class _Package:
-    def __init__(self, archive: ZipFile, pictures):
+    def __init__(self, archive: ZipFile, pictures, *, manual_main=None, cancelled=None):
         self.archive = archive
         self.pictures = pictures
+        self.cancelled = cancelled
+        self.checked = None
         entries = archive.infolist()
         _require(len(entries) <= 1024 and sum(e.file_size for e in entries) <= 64 << 20, "Office 文件展开超限")
         _require(len({e.filename.casefold() for e in entries}) == len(entries), "Office 文件包含重复部件")
@@ -42,8 +45,15 @@ class _Package:
         for node in types:
             _require(not re.search("macro|vba|activeX", node.get("ContentType", ""), re.I),
                      "暂不支持含宏或控件的 Office 文档")
+        if manual_main:
+            self.checked = ooxml.inspect(self, types, manual_main)
+
+    def check(self):
+        if self.cancelled and self.cancelled():
+            raise CancelledError
 
     def read(self, name: str) -> bytes:
+        self.check()
         self.read_bytes += self.archive.getinfo(name).file_size
         _require(self.read_bytes <= 64 << 20, "Office 累计部件读取量超限")
         return self.archive.read(name)
@@ -54,12 +64,16 @@ class _Package:
                                  resolve_entities=False, remove_comments=True, remove_pis=True)
         for _, node in events:
             self.nodes += 1
+            if not self.nodes % 4096:
+                self.check()
             _require(self.nodes <= 1_000_000, "Office XML 节点过多")
             if node.getparent() is None:
                 _require(not node.getroottree().docinfo.doctype, "Office XML 不支持 DTD")
         return events.root
 
     def links(self, owner: str) -> dict[str, str]:
+        if self.checked:
+            return {k: v for k, (_, v) in self.checked.relations.get(owner, {}).items()}
         parent, name = posixpath.split(owner)
         rels = posixpath.join(parent, "_rels", name + ".rels")
         if rels not in self.archive.NameToInfo:
@@ -80,6 +94,18 @@ class _Package:
         self.characters += len(text)
         _require(self.characters <= _MAX_TEXT, "Office 文字展开超限")
         return text
+
+
+@contextmanager
+def open_package(suffix, data, pictures=image_fragments, *, manual=False, cancelled=None):
+    if cancelled and cancelled():
+        raise CancelledError
+    _require(0 < len(data) <= 32 << 20, "Office 文件为空或超过 32 MiB")
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            yield _Package(archive, pictures, manual_main=_MAIN[suffix] if manual else None, cancelled=cancelled)
+    except (BadZipFile, ZlibError, etree.XMLSyntaxError, KeyError, RuntimeError, EOFError, UnicodeError) as exc:
+        raise ValueError("Office 文件损坏或缺少必要的静态部件") from exc
 
 
 def _text(root) -> str:
@@ -110,17 +136,24 @@ def _chart(root) -> str:
     return "\n".join(rows)
 
 
-def _media(package, owner: str, root, label: str, line_count: int, anchors=None, table_lines=()):
+def _media(package, owner: str, root, label: str, line_count: int, anchors=None, table_lines=(), hidden=None):
     from .knowledge_files import _Table
 
     links = package.links(owner)
     n = 0
-    for node in root.iter("{*}blip", "{*}chart", "{*}drawing"):
+    nodes = (root.iterchildren(SHEET + "drawing") if package.checked and owner.startswith("xl/worksheets/")
+             else root.iter("{*}blip", "{*}chart", "{*}drawing"))
+    for node in nodes:
         kind = etree.QName(node).localname
         key = node.get(_REL + ("embed" if kind == "blip" else "id"))
-        if not key:
+        if package.checked:
+            if kind == "drawing" and not owner.startswith("xl/worksheets/"):
+                continue
+            path = package.checked.target(owner, key, "image" if kind == "blip" else kind)
+        elif key:
+            path = links[key]
+        else:
             continue
-        path = links[key]
         n += 1
         if kind == "blip":
             pos = (anchors or {}).get(node, 0)
@@ -128,21 +161,31 @@ def _media(package, owner: str, root, label: str, line_count: int, anchors=None,
             # Keep the table review restriction without copying nearby rows
             # into the illustration. Only the table itself owns that text.
             tabular = any(i in table_lines for i in nearby)
-            for location, text, image, records in package.pictures(package.read(path), f"{label} 插图 {n}"):
+            data = package.read(path)
+            if package.checked and (cuts := ooxml.crop_box(node)):
+                data = ooxml.cropped(data, cuts)
+            for location, text, image, records in package.pictures(data, f"{label} 插图 {n}"):
                 yield location, _Table(text, "") if tabular else text, image, records
         elif kind == "chart":
-            chart = _chart(package.xml(path))
+            chart_xml = package.xml(path)
+            if package.checked:
+                _require(chart_xml.tag == "{http://schemas.openxmlformats.org/drawingml/2006/chart}chartSpace")
+                # Cached formula results may describe cells on a hidden sheet.
+                if chart_xml.find(".//{*}f") is not None:
+                    continue
+            chart = _chart(chart_xml)
             if chart:
                 yield f"{label} 图表 {n}", package.charge(chart), None, []
         elif owner.startswith("xl/worksheets/"):
             _require(path.startswith("xl/drawings/"))
-            yield from _media(package, path, package.xml(path), f"{label} 绘图 {n}", line_count,
+            drawing = package.xml(path)
+            if package.checked:
+                _drawing(drawing, hidden)
+            yield from _media(package, path, drawing, f"{label} 绘图 {n}", line_count,
                               table_lines=range(line_count))
 
 
-def _document(package, owner, root, label):
-    from .knowledge_files import table_parts
-
+def _official_visible(root):
     # Tracked deletions and content explicitly hidden by the application are not visible evidence.
     for mark in list(root.iter("{*}del", "{*}moveFrom", "{*}vanish", "{*}cNvPr")):
         kind = etree.QName(mark).localname
@@ -154,6 +197,15 @@ def _document(package, owner, root, label):
             mark = next(mark.iterancestors("{*}r"), None)
         if mark is not None and mark.getparent() is not None:
             mark.getparent().remove(mark)
+
+
+def _document(package, owner, root, label):
+    from .knowledge_files import table_parts
+
+    if package.checked:
+        ooxml.visible(root, package.checked.hidden_styles)
+    else:
+        _official_visible(root)
     lines, anchors, table_lines = [], {}, set()
 
     def append(node, line):
@@ -184,6 +236,9 @@ def _document(package, owner, root, label):
                            any(etree.QName(k).localname in merged for k in el.attrib)
                            for el in node.iterdescendants())
         for row in node.iter("{*}tr"):
+            if package.checked and next(row.iterancestors("{*}tbl"), None) is not node:
+                # A nested table is already part of its enclosing physical cell.
+                continue
             cells = []
             for cell in row.iterchildren("{*}tc"):
                 paragraphs = [_text(p) for p in cell.iter("{*}p")]
@@ -198,23 +253,143 @@ def _document(package, owner, root, label):
     yield from _media(package, owner, root, label, len(lines), anchors, table_lines)
 
 
+def _coordinate(ref):
+    match = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", ref)
+    _require(match, "工作表地址无效")
+    column = 0
+    for letter in match[1]:
+        column = column * 26 + ord(letter) - 64
+    row = int(match[2])
+    _require(column <= 16384 and row <= 1048576, "工作表地址越界")
+    return row, column
+
+
+def _masked(sheet):
+    # Excel can put a cached value in every member of an array formula, but
+    # store the formula itself only in its first cell. A merge has one owner.
+    omitted = set()
+    budget = 100_000
+    for node in sheet.iter(SHEET + "mergeCell", SHEET + "f"):
+        formula = node.tag == SHEET + "f"
+        if formula and "ref" not in node.attrib:
+            continue
+        first, _, last = node.get("ref", "").partition(":")
+        top, left = _coordinate(first)
+        bottom, right = _coordinate(last or first)
+        _require(top <= bottom and left <= right)
+        budget -= (bottom - top + 1) * (right - left + 1)
+        _require(budget >= 0, "工作表公式或合并范围过大")
+        for row in range(top, bottom + 1):
+            for col in range(left, right + 1):
+                if formula or (row, col) != (top, left):
+                    omitted.add((row, col))
+    return omitted
+
+
+def _number(value, limit):
+    _require(re.fullmatch("0|[1-9][0-9]{0,6}", value) and int(value) <= limit, "工作表位置无效")
+    return int(value)
+
+
+def _zero(value):
+    _require(re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,16})?", value), "工作表行高或列宽无效")
+    return float(value) == 0
+
+
+def _visible_rows(package, sheet):
+    _require(sheet.tag == SHEET + "worksheet" and len(sheet.findall(SHEET + "sheetData")) == 1)
+    hidden_columns, hidden_rows, shown_rows = set(), set(), set()
+    default = sheet.find(SHEET + "sheetFormatPr")
+    zero_height = default is not None and (enabled(default.get("zeroHeight"))
+                                           or _zero(default.get("defaultRowHeight", "1")))
+    if default is not None:
+        _require(not _zero(default.get("defaultColWidth", "1")),
+                 "工作表默认列宽为零，无法确认可见范围")
+    previous = 0
+    for column in sheet.iter(SHEET + "col"):
+        first = _number(column.get("min", ""), 16384)
+        last = _number(column.get("max", ""), 16384)
+        _require(previous < first <= last)
+        if enabled(column.get("hidden")) or _zero(column.get("width", "1")):
+            hidden_columns.update(range(first, last + 1))
+        previous = last
+
+    def hidden(row, col):
+        return col in hidden_columns or row in hidden_rows or zero_height and row not in shown_rows
+
+    masked = _masked(sheet)
+    previous = 0
+    data = sheet.find(SHEET + "sheetData")
+    for index, row in enumerate(data):
+        if index % 1024 == 0:
+            package.check()
+        number = _number(row.get("r", ""), 1048576)
+        _require(row.tag == SHEET + "row" and number > previous, "工作表行号重复或无序")
+        if enabled(row.get("hidden"), zero_height) or _zero(row.get("ht", "1")):
+            hidden_rows.add(number)
+        else:
+            shown_rows.add(number)
+        previous = number
+        last = 0
+        for cell in row.iterchildren(SHEET + "c"):
+            package.cells += 1
+            _require(package.cells <= 100_000, "工作表单元格过多")
+            physical, column = _coordinate(cell.get("r", ""))
+            _require(physical == number and last < column, "工作表单元格与原始行列不符")
+            last = column
+            if hidden(number, column) or (number, column) in masked or cell.find(SHEET + "f") is not None:
+                row.remove(cell)
+                continue
+            values = cell.findall(SHEET + "v")
+            _require(len(values) <= 1)
+            if cell.get("t", "n") == "n" and values and values[0].text:
+                value = values[0].text
+                _require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value)
+                         and math.isfinite(float(value)), "工作表数值无效")
+    return data, hidden
+
+
+def _drawing(drawing, hidden):
+    ns = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
+    _require(drawing.tag == ns + "wsDr")
+    ooxml.visible(drawing)
+    for anchor in drawing:
+        if anchor.tag == ns + "absoluteAnchor":
+            continue
+        _require(anchor.tag in {ns + "oneCellAnchor", ns + "twoCellAnchor"})
+        start = anchor.find(ns + "from")
+        _require(start is not None)
+        row = _number(start.findtext(ns + "row", ""), 1048575)
+        col = _number(start.findtext(ns + "col", ""), 16383)
+        if hidden(row + 1, col + 1):
+            drawing.remove(anchor)
+
+
 def _worksheet(package, owner, root, label, shared):
     from .knowledge_files import table_parts
 
-    for col in root.iter("{*}col"):
-        _require(col.get("hidden", "0") not in {"true", "1"}, "含隐藏列的工作表需要先确认可见范围")
+    hidden = None
+    if package.checked:
+        source, hidden = _visible_rows(package, root)
+    else:
+        source = root
+        for col in root.iter("{*}col"):
+            _require(col.get("hidden", "0") not in {"true", "1"},
+                     "含隐藏列的工作表需要先确认可见范围")
     rows = []
     seen = set()
-    for row in root.iter("{*}row"):
+    records = source if package.checked else source.iter("{*}row")
+    for row in records:
         if row.get("hidden", "0") in {"true", "1"}:
             continue
         cells = []
-        for cell in row.iterchildren("{*}c"):
-            package.cells += 1
-            _require(package.cells <= 100_000, "工作表单元格过多")
+        for cell in row.iterchildren((SHEET if package.checked else "{*}") + "c"):
             ref = cell.get("r", "")
-            _require(re.fullmatch("[A-Z]{1,3}[1-9][0-9]{0,6}", ref) and ref not in seen)
-            seen.add(ref)
+            if not package.checked:
+                package.cells += 1
+                _require(package.cells <= 100_000, "工作表单元格过多")
+                _require(re.fullmatch("[A-Z]{1,3}[1-9][0-9]{0,6}", ref) and ref not in seen)
+                seen.add(ref)
             if cell.find("{*}f") is not None:
                 continue
             kind = cell.get("t", "n")
@@ -233,34 +408,87 @@ def _worksheet(package, owner, root, label, shared):
         if cells:
             rows.append(cells)
     yield from table_parts(rows, label, addresses=True)
-    yield from _media(package, owner, root, label, len(rows), table_lines=range(len(rows)))
+    yield from _media(package, owner, root, label, len(rows), table_lines=range(len(rows)), hidden=hidden)
 
 
-def office_fragments(suffix: str, data: bytes, pictures=image_fragments):
-    try:
-        with ZipFile(BytesIO(data)) as archive:
-            package = _Package(archive, pictures)
-            main = _MAIN[suffix]
-            root = package.xml(main)
-            if suffix == ".docx":
-                yield from _document(package, main, root, "文档正文")
-                return
-            links = package.links(main)
-            if suffix == ".pptx":
-                for n, slide in enumerate(root.iter("{*}sldId"), 1):
-                    path = links[slide.get(_REL + "id")]
-                    _require(path.startswith("ppt/slides/"))
-                    page = package.xml(path)
-                    if page.get("show", "1") not in {"0", "false"}:
-                        yield from _document(package, path, page, f"幻灯片 {n}")
-                return
+def _sheets(package, main, root):
+    if not package.checked:
+        links = package.links(main)
+        for sheet in root.iter("{*}sheet"):
+            if sheet.get("state", "visible") == "visible":
+                path = links[sheet.get(_REL + "id")]
+                _require(path.startswith("xl/worksheets/") and sheet.get("name"))
+                yield sheet.get("name"), path
+        return
+    _require(len(root.findall(SHEET + "sheets")) == 1)
+    names, paths, ids = set(), set(), set()
+    for sheet in root.find(SHEET + "sheets"):
+        name = sheet.get("name", "")
+        identity = sheet.get("sheetId", "")
+        state = sheet.get("state", "visible")
+        path = package.checked.target(main, sheet.get(_REL + "id"), "worksheet")
+        _require(sheet.tag == SHEET + "sheet" and name.strip() and len(name) <= 31
+                 and not re.search(r"[\\/?*:\[\]\x00-\x1f]", name)
+                 and name.casefold() not in names and path not in paths and path.startswith("xl/worksheets/")
+                 and package.checked.types[path] == ooxml.MIME + "spreadsheetml.worksheet+xml"
+                 and re.fullmatch("[1-9][0-9]{0,9}", identity) and identity not in ids
+                 and state in {"visible", "hidden", "veryHidden"}, "工作表名称、身份或状态无效")
+        names.add(name.casefold())
+        paths.add(path)
+        ids.add(identity)
+        if state == "visible":
+            yield name, path
+
+
+def _presentation(package, main, root, frames):
+    if not package.checked:
+        links = package.links(main)
+        for n, slide in enumerate(root.iter("{*}sldId"), 1):
+            path = links[slide.get(_REL + "id")]
+            _require(path.startswith("ppt/slides/"))
+            page = package.xml(path)
+            if page.get("show", "1") not in {"0", "false"}:
+                yield from _document(package, path, page, f"幻灯片 {n}")
+        return
+    from .knowledge_slides import visible_slides
+
+    pages = visible_slides(package, root)
+    _require(frames is not None, "演示文稿尚未完成整页封存")
+    stored = frames.manifest["frames"]
+    _require(len(pages) == len(stored) and all(
+        type(frame["page"]) is int and frame["page"] == n and frame["location"] == f"幻灯片 {n} 整页"
+        for (n, _), frame in zip(pages, stored)), "演示文稿与封存画面页码不符")
+    for n, path in pages:
+        yield from _document(package, path, package.xml(path).find(ooxml.PPT + "cSld"), f"幻灯片 {n}")
+        package.check()
+        yield f"幻灯片 {n} 整页", "", partial(frames.read, page=n), []
+
+
+def office_fragments(suffix: str, data: bytes, pictures=image_fragments, *, manual=False, frames=None,
+                     cancelled=None):
+    with open_package(suffix, data, pictures, manual=manual, cancelled=cancelled) as package:
+        main = _MAIN[suffix]
+        root = package.xml(main)
+        if suffix == ".docx":
+            if manual:
+                _require(len(root.findall(ooxml.WORD + "body")) == 1)
+                root = root.find(ooxml.WORD + "body")
+            yield from _document(package, main, root, "文档正文")
+        elif suffix == ".pptx":
+            yield from _presentation(package, main, root, frames)
+        else:
             shared = []
-            if "xl/sharedStrings.xml" in archive.NameToInfo:
-                shared = [_text(node) for node in package.xml("xl/sharedStrings.xml").iter("{*}si")]
-            for sheet in root.iter("{*}sheet"):
-                if sheet.get("state", "visible") == "visible":
-                    path = links[sheet.get(_REL + "id")]
-                    _require(path.startswith("xl/worksheets/") and sheet.get("name"))
-                    yield from _worksheet(package, path, package.xml(path), f"工作表 {sheet.get('name')}", shared)
-    except (BadZipFile, ZlibError, etree.XMLSyntaxError, KeyError, RuntimeError, EOFError) as exc:
-        raise ValueError("Office 文件损坏或缺少必要的静态部件") from exc
+            if manual:
+                sources = [path for role, path in package.checked.relations[main].values()
+                           if role == ooxml.REL + "sharedStrings"]
+                _require(len(sources) <= 1)
+            else:
+                sources = ["xl/sharedStrings.xml"] if "xl/sharedStrings.xml" in package.archive.NameToInfo else []
+            if sources:
+                strings = package.xml(sources[0])
+                if manual:
+                    _require(strings.tag == SHEET + "sst" and package.checked.types[sources[0]]
+                             == ooxml.MIME + "spreadsheetml.sharedStrings+xml")
+                shared = [_text(node) for node in strings.iter("{*}si")]
+            for name, path in list(_sheets(package, main, root)):
+                yield from _worksheet(package, path, package.xml(path), f"工作表 {name}", shared)

@@ -1,10 +1,10 @@
 """Reapply manual vetoes to sealed editions without asking the model for another reading."""
 
-import shutil
 import sqlite3
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_batch import cancel, restart
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_readings import _reading
@@ -128,11 +128,12 @@ async def test_local_veto_and_restored_earlier_reading_apply_in_the_same_startup
     backup.export_database(repo.path, prior)
     _pair(repo)
     _publish(repo, _review(repo, "revoke", FULL))
-    # The local registration knows a claim key only. The old backup lacks both the
-    # decision and its full reading on the active pair, but preserves an exact witness.
-    shutil.copyfile(prior, repo.path)
+    # The target supplies the veto. The old backup lacks both the decision
+    # and its full reading on the active pair, but preserves an exact witness.
+    localize(prior, target=repo.path)
+    prior.replace(repo.path)
     repo.initialize(tmp_path / "unused")
-    await _assert_veto(repo)
+    await _assert_veto(repo, portable=True)
     stable = repo.head().revision
     repo.initialize(tmp_path / "unused")
     assert repo.head().revision == stable

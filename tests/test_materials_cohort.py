@@ -65,10 +65,15 @@ def test_seed_copy_keeps_complete_documents_and_no_private_draft(tmp_path):
     original = tmp_path / "原始 证据.sqlite3"
     cohort.backup.export_database(library.path, original)
     expected = digest_file(original)
+    before = cohort.portable.inspect_file(original)
     dest = tmp_path / "分层样本.sqlite3"
     with Report(tmp_path, "S0", "cohort").recording() as run:
         selected = cohort.create(original, dest, expected=expected, seed=6742, run=run)
     assert digest_file(original) == expected
+    assert before.complete and cohort.portable.inspect_file(original) == before
+    after = cohort.portable.inspect_file(dest)
+    assert not after.complete and len(after.versions) == 1 and before.uuid != after.uuid
+    assert not list(tmp_path.glob("cohort-*"))
     assert cohort.inventory(dest).documents == len(selected) < cohort.inventory(original).documents
     assert {r.section for r in selected} == set(cohort.CATEGORY_DIRECTORIES)
     assert all(row.path not in run.path.read_text(encoding="utf-8") for row in selected)
@@ -76,3 +81,18 @@ def test_seed_copy_keeps_complete_documents_and_no_private_draft(tmp_path):
         assert db.execute("SELECT count(*) FROM versions").fetchone() == (1,)
         assert not db.execute("SELECT 1 FROM tasks").fetchone()
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_selection_refuses_working_databases_and_partial_exports(tmp_path):
+    from tests import deep_samples
+
+    working = deep_samples.snapshot(tmp_path / "样本")
+    single = tmp_path / "单版.sqlite3"
+    cohort.backup.export_database(working, single, version=cohort.database.head(working).active)
+    dest = tmp_path / "抽样.sqlite3"
+    for source in (working, single):
+        original = digest_file(source)
+        with pytest.raises(ValueError):
+            cohort.create(source, dest, expected=original, seed=0, run=None)
+        assert original == digest_file(source)
+        assert not list(tmp_path.glob("cohort-*")) and not dest.exists()

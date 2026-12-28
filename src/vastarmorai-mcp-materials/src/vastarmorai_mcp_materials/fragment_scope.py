@@ -11,19 +11,29 @@ def searchable(item: dict) -> bool:
 
 
 _PAGE = re.compile(r"(PDF 第 [1-9][0-9]* 页)(?: 第 [1-9][0-9]* 段)?")
+_SLIDE = re.compile(r"幻灯片 [1-9][0-9]* 整页")
 _IMAGE = re.compile(
     r"((?:图片|(?:网页|文档正文 |幻灯片 [1-9][0-9]* |工作表 .+ )插图 [1-9][0-9]*)"
-    r"(?: 第 [1-9][0-9]* 帧)?) (?:总览|局部 [0-9]+,[0-9]+,[0-9]+,[0-9]+)", re.DOTALL,
+    r"(?: 第 [1-9][0-9]* 帧)?|视频 第 [1-9][0-9]* 帧) (?:总览|局部 [0-9]+,[0-9]+,[0-9]+,[0-9]+)", re.DOTALL,
 )
 
 
 def location(label: str) -> str:
-    """Group model views of the same picture or PDF page, keeping frame and illustration numbers."""
+    """Resolve the source page, slide or numbered frame, keeping illustrations distinct."""
     if page := _PAGE.fullmatch(label):
         return page[1]
+    if _SLIDE.fullmatch(label):
+        return label
     if image := _IMAGE.fullmatch(label):
         return image[1] + " 总览"
     return ""
+
+
+def veto_scope(label: str) -> str:
+    """An embedded picture, slide text and the whole slide can reveal the same content."""
+    if slide := re.match(r"(幻灯片 [1-9][0-9]*)(?: |$)", label):
+        return slide[1] + " 整页"
+    return location(label)
 
 
 def frame_key(part: dict) -> tuple:
@@ -162,6 +172,14 @@ def serving_copy(item: dict, *, official: bool = False, layout: str | None = Non
     fields = ("id", "dataset", "name", "digest", "relatedDigests", "model", "processor", "binding", "state",
               "skipLayout", "skipped", "skipDetails", "hasVisual", "publishedAt", "restriction")
     projected = evidence_projection.Projection((key, item[key]) for key in fields if key in item)
+    if not official and "frameSet" in item:
+        from .manual_frames import seal
+
+        projected["frameSeal"] = seal(item)
+        # Sparse or hidden pages never inherit the next visible page's grant.
+        stored = {frame["location"] for frame in item["frameSet"]["frames"]}
+        if any(veto_scope(part["location"]) not in stored for part in parts):
+            raise ValueError("录入资料的位置与封存画面不符")
     projected.update(fragments=parts)
     return projected
 

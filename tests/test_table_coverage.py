@@ -2,12 +2,11 @@
 
 import json
 import time
-from io import BytesIO
-from zipfile import ZipFile
 
 import pytest
 
 from tests.evidence_fixtures import accepted
+from tests.knowledge_samples import workbook
 from tests.review_responses import response, supported
 from tests.test_knowledge_search import _search
 from tests.test_knowledge_store import repo
@@ -196,20 +195,10 @@ def test_sheet_windows_require_retained_boundaries_and_keep_long_range_labels():
 
 
 def test_single_page_sheet_names_can_end_in_a_range():
-    data = BytesIO()
     names = ["测量记录 行 7–8", "测量记录 行 9–10"]
-    with ZipFile(BytesIO(_sheet([[], ["参数", "读数"], [], ["扭矩", "16 Nm"]]))) as original, ZipFile(data, "w") as output:
-        for key in original.namelist():
-            raw = original.read(key)
-            if key == "xl/workbook.xml":
-                raw = raw.decode().replace('<sheet name="记录" r:id="s"/>',
-                                           f'<sheet name="{names[0]}" r:id="s"/><sheet name="{names[1]}" r:id="t"/>').encode()
-            if key == "xl/_rels/workbook.xml.rels":
-                raw = raw.replace(b'</rels>', b'<r Id="t" Target="worksheets/b.xml"/></rels>')
-            if key == "xl/worksheets/a.xml":
-                output.writestr("xl/worksheets/b.xml", raw.replace(b"16 Nm", b"43 Nm"))
-            output.writestr(key, raw)
-    views = list(knowledge_files.iter_fragments("tables.xlsx", data.getvalue()))
+    data = workbook((names[0], [[], ["参数", "读数"], [], ["扭矩", "16 Nm"]]),
+                    (names[1], [[], ["参数", "读数"], [], ["扭矩", "43 Nm"]]))
+    views = list(knowledge_files.iter_fragments("tables.xlsx", data, manual=True))
     assert [view["sheetName"] for view in views] == names
     for view, name, reading in zip(views, names, ["16 Nm", "43 Nm"], strict=True):
         label = "工作表 " + name

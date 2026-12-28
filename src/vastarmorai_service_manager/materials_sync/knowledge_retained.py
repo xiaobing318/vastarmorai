@@ -201,7 +201,7 @@ def drafts(db, *, job=None, batch=None):
     """Extract only verifiable restriction candidates from pre-upgrade checkpoints."""
     from .knowledge_projection import binding as _binding
 
-    query = """SELECT action,item,checkpoint FROM pieces JOIN jobs ON jobs.id=pieces.job
+    query = """SELECT action,item,checkpoint,frame_set FROM pieces JOIN jobs ON jobs.id=pieces.job
                WHERE changed=1 AND action IN ('enrich','reprocess','import')
                AND status IN ('running','queued','paused','failed') AND checkpoint IS NOT NULL
                AND (instr(checkpoint,'"blocked"') OR instr(checkpoint,'"unknown"'))"""
@@ -213,8 +213,10 @@ def drafts(db, *, job=None, batch=None):
         query += " AND job IN (SELECT job FROM batch_jobs WHERE batch=?)"
         args = (batch,)
     rows = {}
-    for action, raw, saved in db.execute(query, args):
+    for action, raw, saved, manifest in db.execute(query, args):
         item, draft = json.loads(raw), json.loads(saved)
+        if manifest is not None:
+            item["frameSet"] = json.loads(manifest)
         layout = draft.get("skipLayout")
         if (not layout or item.get("expected") != item.get("digest")
                 or not item.get("expectedStamp") or draft.get("binding") != _binding(item)):
@@ -232,13 +234,16 @@ def _positions(db, issued, layout):
     # Pending first editions may not yet have a layout. Rebuild once, without
     # borrowing any private interpretation or holding the queue transaction.
     from .knowledge_files import iter_fragments
+    from .knowledge_frames import for_pair
     from .knowledge_projection import layout_id
     from .reviews_cache import original
 
     data = original(db, issued["digest"])
     assets = {a["name"]: original(db, a["digest"]) for a in issued["relatedDigests"]}
-    outline = list(iter_fragments(issued["name"], data, assets, outline=True, outline_text=True))
-    if layout_id(issued["digest"], issued["relatedDigests"], outline) != layout:
+    frames = for_pair(db, issued)
+    outline = list(iter_fragments(issued["name"], data, assets, outline=True, outline_text=True,
+                                  manual=True, frames=frames))
+    if layout_id(issued["digest"], issued["relatedDigests"], outline, frames) != layout:
         if not markdown_history.applicable(issued):
             return set()
         old, outline = markdown_history.edition(issued, data, legacy=True)

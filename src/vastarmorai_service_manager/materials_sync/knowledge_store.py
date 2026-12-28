@@ -15,7 +15,7 @@ from time import time_ns
 from typing import TYPE_CHECKING
 import unicodedata
 
-from vastarmorai_mcp_materials import database, evidence_projection
+from vastarmorai_mcp_materials import database, evidence_projection, manual_frames
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key, visual_key
 
 from .. import state
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 _RESTRICTED = "录入资料已撤下"
 _AUX = {"data", "related", "expected", "expectedStamp", "baseRevision", "version", "revision", "restriction", "binding",
-        "relatedDigests", "stamp", "revoke", "publishedAt", "restrictionGuard", "publicationReceipt"}
+        "relatedDigests", "stamp", "revoke", "publishedAt", "restrictionGuard", "publicationReceipt", "_frames"}
 _STALE = "资料版本、原件或核准状态已变化，请重新核对"
 _SUMMARY = ("id", "name", "dataset", "model", "digest", "stamp", "relatedDigests", "publishedAt",
             "state", "processor", "executionProcessor", "reasoningEffort", "hasVisual", "overview", "skipped")
@@ -69,8 +69,7 @@ HOLD_RECORD = "localKnowledgeHolds"
 
 
 def _index_stamp(holds: dict[str, int]) -> int:
-    # The v2 registration accepts positive integers only. Bind the complete local set so
-    # a later older writer cannot silently add an unmapped fact under an existing marker.
+    # Bind the complete local set. A mismatched restriction cannot be silently dropped on import.
     return int(_hash(sorted((key, value) for key, value in holds.items() if key != _PREVIEW_INDEX)), 16) + 1
 
 
@@ -144,9 +143,9 @@ def preview_blocked(holds: frozenset[str], digest: str, scope: str) -> bool:
 
 
 def _preview_veto(item: dict, label: str) -> set[str]:
-    from .preview_raster import location
+    from .preview_raster import veto_scope
 
-    keys = preview_keys(item["digest"], location(label))
+    keys = preview_keys(item["digest"], veto_scope(label))
     # HTML image ordinals do not reliably identify the original attachment after a re-read.
     for asset in item["relatedDigests"]:
         keys.update(preview_keys(asset["digest"], ""))
@@ -221,7 +220,7 @@ def _parts(item: dict) -> bool:
         return (item.get("state") in ("pending", "skipped") and item["model"] == ""
                 and item.get("overview") == "" and type(item.get("hasVisual")) is bool
                 and item.keys() <= {*_SUMMARY, "fragments", "skipDetails", "skipLayout", "reviewVetoes",
-                                    "reviewPositions"})
+                                    "reviewPositions", "frameSet"})
     if item.get("state") == "skipped" or not all(_fragment(part) for part in parts):
         return False
     for part in parts:
@@ -310,7 +309,8 @@ def _pending_count(part, original):
     for kind in ("fact", "record", "observation"):
         decisions = evidence_projection.decisions(part, original, kind)
         total += sum(value is not None for value in evidence_projection.values(part, kind)) - sum(
-            p.get("manual") == "rejected" or evidence_projection.supported(p) for p in decisions.values())
+            p.get("manual") == "rejected" or evidence_projection.supported(p)
+            or evidence_projection.opinion_only(p) for p in decisions.values())
     return total
 
 
@@ -490,6 +490,10 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=No
                 if not decision.get("manual") and part["candidates"][index] in portable:
                     decision["withheld"] = True
             changed = True
+    if denied and denied.opinions:
+        from . import review_manual
+
+        changed |= review_manual.suppress(item, denied)
     return changed
 
 
@@ -757,16 +761,22 @@ def _attachments(item: dict, request: dict, assets: dict, blobs: dict) -> list[s
 
 
 def publish(repository: Repository, publisher: Publisher, items: list[dict], cancelled: Callable[[], bool],
-            *, task: str | None = None, intent: Callable | None = None) -> dict:
+            *, task: str | None = None, intent: Callable | None = None, expected_revision: str | None = None) -> dict:
     """Rebase unrelated updates, commit withdrawals first, then use the normal two-stage cutover."""
     if cancelled():
         raise CancelledError
     with database.reader(repository.path) as db:
         head = database.read_head(db)
+        if expected_revision is not None and (head.revision != expected_revision or head.pending is not None):
+            raise catalog.StaleRevision(_STALE)
         holds = local_holds(db, ownership.registration(repository.path) or {})
         # A replacement or deletion can separate two readings of the same original.
         # Pin retained denials to the same revision that stage checks before preload.
         evidence = knowledge_decisions.history(db, owners=(item["id"] for item in items))
+        # The public list deliberately omits rendering metadata. Pin the exact
+        # original frames to the same read transaction as the review evidence.
+        frames = {item["id"]: _entry(db, head, item["id"]).get("frameSet") for item in items
+                  if "data" not in item and manual_frames.required(item)}
     rollback = repository.maintenance("lastRollback").get("epoch", 0)
     active = {row["id"]: row for row in list_entries(repository)}
     names = {(row["dataset"], name_key(row["name"])): row["id"] for row in active.values()}
@@ -794,6 +804,11 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
             # A re-read or review only replaces the interpretation. Stage inherits the original links.
             _check_original(request, current)
             item["relatedDigests"] = current["relatedDigests"]
+            stored = frames.get(identifier)
+            if item.get("frameSet", stored) != stored:
+                raise catalog.StaleRevision("资料画面封存已变化")
+            if stored is not None:
+                item["frameSet"] = stored
         # Keep only decisions proven by the sealed original. A replacement can release an
         # entire-item withdrawal without cancelling independent decisions about that same view.
         item.pop("reviewVetoes", None)
@@ -819,6 +834,7 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         if request.get("revoke"):
             decisions.append(item)
         if (holds or revocations or evidence.owners or evidence.positions or evidence.safety or evidence.denials.manual
+                or evidence.denials.opinions
                 or any(knowledge_decisions.rows(item))
                 or any(map(review_safety.held, item["fragments"]))):
             if item["fragments"] is request["fragments"]:
@@ -841,6 +857,11 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
     report = {"complete": True, "counts": {"records": len(changes)}}
     try:
         originals.put_blobs(repository.path, originals_by_digest.values(), cancelled)
+        for request in items:
+            if request.get("_frames") is not None:
+                from . import knowledge_frames
+
+                knowledge_frames.put(repository.path, request, cancelled)
         if cancelled():
             raise CancelledError
         version = repository.stage(head.active, changes, sources=sources, links=links, assets=assets,

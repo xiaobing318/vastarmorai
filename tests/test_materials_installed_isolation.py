@@ -106,6 +106,34 @@ def _enter(root, *, restart=False, live=False):
         pytest.fail("No real launch permitted")
 
 
+def test_import_preflight_rejects_unsealed_mismatched_or_processed_fixtures(workspace):
+    from tests import deep_samples, materials_exchange as exchange
+    from tests.validation_report import digest_file
+
+    root, _ = workspace
+    identity = installed._prepare_profile(root, False)
+    env = installed.model_presets.environment(root / "profile")
+    env.update(VASTARMORAI_HOME=str(root / "home"), TMPDIR=str(root), TMP=str(root), TEMP=str(root))
+    config = installed._check_profile(root, env, identity)
+    target = installed.state.data_dir(config, base=root / "home/data") / "materials.sqlite3"
+    frozen = deep_samples.snapshot(root.parent / "synthetic", export=True)
+    working = frozen.parent / "materials.sqlite3"
+    exports = root.parent / "exchange"
+    exchange.create(exports, "f" * 40)
+    processed = exports / "materials.sqlite3"
+    for source, digest, complete, reason in (
+        (working, digest_file(working), True, "导出"),
+        (frozen, "0" * 64, True, "摘要"),
+        (frozen, digest_file(frozen), False, "范围"),
+        (processed, digest_file(processed), True, "已含"),
+    ):
+        before = digest_file(source)
+        with pytest.raises(ValueError, match=reason):
+            installed._import_snapshot(root / "fake", root, env, identity, source, target,
+                                       frozen_sha256=digest, complete=complete)
+        assert not target.exists() and digest_file(source) == before
+
+
 def test_untrusted_or_existing_directory_is_never_adopted(workspace):
     root, outside = workspace
     with pytest.raises((OSError, ValueError)):

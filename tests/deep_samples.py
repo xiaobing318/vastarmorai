@@ -73,7 +73,7 @@ def _originals(path: str) -> dict[str, bytes]:
         f"BT /F 11 Tf 18 108 Td ({_INSPECTION}) Tj 0 -38 Td ({_INJECTION}) Tj ET")}
 
 
-def snapshot(root: Path, *, challenge: bool = False, sales: bool = False) -> Path:
+def snapshot(root: Path, *, challenge: bool = False, sales: bool = False, export: bool = False) -> Path:
     """Leave the original two PDFs intact. The separate readable injection must be reviewed."""
     root.mkdir(mode=0o700)
     records = [Record(_PATH, _PAGE, _TITLE, "user_manual", "# " + _TITLE,
@@ -116,6 +116,13 @@ def snapshot(root: Path, *, challenge: bool = False, sales: bool = False) -> Pat
     parent = repo.head().active
     version = repo.stage(parent, pages, sources=sources, assets=assets, links=links)
     repo.activate(version, parent)
+    if export:
+        # Isolated deployments consume the same sealed file format as a user export.
+        from vastarmorai_service_manager.materials_sync.backup import export_database
+
+        target = root / "synthetic.sqlite3"
+        export_database(repo.path, target, revision=repo.head().revision)
+        return target
     return repo.path
 
 

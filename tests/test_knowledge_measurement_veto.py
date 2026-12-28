@@ -1,18 +1,19 @@
 """A change of visual field delimiters cannot revive a disputed reading."""
 
 from pathlib import Path
-import shutil
 
 import pytest
 
 from tests.evidence_fixtures import reviewed
+from tests.portable_materials import localize
 from tests.review_responses import paired
 from tests.test_knowledge_previews import _library, _search
 from tests.test_knowledge_readings import _blind, _reading, _source
 from tests.test_knowledge_search import _entry
 from tests.test_knowledge_store import _ID, _publish, _request, repo
-from vastarmorai_mcp_materials import knowledge, knowledge_metrics as metrics, knowledge_previews as previews
+from vastarmorai_mcp_materials import database, knowledge, knowledge_metrics as metrics, knowledge_previews as previews
 from vastarmorai_service_manager.materials_sync import backup, evidence_review, knowledge_decisions, ownership
+from vastarmorai_service_manager.materials_sync import knowledge_retained, veto
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.knowledge_understand import visual_fact
 
@@ -223,23 +224,30 @@ def test_rollback_restore_and_reimport_honor_both_rejection_formats(repo, origin
     for label in {metrics.visual_key(changed), metrics.visual_key(OLD)}:
         assert store._hash([_ID, item["digest"], "第一段", label]) in keys
 
-    def check():
+    def check(*, imported=False):
         snapshot = repo.snapshot().knowledge
         assert previews.resolve(snapshot, old_ref) is None
         part, = snapshot[_ID]["fragments"]
         assert part["facts"] == ["保留"] and "rejected" not in part
         assert set(part["approved"]) <= {"保留"} and not part.get("automatic")
-        private, = store.entry(repo, _ID)["fragments"]
-        assert private["rejected"] in ([original], [changed])
+        entry = store.entry(repo, _ID)
+        private, = entry["fragments"]
+        if imported:
+            assert private["frameBlocked"] and original not in str(private) and changed not in str(private)
+            with database.reader(repo.path) as db:
+                assert keys <= veto.index(db).manual[knowledge_retained._original(entry)]
+        else:
+            assert private["rejected"] in ([original], [changed])
 
     check()
     repo.rollback()
     check()
     repo.rollback()
     check()
-    shutil.copyfile(before, repo.path)
+    localize(before, target=repo.path)
+    before.replace(repo.path)
     repo.initialize(Path("missing"))
-    check()
+    check(imported=True)
     _publish(repo, _picture(repo, original))
     check()
     _publish(repo, _picture(repo, original.replace("QUIET", "FAST")))

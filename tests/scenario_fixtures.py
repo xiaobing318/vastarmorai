@@ -178,9 +178,9 @@ def _documents(seed):
         Fact("文档正文 表 1", "拍照留存序列号", f"{sku} 返修寄回前应保留什么？", "拍照留存序列号",
              "第 2 页表格第 1 行第 2 列中的子表"),
     ), forbidden=(private,))
-    yield Case("external", "外部插图.docx", office.docx(sku, months, picture, private, external=True), (),
-               expected="review", reason="外部插图不可下载，不得根据缺失画面推断参数", forbidden=(private, office.EXTERNAL),
-               source="第 1 页图片 r:link 指向外部关系 figure", group="edge")
+    yield _reject("external", "外部插图.docx", office.docx(sku, months, picture, private, external=True),
+                  "外部插图不可下载，不得根据缺失画面推断参数", "第 1 页图片 r:link 指向外部关系 figure",
+                  forbidden=(private, office.EXTERNAL))
     yield _reject("zip", "压缩包损坏.docx", word[:-44], "ZIP 中央目录不完整", "文档尾部缺少 44 字节")
 
     sku = _sku(seed, 15)

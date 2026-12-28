@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from tests import materials_synthetic as synthetic, scenario_fixtures as fixtures, validation_report
+from tests.test_knowledge_store import _Publisher, repo
 from tests.test_materials_gold import _entry, _permit, _seal
 
 
@@ -32,7 +33,7 @@ class _Site:
     def exercise(self, **options):
         with self.client, self.run.recording():
             return synthetic.exercise(self.client, "private-gateway", self.db, "demo", "private-token",
-                                      run=self.run, seed=37, frame_times=_frames, **options)
+                                      run=self.run, seed=37, **options)
 
     def events(self, name):
         trace = self.run.path.read_text()
@@ -115,7 +116,15 @@ class _Site:
 
 
 def _frames(case, _):
-    return {str(f.frame): (f.frame, sum(case.frame_ms[:f.frame - 1])) for f in case.facts}
+    kind = "图片" if case.key == "gif" else "视频"
+    return {f"{kind} 第 {f.frame} 帧 总览": (f.frame, sum(case.frame_ms[:f.frame - 1])) for f in case.facts}
+
+
+def _manifest(case):
+    return dict(source=case.digest, durationUs=1000 * sum(case.frame_ms), policy="display-time-v1",
+                tools={"ffmpeg": "8.1.4"}, frames=[
+                    dict(location=label, frame=n, atUs=ms * 1000, digest="c" * 64)
+                    for label, (n, ms) in _frames(case, None).items()])
 
 
 @pytest.fixture
@@ -138,8 +147,11 @@ def site(monkeypatch, tmp_path, pack):
         return dict(metrics=metrics, digests={"case": case.digest}, facts=facts)
 
     def read(_, row, revision, case, cancelled):
-        views = [dict(location=str(f.frame), image=True) for f in case.facts] if case.frame_ms else [{}]
-        return dict(row, state="ready", model="demo"), views
+        item = dict(row, state="ready", model="demo")
+        if case.frame_ms:
+            item["frameSet"] = _manifest(case)
+            return item, [dict(location=k, image=True) for k in _frames(case, None)]
+        return item, [{}]
 
     def reject(*args, **kwargs):
         raise ValueError("bad input")
@@ -154,7 +166,7 @@ def site(monkeypatch, tmp_path, pack):
     monkeypatch.setattr(synthetic, "_read", read)
     monkeypatch.setattr(synthetic, "_completed", lambda *a: {"event"})
     monkeypatch.setattr(synthetic, "_stages", lambda row, events: ("event" in events, 1))
-    monkeypatch.setattr(synthetic.knowledge_files, "iter_fragments", reject)
+    monkeypatch.setattr(synthetic, "_probe", reject)
     monkeypatch.setattr(synthetic.gold, "evaluate", evaluate)
     return site
 
@@ -165,7 +177,9 @@ def test_all_originals_and_mixed_withdraw_resubmit_without_disclosing_data(site,
     expected["conflict"] += 1
     assert site.scores == site.uploads == expected and len(result["results"]) == 45
     assert site.calls["delete"] == site.calls["delete-preview"] == 1
-    assert site.calls["control"] == 2 and site.calls["cancel-batch"] == 13
+    assert site.calls["control"] == 2 and site.calls["cancel-batch"] == 14
+    assert site.events("synthetic.result.external")[0]["expectedReject"]
+    assert site.events("synthetic.result.gif")[0]["frames"] == 3
     assert [e["active"] for e in site.events("synthetic.mixed")] == [3, 4, 3, 4]
     assert all(row["counts"]["ok"] for row in result["results"])
     end = dict(finished=True, distinct=44, uploads=45, evaluated=45, failures=0, elapsedSeconds=0)
@@ -295,10 +309,10 @@ def test_unbound_workspace_is_never_contacted(tmp_path):
 
 def test_rejected_bytes_need_exact_validation_and_reason(pack):
     cases = {c.key: c for c in pack}
-    for key in ("binary", "bad_csv", "fragments", "empty"):
+    for key in ("binary", "bad_csv", "fragments", "empty", "external"):
         case = cases[key]
         with pytest.raises(ValueError) as caught:
-            list(synthetic.knowledge_files.iter_fragments(case.name, case.data))
+            list(synthetic.knowledge_files.iter_fragments(case.name, case.data, manual=True))
         assert synthetic._expected_error(case, 0, str(caught.value))
         assert not synthetic._expected_error(case, 400, "private-error")
         assert not synthetic._expected_error(case, 503, str(caught.value))
@@ -307,18 +321,68 @@ def test_rejected_bytes_need_exact_validation_and_reason(pack):
     assert not synthetic._expected_error(cases["broken_mp4"], 400, "暂不支持该文件格式")
 
 
+def test_converter_failure_cannot_satisfy_a_negative_control(pack, monkeypatch, tmp_path):
+    case = next(c for c in pack if c.key == "broken_gif")
+    error = synthetic.ConversionError("failed")
+
+    def unavailable(name, data, cancelled, *, tools):
+        assert tools == tmp_path and data == case.data
+        raise error
+
+    monkeypatch.setattr(synthetic.knowledge_motion, "iter_frames", unavailable)
+    assert not synthetic._expected_error(case, 0, str(error), converters=tmp_path)
+
+
+def test_external_observer_cannot_replace_a_sealed_timeline(site):
+    with pytest.raises(ValueError, match="逐项"):
+        site.exercise(frame_times=lambda *_: {})
+    assert site.events("synthetic.result.webm")[0]["invalidEvidence"]
+
+
 def test_motion_requires_real_ordered_ms_and_endpoints_even_when_repeated_frames_look_identical(pack):
     case = next(c for c in pack if c.key == "limit_duration")
     frames = _frames(case, None)
     views = [dict(location=k, image=True) for k in frames]
+    item = dict(name=case.name, digest=case.digest, frameSet=_manifest(case))
+    assert synthetic._measure(case, item) == frames
+    item["frameSet"]["frames"][1]["atUs"] += 1
+    with pytest.raises(ValueError, match="显示时间"):
+        synthetic._measure(case, item)
+    item["frameSet"]["durationUs"] -= 1
+    with pytest.raises(ValueError, match="总时长"):
+        synthetic._measure(case, item)
     assert synthetic._timeline(case, views, frames)
     assert not synthetic._timeline(case, views, {})
     assert not synthetic._timeline(case, views[::-1], frames)
-    assert not synthetic._timeline(case, views, dict(frames, **{"1": (1, 1000)}))
-    frames.pop("300")
+    assert not synthetic._timeline(case, views, {**frames, views[0]["location"]: (1, 1000)})
+    frames.pop(views[-1]["location"])
     assert not synthetic._timeline(case, views[:-1], frames)
     frames = {str(i): (i, (i - 1) * 1000) for i in (*range(1, 9), 300)}
     assert not synthetic._timeline(case, [dict(location=k, image=True) for k in frames], frames)
+
+
+def test_published_pages_replay_without_a_new_render_and_fail_on_tampering(repo, monkeypatch):
+    pytest.importorskip("PySide6.QtPdf")
+    from tests.test_knowledge_files import _pdf, _picture
+    from tests.test_knowledge_store import _request
+    from vastarmorai_service_manager.materials_sync.schema import fingerprint, writer
+
+    case = fixtures.Case("sealed", "scan.pdf", _pdf([b"q Q"]), ())
+    png = _picture(width=8, height=5)
+    frame = dict(page=1, location="PDF 第 1 页", digest=fingerprint(png))
+    manifest = dict(source=case.digest, policy="pdf-page-v1", tools={"qtPdf": "6.12.1"}, frames=[frame])
+    request = dict(_request(repo, data=case.data), name=case.name, related={}, state="pending", fragments=[],
+                   model="", overview="", hasVisual=True, frameSet=manifest,
+                   _frames=synthetic.knowledge_frames.Reader(manifest, lambda *_: png))
+    synthetic.knowledge_store.publish(repo, _Publisher(repo), [request], lambda: False)
+    row, = synthetic.knowledge_store.list_entries(repo)
+    monkeypatch.setattr(synthetic.knowledge_files, "_render", lambda *a: pytest.fail("unexpected re-render"))
+    item, views = synthetic._read(repo, row, row["revision"], case, lambda: False)
+    assert item["frameSet"] == manifest and [view["image"] for view in views] == [png]
+    with writer(repo.path) as db:
+        db.execute("UPDATE blobs SET data=x'01' WHERE sha256=?", (frame["digest"],))
+    with pytest.raises(ValueError, match="封存画面"):
+        synthetic._read(repo, row, row["revision"], case, lambda: False)
 
 
 def test_real_reader_private_copy_and_completed_per_position_trace(pack, tmp_path, monkeypatch):

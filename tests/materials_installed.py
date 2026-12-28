@@ -1,8 +1,8 @@
 """Exercise a verified Linux DEB with a selected chat model, portable materials and private profiles.
 
 Run python -B -m tests.materials_installed PACKAGE SHA256 --llama-install DIR
---models-root DIR --check-routing. Supply --database FILE to start with a
-stopped or exported official snapshot instead of a fresh offline seed.
+--models-root DIR --check-routing. Supply --database FILE to import a
+single-edition or full v3 export into an empty test profile before startup.
 --probe-update starts and cancels a real update. The separate --full-update
 mode runs one scheduled catch-up from the offline seed. --manual-update uses
 the admin's Update Now action for the same full crawl. Pair --full-update
@@ -50,7 +50,7 @@ from scripts.package_validation import verified_bundle
 from scripts.temporary_workspace import _directory_id, _local, profile_environment, temporary_workspace
 from tests import customer_stack, frozen_smoke as smoke, materials_latency, materials_watch, model_presets
 from tests.materials_rebuild import Rebuild
-from tests.materials_versions import API, catalog, save_snapshot, status, verify_admin
+from tests.materials_versions import API, catalog, imported_snapshot, save_snapshot, status, validate_import, verify_admin
 from vastarmorai_mcp_materials import database, retrieval, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.embedding_client import request_embeddings
@@ -314,11 +314,39 @@ def _check_profile(root: Path, env: dict[str, str], identity: tuple, *, probe: b
     return config
 
 
+def _import_snapshot(cli: Path, root: Path, env: dict, identity: tuple, source: Path, target: Path,
+                     *, frozen_sha256: str | None = None, complete: bool | None = None) -> None:
+    """Run exactly the selected CLI against this newly initialized, still empty profile."""
+    from tests import materials_capture
+    from vastarmorai_service_manager.materials_sync import portable
+
+    source = runtime_paths.checked_path(source.expanduser().absolute())
+    _check_profile(root, env, identity, probe=True)
+    if source.is_relative_to(root) or target.exists() or target.with_suffix(".registration.json").exists():
+        raise ValueError("迁入需要独立导出文件和全新的测试配置")
+    transfer = portable.inspect_file(source)
+    if ((frozen_sha256 is not None and transfer.sha256 != frozen_sha256)
+            or (complete is not None and transfer.complete != complete)):
+        raise ValueError("冻结原件摘要或导出范围不匹配")
+    original = materials_capture.inventory(source) if frozen_sha256 is not None else None
+    _check_profile(root, env, identity)
+    output = _command(cli, ["--ImportMaterials", str(source)], root, env, timeout=600)
+    _check_profile(root, env, identity)
+    if (transfer.sha256 not in output or vector_store.cache_path(target).exists()
+            or any(target.parent.glob("knowledge-intake-*")) or any(target.parent.glob("materials-backup-*"))):
+        raise ValueError("迁入摘要不匹配或新资料库含有本地处理记录")
+    validate_import(source, target, transfer)
+    if original is not None and materials_capture.inventory(target) != original:
+        raise ValueError("迁入后冻结原件的内容或处理状态不符")
+
+
 @contextmanager
 def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path | None, *,
                key: str = "", missing: bool = False, restart: tuple[str, str | None] | None = None,
                model_name: str | None = None):
     """Use independently enrolled profiles and the launchers from the authenticated payload."""
+    if snapshot is not None and restart is not None:
+        raise ValueError("重启时不能再次导入测试资料")
     identity = _prepare_profile(root, restart is not None)
     previews = getattr(args, "preview_suite", False)
     env = model_presets.environment(root / "profile")
@@ -355,7 +383,8 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     else:
         chat, admin, model, *ports = smoke.deployment_ports(3 + len(raw["mcpServers"]))
     data = state.data_dir(config, base=home / "data")
-    if data.parent != home / "data" or data != state.state_dir(config, base=home / "data"):
+    if (runtime_paths.ordinary_path(data.parent) != runtime_paths.ordinary_path(home / "data")
+            or data != state.state_dir(config, base=home / "data")):
         raise ValueError("Unexpected installed-test data directory")
     db = state.checked_database(data / "materials.sqlite3")
     _loopback_ports([chat, admin, model, *ports])
@@ -431,16 +460,9 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     _check_profile(root, env, identity)
     smoke.write_json(config, raw)
     assert vector_store.cache_path(db).exists() == bool(restart and sync["hybrid"])
-    if snapshot:
-        if any(snapshot.with_name(snapshot.name + suffix).exists() for suffix in ("-journal", "-wal", "-shm")):
-            raise ValueError("Supply a stopped or exported database without sidecars")
-        _check_profile(root, env, identity)
-        runtime_paths.checked_path(db).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with snapshot.open("rb") as source, db.open("xb") as target:
-            shutil.copyfileobj(source, target)
-        if getattr(args, "capture_originals", False):
-            materials_capture.prepare(sync, args, db, restart=False)
-            materials_capture.inventory(db)
+    if snapshot is not None:
+        _import_snapshot(cli, root, env, identity, snapshot, db, frozen_sha256=getattr(args, "frozen_sha256", None),
+                         complete=getattr(args, "frozen_complete", None))
     _check_profile(root, env, identity, probe=True)
     tracked = {}
     runtime = {}
@@ -716,7 +738,7 @@ def _placement(client: httpx.Client, db: Path) -> tuple[str, str]:
 
 def verify_missing(client: httpx.Client, gateway: str, db: Path, selected: Path, *,
                    model: str = model_presets.DEFAULT) -> None:
-    assert database.snapshot(selected) == database.snapshot(db)
+    imported_snapshot(selected, db)
     assert len(catalog(client)["items"]) == 1 and status(client)["previousVersion"] is None
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -953,7 +975,7 @@ def main() -> int:
                 pause_for_browser(client, root, password)
         key = secrets.token_urlsafe(24)
         with deployment(cli, root / "destination", args, exported, key=key) as (client, gateway, db, password):
-            assert database.snapshot(exported) == database.snapshot(db)
+            imported_snapshot(exported, db)
             migrated = status(client)
             assert catalog(client)["items"] == items
             for field in ("version", "previousVersion", "documentCount", "assetCount", "assetBytes", "sections"):

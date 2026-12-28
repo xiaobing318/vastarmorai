@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import _DOC, _KEY, repo
 from tests.test_knowledge_worker import service
@@ -106,6 +107,7 @@ async def test_explicit_empty_keeps_old_copy_and_survives_single_export(repo, wo
     assert seen[0] in entry["location"]
     restored = Repository(tmp_path / "导出 测试.sqlite3")
     backup.export_database(repo.path, restored.path, version=repo.head().active)
+    localize(restored.path)
     restored.initialize(tmp_path / "unused")
     assert not official_store.pending(restored, "different", retry=True)[1]
     assert restored.snapshot().official == snapshot.official

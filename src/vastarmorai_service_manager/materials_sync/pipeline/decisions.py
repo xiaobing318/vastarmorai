@@ -21,7 +21,7 @@ def proof_for_action(part: dict, action: str, kind: str, index: int, original: s
                 and all(isinstance(p, dict) and (p.get("kind"), p.get("index")) != (kind, index)
                         for p in part["proofs"])):
             return evidence_projection.manual(part, original, kind, index, "rejected")
-    if proof is None or proof.get("manual") == "rejected":
+    if proof is None or proof.get("manual") == "rejected" or evidence_projection.opinion_only(proof):
         raise ValueError("原件证据缺失或审核决定已失效")
     if action == "approve" and kind == "fact" and not part.get("url") and part.get("worksheet"):
         fields = part["worksheet"]
@@ -42,6 +42,8 @@ def project_facts(part, original, reasons):
         if text is None:
             continue
         proof = decisions.get(i)
+        if evidence_projection.opinion_only(proof):
+            continue
         if veto_key(text) in vetoes or proof and proof.get("manual") == "rejected":
             if veto_key(text) not in vetoes:
                 rejected[text] = None

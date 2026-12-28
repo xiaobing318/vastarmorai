@@ -59,6 +59,7 @@ def inventory(path: Path) -> Inventory:
             raise ValueError("采集尚未结束")
         if db.execute("""SELECT 1 FROM documents WHERE section='Knowledge'
                          OR json_type(source,'$.understanding') IS NOT NULL
+                         OR json_type(source,'$.summaryDisposition') IS NOT NULL
                          OR json_array_length(source,'$.reviewedFacts')>0
                          OR json_type(source,'$.knowledge') IS NOT NULL LIMIT 1""").fetchone():
             raise ValueError("对比库已含理解或审核产物")

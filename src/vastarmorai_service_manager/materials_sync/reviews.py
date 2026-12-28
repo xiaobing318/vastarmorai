@@ -177,7 +177,8 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
         candidate = readings.get(row["id"]) if row["method"] == "understanding" else originals.get(row["input"])
         if _retained(row, candidate) or official_copies.retained_transcript(
                 path, source, row, available.get(row.get("url"), {}).get("sha256")):
-            records.append({**row, "status": "revoked"} if veto.denied(row, prior, limits) else row)
+            if not limits.opinion(row):
+                records.append({**row, "status": "revoked"} if veto.denied(row, prior, limits) else row)
     return _append(rendered, source, records)
 
 
@@ -200,7 +201,7 @@ _reviewed = cache.reviewed
 def listing(repository: Repository) -> dict:
     with cache.reading(repository.path) as (db, head):
         queue = cache.collect(db, head, cache.local(db, head), repository.vision_model)
-        private = {"model", "input", "claim", "owner"}
+        private = {"model", "input", "claim", "owner", "_viewpoint"}
         items = [{k: v for k, v in row.items() if k not in private} for row in queue.items.values()]
         for row in items:
             if row["status"] != "pending":
@@ -451,7 +452,8 @@ def proposals(record: dict, copy: dict, *, native: bool = False):
         reason = row.get("error")
         if not source.get("fingerprint"):
             reason = "官网来源缺少可核验的指纹"
-        if row["id"] in record["blocked"] or not cache.prior_claims(row).isdisjoint(record["blocked"]):
+        if (row["id"] in record["blocked"] or not cache.prior_claims(row).isdisjoint(record["blocked"])
+                or record.get("denials") and record["denials"].opinion(row)):
             reason = "该条证据已被拒绝或撤销"
         date = record["manual"].get((location(part), text, row["claim"]))
         if not reason and not date:
@@ -574,6 +576,8 @@ def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
     check = _original_checker(repository)
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     seen = set()
+    if record.get("denials") and record["denials"].unsafe:
+        record["denials"].seal_unsafe(copy)
     review_safety.apply(copy["fragments"])
     for part in copy["fragments"]:
         part.pop("automatic", None)
@@ -614,6 +618,9 @@ def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
         if not reason and not date and row["id"] not in supported:
             reason = row.get("deferred") or "尚无与本条原件对应的独立复核确认证明"
         if reason:
+            if record.get("denials") and record["denials"].opinion(row):
+                withhold_opinion(part, row, copy["binding"])
+                continue
             if row["kind"] == "fact":
                 part.setdefault("deferred", {})[text] = reason
             if proof := row.get("proof"):
@@ -645,6 +652,39 @@ def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
         if removed:
             source["retiredFields"] = _labels(source.get("retiredFields", ()), removed)
     return _append(base, source, records).raw
+
+
+def withhold_opinion(part, row, binding):
+    """Keep the numbered private proposal while removing its authority and published observations."""
+    decision = row.get("proof")
+    if decision is None:
+        decision = evidence_projection.manual(part, binding, row["kind"], row["index"], "rejected")
+        part.setdefault("proofs", []).append(decision)
+    decision.pop("manual", None)
+    decision.update(opinionOnly=True, withheld=True)
+    if row["kind"] == "fact":
+        part.get("deferred", {}).pop(row["text"], None)
+        for field in ("automatic", "facts", "approved"):
+            if row["text"] in part.get(field, ()):
+                part[field].remove(row["text"])
+    elif row["kind"] == "observation":
+        project_observations(part, binding)
+
+
+def project_observations(part, binding):
+    values = part.setdefault("observationCandidates", part.get("observations", []).copy())
+    confirmed = evidence_projection.approved(part, binding, "observation")
+    if confirmed:
+        part["observations"] = [values[i] for i in sorted(confirmed)]
+    else:
+        part.pop("observations", None)
+        part.pop("observationModel", None)
+    refused = {index for index, proof in evidence_projection.decisions(part, binding, "observation").items()
+               if evidence_projection.opinion_only(proof)}
+    if any(value and index not in confirmed and index not in refused for index, value in enumerate(values)):
+        part["unconfirmedObservations"] = True
+    else:
+        part.pop("unconfirmedObservations", None)
 
 
 def _withdrawn(db: sqlite3.Connection, selected: list[dict]) -> tuple[dict[str, str], list[dict]]:

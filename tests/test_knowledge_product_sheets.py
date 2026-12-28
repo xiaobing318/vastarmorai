@@ -2,19 +2,16 @@
 
 from copy import deepcopy
 from hashlib import sha256
-from io import BytesIO
 import json
 import time
-from zipfile import ZipFile
 
-from lxml import etree
 import pytest
 
+from tests.knowledge_samples import workbook
 from tests.review_responses import response, supported
 from tests.test_knowledge_search import _entry, _search
 from tests.test_knowledge_store import repo
 from tests.test_knowledge_worker import drain, service, submit
-from tests.test_materials_xlsx import MAIN, workbook
 from vastarmorai_mcp_materials import database, evidence_projection
 from vastarmorai_service_manager.materials_sync import (
     knowledge_files, knowledge_store, knowledge_understand, knowledge_verify, knowledge_worker, xlsx,
@@ -24,21 +21,7 @@ from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 def _columns(*columns):
     """Each tuple holds a title, a model header and alternating names and values."""
-    target = BytesIO()
-    with ZipFile(BytesIO(workbook())) as src, ZipFile(target, "w") as dest:
-        for name in src.namelist():
-            if name != "xl/worksheets/sheet1.xml":
-                dest.writestr(name, src.read(name))
-        root = etree.Element(f"{{{MAIN}}}worksheet", nsmap={None: MAIN})
-        sheet = etree.SubElement(root, "sheetData")
-        for number, line in enumerate(zip(*columns, strict=True), 1):
-            row = etree.SubElement(sheet, "row", r=str(number))
-            for index, text in enumerate(line):
-                if text:
-                    cell = etree.SubElement(row, "c", r=f"{chr(65 + index)}{number}", t="inlineStr")
-                    etree.SubElement(etree.SubElement(cell, "is"), "t").text = text
-        dest.writestr("xl/worksheets/sheet1.xml", etree.tostring(root))
-    return target.getvalue()
+    return workbook(("参数1", zip(*columns, strict=True)))
 
 
 def _book():

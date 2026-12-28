@@ -103,7 +103,7 @@ def _selection_prompt(query: str, statements: list[str], count: int) -> str:
 
 
 def _prepare(repository, payload: dict, *, permits=access.NONE) -> tuple[str, bytes | None, int]:
-    from . import knowledge_store
+    from . import knowledge_frames, knowledge_store
     from .knowledge_files import _MAX_TEXT, iter_fragments
 
     revision, identifier = payload["revision"], payload["id"]
@@ -118,9 +118,10 @@ def _prepare(repository, payload: dict, *, permits=access.NONE) -> tuple[str, by
         raise ValueError("原件暂不可用")
     try:
         data, related = knowledge_store.original(repository, identifier, revision=revision)
+        frames = knowledge_frames.open_reader(repository, item) if "frameSet" in item else None
         # Re-open only this pair. The stored model summary is never used as evidence.
         for fragment in iter_fragments(item["name"], data, related, target=part["location"],
-                                       product_columns=bool(part.get("worksheet"))):
+                                       product_columns=bool(part.get("worksheet")), manual=True, frames=frames):
             if time.monotonic() >= payload["deadline"] - 5:
                 raise TimeoutError
             if fragment["location"] == part["location"]:
@@ -129,7 +130,7 @@ def _prepare(repository, payload: dict, *, permits=access.NONE) -> tuple[str, by
             fragment = markdown_history.legacy_view(item, part, data)
             if time.monotonic() >= payload["deadline"] - 5:
                 raise TimeoutError
-        context, image = projection.source(item, part, data, related, fragment, payload, facts, pixels)
+        context, image = projection.source(item, part, data, related, fragment, payload, facts, pixels, frames=frames)
         if "records" in payload:
             task = ("核对原图与对应记录，图与记录矛盾时不选。" if image else "仅核对提供的原生记录，未提供原图。")
             task += "按候选编号核查型号、条件、指标、单位，精确数值以原生记录为准。选择有原件支持且直接回答问题的编号。"

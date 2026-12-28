@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync import downloads
 
@@ -595,9 +596,11 @@ async def test_portable_export_rebuilds_only_requested_history_and_reachable_blo
     db = Repository(repo.path.parent / "target" / "materials.sqlite3")
     db.path.parent.mkdir()
     db.path.write_bytes(response.content)
+    assert db.head().epoch == repo.head().epoch
+    localize(db.path)
     db.initialize(db.path.parent / "missing-seed")
     head = db.head()
-    assert head.pending is None and head.uuid != repo.head().uuid and head.epoch == repo.head().epoch
+    assert head.pending is None and head.uuid != repo.head().uuid and head.epoch == repo.head().epoch + 1
     assert (head.active, head.previous) == ((2, None) if single else (1, 3))
     assert db.confirmed_versions() == ((2,) if single else (3, 2, 1))
     assert db.snapshot(2).restrictions == {_DOC_PATH: "核验已撤回"} and db.withdrawn() == {"image"}
@@ -644,6 +647,7 @@ async def test_single_export_omits_deleted_seed_and_unrelated_observations(serve
             db = Repository(repo.path.parent / str(single) / "materials.sqlite3")
             db.path.parent.mkdir()
             db.path.write_bytes(data)
+            localize(db.path)
             db.initialize(db.path.parent / "missing-seed")
             assert db.maintenance("reviewed") == ({_DOC_PATH: _DOC} if single else repo.maintenance("reviewed"))
             expected = {identities[_DOC_PATH]: 1} if single else repo.maintenance("missing")
@@ -677,6 +681,7 @@ async def test_selected_export_scopes_the_shipped_audit_manifests(server):
     target = Repository(repo.path.parent / "excerpt" / "materials.sqlite3")
     target.path.parent.mkdir()
     target.path.write_bytes(data)
+    localize(target.path)
     target.initialize(target.path.parent / "absent")
     assert target.snapshot().documents.keys() == paths
     manifest = target.maintenance("source-manifest")

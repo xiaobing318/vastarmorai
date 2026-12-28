@@ -6,6 +6,7 @@ import shutil
 
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_mcp_materials import database, vector_store
 from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import adapters, backup, catalog, engine, reviews, verification
@@ -102,6 +103,7 @@ def _export(repo, tmp_path, version=None):
     dest.mkdir()
     copied = Repository(dest / "materials.sqlite3")
     backup.export_database(repo.path, copied.path, version=version)
+    localize(copied.path)
     copied.initialize(Path("no-seed"))
     assert copied.head().uuid != repo.head().uuid
     return copied

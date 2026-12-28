@@ -275,6 +275,7 @@ def publication(path: str, raw: str, source: dict, links: dict[str, str]) -> tup
             supplied = part["proofs"] if isinstance(part["proofs"], list) else []
             proofs = [p for p in supplied if isinstance(p, dict) and isinstance(p.get("kind"), str)
                       and type(p.get("index")) is int and ((p["kind"], p["index"]) in allowed
+                      or evidence_projection.opinion_only(p)
                       or not rows and p.get("manual") == "approved" and p["kind"] != "fact")]
             part = dict(part, proofs=proofs)
         filtered.append(part)

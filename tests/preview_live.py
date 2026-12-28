@@ -218,7 +218,7 @@ def run(args):
             assert release == smoke.source_version(smoke.PROJECT), "验收包与仓库版本不一致"
             stage_test_launchers(bundle, release)
             cli = bundle / "bin/vastarmorai-cli"
-        snapshot = deep_samples.snapshot(root / "preview-fixtures")
+        snapshot = deep_samples.snapshot(root / "preview-fixtures", export=True)
         visuals = getattr(args, "visuals", False)
         if visuals:
             from tests import preview_visuals

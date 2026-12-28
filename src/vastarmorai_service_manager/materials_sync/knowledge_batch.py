@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS batch_assets(
     PRIMARY KEY(batch,entry,position),
     FOREIGN KEY(batch,entry) REFERENCES batch_items(batch,entry) ON DELETE CASCADE
 ) STRICT;
+CREATE TABLE IF NOT EXISTS batch_frames(
+    batch TEXT, entry TEXT, location TEXT, digest TEXT NOT NULL, data BLOB NOT NULL,
+    PRIMARY KEY(batch,entry,location),
+    FOREIGN KEY(batch,entry) REFERENCES batch_items(batch,entry) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS job_intents(
     receipt TEXT PRIMARY KEY, job TEXT NOT NULL UNIQUE REFERENCES jobs(id)
 ) STRICT;

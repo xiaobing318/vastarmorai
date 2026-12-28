@@ -491,6 +491,11 @@ def _prepare(layout: Layout, config: Path, *, default: bool, allow_repair: bool 
 
     with layout.locked():
         require_managed_config(config, layout.user)
+        if checked_path(layout.locations(config)[0] / "materials.import.json").exists():
+            from .materials_sync.import_materials import recover_import_locked
+
+            with state.LauncherLock(state.state_dir(config)):
+                recover_import_locked(config)
         seeded = CONFIG in layout.previous.get("templates", {})
         if seeded or not default:
             raw = read_json(config)

@@ -107,6 +107,7 @@ class Window(QMainWindow):
         self.queued = None
         self.command: ServiceCommand | None = None
         self.launching: ServiceCommand | None = None
+        self.import_dialog = None
         self.edit_after_stop = False
         self.view: AdminView | None = None
         self.current: Runtime | None = None
@@ -119,6 +120,7 @@ class Window(QMainWindow):
         self.gate.start(1000)
 
         menu = bar.addMenu("服务")
+        self.import_action = menu.addAction("导入资料库…", self.open_import)
         self.edit_action = menu.addAction("停止服务并编辑配置", lambda: self.stop_services(edit=True))
         self.log_action = menu.addAction("打开日志目录", self.open_logs)
         self.log_action.setEnabled(False)
@@ -127,6 +129,7 @@ class Window(QMainWindow):
         self.stop_action.setEnabled(False)
         menu.addAction("关闭窗口", self.close)
         self.maintenance = add_maintenance_menu(self, path)
+        self.setup.import_materials.clicked.connect(self.open_import)
         self.setup.logs.clicked.connect(self.open_logs)
         self.setup.initialize.clicked.connect(lambda: self.prepare(automatic=False, initialize=True))
         self.setup.retry.clicked.connect(lambda: self.prepare(automatic=False))
@@ -157,6 +160,8 @@ class Window(QMainWindow):
     def shutdown(self):
         self.watch.stop()
         self.gate.stop()
+        if self.import_dialog:
+            self.import_dialog.shutdown()
         if self.job is not None:
             self.job.wait()
         self.drop_view()
@@ -197,9 +202,47 @@ class Window(QMainWindow):
 
     def busy(self, active):
         self.setup.busy(active)
+        self.import_action.setEnabled(not active and self.command is None and
+                                      (bool(self.setup.revision) or self.current is not None))
         self.edit_action.setEnabled(not active and self.current is not None and self.command is None)
         self.maintenance.setEnabled(not active)
         self.stop_action.setEnabled(self.current is not None and not (self.command and self.command.stopping))
+
+    @Slot()
+    def open_import(self):
+        from .desktop_import import ImportDialog
+
+        if self.import_dialog or not self.import_action.isEnabled():
+            return
+        if self.job:
+            # Let an in-flight status check finish before pausing the normal polling loop.
+            self.job.finished.connect(self.open_import)
+            return
+        self.watch.stop()
+        self.import_dialog = ImportDialog(self, self.path)
+        self.import_dialog.finished.connect(self._import_closed)
+        self.import_dialog.open()
+
+    @Slot()
+    def _import_closed(self):
+        dialog, self.import_dialog = self.import_dialog, None
+        if self.current is None:
+            # Import does not change model settings. Preserve any unsaved edits.
+            return
+        if not dialog.started:
+            self.watch.start(500)
+            return
+
+        def checked(runtime):
+            if runtime:
+                self.connected(runtime)
+            else:
+                self.drop_view()
+                self.current = None
+                self.prepare(automatic=False)
+
+        self.busy(True)
+        self.submit(lambda: inspect_runtime(self.path), checked)
 
     def set_logs(self, directory):
         self.log_dir = directory
@@ -307,7 +350,7 @@ class Window(QMainWindow):
                 self.failure(exc)
 
     def poll(self):
-        if self.job:
+        if self.job or self.import_dialog:
             return
         if self.view and QApplication.activeModalWidget():
             # A native save dialog must finish before its WebEngine request can be retired.

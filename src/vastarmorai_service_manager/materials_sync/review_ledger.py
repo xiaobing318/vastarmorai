@@ -1,0 +1,274 @@
+"""Private, append-only review receipts. Chunks are independent of intake batch retention."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+import json
+import re
+import time
+import unicodedata
+
+from vastarmorai_mcp_materials import database
+
+from . import catalog, review_sheets as sheets
+from .schema import encode, writer
+
+_OP = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_SHA = re.compile("[0-9a-f]{64}")
+_TARGET = ("sheetId", "version", "revision", "epoch", "snapshot")
+_INVALID = "审核决定、分块内容或顺序无效"
+_CHANGED = "审核单已变化或操作号已被使用"
+_ACTIVE = ("staging", "staged", "queued", "processing")
+_STALE_SECONDS = 3600
+
+
+class Missing(LookupError):
+    """Do not reveal whether another session owns this operation."""
+
+
+@dataclass(frozen=True, slots=True)
+class Cutover:
+    operation: str
+    digest: str
+    revision: str
+
+
+@dataclass(slots=True)
+class Operation:
+    id: str
+    owner: str
+    library: str
+    sheet: str
+    version: int
+    revision: str
+    epoch: int
+    snapshot: str
+    state: str
+    changed: int
+    digest: str
+    receipt: str
+
+    def result(self, db):
+        info = json.loads(self.receipt)
+        info.update(operationId=self.id, sheetId=self.sheet, state=self.state)
+        if self.digest:
+            info["digest"] = self.digest
+        if self.state in ("staging", "staged"):
+            info["seq"] = db.execute("SELECT max(seq) FROM review_chunks WHERE operation=?", (self.id,)).fetchone()[0]
+        return info
+
+    def bound(self, head):
+        if ((head.uuid, head.active, head.revision, head.epoch) != (self.library, self.version, self.revision, self.epoch)
+                or head.pending is not None):
+            raise catalog.StaleRevision(_CHANGED)
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError(_INVALID)
+
+
+def _operation(db, key, owner=None):
+    _require(isinstance(key, str) and _OP.fullmatch(key))
+    row = db.execute("SELECT * FROM review_operations WHERE id=?", (key,)).fetchone()
+    if not row or owner is not None and owner != row[1]:
+        raise Missing
+    return Operation(*row)
+
+
+def _terminal(db, key, state, receipt):
+    db.execute("UPDATE review_operations SET state=?,changed=?,receipt=? WHERE id=?",
+               (state, int(time.time()), encode(receipt), key))
+    # Keep sequence numbers and content digests for exact retries, never keep
+    # the administrator's private guidance in a published receipt.
+    db.execute("UPDATE review_chunks SET body='' WHERE operation=?", (key,))
+
+
+def recover(db):
+    """The previous process had different sessions, leases and model identities."""
+    for key, status in db.execute("SELECT id,state FROM review_operations WHERE state IN "
+                                  "('staging','staged','processing','failed')").fetchall():
+        if status == "processing":
+            _terminal(db, key, "aborted", {"message": "上次审核中断，已生效的限制仍然保留"})
+        else:
+            _terminal(db, key, "expired", {})
+
+
+def _expire(db):
+    for key, in db.execute("SELECT id FROM review_operations WHERE changed<? "
+                           "AND state IN ('staging','staged','failed')", (int(time.time()) - _STALE_SECONDS,)).fetchall():
+        _terminal(db, key, "expired", {})
+
+
+def _validate_items(items):
+    _require(isinstance(items, list) and 1 <= len(items) <= 50)
+    seen = set()
+    for row in items:
+        _require(isinstance(row, dict) and isinstance(key := row.get("itemId"), str)
+                 and 0 < len(key) <= 128 and key not in seen and key.isprintable())
+        seen.add(key)
+        choice = row.get("choice")
+        _require(choice in ("accept", "original", "guide"))
+        if choice != "guide":
+            _require(row.keys() == {"itemId", "choice"})
+            continue
+        guide = row.get("guide")
+        _require(row.keys() == {"itemId", "choice", "guide"} and isinstance(guide, str)
+                 and 0 < len(guide) <= 1000 and guide.strip()
+                 and all(c in "\n\t" or unicodedata.category(c) not in ("Cf", "Cc", "Cs") for c in guide))
+
+
+def _header(body):
+    _require(isinstance(body, dict) and body.keys() == {*_TARGET, "operationId", "seq", "last", "items"})
+    sheets.origin(body["sheetId"])
+    _require(isinstance(body["operationId"], str) and _OP.fullmatch(body["operationId"])
+             and type(body["version"]) is int and 1 <= body["version"] < 2**63
+             and isinstance(body["revision"], str) and 0 < len(body["revision"]) <= 128 and body["revision"].isascii()
+             and type(body["epoch"]) is int and 0 <= body["epoch"] < 2**63
+             and isinstance(body["snapshot"], str) and _SHA.fullmatch(body["snapshot"])
+             and type(body["seq"]) is int and 0 <= body["seq"] < 65536 and type(body["last"]) is bool)
+    _validate_items(body["items"])
+    _require(len(encode(body).encode()) <= 32768)
+    return tuple(body[k] for k in _TARGET)
+
+
+def _manifest(op, rows):
+    return sheets.digest([op.library, op.owner, op.id, op.sheet, op.version, op.revision,
+                          op.epoch, op.snapshot, rows])
+
+
+def _parts(db, op):
+    return db.execute("SELECT seq,final,digest FROM review_chunks WHERE operation=? ORDER BY seq",
+                      (op.id,)).fetchall()
+
+
+def stage(repository, owner, body):
+    target = _header(body)
+    key, seq, final = body["operationId"], body["seq"], body["last"]
+    chunk = sheets.digest([seq, final, body["items"]])
+    with writer(repository.path) as db:
+        _expire(db)
+        head = database.read_head(db)
+        if not db.execute("SELECT 1 FROM review_operations WHERE id=?", (key,)).fetchone():
+            _require(seq == 0)
+            db.execute("INSERT INTO review_operations(id,owner,library,sheet,version,revision,epoch,snapshot,"
+                       "state,changed) VALUES(?,?,?,?,?,?,?,?,'staging',?)",
+                       (key, owner, head.uuid, *target, int(time.time())))
+        op = _operation(db, key, owner)
+        if (op.sheet, op.version, op.revision, op.epoch, op.snapshot) != target:
+            raise catalog.StaleRevision(_CHANGED)
+        old = db.execute("SELECT digest FROM review_chunks WHERE operation=? AND seq=?", (key, seq)).fetchone()
+        if old:
+            if old[0] != chunk:
+                raise catalog.StaleRevision(_CHANGED)
+            return {**op.result(db), "seq": seq}
+        op.bound(head)
+        if op.state != "staging":
+            raise catalog.StaleRevision(_CHANGED)
+        last = db.execute("SELECT max(seq) FROM review_chunks WHERE operation=?", (key,)).fetchone()[0]
+        _require(seq == (0 if last is None else last + 1))
+        db.execute("INSERT INTO review_chunks VALUES(?,?,?,?,?)", (key, seq, final, chunk, encode(body["items"])))
+        stamp = _manifest(op, _parts(db, op)) if final else ""
+        db.execute("UPDATE review_operations SET changed=?,state=?,digest=? WHERE id=?",
+                   (int(time.time()), "staged" if final else "staging", stamp, key))
+        return _operation(db, key).result(db)
+
+
+def _contents(db, op):
+    parts = _parts(db, op)
+    _require(parts and _manifest(op, parts) == op.digest)
+    items = {}
+    for i, (seq, final, stamp, raw) in enumerate(db.execute(
+            "SELECT seq,final,digest,body FROM review_chunks WHERE operation=? ORDER BY seq", (op.id,))):
+        _require(seq == i and final == int(i == len(parts) - 1))
+        chunk = json.loads(raw)
+        _validate_items(chunk)
+        _require(sheets.digest([seq, bool(final), chunk]) == stamp)
+        for row in chunk:
+            key = row["itemId"]
+            _require(key not in items)
+            items[key] = row
+    return items
+
+
+def validate(scheduler, op, items):
+    _, current = sheets.checked(scheduler, op.sheet, op.version, op.revision, op.epoch, op.snapshot)
+    for key, row in items.items():
+        if key not in current or row["choice"] not in current[key][0]["choices"]:
+            raise catalog.StaleRevision("审核位置、权限或独立复核结果已变化")
+
+
+def commit(scheduler, owner, key, stamp):
+    _require(isinstance(stamp, str) and _SHA.fullmatch(stamp))
+    path = scheduler.repository.path
+    with database.reader(path) as db:
+        op = _operation(db, key, owner)
+        if op.digest != stamp:
+            raise catalog.StaleRevision(_CHANGED)
+        if op.state != "staged":
+            return op.result(db)
+        op.bound(database.read_head(db))
+        items = _contents(db, op)
+    validate(scheduler, op, items)
+    # Do not hold a writer or the review cache lock while reading private originals.
+    with writer(path) as db:
+        _expire(db)
+        latest = _operation(db, key, owner)
+        if latest.digest != stamp:
+            raise catalog.StaleRevision(_CHANGED)
+        if latest.state == "staged":
+            latest.bound(database.read_head(db))
+            counts = Counter(row["choice"] for row in items.values())
+            details = dict(accepted=counts["accept"], original=counts["original"], guided=counts["guide"])
+            db.execute("UPDATE review_operations SET changed=?,state='queued',receipt=? WHERE id=?",
+                       (int(time.time()), encode(details), key))
+        return _operation(db, key).result(db)
+
+
+def status(repository, owner, key):
+    with database.reader(repository.path) as db:
+        return _operation(db, key, owner).result(db)
+
+
+def abort(repository, owner, key):
+    with writer(repository.path) as db:
+        op = _operation(db, key, owner)
+        if op.state in ("staging", "staged", "failed"):
+            _terminal(db, key, "aborted", {})
+        elif op.state not in ("expired", "aborted"):
+            raise catalog.StaleRevision("审核已提交，不能丢弃")
+        return _operation(db, key).result(db)
+
+
+def take(repository):
+    with writer(repository.path) as db:
+        found = db.execute("SELECT id FROM review_operations WHERE state='queued' ORDER BY changed,rowid LIMIT 1").fetchone()
+        if found:
+            db.execute("UPDATE review_operations SET state='processing',changed=? WHERE id=?",
+                       (int(time.time()), found[0]))
+            return _operation(db, found[0])
+
+
+def read(repository, op):
+    with database.reader(repository.path) as db:
+        op.bound(database.read_head(db))
+        return _contents(db, op)
+
+
+def fail(repository, op, message):
+    with writer(repository.path) as db:
+        if _operation(db, op.id).state == "processing":
+            _terminal(db, op.id, "failed", {"message": message})
+
+
+def finish(db, marker: Cutover, previous):
+    """Called by Repository.activate inside the same transaction as the new version pointer."""
+    op = _operation(db, marker.operation)
+    head = database.read_head(db)
+    if (marker.revision != previous.revision or head.uuid != op.library or op.version != previous.active
+            or op.state != "processing" or marker.digest != op.digest):
+        raise catalog.StaleRevision(_CHANGED)
+    result = json.loads(op.receipt)
+    result.update(version=head.active, revision=head.revision)
+    _terminal(db, op.id, "done", result)

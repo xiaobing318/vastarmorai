@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from tests import knowledge_samples as samples, test_knowledge_files as fixtures
+from tests.preview_samples import illustrated_word
 from tests.review_responses import supported
 from tests.test_knowledge_store import repo
 from tests.test_materials_vision import _stream
@@ -30,24 +31,20 @@ def documents():
                   "copy.jpeg": files["rotated.jpg"], "pages.pdf": fixtures._pdf(),
                   "blank.pdf": samples._pdf("1 g 0 0 360 180 re f")})
     assert {PurePosixPath(name).suffix for name in files} == knowledge_files.SUPPORTED_SUFFIXES
-    files["image.docx"] = fixtures._office({
-        "word/document.xml": f'<document {fixtures._R}><p><t>正文</t></p><p><blip r:embed="r1"/></p></document>',
-        "word/_rels/document.xml.rels": '<rl><Relationship Id="r1" Target="media/pic.png"/></rl>',
-        "word/media/pic.png": files["chart.png"],
-    })
+    files["image.docx"] = illustrated_word("正文", files["chart.png"])
     large = QImage.fromData(files["chart.png"]).scaled(3400, 900)
     files["pair.png"] = fixtures._record(samples._encode(large, "PNG"))
     return files
 
 
-async def _read(repo, official, name, data, generate, safety):
+async def _read(repo, official, item, generate, safety):
+    name, data = item["name"], item["data"]
     if official:
         url = "https://www.vastarmor.com.cn/static/upload/" + name
         record = dict(title="合成样本", url=url, body="", links={url: repo.put_blob(data)}, source={})
         result = await official_understanding.interpret(repo, record, True, generate, {"fragments": []}, lambda: None)
         assert all(p["url"] == url and p["sha256"] == sha256(data).hexdigest() for p in result["fragments"])
     else:
-        item = {"name": name, "data": data, "related": {}}
         result = await knowledge_worker.interpret(item, None, None, {"text": "t", "visual": "v"}, generate,
                                                   lambda _: None, lambda: False)
     assert result["state"] == "ready" and not result.get("skipped")
@@ -71,6 +68,7 @@ async def test_both_sources_send_each_format_as_json_with_the_bound_text_images_
         files["pictures.zip"] = package((members[0], files["chart.png"]), (members[1], files["rotated.jpg"]))
 
     for name, data in files.items():
+        item = dict(name=name, data=data) if official else samples.mock_upload(name, data)
         blank = name == "blank.pdf"
         calls = []
         screens = []
@@ -141,10 +139,10 @@ async def test_both_sources_send_each_format_as_json_with_the_bound_text_images_
                 if blank:
                     # A safety veto or malformed verdict conflicts with a definitive empty-page decision.
                     with pytest.raises(EmptyMaterial if verdict.get("blocked", False) is False else MissingSummary):
-                        await _read(repo, official, name, data, generate, safety)
+                        await _read(repo, official, item, generate, safety)
                     assert positions == ["PDF 第 1 页"] and len(calls[0][1]) == 1
                     continue
-                result = await _read(repo, official, name, data, generate, safety)
+                result = await _read(repo, official, item, generate, safety)
         assert positions == [part["location"] for part in result] and all(p["summary"] for p in result)
         if name == "pictures.zip":
             assert [part["name"] for part in result] == list(members) and len(calls) == 2
@@ -152,6 +150,15 @@ async def test_both_sources_send_each_format_as_json_with_the_bound_text_images_
             assert positions == ["PDF 第 1 页", "PDF 第 2 页"] and all(len(images) == 1 for _, images in calls)
         elif name == "image.docx":
             assert len(calls) == 2 and not calls[0][1] and calls[1][1]
+        elif name.endswith(".pptx"):
+            expected, = knowledge_files.iter_fragments(name, data)
+            assert calls[0][0]["原文"] == expected["text"] and not calls[0][1]
+            if official:
+                assert positions == ["幻灯片 1"]
+            else:
+                assert positions == ["幻灯片 1", "幻灯片 1 整页"]
+                assert calls[1][0]["原文"] == ""
+                assert calls[1][1] == [item["_frames"].read(page=1)]
         elif name == "pair.png":
             assert len(calls) == 1 and len(calls[0][1]) == 2 and len(positions) == 2
         else:

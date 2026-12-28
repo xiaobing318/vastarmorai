@@ -757,18 +757,19 @@ def test_out_of_order_prefix_is_transactional_and_old_claims_cannot_write(queue,
         assert db.execute("SELECT args FROM jobs WHERE id=?", (uid,)).fetchone()[0] == '{}'
 
 
-def test_serial_cursor_and_retry_upgrade_preserves_remaining_checkpoint(queue):
+def test_restart_after_two_failures_preserves_cursor_retries_and_remaining_checkpoint(queue):
     uid = _draft(queue)
     for name in ("a", "b", "c"):
         queue.upload(uid, "owner", name + ".txt", name.encode())
     queue.commit(uid, "owner")
     old = queue.next_job()
-    queue.save(old, 0, {"state": "pending"})
+    queue.save(old, 0, {"state": "pending"}, complete="第一项")
     queue.save(old, 1, {"verifying": {"location": "正文"}})
     second = old["items"][1]["id"]
-    with queue._db() as db:
-        db.execute("UPDATE jobs SET done=1,args=json_object('attempt',?,'attempts',2,'policy','v1') WHERE id=?",
-                   (second, uid))
+    for attempt in (1, 2):
+        current = queue.next_job()
+        assert current["done"] == 1
+        assert queue.failure(current, "暂时失败", "v1") == 2 ** attempt
     restarted = intake.Intake(queue.repository)
     job = restarted.next_job()
     assert restarted.window(job, 3) == [1, 2]

@@ -1,4 +1,4 @@
-"""The portable materials store, format 2. Derived indexes are kept outside this schema."""
+"""The portable materials store, format 3. Derived indexes are kept outside this schema."""
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -43,6 +43,11 @@ CREATE TABLE source_pages(
     PRIMARY KEY(version,path), FOREIGN KEY(version,path) REFERENCES documents ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX page_digest ON source_pages(digest);
+CREATE TABLE manual_frames(
+    version INTEGER NOT NULL, path TEXT NOT NULL, location TEXT NOT NULL, digest TEXT NOT NULL REFERENCES blobs,
+    PRIMARY KEY(version,path,location), FOREIGN KEY(version,path) REFERENCES documents ON DELETE CASCADE
+) STRICT;
+CREATE INDEX frame_digest ON manual_frames(digest);
 CREATE TABLE assets(
     version INTEGER NOT NULL REFERENCES versions ON DELETE CASCADE, url TEXT NOT NULL,
     digest TEXT NOT NULL REFERENCES blobs, metadata TEXT NOT NULL, PRIMARY KEY(version,url)
@@ -61,6 +66,22 @@ CREATE TABLE tasks(
     status TEXT NOT NULL, progress TEXT NOT NULL, report TEXT NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX one_task ON tasks(status) WHERE status='running';
+CREATE TABLE transfer_manifest(
+    id INTEGER PRIMARY KEY CHECK(id=1), kind TEXT NOT NULL CHECK(kind IN ('single','all')),
+    digest TEXT NOT NULL CHECK(length(digest)=64)
+) STRICT;
+CREATE TABLE review_operations(
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, library TEXT NOT NULL, sheet TEXT NOT NULL,
+    version INTEGER NOT NULL, revision TEXT NOT NULL, epoch INTEGER NOT NULL, snapshot TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('staging','staged','queued','processing','done','failed','aborted','expired')),
+    changed INTEGER NOT NULL, digest TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+CREATE INDEX review_outstanding ON review_operations(state,changed);
+CREATE TABLE review_chunks(
+    operation TEXT NOT NULL REFERENCES review_operations ON DELETE CASCADE, seq INTEGER NOT NULL CHECK(seq>=0),
+    final INTEGER NOT NULL CHECK(final IN (0,1)), digest TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY(operation,seq)
+) STRICT;
 """
 
 
@@ -79,7 +100,7 @@ def writer(path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def encode(value: object) -> str:
-    """Canonical record encoding used by both generations of the portable database."""
+    """Canonical record encoding for the portable database."""
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 

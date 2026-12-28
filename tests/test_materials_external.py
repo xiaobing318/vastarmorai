@@ -1,4 +1,4 @@
-"""Replay official menu, album, challenge and content changes in an isolated format 2 store."""
+"""Replay official menu, album, challenge and content changes in an isolated materials store."""
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import anyio
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_materials_reviews import _legacy_publish, _publish, _request
 from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.config import MaterialSettings
@@ -1556,6 +1557,7 @@ def test_partial_album_cannot_promote_an_older_member_to_latest(dated_album, rea
     for name, version in (("edition", first), ("complete", None)):
         copy = Repository(site.repo.path.with_name(name + ".sqlite3"))
         backup.export_database(site.repo.path, copy.path, version=version)
+        localize(copy.path)
         copy.initialize(site.repo.path.parent / "seed")
         _assert_partial_album(copy)
     site.pages[A] = article("较新的评测正文")
@@ -1638,6 +1640,7 @@ def test_empty_filtered_album_keeps_withdrawal_after_retry_and_restart(dated_alb
     for name, version in (("edition", original.head().active), ("complete", None)):
         site.repo = Repository(original.path.with_name(name + ".sqlite3"))
         backup.export_database(original.path, site.repo.path, version=version)
+        localize(site.repo.path)
         site.repo.initialize(original.path.parent / "seed")
         assert site.repo.withdrawn() == {wx.endpoint(A)}
         assert not site.run()["external"]["complete"]
@@ -1711,6 +1714,7 @@ def test_withdrawal_blocks_republished_album_from_a_prior_edition_and_its_export
     site.run()
     archive = Repository(site.repo.path.with_name("old.sqlite3"))
     backup.export_database(site.repo.path, archive.path, version=first)
+    localize(archive.path)
     archive.initialize(site.repo.path.parent / "seed")
     site.repo.rollback(first)
     site.pages[A] = 500

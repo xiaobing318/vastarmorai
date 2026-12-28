@@ -489,6 +489,14 @@ def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, st
                     basis = f"压缩包内的 {part['name']}。{basis}"
                 row.update(error=error, basis="请对照原件及上下文核对理解副本的候选。 " + basis)
                 result = candidate(item, row, copy["processor"])
+                if ("proof" not in row and evidence_projection.is_inference(part, kind, index)
+                        and isinstance(part.get("proofs"), list) and evidence_projection.valid_inputs(part)
+                        and all(isinstance(p, dict) and (p.get("kind"), p.get("index")) != (kind, index)
+                                for p in part["proofs"])):
+                    # A missing verdict cannot authorize a fact. Retain the real numbered
+                    # occurrence for a refusal or a new reading without fabricating a review.
+                    result["_viewpoint"] = dict(evidence_projection.reference(part, kind, index), kind=kind,
+                                                origin=evidence_projection.origin(part, copy["binding"]))
                 reasons = part.get("deferred", {})
                 if isinstance(reasons, dict) and isinstance(reasons.get(text), str):
                     result["deferred"] = reasons[text]
@@ -569,6 +577,8 @@ def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict) -> None:
         row["status"] = "revoked"
     elif row["id"] in cache["rejected"] or any(k in cache["rejected"] for k in claims):
         row["status"] = "rejected"
+    elif cache.get("denials") and cache["denials"].opinion(row):
+        row.update(status="rejected", opinionOnly=True)
     queue.add(row)
 
 
@@ -632,7 +642,8 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
     model = model or slot.data.get("model", "")
     if not fresh and slot.queue and (slot.queue.revision, slot.queue.model) == (head.revision, model):
         return slot.queue
-    cache = {**slot.data, "rejected": slot.data["rejected"].keys() | veto.rejected(db)}
+    denials = veto.index(db)
+    cache = {**slot.data, "rejected": slot.data["rejected"].keys() | denials.rejected, "denials": denials}
     queue = Queue(head.revision, model, {}, (), 0, Counter())
     images = []
     withdrawn = revoked(db)

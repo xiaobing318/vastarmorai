@@ -262,7 +262,7 @@ def _rejections(intake, revision, *, read_only=False):
                 current.update(saved["rejected"])
             queue = cache.collect(db, head, slot, repo.vision_model)
             for row in queue.items.values():
-                if row["status"] == "rejected" or row.get("error"):
+                if (row["status"] == "rejected" and row.get("opinionOnly") is not True) or row.get("error"):
                     digests.add(row["sha256"])
                 elif row["status"] == "revoked":
                     withdrawals[fingerprint(["revocation", row["id"], row["sha256"]])] = row["sha256"]
@@ -335,6 +335,13 @@ def fingerprint(value):
     return sha256(encode(value).encode()).hexdigest()
 
 
+def _veto_scopes(scope):
+    # The same GIF can be reported as a still by a different reader. Check
+    # both labels on every owner, without letting these aliases share grants.
+    first = ("图片 总览", "图片 第 1 帧 总览")
+    return first if scope in first else (scope,)
+
+
 @dataclass(frozen=True)
 class Frame:
     owner: str
@@ -354,7 +361,7 @@ class Frame:
         # owner may have failed its review since the view was assembled.
         for aliases in self.review_assets:
             keys = [knowledge_store.preview_hold(digest, scope) for digest in aliases
-                    for scope in ("", self.scope or None)]
+                    for scope in ("", *_veto_scopes(self.scope or None))]
             if db.execute("SELECT 1 FROM preview_revocations WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1",
                           (encode(keys),)).fetchone():
                 return True
@@ -401,6 +408,10 @@ def _frames(intake, snapshot, model, *, generation="", models=()):
         for owner, item in entries.items():
             source = ([item["binding"]] if official else
                       [item["dataset"], item["name"], item["digest"], item["relatedDigests"]])
+            # Approvals and decoded canvases depend on the actual rendering.
+            # Vetoes below still follow source bytes and physical positions.
+            if not official and "frameSeal" in item:
+                source.append(item["frameSeal"])
             groups = {}
             # A safety hold must reach _blocked_frames even when a sibling is missing.
             # A plain omission alone does not veto an independent copy of those bytes.
@@ -425,7 +436,7 @@ def _frames(intake, snapshot, model, *, generation="", models=()):
                         # Older HTML copies identify the illustration by ordinal only.
                         # When the mapping is ambiguous, protect all its related bytes.
                         assets = tuple(a["digest"] for a in item["relatedDigests"]) or (item["digest"],)
-                        scope = "" if item["relatedDigests"] else label
+                        scope = "" if item["relatedDigests"] else preview_raster.veto_scope(label)
                     # The first veto key uses the stable model. Read the old
                     # effort-specific keys for each individual attachment too.
                     review_assets = tuple(map(aliases, assets))
@@ -455,10 +466,11 @@ def _blocked_frames(intake, revision, frames, exclusions, banned, holds):
                 scopes.setdefault(asset, set()).add(frame.scope)
     return {frame.key for frame in set(frames.values())
             for digest, aliases in zip(frame.assets, frame.review_assets, strict=True)
-            if any(knowledge_store.preview_blocked(holds, alias, frame.scope) for alias in aliases)
-            or digest in restricted or knowledge_store.preview_blocked(holds, digest, frame.scope)
+            for scope in _veto_scopes(frame.scope)
+            if any(knowledge_store.preview_blocked(holds, alias, scope) for alias in aliases)
+            or digest in restricted or knowledge_store.preview_blocked(holds, digest, scope)
             or digest in scopes and (
-                not frame.scope or "" in scopes[digest] or frame.scope in scopes[digest])}
+                not scope or "" in scopes[digest] or scope in scopes[digest])}
 
 
 def view(intake, revision, model, *, read_only=False):

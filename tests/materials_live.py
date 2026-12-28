@@ -300,7 +300,7 @@ def run(args: argparse.Namespace) -> None:
         # Close the hybrid stack before loading the control to avoid competing for GPU memory.
         control = argparse.Namespace(**{**vars(args), "hybrid": False})
         with installed.deployment(cli, root / "control", control, snapshot, key=key) as (client, gateway, db, _):
-            assert status(client)["hybridStatus"] == "disabled"
+            assert check_snapshot(client, db)["hybridStatus"] == "disabled"
             lexical = asyncio.run(materials_benchmark.measure(gateway, db, model=args.model))
             assert materials_benchmark.compare(lexical, mixed) == 0, "检索质量或延迟验收未通过"
 

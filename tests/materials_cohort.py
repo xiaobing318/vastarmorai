@@ -13,7 +13,7 @@ from tests.validation_report import Report, digest_file
 from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
 from vastarmorai_mcp_runtime.paths import checked_path
-from vastarmorai_service_manager.materials_sync import backup, official_store, repository
+from vastarmorai_service_manager.materials_sync import backup, official_store, portable, repository
 
 
 @dataclass(frozen=True)
@@ -111,10 +111,14 @@ def create(source: Path, destination: Path, *, expected: str, seed: int, run: Re
             shutil.copyfileobj(reader, writer)
         if digest_file(scratch) != expected:
             raise ValueError("原件快照摘要不匹配")
+        # Only the independent copy may lose its transport seal and receive a new identity.
+        if not portable.inspect_file(scratch).complete:
+            raise ValueError("分层抽样需使用原件整库导出")
         original = inventory(scratch)
+        portable.prepare_import(scratch, None, sha256=expected)
+        if inventory(scratch) != original:
+            raise ValueError("导入抽样副本时原件发生变化")
         store = repository.Repository(scratch)
-        with database.reader(scratch) as db:
-            repository._validate(db, full=True)
         before = _originals(store)
         selected = select(list(before.values()), seed)
         keep = {r.path: r for r in selected}
@@ -128,7 +132,10 @@ def create(source: Path, destination: Path, *, expected: str, seed: int, run: Re
         if _originals(repository.Repository(ready)) != keep or digest_file(source) != expected:
             raise ValueError("抽取后资料、证据、授权或后台处理范围发生变化")
         sample = inventory(ready)
-        digest = digest_file(ready)
+        transfer = portable.inspect_file(ready)
+        if transfer.complete or transfer.versions != (head.active,):
+            raise ValueError("对比样本必须是剪枝后的单版导出")
+        digest = transfer.sha256
         with ready.open("rb") as reader, destination.open("xb") as writer:
             shutil.copyfileobj(reader, writer)
     if digest_file(destination) != digest:

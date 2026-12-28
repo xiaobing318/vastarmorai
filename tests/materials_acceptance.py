@@ -55,7 +55,7 @@ def _exercise(cli, root: Path, args: argparse.Namespace) -> list[str] | None:
     from tests import materials_scenarios as cases
 
     key = "" if args.browser else secrets.token_urlsafe(24)
-    snapshot = deep_samples.snapshot(root / "合成 官网", challenge=True, sales=getattr(args, "hybrid", False))
+    snapshot = deep_samples.snapshot(root / "合成 官网", challenge=True, sales=getattr(args, "hybrid", False), export=True)
     profile = root / "隔离 服务"
     if getattr(args, "soak", None):
         from tests import materials_soak

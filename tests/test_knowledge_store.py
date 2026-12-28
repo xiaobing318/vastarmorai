@@ -7,14 +7,16 @@ from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 from threading import Event
 
 import pytest
 
 from tests.evidence_fixtures import reviewed
+from tests.portable_materials import localize
+from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import backup, catalog, history, knowledge_store as store
+from vastarmorai_service_manager.materials_sync import knowledge_retained, ownership, veto
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
@@ -227,11 +229,29 @@ def test_withdrawal_applies_to_retained_versions_and_restored_backup(repo, singl
     assert repo.maintenance("lastRollback") == {"epoch": repo.head().epoch}
     backup.export_database(repo.path, repo.path.parent / "after", version=2)
     portable = Repository(repo.path.parent / "after")
+    localize(portable.path)
     portable.initialize(Path("missing"))
     assert not portable.maintenance("lastRollback")
     assert not portable.snapshot().knowledge and store.entry(portable, _ID)["digest"] == item["digest"]
     assert not portable.has_blob(sha256(b"new").hexdigest())
-    shutil.copyfile(old_export, repo.path)
+    if single:
+        # Only a sibling still has the old bytes. Its identical digest cannot
+        # bind the withdrawal of the earlier original under this entry ID.
+        incoming_repo = Repository(old_export)
+        assert store.entry(incoming_repo, _ID)["digest"] == sha256(b"new").hexdigest()
+        assert store.entry(incoming_repo, _OTHER)["digest"] == item["digest"]
+        prior = repo.snapshot()
+        marker = ownership.registration(repo.path)
+        original, incoming = repo.path.read_bytes(), old_export.read_bytes()
+        with pytest.raises(ValueError, match="安全限制无法对应"):
+            localize(old_export, target=repo.path)
+        assert repo.path.read_bytes() == original and old_export.read_bytes() == incoming
+        assert ownership.registration(repo.path) == marker and ownership.registered(repo.path, marker)
+        assert repo.snapshot() == prior and repo.head() == prior.head
+        assert store.original(repo, _ID, allow_restricted=True)[0] == item["data"]
+        return
+    localize(old_export, target=repo.path)
+    old_export.replace(repo.path)
     repo.initialize(Path("missing"))
     assert set(repo.snapshot().knowledge) == {_OTHER}
     assert store.entry(repo, _ID)["restriction"]
@@ -253,16 +273,20 @@ def test_fact_revocation_survives_discard_and_restore_without_blocking_siblings(
     assert repo.snapshot().knowledge[_ID]["fragments"][0]["facts"] == ["保留"]
     repo.rollback()
     assert repo.snapshot().knowledge[_ID]["fragments"][0]["facts"] == ["保留"]
-    shutil.copyfile(earlier, repo.path)
+    localize(earlier, target=repo.path)
+    earlier.replace(repo.path)
     repo.initialize(Path("missing"))
-    fragment = store.entry(repo, _ID)["fragments"][0]
-    assert fragment["facts"] == ["保留"] and fragment["approved"] == [] and fragment["rejected"] == ["核准事实"]
+    entry = store.entry(repo, _ID)
+    fragment, = entry["fragments"]
+    assert fragment["facts"] == ["保留"] and fragment["approved"] == [] and "核准事实" not in str(fragment)
+    with database.reader(repo.path) as db:
+        assert store._claims(entry, "第一段", "核准事实") <= veto.index(db).manual[knowledge_retained._original(entry)]
 
 
 def test_case_alias_race_repeated_rebuild_and_name_reuse(repo):
     # Two upload previews initially see an empty collection.
-    initial = dict(_request(repo), name="目录/É.PDF")
-    alias = dict(_request(repo, identifier=_OTHER), name="目录/e\u0301.pdf")
+    initial = dict(_request(repo), name="目录/É.TXT")
+    alias = dict(_request(repo, identifier=_OTHER), name="目录/e\u0301.txt")
     _publish(repo, initial)
     with pytest.raises(catalog.StaleRevision):
         _publish(repo, alias)

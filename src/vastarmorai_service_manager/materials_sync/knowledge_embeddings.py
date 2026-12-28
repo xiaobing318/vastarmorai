@@ -65,8 +65,12 @@ def _view(repository: Repository, revision: str, item: dict, index: int, officia
     if official_path is not None:
         png = _official_view(repository, revision, official_path, fragment)
     else:
+        from . import knowledge_frames, knowledge_store
+
         data, related = original(repository, item["id"], revision=revision)
-        png = image_at(item["name"], data, fragment["location"], related)
+        private = knowledge_store.entry(repository, item["id"], revision=revision) if item.get("frameSeal") else item
+        frames = knowledge_frames.open_reader(repository, private) if "frameSet" in private else None
+        png = image_at(item["name"], data, fragment["location"], related, manual=True, frames=frames)
     if not png:
         raise ValueError("原件缺少对应图像")
     if "pixelDigest" in fragment and sha256(png).hexdigest() != fragment["pixelDigest"]:

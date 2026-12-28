@@ -783,7 +783,7 @@ def main() -> None:
     parser.add_argument("--sha256")
     model_presets.arguments(parser)
     parser.add_argument("--hybrid", action="store_true")
-    parser.add_argument("--database", type=Path, help="复制已导出的测试库，验证迁回和派生索引重建")
+    parser.add_argument("--database", type=Path, help="通过 CLI 导入测试库，验证迁回和派生索引重建")
     parser.add_argument("--browser", action="store_true", help="等待在本机管理后台导入，并交互核验")
     parser.add_argument("--small", action="store_true", help="仅验证指定的八份资料")
     parser.add_argument("--timeout-hours", type=int, default=6, metavar="HOURS",
@@ -838,7 +838,7 @@ def main() -> None:
             if args.deep:
                 from tests import deep_samples
 
-                args.database = deep_samples.snapshot(Path(root) / "deep-fixture")
+                args.database = deep_samples.snapshot(Path(root) / "deep-fixture", export=True)
             with materials_installed.deployment(cli, root / "stack", args,
                                                 args.database, key=key) as (client, gateway, db, password):
                 if args.browser:

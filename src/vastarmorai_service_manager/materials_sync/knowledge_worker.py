@@ -14,10 +14,12 @@ import time
 
 import httpx
 from vastarmorai_mcp_materials import evidence_projection as evidence
+from vastarmorai_mcp_materials import manual_frames
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, optional_charts
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key
 
-from . import evidence_review, knowledge_decisions, knowledge_receipt, knowledge_retained, knowledge_store as store
+from . import evidence_review, knowledge_decisions, knowledge_frames, knowledge_receipt, knowledge_retained
+from . import knowledge_store as store
 from . import knowledge_projection, knowledge_understand as understand, knowledge_undo, review_safety
 from ..admin_auth import AdminError
 from .catalog import StaleRevision
@@ -250,7 +252,8 @@ def _defer_conflicts(parts: list[dict], omitted) -> None:
 def initial(item: dict, cancelled) -> dict:
     """Validate all originals, but publish no evidence until the model has supplied a summary."""
     visual = False
-    for fragment in iter_fragments(item["name"], item["data"], item["related"], cancelled=cancelled):
+    for fragment in iter_fragments(item["name"], item["data"], item["related"], cancelled=cancelled,
+                                   manual=True, frames=item.get("_frames")):
         visual |= fragment["image"] is not None
     return {"fragments": [], "overview": "", "state": "pending", "model": "", "hasVisual": visual}
 
@@ -317,10 +320,10 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
     # Only the private checkpoint keeps the omitted text, for conflict checks. After
     # a cutover, recover it from the original without rendering or inferring again.
     layout = list(iter_fragments(item["name"], item["data"], item["related"], outline=True, outline_text=True,
-                                 cancelled=cancelled))
+                                 cancelled=cancelled, manual=True, frames=item.get("_frames")))
     digest = item.get("digest") or sha256(item["data"]).hexdigest()
     assets = [{"name": k, "digest": sha256(v).hexdigest()} for k, v in item["related"].items()]
-    layout_id = knowledge_projection.layout_id(digest, assets, layout)
+    layout_id = knowledge_projection.layout_id(digest, assets, layout, item.get("_frames"))
     text = {part["location"]: part.pop("text") for part in layout}
     if ready and layout == prior and layout_id == checkpoint["skipLayout"]:
         return {**checkpoint, "processor": signature(layout, execution)}
@@ -527,7 +530,8 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
             i = positions[location]
             if pages is None:
                 pages = await cpu(iter_fragments, *source, completed=i, resume_at=location, skip=skip,
-                                  cancelled=cancelled, product_columns=column_reader)
+                                  cancelled=cancelled, product_columns=column_reader,
+                                  manual=True, frames=item.get("_frames"))
                 streams.enter_context(closing(pages))
             fragment = await cpu(next, pages, None)
             if not fragment or fragment["location"] != location:
@@ -619,11 +623,12 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                     await cpu(save, checkpoint)
                     if checks is None:
                         original = await cpu(reload) if reload else item
-                        if original["data"] != item["data"] or original["related"] != item["related"]:
+                        if (original["data"] != item["data"] or original["related"] != item["related"]
+                                or original.get("frameSet") != item.get("frameSet")):
                             raise StaleRevision("复核原件已变化")
                         reread = await cpu(iter_fragments, original["name"], original["data"], original["related"],
                                            completed=i, resume_at=location, skip=skip, cancelled=cancelled,
-                                           product_columns=column_reader)
+                                           product_columns=column_reader, manual=True, frames=original.get("_frames"))
                         checks = streams.enter_context(closing(reread))
                     evidence = await cpu(next, (page for page in checks if page["location"] == location), None)
                     if location in text_only:
@@ -797,7 +802,9 @@ class KnowledgeWorker:
                     raise _Pause
 
         if action == "import" and not item["expected"]:
-            result = await cpu(initial, await cpu(self.queue.load, job, index), cancelled)
+            loaded = await cpu(self.queue.load, job, index)
+            await cpu(knowledge_frames.prepare, self.queue, job, index, loaded, cancelled)
+            result = await cpu(initial, loaded, cancelled)
         elif action in ("approve", "reject", "revoke"):
             result = await cpu(self._current, item)
             if action == "approve" and result["revision"] != job["baseRevision"]:
@@ -811,6 +818,7 @@ class KnowledgeWorker:
             execution = self.vision.execution or identities
             job["attemptPolicy"] = _policy(previous or item, execution)
             item = await cpu(self.queue.load, job, index)
+            await cpu(knowledge_frames.prepare, self.queue, job, index, item, cancelled)
             capture = await cpu(knowledge_retained.Capture, previous or replacement, item)
             checkpoint = await cpu(self.queue.read, job, index)
             refresh = self._refresh(job, previous)
@@ -990,6 +998,8 @@ class KnowledgeWorker:
                     continue
             elif action == "reprocess":
                 previous = self._current(entry)
+            if manual_frames.required(entry) and (action in ("enrich", "reprocess") or job.get("replacement")):
+                entry = self.queue.bound(job, i)
             source = entry
             # An explicit empty decision is terminal for the bound original. It has
             # no generated evidence to invalidate when the model or level changes.

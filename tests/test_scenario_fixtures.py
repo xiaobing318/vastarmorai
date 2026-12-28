@@ -123,12 +123,13 @@ def test_exact_limits_and_one_beyond_are_separate_cases(pack):
 
 @pytest.mark.parametrize("key,error", [
     ("binary", "控制字符"), ("empty", "为空"), ("bad_csv", "CSV"), ("fragments", "512"), ("zip", "损坏"),
+    ("external", "外部引用"),
 ])
 def test_corrupt_sources_really_exercise_rejection_paths(pack, key, error):
     case = pack[key]
     assert case.expected == "reject"
     with pytest.raises(ValueError, match=error):
-        list(iter_fragments(case.name, case.data))
+        list(iter_fragments(case.name, case.data, manual=True))
 
 
 def test_mixed_conflict_uses_different_locations_and_identical_resubmission(pack):

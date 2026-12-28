@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_batch import restart
 from tests.test_knowledge_store import repo, Repository
 from tests.test_knowledge_summary_queue import _answers, _waiting
@@ -13,7 +14,7 @@ from vastarmorai_mcp_materials import evidence_projection as evidence
 from vastarmorai_service_manager.materials_sync import (
     backup, catalog, knowledge_admin, knowledge_store as store, knowledge_transfer as transfer, knowledge_undo,
 )
-from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
+from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake, QueueMismatch
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
 
@@ -21,6 +22,7 @@ def _migrate(repo, folder, *, version=None):
     folder.mkdir()
     target = Repository(folder / "materials.sqlite3")
     backup.export_database(repo.path, target.path, version=version)
+    localize(target.path)
     target.initialize(folder / "unused")
     assert target.head().uuid != repo.head().uuid and not Intake(target).path.exists()
     assert not target.knowledge_receipts()
@@ -169,7 +171,7 @@ async def test_real_interruption_before_receipt_still_backfills(service, repo, t
     _check_reviewed_text(target, row["id"], "interrupted", portable=False)
 
 
-async def test_legacy_waiting_queue_migrates_without_reopening_old_edition(service, repo, tmp_path, monkeypatch):
+async def test_waiting_disposition_transfers_without_reopening_old_edition(service, repo, tmp_path, monkeypatch):
     runner, probe = service
     errors = {"legacy": MissingSummary}
     calls = _answers(monkeypatch, errors)
@@ -178,10 +180,6 @@ async def test_legacy_waiting_queue_migrates_without_reopening_old_edition(servi
     job, wait = _waiting(runner.queue)
     old = repo.head().active
     row, = store.list_entries(repo)
-    with runner.queue._db() as db:
-        db.execute("DROP TABLE summary_outcomes")
-        db.execute("CREATE TABLE retained_summaries(entry TEXT,stamp TEXT,PRIMARY KEY(entry,stamp)) STRICT")
-    # A read-only export can run before the profile's first post-upgrade queue write.
     target = _migrate(repo, tmp_path / "legacy")
     renewed = store.entry(target, row["id"])["stamp"]
     assert target.maintenance(transfer.RECORD) == {renewed: "waiting"}
@@ -195,3 +193,10 @@ async def test_legacy_waiting_queue_migrates_without_reopening_old_edition(servi
     assert not await runner.step(probe)
     assert not runner.queue.next_job()
     assert _migrate(repo, tmp_path / "rollback").maintenance(transfer.RECORD) == {renewed: "waiting"}
+    with runner.queue._db() as db:
+        db.execute("DROP TABLE summary_outcomes")
+        db.execute("CREATE TABLE retained_summaries(entry TEXT,stamp TEXT,PRIMARY KEY(entry,stamp)) STRICT")
+    before = runner.queue.path.read_bytes()
+    with pytest.raises(QueueMismatch):
+        _migrate(repo, tmp_path / "incompatible")
+    assert runner.queue.path.read_bytes() == before

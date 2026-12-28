@@ -15,7 +15,7 @@ from vastarmorai_service_manager.materials_sync.pipeline.contracts import Positi
 
 def _entry(case, fragments):
     layout = knowledge_projection.layout_id(case.digest, [], [
-        dict(location=f["location"], text=f["text"], visual=bool(f["image"]), records=bool(f["records"]))
+        dict(location=f["location"], visual=bool(f["image"]), records=bool(f["records"]), text=f["text"])
         for f in fragments])
     entry = dict(id="a" * 32, digest=case.digest, skipLayout=layout, state="ready", fragments=[],
                  model="synthetic", relatedDigests=[], name="unrelated-filename")

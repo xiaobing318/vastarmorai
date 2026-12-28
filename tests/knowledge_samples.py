@@ -139,8 +139,79 @@ def _office(main, kind, body, *, child=None):
     return buf.getvalue()
 
 
+def workbook(*sheets):
+    """Build small workbooks with inline strings, preserving empty rows and sparse cell addresses."""
+    from lxml import etree
+
+    from tests.scenario_fixtures_office import _Package, _X
+
+    main = "xl/workbook.xml"
+    package = _Package(main)
+    book = etree.Element("workbook", nsmap={None: _X, "r": _REL})
+    names = etree.SubElement(book, "sheets")
+    links = []
+    for index, (name, rows) in enumerate(sheets, 1):
+        key = f"s{index}"
+        path = f"worksheets/sheet{index}.xml"
+        links.append((key, "worksheet", path))
+        node = etree.SubElement(names, "sheet", name=name, sheetId=str(index))
+        node.set(f"{{{_REL}}}id", key)
+        root = etree.Element("worksheet", nsmap={None: _X})
+        sheet = etree.SubElement(root, "sheetData")
+        for number, line in enumerate(rows, 1):
+            row = etree.SubElement(sheet, "row", r=str(number))
+            for col, text in enumerate(line):
+                if text:
+                    cell = etree.SubElement(row, "c", r=f"{chr(65 + col)}{number}", t="inlineStr")
+                    etree.SubElement(etree.SubElement(cell, "is"), "t").text = text
+        package.part("xl/" + path, "spreadsheetml.worksheet", etree.tostring(root, encoding="unicode"))
+    package.part(main, "spreadsheetml.sheet.main", etree.tostring(book, encoding="unicode"))
+    package.links(main, *links)
+    return package.finish()
+
+
+def mock_upload(name, data):
+    """Unit tests of outgoing model requests use a real PNG without launching a converter."""
+    from hashlib import sha256
+
+    from PySide6.QtCore import qVersion
+    from vastarmorai_mcp_materials import manual_frames
+    from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_frames
+
+    item = dict(name=name, data=data, related={})
+    if not manual_frames.required(item):
+        return item
+    item["digest"] = sha256(data).hexdigest()
+    manifest = item["frameSet"] = dict(source=item["digest"], frames=[])
+    blobs = {}
+
+    def add(png, location, **position):
+        digest = sha256(png).hexdigest()
+        blobs[digest] = png
+        manifest["frames"].append(dict(location=location, digest=digest, **position))
+
+    if name.endswith(".pptx"):
+        manifest.update(policy="pptx-visible-v1", tools=dict(qtPdf=qVersion(), libreoffice="26.2.7.3"))
+        _, eco, boost = _CASES[name]
+        add(_encode(_picture("SLIDE", eco, boost), "PNG"), "幻灯片 1 整页", page=1)
+    elif name.endswith(".gif"):
+        manifest.update(policy="display-time-v1", tools=dict(ffmpeg="8.1.4"), durationUs=100_000)
+        still, = knowledge_files.iter_fragments(name, data)
+        add(still["image"], still["location"], frame=1, atUs=0)
+    else:
+        assert name.endswith(".pdf")
+        manifest.update(policy="pdf-page-v1", tools=dict(qtPdf=qVersion()))
+        for i, page in enumerate(knowledge_files.iter_fragments(name, data), 1):
+            add(page["image"], page["location"], page=i)
+    manual_frames.references(item)
+    item["_frames"] = knowledge_frames.Reader(manifest, lambda _, digest: blobs[digest])
+    return item
+
+
 def samples() -> dict[str, bytes]:
-    """Ready for a single import. Each sample yields one fragment and a pair of contrasting values."""
+    """One pair of contrasting values per sample. An uploaded slide also has a whole-page view."""
+    from tests.scenario_fixtures_office import _shape, _tree
+
     files = {}
     for name, (rig, eco, boost) in _CASES.items():
         suffix = name.split(".")[-1]
@@ -160,11 +231,11 @@ def samples() -> dict[str, bytes]:
         elif suffix == "pptx":
             ns = _BASE + "presentationml/2006/main"
             slide = (f'<p:sld xmlns:p="{ns}" xmlns:a="{_BASE}drawingml/2006/main">'
-                     f'<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/><a:p><a:r><a:t>{description}</a:t>'
-                     '</a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>')
+                     f'{_tree(_shape(2, description))}</p:sld>')
             data = _office("ppt/presentation.xml", "presentationml.presentation",
                            f'<p:presentation xmlns:p="{ns}" xmlns:r="{_REL}"><p:sldIdLst>'
-                           '<p:sldId id="256" r:id="r1"/></p:sldIdLst></p:presentation>', child=("slide", slide))
+                           '<p:sldId id="256" r:id="r1"/></p:sldIdLst>'
+                           '<p:sldSz cx="9144000" cy="6858000"/></p:presentation>', child=("slide", slide))
         elif suffix == "xlsx":
             ns = _BASE + "spreadsheetml/2006/main"
             sheet = (f'<worksheet xmlns="{ns}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is>'

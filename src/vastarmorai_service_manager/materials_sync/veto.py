@@ -10,16 +10,16 @@ import re
 from urllib.parse import urlsplit
 
 from vastarmorai_mcp_materials import database, evidence_projection as proof
-from vastarmorai_mcp_materials.fragment_scope import location
+from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
 
-from . import catalog, knowledge_decisions, knowledge_retained, reading_conflicts, reviews_cache
+from . import catalog, knowledge_decisions, knowledge_retained, reading_conflicts, review_safety, reviews_cache
 from .schema import encode, writer
 
 
 RECORD = "reviewDenials"
-_MANUAL = {"manual", "position", "manualReading"}
-_OFFICIAL = {"reject", "revoke", "officialReading"}
-_IMAGES = {"image", "preview"}
+_MANUAL = {"manual", "position", "manualReading", "manualOpinion"}
+_OFFICIAL = {"reject", "revoke", "officialReading", "opinion"}
+_IMAGES = {"image", "preview", "unsafe"}
 _DIGEST = re.compile("[0-9a-f]{64}")
 _INVALID = "资料否决记录与原件或审核范围不匹配"
 REVIEW_RESTRICTION = "所引用的官网原件核验结果已被拒绝或撤销"
@@ -60,6 +60,20 @@ def _official(owner, digest):
     return proof.digest(["website", owner, digest])
 
 
+def _opinion(owner, digest, decision):
+    """Bind the model's specific occurrence. Its physical frame has a separate safety policy."""
+    return proof.digest(["opinion", owner, digest, decision["origin"], decision["kind"],
+                         decision["index"], decision["digest"]])
+
+
+def official_scope(part):
+    """A whole frame and its crops share a hold, separate members of one archive do not."""
+    scope = location(part["location"])
+    if scope and urlsplit(part["url"]).path.lower().endswith(".zip"):
+        scope = part["name"] + scope
+    return scope
+
+
 def _site(row, part=None):
     member = ""
     if urlsplit(row["url"]).path.lower().endswith(".zip"):
@@ -97,6 +111,47 @@ class Index:
     readings: dict = field(default_factory=lambda: defaultdict(list))
     rejected: set = field(default_factory=set)
     revoked: set = field(default_factory=set)
+    opinions: dict = field(default_factory=lambda: defaultdict(set))
+    official_opinions: dict = field(default_factory=lambda: defaultdict(set))
+    unsafe: dict = field(default_factory=lambda: defaultdict(set))
+
+    def opinion(self, row):
+        point = row.get("proof") or row.get("_viewpoint")
+        if not self.official_opinions or row.get("method") != "understanding" or not point:
+            return False
+        owner, digest = row["owner"], row["sha256"]
+        return _opinion(owner, digest, point) in self.official_opinions.get(_official(owner, digest), ())
+
+    def unsafe_part(self, part):
+        from .knowledge_store import preview_blocked
+
+        digest = part.get("sha256")
+        return digest in self.unsafe and preview_blocked(self.unsafe[digest], digest, official_scope(part))
+
+    def unsafe_row(self, row, source):
+        if not self.unsafe:
+            return False
+        digest = row["sha256"]
+        if digest not in self.unsafe:
+            return False
+        point = row.get("proof", {})
+        copy = source.get("understanding", {})
+        if row["method"] == "understanding" and point.get("origin"):
+            for part in copy.get("fragments", ()):
+                if (part.get("sha256") == digest
+                        and proof.origin(part, copy["binding"]) == point["origin"]):
+                    return self.unsafe_part(part)
+        # An unlocated transcript cannot exclude the blocked frame.
+        return True
+
+    def seal_unsafe(self, copy, verdict="blocked"):
+        if not self.unsafe:
+            return False
+        denied = {frame_key(p): verdict for name in ("fragments", "skipped")
+                  for p in copy.get(name, ()) if self.unsafe_part(p)}
+        if denied:
+            review_safety.seal(copy, {"_holds": review_safety.pack(denied)})
+        return bool(denied)
 
     def scoped(self, original, holds, *, fresh=False):
         # Local registration keys predate the ordered attachment seal. Where a
@@ -129,6 +184,12 @@ def index(db):
             result.rejected.add(value)
         elif kind == "revoke":
             result.revoked.add(value)
+        elif kind == "manualOpinion":
+            result.opinions[anchor].add(value)
+        elif kind == "opinion":
+            result.official_opinions[anchor].add(value)
+        elif kind == "unsafe":
+            result.unsafe[anchor].add(value)
     return result
 
 
@@ -141,7 +202,7 @@ def previews(db):
     for kind, anchor, key in _checked(_read(db)).values():
         if kind == "image":
             banned.add(anchor)
-        elif kind == "preview":
+        elif kind in ("preview", "unsafe"):
             holds.add(key)
     return banned, frozenset(holds)
 
@@ -149,7 +210,7 @@ def previews(db):
 def _manual_preview(records, item, label):
     from .knowledge_store import preview_keys
 
-    for digest, scope in [(item["digest"], location(label)), *((a["digest"], "") for a in item["relatedDigests"])]:
+    for digest, scope in [(item["digest"], veto_scope(label)), *((a["digest"], "") for a in item["relatedDigests"])]:
         for key in preview_keys(digest, scope):
             _add(records, "preview", digest, key)
 
@@ -277,6 +338,7 @@ def validate(db, *, portable=False):
         revoked = _read(db, "revokedReviews")
         if (records or revoked) and _scoped(records, _scope(db)) != (records, revoked):
             raise ValueError(_INVALID)
+        _check_opinions(db, index(db))
 
 
 def reconcile(db, target):
@@ -307,6 +369,64 @@ def remember_manual(db, decisions):
                     previews.add(key)
     _update_observations(db, RECORD, _checked(records))
     return previews
+
+
+def remember_opinions(db, item, proofs):
+    """Store only the manual viewpoints. The caller owns the transaction and safety epoch."""
+    from .repository import _update_observations
+
+    original = knowledge_retained._original(item)
+    records = {}
+    for decision in proofs:
+        _add(records, "manualOpinion", original, knowledge_decisions._position(item, decision))
+    before = db.total_changes
+    _update_observations(db, RECORD, _checked(records))
+    return db.total_changes != before
+
+
+def remember_official_opinions(db, rows):
+    """Commit under the same writer that rechecked the current attachment and proposal."""
+    from .repository import _revoke_reviews, _update_observations
+
+    records = {}
+    for row in rows:
+        owner, digest = row["owner"], row["sha256"]
+        point = row.get("proof") or row["_viewpoint"]
+        _add(records, "opinion", _official(owner, digest), _opinion(owner, digest, point))
+    if records:
+        _update_observations(db, RECORD, _checked(records))
+        _revoke_reviews(db, {})
+
+
+def remember_unsafe(db, part, verdict):
+    """Record the physical ban and strengthen matching copies before the epoch advances."""
+    from .knowledge_store import preview_keys
+    from .repository import _check_version, _revoke_reviews, _seal, _update_observations
+
+    digest = part["sha256"]
+    records = {}
+    limits = Index()
+    for key in preview_keys(digest, official_scope(part)):
+        _add(records, "unsafe", digest, key)
+        limits.unsafe[digest].add(key)
+    _update_observations(db, RECORD, _checked(records))
+    for version in catalog.confirmed(db):
+        changed = False
+        for path, encoded in db.execute(
+            """SELECT path,source FROM documents WHERE version=? AND section<>'Knowledge'
+               AND json_extract(source,'$.understanding') IS NOT NULL AND instr(source,?)>0""",
+            (version, digest),
+        ):
+            source = json.loads(encoded)
+            if not limits.seal_unsafe(source["understanding"], verdict):
+                continue
+            if not changed:
+                _check_version(db, version)
+            db.execute("UPDATE documents SET source=? WHERE version=? AND path=?", (encode(source), version, path))
+            changed = True
+        if changed:
+            _seal(db, version)
+    _revoke_reviews(db, {})
 
 
 def record_official(repository, revision, rows, *, revoke):
@@ -344,20 +464,26 @@ def _manual_hit(item, limits):
 
     original = knowledge_retained._original(item)
     keys = limits.manual.get(original, ())
+    opinions = limits.opinions.get(original, ())
     for part in item["fragments"]:
         for fact in part.get("facts", ()):
             if (not _claims(item, part["location"], fact).isdisjoint(keys)
                     or fact in part.get("automatic", ()) and limits.overlaps(original, part["location"], fact)):
                 return True
         for decision in part.get("proofs", ()):
-            if (proof.supported(decision) and knowledge_decisions._position(item, decision) in keys
-                    and (decision["kind"] != "fact" or part["candidates"][decision["index"]] in part.get("facts", ()))):
+            if not proof.supported(decision):
+                continue
+            position = knowledge_decisions._position(item, decision)
+            if (position in opinions or position in keys and (decision["kind"] != "fact"
+                    or part["candidates"][decision["index"]] in part.get("facts", ()))):
                 return True
     return False
 
 
 def denied(row, source, limits):
     """An exact veto follows every matching claim. Only machine decisions defer on overlap."""
+    if limits.opinion(row) or limits.unsafe_row(row, source):
+        return True
     keys = reviews_cache.prior_claims(row)
     keys.add(row["id"])
     if not keys.isdisjoint(limits.rejected) or not keys.isdisjoint(limits.revoked):
@@ -380,6 +506,9 @@ def denied(row, source, limits):
 
 
 def _official_hit(source, limits):
+    if limits.unsafe and any(limits.unsafe_part(part) and not review_safety.held(part)
+                             for part in source.get("understanding", {}).get("fragments", ())):
+        return True
     return any(row["status"] == "approved" and denied(row, source, limits)
                for row in source.get("reviewedFacts", ()))
 
@@ -402,14 +531,57 @@ def restrictions(db, limits, *, include_restricted=False):
     return affected
 
 
+def _opinion_slots(part, binding):
+    """Verify both a private decision and its portable, digest-only placeholder."""
+    saved = part.get("opinionVetoes", {})
+    marked = [p for p in part.get("proofs", ()) if isinstance(p, dict) and "opinionOnly" in p]
+    if not marked and "opinionVetoes" not in part:
+        return
+    if not proof.valid_inputs(part):
+        raise ValueError(_INVALID)
+    decisions = {kind: proof.decisions(part, binding, kind) for kind in ("fact", "observation")}
+    for row in marked:
+        if (not proof.opinion_only(row) or type(row.get("index")) is not int
+                or decisions[row["kind"]].get(row["index"]) != row):
+            raise ValueError(_INVALID)
+        yield row
+    for kind, omitted in saved.items():
+        for ordinal, digest in omitted.items():
+            yield dict(origin=proof.origin(part, binding), kind=kind, index=int(ordinal), digest=digest)
+
+
+def _check_opinions(db, limits, version=None):
+    """The frame exemption is valid only for an exact committed refusal of this inference."""
+    for raw, in db.execute(
+        """SELECT source FROM documents WHERE (? IS NULL OR version=?)
+           AND (instr(source,'"opinionOnly"')>0 OR instr(source,'"opinionVetoes"')>0)""", (version, version),
+    ):
+        source = json.loads(raw)
+        manual = source.get("knowledge")
+        item = manual or source.get("understanding", {})
+        binding = item.get("skipLayout" if manual else "binding")
+        for part in item.get("fragments", ()):
+            for row in _opinion_slots(part, binding):
+                if manual:
+                    keys = limits.opinions.get(knowledge_retained._original(item), ())
+                    if knowledge_decisions._position(item, row) not in keys:
+                        raise ValueError(_INVALID)
+                elif not limits.opinion(dict(method="understanding", owner=source.get("identityKey"),
+                                              sha256=part.get("sha256"), proof=row)):
+                    raise ValueError(_INVALID)
+
+
 def check(db, version):
     """Direct staging, startup, activation and rollback must never bypass the normal review path."""
     limits = index(db)
-    if not (limits.manual or limits.rejected or limits.revoked):
+    _check_opinions(db, limits, version)
+    if not (limits.manual or limits.rejected or limits.revoked or limits.opinions
+            or limits.official_opinions or limits.unsafe):
         return
     for section, raw in db.execute(
         """SELECT section,source FROM documents WHERE version=? AND restriction=''
-           AND (section='Knowledge' OR json_array_length(source,'$.reviewedFacts')>0)""", (version,),
+           AND (section='Knowledge' OR json_array_length(source,'$.reviewedFacts')>0
+                OR (? AND json_extract(source,'$.understanding') IS NOT NULL))""", (version, bool(limits.unsafe)),
     ):
         source = json.loads(raw)
         if (_manual_hit(source["knowledge"], limits) if section == "Knowledge" else _official_hit(source, limits)):

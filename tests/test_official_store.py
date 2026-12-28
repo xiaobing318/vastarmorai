@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_store import _DOC, _KEY, _PATH, _publish, _request, repo
 from tests.test_knowledge_worker import service
 from vastarmorai_mcp_materials import official_copies
@@ -90,6 +91,7 @@ def test_copy_is_derived_evidence_without_editing_or_recursively_reading_origina
         _read(repo, _PATH)
     dest = Repository(tmp_path / "export.sqlite3")
     backup.export_database(repo.path, dest.path)
+    localize(dest.path)
     dest.initialize(Path("missing"))
     assert dest.snapshot().official == repo.snapshot().official
     assert dest.sources()[_KEY]["understanding"]["overview"] == ""

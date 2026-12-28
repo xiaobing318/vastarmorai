@@ -6,6 +6,7 @@ import pytest
 
 from tests.pipeline_responses import staged
 
+from tests.portable_materials import localize
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _KEY, repo
 from tests.test_knowledge_worker import service
@@ -94,6 +95,7 @@ async def test_switch_before_and_after_cutover_then_export_and_rollback(repo, wo
 
     restored = Repository(tmp_path / "迁入 样本.sqlite3")
     backup.export_database(repo.path, restored.path, version=repo.head().active if single else None)
+    localize(restored.path)
     restored.initialize(tmp_path / "unused")
     migrated, ready = worker_factory(restored, monkeypatch)
     migrated.vision.identities["text"] = "import"

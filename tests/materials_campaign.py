@@ -102,14 +102,17 @@ class Campaign:
         args.hybrid = args.dual_mcp = evaluating
         args.capture_originals = not evaluating
         args.frozen_sha256 = archive.checksum if archive else None
+        args.frozen_complete = archive is self.source if archive else None
         args.record_peaks = record_peaks
         snapshot = archive.verify() if archive else None
         profile = self.root / ("case-" + uuid4().hex)
-        with installed.deployment(self.cli, profile, args, snapshot, key=key) as (client, gateway, db, _):
-            report.event("started-service", seconds=time.monotonic() - start)
-            yield client, gateway, db, key
-        if archive:
-            archive.verify()
+        try:
+            with installed.deployment(self.cli, profile, args, snapshot, key=key) as (client, gateway, db, _):
+                report.event("started-service", seconds=time.monotonic() - start)
+                yield client, gateway, db, key
+        finally:
+            if archive:
+                archive.verify()
         report.event("stopped-clean")
 
     def acquire(self):
@@ -148,7 +151,7 @@ class Campaign:
                 _, runtime = materials_live._runtime(db, gateway)
                 inputs = (client, gateway, db, model, key)
                 official(*inputs, run=report, selected=self.selected)
-                synthetic(*inputs, run=report, seed=self.args.seed)
+                synthetic(*inputs, run=report, seed=self.args.seed, converters=self.cli.parent.parent / "converters")
                 _hold(client, gateway, db, runtime["runId"], start, report)
             peaks, = observed
             if not peaks.samples or not peaks.aggregate_vram:

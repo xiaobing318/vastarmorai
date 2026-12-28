@@ -1,6 +1,7 @@
 """Validate portable history and selected-version exports on a running private DEB."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -16,6 +17,7 @@ import httpx
 
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.admin_auth import API_PATH
+from vastarmorai_service_manager.materials_sync import ownership, portable, repository
 
 API = API_PATH + "/materials-sync"
 
@@ -271,9 +273,11 @@ def _verify_audit_subset(notes: dict, copied: dict, paths: set[str]) -> None:
 def validate_export(source: Path, target: Path, selected: int | None = None) -> None:
     """Read every original and match links, evidence, tasks and all selected revisions."""
     from vastarmorai_service_manager.materials_sync import (
-        export_history, export_projection, knowledge_retained, knowledge_transfer, repository, veto,
+        export_history, export_projection, knowledge_retained, knowledge_transfer, veto,
     )
 
+    transfer = portable.inspect_file(target)
+    assert transfer.complete == (selected is None)
     with database.reader(source) as src, database.reader(target) as dst:
         live, copy = database.read_head(src), database.read_head(dst)
         assert copy.uuid and live.uuid != copy.uuid and copy.epoch == live.epoch
@@ -285,6 +289,7 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
         assert not dst.execute("SELECT 1 FROM sqlite_schema WHERE name='vectors'").fetchone()
         ids = [row[0] for row in src.execute("SELECT id FROM versions WHERE confirmed=1 ORDER BY id")]
         expected = ids if selected is None else [selected]
+        assert transfer.versions == tuple(expected) and transfer.active == copy.active
         assert [row[0] for row in dst.execute("SELECT id FROM versions ORDER BY id")] == expected
         stamps = {}
         for version in expected:
@@ -308,7 +313,7 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
             documents = "SELECT * FROM documents WHERE version=? ORDER BY path"
             for row, projected in zip(src.execute(documents, (version,)), dst.execute(documents, (version,)), strict=True):
                 assert projected == export_projection.document(src, row, stamps)
-            for table in ("assets", "links", "identities", "source_pages"):
+            for table in ("assets", "links", "identities", "source_pages", "manual_frames"):
                 query = f"SELECT * FROM {table} WHERE version=?"
                 assert sorted(src.execute(query, (version,))) == sorted(dst.execute(query, (version,))), table
         # Check a positive export contract independently of the production allowlist.
@@ -354,12 +359,58 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
             assert original_task[1:5] == copied_task[1:5]
             assert copied_task[5] == "{}"
             assert export_history.summary(json.loads(original_task[6])) == json.loads(copied_task[6])
-        referenced = {row[0] for row in dst.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages")}
+        referenced = {row[0] for row in dst.execute(
+            "SELECT digest FROM assets UNION SELECT digest FROM source_pages UNION SELECT digest FROM manual_frames")}
         for digest, data in dst.execute("SELECT sha256,data FROM blobs"):
             assert hashlib.sha256(data).hexdigest() == digest
             referenced.remove(digest)
         assert not referenced
     print(f"已验证导出文件，含 {len(expected)} 个版本，共 {target.stat().st_size} 字节", flush=True)
+
+
+def _imported_head(before: database.Head, after: database.Head) -> None:
+    if (before.uuid == after.uuid or before.revision == after.revision
+            or after != replace(before, uuid=after.uuid, epoch=before.epoch + 1)):
+        raise ValueError("迁入后资料库标识、修订号或生效版本不符")
+
+
+def imported_snapshot(source: Path, target: Path) -> database.Snapshot:
+    """Only the destination's revision can be used for subsequent MCP and admin operations."""
+    original = database.snapshot(source)
+    current = database.snapshot(target)
+    _imported_head(original.head, current.head)
+    if current != replace(original, head=current.head):
+        raise ValueError("迁入后生效版本的资料与原件不符")
+    return current
+
+
+def validate_import(source: Path, target: Path, transfer: portable.Transfer) -> None:
+    """Verify the entire localized database before the first reader or background job starts."""
+    from tests.validation_report import digest_file
+
+    marker = ownership.registration(target) or {}
+    if (target.samefile(source) or not ownership.registered(target, marker)
+            or marker.get("owned") is not False or digest_file(source) != transfer.sha256):
+        raise ValueError("迁入后原件或新资料库登记不符")
+    with database.reader(source) as src, database.reader(target) as dst:
+        original, local = database.read_head(src), database.read_head(dst)
+        _imported_head(original, local)
+        if (original.uuid != transfer.uuid or marker.get("uuid") != local.uuid
+                or dst.execute("SELECT 1 FROM transfer_manifest").fetchone()
+                or dst.execute("SELECT 1 FROM review_operations").fetchone()):
+            raise ValueError("迁入后的资料库身份或本机操作记录不符")
+        # Full validation recomputes each edition seal, including all ordered links, source
+        # pages and manual frames. It also hashes original bytes one blob at a time.
+        repository._validate(dst, full=True)
+        for query in (
+            "SELECT * FROM versions ORDER BY id",
+            "SELECT * FROM sqlite_sequence ORDER BY name",
+            "SELECT * FROM tasks ORDER BY id",
+            "SELECT * FROM maintenance ORDER BY name",
+            "SELECT sha256 FROM blobs ORDER BY sha256",
+        ):
+            if src.execute(query).fetchall() != dst.execute(query).fetchall():
+                raise ValueError("迁入后历史版本、审核限制、任务或原件不一致")
 
 
 def save_snapshot(client: httpx.Client, source: Path, target: Path, *, selected: int | None = None) -> None:

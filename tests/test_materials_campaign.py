@@ -34,10 +34,12 @@ def campaign(tmp_path, monkeypatch):
         keys.add(key)
         if args.hybrid:
             assert args.dual_mcp and not args.capture_originals and snapshot.read_bytes() == b"subset"
+            assert not args.frozen_complete and args.frozen_sha256 == matrix.digest_file(snapshot)
         else:
             assert args.capture_originals and not args.dual_mcp
             if snapshot:
-                assert snapshot.read_bytes() == b"frozen" and args.frozen_sha256 == matrix.digest_file(snapshot)
+                assert args.frozen_complete and snapshot.read_bytes() == b"frozen"
+                assert args.frozen_sha256 == matrix.digest_file(snapshot)
         events.append((args.model, "start"))
         try:
             yield None, None, None, None
@@ -73,8 +75,9 @@ def _official(client, gateway, db, model, key, *, run, selected):
     assert selected == ("eligible",) and run.info["model"] == model and run.digests["embedding"]
 
 
-def _synthetic(client, gateway, db, model, key, *, run, seed):
+def _synthetic(client, gateway, db, model, key, *, run, seed, converters):
     assert seed == 791 and run.info["model"] == model and run.digests["file"]
+    assert converters == run.path.parent.parent / "converters"
 
 
 def test_whole_set_only_one_capture_and_peak_model_gets_scheduled_soak(campaign):
@@ -118,6 +121,20 @@ def test_failed_workload_retries_with_the_original_snapshot_and_fresh_profile(ca
     batch.sample.path.write_bytes(b"different")
     with pytest.raises(ValueError):
         batch.evaluate("first", official=_official, synthetic=_synthetic)
+    assert not batch.peaks
+
+
+def test_failed_comparison_still_checks_original_snapshot(campaign):
+    batch, _, _ = campaign
+    batch.acquire()
+    batch.select()
+
+    def fail(*args, **kwargs):
+        batch.sample.path.write_bytes(b"changed")
+        raise TimeoutError
+
+    with pytest.raises(ValueError, match="冻结原件"):
+        batch.evaluate("first", official=fail, synthetic=_synthetic)
     assert not batch.peaks
 
 

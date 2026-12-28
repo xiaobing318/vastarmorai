@@ -132,17 +132,35 @@ def archive(files: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def _illustrated(document: bytes, image: bytes) -> bytes:
+def illustrated_word(text: str, *images: bytes) -> bytes:
+    document = media._office("word/document.xml", "wordprocessingml.document",
+                             f'<w:document xmlns:w="{media._BASE}wordprocessingml/2006/main"><w:body>'
+                             f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>')
+    return _illustrated(document, *images)
+
+
+def _illustrated(document: bytes, *images: bytes) -> bytes:
     with ZipFile(BytesIO(document)) as doc:
         files = {name: doc.read(name) for name in doc.namelist()}
-    files["word/media/flow.png"] = image
     files["[Content_Types].xml"] = files["[Content_Types].xml"].replace(
         b"</Types>", b'<Default Extension="png" ContentType="image/png"/></Types>')
+    links, drawings = [], []
+    for n, image in enumerate(images, 1):
+        files[f"word/media/flow{n}.png"] = image
+        links.append(f'<Relationship Id="pic{n}" Type="{media._REL}/image" Target="media/flow{n}.png"/>')
+        drawings.append(f"""<w:p><w:r><w:drawing xmlns:a="{media._BASE}drawingml/2006/main"
+          xmlns:r="{media._REL}" xmlns:wp="{media._BASE}drawingml/2006/wordprocessingDrawing"
+          xmlns:pic="{media._BASE}drawingml/2006/picture"><wp:inline><wp:extent cx="4572000" cy="2286000"/>
+          <wp:docPr id="{n}" name="Figure {n}"/><a:graphic>
+          <a:graphicData uri="{media._BASE}drawingml/2006/picture"><pic:pic>
+          <pic:nvPicPr><pic:cNvPr id="{n}" name="Figure {n}"/><pic:cNvPicPr/></pic:nvPicPr>
+          <pic:blipFill><a:blip r:embed="pic{n}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+          <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="4572000" cy="2286000"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>
+          </a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>""")
     files["word/_rels/document.xml.rels"] = (
-        f'<Relationships xmlns="{media._BASE}package/2006/relationships"><Relationship Id="pic" '
-        f'Type="{media._REL}/image" Target="media/flow.png"/></Relationships>').encode()
-    image_xml = (f'<w:p><w:r><w:drawing><a:blip xmlns:a="{media._BASE}drawingml/2006/main" '
-                 f'xmlns:r="{media._REL}" r:embed="pic"/></w:drawing></w:r></w:p>').encode()
+        f'<Relationships xmlns="{media._BASE}package/2006/relationships">{"".join(links)}</Relationships>').encode()
+    image_xml = "".join(drawings).encode()
     files["word/document.xml"] = files["word/document.xml"].replace(b"</w:body>", image_xml + b"</w:body>")
     return archive(files)
 

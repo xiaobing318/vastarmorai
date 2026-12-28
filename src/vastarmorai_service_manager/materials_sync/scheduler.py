@@ -89,6 +89,8 @@ class Scheduler:
         self.vision: VisionRuntime | None = None
         self.intake: Intake | None = None
         self._stop = threading.Event()
+        self.reviews_ready = threading.Event()
+        self.reviews_ready.set()
         self._lock = threading.Lock()
         self._timer = threading.Thread(target=self._loop, name="materials-schedule", daemon=True)
         self._worker: threading.Thread | None = None

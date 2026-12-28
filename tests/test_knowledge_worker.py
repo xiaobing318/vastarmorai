@@ -350,7 +350,8 @@ async def test_replacement_pdf_resumes_after_restart_at_the_unfinished_page(serv
     current, = store.list_entries(repo)
     submit(runner.queue, data.replace(b"Hello", b"World"), "sample.pdf")
     rendered = []
-    monkeypatch.setattr(knowledge_files, "_render", lambda doc, page: rendered.append(page) or b"scan")
+    render = knowledge_files._render
+    monkeypatch.setattr(knowledge_files, "_render", lambda doc, page: rendered.append(page) or render(doc, page))
     original = worker.understand.understand
 
     async def pause_on_second(client, slot, fragment, context):
@@ -362,12 +363,12 @@ async def test_replacement_pdf_resumes_after_restart_at_the_unfinished_page(serv
         patch.setattr(worker.understand, "understand", pause_on_second)
         with pytest.raises(_Pause):
             await runner.step(probe)
-    # The proposal on the first page was independently reopened.
-    assert rendered == [0, 0, 1]
+    # Independent verification reopens the sealed bytes, without a second renderer.
+    assert rendered == [0, 1]
     assert store.original(repo, current["id"])[0] == data
     runner.scheduler.intake = Intake(repo)
     await drain(worker.KnowledgeWorker(runner.vision), probe)
-    assert rendered == [0, 0, 1, 1, 1]
+    assert rendered == [0, 1]
     updated = store.entry(repo, current["id"])
     assert [p["text"] for p in updated["fragments"]] == ["World", ""]
     assert "layout" not in updated
@@ -653,20 +654,15 @@ async def test_three_verification_failures_survive_restarts_until_policy_change(
 
 @pytest.mark.parametrize("kind", ["html", "docx"])
 async def test_multiple_embedded_charts_resume_in_pairs_and_synthesize(kind):
-    from tests.test_knowledge_files import _office, _picture, _record, _R
+    from tests.preview_samples import illustrated_word
+    from tests.test_knowledge_files import _picture, _record
 
     png = _record(_picture(width=2600, height=300))
     if kind == "html":
         data = b'<p>chart context</p><img src="a.png"><img src="b.png">'
         related = {"a.png": png, "b.png": png}
     else:
-        data = _office({
-            "word/document.xml": f'<document {_R}><p><t>chart context</t></p><p><blip r:embed="a"/>'
-                                 '<blip r:embed="b"/></p></document>',
-            "word/_rels/document.xml.rels": '<rl><Relationship Id="a" Target="media/a.png"/>'
-                                            '<Relationship Id="b" Target="media/b.png"/></rl>',
-            "word/media/a.png": png, "word/media/b.png": png,
-        })
+        data = illustrated_word("chart context", png, png)
         related = {}
     item = {"name": "report." + kind, "data": data, "related": related}
     previous = worker.initial(item, lambda: False)

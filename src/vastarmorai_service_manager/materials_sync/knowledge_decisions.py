@@ -216,6 +216,8 @@ def apply_positions(item, holds, evidence):
                 if key in holds:
                     positions.setdefault(label, set()).add(key)
                 if key in positions.get(label, ()) and decision.get("manual") != "rejected":
+                    # An explicit withdrawal from another edition also vetoes the original frame.
+                    decision.pop("opinionOnly", None)
                     decision["manual"] = "rejected"
                     changed = modified = True
             if modified and kind == "fact":
@@ -235,6 +237,10 @@ def apply_positions(item, holds, evidence):
     if positions:
         item["reviewPositions"] = {label: sorted(keys) for label, keys in positions.items()}
     return changed or previous != item.get("reviewPositions", {})
+
+
+class SafetyVeto(dict):
+    """An explicit safety refusal for the confirmed original rechecked by review_manual."""
 
 
 class PublishedSafety:
@@ -373,24 +379,28 @@ def history(db, decisions=(), *, holds=None, owners=None):
         evidence.safety.add(item)
         evidence.add(item, fresh)
     for item in decisions:
+        if isinstance(item, SafetyVeto):
+            evidence.safety.add(item)
         evidence.add(item)
     return evidence
 
 
 def _pixels(path, item, needed):
     """The same layout may switch between a text-and-image and a supplemental image-only read."""
-    from . import knowledge_projection
+    from . import knowledge_frames, knowledge_projection
     from .knowledge_files import iter_fragments
     from .reviews_cache import original
 
     with database.reader(path) as db:
         data = original(db, item["digest"])
         related = {a["name"]: original(db, a["digest"]) for a in item["relatedDigests"]}
-    layout = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True))
-    if knowledge_projection.layout_id(item["digest"], item["relatedDigests"], layout) != item["skipLayout"]:
+        frames = knowledge_frames.for_pair(db, item)
+    layout = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True,
+                                 manual=True, frames=frames))
+    if knowledge_projection.layout_id(item["digest"], item["relatedDigests"], layout, frames) != item["skipLayout"]:
         raise ValueError("人工审核画面的原件布局已变化")
     skip = {p["location"] for p in layout} - needed.keys()
-    for page in iter_fragments(item["name"], data, related, skip=skip):
+    for page in iter_fragments(item["name"], data, related, skip=skip, manual=True, frames=frames):
         digest = needed.pop(page["location"])
         if (not page["image"] or page["records"] or not page["text"].strip()
                 or sha256(page["image"]).hexdigest() != digest):

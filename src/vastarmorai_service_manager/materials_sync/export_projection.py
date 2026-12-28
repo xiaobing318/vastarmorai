@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from vastarmorai_mcp_materials import database, evidence_projection as evidence, official_copies
+from vastarmorai_mcp_materials import database, evidence_projection as evidence, manual_frames, official_copies
 from vastarmorai_mcp_materials.fragment_scope import unavailable_frames
 from vastarmorai_mcp_materials.materials import parse_document
 
@@ -25,7 +25,7 @@ _PAIR = (
     "state", "hasVisual", "skipLayout", "skipped", "skipDetails", "textOnly", "imageAttempts", "reviewPositions",
 )
 _POSITION = ("url", "name", "sha256", "location", "position", "safety")
-_ATTEMPTS = ("imageAttempts", "textAttempts", "textOutcome", "textMisses")
+_ATTEMPTS = ("imageAttempts", "textAttempts", "textOutcome")
 _PART = (
     *_POSITION, *_ATTEMPTS, "owner", "visual", "chart", "text", "records", "sheetName", "unreviewedText",
     "channels", "inputDigest", "pixelDigest",
@@ -45,21 +45,33 @@ def _fields(row, keys):
     return {key: row[key] for key in keys if key in row}
 
 
-def _slots(values, indices):
+def _slots(values, indices, omitted=()):
     """Numbering is part of the proof, even for duplicate values on the same page."""
-    result = [None] * (max(indices, default=-1) + 1)
+    result = [None] * (max((*indices, *omitted), default=-1) + 1)
     for index in indices:
         result[index] = values[index]
     return result
 
 
+def _opinions(part, original, kind):
+    """Retain the original offsets and denial digests, never the rejected descriptions."""
+    saved = part.get("opinionVetoes", {}).get(kind, {})
+    result = {int(key): digest for key, digest in saved.items()}
+    if not any(map(evidence.opinion_only, part["proofs"])):
+        return result
+    for index, proof in evidence.decisions(part, original, kind).items():
+        if evidence.opinion_only(proof):
+            result[index] = proof["digest"]
+    return result
+
+
 def _fragment(part, view, original, *, reviews=None):
     """Keep physical inputs and only the occurrences backed by the issued edition."""
+    if not evidence.valid_inputs(part) or "proofs" in part and not isinstance(part["proofs"], list):
+        raise ValueError("迁出的原件位置或候选编号无效")
     issued = _fields(part, _PART)
     if view.get("frameBlocked") or not view:
         issued["frameBlocked"] = True
-    if "worksheet" in part:
-        issued["worksheet"] = [_fields(cell, _CELL) if cell else cell for cell in part["worksheet"]]
     if reviews is None:
         issued.update(facts=view.get("facts", []), approved=view.get("approved", []), pending=[])
         if view.get("automatic"):
@@ -69,7 +81,7 @@ def _fragment(part, view, original, *, reviews=None):
         # review. A successful model pass alone is not a publication.
         issued["pending"] = []
     if "proofs" not in part:
-        if view.get("facts") or reviews:
+        if view.get("facts") or reviews or part.get("opinionVetoes"):
             raise ValueError("已发布的原件位置缺少核验证据")
         return issued
 
@@ -91,7 +103,10 @@ def _fragment(part, view, original, *, reviews=None):
 
     issued["proofs"] = []
     for kind, indices in accepted.items():
-        if not indices:
+        omitted = _opinions(part, original, kind) if kind != "record" else {}
+        if omitted:
+            issued.setdefault("opinionVetoes", {})[kind] = {str(i): omitted[i] for i in sorted(omitted)}
+        if not indices and not omitted:
             continue
         decisions = evidence.approved(part, original, kind)
         if not indices <= decisions.keys():
@@ -105,11 +120,17 @@ def _fragment(part, view, original, *, reviews=None):
         if witnesses:
             issued.setdefault("witnesses", {})[kind] = _slots(part["witnesses"][kind], witnesses)
         if kind == "observation":
-            issued["observationCandidates"] = _slots(evidence.values(part, kind), indices)
+            issued["observationCandidates"] = _slots(evidence.values(part, kind), indices, omitted)
             if view.get("observations"):
                 issued.update(observations=view["observations"], observationModel=view["observationModel"])
         else:
-            values = issued["candidates"] = _slots(part["candidates"], indices)
+            values = issued["candidates"] = _slots(part["candidates"], indices, omitted)
+            if "worksheet" in part:
+                # A cell is an input to a particular decision. Never serialize
+                # a neighbouring proposal under the guise of its row metadata.
+                cells = part["worksheet"]
+                issued["worksheet"] = [_fields(cells[i], _CELL) if i in indices and i < len(cells) and cells[i]
+                                       else None for i in range(len(values))]
             if "literalCount" in part:
                 issued["literalCount"] = min(part["literalCount"], len(values))
             if "rows" in part:
@@ -124,8 +145,11 @@ def _fragment(part, view, original, *, reviews=None):
 
 
 def _manual(path, item, stamps):
+    frames = manual_frames.references(item)
     before = database.serving_pair(item)
     result = _fields(item, _PAIR)
+    if frames:
+        result["frameSet"] = item["frameSet"]
     result["overview"] = ""
     result["relatedDigests"] = [_fields(link, ("name", "digest")) for link in item["relatedDigests"]]
     result["fragments"] = [
@@ -143,7 +167,7 @@ def _manual(path, item, stamps):
 
 def _check(before, after):
     """The serialized result must revalidate without losing a hold or changing a public occurrence."""
-    if not unavailable_frames(before) <= unavailable_frames(after):
+    if before.get("frameSeal") != after.get("frameSeal") or not unavailable_frames(before) <= unavailable_frames(after):
         raise ValueError("迁出的原件缺少画面限制")
     for left, right in zip(before.get("fragments", ()), after.get("fragments", ()), strict=True):
         for key in ("factRefs", "recordRefs", "facts", "records", "observations"):
@@ -215,7 +239,7 @@ def _official(db, version, path, raw, source, restriction):
     if copy := official_copies.current(path, raw, source, links, private=True):
         issued = _fields(copy, ("binding", "processor", "executionProcessor", "state", "skipOrigin"))
         if "skipped" in copy:
-            issued["skipped"] = [_fields(gap, (*_POSITION, *_ATTEMPTS, "reason", "attempts", "attempt"))
+            issued["skipped"] = [_fields(gap, (*_POSITION, *_ATTEMPTS, "reason", "attempts"))
                                  for gap in copy["skipped"]]
         issued.update(overview="", fragments=[])
         for index, part in enumerate(copy["fragments"]):

@@ -209,7 +209,7 @@ def test_benchmark_runs_one_profile_at_a_time_and_cleans_snapshot(monkeypatch, t
 
     monkeypatch.setattr(live.installed, "deployment", deployment)
     monkeypatch.setattr(live.state, "read_state", lambda _: runtime)
-    monkeypatch.setattr(live, "check_snapshot", lambda *_: {"running": False, "hybridStatus": "ready"})
+    monkeypatch.setattr(live, "check_snapshot", lambda args, _: {"running": False, **live.status(args)})
     monkeypatch.setattr(live, "status", lambda args: {"hybridStatus": "ready" if args.hybrid else "disabled"})
     monkeypatch.setattr(live.sys, "stdin", io.StringIO("benchmark\n"))
     monkeypatch.setattr(live, "save_snapshot", lambda client, db, dest: dest.write_bytes(b"export"))

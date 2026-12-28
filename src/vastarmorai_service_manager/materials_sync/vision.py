@@ -481,8 +481,10 @@ class VisionRuntime:
         from .knowledge_worker import KnowledgeWorker
         from .official_understanding import OfficialWorker
         from .public_review import PublicReviewWorker
+        from .review_worker import Worker as SheetWorker
 
         knowledge = KnowledgeWorker(self) if getattr(self.scheduler, "intake", None) else None
+        sheets = SheetWorker(self) if knowledge and hasattr(self.scheduler, "reviews_ready") else None
         official = OfficialWorker(self) if knowledge else None
         public = PublicReviewWorker(self) if knowledge else None
         public_turn = True
@@ -496,6 +498,8 @@ class VisionRuntime:
                 defer_inference, rotate = rotate, False
                 if knowledge and self.scheduler.available:
                     self._check_preference(self.scheduler.settings())
+                    if sheets and await sheets.step(probe):
+                        continue
                     before = self._dispatches
                     if await knowledge.step(probe, defer_inference=defer_inference):
                         # Publishing a finished batch takes no generation turn.

@@ -16,6 +16,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from time import monotonic
 import tomllib
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from vastarmorai_mcp_materials import database, official_copies
@@ -23,11 +24,15 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDo
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, evidence, knowledge_decisions, knowledge_store, knowledge_transfer, originals, ownership
+from . import catalog, evidence, knowledge_decisions, knowledge_frames, knowledge_store, knowledge_transfer
+from . import originals, ownership
 from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
 from .schema import SCHEMA as _SCHEMA, encode as _json, fingerprint as _digest, writer as _writer
+
+if TYPE_CHECKING:
+    from . import review_ledger
 
 
 _MAINTENANCE = ("source-manifest", "source-conflicts", "manual-downloads", "parameter-source-differences")
@@ -44,20 +49,18 @@ def _seed_digest(db: sqlite3.Connection) -> str:
     return _digest(_json(rows.fetchall()).encode())
 
 
-def _version_digest(db: sqlite3.Connection, version: int, *, legacy: bool = False) -> str:
+def _version_digest(db: sqlite3.Connection, version: int) -> str:
     """Hash ordered, unambiguous evidence records independently of SQLite page layout."""
     digest = sha256(str(version).encode())
     queries = (
         "SELECT path,raw,source,restriction FROM documents WHERE version=? ORDER BY path",
         "SELECT url,digest,metadata FROM assets WHERE version=? ORDER BY url",
         "SELECT path,position,url FROM links WHERE version=? ORDER BY path,position",
+        "SELECT created,confirmed FROM versions WHERE id=?",
+        "SELECT path,identity,alias,review FROM identities WHERE version=? ORDER BY path",
+        "SELECT path,digest FROM source_pages WHERE version=? ORDER BY path",
+        "SELECT path,location,digest FROM manual_frames WHERE version=? ORDER BY path,location",
     )
-    if not legacy:
-        queries += (
-            "SELECT created,confirmed FROM versions WHERE id=?",
-            "SELECT path,identity,alias,review FROM identities WHERE version=? ORDER BY path",
-            "SELECT path,digest FROM source_pages WHERE version=? ORDER BY path",
-        )
     for query in queries:
         digest.update(b"\0")
         for row in db.execute(query, (version,)):
@@ -161,6 +164,7 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
         raise ValueError("资料原始网页引用不一致")
     _validate_content(db, full=full)
     knowledge_store.validate_links(db)
+    knowledge_frames.validate(db, full=full)
     return uid
 
 
@@ -512,6 +516,8 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
             if path not in changed or refresh:
                 raise ValueError("录入资料需随原件发布")
             db.execute("UPDATE documents SET source=? WHERE version=? AND path=?", (_json(source), version, path))
+            db.execute("DELETE FROM manual_frames WHERE version=? AND path=?", (version, path))
+            knowledge_frames.stage(db, version, path, source["knowledge"])
             continue
         if source.get("sourceKind") == "manual":
             raise ValueError("录入资料的路径与来源不符")
@@ -642,19 +648,19 @@ class Repository:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         registration = path.with_suffix(".registration.json")
         marker = ownership.registration(path)
-        journal = path.with_name(path.name + "-journal")
+        from .migration import check_current
+
+        check_current(path)
         created = not path.exists()
         if created:
-            if marker is not None or journal.exists() or path.with_suffix(".migration.json").exists():
+            if marker is not None:
                 raise ValueError("已登记的资料库丢失或仍有恢复日志，请先还原数据库")
             _create(path, state.io_directory(seed_root.absolute()),
                     state.io_directory(local_root.absolute()) if local_root is not None else None)
-        else:
-            from .migration import upgrade
-
-            upgrade(path)
         with database.reader(path) as db:
             uid = _validate(db, full=not created)
+            if db.execute("SELECT 1 FROM transfer_manifest").fetchone():
+                raise ValueError("这是资料库导出文件，请在桌面启动页或通过 --ImportMaterials 停服导入")
             validated_head = database.read_head(db)
             running = db.execute("SELECT id FROM tasks WHERE status='running'").fetchone()
         with _writer(path) as db:
@@ -673,6 +679,9 @@ class Repository:
             registered = marker.get("uuid") == uid and ownership.registered(path, marker)
             slot = _local_slot(db, marker)
             _recover_activation(db)
+            from .review_ledger import recover as recover_reviews
+
+            recover_reviews(db)
             holds = knowledge_store.local_holds(db, marker)
             if holds or (not created and db.execute(
                 f"""SELECT 1 FROM documents WHERE section='Knowledge'
@@ -857,6 +866,8 @@ class Repository:
                        "FROM documents WHERE version=?", (version, parent))
             db.execute("INSERT INTO assets SELECT ?,url,digest,metadata FROM assets WHERE version=?", (version, parent))
             db.execute("INSERT INTO links SELECT ?,path,position,url FROM links WHERE version=?", (version, parent))
+            db.execute("INSERT INTO manual_frames SELECT ?,path,location,digest FROM manual_frames WHERE version=?",
+                       (version, parent))
             for path, raw in changes.items():
                 if raw is None:
                     if path.startswith("Knowledge/") and removals is None:
@@ -880,6 +891,7 @@ class Repository:
                 raise ValueError("不能发布空资料库")
             _index_evidence(db, version, parent)
             knowledge_store.validate_links(db, version)
+            knowledge_frames.validate(db, version)
             _seal(db, version)
             _enforce_reviews(db)
             _defer_missing(db, missing, version)
@@ -902,7 +914,7 @@ class Repository:
     def activate(self, version: int, parent: int, *, generation: int | None = None,
                  expected_epoch: int | None = None, max_versions: int = 3,
                  task: str | None = None, report: dict | None = None,
-                 receipt: str | knowledge_transfer.Review | None = None) -> None:
+                 receipt: str | knowledge_transfer.Review | review_ledger.Cutover | None = None) -> None:
         """Publish once. Pointer, task outcome, retention and observations commit together."""
         started = monotonic()
         if type(max_versions) is not int or not 1 <= max_versions <= 10:
@@ -923,6 +935,13 @@ class Repository:
                 _update_observations(db, "lastRollback", {"epoch": current.epoch + 1})
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
+            from . import review_ledger
+
+            cutover = receipt if isinstance(receipt, review_ledger.Cutover) else None
+            if cutover is not None:
+                if not fresh:
+                    raise ValueError("审核单不能用于历史回退")
+                receipt = None
             if isinstance(receipt, knowledge_transfer.Review):
                 knowledge_transfer.reviewed(db, current, version, receipt)
                 receipt = receipt.key
@@ -944,6 +963,8 @@ class Repository:
                 _normalize_missing(db)
             if "collection" in summary:
                 summary["collection"]["durationMs"]["publish"] = round((monotonic() - started) * 1000)
+            if cutover is not None:
+                review_ledger.finish(db, cutover, current)
             if task is not None:
                 if not db.execute("UPDATE tasks SET finished=?,status='success',report=? "
                                   "WHERE id=? AND status='running'", (_now(), _json(summary), task)).rowcount:

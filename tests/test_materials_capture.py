@@ -51,7 +51,9 @@ def test_capture_digest_is_portable_and_ignores_live_library_identity(tmp_path):
     assert capture.inventory(copied).fingerprint != before.fingerprint
 
 
-@pytest.mark.parametrize("field,value", [("understanding", "{}"), ("knowledge", "{}"), ("reviewedFacts", "[{}]")])
+@pytest.mark.parametrize("field,value", [
+    ("understanding", "{}"), ("knowledge", "{}"), ("reviewedFacts", "[{}]"), ("summaryDisposition", "{}"),
+])
 def test_no_contamination_even_in_inactive_history(tmp_path, field, value):
     source = deep_samples.snapshot(tmp_path / "原件")
     with closing(sqlite3.connect(source)) as db, db:

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -15,6 +17,77 @@ from tests import materials_installed as installed
 from tests.materials_exchange import _DOCUMENT, _IMAGE, _KEY
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync.repository import Repository
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_fresh_profile_uses_real_import_cli_before_any_model_or_server(tmp_path, monkeypatch, single):
+    from tests import deep_samples, materials_capture as capture
+    from vastarmorai_service_manager.materials_sync import backup, ownership, portable
+
+    commands = []
+
+    def command(cli, arguments, root, env, **kwargs):
+        if arguments[0] == "--Start":
+            raise InterruptedError("stop before starting")
+        assert arguments[0] in {"--Version", "--Initialize", "--ImportMaterials"}
+        commands.append(arguments)
+        return subprocess.run([cli, "-IB", "-m", "vastarmorai_service_manager", *arguments],
+                              cwd=root, env=env, timeout=30, capture_output=True, text=True,
+                              encoding="utf-8", check=True).stdout
+
+    monkeypatch.setattr(installed.smoke, "command", command)
+    monkeypatch.setattr(installed.smoke, "deployment_ports", lambda n: range(12341, 12341 + n))
+    monkeypatch.setattr(installed, "_loopback_ports", lambda ports: None)
+    monkeypatch.setattr(installed.model_presets, "expected", lambda *args: {})
+    with installed.workspace(tmp_path, "materials-dry-") as work:
+        source = deep_samples.snapshot(work / "合成样本", challenge=True, export=not single)
+        if single:
+            output = work / "单版.sqlite3"
+            backup.export_database(source, output, version=installed.database.head(source).active)
+            source = output
+        transfer = portable.inspect_file(source)
+        assert transfer.complete is not single
+        root = work / "隔离 服务"
+        args = SimpleNamespace(live=True, installed=False, materials_only=True, capture_originals=not single,
+                               frozen_sha256=transfer.sha256, frozen_complete=not single, full_update=False,
+                               hybrid=False, latency=False, models_root=work, llama_install=work,
+                               model=installed.model_presets.DEFAULT)
+        with pytest.raises(InterruptedError, match="stop before starting"):
+            with installed.deployment(Path(sys.executable), root, args, source):
+                pytest.fail("Unexpected deployment")
+        assert commands == [["--Version"], ["--Initialize"], ["--ImportMaterials", str(source)]]
+        config = root / "home/config/vastarmorai.json"
+        target = state.data_dir(config, base=root / "home/data") / "materials.sqlite3"
+        head = versions.imported_snapshot(source, target).head
+        assert head.uuid != transfer.uuid and head.epoch == installed.database.head(source).epoch + 1
+        assert capture.inventory(source) == capture.inventory(target)
+        assert portable.inspect_file(source) == transfer
+        assert ownership.registered(target, ownership.registration(target))
+        assert not ownership.is_owned(target)
+        assert not state.read_state(state.state_dir(config, base=root / "home/state"))
+        with pytest.raises(ValueError, match="重启"):
+            with installed.deployment(Path(sys.executable), root, args, source, restart=("private", None)):
+                pytest.fail("Frozen inputs may only be imported once")
+        assert len(commands) == 3
+    assert not work.exists()
+
+
+def test_both_export_scopes_include_sealed_frames_and_exclude_private_drafts(tmp_path):
+    from tests import materials_exchange_fixture as fixture
+    from vastarmorai_service_manager.materials_sync import backup
+
+    seed = tmp_path / "seed"
+    (seed / _KEY).parent.mkdir(parents=True)
+    (seed / _KEY).write_text(_DOCUMENT, encoding="utf-8", newline="")
+    (seed / "Products/图.png").write_bytes(_IMAGE)
+    repo = Repository(tmp_path / "materials.sqlite3")
+    repo.initialize(seed)
+    fixture.publish(repo)
+    for selected in (None, repo.head().active):
+        target = tmp_path / f"export-{selected}.sqlite3"
+        backup.export_database(repo.path, target, version=selected)
+        versions.validate_export(repo.path, target, selected)
+        fixture.verify_copy(Repository(target))
 
 
 @pytest.mark.parametrize("fault", ["", "owner", "login", "write"])

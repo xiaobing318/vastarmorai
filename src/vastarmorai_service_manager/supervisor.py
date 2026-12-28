@@ -123,7 +123,7 @@ def cleanup_runtime_files(root: Path, runtime: dict[str, Any]) -> None:
     from .providers import is_service_id
 
     for name in (CODE_NAME, STAGING_NAME, "models.ini", "gateway.json", "gateway.stop", "gateway.closed", "gateway.ready",
-                 "gateway.accepted", "gateway.failed", "gateway.quit",
+                 "gateway.accepted", "gateway.failed", "gateway.quit", "materials-import-stop.json",
                  "mcp-routes.json", "mcp-routes.ack.json", "materials-embedding.json", "materials-embedding.ini"):
         checked_path(directory / name).unlink(missing_ok=True)
     for path in checked_path(directory).glob("materials-embedding-*.key"):
@@ -1141,8 +1141,11 @@ class Supervisor:
     def run(self) -> int:
         from .config import LauncherConfig, validate_configuration
         from .logging_utils import close_logger, prune_logs
+        from .materials_sync.import_idle import poll_import_stop
+        from .materials_sync.import_materials import recover_import_locked
 
         with state.LauncherLock(self.root):
+            recover_import_locked(self.config.path)
             # Import uses the same lock and may have published a new profile
             # between the initial file preflight and this startup transaction.
             if isinstance(self.config, LauncherConfig) and validate_configuration(self.config.path) != self.config.raw:
@@ -1205,6 +1208,7 @@ class Supervisor:
             self.start_services()
             while True:
                 self.poll_preparation()
+                poll_import_stop(self)
                 self.checkpoint()
                 self.process_command()
                 self.recovery.tick()

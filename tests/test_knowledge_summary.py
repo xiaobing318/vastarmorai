@@ -79,14 +79,18 @@ async def test_all_formats_use_one_model_decision_even_when_the_source_contains_
 
         with worker.understand.vision_model.reasoning("low"):
             for name, data in sources.items():
-                item = {"name": name, "data": data, "related": {}}
+                item = knowledge_samples.mock_upload(name, data)
                 pending = worker.initial(item, lambda: False)
                 assert not pending["fragments"]
                 with pytest.raises(EmptyMaterial) as empty:
                     await worker.interpret(item, pending, {}, {"text": "t", "visual": "v"},
                                            generate, lambda _: None, lambda: False)
-                assert len(empty.value.skipped) == 1 and sent.pop() == pending["hasVisual"]
-                assert not sent
+                if name.endswith(".pptx"):
+                    assert empty.value.skipped == ["幻灯片 1", "幻灯片 1 整页"]
+                    assert sent == [False, True] and pending["hasVisual"]
+                else:
+                    assert len(empty.value.skipped) == 1 and sent == [pending["hasVisual"]]
+                sent.clear()
 
 
 @pytest.mark.parametrize("recover", [True, False])

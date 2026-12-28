@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 from dataclasses import asdict
 import re
+from types import SimpleNamespace
 
 from tests import materials_replay, materials_visuals
 from tests.scenario_fixtures import Case, Fact
@@ -161,9 +162,11 @@ def evaluate(case: Case, entry: dict | None, fragments: list[dict], *, frames=No
     entry = entry or {}
     raw = entry.get("fragments", [])
     source = case.digest
-    outline = [dict(location=f["location"], text=f["text"], visual=bool(f.get("image")),
-                    records=bool(f.get("records"))) for f in fragments]
-    layout = knowledge_projection.layout_id(source, entry.get("relatedDigests", []), outline)
+    # The persisted layout hashes the reader's insertion order, including its last text field.
+    outline = [dict(location=f["location"], visual=bool(f.get("image")), records=bool(f.get("records")),
+                    text=f["text"]) for f in fragments]
+    rendering = SimpleNamespace(manifest=entry["frameSet"]) if "frameSet" in entry else None
+    layout = knowledge_projection.layout_id(source, entry.get("relatedDigests", []), outline, rendering)
     sealed = {k: v for k, v in entry.items() if k not in ("revision", "version", "restriction")}
     bound = bool(re.fullmatch("[a-f0-9]{32}", entry.get("id", "")) and entry.get("digest") == source
                  and entry.get("skipLayout") == layout

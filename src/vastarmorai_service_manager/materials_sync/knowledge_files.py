@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
 from functools import partial
@@ -22,6 +23,7 @@ from .pipeline import markdown
 SUPPORTED_SUFFIXES = frozenset(IMAGE_TYPES) | {
     ".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".pptx", ".xlsx", ".htm", ".html",
 }
+MANUAL_SUFFIXES = SUPPORTED_SUFFIXES | {".mp4", ".webm"}
 _MAX_FRAGMENTS = 512
 
 
@@ -230,7 +232,8 @@ def _render(document, page: int, *, native=False):
     return opaque(image) if native else png_bytes(image)
 
 
-def _pdf(data: bytes, target: str | None, first_page: int):
+@contextmanager
+def _open_pdf(data: bytes, *, limit: int = 256):
     from PySide6.QtCore import QBuffer, QIODevice
     from PySide6.QtPdf import QPdfDocument
 
@@ -242,31 +245,53 @@ def _pdf(data: bytes, target: str | None, first_page: int):
     document = QPdfDocument()
     try:
         document.load(source)
-        if document.status() != QPdfDocument.Status.Ready or not 0 < document.pageCount() <= 256:
-            raise ValueError("PDF 无法读取、已加密或超过 256 页")
-        for page in range(first_page, document.pageCount()):
-            label = f"PDF 第 {page + 1} 页"
-            if target and target != label and not target.startswith(label + " 第 "):
-                continue
-            yield label, document.getAllText(page).text(), partial(_render, document, page), []
+        if document.status() != QPdfDocument.Status.Ready or not 0 < document.pageCount() <= limit:
+            raise ValueError(f"PDF 无法读取、已加密或超过 {limit} 页")
+        yield document
     finally:
         document.close()
         source.close()
 
 
-def _parts(suffix: str, data: bytes, related: dict[str, bytes], target: str | None, first_page: int, native: bool):
+def _pdf(data: bytes, target: str | None, first_page: int, *, manual=False, frames=None):
+    with _open_pdf(data, limit=_MAX_FRAGMENTS if manual else 256) as document:
+        if frames is not None and len(frames.manifest["frames"]) != document.pageCount():
+            raise ValueError("PDF 封存画面与原件页数不符")
+        for page in range(first_page, document.pageCount()):
+            label = f"PDF 第 {page + 1} 页"
+            if target and target != label and not target.startswith(label + " 第 "):
+                continue
+            renderer = partial(frames.read, page=page + 1) if frames is not None else partial(_render, document, page)
+            yield label, document.getAllText(page).text(), renderer, []
+
+
+def _parts(suffix: str, data: bytes, related: dict[str, bytes], target: str | None, first_page: int, native: bool,
+           *, manual=False, frames=None, cancelled=None):
     pictures = partial(image_fragments, defer=True, native=native,
                        target=target if native or suffix in IMAGE_TYPES else None)
-    if suffix in IMAGE_TYPES:
+    if manual and suffix in {".gif", ".mp4", ".webm"}:
+        if frames is None:
+            raise ValueError("动态资料尚未完成画面封存")
+        for frame in frames.manifest["frames"]:
+            if cancelled and cancelled():
+                raise CancelledError
+            location = frame["location"]
+            base = location.removesuffix(" 总览")
+            if not target or target.startswith(base + " "):
+                yield from pictures(frames.png(location), base, expected="png")
+    elif suffix in IMAGE_TYPES:
         yield from pictures(data, "图片", expected=IMAGE_TYPES[suffix])
     elif suffix == ".pdf":
-        yield from _pdf(data, target, first_page)
+        yield from _pdf(data, target, first_page, manual=manual, frames=frames)
     elif suffix in (".htm", ".html"):
         yield from _web(data, related, pictures)
     elif suffix in (".docx", ".pptx", ".xlsx"):
         from .knowledge_office import office_fragments
 
-        yield from office_fragments(suffix, data, pictures)
+        if manual:
+            yield from office_fragments(suffix, data, pictures, manual=True, frames=frames, cancelled=cancelled)
+        else:
+            yield from office_fragments(suffix, data, pictures)
     elif suffix == ".csv":
         yield from _csv(data)
     else:
@@ -284,13 +309,15 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
                    target: str | None = None, outline: bool = False, completed: int = 0,
                    resume_at: str = "", cancelled: Callable[[], bool] | None = None,
                    native: bool = False, skip: set[str] | None = None,
-                   outline_text: bool = False, product_columns: bool = False) -> Iterator[dict]:
+                   outline_text: bool = False, product_columns: bool = False,
+                   manual: bool = False, frames=None) -> Iterator[dict]:
     """Read in source order. Sparse checkpoints skip rendering, never source numbering.
 
     Outline mode includes all remaining positions. Native mode resolves the exact original frame.
     """
     suffix = ".html" if name.lower().startswith("https://") else PurePosixPath(name).suffix.lower()
-    if suffix not in SUPPORTED_SUFFIXES:
+    manual = manual or frames is not None
+    if suffix not in (MANUAL_SUFFIXES if manual else SUPPORTED_SUFFIXES):
         raise ValueError("暂不支持该文件格式")
     if not 0 < len(data) <= 32 << 20:
         raise ValueError("文件为空或超过 32 MiB")
@@ -307,7 +334,8 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
 
         columns = local_fields(data)
     try:
-        for location, text, image, records in _parts(suffix, data, related or {}, target, first_page, native):
+        for location, text, image, records in _parts(suffix, data, related or {}, target, first_page, native,
+                                                   manual=manual, frames=frames, cancelled=cancelled):
             table = text if isinstance(text, _Table) else None
             reader = None
             if table:
@@ -394,9 +422,10 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
         raise ValueError("资料没有可读取的静态正文或图片")
 
 
-def image_at(name: str, data: bytes, location: str, related: dict[str, bytes] | None = None) -> bytes | None:
+def image_at(name: str, data: bytes, location: str, related: dict[str, bytes] | None = None, *,
+             manual: bool = False, frames=None) -> bytes | None:
     """Reproduce a known fragment without rasterizing preceding PDF pages or image tiles."""
-    for part in iter_fragments(name, data, related, target=location):
+    for part in iter_fragments(name, data, related, target=location, manual=manual, frames=frames):
         if part["location"] == location:
             return part["image"]
     return None

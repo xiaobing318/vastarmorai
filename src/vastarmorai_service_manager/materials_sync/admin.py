@@ -87,9 +87,11 @@ class MaterialsAdmin:
 
     def routes(self) -> list[Route]:
         from .knowledge_admin import routes as knowledge_routes
+        from .review_admin import routes as review_routes
 
         return [
             *knowledge_routes(self.api, self.downloads),
+            *review_routes(self.api),
             Route(_BASE + "/settings", self.settings, methods=["GET", "PUT"]),
             Route(_BASE + "/official-previews", self.official_previews, methods=["GET", "POST"]),
             Route(_BASE + "/tickets/{identifier}", self.ticket, methods=["GET", "DELETE"]),

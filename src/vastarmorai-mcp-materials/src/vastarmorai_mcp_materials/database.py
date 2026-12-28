@@ -21,7 +21,7 @@ from .fragment_scope import serving_copy, searchable
 
 
 APPLICATION_ID = 0x56414D53  # VAMS
-FORMAT = 2
+FORMAT = 3
 
 
 def missing_assets_warning(count: int) -> str:
@@ -125,7 +125,7 @@ def serving_pair(entry: dict) -> dict:
 
 
 def pair_raw(item: dict) -> str:
-    """Canonical text for a manual document in a format 2 publication."""
+    """Canonical text for a manual document in a publication."""
     return _pair_raw(item, serving_pair(item))
 
 
@@ -154,6 +154,9 @@ def _private_pair(db: sqlite3.Connection, version: int, path: str, encoded: str)
     )
     if list(rows) != [(i, f"knowledge:{owner}:{i}", value) for i, value in enumerate(digests)]:
         raise ValueError("录入资料的原件引用与理解副本不一致")
+    from . import manual_frames
+
+    manual_frames.check(db, version, path, entry)
     return entry
 
 

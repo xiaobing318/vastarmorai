@@ -114,14 +114,13 @@ async def _read(gateway, model, head, ref, *, withdrawn=False):
 def verify(cli, root, args, files):
     samples = preview_samples.samples()
     for label, backup in files.items():
-        expected = database.snapshot(backup)
         key = secrets.token_urlsafe(24)
         with installed.deployment(cli, root / ("迁入 " + label), args, backup, key=key,
                                   model_name=args.model) as (client, gateway, db, _):
             _isolated(client, gateway, db)
             cases.restart(client, gateway, db, args.model, key, "auto")
             cases._ready(client, db, True)
-            assert database.snapshot(db) == expected
+            expected = versions.imported_snapshot(backup, db)
             count = len(versions.catalog(client)["items"])
             assert count == 1 if label == "单版" else count > 1
             held = visuals.review_pair(db, expected.head, samples, hybrid=True)

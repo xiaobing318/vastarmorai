@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_batch import restart
 from tests.test_knowledge_files import _pdf, _picture, _record
 from tests.test_knowledge_store import repo
@@ -92,6 +93,7 @@ def _copy(repo, tmp_path, mode):
 
     copy = Repository(tmp_path / "新目录 测试.sqlite3")
     backup.export_database(repo.path, copy.path, version=repo.head().active if mode == "single" else None)
+    localize(copy.path)
     copy.initialize(tmp_path / "unused")
     return copy
 
@@ -199,7 +201,7 @@ async def test_projector_round_trip_charges_only_sent_images(
     ("docx", 1, "restart", True), ("html", 2, "single", True), ("docx", 1, "full", False)])
 async def test_unsupported_count_never_strips_a_paired_chart(repo, service, monkeypatch, tmp_path, kind, cut, mode, success):
     from tests import test_knowledge_worker as harness
-    from tests.test_knowledge_files import _office, _R
+    from tests.preview_samples import illustrated_word
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
     runner, ready = service
@@ -207,11 +209,7 @@ async def test_unsupported_count_never_strips_a_paired_chart(repo, service, monk
     name = "资料." + kind
     assets = {}
     if kind == "docx":
-        data = _office({
-            "word/document.xml": f'<document {_R}><p><t>正文</t></p><p><blip r:embed="r1"/></p></document>',
-            "word/_rels/document.xml.rels": '<rl><Relationship Id="r1" Target="media/pic.png"/></rl>',
-            "word/media/pic.png": chart,
-        })
+        data = illustrated_word("正文", chart)
         submit(runner.queue, data, name)
     else:
         data = '<p>正文</p><img src="chart.png" alt="图表">'.encode()

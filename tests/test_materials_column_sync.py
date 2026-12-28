@@ -5,6 +5,7 @@ from hashlib import sha256
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_materials_engine import BRAND, KEY, PICTURE, brand, site, update
 from vastarmorai_mcp_materials.config import MaterialSettings
 from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapshot
@@ -629,8 +630,11 @@ def test_generic_news_subdirectory_cannot_admit_an_article_from_a_stale_menu(col
     assert len(repo.confirmed_versions()) == 1
     target = repo.path.parent / "export.sqlite3"
     export_database(repo.path, target, version=repo.head().active)
+    localize(target)
     for database in (repo.path, target):
         restored = Repository(database)
+        if database == target:
+            restored.initialize(target.parent / "unused")
         pages[root] = _html("<main><h1>新品活动</h1><p>展览已结束。</p></main>")
         requested.clear()
         update(restored)

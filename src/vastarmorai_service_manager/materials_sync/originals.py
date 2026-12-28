@@ -120,10 +120,11 @@ def prune_blobs(store: Path) -> None:
             return
         unused = db.execute("SELECT length(data),sha256 FROM blobs WHERE sha256 IN "
                             "(SELECT sha256 FROM blobs EXCEPT SELECT digest FROM assets "
-                            "EXCEPT SELECT digest FROM source_pages)").fetchall()
+                            "EXCEPT SELECT digest FROM source_pages EXCEPT SELECT digest FROM manual_frames)").fetchall()
     for batch in _batches((length, (digest,)) for length, digest in unused):
         with writer(store) as db:
             db.executemany("DELETE FROM blobs WHERE sha256=? AND NOT EXISTS "
                            "(SELECT 1 FROM tasks WHERE status='running') AND NOT EXISTS "
                            "(SELECT 1 FROM assets WHERE digest=blobs.sha256) AND NOT EXISTS "
-                           "(SELECT 1 FROM source_pages WHERE digest=blobs.sha256)", batch)
+                           "(SELECT 1 FROM source_pages WHERE digest=blobs.sha256) AND NOT EXISTS "
+                           "(SELECT 1 FROM manual_frames WHERE digest=blobs.sha256)", batch)

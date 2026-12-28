@@ -15,7 +15,7 @@ from uuid import uuid4
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
-from . import export_history, export_projection, knowledge_retained, knowledge_transfer, veto
+from . import export_history, export_projection, knowledge_retained, knowledge_transfer, portable, veto
 from .catalog import confirmed, ensure, selection
 from .repository import _MAINTENANCE, _seal, _seed_digest, _validate
 from .export_evidence import scoped_records
@@ -80,7 +80,7 @@ def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, version: int
                                bounds)
     copy.executemany("INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (export_projection.document(source, row, stamps) for row in documents))
-    for name in ("identities", "assets", "links", "source_pages"):
+    for name in ("identities", "assets", "links", "source_pages", "manual_frames"):
         transfer(name, f"version IN (SELECT id FROM versions WHERE {where})", bounds)
     inherited = _maintenance(source, copy, single=version is not None)
     veto.write(copy, denials)
@@ -141,12 +141,14 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
             # dispositions bound to the exported editions participate in the new seal.
             knowledge_transfer.transfer(copy, db, head.uuid, *inherited, stamps=stamps)
             _publication(copy, head, version)
+            portable.seal(copy, complete=version is None)
             # Originals and HTML have immutable content addresses. Copy only
             # referenced bytes, one bounded read at a time, then check all hashes.
             uri = ordinary_path(database.checked_file(db)).as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, autocommit=True)) as blobs:
                 blobs.execute("PRAGMA trusted_schema=OFF")
-                for digest, in copy.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages"):
+                for digest, in copy.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages "
+                                            "UNION SELECT digest FROM manual_frames"):
                     progress()
                     row = blobs.execute("SELECT data FROM blobs WHERE sha256=? AND length(data)<=33554432",
                                         (digest,)).fetchone()
@@ -156,9 +158,7 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
         database.check_format(copy)
         copy.set_progress_handler(lambda: int(bool(cancelled and cancelled()) or time.monotonic() >= deadline), 5000)
         try:
-            _validate(copy, full=True)
-            export_history.validate(copy)
-            veto.validate(copy, portable=True)
+            portable.validate_export(copy)
         except sqlite3.OperationalError as error:
             if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
                 raise InterruptedError("资料导出已取消或超时") from error

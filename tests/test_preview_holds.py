@@ -4,6 +4,7 @@ from time import time_ns
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.preview_upgrade import _legacy_rollback, _sample_image as _image
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _request, _withdraw, repo
@@ -348,6 +349,7 @@ def test_retained_withdrawal_applies_to_related_image_without_local_fact_keys(re
     restored = repository.Repository(repo.path.parent / "portable.sqlite3")
     backup.export_database(repo.path, restored.path)
     assert not restored.maintenance(store.HOLD_RECORD) and not ownership.registration(restored.path)
+    localize(restored.path)
     restored.initialize(repo.path.parent / "absent")
     assert previews.stats(Intake(restored), "model")["denied"] == 1
 

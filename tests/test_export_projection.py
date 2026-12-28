@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 
 from tests.evidence_fixtures import reviewed
+from tests.portable_materials import localize
 from tests.review_responses import response
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import _ID, _PATH, _publish, _request, repo
@@ -50,6 +51,7 @@ def _export(repo, target, single):
     assert _PRIVATE.encode() not in data
     assert _NOTE.encode() not in data
     restored = Repository(target)
+    localize(restored.path)
     restored.initialize(target.parent / "unused")
     return restored
 
@@ -120,7 +122,7 @@ def test_revoke_sparse_literal_on_an_official_page_with_a_skipped_segment(site, 
     copy = repo.sources()[website.KEY]["understanding"]
     part, = copy["fragments"]
     sibling = {key: part[key] for key in ("url", "name", "sha256")}
-    copy["skipped"] = [dict(sibling, location="PDF 第 1 页 第 2 段")]
+    copy["skipped"] = [dict(sibling, location="PDF 第 1 页 第 2 段", reason="missing", position=1, attempts=3)]
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={website.KEY: copy}), parent)
     issued = next(row for row in reviews.listing(repo)["items"] if row["text"] == _PUBLIC)
