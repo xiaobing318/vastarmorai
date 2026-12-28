@@ -398,3 +398,45 @@ def test_packaged_impress_renders_bilingual_pptx_and_picture():
     assert data.startswith(b"%PDF-")
     assert b"LiberationSans" in data and b"NotoSansCJKsc" in data
     assert b"/Subtype/Image" in data.replace(b" ", b"")
+
+
+@_native
+def test_packaged_media_inputs_match_their_visible_sources():
+    from PySide6.QtGui import QImage
+    from tests import scenario_fixtures as fixtures
+    from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
+
+    # The same synthetic media exercise the compiled tools in the installed package
+    # and in the isolated preflight. Compare images before invoking any model.
+    tools = Path(_BUNDLE)
+    corpus = {case.key: case for case in fixtures.cases(502)}
+    slides = corpus["pptx"]
+    params = {k: {"type": "boolean", "value": "false"} for k in ("ExportHiddenSlides", "ExportNotesPages")}
+    args = ["--convert-to", "pdf:impress_pdf_Export:" + json.dumps(params), "--outdir", "{outdir}", "{input}"]
+    pdf = _convert(tools, tool="soffice", args=args, output="input.pdf", suffix=".pptx", source=slides.data)
+    rendered = list(iter_fragments("slides.pdf", pdf))
+    assert len(rendered) == 3 and all(page["image"] for page in rendered)
+    text = ["".join(page["text"].split()) for page in rendered]
+    assert not any(marker in page for marker in slides.forbidden for page in text)
+    assert "".join(slides.facts[-1].original.split()) in text[-1]
+
+    for key, codec in (("gif", "gif"), ("mp4", "h264"), ("webm", "vp9")):
+        case = corpus[key]
+        kwargs = dict(source=case.data, suffix=Path(case.name).suffix)
+        args = ["-v", "error", "-show_entries", "stream=codec_name:frame=best_effort_timestamp_time",
+                "-of", "json", "{input}"]
+        info = json.loads(_convert(tools, args=args, **kwargs))
+        assert [s["codec_name"] for s in info["streams"]] == [codec]
+        assert len(info["frames"]) == len(case.frame_ms)
+        for item in case.facts:
+            index = item.frame - 1
+            assert round(float(info["frames"][index]["best_effort_timestamp_time"]) * 1000) == sum(case.frame_ms[:index])
+            args = ["-v", "error", "-xerror", "-i", "{input}", "-vf", rf"select=eq(n\,{index})",
+                    "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"]
+            frame = QImage.fromData(_convert(tools, tool="ffmpeg", args=args, **kwargs))
+            reference = QImage.fromData(fixtures.reference_frame(key, item.frame, 502))
+            assert not frame.isNull() and frame.size() == reference.size()
+            # Allow chroma subsampling and lossy codec rounding, never a different scene.
+            errors = [abs(v - w) for x in range(0, frame.width(), 7) for y in range(0, frame.height(), 7)
+                      for v, w in zip(frame.pixelColor(x, y).getRgb()[:3], reference.pixelColor(x, y).getRgb()[:3])]
+            assert sum(errors) / len(errors) < 6
