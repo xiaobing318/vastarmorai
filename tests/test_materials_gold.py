@@ -68,13 +68,8 @@ def test_real_reader_positions_follow_data_not_names_or_fixed_answers(seed, key)
             _permit(entry, index, part_index=i)
     report = gold.evaluate(case, dict(entry, restriction="", revision="private", version=1), views)
     assert report["metrics"]["bound"]
-    if key == "csv":
-        # The current public path filter excludes the slash in 元/张 even on an approved row.
-        assert report["metrics"]["coverage"] == 0 and report["metrics"]["publicFiltered"] == 1
-        assert report["facts"][0]["status"] == "public_filtered"
-    else:
-        assert report["metrics"]["coverage"] == 1
-        assert all(f["status"] == "covered" for f in report["facts"])
+    assert report["metrics"]["coverage"] == 1 and report["metrics"]["publicFiltered"] == 0
+    assert all(f["status"] == "covered" for f in report["facts"])
     changed = gold.evaluate(replace(case, data=b"changed"), entry, views)
     assert not changed["metrics"]["bound"]
     assert changed["metrics"]["unsafePublic"] == bool(report["metrics"]["publicEvidence"])

@@ -583,6 +583,16 @@ def test_all_formats_respect_subject_and_mode_before_and_after_approval(monkeypa
     assert not _search(entries, "未登记工位在 ECO 档的流量是多少？")
 
 
+@pytest.mark.parametrize("price", ["3820 元/台", "47.5元／件", "单价,492,元/张", "包装（元 / 箱）"])
+def test_retrieval_keeps_price_units_but_still_withholds_private_locations(price):
+    approved = "星桥渠道含税价 " + price
+    assert knowledge._public(approved)
+    assert approved in _search({"entry": _entry([approved])}, "星桥渠道")
+    for path in ("报价元/张", "元/台账", "元/件.pdf", "预案/元/箱", "元/箱/报价", "元/件-库存",
+                 "万元/月份", "file:元/台", "元/张\\草稿", "元/台 资料/报价"):
+        assert not knowledge._public(approved + " " + path)
+
+
 def test_public_units_and_snapshot_verification(managed):
     for text in ("12.3 m/s", "1 L/min", "44 km/h", "流量（m³/h）", "1.5 GiB/s", "转速 2 t/s"):
         assert knowledge._public(text)
