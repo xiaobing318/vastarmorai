@@ -6,11 +6,11 @@
 
 源码仓库的 `docs/quality-audit.md` 记录本次检查范围、问题依据和回归入口。安装包不附带这份开发记录。
 
-开发机需要可写的项目目录和首次下载所需的 HTTPS 网络。准备开发环境不需要系统 Python、uv、jq、GPU 驱动或模型。完整前端构建另需 Git、Node.js 24、npm 和可用的 Chromium 系浏览器。必要时将 `CHROME_BIN` 设为 Chrome、Edge 或 Chromium 的绝对路径。
+开发机需要可写的项目目录和首次下载所需的 HTTPS 网络。准备开发环境不需要系统 Python、uv、jq、GPU 驱动或模型。完整前端构建另需 Git、Node.js 24、npm 和 Google Chrome。没有安装 Google Chrome 时，可在 `--Setup` 后按第 3 节将固定版本的 Chrome for Testing 放到本项目中。
 
 如需在当前仓库使用单独的 Node.js 24，可将可信的 Node 可执行文件放在 `.build-tools/ui/node/` 下，保留名称 `node` 或 `node.exe`，并确保 npm 可用。开发、前端、测试和构建操作会优先使用该目录，调用方的 PATH 保持不变。切换 Node 或 npm 版本后需重新执行 `--BuildUi`。
 
-若 Linux 上 Chromium 的套接字路径过长，可将 `VASTARMORAI_BROWSER_TMPDIR` 设为可写的临时目录，例如 `/tmp`。请将目录的绝对路径控制在 33 字节以内，为构建脚本创建的独立子目录留出空间。子进程退出后，脚本会自动清理该子目录。请为本地回环地址保留直连，外部依赖下载沿用开发环境的代理配置。
+若 Linux 上 Chrome 的套接字路径过长，可将 `VASTARMORAI_BROWSER_TMPDIR` 设为可写的临时目录，例如 `/tmp`。请将目录的绝对路径控制在 24 字节以内，为构建脚本创建的独立子目录留出空间。子进程退出后，脚本会自动清理该子目录。请为本地回环地址保留直连，外部依赖下载沿用开发环境的代理配置。
 
 | 平台 | 环境准备条件 |
 | --- | --- |
@@ -368,7 +368,7 @@ flowchart TD
 
 - `python.version` 使用固定 uv 能提供的稳定版 `3.14.x` 完整版本号。修改补丁版本或安装目录前先确认依赖兼容性。
 - `python.installDirectory` 始终相对仓库根目录，必须位于 `.build-tools/` 内。使用正斜杠，避开绝对路径、链接、点段、Windows 非法名称及保留位置 `uv`、`jq`、`tmp`、`locks`、`ui`、`chat-ui` 和 `setup.lock`。
-- `dependencyGroups` 仅选择 `dev` 和 `build`，不能重复。运行依赖总会安装。空数组仅含运行依赖，单选 `dev` 增加测试工具，单选 `build` 增加 PyInstaller 6.21.0 和 PySide6 6.12.1。完整 `--Test` 需要两组，桌面 GUI、打包和验包需要 `build`。
+- `dependencyGroups` 仅选择 `dev` 和 `build`，不能重复。运行依赖总会安装。空数组仅含运行依赖，单选 `dev` 增加测试工具，单选 `build` 增加 PyInstaller 6.21.0、PySide6 6.12.1 和 Playwright 1.57.0。完整 `--Test` 需要两组，桌面 GUI、打包和验包需要 `build`。
 - 包声明由主项目与两个工作区成员的 `pyproject.toml` 管理，根 `uv.lock` 固定依赖版本。安装使用锁定同步，锁文件过期时会报错。调整依赖后请维护并审查锁文件，再执行初始化。同步可能移除手工安装的包。
 
 可将默认文件复制为同目录的 `build-config.local.json` 后修改。此文件不自动加载。初始化、检查、开发与构建均应选用同一份配置。
@@ -389,6 +389,7 @@ flowchart TD
 | `.build-tools/uv/`、`.build-tools/jq/`、`.build-tools/python/` | 项目专用工具和默认托管解释器 |
 | `.build-tools/locks/` | 跨进程互斥和前端读取保护，锁文件持续存在 |
 | `.build-tools/ui/`、`.build-tools/chat-ui/` | 前端批次与已校验的聊天端源码缓存 |
+| `.build-tools/chrome-for-testing/` | 项目独立的 Chrome for Testing、版本目录和压缩包 SHA-256 记录 |
 | `.venv/` | 运行、测试和冻结构建共用的虚拟环境 |
 | `build/cache/`、`build/logs/` | 可复用依赖缓存及初始化、构建诊断日志 |
 | `build/` 的临时子目录 | 下载、解压、环境备份和测试工作区，退出时回收已确认归属且无人占用的临时文件 |
@@ -405,13 +406,21 @@ flowchart TD
 
 **浏览器选择**
 
-管理端和聊天端测试共用 `ui/admin/tests/browser-path.ts`。构建时会把它复制到聊天端的临时测试目录，修改该文件会使两端的构建记录同时失效。实际运行浏览器测试时，日志中的 `Chromium (...)` 会列出选择来源和路径。查找过程不会下载浏览器。
+管理端、聊天端、图示检查、实时会话和验包统一使用 `scripts/chrome.py` 选择浏览器。管理端和聊天端通过 `ui/admin/tests/browser-path.ts` 调用它。测试日志会列出浏览器名称、版本和路径。浏览器或检查脚本变化后，重新运行 `--BuildUi`。
 
-1. 设置了非空 `CHROME_BIN` 时，只用指定的绝对路径。文件缺失或不可执行会直接报错。Windows 上请使用带盘符的绝对路径或 UNC 路径，文件扩展名须为 `.exe` 或 `.com`。需要两端使用同一版本时，建议明确指定。
-2. 否则先查系统安装。Linux 检查 `/usr/bin` 下的 `google-chrome`、`chromium`、`chromium-browser`，Windows 检查常见安装目录中的 Chrome 和 Edge，macOS 检查应用目录中的 Google Chrome。聊天端也优先采用系统安装。
-3. 接着查 Playwright 的 `ms-playwright` 缓存。Linux 使用 `$XDG_CACHE_HOME` 或 `~/.cache`，Windows 使用 `%LOCALAPPDATA%`，macOS 使用 `~/Library/Caches`。聊天端优先使用缓存中与自身驱动匹配的版本，两端均可按修订号从高到低选择其他完整 Chromium。独立的 Headless Shell 不参与选择。驱动与浏览器版本不兼容时，请用 `CHROME_BIN` 指向兼容版本。
+1. 如设置 `CHROME_BIN`，只检查这个绝对路径。无效路径、非 Chrome 产品和校验失败都会中止测试。
+2. 否则先使用本项目内已校验的 Chrome for Testing。未准备该版本时，检查系统安装的 Google Chrome。测试不会扫描 Playwright 浏览器缓存。
+3. 需要与 CI 使用同一版本时，先运行 `--Setup`，再按本机平台执行下方命令。若之前指定过 `CHROME_BIN`，请先取消该设置。脚本只在传入 `--install` 时下载，查找或复用浏览器不联网。
 
-自定义 `PLAYWRIGHT_BROWSERS_PATH` 时请使用缓存根目录的绝对路径。两端在不同临时目录里执行，查找缓存时会拒绝相对路径。值为 `0` 时不扫描全局缓存，聊天端仅尝试包内匹配版本。管理端没有 Playwright 包，需有系统浏览器或显式设置 `CHROME_BIN`。CI 仍由工作流先定位浏览器并设置 `CHROME_BIN`。
+```powershell
+.\.venv\Scripts\python.exe -IB scripts/chrome.py --install
+```
+
+```bash
+.venv/bin/python -IB scripts/chrome.py --install
+```
+
+脚本从 Google 官方存储下载 Windows 或 Linux x86_64 的完整 Chrome for Testing，先核对压缩包 SHA-256，解压后再验证可执行文件。版本和两个平台的摘要固定在 `scripts/chrome.py` 中。安装目录只供本项目自动化测试使用，浏览器配置、下载和临时数据在每次运行后回收。请以普通用户运行并保留 Chrome 沙箱。
 
 **构建和回归验证**
 
@@ -433,7 +442,11 @@ flowchart TD
 
 构建按源文件、测试、锁文件、平台、工具版本、验证模式和输出摘要判断缓存是否可用。只重建失效的一端，两个产物通过校验后才一起登记为新批次。源码服务、测试和打包读取时持有共享锁，切换产物需独占访问。使用中的资源不会被覆盖，停止相关源码实例后重试即可。冻结包直接使用自身 `_internal/admin-ui` 和 `_internal/chat-ui`。
 
-`--Test` 要求先准备两个前端。它核验资源和测试记录，运行主项目及两个 MCP 的 pytest 测试，使用模拟模型及独立的临时 `VASTARMORAI_HOME`。外层脚本等测试进程结束后回收所属子进程，再检查并清理工作区。切勿提供真实密钥或生产数据目录。要覆盖 97 MiB 大记录，在 Bash 运行 `RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test`。正式发布另有跨界面会话验证，检查聊天页面产生的会话是否可在管理端正确阅读和更新。
+`--Test` 要求先准备两个前端。它核验资源和测试记录，运行主项目及两个 MCP 的 pytest 测试，使用模拟模型及独立的临时 `VASTARMORAI_HOME`。外层脚本等测试进程结束后回收所属子进程，再检查并清理工作区。切勿提供真实密钥或生产数据目录。要覆盖 97 MiB 大记录，在 Bash 运行 `RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test`。拉取请求、主分支和发布构建还会在验包后用两个 Chrome 窗口验证资源监控及实时会话，检查聊天流式输出的显示延迟、断线恢复和下载摘要。在本地构建两个前端后，可用源码运行同样的模拟模型场景。
+
+```bash
+.venv/bin/python -IB tests/run-live-session-stack.py -- .venv/bin/python -IB tests/check-live-session-browser.py
+```
 
 直接运行 pytest 时，`--basetemp` 只能指向本次测试独占的临时目录。pytest 可能删除并重建指定目录。项目在其外部隔离收集期用户目录、配置、缓存和临时环境，不额外接管指定目录。
 
@@ -662,7 +675,9 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
   --Sha256 "$EXPECTED" --Tag vastarmorai-v0.22.1
 ```
 
-验包核对完整性、平台、版本、元数据、文件结构、入口、图标、WebEngine、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。验包还会在独立的 Qt WebEngine 配置中登录管理后台，测试取消下载和保存消息，并核对导出内容的 SHA-256。使用内置资料时，`tests/qt_webengine_smoke.py` 通过 Qt 输入法事件检查资料集名称在组合输入、轮询、回车和中文上屏后的内容，再预览并取消草稿。系统输入法候选窗口和真实选词须另行实测。请以普通用户运行测试，保留 WebEngine 沙箱。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
+验包核对完整性、平台、版本、元数据、文件结构、入口、图标、Qt WebEngine 桌面资源、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。
+
+`tests/chrome_smoke.py` 在新的 Chrome 配置中完成首次设置、登录、调整窗口和页面缩放。它先让浏览器取消下载，再重试并核对归档消息的 SHA-256。使用内置资料时，还会检查中文组合输入期间的轮询、回车、上屏、预览和取消草稿，并验证资料库导出的下载凭据、文件名和 SQLite 内容。自动化通过 Chrome 调试协议发送输入法事件和控制下载，系统输入法候选窗口、真实选词和原生保存对话框须另行实测。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
 
 **Linux 隔离升级演练**　以普通用户运行，保持 Python 断言开启。先在当前 0.22.1 源码目录运行 `./vastarmorai-dev.sh --Setup`，确保开发环境与基包同版。将 `DEB` 和 `SHA256` 设为已验包的候选路径和可信构建记录中的摘要。以下两种方式任选其一。
 
@@ -715,7 +730,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 | Python 安装目录被拒绝 | 核对相对路径、保留目录、链接和版本号 |
 | 缺少 pytest 或 PyInstaller | 启用 `dev`、`build` 两个组并重新初始化 |
 | 前端缺失、记录失效或验证模式变更 | 先确认工具和浏览器，再运行 `--BuildUi` |
-| 提示 `Chromium is required` 或 `CHROME_BIN` 无效 | 检查浏览器可执行文件和权限。修正路径或取消错误的覆盖值，再用 `--BuildUi` 复测 |
+| 提示 `Google Chrome is required` 或 `CHROME_BIN` 无效 | 检查浏览器可执行文件和权限。修正路径或取消错误的覆盖值，再用 `--BuildUi` 复测 |
 | 知识资料浏览器测试停在 `pending` 或缺少完成信号 | 检查首个页面错误、回环访问和 `/tests/layout-complete` 请求。页面必须发送完成信号，且结果为 `passed` |
 | 构建锁被占用 | 等待已有写入和子进程结束，不要删除锁文件或批量终止进程 |
 | 构建中断 | 检查构建日志和 `dist/` 中的同版本文件。替换中断后若有 `.backup-*`，先核实归属和完整性再恢复 |

@@ -839,6 +839,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
             validate_frozen_resources(ROOT, sources)
             freeze("vastarmorai-cli.spec")
         freeze("maintenance.spec")
+        from scripts.converter_bundle import stage_converters
         from scripts.installer_tools import stage_tools
         from scripts.package_validation import verify_materials_seed
         from vastarmorai_service_manager.update_package import inspect_package
@@ -851,6 +852,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
         helper = "vastarmorai-maintenance" + (".exe" if platform_name == "windows" else "")
         (bundle.parent / helper).rename(bundle / helper)
         stage_tools(ROOT, bundle, platform_name)
+        stage_converters(bundle / "converters", platform=platform_name)
         stage_deployment(ROOT, bundle / "defaults", platform_name, None, sources=sources)
         if ROOT / "src/vastarmorai-materials" in sources.materials.values():
             verify_materials_seed(bundle / "defaults")

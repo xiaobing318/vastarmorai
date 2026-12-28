@@ -1,5 +1,5 @@
 """Exercise the Linux publisher with a local fake gh, without network access."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib.util
 import json
@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -106,27 +105,20 @@ def test_ci_uses_generic_amd64_zstd_even_with_shadowing_binary(tmp_path):
     assert b"v1.5.7," in subprocess.check_output(["zstd", "--version"], env=env, stderr=subprocess.STDOUT)
 
 
-@LINUX
-@pytest.mark.parametrize("exit_code", [0, 13])
-def test_release_browser_keeps_its_own_temporary_directory(tmp_path, exit_code):
-    workflow = (ROOT / ".github/workflows/vastarmorai.yml").read_text(encoding="utf-8")
-    script = textwrap.dedent(workflow.split("id: verify\n", 1)[1].split("run: |\n", 1)[1].split("\n\n", 1)[0])
-    browser = tmp_path / "Chrome with spaces"
-    browser.write_text(
-        '#!/bin/bash\nset -eu\n'
-        '[[ "$TMPDIR" == "$RUNNER_TEMP"/vai.* && -d "$TMPDIR" && "$1" == "a b" ]] || exit 99\n'
-        f'touch "$TMPDIR/SingletonSocket"\nexit {exit_code}\n',
-        encoding="utf-8",
-    )
-    driver = tmp_path / "driver"
-    driver.write_text('#!/bin/bash\nexport TMPDIR="$PWD/long/deployment/path"\nexec "$CHROME_BIN" "a b"\n')
-    for tool in (browser, driver):
-        tool.chmod(0o700)
-    env = dict(os.environ, RUNNER_OS="Linux", RELEASE_TAG=TAG, RUNNER_TEMP=str(tmp_path),
-               CHROME_BIN=str(browser), PROJECT_PYTHON=str(driver))
-    result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=tmp_path, env=env)
-    assert result.returncode == exit_code
-    assert not list(tmp_path.glob("vai.*"))
+@pytest.mark.parametrize("abort", [False, True])
+def test_browser_workspace_is_owned_and_reclaimed(tmp_path, monkeypatch, abort):
+    from scripts.chrome import chrome_workspace
+
+    monkeypatch.setenv("VASTARMORAI_BROWSER_TMPDIR", str(tmp_path))
+    with pytest.raises(InterruptedError) if abort else nullcontext():
+        with chrome_workspace() as env:
+            profile = Path(env["TMPDIR"])
+            assert profile.parent == tmp_path and profile.is_dir()
+            assert env["TMP"] == env["TEMP"] == env["VASTARMORAI_BROWSER_TMPDIR"] == str(profile)
+            (profile / "SingletonSocket").touch()
+            if abort:
+                raise InterruptedError
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("bad_tag", [
@@ -482,7 +474,7 @@ def test_native_verification_before_live_test_and_recording(tmp_path, monkeypatc
 
     @contextmanager
     def verified_bundle(path, sha256, tag):
-        assert path == package and sha256 == hashlib.sha256(b"artifact").hexdigest() and tag == TAG
+        assert path == package and sha256 == hashlib.sha256(b"artifact").hexdigest() and tag == (TAG if tagged else None)
         assert len(calls) == 1
         staging.mkdir()
         try:
@@ -492,9 +484,12 @@ def test_native_verification_before_live_test_and_recording(tmp_path, monkeypatc
 
     monkeypatch.setitem(sys.modules, "scripts.package_validation", SimpleNamespace(verified_bundle=verified_bundle))
 
-    def run(command, cwd, check):
+    def run(command, cwd, check, env=None):
         assert cwd == tmp_path and check
-        assert staging.is_dir() == ("tests/run-live-session-stack.py" in command)
+        converters = "tests/test_conversion_sandbox.py" in command
+        assert staging.is_dir() == (converters or "tests/run-live-session-stack.py" in command)
+        if converters:
+            assert env["VASTARMORAI_TEST_CONVERTERS"] == str(staging / "converters")
         calls.append(command)
 
     monkeypatch.setattr(driver.subprocess, "run", run)
@@ -504,18 +499,19 @@ def test_native_verification_before_live_test_and_recording(tmp_path, monkeypatc
     start = command.index("--VerifyPackage")
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
     assert command[start + 1:] == ["--Package", str(package), "--Sha256", digest] + (["--Tag", TAG] if tagged else [])
+    assert len(calls) == (4 if tagged else 3)
+    assert "tests/test_conversion_sandbox.py" in calls[1]
+    assert "tests/run-live-session-stack.py" in calls[2]
+    assert not staging.exists()
+    assert Path(calls[2][calls[2].index("--launcher") + 1]) == staging / (
+        "vastarmorai-cli.exe" if windows else "vastarmorai-cli"
+    )
+    assert calls[2][-4:] == [sys.executable, "-I", "-B", "tests/check-live-session-browser.py"]
     if tagged:
-        assert len(calls) == 3
-        assert "tests/run-live-session-stack.py" in calls[1]
-        assert not staging.exists()
-        assert Path(calls[1][calls[1].index("--launcher") + 1]) == staging / (
-            "vastarmorai-cli.exe" if windows else "vastarmorai-cli"
-        )
-        assert calls[1][-1] == "tests/check-live-session-browser.py"
-        assert calls[2][-5:] == ["record", str(package), TAG, COMMIT, digest]
+        assert calls[3][-5:] == ["record", str(package), TAG, COMMIT, digest]
         assert (tmp_path / "output").read_text().strip() == f"package={package.name}"
     else:
-        assert len(calls) == 1 and not (tmp_path / "output").exists()
+        assert not (tmp_path / "output").exists()
 
 
 @pytest.mark.parametrize("digest", [None, "", "z" * 64, "a" * 63, hashlib.sha256(b"staged").hexdigest()])

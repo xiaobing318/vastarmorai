@@ -22,7 +22,7 @@
 | 部分核准与撤销 | 同图不同记录、像素与记录冲突、同文异行、首行拒绝、中间核准、末行待核及跨批续审。按原始编号及摘要对照排序、向量、即时核读、预览和实际问答。撤销、重读、迁入后复测。另查超过 32 条文字时是否能核读末行。 | `test_pipeline_recovery.py`、`test_evidence_projection.py`、`test_knowledge_projection_verify.py`、`test_knowledge_vectors.py`、`test_materials_visuals.py` |
 | 画面使用范围 | 即使已提取事实全部获准，缺投影、长句或表格行未覆盖、独立审图待定或被拒、许可失效时，原图核读和图像嵌入均不得发出，旧图向量不得参与排序。另验单独核准的安全文字和记录仍可查。 | `test_pixel_access.py`、`test_pipeline_recovery.py`、`test_knowledge_verify.py` |
 | 四项推理设置 | 分阶段核对可选、保存、生效和实际出站值。逐项切档、改回、换模、仅改上下文、同效和保存失败都要区分在途请求与已完成副本。在第二批复核时只改理解档，检查第一批决定及请求次数。仅改变前三项不得触发公开重审。 | `test_reasoning_policy.py`、`test_vision_policy_save.py`、`test_vision_policy_wave.py`、`test_preview_policy.py` |
-| 工作台与并发 | 中英文、键盘、输入法、宽窄屏。测试超时、迟到、失联和双管理员写入。核对任务号、批次凭据、草稿、冲突提示与历史只读边界。 | `ui/admin/tests/`、`test_knowledge_batch_details.py`、`test_materials_admin.py`、`tests/qt_webengine_smoke.py` |
+| 工作台与并发 | 中英文、键盘、输入法、宽窄屏。测试超时、迟到、失联和双管理员写入。核对任务号、批次凭据、草稿、冲突提示与历史只读边界。 | `ui/admin/tests/`、`test_knowledge_batch_details.py`、`test_materials_admin.py`、`tests/chrome_smoke.py` |
 | 发布与恢复 | 两个内置实例、两轮预载、提交前后故障、回执核销、短锁、磁盘不足和掉线。测试只留一版、A → B → A、整批补偿及两种迁入。检查完整性和外键，禁止重复提交、过期写和越权。 | `test_materials_repository.py`、`test_materials_scheduler.py`、`test_knowledge_receipt.py`、`test_knowledge_transfer.py` |
 | 运行归属与完全退出 | 区分关窗保活、普通退出和维护等待。覆盖持续心跳、工具待确认、旧任务重放与迟到完成。核实时限、旧进程死亡、重启运行号、未完成标记、已完成归档和断点。 | `test_ordinary_stop.py`、`test_lifecycle.py`、[启停与故障恢复](development.md#资料库启停与故障恢复) |
 | 候选安装与升级 | 核对版本、依赖、相对链接、隔离路径、同版维修、卸载保留、重装恢复和专属数据根清理。另演练临时高版本全量与差异更新、损坏回退一次、取消不重试及失败恢复。 | `test_environment_docs.py`、`test_build_contract.py`、`test_preview_upgrade.py`、`test_upgrade_download.py`、[隔离验包](development.md#隔离验包) |

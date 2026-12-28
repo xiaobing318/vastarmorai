@@ -52,7 +52,7 @@ jobs:
     needs: resolve
     name: Build and verify (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -91,12 +91,15 @@ jobs:
           dotnet tool install wix --tool-path $tools --version 7.0.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tools >> $env:GITHUB_PATH
+          & "C:\msys64\usr\bin\bash.exe" --noprofile --norc -c 'export PATH=/usr/bin; pacman -S --needed --noconfirm make diffutils mingw-w64-ucrt-x86_64-gcc'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Prepare Debian packaging tools and Qt WebEngine libraries
         if: runner.os == 'Linux'
         run: |
           bash scripts/prepare-ci-zstd.sh
           sudo apt-get -o APT::Architecture-Variants=amd64v1 install -y --no-install-recommends dpkg util-linux \
+            gcc make binutils bubblewrap libseccomp2 libcairo2 libharfbuzz0b \
             libgl1 libegl1 libopengl0 libfontconfig1 libdbus-1-3 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
             libxcb-randr0 libxcb-shape0 libxcb-sync1 libxcb-xfixes0 libxcb-xkb1 libx11-xcb1 \
@@ -115,24 +118,21 @@ jobs:
             bash ./vastarmorai-dev.sh --Check
           fi
 
-      - name: Locate Chromium for both Web UI test suites
-        run: |
-          "$PROJECT_PYTHON" - <<'PY'
-          import os, shutil
-          from pathlib import Path
+      - name: Prepare verified Chrome for Testing
+        run: '"$PROJECT_PYTHON" -I -B scripts/chrome.py --install --github-env'
 
-          candidates = [os.environ.get("CHROME_BIN")]
-          if os.name == "nt":
-              candidates.extend(Path(os.environ[key]) / relative
-                                for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(key)
-                                for relative in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"))
-          else:
-              candidates.extend(shutil.which(name) for name in ("google-chrome", "chromium", "chromium-browser"))
-          browser = next((Path(p).absolute() for p in candidates if p and Path(p).is_file() and os.access(p, os.X_OK)), None)
-          if not browser:
-              raise SystemExit("The Web UI tests require Chromium. Install it or set CHROME_BIN.")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              print(f"CHROME_BIN={browser}", file=env)
+      - name: Exercise isolated native converters before freezing the application
+        run: |
+          "$PROJECT_PYTHON" -I -B - <<'PY'
+          import os, subprocess, sys, tempfile
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
+          from scripts.converter_bundle import stage_converters
+          with tempfile.TemporaryDirectory(prefix="converter-probe-") as work:
+              tools = stage_converters(Path(work) / "converters")
+              env = dict(os.environ, VASTARMORAI_TEST_CONVERTERS=str(tools))
+              subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "-q", "tests/test_conversion_sandbox.py"],
+                             env=env, check=True)
           PY
 
       - name: Test both UIs, render Mermaid diagrams and run all suites
@@ -154,20 +154,11 @@ jobs:
             bash ./vastarmorai-dev.sh --Build --SkipSync
           fi
 
-      - name: Verify the native package and exercise live sessions on release builds
+      - name: Verify the native package, live sessions and resources in Chrome
         id: verify
         env:
           BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}
-        run: |
-          if [[ "$RUNNER_OS" == Linux && -n "$RELEASE_TAG" ]]; then
-            # The live driver sets TMPDIR to its deployment tree. Chrome needs a shorter Unix socket path.
-            chrome_tmp=$(mktemp -d "$RUNNER_TEMP/vai.XXXXXXXX")
-            trap 'rm -rf -- "$chrome_tmp"' EXIT
-            printf '#!/bin/bash\nexport TMPDIR=%q\nexec %q "$@"\n' "$chrome_tmp" "$CHROME_BIN" > "$chrome_tmp/chrome"
-            chmod 700 "$chrome_tmp/chrome"
-            export CHROME_BIN="$chrome_tmp/chrome"
-          fi
-          "$PROJECT_PYTHON" -I -B scripts/verify-ci-package.py
+        run: '"$PROJECT_PYTHON" -I -B scripts/verify-ci-package.py'
 
       - name: Store this attempt's verified package and its manifest
         if: needs.resolve.outputs.tag != ''
@@ -208,7 +199,7 @@ jobs:
     name: Read the ${{ matrix.producer }} materials sample on ${{ matrix.runner }}
     needs: [resolve, build]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
