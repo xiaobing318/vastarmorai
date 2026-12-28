@@ -7,10 +7,10 @@ import time
 class InferenceHandoff:
     """A single worker renews one lease. Only the gateway event loop accesses it."""
 
-    # A stalled worker cannot put foreground callers behind a whole generation.
-    # Cover an entire activity tick and both slot snapshots on the local router.
-    MAX_WAIT = .265
-    LEASE = .35
+    # One speculative decode can hold /slots for several hundred milliseconds.
+    # Bound a lost worker independently of the full five-second drain.
+    MAX_WAIT = 1.0
+    LEASE = 1.1
 
     def __init__(self) -> None:
         self._wave = 0

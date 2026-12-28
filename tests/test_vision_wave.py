@@ -402,6 +402,62 @@ async def test_stream_before_blocked_slot_observation_never_grants_ownership(ser
     assert "never log this" not in caplog.text and "private" not in caplog.text
 
 
+async def test_handoff_waits_for_two_idle_rounds_while_final_residency_still_guards_the_worker(server, monkeypatch):
+    from vastarmorai_service_manager.gateway_priority import InferenceHandoff
+
+    gate = InferenceHandoff()
+    original = model.slot_snapshot
+    quiet, checks = 0, []
+    enter_second, permit_second, checking, finish = (asyncio.Event() for _ in range(4))
+
+    async def slots(client):
+        nonlocal quiet
+        if server.ended:
+            if quiet:
+                enter_second.set()
+                await permit_second.wait()
+            quiet += 1
+        return await original(client)
+
+    async def resident(_):
+        if server.ended:
+            checking.set()
+            await finish.wait()
+        return server.worker
+
+    async def release(wave_id):
+        if server.wave == wave_id:
+            checks.append(quiet)
+            server.wave = 0
+            gate.observe(-wave_id)
+
+    monkeypatch.setattr(model, "slot_snapshot", slots)
+    monkeypatch.setattr(model, "resident", resident)
+    monkeypatch.setattr(wave, "ActivityProbe", type(server))
+    server.release_wave = release
+    async with server.run(1) as task:
+        await server.wait(lambda: server.status().get("requests") and server.status()["requests"][0]["accepted"])
+        gate.observe(server.wave)
+        waiting = asyncio.create_task(gate.before_generation())
+        try:
+            server.idle = False
+            await asyncio.wait_for(enter_second.wait(), 1)
+            await asyncio.sleep(.31)
+            assert not waiting.done() and not checks
+            permit_second.set()
+            await asyncio.wait_for(checking.wait(), 1)
+            await asyncio.wait_for(waiting, .2)
+            assert checks == [2] and not task.done()
+            finish.set()
+            assert all(isinstance(value, _Pause) for value in await task)
+            assert not server.vision.unreleased
+        finally:
+            permit_second.set()
+            finish.set()
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+
+
 @pytest.mark.parametrize("failure", ["slots", "resident", "changed", "unknown", "persistent"])
 async def test_only_transient_attributed_reads_restart_complete_release_proof(server, monkeypatch, caplog, failure):
     caplog.set_level(logging.DEBUG, logger="test-wave")

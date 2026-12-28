@@ -110,6 +110,7 @@ class _Wave:
         self.cancel_ns = 0
         self.phase = "cancel"
         self.quiet = 0
+        self.release_reads = self.first_quiet_ns = self.both_quiet_ns = 0
         self.residency = "unchecked"
         self.queue = "unchecked"
         self.managed = any(r.policy_changed is not None for r in requests)
@@ -485,12 +486,14 @@ class _Wave:
             write("materials-vision-drain event=%s stage=%s error=%s wave=%d request=%d slot=%d "
                   "submitted=%d signalled=%d accepted=%d identity=%s resident=%s quiet=%d remainingMs=%d "
                   "trigger=%s purpose=%s streaming=%d signalNs=%d sampleNs=%d sampledNs=%d samples=%d "
-                  "acceptedNs=%d cancelNs=%d lateBusy=%d lastQueue=%s eventNs=%d",
+                  "acceptedNs=%d cancelNs=%d lateBusy=%d lastQueue=%s "
+                  "releaseReads=%d firstQuietNs=%d bothQuietNs=%d eventNs=%d",
                   event, self.phase, error, self.wave, lane.request, lane.slot,
                   lane.submitted, lane.signalled, lane.accepted, self.uncertain or "unchanged",
                   self.residency, self.quiet, max(0, int((deadline - time.monotonic()) * 1000)),
                   self.trigger, lane.purpose, lane.streaming, lane.signal_ns, lane.sample_ns, lane.sampled_ns,
-                  lane.samples, lane.accepted_ns, self.cancel_ns, lane.late_busy, self.queue, time.monotonic_ns())
+                  lane.samples, lane.accepted_ns, self.cancel_ns, lane.late_busy, self.queue,
+                  self.release_reads, self.first_quiet_ns, self.both_quiet_ns, time.monotonic_ns())
 
     async def confirm_resident(self):
         self.residency = "checking"
@@ -520,6 +523,7 @@ class _Wave:
                     # idle again on a separate server round before reusing slots.
                     await asyncio.sleep(.01)
                     rows = await model.slot_snapshot(self.client)
+                    self.release_reads += 1
                     if rows.keys() != set(self.slots):
                         self.uncertain = "slot-set-changed"
                         raise _Unreleased
@@ -532,6 +536,14 @@ class _Wave:
                     # Other slots may already be processing foreground work.
                     busy = any(rows[lane.slot]["is_processing"] for lane in targets)
                     self.quiet = 0 if busy else self.quiet + 1
+                    if self.quiet == 1:
+                        self.first_quiet_ns = time.monotonic_ns()
+                self.both_quiet_ns = time.monotonic_ns()
+                # Allow foreground work once both slot observations agree.
+                # Keep the background reservation until worker identity has
+                # been confirmed independently. Failure still suspends it.
+                if isinstance(self.probe, ActivityProbe) and not self.uncertain:
+                    await self.probe.release_wave(self.wave)
                 self.phase = "resident"
                 await self.confirm_resident()
                 return

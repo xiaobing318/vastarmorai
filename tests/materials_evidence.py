@@ -182,7 +182,8 @@ def drain_diagnostics(logs: Path) -> None:
                          r" error=[_A-Za-z]\w* wave=\d+ request=\d+ slot=\d+ submitted=\d signalled=\d accepted=\d"
                          r" identity=[a-z-]+ resident=[a-z-]+ quiet=\d+ remainingMs=-?\d+"
                          r"(?: trigger=[a-z-]+ purpose=\w+ streaming=\d signalNs=\d+ sampleNs=\d+ sampledNs=\d+"
-                         r" samples=\d+ acceptedNs=\d+ cancelNs=\d+ lateBusy=\d lastQueue=[a-z]+ eventNs=\d+)?")
+                         r" samples=\d+ acceptedNs=\d+ cancelNs=\d+ lateBusy=\d lastQueue=[a-z]+"
+                         r"(?: releaseReads=\d+ firstQuietNs=\d+ bothQuietNs=\d+)? eventNs=\d+)?")
     for path in logs.glob("supervisor.log*"):
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
