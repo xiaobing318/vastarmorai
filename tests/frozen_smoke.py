@@ -145,13 +145,10 @@ def verify_bundle_resources(bundle: Path) -> dict:
         preset = resolve_path(raw[name]["modelsPreset"], config_path.parent)
         if not preset.is_relative_to((bundle / "configure").resolve()) or not preset.is_file():
             raise RuntimeError(f"Bundled {name} does not locate its model preset: {preset}")
+    from scripts.private_files import PUBLIC_MANUALS
+
     docs = [f"src/{name}/{name}.md" for name in packages]
-    if (bundle / "configure/README.md").is_file():
-        docs.append("configure/README.md")
-    for relative in [
-        "README.md", "docs/development.md", "docs/environment.md",
-        "docs/materials-sync.md", "docs/materials-retrieval.md", *docs,
-    ]:
+    for relative in (*PUBLIC_MANUALS, *docs):
         document = bundle / relative
         text = document.read_text(encoding="utf-8")
         for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", text):

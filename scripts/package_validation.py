@@ -18,7 +18,7 @@ from importlib.metadata import PackageNotFoundError, version as installed_versio
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
-from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX
+from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX, PUBLIC_MANUALS
 from scripts.temporary_workspace import temporary_workspace
 from vastarmorai_service_manager import update_package
 from vastarmorai_service_manager.state import io_directory
@@ -139,9 +139,7 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
         (PROJECT / "scripts/update.schema.json", bundle / "_internal/update.schema.json"),
         (PROJECT / "vastarmorai.schema.json", bundle / "_internal/vastarmorai.schema.json"),
         (PROJECT / "vastarmorai.schema.json", defaults / "vastarmorai.schema.json"),
-        (PROJECT / "docs/environment.md", defaults / "docs/environment.md"),
-        (PROJECT / "docs/materials-sync.md", defaults / "docs/materials-sync.md"),
-        (PROJECT / "docs/materials-retrieval.md", defaults / "docs/materials-retrieval.md"),
+        *((PROJECT / name, defaults / name) for name in PUBLIC_MANUALS),
     ]
     for license_file in (PROJECT / "packaging/licenses").glob("*.txt"):
         source_files.append((license_file, bundle / "tools/licenses" / license_file.name))
@@ -317,7 +315,7 @@ def _deb_payload(snapshot: Path, stage: Path, version: str) -> Path:
         if path.read_bytes() != expected.encode("utf-8") or os.access(path, os.X_OK) != executable:
             raise ValueError(f"Invalid DEB launcher or integration file: {target}")
     manuals = root / "usr/share/doc/vastarmorai"
-    for name in ("README.md", "docs/environment.md", "docs/development.md", "configure/README.md"):
+    for name in PUBLIC_MANUALS:
         if not (manuals / name).is_file():
             raise ValueError(f"Missing DEB manual: {name}")
     for path in manuals.rglob("*"):
