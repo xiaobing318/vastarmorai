@@ -611,7 +611,9 @@ def test_http_tail_is_drained_without_changing_visible_token_time(tail, capsys, 
             now[0] += 15
             yield b'data: {"choices":[{"delta":{"reasoning_content":"private-thought"}}]}\n\n'
             now[0] += 40
-            yield b'data: {"choices":[{"delta":{"content":"private-answer"}}]}\n\n'
+            yield (b'data: {"choices":[{"delta":{"content":"private-answer"}}],'
+                   b'"timings":{"prompt_n":9,"predicted_n":17,"draft_n":0,"prompt_ms":"private",'
+                   b'"draft_n_accepted":-1,"cache_n":true,"private":881}}\n\n')
             now[0] += 20
             if tail != "missing":
                 yield b"data: [DONE]\n\n"
@@ -647,6 +649,8 @@ def test_http_tail_is_drained_without_changing_visible_token_time(tail, capsys, 
     assert "private" not in output and latency.SHORT_PROMPT not in output and "localhost" not in output
     record = json.loads(output)
     assert record["sawReasoning"] and not record["budgetExhausted"]
+    assert record["firstReasoningMs"] == 15 and record["reasoningChars"] == len("private-thought")
+    assert record["timings"] == {"prompt_n": 9, "predicted_n": 17, "draft_n": 0}
     assert record["answerBudget"] == latency.ANSWER_BUDGET
     assert record["firstTokenMs"] == 55 and record["firstTokenNs"] - record["startedNs"] == 55_000_000
     assert record["outcome"] == ("ok" if tail == "complete" else "failed")

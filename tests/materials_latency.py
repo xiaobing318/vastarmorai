@@ -30,6 +30,8 @@ SHORT_PROMPT = "请只回答一个汉字，好。"
 # Some templates use reasoning tokens even when enable_thinking is false.
 # Allow the same answer budget for every model and time only visible text.
 ANSWER_BUDGET = 2048
+_TIMINGS = ("cache_n", "prompt_n", "prompt_ms", "predicted_n", "predicted_ms",
+            "predicted_per_second", "draft_n", "draft_n_accepted")
 _OBSERVATION: ContextVar[dict | None] = ContextVar("foreground_observation", default=None)
 _SAFE_WORDS = {
     "latencySample", "latencySummary", "gatewayBaseline", "vision", "deep", "index", "wave", "crawl",
@@ -100,7 +102,7 @@ def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[st
     started = time.monotonic_ns()
     if record is not None:
         record.update(startedNs=started, sawDone=False, answerBudget=ANSWER_BUDGET,
-                      sawReasoning=False, budgetExhausted=False)
+                      sawReasoning=False, reasoningChars=0, budgetExhausted=False)
     with chat.stream("POST", "/v1/chat/completions", json=body) as stream:
         stream.raise_for_status()
         for line in stream.iter_lines():
@@ -114,11 +116,18 @@ def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[st
                 if record is not None:
                     record.update(sawDone=True, doneNs=time.monotonic_ns())
                 continue
-            for choice in json.loads(data)["choices"]:
+            frame = json.loads(data)
+            if record is not None and isinstance(timings := frame.get("timings"), dict):
+                record["timings"] = {k: timings[k] for k in _TIMINGS if type(timings.get(k)) in (float, int)
+                                     and math.isfinite(timings[k]) and timings[k] >= 0}
+            for choice in frame["choices"]:
                 delta = choice.get("delta", {})
                 if record is not None:
-                    if delta.get("reasoning_content"):
-                        record["sawReasoning"] = True
+                    if thought := delta.get("reasoning_content"):
+                        if not record["sawReasoning"]:
+                            record["firstReasoningMs"] = (time.monotonic_ns() - started) / 1_000_000
+                            record["sawReasoning"] = True
+                        record["reasoningChars"] += len(thought)
                     if choice.get("finish_reason") == "length":
                         record["budgetExhausted"] = True
                 content = delta.get("content")
