@@ -280,9 +280,16 @@ def test_abandoned_task_expiry_waits_for_streams_and_survives_write_failure(tmp_
     writes.active = 0
     run.poll()
     assert state.read_json(run.manager.preparation.response)["status"] == "failed"
-    assert writes.tasks and taskflow.task_summary(db)["incompleteTasks"] == 0
+    assert task["id"] in writes.tasks
+    # Startup refuses an unknown trigger. Inspect the failed write directly
+    # and remove the fault before asking the normal reporting path to reopen.
+    with pytest.raises(sqlite3.DatabaseError):
+        taskflow.task_summary(db)
     with closing(sqlite3.connect(db)) as conn, conn:
+        assert conn.execute("SELECT state,ended FROM webui_tasks WHERE id=?",
+                            (task["id"],)).fetchone() == ("running", None)
         conn.execute("DROP TRIGGER fail")
+    assert taskflow.task_summary(db)["incompleteTasks"] == 0
     intent.active = False
     run.poll()
     intent.active = True
