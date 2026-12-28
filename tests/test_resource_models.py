@@ -6,6 +6,23 @@ import httpx
 import pytest
 
 from vastarmorai_service_manager import analytics_sampler, resource_models
+from vastarmorai_service_manager.supervisor import Supervisor
+
+
+def test_resource_report_distinguishes_same_name_models_by_source():
+    common = {"name": "same", "status": "loaded", "at": 12}
+    main = {**common, "generation": "a", "promptTps": 12}
+    embedding = {**common, "generation": "embedding-1", "slots": 4}
+    supervisor = SimpleNamespace(
+        sampler=SimpleNamespace(resource_models=lambda: [main]),
+        materials_sync=SimpleNamespace(embedding=SimpleNamespace(resource_model=lambda: embedding)),
+    )
+    assert Supervisor._resource_models(supervisor) == [
+        {**main, "role": "main"}, {**embedding, "role": "embedding"},
+    ]
+    supervisor.materials_sync = None
+    assert Supervisor._resource_models(supervisor) == [{**main, "role": "main"}]
+    assert "role" not in main and "role" not in embedding
 
 
 def model(name, status="loaded", port=9001):

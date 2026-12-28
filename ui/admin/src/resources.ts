@@ -1,6 +1,7 @@
 export type Reading = number | null | undefined;
 
 export interface Model {
+  role?: 'main' | 'embedding' | null;
   name?: string | null;
   status?: string | null;
   generation?: string | number | null;
@@ -116,26 +117,34 @@ export function currentModel(sample: Sample, model: Model) {
   return model.status === 'loaded' && !stale(model.at, sample.at);
 }
 
+// Worker generations change on reload. The chart belongs to the role and model ID.
+export function modelKey({ role, name }: Model) {
+  if (name && (role === 'main' || role === 'embedding')) return role + ':' + name;
+}
+
 export function modelsWithRates(samples: Sample[], seconds: number) {
-  const names = new Set<string>();
+  const keys = new Set<string>();
   const start = (samples.at(-1)?.at ?? 0) - seconds;
   for (const sample of samples) {
     if (sample.at < start) continue;
     for (const model of sample.models ?? []) {
-      if (model.name && currentModel(sample, model) &&
-          (known(model.promptTps) || known(model.generationTps))) names.add(model.name);
+      const key = modelKey(model);
+      if (key && currentModel(sample, model) &&
+          (known(model.promptTps) || known(model.generationTps))) keys.add(key);
     }
   }
-  return names;
+  return keys;
 }
 
 // Model and host samples arrive independently. A repeated model observation
 // must not extend a throughput measurement into another interval.
-export function modelTrend(name: Model['name'], field: 'promptTps' | 'generationTps') {
+export function modelTrend(target: Model, field: 'promptTps' | 'generationTps') {
+  const key = modelKey(target);
+  const matches = (model: Model) => modelKey(model) === key;
   return (sample: Sample, previous?: Sample) => {
-    const model = name && sample.models?.find(m => m.name === name);
+    const model = key && sample.models?.find(matches);
     if (!model || !currentModel(sample, model)) return null;
-    const before = previous?.models?.find(m => m.name === name);
+    const before = previous?.models?.find(matches);
     if (before && (model.generation == null || model.generation !== before.generation ||
       (known(before.at) && known(model.at) && model.at <= before.at))) return null;
     return model[field];

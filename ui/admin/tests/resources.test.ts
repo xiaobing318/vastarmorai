@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import {
-  bytes, currentModel, measure, modelTrend, modelsWithRates, percent, resourceReader, stale, timeOf, trend,
+  bytes, currentModel, measure, modelKey, modelTrend, modelsWithRates, percent, resourceReader, stale, timeOf, trend,
   type Model, type ResourceReport, type Sample,
 } from '../src/resources.ts';
 import { adminServer } from './vite-unit.ts';
@@ -61,29 +61,63 @@ test('a first reading is centered and short histories use the available time spa
 });
 
 test('retain historical charts after unload but skip empty metrics for status-only models', () => {
+  const main: Model = { role: 'main', name: 'main' };
   const samples: Sample[] = [
-    { at: 1, models: [{ name: 'main', status: 'loaded', at: 1, generationTps: 0 }] },
+    { at: 1, models: [{ ...main, status: 'loaded', at: 1, generationTps: 0 }] },
     { at: 180, models: [
-      { name: 'main', status: 'sleeping', at: 180, generationTps: 8 },
-      { name: 'embeddings', status: 'loaded', at: 180, context: 32768, slots: 4 },
+      { ...main, status: 'sleeping', at: 180, generationTps: 8 },
+      { role: 'embedding', name: 'embeddings', status: 'loaded', at: 180, context: 32768, slots: 4 },
     ] },
   ];
-  assert.deepEqual([...modelsWithRates(samples, 900)], ['main']);
+  assert.deepEqual([...modelsWithRates(samples, 900)], [modelKey(main)]);
   assert.equal(modelsWithRates(samples, 60).size, 0);
 });
 
 test('model charts never join different workers, repeated or sleeping model samples', () => {
+  const primary: Model = { role: 'main', name: 'primary' };
   function sample(at: number, overrides: Model = {}): Sample {
-    const model = { at, name: 'primary', status: 'loaded', generation: 'a', promptTps: 7, ...overrides };
+    const model = { ...primary, at, status: 'loaded', generation: 'a', promptTps: 7, ...overrides };
     return { at, models: [{ ...model, name: 'other', promptTps: 19 }, model] };
   }
   const samples = [
     sample(10), sample(15, { at: 10 }), sample(20, { promptTps: 0 }),
     sample(25, { generation: 'b' }), sample(30, { generation: 'b' }), sample(35, { status: 'sleeping' }),
   ];
-  const plot = trend(samples, modelTrend('primary', 'promptTps'), 900, 5);
+  const plot = trend(samples, modelTrend(primary, 'promptTps'), 900, 5);
   assert.deepEqual(plot.points.map(p => [p.at, p.value]), [[10, 7], [20, 0], [30, 7]]);
   assert.equal(plot.line.match(/M/g)?.length, 3);
+});
+
+test('status-only embeddings cannot borrow rates from a same-name main model', () => {
+  const main: Model = { role: 'main', name: 'same', status: 'loaded', at: 1, promptTps: 12 };
+  const embedding: Model = { role: 'embedding', name: 'same', status: 'loaded', at: 1, slots: 4 };
+  const sample = { at: 1, models: [main, embedding] };
+  const rates = modelsWithRates([sample], 60);
+  assert.deepEqual([...rates], [modelKey(main)]);
+  assert.notEqual(modelKey(main), modelKey(embedding));
+  assert.equal(modelTrend(main, 'promptTps')(sample), 12);
+  assert.equal(modelTrend(embedding, 'promptTps')(sample) ?? null, null);
+  const untagged = { ...main, role: null };
+  assert.equal(modelsWithRates([{ at: 1, models: [untagged] }], 60).size, 0);
+  assert.equal(modelTrend(untagged, 'promptTps')(sample), null);
+});
+
+test('same-name models keep independent worker boundaries and stale observations across row reordering', () => {
+  const main: Model = { role: 'main', name: 'same', status: 'loaded', generation: 'a', generationTps: 1 };
+  const embedding: Model = { ...main, role: 'embedding', generationTps: 2 };
+  const samples: Sample[] = [
+    { at: 20, models: [{ ...main, at: 20 }, { ...embedding, at: 20 }] },
+    { at: 25, models: [{ ...embedding, at: 25 }, { ...main, at: 25, generation: 'b' }] },
+    { at: 30, models: [{ ...main, at: 30, generation: 'b' }, { ...embedding, at: 10 }] },
+    { at: 35, models: [{ ...embedding, at: 35 }, { ...main, at: 35, generation: 'b' }] },
+  ];
+  assert.equal(modelsWithRates(samples, 60).size, 2);
+  assert.deepEqual([...modelsWithRates([samples[2]], 60)], [modelKey(main)]);
+  const plot = (model: Model) => trend(samples, modelTrend(model, 'generationTps'), 60, 5);
+  assert.deepEqual(plot(main).points.map(p => [p.at, p.value]), [[20, 1], [30, 1], [35, 1]]);
+  assert.deepEqual(plot(embedding).points.map(p => [p.at, p.value]), [[20, 2], [25, 2], [35, 2]]);
+  assert.equal(plot(main).line.match(/M/g)?.length, 2);
+  assert.equal(plot(embedding).line.match(/M/g)?.length, 2);
 });
 
 test('only one read runs per page and cancellation ignores both late data and failures', async () => {

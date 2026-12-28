@@ -708,10 +708,11 @@ class Supervisor:
                     for name, row in self.snapshot.items()]
 
     def _resource_models(self) -> list[dict]:
-        models = self.sampler.resource_models()
+        # The main router and embedding worker can publish the same model ID.
+        models = [{**row, "role": "main"} for row in self.sampler.resource_models()]
         if self.materials_sync is not None:
             if embedding := self.materials_sync.embedding.resource_model():
-                models.append(embedding)
+                models.append({**embedding, "role": "embedding"})
         return models
 
     def refresh_snapshot(self) -> None:

@@ -35,13 +35,13 @@ function snapshot(): ResourceReport {
           memoryTemperature: null, linkSpeed: '32 GT/s', linkWidth: 16,
         })),
         models: [{
-          at, name: 'demo-model', generation: 'a', status: 'loaded',
+          at, role: 'main', name: 'demo-model', generation: 'a', status: 'loaded',
           active: 1, queued: 0, slots: 8, used: 6500, context: 65536, highWater: 3100,
           generationTps: 12, promptTps: 123, nativePromptTps: 150, nativeGenerationTps: 32,
         }, {
-          at, name: 'sleeping-model', status: i < 120 ? 'loaded' : 'sleeping',
+          at, role: 'main', name: 'sleeping-model', status: i < 120 ? 'loaded' : 'sleeping',
           generation: 'b', generationTps: i < 120 ? 14 : 999,
-        }, { at, name: 'embedding-model', status: 'loaded', slots: 4, context: 16384 }],
+        }, { at, role: 'embedding', name: 'demo-model', status: 'loaded', slots: 4, context: 16384 }],
       };
     }),
     servicesAt: now, servicesStale: false, services: [{ id: 'gateway', status: 'ready', restarts: 0 }],
@@ -106,6 +106,10 @@ async function exercise() {
     page.textContent.includes('3,100 tokens') && !page.textContent.includes('999 tok/s'),
     'Context accounting or sleeping metrics are incorrect');
   const compact = page.querySelectorAll('.res-model.compact');
+  expect(get('.res-model h3').textContent === '主模型 · demo-model' &&
+    get('.res-model input[aria-label="主模型 · demo-model 预填吞吐"]').ariaValueText?.endsWith('123 tok/s') &&
+    compact[1]?.querySelector('h3')?.textContent === '嵌入模型 · demo-model',
+    'Model titles and throughput labels must distinguish roles even for identical names');
   expect(compact.length === 2 && !compact[1].querySelector('svg') && compact[1].textContent?.includes('16,384 tokens') &&
     compact[1].textContent.includes('槽位 4'), 'Status-only model lost known limits or kept empty charts');
   get('.res-model details summary').click();
@@ -132,7 +136,8 @@ async function exercise() {
   await settle();
   expect(innerWidth === 390 && document.documentElement.scrollWidth <= innerWidth, 'Mobile layout escaped its viewport');
   expect(resources.textContent === 'Resources' && get('.res-period [aria-pressed=true]').textContent?.trim() === '1 min' &&
-    page.textContent?.includes('Recent requests') && page.textContent.includes('Sleeping'),
+    page.textContent?.includes('Recent requests') && page.textContent.includes('Sleeping') &&
+    page.textContent.includes('Main model · demo-model') && page.textContent.includes('Embedding model · demo-model'),
     'Language switch lost the current window or failed to translate content');
   mode('powerWatts').click();
   await settle();

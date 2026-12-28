@@ -3,7 +3,7 @@
   import { readableError, statusLabel, type Localize } from './api';
   import ResourceTrend from './ResourceTrend.svelte';
   import {
-    bytes, currentModel, known, measure, modelTrend, modelsWithRates, percent, resourceReader,
+    bytes, currentModel, known, measure, modelKey, modelTrend, modelsWithRates, percent, resourceReader,
     stale, timeOf, trendStart, type Metric, type Model, type Reading, type ResourceReport,
   } from './resources';
   import './resources.css';
@@ -73,6 +73,13 @@
   let gpuField = $state<'usage' | 'vramUsed' | 'powerWatts'>('usage');
   const gpuMetric = $derived(gpuMetrics.find(m => m.field === gpuField)!);
 
+  function modelTitle(model: Model) {
+    const name = model.name || t('未知模型', 'Unknown model');
+    if (model.role === 'main') return t('主模型', 'Main model') + ' · ' + name;
+    if (model.role === 'embedding') return t('嵌入模型', 'Embedding model') + ' · ' + name;
+    return name;
+  }
+
   function status(value: string | null | undefined) {
     switch (value) {
       case 'loaded': return t('已加载', 'Loaded');
@@ -135,7 +142,7 @@
     <div class="res-cell" class:blue={prefill}>
       <h4>{label}</h4>
       {#if values}<strong>{speed(prefill ? values.promptTps : values.generationTps)}</strong>{/if}
-      {@render graph(name + ' ' + label, modelTrend(model.name, prefill ? 'promptTps' : 'generationTps'), speed, undefined)}
+      {@render graph(name + ' ' + label, modelTrend(model, prefill ? 'promptTps' : 'generationTps'), speed, undefined)}
       {#if values}
         <p>{t('原生均值', 'Native average')} {speed(prefill ? values.nativePromptTps : values.nativeGenerationTps)}</p>
       {/if}
@@ -269,11 +276,12 @@
     </div>
 
     <h2 class="res-section">{t('模型与吞吐', 'Models and throughput')}</h2>
-    {#each latest.models ?? [] as model}
+    {#each latest.models ?? [] as model (modelKey(model) ?? model)}
       {@const old = hostOld || stale(model.at, now)}
       {@const values = currentModel(latest, model) ? model : undefined}
-      {@const name = model.name || t('未知模型', 'Unknown model')}
-      {@const history = withRates.has(name)}
+      {@const name = modelTitle(model)}
+      {@const key = modelKey(model)}
+      {@const history = key && withRates.has(key)}
       {@const compact = !values || !history}
       <section class="panel res-model" class:compact>
         <header class="res-row">

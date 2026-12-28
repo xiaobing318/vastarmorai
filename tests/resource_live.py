@@ -53,6 +53,13 @@ def _request(url: str, model: str, key: str, marker: str) -> dict:
                 "streamMs": round(1000 * (time.monotonic() - started), 1)}
 
 
+def _main_rows(samples, name):
+    for sample in samples:
+        for row in sample["models"]:
+            if row["role"] == "main" and row["name"] == name:
+                yield row
+
+
 def _wait(client: httpx.Client, model: str, predicate, *, timeout: int = 65):
     deadline = time.monotonic() + timeout
     while True:
@@ -62,13 +69,14 @@ def _wait(client: httpx.Client, model: str, predicate, *, timeout: int = 65):
         assert len(report["samples"]) <= 180 and len(report["requests"]) <= 20
         if report["samples"] and not report["stale"]:
             current = report["samples"][-1]
-            row = next((item for item in current["models"] if item["name"] == model), None)
+            row = next(_main_rows([current], model), None)
             if row and row["status"] == "loaded" and predicate(report, row):
                 return report, current, row
         if time.monotonic() >= deadline:
-            states = [(item["name"], item["status"]) for item in report["samples"][-1]["models"]] if report["samples"] else []
+            latest = report["samples"][-1]["models"] if report["samples"] else []
+            states = [(item["role"], item["name"], item["status"]) for item in latest]
             outcomes = [(r["route"], r["outcome"], r["status"]) for r in report["requests"]]
-            series = [r for point in report["samples"] for r in point["models"] if r["name"] == model]
+            series = _main_rows(report["samples"], model)
             rates = [r.get("generationTps") for r in series if r.get("generationTps") is not None]
             raise TimeoutError(f"未等到预期资源样本 {states}，请求摘要 {outcomes}，"
                                f"有效生成窗口 {len(rates)}，峰值 {max(rates, default=None)}")
@@ -88,7 +96,7 @@ def _history(client, page, name, initial, run):
         timestamps = [item["at"] for item in samples]
         assert 1 <= len(samples) <= 180 and timestamps[-1] - timestamps[0] < 900
         assert all(left < right for left, right in zip(timestamps, timestamps[1:]))
-        assert any(row["name"] == name and row["status"] == "loaded" for row in samples[-1]["models"])
+        assert any(row["status"] == "loaded" for row in _main_rows(samples[-1:], name))
         maximum = max(maximum, len(samples))
         largest = max(largest, max((b - a for a, b in zip(timestamps, timestamps[1:])), default=0))
         if timestamps[-1] >= expiry + 10:
@@ -133,7 +141,8 @@ def _exercise(args, client, gateway, password, key, run):
             field.press("Enter")
             tab = re.compile(r"^(资源监控|Resources)$")
             page.get_by_role("tab", name=tab).click()
-            expect(page.locator(".res-model").filter(has_text=args.model).first).to_be_visible(timeout=15_000)
+            title = re.compile(r"^(主模型|Main model) · " + re.escape(args.model) + "$")
+            expect(page.get_by_role("heading", name=title)).to_be_visible(timeout=15_000)
             other = session.new_page()
             other.goto(str(client.base_url))
             other.get_by_role("tab", name=tab).click()
@@ -151,12 +160,11 @@ def _exercise(args, client, gateway, password, key, run):
             # immediately after completion. The counter only settles on slot release.
             report, sample, row = _wait(client, args.model, lambda r, m:
                 r["samples"][-1]["at"] > before and any(
-                    item["name"] == args.model and item["at"] >= before and (item.get("generationTps") or 0) > 0
-                    for point in r["samples"] for item in point["models"]) and any(
+                    item["at"] >= before and (item.get("generationTps") or 0) > 0
+                    for item in _main_rows(r["samples"], args.model)) and any(
                     req["route"] == "llama_completion" and req["outcome"] == "complete"
                     and req["status"] == 200 for req in r["requests"]))
-            series = [item for point in report["samples"] for item in point["models"]
-                      if item["name"] == args.model and item["at"] >= before]
+            series = [item for item in _main_rows(report["samples"], args.model) if item["at"] >= before]
             busy = any(item.get("active") for item in series)
             run.event("stream", **stream, observedBusy=busy,
                       peakWindowTps=max(item.get("generationTps") or 0 for item in series))
