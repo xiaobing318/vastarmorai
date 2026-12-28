@@ -376,6 +376,12 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     sync["hybrid"] = missing or args.hybrid
     if sync["hybrid"] or getattr(args, "materials_only", False):
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
+    if getattr(args, "capture_originals", False):
+        from tests.materials_capture import IDLE_SECONDS
+
+        if restart or snapshot or sync["enabled"] or sync["hybrid"] or not (offline and args.live):
+            raise ValueError("官网原件捕获仅允许新的隔离配置，关闭自动更新与混合索引")
+        sync["idleSeconds"] = IDLE_SECONDS
     if (args.latency or getattr(args, "live", False)) and not missing:
         raw["logging"]["level"] = "DEBUG"
     if args.full_update and not args.manual_update and snapshot is None and not restart:
