@@ -2,8 +2,9 @@
 
 import pytest
 
+from tests.test_knowledge_batch import cancel
 from tests.test_knowledge_store import _KEY
-from tests.test_knowledge_worker import service
+from tests.test_knowledge_worker import service, submit
 from tests.test_official_store import _copy as _official, _install
 from tests.test_preview_store import _add as _add_picture
 from tests.test_review_ledger import _OWNER, _checked, _commit
@@ -112,3 +113,26 @@ def test_existing_candidate_prevents_admission_but_a_draft_never_blocks_it(repo,
     _checked(repo, body, "staged")
     repo.activate(candidate, head.active)
     assert repo.head().active == candidate and repo.head().pending is None
+
+
+async def test_batch_undo_conflicts_once_and_can_be_retried_after_the_refusal(repo, service):
+    runner, probe = service
+    _publish(repo, _copy(repo))
+    queue = runner.queue
+    batch = submit(queue)
+    assert await runner.step(probe) and await runner.step(probe)
+    before = repo.head()
+    body = _body(runner.scheduler, _ID, refuse=True)
+    worker = _commit(runner.scheduler, body)
+    cancel(queue, batch)
+    assert worker.urgent()
+    assert await runner.step(probe, defer_inference=True)
+    assert queue.batch_status(batch)[0]["status"] == "conflict"
+    assert repo.head() == before and not worker.urgent()
+    assert await worker.step(probe)
+    _checked(repo, body, "done")
+    cancel(queue, batch)
+    assert await runner.step(probe, defer_inference=True)
+    assert queue.batch_status(batch)[0]["status"] == "cancelled"
+    assert [item["id"] for item in store.list_entries(repo)] == [_ID]
+    assert _AUTO not in str(repo.snapshot().knowledge)
