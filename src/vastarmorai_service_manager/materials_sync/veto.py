@@ -1,10 +1,14 @@
 """Negative decisions, scoped to published originals and independent of private proposals.
 
-Framed occurrences keep four digests in reviewDenials: the exact occurrence,
-its original layout, the sealed rendering with that occurrence, and the
-original page with the claim's kind, row, value and inference role. The last
-digest can only remove previously issued opinions. A new rendering or an
-incoming replacement still requires a unique match on the sealed evidence.
+Manual opinions and sealed occurrences keep four digests in reviewDenials.
+These identify the exact occurrence, its original layout, its physical
+source with that occurrence, and the source locator with the claim's kind,
+row, value and role. The last digest can only remove matching opinions.
+A change of layout still requires a unique match on the sealed evidence.
+
+Official opinions retain a proof digest, the numbered occurrence on the
+attachment and its unnumbered scope. The latter two survive changes to
+unrelated page text. None of these digests can authorize an excerpt.
 """
 
 from __future__ import annotations
@@ -45,18 +49,16 @@ def _occurrences(records, item, kind, tokens):
     if not tokens:
         return
     anchor = knowledge_retained._original(item)
-    bindings = {}
-    if item.get("frameSet"):
-        bindings = {key: [key, item["skipLayout"], identity, scope]
-                    for key, identity, scope, _ in _positions(item) if identity and key in tokens}
-        # A portable explicit withdrawal can have a sparse position only.
-        # Its sealed decision must already exist, never mint a weaker record.
-        if missing := tokens - bindings.keys():
-            known = {value[0] for k, a, value in records.values()
-                     if k == kind and a == anchor and isinstance(value, list)}
-            if not missing <= known:
-                raise ValueError(_INVALID)
-            tokens = bindings.keys()
+    bindings = {key: [key, item["skipLayout"], identity, scope]
+                for key, identity, scope, _ in _positions(item) if identity and key in tokens}
+    # A portable explicit withdrawal can have a sparse position only.
+    # Its sealed decision must already exist, never mint a weaker record.
+    if missing := tokens - bindings.keys():
+        known = {value[0] for k, a, value in records.values()
+                 if k == kind and a == anchor and isinstance(value, list)}
+        if (item.get("frameSet") or kind == "manualOpinion") and not missing <= known:
+            raise ValueError(_INVALID)
+        tokens = tokens - (missing & known)
     for token in tokens:
         _add(records, kind, anchor, bindings.get(token, token))
 
@@ -73,10 +75,14 @@ def _checked(records):
             if not isinstance(value, list) or not 3 <= len(value) <= 128:
                 raise ValueError(_INVALID)
             values = value
-        elif kind in _OCCURRENCES and isinstance(value, list):
+        elif kind == "opinion":
+            if not isinstance(value, list) or len(value) != 3:
+                raise ValueError(_INVALID)
+            values = value
+        elif kind == "manualOpinion" or kind == "position" and isinstance(value, list):
             # All fields are digests. Only historical denials can use the fourth
             # (source page, channel, row, value and inference role) without the raster.
-            if len(value) != 4:
+            if not isinstance(value, list) or len(value) != 4:
                 raise ValueError(_INVALID)
             values = value
         else:
@@ -101,6 +107,24 @@ def _opinion(owner, digest, decision):
     """Bind the model's specific occurrence. Its physical frame has a separate safety policy."""
     return proof.digest(["opinion", owner, digest, decision["origin"], decision["kind"],
                          decision["index"], decision["digest"]])
+
+
+def _official_position(anchor, part, point):
+    """Keep the exact URL, member and fragment independently of the surrounding document."""
+    scope = proof.digest([anchor, proof.origin(part, ""), point["kind"], point.get("row", 0), point["digest"]])
+    return proof.digest([scope, point["index"]]), scope
+
+
+def _present(part, point, scope):
+    """A sparse refusal still distinguishes coincident values at other ordinals."""
+    kind = point["kind"]
+    placeholders = part.get("opinionVetoes", {}).get(kind, {})
+    for i, value in enumerate(proof.values(part, kind)):
+        if not proof.is_inference(part, kind, i):
+            continue
+        digest = proof.digest(value) if value is not None else placeholders.get(str(i))
+        if digest == point["digest"]:
+            yield proof.digest([scope, i])
 
 
 def official_scope(part):
@@ -151,7 +175,8 @@ class Index:
     opinions: dict = field(default_factory=lambda: defaultdict(set))
     bindings: dict = field(default_factory=lambda: defaultdict(list))
     unframed: set = field(default_factory=set)
-    official_opinions: dict = field(default_factory=lambda: defaultdict(set))
+    official_opinions: dict = field(default_factory=lambda: defaultdict(dict))
+    official_sites: dict = field(default_factory=lambda: defaultdict(set))
     unsafe: dict = field(default_factory=lambda: defaultdict(set))
 
     def bind(self, item, *, strict=False):
@@ -202,12 +227,30 @@ class Index:
             current.opinions = self.opinions | {anchor: self.opinions[anchor] | opinions}
         return current
 
-    def opinion(self, row):
+    def opinion(self, row, part=None, *, source=None):
         point = row.get("proof") or row.get("_viewpoint")
         if not self.official_opinions or row.get("method") != "understanding" or not point:
             return False
         owner, digest = row["owner"], row["sha256"]
-        return _opinion(owner, digest, point) in self.official_opinions.get(_official(owner, digest), ())
+        anchor = _official(owner, digest)
+        if not (opinions := self.official_opinions.get(anchor)):
+            return False
+        token = _opinion(owner, digest, point)
+        if part is None and source:
+            copy = source.get("understanding", {})
+            part = next((p for p in copy.get("fragments", ()) if p.get("sha256") == digest
+                         and proof.origin(p, copy.get("binding")) == point["origin"]), None)
+        if part is None:
+            return token in opinions
+        if not proof.is_inference(part, point["kind"], point["index"]):
+            return False
+        occurrence, scope = _official_position(anchor, part, point)
+        if token in opinions and opinions[token] != (occurrence, scope):
+            raise ValueError(_INVALID)
+        refused = self.official_sites.get((anchor, scope))
+        if not refused:
+            return False
+        return occurrence in refused or not refused.issubset(_present(part, point, scope))
 
     def unsafe_part(self, part):
         from .knowledge_store import preview_blocked
@@ -280,7 +323,13 @@ def index(db):
         elif kind == "manualOpinion":
             result.opinions[anchor].add(value)
         elif kind == "opinion":
-            result.official_opinions[anchor].add(value)
+            token, occurrence, scope = value
+            if token in result.official_opinions[anchor]:
+                # Equal records already share one key. A second binding for
+                # the same decision would make the result depend on row order.
+                raise ValueError(_INVALID)
+            result.official_opinions[anchor][token] = occurrence, scope
+            result.official_sites[anchor, scope].add(occurrence)
         elif kind == "unsafe":
             result.unsafe[anchor].add(value)
     return result
@@ -388,7 +437,7 @@ def _scope(db, version=None):
 def _scoped(records, scope):
     anchors, owners, framed = scope
     kept = {k: r for k, r in records.items() if r[0] in anchors.get(r[1], ())}
-    if any((anchor in framed) != isinstance(value, list)
+    if any(anchor in framed and not isinstance(value, list)
            for kind, anchor, value in kept.values() if kind in _OCCURRENCES):
         raise ValueError(_INVALID)
     revoked = {value: owners[anchor] for kind, anchor, value in kept.values() if kind == "revoke"}
@@ -453,7 +502,7 @@ def remember_manual(db, decisions):
     from .knowledge_store import preview_hold
     from .repository import _update_observations
 
-    records = _checked(_read(db)) if any(p.get("frameSet") and p.get("reviewPositions") for p in decisions) else {}
+    records = _checked(_read(db)) if any(p.get("reviewPositions") for p in decisions) else {}
     for item in decisions:
         _manual(records, item)
     # The text decision binds the ordered attachments. An HTML image ordinal alone
@@ -488,10 +537,11 @@ def remember_official_opinions(db, rows):
     from .repository import _revoke_reviews, _update_observations
 
     records = {}
-    for row in rows:
+    for part, row in rows:
         owner, digest = row["owner"], row["sha256"]
         point = row.get("proof") or row["_viewpoint"]
-        _add(records, "opinion", _official(owner, digest), _opinion(owner, digest, point))
+        anchor = _official(owner, digest)
+        _add(records, "opinion", anchor, [_opinion(owner, digest, point), *_official_position(anchor, part, point)])
     if records:
         _update_observations(db, RECORD, _checked(records))
         _revoke_reviews(db, {})
@@ -582,7 +632,7 @@ def _manual_hit(item, limits):
 
 def denied(row, source, limits):
     """An exact veto follows every matching claim. Only machine decisions defer on overlap."""
-    if limits.opinion(row) or limits.unsafe_row(row, source):
+    if limits.opinion(row, source=source) or limits.unsafe_row(row, source):
         return True
     keys = reviews_cache.prior_claims(row)
     keys.add(row["id"])
@@ -668,7 +718,7 @@ def _check_opinions(db, limits, version=None):
                     if knowledge_decisions._position(item, row) not in keys:
                         raise ValueError(_INVALID)
                 elif not limits.opinion(dict(method="understanding", owner=source.get("identityKey"),
-                                              sha256=part.get("sha256"), proof=row)):
+                                              sha256=part.get("sha256"), proof=row), part):
                     raise ValueError(_INVALID)
 
 

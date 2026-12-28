@@ -578,13 +578,13 @@ def revocation_origins(db: sqlite3.Connection, withdrawn: dict[str, str]) -> lis
     return list(origins.values())
 
 
-def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict) -> None:
+def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict, part=None) -> None:
     claims = prior_claims(row)
     if any(k in withdrawn for k in claims):
         row["status"] = "revoked"
     elif row["id"] in cache["rejected"] or any(k in cache["rejected"] for k in claims):
         row["status"] = "rejected"
-    elif cache.get("denials") and cache["denials"].opinion(row):
+    elif cache.get("denials") and cache["denials"].opinion(row, part):
         row.update(status="rejected", opinionOnly=True)
     queue.add(row)
 
@@ -684,12 +684,12 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
             by_input.setdefault(fact["input"], []).append(fact)
         if source.get("understanding"):
             digests = {url: info["sha256"] for url, info in links[path].items()}
-            for row in understanding_rows(path, title, raw, source, digests):
+            for part, _, row in proposals(path, title, raw, source, digests):
                 for fact in by_input.get(row["input"], ()):
                     if any(k in withdrawn for k in veto_claims(fact)):
                         fact["status"] = "revoked"
                     queue.add(fact)
-                _propose(queue, cache, withdrawn, row)
+                _propose(queue, cache, withdrawn, row, part)
         for item in inputs(path, title, source, links[path]):
             token = item["input"]
             confirmed = by_input.get(token, ())

@@ -58,13 +58,16 @@ def _positions(item, *, prior=None):
     anchor = retained._original(item)
     for part in item["fragments"]:
         frame = frames.get(veto_scope(part["location"]))
-        # An embedded illustration and slide text share a rendering. origin() below
-        # still binds the exact fragment, preventing an opinion from covering its siblings.
+        # A page, embedded object and crop can share a raster. Each negative
+        # still belongs to the exact source fragment, including the archive member.
+        locator = proof.origin(dict(part, owner=item["id"]), "")
         physical = None
         if frame:
-            physical = proof.digest([manifest["policy"], frame, proof.origin(part, ""), part.get("visual"),
+            physical = proof.digest([manifest["policy"], frame, locator, part.get("visual"),
                                      part.get("channels"), part.get("text", ""), part.get("records", [])])
-            page = proof.digest([anchor, {k: v for k, v in frame.items() if k != "digest"}])
+            page = proof.digest([anchor, locator, {k: v for k, v in frame.items() if k != "digest"}])
+        elif not manifest:
+            page = physical = proof.digest([anchor, locator])
         decisions = []
         for kind in ("fact", "record", "observation"):
             verified = proof.decisions(part, layout, kind)
@@ -82,8 +85,10 @@ def _positions(item, *, prior=None):
             role = [decision["kind"], decision.get("row", 0), decision["digest"],
                     proof.is_inference(part, decision["kind"], decision["index"])]
             # Preserve the original ordinal even for equal readings on the same page.
-            identity = physical and proof.digest([physical, role[0], decision["index"], *role[1:]])
-            scope = proof.digest([page, *role]) if physical else None
+            identity = scope = None
+            if physical and (frame or role[-1]):
+                identity = proof.digest([physical, role[0], decision["index"], *role[1:]])
+                scope = proof.digest([page, *role])
             prior_token = None
             if prior:
                 prior_token = knowledge_decisions._position(item, dict(decision, origin=proof.origin(part, prior)))
@@ -152,7 +157,8 @@ def _mapped(db, records, positions):
             if not binding:
                 raise ValueError(_UNMAPPED)
             layout, identity = binding
-            if bool(item.get("frameSet")) != bool(scope) or bool(identity) != bool(scope):
+            if ((item.get("frameSet") or kind == "manualOpinion") and not scope
+                    or bool(identity) != bool(scope)):
                 raise ValueError(_UNMAPPED)
             if layout != item.get("skipLayout"):
                 if not identity:

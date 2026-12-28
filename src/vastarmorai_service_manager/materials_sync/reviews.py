@@ -177,7 +177,7 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
         candidate = readings.get(row["id"]) if row["method"] == "understanding" else originals.get(row["input"])
         if _retained(row, candidate) or official_copies.retained_transcript(
                 path, source, row, available.get(row.get("url"), {}).get("sha256")):
-            if not limits.opinion(row):
+            if not limits.opinion(row, source=prior):
                 records.append({**row, "status": "revoked"} if veto.denied(row, prior, limits) else row)
     return _append(rendered, source, records)
 
@@ -453,7 +453,7 @@ def proposals(record: dict, copy: dict, *, native: bool = False):
         if not source.get("fingerprint"):
             reason = "官网来源缺少可核验的指纹"
         if (row["id"] in record["blocked"] or not cache.prior_claims(row).isdisjoint(record["blocked"])
-                or record.get("denials") and record["denials"].opinion(row)):
+                or record.get("denials") and record["denials"].opinion(row, part)):
             reason = "该条证据已被拒绝或撤销"
         date = record["manual"].get((location(part), text, row["claim"]))
         if not reason and not date:
@@ -618,7 +618,7 @@ def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
         if not reason and not date and row["id"] not in supported:
             reason = row.get("deferred") or "尚无与本条原件对应的独立复核确认证明"
         if reason:
-            if record.get("denials") and record["denials"].opinion(row):
+            if record.get("denials") and record["denials"].opinion(row, part):
                 withhold_opinion(part, row, copy["binding"])
                 continue
             if row["kind"] == "fact":

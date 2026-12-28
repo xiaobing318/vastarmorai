@@ -353,7 +353,7 @@ def _commit(repository, version, revision, page, negatives):
         if (not current or current[0] != page.raw or json.loads(current[1]) != page.source
                 or database.link_digests(db, version, page.path) != page.links):
             raise catalog.StaleRevision(_STALE)
-        veto.remember_official_opinions(db, negatives)
+        veto.remember_official_opinions(db, ((page.positions[row["id"]][1], row) for row in negatives))
         return database.read_head(db).revision
 
 
