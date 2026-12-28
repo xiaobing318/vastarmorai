@@ -38,7 +38,9 @@ _SAFETY_KIND = {"blocked": "manualBlocked", "unknown": "manualUnknown"}
 _SAFETY = {kind: verdict for verdict, kind in _SAFETY_KIND.items()}
 _MANUAL = {"manual", "manualReading", *_OCCURRENCES, *_SAFETY}
 _OFFICIAL = {"reject", "revoke", "officialReading", "opinion"}
-_IMAGES = {"image", "preview", "unsafe"}
+_UNSAFE_KIND = {"blocked": "unsafe", "unknown": "unsafeUnknown"}
+_UNSAFE = frozenset(_UNSAFE_KIND.values())
+_IMAGES = {"image", "preview", *_UNSAFE}
 _DIGEST = re.compile("[0-9a-f]{64}")
 _INVALID = "资料否决记录与原件或审核范围不匹配"
 REVIEW_RESTRICTION = "所引用的官网原件核验结果已被拒绝或撤销"
@@ -229,6 +231,7 @@ class Index:
     official_opinions: dict = field(default_factory=lambda: defaultdict(dict))
     official_sites: dict = field(default_factory=lambda: defaultdict(set))
     unsafe: dict = field(default_factory=lambda: defaultdict(set))
+    unsafe_blocked: dict = field(default_factory=lambda: defaultdict(set))
     safety: dict = field(default_factory=lambda: defaultdict(dict))
 
     def missing_safety(self, item, load_original, *, strict=False):
@@ -317,11 +320,24 @@ class Index:
             return False
         return occurrence in refused or not refused.issubset(_present(part, point, scope))
 
-    def unsafe_part(self, part):
+    def hold_attachment(self, digest, key, kind):
+        self.unsafe[digest].add(key)
+        if kind == _UNSAFE_KIND["blocked"]:
+            self.unsafe_blocked[digest].add(key)
+
+    def unsafe_judgment(self, part):
         from .knowledge_store import preview_blocked
 
         digest = part.get("sha256")
-        return digest in self.unsafe and preview_blocked(self.unsafe[digest], digest, _safety_scope(part))
+        if digest not in self.unsafe:
+            return ""
+        scope = _safety_scope(part)
+        if preview_blocked(self.unsafe_blocked.get(digest, frozenset()), digest, scope):
+            return "blocked"
+        return "unknown" if preview_blocked(self.unsafe[digest], digest, scope) else ""
+
+    def unsafe_part(self, part):
+        return bool(self.unsafe_judgment(part))
 
     def unsafe_row(self, row, source):
         if not self.unsafe:
@@ -339,11 +355,11 @@ class Index:
         # An unlocated transcript cannot exclude the blocked frame.
         return True
 
-    def seal_unsafe(self, copy, verdict="blocked"):
+    def seal_unsafe(self, copy):
         if not self.unsafe:
             return False
         denied = {frame_key(p): verdict for name in ("fragments", "skipped")
-                  for p in copy.get(name, ()) if self.unsafe_part(p)}
+                  for p in copy.get(name, ()) if (verdict := self.unsafe_judgment(p))}
         if denied:
             review_safety.seal(copy, {"_holds": review_safety.pack(denied)})
         return bool(denied)
@@ -395,8 +411,8 @@ def index(db):
                 raise ValueError(_INVALID)
             result.official_opinions[anchor][token] = occurrence, scope
             result.official_sites[anchor, scope].add(occurrence)
-        elif kind == "unsafe":
-            result.unsafe[anchor].add(value)
+        elif kind in _UNSAFE:
+            result.hold_attachment(anchor, value, kind)
         elif kind in _SAFETY:
             knowledge_retained._merge(result.safety[anchor], value, _SAFETY[kind])
     return result
@@ -411,7 +427,7 @@ def previews(db):
     for kind, anchor, key in _checked(_read(db)).values():
         if kind == "image":
             banned.add(anchor)
-        elif kind in ("preview", "unsafe"):
+        elif kind == "preview" or kind in _UNSAFE:
             holds.add(key)
     return banned, frozenset(holds)
 
@@ -530,9 +546,12 @@ def project(db, version=None, *, target=False):
     if target:
         from .veto_merge import limits
 
-        if records != scoped or revoked != withdrawn:
+        # A durable safety decision can outlive the last copy of the original.
+        # Only these physical restrictions can be proved on the incoming original.
+        detached = records.keys() - scoped.keys()
+        if revoked != withdrawn or {records[k][0] for k in detached} - _SAFETY.keys() - _UNSAFE:
             raise ValueError(_INVALID)
-        return limits(db, records)
+        return limits(db, records, detached=detached)
     return scoped
 
 
@@ -655,10 +674,11 @@ def add_unsafe(records, part, limits=None):
     from .knowledge_store import preview_keys
 
     digest = part["sha256"]
+    kind = _UNSAFE_KIND[part["safety"]]
     for key in preview_keys(digest, _safety_scope(part)):
-        _add(records, "unsafe", digest, key)
+        _add(records, kind, digest, key)
         if limits is not None:
-            limits.unsafe[digest].add(key)
+            limits.hold_attachment(digest, key, kind)
 
 
 def _seal_website(db, version, limits, *, candidate):
@@ -669,7 +689,7 @@ def _seal_website(db, version, limits, *, candidate):
     from .repository import _check_version, _fields, _seal
 
     updates, removed = [], set()
-    digests = sorted({digest for index in limits.values() for digest in index.unsafe})
+    digests = sorted(limits.unsafe)
     # Dated transcripts can outlive a temporarily missing link. Recheck those too.
     for path, raw, encoded in db.execute(
         """SELECT path,raw,source FROM documents WHERE version=? AND section<>'Knowledge'
@@ -679,12 +699,9 @@ def _seal_website(db, version, limits, *, candidate):
         (version, version, encode(digests)),
     ):
         source = json.loads(encoded)
-        matched = False
-        if copy := source.get("understanding"):
-            for verdict, index in limits.items():
-                matched |= index.seal_unsafe(copy, verdict)
+        matched = limits.seal_unsafe(source["understanding"]) if source.get("understanding") else False
         rows = [row for row in source.get("reviewedFacts", ()) if row["status"] == "approved"
-                and any(index.unsafe_row(row, source) for index in limits.values())]
+                and limits.unsafe_row(row, source)]
         if rows:
             raw = reviews.remove_excerpts(parse_document(path, raw), source, rows)
             removed.add(path)
@@ -719,8 +736,9 @@ def website_safety(db, version, parent, *, candidate):
     from .veto_merge import check_official_frames
 
     known = _read(db)
-    held = {digest for kind, digest, _ in known.values() if kind == "unsafe"}
-    records, limits = {}, {}
+    held = {digest for kind, digest, _ in known.values() if kind in _UNSAFE}
+    records, limits = {}, Index()
+    verified = set()
     for path, url, raw in db.execute(
         f"""SELECT path,url,source FROM documents AS d WHERE version=? AND section<>'Knowledge'
             AND (? OR {knowledge_decisions.SAFETY_FILTER})
@@ -734,12 +752,9 @@ def website_safety(db, version, parent, *, candidate):
             checked = frames.keys() | {frame_key(p) for p in fragments if p.get("sha256") in held
                                         and (p.get("url"), p.get("name")) != (url, "正文.md")}
             if checked:
-                check_official_frames(db, version, path, checked, fragments)
+                check_official_frames(db, version, path, checked, fragments, verified=verified)
         for part in review_safety.pack(frames):
-            verdict = part["safety"]
-            if verdict not in limits:
-                limits[verdict] = Index()
-            add_unsafe(records, part, limits[verdict])
+            add_unsafe(records, part, limits)
     if not records.keys() - known.keys():
         return
     if candidate:
@@ -762,7 +777,7 @@ def remember_unsafe(db, part, verdict):
     digest = part["sha256"]
     records = {}
     limits = Index()
-    add_unsafe(records, part, limits)
+    add_unsafe(records, {**part, "safety": verdict}, limits)
     _update_observations(db, RECORD, _checked(records))
     for version in catalog.confirmed(db):
         changed = False
@@ -772,7 +787,7 @@ def remember_unsafe(db, part, verdict):
             (version, digest),
         ):
             source = json.loads(encoded)
-            if not limits.seal_unsafe(source["understanding"], verdict):
+            if not limits.seal_unsafe(source["understanding"]):
                 continue
             if not changed:
                 _check_version(db, version)

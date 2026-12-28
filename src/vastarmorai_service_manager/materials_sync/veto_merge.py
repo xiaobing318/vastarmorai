@@ -209,7 +209,7 @@ def _check_queue(path, uid, records):
             raise ValueError(_UNMAPPED)
 
 
-def limits(db, records):
+def limits(db, records, *, detached=()):
     """Capture the stopped destination. An unresolved negative must never silently disappear."""
     head = database.read_head(db)
     if head.pending is not None:
@@ -224,8 +224,20 @@ def limits(db, records):
                                  for kind, _, value in records.values() if kind in ("manual", "position", "preview"))
     inherited = veto._read(db, retained.RECORD)
     safety = retained.scope(db, encode(inherited))
-    if set(inherited) - safety.keys():
-        raise ValueError(_UNMAPPED)
+    detached_manual = set()
+    detached_website = defaultdict(set)
+    for key in detached:
+        kind, original, token = records[key]
+        if kind in veto._SAFETY:
+            detached_manual.add(original)
+        elif kind in veto._UNSAFE:
+            detached_website[kind, original].add(token)
+    for key in inherited.keys() - safety.keys():
+        # An earlier import also retained layout-specific hashes. Require
+        # every one to match an incoming layout, on the same physical original.
+        if key not in detached_manual or not (values := retained._checked(inherited[key])):
+            raise ValueError(_UNMAPPED)
+        safety[key] = values
     # Read the exact queue identity and only verified negative frame outcomes.
     knowledge_transfer._project(path, head.uuid, {}, {}, safety)
     restricted = set()
@@ -260,7 +272,7 @@ def limits(db, records):
     if unresolved or not isinstance(withdrawn, dict) or any(not url or v is not True for url, v in withdrawn.items()):
         raise ValueError(_UNMAPPED)
     return dict(records=records, restricted=restricted, withdrawn=withdrawn, published=published, official=official,
-                positions=positions, safety={k: v for k, v in safety.items() if v})
+                positions=positions, safety={k: v for k, v in safety.items() if v}, detached=detached_website)
 
 
 def _manual(item, key, published, evidence, safety):
@@ -284,7 +296,7 @@ def _manual(item, key, published, evidence, safety):
     return item["stamp"] != database.pair_stamp(item)
 
 
-def check_official_frames(db, version, path, frames, fragments=()):
+def check_official_frames(db, version, path, frames, fragments=(), *, verified=None):
     """Resolve physical locations against the supplied edition, never a sibling's copy."""
     from .knowledge_files import iter_fragments
     from .product_images import iter_product_images
@@ -306,8 +318,15 @@ def check_official_frames(db, version, path, frames, fragments=()):
                 paragraphs[key].add(part.get("text"))
     for url, missing in required.items():
         digest = links[url]
-        data = reviews_cache.original(db, digest)
         filename = PurePosixPath(urlsplit(url).path).name
+        # The owner and link above are always checked. Only reuse a successful
+        # visual layout proof within this one candidate's write transaction.
+        stamp = None
+        if verified is not None and not paragraphs and all(location(label) for _, label in missing):
+            stamp = proof.digest([version, digest, filename, sorted(missing)])
+            if stamp in verified:
+                continue
+        data = reviews_cache.original(db, digest)
         members = iter_product_images(data) if filename.lower().endswith(".zip") else [(filename, data)]
         for name, contents in members:
             if not any(member == name for member, _ in missing):
@@ -323,6 +342,8 @@ def check_official_frames(db, version, path, frames, fragments=()):
                 missing.remove((name, label))
         if missing:
             raise ValueError(invalid)
+        if stamp is not None and len(verified) < 512:
+            verified.add(stamp)
 
 
 def _pending_official(db, official, records):
@@ -339,6 +360,81 @@ def _pending_official(db, official, records):
                     veto.add_unsafe(records, part)
                 pending.add(key)
     return pending
+
+
+def _unread_attachment(db, url, digest, required):
+    """Resolve a pruned position from a source-only edition with no stored fragment names."""
+    from .knowledge_files import iter_fragments
+    from .product_images import iter_product_images
+
+    data = reviews_cache.original(db, digest)
+    filename = PurePosixPath(urlsplit(url).path).name
+    members = iter_product_images(data) if filename.lower().endswith(".zip") else [(filename, data)]
+    missing = required.copy()
+    for name, contents in members:
+        for part in iter_fragments(name, contents, outline=True):
+            scope = veto._safety_scope(dict(part, url=url, name=name))
+            if scope and (not location(part["location"]) or part["visual"]):
+                missing.discard(knowledge_store.preview_hold(digest, scope))
+    if missing:
+        raise ValueError(_UNMAPPED)
+
+
+def _detached_website(db, groups):
+    """Only an exact attachment position can replace a pruned source as evidence of a hold."""
+    local, restricted = veto.Index(), veto.Index()
+    if not groups:
+        return local, restricted
+    required = defaultdict(set)
+    for (_, digest), keys in groups.items():
+        alias = knowledge_store.preview_hold(digest, None)
+        # An alias guard has no position of its own. Neither a lone guard
+        # nor a whole-asset ban can be interpreted as a physical location.
+        if alias not in keys or len(keys) == 1 or knowledge_store.preview_hold(digest, "") in keys:
+            raise ValueError(_UNMAPPED)
+        required[digest].update(keys - {alias})
+    proved, pending, unlocated, verified = set(), set(), set(), set()
+    for version, path, raw, links in db.execute(
+        """WITH affected AS (
+               SELECT version,path,json_group_object(url,digest) AS assets FROM assets JOIN links USING(version,url)
+               WHERE digest IN (SELECT value FROM json_each(?)) GROUP BY version,path)
+           SELECT d.version,d.path,d.source,a.assets FROM documents d
+           JOIN versions v ON v.id=d.version LEFT JOIN affected a ON a.version=d.version AND a.path=d.path
+           WHERE v.confirmed=1 AND d.section<>'Knowledge'
+             AND (a.assets IS NOT NULL OR instr(d.source,'"reviewedFacts"')>0)""", (encode(sorted(required)),),
+    ):
+        source = json.loads(raw)
+        copy = source.get("understanding", {})
+        origins = {proof.origin(p, copy["binding"]) for p in copy.get("fragments", ())
+                   if p.get("sha256") in required}
+        # An unlocated or manually approved transcript still requires the
+        # normal whole-document restriction if it depends on this attachment.
+        for row in source.get("reviewedFacts", ()):
+            if (row["status"] == "approved" and row["sha256"] in required
+                    and not (row.get("automatic") and row.get("method") == "understanding"
+                             and row.get("proof", {}).get("origin") in origins)):
+                unlocated.add(row["sha256"])
+        for url, digest in json.loads(links or "{}").items():
+            if not copy:
+                pending.add((url, digest))
+                continue
+            parts = [p for field in ("fragments", "skipped") for p in copy.get(field, ())
+                     if p.get("sha256") == digest and p.get("url") == url]
+            tokens = {knowledge_store.preview_hold(digest, veto._safety_scope(p)) for p in parts}
+            if required[digest] - tokens:
+                raise ValueError(_UNMAPPED)
+            frames = {frame_key(p) for p in parts}
+            check_official_frames(db, version, path, frames, copy["fragments"], verified=verified)
+            proved.add((url, digest))
+    for url, digest in pending - proved:
+        _unread_attachment(db, url, digest, required[digest])
+    if required.keys() - {digest for _, digest in proved | pending}:
+        raise ValueError(_UNMAPPED)
+    for (kind, digest), keys in groups.items():
+        limits = restricted if digest in unlocated else local
+        for key in keys:
+            limits.hold_attachment(digest, key, kind)
+    return local, restricted
 
 
 def _official(source, denied):
@@ -382,6 +478,7 @@ def merge(db, target):
     if records != target["records"]:
         raise ValueError(_UNMAPPED)
     records = _mapped(db, records, target["positions"])
+    detached, page_holds = _detached_website(db, target["detached"])
     published = target["published"]
     if target["safety"]:
         # A private checkpoint can name a layout present only in the incoming
@@ -402,6 +499,9 @@ def merge(db, target):
     before = db.total_changes
     _update_observations(db, veto.RECORD, records)
     _update_observations(db, "revokedReviews", revoked)
+    if detached.unsafe:
+        for version in catalog.confirmed(db):
+            veto._seal_website(db, version, detached, candidate=False)
     evidence = knowledge_decisions.history(db)
     restrictions = veto.restrictions(db, evidence.denials)
     stamps, dirty, sources = {}, set(), defaultdict(dict)
@@ -433,7 +533,10 @@ def merge(db, target):
             pending = key in pending_official and "understanding" not in source
             stronger = bool(frames) and not pending and _official(source, frames)
             deny |= stronger
-            if stronger or veto._official_hit(source, evidence.denials):
+            copy = source.get("understanding")
+            resealed = copy and (page_holds.seal_unsafe(copy)
+                                 or detached.unsafe and any(detached.unsafe_part(p) for p in copy["fragments"]))
+            if stronger or resealed or veto._official_hit(source, evidence.denials):
                 # An incoming approval becomes private under the destination's decision.
                 # Remove the original excerpt and obsolete proof even from rollback copies.
                 if version not in dirty:

@@ -10,11 +10,13 @@ from tests.knowledge_samples import workbook
 from tests.test_import_materials import profile
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_materials_reviews import BRAND, ORIGIN, _body, _export, _prepare
+from tests.test_materials_veto import _merge
 from tests.test_official_understanding import Publisher
 from tests.test_product_images import package
 from tests.test_review_official import IMAGE, KEY, _copy, _guide, _site, repo
+from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
-    adapters, backup, official_store, publisher, repository, review_official, reviews, veto,
+    adapters, backup, official_store, publisher, repository, review_official, reviews, reviews_cache, veto, veto_merge,
 )
 from vastarmorai_service_manager.materials_sync.import_materials import import_materials, inspect_import
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
@@ -190,8 +192,29 @@ def test_repeat_safety_decision_reseals_history_once_and_keeps_the_epoch_in_step
     _read(repo, "reader-C", verdict)
     assert repo.head().epoch == approved.epoch + 2 and set(calls) == {repo.head().active}
     assert repo.maintenance(veto.RECORD) == saved
+    assert repo.sources()[KEY]["understanding"]["fragments"][0]["safety"] == verdict
     repo.rollback(approved.active)
     assert _CLAIM not in _body(repo)
+    assert repo.sources()[KEY]["understanding"]["fragments"][0]["safety"] == verdict
+
+
+@pytest.mark.parametrize("later", ["allowed", "unknown", "blocked"])
+def test_website_unknown_is_neither_forgotten_nor_strengthened_without_evidence(repo, tmp_path, later):
+    _site(repo)
+    _read(repo, "reader-A", "unknown")
+    original = repo.head().active
+    _read(repo, "reader-B", later)
+    expected = "blocked" if later == "blocked" else "unknown"
+    for version in (original, repo.head().active):
+        assert repo.sources(version)[KEY]["understanding"]["fragments"][0]["safety"] == expected
+    # Importing an exact copy should not disable its separately verified website body.
+    incoming = _export(repo, tmp_path)
+    _merge(repo, incoming)
+    for version in (original, incoming.head().active):
+        assert incoming.sources(version)[KEY]["understanding"]["fragments"][0]["safety"] == expected
+        assert KEY not in incoming.snapshot(version).restrictions
+    incoming.rollback(original)
+    assert _CLAIM not in _body(incoming) and "实际工作环境记录" in _body(incoming)
 
 
 @pytest.mark.parametrize("member", ["missing", "first", "second"])
@@ -210,6 +233,18 @@ def test_denial_only_applies_to_the_exact_pdf_page_and_suppresses_unlocatable_cl
         page = 1 if member == "first" else 2
         _read(repo, "reader-B", **common, location=f"PDF 第 {page} 页")
         assert (_CLAIM in _body(repo)) == (page == 2)
+
+
+@pytest.mark.parametrize("first,second", [("unknown", "blocked"), ("blocked", "unknown")])
+def test_website_distinguishes_strength_per_page_even_when_an_alias_denies_the_whole_pdf(repo, first, second):
+    common = dict(url=IMAGE.replace(".png", ".pdf"), name="poster.pdf")
+    _site(repo, **common, data=_pdf(), location="PDF 第 1 页")
+    for page, decision in enumerate((first, second), 1):
+        _read(repo, f"reader-{page}", decision, **common, location=f"PDF 第 {page} 页")
+    for page, expected in enumerate((first, second), 1):
+        _read(repo, f"reader-retry-{page}", **common, location=f"PDF 第 {page} 页")
+        assert repo.sources()[KEY]["understanding"]["fragments"][0]["safety"] == expected
+        assert _CLAIM not in _body(repo)
 
 
 @pytest.mark.parametrize("same", [False, True])
@@ -313,6 +348,59 @@ def _text_attachment(repo, kind, *, data=None, product=False):
                                  "official:brand_vision", ".brand", facts=facts, asset_urls=(url,))
     _prepare(repo, [record], data)
     return record.path, url, name, data
+
+
+def test_shared_frame_checks_are_local_to_the_same_candidate_and_still_verify_each_owner(repo, monkeypatch):
+    url = IMAGE.replace("poster.png", "poster.pdf")
+    data = _pdf()
+    digest = sha256(data).hexdigest()
+    _site(repo, url=url, data=data, name="poster.pdf", location="PDF 第 1 页")
+    other = "AboutVASTARMOR/Other/index.md"
+    other_url = url.replace("poster.pdf", "other/poster.pdf")
+    record = adapters.Record(other, BRAND + "other/", "另一页", "brand_vision", "# 另一页\n\n独立原文。",
+                             "official:other", ".brand", facts={"downloads": [["资料", other_url]]},
+                             asset_urls=(other_url,))
+    _prepare(repo, [record], data)
+    reads = []
+    original = reviews_cache.original
+
+    def read(db, key):
+        reads.append(key)
+        return original(db, key)
+
+    monkeypatch.setattr(reviews_cache, "original", read)
+    version = repo.head().active
+    verified = set()
+    with database.reader(repo.path) as db:
+        def check(path, link, page=1, *, cache=verified):
+            veto_merge.check_official_frames(db, version, path, {(link, "poster.pdf", digest, f"PDF 第 {page} 页")},
+                                             verified=cache)
+
+        check(KEY, url)
+        check(other, other_url)
+        with pytest.raises(ValueError, match="无法对应"):
+            check(other, url)
+        assert reads == [digest]
+        check(other, other_url, 2)
+        with pytest.raises(ValueError, match="无法对应"):
+            check(KEY, url, 3)
+        assert len(verified) == 2 and reads == [digest] * 3
+        check(KEY, url, cache=set())
+        assert reads == [digest] * 4
+
+
+def test_reused_attachment_does_not_skip_validation_of_the_supplied_text(repo):
+    path, url, name, data = _text_attachment(repo, "txt")
+    fragment = next(iter_fragments(name, data))
+    digest = sha256(data).hexdigest()
+    position = fragment["location"]
+    part = dict(url=url, name=name, sha256=digest, location=position, visual=False, text=fragment["text"])
+    verified = set()
+    with database.reader(repo.path) as db:
+        args = db, repo.head().active, path, {(url, name, digest, position)}
+        veto_merge.check_official_frames(*args, [part], verified=verified)
+        with pytest.raises(ValueError, match="无法对应"):
+            veto_merge.check_official_frames(*args, [dict(part, text="另一条内容")], verified=verified)
 
 
 def _interpret_text(repo, attachment, verdict="allowed", *, number=0, position=None):
