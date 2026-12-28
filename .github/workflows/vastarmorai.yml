@@ -47,7 +47,7 @@ jobs:
     needs: resolve
     name: Build and verify (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,9 +55,11 @@ jobs:
           - platform: windows
             runner: windows-2025
             python: ./.venv/Scripts/python.exe
+            minutes: 180
           - platform: linux
             runner: ubuntu-26.04
             python: ./.venv/bin/python
+            minutes: 120
     defaults:
       run:
         shell: bash
