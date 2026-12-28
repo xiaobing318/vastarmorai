@@ -20,7 +20,7 @@ import time
 
 import httpx
 
-from tests import customer_stack, knowledge_live, materials_cohort, materials_evidence as traces
+from tests import customer_stack, knowledge_live, materials_campaign_chat, materials_cohort, materials_evidence as traces
 from tests import materials_installed as installed, materials_live, materials_replay, materials_stages as stages
 from tests import materials_tool_contract as wire, materials_visuals, pixel_permissions
 from tests.materials_versions import API
@@ -30,7 +30,7 @@ from vastarmorai_mcp_materials import (
     pixel_access, vector_store,
 )
 from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_mcp_materials.documents import _evidence_status, _two_column_table_cells, parse_document
+from vastarmorai_mcp_materials.documents import _evidence_status, _in_category, _two_column_table_cells, parse_document
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 from vastarmorai_mcp_materials.preview_observations import OBSERVATION_PREFIX
 from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
@@ -484,12 +484,13 @@ def _previews(reply, db, head, policy, permits):
     return captions, len(seen)
 
 
-def _citation(reply, head, page, query, expected, snapshot, docs, *, db=None, policy=None, permits=None):
+def _citation(reply, head, page, query, expected, snapshot, docs, *, db=None, policy=None, permits=None, section=None):
     data = reply.structuredContent
     _require(not reply.isError and len(reply.content) == 1 and wire._same(reply.content[0].text, data)
              and "vastarmorai://preview/" not in reply.content[0].text, "mcp-wire")
     answer = contract.SearchResponse.model_validate(data, strict=True)
-    _require(answer.category == page.original.section and answer.query == query
+    _require(answer.category == (section or page.original.section) and answer.category in TOOL_CATEGORIES.values()
+             and answer.query == query
              and (answer.materialsVersion, answer.materialsEpoch) == (head.active, head.epoch), "mcp-revision")
     cited = matched = False
     allowed = {(r.relativePath, r.sourceUrl) for r in (answer.evidenceScopes or ())
@@ -500,7 +501,8 @@ def _citation(reply, head, page, query, expected, snapshot, docs, *, db=None, po
             continue
         path = row.relativePath
         doc = docs.get(path)
-        _require(doc and path not in snapshot.restricted_paths and _evidence_status(doc.metadata) == "verified"
+        _require(doc and _in_category(doc, answer.category) and path not in snapshot.restricted_paths
+                 and _evidence_status(doc.metadata) == "verified"
                  and answer.responseMode not in ("source_unverified", "metadata_only")
                  and (row.title, row.sourceUrl) == (doc.title, doc.source_url)
                  and row.verifiedAt == str(doc.metadata.get("verified_at", "unknown"))
@@ -521,7 +523,7 @@ def _citation(reply, head, page, query, expected, snapshot, docs, *, db=None, po
                 retrievalMiss=int(not cited or bool(expected and not matched)))
 
 
-async def _queries(gateway, model, run, budget, head, pages, snapshot, db, policy, permits):
+async def _queries(gateway, model, run, budget, head, pages, snapshot, db, policy, permits, *, key, levels):
     tools = {category: name for name, category in TOOL_CATEGORIES.items()}
     docs = {d.relative_path: d for d in snapshot.documents}
     totals = Counter()
@@ -537,6 +539,13 @@ async def _queries(gateway, model, run, budget, head, pages, snapshot, db, polic
             run.event("official-query", digests=dict(item=page.original.fingerprint,
                       query=sha256(query.encode()).hexdigest()), **result)
             totals.update(result)
+
+            def verify(reply, actual_query, category):
+                return _citation(reply, head, page, actual_query, expected, snapshot, docs, db=db,
+                                 policy=policy, permits=permits, section=category)
+
+            totals.update(await materials_campaign_chat.ask(
+                chat, key=key, page=page, query=query, expected=expected, run=run, levels=levels, verify=verify))
     return totals
 
 
@@ -724,7 +733,8 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
             "manualSamples", "publicEvidence", "pendingReview", "rejected", "granted", "indexed",
         )})
         step = "queries"
-        metrics.update(asyncio.run(_queries(gateway, model, run, budget, head, pages, snapshot, db, policy, permits)))
+        metrics.update(asyncio.run(_queries(gateway, model, run, budget, head, pages, snapshot, db, policy, permits,
+                                            key=key, levels=info["levels"])))
         step = "stability"
         final = client.get(API + "/status").raise_for_status().json()
         _require(final["revision"] == head.revision and final["hybridStatus"] == "ready"
@@ -737,7 +747,10 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         gaps = ("unsupported", "missingDetails", "exhaustedPositions", "sourceErrors", "previewExhausted")
         metrics["modelCoverage"] = metrics["ready"] == eligible and not any(metrics[k] for k in gaps)
         metrics["retrievalCoverage"] = metrics["queried"] == eligible and not metrics["retrievalMiss"]
-        metrics["complete"] = metrics["modelCoverage"] and metrics["retrievalCoverage"]
+        # An answer with no labelled value can finish the exercise. It cannot establish factual accuracy.
+        metrics["chatFlowComplete"] = (metrics.get("chatQuestions") == metrics.get("chatCompleted") == eligible
+                                       and not metrics.get("chatFailures") and not metrics.get("chatTimeouts"))
+        metrics["complete"] = metrics["modelCoverage"] and metrics["retrievalCoverage"] and metrics["chatFlowComplete"]
         run.event("official-summary", **metrics)
         _require(metrics["complete"], "coverage")
         return metrics

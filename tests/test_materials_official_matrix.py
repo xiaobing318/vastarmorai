@@ -133,7 +133,8 @@ async def test_independent_checks_reopen_locally_generated_pdf_and_review(manual
 def _document(page):
     path = page.original.path
     title = path.split("/")[-1].replace(".md", "")
-    return NS(relative_path=path, title=title, category="Products", source_url="https://example.invalid/" + title,
+    return NS(relative_path=path, title=title, category="Products", managed=False,
+              source_url="https://example.invalid/" + title,
               metadata=dict(page_type="product_detail", source_status="body_verified", verified_at="2026-02-01",
                             transcription_status="verified"),
               body="# " + title + "\n- GPU容量：13 GB", content_body="")
@@ -175,6 +176,34 @@ def test_parameter_requires_a_verified_returned_passage_from_expected_page():
         inspect(_reply(head, query, NS(**vars(doc) | {"body": "容量 15 GB"})))
     with pytest.raises(matrix.MatrixIncomplete, match="mcp-revision"):
         inspect(_reply(head, query, doc, materialsEpoch=8))
+    with pytest.raises(matrix.MatrixIncomplete, match="mcp-owner"):
+        matrix._citation(_reply(head, query, doc, category="ServiceSupport"), head, page, query, expected, snapshot,
+                         docs, section="ServiceSupport")
+
+
+def test_approved_dual_album_binding_can_supply_another_official_category():
+    head = NS(active=1, epoch=2)
+    page = _page("SocialMedia/album.md")
+    doc = _document(page)
+    doc.managed, doc.category = True, "SocialMedia"
+    doc.source_url = "https://mp.weixin.qq.com/s/sample"
+    doc.metadata.update(page_type="technical_support_article", source_url=doc.source_url,
+                        wechat_categories=["SocialMedia", "ServiceSupport"])
+    query, expected = matrix._probe(page, doc)
+    reply = _reply(head, query, doc, category="ServiceSupport")
+    data = reply.structuredContent
+    data["results"][0]["pageType"] = doc.metadata["page_type"]
+    reply.content[0].text = matrix.wire._prefix(data) + json.dumps(data, ensure_ascii=False)
+    snapshot = NS(restricted_paths={}, measurements={})
+
+    def inspect():
+        return matrix._citation(reply, head, page, query, expected, snapshot, {doc.relative_path: doc},
+                                section="ServiceSupport")
+
+    assert inspect()["matched"] == 1
+    doc.metadata["wechat_categories"].remove("ServiceSupport")
+    with pytest.raises(matrix.MatrixIncomplete, match="mcp-owner"):
+        inspect()
 
 
 def _fake_arm(monkeypatch, pages, *, failures=(), preview_retry=False):
@@ -217,6 +246,14 @@ def _fake_arm(monkeypatch, pages, *, failures=(), preview_retry=False):
     async def connect(*args):
         yield NS(session=NS(call_tool=call_tool))
 
+    async def ask(chat, *, key, page, query, expected, run, levels, verify):
+        assert key == "secret-key" and levels == info["levels"]
+        assert query == queried[-1][1] and expected == ("GPU容量", "13 GB")
+        doc, = [d for d in docs if d.relative_path == page.original.path]
+        assert verify(_reply(head, "fresh", doc), "fresh", doc.category)["matched"] == 1
+        return {"chatQuestions": 1, "chatCompleted": 1}
+
+    monkeypatch.setattr(matrix.materials_campaign_chat, "ask", ask)
     async def worker(*args):
         return pin.worker
 
@@ -259,11 +296,27 @@ def test_each_sample_runs_once_even_when_already_queued(monkeypatch, report, tmp
         result = matrix.exercise(client, "unused", tmp_path, "unit", "secret-key", run=report,
                                  selected=[p.original for p in pages])
     assert result["complete"] and result["automatic"] == result["eligible"] == result["queried"] == 2
+    assert result["chatFlowComplete"] and result["chatQuestions"] == 2
     assert result["controls"] == 1 and result["pendingReview"] == 8 and result["transientSamples"] == int(bool(failures))
     assert posted == ([] if automatic else [(matrix.API + "/understand", {"revision": "v1"})])
     assert len(set(queried)) == 2
     data = report.path.read_text()
     assert all(secret not in data for secret in ("secret", "example.invalid", "GPU容量", "13 GB"))
+
+
+async def _timed_out(*args, **kwargs):
+    return {"chatQuestions": 1, "chatTimeouts": 1}
+
+
+def test_chat_timeout_preserves_independently_measured_retrieval_and_processing(monkeypatch, report, tmp_path):
+    page = _page()
+    client, _, _ = _fake_arm(monkeypatch, [page])
+    monkeypatch.setattr(matrix.materials_campaign_chat, "ask", _timed_out)
+    with pytest.raises(matrix.CoverageGap), report.recording():
+        matrix.exercise(client, "unused", tmp_path, "unit", "secret-key", run=report, selected=[page.original])
+    summary = json.loads(report.path.read_text().splitlines()[-2])["metrics"]
+    assert summary["retrievalCoverage"] and summary["modelCoverage"] and not summary["chatFlowComplete"]
+    assert summary["chatTimeouts"] == 1 and not summary["complete"]
 
 
 @pytest.mark.parametrize("reason", ["exhausted", "waiting", "skipped", "previewExhausted"])
