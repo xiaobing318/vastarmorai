@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -203,7 +203,7 @@ def _cancelled(logs: Path, run: str, lane: dict) -> None:
     events = [e for e in latency._vision_events(logs, run)
               if (e.wave, e.request, e.slot, e.purpose) == tuple(lane[k] for k in ("wave", "request", "slot", "purpose"))]
     kinds = [e.kind for e in events]
-    show({"run": run, "interruptedLane": lane, "events": kinds})
+    show({"run": run, "interruptedLane": latency._public(lane), "events": latency._public(kinds)})
     assert kinds in (["dispatch", "streaming", "cancel", "released"],
                      ["dispatch", "prefill", "streaming", "cancel", "released"]), "未证明流式后台推理被停机打断并释放"
 
@@ -268,7 +268,116 @@ def _reconcile(client, db, task, prepared):
     show({"pendingAtStop": prepared.pending, "afterRestart": current.active, "rollbackStatus": result["status"]})
 
 
-def _sustain(client, gateway, db, model, key, run, minutes, data, expected):
+def _scheduled(db: Path) -> set:
+    with database.reader(db) as reader:
+        return {row[0] for row in reader.execute("SELECT id FROM tasks WHERE kind='scheduled'")}
+
+
+def _minimum(values):
+    return min((v for v in values if type(v) is int), default=None)
+
+
+def _headroom(sample: dict) -> dict:
+    def available(gpu):
+        total, used = gpu.get("vramTotal"), gpu.get("vramUsed")
+        if type(total) is int and type(used) is int:
+            return total - used
+
+    return dict(ramAvailableBytes=_minimum([sample.get("ramAvailable")]),
+                vramFreeBytes=_minimum(available(gpu) for gpu in sample["gpus"]),
+                volumeFreeBytes=_minimum(volume.get("free") for volume in sample["volumes"]))
+
+
+def _resource_sample(client, model, last, observation):
+    """Use the same authenticated read as the admin page. Never log raw services, requests or paths."""
+    response = client.get(API_PATH + "/resources").raise_for_status()
+    assert response.headers.get("cache-control") == "no-store"
+    snapshot = response.json()
+    points = snapshot["samples"]
+    stale = any(snapshot[k] is not False for k in ("stale", "requestsStale", "servicesStale"))
+    observation.update(samples=len(points), requests=len(snapshot["requests"]), stale=stale)
+    assert 1 <= len(points) <= 180 and len(snapshot["requests"]) <= 20, "资源历史记录数量越界"
+    assert not stale and snapshot["intervalSeconds"] == 5, "资源监控数据不新鲜"
+    stamps = [p["at"] for p in points]
+    assert all(b > a for a, b in zip(stamps, stamps[1:])), "资源样本时间未递增"
+    assert stamps[-1] - stamps[0] < 900 and stamps[-1] > last, "资源历史未滚动或时间窗口越界"
+    latest = points[-1]
+    models = [item for item in latest["models"] if item["name"] == model]
+    assert len(models) == 1 and models[0]["status"] == "loaded", "资源页未显示当前已加载模型"
+    row = models[0]
+    novel = [_headroom(p) for p in points if p["at"] > last]
+    observation.update(
+        at=stamps[-1], windowSeconds=round(stamps[-1] - stamps[0], 3), newSamples=len(novel),
+        gpus=len(latest["gpus"]), volumes=len(latest["volumes"]),
+        minimum={k: _minimum(item[k] for item in novel) for k in novel[-1]},
+        **novel[-1],
+        **{k: row[k] if type(row.get(k)) is int else None for k in ("slots", "active", "queued", "context", "used")},
+    )
+    return stamps[-1]
+
+
+def _observe_minute(client, gateway, db, model, run, minute, scheduled, last):
+    observation = dict(event="soakMinute", runId=run, model=model, minute=minute, outcome="failed",
+                       observedNs=time.monotonic_ns())
+    try:
+        assert _runtime(db, gateway)[1]["runId"] == run, "资源监控期间运行标识改变"
+        settings = installed.sync_settings(client)["settings"]
+        current = status(client)
+        progress = current["visionProgress"]
+        observation.update(
+            scheduleEnabled=settings["enabled"] is not False,
+            nextScheduled=current["nextAt"] is not None, scheduleError=bool(current["error"]),
+            running=current["running"] is not False, newScheduledTasks=len(_scheduled(db) - scheduled),
+            vision=latency._public({k: progress[k] for k in (
+                "active", "waiting", "cancelled", "resumed", "releaseMs", "unreleased", "stage", "reasoningEffort",
+            ) if k in progress}),
+        )
+        assert not any(observation[k] for k in (
+            "scheduleEnabled", "nextScheduled", "scheduleError", "running", "newScheduledTasks",
+        )), "合成长测必须保持官网定时更新关闭且没有新定时任务"
+        assert progress["unreleased"] == 0 and progress["releaseMs"] <= 5000, "长测后台槽位未按时释放"
+        stamp = _resource_sample(client, model, last, observation)
+        observation["outcome"] = "ok"
+        return stamp
+    finally:
+        show(observation)
+
+
+@contextmanager
+def _monitor(client, gateway, db, model, run, minutes):
+    """Measure on a fixed clock while foreground streams or publication may block the load driver."""
+    scheduled = _scheduled(db)
+    stop = threading.Event()
+    last = _observe_minute(client, gateway, db, model, run, 0, scheduled, 0)
+    start = time.monotonic()
+
+    def poll():
+        stamp = last
+        for minute in range(1, minutes + 1):
+            target = start + 60 * minute
+            if stop.wait(max(0, target - time.monotonic())):
+                return minute - 1, stamp
+            assert time.monotonic() < target + 60, "资源监控错过整分钟，禁止事后补采"
+            stamp = _observe_minute(client, gateway, db, model, run, minute, scheduled, stamp)
+        return minutes, stamp
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="soak-resources") as pool:
+        future = pool.submit(poll)
+
+        def check():
+            if future.done():
+                future.result()
+
+        try:
+            yield check
+            assert time.monotonic() >= start + minutes * 60, "负载时长不足"
+            completed, _ = future.result()
+        finally:
+            stop.set()
+    assert completed == minutes and not (_scheduled(db) - scheduled), "资源采样不完整或出现额外定时任务"
+
+
+def _sustain(client, gateway, db, model, key, run, minutes, data, expected, *, check=None):
     body = installed.sync_settings(client)
     body["settings"] = {"maxVersions": 1}
     saved = client.put(API + "/settings", json=body).raise_for_status().json()
@@ -279,6 +388,8 @@ def _sustain(client, gateway, db, model, key, run, minutes, data, expected):
     active = None
     with _ask(gateway, key) as chat:
         while time.monotonic() < deadline:
+            if check:
+                check()
             assert _runtime(db, gateway)[1]["runId"] == run
             current = _status(client)
             if active:
@@ -302,7 +413,7 @@ def _sustain(client, gateway, db, model, key, run, minutes, data, expected):
                     _verify_note(client, gateway, db, model, data, expected)
             if time.monotonic() >= notice:
                 show({"run": run, "loadedSeconds": round(time.monotonic() - start), "chatCalls": calls,
-                      "completedBatches": batches, "phase": phase["visionStatus"]})
+                      "completedBatches": batches, "phase": latency._public(phase["visionStatus"])})
                 notice = time.monotonic() + 60
             time.sleep(min(12, max(0, deadline - time.monotonic())))
     if active:
@@ -362,7 +473,8 @@ def run(cli: Path, root: Path, args, snapshot: Path, key: str):
                     for target, data, value in ((initial.active, first, "23 L/min"), (latest.active, second, "29 L/min")):
                         _switch(client, target)
                         _verify_note(client, gateway, db, args.model, data, value)
-                    _sustain(client, gateway, db, args.model, key, run, args.soak, second, "29 L/min")
+                    with _monitor(client, gateway, db, args.model, run, args.soak) as check:
+                        _sustain(client, gateway, db, args.model, key, run, args.soak, second, "29 L/min", check=check)
                     _check_chat(gateway, key, ticket, runs[0], db)
             if phase == "chat":
                 show({"run": run, "streamDeltas": stream.result(), "heartbeatsBeforeRefusal": heartbeats.result()})

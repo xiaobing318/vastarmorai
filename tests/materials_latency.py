@@ -1,8 +1,11 @@
 """Measure live streaming latency against the worker's monotonic slot trace."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 from itertools import pairwise
+import math
 from pathlib import Path
 import re
 import time
@@ -24,6 +27,63 @@ _PREFILL_ATTEMPTS = 3
 _WAVE_WAIT = 900
 IDLE_SECONDS = 5
 SHORT_PROMPT = "请只回答一个汉字，好。"
+_OBSERVATION: ContextVar[dict | None] = ContextVar("foreground_observation", default=None)
+_SAFE_WORDS = {
+    "latencySample", "latencySummary", "gatewayBaseline", "vision", "deep", "index", "wave", "crawl",
+    "baseline", "preempting", "prefill", "missedWindow", "ok", "failed", "dispatch", "streaming",
+    "cancel", "released", "unreleased", "complete", "waiting", "processing", "paused", "ready",
+    "disabled", "unavailable", "pages", "assets", "external", "ocr", "align", "diff", "synthesize",
+    "confirm", *stages.FIELDS, "auto", "webui-max", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+}
+
+
+def _public(value, field=""):
+    """Emit only probe metadata. Request IDs, content digests and location bindings stay local."""
+    if isinstance(value, dict):
+        return {k: _public(v, k) for k, v in value.items()
+                if k not in ("requestId", "input", "position", "execution", "calibration", "calibrationByWave")}
+    if isinstance(value, (list, tuple)):
+        return [_public(v) for v in value]
+    if isinstance(value, str):
+        if field in ("model", "runId") and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,159}", value):
+            return value
+        return value if value in _SAFE_WORDS else "unknown"
+    if type(value) in (int, bool, type(None)) or type(value) is float and math.isfinite(value):
+        return value
+    return None
+
+
+def _emit(report):
+    print(json.dumps(_public(report), allow_nan=False, separators=(",", ":")), flush=True)
+
+
+@contextmanager
+def _sample(model: str, run_id: str, scenario: str, phase: str, trial: int | str):
+    """Flush one attempt even when a stream, status check, trace or release fails."""
+    row = dict(event="latencySample", model=model, runId=run_id, scenario=scenario, phase=phase, trial=trial,
+               planned=TRIALS if phase != "prefill" else 1, observedNs=time.monotonic_ns(), outcome="failed")
+    token = _OBSERVATION.set(row)
+    try:
+        yield row
+        if row["outcome"] == "failed":
+            row["outcome"] = "ok"
+    finally:
+        _OBSERVATION.reset(token)
+        _emit(row)
+
+
+def _p95(values) -> float:
+    count = len(values)
+    if count < 20 or any(type(ms) not in (float, int) or not math.isfinite(ms) or ms <= 0 for ms in values):
+        raise ValueError("首字延迟必须至少有 20 个有效样本")
+    return sorted(values)[(95 * count + 99) // 100 - 1]
+
+
+def _scores(baseline, measured):
+    if len(baseline) != TRIALS or len(measured) != TRIALS:
+        raise ValueError("未完成全部基准和抢占采样")
+    plain, busy = _p95(baseline), _p95(measured)
+    return dict(baselineP95=plain, preemptingP95=busy, incrementP95=round(busy - plain, 6))
 
 
 def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[str, float]:
@@ -31,21 +91,33 @@ def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[st
     body = {"model": model, "messages": [{"role": "user", "content": SHORT_PROMPT}],
             "stream": True, "temperature": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False}}
     first = None
+    done = False
+    record = _OBSERVATION.get()
     started = time.monotonic_ns()
+    if record is not None:
+        record.update(startedNs=started, sawDone=False)
     with chat.stream("POST", "/v1/chat/completions", json=body) as stream:
         stream.raise_for_status()
         for line in stream.iter_lines():
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
+            assert not done, "Unexpected SSE data after completion"
             if data == "[DONE]":
-                break
+                # Returning here can close a live HTTP stream before the gateway records completion.
+                done = True
+                if record is not None:
+                    record.update(sawDone=True, doneNs=time.monotonic_ns())
+                continue
             for choice in json.loads(data)["choices"]:
                 content = choice.get("delta", {}).get("content")
                 if first is None and content and content.strip():
                     first = time.monotonic_ns()
-        else:
-            raise AssertionError(f"Incomplete {model} stream")
+                    if record is not None:
+                        record.update(firstTokenNs=first, firstTokenMs=(first - started) / 1_000_000)
+        if record is not None:
+            record["drainedNs"] = time.monotonic_ns()
+        assert done, f"Incomplete {model} stream"
         assert first is not None, "No visible answer token"
         return stream.headers["x-request-id"], (first - started) / 1_000_000
 
@@ -115,8 +187,9 @@ def _busy_stream(chat: httpx.Client, client: httpx.Client, model: str) -> tuple[
 
 
 def _entries(logs: Path, *, run_id: str | None = None,
-             unique: str | None = None) -> dict[str, tuple[int, int, int, int]]:
+             unique: str | set[str] | None = None) -> dict[str, tuple[int, int, int, int]]:
     entries = {}
+    selected = unique if isinstance(unique, set) else {unique} if unique else set()
     for path in logs.glob("*/gateway.log*"):
         if run_id is not None and path.parent.name != run_id:
             continue
@@ -132,13 +205,60 @@ def _entries(logs: Path, *, run_id: str | None = None,
                         continue  # The logger may still be writing the record.
                     raise
                 if record["route"] == "llama_completion" and "activityStartNs" in record:
-                    if unique is not None and record["requestId"] == unique:
-                        assert unique not in entries, "同一前台请求出现重复入口"
+                    if record["requestId"] in selected:
+                        assert record["requestId"] not in entries, "同一前台请求出现重复入口"
+                        if isinstance(unique, set) or "outcome" in record or "status" in record:
+                            assert record.get("status") == 200 and record.get("outcome") == "complete", "网关未确认正常结束"
                     entries[record["requestId"]] = (
                         record["activityStartNs"], record["activityEndNs"],
                         record["activityStartSequence"], record["activityEndSequence"],
                     )
     return entries
+
+
+def _timed(chat, model, row, seen):
+    request_id, elapsed = _request(chat, model)
+    row["firstTokenMs"] = elapsed
+    assert type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0, "首字延迟无效"
+    label = "基线" if row["phase"] == "baseline" else "前台"
+    assert request_id and request_id not in seen, f"{label}采样请求标识缺失或重复"
+    seen.add(request_id)
+    return request_id, elapsed
+
+
+def _baseline(chat, model, run_id, scenario, seen, *, logs: Path | None = None):
+    """Gather timings without interleaving log reads. Verify one ordered batch before scoring."""
+    if TRIALS < 20:
+        raise ValueError("至少需要 20 次基准和 20 次抢占")
+    measurements = {}
+    for number in range(1, TRIALS + 1):
+        with _sample(model, run_id, scenario, "baseline", number) as row:
+            request_id, _ = _timed(chat, model, row, seen)
+            measurements[request_id] = row
+    if logs is not None:
+        report = dict(event="gatewayBaseline", model=model, runId=run_id, scenario=scenario,
+                      outcome="failed", planned=TRIALS, traces=[])
+        try:
+            deadline = time.monotonic() + 2
+            while True:
+                entries = _entries(logs, run_id=run_id, unique=set(measurements))
+                if measurements.keys() <= entries.keys() or time.monotonic() >= deadline:
+                    break
+                time.sleep(.05)
+            previous = 0
+            for number, (identifier, sample) in enumerate(measurements.items(), 1):
+                trace = entries.get(identifier)
+                assert trace and all(type(n) is int for n in trace), "基线网关记录不完整"
+                start, end, begin, last = trace
+                assert start < end and previous < begin < last, "基线网关时序无效"
+                if "startedNs" in sample:
+                    assert sample["startedNs"] <= start <= sample["firstTokenNs"], "基线网关入口与首字时间不一致"
+                report["traces"].append(dict(trial=number, enteredNs=start, leftNs=end, sequence=[begin, last]))
+                previous = last
+            report["outcome"] = "ok"
+        finally:
+            _emit(report)
+    return [r["firstTokenMs"] for r in measurements.values()]
 
 
 def _events(logs: Path, source_name: str = "index", *, run_id: str | None = None) -> list[tuple[int, str, int | str]]:
@@ -260,20 +380,24 @@ def crawl_latency(client: httpx.Client, gateway: str, key: str, runtime: dict, l
         peak = process.memory_info().rss
         samples = []
         started = time.monotonic_ns()
-        for _ in range(TRIALS):
-            samples.append(_request(chat, model)[1])
-            points.append(_crawl_point(status(client), task))
-            peak = max(peak, process.memory_info().rss)
+        for number in range(1, TRIALS + 1):
+            phase = "preempting" if task else "baseline"
+            with _sample(model, runtime["runId"], "crawl", phase, number) as row:
+                row["firstTokenMs"] = _request(chat, model)[1]
+                samples.append(row["firstTokenMs"])
+                points.append(_crawl_point(status(client), task))
+                row.update({k: v for k, v in points[-1].items() if k in ("done", "bytes")})
+                peak = max(peak, process.memory_info().rss)
         finished = time.monotonic_ns()
     assert processes.is_alive(supervisor) and processes.is_alive(router), "采样期间管理进程或模型进程已更换"
     _check_quiet(logs, runtime["runId"], started, finished)
     if task and not any(b["bytes"] > a["bytes"] or (b["phase"] == a["phase"] and b["done"] > a["done"])
                         for a, b in pairwise(points)):
         raise ValueError(f"任务 {task} 在采样期间没有采集进展，无法验证重叠")
-    return {"runId": runtime["runId"], "model": model, "modelPid": router["pid"], "prompt": SHORT_PROMPT,
+    return {"runId": runtime["runId"], "model": model, "modelPid": router["pid"],
             "taskId": task, "phases": list(dict.fromkeys(p["phase"] for p in points)) if task else [],
             "start": points[0], "end": points[-1], "supervisorSamplePeakRssBytes": peak,
-            "warmups": 1, "firstTokenMs": samples, "p95Ms": sorted(samples)[18]}
+            "warmups": 1, "firstTokenMs": samples, "p95Ms": _p95(samples)}
 
 
 def startup_verified(logs: Path, request_id: str | None, expected_pid: int) -> bool:
@@ -290,15 +414,15 @@ def startup_verified(logs: Path, request_id: str | None, expected_pid: int) -> b
     return False
 
 
-def _check_trace(logs: Path, ids: list[str]) -> bool:
-    entries = _entries(logs)
-    events = _events(logs)
+def _check_trace(logs: Path, ids: list[str], *, run_id=None, model=model_presets.DEFAULT) -> bool:
+    entries = _entries(logs, run_id=run_id, unique=set(ids[:-1]) if run_id else None)
+    events = _events(logs, run_id=run_id)
     dispatches = [stamp for stamp, kind, _ in events if kind == "dispatch"]
     suspensions = [stamp for stamp, kind, _ in events if kind == "suspended"]
     completions = [stamp for stamp, kind, _ in events if kind == "complete"]
     assert set(ids) <= entries.keys(), "Missing gateway activity traces"
     last_pause = last_sequence = overlaps = 0
-    for request_id in ids:
+    for number, request_id in enumerate(ids, 1):
         entered, left, begin, end = entries[request_id]
         assert entered < left and last_sequence < begin < end
         last_sequence = end
@@ -320,9 +444,9 @@ def _check_trace(logs: Path, ids: list[str]) -> bool:
         assert inflight <= 1, "More than one in-flight chunk before observation"
         overlaps += inflight
         last_pause = resumed
-        print("Preemption ns", json.dumps({"entered": entered, "observed": observed, "left": left,
-                                          "sequence": [begin, end], "lastDispatch": started[-1],
-                                          "lastCompletion": ended[-1], "racing": len(racing), "inFlight": inflight}))
+        _emit(dict(event="index", runId=run_id, model=model, trial=number, enteredNs=entered, observedNs=observed,
+                   leftNs=left, sequence=[begin, end], lastDispatch=started[-1], lastCompletion=ended[-1],
+                   racing=len(racing), inFlight=inflight, sustained=number == len(ids)))
     print(f"Observed in-flight background work on {overlaps}/{len(ids)} requests", flush=True)
     return overlaps > 0
 
@@ -345,46 +469,44 @@ def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, lo
                model: str = model_presets.DEFAULT) -> tuple[float, bool]:
     """The target was captured before warmup. Check it again after the final idle sample."""
     settings = window.target.settings
+    run_id = window.runtime["runId"]
     headers = {"Authorization": f"Bearer {key}"}
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
                       limits=httpx.Limits(keepalive_expiry=30)) as chat:
-        _request(chat, model)
-        baseline = [_request(chat, model)[1] for _ in range(TRIALS)]
+        seen = {_request(chat, model)[0]}
+        baseline = _baseline(chat, model, run_id, "index", seen, logs=logs)
         window.remove()
         probes = []
         completed = 0
-        for number in range(TRIALS):
-            completed = _wait_for_chunk(client, completed)
-            probes.append(_request(chat, model))
-            # A racing chunk can finish during the foreground call. Require a
-            # pause before another completed chunk qualifies as a resumed trial.
-            deadline = time.monotonic() + IDLE_SECONDS
-            while time.monotonic() < deadline:
-                current = status(client)
-                if current["hybridStatus"] == "paused":
-                    completed = current["indexProgress"]["done"]
-                    break
-                time.sleep(0.05)
-            else:
-                raise AssertionError("Worker did not pause on foreground traffic")
-            if number == 0:
-                idle_verified = _server_idle(settings)
-            print(f"Preemption {number + 1}/{TRIALS}, chunk {completed}, first token {probes[-1][1]:.1f} ms",
-                  flush=True)
+        for number in range(1, TRIALS + 1):
+            with _sample(model, run_id, "index", "preempting", number) as row:
+                completed = row["chunk"] = _wait_for_chunk(client, completed)
+                probes.append(_timed(chat, model, row, seen))
+                # A racing chunk can finish during the foreground call. Require a
+                # pause before another completed chunk qualifies as a resumed trial.
+                deadline = time.monotonic() + IDLE_SECONDS
+                while time.monotonic() < deadline:
+                    current = status(client)
+                    if current["hybridStatus"] == "paused":
+                        completed = row["pausedAtChunk"] = current["indexProgress"]["done"]
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("Worker did not pause on foreground traffic")
+                if number == 1:
+                    idle_verified = _server_idle(settings)
         _wait_for_chunk(client, completed)
         completed, stream_id = _busy_stream(chat, client, model)
     ids, measured = zip(*probes, strict=True)
     # Await the last resumed chunk before reading the final suspension and gateway records.
     _wait_for_chunk(client, completed)
-    overlap = _check_trace(logs, [*ids, stream_id])
-    entered, left, *_ = _entries(logs)[stream_id]
+    overlap = _check_trace(logs, [*ids, stream_id], run_id=run_id, model=model)
+    entered, left, *_ = _entries(logs, run_id=run_id)[stream_id]
     assert left - entered >= IDLE_SECONDS * 1_000_000_000, "No continuous busy interval"
-    plain, busy = sorted(baseline)[18], sorted(measured)[18]  # Nearest-rank P95 of 20.
-    print(f"{model} first visible token (ms)", json.dumps({
-        "baseline": baseline, "preempting": measured, "baselineP95": plain, "preemptingP95": busy,
-        "incrementP95": round(busy - plain, 6),
-    }), flush=True)
-    return round(busy - plain, 6), idle_verified and overlap
+    scores = _scores(baseline, measured)
+    _emit(dict(event="latencySummary", model=model, runId=run_id, scenario="index", baseline=baseline,
+               preempting=measured, **scores))
+    return scores["incrementP95"], idle_verified and overlap
 
 
 def _vision_state(client: httpx.Client, *, purposes: tuple[str, ...] = ()) -> dict:
@@ -395,6 +517,7 @@ def _vision_state(client: httpx.Client, *, purposes: tuple[str, ...] = ()) -> di
     while time.monotonic() < deadline:
         current = status(client)
         phase, progress = current.get("visionStatus"), current.get("visionProgress", {})
+        _remember_status(phase, progress)
         if not phase or phase == "unavailable" or progress.get("unreleased", 0):
             raise RuntimeError(f"Vision {phase}, unreleased={progress.get('unreleased', 0)}")
         samples += 1
@@ -410,26 +533,30 @@ def _vision_state(client: httpx.Client, *, purposes: tuple[str, ...] = ()) -> di
                        f"purpose={progress.get('purpose')}, streaming={progress.get('streaming')}, seen={sorted(seen)}")
 
 
-def _preemption_sample(active, number):
-    rows = active.get("requests", [])
-    if not rows:
-        return False
-    row, = rows
-    print(json.dumps(dict(trial=number, wave=active["wave"], request=row["request"], slot=row["slot"],
-                          accepted=row["accepted"], streaming=row["streaming"], **_lane_details(row))), flush=True)
-    return row["accepted"] and row["streaming"]
+def _capture_wave(report, active):
+    report.update({k: active[k] for k in ("wave", "width", "resumed", "cancelled", "unreleased") if k in active})
+    report["observedLanes"] = [
+        {k: row[k] for k in ("request", "slot", "purpose", "accepted", "streaming", "stage", "effort", "generation")
+         if k in row} for row in active.get("requests", [])
+    ]
+
+
+def _remember_status(phase, progress):
+    if (observation := _OBSERVATION.get()) is not None:
+        observation["latest"] = dict(phase=phase, **{k: progress[k] for k in
+            ("wave", "active", "resumed", "cancelled", "unreleased", "purpose") if k in progress})
 
 
 def _early_preemption(client, chat, model, logs, run_id, previous, paused):
     """Only a confirmed release inside the hard limit can qualify as a missed prefill window."""
     deadline = time.monotonic() + _WAVE_WAIT
     for attempt in range(1, _PREFILL_ATTEMPTS + 1):
-        active = _next_wave(client, 1, previous, True, set(), deadline=deadline)
-        row, = active["requests"]
-        report = dict(trial="prefill", attempt=attempt, outcome="failed", wave=active["wave"],
-                      request=row["request"], slot=row["slot"], accepted=row["accepted"],
-                      streaming=row["streaming"], resumed=active["resumed"], cancelled=active["cancelled"])
-        try:
+        with _sample(model, run_id, "deep", "prefill", "prefill") as report:
+            report["attempt"] = attempt
+            active = _next_wave(client, 1, previous, True, set(), deadline=deadline)
+            _capture_wave(report, active)
+            row, = active["requests"]
+            report.update(request=row["request"], slot=row["slot"], accepted=row["accepted"], streaming=row["streaming"])
             assert not active["unreleased"] and row["accepted"] is True and row["streaming"] is False
             assert active["cancelled"] == paused["cancelled"], "预填采样间发生额外取消"
             assert active["resumed"] == paused["resumed"] + 1, "未确认上一波取消后恢复"
@@ -450,8 +577,6 @@ def _early_preemption(client, chat, model, logs, run_id, previous, paused):
             report["outcome"] = "missedWindow"
             previous = result["releasedNs"]
             paused = report["after"]
-        finally:
-            print(json.dumps(report), flush=True)
     raise AssertionError("前台请求到达时均已开始流式输出，未命中预填窗口")
 
 
@@ -469,72 +594,63 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
                       trust_env=False, timeout=60, limits=httpx.Limits(keepalive_expiry=30)) as chat:
         if early:
             _warmup_ready(client)
-        _request(chat, model)
+        seen_ids = {_request(chat, model)[0]}
+        scenario = "deep" if deep else "vision"
         deadline = time.monotonic() + 6
         while status(client).get("visionProgress", {}).get("active"):
             if time.monotonic() >= deadline:
                 raise TimeoutError("预热请求结束后仍有未释放的后台推理槽")
             time.sleep(.05)
         started = time.monotonic_ns()
-        samples = [_request(chat, model) for _ in range(TRIALS)]
-        seen_ids = {request_id for request_id, _ in samples if request_id}
-        assert len(seen_ids) == TRIALS, "基线采样请求标识缺失或重复"
-        baseline = [elapsed for _, elapsed in samples]
+        baseline = _baseline(chat, model, run_id, scenario, seen_ids, logs=logs if deep else None)
         assert status(client)["visionStatus"] != "processing", "Vision active during baseline"
         previous = time.monotonic_ns()
         _check_quiet(logs, run_id, started, previous)
         probes, releases, purposes, cancellations, totals = [], [], [], [], []
         stable = 0
         for number in range(TRIALS):
-            if deep:
-                wanted = ("understand", "verify")
-                active = _vision_state(client, purposes=(wanted[number],) if number < 2 else wanted)
-                purposes.append(active["purpose"])
-            else:
-                active = _vision_state(client)
-            assert active.get("width", 1) == 1, "并发波次请用 latency wave 检查所有槽位"
-            if not number:
-                resumed = active["resumed"]
-            else:
-                assert active["resumed"] > last_resumed, "两次抢占间未观察到后台恢复"
-            last_resumed = active["resumed"]
-            # Do not wait for acceptance here. Preserve early stream races in the original 20 trials.
-            confirmed = _preemption_sample(active, number + 1)
-            stable += int(confirmed)
-            row, = active["requests"]
-            assert row["purpose"] == active["purpose"], "单路采样用途不一致"
-            if deep:
-                assert confirmed, "当前单路未确认受理或未开始流式输出"
-            request_id, elapsed = _request(chat, model)
-            assert request_id and request_id not in seen_ids, "前台采样请求标识缺失或重复"
-            seen_ids.add(request_id)
-            trial = _wave_release(client, logs, run_id, active, request_id, previous,
-                                  prefill=False if deep else "any")
-            print(json.dumps({"run": run_id, "trial": number + 1, "firstTokenMs": elapsed, **trial}), flush=True)
-            assert trial["entryToReleaseNs"] <= 5_000_000_000, "从前台请求进入到后台槽释放超过 5 秒"
-            paused = status(client)["visionProgress"]
-            assert paused["cancelled"] == active["cancelled"] + 1 and not paused["unreleased"]
-            previous = trial["releasedNs"]
-            probes.append(elapsed)
-            releases.append(trial["slotReleaseMs"])
-            cancellations.append(trial["cancelMs"])
-            totals.append(trial["entryToReleaseMs"])
-            print(f"Vision {number + 1}/{TRIALS} {active['purpose']}, first token {elapsed:.1f} ms, "
-                  f"cancel in {cancellations[-1]:.1f} ms, slot released in {releases[-1]:.1f} ms, "
-                  f"entry to release {totals[-1]:.1f} ms", flush=True)
-        plain, busy = sorted(baseline)[18], sorted(probes)[18]
-        increment = round(busy - plain, 6)
-        print(f"{model} visual preemption (ms)", json.dumps({
-            "runId": run_id, "model": model, "warmups": 1,
-            "baseline": baseline, "preempting": probes, "baselineP95": plain, "preemptingP95": busy,
-            "incrementP95": increment, "slotRelease": releases, "cancel": cancellations, "purposes": purposes,
-            "entryToRelease": totals, "maxEntryToReleaseMs": max(totals), "acceptedStreams": stable,
-            "resumed": paused["resumed"] - resumed, "unreleased": paused["unreleased"],
-        }), flush=True)
+            with _sample(model, run_id, scenario, "preempting", number + 1) as observation:
+                if deep:
+                    wanted = ("understand", "verify")
+                    active = _vision_state(client, purposes=(wanted[number],) if number < 2 else wanted)
+                    purposes.append(active["purpose"])
+                else:
+                    active = _vision_state(client)
+                _capture_wave(observation, active)
+                assert active.get("width", 1) == 1, "并发波次请用 latency wave 检查所有槽位"
+                if not number:
+                    resumed = active["resumed"]
+                else:
+                    assert active["resumed"] > last_resumed, "两次抢占间未观察到后台恢复"
+                last_resumed = active["resumed"]
+                # Preserve early stream races in the original 20 trials.
+                row, = active["requests"]
+                confirmed = row["accepted"] and row["streaming"]
+                stable += int(confirmed)
+                assert row["purpose"] == active["purpose"], "单路采样用途不一致"
+                if deep:
+                    assert confirmed, "当前单路未确认受理或未开始流式输出"
+                request_id, elapsed = _timed(chat, model, observation, seen_ids)
+                trial = _wave_release(client, logs, run_id, active, request_id, previous,
+                                      prefill=False if deep else "any")
+                observation.update(trial)
+                assert trial["entryToReleaseNs"] <= 5_000_000_000, "从前台请求进入到后台槽释放超过 5 秒"
+                paused = status(client)["visionProgress"]
+                assert paused["cancelled"] == active["cancelled"] + 1 and not paused["unreleased"]
+                previous = trial["releasedNs"]
+                probes.append(elapsed)
+                releases.append(trial["slotReleaseMs"])
+                cancellations.append(trial["cancelMs"])
+                totals.append(trial["entryToReleaseMs"])
+        scores = _scores(baseline, probes)
+        _emit(dict(event="latencySummary", scenario=scenario, runId=run_id, model=model, warmups=1,
+                   baseline=baseline, preempting=probes, **scores, slotRelease=releases, cancel=cancellations,
+                   purposes=purposes, entryToRelease=totals, maxEntryToReleaseMs=max(totals), acceptedStreams=stable,
+                   resumed=paused["resumed"] - resumed, unreleased=paused["unreleased"]))
         assert paused["resumed"] - resumed >= TRIALS - 1, "Vision did not resume between requests"
         if deep:
             assert set(purposes) == {"understand", "verify"}
-        assert increment <= 300 and not paused["unreleased"], "Visual preemption exceeded its budget"
+        assert scores["incrementP95"] <= 300 and not paused["unreleased"], "Visual preemption exceeded its budget"
         if early:
             assert stable, "未覆盖已确认归属的稳定流"
             _early_preemption(client, chat, model, logs, run_id, previous, paused)
@@ -561,15 +677,15 @@ def _next_wave(client, width: int, last: int, prefill: bool, required: set[str],
     while time.monotonic() < deadline:
         current = status(client)
         phase, p = current.get("visionStatus"), current.get("visionProgress", {})
+        _remember_status(phase, p)
         if not phase or phase == "unavailable" or p.get("unreleased"):
             raise RuntimeError(f"后台推理不能继续，状态 {phase}，原因 {p.get('reason')}")
         if phase == "processing" and p.get("wave", 0) > last and _overlap(
                 p, width, prefill, required, purpose=purpose):
             return p
         if time.monotonic() >= notice:
-            print(json.dumps({"waitingForWidth": width, "need": sorted(required), "phase": phase,
-                              **{k: p.get(k) for k in ("wave", "active", "width", "done", "total", "purpose")}}),
-                  flush=True)
+            _emit({"waitingForWidth": width, "need": sorted(required), "phase": phase,
+                   **{k: p.get(k) for k in ("wave", "active", "width", "done", "total", "purpose")}})
             notice = time.monotonic() + 15
         time.sleep(.02 if prefill else .05)
     raise TimeoutError(f"未等到 {width} 路重叠，请检查宽度设置及扫描图队列，缺少 {sorted(required)}")
@@ -633,9 +749,16 @@ def _measure_wave(active: dict, events: list[_VisionEvent], entered: int, previo
 def _wave_release(client, logs: Path, run_id: str, active: dict, request_id: str, previous: int,
                   *, prefill: bool | Literal["any"], early: dict | None = None) -> dict:
     deadline = time.monotonic() + 6
+    observation = _OBSERVATION.get()
     while time.monotonic() < deadline:
         current = status(client)
         progress = current["visionProgress"]
+        if observation is not None:
+            observation["after"] = {k: progress[k] for k in ("resumed", "cancelled", "active", "unreleased")
+                                    if k in progress}
+            if progress["unreleased"]:
+                observation["events"] = [(e.stamp, e.kind, e.request, e.slot) for e in _vision_events(logs, run_id)
+                                         if e.wave == active["wave"]]
         assert not progress["unreleased"], "后台推理槽释放失败"
         if early is not None:
             assert prefill and active["width"] == 1
@@ -647,10 +770,12 @@ def _wave_release(client, logs: Path, run_id: str, active: dict, request_id: str
             assert progress["cancelled"] == active["cancelled"] + 1, "同一前台请求触发多波取消"
             entry = _entries(logs, run_id=run_id, unique=request_id).get(request_id)
             events = _vision_events(logs, run_id)
-            if early is not None:
+            if observation is not None:
                 assert entry is None or all(type(t) is int for t in entry), "网关时序必须为整数"
-                early["gateway"] = entry
-                early["events"] = [(e.stamp, e.kind, e.request, e.slot) for e in events if e.wave == active["wave"]]
+                observation["gateway"] = entry
+                observation["events"] = [(e.stamp, e.kind, e.request, e.slot) for e in events if e.wave == active["wave"]]
+                if entry and "startedNs" in observation:
+                    assert observation["startedNs"] <= entry[0] <= observation["firstTokenNs"], "网关入口与首字时间不一致"
             if entry and sum(e.wave == active["wave"] and e.kind == "released" for e in events) >= active["width"]:
                 assert all(type(t) is int for t in entry) and entry[0] < entry[1] and entry[2] < entry[3], "前台请求时序无效"
                 return _measure_wave(active, events, entry[0], previous, prefill=None if early is not None else prefill)
@@ -691,7 +816,7 @@ def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict,
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
                       limits=httpx.Limits(keepalive_expiry=30)) as chat:
         progress = _warmup_ready(client)
-        _request(chat, model)
+        seen_ids = {_request(chat, model)[0]}
         worker = _model(runtime, logs, progress, diagnostic=True, key=key, model=model)["workerPid"]
         identity = processes.identity(worker)
         deadline = time.monotonic() + 6
@@ -699,29 +824,35 @@ def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict,
             time.sleep(.05)
         _crawl_point(current, None)
         started = time.monotonic_ns()
-        baseline = [] if prefill else [_request(chat, model)[1] for _ in range(TRIALS)]
+        baseline = [] if prefill else _baseline(chat, model, run_id, "wave", seen_ids, logs=logs)
         previous = time.monotonic_ns()
         _check_quiet(logs, run_id, started, previous)
         rows, seen, bindings = [], set(), set()
         for number in range(1 if prefill else TRIALS):
-            required = targets - seen if number == TRIALS - 1 or purpose else set()
-            active = _next_wave(client, width, rows[-1]["wave"] if rows else 0, prefill, required, purpose=purpose)
-            if purpose:
-                for row in active["requests"]:
-                    assert row["stage"] == stages.stage(purpose) and row["effort"]
-                    assert re.fullmatch("[a-f0-9]{64}", row["calibration"])
-                    bindings.add((row["generation"], row["effort"], row["calibration"]))
-                assert len(bindings) == 1, "校准过程中推理代次或档位改变"
-            if not rows:
-                resumed = active["resumed"]
-            request_id, elapsed = _request(chat, model)
-            trial = _wave_release(client, logs, run_id, active, request_id, previous, prefill=prefill)
-            trial.update(trial=number + 1, firstTokenMs=elapsed, requestId=request_id)
-            print(json.dumps(trial), flush=True)
-            assert trial["entryToReleaseMs"] <= 5000, "波次最迟槽释放超过 5 秒"
-            previous = trial["releasedNs"]
-            seen.update(r["purpose"] for r in trial["lanes"])
-            rows.append(trial)
+            phase = "prefill" if prefill else "preempting"
+            with _sample(model, run_id, "wave", phase, number + 1) as observation:
+                required = targets - seen if number == TRIALS - 1 or purpose else set()
+                active = _next_wave(client, width, rows[-1]["wave"] if rows else 0, prefill, required, purpose=purpose)
+                _capture_wave(observation, active)
+                if purpose:
+                    for row in active["requests"]:
+                        assert row["stage"] == stages.stage(purpose) and row["effort"]
+                        assert re.fullmatch("[a-f0-9]{64}", row["calibration"])
+                        bindings.add((row["generation"], row["effort"], row["calibration"]))
+                    assert len(bindings) == 1, "校准过程中推理代次或档位改变"
+                if not rows:
+                    resumed = active["resumed"]
+                else:
+                    assert active["resumed"] > last_resumed, "两次抢占间未观察到后台恢复"
+                last_resumed = active["resumed"]
+                request_id, elapsed = _timed(chat, model, observation, seen_ids)
+                trial = _wave_release(client, logs, run_id, active, request_id, previous, prefill=prefill)
+                trial.update(trial=number + 1, firstTokenMs=elapsed)
+                observation.update(trial)
+                assert trial["entryToReleaseNs"] <= 5_000_000_000, "波次最迟槽释放超过 5 秒"
+                previous = trial["releasedNs"]
+                seen.update(r["purpose"] for r in trial["lanes"])
+                rows.append(trial)
     final = status(client)["visionProgress"]
     assert all(processes.is_alive(p) for p in (identity, runtime["supervisor"], runtime["processes"]["llama"]))
     assert worker == _model(runtime, logs, final, key=key, model=model)["workerPid"], f"采样期间 {model} 进程已切换"
@@ -736,10 +867,9 @@ def wave_preemption(client: httpx.Client, gateway: str, key: str, runtime: dict,
               "entryToRelease": [r["entryToReleaseMs"] for r in rows],
               "maxEntryToReleaseMs": max(r["entryToReleaseMs"] for r in rows)}
     if not prefill:
-        plain, busy = sorted(baseline)[18], sorted(measured)[18]
-        report.update(baselineP95=plain, preemptingP95=busy, incrementP95=round(busy - plain, 6))
-        if report["incrementP95"] > 300 or report["resumed"] < TRIALS - 1 or seen != targets:
-            print(json.dumps({"failed": "wave", **report}), flush=True)
-            raise AssertionError(f"抢占验收未通过，首字 P95 增量 {busy - plain:.2f} ms，恢复 {report['resumed']} 次")
+        report.update(_scores(baseline, measured))
+    _emit(dict(event="latencySummary", scenario="wave", **report))
+    if not prefill and (report["incrementP95"] > 300 or report["resumed"] < TRIALS - 1 or seen != targets):
+        raise AssertionError(f"抢占验收未通过，首字 P95 增量 {report['incrementP95']:.2f} ms，恢复 {report['resumed']} 次")
     assert not report["unreleased"], "后台槽位未释放"
     return report
