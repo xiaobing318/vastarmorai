@@ -121,6 +121,11 @@ jobs:
       - name: Prepare verified Chrome for Testing
         run: '"$PROJECT_PYTHON" -I -B scripts/chrome.py --install --github-env'
 
+      - name: Check native sandbox isolation before compiling media tools
+        env:
+          VASTARMORAI_TEST_SANDBOX: '1'
+        run: '"$PROJECT_PYTHON" -I -B -m pytest -q tests/test_conversion_sandbox.py -k test_real_ --tb=short'
+
       - name: Exercise isolated native converters before freezing the application
         run: |
           "$PROJECT_PYTHON" -I -B - <<'PY'

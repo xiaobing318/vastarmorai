@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import time
 import uuid
 
 from ..processes import WindowsJob
@@ -28,9 +29,30 @@ def _api(library, name, result, *args):
     return fn
 
 
-def _require(success):
+def _require(success, operation=""):
     if not success:
-        raise C.WinError(C.get_last_error())
+        error = C.WinError(C.get_last_error())
+        if operation:
+            error.add_note(operation)
+        raise error
+
+
+def _profile_result(result, operation):
+    if result < 0:
+        error = ConversionError("unavailable")
+        error.add_note(f"{operation} HRESULT 0x{result & 0xffffffff:08x}")
+        raise error
+
+
+def _remove_profile(name):
+    delete = _api(_USERENV, "DeleteAppContainerProfile", C.c_long, LPCWSTR)
+    for attempt in range(6):
+        result = delete(name)
+        if result >= 0:
+            return
+        if attempt < 5:
+            time.sleep(0.05 * (attempt + 1))
+    _profile_result(result, "DeleteAppContainerProfile")
 
 
 _close = _api(_KERNEL, "CloseHandle", BOOL, HANDLE)
@@ -130,7 +152,7 @@ def _token_info(process, kind):
         buffer = C.create_string_buffer(4096)
         _require(_api(_SECURITY, "GetTokenInformation", BOOL, HANDLE, DWORD, _PTR, DWORD, _PTR)(
             token, kind, buffer, len(buffer), C.byref(DWORD())
-        ))
+        ), f"GetTokenInformation({kind})")
         return buffer
     finally:
         _close(token)
@@ -142,8 +164,11 @@ def _verify(process, sid, job: WindowsJob):
         process, job.handle, C.byref(member)
     ))
     # TokenIsAppContainer, TokenIsLessPrivilegedAppContainer, TokenCapabilities.
-    if not member.value or [DWORD.from_buffer(_token_info(process, n)).value for n in (29, 46, 30)] != [1, 1, 0]:
-        raise ConversionError("unavailable")
+    flags = [DWORD.from_buffer(_token_info(process, n)).value for n in (29, 46, 30)]
+    if not member.value or flags != [1, 1, 0]:
+        error = ConversionError("unavailable")
+        error.add_note(f"Job membership {member.value}, AppContainer/LPAC/capability count {flags}")
+        raise error
     package = _token_info(process, 31)  # TokenAppContainerSid
     _require(_api(_SECURITY, "EqualSid", BOOL, _PTR, _PTR)(_PTR.from_buffer(package), sid))
 
@@ -239,7 +264,8 @@ def _attributes(stack: ExitStack, items):
     stack.callback(_api(_KERNEL, "DeleteProcThreadAttributeList", None, _PTR), attributes)
     update = _api(_KERNEL, "UpdateProcThreadAttribute", BOOL, _PTR, DWORD, _SIZE, _PTR, _SIZE, _PTR, _PTR)
     for key, value in items:
-        _require(update(attributes, 0, key, C.byref(value), C.sizeof(value), None, None))
+        _require(update(attributes, 0, key, C.byref(value), C.sizeof(value), None, None),
+                 f"UpdateProcThreadAttribute(0x{key:x})")
     return C.addressof(attributes)
 
 
@@ -267,18 +293,25 @@ def _start(executable, args, env, stdout: int, sid, job: WindowsJob) -> _Process
         create = _api(_KERNEL, "CreateProcessW", BOOL, LPCWSTR, LPWSTR, _PTR, _PTR, BOOL,
                       DWORD, _PTR, LPCWSTR, _PTR, _PTR)
         flags = 0x08000000 | 0x80000 | 0x400 | 4  # NO_WINDOW, EXTENDED_STARTUPINFO, UNICODE, SUSPENDED
+        if not executable.is_file() or not executable.parent.is_dir():
+            raise FileNotFoundError("Missing staged executable")
         _require(create(str(executable), command, None, None, True, flags, block,
-                        str(executable.parent), C.byref(info), C.byref(process)))
+                        str(executable.parent), C.byref(info), C.byref(process)), "CreateProcessW")
         return process
 
 
 @contextmanager
 def prepare(job: Job, root: Path, data: bytes):
     with ExitStack() as stack:
-        # Deriving a fresh SID needs no persistent AppContainer profile or network exception.
+        # A SID alone does not initialize the AppContainer's per-user object namespace.
+        # Create it without capabilities, never reuse an existing profile, and remove
+        # only our successful creation after the Job and process handles are closed.
+        name = "VastarmorAI.Conversion." + uuid.uuid4().hex
         sid = _PTR()
-        derive = _api(_USERENV, "DeriveAppContainerSidFromAppContainerName", C.c_long, LPCWSTR, _PTR)
-        _require(derive("VastarmorAI.Conversion." + uuid.uuid4().hex, C.byref(sid)) == 0)
+        create = _api(_USERENV, "CreateAppContainerProfile", C.c_long,
+                      LPCWSTR, LPCWSTR, LPCWSTR, _PTR, DWORD, _PTR)
+        _profile_result(create(name, name, name, None, 0, C.byref(sid)), "CreateAppContainerProfile")
+        stack.callback(_remove_profile, name)
         stack.callback(_api(_SECURITY, "FreeSid", _PTR, _PTR), sid)
         executable, args, env = _stage(job, root, data, sid)
         limits = _job(stack)

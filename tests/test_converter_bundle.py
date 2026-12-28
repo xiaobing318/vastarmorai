@@ -64,6 +64,20 @@ def test_download_atomicity_offline_and_digest_checks(tmp_path, monkeypatch):
         bundle._HTTPSOnly().redirect_request(None, None, 302, "", {}, "http://example.invalid/")
 
 
+def test_alternate_archive_must_match_the_same_digest(tmp_path, monkeypatch):
+    monkeypatch.setattr(bundle, "CACHE", tmp_path)
+    pin = {"url": "https://example.invalid/release.tar.gz", "archive": "https://mirror.invalid/source.tar.gz",
+           "size": 4, "sha256": hashlib.sha256(b"good").hexdigest()}
+    mirror = b"fail"
+    def download(url, timeout):
+        return BytesIO(mirror if url == pin["archive"] else b"bad")
+    monkeypatch.setattr(bundle.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=download))
+    with pytest.raises(ValueError, match="SHA-256"):
+        bundle._acquire(pin, False)
+    mirror = b"good"
+    assert bundle._acquire(pin, False).read_bytes() == mirror
+
+
 def _deb_archive(files: dict[str, bytes]) -> BytesIO:
     data = BytesIO()
     with tarfile.open(fileobj=data, mode="w:zst") as archive:

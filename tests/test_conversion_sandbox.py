@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from zipfile import ZipFile
 
 import psutil
@@ -34,6 +35,8 @@ else:
 _PDF = ["--convert-to", "pdf:impress_pdf_Export", "--outdir", "{outdir}", "{input}"]
 _GIF = b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
 _BUNDLE = os.getenv("VASTARMORAI_TEST_CONVERTERS")
+_PROBE = bool(_BUNDLE) or os.getenv("VASTARMORAI_TEST_SANDBOX") == "1"
+_probe = pytest.mark.skipif(not _PROBE, reason="requires a native C compiler")
 _native = pytest.mark.skipif(not _BUNDLE, reason="requires packaged converters")
 
 
@@ -47,12 +50,20 @@ def _tool(directory: Path, tool="ffprobe") -> Path:
 
 def _convert(tools, **changes):
     options = dict(tool="ffprobe", source=_GIF, args=["{input}"], suffix=".gif", tools=tools)
+    options.update(changes)
     try:
-        return run_converter(**(options | changes))
+        return run_converter(**options)
     except ConversionError as exc:
-        if _BUNDLE and isinstance(exc.__context__, OSError):
-            # Expose OS diagnostics only for our synthetic fixtures in the native test job.
-            raise exc from exc.__context__
+        if _PROBE:
+            # Preserve stage and numeric errors even for expected failures. Avoid
+            # printing the command line, user paths, original data or environment.
+            cause = exc.__context__ or exc
+            stages = [f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(cause.__traceback__)
+                      if Path(frame.filename).stem.startswith("conversion_sandbox")]
+            notes = [*getattr(exc, "__notes__", ())]
+            if isinstance(cause, OSError):
+                notes.extend(getattr(cause, "__notes__", ()))
+            print("conversion", options["tool"], exc.reason, *stages, *notes)
         raise
 
 
@@ -182,7 +193,7 @@ def probe(tmp_path_factory):
     return tools
 
 
-@_native
+@_probe
 def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_path, monkeypatch):
     secret = tmp_path / "private.txt"
     secret.write_bytes(b"secret")
@@ -198,21 +209,25 @@ def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_pa
     assert source.read_bytes() == b"x"
 
 
-@_native
+@_probe
 def test_real_startup_refuses_an_incomplete_sandbox(probe, monkeypatch, tmp_path):
+    reached = []
     if sys.platform == "linux":
         monkeypatch.setattr(platform, "_LIBS", tmp_path)
     else:
         def reject_token(*args):
+            reached.append(True)
             raise OSError("injected token verification failure")
 
         monkeypatch.setattr(platform, "_verify", reject_token)
     with pytest.raises(ConversionError) as failure:
         _convert(probe, args=["sleep"], timeout=5)
     assert failure.value.reason == "unavailable"
+    if sys.platform == "win32":
+        assert reached
 
 
-@_native
+@_probe
 def test_real_limits_cancellation_and_cleanup(probe):
     temporary = Path(tempfile.gettempdir())
     before = set(temporary.glob("vai-convert-*"))

@@ -185,7 +185,10 @@ def _acquire(pin: dict, offline: bool) -> Path:
                 error = exc
                 continue
             if partial.stat().st_size != pin["size"] or _digest(partial) != pin["sha256"]:
-                raise ValueError(f"Converter archive failed SHA-256 verification: {path.name}")
+                error = ValueError(f"Converter archive failed SHA-256 verification: {path.name}")
+                if url == pin["url"] and pin.get("archive") and pin["archive"] != url:
+                    continue
+                raise error
             partial.replace(path)
             return path
     raise RuntimeError(f"Could not download converter archive: {path.name}") from error

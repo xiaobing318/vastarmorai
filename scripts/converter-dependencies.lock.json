@@ -39,7 +39,8 @@
   },
   "zlib": {
     "version": "1.4",
-    "url": "https://zlib.net/fossils/zlib-1.4.tar.gz",
+    "url": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+    "archive": "https://zlib.net/fossils/zlib-1.4.tar.gz",
     "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
     "size": 1507140,
     "license": "Zlib"
