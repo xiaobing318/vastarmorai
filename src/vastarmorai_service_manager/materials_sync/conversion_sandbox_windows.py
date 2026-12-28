@@ -109,6 +109,14 @@ class _Capabilities(C.Structure):
     _fields_ = [("sid", _PTR), ("capabilities", _PTR), ("count", DWORD), ("reserved", DWORD)]
 
 
+class _Group(C.Structure):
+    _fields_ = [("sid", _PTR), ("attributes", DWORD)]
+
+
+def _capabilities(sid):
+    return _Capabilities(sid, None, 0, 0)
+
+
 class _BasicLimits(C.Structure):
     _fields_ = [
         ("process_time", C.c_int64), ("job_time", C.c_int64), ("flags", DWORD),
@@ -224,20 +232,28 @@ def _package_access(process, sid) -> tuple[bool, bool]:
         return _read_grant(token, _sid_text(sid)), _read_grant(token, "S-1-15-2-1")
 
 
-def _verify(process, sid, job: WindowsJob):
+def _verify(process, capabilities: _Capabilities, job: WindowsJob):
     member = BOOL()
     _require(_api(_KERNEL, "IsProcessInJob", BOOL, HANDLE, HANDLE, _PTR)(
         process, job.handle, C.byref(member)
     ))
     # TokenIsAppContainer, TokenCapabilities, TokenAppContainerSid.
-    flags = [DWORD.from_buffer(_token_info(process, n)).value for n in (29, 30)]
+    sid = capabilities.sid
+    groups = _token_info(process, 30)
+    flags = [DWORD.from_buffer(_token_info(process, 29)).value, DWORD.from_buffer(groups).value]
     package = _token_info(process, 31)
-    _require(_api(_SECURITY, "EqualSid", BOOL, _PTR, _PTR)(_PTR.from_buffer(package), sid), "EqualSid")
+    equal = _api(_SECURITY, "EqualSid", BOOL, _PTR, _PTR)
+    _require(equal(_PTR.from_buffer(package), sid), "EqualSid")
     access = _package_access(process, sid)
-    if not member.value or flags != [1, 0] or access != (True, False):
+    if (not member.value or capabilities.count > 1 or flags != [1, capabilities.count]
+            or access != (True, False)):
         error = ConversionError("unavailable")
         error.add_note(f"Job {member.value}, AppContainer/capabilities {flags}, package/all packages read {access}")
         raise error
+    if capabilities.count:
+        group = _Group.from_buffer(groups, C.sizeof(_PTR))
+        expected = _Group.from_address(capabilities.capabilities)
+        _require(equal(group.sid, expected.sid) and group.attributes & 4, "TokenCapabilities SID")
 
 
 def _sid_text(sid) -> str:
@@ -350,7 +366,7 @@ def _attributes(stack: ExitStack, items):
     return C.addressof(attributes)
 
 
-def _start(executable, args, env, stdout: int, sid, job: WindowsJob) -> _Process:
+def _start(executable, args, env, stdout: int, capabilities, job: WindowsJob) -> _Process:
     with ExitStack() as startup:
         null = startup.enter_context(open(os.devnull, "r+b", buffering=0))
         handles = (HANDLE * 2)(msvcrt.get_osfhandle(null.fileno()), msvcrt.get_osfhandle(stdout))
@@ -363,7 +379,7 @@ def _start(executable, args, env, stdout: int, sid, job: WindowsJob) -> _Process
         info.stdout = handles[1]
         items = [
             (0x20002, handles),                          # HANDLE_LIST
-            (0x20009, _Capabilities(sid, None, 0, 0)),   # SECURITY_CAPABILITIES
+            (0x20009, capabilities),                     # SECURITY_CAPABILITIES
             (0x2000D, HANDLE(job.handle)),               # JOB_LIST
             (0x2000F, DWORD(1)),                         # ALL_APPLICATION_PACKAGES_OPT_OUT
         ]
@@ -407,11 +423,12 @@ def prepare(job: Job, root: Path, data: bytes):
 @contextmanager
 def _launch(executable, args, env, stdout, sid, limits):
     with ExitStack() as stack:
-        process = _start(executable, args, env, stdout, sid, limits)
+        capabilities = _capabilities(sid)
+        process = _start(executable, args, env, stdout, capabilities, limits)
         stack.callback(_close, process.process)
         stack.callback(_close, process.thread)
         try:
-            _verify(process.process, sid, limits)
+            _verify(process.process, capabilities, limits)
             _require(_api(_KERNEL, "ResumeThread", DWORD, HANDLE)(process.thread) == 1)
             yield lambda: _poll(limits, process.process)
         finally:

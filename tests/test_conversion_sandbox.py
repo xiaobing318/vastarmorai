@@ -5,6 +5,7 @@ from __future__ import annotations
 from base64 import b64decode
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes as C
 from dataclasses import replace
 from io import BytesIO
 import json
@@ -205,7 +206,7 @@ def probe(tmp_path_factory):
     assert compiler, "a C compiler is required for the opt-in native security checks"
     command = [compiler, str(source), "-o", str(program)]
     if sys.platform == "win32":
-        command.append("-lws2_32")
+        command.extend(("-lws2_32", "-ladvapi32"))
         if "gcc" in Path(compiler).name.lower():
             command.append("-municode")
     env = os.environ.copy()
@@ -245,6 +246,10 @@ def profile_cleanup(monkeypatch):
 @pytest.mark.usefixtures("profile_cleanup")
 @pytest.mark.parametrize("all_packages", [False, True] if sys.platform == "win32" else [False])
 def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_path, monkeypatch, all_packages):
+    _check_isolation(probe, tmp_path, monkeypatch, all_packages)
+
+
+def _check_isolation(probe, tmp_path, monkeypatch, all_packages):
     directory = tmp_path / "canary"
     directory.mkdir()
     if all_packages:
@@ -334,18 +339,56 @@ def test_packaged_ffprobe_and_ffmpeg():
     assert _convert(tools, tool="ffmpeg", args=args).startswith(b"\x89PNG\r\n\x1a\n")
 
 
-@_probe
-@pytest.mark.skipif(sys.platform != "win32", reason="Tests Windows runtime loader")
-def test_windows_system_libraries(probe):
+@contextmanager
+def _compatibility_probe(monkeypatch):
+    """Compare one Windows app-compatibility capability using only the C fixture."""
+    ptr, dword = platform._PTR, platform.DWORD
+    derive = platform._api(C.WinDLL("kernelbase", use_last_error=True), "DeriveCapabilitySidsFromName",
+                           platform.BOOL, platform.LPCWSTR, ptr, ptr, ptr, ptr)
+    groups, caps = C.POINTER(ptr)(), C.POINTER(ptr)()
+    n_groups, n_caps = dword(), dword()
+    platform._require(derive("lpacAppExperience", C.byref(groups), C.byref(n_groups),
+                             C.byref(caps), C.byref(n_caps)), "DeriveCapabilitySidsFromName")
+    try:
+        assert n_caps.value == 1
+        grant = platform._Group(caps[0], 4)  # SE_GROUP_ENABLED
+        with monkeypatch.context() as patch:
+            patch.setattr(platform, "_capabilities",
+                          lambda sid: platform._Capabilities(sid, C.addressof(grant), 1, 0))
+            yield
+    finally:
+        for array, size in ((groups, n_groups), (caps, n_caps)):
+            for index in range(size.value):
+                platform._free(array[index])
+            platform._free(array)
+
+
+def _system_libraries(probe):
     # The actual conversion below is the pass/fail criterion. Some Windows
     # images resolve imports via KnownDLLs or side-by-side assemblies.
-    status = _convert(probe, args=["system-libraries"]).decode("ascii")
+    manifest = (b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+                b'<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>'
+                b'<requestedExecutionLevel level="asInvoker" uiAccess="false"/>'
+                b'</requestedPrivileges></security></trustInfo></assembly>')
+    status = _convert(probe, args=["{input}", "system-libraries"],
+                      source=manifest, suffix=".manifest").decode("ascii")
     print(status)
     assert "system libraries checked=40 " in status
 
 
+@_probe
+@pytest.mark.usefixtures("profile_cleanup")
+@pytest.mark.skipif(sys.platform != "win32", reason="Tests Windows runtime loader")
+def test_windows_system_libraries(probe, monkeypatch, tmp_path):
+    _system_libraries(probe)
+    with _compatibility_probe(monkeypatch):
+        print("lpacAppExperience")
+        _check_isolation(probe, tmp_path, monkeypatch, True)
+        _system_libraries(probe)
+
+
 def _office_loader_report(probe, monkeypatch):
-    print(_convert(probe, args=["system-libraries"]).decode("ascii"))
+    _system_libraries(probe)
     stage = platform._stage
 
     def inspect(job, root, data, sid, profile):
@@ -361,6 +404,9 @@ def _office_loader_report(probe, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(platform, "_stage", inspect)
         print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
+        with _compatibility_probe(monkeypatch):
+            print("lpacAppExperience")
+            print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
 
 
 def _presentation() -> bytes:
