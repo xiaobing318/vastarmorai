@@ -23,7 +23,7 @@ export async function checkPage(browser, args, env, url, waitForLayout) {
   const layout = new URL('/tests/layout-complete', url).href;
   let error, pending, sessionId, beacon, networkError;
   let id = 0, buffer = '', stage = 'starting', state = 'no document', complete = false, passed = false;
-  let documentReady = false;
+  let documentReady = false, navigating = false;
   function fail(reason) {
     error ??= Error(reason);
     pending?.reject(error);
@@ -54,7 +54,7 @@ export async function checkPage(browser, args, env, url, waitForLayout) {
       pending = undefined;
     } else if (message.sessionId === sessionId) {
       const { method, params } = message;
-      if (method === 'Page.domContentEventFired') {
+      if (method === 'Page.domContentEventFired' && navigating) {
         documentReady = true;
       } else if (method === 'Runtime.exceptionThrown') {
         const detail = params.exceptionDetails;
@@ -80,14 +80,30 @@ export async function checkPage(browser, args, env, url, waitForLayout) {
     catch { fail('Invalid Chrome pipe message'); }
   });
   try {
-    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+    // An empty target can still be committing its initial document when the
+    // inspector attaches on Windows. Start the fixture from a committed page.
+    const { targetId } = await command('Target.createTarget', {
+      url: 'data:text/html,<title>fixture-launcher</title>',
+    });
     ({ sessionId } = await command('Target.attachToTarget', { targetId, flatten: true }));
     await command('Runtime.enable');
     await command('Network.enable');
     await command('Page.enable');
-    documentReady = false;
-    const navigation = await command('Page.navigate', { url });
-    if (navigation.errorText) throw Error(navigation.errorText);
+    state = 'waiting for launcher';
+    for (;;) {
+      const initial = await command('Runtime.evaluate', {
+        expression: 'document.readyState === "complete" && document.title === "fixture-launcher"',
+        returnByValue: true,
+      });
+      if (initial.result.value) break;
+      await delay(40);
+    }
+    navigating = true;
+    state = 'waiting for fixture';
+    const navigation = await command('Runtime.evaluate', {
+      expression: 'location.replace(' + JSON.stringify(url) + ')',
+    });
+    if (navigation.exceptionDetails) throw Error(navigation.exceptionDetails.text);
     while (!documentReady && !error) await delay(40);
     // Page load can finish before asynchronous assertions and ResizeObserver.
     // Read only the result element, with real time and normal animation frames.

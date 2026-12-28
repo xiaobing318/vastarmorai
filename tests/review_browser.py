@@ -1,6 +1,6 @@
 """Opt-in offline review smoke test. Run .venv/bin/python -IB tests/review_browser.py.
 
-Requires the pinned Google Chrome for Testing, local UI dependencies and Playwright.
+Requires a completed --BuildUi, a real Google Chrome and Playwright.
 Both administrators use the real UI, loopback API, scheduler and SQLite repository.
 The fixture preloads both candidate snapshots in-process and steps the worker without starting a model.
 """
@@ -11,9 +11,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
-import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -25,22 +23,6 @@ import uvicorn
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-
-
-def _build(work):
-    node = ROOT / ".build-tools/ui/node" / ("node.exe" if os.name == "nt" else "node")
-    if not node.is_file() or any(path.is_symlink() or path.is_junction()
-                                 for path in (node, node.parent, node.parent.parent, node.parent.parent.parent)):
-        node = shutil.which("node")
-        if not node:
-            raise RuntimeError("Node.js is required to build the admin UI")
-    script = """
-        import { build } from 'vite'
-        await build({configLoader:'runner', cacheDir:process.argv[1], logLevel:'error',
-                     build:{outDir:process.argv[2], emptyOutDir:false}})
-    """
-    subprocess.run([str(node), "--input-type=module", "-e", script, str(work / "cache"), str(work / "ui")],
-                   cwd=ROOT / "ui/admin", check=True, timeout=90)
 
 
 def _seed(work, directory):
@@ -121,7 +103,7 @@ async def _server(work, password):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         host, port = listener.getsockname()
-        app = admin.create_admin_app(controller, config, directory, port, work / "ui")
+        app = admin.create_admin_app(controller, config, directory, port)
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, proxy_headers=False,
                                                 access_log=False, log_level="error", ws="none"))
         runner = asyncio.create_task(server.serve(sockets=[listener]))
@@ -301,6 +283,7 @@ async def _check(work, chrome):
 
 
 def main():
+    from vastarmorai_service_manager.ui_assets import ui_read_lock
     from scripts.chrome import find_chrome
     from scripts.temporary_workspace import profile_environment
 
@@ -314,8 +297,8 @@ def main():
         with patch.dict(os.environ, env), patch.object(tempfile, "tempdir", folder):
             os.environ.pop("_VASTARMORAI_HOME_HANDOFF", None)
             Path.home().mkdir(parents=True)
-            _build(work)
-            asyncio.run(_check(work, chrome))
+            with ui_read_lock():
+                asyncio.run(_check(work, chrome))
     print(f"{chrome.product}: 2 admin sessions, 61 website decisions, 2 manual decisions, "
           "1 publication per sheet, stale commit blocked")
 
