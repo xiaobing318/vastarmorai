@@ -14,6 +14,7 @@ from zipfile import BadZipFile, ZipFile
 import pytest
 
 from tests import scenario_fixtures as fx
+from vastarmorai_service_manager.materials_sync import knowledge_understand
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
 SEED = 37
@@ -115,6 +116,11 @@ def test_exact_limits_and_one_beyond_are_separate_cases(pack):
     parts = list(iter_fragments(limit.name, limit.data))
     assert len(parts) == 512 and parts[-1]["text"].endswith(limit.facts[0].original)
     assert limit.facts[0].location == parts[-1]["location"]
+    assert len(limit.data.decode("utf-8")) == 4096 * 512
+    assert limit.facts[0].original in knowledge_understand.extract(parts[-1])["candidates"]
+    # Without a boundary the suffix is a clipped sentence and cannot be evidence.
+    clipped = dict(parts[-1], text=parts[-1]["text"].replace("\n", "A"))
+    assert not knowledge_understand.extract(clipped)["candidates"]
     assert sum(extended["limit_duration"].frame_ms) == 300000
     for boundary, ordinary in ((1, 1), (151, 5), (300, 9)):
         assert fx.reference_frame("limit_duration", boundary, SEED) == fx.reference_frame("webm", ordinary, SEED)

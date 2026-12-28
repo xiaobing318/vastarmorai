@@ -348,8 +348,9 @@ def _limits(seed, large):
         fact = Fact("正文", value, f"{sku} 原厂配件有几件？", f"{2 + seed % 5} 件", "开头，尾随空格补至 32 MiB")
         yield Case("limit_bytes", "恰好32MiB.txt", data, (fact,), encoding="utf-8", group="edge")
         yield _reject("bytes", "超过32MiB.txt", data + b" ", "超过 32 MiB", "32 MiB 再加 1 字节")
-        tail = value.encode()
-        data = chunk[:-len(value)] + tail
+        # Keep the 512th fragment full. Separate the complete claim from the
+        # clipped prefix so the normal sentence boundary rule can retain it.
+        data = chunk[:-len(value) - 1] + b"\n" + value.encode()
         yield Case("limit_fragments", "恰好512段.txt", data,
                    (Fact("正文 第 512 段", value, fact.question, fact.answer, "第 512 段末尾"),),
                    encoding="utf-8", group="edge")
