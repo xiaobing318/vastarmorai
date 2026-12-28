@@ -37,9 +37,39 @@ def _original(db, version, path, url, raw, source):
     return proof.digest([owner, url, digest, list(database.link_digests(db, version, path).items())])
 
 
-def _merge_frames(rows, additions):
-    for key, value in additions.items():
-        retained._merge(rows, key, value)
+def _sites(item):
+    """Bind the layout-specific hash to a verified physical location of this original."""
+    if not (layout := item.get("skipLayout")):
+        return {}
+    sealed = {}
+    for frame, position in knowledge_decisions._sealed_positions(item):
+        if sealed.setdefault(frame, position) != position:
+            raise ValueError(_UNMAPPED)
+    frames = {frame_key(p) for p in (*item["fragments"], *item.get("skipDetails", ()))}
+    result = {}
+    for frame in frames:
+        token = retained._frame(layout, frame)
+        # Plain text and unsealed fragments require an exact layout match.
+        site = proof.digest(["sealed", sealed[frame]]) if frame in sealed else token
+        result[frame] = token, site
+    if len({site for _, site in result.values()}) != len(result):
+        raise ValueError(_UNMAPPED)
+    return result
+
+
+def _collect_safety(item, key, denied, published, pending):
+    """Resolve a retained hash only in a confirmed pair with the same ordered original."""
+    saved = pending.get(key, {})
+    if not (denied or saved):
+        return
+    sites = _sites(item)
+    if denied.keys() - sites.keys():
+        raise ValueError(_UNMAPPED)
+    for frame, (token, site) in sites.items():
+        if frame in denied:
+            retained._merge(published[key], site, denied[frame])
+        if token in saved:
+            retained._merge(published[key], site, saved.pop(token))
 
 
 def _positions(item, *, prior=None):
@@ -235,12 +265,7 @@ def limits(db, records):
             if reason:
                 unresolved.discard(knowledge_store._hash(item["id"]))
                 unresolved.difference_update(knowledge_store._preview_veto(item, ""))
-            if denied := review_safety.restrictions(item):
-                if not (layout := item.get("skipLayout")):
-                    raise ValueError(_UNMAPPED)
-                key = retained._original(item)
-                for frame, decision in denied.items():
-                    retained._merge(published[key], retained._frame(layout, frame), decision)
+            _collect_safety(item, retained._original(item), review_safety.restrictions(item), published, safety)
         elif denied := review_safety.restrictions(source.get("understanding", {}), source.get("summaryDisposition", {})):
             key = _original(db, version, name, url, raw, source)
             for frame, decision in denied.items():
@@ -252,20 +277,20 @@ def limits(db, records):
                 positions=positions, safety={k: v for k, v in safety.items() if v})
 
 
-def _manual(item, key, limits, evidence, unresolved):
-    frame_holds = dict(limits["published"].get(key, {}))
-    safety = limits["safety"].get(key, {})
-    if frame_holds or safety:
-        parts = [*item["fragments"], *item.get("skipDetails", ())]
-        layout = item.get("skipLayout")
-        known = {retained._frame(layout, frame_key(p)) for p in parts}
-        if not known.issuperset(frame_holds):
+def _manual(item, key, published, evidence, safety):
+    if denied := published.get(key):
+        sites = _sites(item)
+        if denied.keys() - {site for _, site in sites.values()}:
             raise ValueError(_UNMAPPED)
-        if safety:
-            for frame in known & safety.keys():
-                retained._merge(frame_holds, frame, safety[frame])
-                unresolved[key].discard(frame)
-        review_safety.seal(item, retained.evidence(frame_holds, layout, parts), manual=True)
+        holds = {frame: denied[site] for frame, (_, site) in sites.items() if site in denied}
+        review_safety.seal(item, {"_holds": review_safety.pack(holds)}, manual=True)
+        # Persist only hashes of the incoming layouts. Obsolete layout hashes
+        # would prevent a later replacement from proving the same restriction.
+        applied = review_safety.restrictions(item)
+        for frame, verdict in holds.items():
+            if applied.get(frame) not in ("blocked", verdict):
+                raise ValueError(_UNMAPPED)
+            retained._merge(safety.setdefault(key, {}), sites[frame][0], applied[frame])
     knowledge_store._remove(item, set(), evidence)
     return item["stamp"] != database.pair_stamp(item)
 
@@ -313,14 +338,19 @@ def merge(db, target):
     if records != target["records"]:
         raise ValueError(_UNMAPPED)
     records = _mapped(db, records, target["positions"])
-    matches = target["restricted"] | target["official"].keys() | target["published"].keys() | target["safety"].keys()
-    unresolved = {key: set(group) for key, group in target["safety"].items()}
+    published = target["published"]
+    if target["safety"]:
+        # A private checkpoint can name a layout present only in the incoming
+        # library. Prove it before applying the constraint to any rollback copy.
+        published = defaultdict(dict, {k: v.copy() for k, v in published.items()})
+        pending = {k: v.copy() for k, v in target["safety"].items()}
+        for item in knowledge_decisions.confirmed(db):
+            _collect_safety(item, retained._original(item), {}, published, pending)
+        if any(pending.values()):
+            raise ValueError(_UNMAPPED)
+    matches = target["restricted"] | target["official"].keys() | published.keys()
     safety = veto._read(db, retained.RECORD)
-    for groups in (target["safety"], target["published"]):
-        for original, rows in groups.items():
-            _merge_frames(safety.setdefault(original, {}), rows)
     before = db.total_changes
-    _update_observations(db, retained.RECORD, safety)
     _update_observations(db, veto.RECORD, records)
     _update_observations(db, "revokedReviews", revoked)
     evidence = knowledge_decisions.history(db)
@@ -341,7 +371,7 @@ def merge(db, target):
             urls.difference_update(assets[version, name])
             deny = True
         if item := source.get("knowledge"):
-            if _manual(item, key, target, evidence, unresolved):
+            if _manual(item, key, published, evidence, safety):
                 if version not in dirty:
                     _check_version(db, version)
                 dirty.add(version)
@@ -365,8 +395,9 @@ def merge(db, target):
                            "WHERE version=? AND path=?", (raw, encode(projected), *fields, version, name))
         if deny and not reason:
             restrictions.setdefault(version, {})[name] = "已保留目标资料库的使用限制"
-    if matches or urls or any(unresolved.values()):
+    if matches or urls:
         raise ValueError(_UNMAPPED)
+    _update_observations(db, retained.RECORD, safety)
     for version in dirty:
         _seal(db, version)
     _transfer_stamps(db, stamps)

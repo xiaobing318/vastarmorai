@@ -659,7 +659,7 @@ def _record(repository: Repository, revision: str, keys: set[str], *, decisions=
         # The same owner can have different originals and attachments in retained editions.
         # Collect all affected bytes before publishing either copy of the vetoes.
         before = db.total_changes
-        previews = veto.remember_manual(db, decisions)
+        previews = veto.remember_manual(db, decisions, keys)
         added = db.total_changes != before
         # A renewed veto must invalidate a replacement preview even if the clock moved backwards.
         recorded = max(time_ns(), latest)

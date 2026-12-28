@@ -498,13 +498,19 @@ def reconcile(db, target):
     merge(db, target)
 
 
-def remember_manual(db, decisions):
-    from .knowledge_store import preview_hold
+def remember_manual(db, decisions, keys):
+    from .knowledge_store import _preview_veto, preview_hold
     from .repository import _update_observations
 
     records = _checked(_read(db)) if any(p.get("reviewPositions") for p in decisions) else {}
     for item in decisions:
         _manual(records, item)
+        if isinstance(item, knowledge_decisions.SafetyVeto):
+            # Carry the exact preview keys issued by this decision, including
+            # the alias guard. Other held pages may have different origins.
+            for part in item["fragments"]:
+                if review_safety.held(part) and _preview_veto(item, part["location"]) <= keys:
+                    _manual_preview(records, item, part["location"])
     # The text decision binds the ordered attachments. An HTML image ordinal alone
     # cannot identify which retained attachment a previously issued ticket shows.
     originals = {(item["id"], item["digest"]) for item in decisions if item["relatedDigests"]}

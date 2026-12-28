@@ -243,18 +243,43 @@ class SafetyVeto(dict):
     """An explicit safety refusal for the confirmed original rechecked by review_manual."""
 
 
+_SLIDE_TEXT = re.compile(
+    r"幻灯片 [1-9][0-9]*(?: 表 [1-9][0-9]*(?: 后| 行 [1-9][0-9]*–[1-9][0-9]*)?| 图表 [1-9][0-9]*)?"
+    r"(?: 第 [1-9][0-9]* 段)?"
+)
+
+
 def _sealed_positions(item):
-    """Match physical page numbers or timed frames, including re-rendered pixels."""
+    """Match physical pages, timed frames and slide XML occurrences across renderings."""
     from vastarmorai_mcp_materials import manual_frames
-    from vastarmorai_mcp_materials.fragment_scope import frame_key
+    from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
 
     if "frameSet" not in item:
         return
     manual_frames.references(item)
     manifest = item["frameSet"]
+    pages = {}
     for frame in manifest["frames"]:
         position = (manifest["policy"], frame.get("page"), frame.get("frame"), frame.get("atUs"))
+        pages[frame["location"]] = position
         yield frame_key(frame), position
+    if manual_frames.suffix(item["name"]) != ".pptx":
+        return
+    # The sealed page locates the parent. XML occurrences distinguish repeated
+    # pictures and chart caches even when their contents match.
+    for part in (*item.get("fragments", ()), *item.get("skipDetails", ())):
+        key = frame_key(part)
+        if key[:3] != (None, None, None) or part.get("owner", item.get("id")) != item.get("id"):
+            continue
+        label = key[-1]
+        parent = veto_scope(label)
+        if parent == label or parent not in pages:
+            continue
+        if location(label):
+            yield key, (*pages[parent], label)
+        elif (part.get("visual") is False and _SLIDE_TEXT.fullmatch(label)
+              and isinstance(text := part.get("text"), str) and text):
+            yield key, (*pages[parent], label, proof.digest(text))
 
 
 class PublishedSafety:
@@ -272,12 +297,13 @@ class PublishedSafety:
         # A title or the same fragment number alone does not prove the physical location.
         if not item.get("skipLayout") or not (denied := review_safety.restrictions(item)):
             return False
+        sealed = tuple(_sealed_positions(item))
         key = _binding(item)
         limits = self._denied.setdefault(key[:-1], {}).setdefault(key[-1], {})
         for frame, verdict in denied.items():
             if limits.get(frame) != "blocked":
                 limits[frame] = verdict
-        for frame, position in _sealed_positions(item):
+        for frame, position in sealed:
             if frame in denied:
                 positions = self._positions.setdefault(key[:-1], {})
                 if positions.get(position) != "blocked":
