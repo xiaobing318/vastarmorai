@@ -249,7 +249,31 @@ _SLIDE_TEXT = re.compile(
 )
 
 
-def _sealed_positions(item):
+def _slide_gaps(item, load_original):
+    """Recover only hashes for missing slide text. A gap itself carries no text or role."""
+    from .knowledge_retained import _outline
+
+    needed = {p["location"] for p in item.get("skipDetails", ()) if _SLIDE_TEXT.fullmatch(p["location"])}
+    if not needed:
+        return {}
+    if load_original is None or not needed.issubset(item.get("skipped", ())):
+        raise ValueError("无法核验演示文稿的缺失位置")
+    seal, layout = _outline(item, load_original)
+    if seal != item["skipLayout"]:
+        raise ValueError("演示文稿缺失位置的原件布局已变化")
+    recovered = {}
+    for part in layout:
+        label = part["location"]
+        if label in needed:
+            if label in recovered or part["visual"] or part["records"]:
+                raise ValueError("演示文稿缺失位置的原件角色不符")
+            recovered[label] = proof.digest(part["text"])
+    if recovered.keys() != needed:
+        raise ValueError("演示文稿缺失位置与原件不符")
+    return recovered
+
+
+def _sealed_positions(item, *, load_original=None):
     """Match physical pages, timed frames and slide XML occurrences across renderings."""
     from vastarmorai_mcp_materials import manual_frames
     from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
@@ -265,6 +289,7 @@ def _sealed_positions(item):
         yield frame_key(frame), position
     if manual_frames.suffix(item["name"]) != ".pptx":
         return
+    gaps = _slide_gaps(item, load_original)
     # The sealed page locates the parent. XML occurrences distinguish repeated
     # pictures and chart caches even when their contents match.
     for part in (*item.get("fragments", ()), *item.get("skipDetails", ())):
@@ -277,6 +302,8 @@ def _sealed_positions(item):
             continue
         if location(label):
             yield key, (*pages[parent], label)
+        elif label in gaps:
+            yield key, (*pages[parent], label, gaps[label])
         elif (part.get("visual") is False and _SLIDE_TEXT.fullmatch(label)
               and isinstance(text := part.get("text"), str) and text):
             yield key, (*pages[parent], label, proof.digest(text))
@@ -285,10 +312,26 @@ def _sealed_positions(item):
 class PublishedSafety:
     """Only confirmed manual pairs may supply a cross-version restriction."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, db=None):
         self.path = path
+        self.db = db
         self._denied = {}
         self._positions = {}
+
+    def load_original(self, digest):
+        from .reviews_cache import original
+
+        if self.db is not None:
+            return original(self.db, digest)
+        if self.path is None:
+            raise ValueError("无法核验录入原件")
+        with database.reader(self.path) as db:
+            return original(db, digest)
+
+    def loader(self, item, data):
+        if data is None:
+            return self.load_original
+        return lambda digest: data if digest == item["digest"] else self.load_original(digest)
 
     def __bool__(self):
         return bool(self._denied)
@@ -297,7 +340,7 @@ class PublishedSafety:
         # A title or the same fragment number alone does not prove the physical location.
         if not item.get("skipLayout") or not (denied := review_safety.restrictions(item)):
             return False
-        sealed = tuple(_sealed_positions(item))
+        sealed = tuple(_sealed_positions(item, load_original=self.load_original))
         key = _binding(item)
         limits = self._denied.setdefault(key[:-1], {}).setdefault(key[-1], {})
         for frame, verdict in denied.items():
@@ -324,14 +367,14 @@ class PublishedSafety:
         # Only a restriction can outlive the rendering of this exact original.
         # Neither another page's identical pixels nor an old approval may follow it.
         if positions := self._positions.get(key[:-1]):
-            for frame, position in _sealed_positions(item):
+            for frame, position in _sealed_positions(item, load_original=self.loader(item, data)):
                 if position in positions and denied.get(frame) != "blocked":
                     denied[frame] = positions[position]
         if markdown_history.applicable(item) and layouts.keys() - {layout}:
             sources = [{"skipLayout": seal, "_holds": review_safety.pack(rows)}
                        for seal, rows in layouts.items() if seal != layout]
             if data is None:
-                data = markdown_history.read(item, self.path)
+                data = self.load_original(item["digest"])
             mapped = markdown_history.restrictions(item, layout, data, sources)
             denied = review_safety.frames(mapped.get("_holds", ()), denied)
         if not denied:
@@ -421,6 +464,7 @@ def history(db, decisions=(), *, holds=None, owners=None):
     from .knowledge_store import _saved_holds
 
     evidence = _Evidence(Path(db.execute("PRAGMA database_list").fetchone()[2]), denials=veto.index(db))
+    evidence.safety.db = db
     # When restoring an older database, a newer registration may match a literal fact
     # in just one edition. Resolve that fact before any sibling edition is reissued.
     fresh = set()
@@ -434,6 +478,9 @@ def history(db, decisions=(), *, holds=None, owners=None):
         if isinstance(item, SafetyVeto):
             evidence.safety.add(item)
         evidence.add(item)
+    # Publication and undo use the collected evidence after their reader has closed.
+    if db.execute("PRAGMA query_only").fetchone()[0]:
+        evidence.safety.db = None
     return evidence
 
 

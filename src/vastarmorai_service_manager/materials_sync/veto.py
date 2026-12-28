@@ -9,6 +9,9 @@ A change of layout still requires a unique match on the sealed evidence.
 Official opinions retain a proof digest, the numbered occurrence on the
 attachment and its unnumbered scope. The latter two survive changes to
 unrelated page text. None of these digests can authorize an excerpt.
+
+An independent manual safety decision keeps the original and physical
+position hashes even if the last interpretation has been pruned.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from functools import partial
 import json
 import re
 from urllib.parse import urlsplit
@@ -29,7 +33,9 @@ from .schema import encode, writer
 
 RECORD = "reviewDenials"
 _OCCURRENCES = {"position", "manualOpinion"}
-_MANUAL = {"manual", "manualReading", *_OCCURRENCES}
+_SAFETY_KIND = {"blocked": "manualBlocked", "unknown": "manualUnknown"}
+_SAFETY = {kind: verdict for verdict, kind in _SAFETY_KIND.items()}
+_MANUAL = {"manual", "manualReading", *_OCCURRENCES, *_SAFETY}
 _OFFICIAL = {"reject", "revoke", "officialReading", "opinion"}
 _IMAGES = {"image", "preview", "unsafe"}
 _DIGEST = re.compile("[0-9a-f]{64}")
@@ -40,6 +46,10 @@ REVIEW_RESTRICTION = "所引用的官网原件核验结果已被拒绝或撤销"
 def _add(records, kind, anchor, value):
     row = [kind, anchor, value]
     records[proof.digest(row)] = row
+
+
+def add_safety(records, original, site, verdict):
+    _add(records, _SAFETY_KIND[verdict], original, site)
 
 
 def _occurrences(records, item, kind, tokens):
@@ -178,6 +188,20 @@ class Index:
     official_opinions: dict = field(default_factory=lambda: defaultdict(dict))
     official_sites: dict = field(default_factory=lambda: defaultdict(set))
     unsafe: dict = field(default_factory=lambda: defaultdict(set))
+    safety: dict = field(default_factory=lambda: defaultdict(dict))
+
+    def missing_safety(self, item, load_original, *, strict=False):
+        if not self.safety or not (denied := self.safety.get(knowledge_retained._original(item))):
+            return {}
+        sites = knowledge_retained.sites(item, load_original=load_original, reopen=strict)
+        if strict and denied.keys() - {site for _, site in sites.values()}:
+            raise ValueError("资料安全限制无法对应到原件位置")
+        holds = {key: denied[site] for key, (_, site) in sites.items() if site in denied}
+        for part in (*item["fragments"], *item.get("skipDetails", ())):
+            verdict = holds.get(frame_key(part))
+            if verdict and part.get("safety") not in ("blocked", verdict):
+                return {"_holds": review_safety.pack(holds)}
+        return {}
 
     def bind(self, item, *, strict=False):
         """Apply a denial to a re-rendered copy, even if the old edition has been pruned."""
@@ -332,6 +356,8 @@ def index(db):
             result.official_sites[anchor, scope].add(occurrence)
         elif kind == "unsafe":
             result.unsafe[anchor].add(value)
+        elif kind in _SAFETY:
+            knowledge_retained._merge(result.safety[anchor], value, _SAFETY[kind])
     return result
 
 
@@ -488,7 +514,33 @@ def validate(db, *, portable=False):
         revoked = _read(db, "revokedReviews")
         if (records or revoked) and _scoped(records, _scope(db)) != (records, revoked):
             raise ValueError(_INVALID)
-        _check_opinions(db, index(db))
+        limits = index(db)
+        _check_opinions(db, limits)
+        if limits.safety:
+            _check_safety_sites(db, limits)
+
+
+def _check_safety_sites(db, limits):
+    """A portable restriction must refer to a real position, even on a pending-only export."""
+    missing = {key: set(rows) for key, rows in limits.safety.items()}
+    load_original = partial(reviews_cache.original, db)
+    pending = []
+    for item in knowledge_decisions.confirmed(db):
+        original = knowledge_retained._original(item)
+        if remaining := missing.get(original):
+            if knowledge_retained.original_only(item):
+                pending.append((original, item))
+                continue
+            sites = knowledge_retained.sites(item, load_original=load_original)
+            remaining.difference_update(site for _, site in sites.values())
+    # Prefer a confirmed layout. Only reopen original bytes for a restriction
+    # that could not be located in any interpretation of those exact inputs.
+    for original, item in pending:
+        if remaining := missing[original]:
+            sites = knowledge_retained.sites(item, load_original=load_original, reopen=True)
+            remaining.difference_update(site for _, site in sites.values())
+    if any(missing.values()):
+        raise ValueError("资料安全限制无法对应到原件位置")
 
 
 def reconcile(db, target):
@@ -508,9 +560,12 @@ def remember_manual(db, decisions, keys):
         if isinstance(item, knowledge_decisions.SafetyVeto):
             # Carry the exact preview keys issued by this decision, including
             # the alias guard. Other held pages may have different origins.
+            sites = knowledge_retained.sites(item, load_original=partial(reviews_cache.original, db))
+            original = knowledge_retained._original(item)
             for part in item["fragments"]:
                 if review_safety.held(part) and _preview_veto(item, part["location"]) <= keys:
                     _manual_preview(records, item, part["location"])
+                    add_safety(records, original, sites[frame_key(part)][1], part["safety"])
     # The text decision binds the ordered attachments. An HTML image ordinal alone
     # cannot identify which retained attachment a previously issued ticket shows.
     originals = {(item["id"], item["digest"]) for item in decisions if item["relatedDigests"]}
@@ -614,10 +669,12 @@ def disable_image(repository, revision, digest):
             db.execute("UPDATE publication SET epoch=epoch+1")
 
 
-def _manual_hit(item, limits):
+def _manual_hit(item, limits, *, load_original=None):
     from .knowledge_store import _claims
 
     limits = limits.bind(item)
+    if limits.missing_safety(item, load_original):
+        return True
     original = knowledge_retained._original(item)
     keys = limits.manual.get(original, ())
     opinions = limits.opinions.get(original, ())
@@ -733,7 +790,7 @@ def check(db, version):
     limits = index(db)
     _check_opinions(db, limits, version)
     if not (limits.manual or limits.rejected or limits.revoked or limits.opinions
-            or limits.official_opinions or limits.unsafe):
+            or limits.official_opinions or limits.unsafe or limits.safety):
         return
     for section, raw in db.execute(
         """SELECT section,source FROM documents WHERE version=? AND restriction=''
@@ -741,5 +798,6 @@ def check(db, version):
                 OR (? AND json_extract(source,'$.understanding') IS NOT NULL))""", (version, bool(limits.unsafe)),
     ):
         source = json.loads(raw)
-        if (_manual_hit(source["knowledge"], limits) if section == "Knowledge" else _official_hit(source, limits)):
+        if (_manual_hit(source["knowledge"], limits, load_original=partial(reviews_cache.original, db))
+                if section == "Knowledge" else _official_hit(source, limits)):
             raise ValueError("资料仍引用已撤销或拒绝的核准事实")

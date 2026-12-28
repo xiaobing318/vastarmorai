@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, evidence_projection as proof, manual_frames
 from vastarmorai_mcp_materials.fragment_scope import frame_key
 
 from . import catalog, knowledge_decisions, review_safety
@@ -34,6 +34,57 @@ def same(item, published):
 
 def _frame(layout, key):
     return fingerprint(encode([layout, *key]).encode())
+
+
+def _outline(item, load_original):
+    """Reopen only the source order and roles, without interpreting or granting any pixels."""
+    from .knowledge_files import iter_fragments
+    from .knowledge_frames import Reader
+    from .knowledge_projection import layout_id
+
+    def read(digest):
+        data = load_original(digest)
+        if fingerprint(data) != digest:
+            raise ValueError("录入原件或附件摘要不符")
+        return data
+
+    data = read(item["digest"])
+    related = {a["name"]: read(a["digest"]) for a in item["relatedDigests"]}
+    frames = None
+    if manual_frames.references(item):
+        frames = Reader(item["frameSet"], lambda _, digest: read(digest))
+    outline = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True,
+                                  manual=True, frames=frames))
+    return layout_id(item["digest"], item["relatedDigests"], outline, frames), outline
+
+
+def original_only(item):
+    return (item.get("state") in ("pending", "skipped") and not item["fragments"] and not item.get("skipLayout")
+            and not item.get("skipped") and not item.get("skipDetails"))
+
+
+def sites(item, *, load_original, reopen=False):
+    """Relate each frame hash to one physical location on the same ordered original."""
+    layout = item.get("skipLayout")
+    if not layout:
+        if not reopen or not original_only(item):
+            return {}
+        layout, outline = _outline(item, load_original)
+        item = dict(item, fragments=outline, skipLayout=layout)
+    sealed = {}
+    for frame, position in knowledge_decisions._sealed_positions(item, load_original=load_original):
+        if sealed.setdefault(frame, position) != position:
+            raise ValueError("原件画面位置不唯一")
+    frames = {frame_key(p) for p in (*item["fragments"], *item.get("skipDetails", ()))}
+    result = {}
+    for frame in frames:
+        token = _frame(layout, frame)
+        # Plain text and unsealed fragments require an exact layout match.
+        site = proof.digest(["sealed", sealed[frame]]) if frame in sealed else token
+        result[frame] = token, site
+    if len({site for _, site in result.values()}) != len(result):
+        raise ValueError("原件画面位置不唯一")
+    return result
 
 
 def store(db, rows):

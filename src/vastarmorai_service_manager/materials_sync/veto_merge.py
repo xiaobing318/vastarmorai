@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import partial
 import json
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from vastarmorai_mcp_materials.fragment_scope import frame_key, veto_scope
 
 from . import (
     catalog, comparison, export_projection, knowledge_decisions, knowledge_retained as retained,
-    knowledge_store, knowledge_transfer, ownership, review_safety, veto,
+    knowledge_store, knowledge_transfer, ownership, review_safety, reviews_cache, veto,
 )
 from .schema import encode
 
@@ -37,32 +38,12 @@ def _original(db, version, path, url, raw, source):
     return proof.digest([owner, url, digest, list(database.link_digests(db, version, path).items())])
 
 
-def _sites(item):
-    """Bind the layout-specific hash to a verified physical location of this original."""
-    if not (layout := item.get("skipLayout")):
-        return {}
-    sealed = {}
-    for frame, position in knowledge_decisions._sealed_positions(item):
-        if sealed.setdefault(frame, position) != position:
-            raise ValueError(_UNMAPPED)
-    frames = {frame_key(p) for p in (*item["fragments"], *item.get("skipDetails", ()))}
-    result = {}
-    for frame in frames:
-        token = retained._frame(layout, frame)
-        # Plain text and unsealed fragments require an exact layout match.
-        site = proof.digest(["sealed", sealed[frame]]) if frame in sealed else token
-        result[frame] = token, site
-    if len({site for _, site in result.values()}) != len(result):
-        raise ValueError(_UNMAPPED)
-    return result
-
-
-def _collect_safety(item, key, denied, published, pending):
+def _collect_safety(db, item, key, denied, published, pending):
     """Resolve a retained hash only in a confirmed pair with the same ordered original."""
     saved = pending.get(key, {})
     if not (denied or saved):
         return
-    sites = _sites(item)
+    sites = retained.sites(item, load_original=partial(reviews_cache.original, db), reopen=True)
     if denied.keys() - sites.keys():
         raise ValueError(_UNMAPPED)
     for frame, (token, site) in sites.items():
@@ -254,8 +235,9 @@ def limits(db, records):
                 positions[anchor][token[0]] = tuple(token[1:3])
             else:
                 positions[anchor].setdefault(token, None)
-    published, official = defaultdict(dict), defaultdict(dict)
-    claimed = veto.restrictions(db, veto.index(db), include_restricted=True)
+    indexed = veto.index(db)
+    published, official = indexed.safety, defaultdict(dict)
+    claimed = veto.restrictions(db, indexed, include_restricted=True)
     for version, name, url, raw, source, reason in _documents(db):
         if reason and reason != claimed.get(version, {}).get(name):
             restricted.add(_original(db, version, name, url, raw, source))
@@ -265,7 +247,7 @@ def limits(db, records):
             if reason:
                 unresolved.discard(knowledge_store._hash(item["id"]))
                 unresolved.difference_update(knowledge_store._preview_veto(item, ""))
-            _collect_safety(item, retained._original(item), review_safety.restrictions(item), published, safety)
+            _collect_safety(db, item, retained._original(item), review_safety.restrictions(item), published, safety)
         elif denied := review_safety.restrictions(source.get("understanding", {}), source.get("summaryDisposition", {})):
             key = _original(db, version, name, url, raw, source)
             for frame, decision in denied.items():
@@ -278,12 +260,16 @@ def limits(db, records):
 
 
 def _manual(item, key, published, evidence, safety):
+    knowledge_store._remove(item, set(), evidence)
     if denied := published.get(key):
-        sites = _sites(item)
+        # A first edition has no facts to rewrite. The independent ledger
+        # remains mandatory and its physical locations are checked in validate.
+        if retained.original_only(item):
+            return False
+        sites = retained.sites(item, load_original=evidence.safety.load_original)
         if denied.keys() - {site for _, site in sites.values()}:
             raise ValueError(_UNMAPPED)
         holds = {frame: denied[site] for frame, (_, site) in sites.items() if site in denied}
-        review_safety.seal(item, {"_holds": review_safety.pack(holds)}, manual=True)
         # Persist only hashes of the incoming layouts. Obsolete layout hashes
         # would prevent a later replacement from proving the same restriction.
         applied = review_safety.restrictions(item)
@@ -291,7 +277,6 @@ def _manual(item, key, published, evidence, safety):
             if applied.get(frame) not in ("blocked", verdict):
                 raise ValueError(_UNMAPPED)
             retained._merge(safety.setdefault(key, {}), sites[frame][0], applied[frame])
-    knowledge_store._remove(item, set(), evidence)
     return item["stamp"] != database.pair_stamp(item)
 
 
@@ -345,10 +330,14 @@ def merge(db, target):
         published = defaultdict(dict, {k: v.copy() for k, v in published.items()})
         pending = {k: v.copy() for k, v in target["safety"].items()}
         for item in knowledge_decisions.confirmed(db):
-            _collect_safety(item, retained._original(item), {}, published, pending)
+            _collect_safety(db, item, retained._original(item), {}, published, pending)
         if any(pending.values()):
             raise ValueError(_UNMAPPED)
     matches = target["restricted"] | target["official"].keys() | published.keys()
+    records = records.copy()
+    for original, rows in published.items():
+        for site, verdict in rows.items():
+            veto.add_safety(records, original, site, verdict)
     safety = veto._read(db, retained.RECORD)
     before = db.total_changes
     _update_observations(db, veto.RECORD, records)

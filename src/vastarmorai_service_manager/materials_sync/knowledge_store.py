@@ -447,6 +447,9 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=No
     changed = knowledge_decisions.restore(item, evidence) if evidence is not None else False
     if evidence is not None:
         changed |= evidence.safety.apply(item, data)
+        if denied and denied.safety and (extra := denied.missing_safety(item, evidence.safety.loader(item, data))):
+            review_safety.seal(item, extra, manual=True)
+            changed = True
     changed |= knowledge_decisions.apply_positions(item, holds, evidence)
     document = markdown_history.applicable(item)
     overlaps = {}
@@ -507,7 +510,8 @@ def check_safety(db, sources):
     if not incoming:
         return
     denials = veto.index(db)
-    if denials.bindings:
+    limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]), db=db)
+    if denials.bindings or denials.safety:
         # A rollback or a single-edition import can make an older, already
         # restricted rendering active. Re-reading those *same* sealed pixels
         # still goes through veto.check. A replacement must prove its mapping.
@@ -518,7 +522,8 @@ def check_safety(db, sources):
             prior = json.loads(row[0])["knowledge"] if row else None
             retained = knowledge_decisions.same(item, prior) and item.get("frameSet") == prior.get("frameSet")
             denials.bind(item, strict=not retained)
-    limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]))
+            if denials.missing_safety(item, limits.load_original, strict=not retained):
+                raise ValueError("录入候选缺少同一原件已发布的安全限制")
     for source, in db.execute(
         f"""SELECT source FROM versions CROSS JOIN documents ON documents.version=versions.id
             WHERE confirmed=1 AND section='Knowledge' AND path IN (SELECT value FROM json_each(?))
@@ -544,7 +549,7 @@ def propagate_safety(db, version, parent):
     """Commit new restrictions with the pointer, never during the two preload rounds."""
     from .repository import _check_version, _seal
 
-    limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]))
+    limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]), db=db)
     paths = []
     for path, source in db.execute(
         f"""SELECT path,source FROM documents AS d WHERE version=? AND section='Knowledge'
@@ -854,7 +859,7 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         if request.get("revoke"):
             decisions.append(item)
         if (holds or revocations or evidence.owners or evidence.positions or evidence.safety or evidence.denials.manual
-                or evidence.denials.opinions
+                or evidence.denials.opinions or evidence.denials.safety
                 or any(knowledge_decisions.rows(item))
                 or any(map(review_safety.held, item["fragments"]))):
             if item["fragments"] is request["fragments"]:
