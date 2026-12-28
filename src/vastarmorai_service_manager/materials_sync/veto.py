@@ -40,7 +40,8 @@ _MANUAL = {"manual", "manualReading", *_OCCURRENCES, *_SAFETY}
 _OFFICIAL = {"reject", "revoke", "officialReading", "opinion"}
 _UNSAFE_KIND = {"blocked": "unsafe", "unknown": "unsafeUnknown"}
 _UNSAFE = frozenset(_UNSAFE_KIND.values())
-_IMAGES = {"image", "preview", *_UNSAFE}
+_PREVIEWS = {"image", "preview"}
+_IMAGES = _PREVIEWS | _UNSAFE
 _DIGEST = re.compile("[0-9a-f]{64}")
 _INVALID = "资料否决记录与原件或审核范围不匹配"
 REVIEW_RESTRICTION = "所引用的官网原件核验结果已被拒绝或撤销"
@@ -491,13 +492,16 @@ def _scope(db, version=None):
            WHERE confirmed=1 AND (? IS NULL OR assets.version=?)""",
         (version, version),
     ):
-        anchors[digest] = _IMAGES
+        anchors[digest] = _PREVIEWS
     for owner, digest in db.execute(
         """SELECT DISTINCT json_extract(d.source,'$.identityKey'),a.digest FROM documents d
            JOIN versions v ON v.id=d.version JOIN links l ON l.version=d.version AND l.path=d.path
            JOIN assets a ON a.version=l.version AND a.url=l.url
            WHERE v.confirmed=1 AND d.section<>'Knowledge' AND (? IS NULL OR d.version=?)""", (version, version),
     ):
+        # A byte-identical intake file shares preview restrictions but cannot
+        # prove the physical position of a website attachment.
+        anchors[digest] = _IMAGES
         if owner:
             key = _official(owner, digest)
             anchors[key] = _OFFICIAL
@@ -542,7 +546,8 @@ def project(db, version=None, *, target=False):
     found = {value for kind, _, value in records.values() if kind == "revoke"}
     if missing := {k: v for k, v in revoked.items() if k not in found}:
         records.update(_reviews(reviews_cache.revocation_origins(db, missing), revoke=True))
-    scoped, withdrawn = _scoped(records, _scope(db, version)) if records else ({}, {})
+    scope = _scope(db, version) if records else ({}, {}, set())
+    scoped, withdrawn = _scoped(records, scope)
     if target:
         from .veto_merge import limits
 
@@ -552,6 +557,10 @@ def project(db, version=None, *, target=False):
         if revoked != withdrawn or {records[k][0] for k in detached} - _SAFETY.keys() - _UNSAFE:
             raise ValueError(_INVALID)
         return limits(db, records, detached=detached)
+    anchors, _, _ = scope
+    for kind, digest, value in records.values():
+        if kind in _UNSAFE and anchors.get(digest) == _PREVIEWS:
+            _add(scoped, "preview", digest, value)
     return scoped
 
 

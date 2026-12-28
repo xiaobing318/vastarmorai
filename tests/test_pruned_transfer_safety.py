@@ -15,6 +15,7 @@ from tests.test_official_pending_safety import (
 from tests.test_official_previews import _approve
 from tests.test_pending_safety import _denied, _pending, _reading
 from tests.test_product_images import package
+from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import knowledge_retained, portable, repository, reviews, schema, veto
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
@@ -229,12 +230,30 @@ def test_an_explicit_website_denial_cannot_use_the_pruned_safety_exception(repo,
     _refuse(repo, path)
 
 
-def test_a_manual_asset_is_not_an_incoming_website_attachment(repo, tmp_path, monkeypatch):
+@pytest.mark.parametrize("keep_manual", [False, True])
+@pytest.mark.parametrize("verdict", ["blocked", "unknown"])
+def test_a_manual_asset_is_not_an_incoming_website_attachment(repo, tmp_path, monkeypatch, keep_manual, verdict):
     _publish(repo, manual._graphic(repo, data=_picture()))
     path = _export(repo, tmp_path / "stage", repo.head().active)
     _one(repo, monkeypatch)
-    _publish(repo, manual._graphic(repo, data=_picture(width=122)))
+    if not keep_manual:
+        _publish(repo, manual._graphic(repo, data=_picture(width=122)))
     _site(repo)
-    _read(repo, "reader-A", "blocked")
+    _read(repo, "reader-A", verdict)
     _attachment(repo, _picture(width=121))
     _refuse(repo, path)
+
+
+def test_manual_only_export_keeps_preview_holds_without_claiming_an_official_source(repo, tmp_path, monkeypatch):
+    _publish(repo, manual._graphic(repo, data=_picture()))
+    _one(repo, monkeypatch)
+    _site(repo)
+    _read(repo, "reader-A", "unknown")
+    _attachment(repo, _picture(width=121))
+    with database.reader(repo.path) as db:
+        _, holds = veto.previews(db)
+        assert holds and veto.index(db).unsafe
+    path = _export(repo, tmp_path / "stage", repo.head().active)
+    with database.reader(path) as db:
+        assert veto.previews(db)[1] == holds
+        assert not veto.index(db).unsafe
