@@ -328,7 +328,9 @@ async def test_recovered_chart_frame_requires_every_original_record_and_separate
         assert not targets and projected["frameBlocked"]
         with pytest.raises(ValueError):
             checked_part(item, index)
-        _publish(repo, _request(repo, "approve", decisions[1]))
+        with pytest.raises(ValueError):
+            _publish(repo, _request(repo, "approve", decisions[1]))
+        assert repo.head().revision == revision
         assert not preview_store.targets(queue, repo.head().revision, model)
         return
 

@@ -70,8 +70,11 @@ def _read(db: sqlite3.Connection, head: database.Head) -> dict:
 
 
 def reviewed(row: dict) -> bool:
-    """Only a bound, independently assessed occurrence may enter manual approval."""
-    return row["method"] == "understanding" and (row.get("proof") or {}).get("stage") == "verify"
+    """Count only located assessments. Acceptance still checks the original and its witness."""
+    proof = row.get("proof") or {}
+    return (row["method"] == "understanding" and proof.get("stage") == "verify"
+            and type(proof.get("evidence")) is int and proof["evidence"] >= 0
+            and bool(proof.get("evidenceDigest")) and not proof.get("withheld"))
 
 
 @dataclass

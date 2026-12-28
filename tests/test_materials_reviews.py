@@ -94,7 +94,14 @@ def _legacy_publish(repo, request):
     """Recreate a pre-pipeline manual decision for rollback, retention and veto tests only."""
     from unittest.mock import patch
     assert request["action"] == "approve"
-    with patch.object(reviews, "_reviewed", lambda row: row["method"] in ("xlsx", "vision", "understanding")):
+    check = reviews._approval_errors
+
+    def legacy(db, head, eligibility, items, selected, failure):
+        # Historical OCR and spreadsheet rows did not have modern review sheets.
+        pending = [row for row in selected if row["method"] not in ("vision", "xlsx") or row.get("error")]
+        return check(db, head, eligibility, items, pending, failure)
+
+    with patch.object(reviews, "_approval_errors", legacy):
         return _publish(repo, request)
 
 
@@ -632,7 +639,21 @@ def test_dynamic_column_images_require_separate_review_per_owner(kind):
     assert not list(inputs(KEY, "服务说明", source, assets))
 
 
-def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", **fragment):
+def _witnesses(part):
+    """Give each uncertain proposal an independently addressable synthetic observation."""
+    from vastarmorai_mcp_materials.evidence_projection import digest
+
+    for proof in part["proofs"]:
+        if proof["kind"] == "fact" and proof["stage"] == "verify" and proof["evidence"] == -1:
+            value = part["candidates"][proof["index"]]
+            lines = part.setdefault("witnesses", {}).setdefault("fact", [])
+            proof.update(evidence=len(lines), evidenceDigest=digest(value))
+            if part.get("visual"):
+                proof["blindInput"] = digest(["blind", part["location"]])
+            lines.append(value)
+
+
+def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", witnessed=True, **fragment):
     from vastarmorai_mcp_materials import official_copies
 
     source = repo.sources()[path]
@@ -648,6 +669,8 @@ def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", **fragmen
     if claims and "proofs" not in fragment:
         from tests.evidence_fixtures import reviewed
         reviewed(source["understanding"], official=True)
+        if witnessed:
+            _witnesses(source["understanding"]["fragments"][0])
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={path: source["understanding"]}), parent)
 

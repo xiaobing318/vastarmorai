@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from tests.evidence_fixtures import pending_reading, reviewed
-from tests.review_responses import supported
+from tests.review_responses import response, supported
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_readings import _reading, _proposal, _blind
 from tests.test_knowledge_search import CONFIG
@@ -59,11 +59,15 @@ async def _website(repo, model, data):
 async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initial=False, witnessed=False):
     async def read(client, slot, prompt, *args, **kwargs):
         if "候选" in prompt.splitlines()[-1]:
+            if source == "official" and witnessed:
+                data = json.loads(prompt.splitlines()[-1])
+                assert data["候选"] == data["证据"]
+                return response((0, 0, "uncertain"))
             return supported(prompt)
         if "noInformation" in prompt:
             return _proposal(candidate)
         assert "ORIOLE" not in prompt
-        return _blind() if initial and (source == "official" or not witnessed) else _blind(candidate)
+        return _blind() if initial and not witnessed else _blind(candidate)
 
     repo.vision_model = model
     if source == "manual":
@@ -403,7 +407,7 @@ def test_legacy_rejection_recovered_only_for_exact_member_at_same_location(repo)
 
 
 async def test_archived_revocation_can_prove_a_location_after_a_full_migration(repo, monkeypatch, tmp_path):
-    await _scan(repo, "official", monkeypatch, "first", _FULL, data=_picture(), initial=True)
+    await _scan(repo, "official", monkeypatch, "first", _FULL, data=_picture(), initial=True, witnessed=True)
     for action in ("approve", "revoke"):
         await _decision(repo, "official", monkeypatch, action, visual_fact(_FULL))
     await _scan(repo, "official", monkeypatch, "other", _reading(subject="SPARROW"))

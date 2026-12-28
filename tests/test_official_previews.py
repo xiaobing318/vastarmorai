@@ -9,7 +9,7 @@ from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _DOC, _KEY, repo
 from tests.test_knowledge_vectors import _worker
 from tests.test_materials_reviews import (
-    BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _publish, _request,
+    BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _publish, _request, _witnesses,
 )
 from tests.test_materials_xlsx import workbook
 from tests.test_product_images import package
@@ -31,8 +31,9 @@ def _site(repo, claim="北部站点流量测试为 47 L/min", url=IMAGE, name="p
 
 def _piece(copy, source, *claims, **fields):
     """Bind a pending assessment to the exact page, crop or archive member."""
-    part = dict(source, pending=list(claims), candidates=list(claims), proofs=[], **fields)
+    part = dict(source, pending=list(claims), candidates=list(claims), proofs=[], witnesses={}, **fields)
     reviewed({"binding": copy["binding"], "fragments": [part]}, official=True)
+    _witnesses(part)
     return part
 
 

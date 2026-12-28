@@ -119,14 +119,18 @@ def test_official_independent_observation_survives_without_a_text_excerpt(site):
 def test_revoke_sparse_literal_on_an_official_page_with_a_skipped_segment(site, tmp_path):
     repo, _ = site
     website._copy(repo, _PRIVATE, _PUBLIC, location="PDF 第 1 页 第 1 段", literalCount=2)
+    issued = next(row for row in reviews.listing(repo)["items"] if row["text"] == _PUBLIC)
+    website._publish(repo, website._request(repo, "approve", issued["id"]))
     copy = repo.sources()[website.KEY]["understanding"]
     part, = copy["fragments"]
     sibling = {key: part[key] for key in ("url", "name", "sha256")}
     copy["skipped"] = [dict(sibling, location="PDF 第 1 页 第 2 段", reason="missing", position=1, attempts=3)]
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={website.KEY: copy}), parent)
-    issued = next(row for row in reviews.listing(repo)["items"] if row["text"] == _PUBLIC)
-    website._publish(repo, website._request(repo, "approve", issued["id"]))
+    # A later gap cannot authorize another line or prevent revoking the earlier one.
+    pending = next(row for row in reviews.listing(repo)["items"] if row["text"] == _PRIVATE)
+    with pytest.raises(ValueError):
+        website._publish(repo, website._request(repo, "approve", pending["id"]))
     restored = website._export(repo, tmp_path)
     copy = restored.sources()[website.KEY]["understanding"]
     sparse, = copy["fragments"]

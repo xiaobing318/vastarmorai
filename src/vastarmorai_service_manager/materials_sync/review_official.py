@@ -18,8 +18,8 @@ from vastarmorai_mcp_materials import database, evidence_projection as evidence,
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 from vastarmorai_mcp_materials.materials import parse_document
 
-from . import catalog, official_wait, reviews, reviews_cache as cache, veto
-from .pipeline import contracts, official_evidence
+from . import catalog, official_wait, review_safety, reviews, reviews_cache as cache, veto
+from .pipeline import constraints, contracts, official_evidence
 from .schema import encode, writer
 
 
@@ -81,10 +81,12 @@ def _page(db, version, path, eligibility, items):
                                               position=numbers[i] if numbers else None)}
     indices = {id(part): index for index, part in enumerate(parts)}
     positions = {}
-    for part, _, row in cache.proposals(path, title, raw, source, links):
+    originals = {}
+    for part, text, row in cache.proposals(path, title, raw, source, links):
         # A repeated label with the same old proposal ID does not locate a unique occurrence.
         key = row["id"]
         positions[key] = (indices[id(part)], part, row) if key not in positions else None
+        originals[key] = text
     proposed = []
     for key, point in positions.items():
         if not point or point[0] not in permitted or key not in items:
@@ -93,7 +95,9 @@ def _page(db, version, path, eligibility, items):
         status = items[key]["status"]
         if (row["kind"] == "fact" and not row.get("error") and
                 (status == "approved" or status == "pending" and _witness(part, row))):
-            proposed.append((part, row["text"], row, "", ""))
+            # Compare the source row just as publication does. Display labels
+            # flatten different models into apparently conflicting fields.
+            proposed.append((part, originals[key], row, "", ""))
     checked = {row["id"] for _, _, row, _, _ in proposed}
     conflicts = reviews._conflicting(copy, proposed, checked, source.get("reviewedFacts", ())) if proposed else set()
     return _Page(path, title, raw, source, links, positions, allowed, permitted, conflicts, numbers)
@@ -104,20 +108,24 @@ def _witness(part, row):
     if not cache.reviewed(row):
         return ""
     proof = row["proof"]
-    if proof.get("withheld"):
-        return ""
     index = proof["evidence"]
     if row["kind"] == "record":
         if index == row["index"] and proof.get("evidenceDigest") == proof["digest"]:
             return row["text"]
         return ""
+    if row.get("row") and (index != row["index"] or proof.get("evidenceDigest") != proof["digest"]):
+        return ""
     witnesses = part.get("witnesses", {}).get(row["kind"], ())
     if not isinstance(witnesses, list) or not 0 <= index < len(witnesses):
         return ""
     value = witnesses[index]
-    if (not isinstance(value, str) or not knowledge._public(value)
+    if (not isinstance(value, str) or not knowledge._public(value) or review_safety.FORGED.search(value)
             or evidence.digest(value) != proof.get("evidenceDigest")):
         return ""
+    if evidence.is_inference(part, row["kind"], row["index"]):
+        if (part.get("visual") and not re.fullmatch("[a-f0-9]{64}", str(proof.get("blindInput", "")))
+                or constraints.inconsistent(row["text"], value)):
+            return ""
     return value
 
 
@@ -171,7 +179,8 @@ def _decision(row, page, failure):
     if witness:
         result["basis"] = witness[:600]
     if row["status"] == "pending":
-        if witness and not (kind == "fact" and evidence.needs_heading(part, index)):
+        if witness and decision.get("decision") == "uncertain" and not (
+                kind == "fact" and evidence.needs_heading(part, index)):
             result["choices"].insert(0, "accept")
         else:
             result.update(status="blocked", reason="缺少独立复核证据")

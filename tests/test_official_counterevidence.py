@@ -128,15 +128,16 @@ async def test_same_original_conflict_after_checkpoint_restore_and_publication(r
         assert _OPPOSITE not in str(source) and _OPPOSITE not in str(reviews.listing(current))
         body = _body(current, _MANUAL)
         assert _BOOST in body and _ECO not in body and _OPPOSITE not in body
-    # A human can still approve the located candidate. Replaying old proofs must
-    # neither lose that decision nor grant an automatic replacement.
+    # A conflict remains a veto even when an earlier model located a witness.
     row, = [row for row in reviews.listing(repo)["items"] if row["text"] == _ECO]
-    _publish(repo, _request(repo, "approve", row["id"]))
+    unchanged = repo.head()
+    with pytest.raises(ValueError):
+        _publish(repo, _request(repo, "approve", row["id"]))
+    assert repo.head() == unchanged
     copy = repo.sources()[_MANUAL]["understanding"]
     official_store.publish(repo, Publisher(repo), repo.head().revision, {_MANUAL: copy}, lambda: False, proofs=proofs)
-    human, = [row for row in repo.sources()[_MANUAL]["reviewedFacts"] if row["text"] == _ECO]
-    assert human["status"] == "approved" and not human.get("automatic")
-    assert _ECO in _body(repo, _MANUAL)
+    assert all(row["text"] != _ECO for row in repo.sources()[_MANUAL]["reviewedFacts"])
+    assert _ECO not in _body(repo, _MANUAL) and _BOOST in _body(repo, _MANUAL)
 
 
 @pytest.mark.parametrize("same", [False, True])

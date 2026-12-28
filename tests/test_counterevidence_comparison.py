@@ -88,7 +88,8 @@ def test_comparison_preserves_units_and_approval_spelling(unit):
 @pytest.mark.parametrize("variant", [_VARIANTS[0], _FLAT + "。"])
 async def test_overlap_survives_reopen_and_transfer_of_existing_decisions(
         repo, monkeypatch, tmp_path, source, action, mode, variant):
-    before = await _scan(repo, source, monkeypatch, "first", _FLOW, data=_picture(), initial=True)
+    before = await _scan(repo, source, monkeypatch, "first", _FLOW, data=_picture(), initial=True,
+                         witnessed=action == "revoke")
     full = u.visual_fact(_FLOW)
     if action == "revoke":
         await _decision(repo, source, monkeypatch, "approve", full)
@@ -106,6 +107,7 @@ async def test_overlap_survives_reopen_and_transfer_of_existing_decisions(
     assert variant not in part.get("automatic", ())
     assert not await _visible(repo, source, variant)
     assert part["deferred"][variant] == review_overlap.REASON and variant not in part.get("rejected", ())
+    await _scan(repo, source, monkeypatch, "inspect", variant, witnessed=True)
     await _decision(repo, source, monkeypatch, "approve", variant)
     assert await _visible(repo, source, variant)
 

@@ -32,8 +32,12 @@ def proof_for_action(part: dict, action: str, kind: str, index: int, original: s
     if (action == "revoke") != evidence_projection.supported(proof):
         raise ValueError("审核状态已变化，请重新核对原件")
     if action == "approve" and (proof["decision"] == "conflict" or proof["evidence"] < 0
-                                or not proof.get("evidenceDigest")):
+                                or not proof.get("evidenceDigest") or proof.get("withheld")
+                                or kind == "fact" and evidence_projection.needs_heading(part, index)):
         raise ValueError("独立复核依据缺失或存在冲突")
+    if (action == "approve" and (kind == "record" or proof.get("row"))
+            and (proof["evidence"] != index or proof["evidenceDigest"] != proof["digest"])):
+        raise ValueError("原始行或记录与独立复核位置不符")
     return proof
 
 

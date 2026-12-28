@@ -372,7 +372,20 @@ class Scheduler:
                     targets = self.publisher.capture()
                     if not targets.readers or self._cancelled():
                         raise CancelledError
-                self.publisher.publish(targets, head.active, version, self._cancelled, task=task, report=report)
+                guard = {}
+                if review is not None and review["action"] == "approve" and self.intake:
+                    from . import review_ledger
+
+                    @contextmanager
+                    def approval():
+                        # Serialize the final pointer change with a sheet refusal,
+                        # leaving both preload rounds free of the intake lock.
+                        with self.intake._batch_gate:
+                            review_ledger.check_approval(self.repository, review["revision"])
+                            yield
+
+                    guard["activation"] = approval
+                self.publisher.publish(targets, head.active, version, self._cancelled, task=task, report=report, **guard)
             if version is not None or report.get("complete"):
                 result = "success"
             if not report.get("complete"):

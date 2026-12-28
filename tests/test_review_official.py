@@ -29,16 +29,7 @@ def _activate(repo, report):
         repo.activate(head.pending, head.active)
 
 
-def _witnessed(repo, *values, **fragment):
-    """Attach a synthetic, addressable independent reading to each uncertain fact."""
-    _copy(repo, *values, **fragment)
-    copy = repo.sources()[KEY]["understanding"]
-    part, = copy["fragments"]
-    part["witnesses"] = {"fact": list(values)}
-    for index, proof in enumerate(part["proofs"]):
-        proof.update(evidence=index, evidenceDigest=evidence.digest(values[index]))
-    head = repo.head()
-    repo.activate(repo.stage(head.active, {}, understandings={KEY: copy}), head.active)
+_witnessed = _copy
 
 
 def test_one_mixed_candidate_for_more_than_fifty_original_bound_items(site):
@@ -67,6 +58,124 @@ def test_only_matching_readings_are_selectable_when_measurements_disagree(site):
     assert "accept" in other["choices"]
     with pytest.raises(catalog.StaleRevision):
         _apply(repo, {first["itemId"]: "accept"})
+    _blocked_approval(repo, first, other)
+
+
+def _blocked_approval(repo, row, *others):
+    """Admission and execution must reject the entire batch even after a restart."""
+    request = _request(repo, "approve", *(r["itemId"] for r in (*others, row)))
+    before = repo.head()
+    for check in (reviews.validate, reviews.apply):
+        with pytest.raises(ValueError):
+            check(repo, **request)
+        assert repo.head() == before and not repo.sources()[KEY].get("reviewedFacts")
+    listed = {r["id"]: r for r in reviews.listing(repo)["items"]}
+    assert listed[row["itemId"]]["error"]
+
+
+def test_previously_queued_unwitnessed_approval_cannot_resume_after_restart(site):
+    repo, _ = site
+    _copy(repo, "未核对证据", witnessed=False)
+    row, = review_official.rows(repo)
+    assert row["proof"]["evidence"] == -1 and "accept" not in row["choices"]
+    repo.initialize(repo.path.parent / "unused")
+    _blocked_approval(repo, row)
+    report = reviews.apply(repo, **_request(repo, "reject", row["itemId"]))
+    assert report["candidate"] is None and "未核对证据" not in _body(repo)
+    assert reviews.listing(repo)["items"][0]["status"] == "rejected"
+
+
+def test_unfinished_legacy_candidate_does_not_bypass_recovery_checks(site):
+    repo, _ = site
+    value = "曾开始预载的观点"
+    _witnessed(repo, value)
+    row, = review_official.rows(repo)
+    request = _request(repo, "approve", row["itemId"])
+    task = "4" * 32
+    repo.start(task, "review", None)
+    draft = reviews.apply(repo, **request)["candidate"]
+    assert draft and repo.head().pending == draft and value not in _body(repo)
+    repo.initialize(repo.path.parent / "unused")
+    assert repo.head().pending is None and repo.report(task)["status"] == "interrupted"
+    assert value not in _body(repo)
+    _copy(repo, value, witnessed=False)
+    latest, = review_official.rows(repo)
+    assert latest["itemId"] == row["itemId"]
+    with pytest.raises(catalog.StaleRevision):
+        reviews.apply(repo, **request)
+    _blocked_approval(repo, latest)
+
+
+def test_queued_approval_rechecks_the_current_revision_before_publication(site):
+    repo, _ = site
+    _witnessed(repo, "首版见证")
+    row, = review_official.rows(repo)
+    request = _request(repo, "approve", row["itemId"])
+    reviews.validate(repo, **request)
+    _witnessed(repo, "替换见证")
+    repo.rollback(request["version"])
+    before = repo.head()
+    with pytest.raises(catalog.StaleRevision):
+        reviews.apply(repo, **request)
+    assert repo.head() == before and "首版见证" not in _body(repo)
+
+
+@pytest.mark.parametrize("when", ["admission", "execution", "activation"])
+def test_a_committed_refusal_preempts_the_old_official_approval_path(site, monkeypatch, when):
+    from contextlib import nullcontext
+    import logging
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from vastarmorai_service_manager.materials_sync import review_ledger as ledger, review_sheets as sheets
+    from vastarmorai_service_manager.materials_sync.scheduler import Scheduler
+    from vastarmorai_service_manager.request_gate import Writes
+
+    repo, _ = site
+    _witnessed(repo, "待拒绝的观点")
+    original = repo.head()
+    owner, operation = sheets.digest("administrator"), str(uuid4())
+    publisher = SimpleNamespace(capture=lambda: SimpleNamespace(readers=("synthetic",)))
+    service = Scheduler(repo, publisher, lambda: {}, logging.getLogger(__name__))
+    service._writes = Writes()
+    service.intake = Intake(repo)
+    service.set_available(True)
+    sheet, = sheets.listing(repo, "official", original.active, original.revision)["items"]
+    detail = sheets.detail(service, sheet["sheetId"], original.active, original.revision)
+    row, = detail["items"]
+    key = row["itemId"]
+    target = {k: detail[k] for k in ("version", "revision", "epoch", "snapshot", "sheetId")}
+    batch = dict(target, operationId=operation, seq=0, last=True, items=[dict(itemId=key, choice="original")])
+    stamp = ledger.stage(service, owner, batch)["digest"]
+    request = _request(repo, "approve", key)
+
+    def refuse():
+        assert ledger.commit(service, owner, operation, stamp)["state"] == "queued"
+
+    if when == "activation":
+        stage = repo.stage
+
+        def race(*args, **kwargs):
+            refuse()
+            return stage(*args, **kwargs)
+
+        def publish(targets, parent, candidate, cancelled, *, task, report, activation=nullcontext):
+            with activation():
+                repo.activate(candidate, parent, task=task, report=report)
+
+        monkeypatch.setattr(repo, "stage", race)
+        publisher.publish = publish
+        task = service.submit("review", review=request)
+        service._worker.join(5)
+        assert not service._worker.is_alive() and repo.report(task)["status"] == "failed"
+    else:
+        if when == "execution":
+            reviews.validate(repo, **request)
+        refuse()
+        with pytest.raises(catalog.StaleRevision):
+            (reviews.validate if when == "admission" else reviews.apply)(repo, **request)
+    assert ledger.status(repo, owner, operation)["state"] == "queued"
+    assert repo.head().active == original.active and repo.head().pending is None
+    assert "待拒绝的观点" not in _body(repo)
 
 
 def test_one_publication_combines_guide_accept_and_original_on_more_than_fifty_rows(repo):
@@ -290,7 +399,7 @@ def test_ocr_unverified_and_wrong_targets_cannot_gain_authority(site):
     assert repo.head() == before
 
 
-@pytest.mark.parametrize("failure", ["missing", "digest", "conflict", "unsafe"])
+@pytest.mark.parametrize("failure", ["missing", "digest", "conflict", "unsafe", "withheld", "blind"])
 def test_verify_stage_alone_cannot_authorize_untrusted_or_conflicting_text(site, failure):
     repo, _ = site
     _witnessed(repo, "未核对证据", "独立说明")
@@ -303,6 +412,10 @@ def test_verify_stage_alone_cannot_authorize_untrusted_or_conflicting_text(site,
         part["witnesses"]["fact"][0] = "错配"
     elif failure == "conflict":
         proof["decision"] = "conflict"
+    elif failure == "withheld":
+        proof["withheld"] = True
+    elif failure == "blind":
+        proof.pop("blindInput")
     else:
         part["safety"] = "blocked"
     head = repo.head()
@@ -318,6 +431,7 @@ def test_verify_stage_alone_cannot_authorize_untrusted_or_conflicting_text(site,
         assert "accept" in other["choices"]
     with pytest.raises(catalog.StaleRevision):
         _apply(repo, {row["itemId"]: "accept"})
+    _blocked_approval(repo, row)
 
 
 _REJECT = "只在私人候选中出现的模型观点"

@@ -228,7 +228,7 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
 
         if operation.purpose == "verify":
             return '{"blocked":false,"facts":[]}'
-        return response((0, -1, "uncertain"))
+        return response((0, 0, "uncertain"))
 
     await official._review(repo, record, "v1", undecided, copy, lambda: None)
     private = {key: value for key, value in copy.items() if not key.startswith("_")}
@@ -398,13 +398,25 @@ async def test_rejection_while_verified_draft_waits_for_publication(manual, repo
     assert new["deferred"] and not new.get("automatic")
 
 
-async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_evidence(manual, repo, monkeypatch):
+@pytest.fixture
+def witnessed_manual(manual, monkeypatch):
+    async def blind(client, slot, *, prompt, image=None, json_object=False):
+        assert image and json_object and "待核对的附加说明" not in prompt
+        return '{"blocked":false,"facts":["待核对的附加说明"]}'
+
+    monkeypatch.setattr(official.vision_model, "deep_complete", blind)
+    return manual
+
+
+async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_evidence(
+        witnessed_manual, repo, monkeypatch):
     from tests.test_materials_reviews import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews
 
-    engine, probe, path, _ = manual
+    engine, probe, path, _ = witnessed_manual
     assert await engine.step(probe) and await engine.step(probe)
     new = next(row for row in reviews.listing(repo)["items"] if row["status"] == "pending")
+    assert not new.get("error") and new["proof"]["evidence"] >= 0
     _publish(repo, _request(repo, "approve", new["id"]))
     engine.vision.identities["text"] += "-2"
 
@@ -529,11 +541,11 @@ async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
 
 
 @pytest.mark.parametrize("when", ["selection", "publication"])
-async def test_broken_decision_cache_never_replaces_an_approved_copy(manual, repo, when):
+async def test_broken_decision_cache_never_replaces_an_approved_copy(witnessed_manual, repo, when):
     from tests.test_materials_reviews import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews, reviews_cache
 
-    engine, probe, path, _ = manual
+    engine, probe, path, _ = witnessed_manual
     assert await engine.step(probe) and await engine.step(probe)
     pending = next(row for row in reviews.listing(repo)["items"] if row["status"] == "pending")
     _publish(repo, _request(repo, "approve", pending["id"]))

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import CancelledError
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 import json
 import logging
@@ -198,9 +198,46 @@ def stats(db: sqlite3.Connection) -> dict:
 _reviewed = cache.reviewed
 
 
+@contextmanager
+def _view(repository, approving):
+    # Eligibility may open new SQLite readers. Resolve it before acquiring the
+    # recognition cache lock. A refusal or withdrawal does not depend on it.
+    if approving:
+        with catalog._view(repository.path) as (db, head, _, eligibility), cache.lock:
+            yield db, head, eligibility
+    else:
+        with cache.reading(repository.path) as (db, head):
+            yield db, head, None
+
+
+def _approval_errors(db, head, eligibility, items, selected, failure):
+    """The legacy endpoint can accept only occurrences selectable on their current sheet."""
+    from . import review_official
+
+    errors, groups = {}, defaultdict(list)
+    for row in selected:
+        if row["status"] != "pending":
+            continue
+        if row.get("error") or failure:
+            errors[row["id"]] = row.get("error") or failure
+        elif not _reviewed(row):
+            errors[row["id"]] = "请等待后台模型完成独立复核。如处理已结束，请重新理解原件。"
+        else:
+            groups[row["path"]].append(row)
+    for path, rows in groups.items():
+        page = review_official._page(db, head.active, path, eligibility, items)
+        for row in rows:
+            result = review_official._decision(row, page, failure)
+            if "accept" not in result["choices"]:
+                errors[row["id"]] = result.get("reason") or "当前原件、模型或佐证不符合确认条件"
+    return errors
+
+
 def listing(repository: Repository) -> dict:
-    with cache.reading(repository.path) as (db, head):
-        queue = cache.collect(db, head, cache.local(db, head), repository.vision_model)
+    with _view(repository, True) as (db, head, eligibility):
+        slot = cache.local(db, head)
+        queue = cache.collect(db, head, slot, repository.vision_model)
+        errors = _approval_errors(db, head, eligibility, queue.items, queue.items.values(), slot.data.get("error"))
         private = {"model", "input", "claim", "owner", "_viewpoint"}
         items = [{k: v for k, v in row.items() if k not in private} for row in queue.items.values()]
         for row in items:
@@ -208,8 +245,8 @@ def listing(repository: Repository) -> dict:
                 continue
             if not repository.vision_model and row["method"] == "vision":
                 row.setdefault("error", "请等待本机视觉模型就绪后核验。")
-            elif not _reviewed(row) and not row.get("error"):
-                row["error"] = "请等待后台模型完成独立复核。如处理已结束，请重新理解原件。"
+            elif row["id"] in errors:
+                row["error"] = errors[row["id"]]
         return {"version": head.active, "revision": head.revision, "items": items}
 
 
@@ -324,7 +361,7 @@ def flush(repository: Repository) -> None:
 
 
 def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
-            version: int, revision: str, ids: list[str], action: str) -> list:
+            version: int, revision: str, ids: list[str], action: str, eligibility=None) -> list:
     if (type(version) is not int or not isinstance(revision, str) or not isinstance(ids, list)
             or not 1 <= len(ids) <= 50 or not all(isinstance(key, str) for key in ids)
             or len(set(ids)) != len(ids) or not isinstance(action, str) or action not in _ACTIONS):
@@ -344,9 +381,9 @@ def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
         # A failed private-cache flush may be retried against the new safety epoch.
         if row["status"] == after and (action != "reject" or identifier in slot.data["rejected"]):
             continue
-        if action == "approve" and (row.get("error") or not row["text"] or not _reviewed(row)):
-            raise ValueError("当前原件、模型或佐证不符合确认条件")
         result.append(row)
+    if action == "approve" and _approval_errors(db, head, eligibility, items, result, slot.data.get("error")):
+        raise ValueError("当前原件、模型或佐证不符合确认条件")
     if action == "revoke" and result:
         # One claim may have several URLs or worksheet locators. A revocation
         # applies to every occurrence under the same owner, bytes and scope.
@@ -357,8 +394,13 @@ def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
 
 
 def validate(repository: Repository, **request) -> None:
-    with cache.reading(repository.path) as (db, head):
-        _select(db, head, repository.vision_model, **request)
+    from . import review_ledger
+
+    approving = request.get("action") == "approve"
+    with _view(repository, approving) as (db, head, eligibility):
+        selected = _select(db, head, repository.vision_model, eligibility=eligibility, **request)
+    if approving and selected:
+        review_ledger.check_approval(repository, head.revision)
 
 
 def _original_checker(repository: Repository):
@@ -569,6 +611,8 @@ def _conflicting(copy, candidates, verified, records):
 
 def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
     """Require the numbered independent proof as well as any worker checkpoint."""
+    from . import review_official
+
     source = record["source"]
     prior = record["reviewed"]
     records = [row for row in prior if row["method"] != "understanding"
@@ -615,7 +659,8 @@ def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
                 check(row, source)
             except ValueError as exc:
                 reason = str(exc)
-        if not reason and not date and row["id"] not in supported:
+        pending = not reason and not date and row["id"] not in supported
+        if pending:
             reason = row.get("deferred") or "尚无与本条原件对应的独立复核确认证明"
         if reason:
             if record.get("denials") and record["denials"].opinion(row, part):
@@ -624,7 +669,12 @@ def render_copy(repository, record, copy, verified, cancelled, *, vetoes=()):
             if row["kind"] == "fact":
                 part.setdefault("deferred", {})[text] = reason
             if proof := row.get("proof"):
-                proof["withheld"] = True
+                # A located but uncertain assessment is private until a human
+                # confirms it. Preserve the choice only in the absence of a veto.
+                if not ((pending or reason == review_overlap.REASON) and row["id"] not in conflicts
+                        and part.get("safety") == "allowed" and proof["decision"] == "uncertain"
+                        and not proof.get("manual") and review_official._witness(part, row)):
+                    proof["withheld"] = True
                 proof.pop("manual", None)
         else:
             if row["kind"] == "fact":
@@ -742,9 +792,10 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
         # Never upgrade a shared reader or hold the private cache lock while acquiring the writer.
         # A later cache, rendering, preload or activation failure cannot undo this commit.
         revision = veto.record_official(repository, revision, origins, revoke=action == "revoke")
-    with cache.reading(repository.path) as (db, head):
+    with _view(repository, action == "approve") as (db, head, eligibility):
         if action not in ("reject", "revoke"):
-            selected = _select(db, head, repository.vision_model, version=version, revision=revision, ids=ids, action=action)
+            selected = _select(db, head, repository.vision_model, version=version, revision=revision, ids=ids,
+                               action=action, eligibility=eligibility)
         elif head.revision != revision or head.pending is not None:
             raise catalog.StaleRevision("资料已变化，已保存拒绝或撤销限制")
         if cancelled():
@@ -804,6 +855,9 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             report["changes"].append({"path": path, "kind": "changed", "source": doc.source_url,
                                       "detail": "核准官网原件摘录" if action == "approve" else "撤销官网原件摘录"})
     if action == "approve":
+        from . import review_ledger
+
+        review_ledger.check_approval(repository, revision)
         check = _original_checker(repository)
         for row, part in approvals:
             if cancelled():
