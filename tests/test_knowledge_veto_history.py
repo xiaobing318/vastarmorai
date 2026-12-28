@@ -6,6 +6,7 @@ from hashlib import sha256
 
 import pytest
 
+from tests.knowledge_samples import mock_upload
 from tests.test_knowledge_decisions import _FULL, _LABEL, _search
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_projection import _PAGE, _EXTRA
@@ -172,8 +173,11 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
 
 def _copy(repo, data, related, *, name="https://example.invalid/doc", owner=_ID, prior=False):
     item = _request(repo, identifier=owner, dataset=owner, data=data)
+    item.update(mock_upload(name, data))
+    frames = item.get("_frames")
     links = [{"name": key, "digest": sha256(blob).hexdigest()} for key, blob in related.items()]
-    layout = list(knowledge_files.iter_fragments(name, data, related, outline=True, outline_text=True))
+    layout = list(knowledge_files.iter_fragments(name, data, related, outline=True, outline_text=True,
+                                                 manual=True, frames=frames))
     parts = [dict(location=row["location"], visual=row["visual"], text=row["text"], facts=[],
                   pending=[], summary="测量记录", safety="allowed") for row in layout]
     if prior:
@@ -181,7 +185,7 @@ def _copy(repo, data, related, *, name="https://example.invalid/doc", owner=_ID,
     else:
         parts[0].update(automatic=[_SHORT], approved=[_SHORT], facts=[_SHORT])
     item.update(name=name, related=related, fragments=parts, hasVisual=True,
-                skipLayout=knowledge_projection.layout_id(item["digest"], links, layout))
+                skipLayout=knowledge_projection.layout_id(item["digest"], links, layout, frames))
     return item
 
 

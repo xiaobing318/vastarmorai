@@ -494,6 +494,7 @@
           calls.at(-1).id === record.id && calls.at(-1).revision === 'r1', 'Wrong deletion target');
         const choose = async (selector, value) => {
           const select = $(selector);
+          expect(select, `Missing selection control ${selector} for ${value}`);
           select.value = value;
           select.dispatchEvent(new Event('change', {bubbles: true}));
           await settle();
@@ -610,8 +611,7 @@
           && !$('.pair').textContent.includes('确认并发布'), 'Same-frame restriction did not override local permission');
         expect(!$('.pair .decision button') && $('.pair').textContent.includes('录入审核'),
           'Maintenance bypassed per-document review');
-        await click('.pair button', '关闭');
-        await settle();
+        await closeEntry();
         held.approved = held.pending;
         held.pending = [];
         await click('.records button', '查看');
