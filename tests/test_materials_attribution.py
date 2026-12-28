@@ -9,6 +9,7 @@ import time
 import httpx
 import pytest
 
+from tests import materials_controls as controls
 from tests import materials_attribution as attribution, materials_gold as gold, validation_report
 from tests.scenario_fixtures import Case, Fact
 from tests.test_knowledge_understand import PNG, _fragment, _stream
@@ -94,9 +95,9 @@ def _response(value, *, count=False):
 @pytest.mark.parametrize("source", ["SAMPLE-91 / TURBO\n64.00 kHz", "SAMPLE-91 / kHz\nMILD 30\nTURBO 64.00"])
 def test_control_preserves_literal_value_only_under_unique_source_labels(source):
     fact = Fact("图片 总览", source, "独立考题", "64 kHz", visual="右栏末行")
-    assert gold.labelled_reading(fact) == dict(subject="SAMPLE-91", condition="TURBO", value="64.00", unit="kHz")
-    assert gold.labelled_reading(replace(fact, answer="64 Hz")) is None
-    assert gold.labelled_reading(replace(fact, original="SAMPLE-91 / kHz\nMILD 64\nTURBO 64.00")) is None
+    assert controls.labelled_reading(fact) == dict(subject="SAMPLE-91", condition="TURBO", value="64.00", unit="kHz")
+    assert controls.labelled_reading(replace(fact, answer="64 Hz")) is None
+    assert controls.labelled_reading(replace(fact, original="SAMPLE-91 / kHz\nMILD 64\nTURBO 64.00")) is None
 
 
 @pytest.mark.parametrize("left,right", [("64.0", "64.00"), (64, 64.0), ("+64", "6.4e1")])
@@ -127,7 +128,7 @@ def test_exact_decimals_distinguish_close_values_without_float_rounding(stack, r
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "64_0", True, None])
 def test_invalid_measurement_is_not_a_negative_reading(value):
-    control = attribution._Control(gold.labelled_reading(_sample()[0].facts[0]))
+    control = attribution._Control(controls.labelled_reading(_sample()[0].facts[0]))
     with pytest.raises(ValueError):
         control.correct(_response(value))
     assert control.unclear

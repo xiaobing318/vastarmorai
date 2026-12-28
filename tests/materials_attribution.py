@@ -14,6 +14,7 @@ import re
 import sys
 import time
 
+from tests import materials_controls as controls
 from tests import materials_gold as gold, materials_installed as installed, materials_replay as replay
 from tests.scenario_fixtures import Case
 from tests.validation_report import Report
@@ -103,10 +104,10 @@ class _Control:
             if labels.get("metric") == "":
                 labels.pop("metric")
             if labels == expected:
-                readings.add(gold.measurement(row.get("value")))
+                readings.add(controls.measurement(row.get("value")))
         if len(readings) != 1:
             raise ValueError("Missing or ambiguous reading")
-        target = self.expected["value"] if count else gold.measurement(self.expected["value"])
+        target = self.expected["value"] if count else controls.measurement(self.expected["value"])
         self.unclear = False
         return target in readings
 
@@ -119,12 +120,12 @@ class _Control:
             return row in part.get("_observations", ())
         # Check only parsed proposals. A pre-existing literal in the text
         # channel cannot prove that this reply survived interpretation.
-        target = gold.measurement(row["value"])
+        target = controls.measurement(row["value"])
         for line in part["candidates"][part["literalCount"]:]:
             if fields := knowledge_metrics.reading_parts(line):
                 subject, condition, metric, number, unit = fields
                 if ((subject, condition, metric, unit) == (row["subject"], row["condition"], "", row["unit"])
-                        and gold.measurement(number) == target):
+                        and controls.measurement(number) == target):
                     return True
         return False
 
@@ -193,7 +194,7 @@ async def _probe(binding, run, case, item, fragments, frames, report, numbers, c
             counts[reason] += 1
             continue
         fact = case.facts[number]
-        expected = gold.labelled_reading(fact)
+        expected = controls.labelled_reading(fact)
         if not expected:
             counts["noControl"] += 1
             continue

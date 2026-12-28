@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from tests import materials_controls as controls
 from tests import materials_synthetic as synthetic, scenario_fixtures as fixtures, validation_report
 from tests.test_knowledge_store import _Publisher, repo
 from tests.test_materials_gold import _entry, _permit, _seal
@@ -173,7 +174,7 @@ def site(monkeypatch, tmp_path, pack):
 
 
 def test_all_originals_and_mixed_withdraw_resubmit_without_disclosing_data(site, pack):
-    result = site.exercise(supports=synthetic.gold.labelled_visual)
+    result = site.exercise(supports=controls.labelled_visual)
     expected = Counter(c.key for c in pack)
     expected["conflict"] += 1
     assert site.scores == site.uploads == expected and len(result["results"]) == 45

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests import materials_controls as controls
 from tests import materials_gold as gold, scenario_fixtures as fixtures, validation_report
 from tests.test_knowledge_understand import PNG
 from vastarmorai_mcp_materials import database, evidence_projection as evidence
@@ -15,15 +16,15 @@ from vastarmorai_service_manager.materials_sync.pipeline.contracts import Positi
 
 def test_controlled_visual_reading_keeps_quantity_unit_position_and_scope():
     reading = fixtures.Fact("P", "A8 / kHz\nQUIET 52\nECO 64", "档位", "64 kHz", visual="仪表")
-    assert gold.labelled_visual(reading, "A8 · ECO · —: 64.00 kHz")
+    assert controls.labelled_visual(reading, "A8 · ECO · —: 64.00 kHz")
     for other in ("A9 · ECO · —: 64 kHz", "A8 · ECO · —: 64 Hz", "A8 · QUIET · —: 64 kHz",
                   "A8 · ECO · —: 64.0000000000000001 kHz", "A8 · ECO · 其他: 64 kHz", "不支持 64 kHz"):
-        assert not gold.labelled_visual(reading, other)
+        assert not controls.labelled_visual(reading, other)
     count = fixtures.Fact("P", "A8", "数量", "2 个", visual="2 个蓝色按键")
-    assert gold.labelled_visual(count, "图中可见两个蓝色按键")
-    assert not gold.labelled_visual(count, "图中可见三个蓝色按键")
-    assert not gold.labelled_visual(count, "图中可见两个红色按键")
-    assert gold.labelled_visual(fixtures.Fact("P", "A8", "型号", "A8"), "A8") is None
+    assert controls.labelled_visual(count, "图中可见两个蓝色按键")
+    assert not controls.labelled_visual(count, "图中可见三个蓝色按键")
+    assert not controls.labelled_visual(count, "图中可见两个红色按键")
+    assert controls.labelled_visual(fixtures.Fact("P", "A8", "型号", "A8"), "A8") is None
 
 
 def _entry(case, fragments):

@@ -18,6 +18,7 @@ import time
 
 import httpx
 
+from tests import materials_controls as controls
 from tests import knowledge_live, materials_evidence as evidence, materials_gold as gold
 from tests import materials_installed as installed, materials_schedule, scenario_fixtures as fixtures
 from tests.validation_report import Report
@@ -491,7 +492,7 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
     finished = False
     try:
         session = _Session(client, gateway, db, model, key, run, start + timeout, stop)
-        session.supports = gold.labelled_visual if attribute and supports is None else supports
+        session.supports = controls.labelled_visual if attribute and supports is None else supports
         session.frame_times = frame_times
         session.converters = converters
         if attribute:
