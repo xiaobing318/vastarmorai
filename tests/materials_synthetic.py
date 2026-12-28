@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict
+import json
 import math
 from pathlib import Path
 import re
@@ -20,21 +21,22 @@ import httpx
 
 from tests import materials_controls as controls
 from tests import knowledge_live, materials_evidence as evidence, materials_gold as gold
-from tests import materials_installed as installed, materials_schedule, scenario_fixtures as fixtures
+from tests import materials_installed as installed, materials_schedule, materials_stages as stages
+from tests import materials_traces as traces, scenario_fixtures as fixtures
 from tests.validation_report import Report
 from vastarmorai_mcp_materials import database, evidence_projection, manual_frames
-from vastarmorai_mcp_runtime.paths import checked_path
 from vastarmorai_service_manager import processes
 from vastarmorai_service_manager.materials_sync import (
-    knowledge_files, knowledge_frames, knowledge_motion, knowledge_store,
+    knowledge_files, knowledge_frames, knowledge_motion, knowledge_store, knowledge_understand, reasoning_policy,
 )
 from vastarmorai_service_manager.materials_sync.conversion_sandbox import ConversionError
+from vastarmorai_service_manager.materials_sync.pipeline import assessment
 from vastarmorai_service_manager.materials_sync.repository import Repository
+from vastarmorai_service_manager.materials_sync.vision_execution import digest as wire_digest
 
 
 _BASE = knowledge_live._BASE
 _COUNT = 44
-_DISCARDED = re.compile(r"wave=(\d+) request=(\d+) slot=(\d+)")
 _UNSUPPORTED = ("暂不支持该文件格式", "暂不支持此动画格式", "缺少本机文件解码组件", "离线转换工具或进程隔离不可用")
 
 
@@ -90,66 +92,151 @@ def _worker(client, gateway, db, model, key):
     current = materials_schedule.status(client)
     _require(not current["running"] and current["nextAt"] is None
              and not current["visionProgress"]["unreleased"], "合成测试存在其他更新任务或槽释放异常")
+    profile = current["reasoning"]
+    levels, saved = profile["levels"], profile["savedByStage"]
     info = knowledge_live._model(runtime, db.parents[2] / "state/logs", current["visionProgress"],
-                                 diagnostic=True, key=key, model=model, requested=current["reasoning"]["savedByStage"])
-    return processes.identity(info["workerPid"])
+                                 diagnostic=True, key=key, model=model, requested=saved)
+    _require(profile["ready"] and profile["model"] == model and profile["multimodal"]
+             and re.fullmatch("[a-f0-9]{64}", profile["identity"]) and info["valid"] == levels
+             and stages.effective(levels, saved) == profile["effectiveByStage"], "合成模型或有效推理档位不符")
+    return processes.identity(info["workerPid"]), profile["identity"], levels, saved
 
 
-def _completed(directory, model, library, start):
-    """Cross-check completed, non-discarded requests without printing per-request data."""
-    sent, done, discarded = {}, {}, set()
-    for path in checked_path(directory).glob("supervisor.log*"):
-        _require(checked_path(path).is_file() and path.stat().st_nlink == 1, "隔离日志来源不符")
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if match := evidence._OUT.search(line):
-                    name, purpose, level, stamp, wave, request, slot, field = match.groups()
-                    if int(request) < start:
-                        continue
-                    uid = wave, request, slot
-                    _require(name == model and uid not in sent and int(wave) <= int(request) <= int(stamp)
-                             and field == ("omitted" if level == "webui-max" else "present"),
-                             "实发模型或档位不符")
-                    meta = evidence._metadata(line[match.end():], purpose, library)
-                    sent[uid] = int(stamp), (purpose, meta["position"], meta["input"], level, meta["execution"])
-                elif match := evidence._DONE.search(line):
-                    stamp, purpose, wave, request, slot = match.groups()
-                    if int(stamp) >= start:
-                        uid = wave, request, slot
-                        _require(uid not in done, "后台完成记录重复")
-                        done[uid] = int(stamp), purpose
-                elif "materials-vision-policy" in line and "resultDiscarded=1" in line:
-                    discarded.add(_DISCARDED.search(line).groups())
-    return {event for uid, (stamp, event) in sent.items() if uid in done and uid not in discarded
-            and stamp <= done[uid][0] <= time.monotonic_ns() and done[uid][1] == event[0]}
+def _allowed_empty(case, fragments):
+    """Only predeclared, completely clipped runs of a single filler character can be empty."""
+    if case.empty_range is None:
+        return set()
+    first, last = case.empty_range
+    assert type(first) is type(last) is int and 1 <= first <= last < len(fragments)
+    assert case.expected == "accept" and case.name.endswith(".txt")
+    protected = {f.location for f in case.facts} | {f.condition.location for f in case.facts if f.condition}
+    allowed = set()
+    for view in fragments[first - 1:last]:
+        text = view["text"]
+        assert view["location"] not in protected and not view["image"] and not view["records"]
+        assert view.get("continuedAfter") is True and len(text) > 1 and len(set(text)) == 1
+        literal = knowledge_understand.extract(view)
+        assert not literal["candidates"] and literal["unreviewedText"] == [[0, len(text)]]
+        allowed.add(view["location"])
+    return allowed
 
 
-def _stages(entry, completed):
-    """A stored input digest alone is insufficient proof of a finished model operation."""
-    seen = {(kind, position, level) for kind, position, _, level, _ in completed}
-    reviewed = 0
-    for part in entry["fragments"]:
-        stages = part.get("actualByStage", {})
-        position = evidence.position_digest(part.get("inputDigest"))
-        if not part.get("inputDigest") or "validity" not in stages or not stages.keys() & {"understand", "confirm"}:
-            return False, reviewed
-        proposals = any(part.get(k) for k in ("candidates", "records", "observationCandidates", "proofs"))
-        if proposals and "verify" not in stages:
-            return False, reviewed
-        for purpose, effort in stages.items():
-            kinds = ("align", "verify") if purpose == "verify" else (purpose,)
-            if not any((kind, position, effort or "webui-max") in seen for kind in kinds):
-                return False, reviewed
-        if "verify" in stages:
-            reviewed += 1
-        for proof in part.get("proofs", ()):
-            if (proof.get("manual") or proof.get("effort") != stages.get("verify") or proof["stage"] != "verify"
-                    or not any((kind, position, proof["input"], proof["effort"] or "webui-max", proof["execution"])
-                               in completed for kind in ("align", "verify"))):
-                return False, reviewed
-            if proof["decision"] == "supported":
-                evidence._link(dict(proof, sourcePosition=part["inputDigest"], actualByStage=stages), completed)
-    return bool(entry["fragments"]), reviewed
+def _empty_inputs(view, readings, earlier):
+    """Plain text gaps have no stored part. Match the exact dispatched source and prior summaries."""
+    data = {"位置": view["location"][:256], "原文": view["text"]}
+    screen = assessment.PROMPT + "\n" + json.dumps(data, ensure_ascii=False)
+    assert readings[0].wire == wire_digest(screen)
+    for call in readings[1:]:
+        # A later summary round may have added an earlier neighbour since the first attempt.
+        prior = [summary for end, summary in earlier if end <= call.request]
+        context = "\n".join(prior[:1] + prior[-1:] if len(prior) > 1 else prior)
+        prompt, _ = knowledge_understand._reading(view, view["text"], context)
+        assert call.wire == wire_digest(prompt)
+
+
+def _reading(calls, policy, views):
+    """A missing summary may retry its interpretation without repeating the initial screen."""
+    assert calls and calls[0].purpose == "validity"
+    visual = any(view.get("image") for view in views)
+    readings, reviews = [], []
+    for call in calls:
+        channel = "visual" if visual else "text"
+        if call.purpose in ("verify", "align"):
+            channel = "visual" if call.purpose == "verify" else "text"
+            assert channel == "text" or visual
+            reviews.append(call)
+        else:
+            assert not reviews
+            readings.append(call)
+        expected = reasoning_policy.execution(policy.inputs, call.effort, purpose=call.purpose)
+        assert call.execution == expected[channel]
+    assert len(readings) <= 1 + 2 * evidence_projection.MAX_ATTEMPTS
+    route = "".join({"understand": "u", "confirm": "c"}[call.purpose] for call in readings[1:])
+    highest = policy.budgets["understand"] == policy.budgets["confirm"]
+    assert re.fullmatch(r"c+|u+" if highest else r"c+|(?:uc?)+", route)
+    attempts = route.count("u") or len(route)
+    assert 1 <= attempts <= evidence_projection.MAX_ATTEMPTS
+    # The worker may later revisit a missing summary, but completes the first attempt in source order.
+    first_end = calls[-1].end
+    if attempts > 1:
+        first_end = readings[2 if route.startswith("uc") else 1].end
+    return readings, reviews, attempts, first_end
+
+
+def _kept(entry, part, view, fingerprint, readings, reviews):
+    assert gold._matched_input(entry, part, view, fingerprint)
+    literal = knowledge_understand.extract(view)
+    n = literal["literalCount"]
+    assert (part["literalCount"] == n and part["candidates"][:n] == literal["candidates"]
+            and part["rows"][:n] == literal["rows"] and part["unreviewedText"] == literal["unreviewedText"])
+    actual = part["actualByStage"]
+    assert {k: v for k, v in actual.items() if k != "verify"} == {c.purpose: c.effort for c in readings}
+    assert bool(part.get("confirmReason")) == (readings[-1].purpose == "confirm")
+    if any(part.get(k) for k in ("candidates", "records", "observationCandidates", "proofs")):
+        assert "verify" in actual
+    if "verify" in actual:
+        assert reviews and all(call.effort == actual["verify"] for call in reviews)
+    events = {call.proof() for call in (*readings, *reviews)}
+    for proof in part.get("proofs", ()):
+        assert not proof.get("manual") and proof["stage"] == "verify" and proof["effort"] == actual["verify"]
+        matching = [call for call in reviews if call.wire == proof["input"] and call.execution == proof["execution"]]
+        assert matching
+        if proof["decision"] == "supported":
+            evidence._link(dict(proof, sourcePosition=fingerprint, actualByStage=actual), events)
+            if proof.get("blindInput"):
+                assert any(blind.purpose == "verify" and blind.wire == proof["blindInput"]
+                           and any(blind.end <= call.request for call in matching) for blind in reviews)
+    return int("verify" in actual)
+
+
+def _stages(case, entry, fragments, trace, metrics):
+    """Reconcile every physical position against its exact input and completed, ordered requests."""
+    parts = entry["fragments"]
+    skipped, details = entry.get("skipped", []), entry.get("skipDetails", [])
+    metrics.update(keptPositions=len(parts), skippedPositions=len(skipped),
+                   emptyPositions=sum(d["reason"] == "empty" for d in details),
+                   exhaustedPositions=sum(d["reason"] == "missing" for d in details),
+                   unsupportedPositions=sum(d["reason"] == "unsupported" for d in details),
+                   missingDetails=sum(d["reason"] == "detail" for d in details))
+    labels = [view["location"] for view in fragments]
+    assert parts and len(labels) == len(set(labels)) and len(labels) == len(parts) + len(skipped)
+    gaps = {d["location"]: d for d in details}
+    assert len(gaps) == len(details) and list(gaps) == skipped == [k for k in labels if k in gaps]
+    assert [part["location"] for part in parts] == [k for k in labels if k not in gaps]
+    assert gaps.keys() <= _allowed_empty(case, fragments)
+    kept = {part["location"]: part for part in parts}
+    completed = trace.completed()
+    earlier = []
+    assert entry["revision"].split(":")[0] == trace.initial.split(":")[0] == trace.policy.library
+    first_epoch = int(trace.initial.rsplit(":", 1)[1])
+    published = int(entry["revision"].rsplit(":", 1)[1])
+    cursor = previous = 0
+    while cursor < len(fragments):
+        position, views = gold._request(entry, fragments, cursor)
+        assert position.number == cursor
+        fingerprint = position.fingerprint(views)
+        calls = completed[evidence.position_digest(fingerprint)]
+        readings, reviews, attempts, first_end = _reading(calls, trace.policy, views)
+        # Each synthetic upload is new. Only the pending edition can be enriched.
+        assert all(first_epoch < int(call.revision.rsplit(":", 1)[1]) < published for call in calls)
+        assert readings[0].request >= previous
+        previous = first_end
+        for view in views:
+            label = view["location"]
+            if label in gaps:
+                detail = gaps[label]
+                assert (len(views) == 1 and not reviews and type(detail["attempts"]) is int
+                        and detail == dict(location=label, reason="empty", attempts=attempts)
+                        and (readings[-1].effort or "webui-max") == trace.policy.budgets["confirm"])
+                _empty_inputs(view, readings, earlier)
+                metrics["tracedEmptyPositions"] += 1
+            else:
+                metrics["reviewedFragments"] += _kept(entry, kept[label], view, fingerprint, readings, reviews)
+                if gaps and kept[label].get("safety") == "allowed":
+                    earlier.append((calls[-1].end, kept[label]["summary"]))
+            metrics["tracedPositions"] += 1
+        cursor += len(views)
+    return metrics["tracedPositions"] == len(labels) and metrics["tracedEmptyPositions"] == len(skipped)
 
 
 def _read(repo, row, revision, case, cancelled):
@@ -235,11 +322,25 @@ def _timeline(case, fragments, frames):
 
 class _Session:
     def __init__(self, client, gateway, db, model, key, run, deadline, stop):
+        from tests import materials_attribution
+
         self.client, self.gateway, self.db, self.model = client, gateway, db, model
         self.run, self.deadline, self.stop = run, deadline, stop
         self.check()
         self.identity = _identity(client, gateway, db)
-        self.worker = _worker(client, gateway, db, model, key)
+        self.worker, self.model_id, self.levels, self.saved = _worker(client, gateway, db, model, key)
+        self.binding = materials_attribution.pin(db, gateway, key, model, run)
+        _require(self.binding is not None, "无法绑定合成测试的执行身份")
+        deployment = self.binding.deployment
+        _require((deployment.identity.run, deployment.identity.library) == self.identity
+                 and deployment.worker[1] == self.worker["pid"] and deployment.target.name == model
+                 and all(deployment.inputs.get(k) for k in ("text", "visual")),
+                 "推理工作进程或输入策略不符")
+        self.policy = traces.Policy(model, self.identity[1], stages.outbound(self.levels, self.saved),
+                                    deployment.inputs)
+        signature = evidence_projection.digest([self.policy.inputs, self.policy.budgets])
+        run.event("synthetic.policy", digests={"identity": self.model_id, "execution": signature},
+                  levels=len(self.levels), automatic=all(v == "auto" for v in self.saved.values()))
         self.repo = Repository(db)
         self.logs = db.parents[2] / "state/logs" / self.identity[0]
         self.attempts = []
@@ -288,7 +389,7 @@ class _Session:
         _require(reply.status_code == 200, "资料录入管理接口失败")
         return reply.json()
 
-    def wait(self, uid, *, cleanup=False):
+    def wait(self, uid, *, cleanup=False, trace=None):
         notice = 0
         limit = time.monotonic() + 60 if cleanup else self.deadline
         while True:
@@ -301,7 +402,7 @@ class _Session:
                 active = sum(j["status"] in ("queued", "running") for j in jobs)
                 self.run.event("synthetic.progress", batchSize=batch["total"], done=batch["done"],
                                ready=batch["understood"], pendingJobs=active, failedJobs=len(failures),
-                               cleaning=cleanup, uploads=self.uploaded.total())
+                               cleaning=cleanup, uploads=self.uploaded.total(), **(trace.poll() if trace else {}))
                 notice = now + 30
             if cleanup:
                 if batch["status"] == "cancelled":
@@ -329,16 +430,18 @@ class _Session:
         _require(result["ok"], "未能回收本次合成录入")
         self.run.event("synthetic.cancelled", committed=bool(batch))
 
-    def score(self, case, dataset, completed, *, error=None, complete=False):
+    def score(self, case, dataset, trace, *, error=None, complete=False):
         rows = [r for r in self.current["entries"] if r["dataset"] == dataset and r["name"] == case.name]
         rejected = error is not None and not rows
         item, fragments = None, []
-        valid, reviewed = False, 0
+        valid = False
+        phases = dict(reviewedFragments=0, tracedPositions=0, tracedEmptyPositions=0)
         if rows:
             row, = rows
             item, fragments = _read(self.repo, row, self.current["revision"], case, self.check)
             try:
-                valid, reviewed = _stages(item, completed)
+                if trace is not None:
+                    valid = _stages(case, item, fragments, trace, phases)
             except (AssertionError, ValueError, KeyError, TypeError):
                 # Input coverage is still meaningful if a model trace cannot be verified.
                 valid = False
@@ -362,7 +465,7 @@ class _Session:
         else:
             ok = (complete and item is not None and valid and timeline and metrics["bound"]
                   and item["state"] == "ready"
-                  and item["model"] and not item.get("skipped") and not unsafe
+                  and item["model"] and not unsafe
                   and len(report["facts"]) == len(case.facts)
                   and all(f["metrics"]["inputMatched"] and f["status"] in (
                       "unconfirmed", "covered", "restricted", "public_filtered") for f in report["facts"]))
@@ -370,13 +473,13 @@ class _Session:
                       rejected=rejected, unsupported=bool(error and _unavailable(error[1])),
                       http=error[0] if error else 200, complete=complete, verifiedStages=valid,
                       timeline=timeline, frames=len(frames or ()), fragments=len(fragments),
-                      reviewedFragments=reviewed, expectedReject=case.expected == "reject",
+                      expectedReject=case.expected == "reject", **phases,
                       **_quality(case, report, diagnostics))
         return counts, report
 
-    def record(self, case, dataset, completed, error, complete):
+    def record(self, case, dataset, trace, error, complete):
         try:
-            counts, report = self.score(case, dataset, completed, error=error, complete=complete)
+            counts, report = self.score(case, dataset, trace, error=error, complete=complete)
         except (ValueError, AssertionError, TypeError, KeyError) as exc:
             # A single bad copy or malformed proof must not hide subsequent cases.
             counts = dict(ok=False, submitted=self.uploaded[case.key], invalidEvidence=True,
@@ -395,14 +498,15 @@ class _Session:
         uid = secrets.token_hex(16)
         body = dict(dataset=dataset, mode="append" if prior else "new",
                     revision=self.current["revision"], operationId=uid)
-        start = time.monotonic_ns()
+        trace = None
         errors, accepted = {}, []
         complete = False
         try:
             _require(self.post("create", json=body)["id"] == uid, "录入操作标识不一致")
             for case in cases:
                 self.run.event("synthetic.upload." + case.key, digests={"source": case.digest},
-                               size=len(case.data), attempt=self.uploaded[case.key] + 1)
+                               size=len(case.data), attempt=self.uploaded[case.key] + 1,
+                               ordinal=self.uploaded.total() + 1)
                 result = self.post("upload", params={"id": uid, "name": case.name}, content=case.data,
                                    headers={"Content-Type": "application/octet-stream"})
                 self.uploaded[case.key] += 1
@@ -413,9 +517,10 @@ class _Session:
                          and result["change"] == "new" and not result["warnings"], "上传结果不符")
                 accepted.append(case)
             if accepted:
+                trace = traces.Batch(self.logs, self.policy, self.current["revision"])
                 reply = self.post("commit", json={"id": uid})
                 _require(reply["ok"] and reply["batchId"] == uid, "提交回执不符")
-                batch, failures = self.wait(uid)
+                batch, failures = self.wait(uid, trace=trace)
                 _require(batch["dataset"] == dataset and batch["total"] == len(accepted), "批次范围不符")
                 if failures:
                     if (len(accepted) == len(failures) == 1 and batch["done"] == 0
@@ -429,10 +534,13 @@ class _Session:
         finally:
             if not complete:
                 self.cancel(uid, dataset)
+            if trace:
+                counts = trace.poll()
+                self.run.event("synthetic.stages", digests={"requests": trace.digest()},
+                               uploads=self.uploaded.total(), **counts)
         self.check()
-        completed = _completed(self.logs, self.model, self.identity[1], start) if complete else set()
         for case in cases:
-            self.record(case, dataset, completed, errors.get(case.key), complete and case in accepted)
+            self.record(case, dataset, trace, errors.get(case.key), complete and case in accepted)
 
     def mixed(self, cases, seed, dataset):
         def active():
@@ -481,12 +589,14 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
     cases = {case.key: case for case in pack}
     _require(len(pack) == len(cases) == len({c.name for c in pack}) == _COUNT, "合成样本有缺失或重复")
     steps = fixtures.mixed_steps(seed)
-    expected = Counter(c.key for c in pack if c.group != "mixed")
-    expected.update(k for s in steps if s.action == "submit" for k in s.keys)
+    singles = [c.key for c in pack if c.group != "mixed" and c.key != "limit_fragments"]
+    order = [*singles, *(k for s in steps if s.action == "submit" for k in s.keys), "limit_fragments"]
+    expected = Counter(order)
     _require(set(expected) == cases.keys() and expected.total() == _COUNT + 1, "合成集执行计划不完整")
-    digest = evidence_projection.digest(dict(
-        seed=seed, cases=[[c.key, c.name, c.digest, c.expected, c.forbidden, c.frame_ms, [asdict(f) for f in c.facts]]
-                          for c in pack], steps=[asdict(step) for step in steps]))
+    manifest = [[c.key, c.name, c.digest, c.expected, c.forbidden, c.frame_ms, c.empty_range,
+                 [asdict(f) for f in c.facts]] for c in pack]
+    digest = evidence_projection.digest(dict(seed=seed, order=order, cases=manifest,
+                                              steps=[asdict(step) for step in steps]))
     run.event("synthetic.start", digests={"syntheticCorpus": digest}, seed=seed, samples=len(pack))
     session = None
     finished = False
@@ -496,18 +606,19 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         session.frame_times = frame_times
         session.converters = converters
         if attribute:
-            from tests import materials_attribution
-
-            session.replay = materials_attribution.pin(db, gateway, key, model, run)
+            session.replay = session.binding
         prefix = "合成验收-" + secrets.token_hex(6)
-        for n, case in enumerate(pack):
-            if case.group != "mixed":
-                session.submit([case], f"{prefix}-{n}")
+        for n, name in enumerate(singles):
+            session.submit([cases[name]], f"{prefix}-{n}")
         session.mixed(cases, seed, prefix + "-mixed")
+        session.submit([cases["limit_fragments"]], prefix + "-last")
         session.check()
         session.guard()
-        _require(session.uploaded == expected and len(session.attempts) == expected.total(), "合成样本未逐项完成")
-        _require(_worker(client, gateway, db, model, key) == session.worker,
+        _require(session.uploaded == expected and [a["case"] for a in session.attempts] == order,
+                 "合成样本未按次序逐项完成")
+        session.binding.deployment.check()
+        _require(_worker(client, gateway, db, model, key)
+                 == (session.worker, session.model_id, session.levels, session.saved),
                  "合成验收期间模型身份已变化")
         session.check()
         finished = True

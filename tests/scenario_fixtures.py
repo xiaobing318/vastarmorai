@@ -63,6 +63,8 @@ class Case:
     group: Literal["normal", "edge", "mixed"] = "normal"
     source: str = ""
     frame_ms: tuple[int, ...] = ()
+    # Inclusive, one-based positions of clipped filler. Every position still needs a real interpretation.
+    empty_range: tuple[int, int] | None = None
 
     @property
     def public(self) -> tuple[str, ...]:
@@ -364,7 +366,7 @@ def _limits(seed, large):
         data = chunk[:-len(value) - 1] + b"\n" + value.encode()
         yield Case("limit_fragments", "恰好512段.txt", data,
                    (Fact("正文 第 512 段", value, fact.question, fact.answer, "第 512 段末尾"),),
-                   encoding="utf-8", group="edge")
+                   encoding="utf-8", group="edge", empty_range=(1, 511))
         sku, levels = _display(seed, "webm")
         data = video.webm(seed % len(video.WEBM_VARIANTS), seconds=300)
         stages = _TIMELINES["limit_duration"]
@@ -400,5 +402,7 @@ def manifest(seed: int = 0, *, include_large: bool = False) -> dict:
         }
         if case.frame_ms:
             record["timeline"] = {"durations_ms": case.frame_ms, "max_samples": 8, "required": (1, len(case.frame_ms))}
+        if case.empty_range:
+            record["empty_range"] = case.empty_range
         records[case.key] = record
     return {"seed": seed, "cases": records, "mixed_steps": [asdict(step) for step in mixed_steps(seed)]}

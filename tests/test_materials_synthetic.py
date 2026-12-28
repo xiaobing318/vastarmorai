@@ -1,5 +1,6 @@
 """Private intake contract exercised with an in-memory transport and clock only."""
 from collections import Counter
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 
@@ -130,6 +131,8 @@ def _manifest(case):
 
 @pytest.fixture
 def site(monkeypatch, tmp_path, pack):
+    from tests import materials_attribution
+
     monkeypatch.setattr(validation_report, "_source", lambda: "private")
     site = _Site(tmp_path, pack)
 
@@ -160,14 +163,20 @@ def site(monkeypatch, tmp_path, pack):
 
     monkeypatch.setattr(fixtures, "cases", cases)
     monkeypatch.setattr(synthetic, "_identity", lambda *a: ("private", "a" * 32))
-    monkeypatch.setattr(synthetic, "_worker", lambda *a: {"pid": 42})
+    monkeypatch.setattr(synthetic, "_worker", lambda *a: (
+        {"pid": 42}, "b" * 64, ["low", "high"], synthetic.stages.selections("auto")))
+    bound = SimpleNamespace(identity=SimpleNamespace(run="private", library="a" * 32), worker=(0, 42),
+                            target=SimpleNamespace(name="demo"), inputs={"text": "c" * 64, "visual": "d" * 64},
+                            check=lambda: None)
+    monkeypatch.setattr(materials_attribution, "pin", lambda *_: SimpleNamespace(deployment=bound))
     monkeypatch.setattr(synthetic.processes, "is_alive", lambda owner: owner["pid"] == 42)
     monkeypatch.setattr(synthetic, "Repository", lambda db: SimpleNamespace(head=lambda: site))
     monkeypatch.setattr(synthetic, "time", SimpleNamespace(monotonic=lambda: site.now,
                         monotonic_ns=lambda: int(site.now * 1e9), sleep=lambda t: setattr(site, "now", site.now + t)))
     monkeypatch.setattr(synthetic, "_read", read)
-    monkeypatch.setattr(synthetic, "_completed", lambda *a: {"event"})
-    monkeypatch.setattr(synthetic, "_stages", lambda row, events: ("event" in events, 1))
+    monkeypatch.setattr(synthetic.traces, "Batch", lambda *a: SimpleNamespace(
+        poll=lambda: {"validityCalls": 1}, digest=lambda: "f" * 64))
+    monkeypatch.setattr(synthetic, "_stages", lambda case, row, views, trace, metrics: bool(trace))
     monkeypatch.setattr(synthetic, "_probe", reject)
     monkeypatch.setattr(synthetic.gold, "evaluate", evaluate)
     return site
@@ -178,6 +187,10 @@ def test_all_originals_and_mixed_withdraw_resubmit_without_disclosing_data(site,
     expected = Counter(c.key for c in pack)
     expected["conflict"] += 1
     assert site.scores == site.uploads == expected and len(result["results"]) == 45
+    assert [row["case"] for row in result["results"]][-6:] == [
+        "policy", "copy", "attachment", "conflict", "conflict", "limit_fragments"]
+    assert site.events("synthetic.upload.limit_fragments")[0]["ordinal"] == 45
+    assert site.events("synthetic.stages")[-1]["uploads"] == 45
     assert site.calls["delete"] == site.calls["delete-preview"] == 1
     assert site.calls["control"] == 2 and site.calls["cancel-batch"] == 14
     assert site.events("synthetic.result.external")[0]["expectedReject"]
@@ -202,7 +215,6 @@ def test_missing_visual_proof_is_not_a_semantic_pass(site, monkeypatch, signal):
         return score
 
     monkeypatch.setattr(synthetic.gold, "evaluate", pending)
-    monkeypatch.setattr(materials_attribution, "pin", lambda *_: object())
     monkeypatch.setattr(materials_attribution, "probe", lambda *_: {signal: 1})
     with pytest.raises(synthetic.CoverageGap, match="金标"):
         site.exercise(attribute=signal is not None)
@@ -219,8 +231,6 @@ def test_missing_visual_proof_is_not_a_semantic_pass(site, monkeypatch, signal):
 
 
 def test_campaign_uses_independent_scoped_visual_checks(site, monkeypatch):
-    from tests import materials_attribution
-
     original = synthetic.gold.evaluate
 
     def checked(case, *args, **kwargs):
@@ -229,7 +239,6 @@ def test_campaign_uses_independent_scoped_visual_checks(site, monkeypatch):
         return original(case, *args, **kwargs)
 
     monkeypatch.setattr(synthetic.gold, "evaluate", checked)
-    monkeypatch.setattr(materials_attribution, "pin", lambda *_: object())
     site.exercise(attribute=True)
     summary, = site.events("synthetic.quality")
     assert summary["visualEligible"] == summary["visualCovered"] > 0
@@ -330,7 +339,7 @@ def test_stale_snapshot_is_refetched_and_session_renewed_before_opening_draft(si
 
 
 def test_refuse_writes_when_private_instance_switches(site, monkeypatch):
-    monkeypatch.setattr(synthetic, "_identity", lambda *a: ("replaced" if site.calls["status"] else "private", "x"))
+    monkeypatch.setattr(synthetic, "_identity", lambda *a: ("replaced" if site.calls["status"] else "private", "a" * 32))
     with pytest.raises(ValueError, match="已切换"):
         site.exercise()
     assert not site.calls["create"]
@@ -341,6 +350,36 @@ def test_existing_dataset_fails_before_upload(site):
     with pytest.raises(ValueError, match="独立实例"):
         site.exercise()
     assert not site.calls["create"]
+
+
+def test_missing_execution_binding_fails_before_upload(site, monkeypatch):
+    from tests import materials_attribution
+
+    monkeypatch.setattr(materials_attribution, "pin", lambda *_: None)
+    with pytest.raises(ValueError, match="执行身份"):
+        site.exercise()
+    assert not site.calls
+
+
+def test_resolved_levels_must_match_both_worker_and_admin(tmp_path, monkeypatch):
+    levels = ["low", "medium", "high"]
+    saved = synthetic.stages.selections("medium")
+    resolved = synthetic.stages.effective(levels, saved)
+    profile = dict(ready=True, model="demo", multimodal=True, identity="a" * 64, levels=levels,
+                   savedByStage=saved, effectiveByStage=resolved)
+    monkeypatch.setattr(synthetic.materials_schedule, "_owner", lambda *_: {})
+    monkeypatch.setattr(synthetic.materials_schedule, "status", lambda *_: dict(
+        running=False, nextAt=None, visionProgress={"unreleased": 0}, reasoning=profile))
+    monkeypatch.setattr(synthetic.knowledge_live, "_model", lambda *a, **kw: dict(valid=levels, workerPid=42))
+    monkeypatch.setattr(synthetic.processes, "identity", lambda pid: {"pid": pid})
+    args = (None, "", tmp_path / "isolated/db/data", "demo", "")
+    assert synthetic._worker(*args) == ({"pid": 42}, "a" * 64, levels, saved)
+    profile["effectiveByStage"] = dict(resolved, understand="low")
+    with pytest.raises(ValueError, match="有效推理档位"):
+        synthetic._worker(*args)
+    profile.update(effectiveByStage=resolved, levels=levels[::-1])
+    with pytest.raises(ValueError, match="有效推理档位"):
+        synthetic._worker(*args)
 
 
 def test_missing_case_before_upload(site, monkeypatch, pack):
@@ -435,54 +474,311 @@ def test_published_pages_replay_without_a_new_render_and_fail_on_tampering(repo,
         synthetic._read(repo, row, row["revision"], case, lambda: False)
 
 
+_LIBRARY = "b" * 32
+_REVISION = _LIBRARY + ":3:3"
+
+
+def _batch(directory, *, levels=("low", "medium", "high"), selected="auto"):
+    (directory / "supervisor.log").write_bytes(b"old\n")
+    saved = dict.fromkeys(synthetic.stages.FIELDS, selected)
+    policy = synthetic.traces.Policy("demo", _LIBRARY, synthetic.stages.outbound(list(levels), saved),
+                                     {"text": "a" * 64, "visual": "c" * 64})
+    return synthetic.traces.Batch(directory, policy, _LIBRARY + ":1:1")
+
+
+def _line(trace, number, part, purpose, *, wire=None, visual=False):
+    """Local diagnostic fixtures. These are never supplied to a live deployment."""
+    position = synthetic.evidence.position_digest(part["inputDigest"])
+    stage = synthetic.stages.stage(purpose)
+    level = trace.policy.budgets[stage]
+    effort = "" if level == "webui-max" else level
+    execution = synthetic.reasoning_policy.execution(trace.policy.inputs, effort, purpose=purpose)
+    request = trace.start + 10 * number + 2
+    suffix = f"wave={request - 1} request={request} slot=7"
+    if wire is None and "text" in part and not visual:
+        if purpose == "validity":
+            data = {"位置": part["location"], "原文": part["text"]}
+            wire = synthetic.wire_digest(synthetic.assessment.PROMPT + "\n" + json.dumps(data, ensure_ascii=False))
+        elif purpose in ("understand", "confirm"):
+            prompt, _ = synthetic.knowledge_understand._reading(part, part["text"], "")
+            wire = synthetic.wire_digest(prompt)
+    wire = wire or synthetic.evidence_projection.digest([number, position, purpose])
+    meta = (f"stage={stage} generation=1 revision={_LIBRARY}:2:2 input={wire} "
+            f"execution={execution['visual' if visual else 'text']} position={position}")
+    return (f"materials-vision outbound model=demo purpose={purpose} reasoning={level} "
+            f"monotonic_ns={request + 1} {suffix} field={'present' if effort else 'omitted'} {meta}\n"
+            f"materials-vision complete monotonic_ns={request + 2} purpose={purpose} {suffix}\n")
+
+
+def _supported(trace, item):
+    part, = item["fragments"]
+    _permit(item, 0)
+    proof, = part["proofs"]
+    proof["execution"] = synthetic.reasoning_policy.execution(trace.policy.inputs, "high", purpose="align")["text"]
+    part["actualByStage"] = {"validity": "low", "understand": "high", "verify": "high"}
+    _seal(item)
+    return proof
+
+
+def _score(monkeypatch, tmp_path, case, item, trace):
+    repo = SimpleNamespace(head=lambda: SimpleNamespace(revision=_REVISION))
+    monkeypatch.setattr(synthetic.knowledge_store, "entry", lambda *a, **kw: dict(item, revision=_REVISION))
+    monkeypatch.setattr(synthetic.knowledge_store, "original", lambda *a, **kw: (case.data, {}))
+    monkeypatch.setattr(validation_report, "_source", lambda: "private")
+    run = validation_report.Report(tmp_path, "S0", "synthetic", model="demo")
+    session = SimpleNamespace(current=dict(entries=[item], revision=_REVISION), repo=repo, run=run, check=lambda: False,
+                              frame_times=None, supports=None, uploaded={case.key: 1}, replay=None)
+    with run.recording():
+        metrics, score = synthetic._Session.score(session, case, "private", trace, complete=True)
+    content = run.path.read_text()
+    assert "gold.summary" in content and case.digest in content
+    assert all(f.original not in content and f.question not in content for f in case.facts)
+    return metrics, score
+
+
 def test_real_reader_private_copy_and_completed_per_position_trace(pack, tmp_path, monkeypatch):
     case = next(c for c in pack if c.key == "txt")
     views = list(synthetic.knowledge_files.iter_fragments(case.name, case.data))
     item = _entry(case, views)
     item.update(name=case.name, dataset="private")
-    _permit(item, 0)
+    trace = _batch(tmp_path)
+    proof = _supported(trace, item)
     part, = item["fragments"]
-    proof, = part["proofs"]
-    proof.update(execution="e" * 64)
-    part["actualByStage"]["verify"] = "high"
-    _seal(item)
-    repo = SimpleNamespace(head=lambda: SimpleNamespace(revision=12))
-    monkeypatch.setattr(synthetic.knowledge_store, "entry", lambda *a, **kw: dict(item, revision=12))
-    monkeypatch.setattr(synthetic.knowledge_store, "original", lambda *a, **kw: (case.data, {}))
-    entry, fragments = synthetic._read(repo, item, 12, case, lambda: False)
-    assert synthetic.gold.evaluate(case, entry, fragments)["metrics"]["bound"]
-    position = synthetic.evidence.position_digest(part["inputDigest"])
-    library = "b" * 32
-    lines = []
-    for n, (stage, effort) in enumerate(part["actualByStage"].items()):
-        purpose = "align" if stage == "verify" else stage
-        suffix = f"wave=47 request={n + 48} slot=7"
-        lines.append(f"materials-vision outbound model=demo purpose={purpose} reasoning={effort or 'webui-max'} "
-                     f"monotonic_ns=50 {suffix} field={'present' if effort else 'omitted'} stage={stage} "
-                     f"generation=1 revision={library}:1:1 input={proof['input']} execution={proof['execution']} "
-                     f"position={position}\n")
-        lines.append(f"materials-vision complete monotonic_ns=60 purpose={purpose} {suffix}\n")
     path = tmp_path / "supervisor.log"
-    path.write_text("".join(lines))
-    complete = synthetic._completed(tmp_path, "demo", library, 47)
-    assert synthetic._stages(entry, complete) == (True, 1)
-    monkeypatch.setattr(validation_report, "_source", lambda: "private")
-    run = validation_report.Report(tmp_path, "S0", "synthetic", model="demo")
-    session = SimpleNamespace(current=dict(entries=[item], revision=12), repo=repo, run=run, check=lambda: False,
-                              frame_times=None, supports=None, uploaded={case.key: 1}, replay=None)
-    with run.recording():
-        metrics, score = synthetic._Session.score(session, case, "private", complete, complete=True)
+    with path.open("a") as stream:
+        for n, kind in enumerate(("validity", "understand", "align")):
+            stream.write(_line(trace, n, part, kind, wire=proof["input"] if kind == "align" else None))
+    assert trace.poll()["alignCalls"] == 1
+    metrics, score = _score(monkeypatch, tmp_path, case, item, trace)
     assert metrics["ok"] and metrics["reviewedFragments"] == 1 and score["metrics"]["bound"]
-    trace = run.path.read_text()
-    assert "gold.summary" in trace and case.digest in trace
-    assert all(f.original not in trace and f.question not in trace for f in case.facts)
-    assert not synthetic._stages(entry, synthetic._completed(tmp_path, "demo", library, 51))[0]
-    with pytest.raises(AssertionError, match="归属"):
-        synthetic._completed(tmp_path, "demo", "a" * 32, 47)
-    path.write_text("".join(lines[:-1]))
-    assert not synthetic._stages(entry, synthetic._completed(tmp_path, "demo", library, 47))[0]
-    path.write_text("".join(lines) + "materials-vision-policy wave=47 request=49 slot=7 resultDiscarded=1\n")
-    assert not synthetic._stages(entry, synthetic._completed(tmp_path, "demo", library, 47))[0]
+    repo = SimpleNamespace(head=lambda: SimpleNamespace(revision=_REVISION))
     monkeypatch.setattr(synthetic.knowledge_store, "original", lambda *a, **kw: (case.data + b"!", {}))
     with pytest.raises(ValueError, match="绑定"):
-        synthetic._read(repo, item, 12, case, lambda: False)
+        synthetic._read(repo, item, _REVISION, case, lambda: False)
+
+
+def test_all_512_positions_require_real_distinct_calls_and_last_gold(pack, tmp_path, monkeypatch):
+    case = next(c for c in pack if c.key == "limit_fragments")
+    assert [(c.key, c.empty_range) for c in pack if c.empty_range] == [(case.key, (1, 511))]
+    views = list(synthetic.knowledge_files.iter_fragments(case.name, case.data))
+    item = _entry(case, views)
+    trace = _batch(tmp_path)
+    *omitted, kept = item["fragments"]
+    labels = [part["location"] for part in omitted]
+    item.update(name=case.name, dataset="private", skipped=labels, fragments=[kept],
+                skipDetails=[dict(location=k, reason="empty", attempts=1) for k in labels])
+    proof = _supported(trace, item)
+    path = tmp_path / "supervisor.log"
+    with path.open("a") as stream:
+        for n, part in enumerate(omitted):
+            stream.write(_line(trace, 2 * n, part, "validity"))
+            stream.write(_line(trace, 2 * n + 1, part, "confirm"))
+        stream.write(_line(trace, 1022, kept, "validity"))
+        stream.write(_line(trace, 1023, kept, "understand"))
+    counts = trace.poll()
+    assert counts["validityCalls"] == 512 and counts["confirmCalls"] == 511 and counts["alignCalls"] == 0
+    metrics, _ = _score(monkeypatch, tmp_path, case, item, trace)
+    assert not metrics["ok"] and metrics["tracedEmptyPositions"] == 511
+    with path.open("a") as stream:
+        stream.write(_line(trace, 1024, kept, "align", wire=proof["input"]))
+    assert trace.poll()["alignCalls"] == 1
+    metrics, score = _score(monkeypatch, tmp_path, case, item, trace)
+    assert metrics["ok"] and metrics["verifiedStages"] and metrics["reviewedFragments"] == 1
+    assert metrics["fragments"] == metrics["tracedPositions"] == 512
+    assert metrics["tracedEmptyPositions"] == metrics["emptyPositions"] == 511
+    assert score["metrics"]["coverage"] == 1 and score["facts"][0]["metrics"]["index"] == 511
+    digest = trace.digest()
+    with path.open("a") as stream:
+        rid = trace.start + 12
+        stream.write(f"materials-vision-policy wave={rid - 1} request={rid} slot=7 resultDiscarded=1\n")
+    assert trace.poll()["confirmCalls"] == 510
+    assert trace.digest() != digest
+    metrics, score = _score(monkeypatch, tmp_path, case, item, trace)
+    assert not metrics["ok"] and not metrics["verifiedStages"] and score["metrics"]["coverage"] == 1
+
+
+def _two_positions():
+    sentence = "试制配件为 3 件。"
+    fact = fixtures.Fact("正文 第 2 段", sentence, "几件", "3 件")
+    data = ("A" * 4100 + "\n" + sentence).encode()
+    return fixtures.Case("short", "试制.txt", data, (fact,), empty_range=(1, 1))
+
+
+@pytest.mark.parametrize("levels,selected,screen,route", [
+    (["low", "medium", "high"], "low", "suspicious", ["confirm"]),
+    (["low", "medium", "high"], "medium", "valid", ["understand", "confirm"]),
+    (["low", "high"], "auto", "valid", ["understand"]),
+    (["high"], "auto", "uncertain", ["confirm"]),
+    ([], "auto", "valid", ["understand"]),
+])
+async def test_worker_terminal_empty_has_no_proof_or_summary(tmp_path, monkeypatch, levels, selected, screen, route):
+    from tests.test_pipeline_assessment import Requests
+    from vastarmorai_service_manager.materials_sync import knowledge_worker
+
+    case = _two_positions()
+    trace = _batch(tmp_path, levels=levels, selected=selected)
+    original = dict(id="a" * 32, name=case.name, data=case.data, digest=case.digest, related={})
+    replies = Requests(screen, *[knowledge_worker.EmptyMaterial] * len(route), "valid", "配件")
+    replies.levels = {k: "" if v == "webui-max" else v for k, v in trace.policy.budgets.items()}
+    lines = []
+
+    async def generate(operation):
+        purpose = operation.purpose
+        operation.effort = replies.effort(synthetic.stages.stage(purpose))
+        operation.execution = synthetic.reasoning_policy.execution(
+            trace.policy.inputs, operation.effort, purpose=purpose)["text"]
+        operation.input_digest = synthetic.evidence_projection.digest([purpose, operation.location])
+        view = dict(operation.keywords.get("fragment", {}), inputDigest=operation.location)
+        lines.append(_line(trace, len(lines), view, purpose,
+                           wire=operation.input_digest if purpose == "align" else None))
+        return await replies(operation)
+
+    generate.effort = replies.effort
+    item = await knowledge_worker.interpret(original, {}, None, dict(text="demo", visual="image"), generate,
+                                            lambda _: None, lambda: False)
+    assert replies.calls == ["validity", *route, "validity", "understand"]
+    assert item["skipDetails"] == [dict(location="正文 第 1 段", reason="empty", attempts=1)]
+    assert len(item["fragments"]) == 1 and item["state"] == "ready"
+    item.update(id=original["id"], dataset="private", name=case.name, digest=case.digest, relatedDigests=[])
+    _seal(item)
+    with (tmp_path / "supervisor.log").open("a") as stream:
+        stream.writelines(lines)
+    assert not trace.poll()["traceIncomplete"]
+    metrics, score = _score(monkeypatch, tmp_path, case, item, trace)
+    assert metrics["ok"] and metrics["tracedPositions"] == 2 and metrics["tracedEmptyPositions"] == 1
+    assert metrics["reviewedFragments"] == 1 and score["metrics"]["coverage"] == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "undeclared", "literal", "gold", "safety", "missing", "detail", "unsupported", "attempts", "noDetail",
+    "omission", "duplicate", "swap", "noScreen", "noConfirm", "noComplete", "reverse", "overlap", "stale",
+    "lowConfirm", "misbound", "channel", "generation", "otherLibrary", "fakeScreen", "discardedReview",
+    "wrongText", "wrongScreen",
+])
+def test_incomplete_or_wrong_stage_never_covers_an_empty_position(tmp_path, monkeypatch, fault):
+    case = _two_positions()
+    if fault == "undeclared":
+        case = replace(case, empty_range=None)
+    elif fault == "literal":
+        case = replace(case, data="含完整原句。".encode() + case.data)
+    elif fault == "gold":
+        case = replace(case, facts=(*case.facts, replace(case.facts[0], location="正文 第 1 段")))
+    views = list(synthetic.knowledge_files.iter_fragments(case.name, case.data))
+    item = _entry(case, views)
+    first, second = item["fragments"]
+    gap = dict(location=first["location"], reason="empty", attempts=1)
+    item.update(name=case.name, dataset="private", skipped=[gap["location"]], skipDetails=[gap], fragments=[second])
+    trace = _batch(tmp_path)
+    proof = _supported(trace, item)
+    if fault in ("missing", "detail", "unsupported"):
+        gap["reason"] = fault
+    elif fault == "safety":
+        gap["safety"] = "blocked"
+    elif fault == "attempts":
+        gap["attempts"] = 2
+    elif fault == "noDetail":
+        item["skipDetails"].clear()
+    elif fault == "omission":
+        item["skipDetails"].clear()
+        item["skipped"].clear()
+    elif fault == "duplicate":
+        item["skipDetails"].append(gap)
+    elif fault == "swap":
+        item["skipped"] = [second["location"]]
+        gap["location"] = second["location"]
+    _seal(item)
+    screen = _line(trace, 0, first, "validity")
+    confirm = _line(trace, 1, first, "confirm", visual=fault == "channel")
+    remaining = (_line(trace, 2, second, "validity") + _line(trace, 3, second, "understand")
+                 + _line(trace, 4, second, "align", wire=proof["input"]))
+    if fault == "noScreen":
+        screen = ""
+    elif fault == "noConfirm":
+        confirm = ""
+    elif fault == "noComplete":
+        confirm = confirm.splitlines()[0] + "\n"
+    elif fault == "reverse":
+        screen = _line(trace, 0, first, "confirm")
+        confirm = _line(trace, 1, first, "validity")
+    elif fault == "overlap":
+        screen = screen.replace(str(trace.start + 4), str(trace.start + 13))
+    elif fault == "stale":
+        confirm = confirm.replace(":2:2", ":1:0")
+    elif fault == "lowConfirm":
+        confirm = confirm.replace("reasoning=high", "reasoning=low")
+    elif fault == "misbound":
+        confirm = _line(trace, 1, second, "confirm")
+    elif fault == "wrongText":
+        confirm = _line(trace, 1, first, "confirm", wire="0" * 64)
+    elif fault == "wrongScreen":
+        screen = _line(trace, 0, first, "validity", wire="0" * 64)
+    elif fault == "generation":
+        screen = screen.replace("generation=1", "generation=2")
+    elif fault == "otherLibrary":
+        confirm = confirm.replace(_LIBRARY, "f" * 32)
+    elif fault == "fakeScreen":
+        screen += _line(trace, 5, first, "validity")
+    elif fault == "discardedReview":
+        rid = trace.start + 42
+        remaining += f"materials-vision-policy wave={rid - 1} request={rid} slot=7 resultDiscarded=1\n"
+    with (tmp_path / "supervisor.log").open("a") as stream:
+        stream.write(screen + confirm + remaining)
+    trace.poll()
+    metrics, _ = _score(monkeypatch, tmp_path, case, item, trace)
+    assert not metrics["verifiedStages"] and not metrics["ok"]
+
+
+def test_rotation_preserves_partial_lines_and_detects_lost_log(tmp_path):
+    trace = _batch(tmp_path)
+    path = tmp_path / "supervisor.log"
+    text = _line(trace, 0, {"inputDigest": "d" * 64}, "confirm")
+    with path.open("a") as stream:
+        stream.write(text[:-10])
+    assert not trace.poll()["confirmCalls"]
+    with pytest.raises(AssertionError):
+        trace.completed()
+    with path.open("a") as stream:
+        stream.write(text[-10:])
+    path.rename(tmp_path / "supervisor.log.1")
+    path.write_text(_line(trace, 1, {"inputDigest": "e" * 64}, "confirm"))
+    assert trace.poll()["confirmCalls"] == trace.poll()["confirmCalls"] == 2
+    assert len(trace.completed()) == 2
+    path.rename(tmp_path / "lost")
+    path.write_text("rotated\n")
+    assert trace.poll()["traceIncomplete"]
+    with pytest.raises(AssertionError):
+        trace.completed()
+
+
+def test_regrown_log_cannot_replace_or_extend_the_already_seen_prefix(tmp_path):
+    trace = _batch(tmp_path)
+    path = tmp_path / "supervisor.log"
+    call = _line(trace, 0, {"inputDigest": "d" * 64}, "confirm")
+    with path.open("a") as stream:
+        stream.write(call)
+    assert trace.poll()["confirmCalls"] == 1
+    path.write_text("x" * path.stat().st_size + "\n" + call)
+    assert trace.poll()["traceIncomplete"]
+    with pytest.raises(AssertionError):
+        trace.completed()
+
+
+def test_retry_keeps_initial_screen_and_reopens_only_the_missing_position(tmp_path, monkeypatch):
+    case = _two_positions()
+    views = list(synthetic.knowledge_files.iter_fragments(case.name, case.data))
+    item = _entry(case, views)
+    first, second = item["fragments"]
+    item.update(name=case.name, dataset="private", skipped=[first["location"]], fragments=[second],
+                skipDetails=[dict(location=first["location"], reason="empty", attempts=2)])
+    trace = _batch(tmp_path)
+    proof = _supported(trace, item)
+    with (tmp_path / "supervisor.log").open("a") as stream:
+        stream.write(_line(trace, 0, first, "validity"))
+        stream.write(_line(trace, 1, first, "confirm"))
+        stream.write(_line(trace, 2, second, "validity"))
+        stream.write(_line(trace, 3, second, "understand"))
+        stream.write(_line(trace, 4, second, "align", wire=proof["input"]))
+        stream.write(_line(trace, 5, first, "confirm"))
+    assert trace.poll()["validityCalls"] == 2
+    metrics, _ = _score(monkeypatch, tmp_path, case, item, trace)
+    assert metrics["ok"] and metrics["tracedEmptyPositions"] == 1 and metrics["reviewedFragments"] == 1
