@@ -34,7 +34,7 @@ dev = [
   "pytest>=8.4,<10",
   "pytest-asyncio>=1.1,<2",
 ]
-build = ["pyinstaller==6.21.0", "PySide6==6.12.1"]
+build = ["pyinstaller==6.21.0", "PySide6==6.12.1", "playwright==1.57.0"]
 
 [tool.uv.workspace]
 members = ["src/vastarmorai-mcp-materials", "src/vastarmorai-mcp-websearch"]

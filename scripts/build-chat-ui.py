@@ -151,12 +151,12 @@ def build(output: Path, version: str, source: Path | None, *, skip_browser: bool
         for source_name, target_name in UNIT_TESTS.items():
             target = Path("tests/unit") / target_name
             shutil.copyfile(WEBUI / source_name, ui / target)
-            # Keep all sources in type checking. Only the three Playwright suites need Chromium.
+            # Keep all sources in type checking. Only the three Playwright suites need Chrome.
             if not (skip_browser and source_name in BROWSER_TESTS):
                 test_paths.append(target.as_posix())
         env = {**os.environ, "LLAMA_BUILD_NUMBER": "b" + str(lock["buildNumber"]),
                "LLAMA_UI_OUT_DIR": "./dist", "VASTARMOR_WEBUI_VERSION": version,
-               "STORYBOOK_DISABLE_TELEMETRY": "1"}
+               "VASTARMORAI_BROWSER_PROJECT": str(ROOT), "STORYBOOK_DISABLE_TELEMETRY": "1"}
         _run([npm, "ci", "--prefer-offline", "--no-audit", "--no-fund"],
               cwd=ui, env=env, check=True)
         if os.environ.get("GITHUB_ACTIONS") == "true":

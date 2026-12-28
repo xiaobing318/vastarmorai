@@ -17,8 +17,7 @@ declare global {
 		waitingReply: { row: DatabaseMessage; stream: ReturnType<typeof archiveStream>; open: typeof archiveStream };
 	}
 }
-const executable = testBrowser(chromium.executablePath());
-if (!executable) throw new Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
+const executable = testBrowser();
 
 describe('native WebUI delete transactions', () => {
 	let browser: Browser;
@@ -70,7 +69,7 @@ describe('native WebUI delete transactions', () => {
 			'$lib/services/session-archive-db': "export { archiveWriteDisabled, retryArchiveWrite } from './services/session-archive-db';",
 			'$lib/services/session-live-binding': "export { removeLiveMessages, removeLiveConversations } from './services/session-live-binding';"
 		});
-		browser = await chromium.launch({ executablePath: executable, headless: true });
+		browser = await chromium.launch({ executablePath: executable, headless: true, chromiumSandbox: true });
 	}, 30_000);
 	afterAll(async () => { await browser?.close(); });
 
