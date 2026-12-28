@@ -53,7 +53,7 @@
 | 范围 | 关键实现及需要维持的约束 | 回归入口 |
 |---|---|---|
 | 启动与停止 | `supervisor.py` 的 `start_services` 先预留网关和管理端口，`wait_health` 在请求前后核对监听进程。清理由 `processes.py` 按进程身份和归属执行 | `test_lifecycle.py` 的端口冲突、启动超时和孤儿清理用例 |
-| 配置和迁移 | `installation.py` 保留用户已写入的配置，`config.py` 补齐旧配置缺省值。新增推理选项需要同步检查默认模板、Schema 和验包约束 | `test_installation.py`、`test_launcher_config.py`、`test_admin_settings.py` |
+| 配置和迁移 | `installation.py` 拒绝旧版配置，`config.py` 仅在读取 V6 时补齐可省略的设置。新增推理选项需要同步检查默认模板、Schema 和验包约束 | `test_installation.py`、`test_launcher_config.py`、`test_admin_settings.py` |
 | 桌面和管理入口 | `desktop_startup.py` 核对本机实例，`desktop_web.py` 限定导航和下载。`admin.py` 的 `guard` 在业务路由前验证来源、会话及写入请求的 CSRF 凭据 | `test_desktop.py`、`test_admin.py`，另做浏览器和 Qt 中文组合输入检查 |
 | 聊天和归档 | `gateway.py` 中 `_ModelExchange` 在请求体读取完成后同时监听断开和上游响应，退出时取消并等待任务。`session_archive.py` 的 `_commit` 核对代次、修订和清单 | `test_gateway_model.py`、`test_gateway.py`、`test_session_archive.py` |
 | 资料管理 | 基线 `admin.py` 的分类白名单与 `catalog.py` 对录入来源的处理不一致。来源约束需在分页和计数前生效。录入轮询要保留编辑中的名称和选中的资料集 | `test_materials_admin.py`、`test_materials_coverage.py` 和 `ui/admin/tests/` |

@@ -82,7 +82,7 @@ Python 测试默认使用仓库的 `build` 目录。若需要验证不同路径�
 
 开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
-主项目与管理端 0.22.1 对应 Materials MCP 0.8.1、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V5。如仍在使用 V4 配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
+主项目与管理端 0.23.0 对应 Materials MCP 0.9.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V6。如仍在使用 V5 及更早配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
 
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
@@ -294,7 +294,7 @@ flowchart TD
 
 ### 后台推理调度
 
-并发调度沿用 V5 配置、格式 2 资料库和原有 MCP 工具接口。实现集中在 `src/vastarmorai_service_manager/materials_sync/`。面向管理员的说明见[后台资料怎样并行处理](materials-sync.md#后台资料怎样并行处理)。
+并发调度使用 V6 配置、格式 3 资料库和原有 MCP 工具接口。实现集中在 `src/vastarmorai_service_manager/materials_sync/`。面向管理员的说明见[后台资料怎样并行处理](materials-sync.md#后台资料怎样并行处理)。
 
 `reasoning_policy.py` 从实际驻留的 worker 的 `/props` 读取 `chat_template_caps`，保留 `reasoning_effort_levels` 的声明顺序，排除拒绝项、关闭项和重复值。探测使用 `autoload=false`。先核验 `GET status` 中 `reasoning.ready`、`identity` 和 `levels`，再按下表核对四项设置。
 
@@ -504,7 +504,7 @@ flowchart TD
 
 开发时先区分两种计数。检查和更新的报告反映该轮实际发现、解析及核验的范围。管理后台的可引用正文数依据指定版本和当前限制计算。一个页面可产生多条业务记录，同一原件也可能关联多个产品。扩展栏目时，分别测试受限条目和不受影响的其他条目。
 
-**采集配置**仍使用 V5 的 `materialsSync`。[六项性能参数](materials-sync.md#官网请求如何限速)的缺省值与新建配置模板分开维护。Schema 和 `materials_sync/limits.py` 的 `CrawlLimits` 对省略字段采用保守档，模板显式填写均衡档。调整预设时同步核对后台选项、配置模板、验包规则及文档示例。保留用户已填字段，读取或只调整定时计划时不要把缺省的性能参数写回磁盘。
+**采集配置**使用 V6 的 `materialsSync`。[六项性能参数](materials-sync.md#官网请求如何限速)的缺省值与新建配置模板分开维护。Schema 和 `materials_sync/limits.py` 的 `CrawlLimits` 对省略字段采用保守档，模板显式填写均衡档。调整预设时同步核对后台选项、配置模板、验包规则及文档示例。保留用户已填字段，读取或只调整定时计划时不要把缺省的性能参数写回磁盘。
 
 调度器接受任务时固定本轮参数，保存设置和接受任务共用调度锁。整轮请求由 `fetcher.py` 统一限制速率、并发、请求次数、时间和流量。原件可并行下载和解析，按发现顺序处理结果并写库。原件窗口最多容纳 24 项，网络在途上限始终为 `maxInFlight`。微信专辑和文章逐项核对，同一篇文章最多同时下载两张图片。遇到访问限制时停止发送新请求并保留补采进度。
 

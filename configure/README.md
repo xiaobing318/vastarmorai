@@ -95,7 +95,7 @@ F16 表示权重的存储格式。[模型说明](https://huggingface.co/google/e
 python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root "$MODELS_ROOT" --candidate-f16
 ```
 
-**早期独立预设测试**　四套预设在 32 GB R9700 和 llama.cpp `612546c44` 上通过了文本、图片、WAV 音频测试，向量均为 768 维且 L2 范数与 1 的偏差小于 0.001。项目单卡预设的服务进程在这组样本完成后实测占用约 2,088 MiB 显存。V5 受管服务按本机可用显存重新估算，只选单卡或 CPU。
+**早期独立预设测试**　四套预设在 32 GB R9700 和 llama.cpp `612546c44` 上通过了文本、图片、WAV 音频测试，向量均为 768 维且 L2 范数与 1 的偏差小于 0.001。项目单卡预设的服务进程在这组样本完成后实测占用约 2,088 MiB 显存。当前受管服务按本机可用显存重新估算，只选单卡或 CPU。
 
 ## 3. 通过 vastarmorai 启动
 
@@ -103,7 +103,7 @@ python -B -m tests.embedding_models --llama-install "$LLAMA_HOME" --models-root 
 
 源码版和安装版共用[数据根目录](../docs/environment.md)，下文用 `H` 表示。首次使用时，在桌面启动页新建配置或用 CLI 执行 `--Initialize`。默认配置位于 `H/config/vastarmorai.json`，模型预设位于 `H/config/configure/`。
 
-0.22.1 沿用 V5 配置。V4 目录请按[切换步骤](../README.md#选择用户配置)备份后另行初始化。更换模型前，先停止使用这份配置的服务。在桌面启动页选择路径，或按以下示例修改实际运行配置的 `llamaServer` 对象，保留端口和启动参数。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
+0.23.0 使用 V6 配置。V5 及更早的目录请按[切换步骤](../README.md#选择用户配置)备份后另行初始化。更换模型前，先停止使用这份配置的服务。在桌面启动页选择路径，或按以下示例修改实际运行配置的 `llamaServer` 对象，保留端口和启动参数。示例使用[配置模板](../vastarmorai.json)中的相对路径。源码版首次初始化会根据模板位置将外部安装目录和模型根目录转换成绝对路径，请按实际位置填写。
 
 ```json
 {
