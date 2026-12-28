@@ -10,6 +10,7 @@ import time
 import httpx
 
 from . import vision_model as model
+from .activity import ActivityProbe
 from .summary_policy import EmptyMaterial, MissingSummary
 from .vision import _Pause, _Unreleased
 from .vision_execution import Execution
@@ -515,7 +516,12 @@ class _Wave:
                     await self.confirm_resident()
                 self.phase = "slots"
                 while self.quiet < 2:
-                    await asyncio.sleep(_POLL)
+                    # The stream is already closed. Read promptly, then confirm
+                    # idle again on a separate server round before reusing slots.
+                    if self.quiet:
+                        await asyncio.sleep(_POLL)
+                    else:
+                        await asyncio.sleep(.01)
                     rows = await model.slot_snapshot(self.client)
                     if rows.keys() != set(self.slots):
                         self.uncertain = "slot-set-changed"
@@ -605,6 +611,8 @@ async def run(vision, probe, client, worker, revision, requests: list[Request], 
             or any(not r.execution or r.execution.batch() != expected.batch() for r in requests)):
         raise _Pause
     wave = _Wave(vision, probe, client, worker, revision, requests, guard)
+    if isinstance(probe, ActivityProbe):
+        probe.wave = wave.wave
     monitors = [asyncio.create_task(job) for job in (
         wave.activity(), wave.identity(), wave.schedule(), wave.failed.wait(), wave.policy_stop.wait())]
     try:
@@ -633,6 +641,9 @@ async def run(vision, probe, client, worker, revision, requests: list[Request], 
         except asyncio.CancelledError:
             await drain
             raise
+        finally:
+            if isinstance(probe, ActivityProbe):
+                await probe.release_wave(wave.wave)
     if wave.invalidated or wave.admit_ns:
         wave.policy_log("discarded")
         return [_Unreleased() if vision.unreleased else _Pause() for _ in requests]

@@ -25,7 +25,7 @@ from .session_archive import (
 )
 from .session_live_hub import LiveHub, validate_start
 from .session_live_fence import LiveRemovalFence
-from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH, RECENT_REQUESTS_PATH
+from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH, RECENT_REQUESTS_PATH, WAVE_HEADER
 
 
 _ARCHIVE_ID = re.compile(r"[0-9a-f]{32}")
@@ -226,6 +226,12 @@ def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "",
         registry = state.proxy.registry
         if state.writes.draining or state.writes.closed:
             return _reply({"error": "maintenance"}, 503)
+        if request.method == "POST":
+            waves = request.headers.getlist(WAVE_HEADER)
+            if (len(waves) != 1 or not re.fullmatch("-?[1-9][0-9]{0,18}", waves[0])
+                    or request.headers.get("content-length") != "0" or "transfer-encoding" in request.headers):
+                return _reply({"error": "invalid_wave"}, 400)
+            state.proxy.handoff.observe(int(waves[0]))
         return _reply({**state.writes.business_snapshot(), "routeGeneration": registry.generation if registry else 0})
 
     async def recent_requests(request: Request) -> Response:
@@ -275,7 +281,7 @@ def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "",
 
     routes = [
         Route(_SOURCE_PATH, publish, methods=["POST"]), Route(LIVE_READ_PATH, read, methods=["POST"]),
-        Route(ACTIVITY_PATH, activity, methods=["GET"]),
+        Route(ACTIVITY_PATH, activity, methods=["GET", "POST"]),
     ]
     if recent is not None:
         routes.append(Route(RECENT_REQUESTS_PATH, recent_requests, methods=["GET"]))

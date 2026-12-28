@@ -39,6 +39,7 @@ from .config import gateway_capacity, read_json
 from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER, TURN_HEADER, grounded_chat
 from .gateway_relay import PublicRelayTransport
 from .gateway_health import MaterialsHealth
+from .gateway_priority import InferenceHandoff
 from .gateway_routes import LeasedRoutes, RouteRegistry
 from .gateway_ui import ChatAssets
 from .providers import is_service_id
@@ -579,6 +580,11 @@ class _ModelExchange:
         return None
 
     async def _respond(self, body: BytesIO, send: Send) -> None:
+        if (self.request.method == "POST" and _business_request(self.request.scope, self.proxy.settings)
+                and self.proxy.model_budget(self.request) is self.proxy._model_slots):
+            # The gateway has already announced foreground activity. Let an owned
+            # background slot retire before llama.cpp can reuse it for this body.
+            await self.proxy.handoff.before_generation()
         if (self.request.method == "POST" and self.request.url.path in {"/v1/chat/completions", "/chat/completions"}
                 and body.tell() <= 1024 * 1024 and "content-encoding" not in self.request.headers
                 and self.request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json"):
@@ -625,6 +631,7 @@ class GatewayProxy:
     def __init__(self, settings: GatewaySettings, llama_url: str, mcp_urls: dict[str, str], *,
                  dynamic: bool = False):
         self.settings = settings
+        self.handoff = InferenceHandoff()
         self.llama_url = _validate_upstream_url(llama_url, "llama-url", allow_path=False)
         if not dynamic and (not isinstance(mcp_urls, dict) or set(mcp_urls) != {s.id for s in settings.servers_by_route.values()}):
             raise ValueError("mcpUrls must contain one upstream for each managed MCP service")

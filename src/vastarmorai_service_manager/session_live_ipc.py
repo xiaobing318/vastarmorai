@@ -14,6 +14,7 @@ from .gateway_health import read_health
 
 LIVE_READ_PATH = "/vastarmorai/internal/session-live/read"
 ACTIVITY_PATH = "/vastarmorai/internal/business-activity"
+WAVE_HEADER = "X-Vastarmor-Inference-Wave"
 RECENT_REQUESTS_PATH = "/vastarmorai/internal/recent-requests"
 RECENT_LIMIT = 20
 RECENT_FIELDS = ("route", "status", "outcome", "durationMs", "requestBytes", "responseBytes")
@@ -124,14 +125,18 @@ class LivePeer:
             pass
         return "unknown"
 
-    async def business_activity(self) -> dict:
+    async def business_activity(self, *, wave: int = 0) -> dict:
         # Only the gateway peer has a run credential. Never forward it to MCP.
         if self._secret:
             path, headers = ACTIVITY_PATH, {LIVE_KEY_HEADER: self._secret}
+            if wave:
+                headers[WAVE_HEADER] = str(wave)
         else:
+            if wave:
+                raise ValueError("Only the verified gateway accepts a background wave")
             path, headers = "/health/activity", {}
         return await read_health(self._client, self._url.copy_with(path=path),
-                                 self._verify_connection, headers=headers)
+                                 self._verify_connection, headers=headers, method="POST" if wave else "GET")
 
     async def recent_requests(self) -> list[dict] | None:
         """Return the newest completed requests first, or None if the peer is unavailable."""
