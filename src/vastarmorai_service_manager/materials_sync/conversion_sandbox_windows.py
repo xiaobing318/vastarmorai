@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import ctypes as C
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPWSTR, WORD
+import json
 import msvcrt
 import os
 from pathlib import Path
@@ -152,7 +153,7 @@ def _job(stack: ExitStack) -> WindowsJob:
     # JOB_TIME | ACTIVE_PROCESS | JOB_MEMORY | KILL_ON_JOB_CLOSE.
     limits.basic.flags = 0x4 | 0x8 | 0x200 | 0x2000
     limits.basic.job_time = CPU_SECONDS * 10_000_000
-    limits.basic.processes = 1  # Invoke soffice.bin directly, never its launcher.
+    limits.basic.processes = 1  # LibreOfficeKit runs in the one-shot bridge.
     limits.job_memory = MEMORY
     _require(job.kernel.SetInformationJobObject(job.handle, 9, C.byref(limits), C.sizeof(limits)))
     return job
@@ -271,7 +272,38 @@ def _access(path: Path, owner: str, package: str, *, write=False):
         _free(descriptor)
 
 
+_OFFICE_SECURITY = b"""<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry">
+ <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
+  <prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop>
+  <prop oor:name="DisableActiveContent" oor:op="fuse"><value>true</value></prop>
+  <prop oor:name="DisablePythonRuntime" oor:op="fuse"><value>true</value></prop>
+  <prop oor:name="DisableOLEAutomation" oor:op="fuse"><value>true</value></prop>
+  <prop oor:name="BlockUntrustedRefererLinks" oor:op="fuse"><value>true</value></prop>
+  <prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>
+ </item>
+</oor:items>"""
+
+
+def _validate_impress(job: Job):
+    # The public converter request is shared with Linux. Never forward filter
+    # strings, source paths, arbitrary CLI options or UNO commands to the kit.
+    args = job.args
+    if (job.suffix != ".pptx" or job.output != "input.pdf" or len(args) != 5 or args[0] != "--convert-to"
+            or args[2:] != ("--outdir", "{outdir}", "{input}")):
+        raise ConversionError("invalid")
+    if args[1] == "pdf:impress_pdf_Export":
+        return
+    prefix = "pdf:impress_pdf_Export:"
+    expected = {key: {"type": "boolean", "value": "false"}
+                for key in ("ExportHiddenSlides", "ExportNotesPages")}
+    if not args[1].startswith(prefix) or json.loads(args[1][len(prefix):]) != expected:
+        raise ConversionError("invalid")
+
+
 def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path, list[str], dict[str, str]]:
+    if job.tool == "soffice":
+        _validate_impress(job)
     owner = _token_info(HANDLE(-1), 1)  # Current process, TokenUser
     access = _sid_text(_PTR.from_buffer(owner)), _sid_text(sid)
     _access(root, *access)
@@ -333,17 +365,17 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
            "TMPDIR": str(temporary)}
     env.update({"SystemRoot": windows.value, "WINDIR": windows.value,
                 "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32")})
-    args = job.arguments(source, out, home)
     if job.tool == "soffice":
-        # Direct invocation omits the Windows launcher's bootstrap and cwd.
-        # All URLs and directories refer to the private staged installation.
-        args[:0] = ["-env:INIFILENAME=vnd.sun.star.pathname:" + str(executable.parent / "redirect.ini"),
-                    "-env:OOO_CWD=1" + root.as_uri(), "-env:CrashDumpEnable=false"]
+        user = home / "profile" / "user"
+        user.mkdir(parents=True)
+        (user / "registrymodifications.xcu").write_bytes(_OFFICE_SECURITY)
+        env["LOK_ALLOWED_EXTREF_PATHS"] = (home / "no-external-links").as_uri()
         env.update(dict.fromkeys(("SAL_DISABLE_OPENCL", "SAL_DISABLESKIA", "SAL_DISABLEGL",
                                   "SAL_DISABLE_PRINTERLIST", "SAL_DISABLE_DEFAULTPRINTER",
                                   "SAL_DISABLE_USERMIGRATION", "SAL_NOLOCK_PROFILE",
                                   "OOO_DISABLE_RECOVERY"), "1"))
-    return executable, args, env
+        return executable, [], env
+    return executable, job.arguments(source, out, home), env
 
 
 def _attributes(stack: ExitStack, items):

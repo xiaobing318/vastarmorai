@@ -7,6 +7,7 @@
 | 组件 | 版本与来源 | 随包文件 |
 | --- | --- | --- |
 | LibreOffice Impress、Draw 和运行库 | The Document Foundation 26.2.7.3，MPL 2.0 及各组件许可 | `libreoffice/` 下的 LICENSE、NOTICE 和署名文件 |
+| LibreOfficeKit C 接口（仅 Windows） | Ubuntu 26.04 的 libreofficekit-dev 4:26.2.7.3-0ubuntu0.26.04.1，MPL 2.0 | `licenses/LibreOfficeKit/` 内的原始头文件、`licenses/libreofficekit-dev.txt` 和 `libreoffice/license.txt` 内的 MPL 全文 |
 | Visual C++ 运行库（仅 Windows） | 随 LibreOffice MSI 提供的 Microsoft x64 CRT 14.44.35211.0 | `libreoffice/license.txt` 中的 Microsoft C++ Redistributable 条款及 `libreoffice/program/` 中五个原始运行库文件 |
 | FFmpeg、ffprobe | FFmpeg 项目 8.1.4，LGPL 2.1 或更新版本 | `licenses/COPYING.LGPLv2.1`、`licenses/FFmpeg-LICENSE.md`、完整源码和重建脚本 |
 | zlib | 1.4，zlib 许可 | `licenses/zlib-LICENSE.txt` 和完整源码 |
@@ -17,6 +18,16 @@
 LibreOffice 及其商标归各自权利人所有。版权归 LibreOffice 贡献者及原组件作者。此处仅选取上游安装包中的文件，保留原始二进制与版权声明。可从 [TDF 源码归档](https://downloadarchive.documentfoundation.org/libreoffice/old/26.2.7.3/src/libreoffice-26.2.7.3.tar.xz) 获取对应版本以及构建时使用的外部依赖清单。该源码包的 SHA-256 为 `61e16d05d18a55c9dcbca84836e1204d73a674fdda2cc62e8ca06032a0c7c4e4`。再分发时保留 MPL 与所有组件声明，告知收件人获取对应源码的方法，若修改受 MPL 保护的文件则同时提供其对应源码。
 
 FFmpeg 为独立进程，使用原始源码，未启用 GPL 或 nonfree 组件。此软件部分基于 Independent JPEG Group 的工作。允许依照所附许可修改和调试这些组件。再分发时保留许可、源码包及构建脚本。字体使用上游原文件，保留作者和许可声明，不得将这些字体单独出售。上述说明不替代各组件许可原文。
+
+## 离线重建 Windows 演示文稿转换入口
+
+Windows 由项目自带的 `libreoffice/program/vai-impress.exe` 在隔离进程中调用同目录的 `mergedlo.dll`。该入口用 LibreOfficeKit 的 C 接口导出 PDF。编译采用与运行库匹配的 `LibreOfficeKit.h` 和 `LibreOfficeKitTypes.h`。另附 `LibreOfficeKitEnums.h` 和 `LibreOfficeKitInit.h`，便于核对演示文稿类型和初始化函数声明。原始头文件和版权声明随包保留，每份文件均有独立的锁定摘要。
+
+将 `licenses/impress_windows.c` 与 `licenses/LibreOfficeKit/` 复制到独立可写目录。在该目录的 MSYS2 UCRT64 终端中运行以下命令。Linux 交叉编译时将 `gcc` 换为 `x86_64-w64-mingw32-gcc`。生成的入口只能由应用在受限环境内调用。
+
+```sh
+gcc -std=c11 -O2 -Wall -Wextra -Werror -municode -Wl,--no-insert-timestamp -I. impress_windows.c -ladvapi32 -o vai-impress.exe
+```
 
 ## 离线重建视频工具
 

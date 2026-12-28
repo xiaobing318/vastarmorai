@@ -5,11 +5,11 @@ from __future__ import annotations
 from base64 import b64decode
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from io import BytesIO
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import subprocess
@@ -232,7 +232,15 @@ def profile_cleanup(monkeypatch):
 
         def observe(job, root, data, sid, profile):
             profiles.append(profile)
-            executable, args, env = stage(job, root, data, sid, profile)
+            office_probe = job.tool == "soffice"
+            request = replace(job, args=tuple(_PDF), suffix=".pptx") if office_probe else job
+            executable, args, env = stage(request, root, data, sid, profile)
+            if office_probe:
+                assert executable.name == "vai-impress.exe" and not args
+                security = root / "home/profile/user/registrymodifications.xcu"
+                assert security.read_bytes() == platform._OFFICE_SECURITY
+                # Only the compiled C fixture accepts diagnostic arguments.
+                args = job.arguments(root / "input.pptx", root / "out", root / "home")
             suffix = Path(profile.name) / "AC" / "Temp"
             local = root / "home" / "AppData" / "Local" / "Packages" / suffix
             native = profile / "AC" / "Temp"
@@ -441,15 +449,9 @@ def _presentation() -> bytes:
 
 def _observe_office_startup(monkeypatch):
     """Observe only the synthetic slide. Keep paths, log lines and window text private."""
-    stage, prepare, poll = platform._stage, platform.prepare, platform._poll
+    prepare, poll = platform.prepare, platform._poll
     started = time.monotonic()
     thresholds = [25, 10, 3, 1]
-
-    def trace_stage(job, root, data, sid, profile):
-        executable, args, env = stage(job, root, data, sid, profile)
-        env["SAL_LOG"] = "+INFO.desktop.startuptime+WARN"
-        env["SAL_LOG_FILE"] = str(root / "home" / "startup.log")
-        return executable, args, env
 
     def trace_poll(job, handle):
         result = poll(job, handle)
@@ -473,24 +475,31 @@ def _observe_office_startup(monkeypatch):
         try:
             with prepare(job, root, data) as launch:
                 yield launch
-        except ConversionError:
-            # Process and Job have already been reaped. Only report fixed
-            # milestones and source locations, never arbitrary converter text.
-            checks = ("home/profile", "home/profile/.lock", "home/profile/user",
-                      "home/profile/user/registrymodifications.xcu", "out/input.pdf")
+        finally:
+            # The child has exited or has been reaped by the Job. Never report
+            # arbitrary converter output or document contents.
+            names = ("start", "load runtime", "initialize kit", "load presentation", "verify type",
+                     "export PDF", "close document", "close kit", "finished")
             try:
-                print("Impress milestones", {name: sandbox.checked_path(root / name).exists() for name in checks})
-                log = sandbox._read(root / "home" / "startup.log", 1 << 20)
-                markers = re.findall(rb"(?:app|officeipcthread|bootstrap|userinstall|pipe|salinst)\.cxx:\d+"
-                                     rb"|SetSplashScreenProgress\(\d+\)|Total Start Up time", log)
-                print("Impress log bytes", len(log), "markers", markers[-20:])
+                stages = sandbox._read(root / "home" / "impress.stage", 8)
+                if stages == bytes(range(1, len(stages) + 1)):
+                    print("Impress last stage", names[len(stages)], "PDF", (root / "out/input.pdf").is_file())
             except (ValueError, OSError):
-                print("Impress log unavailable")
-            raise
+                print("Impress stage unavailable")
 
-    monkeypatch.setattr(platform, "_stage", trace_stage)
     monkeypatch.setattr(platform, "_poll", trace_poll)
     monkeypatch.setattr(platform, "prepare", trace_prepare)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Tests Windows Impress bridge")
+def test_windows_impress_rejects_changed_filters_and_input(tmp_path):
+    request = sandbox.Job("soffice", tmp_path, tuple(_PDF), ".pptx", "input.pdf", 128, 0, None)
+    platform._validate_impress(request)
+    for bad in (replace(request, suffix=".pptm"), replace(request, args=("--accept=pipe",)),
+                replace(request, args=(*request.args[:-1], "another.pptx")),
+                replace(request, args=("--convert-to", "pdf:impress_pdf_Export:{}", *request.args[2:]))):
+        with pytest.raises(ConversionError):
+            platform._validate_impress(bad)
 
 
 @_native

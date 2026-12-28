@@ -30,6 +30,21 @@
       }
     }
   },
+  "libreofficekit-dev": {
+    "version": "4:26.2.7.3-0ubuntu0.26.04.1",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/libr/libreoffice/libreofficekit-dev_26.2.7.3-0ubuntu0.26.04.1_all.deb",
+    "archive": "https://snapshot.ubuntu.com/ubuntu/20261227T080000Z/pool/main/libr/libreoffice/libreofficekit-dev_26.2.7.3-0ubuntu0.26.04.1_all.deb",
+    "size": 54750,
+    "sha256": "8ebba1867e2c0d8e48ff5f3d20711107d008b87a287cae89ce3d3f2875863142",
+    "license": "MPL-2.0",
+    "files": {
+      "LibreOfficeKit/LibreOfficeKit.h": "d3828a4aa8fb61bd631e841d646b54939402a4be96addb90421d12ad2711f471",
+      "LibreOfficeKit/LibreOfficeKitEnums.h": "e9051ce6f4cbe3650afe679d8a757894db798a78afe2c45133b506c35cc78d83",
+      "LibreOfficeKit/LibreOfficeKitInit.h": "c1eefee03b918b6d0ca79d172a9235b9bf53d453a94713f482c26402d614f793",
+      "LibreOfficeKit/LibreOfficeKitTypes.h": "28700c222ef85b82a6b061f20516872f89c6bee4d0cbeb21de575793c1540064",
+      "libreofficekit-dev.txt": "d2f957dece2720d354cc721e1d4b9a9dfc2bdd72f8920f6dc36850d8a872f79b"
+    }
+  },
   "ffmpeg": {
     "version": "8.1.4",
     "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",

@@ -58,7 +58,7 @@ class Job:
     @property
     def executable(self) -> Path:
         if self.tool == "soffice":
-            return Path("libreoffice/program/soffice.bin")
+            return Path("libreoffice/program", "vai-impress.exe" if os.name == "nt" else "soffice.bin")
         return Path("bin", self.tool + (".exe" if os.name == "nt" else ""))
 
     def arguments(self, source: Path, out: Path, home: Path) -> list[str]:

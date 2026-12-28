@@ -21,7 +21,7 @@ def test_pins_cover_both_platforms_and_the_same_fonts():
     linux, windows = (bundle._pins(platform) for platform in ("linux", "windows"))
     shared = {"ffmpeg", "zlib", "fonts-crosextra-carlito", "fonts-liberation", "fonts-noto-cjk"}
     assert linux.keys() == shared | {"libreoffice-linux"}
-    assert windows.keys() == shared | {"libreoffice-windows"}
+    assert windows.keys() == shared | {"libreoffice-windows", "libreofficekit-dev"}
     assert all(linux[name] == windows[name] for name in shared)
     assert linux["libreoffice-linux"]["version"] == windows["libreoffice-windows"]["version"]
     for pin in (linux | windows).values():
@@ -29,6 +29,10 @@ def test_pins_cover_both_platforms_and_the_same_fonts():
         assert pin["url"].startswith("https://")
         assert re.fullmatch("[0-9a-f]{64}", pin["sha256"])
     assert windows["libreoffice-windows"]["vcRuntime"]["files"].keys() == converter_msi.RUNTIME_DLLS
+    sdk = windows["libreofficekit-dev"]
+    assert sdk["version"].split(":")[1].split("-")[0] == windows["libreoffice-windows"]["version"]
+    assert sdk["archive"].startswith("https://snapshot.ubuntu.com/ubuntu/")
+    assert all(re.fullmatch("[0-9a-f]{64}", digest) for digest in sdk["files"].values())
     with pytest.raises(ValueError):
         bundle._pins("other")
 
@@ -105,6 +109,82 @@ def test_deb_selects_only_fonts_and_their_license(tmp_path):
     bundle._deb(archive, tmp_path, "fonts-example")
     files = {p.relative_to(tmp_path).as_posix(): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     assert files == {"licenses/fonts-example.txt": b"license", "libreoffice/share/fonts/truetype/Foo.ttc": b"font"}
+
+
+def test_sdk_extracts_only_public_bridge_headers_and_notice(tmp_path):
+    names = bundle._pins("windows")["libreofficekit-dev"]["files"].keys()
+    files = {"usr/include/" + name: b"header" for name in names if name.endswith(".h")}
+    files.update({"usr/share/doc/libreofficekit-dev/copyright": b"license",
+                  "usr/include/LibreOfficeKit/LibreOfficeKit.hxx": b"unused",
+                  "usr/include/windows.h": b"shadow", "usr/share/fonts/surprise.ttf": b"ignored"})
+    bundle._deb(_deb_archive(files), tmp_path, "libreofficekit-dev")
+    assert {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()} == {
+        "licenses/LibreOfficeKit/LibreOfficeKit.h", "licenses/LibreOfficeKit/LibreOfficeKitTypes.h",
+        "licenses/LibreOfficeKit/LibreOfficeKitEnums.h", "licenses/LibreOfficeKit/LibreOfficeKitInit.h",
+        "licenses/libreofficekit-dev.txt",
+    }
+
+
+def test_bridge_build_is_bound_to_headers_source_and_compiler(tmp_path, monkeypatch):
+    monkeypatch.setattr(bundle, "CACHE", tmp_path / "cache")
+    compiler = tmp_path / "gcc.exe"
+    compiler.write_bytes(b"compiler")
+    monkeypatch.setattr(bundle, "_mingw", lambda: compiler)
+    source = tmp_path / "impress_windows.c"
+    source.write_bytes(b"bridge")
+    monkeypatch.setattr(bundle, "BRIDGE_SOURCE", source)
+    builds = []
+
+    def compile_bridge(command, *, cwd, **kwargs):
+        builds.append(command)
+        assert command[0] == compiler and "-ladvapi32" in command and "-municode" in command
+        assert (cwd / source.name).read_bytes() == source.read_bytes()
+        command[command.index("-o") + 1].write_bytes(b"compiled")
+
+    monkeypatch.setattr(bundle.subprocess, "run", compile_bridge)
+    assets = bundle._pins("windows")["libreofficekit-dev"]["files"]
+    digests = {name: hashlib.sha256(b"SDK").hexdigest() for name in assets}
+    root = tmp_path / "staged"
+    (root / "libreoffice/program").mkdir(parents=True)
+    for name in assets:
+        path = root / "licenses" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"SDK")
+
+    def build(expected_calls):
+        bundle._windows_impress(root, digests)
+        assert (root / "libreoffice/program/vai-impress.exe").read_bytes() == b"compiled"
+        assert (root / "licenses/impress_windows.c").read_bytes() == source.read_bytes()
+        assert len(builds) == expected_calls
+
+    build(1)
+    build(1)
+    next(bundle.CACHE.glob("compiled/*/vai-impress.exe")).write_bytes(b"tampered")
+    build(2)
+    source.write_bytes(b"new source")
+    build(3)
+    compiler.write_bytes(b"new compiler")
+    build(4)
+    (root / "licenses/LibreOfficeKit/LibreOfficeKit.h").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="LibreOfficeKit"):
+        bundle._windows_impress(root, digests)
+    assert len(builds) == 4
+
+
+def test_updated_manifest_cannot_authorize_a_substituted_sdk_header(tmp_path, monkeypatch):
+    pins = bundle._pins("windows")
+    monkeypatch.setattr(bundle, "_pins", lambda platform: pins)
+    for name in pins["libreofficekit-dev"]["files"]:
+        path = tmp_path / "licenses" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"authenticated")
+        pins["libreofficekit-dev"]["files"][name] = bundle._digest(path)
+    (tmp_path / "licenses/impress_windows.c").write_bytes(bundle.BRIDGE_SOURCE.read_bytes())
+    header = tmp_path / "licenses/LibreOfficeKit/LibreOfficeKit.h"
+    header.write_bytes(b"tampered")
+    (tmp_path / "manifest.json").write_text(json.dumps(bundle._manifest(tmp_path, "windows")))
+    with pytest.raises(ValueError, match="LibreOfficeKit"):
+        bundle.verify_converters(tmp_path, "windows")
 
 
 @pytest.mark.parametrize("path", ("../escape.ttf", "/etc/file.ttf", "C:/escape.ttf", "usr/share/fonts/a:b.ttf"))
@@ -184,15 +264,21 @@ def test_mismatched_manifest_and_preexisting_destination_are_rejected(tmp_path):
 
 
 def test_office_probe_failure_cleans_staging_without_compiling_media(tmp_path, monkeypatch):
-    monkeypatch.setattr(bundle, "_pins", lambda target: {"libreoffice-windows": {}})
+    pins = {"libreoffice-windows": {}, "libreofficekit-dev": {"files": {}}}
+    monkeypatch.setattr(bundle, "_pins", lambda target: pins)
+    (tmp_path / "office.msi").touch()
     monkeypatch.setattr(bundle, "_acquire", lambda pin, offline: tmp_path / "office.msi")
     monkeypatch.setattr(bundle, "_windows_office", lambda path, root, scratch: (root / "office").touch())
+    monkeypatch.setattr(bundle, "_deb", lambda stream, root, name: (root / name).touch())
+    monkeypatch.setattr(bundle, "_windows_impress", lambda root, digests: (root / "vai-impress.exe").touch())
     monkeypatch.setattr(bundle, "_ffmpeg", lambda *args: pytest.fail("early probe failed"))
 
     def probe(root):
         assert (root / "office").is_file()
+        assert (root / "libreofficekit-dev").is_file()
+        assert (root / "vai-impress.exe").is_file()
         raise RuntimeError("sandbox unavailable")
 
     with pytest.raises(RuntimeError, match="sandbox unavailable"):
         bundle.stage_converters(tmp_path / "release", platform="windows", check_office=probe)
-    assert not list(tmp_path.iterdir())
+    assert list(tmp_path.iterdir()) == [tmp_path / "office.msi"]

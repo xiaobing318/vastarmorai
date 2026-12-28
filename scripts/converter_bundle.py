@@ -28,6 +28,10 @@ from scripts.converter_msi import RUNTIME_DLLS, office_files
 CACHE = ROOT / ".build-tools/converters"
 LOCK = Path(__file__).with_name("converter-dependencies.lock.json")
 BUILD_SCRIPT = Path(__file__).with_name("converter_ffmpeg.sh")
+BRIDGE_SOURCE = Path(__file__).with_name("impress_windows.c")
+BRIDGE = "vai-impress.exe"
+SDK = "libreofficekit-dev"
+SDK_HEADERS = {"LibreOfficeKit.h", "LibreOfficeKitTypes.h", "LibreOfficeKitEnums.h", "LibreOfficeKitInit.h"}
 NOTICE = ROOT / "docs/converter-dependencies.md"
 FONTS = PurePosixPath("share/fonts/truetype")
 # These modules include Draw, Impress and the PowerPoint import / PDF export filters.
@@ -83,7 +87,7 @@ def _office_file(path: PurePosixPath) -> bool:
     return False
 
 
-def _deb(stream: BinaryIO, destination: Path, font: str | None = None) -> None:
+def _deb(stream: BinaryIO, destination: Path, package: str | None = None) -> None:
     """Read the ar data member of an authenticated DEB, including on Windows."""
     if stream.read(8) != b"!<arch>\n":
         raise ValueError("Expected a DEB archive")
@@ -105,13 +109,16 @@ def _deb(stream: BinaryIO, destination: Path, font: str | None = None) -> None:
                                          for part in path.parts):
                 raise ValueError(f"Unsafe DEB file name: {member.name!r}")
             office = destination / "libreoffice"
-            if font:
-                if path == PurePosixPath("usr/share/doc", font, "copyright"):
-                    output = destination / "licenses" / f"{font}.txt"
-                elif path.is_relative_to("usr/share/fonts") and path.suffix in {".ttc", ".ttf"}:
-                    output = office / FONTS / path.name
-                else:
+            if package and path == PurePosixPath("usr/share/doc", package, "copyright"):
+                output = destination / "licenses" / f"{package}.txt"
+            elif package == SDK:
+                if path.parent != PurePosixPath("usr/include/LibreOfficeKit") or path.name not in SDK_HEADERS:
                     continue
+                output = destination / "licenses/LibreOfficeKit" / path.name
+            elif package:
+                if not path.is_relative_to("usr/share/fonts") or path.suffix not in {".ttc", ".ttf"}:
+                    continue
+                output = office / FONTS / path.name
             else:
                 if not path.is_relative_to("opt/libreoffice26.2"):
                     continue
@@ -195,6 +202,65 @@ def _acquire(pin: dict, offline: bool) -> Path:
     raise RuntimeError(f"Could not download converter archive: {path.name}") from error
 
 
+def _cached_digests(cache: Path, files: set[str]) -> dict[str, str] | None:
+    cache.mkdir(parents=True, exist_ok=True)
+    try:
+        digests = json.loads((cache / "digests.json").read_bytes())
+        if (isinstance(digests, dict) and digests.keys() == files and
+                all(not (cache / name).is_symlink() and _digest(cache / name) == digests[name] for name in files)):
+            return digests
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _publish_build(work: Path, cache: Path, files: set[str]) -> dict[str, str]:
+    digests = {name: _digest(work / name) for name in files}
+    for name in files:
+        (work / name).replace(cache / name)
+    record = work / "digests.json"
+    record.write_text(json.dumps(digests, sort_keys=True), encoding="ascii")
+    record.replace(cache / record.name)
+    return digests
+
+
+def _mingw() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("MSYS2_ROOT", r"C:\msys64")) / "ucrt64/bin/gcc.exe"
+    compiler = shutil.which("x86_64-w64-mingw32-gcc")
+    if not compiler:
+        raise FileNotFoundError("Windows cross-build requires x86_64-w64-mingw32-gcc")
+    return Path(compiler).absolute()
+
+
+def _windows_impress(destination: Path, sdk: dict[str, str]) -> None:
+    """Build the private batch entry point against the same release's public C headers."""
+    licenses = destination / "licenses"
+    for name, digest in sdk.items():
+        if _digest(licenses / name) != digest:
+            raise ValueError(f"Changed LibreOfficeKit input: {name}")
+    source = licenses / BRIDGE_SOURCE.name
+    shutil.copyfile(BRIDGE_SOURCE, source)
+    compiler = _mingw()
+    flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-municode", "-Wl,--no-insert-timestamp",
+             "-I.", source.name, "-ladvapi32"]
+    inputs = [flags, _digest(compiler), _digest(source), sdk]
+    key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
+    cache = CACHE / "compiled" / key
+    digests = _cached_digests(cache, {BRIDGE})
+    if digests is None:
+        with tempfile.TemporaryDirectory(dir=CACHE) as folder:
+            work = Path(folder)
+            env = dict(os.environ, PATH=str(compiler.parent) + os.pathsep + os.environ.get("PATH", ""))
+            subprocess.run([compiler, *flags, "-o", work / BRIDGE], cwd=licenses, env=env,
+                           check=True, timeout=120)
+            digests = _publish_build(work, cache, {BRIDGE})
+    output = destination / "libreoffice/program" / BRIDGE
+    shutil.copyfile(cache / BRIDGE, output)
+    if _digest(output) != digests[BRIDGE]:
+        raise ValueError(f"Corrupt converter build cache: {BRIDGE}")
+
+
 def _ffmpeg(inputs: dict[str, Path], destination: Path, platform: str) -> None:
     """Reuse a local build only for the same recipe, target and verified source digests."""
     licenses = destination / "licenses"
@@ -206,17 +272,10 @@ def _ffmpeg(inputs: dict[str, Path], destination: Path, platform: str) -> None:
         shutil.copyfile(source, licenses / source.name)
         key.update(bytes.fromhex(_digest(source)))
     cache = CACHE / "compiled" / key.hexdigest()
-    cache.mkdir(parents=True, exist_ok=True)
     suffix = ".exe" if platform == "windows" else ""
     files = {f"ffmpeg{suffix}", f"ffprobe{suffix}", "COPYING.LGPLv2.1", "FFmpeg-LICENSE.md", "zlib-LICENSE.txt"}
-    record = cache / "digests.json"
-    try:
-        digests = json.loads(record.read_bytes())
-        valid = (isinstance(digests, dict) and digests.keys() == files and
-                 all(not (cache / name).is_symlink() and _digest(cache / name) == digests[name] for name in files))
-    except (OSError, ValueError):
-        valid = False
-    if not valid:
+    digests = _cached_digests(cache, files)
+    if digests is None:
         with tempfile.TemporaryDirectory(dir=CACHE) as folder:
             work = Path(folder)
             for name in ("ffmpeg", "zlib"):
@@ -237,11 +296,7 @@ def _ffmpeg(inputs: dict[str, Path], destination: Path, platform: str) -> None:
             zlib = work / inputs["zlib"].name.removesuffix(".tar.gz")
             (ffmpeg / "LICENSE.md").rename(ffmpeg / "FFmpeg-LICENSE.md")
             (zlib / "LICENSE").rename(ffmpeg / "zlib-LICENSE.txt")
-            digests = {name: _digest(ffmpeg / name) for name in files}
-            for name in files:
-                (ffmpeg / name).replace(cache / name)
-            (work / record.name).write_text(json.dumps(digests, sort_keys=True), encoding="ascii")
-            (work / record.name).replace(record)
+            digests = _publish_build(ffmpeg, cache, files)
     (destination / "bin").mkdir()
     for name in sorted(files):
         binary = name in {f"ffmpeg{suffix}", f"ffprobe{suffix}"}
@@ -257,8 +312,15 @@ def _pins(platform: str) -> dict:
     if platform not in {"linux", "windows"}:
         raise ValueError(f"Unsupported converter platform: {platform}")
     pins = json.loads(LOCK.read_text(encoding="utf-8"))
-    return {name: pin for name, pin in pins.items()
-            if not name.startswith("libreoffice-") or name == f"libreoffice-{platform}"}
+    if platform == "linux":
+        del pins["libreoffice-windows"], pins[SDK]
+    else:
+        del pins["libreoffice-linux"]
+        sdk_files = {f"LibreOfficeKit/{name}" for name in SDK_HEADERS} | {f"{SDK}.txt"}
+        if (pins[SDK]["version"].partition(":")[2].partition("-")[0] != pins["libreoffice-windows"]["version"]
+                or pins[SDK]["files"].keys() != sdk_files):
+            raise ValueError("Expected matching LibreOfficeKit headers for Windows Impress")
+    return pins
 
 
 def _manifest(root: Path, platform: str) -> dict:
@@ -284,8 +346,13 @@ def verify_converters(directory: Path, platform: str) -> None:
     suffix = ".exe" if platform == "windows" else ""
     programs.extend([f"bin/ffmpeg{suffix}", f"bin/ffprobe{suffix}"])
     if platform == "windows":
-        programs.extend(["libreoffice/program/soffice.com", "libreoffice/program/soffice.exe"])
+        programs.extend(["libreoffice/program/soffice.com", "libreoffice/program/soffice.exe",
+                         f"libreoffice/program/{BRIDGE}"])
         programs.extend(path for path in files if path.lower().endswith(".dll"))
+        sdk = expected["dependencies"][SDK]["files"]
+        if (files.get(f"licenses/{BRIDGE_SOURCE.name}") != _digest(BRIDGE_SOURCE)
+                or any(files.get(f"licenses/{name}") != digest for name, digest in sdk.items())):
+            raise ValueError("Missing or changed LibreOfficeKit source or notice")
         runtime = expected["dependencies"]["libreoffice-windows"]["vcRuntime"]["files"]
         if runtime.keys() != RUNTIME_DLLS or any(
                 files.get(f"libreoffice/program/{name}") != digest for name, digest in runtime.items()):
@@ -348,6 +415,9 @@ def stage_converters(destination: Path, *, platform: str | None = None, offline:
             _linux_office(inputs["libreoffice-linux"], root)
         else:
             _windows_office(inputs["libreoffice-windows"], root, scratch)
+            with inputs[SDK].open("rb") as stream:
+                _deb(stream, root, SDK)
+            _windows_impress(root, pins[SDK]["files"])
         for name, path in inputs.items():
             if name.startswith("fonts-"):
                 with path.open("rb") as stream:
