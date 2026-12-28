@@ -1,6 +1,32 @@
-# 0.22.1 质量审计与回归入口
+# 0.23.0 质量审计与回归入口
 
-本次实测基线为 `33d25970`。保留 0.22.0 和更早的历史问题与样本。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
+本轮比较基准是 `da8a99bd`。在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查。运行记录按实际测量生成，脚本说明本身不能作为通过证据。
+
+```bash
+umask 077
+mkdir -p build/validation
+.venv/bin/python -IB tests/repository_inventory.py --base da8a99bd \
+  --revision "$(git rev-parse HEAD)" --out build/validation/tracked.jsonl
+.venv/bin/python -IB tests/validation_report.py --reports build/validation --summary
+```
+
+| 本轮核查对象 | 检查重点 | 回归入口 |
+| --- | --- | --- |
+| 监管器与资源监控 | 单一采样源、缺测与真实零值、休眠、请求摘要及 MCP 恢复预算 | `test_resource_monitor.py`、`test_resource_models.py`、`test_mcp_recovery.py` |
+| 后台录入 | 隔离转换、位置绑定、隐藏内容及跨机封存 | `test_conversion_sandbox.py`、`test_materials_conversion_matrix.py`、`test_manual_sheet_formats.py` |
+| 审核与权限 | 负向限制优先、完整回执、在途撤销、迁入后保留待核状态 | `test_review_priority.py`、`test_review_ledger.py`、`test_download_safety.py`、`test_knowledge_review_transfer.py` |
+| 跨机迁入 | 版本、停服互斥、备份和回滚、同一原件跨版拒绝及独立证据 | `test_import_materials.py`、`test_veto_layout.py` |
+| 实机验证 | 原件冻结、三份预设、进程身份、独立金标、固定回复回放、定时更新和清理 | `test_materials_campaign.py`、`test_materials_gold.py`、`test_materials_attribution.py`、`test_materials_schedule.py` |
+
+1. 按[开发指南](development.md#1-从检出到测试)准备项目、指定 Google Chrome 并运行 `--BuildUi`、`--Test`、`--Build` 和 `--VerifyPackage`。分别记录外部 Chrome、非浏览器桌面逻辑、解包后的冻结程序和原生安装验证。跳过项不得算作通过。
+2. 依据[同一批原件的三模型验证](development.md#同一批原件的三模型验证)进行官网全量、增量及原件冻结。使用 Qwen3.8-27B、Qwen4-35B-A3B、Muse-Glimmer-1.5-30B 原始配置，分别按[录入专项](materials-sync.md#复测录入资料)检查时延、生命周期与切档。记录输入、证据和实测限制，缺少因果对照的偏差保持未决。
+3. 在同一提交上完成两端构建和单版、整库双向迁入。只向对端传送合成资料及摘要，保留真实官网、模型和运行记录在隔离测试机上。确认原件、画面、已核准观点和限制，再核对源目录移除后的 MCP 引用。
+
+## 历史记录与旧样本
+
+下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.23.0 入口执行。
+
+0.22.1 实测基线为 `33d25970`。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
 
 ## 用真实资料定位问题
 

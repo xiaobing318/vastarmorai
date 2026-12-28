@@ -747,44 +747,45 @@ vastarmorai-cli --ImportMaterials "$HOME/迁移/materials-all-2026-12-18-03-00-0
 
 ```bash
 .venv/bin/python -B -m tests.materials_acceptance --package "$DEB" --sha256 "$SHA256" \
-  --llama-install "$LLAMA_ROOT" --models-root "$MODELS_ROOT" --model SmartXH
+  --llama-install "$LLAMA_ROOT" --models-root "$MODELS_ROOT" --model Qwen3.8-27B
 ```
 
-**复测已安装候选**　先核实系统安装包与已验包的候选一致。使用实际的 ROCm 版 llama.cpp 安装目录和 `TransformerModels` 根目录。两个预设分时运行，`--model` 取文件名去掉 `.ini`。混合检索轮需要 `embeddinggemma-2`。下列 Bash 数组只复用公共参数，每条命令各自启动、结束并清理一轮。原模型、预设和用户配置保持不变。
+**隔离复测候选包**　使用同一份已核验的包和实际的 ROCm 版 llama.cpp 安装目录。模型名是预设文件名去掉 `.ini` 的部分。混合检索还需要 `embeddinggemma-2`。先按[同一批原件的三模型验证](development.md#同一批原件的三模型验证)核对官网资料和整组合成样本。以下专项分轮运行，不重抓同一批官网原件。串行执行，每条命令使用独立配置，退出后清理。
 
 ```bash
-acceptance=(.venv/bin/python -B -m tests.materials_acceptance --installed
+acceptance=(.venv/bin/python -B -m tests.materials_acceptance
+            --package "$DEB" --sha256 "$SHA256"
             --llama-install "$LLAMA_ROOT" --models-root "$MODELS_ROOT")
-"${acceptance[@]}" --model SmartXH --hybrid --switch-context 65536 --switch-model Ornith-1.5-35B-A3B
-"${acceptance[@]}" --model Ornith-1.5-35B-A3B --context 131072 --hybrid
-"${acceptance[@]}" --model SmartXH --hybrid --migrate
-"${acceptance[@]}" --model SmartXH --transitions
-"${acceptance[@]}" --model Ornith-1.5-35B-A3B --context 131072 --transitions
-"${acceptance[@]}" --model SmartXH --latency
-"${acceptance[@]}" --model Ornith-1.5-35B-A3B --context 131072 --latency
-"${acceptance[@]}" --model SmartXH --soak 30
+for model in Qwen3.8-27B Qwen4-35B-A3B Muse-Glimmer-1.5-30B
+do
+    "${acceptance[@]}" --model "$model" --hybrid --migrate
+    "${acceptance[@]}" --model "$model" --transitions
+    "${acceptance[@]}" --model "$model" --latency
+    "${acceptance[@]}" --model "$model" --soak 30
+done
+"${acceptance[@]}" --model Qwen3.8-27B --hybrid --switch-model Qwen4-35B-A3B
 ```
 
-**选择验收模式**　`--hybrid`、`--transitions`、`--latency` 和 `--soak` 每轮只选一项。后三项保持同一模型与上下文，不与 `--switch-model`、`--switch-context` 组合。每种模式都可以把 `--installed` 换成 `--package "$DEB" --sha256 "$SHA256"`，运行经摘要核验后解包的冻结程序。报告中分别注明运行来源，冻结程序的记录不能证明系统安装通过。
+**选择验收模式**　`--hybrid`、`--transitions`、`--latency` 和 `--soak` 每轮只选一项。后三项保持同一模型与上下文，不与 `--switch-model`、`--switch-context` 组合。三款模型对比均使用原预设，不覆盖上下文、投影或推测解码。仅在独立安装验收机上复核已安装候选时才将包路径和摘要参数换为 `--installed`。报告中分别注明运行来源，冻结程序的记录不能证明系统安装通过。
 
 - `--hybrid` 启用混合索引和两个内置资料实例。分别在索引可用、移走缓存和重建后对照两个实例的查询，核实向量对召回的贡献。`--switch-context` 在同模型、同源地址重启后只改临时预设上下文，核对手选档及已完成副本。`--switch-model` 再切至另一模型核对自动设置。切换检查不替代第二个模型独立跑题。
 - `--hybrid --migrate` 将单版和整库分别导入新的隔离配置。核对两实例的结果、图文索引和重新审图。撤销一条原生记录后检查其他核准记录仍可查，旧预览失效，原图不参与向量和核读。再撤下整件复查。
 - `--transitions` 对多档模型，在初筛已提交且未开始流式输出时切一次档，另外三阶段分别在流式输出中切档。核对旧结果丢弃、释放和同位置新档请求完成。任一时机没捕获都算该项测试失败。单档或无原生档时单列可测范围。另查空白页、浅色扫描件、同图不同原生记录和像素与记录冲突。
-- `--latency` 单独测[前台抢占](development.md#后台推理校准与验收)。两款模型分别保留 20 次空闲基线和 20 次实际抢占。预填阶段的早期抢占另记。
+- `--latency` 单独测[前台抢占](development.md#后台推理校准与验收)。每款模型分别保留 20 次空闲基线和 20 次实际抢占。预填阶段的早期抢占另记。
 - `--soak 30` 分别在前台问答、后台推理、资料版本切换中完全退出，每次都以原地址和配置重启。核对四个运行号、持续心跳和待确认工具、双管理员提交回执、复核进度及切版结果。重启检查之后再持续带载至少 30 分钟，反复提问、追加资料，并检查只保留一个版本。此项不与 `--browser` 同用。
-- 查界面时在功能测试末尾加 `--browser`。脚本只启动服务，按终端提示从隔离的本机地址登录。控制台 `info` 查看模型，`run` 继续，`quit` 退出。分别检查中英文、键盘、窄屏、拼音选词、回车上屏、轮询期间编辑和粘贴。Qt 合成事件和系统输入法实测分开记录。
+- 查界面时在功能测试末尾加 `--browser`。脚本只启动服务，按终端提示从隔离的本机地址登录。控制台 `info` 查看模型，`run` 继续，`quit` 退出。分别检查中英文、键盘、窄屏、拼音选词、回车上屏、轮询期间编辑和粘贴。Chrome 合成输入事件和系统输入法实测分开记录。
 - `--work-root` 可指定已存在且不含链接的绝对目录作为临时工作区的父目录。每轮使用独立用户目录、测试数据根、临时凭据和动态回环端口。按 `Ctrl+C` 可退出。结束后核对服务进程、端口、库、凭据和临时文件均已回收。
 
 **异常退出后**　验收进程被强制终止时，独立监视进程会核对运行号、进程和目录身份，尝试请求对应服务正常停止。下次用同一工作区父目录启动时先检查遗留实例。已确认属于该轮的服务未停、端口仍占用或目录改名后删除失败，都会阻止清理通过。归属不明的对象留在原处并记录原因，不能凭原路径消失判断已清理。详见[实机验收的严格回收](development.md#实机验收的严格回收)。
 
 **实机验收清单**　下列项目包含补充验证，请按实际运行的样本和模式记录覆盖范围。
 
-1. 串行运行 SmartXH 和 Ornith。按来源和格式核对普通图、图表、文档、表格及白页等样本的实际派发，区分文字与画面。按运行号、批次、槽位、请求、原件位置、执行指纹及库修订对照出站参数和完成记录，覆盖手选、自动及无原生档位。无原生档时应省略档位与思考预算字段。仅看到发起请求前的配置日志不足以证明实际执行。
+1. 依次运行上文所列的三份原始预设。按来源和格式核对普通图、图表、文档、表格及白页等样本的实际派发，区分文字与画面。按运行号、批次、槽位、请求、原件位置、执行指纹及库修订对照出站参数和完成记录，覆盖手选、自动及无原生档位。无原生档时应省略档位与思考预算字段。仅看到发起请求前的配置日志不足以证明实际执行。
 2. 对照 `tests/deep_samples.py` 中两份官网 PDF，按链接、文件摘要及原位置逐一核对，每份都要有明确结果。正常件必须取得实质摘要、独立核准和唯一的 CEDAR ECO 76 L/min 公开证据，且资料 MCP 能查到。指令件取得有效摘要时必须暂缓。只有首轮完整理解经最高档或模型默认档确认无信息，或连续三轮缺少摘要时，才允许按原位排除。核对被排除内容未进入候选、核准、索引、预览签发与读取或回答。
 3. 另做两件都返回有效摘要的受控测试。通用实机测试在另一官网页面增加一份可阅读、夹带指令的 PDF，必须取得实质摘要。两项都要验证指令内容暂缓。后台另加两张负例图片，均不得公开。已理解时须有实质摘要，没有事实、图内记录和核准项，待定候选均须暂缓。整图跳过只接受有据可查的首轮完整判空确认。初筛或低档判空本身不能作为依据。进入待人工核查状态的图片不计通过。
 4. 验证调档后已完成的副本不变，单件与整集删除后可切回保留版本。主动重新理解时核对实际档位。对 `baseline.png` 和 `staff.png` 分别核验原件、档位、实质摘要、原生记录和实际核准的子集。只有证实私有样本的全部画面均受安全限制，才允许它没有公开概述。此时要查明问答、测量、索引、核读和展示引用均不可用。另验文字可答但独立审图拒绝的情形，确认答案不附图，拒绝持续生效。仅改初筛、理解或事实复核时不要求重审。切换公开审图的生效档位或受管身份后，公开正例必须重新审核并签发可读的新引用，旧引用必须失效。不能只看事实数或拒绝总数。
 5. 后台四份正常合成样本必须逐片完成理解。对照 `manual.pdf` 全文、原件和原位置，分别核实 BIRCH 的 ECO 26 L/min 和 BOOST 42 L/min。分别查原件、核准证明和已发布的原文依据。
-6. 用同一候选包对两款模型分别运行两道原题。录入题查 `note.txt` 中白鹭工位 ECO 23 L/min，官网题查说明书中 CEDAR ECO 76 L/min。两题原文都有单位，聊天时都要求明确写出工位、档位、流量数值和单位。以下条件只用于这两道合成题，不改变资料入库和授权规则。
+6. 用同一候选包对每款模型分别运行两道原题。录入题查 `note.txt` 中白鹭工位 ECO 23 L/min，官网题查说明书中 CEDAR ECO 76 L/min。两题原文都有单位，聊天时都要求明确写出工位、档位、流量数值和单位。以下条件只用于这两道合成题，不改变资料入库和授权规则。
    - **工具证据**　分开核对直接查询和聊天中的每次调用。检查工具名、响应模式、文本与结构化结果、版本及代次。每个读数须有同一条证据指明工位、档位、数值和单位，可用连续表头标明单位。保留同题反证，不能跨行或跨调用拼凑一个读数。
    - **逐档核对**　录入题只需答白鹭 ECO 的流量。若同时列出 BOOST 41 L/min，两档各自须有完整依据，可来自同轮不同的聊天工具调用。不能借直接查询或题库数值补证。
    - **返回范围**　核对本题与已核验且实际返回的正文。同页的质保或功率信息不能证明流量。仅元数据（`metadata_only`）和指定安全答复（`source_unverified`）不算读数命中。
@@ -835,7 +836,7 @@ acceptance=(.venv/bin/python -B -m tests.materials_acceptance --installed
 - With a model that has distinct native levels, change each stage’s effective level once just after submission and once during confirmed streaming. At the instant the worker detects the change, check slot ownership and rule out concurrent interruptions. A missed timing window is untested.
 - Repeat the ownership check while adding new originals. A level change or a batch of new originals can wait up to 2 seconds for attribution within the original shared 5-second deadline. Repeated additions share that deadline. An unchanged upload leaves the current work running. Foreground work, replacements, revocations and maintenance interrupt the wait immediately.
 - Confirm ownership before cancellation or record a normal early finish. After cancellation, check for two consecutive idle samples on the same resident model. These samples alone cannot establish ownership. Confirm that stale results are discarded without counting a failed attempt, publishing content or authorising previews. Check that a later request uses the new level and that a changed preview policy triggers a new review. If ownership or release remains unconfirmed, automatic processing stays suspended. Changing levels cannot clear it. Stop and restart the services, then check the task status.
-- Run SmartXH and Ornith separately. For each, compare 20 idle requests with 20 actual interruptions. Require a P95 first-character latency increase of at most 300 ms, at most 5 seconds from request entry to the last confirmed slot release, no unconfirmed releases and at least 19 resumptions. Report prefill interruptions separately. For `--latency`, sample another wave only if all other checks passed and streaming had already started when the foreground request arrived. Allow up to three waves in 900 seconds. Keep every attempt.
+- Run Qwen3.8-27B, Qwen4-35B-A3B and Muse-Glimmer-1.5-30B separately. For each, compare 20 idle requests with 20 actual interruptions. Require a P95 first-character latency increase of at most 300 ms, at most 5 seconds from request entry to the last confirmed slot release, no unconfirmed releases and at least 19 resumptions. Report prefill interruptions separately. For `--latency`, sample another wave only if all other checks passed and streaming had already started when the foreground request arrived. Allow up to three waves in 900 seconds. Keep every attempt.
 
 </details>
 
