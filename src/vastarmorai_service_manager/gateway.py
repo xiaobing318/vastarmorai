@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Coroutine
 from urllib.parse import quote, urlsplit
 
 import anyio
@@ -42,7 +42,7 @@ from .gateway_health import MaterialsHealth
 from .gateway_routes import LeasedRoutes, RouteRegistry
 from .gateway_ui import ChatAssets
 from .providers import is_service_id
-from .request_gate import Preparation, WriteGate, Writes
+from .request_gate import Preparation, WriteGate, Writes, resumes_generation
 from .session_live_ipc import ACTIVITY_PATH, LIVE_READ_PATH, RECENT_FIELDS, RECENT_LIMIT, RECENT_REQUESTS_PATH
 
 
@@ -149,6 +149,10 @@ def _exception_log_fields(exc: BaseException, scope: Scope) -> dict[str, Any]:
     return {"traceback": "".join(formatted.format())}
 
 
+_COMPLETION_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completion", "/completions"}
+_EMBEDDING_PATHS = {"/v1/embeddings", "/embeddings", "/embedding"}
+
+
 def _request_label(path: str, settings: GatewaySettings) -> str:
     """Log fixed route labels instead of user-controlled paths or query strings."""
     if path in {"/", "/index.html"}:
@@ -167,9 +171,9 @@ def _request_label(path: str, settings: GatewaySettings) -> str:
         return "managed_unknown"
     if path.startswith("/_app/"):
         return "ui_asset"
-    if path in {"/v1/chat/completions", "/chat/completions", "/completion", "/completions"}:
+    if path in _COMPLETION_PATHS:
         return "llama_completion"
-    if path in {"/v1/embeddings", "/embeddings", "/embedding"}:
+    if path in _EMBEDDING_PATHS:
         return "llama_embedding"
     if path in {"/health", "/v1/health", "/models", "/v1/models", "/props", "/slots", "/metrics"}:
         return "llama_status"
@@ -177,17 +181,15 @@ def _request_label(path: str, settings: GatewaySettings) -> str:
 
 
 def _business_request(scope: Scope, settings: GatewaySettings) -> bool:
-    path = scope["path"].rstrip("/")
     # An open MCP event channel is not an executing tool. A resumed model
     # stream, on the other hand, can remain active for the entire generation.
     if scope["method"] == "GET":
-        return path == "/v1/stream"
+        return resumes_generation(scope)
+    path = scope["path"].rstrip("/")
     return scope["method"] == "POST" and (
-        path in settings.servers_by_route or path in {
-            "/v1/chat/completions", "/chat/completions", "/v1/chat/completions/control",
-            "/v1/completions", "/completion", "/completions", "/infill",
+        path in settings.servers_by_route or path in _COMPLETION_PATHS or path in _EMBEDDING_PATHS or path in {
+            "/v1/chat/completions/control", "/infill",
             "/v1/responses", "/responses", "/v1/messages", "/messages",
-            "/v1/embeddings", "/embeddings", "/embedding",
             "/v1/rerank", "/rerank", "/v1/reranking", "/reranking",
         }
     )
@@ -209,10 +211,9 @@ class RequestSummaryMiddleware:
         started = time.perf_counter()
         request_id = uuid.uuid4().hex
         scope.setdefault("state", {})["requestId"] = request_id
-        status = 500
+        status: int | None = None
         request_bytes = 0
         response_bytes = 0
-        response_started = False
         response_complete = False
         disconnected = False
         cancelled = False
@@ -229,21 +230,20 @@ class RequestSummaryMiddleware:
             return message
 
         async def send_counted(message: Message) -> None:
-            nonlocal status, response_bytes, response_complete, response_started, disconnected
+            nonlocal status, response_bytes, response_complete, disconnected
             if message["type"] == "http.response.start":
-                status = message["status"]
-                response_started = True
                 headers = [(key, value) for key, value in message.get("headers", []) if key.lower() != b"x-request-id"]
                 message = {**message, "headers": [*headers, (b"x-request-id", request_id.encode("ascii"))]}
-            elif message["type"] == "http.response.body":
-                response_bytes += len(message.get("body", b""))
             try:
                 await send(message)
             except OSError as exc:
                 # ASGI servers report a closed downstream connection as OSError.
                 disconnected = True
                 raise ClientDisconnect from exc
-            if message["type"] == "http.response.body":
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                response_bytes += len(message.get("body", b""))
                 response_complete = not message.get("more_body", False)
 
         entered = self.activity.enter() if _business_request(scope, self.settings) else None
@@ -256,8 +256,8 @@ class RequestSummaryMiddleware:
             raise
         except Exception as exc:
             failure = exc
-            failure_stage = "response_stream" if response_started else "request_handler"
-            if not response_started:
+            failure_stage = "response_stream" if status is not None else "request_handler"
+            if status is None:
                 response = JSONResponse({"error": "internal_server_error"}, status_code=500)
                 await response(scope, receive_counted, send_counted)
                 return
@@ -304,7 +304,7 @@ class RequestSummaryMiddleware:
                     fields["errorMessage"] = str(failure)
                     fields.update(_exception_log_fields(failure, scope))
             # Per-fragment traffic can otherwise dominate the supervisor's rotating logs.
-            if fields["route"] != "session_live" or failure is not None or status >= 500:
+            if fields["route"] != "session_live" or failure is not None or (status is not None and status >= 500):
                 _log_event(
                     "http_request", level=logging.ERROR if failure is not None else logging.INFO,
                     **fields,
@@ -433,12 +433,47 @@ def parse_gateway_settings(raw: dict[str, Any]) -> GatewaySettings:
     )
 
 
+async def _disconnected(receive: Receive) -> None:
+    while (await receive())["type"] != "http.disconnect":
+        await asyncio.sleep(0)
+
+
+async def _while_connected[T](operation: Coroutine[Any, Any, T], closed: asyncio.Task[None]) -> T:
+    """Keep one ASGI reader from completed upload through response delivery."""
+    responding = asyncio.create_task(operation)
+    handed_off = False
+    try:
+        done, _ = await asyncio.wait((responding, closed), return_when=asyncio.FIRST_COMPLETED)
+        if responding not in done:
+            closed.result()
+            raise ClientDisconnect
+        result = responding.result()
+        if closed in done and isinstance(result, Response):
+            raise ClientDisconnect
+        if isinstance(result, _ProxyStreamingResponse):
+            # MCP and relay hand the response to Starlette after receiving headers.
+            result.listener = closed
+            handed_off = True
+        return result
+    finally:
+        if not handed_off:
+            with anyio.CancelScope(shield=True):
+                responding.cancel()
+                closed.cancel()
+                pending, _ = await asyncio.gather(responding, closed, return_exceptions=True)
+                # Upstream headers may arrive in the same turn as a disconnect or cancellation.
+                if isinstance(pending, _ProxyStreamingResponse):
+                    await pending.aclose()
+
+
 class _ProxyStreamingResponse(StreamingResponse):
-    """Own the upstream and optional MCP slot for the entire ASGI response."""
+    """Own the upstream and optional proxy slot for the entire ASGI response."""
 
     def __init__(self, content: AsyncIterator[bytes], *, upstream: httpx.Response, **kwargs: Any):
         self.upstream = upstream
         self.release_slot: Callable[[], None] | None = None
+        self.listener: asyncio.Task[None] | None = None
+        self._sending = False
         self._closed = False
         super().__init__(self._iterate(content), **kwargs)
 
@@ -447,9 +482,10 @@ class _ProxyStreamingResponse(StreamingResponse):
             return
         self._closed = True
         try:
-            # Starlette cancels its stream task when an ASGI disconnect arrives.
-            # The connection must still close before this response loses ownership.
             with anyio.CancelScope(shield=True):
+                if self.listener is not None:
+                    self.listener.cancel()
+                    await asyncio.gather(self.listener, return_exceptions=True)
                 await self.upstream.aclose()
         finally:
             if self.release_slot is not None:
@@ -461,11 +497,20 @@ class _ProxyStreamingResponse(StreamingResponse):
             async for chunk in content:
                 yield chunk
         finally:
-            await self.aclose()
+            # Direct consumers finish here. ASGI still has the final body to send.
+            if not self._sending:
+                await self.aclose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self._sending = True
         try:
-            await super().__call__(scope, receive, send)
+            # Starlette would start another reader on ASGI 2.0 and wait for a
+            # failed send on 2.4. Continue watching even an idle upstream.
+            listener, self.listener = self.listener, None
+            if listener is None:
+                await super().__call__(scope, receive, send)
+            else:
+                await _while_connected(self.stream_response(send), listener)
         finally:
             # This also covers failure sending response.start, before iteration.
             await self.aclose()
@@ -479,7 +524,7 @@ async def _upload_chunks(body: BytesIO) -> AsyncIterator[bytes]:
             yield chunk
 
 
-class _ModelStream(httpx.AsyncByteStream):
+class _ProxyStream(httpx.AsyncByteStream):
     """Finish the transport close if cancellation races httpx's automatic EOF close."""
 
     def __init__(self, stream: httpx.AsyncByteStream):
@@ -491,6 +536,11 @@ class _ModelStream(httpx.AsyncByteStream):
     async def aclose(self) -> None:
         # httpx marks the response closed *before* awaiting the transport. A
         # second response.aclose() cannot resume an interrupted transport close.
+        if sys.exception() is not None:
+            # Explicit cleanup already runs under a shield. Preserve the original
+            # stream exception as context if cleanup itself fails.
+            await self.stream.aclose()
+            return
         closing = asyncio.create_task(self.stream.aclose())
         try:
             await asyncio.shield(closing)
@@ -548,10 +598,6 @@ class _ModelExchange:
         else:
             await response(self.request.scope, self.request.receive, send)
 
-    async def _disconnected(self) -> None:
-        while (await self.request.receive())["type"] != "http.disconnect":
-            await asyncio.sleep(0)
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         slots = self.proxy.model_budget(self.request)
         if slots.locked():
@@ -572,22 +618,7 @@ class _ModelExchange:
                     await error(scope, receive, send)
                     return
                 # Start the listener only after consuming the entire ASGI request.
-                # The responder always owns the upstream, including a simultaneous
-                # disconnect and arrival of headers. Nothing is handed off mid-flight.
-                responding = asyncio.create_task(self._respond(body, send))
-                closed = asyncio.create_task(self._disconnected())
-                try:
-                    done, _ = await asyncio.wait((responding, closed), return_when=asyncio.FIRST_COMPLETED)
-                    if responding in done:
-                        responding.result()
-                    else:
-                        closed.result()
-                        raise ClientDisconnect
-                finally:
-                    with anyio.CancelScope(shield=True):
-                        responding.cancel()
-                        closed.cancel()
-                        await asyncio.gather(responding, closed, return_exceptions=True)
+                await _while_connected(self._respond(body, send), asyncio.create_task(_disconnected(receive)))
 
 
 class GatewayProxy:
@@ -616,6 +647,8 @@ class GatewayProxy:
         self._control_slots = asyncio.BoundedSemaphore(4)
         self._resume_slots = asyncio.BoundedSemaphore(8)
         self._read_slots = asyncio.BoundedSemaphore(16)
+        # Match the public relay's transport pool before buffering any request body.
+        self._relay_slots = asyncio.BoundedSemaphore(24)
 
     def validate_upstreams(self, urls: dict) -> dict[str, str]:
         if not isinstance(urls, dict) or not set(urls) <= {s.id for s in self.settings.servers_by_route.values()}:
@@ -624,7 +657,8 @@ class GatewayProxy:
                 for route, server in self.settings.servers_by_route.items() if server.id in urls}
 
     def render_index(self, content: bytes, charset: str = "utf-8") -> bytes:
-        return inject_bootstrap(content, self.settings, charset, active_routes=self.upstream_by_route)
+        return inject_bootstrap(content, self.settings, charset, active_routes=self.upstream_by_route,
+                                database_readers=self.registry.database_readers if self.registry else None)
 
     async def health(self, _: Request) -> JSONResponse:
         material_status = await self.materials.status()
@@ -669,12 +703,21 @@ class GatewayProxy:
             else self._mcp_delete_slots if request.method == "DELETE"
             else self._mcp_slots
         )
+
+        async def forward(body: bytes) -> Response:
+            upstream = self.upstream_by_route.get(request.url.path)
+            if upstream is None:
+                return JSONResponse({"error": "mcp_service_unavailable"}, status_code=503)
+            return await self._forward(request, upstream, body=body, inject_html=False)
+
+        return await self._limited_proxy(request, slots, "mcp_concurrency_limit", forward)
+
+    async def _limited_proxy(
+        self, request: Request, slots: asyncio.Semaphore, busy: str,
+        forward: Callable[[bytes], Coroutine[Any, Any, Response]],
+    ) -> Response:
         if slots.locked():
-            return JSONResponse(
-                {"error": "mcp_concurrency_limit"},
-                status_code=429,
-                headers={"Retry-After": "1"},
-            )
+            return JSONResponse({"error": busy}, status_code=429, headers={"Retry-After": "1"})
         await slots.acquire()
         release_slot = True
         try:
@@ -682,15 +725,12 @@ class GatewayProxy:
             try:
                 async with asyncio.timeout(self.settings.request_body_timeout_seconds):
                     async for chunk in request.stream():
-                        body.extend(chunk)
-                        if len(body) > self.settings.max_mcp_request_body_bytes:
+                        if len(body) + len(chunk) > self.settings.max_mcp_request_body_bytes:
                             return JSONResponse({"error": "request_too_large"}, status_code=413)
+                        body.extend(chunk)
             except TimeoutError:
                 return JSONResponse({"error": "request_body_timeout"}, status_code=408)
-            upstream = self.upstream_by_route.get(request.url.path)
-            if upstream is None:
-                return JSONResponse({"error": "mcp_service_unavailable"}, status_code=503)
-            response = await self._forward(request, upstream, body=bytes(body), inject_html=False)
+            response = await _while_connected(forward(bytes(body)), asyncio.create_task(_disconnected(request.receive)))
             if isinstance(response, _ProxyStreamingResponse):
                 response.release_slot = slots.release
                 release_slot = False
@@ -703,7 +743,7 @@ class GatewayProxy:
         path = request.scope["path"]
         if request.method == "POST" and path in {"/v1/chat/completions/control", "/v1/streams/lookup"}:
             return self._control_slots
-        if request.method == "GET" and path == "/v1/stream":
+        if resumes_generation(request.scope):
             return self._resume_slots
         if request.method in {"GET", "HEAD", "OPTIONS"}:
             return self._read_slots
@@ -735,6 +775,10 @@ class GatewayProxy:
         targets = request.query_params.getlist("url")
         if len(targets) != 1 or self.relay_client is None:
             return JSONResponse({"error": "invalid_target"}, status_code=400)
+        return await self._limited_proxy(request, self._relay_slots, "proxy_concurrency_limit",
+                                         lambda body: self._relay(request, targets[0], body))
+
+    async def _relay(self, request: Request, target: str, body: bytes) -> Response:
         prefix = "x-llama-server-proxy-header-"
         headers = {name[len(prefix):]: value for name, value in request.headers.items()
                    if name.startswith(prefix) and len(name) > len(prefix)}
@@ -746,21 +790,14 @@ class GatewayProxy:
             headers["cookie"] = remote_cookies
         if "content-type" in request.headers:
             headers.setdefault("content-type", request.headers["content-type"])
-        body = bytearray()
         try:
-            async with asyncio.timeout(self.settings.request_body_timeout_seconds):
-                async for chunk in request.stream():
-                    if len(body) + len(chunk) > self.settings.max_mcp_request_body_bytes:
-                        return JSONResponse({"error": "request_too_large"}, status_code=413)
-                    body.extend(chunk)
-        except TimeoutError:
-            return JSONResponse({"error": "request_body_timeout"}, status_code=408)
-        try:
-            outgoing = self.relay_client.build_request(request.method, checked_public_url(targets[0]),
-                                                       headers=headers, content=bytes(body))
+            outgoing = self.relay_client.build_request(request.method, checked_public_url(target),
+                                                       headers=headers, content=body)
             for _ in range(10):
                 url = checked_public_url(str(outgoing.url))
                 remote = await self.relay_client.send(outgoing, stream=True, follow_redirects=False)
+                if not remote.is_closed:
+                    remote.stream = _ProxyStream(remote.stream)
                 if remote.next_request is None:
                     # Only the remote tool protocol and representation metadata
                     # belong on this origin. Never apply remote origin-wide policies.
@@ -853,8 +890,8 @@ class GatewayProxy:
                 self.bindings.discard_pending(request, task_token)
 
         try:
-            if inject_html and not upstream.is_closed:
-                upstream.stream = _ModelStream(upstream.stream)
+            if not upstream.is_closed:
+                upstream.stream = _ProxyStream(upstream.stream)
             return await self._response(request, upstream, inject_html, task_token)
         except BaseException:
             # Response construction can fail before the streaming response takes ownership.
@@ -1156,12 +1193,22 @@ def create_gateway_app(raw_config: dict[str, Any], llama_url: str, mcp_urls: dic
     return app
 
 
-def bootstrap_script(settings: GatewaySettings, active_routes=None) -> str:
-    managed = [
-        {"id": server.id, "displayName": server.display_name, "url": server.route, "tools": server.tools,
-         "enabled": active_routes is None or server.route in active_routes}
-        for server in settings.servers_by_route.values()
-    ]
+def bootstrap_script(settings: GatewaySettings, active_routes=None, *, database_readers=None) -> str:
+    managed = []
+    knowledge = "get_knowledge_info"
+    for server in settings.servers_by_route.values():
+        enabled = active_routes is None or server.route in active_routes
+        item = {"id": server.id, "displayName": server.display_name, "url": server.route,
+                "tools": server.tools, "enabled": enabled}
+        if database_readers is not None:
+            if not enabled or server.id not in database_readers:
+                item["tools"] = tuple(tool for tool in server.tools if tool != knowledge)
+            elif knowledge not in server.tools:
+                # A capability added by a live edit is not an automatic permission grant.
+                item["tools"] = (*server.tools, knowledge)
+                item["defaultTools"] = server.tools
+        item["preview"] = enabled and knowledge in item["tools"]
+        managed.append(item)
     encoded = json.dumps(managed, ensure_ascii=False, separators=(",", ":"))
     encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     return """<script id="vastarmorai-bootstrap">
@@ -1189,7 +1236,7 @@ def bootstrap_script(settings: GatewaySettings, active_routes=None) -> str:
 
     const desired = __SERVERS__
     window.__vastarmoraiMaterials = desired
-      .filter(server => server.enabled && server.tools.includes('get_knowledge_info'))
+      .filter(server => server.preview)
       .map(({id, url}) => ({id, url: window.location.origin + url}))
     const ids = desired.map(server => server.id)
     const previous = readKeys(ownersKey)
@@ -1208,7 +1255,8 @@ def bootstrap_script(settings: GatewaySettings, active_routes=None) -> str:
     if (owned.size !== ids.length) localStorage.setItem(ownersKey, JSON.stringify(ids))
 
     const processed = new Set(readKeys(processedKey))
-    const keys = desired.flatMap(server => server.tools.map(tool => 'mcp-' + server.id + ':' + tool))
+    const keys = desired.flatMap(server =>
+      (server.defaultTools ?? server.tools).map(tool => 'mcp-' + server.id + ':' + tool))
     const pending = keys.filter(key => !processed.has(key))
     if (!pending.length) return
     const allowed = new Set(readKeys(allowedKey))
@@ -1226,11 +1274,12 @@ def bootstrap_script(settings: GatewaySettings, active_routes=None) -> str:
 </script>""".replace("__SERVERS__", encoded)
 
 
-def inject_bootstrap(content: bytes, settings: GatewaySettings, charset: str = "utf-8", *, active_routes=None) -> bytes:
+def inject_bootstrap(content: bytes, settings: GatewaySettings, charset: str = "utf-8", *,
+                     active_routes=None, database_readers=None) -> bytes:
     text = content.decode(charset, errors="replace")
     if 'id="vastarmorai-bootstrap"' in text or "id='vastarmorai-bootstrap'" in text:
         return text.encode("utf-8")
-    script = bootstrap_script(settings, active_routes)
+    script = bootstrap_script(settings, active_routes, database_readers=database_readers)
     lowered = text.casefold()
     position = lowered.find("</head>")
     if position >= 0:

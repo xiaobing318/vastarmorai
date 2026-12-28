@@ -1,6 +1,7 @@
 """Public model upload, admission and response lifetime, without loading weights."""
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -11,12 +12,15 @@ from tests.test_gateway import (
     _set_upstream_client, _write_http_response,
 )
 from vastarmorai_service_manager import gateway
+from vastarmorai_service_manager.request_gate import HEARTBEAT_TIMEOUT
 
 
 MODEL = "/v1/chat/completions"
 CONTROL = MODEL + "/control"
 LOOKUP = "/v1/streams/lookup"
 RESUME = "/v1/stream"
+MCP = f"/{SERVICE_ID}/mcp"
+RELAY = "/cors-proxy?url=https://icons.example/data"
 MIB = 1024 * 1024
 
 
@@ -112,7 +116,7 @@ async def test_concurrency_budgets_are_independent_and_apply_before_upload():
         pytest.fail("read body beyond capacity")
         yield b""
 
-    async with clients(lambda _: httpx.Response(200)) as (_, web):
+    async with clients(lambda _: httpx.Response(200), enableCorsProxy=True) as (app, web):
         try:
             async with asyncio.timeout(5):
                 for method, path, count, shared_paths in [
@@ -120,6 +124,7 @@ async def test_concurrency_budgets_are_independent_and_apply_before_upload():
                     ("POST", CONTROL, 4, [LOOKUP]),
                     ("GET", RESUME, 8, []),
                     ("GET", "/models", 16, []),
+                    ("POST", RELAY, 24, []),
                 ]:
                     for _ in range(count):
                         held.append(asyncio.create_task(web.request(method, path, content=hold_upload())))
@@ -134,7 +139,98 @@ async def test_concurrency_budgets_are_independent_and_apply_before_upload():
             release.set()
             responses = await asyncio.gather(*held, return_exceptions=True)
         assert all(result.status_code == 200 for result in responses)
+        assert app.state.proxy._relay_slots._value == 24
         assert (await web.post(MODEL)).status_code == 200
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_resumed_generation_blocks_expiry_and_maintenance_until_it_finishes(cancel, monkeypatch):
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    idle = asyncio.Event()
+
+    def upstream(request):
+        if request.url.path == RESUME:
+            entered.set()
+            return httpx.Response(200, stream=_TrackedStream(release))
+        if request.url.path == "/mcp":
+            idle.set()
+            return httpx.Response(200, stream=_TrackedStream(asyncio.Event()))
+        return httpx.Response(200)
+
+    async with clients(upstream) as (app, web):
+        writes = app.state.writes
+        channel = asyncio.create_task(web.get(MCP))
+        generation = asyncio.create_task(web.get(RESUME))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(idle.wait(), 2)
+            assert writes.active == writes.business_snapshot()["active"] == 1
+            with monkeypatch.context() as pending:
+                pending.setattr(gateway.lifecycle_gate, "maintenance_pending", lambda: True)
+                assert (await asyncio.wait_for(web.get(RESUME), 2)).status_code == 503
+            writes.tasks["stale"] = time.monotonic() - HEARTBEAT_TIMEOUT - 1
+            writes.expire = writes.tasks.clear
+            assert not writes.drain()
+            assert "stale" in writes.tasks
+            for path in (RESUME, RESUME + "/"):
+                rejected = await asyncio.wait_for(web.get(path), 2)
+                assert rejected.status_code == 503 and rejected.headers["x-vastarmor-gate"] == "maintenance"
+            assert (await web.get("/models")).status_code == 200
+            if cancel:
+                writes.resume()
+                generation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await generation
+            else:
+                release.set()
+                assert (await generation).status_code == 200
+            assert writes.active == writes.business_snapshot()["active"] == 0
+            assert writes.drain() and not writes.tasks
+            assert not channel.done()
+            assert (await asyncio.wait_for(web.get(RESUME), 2)).status_code == 503
+        finally:
+            for task in (generation, channel):
+                task.cancel()
+            await asyncio.gather(generation, channel, return_exceptions=True)
+
+
+@pytest.mark.parametrize("result", ["redirect", "denied", "transport_error", "cancel"])
+async def test_relay_keeps_slot_through_redirects_and_returns_it_on_every_exit(result):
+    started, finish = asyncio.Event(), asyncio.Event()
+    stream = _TrackedStream(finish)
+
+    async def upstream(request):
+        if request.url.path == "/data":
+            if result == "transport_error":
+                raise httpx.ReadError("mock outage")
+            target = "https://127.0.0.1/" if result == "denied" else "/next"
+            return httpx.Response(302, headers={"location": target})
+        started.set()
+        return httpx.Response(200, stream=stream)
+
+    async with clients(upstream, enableCorsProxy=True) as (app, web):
+        slots = app.state.proxy._relay_slots = asyncio.BoundedSemaphore(1)
+        task = asyncio.create_task(web.get(RELAY))
+        try:
+            if result in {"redirect", "cancel"}:
+                await asyncio.wait_for(started.wait(), 2)
+                assert slots.locked()
+                assert (await web.get(RELAY)).status_code == 429
+                if result == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    finish.set()
+                    assert (await task).status_code == 200
+                assert stream.close_count == 1
+            else:
+                assert (await task).status_code == (403 if result == "denied" else 502)
+            assert slots._value == 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_model_read_deadline_is_total_and_does_not_apply_to_inference():
@@ -158,9 +254,10 @@ async def test_model_read_deadline_is_total_and_does_not_apply_to_inference():
 
 
 @pytest.mark.parametrize("asgi", ["2.0", "2.4"])
-@pytest.mark.parametrize("stage", ["upload", "headers", "race", "start", "stream", "closing"])
+@pytest.mark.parametrize("stage", ["upload", "headers", "race", "start", "stream", "closing", "end"])
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_model_slot_owned_until_response_and_released_once(asgi, stage, cancel):
+@pytest.mark.parametrize("path,slot_name", [(MODEL, "_model_slots"), (MCP, "_mcp_slots"), (RELAY, "_relay_slots")])
+async def test_proxy_slot_owned_until_response_and_released_once(asgi, stage, cancel, path, slot_name):
     blocked, disconnect, never = asyncio.Event(), asyncio.Event(), asyncio.Event()
     class Stream(_TrackedStream):
         async def aclose(self):
@@ -169,9 +266,10 @@ async def test_model_slot_owned_until_response_and_released_once(asgi, stage, ca
                 await asyncio.sleep(0.05)
             await super().aclose()
 
-    stream = Stream(None if stage == "closing" else never)
+    stream = Stream(None if stage in {"closing", "end"} else never)
     sent = False
     listening = False
+    reads = 0
     handed_upstream = False
     stopped = asyncio.Event()
 
@@ -187,13 +285,14 @@ async def test_model_slot_owned_until_response_and_released_once(asgi, stage, ca
         return httpx.Response(200, stream=stream)
 
     async def receive():
-        nonlocal sent, listening
+        nonlocal sent, listening, reads
         if not sent:
             sent = True
             if stage == "upload":
                 blocked.set()
             return {"type": "http.request", "body": b"x", "more_body": stage == "upload"}
         assert not listening, "only one disconnect listener may own receive"
+        reads += 1
         listening = True
         try:
             await disconnect.wait()
@@ -205,16 +304,26 @@ async def test_model_slot_owned_until_response_and_released_once(asgi, stage, ca
         if message["type"] == "http.response.start" and stage == "start":
             blocked.set()
             await never.wait()
-        elif message["type"] == "http.response.body" and stage != "closing":
-            blocked.set()
+        elif message["type"] == "http.response.body":
+            if stage == "end" and not message.get("more_body"):
+                blocked.set()
+                await never.wait()
+            elif stage == "stream":
+                blocked.set()
 
-    async with clients(upstream, maxConcurrentModelRequests=1) as (app, web):
+    settings = dict(maxConcurrentModelRequests=1, maxConcurrentMcpRequests=1, enableCorsProxy=True)
+    async with clients(upstream, **settings) as (app, web):
+        if path == RELAY:
+            app.state.proxy._relay_slots = asyncio.BoundedSemaphore(1)
+        route, _, query = path.partition("?")
         scope = _request(app, "POST").scope
-        scope.update(path=MODEL, raw_path=MODEL.encode(), asgi={"version": "3.0", "spec_version": asgi})
+        scope.update(path=route, raw_path=route.encode(), query_string=query.encode(),
+                     asgi={"version": "3.0", "spec_version": asgi})
         task = asyncio.create_task(app(scope, receive, send))
         try:
             await asyncio.wait_for(blocked.wait(), timeout=2)
-            assert (await web.post(MODEL)).status_code == 429
+            assert getattr(app.state.proxy, slot_name).locked()
+            assert (await web.post(path)).status_code == 429
             if cancel:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -222,13 +331,43 @@ async def test_model_slot_owned_until_response_and_released_once(asgi, stage, ca
             else:
                 disconnect.set()
                 await asyncio.wait_for(task, timeout=2)
-            assert app.state.proxy._model_slots._value == 1
-            assert not listening
+            assert getattr(app.state.proxy, slot_name)._value == 1
+            assert app.state.writes.active == app.state.writes.business_snapshot()["active"] == 0
+            assert not listening and reads == 1
             assert stream.close_count == int(handed_upstream)
             assert stopped.is_set() == (stage in {"headers", "race"})
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("path", [MCP, RELAY])
+async def test_proxy_drops_unsent_error_response_when_its_caller_disconnects(path):
+    disconnect = asyncio.Event()
+    uploaded = False
+
+    async def upstream(_):
+        disconnect.set()
+        raise httpx.ReadError("mock outage")
+
+    async def receive():
+        nonlocal uploaded
+        if not uploaded:
+            uploaded = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(_):
+        pytest.fail("response was not started when the caller disconnected")
+
+    async with clients(upstream, enableCorsProxy=True) as (app, _):
+        route, _, query = path.partition("?")
+        scope = _request(app, "POST").scope
+        scope.update(path=route, raw_path=route.encode(), query_string=query.encode())
+        await asyncio.wait_for(app(scope, receive, send), 2)
+        assert disconnect.is_set()
+        assert app.state.writes.active == app.state.writes.business_snapshot()["active"] == 0
 
 
 async def test_real_upstream_receives_exact_length_and_buffer_closes_before_headers(monkeypatch):

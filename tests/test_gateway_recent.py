@@ -105,6 +105,33 @@ async def test_recent_stream_and_exception_keep_only_completion_metadata(tmp_pat
         assert "secret" not in str([cancelled, failed])
 
 
+async def test_completion_aliases_record_no_status_before_headers_and_keep_real_500(tmp_path):
+    started = asyncio.Event()
+
+    async def remote(request):
+        if request.url.path == "/v1/completions":
+            started.set()
+            await asyncio.Event().wait()
+        return httpx.Response(500)
+
+    app = _gateway(tmp_path)
+    async with (httpx.AsyncClient(transport=httpx.MockTransport(remote)) as upstream,
+                httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=LOCAL) as web):
+        _set_upstream_client(app, upstream)
+        task = asyncio.create_task(web.post("/v1/completions"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert (await web.post("/completions")).status_code == 500
+        failed, cancelled = await _recent(web)
+        assert failed["route"] == cancelled["route"] == "llama_completion"
+        assert failed["status"] == 500 and failed["outcome"] == "complete"
+        assert cancelled["status"] is None and cancelled["outcome"] == "cancelled"
+        assert cancelled["responseBytes"] == 0
+
+
 @pytest.mark.parametrize(("address", "url"), [("127.0.0.1", LOCAL), ("::1", "http://[::1]:12345")])
 async def test_poll_is_private_silent_and_does_not_touch_activity_or_storage(tmp_path, caplog, address, url):
     caplog.set_level(logging.INFO, logger="vastarmorai.gateway")

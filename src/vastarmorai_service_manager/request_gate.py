@@ -23,6 +23,10 @@ STOP_GRACE = 2.0
 WRITE_TIMEOUT = 12.0
 
 
+def resumes_generation(scope: Scope) -> bool:
+    return scope["method"] == "GET" and scope["path"].rstrip("/") == "/v1/stream"
+
+
 async def while_connected(request: Request, operation, *, writes: Writes | None = None):
     """Cancel a read on disconnect or final stop after consuming the request body."""
     async def disconnected():
@@ -251,7 +255,7 @@ class WriteGate:
             await self.app(scope, receive, send)
             return
         writes = self.writes
-        writing = scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+        writing = scope["method"] not in {"GET", "HEAD", "OPTIONS"} or resumes_generation(scope)
         status = 500
         started = ended = False
 

@@ -35,7 +35,8 @@ def _valid_summary(row: dict) -> bool:
         isinstance(row, dict) and row.keys() == {"at", *RECENT_FIELDS}
         and row["route"] in ("mcp", "llama_completion", "llama_embedding", "llama_other")
         and row["outcome"] in ("complete", "incomplete", "error", "cancelled", "client_disconnected")
-        and type(row["status"]) is int and 100 <= row["status"] <= 599
+        and ((type(row["status"]) is int and 100 <= row["status"] <= 599)
+             or (row["status"] is None and row["outcome"] != "complete" and row["responseBytes"] == 0))
         and type(row["at"]) in (int, float) and 0 <= row["at"] < 253402300800
         and type(row["durationMs"]) in (int, float) and 0 <= row["durationMs"] < 2**53
         and all(type(row[key]) is int and 0 <= row[key] < 2**53 for key in ("requestBytes", "responseBytes"))

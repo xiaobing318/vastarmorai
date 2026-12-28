@@ -30,6 +30,7 @@ from vastarmorai_mcp_runtime.runtime import published_runtime_path
 
 from . import lifecycle_gate, processes, state
 from .logging_utils import capture_child_output
+from .mcp_recovery import McpRecovery, StartupUnavailable
 
 
 class StopRequested(Exception):
@@ -42,6 +43,7 @@ class Retirement:
     record: dict[str, Any] | None
     status: str
     error: str | None
+    unexpected: bool = False
 
 
 def role_command(role: str, *arguments: str) -> list[str]:
@@ -226,6 +228,7 @@ class Supervisor:
         self.store = None
         self.route_generation = 0
         self.retirements: dict[str, Retirement] = {}
+        self.recovery = McpRecovery(self)
         self.next_reconcile = 0.0
         self.mcp_owners: dict[str, dict[str, Any]] = {}
         self.routes_file = self.directory / "mcp-routes.json"
@@ -236,7 +239,7 @@ class Supervisor:
         self.instance_states = {
             service["id"]: {
                 "status": "stopped", "port": None, "effectiveSettings": None,
-                "lastAction": None, "error": None,
+                "lastAction": None, "error": None, "restarts": 0,
             }
             for service in config.raw["mcpServers"]
         }
@@ -286,7 +289,8 @@ class Supervisor:
                     continue
                 if pid in job.pids():
                     record.setdefault("ownedProcesses", []).append(item)
-        state.write_state(self.root, self.runtime)
+        if force or not state.matches_state(self.root, self.runtime):
+            state.write_state(self.root, self.runtime)
         self.last_persist = time.monotonic()
 
     def poll_preparation(self) -> None:
@@ -323,6 +327,8 @@ class Supervisor:
 
     def checkpoint(self) -> None:
         self.check_stop()
+        if self.recovery.starting:
+            self.recovery.check_wait()
         if self.runtime["status"] == "starting" and time.monotonic() >= self.startup_deadline:
             raise RuntimeError("服务启动总等待时间已耗尽")
         for child in self.children.copy():
@@ -333,9 +339,12 @@ class Supervisor:
                 message = f"{role} 意外退出，退出码 {child.process.returncode}"
                 if role not in self.instance_states:
                     raise RuntimeError(message)
+                if self.runtime["processes"].get(role) is not child.record:
+                    # An exit from an older generation must not retire a new route.
+                    continue
                 try:
-                    self.stop_instance(role, final_status="failed", error=message)
-                except (OSError, RuntimeError) as exc:
+                    self.stop_instance(role, final_status="failed", error=message, unexpected=True)
+                except (OSError, ValueError, RuntimeError) as exc:
                     self.instance_states[role].update(status="failed", error=f"{message}，{exc}")
                 self.log("supervisor").error(message)
         self.reconcile_retirements()
@@ -456,7 +465,7 @@ class Supervisor:
                     return False
                 raise RuntimeError(f"端口 {port} 被其他进程占用")
             if child.process.poll() is not None:
-                raise RuntimeError(f"{child.record['name']} 在就绪前退出，退出码 {child.process.returncode}")
+                raise StartupUnavailable(f"{child.record['name']} 在就绪前退出，退出码 {child.process.returncode}")
             if ownership == "owned":
                 try:
                     status, _ = read_http(url, min(2.0, max(0.1, deadline - time.monotonic())))
@@ -467,7 +476,7 @@ class Supervisor:
                 except (urllib.error.URLError, TimeoutError, OSError):
                     pass
             self.stop_event.wait(self.poll)
-        raise RuntimeError(f"等待服务就绪超时：{url}")
+        raise StartupUnavailable(f"等待服务就绪超时：{url}")
 
     def candidate_ports(self, preferred: int, limit: int):
         protected = {self.config.raw["llamaServer"]["preferredPort"]}
@@ -514,17 +523,20 @@ class Supervisor:
                     self.database_readers.add(service_id)
                 return url
             except RuntimeError:
+                if self.recovery.starting == service_id:
+                    # A recovery attempt may launch at most one child.
+                    raise
                 if processes.listener_ownership("127.0.0.1", candidate, child.record) != "foreign":
                     raise
                 self.release_child(service_id)
-        raise RuntimeError(f"{service_id} 内部端口搜索范围已用尽")
+        raise StartupUnavailable(f"{service_id} 内部端口搜索范围已用尽")
 
     def wait_mcp(self, service_id: str, child: processes.ManagedProcess,
                  runtime_path: Path, candidate: int, deadline: float) -> str:
         while time.monotonic() < deadline:
             self.checkpoint()
             if child.process.poll() is not None:
-                raise RuntimeError(f"{service_id} 在生成运行信息前退出，退出码 {child.process.returncode}")
+                raise StartupUnavailable(f"{service_id} 在生成运行信息前退出，退出码 {child.process.returncode}")
             published = published_runtime_path(runtime_path)
             if published is not None:
                 discovery = state.read_json(published)
@@ -532,7 +544,7 @@ class Supervisor:
                     break
             self.stop_event.wait(min(self.poll, max(0, deadline - time.monotonic())))
         else:
-            raise RuntimeError(f"等待 {service_id} 运行信息超时")
+            raise StartupUnavailable(f"等待 {service_id} 运行信息超时")
         port = discovery.get("port")
         pid = discovery.get("pid")
         if (discovery.get("serviceId") != service_id or type(pid) is not int
@@ -574,6 +586,8 @@ class Supervisor:
                 child.join_output()
                 self.children.remove(child)
         self.runtime["processes"].pop(role, None)
+        self.mcp_owners.pop(role, None)
+        self.knowledge_keys.pop(role, None)
 
     def expected_materials(self) -> list[str]:
         return [service["id"] for service in self.config.raw["mcpServers"]
@@ -586,6 +600,7 @@ class Supervisor:
         state.write_json(self.routes_file, {
             "generation": self.route_generation, "mcpUrls": urls, "mcpOwners": owners,
             "expectedMaterials": self.expected_materials(),
+            "databaseReaders": sorted(self.database_readers.intersection(urls)),
         })
 
     def publish_routes(self) -> None:
@@ -599,7 +614,7 @@ class Supervisor:
             if not processes.is_alive(self.runtime["processes"]["gateway"]):
                 raise RuntimeError("网关意外退出")
             ack = state.read_json(self.ack_file)
-            if ack and ack.get("generation") == self.route_generation:
+            if ack and type(ack.get("generation")) is int and ack["generation"] == self.route_generation:
                 return
             self.stop_event.wait(min(self.poll, 0.05))
         raise RuntimeError("网关未确认路由变更")
@@ -611,9 +626,13 @@ class Supervisor:
         self.refresh_snapshot()
         try:
             url = self.start_mcp(service)
-        except (OSError, ValueError, RuntimeError) as exc:
+            self.recovery.before_publish(url)
+        except (OSError, ValueError, RuntimeError, processes.psutil.Error) as exc:
             status.update(status="failed", error=str(exc), port=None, effectiveSettings=None)
+            self.database_readers.discard(name)
             self.release_child(name)
+            if isinstance(exc, processes.psutil.Error):
+                raise RuntimeError(f"{name} 无法确认启动进程归属") from exc
             raise
         self.runtime["endpoints"][name] = url
         try:
@@ -628,7 +647,8 @@ class Supervisor:
         if name in self.database_readers:
             self.materials_sync.set_available(True)
 
-    def stop_instance(self, name: str, *, final_status: str = "stopped", error: str | None = None) -> None:
+    def stop_instance(self, name: str, *, final_status: str = "stopped", error: str | None = None,
+                      unexpected: bool = False) -> None:
         status = self.instance_states[name]
         status["status"] = "stopping"
         if name in self.database_readers:
@@ -637,7 +657,7 @@ class Supervisor:
         self.refresh_snapshot()
         self.runtime["endpoints"].pop(name, None)
         self.retirements[name] = Retirement(self.route_generation + 1,
-                                            self.runtime["processes"].get(name), final_status, error)
+                                            self.runtime["processes"].get(name), final_status, error, unexpected)
         self.publish_routes()
         self.finish_retirement(name)
 
@@ -648,6 +668,8 @@ class Supervisor:
             self.release_child(name)
             self.instance_states[name].update(status=retirement.status, port=None,
                                               error=retirement.error, effectiveSettings=None)
+            if retirement.unexpected and retirement.record and retirement.error:
+                self.recovery.schedule(name, retirement.error)
         del self.retirements[name]
 
     def reconcile_retirements(self) -> None:
@@ -710,6 +732,7 @@ class Supervisor:
                 raise RuntimeError("管理服务尚未就绪或正在停止")
             try:
                 self.commands.put_nowait((future, action, service_id, payload))
+                self.recovery.command_queued(service_id)
             except queue.Full as exc:
                 raise RuntimeError("管理操作队列已满") from exc
         try:
@@ -798,9 +821,11 @@ class Supervisor:
                 continue
             status = self.instance_states[identity]
             was_running = identity in self.runtime["endpoints"]
+            self.recovery.operator_action(identity, action)
             status["lastAction"] = action
             if action == "settings" and not was_running:
-                continue
+                if status["status"] != "failed" or not running_config[identity]["enabled"]:
+                    continue
             try:
                 if action == "start" and was_running and status["status"] == "running":
                     continue
@@ -1182,6 +1207,7 @@ class Supervisor:
                 self.poll_preparation()
                 self.checkpoint()
                 self.process_command()
+                self.recovery.tick()
         except (StopRequested, KeyboardInterrupt) as exc:
             if interrupted or isinstance(exc, KeyboardInterrupt):
                 code = 130

@@ -12,6 +12,18 @@ from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.processes import identity
 
 
+def test_recent_summary_requires_status_for_complete_responses_or_sent_bytes():
+    row = {"route": "mcp", "status": None, "outcome": "cancelled", "at": 1, "durationMs": 1,
+           "requestBytes": 1, "responseBytes": 0}
+    for outcome in ("cancelled", "client_disconnected", "incomplete", "error"):
+        assert ipc._valid_summary({**row, "outcome": outcome})
+    assert not ipc._valid_summary({**row, "outcome": "complete"})
+    assert not ipc._valid_summary({**row, "responseBytes": 1})
+    for status in (0, 99, 600, False, "200", 200.0):
+        assert not ipc._valid_summary({**row, "status": status})
+    assert ipc._valid_summary({**row, "status": 500, "outcome": "complete", "responseBytes": 3})
+
+
 @asynccontextmanager
 async def local_gateway(respond, address="127.0.0.1"):
     connections = []

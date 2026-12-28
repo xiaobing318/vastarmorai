@@ -1105,9 +1105,11 @@ async def test_mcp_body_disconnect_and_cancel_release_slot_without_becoming_time
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/vastarmorai-mcp-materials/mcp", "/v1/chat/completions"])
-@pytest.mark.parametrize("failed_message", ["http.response.start", "http.response.body"])
+@pytest.mark.parametrize("failed_message,status,sent_bytes", [
+    ("http.response.start", None, 0), ("http.response.body", 200, 0), ("second_chunk", 200, len(b"data: first\n\n")),
+])
 async def test_disconnected_responses_close_upstreams_and_do_not_exhaust_mcp_slots(
-    path: str, failed_message: str, caplog: pytest.LogCaptureFixture,
+    path: str, failed_message: str, status: int | None, sent_bytes: int, caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="vastarmorai.gateway")
     streams: list[_TrackedStream] = []
@@ -1128,7 +1130,8 @@ async def test_disconnected_responses_close_upstreams_and_do_not_exhaust_mcp_slo
                      "path": path, "raw_path": path.encode("ascii")}
 
             async def send(message: dict[str, Any]) -> None:
-                if message["type"] == failed_message:
+                if message["type"] == failed_message or (
+                        failed_message == "second_chunk" and message.get("body") == b"data: last\n\n"):
                     raise OSError("client-disconnect-secret")
 
             await app(scope, request.receive, send)
@@ -1144,7 +1147,9 @@ async def test_disconnected_responses_close_upstreams_and_do_not_exhaust_mcp_slo
         assert app.state.proxy._mcp_slots._value == 1
 
     events = [json.loads(record.message) for record in caplog.records if record.name == "vastarmorai.gateway"]
-    assert sum(event.get("outcome") == "client_disconnected" for event in events) == 3
+    disconnected = [event for event in events if event.get("outcome") == "client_disconnected"]
+    assert len(disconnected) == 3
+    assert all(record["status"] == status and record["responseBytes"] == sent_bytes for record in disconnected)
     assert "client-disconnect-secret" not in json.dumps(events)
 
 
@@ -1859,4 +1864,6 @@ async def test_cancelled_request_does_not_log_fault_traceback_and_releases_slot(
     assert app.state.proxy._mcp_stream_slots._value == app.state.settings.max_concurrent_mcp_streams
     records = [record for record in caplog.records if record.name == "vastarmorai.gateway"]
     assert all(record.exc_info is None and record.levelno < logging.ERROR for record in records)
-    assert json.loads(records[-1].message)["outcome"] == "cancelled"
+    summary = json.loads(records[-1].message)
+    assert summary["outcome"] == "cancelled"
+    assert summary["status"] is None and summary["responseBytes"] == 0
