@@ -283,6 +283,12 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
     package_temp = checked_path(profile / "AC" / "Temp")
     package_temp.mkdir(parents=True, exist_ok=True)
     _access(checked_path(package_temp), *access, write=True)
+    # An AppContainer can expand its AC\Temp relative to the process's
+    # LOCALAPPDATA. Keep that layout entirely under this job's private HOME.
+    local, roaming = home / "AppData" / "Local", home / "AppData" / "Roaming"
+    local_temp = local / "Packages" / profile.name / "AC" / "Temp"
+    local_temp.mkdir(parents=True)
+    roaming.mkdir()
     source = root / ("input" + job.suffix)
     source.write_bytes(data)
     tools = root / "tools"
@@ -320,8 +326,9 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
     windows = C.create_unicode_buffer(32768)
     size = _api(_KERNEL, "GetWindowsDirectoryW", DWORD, LPWSTR, DWORD)(windows, len(windows))
     _require(0 < size < len(windows))
-    env = {key: str(home) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
-    env.update({"TEMP": str(package_temp), "TMP": str(package_temp), "TMPDIR": str(temporary)})
+    env = {"HOME": str(home), "USERPROFILE": str(home), "APPDATA": str(roaming),
+           "LOCALAPPDATA": str(local), "TEMP": str(local_temp), "TMP": str(local_temp),
+           "TMPDIR": str(temporary)}
     env.update({"SystemRoot": windows.value, "WINDIR": windows.value,
                 "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32"),
                 "SAL_DISABLE_OPENCL": "1", "SAL_DISABLESKIA": "1"})

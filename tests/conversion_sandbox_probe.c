@@ -43,17 +43,60 @@ static int writable(const wchar_t *path, int stage) {
     return 0;
 }
 
-static int check_temp(const wchar_t *expected, const wchar_t *key, int stage) {
-    wchar_t temp[32768];
-    DWORD size = key ? GetEnvironmentVariableW(key, temp, 32768) : GetTempPathW(32768, temp);
-    if (!size) return failure(stage, GetLastError());
-    if (size >= 32768) return failure(stage, ERROR_INSUFFICIENT_BUFFER);
-    while (size && temp[size - 1] == L'\\') temp[--size] = 0;
-    if (!_wcsicmp(expected, temp)) return 0;
-    /* Classify an unexpected location without printing it or opening it. */
-    if (size >= 8 && !_wcsicmp(temp + size - 8, L"\\AC\\Temp")) return failure(6, ERROR_INVALID_DATA);
-    if (size >= 10 && !_wcsicmp(temp + size - 10, L"\\TempState")) return failure(7, ERROR_INVALID_DATA);
-    return failure(8, ERROR_INVALID_DATA);
+static int same_directory(const wchar_t *left, const wchar_t *right) {
+    if (!_wcsicmp(left, right)) return 1;
+    /* A short path is only equivalent if both handles identify the same directory. */
+    BY_HANDLE_FILE_INFORMATION ids[2];
+    const wchar_t *paths[] = {left, right};
+    for (int i = 0; i < 2; ++i) {
+        if (paths[i][1] != L':' || paths[i][2] != L'\\') return 0;
+        HANDLE h = CreateFileW(paths[i], FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                               FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        BOOL ok = GetFileInformationByHandle(h, &ids[i]);
+        CloseHandle(h);
+        if (!ok || !(ids[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (ids[i].dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    }
+    return ids[0].dwVolumeSerialNumber == ids[1].dwVolumeSerialNumber &&
+           ids[0].nFileIndexHigh == ids[1].nFileIndexHigh && ids[0].nFileIndexLow == ids[1].nFileIndexLow;
+}
+
+static int ends_with(const wchar_t *value, const wchar_t *suffix) {
+    size_t n = wcslen(value), m = wcslen(suffix);
+    return n >= m && !_wcsicmp(value + n - m, suffix);
+}
+
+static int locations(int report) {
+    static wchar_t paths[8][32768];
+    const wchar_t *keys[] = {L"VAI_PROBE_PROFILE_TEMP", L"VAI_PROBE_LOCAL_TEMP", L"TEMP", L"TMP",
+                             NULL, L"HOME", L"LOCALAPPDATA", L"VAI_PROBE_PACKAGE_SUFFIX"};
+    for (int i = 0; i < 8; ++i) {
+        DWORD n = keys[i] ? GetEnvironmentVariableW(keys[i], paths[i], 32768) : GetTempPathW(32768, paths[i]);
+        int stage = i >= 2 && i <= 4 ? i + 1 : 40 + i;
+        if (!n) return failure(stage, GetLastError());
+        if (n >= 32768) return failure(stage, ERROR_INSUFFICIENT_BUFFER);
+        while (n && paths[i][n - 1] == L'\\') paths[i][--n] = 0;
+    }
+    for (int i = 2; i <= 4; ++i) {
+        const wchar_t *actual = paths[i];
+        int profile = same_directory(paths[0], actual), local = same_directory(paths[1], actual);
+        int consistent = same_directory(paths[2], actual);
+        if (report) {
+            /* Only classifications leave the restricted process, never host paths or names. */
+            printf("%s drive=%d home=%d localappdata=%d package=%d AC=%d short=%d "
+                   "profile_id=%d local_id=%d same_as_TEMP=%d\n",
+                   i == 2 ? "TEMP" : i == 3 ? "TMP" : "GetTempPathW", actual[1] == L':',
+                   !_wcsnicmp(paths[5], actual, wcslen(paths[5])),
+                   !_wcsnicmp(paths[6], actual, wcslen(paths[6])),
+                   ends_with(actual, paths[7]), ends_with(actual, L"\\AC\\Temp"), wcschr(actual, L'~') != NULL,
+                   profile, local, consistent);
+        } else if ((!profile && !local) || !consistent) {
+            return failure(i + 4, ERROR_INVALID_DATA);
+        }
+    }
+    return report ? 0 : writable(paths[2], 30);
 }
 
 static int scratch(const wchar_t *out) {
@@ -65,14 +108,7 @@ static int scratch(const wchar_t *out) {
     if (size >= 32768) return failure(1, ERROR_INSUFFICIENT_BUFFER);
     result = writable(expected, 20);
     if (result) return result;
-    size = GetEnvironmentVariableW(L"VAI_PROBE_PROFILE_TEMP", expected, 32768);
-    if (!size) return failure(2, GetLastError());
-    if (size >= 32768) return failure(2, ERROR_INSUFFICIENT_BUFFER);
-    result = check_temp(expected, L"TEMP", 3);
-    if (!result) result = check_temp(expected, L"TMP", 4);
-    if (!result) result = check_temp(expected, NULL, 5);
-    if (result) return result;
-    return writable(expected, 30);
+    return locations(0);
 }
 #else
 #include <arpa/inet.h>
@@ -107,6 +143,9 @@ static int network_denied(int port) {
 
 int ENTRY(int argc, ARG **argv) {
     const ARG *action = argv[argc - 1];
+#ifdef _WIN32
+    if (!wcscmp(action, L"locations")) return locations(1);
+#endif
     if (!COMPARE(action, TEXT_ARG("sleep"))) {
         PAUSE();
         return 1;

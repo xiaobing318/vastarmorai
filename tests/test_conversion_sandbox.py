@@ -50,9 +50,10 @@ def _tool(directory: Path, tool="ffprobe") -> Path:
 
 def _probe_status(code):
     stage, error = divmod(code, 65536)
-    names = {1: "GetEnvironmentVariableW(TMPDIR)", 2: "private profile TEMP marker",
+    names = {1: "GetEnvironmentVariableW(TMPDIR)", 40: "profile TEMP marker", 41: "job TEMP marker",
              3: "GetEnvironmentVariableW(TEMP)", 4: "GetEnvironmentVariableW(TMP)", 5: "GetTempPathW",
-             6: "unexpected AC Temp root", 7: "unexpected TempState", 8: "unexpected temp location"}
+             6: "unexpected TEMP", 7: "unexpected TMP", 8: "unexpected GetTempPathW",
+             45: "HOME", 46: "LOCALAPPDATA", 47: "profile suffix"}
     group, op = divmod(stage, 10)
     operations = ("GetFileAttributesW", "SetCurrentDirectoryW", "CreateFileW", "WriteFile",
                   "SetFilePointer", "ReadFile", "CloseHandle", "DeleteFileW")
@@ -221,9 +222,14 @@ def profile_cleanup(monkeypatch):
         def observe(job, root, data, sid, profile):
             profiles.append(profile)
             executable, args, env = stage(job, root, data, sid, profile)
-            expected = profile / "AC" / "Temp"
-            assert expected.is_dir() and Path(env["TEMP"]) == Path(env["TMP"]) == expected
-            env["VAI_PROBE_PROFILE_TEMP"] = str(expected)
+            suffix = Path(profile.name) / "AC" / "Temp"
+            local = root / "home" / "AppData" / "Local" / "Packages" / suffix
+            native = profile / "AC" / "Temp"
+            assert local.is_dir() and native.is_dir()
+            assert Path(env["TEMP"]) == Path(env["TMP"]) == local
+            env["VAI_PROBE_LOCAL_TEMP"] = str(local)
+            env["VAI_PROBE_PROFILE_TEMP"] = str(native)
+            env["VAI_PROBE_PACKAGE_SUFFIX"] = "\\" + str(suffix)
             return executable, args, env
 
         monkeypatch.setattr(platform, "_stage", observe)
@@ -256,7 +262,12 @@ def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_pa
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         args = ["{outdir}", "{input}", str(secret), str(listener.getsockname()[1]), "probe"]
-        assert _convert(probe, source=source, args=args) == b"isolated"
+        try:
+            assert _convert(probe, source=source, args=args) == b"isolated"
+        except ConversionError:
+            if sys.platform == "win32":
+                print(_convert(probe, args=["locations"]).decode("ascii"))
+            raise
     if all_packages:
         assert not list(temporary.iterdir())
     assert secret.read_bytes() == b"secret"
