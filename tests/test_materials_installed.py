@@ -74,6 +74,7 @@ def test_fresh_profile_uses_real_import_cli_before_any_model_or_server(tmp_path,
 
 def test_both_export_scopes_include_sealed_frames_and_exclude_private_drafts(tmp_path):
     from tests import materials_exchange_fixture as fixture
+    from tests.portable_materials import localize
     from vastarmorai_service_manager.materials_sync import backup
 
     seed = tmp_path / "seed"
@@ -88,6 +89,8 @@ def test_both_export_scopes_include_sealed_frames_and_exclude_private_drafts(tmp
         backup.export_database(repo.path, target, version=selected)
         versions.validate_export(repo.path, target, selected)
         fixture.verify_copy(Repository(target))
+        localize(target)
+        fixture.verify_reread(Repository(target))
 
 
 @pytest.mark.parametrize("fault", ["", "owner", "login", "write"])

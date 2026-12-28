@@ -22,7 +22,8 @@ def _reading(repo: Repository, *, repeat=False) -> dict:
     manifest = dict(source=item["digest"], policy=knowledge_motion.MOTION_POLICY, durationUs=100_000,
                     tools={"ffmpeg": knowledge_motion.FFMPEG_VERSION}, frames=[frame])
     approved = [_APPROVED, _DENIED] if repeat else [_APPROVED]
-    part = dict(location=_LOCATION, text="", visual=True, summary="合成样例", safety="allowed",
+    # The pixels have no native text. Approval never turns an inference into a literal.
+    part = dict(location=_LOCATION, text="", visual=True, literalCount=0, summary="合成样例", safety="allowed",
                 facts=approved.copy(), approved=approved.copy(), automatic=approved.copy(),
                 pending=[] if repeat else [_DENIED])
     item.update(name="合成画面.gif", model="second" if repeat else "first", frameSet=manifest,
