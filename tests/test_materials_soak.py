@@ -14,8 +14,10 @@ from tests import materials_soak as soak
 def _resources(n=180):
     samples = [dict(at=1000 + i * 5, ramAvailable=4000 + i, volumes=[dict(free=6000, path="/private/path")],
                     gpus=[dict(vramTotal=9000, vramUsed=2000 + i), dict(vramTotal=10000, vramUsed=1000)],
-                    models=[dict(name="model", status="loaded", slots=8, active=1, queued=0, context=8192,
-                                 used=211, secret="private-credential")]) for i in range(n)]
+                    models=[dict(role="main", name="model", status="loaded", slots=8, active=1, queued=0,
+                                 context=8192, used=211, secret="private-credential"),
+                            dict(role="embedding", name="model", status="loaded", slots=2, active=0)])
+               for i in range(n)]
     return dict(samples=samples, requests=[{"message": "private-query"}] * 20, intervalSeconds=5,
                 stale=False, requestsStale=False, servicesStale=False, services=[{"name": "private-service"}])
 

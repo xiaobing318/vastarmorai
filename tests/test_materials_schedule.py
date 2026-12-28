@@ -117,7 +117,9 @@ class _Site:
                 version=self.head.active, previousVersion=self.head.previous, revision=self.head.revision,
             ))
         assert path == schedule.soak.API_PATH + "/resources"
-        record = dict(at=self.now().timestamp(), models=[dict(name="Demo", status="loaded", slots=8, active=0)],
+        record = dict(at=self.now().timestamp(), models=[
+                          dict(role="embedding", name="Demo", status="sleeping", slots=1, active=0),
+                          dict(role="main", name="Demo", status="loaded", slots=8, active=0)],
                       ramAvailable=2000, gpus=[dict(vramTotal=5000, vramUsed=4500)], volumes=[dict(free=3000)])
         return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=dict(
             intervalSeconds=5, samples=[] if self.elapsed < self.warmup else [record], requests=[{"text": "secret-answer"}],

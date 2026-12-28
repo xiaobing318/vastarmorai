@@ -16,7 +16,7 @@ import uuid
 
 import httpx
 
-from tests import customer_stack, knowledge_samples, materials_installed as installed
+from tests import customer_stack, knowledge_samples, materials_installed as installed, resource_live
 from tests import materials_latency as latency, materials_scenarios as cases, materials_tool_contract as tools
 from tests.knowledge_formats import _isolated
 from tests.knowledge_live import _BASE, _status
@@ -302,7 +302,7 @@ def _resource_sample(client, model, last, observation):
     assert all(b > a for a, b in zip(stamps, stamps[1:])), "资源样本时间未递增"
     assert stamps[-1] - stamps[0] < 900 and stamps[-1] > last, "资源历史未滚动或时间窗口越界"
     latest = points[-1]
-    models = [item for item in latest["models"] if item["name"] == model]
+    models = list(resource_live._main_rows([latest], model))
     assert len(models) == 1 and models[0]["status"] == "loaded", "资源页未显示当前已加载模型"
     row = models[0]
     novel = [_headroom(p) for p in points if p["at"] > last]
