@@ -401,7 +401,10 @@ def _system_libraries(probe):
 def _check_private_directory(probe):
     # Create a unique synthetic fixture with normal inherited profile ACLs.
     # Never open an existing document, list a real directory or edit its ACL.
-    directory = sandbox.checked_path(Path.home()) / (".vai-private-test-" + uuid.uuid4().hex)
+    profile = sandbox.checked_path(Path.home())
+    assert profile == Path(os.environ["VASTARMORAI_HOME"]) / "profile"
+    profile.mkdir(exist_ok=True)  # The isolated pytest profile starts empty.
+    directory = profile / (".vai-private-test-" + uuid.uuid4().hex)
     directory.mkdir()
     try:
         with tempfile.NamedTemporaryFile(dir=directory, delete_on_close=False) as file:
