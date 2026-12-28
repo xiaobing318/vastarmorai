@@ -40,11 +40,13 @@ import psutil
 
 from scripts.linux_package import stage_test_launchers
 from scripts.package_validation import verified_bundle
+from scripts.temporary_workspace import _directory_id, _recover, temporary_workspace
 from tests import customer_stack, materials_installed, materials_latency, materials_live
-from tests import knowledge_recall, materials_stages as stages, model_presets
+from tests import knowledge_recall, materials_stages as stages, materials_watch, model_presets
 from tests.materials_versions import API
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
+from vastarmorai_mcp_runtime.paths import checked_path
 from vastarmorai_service_manager import __version__, processes
 from vastarmorai_service_manager.analytics_sampler import loaded_workers
 
@@ -630,6 +632,29 @@ def _calibration_release(release: str) -> None:
         raise ValueError(f"校准程序需要 {__version__} 安装包")
 
 
+def _recover_calibration(folder: Path, owner: dict) -> None:
+    if folder != Path(owner["path"]):
+        return
+    build = checked_path(folder / "build")
+    if build.exists():
+        _directory_id(build)
+        _recover(build, "knowledge-live-p3_", strict=True, recover=materials_watch.recover)
+        if any(build.iterdir()):
+            raise RuntimeError("无法确认校准工作区已回收，已保留现场")
+
+
+def _workspace(stack: ExitStack, parent: Path, calibrate: int) -> Path:
+    # The packaged supervisor accepts calibration-width only in build/knowledge-live-*/stack/home.
+    if calibrate and parent.name != "build":
+        isolated = stack.enter_context(temporary_workspace(
+            checked_path(parent), "knowledge-calibration-p3_", strict=True,
+            recover=_recover_calibration, before_cleanup=_recover_calibration,
+        ))
+        parent = Path(isolated) / "build"
+        parent.mkdir(mode=0o700)
+    return stack.enter_context(materials_installed.workspace(parent, "knowledge-live-"))
+
+
 def _wave_import(client, gateway, db, count: int) -> dict:
     """Submit only rendered pixels. Each run has a new dataset and distinct scan labels."""
     from tests.deep_samples import _page
@@ -799,7 +824,7 @@ def main() -> None:
     signal.alarm(args.timeout_hours * 3600)
     try:
         with ExitStack() as stack:
-            root = stack.enter_context(materials_installed.workspace(args.work_root, "knowledge-live-"))
+            root = _workspace(stack, args.work_root, args.calibrate)
             cli, args.release = args.cli, __version__
             if args.package:
                 bundle = stack.enter_context(verified_bundle(args.package.absolute(), args.sha256, work_root=root))

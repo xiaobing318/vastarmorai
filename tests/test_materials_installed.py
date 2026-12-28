@@ -17,6 +17,56 @@ from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
+@pytest.mark.parametrize("fault", ["", "owner", "login", "write"])
+def test_long_session_renews_before_sending_and_never_repeats_writes(monkeypatch, capsys, fault):
+    now, checks, logins, writes = [0], [], [], []
+    monkeypatch.setattr(installed, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def verify():
+        checks.append(now[0])
+        if fault == "owner" and len(checks) > 1:
+            raise ValueError("instance changed")
+
+    def request(message):
+        if message.url.path == admin_auth.API_PATH + "/login":
+            assert json.loads(message.content) == {"password": "private-password"}
+            logins.append(now[0])
+            if fault == "login" and len(logins) > 1:
+                return httpx.Response(401)
+            cookie = f"session=private-cookie-{len(logins)}; Path=/; HttpOnly"
+            return httpx.Response(200, headers={"Set-Cookie": cookie},
+                                  json={"authenticated": True, "csrfToken": f"private-csrf-{len(logins)}"})
+        assert message.headers["Cookie"] == f"session=private-cookie-{len(logins)}"
+        if message.url.path == installed.API + "/export":
+            assert "X-CSRF-Token" not in message.headers
+            return httpx.Response(403)
+        assert message.headers["X-CSRF-Token"] == f"private-csrf-{len(logins)}"
+        if message.method == "POST":
+            writes.append(message.content)
+            return httpx.Response(401 if fault == "write" else 202)
+        return httpx.Response(200)
+
+    with installed.AdminClient("http://127.0.0.1:8010", verify, transport=httpx.MockTransport(request)) as client:
+        client.login("private-password")
+        now[0] = 6 * 3600 - 1
+        client.get(installed.API + "/status").raise_for_status()
+        assert logins == [0]
+        now[0] += 1
+        if fault in {"owner", "login"}:
+            with pytest.raises(ValueError if fault == "owner" else httpx.HTTPStatusError):
+                client.post(installed.API + "/update", json={})
+            assert not writes and len(logins) == (1 if fault == "owner" else 2)
+        else:
+            result = client.post(installed.API + "/update", json={})
+            assert result.status_code == (401 if fault == "write" else 202)
+            assert writes == [b"{}"] and logins == [0, 6 * 3600]
+            for hour in (8, 18, 24):
+                now[0] = hour * 3600
+                client.get(installed.API + "/status").raise_for_status()
+            assert logins == checks == [0, 6 * 3600, 18 * 3600, 24 * 3600]
+    assert "private-" not in "".join(capsys.readouterr())
+
+
 @pytest.mark.parametrize("materials_only", [True, False])
 def test_isolated_profiles_start_with_local_runtime_settings(monkeypatch, tmp_path, materials_only):
     private = ("AWS_SECRET_ACCESS_KEY", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",

@@ -56,7 +56,7 @@ from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.embedding_client import request_embeddings
 from vastarmorai_mcp_runtime import paths as runtime_paths
 from vastarmorai_service_manager import processes, state
-from vastarmorai_service_manager.admin_auth import API_PATH
+from vastarmorai_service_manager.admin_auth import API_PATH, SESSION_SECONDS
 from vastarmorai_service_manager.config import startup_timeout
 from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
 from vastarmorai_service_manager.materials_sync.limits import CrawlLimits, crawl_options
@@ -84,6 +84,41 @@ def _check_crawl_defaults(sync: dict, *, legacy: bool) -> None:
 def sync_settings(client: httpx.Client) -> dict:
     data = client.get(API + "/settings").raise_for_status().json()
     return {"revision": data["revision"], "settings": data["settings"]}
+
+
+class AdminClient(httpx.Client):
+    """Renew a private session before building the next request, even after a long console pause."""
+
+    def __init__(self, origin: str, verify_owner, *, transport=None):
+        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", origin):
+            raise ValueError("管理接口必须属于本机隔离服务")
+        super().__init__(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=60, transport=transport)
+        self._origin = self.base_url
+        self._verify_owner = verify_owner
+        self._password = None
+        self._renewal = threading.Lock()
+
+    def login(self, password: str) -> None:
+        if self.base_url != self._origin:
+            raise ValueError("隔离管理地址已更换")
+        self._verify_owner()
+        # Bypass our hook for this one login. Never replay an upload, update or any other user action.
+        request = super().build_request("POST", API_PATH + "/login", json={"password": password})
+        reply = self.send(request).raise_for_status()
+        body = reply.json()
+        if not reply.cookies or body.get("authenticated") is not True or not body.get("csrfToken"):
+            raise ValueError("隔离管理会话未建立")
+        if self._password is None:
+            assert self.post(API + "/export", json={}).status_code == 403
+        self.headers["X-CSRF-Token"] = body["csrfToken"]
+        self._password = password
+        self._renew_at = time.monotonic() + SESSION_SECONDS * 3 / 4
+
+    def build_request(self, method, url, **kwargs):
+        with self._renewal:
+            if self._password and time.monotonic() >= self._renew_at:
+                self.login(self._password)
+            return super().build_request(method, url, **kwargs)
 
 
 def wait_minutes(settings: dict) -> int:
@@ -444,7 +479,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             print("Verified preset-only chat model list:", model_name, flush=True)
         if getattr(args, "live", False):
             print("Verified runtime preset", reference.name, flush=True)
-        with httpx.Client(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=60) as client:
+        with AdminClient(origin, lambda: model_presets.owned_runtime(config, runtime, root / "profile")) as client:
             assert client.get(API + "/status").status_code == 401
             if restart:
                 assert not setup.exists()
@@ -452,9 +487,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
                 assert Path(runtime["adminSetupCodePath"]) == setup
                 client.post(API_PATH + "/setup", json={"code": setup.read_text().strip(),
                                                        "password": password}).raise_for_status()
-            login = client.post(API_PATH + "/login", json={"password": password}).raise_for_status().json()
-            assert client.post(API + "/export", json={}).status_code == 403
-            client.headers["X-CSRF-Token"] = login["csrfToken"]
+            client.login(password)
             print(f"Private {model_name} {gateway} and admin {origin} ready", flush=True)
             from tests import materials_resources
 

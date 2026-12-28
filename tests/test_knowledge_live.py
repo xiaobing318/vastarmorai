@@ -3,6 +3,8 @@
 from contextlib import asynccontextmanager, nullcontext
 from hashlib import sha256
 import json
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import zlib
 
@@ -43,6 +45,67 @@ def test_calibration_requires_exact_release(monkeypatch):
     for rejected in ("1.2.2", "1.2.4"):
         with pytest.raises(ValueError, match="校准程序"):
             live._calibration_release(rejected)
+
+
+@pytest.mark.skipif(live.sys.platform != "linux", reason="Linux calibration workspace")
+@pytest.mark.parametrize("base", ["build", "自定义 scratch"])
+@pytest.mark.parametrize("width", [0, 4])
+def test_calibration_uses_the_packaged_marker_boundary(tmp_path, monkeypatch, base, width):
+    from vastarmorai_service_manager import state
+    from vastarmorai_service_manager.materials_sync import vision_calibration
+
+    parent = tmp_path / base
+    parent.mkdir()
+    unrelated = parent / "build"
+    unrelated.mkdir()
+    (unrelated / "keep").write_bytes(b"existing")
+    with live.ExitStack() as stack:
+        root = live._workspace(stack, parent, width)
+        assert root.is_relative_to(parent) and root.name.startswith("knowledge-live-p3_")
+        assert root.parent != unrelated
+        if width:
+            assert root.parent.name == "build"
+        else:
+            assert root.parent == parent
+        home = root / "stack/home"
+        config = home / "config/vastarmorai.json"
+        state.write_json(config, {})
+        monkeypatch.setenv("VASTARMORAI_HOME", str(home))
+        assert vision_calibration.testing(config) is None
+        if width:
+            live._calibration_width(root, width)
+            marker = root / "calibration-width"
+            assert marker.stat().st_mode & 0o777 == 0o600
+            assert vision_calibration.testing(config) == root
+            assert vision_calibration.width(root) == width
+            marker.chmod(0o644)
+            assert vision_calibration.testing(config) is None
+    assert list(parent.iterdir()) == [unrelated] and (unrelated / "keep").read_bytes() == b"existing"
+
+
+@pytest.mark.skipif(live.sys.platform != "linux", reason="Linux calibration workspace")
+def test_killed_calibration_recovers_only_the_nested_private_build(tmp_path):
+    script = """
+import os, signal, sys
+from pathlib import Path
+from contextlib import ExitStack
+sys.path.insert(0, sys.argv[1])
+from tests import knowledge_live
+with ExitStack() as stack:
+    root = knowledge_live._workspace(stack, Path(sys.argv[2]), 3)
+    knowledge_live._calibration_width(root, 3)
+    print(root, flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+    child = subprocess.run([live.sys.executable, "-IB", "-c", script, live.materials_installed.smoke.PROJECT,
+                            tmp_path], capture_output=True, text=True, timeout=20)
+    assert child.returncode == -live.signal.SIGKILL, child.stderr
+    root = Path(child.stdout.strip())
+    assert root.parents[2] == tmp_path and (root / "calibration-width").is_file()
+    with live.ExitStack() as stack:
+        fresh = live._workspace(stack, tmp_path, 2)
+        assert not root.parents[1].exists() and fresh.is_dir()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.skipif(live.sys.platform != "linux", reason="Requires Linux checkout launcher")

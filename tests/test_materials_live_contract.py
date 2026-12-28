@@ -475,14 +475,29 @@ def test_restart_checks_read_only_receipt_and_task_against_the_live_wal(
     assert ticket["token"] not in output and receipt["receipt"] not in output
 
 
-def test_sustained_run_requires_active_foreground_and_completed_background(monkeypatch, capsys):
+@pytest.mark.parametrize("minutes", [30, 480])
+def test_sustained_run_requires_active_foreground_and_completed_background(monkeypatch, capsys, minutes):
     from contextlib import nullcontext
 
-    seconds, calls, jobs = [0], [], []
+    seconds, calls, jobs, logins = [0], [], [], []
 
-    def update(url, *, json):
-        assert url == soak.API + "/settings" and json["settings"] == {"maxVersions": 1}
-        return httpx.Response(200, request=httpx.Request("PUT", "http://localhost"), json=json)
+    def request(message):
+        path = message.url.path
+        if path == soak.API_PATH + "/login":
+            logins.append(seconds[0])
+            return httpx.Response(200, headers={"Set-Cookie": f"session={len(logins)}; Path=/"},
+                                  json={"authenticated": True, "csrfToken": f"csrf-{len(logins)}"})
+        if path == soak.API + "/export":
+            return httpx.Response(403)
+        assert seconds[0] < logins[-1] + installed.SESSION_SECONDS
+        assert message.headers["Cookie"] == f"session={len(logins)}"
+        assert message.headers["X-CSRF-Token"] == f"csrf-{len(logins)}"
+        if path == soak.API + "/status":
+            return httpx.Response(200, json=dict(available=True, documentCount=1, assetCount=1,
+                                                 visionProgress={"unreleased": 0}, running=False, visionStatus="ready"))
+        body = json.loads(message.content)
+        assert path == soak.API + "/settings" and body["settings"] == {"maxVersions": 1}
+        return httpx.Response(200, json=body)
 
     def submit(client, files, *, mode):
         assert mode == "append" and len(files) == 1
@@ -491,20 +506,24 @@ def test_sustained_run_requires_active_foreground_and_completed_background(monke
 
     monkeypatch.setattr(soak, "time", SimpleNamespace(monotonic=lambda: seconds[0],
                                                       sleep=lambda delta: seconds.__setitem__(0, seconds[0] + delta)))
+    monkeypatch.setattr(installed, "time", soak.time)
     monkeypatch.setattr(soak.installed, "sync_settings", lambda c: {"revision": 1})
     monkeypatch.setattr(soak, "_ask", lambda *_: nullcontext("chat"))
     monkeypatch.setattr(soak, "catalog", lambda c: {"items": [1]})
     monkeypatch.setattr(soak, "_runtime", lambda *_: (None, {"runId": "active"}))
     monkeypatch.setattr(soak, "_status", lambda c: {
         "batches": [dict(id=len(jobs), status="completed", done=1, total=1)]})
-    monkeypatch.setattr(soak, "status", lambda c: {"visionProgress": {"unreleased": 0}, "running": False,
-                                                  "visionStatus": "ready"})
     monkeypatch.setattr(soak, "_verify_note", lambda *args: None)
     monkeypatch.setattr(soak.cases, "_submit", submit)
     monkeypatch.setattr(soak.latency, "_request", lambda *args: calls.append(1))
-    soak._sustain(SimpleNamespace(put=update), "", None, "Demo", "", "active", 30, b"note", "23 L/min")
-    assert seconds[0] == 1800 and len(calls) >= 30 and len(set(jobs)) == len(jobs) == 6
-    summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+    with installed.AdminClient("http://127.0.0.1:8010", lambda: None, transport=httpx.MockTransport(request)) as client:
+        client.login("private-password")
+        soak._sustain(client, "", None, "Demo", "", "active", minutes, b"note", "23 L/min")
+    assert seconds[0] == minutes * 60 and len(calls) >= minutes and len(set(jobs)) == len(jobs) == minutes // 5
+    assert logins == ([0] if minutes == 30 else [0, 6 * 3600])
+    output = capsys.readouterr().out
+    assert "private-password" not in output and "csrf-" not in output
+    summary = json.loads(output.splitlines()[-1])
     assert summary["completedBatches"] == len(jobs) and summary["retainedVersions"] == 1
 
 
