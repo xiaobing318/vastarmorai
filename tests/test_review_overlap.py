@@ -56,19 +56,20 @@ async def _website(repo, model, data):
     return repo.sources()[_MANUAL]["understanding"]["fragments"][0]
 
 
-async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initial=False):
+async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initial=False, witnessed=False):
     async def read(client, slot, prompt, *args, **kwargs):
         if "候选" in prompt.splitlines()[-1]:
             return supported(prompt)
         if "noInformation" in prompt:
             return _proposal(candidate)
         assert "ORIOLE" not in prompt
-        return _blind() if initial and source == "official" else _blind(candidate)
+        return _blind() if initial and (source == "official" or not witnessed) else _blind(candidate)
 
     repo.vision_model = model
     if source == "manual":
         worker, probe = service.__wrapped__(repo, monkeypatch)
-        pending_reading(worker.vision, lambda: initial or model == "inspect")
+        if witnessed:
+            pending_reading(worker.vision, lambda: True)
         monkeypatch.setattr(knowledge_understand, "understand", understand)
         worker.vision.identities["visual"] = model
     monkeypatch.setattr(vision_model, "deep_complete", read)
@@ -243,7 +244,7 @@ async def test_publication_holds_a_rephrased_comparison_at_the_same_pdf_location
     pdf = _pdf([b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q"])
     subject = {"full": "ORIOLE 单卡", "omitted": "单卡下，ORIOLE", "joined": "ORIOLE AI PRO X17 单卡"}[form]
     original = f"{subject} 解码速度{relation} 42 tokens/s"
-    before = await _scan(repo, source, monkeypatch, "first", original, data=pdf, initial=True)
+    before = await _scan(repo, source, monkeypatch, "first", original, data=pdf, initial=True, witnessed=action == "revoke")
     assert original in before["pending"]
     if action == "revoke":
         await _decision(repo, source, monkeypatch, "approve", original)
@@ -271,7 +272,7 @@ async def test_publication_holds_a_rephrased_comparison_at_the_same_pdf_location
 async def test_alias_cannot_reissue_a_traceable_human_veto(repo, monkeypatch, tmp_path, source, action, mode):
     rate = dict(_RATE, subject=_FULL["subject"])
     original = visual_fact(rate)
-    await _scan(repo, source, monkeypatch, "first", rate, data=_picture(), initial=True)
+    await _scan(repo, source, monkeypatch, "first", rate, data=_picture(), initial=True, witnessed=action == "revoke")
     if action == "revoke":
         await _decision(repo, source, monkeypatch, "approve", original)
         assert await _visible(repo, source, original)
@@ -301,7 +302,8 @@ async def test_alias_cannot_reissue_a_traceable_human_veto(repo, monkeypatch, tm
 @pytest.mark.parametrize("action", ["reject", "revoke"])
 @pytest.mark.parametrize("mode", ["restart", "single", "all", "rollback", "replace"])
 async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypatch, tmp_path, source, action, mode):
-    before = await _scan(repo, source, monkeypatch, "first", _FULL, data=_picture(), initial=True)
+    before = await _scan(repo, source, monkeypatch, "first", _FULL, data=_picture(),
+                         initial=True, witnessed=action == "revoke")
     text = visual_fact(_FULL)
     assert before["pending"] == [text]
     if action == "revoke":
@@ -336,7 +338,7 @@ async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypat
             part = await _scan(repo, source, monkeypatch, f"other-{index}", row)
             assert visual_fact(row) in part["automatic"]
             assert await _visible(repo, source, visual_fact(row))
-        await _scan(repo, source, monkeypatch, "inspect", _SHORT)
+        await _scan(repo, source, monkeypatch, "inspect", _SHORT, witnessed=True)
         await _decision(repo, source, monkeypatch, "approve", visual_fact(_SHORT))
         part = await _scan(repo, source, monkeypatch, "inspect-again", _SHORT)
         assert visual_fact(_SHORT) not in part.get("automatic", [])
