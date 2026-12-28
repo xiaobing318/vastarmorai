@@ -402,6 +402,29 @@ async def test_stream_before_blocked_slot_observation_never_grants_ownership(ser
     assert "never log this" not in caplog.text and "private" not in caplog.text
 
 
+async def test_late_http_trailer_never_counts_as_a_quiet_sample():
+    class Delayed(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'[{"id":0,"is_processing":false}]'
+            await asyncio.sleep(.5)
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Delayed()
+
+    def respond(request):
+        return httpx.Response(200, headers={"transfer-encoding": "chunked"}, stream=stream)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://localhost") as client:
+        with pytest.raises(model.SlowTrailer):
+            with model.drain_reads():
+                await asyncio.wait_for(model.slot_snapshot(client), .3)
+        assert stream.closed
+
+
 async def test_handoff_waits_for_two_idle_rounds_while_final_residency_still_guards_the_worker(server, monkeypatch):
     from vastarmorai_service_manager.gateway_priority import InferenceHandoff
 

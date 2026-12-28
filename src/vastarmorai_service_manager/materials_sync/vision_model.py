@@ -251,9 +251,47 @@ def reasoning(level: str | Execution, started: Callable[[], None] | None = None,
     return _INFERENCE.set(_Inference(level, started, observe, outbound))
 
 
+class SlowTrailer(TimeoutError):
+    """No terminating HTTP chunk. Nothing from this sample can establish ownership or release."""
+
+
+_DRAIN = ContextVar("release_observation", default=False)
+
+
+def drain_reads():
+    return _DRAIN.set(True)
+
+
+async def _drain_rows(client: httpx.AsyncClient):
+    # The router can send the entire JSON immediately, then wait half a
+    # second for its proxy pipe to close. Never accept an unfinished reply.
+    async with client.stream("GET", "/slots", params={"autoload": "false"}, timeout=2,
+                             headers={"Accept-Encoding": "identity"}) as reply:
+        reply.raise_for_status()
+        if reply.headers.get("transfer-encoding", "").lower() != "chunked":
+            await reply.aread()
+            return reply.json()
+        body = bytearray()
+        timer = asyncio.timeout(None)
+        try:
+            async with timer:
+                async for data in reply.aiter_bytes():
+                    body.extend(data)
+                    if data.rstrip().endswith(b"]"):
+                        timer.reschedule(asyncio.get_running_loop().time() + .025)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            raise SlowTrailer from None
+        return json.loads(body)
+
+
 async def _slot_rows(client: httpx.AsyncClient) -> dict[int, dict]:
-    reply = await client.get("/slots", params={"autoload": "false"}, timeout=2)
-    items = reply.raise_for_status().json()
+    if _DRAIN.get():
+        items = await _drain_rows(client)
+    else:
+        reply = await client.get("/slots", params={"autoload": "false"}, timeout=2)
+        items = reply.raise_for_status().json()
     if not isinstance(items, list) or not items:
         raise ValueError("缺少模型槽位信息")
     states = {}

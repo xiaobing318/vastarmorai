@@ -512,6 +512,7 @@ class _Wave:
         # Only an already attributed task can survive a transient read failure.
         # Recheck its process before restarting the two-sample release proof.
         retries = 0
+        stalled = 0
         while True:
             try:
                 if retries:
@@ -522,7 +523,21 @@ class _Wave:
                     # The stream is already closed. Read promptly, then confirm
                     # idle again on a separate server round before reusing slots.
                     await asyncio.sleep(.01)
-                    rows = await model.slot_snapshot(self.client)
+                    if stalled < 2 and all(lane.accepted for lane in targets):
+                        try:
+                            with model.drain_reads():
+                                rows = await model.slot_snapshot(self.client)
+                        except model.SlowTrailer:
+                            if self.uncertain or not model.alive(self.worker):
+                                raise _Unreleased from None
+                            # Drop the connection and both observations. The
+                            # next authenticated round must start from zero.
+                            self.quiet = 0
+                            stalled += 1
+                            self.diagnostic(targets, deadline, "retry", "SlowTrailer")
+                            continue
+                    else:
+                        rows = await model.slot_snapshot(self.client)
                     self.release_reads += 1
                     if rows.keys() != set(self.slots):
                         self.uncertain = "slot-set-changed"
