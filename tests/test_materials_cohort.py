@@ -77,6 +77,9 @@ def test_seed_copy_keeps_complete_documents_and_no_private_draft(tmp_path):
     assert cohort.inventory(dest).documents == len(selected) < cohort.inventory(original).documents
     assert {r.section for r in selected} == set(cohort.CATEGORY_DIRECTORIES)
     assert all(row.path not in run.path.read_text(encoding="utf-8") for row in selected)
+    assert all(row.query and row.identifiers().keys() == {"item", "query", "expected"} for row in selected)
+    assert all(all(digest in run.path.read_text(encoding="utf-8") for digest in row.identifiers().values())
+               for row in selected)
     with cohort.database.reader(dest) as db:
         assert db.execute("SELECT count(*) FROM versions").fetchone() == (1,)
         assert not db.execute("SELECT 1 FROM tasks").fetchone()

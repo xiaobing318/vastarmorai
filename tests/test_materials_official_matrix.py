@@ -52,11 +52,13 @@ def _pin():
 
 def _page(path="Products/secret-one.md", *, ready=True, auto=True, eligible=True):
     identity = sha256(path.encode()).hexdigest()
-    original = matrix.materials_cohort.Original("Products", path, identity, eligible, False, 0, frozenset({"text"}))
+    raw = "# " + path.split("/")[-1].removesuffix(".md") + "\n- GPU容量：13 GB"
+    original = matrix.materials_cohort.Original("Products", path, identity, eligible, False, 0, frozenset({"text"}),
+                                                *matrix.materials_cohort.question(raw, {}))
     source = {"htmlSha256": identity} if auto else {}
     copy = dict(binding=identity, processor="7" * 64, executionProcessor=matrix._execution(*_pin()), state="ready",
                 reasoningEffort="high", fragments=[]) if ready and eligible else {}
-    return matrix._Page(original, "", source, {}, copy, {})
+    return matrix._Page(original, raw, source, {}, copy, {})
 
 
 def test_position_tied_to_run_dispatch_real_body_and_member(monkeypatch, tmp_path):
@@ -151,13 +153,28 @@ def _reply(head, query, doc, **changes):
               content=[NS(text=matrix.wire._prefix(data) + json.dumps(data, ensure_ascii=False))])
 
 
+@pytest.mark.parametrize("values", [("速度：27 FPS", "速度：44 FPS"), ("固件：甲", "缓存：56 MB")])
+def test_published_multiline_excerpt_cannot_write_the_comparison_question(values):
+    page = _page("ServiceSupport/guide.md")
+    page.raw = "# 安装指南\n\n请检查安装位置。"
+    query, expected = matrix.materials_cohort.question(page.raw, page.source)
+    page.original = replace(page.original, query=query, expected=expected)
+    base = page.raw
+    questions = []
+    for value in values:
+        page.raw = base + "\n\n## 官网原件核验摘录\n\n- 附录\n" + value + "\n结束"
+        assert matrix.materials_cohort.question(page.raw, page.source) == (query, expected)
+        questions.append(matrix._probe(page))
+    assert questions == [("安装指南", ())] * len(values)
+
+
 def test_parameter_requires_a_verified_returned_passage_from_expected_page():
     head = NS(active=1, epoch=2)
     page, other = _page(), _page("Products/secret-two.md")
     doc, second = _document(page), _document(other)
     docs = {d.relative_path: d for d in (doc, second)}
     snapshot = NS(restricted_paths={}, measurements={})
-    query, expected = matrix._probe(page, doc)
+    query, expected = matrix._probe(page)
     assert expected == ("GPU容量", "13 GB") and "13 GB" not in query and doc.title in query
 
     def inspect(reply):
@@ -189,7 +206,7 @@ def test_approved_dual_album_binding_can_supply_another_official_category():
     doc.source_url = "https://mp.weixin.qq.com/s/sample"
     doc.metadata.update(page_type="technical_support_article", source_url=doc.source_url,
                         wechat_categories=["SocialMedia", "ServiceSupport"])
-    query, expected = matrix._probe(page, doc)
+    query, expected = matrix._probe(page)
     reply = _reply(head, query, doc, category="ServiceSupport")
     data = reply.structuredContent
     data["results"][0]["pageType"] = doc.metadata["page_type"]

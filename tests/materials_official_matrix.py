@@ -23,6 +23,7 @@ import httpx
 from tests import customer_stack, knowledge_live, materials_campaign_chat, materials_cohort, materials_evidence as traces
 from tests import materials_installed as installed, materials_live, materials_poll, materials_replay, materials_stages as stages
 from tests import materials_tool_contract as wire, materials_visuals, pixel_permissions
+from tests.materials_cohort import _parameter
 from tests.materials_versions import API
 from tests.validation_report import Report
 from vastarmorai_mcp_materials import (
@@ -30,7 +31,7 @@ from vastarmorai_mcp_materials import (
     pixel_access, vector_store,
 )
 from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_mcp_materials.documents import _evidence_status, _in_category, _two_column_table_cells, parse_document
+from vastarmorai_mcp_materials.documents import _evidence_status, _in_category, parse_document
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 from vastarmorai_mcp_materials.preview_observations import OBSERVATION_PREFIX
 from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
@@ -424,31 +425,11 @@ def _archives(db, head, budget):
     return count
 
 
-def _parameter(line):
-    """Keep an exact field and value together, including the unit and qualifiers."""
-    if table := _two_column_table_cells(line):
-        return table
-    if pair := re.fullmatch(r"(?:[-*+] )?([^：:|/\n]{1,36})[：:][ \t]*([^\n]{1,100})", line.strip()):
-        return pair[1].strip(), pair[2].strip()
-    return ()
-
-
-def _probe(page, document):
-    """Prefer an original parameter to a generated fact. Never supply the answer in the question."""
-    facts = page.source.get("facts", {})
-    owner = next(iter(facts.get("skus", ())), document.title)
-    fields = [pair for line in document.body.splitlines() if (pair := _parameter(line))]
-    labels = []
-    for name in ("specifications", "overview"):
-        for pair in facts.get(name, ()):
-            if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                labels.append((str(pair[0]).strip(), str(pair[1]).strip()))
-    for label, value in (*labels, *fields):
-        if (label and value and label not in ("参数", "字段", "项目", "型号", "产品编号")
-                and re.search(r"\w", label) and value not in owner and "http" not in value
-                and not value.startswith("//") and (label, value) in fields):
-            return f"{owner[:96]} {label[:36]}", (label, value)
-    return document.title[:128], ()
+def _probe(page):
+    """Use only the question and expected value sealed by the original selection."""
+    item = page.original
+    _require(item.eligible and not item.restricted and item.query, "unbound-question")
+    return item.query, item.expected
 
 
 def _previews(reply, db, head, policy, permits):
@@ -532,12 +513,11 @@ async def _queries(gateway, model, run, budget, head, pages, snapshot, db, polic
             if not page.original.eligible:
                 continue
             budget.remaining()
-            query, expected = _probe(page, docs[path])
+            query, expected = _probe(page)
             reply = await chat.session.call_tool(tools[page.original.section], {"query": query, "limit": 5})
             result = _citation(reply, head, page, query, expected, snapshot, docs,
                                db=db, policy=policy, permits=permits)
-            run.event("official-query", digests=dict(item=page.original.fingerprint,
-                      query=sha256(query.encode()).hexdigest()), **result)
+            run.event("official-query", digests=page.original.identifiers(), **result)
             totals.update(result)
 
             def verify(reply, actual_query, category):

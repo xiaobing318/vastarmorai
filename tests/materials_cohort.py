@@ -1,16 +1,18 @@
 """Select complete, repeatable originals before any model sees the comparison set."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 
 from tests.materials_capture import inventory
 from tests.validation_report import Report, digest_file
 from vastarmorai_mcp_materials import database, official_copies
+from vastarmorai_mcp_materials.documents import _first_heading, _two_column_table_cells
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES
 from vastarmorai_mcp_runtime.paths import checked_path
 from vastarmorai_service_manager.materials_sync import backup, official_store, portable, repository
@@ -25,6 +27,41 @@ class Original:
     restricted: bool
     links: int
     roles: frozenset[str]
+    query: str = field(repr=False, default="")
+    expected: tuple[str, ...] = field(repr=False, default=())
+
+    def identifiers(self):
+        return dict(item=self.fingerprint, query=sha256(self.query.encode()).hexdigest(),
+                    expected=sha256(json.dumps(self.expected, separators=(",", ":")).encode()).hexdigest())
+
+
+def _parameter(line):
+    """Keep an exact field and value together, including the unit and qualifiers."""
+    if table := _two_column_table_cells(line):
+        return table
+    if pair := re.fullmatch(r"(?:[-*+] )?([^：:|/\n]{1,36})[：:][ \t]*([^\n]{1,100})", line.strip()):
+        return pair[1].strip(), pair[2].strip()
+    return ()
+
+
+def question(raw: str, source: dict) -> tuple[str, tuple[str, ...]]:
+    """Choose once, before inference. Neither a later excerpt nor an answer can write the gold field."""
+    metadata, body = official_copies.page(raw)
+    title = str(metadata.get("title") or _first_heading(body) or metadata.get("source_url") or "未命名资料").strip()
+    facts = source.get("facts", {})
+    owner = next(iter(facts.get("skus", ())), title)
+    fields = [pair for line in body.splitlines() if (pair := _parameter(line))]
+    labels = []
+    for name in ("specifications", "overview"):
+        for pair in facts.get(name, ()):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                labels.append((str(pair[0]).strip(), str(pair[1]).strip()))
+    for label, value in (*labels, *fields):
+        if (label and value and label not in ("参数", "字段", "项目", "型号", "产品编号")
+                and re.search(r"\w", label) and value not in owner and "http" not in value
+                and not value.startswith("//") and (label, value) in fields):
+            return f"{owner[:96]} {label[:36]}", (label, value)
+    return title[:128], ()
 
 
 def _originals(store: repository.Repository) -> dict[str, Original]:
@@ -62,10 +99,11 @@ def _originals(store: repository.Repository) -> dict[str, Original]:
                 if "spreadsheet" in (mime or ""):
                     roles.add("workbook")
             # Paths and order participate in identity. Do not log them.
-            payload = [path, section, raw, json.loads(source), restricted, page, links]
+            original = json.loads(source)
+            payload = [path, section, raw, original, restricted, page, links]
             digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             result[path] = Original(section, path, digest, path in available, bool(restricted),
-                                    len(links), frozenset(roles))
+                                    len(links), frozenset(roles), *question(raw, original))
     return result
 
 
@@ -145,6 +183,6 @@ def create(source: Path, destination: Path, *, expected: str, seed: int, run: Re
               eligible=sum(r.eligible for r in before.values()), selected=len(selected),
               comparison=sum(r.eligible for r in selected), pages=sample.pages, assets=sample.assets)
     for row in selected:
-        run.event("sample-" + row.section, digests={"item": row.fingerprint}, eligible=row.eligible,
+        run.event("sample-" + row.section, digests=row.identifiers(), eligible=row.eligible,
                   restricted=row.restricted, links=row.links, **dict.fromkeys(row.roles, True))
     return selected

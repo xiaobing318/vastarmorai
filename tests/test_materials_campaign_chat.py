@@ -50,7 +50,7 @@ def rig(monkeypatch, tmp_path):
     other.category = "ServiceSupport"
     docs = {d.relative_path: d for d in (doc, other)}
     fixture = NS(page=page, doc=doc, other=other, returned=doc, changes={}, exchanges=[], dispatched=[],
-                 probe=matrix._probe(page, doc))
+                 probe=matrix._probe(page))
 
     async def call(name, args):
         fixture.dispatched.append((name, args))
@@ -116,7 +116,7 @@ async def test_independent_question_exact_evidence_and_first_visible_answer(rig,
     assert b"13 GB" not in first.content
     tool = json.loads(final.content)["messages"][-1]
     assert tool["role"] == "tool" and tool["tool_call_id"] == "call-0" and "13 GB" in tool["content"]
-    assert rig.digests == dict(item=rig.page.original.fingerprint, query=sha256(rig.probe[0].encode()).hexdigest(),
+    assert rig.digests == dict(rig.page.original.identifiers(),
                                answer=sha256((" " + _ANSWER).encode()).hexdigest())
 
 
@@ -211,7 +211,8 @@ async def test_request_budget_does_not_dispatch_unusable_last_batch(rig):
 
 async def test_no_original_pair_keeps_citation_observable_but_value_unscored(rig):
     rig.doc.body = "无参数的栏目简介"
-    rig.probe = matrix._probe(rig.page, rig.doc)
+    rig.page.original = replace(rig.page.original, query=rig.doc.title, expected=())
+    rig.probe = matrix._probe(rig.page)
     assert not rig.probe[1]
     result = await rig.ask(_calls(), _answer())
     assert result["chatNoExpected"] == result["chatInsufficient"] == result["chatCited"] == 1

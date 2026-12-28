@@ -122,7 +122,7 @@ def _batch(calls, offered, seen, key):
 
 
 def _values(lines, expected):
-    from tests.materials_official_matrix import _parameter
+    from tests.materials_cohort import _parameter
 
     return {pair[1] for line in lines if expected and (pair := _parameter(line)) and pair[0] == expected[0]}
 
@@ -149,7 +149,7 @@ async def ask(chat, *, key, page, query, expected, run, levels, verify) -> dict[
     """Ask one frozen question with fresh history and verify every MCP result before model feedback."""
     started = time.monotonic()
     original = page.original
-    digests = dict(item=original.fingerprint, query=sha256(query.encode()).hexdigest())
+    digests = original.identifiers()
     counts = dict(chatQuestions=1, chatParameterQueries=int(bool(expected)), chatNoExpected=int(not expected),
                   chatRequests=0, chatToolCalls=0, chatCategoryCalls=0, chatCompleted=0,
                   chatTimeouts=0, chatFailures=0, chatInsufficient=0, chatCited=0, chatConflict=0,
@@ -158,7 +158,8 @@ async def ask(chat, *, key, page, query, expected, run, levels, verify) -> dict[
     seen = set()
     phase = "chatSetupFailures"
     try:
-        if (not original.eligible or original.restricted or (expected and expected[1] in query)
+        if (not original.eligible or original.restricted or (query, expected) != (original.query, original.expected)
+                or not query or expected and expected[1] in query
                 or key and key in query):
             raise _Gap("chatBlocked")
         tools = [tool for tool in chat.tools if tool["function"]["name"] in TOOL_CATEGORIES]
