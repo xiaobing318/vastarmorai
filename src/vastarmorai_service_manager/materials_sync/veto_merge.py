@@ -8,7 +8,7 @@ from pathlib import Path
 
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.documents import parse_document
-from vastarmorai_mcp_materials.fragment_scope import frame_key
+from vastarmorai_mcp_materials.fragment_scope import frame_key, location
 
 from . import (
     catalog, comparison, export_projection, knowledge_decisions, knowledge_retained as retained,
@@ -40,6 +40,89 @@ def _original(db, version, path, url, raw, source):
 def _merge_frames(rows, additions):
     for key, value in additions.items():
         retained._merge(rows, key, value)
+
+
+def _positions(item):
+    """Relate a layout-bound occurrence to its own sealed page, never to the other pages."""
+    layout = item.get("skipLayout")
+    if not layout:
+        return
+    manifest = item.get("frameSet", {})
+    frames = {f["location"]: f for f in manifest.get("frames", ())}
+    for part in item["fragments"]:
+        frame = frames.get(location(part["location"]))
+        # Only a sealed rendering supplies an independent physical identity across layouts.
+        physical = None
+        if frame and part.get("visual") is True:
+            physical = proof.digest([manifest["policy"], frame, proof.origin(part, ""),
+                                     part.get("channels"), part.get("text", ""), part.get("records", [])])
+        decisions = [d for kind in ("fact", "record", "observation")
+                     for d in proof.decisions(part, layout, kind).values()]
+        if part.get("opinionVetoes"):
+            decisions.extend(d for d in veto._opinion_slots(part, layout) if "stage" not in d)
+        for decision in decisions:
+            token = knowledge_decisions._position(item, decision)
+            # Preserve the original ordinal even for equal readings on the same page.
+            identity = physical and proof.digest([
+                physical, decision["kind"], decision["index"], decision.get("row", 0), decision["digest"],
+                proof.is_inference(part, decision["kind"], decision["index"]),
+            ])
+            yield token, identity
+
+
+def _bind(item, requested):
+    """Recover a destination denial from a private proof or its exported sparse marker."""
+    if not requested or not (layout := item.get("skipLayout")):
+        return
+    for token, identity in _positions(item):
+        if token in requested:
+            if requested[token] not in (None, (layout, None), (layout, identity)):
+                raise ValueError(_UNMAPPED)
+            requested[token] = layout, identity
+    for tokens in item.get("reviewPositions", {}).values():
+        for token in tokens:
+            if token in requested and not requested[token]:
+                requested[token] = layout, None
+
+
+def _mapped(db, records, positions):
+    """Rebind denials before removing approvals, including each confirmed rollback layout."""
+    if not positions:
+        return records
+    result, grouped = {}, defaultdict(list)
+    for key, (kind, anchor, token) in records.items():
+        if kind in ("position", "manualOpinion"):
+            grouped[anchor].append((kind, token))
+        else:
+            result[key] = records[key]
+    remaining = set(grouped)
+    for item in knowledge_decisions.confirmed(db):
+        anchor = retained._original(item)
+        # The first issue can hold just the original bytes, with no interpretation yet.
+        if anchor not in grouped or not (item.get("skipLayout") or item["fragments"]):
+            continue
+        remaining.discard(anchor)
+        incoming = None
+        for kind, token in grouped[anchor]:
+            binding = positions[anchor][token]
+            if not binding:
+                raise ValueError(_UNMAPPED)
+            layout, identity = binding
+            if layout != item.get("skipLayout"):
+                if not identity:
+                    raise ValueError(_UNMAPPED)
+                if incoming is None:
+                    incoming = defaultdict(list)
+                    for key, position in _positions(item):
+                        if position:
+                            incoming[position].append(key)
+                if len(incoming[identity]) != 1:
+                    raise ValueError(_UNMAPPED)
+                token, = incoming[identity]
+            veto._add(result, kind, anchor, token)
+    if remaining:
+        raise ValueError(_UNMAPPED)
+    return result
 
 
 def _check_queue(path, uid, records):
@@ -86,12 +169,18 @@ def limits(db, records):
     # Read the exact queue identity and only verified negative frame outcomes.
     knowledge_transfer._project(path, head.uuid, {}, {}, safety)
     restricted = set()
+    positions = defaultdict(dict)
+    for kind, anchor, token in records.values():
+        if kind in ("position", "manualOpinion"):
+            positions[anchor][token] = None
     published, official = defaultdict(dict), defaultdict(dict)
     claimed = veto.restrictions(db, veto.index(db), include_restricted=True)
     for version, name, url, raw, source, reason in _documents(db):
         if reason and reason != claimed.get(version, {}).get(name):
             restricted.add(_original(db, version, name, url, raw, source))
         if item := source.get("knowledge"):
+            if positions:
+                _bind(item, positions.get(retained._original(item)))
             if reason:
                 unresolved.discard(knowledge_store._hash(item["id"]))
                 unresolved.difference_update(knowledge_store._preview_veto(item, ""))
@@ -109,7 +198,7 @@ def limits(db, records):
     if unresolved or not isinstance(withdrawn, dict) or any(not url or v is not True for url, v in withdrawn.items()):
         raise ValueError(_UNMAPPED)
     return dict(records=records, restricted=restricted, withdrawn=withdrawn, published=published, official=official,
-                safety={k: v for k, v in safety.items() if v})
+                positions=positions, safety={k: v for k, v in safety.items() if v})
 
 
 def _manual(item, key, limits, evidence, unresolved):
@@ -172,6 +261,7 @@ def merge(db, target):
     records, revoked = veto._scoped(target["records"], veto._scope(db))
     if records != target["records"]:
         raise ValueError(_UNMAPPED)
+    records = _mapped(db, records, target["positions"])
     matches = target["restricted"] | target["official"].keys() | target["published"].keys() | target["safety"].keys()
     unresolved = {key: set(group) for key, group in target["safety"].items()}
     safety = veto._read(db, retained.RECORD)
