@@ -44,12 +44,16 @@ class Worker:
                 self._clear_generation = issued
         return False
 
+    def _interrupted(self):
+        return self.current is not None and self.current.id == getattr(self.scheduler, "interrupted_review", None)
+
     def _cancelled(self):
         return (self.scheduler._cancelled() or self.vision._stop.is_set()
+                or self._interrupted()
                 or self.intake is not None and self._clear_generation != self.intake.urgent_generation)
 
-    def _cutover(self):
-        return self.intake.review_cutover() if self.intake is not None else nullcontext()
+    def _cutover(self, *, safety_owner=None):
+        return self.intake.review_cutover(safety_owner=safety_owner) if self.intake is not None else nullcontext()
 
     def _check(self, *, restricting=False):
         if not restricting and self._cancelled():
@@ -75,25 +79,30 @@ class Worker:
                                                        decisions=decisions, cancelled=self._cancelled)
         if revision != self.plan.revision or self.plan.positions.keys() != self.guides.keys():
             raise catalog.StaleRevision("审核位置不匹配")
+        if revision != op.revision:
+            ledger.retire(self.repository, op.revision)
         for key, position in self.plan.positions.items():
             position["guideRevision"] = sheets.digest([op.id, op.digest, key, self.guides[key], revision,
                                                        position, self.policy])
         self._check()
 
     @contextmanager
-    def _receipt(self):
+    def _receipt(self, transition=None):
         # The supervisor enters this guard after both preloads and before
         # opening the write transaction. No private operation body crosses it.
         with self._cutover():
             self._check()
-            yield ledger.Cutover(self.current.id, self.current.digest, self.plan.revision)
+            yield ledger.Cutover(self.current.id, self.current.digest, self.plan.revision, transition)
 
     def _publish(self):
         self._check()
         scheduler, repo, publisher = self.scheduler, self.repository, self.scheduler.publisher
         kwargs = dict(plan=self.plan, guided=self.verified, cancelled=self._cancelled)
         if sheets.origin(self.current.sheet) == "manual":
-            self.processor.finish(repo, publisher, **kwargs, intent=lambda *_: self._receipt)
+            def intent(sources, *_):
+                return partial(self._receipt, self.processor.transition(self.plan, sources))
+
+            self.processor.finish(repo, publisher, **kwargs, intent=intent)
         else:
             targets = publisher.capture()
             result = self.processor.finish(repo, **kwargs)
@@ -135,7 +144,8 @@ class Worker:
         except guidance.Unsafe as exc:
             # This read already owns a lifecycle lease. A stop request must not
             # interrupt a safety hold whose same-revision write is still valid.
-            with self._cutover():
+            owner = self.plan.document if sheets.origin(self.current.sheet) == "manual" else ""
+            with self._cutover(safety_owner=owner):
                 self._check(restricting=True)
                 self.processor.unsafe(self.repository, self.plan, key, exc.verdict)
             raise
@@ -156,7 +166,12 @@ class Worker:
                 ledger.sweep(self.repository)
         if not self.current and not self.ready.is_set():
             return False
-        if self.urgent() or time.monotonic() < self.next_attempt:
+        if self.urgent():
+            return False
+        if self._interrupted():
+            with self.scheduler.knowledge_work():
+                self._fail("已优先受理拒绝操作，请刷新资料后重新核对。已生效的限制仍然保留")
+        if time.monotonic() < self.next_attempt:
             return False
         try:
             if self.plan is None:

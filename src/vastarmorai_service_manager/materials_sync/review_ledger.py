@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import re
@@ -11,7 +12,7 @@ import unicodedata
 
 from vastarmorai_mcp_materials import database
 
-from . import catalog, review_sheets as sheets
+from . import catalog, knowledge_transfer, review_sheets as sheets
 from .schema import encode, writer
 
 _OP = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -32,6 +33,7 @@ class Cutover:
     operation: str
     digest: str
     revision: str
+    transition: knowledge_transfer.Transition | None = None
 
 
 @dataclass(slots=True)
@@ -264,18 +266,34 @@ def commit(scheduler, owner, key, stamp):
         items = _contents(db, op)
     validate(scheduler, op, items)
     # Do not hold a writer or the review cache lock while reading private originals.
-    with writer(path) as db:
-        _expire(db)
-        latest = _operation(db, key, owner)
-        if latest.digest != stamp:
-            raise catalog.StaleRevision(_CHANGED)
-        if latest.state == "staged":
-            latest.bound(database.read_head(db))
-            counts = Counter(row["choice"] for row in items.values())
-            details = dict(accepted=counts["accept"], original=counts["original"], guided=counts["guide"])
-            db.execute("UPDATE review_operations SET changed=?,state='queued',receipt=? WHERE id=?",
-                       (int(time.time()), encode(details), key))
-        return _operation(db, key).result(db)
+    counts = Counter(row["choice"] for row in items.values())
+    details = dict(accepted=counts["accept"], original=counts["original"], guided=counts["guide"])
+    intake = getattr(scheduler, "intake", None)
+    # Order a validated refusal against both the first veto write and final activation.
+    interrupted = None
+    with intake._batch_gate if intake and counts["original"] else nullcontext():
+        with writer(path) as db:
+            _expire(db)
+            latest = _operation(db, key, owner)
+            if latest.digest != stamp:
+                raise catalog.StaleRevision(_CHANGED)
+            if latest.state == "staged":
+                latest.bound(database.read_head(db))
+                if counts["original"]:
+                    # Keep an earlier refusal on the same revision first. Once its veto
+                    # advances the revision, even its remaining model work must yield.
+                    interrupted = db.execute(
+                        "SELECT id FROM review_operations WHERE state='processing' AND "
+                        "(revision<>? OR json_extract(receipt,'$.original')=0)", (latest.revision,)).fetchone()
+                # Use the existing queue index as a logical clock for commits in the same
+                # second. Row IDs follow staging order, which may be the reverse of submission.
+                db.execute("UPDATE review_operations SET changed=max(?,coalesce(("
+                           "SELECT max(changed)+1 FROM review_operations WHERE state='queued'),0)),"
+                           "state='queued',receipt=? WHERE id=?", (int(time.time()), encode(details), key))
+            result = _operation(db, key).result(db)
+        if interrupted:
+            scheduler.interrupted_review = interrupted[0]
+        return result
 
 
 def status(repository, owner, key):
@@ -295,7 +313,8 @@ def abort(repository, owner, key):
 
 def take(repository):
     with writer(repository.path) as db:
-        found = db.execute("SELECT id FROM review_operations WHERE state='queued' ORDER BY changed,rowid LIMIT 1").fetchone()
+        found = db.execute("SELECT id FROM review_operations WHERE state='queued' "
+                           "ORDER BY json_extract(receipt,'$.original')>0 DESC,changed,rowid LIMIT 1").fetchone()
         if found:
             db.execute("UPDATE review_operations SET state='processing',changed=? WHERE id=?",
                        (int(time.time()), found[0]))
@@ -306,6 +325,15 @@ def read(repository, op):
     with database.reader(repository.path) as db:
         op.bound(database.read_head(db))
         return _contents(db, op)
+
+
+def retire(repository, revision):
+    """A committed veto invalidates its baseline even if the same sheet waits on a model."""
+    with writer(repository.path) as db:
+        pending = db.execute("SELECT id FROM review_operations WHERE state='queued' AND revision=?",
+                             (revision,)).fetchall()
+        for key, in pending:
+            _terminal(db, key, "failed", {"message": _CHANGED})
 
 
 def fail(repository, op, message):
@@ -320,6 +348,12 @@ def finish(db, marker: Cutover, previous):
     head = database.read_head(db)
     if (marker.revision != previous.revision or head.uuid != op.library or op.version != previous.active
             or op.state != "processing" or marker.digest != op.digest):
+        raise catalog.StaleRevision(_CHANGED)
+    if sheets.origin(op.sheet) == "manual":
+        if marker.transition is None or sheets._target("manual", marker.transition.entry) != op.sheet:
+            raise catalog.StaleRevision(_CHANGED)
+        knowledge_transfer.reviewed(db, previous, head.active, marker.transition)
+    elif marker.transition is not None:
         raise catalog.StaleRevision(_CHANGED)
     result = json.loads(op.receipt)
     result.update(version=head.active, revision=head.revision)

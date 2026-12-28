@@ -4,7 +4,7 @@ from collections import Counter
 from concurrent.futures import CancelledError
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from hashlib import sha256
 import json
 import re
@@ -16,7 +16,7 @@ from vastarmorai_mcp_materials import official_previews, preview_observations
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 
 from . import catalog, knowledge_decisions, knowledge_files, knowledge_frames, knowledge_projection
-from . import knowledge_retained, knowledge_store as store, review_safety, veto
+from . import knowledge_retained, knowledge_store as store, knowledge_transfer, review_safety, veto
 from . import preview_continuity, preview_policy, preview_raster, preview_store
 from .knowledge_images import chart_pair
 from .knowledge_intake import Intake
@@ -40,6 +40,12 @@ class _Point:
     @property
     def part(self):
         return self.item["fragments"][self.fragment]
+
+    @cached_property
+    def witness(self):
+        # Conflict checks, eligibility and display read the same detached proof.
+        # Every read and every replacement proof gets a new point.
+        return _witness(self)
 
     @property
     def position(self):
@@ -189,7 +195,7 @@ def _status(point, permitted, conflicts):
         return "blocked", [], "现有证据互相冲突"
     if "stage" in decision and proof.supported(decision):
         return "approved", choices, ""
-    if (decision.get("decision") != "uncertain" or not _witness(point)
+    if (decision.get("decision") != "uncertain" or not point.witness
             or point.kind == "fact" and (proof.needs_heading(part, point.index) or part.get("worksheet"))):
         return "blocked", choices, "缺少可独立核对的原件依据"
     return "pending", ["accept", *choices], "请对照原件与独立复核依据"
@@ -226,7 +232,7 @@ def _candidates(repository, version, revision, *, document=None, conflicts=None)
                 points.append((point, permitted))
                 if (document is None and permitted and point.kind == "fact"
                         and point.decision.get("decision") == "uncertain"
-                        and "manual" not in point.decision and _witness(point)):
+                        and "manual" not in point.decision and point.witness):
                     view["fragments"][point.fragment].setdefault("facts", []).append(point.text)
     if document is None:
         if conflicts is None:
@@ -374,7 +380,7 @@ def rows(repository, *, document=None):
                 original["text"] = text[:1600]
             if records := part.get("records"):
                 original["records"] = [r for r in records[:4] if knowledge_metrics.valid_record(r)]
-            if witness := _witness(point):
+            if witness := point.witness:
                 row["basis"] = witness[:600]
         yield row
 
@@ -646,6 +652,13 @@ def _validate(repository, plan, item, selected):
                 or value in conflicts.get((item["id"], point.fragment), ())
                 or point.kind == "fact" and value not in part["facts"]):
             raise catalog.StaleRevision(_STALE)
+
+
+def transition(plan, sources):
+    path = store._path(plan.document)
+    if set(sources) != {path}:
+        raise catalog.StaleRevision(_STALE)
+    return knowledge_transfer.Transition(plan.document, plan.stamp, sources[path]["knowledge"]["stamp"])
 
 
 def finish(repository, publisher, *, plan, guided, cancelled, intent=None, task=None):

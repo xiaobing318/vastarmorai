@@ -487,17 +487,17 @@ class Intake(knowledge_batch.BatchQueue):
         if not self.path.exists():
             return False
         with self._db() as db:
-            return knowledge_batch.urgent(db)
+            return knowledge_batch.blocks_review(db)
 
     @contextmanager
-    def review_cutover(self):
+    def review_cutover(self, *, safety_owner=None):
         """Order a sheet write against urgent admission. Close queue SQLite before switching."""
         with self._batch_gate:
             # An imported edition can contain manual entries before its first local job.
             # Give any durable stamp transfers a queue to reconcile on the next turn,
             # even when rereading the sheet later fails or the process restarts.
             with self._db() as db:
-                if knowledge_batch.urgent(db):
+                if knowledge_batch.blocks_review(db, safety_owner):
                     raise CancelledError
             self._recover_batches = True
             yield

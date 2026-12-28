@@ -44,17 +44,33 @@ class Review:
     stamps: dict[str, str]
 
 
-def reviewed(db, current, version, review: Review):
-    if current.revision != review.revision:
-        raise ValueError("审核资料版本已变化")
+@dataclass(frozen=True, slots=True)
+class Transition:
+    """One sheet changes the interpretation, never the underlying original."""
+    entry: str
+    before: str
+    after: str
+
+
+def reviewed(db, current, version, review: Review | Transition):
+    if isinstance(review, Transition):
+        from .knowledge_store import _path
+
+        stamps = {_path(review.entry): review.after}
+    else:
+        if current.revision != review.revision:
+            raise ValueError("审核资料版本已变化")
+        stamps = review.stamps
     moves = {}
-    for path, stamp in review.stamps.items():
+    for path, stamp in stamps.items():
         rows = db.execute(
             "SELECT source FROM documents WHERE version IN (?,?) AND path=? AND section='Knowledge' "
             "ORDER BY version", (current.active, version, path)).fetchall()
         if len(rows) != 2:
             raise ValueError("审核原件缺失")
         previous, staged = (json.loads(source)["knowledge"] for source, in rows)
+        if isinstance(review, Transition) and (previous["id"], previous["stamp"]) != (review.entry, review.before):
+            raise ValueError("审核原件印记已变化")
         fields = ("id", "dataset", "name", "digest", "relatedDigests")
         if (staged["stamp"] != stamp or any(previous[k] != staged[k] for k in fields)
                 or manual_frames.seal(previous) != manual_frames.seal(staged)):

@@ -3,33 +3,48 @@
 import asyncio
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from tests.test_knowledge_worker import service
-from tests.test_review_ledger import _commit, _checked, _GUIDE
-from tests.test_review_manual import _graphic, _publish, _ID, _AUTO, _CLAIM, _Publisher, repo
+from tests.test_knowledge_worker import service, submit
+from tests.test_review_ledger import _commit, _checked, _GUIDE, _OWNER
+from tests.test_review_manual import _graphic, _publish, _ID, _OTHER, _AUTO, _CLAIM, _Publisher, repo
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_store as store, publisher, review_guidance, review_sheets, review_worker, vision,
+    catalog, knowledge_store as store, publisher, review_guidance, review_ledger, review_sheets,
+    review_worker, schema, vision,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
 
+def _body(scheduler, entry, *, guided=False, refuse=False):
+    repo = scheduler.repository
+    head = repo.head()
+    sheets = review_sheets.listing(repo, "manual", head.active, head.revision)["items"]
+    sheet, = [row for row in sheets if row["entryId"] == entry]
+    detail = review_sheets.detail(scheduler, sheet["sheetId"], head.active, head.revision)
+    items = []
+    if guided:
+        items.append(dict(itemId=detail["items"][0]["itemId"], choice="guide", guide=_GUIDE))
+    if refuse:
+        items.append(dict(itemId=detail["items"][1]["itemId"], choice="original"))
+    if not items:
+        items.append(dict(itemId=detail["items"][0]["itemId"], choice="accept"))
+    target = {k: detail[k] for k in ("version", "revision", "epoch", "snapshot", "sheetId")}
+    return dict(target, operationId=str(uuid4()), seq=0, last=True, items=items)
+
+
+def _submit(scheduler, entry, **choices):
+    body = _body(scheduler, entry, **choices)
+    return _commit(scheduler, body), body
+
+
 def _sheet(repo, service, *, guided):
     runner, _ = service
-    scheduler = runner.scheduler
     repo.vision_model = "resident"
     _publish(repo, _graphic(repo))
-    head = repo.head()
-    sheet, = review_sheets.listing(repo, "manual", head.active, head.revision)["items"]
-    detail = review_sheets.detail(scheduler, sheet["sheetId"], head.active, head.revision)
-    item = dict(itemId=detail["items"][0]["itemId"], choice="accept")
-    if guided:
-        item.update(choice="guide", guide=_GUIDE)
-    target = {k: detail[k] for k in ("version", "revision", "epoch", "snapshot", "sheetId")}
-    body = dict(target, operationId=str(uuid4()), seq=0, last=True, items=[item])
-    return _commit(scheduler, body), body
+    return _submit(runner.scheduler, _ID, guided=guided)
 
 
 def _urgent(runner, revision, action):
@@ -240,3 +255,161 @@ async def test_admission_during_activation_must_recheck_the_supplied_revision(re
             pending[0].result(2)
     assert not runner.queue.status()
     assert _CLAIM in store.entry(repo, _ID)["fragments"][0]["facts"]
+
+
+@pytest.mark.parametrize("action", ["original", "mixed", "cancel_batch"])
+async def test_paused_sheet_yields_to_other_refusals_and_published_batch_undo(
+        repo, service, monkeypatch, action):
+    runner, probe = service
+    runtime, queue = runner.vision, runner.queue
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo), _graphic(repo, uid=_OTHER))
+    if action == "cancel_batch":
+        batch = submit(queue)
+        assert await runner.step(probe) and await runner.step(probe)
+        assert len(store.list_entries(repo)) == 3
+    _, first = _submit(runner.scheduler, _ID, guided=True)
+    waiting = asyncio.Event()
+
+    def unavailable():
+        waiting.set()
+        return False
+
+    monkeypatch.setattr(runtime, "_allowed", unavailable)
+    task = asyncio.create_task(runtime._loop(probe))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        _checked(repo, first, "processing")
+        if action == "cancel_batch":
+            result = queue.cancel_batch(batch, queue.batch_status(batch)[0]["revision"])
+            assert result["batch"]["status"] == "cancelling"
+        else:
+            _, second = _submit(runner.scheduler, _OTHER, guided=action == "mixed", refuse=True)
+        async with asyncio.timeout(2):
+            while repo.head().revision == first["revision"]:
+                await asyncio.sleep(0.02)
+        if action == "cancel_batch":
+            assert queue.batch_status(batch)[0]["status"] == "cancelled"
+            assert {row["id"] for row in store.list_entries(repo)} == {_ID, _OTHER}
+        else:
+            _checked(repo, second, "processing" if action == "mixed" else "done")
+            assert not store.entry(repo, _OTHER)["fragments"][0]["facts"]
+        _checked(repo, first, "failed")
+    finally:
+        runtime._stop.set()
+        await asyncio.wait_for(task, 2)
+
+
+async def test_queued_refusal_precedes_earlier_approval_after_restart(repo, service):
+    runner, probe = service
+    _, first = _sheet(repo, service, guided=False)
+    _, second = _submit(runner.scheduler, _ID, refuse=True)
+    runner.scheduler.intake = runner.queue = Intake(repo)
+    worker = review_worker.Worker(runner.vision)
+    assert await worker.step(probe)
+    _checked(repo, second, "done")
+    assert not store.entry(repo, _ID)["fragments"][0]["facts"]
+    _checked(repo, first, "failed")
+    assert not await worker.step(probe)
+
+
+async def test_inflight_guidance_is_interrupted_by_a_validated_sheet_refusal(repo, service, monkeypatch):
+    runner, probe = service
+    worker, first = _sheet(repo, service, guided=True)
+    submitted = []
+
+    async def retry(runtime, activity, read, guide, position, cancelled):
+        assert not cancelled()
+        submitted.append(_submit(runner.scheduler, _ID, refuse=True)[1])
+        assert cancelled()
+        raise review_guidance.Retry
+
+    monkeypatch.setattr(review_guidance, "generate", retry)
+    with pytest.raises(CancelledError):
+        await worker.step(probe)
+    assert not worker.attempts
+    for _ in range(2):
+        await worker.step(probe)
+    _checked(repo, first, "failed")
+    _checked(repo, submitted[0], "done")
+    assert not store.entry(repo, _ID)["fragments"][0]["facts"]
+
+
+async def test_unrelated_withdrawal_does_not_erase_verified_unsafe_frame(repo, service, monkeypatch):
+    runner, probe = service
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo), _graphic(repo, uid=_OTHER))
+    worker, first = _submit(runner.scheduler, _ID, guided=True)
+    submitted = []
+
+    async def deny(runtime, activity, read, guide, position, cancelled):
+        submitted.append(runner.queue.enqueue([_OTHER], repo.head().revision, "withdraw"))
+        raise review_guidance.Unsafe(position["location"], "blocked")
+
+    monkeypatch.setattr(review_guidance, "generate", deny)
+    assert await worker.step(probe)
+    _checked(repo, first, "failed")
+    part, = store.entry(repo, _ID)["fragments"]
+    assert part["safety"] == "blocked" and not part["facts"]
+    assert await runner.step(probe)
+    row, = [j for j in runner.queue.status() if j["id"] == submitted[0]]
+    assert row["status"] == "completed" and store.entry(repo, _OTHER)["restriction"]
+    assert store.entry(repo, _ID)["fragments"][0]["safety"] == "blocked"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_another_refusal_retains_prior_holds_and_does_not_repeat_on_replay(
+        repo, service, monkeypatch, restart):
+    runner, probe = service
+    scheduler = runner.scheduler
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo), _graphic(repo, uid=_OTHER))
+    worker, first = _submit(scheduler, _ID, guided=True, refuse=True)
+    monkeypatch.setattr(runner.vision, "_allowed", lambda: False)
+    with pytest.raises(vision._Pause):
+        await worker.step(probe)
+    _checked(repo, first, "processing")
+    held = store.entry(repo, _ID)
+    assert not held["fragments"][0]["facts"]
+    _, second = _submit(scheduler, _OTHER, refuse=True)
+    queued = _checked(repo, second, "queued")
+    assert review_ledger.commit(scheduler, _OWNER, second["operationId"], queued["digest"]) == queued
+    if restart:
+        with schema.writer(repo.path) as db:
+            review_ledger.recover(db)
+        scheduler.interrupted_review = None
+        scheduler.intake = Intake(repo)
+        worker = review_worker.Worker(runner.vision)
+    else:
+        worker.next_attempt = float("inf")
+    assert await worker.step(probe)
+    _checked(repo, first, "aborted" if restart else "failed")
+    receipt = _checked(repo, second, "done")
+    assert store.entry(repo, _ID)["stamp"] == held["stamp"]
+    assert not store.entry(repo, _OTHER)["fragments"][0]["facts"]
+    before = repo.head()
+    assert review_ledger.commit(scheduler, _OWNER, second["operationId"], queued["digest"]) == receipt
+    assert not await worker.step(probe)
+    assert repo.head() == before
+
+
+async def test_same_revision_refusals_follow_commit_order_and_retire_stale_waiters(
+        repo, service, monkeypatch):
+    runner, probe = service
+    scheduler = runner.scheduler
+    repo.vision_model = "resident"
+    _publish(repo, _graphic(repo), _graphic(repo, uid=_OTHER))
+    monkeypatch.setattr(runner.vision, "_allowed", lambda: False)
+    monkeypatch.setattr(review_ledger, "time", SimpleNamespace(time=lambda: 100))
+    # A draft can precede a different sheet's submission by minutes. Only submission counts.
+    later = _body(scheduler, _OTHER, refuse=True)
+    stamp = review_ledger.stage(scheduler, _OWNER, later)["digest"]
+    worker, first = _submit(scheduler, _ID, guided=True, refuse=True)
+    assert review_ledger.commit(scheduler, _OWNER, later["operationId"], stamp)["state"] == "queued"
+    with pytest.raises(vision._Pause):
+        await worker.step(probe)
+    _checked(repo, first, "processing")
+    failed = _checked(repo, later, "failed")
+    assert review_ledger.commit(scheduler, _OWNER, later["operationId"], stamp) == failed
+    assert not store.entry(repo, _ID)["fragments"][0]["facts"]
+    assert store.entry(repo, _OTHER)["fragments"][0]["facts"] == [_AUTO]

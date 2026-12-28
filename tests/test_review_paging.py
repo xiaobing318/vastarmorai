@@ -138,6 +138,30 @@ def test_simultaneous_first_pages_are_isolated_and_preserve_cross_document_dispu
     assert sheets.listing(repo, "manual", active.active, active.revision)["total"] == 2
 
 
+def test_manual_witness_is_verified_once_per_point_and_reloaded_on_the_next_read(repo, monkeypatch):
+    claim = "散热器为双风扇"
+    _publish(repo, _graphic(repo, [claim]))
+    verified = []
+    witness = review_manual._witness
+
+    def check(point):
+        verified.append(point)
+        return witness(point)
+
+    monkeypatch.setattr(review_manual, "_witness", check)
+    row, = review_manual.rows(repo)
+    assert row["basis"] == claim and "accept" in row["choices"] and len(verified) == 1
+    assert list(review_manual.rows(repo)) == [row]
+    assert len(verified) == 2 and verified[0] is not verified[1]
+    updated = _graphic(repo, [claim])
+    updated["fragments"][0]["witnesses"]["fact"].clear()
+    _publish(repo, updated)
+    verified.clear()
+    current, = review_manual.rows(repo)
+    assert current["itemId"] == row["itemId"] and len(verified) == 1
+    assert "basis" not in current and "accept" not in current["choices"]
+
+
 @pytest.mark.parametrize("private", [True, False])
 def test_private_denial_or_policy_change_during_render_invalidates_a_warm_document(repo, monkeypatch, private):
     scheduler = _seed(repo, "manual", 2)

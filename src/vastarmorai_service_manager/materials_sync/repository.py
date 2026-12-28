@@ -941,6 +941,8 @@ class Repository:
             if cutover is not None:
                 if not fresh:
                     raise ValueError("审核单不能用于历史回退")
+                # Compare both sealed originals before retention can remove the parent.
+                review_ledger.finish(db, cutover, current)
                 receipt = None
             if isinstance(receipt, knowledge_transfer.Review):
                 knowledge_transfer.reviewed(db, current, version, receipt)
@@ -963,8 +965,6 @@ class Repository:
                 _normalize_missing(db)
             if "collection" in summary:
                 summary["collection"]["durationMs"]["publish"] = round((monotonic() - started) * 1000)
-            if cutover is not None:
-                review_ledger.finish(db, cutover, current)
             if task is not None:
                 if not db.execute("UPDATE tasks SET finished=?,status='success',report=? "
                                   "WHERE id=? AND status='running'", (_now(), _json(summary), task)).rowcount:

@@ -1,8 +1,10 @@
 """Human review preserves a hold without carrying any authority to run the model."""
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import replace
 import json
 import sqlite3
+from uuid import uuid4
 
 import pytest
 
@@ -12,10 +14,12 @@ from tests.test_knowledge_store import repo
 from tests.test_knowledge_summary_queue import _answers, _waiting
 from tests.test_knowledge_transfer import _migrate
 from tests.test_knowledge_worker import service, submit, drain
+from tests.test_review_ledger import _checked, _commit, _context, _GUIDE
+from tests.test_review_manual import _ID, _suggestion
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_admin, knowledge_receipt, knowledge_removal, knowledge_store as store,
-    knowledge_transfer as transfer,
+    knowledge_transfer as transfer, knowledge_worker, review_guidance, review_ledger, review_manual, review_sheets,
 )
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
@@ -43,6 +47,7 @@ async def _held(service, monkeypatch, outcome, *, approve=False):
 
 
 def _export(repo, tmp_path, uid, outcome):
+    tmp_path.mkdir(exist_ok=True)
     head = repo.head()
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(_migrate, repo, tmp_path / str(version), version=version)
@@ -53,6 +58,131 @@ def _export(repo, tmp_path, uid, outcome):
             assert transfer.imported(exported)[stamp] == outcome
             assert transfer.REVIEWS.encode() not in exported.path.read_bytes()
             assert not exported.knowledge_receipts()
+
+
+async def _held_sheet(service, monkeypatch, choice, outcome):
+    runner, probe = service
+    repo = runner.repository
+    scheduler, body = _context(repo, graphic=True)
+    scheduler.intake = runner.queue
+    before = store.entry(repo, _ID)
+    calls = []
+    error = MissingSummary if outcome == "waiting" else EmptyMaterial
+
+    async def missing(*args, **kwargs):
+        calls.append("summary")
+        raise error()
+
+    async def guide(runtime, probe, read, text, position, cancelled):
+        assert read()["image"] and text == _GUIDE and not cancelled()
+        calls.append("guide")
+        return _suggestion(position, "散热器采用三风扇")
+
+    monkeypatch.setattr(knowledge_worker.understand, "understand", missing)
+    monkeypatch.setattr(review_guidance, "generate", guide)
+    runner.queue.enqueue([_ID], repo.head().revision, "reprocess")
+    await drain(runner, probe)
+    assert len(calls) == (3 if outcome == "waiting" else 1)
+    assert store.entry(repo, _ID) == before
+    calls.clear()
+    point = dict(itemId=body["items"][0]["itemId"], choice=choice)
+    if choice == "guide":
+        point["guide"] = _GUIDE
+    body["items"] = [point]
+    return scheduler, body, before, calls
+
+
+@pytest.mark.parametrize("choice", ["accept", "original", "guide"])
+@pytest.mark.parametrize("outcome", ["waiting", "retained"])
+async def test_sheet_preserves_summary_at_retention_one(service, repo, monkeypatch, tmp_path, choice, outcome):
+    runner, probe = service
+    scheduler, body, before, calls = await _held_sheet(service, monkeypatch, choice, outcome)
+    worker = _commit(scheduler, body)
+    if outcome == "waiting":
+        job, stale = _waiting(runner.queue)
+    activate = repo.activate
+    monkeypatch.setattr(repo, "activate", lambda *a, **k: activate(*a, **{**k, "max_versions": 1}))
+    assert await worker.step(probe)
+    receipt = _checked(repo, body, "done")
+    after = store.entry(repo, _ID)
+    assert repo.confirmed_versions() == (receipt["version"],)
+    assert before["stamp"] != after["stamp"] and before["digest"] == after["digest"]
+    assert calls == (["guide"] if choice == "guide" else [])
+    calls.clear()
+    assert not repo.knowledge_receipts()
+    assert transfer.imported(repo).get(after["stamp"]) == outcome
+    _export(repo, tmp_path / "before", _ID, outcome)
+    repo.initialize(tmp_path / "unused")
+    runner = restart(runner)
+    runner.vision.identities["visual"] = "another"
+    await drain(runner, probe)
+    assert not calls and not repo.maintenance(transfer.REVIEWS)
+    assert _ID in runner.queue.active_ids([after], {_ID: "another"})
+    assert _checked(repo, body, "done") == receipt
+    if outcome == "waiting":
+        renewed, current = _waiting(runner.queue)
+        assert renewed["id"] == job["id"] and current["id"] != stale["id"]
+        with pytest.raises(catalog.StaleRevision):
+            runner.queue.waiting_original(job["id"], stale["id"], repo.head().revision)
+    _export(repo, tmp_path / "after", _ID, outcome)
+
+
+@pytest.mark.parametrize("field", ["entry", "before", "after", "receipt"])
+async def test_sheet_stamp_and_receipt_fail_atomically(service, repo, monkeypatch, field):
+    runner, probe = service
+    scheduler, body, before, calls = await _held_sheet(service, monkeypatch, "accept", "retained")
+    worker = _commit(scheduler, body)
+    recorded = []
+    if field == "receipt":
+        terminal = review_ledger._terminal
+
+        def fail(db, key, state, receipt):
+            if state == "done":
+                recorded.append(transfer._read(db, transfer.REVIEWS))
+                raise RuntimeError("simulated receipt failure")
+            return terminal(db, key, state, receipt)
+
+        monkeypatch.setattr(review_ledger, "_terminal", fail)
+    else:
+        transition = review_manual.transition
+        invalid = "f" * (32 if field == "entry" else 64)
+        monkeypatch.setattr(review_manual, "transition", lambda *args: replace(transition(*args), **{field: invalid}))
+    assert await worker.step(probe)
+    _checked(repo, body, "failed")
+    if field == "receipt":
+        assert recorded[0][before["stamp"]][0] == _ID
+    assert repo.head().pending is None and store.entry(repo, _ID) == before
+    assert not repo.maintenance(transfer.REVIEWS) and not repo.knowledge_receipts()
+    assert _ID in runner.queue.active_ids([before]) and not calls
+
+
+@pytest.mark.parametrize("outcome", ["waiting", "retained"])
+async def test_imported_sheet_carries_disposition_without_local_ticket(service, repo, monkeypatch, tmp_path, outcome):
+    from tests.test_knowledge_worker import service as create_worker
+
+    scheduler, original, _, _ = await _held_sheet(service, monkeypatch, "accept", outcome)
+    assert await _commit(scheduler, original).step(service[1])
+    _checked(repo, original, "done")
+    imported = _migrate(repo, tmp_path / "import", version=repo.head().active)
+    runner, probe = create_worker.__wrapped__(imported, monkeypatch)
+    head = imported.head()
+    sheet, = review_sheets.listing(imported, "manual", head.active, head.revision, state="all")["items"]
+    detail = review_sheets.detail(runner.scheduler, sheet["sheetId"], head.active, head.revision)
+    choices = [p for p in detail["items"] if "original" in p["choices"]]
+    assert choices, detail["items"]
+    target = {k: detail[k] for k in ("version", "revision", "epoch", "snapshot", "sheetId")}
+    body = dict(target, operationId=str(uuid4()), seq=0, last=True,
+                items=[dict(itemId=choices[0]["itemId"], choice="original")])
+    worker = _commit(runner.scheduler, body)
+    assert await worker.step(probe)
+    _checked(imported, body, "done")
+    after = store.entry(imported, _ID)
+    assert imported.maintenance(transfer.RECORD)[after["stamp"]] == outcome
+    runner = restart(runner)
+    runner.vision.identities["visual"] = "another"
+    await drain(runner, probe)
+    assert not runner.queue.status() and not imported.maintenance(transfer.REVIEWS)
+    _export(imported, tmp_path / "reexported", _ID, outcome)
 
 
 @pytest.mark.parametrize("where", ["local", "single", "all"])

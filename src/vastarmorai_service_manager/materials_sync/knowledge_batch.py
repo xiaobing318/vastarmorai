@@ -138,6 +138,19 @@ def urgent(db) -> bool:
                            "AND action IN ('withdraw','revoke','reject') LIMIT 1").fetchone())
 
 
+def blocks_review(db, safety_owner=None) -> bool:
+    """Compensation runs before sheets, but must never preempt itself as an urgent job."""
+    if safety_owner is None:
+        return urgent(db) or bool(db.execute("SELECT 1 FROM batches WHERE status='cancelling' LIMIT 1").fetchone())
+    # A verified safety hold can change only this manual original's stamp.
+    # Official frames never share a manual entry with an intake operation.
+    return bool(safety_owner and db.execute(
+        "SELECT 1 FROM jobs JOIN pieces ON job=id WHERE status IN ('queued','running') "
+        "AND action IN ('withdraw','revoke','reject') AND json_extract(item,'$.id')=? "
+        "UNION ALL SELECT 1 FROM batches JOIN batch_manifest ON batch=id "
+        "WHERE status='cancelling' AND entry=? LIMIT 1", (safety_owner, safety_owner)).fetchone())
+
+
 def sweep(db) -> None:
     db.execute("DELETE FROM abandoned WHERE expires<?", (time.time(),))
     # An inactive sibling may be the only remaining link to the original draft.
@@ -247,6 +260,8 @@ class BatchQueue:
                            (time.time(), batchId))
             for uid, in members:
                 self._running.pop(uid, None)
+            if result["batch"]["status"] == "cancelling":
+                self.urgent_generation += 1
             self.generation += 1
         self.cleanup_batches()
         return result
