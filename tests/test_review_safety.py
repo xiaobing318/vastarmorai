@@ -44,12 +44,14 @@ async def test_neither_read_can_override_a_hold_after_checkpoint_resume(repo, so
     pytest.importorskip("PySide6.QtPdf")
     image = pictures()["01-label.png"]
     seen = []
+    held = first.get("blocked") is not False
 
     def answer(req):
         content = json.loads(req.content)["messages"][0]["content"]
         if "validity" in content[0]["text"]:
             return _reply({"validity": "valid"})
         if "decisions" in content[0]["text"]:
+            assert not held and status == "allowed"
             assert len(content) == 1
             return _reply(json.loads(supported(content[0]["text"])))
         prompt, photo = content
@@ -104,15 +106,18 @@ async def test_neither_read_can_override_a_hold_after_checkpoint_resume(repo, so
                     lambda current: checkpoint.update(deepcopy(current)), lambda: False,
                 )
 
-            with pytest.raises(_Pause):
-                await read(pause)
-            assert checkpoint["verifying"]["safety"] == knowledge_understand.safety(first)
+            if not held:
+                with pytest.raises(_Pause):
+                    await read(pause)
+                assert checkpoint["verifying"]["safety"] == knowledge_understand.safety(first)
             result = await read(generate)
+            if held:
+                assert "verifying" not in checkpoint
+                assert checkpoint["fragments"][0]["safety"] == knowledge_understand.safety(first)
             knowledge_store.publish(repo, _Publisher(repo), [item | result], lambda: False)
             repo.initialize(repo.path.parent / "no-seed")
             part, = knowledge_store.entry(repo, _ID)["fragments"]
             assert ("BIRCH" in str(part["facts"])) == (status == "allowed")
-    held = source == "official" and first.get("blocked") is not False
     assert seen == (["first"] if held else ["first", "verify"])
     assert part["summary"] == "记录了工位测量值" and part["safety"] == status
     assert bool(part.get("automatic")) == (status == "allowed")
@@ -139,10 +144,12 @@ async def test_literal_text_is_private_when_the_first_model_cannot_allow_it(repo
             return _reply({"validity": "valid"})
         assert "blocked" in prompt
         if "decisions" in prompt:
+            assert status == "allowed"
             assert "MOONLATCH" in prompt
             calls.append("align")
             return _reply(json.loads(supported(prompt)))
         if "noInformation" not in prompt:
+            assert status == "allowed"
             assert "MOONLATCH" not in prompt
             return _reply({"blocked": False, "facts": []})
         assert "MOONLATCH" in prompt
@@ -156,7 +163,7 @@ async def test_literal_text_is_private_when_the_first_model_cannot_allow_it(repo
 
         result = await knowledge_worker.interpret(item, None, {}, {"text": "t", "visual": "v"},
                                                   generate, lambda _: None, lambda: False)
-    assert calls == (["understand"] if status == "blocked" else ["understand", "align"])
+    assert calls == (["understand", "align"] if status == "allowed" else ["understand"])
     knowledge_store.publish(repo, _Publisher(repo), [item | result], lambda: False)
     repo.initialize(repo.path.parent / "no-seed")
     part, = knowledge_store.entry(repo, _ID)["fragments"]

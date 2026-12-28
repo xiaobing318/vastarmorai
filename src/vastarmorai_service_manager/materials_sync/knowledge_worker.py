@@ -605,6 +605,9 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                             reasons[label] = "empty"
                     await cpu(save, checkpoint)
                     continue
+            if len(results) > 1:
+                # A chart and its crop share a frame, including a resumed paired result.
+                denied = review_safety.frames(results, denied)
             for offset, (part, source_part) in enumerate(zip(results, group)):
                 if capture:
                     capture.observe(source_part, part.get("safety"))
@@ -628,7 +631,10 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                         part["chart"] = True
                         part["pending"] = []
                     _prepare(part, previous_part, checkpoint["skipLayout"])
-                if part["pending"] or part.get("_observations") or part["records"]:
+                if review_safety.held(part):
+                    part.pop("_review", None)
+                    project_facts(part, checkpoint["skipLayout"], dict.fromkeys(part["pending"], review_safety.REASON))
+                elif part["pending"] or part.get("_observations") or part["records"]:
                     checkpoint["verifying"] = part
                     if len(results) > 1 and not offset:
                         checkpoint["_paired"] = results[1:]
