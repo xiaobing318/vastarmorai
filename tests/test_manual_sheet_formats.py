@@ -94,6 +94,41 @@ def test_date_style_does_not_publish_a_hidden_time_or_an_invalid_serial():
     assert _read(data)["text"] == "A1=2024-04-14\tC1=1900-01-01\tD1=1900-02-28"
 
 
+@pytest.mark.parametrize("style,fraction,clock,expected", [
+    (6, "00001", "00:00:00.864", "2024-01-01 00:00:01"),
+    (6, "00015625", "00:00:13.5", "2024-01-01 00:00:14"),
+    (6, "999999", "23:59:59.913600", "2024-01-02 00:00:00"),
+    (9, "00034375", "00:00:29.7", "2024-01-01 00:00"),
+    (9, "003125", "00:04:30", "2024-01-01 00:05"),
+    (9, "9997", "23:59:34.080", "2024-01-02 00:00"),
+    (4, "999999", "23:59:59.913600", "2024-01-01"),
+    (11, "999999", "23:59:59.913600", "00:00:00"),
+    (12, "9997", "23:59:34.080", "00:00"),
+])
+def test_calendar_uses_the_same_display_precision_for_serial_and_iso_dates(style, fraction, clock, expected):
+    styles = _FORMATS.replace("</cellXfs>", '<xf numFmtId="21"/><xf numFmtId="20"/></cellXfs>')
+    data = _book(f'<row r="1"><c r="A1" s="{style}"><v>45292.{fraction}</v></c>'
+                 f'<c r="B1" s="{style}" t="d"><v>2024-01-01T{clock}</v></c></row>', formats=styles)
+    assert _read(data)["text"] == f"A1={expected}\tB1={expected}"
+
+
+def test_calendar_omits_a_carry_beyond_the_last_representable_date():
+    data = _book("""
+    <row r="1"><c r="A1" s="6"><v>2958465.999999</v></c>
+    <c r="B1" s="6" t="d"><v>9999-12-31T23:59:59.913600</v></c>
+    <c r="C1" s="4"><v>2958465.999999</v></c></row>
+    """)
+    assert _read(data)["text"] == "C1=9999-12-31"
+
+
+def test_calendar_does_not_round_a_serial_up_to_the_halfway_point_before_display():
+    data = _book("""
+    <row r="1"><c r="A1" s="6"><v>45292.000156249999999999999999999999999999</v></c>
+    <c r="B1" s="9"><v>45292.003124999999999999999999999999999999</v></c></row>
+    """)
+    assert _read(data)["text"] == "A1=2024-01-01 00:00:13\tB1=2024-01-01 00:04"
+
+
 def test_product_fields_cannot_reintroduce_a_hidden_header():
     rows = """<row r="1"><c r="A1" s="1" t="inlineStr"><is><t>内部机型</t></is></c></row>
     <row r="2"><c r="A2" t="inlineStr"><is><t>型号：&#10;AH-1234</t></is></c></row>

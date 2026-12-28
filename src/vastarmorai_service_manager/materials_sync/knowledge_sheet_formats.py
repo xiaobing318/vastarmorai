@@ -21,23 +21,41 @@ _DATE = (r"(?:y{2,4}[-/.]m{1,2}[-/.]d{1,2}|d{1,2}[-/.]m{1,3}[-/.]y{2,4}|m{1,2}[-
 _TIME = r"h{1,2}:mm(?::ss)?(?: am/pm)?"
 
 
+def _clock_seconds(value, clock):
+    # Keep the full 128-character input plus the scale factor until the
+    # single half-up rounding step at the smallest visible unit.
+    unit = 1 if "ss" in clock else 60
+    with localcontext(prec=134):
+        if isinstance(value, datetime):
+            elapsed = value.hour * 3600 + value.minute * 60 + value.second + Decimal(value.microsecond).scaleb(-6)
+        else:
+            elapsed = (value - int(value)) * 86400
+        return int((elapsed / unit).to_integral_value(ROUND_HALF_UP)) * unit
+
+
 def _calendar(value, *, mac, day, clock):
     if isinstance(value, datetime):
-        stamp = value
+        origin = value.replace(hour=0, minute=0, second=0, microsecond=0)
+        days = 0
     else:
-        serial = Decimal(value)
-        if not 0 <= serial < 3_000_000:
+        value = Decimal(value)
+        if not 0 <= value < 3_000_000:
             return ""
-        days = int(serial)
+        days = int(value)
         # In the 1900 system serial 60 denotes a nonexistent leap day.
         if day and not mac and days in {0, 60}:
             return ""
         origin = datetime(1904, 1, 1) if mac else datetime(1899, 12, 31)
-        seconds = int(((serial - days) * 86400).to_integral_value(ROUND_HALF_UP)) if clock else 0
-        try:
-            stamp = origin + timedelta(days=days - int(not mac and days > 60), seconds=seconds)
-        except OverflowError:
-            return ""
+        days -= int(not mac and days > 60)
+
+    # A hidden clock cannot move a date. A clock alone wraps at midnight.
+    seconds = _clock_seconds(value, clock) if clock else 0
+    if not day:
+        seconds %= 86400
+    try:
+        stamp = origin + timedelta(days=days, seconds=seconds)
+    except OverflowError:
+        return ""
     parts = []
     if day:
         iso = stamp.date().isoformat()
