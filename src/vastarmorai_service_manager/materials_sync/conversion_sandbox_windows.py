@@ -158,19 +158,55 @@ def _token_info(process, kind):
         _close(token)
 
 
+def _read_grant(token, package: str) -> bool:
+    # Both DACLs grant FILE_READ_DATA to Everyone for the ordinary user check.
+    # Only the package SID differs in the second, restricted-token access check.
+    sddl = f"O:SYG:SYD:P(A;;0x1;;;WD)(A;;0x1;;;{package})"
+    descriptor = _PTR()
+    _require(_api(_SECURITY, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                  BOOL, LPCWSTR, DWORD, _PTR, _PTR)(sddl, 1, C.byref(descriptor), None))
+    try:
+        mapping = (DWORD * 4)(0x120089, 0x120116, 0x1200a0, 0x1f01ff)  # File GENERIC_MAPPING
+        privileges = C.create_string_buffer(4096)
+        size, granted, allowed = DWORD(len(privileges)), DWORD(), BOOL()
+        check = _api(_SECURITY, "AccessCheck", BOOL, _PTR, HANDLE, DWORD, _PTR, _PTR, _PTR, _PTR, _PTR)
+        _require(check(descriptor, token, 1, mapping, privileges, C.byref(size),
+                       C.byref(granted), C.byref(allowed)), "AccessCheck")
+        return bool(allowed.value)
+    finally:
+        _free(descriptor)
+
+
+def _package_access(process, sid) -> tuple[bool, bool]:
+    # TokenIsLessPrivilegedAppContainer (46) can return ERROR_INVALID_PARAMETER.
+    # Check the effective policy of the suspended token without impersonating it.
+    with ExitStack() as stack:
+        primary, token = HANDLE(), HANDLE()
+        _require(_api(_SECURITY, "OpenProcessToken", BOOL, HANDLE, DWORD, _PTR)(
+            process, 0x0a, C.byref(primary)  # TOKEN_QUERY | TOKEN_DUPLICATE
+        ), "OpenProcessToken")
+        stack.callback(_close, primary)
+        _require(_api(_SECURITY, "DuplicateToken", BOOL, HANDLE, DWORD, _PTR)(
+            primary, 1, C.byref(token)  # SecurityIdentification
+        ), "DuplicateToken")
+        stack.callback(_close, token)
+        return _read_grant(token, _sid_text(sid)), _read_grant(token, "S-1-15-2-1")
+
+
 def _verify(process, sid, job: WindowsJob):
     member = BOOL()
     _require(_api(_KERNEL, "IsProcessInJob", BOOL, HANDLE, HANDLE, _PTR)(
         process, job.handle, C.byref(member)
     ))
-    # TokenIsAppContainer, TokenIsLessPrivilegedAppContainer, TokenCapabilities.
-    flags = [DWORD.from_buffer(_token_info(process, n)).value for n in (29, 46, 30)]
-    if not member.value or flags != [1, 1, 0]:
+    # TokenIsAppContainer, TokenCapabilities, TokenAppContainerSid.
+    flags = [DWORD.from_buffer(_token_info(process, n)).value for n in (29, 30)]
+    package = _token_info(process, 31)
+    _require(_api(_SECURITY, "EqualSid", BOOL, _PTR, _PTR)(_PTR.from_buffer(package), sid), "EqualSid")
+    access = _package_access(process, sid)
+    if not member.value or flags != [1, 0] or access != (True, False):
         error = ConversionError("unavailable")
-        error.add_note(f"Job membership {member.value}, AppContainer/LPAC/capability count {flags}")
+        error.add_note(f"Job {member.value}, AppContainer/capabilities {flags}, package/all packages read {access}")
         raise error
-    package = _token_info(process, 31)  # TokenAppContainerSid
-    _require(_api(_SECURITY, "EqualSid", BOOL, _PTR, _PTR)(_PTR.from_buffer(package), sid))
 
 
 def _sid_text(sid) -> str:

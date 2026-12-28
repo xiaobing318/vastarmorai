@@ -194,8 +194,15 @@ def probe(tmp_path_factory):
 
 
 @_probe
-def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_path, monkeypatch):
-    secret = tmp_path / "private.txt"
+@pytest.mark.parametrize("all_packages", [False, True] if sys.platform == "win32" else [False])
+def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_path, monkeypatch, all_packages):
+    directory = tmp_path / "canary"
+    directory.mkdir()
+    if all_packages:
+        # A normal AppContainer can read this file. LPAC must still be denied.
+        owner = platform._token_info(platform.HANDLE(-1), 1)
+        platform._access(directory, platform._sid_text(platform._PTR.from_buffer(owner)), "S-1-15-2-1")
+    secret = directory / "private.txt"
     secret.write_bytes(b"secret")
     source = tmp_path / "original.gif"
     source.write_bytes(b"x")

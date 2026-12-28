@@ -99,7 +99,7 @@ jobs:
         run: |
           bash scripts/prepare-ci-zstd.sh
           sudo apt-get -o APT::Architecture-Variants=amd64v1 install -y --no-install-recommends dpkg util-linux \
-            gcc make binutils bubblewrap libseccomp2 libcairo2 libharfbuzz0b \
+            gcc make binutils apparmor bubblewrap libseccomp2 libcairo2 libharfbuzz0b \
             libgl1 libegl1 libopengl0 libfontconfig1 libdbus-1-3 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
             libxcb-randr0 libxcb-shape0 libxcb-sync1 libxcb-xfixes0 libxcb-xkb1 libx11-xcb1 \
@@ -120,6 +120,16 @@ jobs:
 
       - name: Prepare verified Chrome for Testing
         run: '"$PROJECT_PYTHON" -I -B scripts/chrome.py --install --github-env'
+
+      - name: Permit the pinned Chrome sandbox on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          [[ "$CHROME_BIN" =~ ^/[a-zA-Z0-9._/-]+$ && "$CHROME_BIN" == "$GITHUB_WORKSPACE"/.build-tools/chrome-for-testing/*/chrome-linux64/chrome ]]
+          test "$(realpath "$CHROME_BIN")" = "$CHROME_BIN"
+          profile="$(mktemp "$RUNNER_TEMP/vai-chrome.XXXXXXXX")"
+          echo "CHROME_PROFILE=$profile" >> "$GITHUB_ENV"
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile vai-ci-chrome %s flags=(unconfined) {\n  userns,\n  @{exec_path} mr,\n}\n' "$CHROME_BIN" > "$profile"
+          sudo apparmor_parser -r -K "$profile"
 
       - name: Check native sandbox isolation before compiling media tools
         env:
@@ -198,6 +208,14 @@ jobs:
           if [[ -d "$RUNNER_TEMP/materials-exchange" ]]; then
             rm -f -- "$RUNNER_TEMP/materials-exchange/"{materials.sqlite3,exchange.json}
             rmdir "$RUNNER_TEMP/materials-exchange"
+          fi
+
+      - name: Remove the temporary Chrome sandbox profile
+        if: always() && runner.os == 'Linux'
+        run: |
+          if [[ -n "$CHROME_PROFILE" && -f "$CHROME_PROFILE" ]]; then
+            trap 'rm -f -- "$CHROME_PROFILE"' EXIT
+            sudo apparmor_parser -R -K "$CHROME_PROFILE"
           fi
 
   materials-exchange:
