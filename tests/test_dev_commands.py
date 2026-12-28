@@ -264,6 +264,101 @@ def test_ci_runner_fails_on_partial_collection_or_unexpected_skips() -> None:
     assert session.exitstatus == 1
 
 
+@pytest.mark.parametrize("mode", ["local", "ci", "damaged-cache"])
+def test_test_runner_stages_verified_converters_only_in_ci(tmp_path, monkeypatch, mode):
+    import runpy
+    from unittest.mock import Mock
+
+    from scripts import converter_bundle
+    from vastarmorai_service_manager import processes
+
+    parent = tmp_path / "work"
+    parent.mkdir()
+    external = tmp_path / "existing"
+    external.mkdir()
+    monkeypatch.setenv("VASTARMORAI_TEST_ROOT", str(parent))
+    monkeypatch.setenv("VASTARMORAI_TEST_CONVERTERS", str(external))
+    monkeypatch.setenv("GITHUB_ACTIONS", "false" if mode == "local" else "true")
+    staged = []
+
+    def stage(destination, *, offline):
+        assert offline and destination.parent.parent == parent
+        assert (destination.parent / ".vastarmorai-test").is_file()
+        destination.mkdir()
+        staged.append(destination)
+        if mode == "damaged-cache":
+            raise ValueError("cache mismatch")
+        return destination
+
+    monkeypatch.setattr(converter_bundle, "stage_converters", stage)
+    monkeypatch.setattr(processes, "WindowsJob", Mock())
+    monkeypatch.setattr(processes, "terminate_owned", Mock(return_value=True))
+    worker = Mock()
+    worker.process.wait.return_value = 0
+    launch = Mock(return_value=worker)
+    monkeypatch.setattr(processes, "spawn_owned", launch)
+    run = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["main"]
+    if mode == "damaged-cache":
+        with pytest.raises(ValueError, match="cache mismatch"):
+            run(["-q"])
+        launch.assert_not_called()
+    else:
+        assert run(["-q"]) == 0
+        env = launch.call_args.kwargs["env"]
+        expected = external if mode == "local" else Path(env["TMPDIR"]) / "converters"
+        assert Path(env["VASTARMORAI_TEST_CONVERTERS"]) == expected
+        assert staged == ([] if mode == "local" else [expected])
+    assert external.is_dir() and not list(parent.iterdir())
+
+
+def test_ci_guard_requires_native_converters_and_rejects_skipped_probes():
+    import runpy
+    from types import SimpleNamespace
+
+    guard = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["RequiredTests"]()
+    native = {node.split("::")[1] for node in guard.required if node.startswith("tests/test_conversion_sandbox.py::")}
+    assert native == {
+        "test_real_process_can_only_read_staged_data_and_cannot_connect[False]",
+        "test_real_startup_refuses_an_incomplete_sandbox",
+        "test_real_limits_cancellation_and_cleanup",
+        "test_packaged_ffprobe_and_ffmpeg",
+        "test_packaged_impress_renders_bilingual_pptx_and_picture",
+        *(["test_real_process_can_only_read_staged_data_and_cannot_connect[True]"] if WINDOWS else []),
+    }
+    guard.suites.clear()
+    for node in guard.required.copy():
+        if node.endswith("test_packaged_ffprobe_and_ffmpeg"):
+            guard.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=node, when="setup", skipped=True, longrepr=("example", 0, "Skipped: requires packaged converters"),
+            ))
+        else:
+            guard.pytest_runtest_logreport(SimpleNamespace(nodeid=node, when="call", passed=True, skipped=False))
+    session = SimpleNamespace(exitstatus=0)
+    guard.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1 and len(guard.required) == len(guard.skipped) == 1
+
+
+def test_ci_platform_exceptions_cannot_mask_missing_tools_or_unrelated_skips():
+    import runpy
+
+    expected = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["expected_skip"]
+    for file, reason in (
+        ("test_materials_rebuild.py", "Linux DEB acceptance"),
+        ("test_materials_installed_isolation.py", "Requires SIGKILL"),
+        ("test_vision_calibration.py", "Linux-only DEB calibration"),
+        ("test_vision_resources.py", "Device tree requires symlink support"),
+    ):
+        node = f"tests/{file}::test_case"
+        assert expected(node, reason, windows=True)
+        assert not expected(node, reason, windows=False)
+        assert not expected("tests/test_other.py::test_case", reason, windows=True)
+    assert expected("tests/test_windows_package.py::test_case", "Tests Windows x64 WiX tooling", windows=False)
+    assert not expected("tests/test_windows_package.py::test_case", "Tests Windows x64 WiX tooling", windows=True)
+    for windows in (True, False):
+        for reason in ("requires packaged converters", "requires a native C compiler", "Node.js is unavailable"):
+            assert not expected("tests/test_conversion_sandbox.py::test_case", reason, windows=windows)
+
+
 @contextmanager
 def _active_home(folder: Path):
     with subprocess.Popen([sys.executable, "-IB", "-c", "import sys\nsys.stdin.read()"],

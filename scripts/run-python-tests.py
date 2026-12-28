@@ -17,6 +17,14 @@ def run_worker(command: list[str], env: dict[str, str]) -> int:
     """Keep pytest and its descendants under the same owner as their scratch directory."""
     from vastarmorai_service_manager import processes
 
+    if env.get("GITHUB_ACTIONS") == "true":
+        from scripts.converter_bundle import stage_converters
+
+        # The earlier native probe has already populated the verified cache.
+        # Its private directory is gone, so stage a fresh copy under this run's lease.
+        tools = stage_converters(Path(env["TMPDIR"]) / "converters", offline=True)
+        env["VASTARMORAI_TEST_CONVERTERS"] = str(tools)
+
     job = processes.WindowsJob()
     try:
         worker = processes.spawn_owned(
@@ -85,6 +93,40 @@ def main(arguments: list[str] | None = None) -> int:
     return 130 if result in (-2, 130) else int(bool(result))
 
 
+def expected_skip(nodeid: str, reason: str, *, windows: bool) -> bool:
+    if not windows:
+        return reason.startswith((
+            "Requires native Windows PowerShell", "Tests Windows ", "Win32 extended-length",
+            "Windows shared-file", "Tests the non-Linux platform guard",
+        ))
+    # File links and case-sensitive paths depend on the Windows runner's privileges.
+    if reason.startswith((
+        "Requires native Linux", "Requires POSIX", "Requires native POSIX", "Exercises the POSIX",
+        "POSIX rejects", "Native Linux release", "Release job runs on Ubuntu", "Creating Windows file symlinks",
+        "Creating symlinks is", "Symlink creation", "Windows symlink creation", "Requires a case-sensitive",
+    )):
+        return True
+    # Only these suites exercise the Linux package, process or device interfaces.
+    # Keep an unexpected skip elsewhere visible, even with the same reason.
+    return reason in {
+        "tests/test_isolated_settings.py": ("Directory links unavailable",),
+        "tests/test_knowledge_live.py": ("Linux calibration workspace", "Requires Linux checkout launcher"),
+        "tests/test_materials_installed_isolation.py": ("Requires SIGKILL", "No directory symlink support"),
+        "tests/test_materials_rebuild.py": ("Linux DEB acceptance",),
+        "tests/test_materials_resources.py": ("Linux package workload",),
+        "tests/test_model_presets.py": ("The checkout acceptance CLI runs on Linux",),
+        "tests/test_preview_upgrade.py": ("Linux DEB rehearsal",),
+        "tests/test_reset_test_materials.py": ("DEB-only maintenance",),
+        "tests/test_upgrade_download.py": ("Native Linux Zstandard rehearsal",),
+        "tests/test_upgrade_recovery.py": ("Linux DEB rehearsal",),
+        "tests/test_vision_calibrate.py": ("POSIX permissions only",),
+        "tests/test_vision_calibration.py": (
+            "Linux-only isolation and calibration", "Linux-only file ownership checks", "Linux-only DEB calibration",
+        ),
+        "tests/test_vision_resources.py": ("Device tree requires symlink support", "The isolated HIP probe is Linux only"),
+    }.get(nodeid.partition("::")[0], ())
+
+
 class RequiredTests:
     """In Actions, fail on a missing prerequisite or a new unexplained skip."""
 
@@ -92,6 +134,11 @@ class RequiredTests:
         self.skipped = []
         self.required = {
             "tests/test_customer_stack.py::test_customer_tool_loop",
+            "tests/test_conversion_sandbox.py::test_real_process_can_only_read_staged_data_and_cannot_connect[False]",
+            "tests/test_conversion_sandbox.py::test_real_startup_refuses_an_incomplete_sandbox",
+            "tests/test_conversion_sandbox.py::test_real_limits_cancellation_and_cleanup",
+            "tests/test_conversion_sandbox.py::test_packaged_ffprobe_and_ffmpeg",
+            "tests/test_conversion_sandbox.py::test_packaged_impress_renders_bilingual_pptx_and_picture",
             "tests/test_gateway_model.py::test_default_limits_and_opt_in_relay",
             "tests/test_lifecycle.py::test_upgrade_requires_password_rotation_and_gateway_settings_wait_for_restart",
             "tests/test_session_large_record.py::test_large_saved_and_original_attachments_and_export[97-MiB]",
@@ -101,6 +148,10 @@ class RequiredTests:
             "tests/test_build_config_powershell.py::test_powershell_help_needs_no_configuration_or_python"
             if os.name == "nt" else "tests/test_build_config_shell.py::test_help_is_readonly_from_another_directory",
         }
+        if os.name == "nt":
+            self.required.add(
+                "tests/test_conversion_sandbox.py::test_real_process_can_only_read_staged_data_and_cannot_connect[True]"
+            )
         self.suites = {"tests", "src/vastarmorai-mcp-materials/tests", "src/vastarmorai-mcp-websearch/tests"}
 
     def pytest_collection_finish(self, session):
@@ -123,16 +174,7 @@ class RequiredTests:
         if not report.skipped:
             return
         reason = str(report.longrepr[2]).removeprefix("Skipped: ")
-        # Availability of file links and case-sensitive paths varies on hosted Windows.
-        expected = (
-            ("Requires native Linux", "Requires POSIX", "Requires native POSIX", "Exercises the POSIX",
-             "POSIX rejects", "Native Linux release", "Release job runs on Ubuntu", "Creating Windows file symlinks",
-             "Creating symlinks is", "Symlink creation", "Windows symlink creation", "Requires a case-sensitive")
-            if os.name == "nt" else
-            ("Requires native Windows PowerShell", "Tests Windows ", "Win32 extended-length",
-             "Windows shared-file", "Tests the non-Linux platform guard")
-        )
-        if not reason.startswith(expected):
+        if not expected_skip(report.nodeid, reason, windows=os.name == "nt"):
             self.skipped.append(f"{report.nodeid} ({reason})")
 
     def pytest_sessionfinish(self, session, exitstatus):
