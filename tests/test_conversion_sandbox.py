@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from zipfile import ZipFile
 
 import psutil
@@ -55,7 +56,8 @@ def _probe_status(code):
     names = {1: "GetEnvironmentVariableW(TMPDIR)", 40: "profile TEMP marker", 41: "job TEMP marker",
              3: "GetEnvironmentVariableW(TEMP)", 4: "GetEnvironmentVariableW(TMP)", 5: "GetTempPathW",
              6: "unexpected TEMP", 7: "unexpected TMP", 8: "unexpected GetTempPathW",
-             45: "HOME", 46: "LOCALAPPDATA", 47: "profile suffix"}
+             45: "HOME", 46: "LOCALAPPDATA", 47: "profile suffix", 60: "list user directory",
+             61: "create in user directory", 62: "read user file", 63: "write user file"}
     group, op = divmod(stage, 10)
     operations = ("GetFileAttributesW", "SetCurrentDirectoryW", "CreateFileW", "WriteFile",
                   "SetFilePointer", "ReadFile", "CloseHandle", "DeleteFileW")
@@ -79,7 +81,7 @@ def _convert(tools, **changes):
             notes = [*getattr(exc, "__notes__", ())]
             if isinstance(cause, OSError):
                 notes.extend(getattr(cause, "__notes__", ()))
-            if sys.platform == "win32" and options["args"][-1:] == ["probe"]:
+            if sys.platform == "win32" and options["args"][-1:] in (["probe"], ["private-access"]):
                 for note in tuple(notes):
                     if note.startswith("ffprobe exit ") and (code := int(note.split()[-1])) >= 65536:
                         notes.append(_probe_status(code))
@@ -340,14 +342,33 @@ def test_packaged_ffprobe_and_ffmpeg():
 
 
 @contextmanager
-def _compatibility_probe(monkeypatch):
-    """Compare one Windows app-compatibility capability using only the C fixture."""
+def _compatibility_probe(monkeypatch, policy):
+    """Select one fixed Windows test policy before creating the suspended process."""
+    if policy == "AppContainer":
+        attributes, verify = platform._attributes, platform._verify
+
+        def standard(stack, items):
+            # Keep the handle list, zero-capability container and job. The
+            # ordinary AppContainer includes the ALL APPLICATION PACKAGES group.
+            assert {key for key, _ in items} == {0x20002, 0x20009, 0x2000D, 0x2000F}
+            return attributes(stack, [(key, value) for key, value in items if key != 0x2000F])
+
+        def verify_standard(process, capabilities, job):
+            assert capabilities.count == 0
+            verify(process, capabilities, job, all_packages=True)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(platform, "_attributes", standard)
+            patch.setattr(platform, "_verify", verify_standard)
+            yield
+        return
+    assert policy in ("lpacRegistryRead", "registryRead")
     ptr, dword = platform._PTR, platform.DWORD
     derive = platform._api(C.WinDLL("kernelbase", use_last_error=True), "DeriveCapabilitySidsFromName",
                            platform.BOOL, platform.LPCWSTR, ptr, ptr, ptr, ptr)
     groups, caps = C.POINTER(ptr)(), C.POINTER(ptr)()
     n_groups, n_caps = dword(), dword()
-    platform._require(derive("lpacAppExperience", C.byref(groups), C.byref(n_groups),
+    platform._require(derive(policy, C.byref(groups), C.byref(n_groups),
                              C.byref(caps), C.byref(n_caps)), "DeriveCapabilitySidsFromName")
     try:
         assert n_caps.value == 1
@@ -374,6 +395,35 @@ def _system_libraries(probe):
                       source=manifest, suffix=".manifest").decode("ascii")
     print(status)
     assert "system libraries checked=40 " in status
+    return "probe manifest=0" in status and "mpr.dll " not in status
+
+
+def _check_private_directory(probe):
+    # Create a unique synthetic fixture with normal inherited profile ACLs.
+    # Never open an existing document, list a real directory or edit its ACL.
+    directory = sandbox.checked_path(Path.home()) / (".vai-private-test-" + uuid.uuid4().hex)
+    directory.mkdir()
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, delete_on_close=False) as file:
+            file.write(b"private")
+            file.close()
+            result = _convert(probe, args=[str(directory), file.name, "private-access"])
+            assert result == b"denied"
+    finally:
+        directory.rmdir()
+
+
+@contextmanager
+def _checked_policy(probe, monkeypatch, tmp_path, policy):
+    print("testing", policy)
+    with monkeypatch.context() as patch, _compatibility_probe(patch, policy):
+        _check_private_directory(probe)
+        folder = tmp_path / policy
+        folder.mkdir()
+        with patch.context() as control:
+            _check_isolation(probe, folder, control, policy != "AppContainer")
+        print("profile, external file and network denied")
+        yield _system_libraries(probe)
 
 
 @_probe
@@ -381,13 +431,12 @@ def _system_libraries(probe):
 @pytest.mark.skipif(sys.platform != "win32", reason="Tests Windows runtime loader")
 def test_windows_system_libraries(probe, monkeypatch, tmp_path):
     _system_libraries(probe)
-    with _compatibility_probe(monkeypatch):
-        print("lpacAppExperience")
-        _check_isolation(probe, tmp_path, monkeypatch, True)
-        _system_libraries(probe)
+    for policy in ("AppContainer", "lpacRegistryRead", "registryRead"):
+        with _checked_policy(probe, monkeypatch, tmp_path, policy):
+            pass
 
 
-def _office_loader_report(probe, monkeypatch):
+def _office_loader_report(probe, monkeypatch, tmp_path):
     _system_libraries(probe)
     stage = platform._stage
 
@@ -404,9 +453,21 @@ def _office_loader_report(probe, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(platform, "_stage", inspect)
         print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
-        with _compatibility_probe(monkeypatch):
-            print("lpacAppExperience")
-            print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
+    for policy in ("AppContainer", "lpacRegistryRead", "registryRead"):
+        with _checked_policy(probe, monkeypatch, tmp_path, policy) as ready:
+            if policy != "AppContainer" and not ready:
+                continue
+            try:
+                data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
+                                source=_presentation(), suffix=".pptx", timeout=120)
+            except ConversionError:
+                print(policy, "Impress failed")
+                with monkeypatch.context() as patch:
+                    patch.setattr(platform, "_stage", inspect)
+                    print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
+            else:
+                print(policy, "PDF", data.startswith(b"%PDF-"), "Latin", b"LiberationSans" in data,
+                      "CJK", b"NotoSansCJKsc" in data, "picture", b"/Subtype/Image" in data.replace(b" ", b""))
 
 
 def _presentation() -> bytes:
@@ -468,13 +529,14 @@ def _presentation() -> bytes:
 
 
 @_native
-def test_packaged_impress_renders_bilingual_pptx_and_picture(probe, monkeypatch):
+@pytest.mark.usefixtures("profile_cleanup")
+def test_packaged_impress_renders_bilingual_pptx_and_picture(probe, monkeypatch, tmp_path):
     try:
         data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
                         source=_presentation(), suffix=".pptx", timeout=120)
     except ConversionError:
         if sys.platform == "win32":
-            _office_loader_report(probe, monkeypatch)
+            _office_loader_report(probe, monkeypatch, tmp_path)
         raise
     assert data.startswith(b"%PDF-")
     assert b"LiberationSans" in data and b"NotoSansCJKsc" in data

@@ -232,7 +232,7 @@ def _package_access(process, sid) -> tuple[bool, bool]:
         return _read_grant(token, _sid_text(sid)), _read_grant(token, "S-1-15-2-1")
 
 
-def _verify(process, capabilities: _Capabilities, job: WindowsJob):
+def _verify(process, capabilities: _Capabilities, job: WindowsJob, *, all_packages=False):
     member = BOOL()
     _require(_api(_KERNEL, "IsProcessInJob", BOOL, HANDLE, HANDLE, _PTR)(
         process, job.handle, C.byref(member)
@@ -246,7 +246,7 @@ def _verify(process, capabilities: _Capabilities, job: WindowsJob):
     _require(equal(_PTR.from_buffer(package), sid), "EqualSid")
     access = _package_access(process, sid)
     if (not member.value or capabilities.count > 1 or flags != [1, capabilities.count]
-            or access != (True, False)):
+            or access != (True, all_packages)):
         error = ConversionError("unavailable")
         error.add_note(f"Job {member.value}, AppContainer/capabilities {flags}, package/all packages read {access}")
         raise error
@@ -428,6 +428,8 @@ def _launch(executable, args, env, stdout, sid, limits):
         stack.callback(_close, process.process)
         stack.callback(_close, process.thread)
         try:
+            _require(process.pid and _api(_KERNEL, "GetProcessId", DWORD, HANDLE)(process.process)
+                     == process.pid, "GetProcessId")
             _verify(process.process, capabilities, limits)
             _require(_api(_KERNEL, "ResumeThread", DWORD, HANDLE)(process.thread) == 1)
             yield lambda: _poll(limits, process.process)

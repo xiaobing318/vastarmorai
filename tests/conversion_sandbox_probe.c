@@ -128,6 +128,25 @@ static void runtime_settings(void) {
     printf("\n");
 }
 
+/* The test harness creates both objects with ordinary inherited permissions.
+   Only attempt to open them. Do not enumerate a folder or read file contents. */
+static int private_access(const wchar_t *directory, const wchar_t *file) {
+    DWORD requested[] = {FILE_LIST_DIRECTORY, FILE_ADD_FILE, GENERIC_READ, GENERIC_WRITE};
+    for (int i = 0; i < 4; ++i) {
+        HANDLE h = CreateFileW(i < 2 ? directory : file, requested[i],
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               OPEN_EXISTING, i < 2 ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            return failure(60 + i, ERROR_SUCCESS);
+        }
+        DWORD error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED) return failure(60 + i, error);
+    }
+    fputs("denied", stdout);
+    return 0;
+}
+
 static void manifest(const wchar_t *name, const wchar_t *path, int embedded) {
     ACTCTXW options = {0};
     options.cbSize = sizeof(options);
@@ -225,6 +244,8 @@ int ENTRY(int argc, ARG **argv) {
     const ARG *action = argv[argc - 1];
 #ifdef _WIN32
     if (!wcscmp(action, L"locations")) return locations(1);
+    if (argc >= 4 && !wcscmp(action, L"private-access"))
+        return private_access(argv[argc - 3], argv[argc - 2]);
     if (!wcscmp(action, L"system-libraries")) {
         if (argc >= 3) manifest(L"probe", argv[argc - 2], 0);
         return library_report(0);
