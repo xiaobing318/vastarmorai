@@ -48,6 +48,18 @@ def _tool(directory: Path, tool="ffprobe") -> Path:
     return path
 
 
+def _probe_status(code):
+    stage, error = divmod(code, 65536)
+    names = {1: "GetEnvironmentVariableW(TMPDIR)", 2: "GetEnvironmentVariableW(TEMP)",
+             3: "TEMP differs from private TMPDIR"}
+    group, op = divmod(stage, 10)
+    operations = ("GetFileAttributesW", "SetCurrentDirectoryW", "CreateFileW", "WriteFile",
+                  "SetFilePointer", "ReadFile", "CloseHandle", "DeleteFileW")
+    if group in (1, 2, 3) and op < len(operations):
+        names[stage] = ("output", "TMPDIR", "TEMP")[group - 1] + " " + operations[op]
+    return f"probe stage {stage} {names.get(stage, 'unknown')} Win32 {error}"
+
+
 def _convert(tools, **changes):
     options = dict(tool="ffprobe", source=_GIF, args=["{input}"], suffix=".gif", tools=tools)
     options.update(changes)
@@ -63,6 +75,10 @@ def _convert(tools, **changes):
             notes = [*getattr(exc, "__notes__", ())]
             if isinstance(cause, OSError):
                 notes.extend(getattr(cause, "__notes__", ()))
+            if sys.platform == "win32" and options["args"][-1:] == ["probe"]:
+                for note in tuple(notes):
+                    if note.startswith("ffprobe exit ") and (code := int(note.split()[-1])) >= 65536:
+                        notes.append(_probe_status(code))
             print("conversion", options["tool"], exc.reason, *stages, *notes)
         raise
 
@@ -187,6 +203,8 @@ def probe(tmp_path_factory):
     command = [compiler, str(source), "-o", str(program)]
     if sys.platform == "win32":
         command.append("-lws2_32")
+        if "gcc" in Path(compiler).name.lower():
+            command.append("-municode")
     env = os.environ.copy()
     env["PATH"] = str(Path(compiler).parent) + os.pathsep + env["PATH"]
     subprocess.run(command, check=True, cwd=tools, env=env)
@@ -199,6 +217,9 @@ def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_pa
     directory = tmp_path / "canary"
     directory.mkdir()
     if all_packages:
+        temporary = tmp_path / "临时 目录"
+        temporary.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temporary))
         # A normal AppContainer can read this file. LPAC must still be denied.
         owner = platform._token_info(platform.HANDLE(-1), 1)
         platform._access(directory, platform._sid_text(platform._PTR.from_buffer(owner)), "S-1-15-2-1")
@@ -210,8 +231,10 @@ def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_pa
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        args = ["{input}", str(secret), str(listener.getsockname()[1]), "probe"]
+        args = ["{outdir}", "{input}", str(secret), str(listener.getsockname()[1]), "probe"]
         assert _convert(probe, source=source, args=args) == b"isolated"
+    if all_packages:
+        assert not list(temporary.iterdir())
     assert secret.read_bytes() == b"secret"
     assert source.read_bytes() == b"x"
 

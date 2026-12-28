@@ -243,7 +243,8 @@ def _stage(job: Job, root: Path, data: bytes, sid) -> tuple[Path, list[str], dic
     access = _sid_text(_PTR.from_buffer(owner)), _sid_text(sid)
     _access(root, *access)
     home, out = root / "home", root / "out"
-    for directory in (home, out):
+    temporary = home / "Temp"
+    for directory in (home, out, temporary):
         directory.mkdir()
         _access(directory, *access, write=True)
     source = root / ("input" + job.suffix)
@@ -283,7 +284,8 @@ def _stage(job: Job, root: Path, data: bytes, sid) -> tuple[Path, list[str], dic
     windows = C.create_unicode_buffer(32768)
     size = _api(_KERNEL, "GetWindowsDirectoryW", DWORD, LPWSTR, DWORD)(windows, len(windows))
     _require(0 < size < len(windows))
-    env = {key: str(home) for key in ("HOME", "USERPROFILE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA")}
+    env = {key: str(home) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
+    env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temporary)))
     env.update({"SystemRoot": windows.value, "WINDIR": windows.value,
                 "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32"),
                 "SAL_DISABLE_OPENCL": "1", "SAL_DISABLESKIA": "1"})
@@ -324,7 +326,10 @@ def _start(executable, args, env, stdout: int, sid, job: WindowsJob) -> _Process
         ]
         info.attributes = _attributes(startup, items)
         command = C.create_unicode_buffer(subprocess.list2cmdline([str(executable), *args]))
-        block = C.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in sorted(env, key=str.upper)))
+        # CreateProcessW needs a UTF-16 environment block with embedded NULs
+        # and a final empty string. Preserve every entry and surrogate pair.
+        entries = "".join(f"{key}={env[key]}\0" for key in sorted(env, key=str.upper))
+        block = C.create_string_buffer((entries + "\0").encode("utf-16-le"))
         process = _Process()
         create = _api(_KERNEL, "CreateProcessW", BOOL, LPCWSTR, LPWSTR, _PTR, _PTR, BOOL,
                       DWORD, _PTR, LPCWSTR, _PTR, _PTR)
