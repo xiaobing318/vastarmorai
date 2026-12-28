@@ -43,20 +43,36 @@ static int writable(const wchar_t *path, int stage) {
     return 0;
 }
 
+static int check_temp(const wchar_t *expected, const wchar_t *key, int stage) {
+    wchar_t temp[32768];
+    DWORD size = key ? GetEnvironmentVariableW(key, temp, 32768) : GetTempPathW(32768, temp);
+    if (!size) return failure(stage, GetLastError());
+    if (size >= 32768) return failure(stage, ERROR_INSUFFICIENT_BUFFER);
+    while (size && temp[size - 1] == L'\\') temp[--size] = 0;
+    if (!_wcsicmp(expected, temp)) return 0;
+    /* Classify an unexpected location without printing it or opening it. */
+    if (size >= 8 && !_wcsicmp(temp + size - 8, L"\\AC\\Temp")) return failure(6, ERROR_INVALID_DATA);
+    if (size >= 10 && !_wcsicmp(temp + size - 10, L"\\TempState")) return failure(7, ERROR_INVALID_DATA);
+    return failure(8, ERROR_INVALID_DATA);
+}
+
 static int scratch(const wchar_t *out) {
     int result = writable(out, 10);
     if (result) return result;
-    wchar_t expected[32768], temp[32768];
+    wchar_t expected[32768];
     DWORD size = GetEnvironmentVariableW(L"TMPDIR", expected, 32768);
     if (!size) return failure(1, GetLastError());
     if (size >= 32768) return failure(1, ERROR_INSUFFICIENT_BUFFER);
     result = writable(expected, 20);
     if (result) return result;
-    size = GetEnvironmentVariableW(L"TEMP", temp, 32768);
+    size = GetEnvironmentVariableW(L"VAI_PROBE_PROFILE_TEMP", expected, 32768);
     if (!size) return failure(2, GetLastError());
     if (size >= 32768) return failure(2, ERROR_INSUFFICIENT_BUFFER);
-    if (_wcsicmp(expected, temp)) return failure(3, ERROR_INVALID_DATA);
-    return writable(temp, 30);
+    result = check_temp(expected, L"TEMP", 3);
+    if (!result) result = check_temp(expected, L"TMP", 4);
+    if (!result) result = check_temp(expected, NULL, 5);
+    if (result) return result;
+    return writable(expected, 30);
 }
 #else
 #include <arpa/inet.h>

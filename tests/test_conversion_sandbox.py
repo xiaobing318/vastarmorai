@@ -50,8 +50,9 @@ def _tool(directory: Path, tool="ffprobe") -> Path:
 
 def _probe_status(code):
     stage, error = divmod(code, 65536)
-    names = {1: "GetEnvironmentVariableW(TMPDIR)", 2: "GetEnvironmentVariableW(TEMP)",
-             3: "TEMP differs from private TMPDIR"}
+    names = {1: "GetEnvironmentVariableW(TMPDIR)", 2: "private profile TEMP marker",
+             3: "GetEnvironmentVariableW(TEMP)", 4: "GetEnvironmentVariableW(TMP)", 5: "GetTempPathW",
+             6: "unexpected AC Temp root", 7: "unexpected TempState", 8: "unexpected temp location"}
     group, op = divmod(stage, 10)
     operations = ("GetFileAttributesW", "SetCurrentDirectoryW", "CreateFileW", "WriteFile",
                   "SetFilePointer", "ReadFile", "CloseHandle", "DeleteFileW")
@@ -211,7 +212,30 @@ def probe(tmp_path_factory):
     return tools
 
 
+@pytest.fixture
+def profile_cleanup(monkeypatch):
+    profiles = []
+    if sys.platform == "win32":
+        stage = platform._stage
+
+        def observe(job, root, data, sid, profile):
+            profiles.append(profile)
+            executable, args, env = stage(job, root, data, sid, profile)
+            expected = profile / "AC" / "Temp"
+            assert expected.is_dir() and Path(env["TEMP"]) == Path(env["TMP"]) == expected
+            env["VAI_PROBE_PROFILE_TEMP"] = str(expected)
+            return executable, args, env
+
+        monkeypatch.setattr(platform, "_stage", observe)
+    yield
+    assert len(profiles) == len(set(profiles))
+    for profile in profiles:
+        with pytest.raises(FileNotFoundError):
+            profile.lstat()
+
+
 @_probe
+@pytest.mark.usefixtures("profile_cleanup")
 @pytest.mark.parametrize("all_packages", [False, True] if sys.platform == "win32" else [False])
 def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_path, monkeypatch, all_packages):
     directory = tmp_path / "canary"
@@ -240,6 +264,7 @@ def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_pa
 
 
 @_probe
+@pytest.mark.usefixtures("profile_cleanup")
 def test_real_startup_refuses_an_incomplete_sandbox(probe, monkeypatch, tmp_path):
     reached = []
     if sys.platform == "linux":
@@ -258,6 +283,7 @@ def test_real_startup_refuses_an_incomplete_sandbox(probe, monkeypatch, tmp_path
 
 
 @_probe
+@pytest.mark.usefixtures("profile_cleanup")
 def test_real_limits_cancellation_and_cleanup(probe):
     temporary = Path(tempfile.gettempdir())
     before = set(temporary.glob("vai-convert-*"))

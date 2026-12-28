@@ -13,6 +13,8 @@ import subprocess
 import time
 import uuid
 
+from vastarmorai_mcp_runtime.paths import checked_path
+
 from ..processes import WindowsJob
 from .conversion_sandbox import CPU_SECONDS, MEMORY, SCRATCH, ConversionError, Job
 
@@ -44,15 +46,44 @@ def _profile_result(result, operation):
         raise error
 
 
-def _remove_profile(name):
+def _profile_root(name, sid) -> Path:
+    # Ask Windows about the SID we just created. Never construct a host path
+    # from the caller's LOCALAPPDATA or trust a converter-provided path.
+    folder = LPWSTR()
+    get = _api(_USERENV, "GetAppContainerFolderPath", C.c_long, LPCWSTR, _PTR)
+    _profile_result(get(_sid_text(sid), C.byref(folder)), "GetAppContainerFolderPath")
+    try:
+        root = checked_path(Path(folder.value))
+    finally:
+        _api(C.WinDLL("ole32"), "CoTaskMemFree", None, _PTR)(folder)
+    if root.name.casefold() == "ac":
+        root = root.parent
+    if root.name.casefold() != name.casefold() or not root.is_dir():
+        error = ConversionError("unavailable")
+        error.add_note("Unexpected AppContainer profile directory")
+        raise error
+    return root
+
+
+def _remove_profile(name, root=None):
     delete = _api(_USERENV, "DeleteAppContainerProfile", C.c_long, LPCWSTR)
     for attempt in range(6):
         result = delete(name)
         if result >= 0:
-            return
+            break
         if attempt < 5:
             time.sleep(0.05 * (attempt + 1))
     _profile_result(result, "DeleteAppContainerProfile")
+    if root is not None:
+        for attempt in range(6):
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                return
+            time.sleep(0.05 * (attempt + 1))
+        error = ConversionError("unavailable")
+        error.add_note("AppContainer profile still present after deletion")
+        raise error
 
 
 _close = _api(_KERNEL, "CloseHandle", BOOL, HANDLE)
@@ -238,7 +269,7 @@ def _access(path: Path, owner: str, package: str, *, write=False):
         _free(descriptor)
 
 
-def _stage(job: Job, root: Path, data: bytes, sid) -> tuple[Path, list[str], dict[str, str]]:
+def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path, list[str], dict[str, str]]:
     owner = _token_info(HANDLE(-1), 1)  # Current process, TokenUser
     access = _sid_text(_PTR.from_buffer(owner)), _sid_text(sid)
     _access(root, *access)
@@ -247,6 +278,11 @@ def _stage(job: Job, root: Path, data: bytes, sid) -> tuple[Path, list[str], dic
     for directory in (home, out, temporary):
         directory.mkdir()
         _access(directory, *access, write=True)
+    # Windows can rewrite TEMP and TMP during AppContainer initialization.
+    # Prepare the per-SID location before launch, within this disposable profile.
+    package_temp = checked_path(profile / "AC" / "Temp")
+    package_temp.mkdir(parents=True, exist_ok=True)
+    _access(checked_path(package_temp), *access, write=True)
     source = root / ("input" + job.suffix)
     source.write_bytes(data)
     tools = root / "tools"
@@ -285,7 +321,7 @@ def _stage(job: Job, root: Path, data: bytes, sid) -> tuple[Path, list[str], dic
     size = _api(_KERNEL, "GetWindowsDirectoryW", DWORD, LPWSTR, DWORD)(windows, len(windows))
     _require(0 < size < len(windows))
     env = {key: str(home) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
-    env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temporary)))
+    env.update({"TEMP": str(package_temp), "TMP": str(package_temp), "TMPDIR": str(temporary)})
     env.update({"SystemRoot": windows.value, "WINDIR": windows.value,
                 "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32"),
                 "SAL_DISABLE_OPENCL": "1", "SAL_DISABLESKIA": "1"})
@@ -352,9 +388,11 @@ def prepare(job: Job, root: Path, data: bytes):
         create = _api(_USERENV, "CreateAppContainerProfile", C.c_long,
                       LPCWSTR, LPCWSTR, LPCWSTR, _PTR, DWORD, _PTR)
         _profile_result(create(name, name, name, None, 0, C.byref(sid)), "CreateAppContainerProfile")
-        stack.callback(_remove_profile, name)
+        profile = None
+        stack.callback(lambda: _remove_profile(name, profile))
         stack.callback(_api(_SECURITY, "FreeSid", _PTR, _PTR), sid)
-        executable, args, env = _stage(job, root, data, sid)
+        profile = _profile_root(name, sid)
+        executable, args, env = _stage(job, root, data, sid, profile)
         limits = _job(stack)
         yield lambda stdout: _launch(executable, args, env, stdout, sid, limits)
 
