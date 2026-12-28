@@ -14,13 +14,12 @@ from . import __version__, state
 from .deployment_paths import DATA_FORMATS, LAYOUT_VERSION, catalog_profiles, protected_paths
 from .materials_sync import DATABASE_FILES, VECTOR_DATABASE, VECTOR_FILES, VECTOR_REGISTRATION
 from .materials_sync.ownership import is_owned, registration
-from .update_package import UpdateError, filename as package_filename, native_platform, pending_package, version_key
+from .update_package import UpdateError, cache_records, cached_record, version_key
 
 _DATA_FILES = {"admin-auth.json"} | {
     db + suffix for db in ("analytics.sqlite3", "sessions.sqlite3") for suffix in ("", "-wal", "-shm", "-journal")
 }
 _STATE_FILES = {"launcher.lock", "last-run.json", "stop-request.json"}
-_PACKAGE = re.compile(r"vastarmorai-\d+\.\d+\.\d+-(?:linux-x86_64\.deb|windows-x86_64\.msi)")
 _LOG = re.compile(
     r"(?:launcher|supervisor|gateway|llama|embedding|(?=.{1,64}\.)vastarmorai-mcp-[a-z0-9]+(?:-[a-z0-9]+)*)"
     r"\.log(?:\.(?:[1-9][0-9]?|100))?"
@@ -149,32 +148,29 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
     return known
 
 
-def _cache_files(cache: Path, residuals: set[Path] | None = None) -> set[Path]:
+def _cache_files(cache: Path, residuals: set[Path] | None = None, *,
+                 deferred: dict[Path, dict] | None = None) -> set[Path]:
     known = set()
     directory = cache / "updates"
     marker = directory / "managed-packages.json"
-    packages = _document(marker)
-    if packages and packages.get("version") == 1:
-        known.add(marker)
-        known.update(directory / name for name in packages["files"] if _PACKAGE.fullmatch(name))
-        if "pending" in packages:
-            pending = packages["pending"]
-            try:
-                # An interrupted download may not have published anything yet.
-                version = pending.get("version") if isinstance(pending, dict) else None
-                target = directory / package_filename(version, native_platform())
-                target.lstat()
-                recovered = pending_package(directory, pending)
-            except FileNotFoundError:
-                pass
-            except (UpdateError, OSError):
-                if residuals is not None:
-                    residuals.add(directory)
-            else:
-                if recovered:
-                    known.add(recovered)
-                elif residuals is not None:
-                    residuals.add(directory)
+    try:
+        packages = _document(marker)
+        records = cache_records(packages)
+    except (UpdateError, OSError, ValueError, RecursionError):
+        if residuals is not None:
+            residuals.add(directory)
+    else:
+        if packages is not None:
+            known.add(marker)
+        for name, candidates in records.items():
+            path = directory / name
+            record = cached_record(path, candidates, verify=deferred is None)
+            if record:
+                known.add(path)
+                if deferred is not None:
+                    deferred[path] = record
+            elif os.path.lexists(path) and residuals is not None:
+                residuals.add(directory)
     web = cache / "webengine"
     _safe(web)
     if web.is_dir():
@@ -203,6 +199,7 @@ def _cache_files(cache: Path, residuals: set[Path] | None = None) -> set[Path]:
 
 def managed_roots(
     configs: tuple[Path, ...] = (), *, user: UserPaths | None = None, residuals: set[Path] | None = None,
+    _packages: dict[Path, dict] | None = None,
 ) -> tuple[set[Path], set[Path]]:
     """Derive a file list from this account's layout. Never recursively delete a root."""
     user = user or state.paths()
@@ -223,7 +220,8 @@ def managed_roots(
     if (user.config / "layout-pending.json").exists() or (user.config / ".settings/pending.json").exists():
         raise RuntimeError("设置或数据迁移尚未完成，已保留用户数据")
     layout = _document(marker)
-    known = _cache_files(user.cache, residuals)
+    # During repeated preflight only check file identity. Hash each package once, at deletion.
+    known = _cache_files(user.cache, residuals, deferred=_packages if _packages is not None else {})
     catalog_path = user.config / "managed-configs.json"
     if layout is None and not (user.config / "vastarmorai.json").exists() and not catalog_path.exists():
         # Uninstall from the first-run screen, before any configuration was created.
@@ -240,7 +238,10 @@ def managed_roots(
         area, _, relative = name.partition("/")
         if area not in roots:
             raise RuntimeError("清理清单区域无效")
-        known.add(roots[area] / _relative(relative))
+        path = roots[area] / _relative(relative)
+        # The general layout must not independently enroll a name in the updates cache.
+        if not path.is_relative_to(user.cache / "updates"):
+            known.add(path)
 
     sources = [layout.get("importedFrom", {})]
     default = user.config / "vastarmorai.json"
@@ -304,12 +305,17 @@ def _checked_inventory(roots: set[Path], files: set[Path]) -> tuple[set[Path], s
 def purge(configs: tuple[Path, ...] = (), *, user: UserPaths | None = None) -> tuple[Path, ...]:
     """Remove enrolled files while the maintenance caller holds the exclusive HOME lease."""
     residuals = set()
-    roots, files = managed_roots(configs, user=user, residuals=residuals)
-    # Leave the catalog and layout marker until the end for interrupted cleanups.
+    packages = {}
+    roots, files = managed_roots(configs, user=user, residuals=residuals, _packages=packages)
+    # Leave the inventories until the end for interrupted cleanups.
     directories = set()
-    for file in sorted(files, key=lambda item: (item.name == "layout.json", item.name == "managed-configs.json")):
+    markers = ("managed-packages.json", "managed-configs.json", "layout.json")
+    for file in sorted(files, key=lambda item: markers.index(item.name) if item.name in markers else -1):
         _safe(file)
         if file.exists():
+            if file in packages and not cached_record(file, [packages[file]]):
+                residuals.add(file.parent)
+                continue
             state.io_directory(file).unlink()
             for parent in file.parents:
                 directories.add(parent)

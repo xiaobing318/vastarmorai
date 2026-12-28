@@ -15,6 +15,7 @@ import httpx
 import jsonschema
 import pytest
 
+from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import update_delta, update_package, updater
 from vastarmorai_service_manager.update_package import UpdateCancelled, UpdateError, filename, native_platform
 
@@ -119,6 +120,14 @@ def remember_current(tmp_path: Path):
     assert package.path.name == OLD_NAME and package.path != source
     assert package.sha256 == sha(OLD_BYTES)
     return package.path
+
+
+def assert_inventory(path: Path):
+    info = path.stat()
+    assert json.loads((path.parent / "managed-packages.json").read_bytes()) == {
+        "version": 2, "files": [{"version": path.name.split("-")[1], "sha256": sha(path.read_bytes()),
+                                "device": info.st_dev, "inode": info.st_ino, "size": info.st_size}],
+    }
 
 
 def test_manual_check_paginates_sorts_numeric_and_excludes_legacy_and_previews(github):
@@ -334,6 +343,30 @@ def test_patch_size_and_savings_bounds_are_strict():
     assert not update_delta.fits(100, update_delta.LIMIT + 1, 1)
 
 
+@pytest.mark.parametrize("oversized", ["base", "target"])
+def test_large_release_uses_full_download_without_reading_the_base(github, monkeypatch, oversized):
+    entry = github.manifest["packages"][SYSTEM]
+    above = update_delta.LIMIT + 1
+    if oversized == "base":
+        entry["delta"]["baseSize"] = above
+    else:
+        entry["size"] = above
+    github.publish()
+    if oversized == "target":
+        next(asset for asset in github.latest["assets"] if asset["name"] == NEW_NAME)["size"] = above
+    monkeypatch.setattr(updater, "_base", lambda *_: pytest.fail("must not probe a base over the delta limit"))
+    update = updater.check_for_updates()
+    assert update.delta is None
+    monkeypatch.setattr(updater, "has_space", lambda *_: True)
+    if oversized == "base":
+        assert updater.download_update(update).path.read_bytes() == NEW_BYTES
+    else:
+        # The fake service sends only a few KiB. Check that a full transfer was required and bounded.
+        with pytest.raises(UpdateError, match="长度"):
+            updater.download_update(update)
+    assert github.requests == ["SHA256SUMS", "update.json", NEW_NAME]
+
+
 def test_local_sidecar_hash_precedes_native_metadata_parsing(github, tmp_path, monkeypatch):
     package = tmp_path / NEW_NAME
     package.write_bytes(NEW_BYTES)
@@ -395,8 +428,7 @@ def test_replacing_cached_version_only_prunes_old_managed_bytes(github, tmp_path
     monkeypatch.setattr(updater, "__version__", NEW)
     updater.prepare_local_package(source)
     assert not old.exists()
-    owned = json.loads((old.parent / "managed-packages.json").read_bytes())
-    assert owned == {"version": 1, "files": [source.name]}
+    assert_inventory(old.parent / source.name)
     assert unrelated.read_text(encoding="ascii") == "keep"
 
 
@@ -413,12 +445,18 @@ def test_frozen_client_resolves_its_own_schema_and_zstd_even_with_empty_path(git
     assert updater._zstd() == bundle / "tools" / ("zstd.exe" if os.name == "nt" else "zstd")
 
 
+@pytest.mark.parametrize("preexisting", [False, True])
 @pytest.mark.parametrize("interruption", ["before_rename", "after_rename", "modified", "replaced"])
-def test_interrupted_cache_registration_only_recovers_its_verified_file(github, tmp_path, monkeypatch, interruption):
+def test_interrupted_cache_registration_only_recovers_its_verified_file(
+        github, tmp_path, monkeypatch, interruption, preexisting):
     directory = updater._cache()
     target = directory / NEW_NAME
     inventory = directory / "managed-packages.json"
     original = updater.state.write_json
+    if preexisting:
+        source = tmp_path / NEW_NAME
+        source.write_bytes(NEW_BYTES + b"previous")
+        updater.prepare_local_package(source)
 
     def interrupted(path, data):
         if "pending" in data:
@@ -432,7 +470,9 @@ def test_interrupted_cache_registration_only_recovers_its_verified_file(github, 
         patcher.setattr(updater.state, "write_json", interrupted)
         updater.download_update(update)
     assert json.loads(inventory.read_bytes())["pending"]["sha256"] == sha(NEW_BYTES)
-    assert target.exists() == (interruption != "before_rename")
+    assert target.exists() == (preexisting or interruption != "before_rename")
+    if preexisting and interruption == "before_rename":
+        assert target.read_bytes() == NEW_BYTES + b"previous"
     if interruption in {"modified", "replaced"}:
         if interruption == "modified":
             target.write_bytes(NEW_BYTES[:-1] + b"!")
@@ -444,11 +484,11 @@ def test_interrupted_cache_registration_only_recovers_its_verified_file(github, 
         with pytest.raises(UpdateError):
             updater.download_update(update)
         assert (target.read_bytes(), target.stat().st_ino) == before
-        remember_current(tmp_path)
-        assert json.loads(inventory.read_bytes())["files"] == [OLD_NAME]
+        assert_inventory(remember_current(tmp_path))
         return
     assert updater.download_update(update).path == target
-    assert json.loads(inventory.read_bytes()) == {"version": 1, "files": [NEW_NAME]}
+    assert target.read_bytes() == NEW_BYTES
+    assert_inventory(target)
 
 
 def test_unclaimed_cache_file_never_adopted_by_name_or_matching_digest(github):
@@ -459,14 +499,130 @@ def test_unclaimed_cache_file_never_adopted_by_name_or_matching_digest(github):
     assert target.read_bytes() == NEW_BYTES
 
 
+@pytest.mark.parametrize("damage", ["in-place", "same-bytes", "linked", "during-registration", "legacy"])
+def test_completed_cache_never_authorizes_a_different_file(github, monkeypatch, damage):
+    update = updater.check_for_updates()
+    target = updater.download_update(update).path
+    assert_inventory(target)
+    original = updater.state.write_json
+    other = target.with_name("other")
+    if damage == "in-place":
+        target.write_bytes(NEW_BYTES[:-1] + b"!")
+    elif damage == "same-bytes":
+        other.write_bytes(NEW_BYTES)
+        other.replace(target)
+    elif damage == "linked":
+        other.hardlink_to(target)
+    elif damage == "legacy":
+        original(target.with_name("managed-packages.json"), {"version": 1, "files": [target.name]})
+    else:
+        def replace_during_commit(path, data):
+            original(path, data)
+            if "pending" in data:
+                other.write_bytes(NEW_BYTES)
+                other.replace(target)
+
+        monkeypatch.setattr(updater.state, "write_json", replace_during_commit)
+    before = target.read_bytes(), target.stat().st_ino
+    with pytest.raises(UpdateError, match="已保留"):
+        updater.download_update(update)
+    assert target.read_bytes() == before[0]
+    assert (target.stat().st_ino != before[1]) == (damage == "during-registration")
+
+
+@pytest.mark.parametrize("same_bytes", [False, True])
+def test_older_replaced_cache_survives_prune_and_reports_warning(github, tmp_path, monkeypatch, caplog, same_bytes):
+    old = remember_current(tmp_path)
+    if same_bytes:
+        candidate = old.with_name("other")
+        candidate.write_bytes(OLD_BYTES)
+        candidate.replace(old)
+    else:
+        old.write_bytes(OLD_BYTES[:-1] + b"!")
+    before = old.read_bytes(), old.stat().st_ino
+    monkeypatch.setattr(updater, "__version__", NEW)
+    source = tmp_path / filename("0.12.2", SYSTEM)
+    source.write_bytes(b"0.12.2\nnew")
+    assert_inventory(updater.prepare_local_package(source).path)
+    assert (old.read_bytes(), old.stat().st_ino) == before
+    assert "已保留" in caplog.text and OLD_NAME in caplog.text
+
+
+@pytest.mark.parametrize("damage", ["intact", "modified", "replaced", "after-preflight", "malformed"])
+def test_uninstall_checks_completed_cache_once_at_deletion(github, tmp_path, monkeypatch, damage):
+    from vastarmorai_service_manager import maintenance_data
+
+    target = remember_current(tmp_path)
+    updates = updater.installation.paths().cache / "updates"
+    if damage == "modified":
+        target.write_bytes(OLD_BYTES[:-1] + b"!")
+    elif damage == "replaced":
+        other = target.with_name("other")
+        other.write_bytes(OLD_BYTES)
+        other.replace(target)
+    elif damage == "malformed":
+        marker = target.with_name("managed-packages.json")
+        data = json.loads(marker.read_bytes())
+        data["files"][0]["size"] = True
+        updater.state.write_json(marker, data)
+    original = update_package.digest
+    reads = []
+
+    def digest(path, cancel):
+        reads.append(path)
+        return original(path, cancel)
+
+    monkeypatch.setattr(update_package, "digest", digest)
+    with home_lease(exclusive=True):
+        maintenance_data.managed_roots()
+        assert not reads
+        if damage == "after-preflight":
+            inventory = maintenance_data.managed_roots
+
+            def replace(*args, **kwargs):
+                result = inventory(*args, **kwargs)
+                target.write_bytes(OLD_BYTES[:-1] + b"!")
+                return result
+
+            monkeypatch.setattr(maintenance_data, "managed_roots", replace)
+        warnings = maintenance_data.purge()
+    assert (updates in warnings) == target.exists() == (damage != "intact")
+    assert len(reads) == int(damage in ("intact", "modified", "after-preflight"))
+
+
+def test_staging_excludes_purge_and_does_not_rehash_unrelated_packages(github, tmp_path, monkeypatch):
+    update = updater.check_for_updates()
+    assert update.delta is None
+    old = remember_current(tmp_path)
+    original = update_package.digest
+    reads = []
+
+    def digest(path, cancel):
+        reads.append(path.name)
+        return original(path, cancel)
+
+    with home_lease(exclusive=True), pytest.raises(UpdateError):
+        updater.download_update(update)
+    monkeypatch.setattr(update_package, "digest", digest)
+    monkeypatch.setattr(updater, "digest", digest)
+    assert updater.download_update(update).path.read_bytes() == NEW_BYTES
+    assert reads == [NEW_NAME]
+    assert old.read_bytes() == OLD_BYTES
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
 @pytest.mark.parametrize("stage", ["unpublished", "published", "modified"])
-def test_uninstall_during_cache_registration(github, monkeypatch, stage):
+def test_uninstall_during_cache_registration(github, monkeypatch, stage, preexisting, tmp_path):
     from vastarmorai_service_manager import maintenance_data
 
     cache = updater.installation.paths().cache
     directory = updater._cache()
     target = directory / NEW_NAME
     original = updater.state.write_json
+    if preexisting:
+        previous = tmp_path / NEW_NAME
+        previous.write_bytes(NEW_BYTES + b"previous")
+        updater.prepare_local_package(previous)
 
     def interrupted(path, data):
         if "pending" in data:
@@ -484,7 +640,7 @@ def test_uninstall_during_cache_registration(github, monkeypatch, stage):
     enrolled = maintenance_data._cache_files(cache, warnings)
     # Uninstall reports paths relative to the ordinary cache root passed above.
     updates = cache / "updates"
-    assert ((updates / NEW_NAME) in enrolled) == (stage == "published")
+    assert ((updates / NEW_NAME) in enrolled) == (stage == "published" or stage == "unpublished" and preexisting)
     assert (updates in warnings) == (stage == "modified")
     for path in enrolled:
         path.unlink()

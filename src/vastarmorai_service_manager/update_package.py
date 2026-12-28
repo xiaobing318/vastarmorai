@@ -7,11 +7,12 @@ import hashlib
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from typing import BinaryIO
@@ -39,6 +40,11 @@ class Package:
     version: str
     sha256: str
     size: int
+    _verified: tuple[int, ...] | None = field(default=None, compare=False, repr=False)
+
+
+def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def check_cancelled(cancel: Event | None) -> None:
@@ -225,33 +231,80 @@ def inspect_package(path: Path, *, cancel: Event | None = None, expected_sha256:
             raise UpdateError("不支持早于 0.12.0 的安装包")
         check_cancelled(cancel)
         after = path.stat()
-        if (not os.path.samestat(before, after) or before.st_size != after.st_size
-                or before.st_mtime_ns != after.st_mtime_ns):
+        if _stamp(before) != _stamp(after):
             raise UpdateError("安装包在校验过程中发生了变化")
-        return Package(path, version, sha256, before.st_size)
+        return Package(path, version, sha256, before.st_size, _stamp(after))
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise UpdateError("无法读取安装包或其元数据") from exc
 
 
-def pending_package(directory: Path, pending: dict, cancel: Event | None = None) -> Path | None:
-    """Recover an interrupted cache rename only when the exact verified file survives."""
-    if (not isinstance(pending, dict) or not isinstance(pending.get("sha256"), str)
-            or not re.fullmatch(r"[a-f0-9]{64}", pending["sha256"])
-            or not all(type(pending.get(field)) is int for field in ("device", "inode", "size"))):
-        raise UpdateError("安装包缓存事务记录损坏")
-    version = pending.get("version")
-    path = directory / filename(version, native_platform())
-    if not path.is_file() or path.is_symlink() or path.is_junction():
-        return None
-    info = path.stat()
-    if (info.st_dev, info.st_ino, info.st_size) != (pending["device"], pending["inode"], pending["size"]):
-        return None
+def _private_file(info: os.stat_result) -> bool:
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_ino > 0
+            and (os.name == "nt" or info.st_uid == os.getuid())
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def staged_record(package: Package) -> dict:
+    """Pin the exact private copy already hashed by inspect_package, without another full read."""
+    info = package.path.lstat()
+    if not _private_file(info) or _stamp(info) != package._verified:
+        raise UpdateError("安装包暂存文件在校验后发生了变化")
+    return {"version": package.version, "size": package.size, "sha256": package.sha256,
+            "device": info.st_dev, "inode": info.st_ino}
+
+
+def _record_name(record: dict) -> str:
+    if (not isinstance(record, dict) or record.keys() != {"version", "device", "inode", "size", "sha256"}
+            or not isinstance(record["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", record["sha256"])
+            or not all(type(record[k]) is int for k in ("device", "inode", "size"))
+            or not 0 < record["size"] <= MAX_SIZE or record["inode"] <= 0):
+        raise UpdateError("安装包缓存记录损坏")
+    return filename(record["version"], native_platform())
+
+
+def cache_records(data: dict | None) -> dict[str, list[dict]]:
+    """A replacement can be interrupted on either side of the rename. Keep both possible identities."""
+    records = {}
+    if data is None:
+        return records
+    if (type(data.get("version")) is not int or data["version"] not in (1, 2)
+            or not isinstance(data.get("files"), list) or data.keys() - {"version", "files", "pending"}):
+        raise UpdateError("安装包缓存清单格式错误")
+    for item in data["files"]:
+        if data["version"] == 1:
+            # A legacy name alone grants no overwrite or deletion rights.
+            if (not isinstance(item, str) or not item.startswith("vastarmorai-")
+                    or item != filename(item.split("-")[1], native_platform())):
+                raise UpdateError("安装包缓存清单包含无效文件名")
+            name, candidates = item, []
+        else:
+            name, candidates = _record_name(item), [item]
+        if name in records:
+            raise UpdateError("安装包缓存清单包含重复版本")
+        records[name] = candidates
+    if "pending" in data:
+        pending = data["pending"]
+        records.setdefault(_record_name(pending), []).insert(0, pending)
+    return records
+
+
+def cached_record(path: Path, candidates: list[dict], cancel: Event | None = None, *, verify: bool = True) -> dict | None:
+    """Only a full check authorizes a destructive action. Cheap identity checks are for preflight."""
     try:
-        recovered = inspect_package(path, expected_sha256=pending["sha256"], cancel=cancel)
+        info = path.lstat()
+        if not _private_file(info):
+            return None
+        for record in candidates:
+            if (_record_name(record) != path.name or _stamp(info)[:3] !=
+                    (record["device"], record["inode"], record["size"])):
+                continue
+            if not verify:
+                return record
+            package = inspect_package(path, expected_sha256=record["sha256"], cancel=cancel)
+            if package.version == record["version"] and _stamp(info) == _stamp(path.lstat()):
+                return record
     except UpdateCancelled:
         raise
-    except UpdateError:
-        return None
-    if recovered.version != version or not os.path.samestat(info, path.stat()):
-        return None
-    return path
+    except (OSError, UpdateError):
+        pass
+    return None
