@@ -16,6 +16,7 @@ from tests.test_knowledge_intake import queue
 from tests.test_knowledge_reapply import FAST, FULL, SHORT, _pair, _review
 from tests.test_knowledge_store import _DOC, _ID, _KEY, _Publisher, _publish, repo
 from vastarmorai_mcp_materials import database, manual_frames
+from vastarmorai_service_manager import __version__
 from vastarmorai_service_manager.materials_sync import (
     backup, knowledge_frames, knowledge_store, knowledge_worker, portable, repository, review_ledger,
 )
@@ -96,6 +97,44 @@ def _reject(path):
     with pytest.raises(ValueError):
         portable.prepare_import(path, None, sha256=fingerprint(before[path.name]))
     assert {f.name: f.read_bytes() for f in path.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("phase", ["preflight", "staging"])
+def test_same_format_different_application_release_is_rejected(archives, tmp_path, monkeypatch, single, phase):
+    path = _copy(archives, tmp_path, single)
+    with database.reader(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+    transfer = portable.inspect_file(path)
+    before = path.read_bytes()
+    # Simulate an importer at another release with the exact same SQLite schema.
+    monkeypatch.setattr(portable, "__version__", __version__ + ".post1")
+    with pytest.raises(ValueError, match="程序版本"):
+        if phase == "preflight":
+            portable.inspect_file(path)
+        else:
+            portable.prepare_import(path, None, sha256=transfer.sha256)
+    assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_changing_the_producer_label_cannot_reuse_a_different_release_manifest(
+        archives, tmp_path, monkeypatch, single):
+    path = _copy(archives, tmp_path, single)
+    with writer(path) as db:
+        assert db.execute("SELECT producer FROM transfer_manifest").fetchall() == [(__version__,)]
+        monkeypatch.setattr(portable, "__version__", __version__ + ".post1")
+        db.execute("UPDATE transfer_manifest SET producer=?", (portable.__version__,))
+    with pytest.raises(ValueError, match="摘要不匹配"):
+        portable.inspect_file(path)
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_format_three_without_a_producer_is_not_upgraded(archives, tmp_path, single):
+    path = _copy(archives, tmp_path, single)
+    with writer(path) as db:
+        db.execute("ALTER TABLE transfer_manifest DROP COLUMN producer")
+    _reject(path)
 
 
 @pytest.mark.parametrize("single", [True, False])

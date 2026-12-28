@@ -12,6 +12,7 @@ from uuid import uuid4
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, parse_document
 
+from .. import __version__
 from . import export_check, export_history, knowledge_retained, knowledge_transfer, ownership, veto
 from .repository import _MAINTENANCE, _missing_observations, _validate
 from .schema import encode, writer
@@ -42,7 +43,7 @@ class Transfer:
 
 def _manifest(db: sqlite3.Connection, kind: str) -> str:
     """Cover selection, high water mark, history and all content seals, including a single-edition full export."""
-    hasher = digest(encode([database.FORMAT, kind]).encode())
+    hasher = digest(encode([database.FORMAT, __version__, kind]).encode())
     for query in (
         "SELECT * FROM publication ORDER BY id",
         "SELECT * FROM sqlite_sequence ORDER BY name",
@@ -57,7 +58,8 @@ def _manifest(db: sqlite3.Connection, kind: str) -> str:
 
 def seal(db: sqlite3.Connection, *, complete: bool) -> None:
     kind = "all" if complete else "single"
-    db.execute("INSERT INTO transfer_manifest VALUES(1,?,?)", (kind, _manifest(db, kind)))
+    db.execute("INSERT INTO transfer_manifest(id,kind,producer,digest) VALUES(1,?,?,?)",
+               (kind, __version__, _manifest(db, kind)))
 
 
 def _assets(db: sqlite3.Connection) -> None:
@@ -114,13 +116,15 @@ def validate_export(db: sqlite3.Connection) -> bool:
     database.check_format(db)
     _validate(db, full=True)
     head = database.read_head(db)
-    rows = db.execute("SELECT kind,digest FROM transfer_manifest").fetchall()
+    rows = db.execute("SELECT kind,producer,digest FROM transfer_manifest").fetchall()
     if (not rows or len(rows) != 1 or head.pending is not None or head.operation != 0
             or db.execute("SELECT 1 FROM review_operations LIMIT 1").fetchone()
             or set(k for k, in db.execute("SELECT name FROM maintenance")) - _SHARED
             or db.execute("SELECT name FROM sqlite_sequence").fetchall() != [("versions",)]):
         raise ValueError(_INVALID)
-    kind, stamp = rows[0]
+    kind, producer, stamp = rows[0]
+    if producer != __version__:
+        raise ValueError(f"导出程序版本与当前版本不一致，请使用 vastarmorai {__version__} 导出的资料库文件")
     if kind not in ("single", "all") or _manifest(db, kind) != stamp:
         raise ValueError("资料库导出范围、版本或任务摘要不匹配")
     if kind == "single" and (head.previous is not None or db.execute("SELECT 1 FROM tasks LIMIT 1").fetchone()

@@ -68,6 +68,7 @@ CREATE TABLE tasks(
 CREATE UNIQUE INDEX one_task ON tasks(status) WHERE status='running';
 CREATE TABLE transfer_manifest(
     id INTEGER PRIMARY KEY CHECK(id=1), kind TEXT NOT NULL CHECK(kind IN ('single','all')),
+    producer TEXT NOT NULL CHECK(length(producer)>0),
     digest TEXT NOT NULL CHECK(length(digest)=64)
 ) STRICT;
 CREATE TABLE review_operations(
