@@ -17,7 +17,8 @@ from .schema import encode, writer
 
 
 RECORD = "reviewDenials"
-_MANUAL = {"manual", "position", "manualReading", "manualOpinion"}
+_OCCURRENCES = {"position", "manualOpinion"}
+_MANUAL = {"manual", "manualReading", *_OCCURRENCES}
 _OFFICIAL = {"reject", "revoke", "officialReading", "opinion"}
 _IMAGES = {"image", "preview", "unsafe"}
 _DIGEST = re.compile("[0-9a-f]{64}")
@@ -30,6 +31,19 @@ def _add(records, kind, anchor, value):
     records[proof.digest(row)] = row
 
 
+def _occurrences(records, item, kind, tokens):
+    """A positive proof still binds every page. A denial also remembers its own rendering."""
+    from .veto_merge import _positions
+
+    if not tokens:
+        return
+    anchor = knowledge_retained._original(item)
+    bindings = dict(_positions(item)) if item.get("frameSet") else {}
+    for token in tokens:
+        identity = bindings.get(token)
+        _add(records, kind, anchor, [token, item["skipLayout"], identity] if identity else token)
+
+
 def _checked(records):
     if not isinstance(records, dict):
         raise ValueError(_INVALID)
@@ -40,6 +54,11 @@ def _checked(records):
         kind, anchor, value = row
         if kind.endswith("Reading"):
             if not isinstance(value, list) or not 3 <= len(value) <= 128:
+                raise ValueError(_INVALID)
+            values = value
+        elif kind in _OCCURRENCES and isinstance(value, list):
+            # Keep the exact occurrence, its original layout and its own sealed rendering.
+            if len(value) != 3:
                 raise ValueError(_INVALID)
             values = value
         else:
@@ -112,8 +131,34 @@ class Index:
     rejected: set = field(default_factory=set)
     revoked: set = field(default_factory=set)
     opinions: dict = field(default_factory=lambda: defaultdict(set))
+    bindings: dict = field(default_factory=lambda: defaultdict(list))
     official_opinions: dict = field(default_factory=lambda: defaultdict(set))
     unsafe: dict = field(default_factory=lambda: defaultdict(set))
+
+    def bind(self, item, *, strict=False):
+        """Apply a denial to a re-rendered copy, even if the old edition has been pruned."""
+        if not self.bindings:
+            return
+        anchor = knowledge_retained._original(item)
+        bindings = self.bindings.get(anchor)
+        if not bindings or not (item.get("skipLayout") or item["fragments"]):
+            return
+        from .veto_merge import _matches, _resolve
+
+        matches = None
+        for kind, (_, layout, identity) in bindings:
+            if item.get("skipLayout") == layout:
+                continue
+            if matches is None:
+                matches = _matches(item)
+            if not strict and not matches.get(identity):
+                continue
+            bound = _resolve(matches, identity)
+            if kind == "manualOpinion":
+                self.opinions[anchor].add(bound)
+            else:
+                self.manual[anchor].add(bound)
+                self.manual_keys.add(bound)
 
     def opinion(self, row):
         point = row.get("proof") or row.get("_viewpoint")
@@ -174,6 +219,9 @@ class Index:
 def index(db):
     result = Index()
     for kind, anchor, value in _checked(_read(db)).values():
+        if kind in _OCCURRENCES and isinstance(value, list):
+            result.bindings[anchor].append((kind, value))
+            value = value[0]
         if kind in ("manual", "position"):
             result.manual[anchor].add(value)
             result.manual_keys.add(value)
@@ -219,9 +267,9 @@ def _manual(records, item):
     from .knowledge_store import _claims
 
     original = knowledge_retained._original(item)
+    keys = set()
     for label, positions in item.get("reviewPositions", {}).items():
-        for key in positions:
-            _add(records, "position", original, key)
+        keys.update(positions)
         _manual_preview(records, item, label)
     for row in knowledge_decisions.rows(item):
         label = row["location"]
@@ -233,8 +281,9 @@ def _manual(records, item):
     for part in item["fragments"]:
         for decision in part.get("proofs", ()):
             if decision.get("manual") == "rejected":
-                _add(records, "position", original, knowledge_decisions._position(item, decision))
+                keys.add(knowledge_decisions._position(item, decision))
                 _manual_preview(records, item, part["location"])
+    _occurrences(records, item, "position", keys)
 
 
 def _reviews(rows, *, revoke):
@@ -299,6 +348,11 @@ def project(db, version=None, *, target=False):
     records = _checked(_read(db))
     for item in knowledge_decisions.confirmed(db, denials=True):
         _manual(records, item)
+    # A sparse reviewPositions marker can only supply the first digest. Never
+    # duplicate a more specific record already retained from its sealed page.
+    for kind, anchor, value in list(records.values()):
+        if kind in _OCCURRENCES and isinstance(value, list):
+            records.pop(proof.digest([kind, anchor, value[0]]), None)
     # A withdrawn original must not regain a preview under another owner of the same bytes.
     for raw, in db.execute(
         """SELECT d.source FROM documents d JOIN versions v ON d.version=v.id
@@ -375,10 +429,8 @@ def remember_opinions(db, item, proofs):
     """Store only the manual viewpoints. The caller owns the transaction and safety epoch."""
     from .repository import _update_observations
 
-    original = knowledge_retained._original(item)
     records = {}
-    for decision in proofs:
-        _add(records, "manualOpinion", original, knowledge_decisions._position(item, decision))
+    _occurrences(records, item, "manualOpinion", {knowledge_decisions._position(item, row) for row in proofs})
     before = db.total_changes
     _update_observations(db, RECORD, _checked(records))
     return db.total_changes != before
@@ -462,6 +514,7 @@ def disable_image(repository, revision, digest):
 def _manual_hit(item, limits):
     from .knowledge_store import _claims
 
+    limits.bind(item)
     original = knowledge_retained._original(item)
     keys = limits.manual.get(original, ())
     opinions = limits.opinions.get(original, ())
@@ -559,6 +612,8 @@ def _check_opinions(db, limits, version=None):
         source = json.loads(raw)
         manual = source.get("knowledge")
         item = manual or source.get("understanding", {})
+        if manual:
+            limits.bind(manual)
         binding = item.get("skipLayout" if manual else "binding")
         for part in item.get("fragments", ()):
             for row in _opinion_slots(part, binding):

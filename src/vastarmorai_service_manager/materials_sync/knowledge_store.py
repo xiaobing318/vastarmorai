@@ -439,6 +439,8 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=No
     from .knowledge_retained import _original
 
     denied = evidence.denials if evidence else None
+    if denied:
+        denied.bind(item)
     origin = _original(item) if denied and denied.manual else None
     if origin:
         holds = denied.scoped(origin, holds)
@@ -499,9 +501,14 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=No
 
 def check_safety(db, sources):
     """A staged pair must already include the applicable constraints before readers preload it."""
+    from . import veto
+
     incoming = {path: source["knowledge"] for path, source in sources.items() if path.startswith("Knowledge/")}
     if not incoming:
         return
+    denials = veto.index(db)
+    for item in incoming.values():
+        denials.bind(item, strict=True)
     limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]))
     for source, in db.execute(
         f"""SELECT source FROM versions CROSS JOIN documents ON documents.version=versions.id

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.documents import parse_document
-from vastarmorai_mcp_materials.fragment_scope import frame_key, location
+from vastarmorai_mcp_materials.fragment_scope import frame_key, veto_scope
 
 from . import (
     catalog, comparison, export_projection, knowledge_decisions, knowledge_retained as retained,
@@ -50,14 +50,23 @@ def _positions(item):
     manifest = item.get("frameSet", {})
     frames = {f["location"]: f for f in manifest.get("frames", ())}
     for part in item["fragments"]:
-        frame = frames.get(location(part["location"]))
-        # Only a sealed rendering supplies an independent physical identity across layouts.
+        frame = frames.get(veto_scope(part["location"]))
+        # An embedded illustration and slide text share a rendering. origin() below
+        # still binds the exact fragment, preventing an opinion from covering its siblings.
         physical = None
-        if frame and part.get("visual") is True:
-            physical = proof.digest([manifest["policy"], frame, proof.origin(part, ""),
+        if frame:
+            physical = proof.digest([manifest["policy"], frame, proof.origin(part, ""), part.get("visual"),
                                      part.get("channels"), part.get("text", ""), part.get("records", [])])
-        decisions = [d for kind in ("fact", "record", "observation")
-                     for d in proof.decisions(part, layout, kind).values()]
+        decisions = []
+        for kind in ("fact", "record", "observation"):
+            verified = proof.decisions(part, layout, kind)
+            decisions.extend(verified.values())
+            # A model proposal can be refused even when it has no independent assessment.
+            if physical and kind != "record":
+                for i, value in enumerate(proof.values(part, kind)):
+                    if value and i not in verified and proof.is_inference(part, kind, i):
+                        decisions.append(dict(proof.reference(part, kind, i), kind=kind,
+                                              origin=proof.origin(part, layout)))
         if part.get("opinionVetoes"):
             decisions.extend(d for d in veto._opinion_slots(part, layout) if "stage" not in d)
         for decision in decisions:
@@ -85,14 +94,28 @@ def _bind(item, requested):
                 requested[token] = layout, None
 
 
+def _matches(item):
+    matches = defaultdict(list)
+    for key, position in _positions(item):
+        if position:
+            matches[position].append(key)
+    return matches
+
+
+def _resolve(matches, identity):
+    if len(matches.get(identity, ())) != 1:
+        raise ValueError(_UNMAPPED)
+    return matches[identity][0]
+
+
 def _mapped(db, records, positions):
     """Rebind denials before removing approvals, including each confirmed rollback layout."""
     if not positions:
         return records
     result, grouped = {}, defaultdict(list)
     for key, (kind, anchor, token) in records.items():
-        if kind in ("position", "manualOpinion"):
-            grouped[anchor].append((kind, token))
+        if kind in veto._OCCURRENCES:
+            grouped[anchor].append((kind, token[0] if isinstance(token, list) else token))
         else:
             result[key] = records[key]
     remaining = set(grouped)
@@ -112,14 +135,10 @@ def _mapped(db, records, positions):
                 if not identity:
                     raise ValueError(_UNMAPPED)
                 if incoming is None:
-                    incoming = defaultdict(list)
-                    for key, position in _positions(item):
-                        if position:
-                            incoming[position].append(key)
-                if len(incoming[identity]) != 1:
-                    raise ValueError(_UNMAPPED)
-                token, = incoming[identity]
-            veto._add(result, kind, anchor, token)
+                    incoming = _matches(item)
+                token = _resolve(incoming, identity)
+            value = [token, item["skipLayout"], identity] if identity else token
+            veto._add(result, kind, anchor, value)
     if remaining:
         raise ValueError(_UNMAPPED)
     return result
@@ -160,8 +179,8 @@ def limits(db, records):
     if not knowledge_store._indexed(holds) or knowledge_store.preview_scope_unknown(holds):
         raise ValueError(_UNMAPPED)
     unresolved = set(holds) - {knowledge_store._PREVIEW_INDEX}
-    unresolved.difference_update(value for kind, _, value in records.values()
-                                 if kind in ("manual", "position", "preview"))
+    unresolved.difference_update(value[0] if isinstance(value, list) else value
+                                 for kind, _, value in records.values() if kind in ("manual", "position", "preview"))
     inherited = veto._read(db, retained.RECORD)
     safety = retained.scope(db, encode(inherited))
     if set(inherited) - safety.keys():
@@ -171,8 +190,11 @@ def limits(db, records):
     restricted = set()
     positions = defaultdict(dict)
     for kind, anchor, token in records.values():
-        if kind in ("position", "manualOpinion"):
-            positions[anchor][token] = None
+        if kind in veto._OCCURRENCES:
+            if isinstance(token, list):
+                positions[anchor][token[0]] = tuple(token[1:])
+            else:
+                positions[anchor].setdefault(token, None)
     published, official = defaultdict(dict), defaultdict(dict)
     claimed = veto.restrictions(db, veto.index(db), include_restricted=True)
     for version, name, url, raw, source, reason in _documents(db):
