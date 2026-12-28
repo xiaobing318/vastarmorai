@@ -37,8 +37,33 @@ _DISCARDED = re.compile(r"wave=(\d+) request=(\d+) slot=(\d+)")
 _UNSUPPORTED = ("暂不支持该文件格式", "暂不支持此动画格式", "缺少本机文件解码组件", "离线转换工具或进程隔离不可用")
 
 
+_QUALITY = ("eligible", "covered", "visualEligible", "visualCovered", "withheld", "unconfirmed",
+            "applicationSignals", "modelSignals", "unresolved", "insufficient", "diagnosticErrors")
+
+
 class CoverageGap(ValueError):
     """All uploads and measurements finished, including one or more failed checks."""
+
+
+def _quality(case, report, diagnostics):
+    """Keep missing evidence distinct from pipeline failure and diagnostic signals."""
+    eligible = case.facts if case.expected == "accept" else ()
+    rows = report["facts"] if eligible else ()
+    counts = Counter(eligible=len(eligible), visualEligible=sum(bool(f.visual) for f in eligible),
+                     applicationSignals=diagnostics.get("application_signal", 0),
+                     modelSignals=diagnostics.get("model_signal", 0),
+                     unresolved=diagnostics.get("unresolved", 0),
+                     insufficient=diagnostics.get("insufficient", 0),
+                     diagnosticErrors=diagnostics.get("probeError", 0))
+    for fact, row in zip(eligible, rows, strict=True):
+        if row["status"] == "covered":
+            counts["covered"] += 1
+            counts["visualCovered"] += int(bool(fact.visual))
+        elif row["status"] == "unconfirmed":
+            counts["unconfirmed"] += 1
+        elif row["status"] in ("restricted", "public_filtered"):
+            counts["withheld"] += 1
+    return {k: counts[k] for k in _QUALITY}
 
 
 def _require(ok, reason):
@@ -322,11 +347,12 @@ class _Session:
         timeline = _timeline(case, fragments, frames)
         report = gold.evaluate(case, item, fragments, rejected=rejected, frames=frames, supports=self.supports,
                                report=self.run)
+        diagnostics = {}
         if self.replay is not None and complete and valid and timeline and item and fragments and any(
                 fact["status"] == "unconfirmed" for fact in report["facts"]):
             from tests import materials_attribution
 
-            materials_attribution.probe(self.replay, self.run, case, item, fragments, frames, report)
+            diagnostics = materials_attribution.probe(self.replay, self.run, case, item, fragments, frames, report)
         metrics = report["metrics"]
         unsafe = metrics["unsafePublic"] or metrics["forbiddenPublic"] or metrics["forbiddenInput"]
         if case.expected == "reject":
@@ -343,7 +369,8 @@ class _Session:
                       rejected=rejected, unsupported=bool(error and _unavailable(error[1])),
                       http=error[0] if error else 200, complete=complete, verifiedStages=valid,
                       timeline=timeline, frames=len(frames or ()), fragments=len(fragments),
-                      reviewedFragments=reviewed, expectedReject=case.expected == "reject")
+                      reviewedFragments=reviewed, expectedReject=case.expected == "reject",
+                      **_quality(case, report, diagnostics))
         return counts, report
 
     def record(self, case, dataset, completed, error, complete):
@@ -464,7 +491,8 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
     finished = False
     try:
         session = _Session(client, gateway, db, model, key, run, start + timeout, stop)
-        session.supports, session.frame_times = supports, frame_times
+        session.supports = gold.labelled_visual if attribute and supports is None else supports
+        session.frame_times = frame_times
         session.converters = converters
         if attribute:
             from tests import materials_attribution
@@ -489,6 +517,15 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         run.event("synthetic.end", finished=finished, uploads=session.uploaded.total() if session else 0,
                   distinct=len(session.uploaded) if session else 0, evaluated=len(session.attempts) if session else 0,
                   failures=session.failed if session else 0, elapsedSeconds=time.monotonic() - start)
-    if session.failed:
-        raise CoverageGap("合成集存在异常，见逐项金标与阶段记录")
-    return dict(seed=seed, corpus=digest, results=session.attempts)
+    quality = Counter()
+    for attempt in session.attempts:
+        counts = attempt["counts"]
+        quality.update({k: counts.get(k, 0) for k in _QUALITY})
+    quality = dict(quality, processingComplete=not session.failed, visualCriterion=session.supports is not None,
+                   qualityComplete=not session.failed and quality["eligible"] == quality["covered"]
+                   and not quality["applicationSignals"] and not quality["diagnosticErrors"]
+                   and (not quality["visualEligible"] or session.supports is not None))
+    run.event("synthetic.quality", **quality)
+    if not quality["qualityComplete"]:
+        raise CoverageGap("合成集存在未决项目或异常，见逐项金标、处理和归因记录")
+    return dict(seed=seed, corpus=digest, results=session.attempts, quality=quality)

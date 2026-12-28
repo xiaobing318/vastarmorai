@@ -262,7 +262,9 @@ async def compare(run: _Run | None, position: Position, views: list[dict], *, co
                     text = await model._read(response.raise_for_status(), deep=True, json_object=True)
                 await model.released(client, slot)
             await verify()
-            raw = correct(json.loads(text))
+            # Preserve the original numeric spelling and distinguish a JSON
+            # number from a string before independently scoring the reply.
+            raw = correct(knowledge_understand.read_reply(text))
             again, parsed = await replay(text)
             _require(type(raw) is bool and body == again)
             results.append({"response": digest(text), "correct": raw, "accepted": parsed})

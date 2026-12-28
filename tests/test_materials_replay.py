@@ -87,7 +87,8 @@ def stack(tmp_path, monkeypatch):
         fixture.posts.append(req.content)
         if getattr(fixture, "switched", False):
             fixture.worker = 44
-        return httpx.Response(200, text=_stream(json.dumps(fixture.answers.pop(0))))
+        answer = fixture.answers.pop(0)
+        return httpx.Response(200, text=_stream(answer if isinstance(answer, str) else json.dumps(answer)))
 
     original = httpx.AsyncClient
 

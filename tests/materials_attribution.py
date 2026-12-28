@@ -15,9 +15,9 @@ import sys
 import time
 
 from tests import materials_gold as gold, materials_installed as installed, materials_replay as replay
-from tests.scenario_fixtures import Case, Fact
+from tests.scenario_fixtures import Case
 from tests.validation_report import Report
-from vastarmorai_mcp_materials import database, fragment_scope
+from vastarmorai_mcp_materials import database, fragment_scope, knowledge_metrics
 from vastarmorai_mcp_runtime.paths import checked_path
 from vastarmorai_service_manager.materials_sync import knowledge_understand
 
@@ -57,31 +57,6 @@ def pin(db: Path, gateway: str, key: str, model: str, run: Report) -> _Binding |
     return binding
 
 
-_NUMBER = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
-
-
-def _reading(fact: Fact) -> dict | None:
-    """Use an explicit labelled row or caption only. Never infer labels from a question."""
-    answer = fact.answer.split()
-    if len(answer) != 2 or not _NUMBER.fullmatch(answer[0]):
-        return None
-    value, unit = answer
-    lines = fact.original.splitlines()
-    if len(lines) > 1 and len(header := lines[0].split(" / ")) == 2 and all(header):
-        subject, label = header
-        if lines[1:] == [fact.answer]:
-            return dict(subject=subject, condition=label, value=value, unit=unit)
-        rows = [line.rpartition(" ") for line in lines[1:]]
-        matches = [name for name, _, number in rows if number == value and name]
-        if label == unit and len(matches) == 1 and len({name for name, _, _ in rows}) == len(rows):
-            return dict(subject=subject, condition=matches[0], value=value, unit=unit)
-    if unit == "个" and re.fullmatch("[1-9][0-9]?", value):
-        nouns = re.findall(r"(?<![0-9.])" + value + r"\s*个([一-鿿]{1,14})(?=$|[，、。])", fact.visual)
-        if len(nouns) == 1:
-            return dict(subject=nouns[0], relation="数量", value=value, reference="")
-    return None
-
-
 @dataclass(repr=False)
 class _Control:
     expected: dict
@@ -99,29 +74,41 @@ class _Control:
         if reply.get("noInformation") is True and reply == {"noInformation": True, "summary": ""}:
             return False
         self.unclear = True
-        if (reply.get("blocked") is not False or reply.get("uncertain") or reply.get("noInformation")
-                or not isinstance(reply.get("summary"), str) or not reply["summary"].strip()):
+        facts = reply.get("facts", [])
+        observations = reply.get("observations", [])
+        if (reply.get("blocked") is not False or reply.get("uncertain", "") != ""
+                or reply.get("noInformation", False) is not False
+                or not isinstance(reply.get("summary"), str) or not reply["summary"].strip()
+                or not isinstance(facts, list) or len(facts) > 10
+                or not isinstance(observations, list) or len(observations) > 8):
             raise ValueError("Unscorable interpretation")
-        field = "observations" if "relation" in self.expected else "facts"
+        count = "relation" in self.expected
         expected = {k: v for k, v in self.expected.items() if k != "value"}
         readings = set()
-        for row in reply.get(field, []):
-            if not isinstance(row, dict):
+        for row in observations:
+            # Unlike measurements, a count must be a string of one or two digits.
+            if (not isinstance(row, dict) or row.keys() - {"subject", "relation", "value", "reference"}
+                    or not {"subject", "relation", "value"} <= row.keys()
+                    or any(not isinstance(v, str) or len(v) > 24 for v in row.values())
+                    or row["relation"] == "数量" and not re.fullmatch("[1-9][0-9]?", row["value"])):
+                raise ValueError("Invalid observation")
+            if count and {**expected, "value": row["value"]} == {"reference": "", **row}:
+                readings.add(row["value"])
+        for row in facts:
+            if isinstance(row, str) and len(row) <= 512:
                 continue
+            if count or not isinstance(row, dict):
+                raise ValueError("Invalid proposal")
             labels = {k: v for k, v in row.items() if k != "value"}
-            if field == "observations":
-                labels.setdefault("reference", "")
-            elif labels.get("metric") == "":
+            if labels.get("metric") == "":
                 labels.pop("metric")
             if labels == expected:
-                value = row.get("value")
-                if type(value) not in (str, int) or not _NUMBER.fullmatch(str(value)):
-                    raise ValueError("Invalid reading")
-                readings.add(str(value))
+                readings.add(gold.measurement(row.get("value")))
         if len(readings) != 1:
             raise ValueError("Missing or ambiguous reading")
+        target = self.expected["value"] if count else gold.measurement(self.expected["value"])
         self.unclear = False
-        return self.expected["value"] in readings
+        return target in readings
 
     def accepted(self, parts):
         part, = parts
@@ -132,8 +119,14 @@ class _Control:
             return row in part.get("_observations", ())
         # Check only parsed proposals. A pre-existing literal in the text
         # channel cannot prove that this reply survived interpretation.
-        line = "{subject} · {condition} · —: {value} {unit}".format(**row)
-        return line in part["candidates"][part["literalCount"]:]
+        target = gold.measurement(row["value"])
+        for line in part["candidates"][part["literalCount"]:]:
+            if fields := knowledge_metrics.reading_parts(line):
+                subject, condition, metric, number, unit = fields
+                if ((subject, condition, metric, unit) == (row["subject"], row["condition"], "", row["unit"])
+                        and gold.measurement(number) == target):
+                    return True
+        return False
 
 
 def _scope(label):
@@ -200,7 +193,7 @@ async def _probe(binding, run, case, item, fragments, frames, report, numbers, c
             counts[reason] += 1
             continue
         fact = case.facts[number]
-        expected = _reading(fact)
+        expected = gold.labelled_reading(fact)
         if not expected:
             counts["noControl"] += 1
             continue

@@ -143,7 +143,8 @@ def site(monkeypatch, tmp_path, pack):
         site.scores[case.key] += 1
         metrics = dict(rejectedCleanly=rejected, bound=bool(entry), forbiddenPublic=False,
                        forbiddenInput=False, unsafePublic=False)
-        facts = [dict(status="unconfirmed", metrics=dict(inputMatched=True)) for _ in case.facts]
+        facts = [dict(status="covered" if case.expected == "accept" else "restricted",
+                      metrics=dict(inputMatched=True)) for _ in case.facts]
         return dict(metrics=metrics, digests={"case": case.digest}, facts=facts)
 
     def read(_, row, revision, case, cancelled):
@@ -172,7 +173,7 @@ def site(monkeypatch, tmp_path, pack):
 
 
 def test_all_originals_and_mixed_withdraw_resubmit_without_disclosing_data(site, pack):
-    result = site.exercise()
+    result = site.exercise(supports=synthetic.gold.labelled_visual)
     expected = Counter(c.key for c in pack)
     expected["conflict"] += 1
     assert site.scores == site.uploads == expected and len(result["results"]) == 45
@@ -184,6 +185,54 @@ def test_all_originals_and_mixed_withdraw_resubmit_without_disclosing_data(site,
     assert all(row["counts"]["ok"] for row in result["results"])
     end = dict(finished=True, distinct=44, uploads=45, evaluated=45, failures=0, elapsedSeconds=0)
     assert site.events("synthetic.end") == [end]
+
+
+@pytest.mark.parametrize("signal", [None, "application_signal", "model_signal", "unresolved"])
+def test_missing_visual_proof_is_not_a_semantic_pass(site, monkeypatch, signal):
+    from tests import materials_attribution
+
+    original = synthetic.gold.evaluate
+
+    def pending(case, *args, **kwargs):
+        score = original(case, *args, **kwargs)
+        for truth, row in zip(case.facts, score["facts"], strict=True):
+            if truth.visual and case.expected == "accept":
+                row["status"] = "unconfirmed"
+        return score
+
+    monkeypatch.setattr(synthetic.gold, "evaluate", pending)
+    monkeypatch.setattr(materials_attribution, "pin", lambda *_: object())
+    monkeypatch.setattr(materials_attribution, "probe", lambda *_: {signal: 1})
+    with pytest.raises(synthetic.CoverageGap, match="金标"):
+        site.exercise(attribute=signal is not None)
+    assert site.uploads.total() == 45
+    summary, = site.events("synthetic.quality")
+    assert summary["processingComplete"] and not summary["qualityComplete"]
+    assert summary["visualEligible"] > 0 and summary["visualCovered"] == 0
+    assert summary["unconfirmed"] == summary["visualEligible"]
+    assert summary["visualCriterion"] == (signal is not None)
+    assert (summary["applicationSignals"] > 0) == (signal == "application_signal")
+    assert (summary["modelSignals"] > 0) == (signal == "model_signal")
+    assert (summary["unresolved"] > 0) == (signal == "unresolved")
+    assert site.events("failed") and not site.events("passed")
+
+
+def test_campaign_uses_independent_scoped_visual_checks(site, monkeypatch):
+    from tests import materials_attribution
+
+    original = synthetic.gold.evaluate
+
+    def checked(case, *args, **kwargs):
+        if any(fact.visual for fact in case.facts):
+            assert callable(kwargs["supports"])
+        return original(case, *args, **kwargs)
+
+    monkeypatch.setattr(synthetic.gold, "evaluate", checked)
+    monkeypatch.setattr(materials_attribution, "pin", lambda *_: object())
+    site.exercise(attribute=True)
+    summary, = site.events("synthetic.quality")
+    assert summary["visualEligible"] == summary["visualCovered"] > 0
+    assert summary["processingComplete"] and summary["qualityComplete"] and summary["visualCriterion"]
 
 
 def test_unavailable_format_does_not_count_as_negative_control_or_stop_the_suite(site):

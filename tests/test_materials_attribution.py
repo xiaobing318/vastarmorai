@@ -91,6 +91,74 @@ def _response(value, *, count=False):
     return dict(summary="读出可见标签", blocked=False, facts=[row])
 
 
+@pytest.mark.parametrize("source", ["SAMPLE-91 / TURBO\n64.00 kHz", "SAMPLE-91 / kHz\nMILD 30\nTURBO 64.00"])
+def test_control_preserves_literal_value_only_under_unique_source_labels(source):
+    fact = Fact("图片 总览", source, "独立考题", "64 kHz", visual="右栏末行")
+    assert gold.labelled_reading(fact) == dict(subject="SAMPLE-91", condition="TURBO", value="64.00", unit="kHz")
+    assert gold.labelled_reading(replace(fact, answer="64 Hz")) is None
+    assert gold.labelled_reading(replace(fact, original="SAMPLE-91 / kHz\nMILD 64\nTURBO 64.00")) is None
+
+
+@pytest.mark.parametrize("left,right", [("64.0", "64.00"), (64, 64.0), ("+64", "6.4e1")])
+def test_equivalent_measurements_survive_both_direct_and_parsed_scoring(stack, run, left, right):
+    binding = _pin(stack, run)
+    sample = _sample()
+    _trace(stack, binding, sample)
+    stack.answers = [_response(left), _response(right)]
+    assert attribution.probe(binding, run, *sample) == dict(targets=1, unresolved=1, directReplies=2)
+    comparison = json.loads(run.path.read_text().splitlines()[-2])["metrics"]
+    assert comparison["correct"] == comparison["parsed"] == 2
+    assert comparison["parseDisagreements"] == 0
+
+
+def test_exact_decimals_distinguish_close_values_without_float_rounding(stack, run):
+    binding = _pin(stack, run)
+    sample = _sample()
+    _trace(stack, binding, sample)
+    same = _response("64")
+    same["facts"].append(dict(same["facts"][0], value="64.000"))
+    # A JSON number must reach the scorer before rounding to a binary float.
+    raw = json.dumps(_response("NUMBER")).replace('"NUMBER"', "64.00000000000000000000000000000000001")
+    stack.answers = [same, raw]
+    assert attribution.probe(binding, run, *sample) == dict(targets=1, unresolved=1, directReplies=2)
+    comparison = json.loads(run.path.read_text().splitlines()[-2])["metrics"]
+    assert comparison["correct"] == comparison["parsed"] == 1
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "64_0", True, None])
+def test_invalid_measurement_is_not_a_negative_reading(value):
+    control = attribution._Control(gold.labelled_reading(_sample()[0].facts[0]))
+    with pytest.raises(ValueError):
+        control.correct(_response(value))
+    assert control.unclear
+
+
+@pytest.mark.parametrize("value,size", [
+    (3, 1), (3.0, 1), (True, 1), ("3.0", 1), ("03", 1), ("100", 1), ("3", 9), ("7", 9),
+])
+def test_invalid_observation_types_or_cardinality_cannot_establish_a_signal(stack, run, value, size):
+    binding = _pin(stack, run)
+    sample = _sample(count=True)
+    _trace(stack, binding, sample)
+    answer = _response(value, count=True)
+    answer["observations"] *= size
+    stack.answers = [answer, answer]
+    counts = attribution.probe(binding, run, *sample)
+    assert counts == dict(targets=1, insufficient=1, unclearReply=1, directReplies=0)
+    assert stack.posts == [stack.original]
+
+
+def test_single_wrong_count_followed_by_invalid_reply_is_insufficient(stack, run):
+    binding = _pin(stack, run)
+    sample = _sample(count=True)
+    _trace(stack, binding, sample)
+    first = _response("7", count=True)
+    first["observations"] *= 8
+    stack.answers = [first, _response(3, count=True)]
+    assert attribution.probe(binding, run, *sample) == dict(targets=1, insufficient=1, unclearReply=1, directReplies=1)
+    assert stack.posts == [stack.original] * 2
+
+
 @pytest.mark.parametrize("count,prior,stage", [
     (False, 0, "understand"), (True, 0, "confirm"), (False, 3, "understand"),
 ])
@@ -180,14 +248,18 @@ def test_only_reconstructible_permitted_occurrences_are_eligible(stack, run, cha
     assert not stack.calls
 
 
-@pytest.mark.parametrize("change", ["subject", "condition", "unit", "uncertain", "blocked", "summary", "conflict"])
+@pytest.mark.parametrize("change", [
+    "subject", "condition", "metric", "unit", "uncertain", "blocked", "summary", "conflict", "excess",
+])
 def test_unscorable_replies_do_not_become_model_signals(stack, run, change):
     binding = _pin(stack, run)
     sample = _sample()
     _trace(stack, binding, sample)
     answer = _response("64")
-    if change in ("subject", "condition", "unit"):
+    if change in ("subject", "condition", "metric", "unit"):
         answer["facts"][0][change] = "other"
+    elif change == "excess":
+        answer["facts"] *= 11
     elif change == "summary":
         answer.pop("facts")
     elif change == "conflict":
@@ -200,15 +272,19 @@ def test_unscorable_replies_do_not_become_model_signals(stack, run, change):
     assert "model_signal" not in counts and "application_signal" not in counts
 
 
-def test_dropped_fixed_reading_and_mixed_results_are_separate_from_model_signals(stack, run, monkeypatch):
+@pytest.mark.parametrize("count", [True, False])
+def test_dropped_fixed_reading_and_mixed_results_are_separate_from_model_signals(stack, run, monkeypatch, count):
     binding = _pin(stack, run)
-    sample = _sample()
+    sample = _sample(count=count)
     _trace(stack, binding, sample)
     with monkeypatch.context() as patch:
-        patch.setattr(knowledge_understand, "_candidate", lambda _: "")
+        if count:
+            patch.setattr(knowledge_understand, "observation_rows", lambda _: [])
+        else:
+            patch.setattr(knowledge_understand, "_candidate", lambda _: "")
         counts = attribution.probe(binding, run, *sample)
-        assert counts["application_signal"] == 1 and not stack.posts
-    stack.answers = [_response("64"), _response("61")]
+        assert counts == dict(targets=1, application_signal=1, directReplies=0) and not stack.posts
+    stack.answers = [_response("3" if count else "64.00", count=count), _response("61", count=count)]
     assert attribution.probe(binding, run, *sample)["unresolved"] == 1
 
 
