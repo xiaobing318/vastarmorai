@@ -2,7 +2,7 @@
 
 ## 0. 运行方式
 
-vastarmorai 0.22.1 随附 Materials MCP 0.8.1。资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。源码版和安装版默认使用同一份 `H/config/vastarmorai.json`，其中 `H` 表示数据根目录。启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
+vastarmorai 0.23.0 随附 Materials MCP 0.9.0。资料服务与其他已配置的 MCP 实例、llama-server 和同源网关一起由 vastarmorai 启动和停止。源码版和安装版默认使用同一份 `H/config/vastarmorai.json`，其中 `H` 表示数据根目录。启动器生成本次运行的内部 MCP 配置，无需手工保持两份配置一致。
 
 内置资料服务只读访问当前部署的 `H/data/<配置路径摘要>/materials.sqlite3`。同一配置的多个内置实例共享这份数据库。首次启动从项目随附的核验资料离线初始化，之后由后台管理资料库。显式指定的自定义资料目录和独立启动的 MCP 继续使用目录索引，详见第 2 节。
 

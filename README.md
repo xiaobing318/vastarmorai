@@ -10,14 +10,14 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.22.1 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。下文以 0.23.0 的包名为例，请以发布页实际提供的版本为准。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.22.1-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.22.1-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.22.1-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.23.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.23.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.23.0-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.22.1-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.23.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
 
@@ -36,7 +36,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.22.1\` 或 Linux 的 `/usr/lib/vastarmorai/0.22.1/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.23.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.23.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -112,7 +112,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.22.1` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.23.0` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有 V6 配置会保留 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
 | `--Start`、`--Restart` | 前台启动或重启，增加 `--Detach` 切换为后台运行 |
@@ -230,6 +230,16 @@ V6 默认关闭定时更新，开启混合检索。嵌入服务使用自动模�
 
 顶栏可更改密码、切换中英文和退出。同一数据根目录下的多个配置共用搜索密钥，修改时由设置锁协调读写。
 
+### 资源监控
+
+本机登录后打开 **资源监控**。先看主机 CPU、内存、磁盘读写和资料卷、模型卷的可用空间。在显卡区域切换负载、显存和功耗趋势，比较各张 GPU 的读数。温度按传感器类型分别显示，PCIe 速率与宽度描述当前链路，不能据此推断实际传输量。
+
+服务每 5 秒采集一次，内存只保留近 15 分钟，最多 180 个点。关闭页面后采集继续，重启服务会清空历史。切换标签页或隐藏页面会暂停该页刷新。超过 15 秒没有新读数时检查时间标记。缺少传感器、模型重载或计数器回退会出现空缺，数值 0 表示确实读到了零。
+
+排查延迟时，先看推理服务的活跃请求、等待请求和模型状态，再结合最近请求的耗时和结果判断。窗口吞吐按计数器在采样间隔内的增量计算。长请求可能在结束时集中计入，单个峰值不能代表持续生成速度。原生速率沿用 llama.cpp 的统计口径。逻辑占用估算和历史峰值均不等同于物理显存用量。
+
+最近请求只保留 20 条已结束的业务摘要，包括时间、类别、结果、状态码、耗时和收发字节数。面板不记录提问、回答、文件内容、凭据或请求参数。查询页面复用监管器已有的指标，不会另行请求模型。
+
 ### 网关与模型容量
 
 在管理后台选择 **网关与模型容量**，查看当前生效值和磁盘上的已保存值。恢复默认只修改表单。确认后保存，重启整套服务生效。提示配置冲突时，请重新加载并核对其他维护者的改动。
@@ -304,6 +314,8 @@ V6 默认关闭定时更新，开启混合检索。嵌入服务使用自动模�
 网关 `/vastarmorai/health` 的 `status` 表示网关自身状态。`materialsStatus` 分别以 `ok`、`degraded`、`unavailable`、`disabled` 表示资料正常、部分异常、全部不可用和全部停用。管理端无法读取网关时显示未知。探测结果最多缓存 5 秒。资料异常时请核对实例状态、目录和日志。
 
 “服务管理”显示每个实例的完整 ID、运行状态和实际端口，在这里停止实例，再在磁盘上更新自定义目录资料、推荐清单，或在源码部署中更新该实例的 Python 实现。安装版中的 MCP 实现随整套应用升级。点击启动后，待实例就绪即可重新连接，停止的实例在整套服务重启后保持停用。临时刷新运行中的实例可直接选择重启，聊天客户端的 MCP 连接地址始终使用网关的 `/<实例 ID>/mcp` 路径。
+
+已启用的 MCP 就绪后意外退出，监管器先撤下旧路由，确认进程树退出，再依次等待 1、5、30 秒尝试恢复。任意 10 分钟内最多自动尝试 3 次。次数用完、配置变化或无法确认归属时，查看“服务管理”的错误和实例日志，确认原因后手动启动。主动停止的实例保持停用，维护时暂停恢复。资源监控的恢复次数只统计自动尝试。核心服务异常退出时仍执行整套服务的安全停机。
 
 打开 **MCP Servers**，在左侧按实例 ID、运行状态和实际端口选择服务，在右侧查看或修改配置。也可以从“服务管理”展开实例，点击“实例设置”直接进入。已从磁盘配置移除、类型已变更或新增后待重启的实例提供“实例详情”入口，点开可查看只读原因。
 
