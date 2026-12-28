@@ -56,6 +56,40 @@ def labelled_reading(fact: Fact) -> dict | None:
     return None
 
 
+def native_chart(fact: Fact) -> bool:
+    return bool(fact.visual and re.fullmatch(
+        r"(?:工作表 .+ 绘图 [1-9][0-9]*|幻灯片 [1-9][0-9]*) 图表 [1-9][0-9]*", fact.location))
+
+
+def _series(fact: Fact, value: str) -> bool:
+    """Check the entire annotated series, without selecting a point by the answer."""
+    original = fact.original.splitlines()
+    lines = value.splitlines()
+    if len(original) < 2 or len(lines) != 4 or original[0] != lines[0]:
+        return False
+    subject, _, unit = original[0].partition(" / ")
+    if not subject or not unit or lines[1] != f"系列 1 tx {unit}":
+        return False
+    rows = [line.rpartition(" ") for line in original[1:]]
+    labels = [name for name, _, _ in rows]
+    if not all(labels) or len(set(labels)) != len(rows):
+        return False
+    categories = " ".join(f"{i}={label}" for i, label in enumerate(labels))
+    if lines[2] != "系列 1 cat " + categories or not lines[3].startswith("系列 1 val "):
+        return False
+    points = lines[3].removeprefix("系列 1 val ").split(" ")
+    if len(points) != len(rows):
+        return False
+    try:
+        for i, ((_, _, expected), point) in enumerate(zip(rows, points, strict=True)):
+            index, _, shown = point.partition("=")
+            if index != str(i) or measurement(shown) != measurement(expected):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
 def labelled_visual(fact: Fact, value) -> bool | None:
     """Match an independently labelled fixture to a complete public observation or reading.
 
@@ -64,6 +98,8 @@ def labelled_visual(fact: Fact, value) -> bool | None:
     """
     if not fact.visual:
         return None
+    if native_chart(fact):
+        return isinstance(value, str) and _series(fact, value)
     if not isinstance(value, str) or not (row := labelled_reading(fact)):
         return False
     if "relation" in row:

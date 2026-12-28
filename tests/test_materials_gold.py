@@ -1,6 +1,7 @@
 """Synthetic reader, projection and review fixtures. No model or service is started."""
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -65,6 +66,139 @@ def _permit(entry, index, *, part_index=0, manual=False):
     part["facts"].append(text)
     part.setdefault("approved", []).append(text)
     _seal(entry)
+
+
+def _office_chart(key, seed=502):
+    case = next(c for c in fixtures._documents(seed) if c.key == key)
+    # Only the slide rasters are stand-ins. The XML and native series are read
+    # from the same manual originals as in the installed comparison.
+    frames = None
+    if key == "pptx":
+        manifest = dict(frames=[dict(location=f"幻灯片 {n} 整页", page=n) for n in (1, 2, 4)])
+        frames = SimpleNamespace(manifest=manifest, read=lambda *, page: PNG)
+    views = list(iter_fragments(case.name, case.data, manual=True, product_columns=True, frames=frames))
+    chart, = (i for i, v in enumerate(views) if " 图表 " in v["location"])
+    fact, = (f for f in case.facts if f.location == views[chart]["location"])
+    return case, views, chart, fact
+
+
+def _score(case, entry, views, fact):
+    result = gold.evaluate(case, entry, views, supports=controls.labelled_visual)
+    return result["facts"][case.facts.index(fact)]["status"]
+
+
+@pytest.mark.parametrize("seed", [502, 16])
+@pytest.mark.parametrize("key", ["xlsx", "pptx"])
+def test_native_chart_approval_is_verifiable_but_private_title_separators_are_filtered(seed, key):
+    case, views, chart, fact = _office_chart(key, seed)
+    entry = _entry(case, views)
+    assert not views[chart]["image"] and not views[chart]["records"]
+    _permit(entry, 0, part_index=chart)
+    if key == "pptx":
+        page = next(i for i, v in enumerate(views) if v["location"] == "幻灯片 2")
+        assert _score(case, entry, views, fact) == "unconfirmed"
+        _permit(entry, 0, part_index=page)
+    part = entry["fragments"][chart]
+    assert evidence.approved(part, entry["skipLayout"])[0]["decision"] == "supported"
+    assert not database.serving_pair(entry)["fragments"][chart]["facts"]
+    assert _score(case, entry, views, fact) == "public_filtered"
+    part["proofs"][0]["evidenceDigest"] = "0" * 64
+    assert _score(case, _seal(entry), views, fact) == "unconfirmed"
+
+
+def test_native_chart_requires_all_points_by_label_order_index_and_series_without_answer_hints():
+    _, views, chart, fact = _office_chart("xlsx")
+    text = views[chart]["text"]
+    assert controls.labelled_visual(replace(fact, question="", answer=""), text)
+    assert controls.labelled_visual(fact, text.replace("0=60 1=86", "0=60.0 1=86.00"))
+    title, unit, categories, values = text.splitlines()
+    for bad in (text.replace(title, "OTHER / FPS"), text.replace(unit, "系列 1 tx Hz"),
+                text.replace(categories, "系列 1 cat 0=BOOST 1=ECO"),
+                text.replace(categories, "系列 1 cat 1=BOOST 0=ECO"),
+                text.replace(values, "系列 1 val 0=86 1=60"), text.replace(values, "系列 1 val 1=60 1=86"),
+                text.replace(values, "系列 1 val 0=60 1=86.00000000000000001"),
+                text.replace("系列 1 val", "系列 2 val"), text + "\n" + values, values, fact.answer):
+        assert not controls.labelled_visual(fact, bad)
+
+
+@pytest.mark.parametrize("change", ["inferred", "another_chart", "manual", "withheld", "wrong_input", "restricted"])
+def test_native_series_needs_the_actual_chart_and_a_bound_independent_approval(change):
+    case, views, chart, fact = _office_chart("xlsx")
+    if change == "another_chart":
+        views.append(dict(views[chart], location="工作表 性能 绘图 1 图表 2"))
+    entry = _entry(case, views)
+    part = entry["fragments"][chart]
+    if change == "inferred":
+        part["candidates"].append(views[chart]["text"])
+        part["rows"].append(0)
+    index = 1 if change == "inferred" else 0
+    occurrence = chart + 1 if change == "another_chart" else chart
+    _permit(entry, index, part_index=occurrence, manual=change == "manual")
+    if change == "withheld":
+        part["proofs"][0]["withheld"] = True
+    elif change == "wrong_input":
+        part["inputDigest"] = "0" * 64
+    elif change == "restricted":
+        part["safety"] = "blocked"
+    score = gold.evaluate(case, _seal(entry), views, supports=lambda *_: True)
+    expected = {"restricted": "restricted", "wrong_input": "input_mismatch"}.get(change, "unconfirmed")
+    assert score["facts"][case.facts.index(fact)]["status"] == expected
+
+
+@pytest.mark.parametrize("change", ["missing", "other_slide", "condition", "subject", "digest", "blocked"])
+def test_slide_condition_needs_its_own_matched_and_permitted_input(change):
+    case, views, chart, fact = _office_chart("pptx")
+    page = next(i for i, v in enumerate(views) if v["location"] == "幻灯片 2")
+    if change == "other_slide":
+        views[0]["text"], views[page]["text"] = views[page]["text"], views[0]["text"]
+    elif change == "condition":
+        views[page]["text"] = views[page]["text"].replace("1080p", "720p")
+    elif change == "subject":
+        views[page]["text"] = "OTHER 游戏性能\n条件：1080p / 高画质"
+    entry = _entry(case, views)
+    _permit(entry, 0, part_index=chart)
+    if change != "missing":
+        _permit(entry, 0, part_index=page)
+    part = entry["fragments"][page]
+    if change == "other_slide":
+        _permit(entry, 0, part_index=0)
+    elif change == "digest":
+        part["inputDigest"] = "0" * 64
+    elif change == "blocked":
+        part["safety"] = "blocked"
+    assert _score(case, _seal(entry), views, fact) == "unconfirmed"
+
+
+def test_workbook_quote_and_merged_regional_limit_must_both_be_supported_on_the_same_sheet():
+    case, views, _, _ = _office_chart("xlsx")
+    quote, performance, _ = case.facts
+    entry = _entry(case, views)
+    assert entry["fragments"][0]["rows"] == [2, 4]
+    _permit(entry, 0)
+    _permit(entry, 1, part_index=1)
+    assert _score(case, entry, views, performance) == "covered"
+    assert _score(case, entry, views, quote) == "unconfirmed"
+    _permit(entry, 1)
+    assert _score(case, entry, views, quote) == "covered"
+    entry["fragments"][0]["proofs"][1]["withheld"] = True
+    assert _score(case, _seal(entry), views, quote) == "unconfirmed"
+
+
+@pytest.mark.parametrize("elsewhere", ["sheet", "row", "column"])
+def test_regional_restriction_is_not_transferable_to_another_physical_cell(elsewhere):
+    case, views, _, _ = _office_chart("xlsx")
+    quote = case.facts[0]
+    original, region = views[0]["text"].rsplit("\n", 1)
+    if elsewhere == "sheet":
+        views[0]["text"] = original
+        views[1]["text"] += "\n" + region
+    else:
+        views[0]["text"] = original + "\n" + region.replace("A4=", "A5=" if elsewhere == "row" else "B4=")
+    entry = _entry(case, views)
+    for i in (0, 1):
+        for n in range(len(entry["fragments"][i]["candidates"])):
+            _permit(entry, n, part_index=i)
+    assert _score(case, entry, views, quote) == "unconfirmed"
 
 
 @pytest.mark.parametrize("seed", [16, 487])

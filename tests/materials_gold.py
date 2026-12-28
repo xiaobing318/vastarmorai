@@ -11,7 +11,7 @@ from dataclasses import asdict
 import re
 from types import SimpleNamespace
 
-from tests import materials_replay, materials_visuals
+from tests import materials_controls as controls, materials_replay, materials_visuals
 from tests.scenario_fixtures import Case, Fact
 from tests.validation_report import Report
 from vastarmorai_mcp_materials import database, evidence_projection as evidence
@@ -130,14 +130,80 @@ def _approved(part, layout):
             yield kind, index, evidence.values(part, kind)[index], proof
 
 
+def _matched_input(entry, part, supplied, fingerprint):
+    return (part.get("owner") == entry["id"] and part.get("inputDigest") == fingerprint
+            and part.get("channels") == {k: bool(supplied.get(k)) for k in ("text", "image", "records")}
+            and evidence.valid_inputs(part) and part.get("text") == supplied["text"]
+            and part.get("records", []) == supplied.get("records", []))
+
+
+def _verified(proof):
+    return proof["decision"] == "supported" and proof["stage"] == "verify" and not proof.get("withheld")
+
+
+def _qualifier(fact, entry, fragments, by_label):
+    """Check a separately annotated condition at its own input, approval and public position."""
+    matches = []
+    if controls.native_chart(fact) and "条件" in fact.position:
+        page = fact.location.rpartition(" 图表 ")[0]
+        condition = fact.position[fact.position.index("条件"):]
+        subject = fact.original.partition(" / ")[0]
+        for i, view in enumerate(fragments):
+            if view["location"] == page:
+                lines = view["text"].splitlines()
+                if len(lines) == 2 and lines[0].startswith(subject + " ") and lines[1] == condition:
+                    matches.append((i, 0, view["text"]))
+    elif fact.location.startswith("工作表 ") and "区域限制" in fact.position:
+        # A merged range has one owner. A number or a similar note from a
+        # different sheet cannot supply the restriction on this quote.
+        address = re.search(r"区域限制在 ([A-Z]{1,3})([1-9][0-9]*):[A-Z]{1,3}\2\b", fact.position)
+        if not address:
+            return False, False
+        cell = address[1] + address[2] + "="
+        for i, view in enumerate(fragments):
+            sheet = "工作表 " + view["sheetName"] if view.get("sheetName") else view["location"]
+            if "tableHeader" not in view or sheet != fact.location:
+                continue
+            for text, row in table_rows(view):
+                field = text.splitlines()[-1]
+                if row == int(address[2]) and field.startswith(cell) and field[len(cell):].strip():
+                    matches.append((i, row, text))
+    else:
+        return True, True
+    if len(matches) != 1:
+        return False, False
+    i, row, expected = matches[0]
+    part, public = by_label.get(fragments[i]["location"], ({}, []))
+    position, views = _request(entry, fragments, i)
+    if (len(views) != 1 or part.get("safety") != "allowed"
+            or not _matched_input(entry, part, views[0], position.fingerprint(views))):
+        return False, False
+    literal = knowledge_understand.extract(views[0])
+
+    def confirmed(decisions):
+        return any(kind == "fact" and _verified(proof) and value == expected and index < literal["literalCount"]
+                   and value == literal["candidates"][index] and proof.get("row", 0) == literal["rows"][index] == row
+                   for kind, index, value, proof in decisions)
+
+    return confirmed(public), confirmed(_approved(part, entry["skipLayout"]))
+
+
 def _reliable(fact, fragment, issued, supports):
     row = _row(fact)
     literal = knowledge_understand.extract(fragment)
     for kind, index, value, proof in issued:
-        if proof["decision"] != "supported" or proof["stage"] != "verify" or proof.get("withheld"):
+        if not _verified(proof):
             continue
         if row and ("tableHeader" in fragment or fragment.get("markdownRows")) and proof.get("row") != row:
             continue
+        if controls.native_chart(fact):
+            # A native chart is one literal sequence. Do not substitute an
+            # inferred measurement or a reading from another occurrence.
+            if (kind != "fact" or index >= literal["literalCount"] or value != literal["candidates"][index]
+                    or value != fragment["text"] or proof.get("row", 0) != literal["rows"][index]
+                    or not controls.labelled_visual(fact, value)):
+                continue
+            return supports is None or supports(fact, value) is True
         judgment = supports(fact, value) if supports is not None else None
         if judgment is True:
             return True
@@ -156,7 +222,8 @@ def evaluate(case: Case, entry: dict | None, fragments: list[dict], *, frames=No
 
     frames maps actual overview labels to measured (one-based source frame, ms).
     supports(fact, published_value) is an independent semantic check, mandatory
-    for visual claims. Returning None delegates only text to the literal check.
+    for pixel claims. Native series are checked against the complete annotated table.
+    Returning None delegates only text to the literal check.
     receipt_ids are successful, independently verified manual
     operation IDs for this entry. Do not infer submission counts from proofs.
     """
@@ -226,26 +293,24 @@ def evaluate(case: Case, entry: dict | None, fragments: list[dict], *, frames=No
                 position, views = _request(entry, fragments, index)
                 hashes["position"] = position.fingerprint(views)
                 supplied = next(v for v in views if v["location"] == fragment["location"])
-                flags["inputMatched"] = (
-                    part.get("owner") == entry["id"] and part["inputDigest"] == hashes["position"]
-                    and part["channels"] == {k: bool(supplied.get(k)) for k in ("text", "image", "records")}
-                    and evidence.valid_inputs(part) and part["text"] == supplied["text"]
-                    and part.get("records", []) == supplied.get("records", []))
+                flags["inputMatched"] = _matched_input(entry, part, supplied, hashes["position"])
                 if not flags["inputMatched"]:
                     stage = "input_mismatch"
                 elif not _source(fact, supplied, flags["row"]):
                     stage = "input_missing"
                 elif case.expected != "accept" or entry.get("restriction") or part.get("safety") != "allowed":
                     stage = "restricted"
-                elif _reliable(fact, supplied, issued, supports):
-                    flags["reliable"] = True
-                    metrics["reliable"] += 1
-                    stage = "covered"
-                elif _reliable(fact, supplied, _approved(part, layout), supports):
-                    metrics["publicFiltered"] += 1
-                    stage = "public_filtered"
                 else:
-                    stage = "unconfirmed"
+                    context_public, context_approved = _qualifier(fact, entry, fragments, by_label)
+                    if context_public and _reliable(fact, supplied, issued, supports):
+                        flags["reliable"] = True
+                        metrics["reliable"] += 1
+                        stage = "covered"
+                    elif context_approved and _reliable(fact, supplied, _approved(part, layout), supports):
+                        metrics["publicFiltered"] += 1
+                        stage = "public_filtered"
+                    else:
+                        stage = "unconfirmed"
         rows.append(dict(status=stage, digests=hashes, metrics=flags))
         if report:
             report.event("gold." + stage, digests=hashes, **flags)
