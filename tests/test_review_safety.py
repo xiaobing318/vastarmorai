@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from tests.knowledge_samples import mock_upload
 from tests.pipeline_responses import staged
 from tests.review_responses import supported
 from tests.deep_samples import _page, pictures
@@ -129,7 +130,7 @@ async def test_literal_text_is_private_when_the_first_model_cannot_allow_it(repo
         data = f"site,notice\nunit,{text}".encode()
     else:
         data = text.encode()
-    item = dict(_request(repo, data=data), name=name, related={})
+    item = _request(repo, data=data) | mock_upload(name, data)
     calls = []
 
     def answer(req):
