@@ -64,7 +64,7 @@ def routes(api):
             if request.url.path.endswith("/stage"):
                 body = await _object(request, required={"operationId", "sheetId", "version", "revision", "epoch",
                                                         "snapshot", "seq", "last", "items"})
-                return JSONResponse(await run_in_threadpool(ledger.stage, scheduler.repository, owner, body))
+                return JSONResponse(await run_in_threadpool(ledger.stage, scheduler, owner, body))
             body = await _object(request, required={"operationId", "digest"})
             receipt = await run_in_threadpool(ledger.commit, scheduler, owner, body["operationId"], body["digest"])
             if receipt["state"] == "queued":

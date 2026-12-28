@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -43,7 +45,9 @@ def _guide(repo):
     body = dict(operationId=op, sheetId="official-" + "4" * 64, version=head.active,
                 revision=head.revision, epoch=head.epoch, snapshot="b" * 64, seq=0, last=True,
                 items=[dict(itemId="example", choice="guide", guide=_GUIDE)])
-    assert review_ledger.stage(repo, "private-session", body)["state"] == "staged"
+    rows = {"example": ({"choices": ["guide"]}, None)}
+    with patch.object(review_ledger.sheets, "checked", return_value=({}, rows)):
+        assert review_ledger.stage(SimpleNamespace(repository=repo), "private-session", body)["state"] == "staged"
     return op
 
 

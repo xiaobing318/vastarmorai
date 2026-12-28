@@ -493,8 +493,13 @@ class Intake(knowledge_batch.BatchQueue):
     def review_cutover(self):
         """Order a sheet write against urgent admission. Close queue SQLite before switching."""
         with self._batch_gate:
-            if self.urgent():
-                raise CancelledError
+            # An imported edition can contain manual entries before its first local job.
+            # Give any durable stamp transfers a queue to reconcile on the next turn,
+            # even when rereading the sheet later fails or the process restarts.
+            with self._db() as db:
+                if knowledge_batch.urgent(db):
+                    raise CancelledError
+            self._recover_batches = True
             yield
 
     def status(self) -> list[dict]:

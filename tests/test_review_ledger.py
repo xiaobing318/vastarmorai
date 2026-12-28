@@ -14,7 +14,8 @@ import pytest
 from tests.test_review_manual import _copy, _graphic, _suggestion, _ID, _LITERAL, _Publisher, _publish, repo
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_store, review_guidance as guidance, review_ledger as ledger, review_sheets as sheets,
+    catalog, import_idle, knowledge_intake, knowledge_store, knowledge_undo,
+    review_guidance as guidance, review_ledger as ledger, review_sheets as sheets,
     review_worker, schema, vision,
 )
 
@@ -53,7 +54,7 @@ def _context(repo, *, claims=None, graphic=False):
 
 
 def _commit(scheduler, body):
-    reply = ledger.stage(scheduler.repository, _OWNER, body)
+    reply = ledger.stage(scheduler, _OWNER, body)
     assert reply["state"] == "staged"
     result = ledger.commit(scheduler, _OWNER, body["operationId"], reply["digest"])
     assert result["state"] == "queued"
@@ -79,19 +80,19 @@ def test_two_pages_racing_final_requests_and_receipt_replay(repo):
     first = dict(request, items=request["items"][:50], last=False)
     last = dict(request, items=request["items"][50:-1], seq=1)
     with pytest.raises(ValueError):
-        ledger.stage(repo, _OWNER, last)
-    reply = ledger.stage(repo, _OWNER, first)
+        ledger.stage(scheduler, _OWNER, last)
+    reply = ledger.stage(scheduler, _OWNER, first)
     assert reply["state"] == "staging" and reply["seq"] == 0
-    assert ledger.stage(repo, _OWNER, first) == reply
+    assert ledger.stage(scheduler, _OWNER, first) == reply
     with pytest.raises(ledger.Missing):
-        ledger.stage(repo, _OTHER, first)
+        ledger.stage(scheduler, _OTHER, first)
     with pytest.raises(catalog.StaleRevision):
-        ledger.stage(repo, _OWNER, dict(first, items=first["items"][1:]))
+        ledger.stage(scheduler, _OWNER, dict(first, items=first["items"][1:]))
     with pytest.raises(ValueError):
-        ledger.stage(repo, _OWNER, dict(last, seq=2))
+        ledger.stage(scheduler, _OWNER, dict(last, seq=2))
     with pytest.raises(catalog.StaleRevision):
         ledger.commit(scheduler, _OWNER, key, "0" * 64)
-    seal = ledger.stage(repo, _OWNER, last)["digest"]
+    seal = ledger.stage(scheduler, _OWNER, last)["digest"]
     with pytest.raises(ledger.Missing):
         ledger.commit(scheduler, _OTHER, key, seal)
     with pytest.raises(ledger.Missing):
@@ -112,7 +113,7 @@ def test_two_pages_racing_final_requests_and_receipt_replay(repo):
     assert repo.head().epoch == before.epoch + 2
     assert receipt["version"] == repo.head().active and receipt["revision"] == repo.head().revision
     assert ledger.commit(scheduler, _OWNER, key, seal) == receipt
-    assert ledger.stage(repo, _OWNER, last) == {**receipt, "seq": 1}
+    assert ledger.stage(scheduler, _OWNER, last) == {**receipt, "seq": 1}
     assert not asyncio.run(worker.step(None))
     assert knowledge_store.entry(repo, _ID)["fragments"][0]["facts"] == [_LITERAL, *claims[::2], claims[-1]]
 
@@ -125,15 +126,16 @@ def test_foreign_item_wrong_snapshot_duplicate_across_pages_and_replay(repo):
         key = invalid["operationId"]
         with pytest.raises(catalog.StaleRevision):
             _commit(scheduler, invalid)
-        assert ledger.abort(repo, _OWNER, key)["state"] == "aborted"
-    ledger.stage(repo, _OWNER, dict(body, last=False))
+        with pytest.raises(ledger.Missing):
+            ledger.status(repo, _OWNER, key)
+    ledger.stage(scheduler, _OWNER, dict(body, items=body["items"][:1], last=False))
     with pytest.raises(ValueError):
         _commit(scheduler, dict(body, seq=1))
     assert repo.head().revision == body["revision"] and ledger.take(repo) is None
 
 
 def test_stage_checks_width_types_unicode_control_and_bytes_before_saving(repo):
-    _, body = _context(repo)
+    scheduler, body = _context(repo)
     row = body["items"][0]
     for override in (dict(seq=True), dict(version=False), dict(last=1), dict(epoch=-1), dict(operationId=""),
                      dict(items=[]), dict(items=[row] * 51), dict(items=[row, row]),
@@ -142,14 +144,93 @@ def test_stage_checks_width_types_unicode_control_and_bytes_before_saving(repo):
                      dict(items=[dict(row, choice="guide", guide=" ")]),
                      dict(items=[dict(itemId=str(i), choice="guide", guide="意" * 1000) for i in range(12)])):
         with pytest.raises(ValueError):
-            ledger.stage(repo, _OWNER, dict(body, **override))
+            ledger.stage(scheduler, _OWNER, dict(body, **override))
     with database.reader(repo.path) as db:
         assert not db.execute("SELECT 1 FROM review_operations").fetchone()
 
 
+def test_stage_rejects_unknown_items_prior_to_any_persistent_allocation(repo):
+    scheduler, body = _context(repo)
+    with pytest.raises(catalog.StaleRevision):
+        ledger.stage(scheduler, _OWNER, dict(body, last=False, items=[dict(itemId="invented", choice="accept")]))
+    with database.reader(repo.path) as db:
+        assert not db.execute("SELECT 1 FROM review_operations").fetchone()
+
+
+def test_stage_cannot_collect_an_unbounded_number_of_chunks(repo):
+    scheduler, body = _context(repo)
+    first = dict(body, items=body["items"][:1], last=False)
+    ledger.stage(scheduler, _OWNER, first)
+    with pytest.raises(ValueError):
+        ledger.stage(scheduler, _OWNER, dict(first, seq=1))
+    with pytest.raises(ValueError):
+        ledger.stage(scheduler, _OWNER, dict(first, seq=1, items=body["items"][1:]))
+    assert ledger.stage(scheduler, _OWNER, dict(body, seq=1, items=body["items"][1:]))["state"] == "staged"
+
+
+def test_stage_rejects_reused_id_even_when_the_document_has_more_items(repo):
+    scheduler, body = _context(repo, claims=[f"文档所示颜色为 {i} 号" for i in range(8)])
+    first = dict(body, items=body["items"][:1], last=False)
+    ledger.stage(scheduler, _OWNER, first)
+    ledger.stage(scheduler, _OWNER, dict(first, seq=1, items=body["items"][1:2]))
+    with pytest.raises(ValueError):
+        ledger.stage(scheduler, _OWNER, dict(first, seq=2, last=True))
+    assert ledger.status(repo, _OWNER, body["operationId"])["seq"] == 1
+
+
+def test_sweep_only_expires_abandoned_drafts_and_does_not_touch_queued_work(repo):
+    scheduler, body = _context(repo, graphic=True)
+    ready = dict(body, operationId=str(uuid4()))
+    draft = dict(body, operationId=str(uuid4()), last=False, items=body["items"][:1])
+    ledger.stage(scheduler, _OWNER, body)
+    ledger.stage(scheduler, _OWNER, draft)
+    _commit(scheduler, ready)
+    with schema.writer(repo.path) as db:
+        db.execute("UPDATE review_operations SET changed=0")
+    ledger.sweep(repo)
+    for older in (body, draft):
+        _checked(repo, older, "expired")
+    _checked(repo, ready, "queued")
+    assert ledger.take(repo).id == ready["operationId"]
+
+
+@pytest.mark.parametrize("end", ["abort", "idle"])
+@pytest.mark.parametrize("prior_queue", [False, True])
+def test_failed_receipt_releases_import_without_another_write_or_restart(repo, end, prior_queue):
+    scheduler, body = _context(repo, graphic=True)
+    scheduler.intake = queue = knowledge_intake.Intake(repo)
+    if prior_queue:
+        with queue._db():
+            pass
+        knowledge_undo.recover(queue)
+    worker = _commit(scheduler, body)
+    assert not worker.urgent()
+    worker.current = ledger.take(repo)
+    worker._begin()
+    worker._fail("independent reading failed")
+    _checked(repo, body, "failed")
+    before = repo.head()
+    with pytest.raises(RuntimeError, match="审核"):
+        import_idle.busy(repo.path, before.uuid)
+    with pytest.raises(ledger.Missing):
+        ledger.abort(repo, _OTHER, body["operationId"])
+    if end == "abort":
+        ledger.abort(repo, _OWNER, body["operationId"])
+        _checked(repo, body, "aborted")
+    else:
+        with schema.writer(repo.path) as db:
+            db.execute("UPDATE review_operations SET changed=0")
+        scheduler.reviews_ready.clear()
+        assert not asyncio.run(worker.step(None))
+        _checked(repo, body, "expired")
+    knowledge_undo.recover(queue)
+    assert not import_idle.busy(repo.path, before.uuid)
+    assert repo.head() == before and not knowledge_store.entry(repo, _ID)["fragments"][0]["facts"]
+
+
 def test_corrupt_staged_body_and_policy_change_never_publish(repo):
     scheduler, body = _context(repo)
-    stamp = ledger.stage(repo, _OWNER, body)["digest"]
+    stamp = ledger.stage(scheduler, _OWNER, body)["digest"]
     scheduler.vision._stage_epoch["align"] = 2
     with pytest.raises(catalog.StaleRevision):
         ledger.commit(scheduler, _OWNER, body["operationId"], stamp)

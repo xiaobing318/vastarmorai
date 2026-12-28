@@ -95,10 +95,24 @@ def recover(db):
             _terminal(db, key, "expired", {})
 
 
+def _stale(db):
+    return db.execute("SELECT id FROM review_operations WHERE changed<? "
+                      "AND state IN ('staging','staged','failed') ORDER BY changed LIMIT 128",
+                      (int(time.time()) - _STALE_SECONDS,))
+
+
 def _expire(db):
-    for key, in db.execute("SELECT id FROM review_operations WHERE changed<? "
-                           "AND state IN ('staging','staged','failed')", (int(time.time()) - _STALE_SECONDS,)).fetchall():
+    for key, in _stale(db).fetchall():
         _terminal(db, key, "expired", {})
+
+
+def sweep(repository):
+    """Recheck under the writer lock and leave idle databases read-only."""
+    with database.reader(repository.path) as db:
+        if not _stale(db).fetchone():
+            return
+    with writer(repository.path) as db:
+        _expire(db)
 
 
 def _validate_items(items):
@@ -143,10 +157,39 @@ def _parts(db, op):
                       (op.id,)).fetchall()
 
 
-def stage(repository, owner, body):
+def _replay(db, key, owner, target, seq, chunk):
+    op = _operation(db, key, owner)
+    if (op.sheet, op.version, op.revision, op.epoch, op.snapshot) != target:
+        raise catalog.StaleRevision(_CHANGED)
+    old = db.execute("SELECT digest FROM review_chunks WHERE operation=? AND seq=?", (key, seq)).fetchone()
+    if old:
+        if old[0] != chunk:
+            raise catalog.StaleRevision(_CHANGED)
+        return {**op.result(db), "seq": seq}
+    return None
+
+
+def stage(scheduler, owner, body):
     target = _header(body)
     key, seq, final = body["operationId"], body["seq"], body["last"]
     chunk = sheets.digest([seq, final, body["items"]])
+    repository = scheduler.repository
+    # A response may have been lost after publication. An exact replay still
+    # receives its receipt even though the original sheet is no longer current.
+    with database.reader(repository.path) as db:
+        if db.execute("SELECT 1 FROM review_operations WHERE id=?", (key,)).fetchone():
+            if result := _replay(db, key, owner, target, seq, chunk):
+                return result
+        else:
+            _require(seq == 0)
+    _, rows = sheets.checked(scheduler, *target)
+    _permitted(rows, body["items"])
+    limit = sum(bool(public["choices"]) for public, _ in rows.values())
+    return _store(repository, owner, body, target, chunk, limit)
+
+
+def _store(repository, owner, body, target, chunk, limit):
+    key, seq, final = body["operationId"], body["seq"], body["last"]
     with writer(repository.path) as db:
         _expire(db)
         head = database.read_head(db)
@@ -155,20 +198,24 @@ def stage(repository, owner, body):
             db.execute("INSERT INTO review_operations(id,owner,library,sheet,version,revision,epoch,snapshot,"
                        "state,changed) VALUES(?,?,?,?,?,?,?,?,'staging',?)",
                        (key, owner, head.uuid, *target, int(time.time())))
+        if result := _replay(db, key, owner, target, seq, chunk):
+            return result
         op = _operation(db, key, owner)
-        if (op.sheet, op.version, op.revision, op.epoch, op.snapshot) != target:
-            raise catalog.StaleRevision(_CHANGED)
-        old = db.execute("SELECT digest FROM review_chunks WHERE operation=? AND seq=?", (key, seq)).fetchone()
-        if old:
-            if old[0] != chunk:
-                raise catalog.StaleRevision(_CHANGED)
-            return {**op.result(db), "seq": seq}
         op.bound(head)
         if op.state != "staging":
             raise catalog.StaleRevision(_CHANGED)
-        last = db.execute("SELECT max(seq) FROM review_chunks WHERE operation=?", (key,)).fetchone()[0]
+        last, count, size = db.execute(
+            "SELECT max(seq),coalesce(sum(json_array_length(body)),0),coalesce(sum(length(CAST(body AS BLOB))),0) "
+            "FROM review_chunks WHERE operation=?", (key,)).fetchone()
         _require(seq == (0 if last is None else last + 1))
-        db.execute("INSERT INTO review_chunks VALUES(?,?,?,?,?)", (key, seq, final, chunk, encode(body["items"])))
+        encoded = encode(body["items"])
+        # Budget for a 128-character ID, 1,000 guide characters in UTF-8 and JSON framing.
+        _require(count + len(body["items"]) + int(not final) <= limit and size + len(encoded.encode()) <= limit * 4608)
+        keys = {row["itemId"] for row in body["items"]}
+        prior = db.execute("SELECT json_extract(i.value,'$.itemId') FROM review_chunks, json_each(body) AS i "
+                           "WHERE operation=?", (key,))
+        _require(all(item not in keys for item, in prior))
+        db.execute("INSERT INTO review_chunks VALUES(?,?,?,?,?)", (key, seq, final, chunk, encoded))
         stamp = _manifest(op, _parts(db, op)) if final else ""
         db.execute("UPDATE review_operations SET changed=?,state=?,digest=? WHERE id=?",
                    (int(time.time()), "staged" if final else "staging", stamp, key))
@@ -192,11 +239,16 @@ def _contents(db, op):
     return items
 
 
-def validate(scheduler, op, items):
-    _, current = sheets.checked(scheduler, op.sheet, op.version, op.revision, op.epoch, op.snapshot)
-    for key, row in items.items():
+def _permitted(current, items):
+    for row in items:
+        key = row["itemId"]
         if key not in current or row["choice"] not in current[key][0]["choices"]:
             raise catalog.StaleRevision("审核位置、权限或独立复核结果已变化")
+
+
+def validate(scheduler, op, items):
+    _, current = sheets.checked(scheduler, op.sheet, op.version, op.revision, op.epoch, op.snapshot)
+    _permitted(current, items.values())
 
 
 def commit(scheduler, owner, key, stamp):

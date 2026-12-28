@@ -19,6 +19,7 @@ class Worker:
         self.scheduler = vision.scheduler
         self.repository = self.scheduler.repository
         self.ready = self.scheduler.reviews_ready
+        self._next_sweep = 0.
         self.intake = getattr(self.scheduler, "intake", None)
         self._clear_generation = None
         self.current = None
@@ -149,6 +150,10 @@ class Worker:
 
     async def step(self, probe) -> bool:
         """Never let a paused inference spend retries or a delayed retry prevent unrelated work."""
+        if time.monotonic() >= self._next_sweep:
+            self._next_sweep = time.monotonic() + 60
+            with self.scheduler.knowledge_work():
+                ledger.sweep(self.repository)
         if not self.current and not self.ready.is_set():
             return False
         if self.urgent() or time.monotonic() < self.next_attempt:
