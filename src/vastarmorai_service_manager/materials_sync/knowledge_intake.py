@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -16,12 +16,12 @@ import time
 import unicodedata
 
 from vastarmorai_mcp_materials import database
-from vastarmorai_mcp_runtime.paths import ordinary_path
+from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
 from ..admin_auth import AdminError
 from . import (
     catalog, knowledge_batch, knowledge_retained, knowledge_store, knowledge_summary, knowledge_transfer, ownership,
-    review_safety,
+    review_safety, vector_cache,
 )
 from .knowledge_files import SUPPORTED_SUFFIXES
 from .knowledge_store import name_key
@@ -73,6 +73,43 @@ def _owner(path: Path, uid: str) -> tuple[str, str, str]:
             info.st_uid != os.getuid() or info.st_mode & 0o077)):
         raise ValueError("无法核验导入队列文件归属或权限")
     return uid, str(info.st_dev), str(info.st_ino)
+
+
+def _create_queue(path: Path, uid: str) -> tuple[str, str, str] | None:
+    """Publish an empty, committed queue by the very inode recorded in its owner row."""
+    staged = checked_path(path.with_name(f".{path.name}.stage-{secrets.token_hex(16)}"))
+    created = None
+    try:
+        with open(staged, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+            created = os.fstat(stream.fileno())
+            identity = _owner(staged, uid)
+            # No SQLite journal or partially initialized schema can appear at the final path.
+            with closing(sqlite3.connect(":memory:")) as db, db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA auto_vacuum=FULL")
+                db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + knowledge_batch.SCHEMA)
+                db.execute("INSERT INTO owner VALUES(?,?,?)", identity)
+                knowledge_transfer.initialize(db)
+                db.commit()
+                stream.write(db.serialize())
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not os.path.samestat(created, checked_path(staged).lstat()) or _owner(staged, uid) != identity:
+            raise QueueMismatch()
+        path = database.checked_file(path)
+        if path.with_name(path.name + "-journal").exists() and not path.exists():
+            raise QueueMismatch()
+        try:
+            vector_cache._publish(staged, path)
+        except FileExistsError:
+            return None  # Verify the winner on a non-creating connection.
+        vector_cache._sync_parent(path)
+        return identity
+    finally:
+        with suppress(FileNotFoundError):
+            if created and os.path.samestat(created, checked_path(staged).lstat()):
+                staged.unlink()
 
 
 def owned_files(database_path: Path) -> set[Path]:
@@ -147,26 +184,21 @@ class Intake(knowledge_batch.BatchQueue):
     def _db(self, *, timeout: float = 5.0):
         with self._lock:
             path = _queue(self.repository.path, self.uid)
-            new = not path.exists()
-            if new:
-                with open(path, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)):
-                    pass
-            identity = _owner(path, self.uid)
-            with closing(sqlite3.connect(path, timeout=timeout)) as db, db:
+            created = None if path.exists() else _create_queue(path, self.uid)
+            identity = _owner(database.checked_file(path), self.uid)
+            if created and created != identity:
+                raise QueueMismatch()
+            uri = ordinary_path(path).as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db, db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA secure_delete=ON")
-                if new:
-                    db.execute("PRAGMA auto_vacuum=FULL")
-                    db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + knowledge_batch.SCHEMA)
-                    db.execute("INSERT INTO owner VALUES(?,?,?)", identity)
-                    knowledge_transfer.initialize(db)
-                    # A rejected first request must not roll back the queue's schema.
-                    db.commit()
-                if db.execute("SELECT * FROM owner").fetchall() != [identity]:
+                if (not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner'").fetchone()
+                        or db.execute("SELECT * FROM owner").fetchall() != [identity]
+                        or _owner(database.checked_file(path), self.uid) != identity):
                     raise QueueMismatch()
                 if identity != self._schema_identity:
-                    if not new:
+                    if not created:
                         db.executescript("BEGIN IMMEDIATE;" + knowledge_batch.SCHEMA)
                         knowledge_transfer.initialize(db)
                         db.commit()

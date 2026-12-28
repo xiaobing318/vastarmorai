@@ -36,6 +36,47 @@ def _baseline(session: bool) -> dict[str, set[str]]:
         return _columns(db)
 
 
+def _analytics_format(db: sqlite3.Connection, columns: dict[str, set[str]], *, upgrade=False) -> bool:
+    version, owner, fresh = db.execute("""
+        SELECT user_version, application_id,
+               schema_version=0 AND page_count<=1 AND NOT EXISTS(SELECT 1 FROM sqlite_schema)
+        FROM pragma_user_version, pragma_application_id, pragma_schema_version, pragma_page_count
+    """).fetchone()
+    if version or owner or db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('view','trigger')").fetchone():
+        return False
+    if fresh:
+        # A rolled-back first write leaves zero bytes or just the WAL header page.
+        return True
+    usage = _baseline(False)
+    if upgrade:
+        # Existing in-process repairs are narrower than accepting arbitrary partial schemas.
+        # Keep installation checks strict, including the gateway ownership columns.
+        if "usage_cursor" in columns:
+            columns["usage_cursor"].add("read_from")
+        if "usage_model_day" in columns:
+            columns["usage_model_day"].add("observed")
+        if usage.keys() - {"usage_config"} <= columns.keys():
+            columns.setdefault("usage_config", usage["usage_config"])
+        if "webui_tasks" in columns and not {"inference_started", "run_id"} <= columns["webui_tasks"]:
+            columns["webui_tasks"].update(("inference_started", "run_id"))
+            for name, fields in TASKS.items():
+                columns.setdefault(name, fields)
+    return columns in (usage, TASKS, usage | TASKS)
+
+
+def begin_analytics(db: sqlite3.Connection, schema: str) -> None:
+    """Keep identification, DDL, column migrations and initial data under one writer lock."""
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("BEGIN IMMEDIATE")
+    if not _analytics_format(db, _columns(db), upgrade=True):
+        raise sqlite3.DatabaseError("不支持的统计数据库版本或表结构")
+    # Both constant schemas contain only CREATE TABLE / INDEX. executescript()
+    # would implicitly commit the transaction holding the validation snapshot.
+    for statement in schema.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 def _verify(db: sqlite3.Connection, name: str, *, full: bool) -> None:
     from .session_archive import is_current_archive
 
@@ -44,11 +85,7 @@ def _verify(db: sqlite3.Connection, name: str, *, full: bool) -> None:
     if name == "sessions.sqlite3":
         valid = is_current_archive(db) and columns == _baseline(True)
     else:
-        # Either the sampler or the gateway can create the analytics file first.
-        version, owner = db.execute("SELECT user_version,application_id FROM pragma_user_version,"
-                                    "pragma_application_id").fetchone()
-        usage = _baseline(False)
-        valid = (version == owner == 0 and columns in (usage, TASKS, usage | TASKS))
+        valid = _analytics_format(db, columns)
     if not valid or db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger'").fetchone():
         raise ValueError(f"不支持的数据库版本或表结构：{name}")
     if full and (db.execute("PRAGMA quick_check").fetchone() != ("ok",)
@@ -82,6 +119,7 @@ def validate_data(directory: Path, *, full: bool = False) -> None:
             continue
         try:
             with closing(_readonly(path)) as db:
+                db.execute("BEGIN")
                 _verify(db, name, full=full)
         except sqlite3.Error as exc:
             raise ValueError(f"数据库无法读取：{path}") from exc

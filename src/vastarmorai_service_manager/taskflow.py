@@ -43,9 +43,11 @@ def _database_path(path: Path) -> Path:
 
 
 def _initialize(path: Path) -> None:
+    from .migration import begin_analytics
+
     _database_path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with closing(sqlite3.connect(_database_path(path))) as db, db:
-        db.executescript("""
+        begin_analytics(db, """
             CREATE TABLE IF NOT EXISTS webui_tasks (
                 id TEXT PRIMARY KEY,
                 token_hash BLOB NOT NULL UNIQUE,
@@ -69,17 +71,14 @@ def _initialize(path: Path) -> None:
                 run_id TEXT NOT NULL, owner TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0
             );
         """)
-        # A pre-release database may already contain completed tasks. Serialize the
-        # column migration with the other process that opens this store (admin/gateway).
-        if not {"inference_started", "run_id"} <= {row[1] for row in db.execute("PRAGMA table_info(webui_tasks)")}:
-            db.execute("BEGIN IMMEDIATE")
-            names = {row[1] for row in db.execute("PRAGMA table_info(webui_tasks)")}
-            if "inference_started" not in names:
-                db.execute("ALTER TABLE webui_tasks ADD COLUMN inference_started INTEGER")
-                db.execute("UPDATE webui_tasks SET inference_started=generated WHERE generated IS NOT NULL")
-                db.execute("DROP INDEX IF EXISTS webui_task_unverified")
-            if "run_id" not in names:
-                db.execute("ALTER TABLE webui_tasks ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
+        # Migrate pre-release rows under the same writer lock as the new tables and indexes.
+        names = {row[1] for row in db.execute("PRAGMA table_info(webui_tasks)")}
+        if "inference_started" not in names:
+            db.execute("ALTER TABLE webui_tasks ADD COLUMN inference_started INTEGER")
+            db.execute("UPDATE webui_tasks SET inference_started=generated WHERE generated IS NOT NULL")
+            db.execute("DROP INDEX IF EXISTS webui_task_unverified")
+        if "run_id" not in names:
+            db.execute("ALTER TABLE webui_tasks ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
         db.execute("""CREATE INDEX IF NOT EXISTS webui_task_unobserved ON webui_tasks(started)
                       WHERE inference_started IS NULL""")
         db.execute("""CREATE INDEX IF NOT EXISTS webui_task_abandoned ON webui_tasks(started)

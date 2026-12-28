@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import CancelledError
-from contextlib import asynccontextmanager
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing
 import hashlib
+import os
+import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -50,6 +52,112 @@ def queue(tmp_path):
 
 def _draft(queue):
     return queue.create("owner", "资料集", queue.repository.head().revision)
+
+
+@pytest.mark.parametrize(("operation", "object_name"), [
+    (sqlite3.SQLITE_CREATE_TABLE, "jobs"),
+    (sqlite3.SQLITE_INSERT, "owner"),
+    (sqlite3.SQLITE_TRANSACTION, "COMMIT"),
+])
+def test_interrupted_first_queue_write_does_not_claim_the_final_name(queue, monkeypatch, operation, object_name):
+    original = sqlite3.connect
+    before = set(queue.path.parent.iterdir())
+
+    def fail_once(*args, **kwargs):
+        db = original(*args, **kwargs)
+        db.set_authorizer(lambda op, name, *_: sqlite3.SQLITE_DENY if (op, name) == (operation, object_name)
+                          else sqlite3.SQLITE_OK)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", fail_once)
+        with pytest.raises(sqlite3.DatabaseError), queue._db():
+            pytest.fail("an uncommitted queue was opened")
+    assert set(queue.path.parent.iterdir()) == before
+    reopened = intake.Intake(queue.repository)
+    uid = _draft(reopened)
+    queue.check(uid, "owner")
+    assert intake.owned_files(queue.repository.path) == {queue.path}
+    with queue._db() as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 1
+    if os.name != "nt":
+        assert not queue.path.stat().st_mode & 0o077
+
+
+def test_competing_initializers_keep_the_winning_queue_and_its_jobs(queue, monkeypatch):
+    paused, release = threading.Event(), threading.Event()
+    initialize = intake.knowledge_transfer.initialize
+
+    def pause_first(db):
+        initialize(db)
+        if not paused.is_set():
+            paused.set()
+            assert release.wait(10)
+
+    def initialize_first():
+        with queue._db() as db:
+            return db.execute("SELECT id FROM jobs").fetchone()[0]
+
+    monkeypatch.setattr(intake.knowledge_transfer, "initialize", pause_first)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(initialize_first)
+        try:
+            assert paused.wait(10)
+            assert not queue.path.exists()
+            uid = _draft(intake.Intake(queue.repository))
+            winner = queue.path.stat()
+        finally:
+            release.set()
+        assert first.result(timeout=10) == uid
+    assert os.path.samestat(queue.path.stat(), winner)
+    assert list(queue.path.parent.glob(f".{queue.path.name}*")) == []
+
+
+@pytest.mark.parametrize("kind", ["foreign", "journal", "race"])
+def test_initial_queue_publication_preserves_unidentified_files(queue, monkeypatch, kind):
+    path = queue.path if kind != "journal" else queue.path.with_name(queue.path.name + "-journal")
+
+    def place_foreign():
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE unrelated(data)")
+        path.chmod(0o600)
+        return path.read_bytes()
+
+    if kind == "race":
+        initialize = intake.knowledge_transfer.initialize
+
+        def replace_before_publication(db):
+            nonlocal expected
+            initialize(db)
+            assert not path.exists()
+            expected = place_foreign()
+
+        monkeypatch.setattr(intake.knowledge_transfer, "initialize", replace_before_publication)
+    else:
+        expected = place_foreign()
+    with pytest.raises((ValueError, sqlite3.DatabaseError)), queue._db():
+        pytest.fail("an unrelated database was accepted")
+    assert path.read_bytes() == expected
+    if kind == "journal":
+        assert not queue.path.exists()
+
+
+def test_queue_does_not_publish_or_unlink_a_replaced_stage(queue, monkeypatch):
+    check = intake.checked_path
+    replaced = []
+
+    def substitute(path):
+        if not replaced and path.name.startswith(f".{queue.path.name}.stage-") and path.exists():
+            path.rename(path.with_suffix(".saved"))
+            path.write_bytes(b"unrelated")
+            replaced.append(path)
+        return check(path)
+
+    monkeypatch.setattr(intake, "checked_path", substitute)
+    with pytest.raises(intake.QueueMismatch), queue._db():
+        pytest.fail("a replaced temporary queue was accepted")
+    assert not queue.path.exists()
+    assert replaced[0].read_bytes() == b"unrelated"
 
 
 def test_job_restart_controls_and_cleanup(queue):
