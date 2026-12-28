@@ -10,7 +10,7 @@ import pytest
 from tests.evidence_fixtures import reviewed
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import repo, _publish
-from tests.test_materials_reviews import IMAGE, ORIGIN, _prepare
+from tests.test_materials_reviews import IMAGE, ORIGIN, _prepare, _witnesses
 from tests.test_official_previews import _site
 from tests.test_review_manual import _copy, _graphic, _OTHER
 from tests.test_knowledge_understand import PNG
@@ -44,8 +44,8 @@ def _official(repo, count):
                     visual=True, summary="插图", uncertain="", pending=[text], safety="allowed")
         item = dict(processor="reader", state="ready", overview="检索", binding=binding, fragments=[part])
         copies[r.path] = reviewed(item, official=True)
-        part["witnesses"] = {"fact": [text]}
-        part["proofs"][0].update(evidence=0, evidenceDigest=evidence.digest(text))
+        _witnesses(part)
+        assert part["proofs"][0]["blindInput"] and part["witnesses"]["fact"] == [text]
     previous = repo.head().active
     repo.activate(repo.stage(previous, {}, understandings=copies), previous)
 
