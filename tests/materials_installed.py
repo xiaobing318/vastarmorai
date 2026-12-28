@@ -396,6 +396,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     raw["publicUrl"] = gateway + "/"
     raw["gateway"].update(host="127.0.0.1", port=chat, enableCorsProxy=False)
     raw["admin"].update(host="127.0.0.1", port=admin)
+    model_name = model_name if model_name is not None else args.model
     sync = raw["materialsSync"]
     assert not sync["enabled"] and sync["dailyAt"] == "03:00"
     assert sync["maxVersions"] == 3 and sync["idleSeconds"] == (materials_latency.IDLE_SECONDS if restart else 30)
@@ -405,13 +406,18 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     sync["hybrid"] = missing or args.hybrid
     if sync["hybrid"] or getattr(args, "materials_only", False):
         sync["idleSeconds"] = materials_latency.IDLE_SECONDS
-    if getattr(args, "select_effort", False):
-        from tests import materials_capture
+    if (comparison := getattr(args, "comparison_effort", None)) is not None:
+        from tests import materials_stages
 
         if (restart or not args.live or not args.materials_only or not args.hybrid or args.full_update
-                or not snapshot or not args.frozen_sha256 or args.capture_originals or args.frozen_complete):
-            raise ValueError("对照档位仅允许在新建的隔离分层副本中设置")
-        sync["idleSeconds"] = materials_capture.IDLE_SECONDS
+                or not snapshot or not args.frozen_sha256 or args.capture_originals or args.frozen_complete
+                or comparison["model"] != model_name or not comparison["ready"] or not comparison["levels"]
+                or comparison["savedByStage"] != dict.fromkeys(materials_stages.FIELDS, comparison["levels"][0])
+                or comparison["savedByStage"] != comparison["effectiveByStage"]
+                or not re.fullmatch("[a-f0-9]{64}", comparison["identity"])):
+            raise ValueError("对照档位仅允许在同模型新建的隔离分层副本中设置")
+        # Apply only the verified preferences before startup. No database, credentials or private state cross over.
+        sync.update(materials_stages.settings(comparison["savedByStage"], comparison["identity"]))
     if getattr(args, "capture_originals", False):
         from tests import materials_capture
 
@@ -427,7 +433,6 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     raw["llamaServer"].update(installDirectory=str(args.llama_install.resolve()),
                               modelsRoot=str(args.models_root.resolve()), preferredPort=model)
     _check_profile(root, env, identity)
-    model_name = model_name if model_name is not None else args.model
     context = getattr(args, "context", None)
     if getattr(args, "worktree_preset", False):
         assert args.installed and not args.package and context is None

@@ -32,9 +32,15 @@ def campaign(tmp_path, monkeypatch):
         assert key and key not in keys and profile not in profiles and profile.parent == tmp_path
         profiles.add(profile)
         keys.add(key)
-        if args.hybrid:
+        if profile.name.startswith("calibration-"):
+            assert args.hybrid and args.dual_mcp and snapshot.read_bytes() == b"synthetic"
+            assert not getattr(args, "comparison_effort", None)
+        elif args.hybrid:
             assert args.dual_mcp and not args.capture_originals and snapshot.read_bytes() == b"subset"
             assert not args.frozen_complete and args.frozen_sha256 == matrix.digest_file(snapshot)
+            if getattr(args, "effort", None) == "minimum":
+                assert events[-1] == (args.model, "stop")
+                assert args.comparison_effort == {"model": args.model}
         else:
             assert args.capture_originals and not args.dual_mcp
             if snapshot:
@@ -75,47 +81,56 @@ def _official(client, gateway, db, model, key, *, run, selected):
     assert selected == ("eligible",) and run.info["model"] == model and run.digests["embedding"]
 
 
-@pytest.mark.parametrize("fault", ["none", "no-level", "switched", "dispatched", "revision", "idle"])
-def test_minimum_native_profile_is_pinned_before_first_dispatch(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["none", "no-level", "switched", "revision", "idle", "effective", "identity", "saved"])
+def test_minimum_native_profile_is_pinned_before_first_dispatch(monkeypatch, fault):
     from tests import materials_latency, materials_scenarios, materials_stages as stages
 
-    db = tmp_path / "home" / "data" / "profile" / "materials.sqlite3"
-    log = tmp_path / "home/state/logs/run/supervisor.log"
-    log.parent.mkdir(parents=True)
-    log.write_text("materials-vision dispatch monotonic_ns=64 purpose=understand" if fault == "dispatched" else "")
     info = dict(identity="a" * 64, levels=[] if fault == "no-level" else ["low", "xhigh"],
-                savedByStage=stages.selections("auto"))
+                model="model", ready=True, savedByStage=stages.selections("auto"))
     requested = dict.fromkeys(stages.FIELDS, "low")
-    settings = dict(enabled=False, hybrid=True, idleSeconds=matrix.capture.IDLE_SECONDS,
-                    **stages.settings(requested, info["identity"]))
+    settings = dict(enabled=False, hybrid=True, idleSeconds=materials_latency.IDLE_SECONDS,
+                    **stages.settings("auto", info["identity"]))
+    active = dict(info, savedByStage=requested, effectiveByStage=requested)
     events = []
-    monkeypatch.setattr(materials_scenarios, "_capabilities", lambda client, model: info)
-    monkeypatch.setattr(matrix.installed, "sync_settings", lambda client: dict(revision=1, settings=settings))
-    monkeypatch.setattr(matrix.materials_versions, "status", lambda client: {"visionProgress": {}})
+
+    def probe(client, model):
+        assert model == info["model"]
+        if client == "control":
+            return info
+        assert client == "cohort" and "selected-low" in events
+        return dict(active, identity="d" * 64 if fault == "identity" else info["identity"],
+                    savedByStage=info["savedByStage"] if fault == "saved" else requested)
+
+    def config(client):
+        if not events:
+            return dict(settings=settings, revision=1)
+        selected = settings | stages.settings(requested, info["identity"])
+        if fault == "idle":
+            selected["idleSeconds"] = matrix.capture.IDLE_SECONDS
+        return dict(settings=selected, revision=1 if fault == "revision" else 2)
 
     def save(client, source, chosen):
-        assert source == info and chosen == requested
+        assert client == "control" and source == info and chosen == requested
         events.append("save")
-        return dict(info, savedByStage=chosen, effectiveByStage=chosen,
+        return dict(active, effectiveByStage={} if fault == "effective" else requested,
                     identity="b" * 64 if fault == "switched" else source["identity"])
 
-    def put(path, *, json):
-        assert path == matrix.materials_versions.API + "/settings"
-        assert json == dict(revision=1, settings={"idleSeconds": materials_latency.IDLE_SECONDS})
-        events.append("resume")
-        result = dict(settings=settings if fault == "idle" else settings | json["settings"],
-                      revision=1 if fault == "revision" else 2)
-        return SimpleNamespace(raise_for_status=lambda: SimpleNamespace(json=lambda: result))
-
+    monkeypatch.setattr(materials_scenarios, "_capabilities", probe)
+    monkeypatch.setattr(matrix.installed, "sync_settings", config)
     monkeypatch.setattr(materials_scenarios, "_save", save)
-    args = SimpleNamespace(put=put), "model", db, "run", SimpleNamespace(event=lambda step, **kw: events.append(step))
+    report = SimpleNamespace(event=lambda step, **kw: events.append(step))
+
+    def compare():
+        selected = matrix._select_minimum("control", "model", report)
+        matrix._verify_minimum("cohort", "model", selected, report)
+
     if fault == "none":
-        matrix._select_minimum(*args)
-        assert events == ["save", "resume", "minimum-low"]
+        compare()
+        assert events == ["save", "selected-low", "minimum-low"]
     else:
         with pytest.raises(ValueError):
-            matrix._select_minimum(*args)
-        assert ("resume" in events) == (fault in ("revision", "idle"))
+            compare()
+        assert ("selected-low" in events) == (fault in ("saved", "identity"))
         assert "minimum-low" not in events
 
 
@@ -123,6 +138,26 @@ def _synthetic(client, gateway, db, model, key, *, run, seed, converters, attrib
     assert attribute is True
     assert seed == 791 and run.info["model"] == model and run.digests["file"]
     assert converters == run.path.parent.parent / "converters"
+
+
+def test_calibration_stops_before_a_fresh_profile_loads_the_sealed_subset(campaign, monkeypatch):
+    from tests import deep_samples
+
+    def synthetic(path, *, export):
+        assert export
+        path.write_bytes(b"synthetic")
+        return path
+
+    batch, events, clock = campaign
+    batch.args.effort = "minimum"
+    monkeypatch.setattr(deep_samples, "snapshot", synthetic)
+    monkeypatch.setattr(matrix, "_select_minimum", lambda client, model, report: {"model": model})
+    monkeypatch.setattr(matrix, "_verify_minimum", lambda *args: events.append((args[1], "verify")))
+    batch.acquire()
+    batch.select()
+    batch.evaluate("first", official=_official, synthetic=_synthetic)
+    assert events[-5:] == [("first", action) for action in ("start", "stop", "start", "verify", "stop")]
+    assert clock[0] == 1800 and batch.peaks == {"first": 10}
 
 
 def test_whole_set_only_one_capture_and_peak_model_gets_scheduled_soak(campaign):

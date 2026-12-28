@@ -53,31 +53,42 @@ def _highest(names, peaks) -> str:
     return max(names, key=peaks.__getitem__)
 
 
-def _select_minimum(client, model, db, run_id, report):
-    """Select the first supported native level before permitting any dispatch on the new copy."""
+def _select_minimum(client, model, report):
+    """Probe on a disposable, synthetic-only profile, never on the frozen evidence."""
     from tests import materials_latency, materials_scenarios, materials_stages
 
     info = materials_scenarios._capabilities(client, model)
     if info["savedByStage"] != materials_stages.selections("auto") or not info["levels"]:
         raise ValueError("对比档位需要未修改且可选择推理档位的新配置")
     requested = dict.fromkeys(materials_stages.FIELDS, info["levels"][0])
-    active = materials_scenarios._save(client, info, requested)
     before = installed.sync_settings(client)
-    settings = before["settings"]
-    if (settings["enabled"] or not settings["hybrid"] or settings["idleSeconds"] != capture.IDLE_SECONDS
+    active = materials_scenarios._save(client, info, requested)
+    after = installed.sync_settings(client)
+    settings = after["settings"]
+    saved = materials_stages.settings(requested, info["identity"])
+    if (settings["enabled"] or not settings["hybrid"] or settings["idleSeconds"] != materials_latency.IDLE_SECONDS
+            or before["revision"] == after["revision"] or settings != before["settings"] | saved
             or active["identity"] != info["identity"] or active["levels"] != info["levels"]
-            or active["effectiveByStage"] != requested or active["savedByStage"] != requested
-            or not materials_stages.settings(requested, info["identity"]).items() <= settings.items()):
-        raise ValueError("隔离对照配置或实际档位未生效")
-    capture.check_undispatched(materials_versions.status(client)["visionProgress"],
-                               db.parents[2] / "state/logs", run_id)
-    changes = {"idleSeconds": materials_latency.IDLE_SECONDS}
-    result = client.put(materials_versions.API + "/settings", json={
-        "revision": before["revision"], "settings": changes}).raise_for_status().json()
-    if result["settings"] != settings | changes or result["revision"] == before["revision"]:
-        raise ValueError("未能恢复对比空闲时间")
-    report.event("minimum-" + info["levels"][0], digests={"identity": info["identity"]},
-                 supported=len(info["levels"]), stages=len(requested), idleSeconds=changes["idleSeconds"])
+            or active["effectiveByStage"] != requested or active["savedByStage"] != requested):
+        raise ValueError("独立校准实例的实际档位、身份或配置修订不符")
+    report.event("selected-" + info["levels"][0], digests={"identity": info["identity"]},
+                 supported=len(info["levels"]), stages=len(requested), idleSeconds=settings["idleSeconds"])
+    return {field: active[field] for field in (
+        "model", "identity", "ready", "levels", "effectiveByStage", "savedByStage")}
+
+
+def _verify_minimum(client, model, expected, report):
+    from tests import materials_latency, materials_scenarios, materials_stages
+
+    active = materials_scenarios._capabilities(client, model)
+    settings = installed.sync_settings(client)["settings"]
+    saved = materials_stages.settings(expected["savedByStage"], expected["identity"])
+    if (settings["enabled"] or not settings["hybrid"] or settings["idleSeconds"] != materials_latency.IDLE_SECONDS
+            or not saved.items() <= settings.items()
+            or any(active[k] != expected[k] for k in ("identity", "levels", "effectiveByStage", "savedByStage"))):
+        raise ValueError("分层对照实例与独立校准身份或档位不一致")
+    report.event("minimum-" + active["levels"][0], digests={"identity": active["identity"]},
+                 supported=len(active["levels"]), stages=len(active["savedByStage"]), idleSeconds=settings["idleSeconds"])
 
 
 def _hold(client, gateway, db, run_id, started, report):
@@ -124,15 +135,26 @@ class Campaign:
         print(stage, model, report.run, flush=True)
         return report.recording()
 
+    def _calibrate(self, model, report):
+        from tests import deep_samples
+
+        profile = self.root / ("calibration-" + uuid4().hex)
+        snapshot = deep_samples.snapshot(self.root / ("controls-" + uuid4().hex), export=True)
+        args = argparse.Namespace(**vars(self.args))
+        args.model, args.hybrid, args.dual_mcp = model, True, True
+        args.record_peaks = None
+        with installed.deployment(self.cli, profile, args, snapshot, key=secrets.token_hex(24)) as (client, *_):
+            return _select_minimum(client, model, report)
+
     @contextmanager
-    def _deploy(self, model, report, archive=None, *, evaluating=False, record_peaks=None):
+    def _deploy(self, model, report, archive=None, *, evaluating=False, record_peaks=None, comparison=None):
         start = time.monotonic()
         key = secrets.token_hex(24)
         args = argparse.Namespace(**vars(self.args))
         args.model = model
         args.hybrid = args.dual_mcp = evaluating
         args.capture_originals = not evaluating
-        args.select_effort = evaluating and getattr(args, "effort", "auto") == "minimum"
+        args.comparison_effort = comparison
         args.frozen_sha256 = archive.checksum if archive else None
         args.frozen_complete = archive is self.source if archive else None
         args.record_peaks = record_peaks
@@ -181,12 +203,13 @@ class Campaign:
         case = "comparison-minimum" if minimum else "comparison"
         with self._report("S9", case, model, self.sample) as report:
             observed = []
+            comparison = self._calibrate(model, report) if minimum else None
             with self._deploy(model, report, self.sample, evaluating=True,
-                              record_peaks=observed.append) as (client, gateway, db, key):
+                              record_peaks=observed.append, comparison=comparison) as (client, gateway, db, key):
                 start = time.monotonic()
                 _, runtime = materials_live._runtime(db, gateway)
                 if minimum:
-                    _select_minimum(client, model, db, runtime["runId"], report)
+                    _verify_minimum(client, model, comparison, report)
                 inputs = (client, gateway, db, model, key)
                 # Keep independent measurements when a model missed evidence.
                 # Timeouts, identity changes and incomplete operations still abort.
