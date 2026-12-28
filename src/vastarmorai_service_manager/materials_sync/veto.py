@@ -1,15 +1,22 @@
-"""Negative decisions, scoped to published originals and independent of private proposals."""
+"""Negative decisions, scoped to published originals and independent of private proposals.
+
+Framed occurrences keep four digests in reviewDenials: the exact occurrence,
+its original layout, the sealed rendering with that occurrence, and the
+original page with the claim's kind, row, value and inference role. The last
+digest can only remove previously issued opinions. A new rendering or an
+incoming replacement still requires a unique match on the sealed evidence.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 import json
 import re
 from urllib.parse import urlsplit
 
-from vastarmorai_mcp_materials import database, evidence_projection as proof
+from vastarmorai_mcp_materials import database, evidence_projection as proof, manual_frames
 from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
 
 from . import catalog, knowledge_decisions, knowledge_retained, reading_conflicts, review_safety, reviews_cache
@@ -38,10 +45,20 @@ def _occurrences(records, item, kind, tokens):
     if not tokens:
         return
     anchor = knowledge_retained._original(item)
-    bindings = dict(_positions(item)) if item.get("frameSet") else {}
+    bindings = {}
+    if item.get("frameSet"):
+        bindings = {key: [key, item["skipLayout"], identity, scope]
+                    for key, identity, scope, _ in _positions(item) if identity and key in tokens}
+        # A portable explicit withdrawal can have a sparse position only.
+        # Its sealed decision must already exist, never mint a weaker record.
+        if missing := tokens - bindings.keys():
+            known = {value[0] for k, a, value in records.values()
+                     if k == kind and a == anchor and isinstance(value, list)}
+            if not missing <= known:
+                raise ValueError(_INVALID)
+            tokens = bindings.keys()
     for token in tokens:
-        identity = bindings.get(token)
-        _add(records, kind, anchor, [token, item["skipLayout"], identity] if identity else token)
+        _add(records, kind, anchor, bindings.get(token, token))
 
 
 def _checked(records):
@@ -57,8 +74,9 @@ def _checked(records):
                 raise ValueError(_INVALID)
             values = value
         elif kind in _OCCURRENCES and isinstance(value, list):
-            # Keep the exact occurrence, its original layout and its own sealed rendering.
-            if len(value) != 3:
+            # All fields are digests. Only historical denials can use the fourth
+            # (source page, channel, row, value and inference role) without the raster.
+            if len(value) != 4:
                 raise ValueError(_INVALID)
             values = value
         else:
@@ -132,33 +150,57 @@ class Index:
     revoked: set = field(default_factory=set)
     opinions: dict = field(default_factory=lambda: defaultdict(set))
     bindings: dict = field(default_factory=lambda: defaultdict(list))
+    unframed: set = field(default_factory=set)
     official_opinions: dict = field(default_factory=lambda: defaultdict(set))
     unsafe: dict = field(default_factory=lambda: defaultdict(set))
 
     def bind(self, item, *, strict=False):
         """Apply a denial to a re-rendered copy, even if the old edition has been pruned."""
-        if not self.bindings:
-            return
+        if not self.bindings and not self.unframed:
+            return self
         anchor = knowledge_retained._original(item)
+        if anchor in self.unframed and item.get("frameSet"):
+            raise ValueError(_INVALID)
         bindings = self.bindings.get(anchor)
         if not bindings or not (item.get("skipLayout") or item["fragments"]):
-            return
-        from .veto_merge import _matches, _resolve
+            return self
+        from .veto_merge import _historical, _matches, _positions, _resolve
 
-        matches = None
-        for kind, (_, layout, identity) in bindings:
+        matches = issued = None
+        aliases = defaultdict(set)
+        history = {}
+        for kind, (token, layout, identity, scope) in bindings:
             if item.get("skipLayout") == layout:
-                continue
-            if matches is None:
-                matches = _matches(item)
-            if not strict and not matches.get(identity):
-                continue
-            bound = _resolve(matches, identity)
-            if kind == "manualOpinion":
-                self.opinions[anchor].add(bound)
+                if issued is None:
+                    issued = {key: (physical, site) for key, physical, site, _ in _positions(item)}
+                if token in issued:
+                    if issued[token] != (identity, scope):
+                        raise ValueError(_INVALID)
+                    continue
+                if strict:
+                    continue
+            if not strict:
+                if layout not in history:
+                    history[layout] = _historical(item, layout)
+                exact, related = history[layout]
+                bound = exact.get((token, scope)) or related.get(scope, ())
             else:
-                self.manual[anchor].add(bound)
-                self.manual_keys.add(bound)
+                if matches is None:
+                    matches = _matches(item)
+                bound = (_resolve(matches, identity),)
+            if bound:
+                aliases[kind].update(bound)
+        # Different readings of the same layout can move a candidate between
+        # ordinals. Never reuse that inferred mapping for a sibling edition.
+        if not aliases:
+            return self
+        current = replace(self)
+        if manual := aliases["position"]:
+            current.manual = self.manual | {anchor: self.manual[anchor] | manual}
+            current.manual_keys = self.manual_keys | manual
+        if opinions := aliases["manualOpinion"]:
+            current.opinions = self.opinions | {anchor: self.opinions[anchor] | opinions}
+        return current
 
     def opinion(self, row):
         point = row.get("proof") or row.get("_viewpoint")
@@ -219,9 +261,12 @@ class Index:
 def index(db):
     result = Index()
     for kind, anchor, value in _checked(_read(db)).values():
-        if kind in _OCCURRENCES and isinstance(value, list):
-            result.bindings[anchor].append((kind, value))
-            value = value[0]
+        if kind in _OCCURRENCES:
+            if isinstance(value, list):
+                result.bindings[anchor].append((kind, value))
+                value = value[0]
+            else:
+                result.unframed.add(anchor)
         if kind in ("manual", "position"):
             result.manual[anchor].add(value)
             result.manual_keys.add(value)
@@ -308,6 +353,7 @@ def _reviews(rows, *, revoke):
 def _scope(db, version=None):
     anchors = {}
     owners = {}
+    framed = set()
     for digest, in db.execute(
         """SELECT DISTINCT assets.digest FROM assets JOIN versions ON assets.version=versions.id
            WHERE confirmed=1 AND (? IS NULL OR assets.version=?)""",
@@ -332,13 +378,19 @@ def _scope(db, version=None):
            WHERE v.confirmed=1 AND d.section='Knowledge' AND (? IS NULL OR d.version=?)""", (version, version),
     ):
         item = dict(id=uid, dataset=dataset, name=name, digest=digest, relatedDigests=json.loads(links))
-        anchors[knowledge_retained._original(item)] = _MANUAL
-    return anchors, owners
+        anchor = knowledge_retained._original(item)
+        anchors[anchor] = _MANUAL
+        if manual_frames.required(item):
+            framed.add(anchor)
+    return anchors, owners, framed
 
 
 def _scoped(records, scope):
-    anchors, owners = scope
+    anchors, owners, framed = scope
     kept = {k: r for k, r in records.items() if r[0] in anchors.get(r[1], ())}
+    if any((anchor in framed) != isinstance(value, list)
+           for kind, anchor, value in kept.values() if kind in _OCCURRENCES):
+        raise ValueError(_INVALID)
     revoked = {value: owners[anchor] for kind, anchor, value in kept.values() if kind == "revoke"}
     return kept, revoked
 
@@ -348,11 +400,6 @@ def project(db, version=None, *, target=False):
     records = _checked(_read(db))
     for item in knowledge_decisions.confirmed(db, denials=True):
         _manual(records, item)
-    # A sparse reviewPositions marker can only supply the first digest. Never
-    # duplicate a more specific record already retained from its sealed page.
-    for kind, anchor, value in list(records.values()):
-        if kind in _OCCURRENCES and isinstance(value, list):
-            records.pop(proof.digest([kind, anchor, value[0]]), None)
     # A withdrawn original must not regain a preview under another owner of the same bytes.
     for raw, in db.execute(
         """SELECT d.source FROM documents d JOIN versions v ON d.version=v.id
@@ -406,7 +453,7 @@ def remember_manual(db, decisions):
     from .knowledge_store import preview_hold
     from .repository import _update_observations
 
-    records = {}
+    records = _checked(_read(db)) if any(p.get("frameSet") and p.get("reviewPositions") for p in decisions) else {}
     for item in decisions:
         _manual(records, item)
     # The text decision binds the ordered attachments. An HTML image ordinal alone
@@ -514,7 +561,7 @@ def disable_image(repository, revision, digest):
 def _manual_hit(item, limits):
     from .knowledge_store import _claims
 
-    limits.bind(item)
+    limits = limits.bind(item)
     original = knowledge_retained._original(item)
     keys = limits.manual.get(original, ())
     opinions = limits.opinions.get(original, ())
@@ -612,13 +659,12 @@ def _check_opinions(db, limits, version=None):
         source = json.loads(raw)
         manual = source.get("knowledge")
         item = manual or source.get("understanding", {})
-        if manual:
-            limits.bind(manual)
+        bound = limits.bind(manual) if manual else limits
         binding = item.get("skipLayout" if manual else "binding")
         for part in item.get("fragments", ()):
             for row in _opinion_slots(part, binding):
                 if manual:
-                    keys = limits.opinions.get(knowledge_retained._original(item), ())
+                    keys = bound.opinions.get(knowledge_retained._original(item), ())
                     if knowledge_decisions._position(item, row) not in keys:
                         raise ValueError(_INVALID)
                 elif not limits.opinion(dict(method="understanding", owner=source.get("identityKey"),

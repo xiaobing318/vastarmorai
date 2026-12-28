@@ -9,8 +9,10 @@ from tests.test_knowledge_store import _DOC, _ID, _KEY, _PATH, _publish, _reques
 from tests.test_manual_preview_frames import _png
 from tests.test_materials_portable import _export
 from tests.test_review_manual import _apply, _view
-from vastarmorai_mcp_materials import database
-from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_frames, knowledge_store, portable
+from vastarmorai_mcp_materials import database, manual_frames
+from vastarmorai_service_manager.materials_sync import (
+    knowledge_files, knowledge_frames, knowledge_store, portable, repository, schema, veto,
+)
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.knowledge_projection import layout_id
 from vastarmorai_service_manager.materials_sync.pipeline.contracts import Position
@@ -228,3 +230,120 @@ def test_proposal_without_witness_cannot_reappear_as_approved_in_another_layout(
     _issue(repo, (40, 42))
     one, two = repo.snapshot().knowledge[_ID]["fragments"]
     assert _CLAIM not in one["facts"] and two["facts"] == [_CLAIM]
+
+
+@pytest.mark.parametrize("operation", ["query", "rollback", "single", "library"])
+def test_denied_slide_with_an_older_rendering_never_resurfaces(repo, tmp_path, operation):
+    before = _issue(repo, (43, 40))
+    earlier = repo.head().active
+    current = _issue(repo, (40, 40))
+    assert current["digest"] == before["digest"]
+    assert current["frameSet"]["frames"][0] != before["frameSet"]["frames"][0]
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    assert _CLAIM not in repo.snapshot().knowledge[_ID]["fragments"][0]["facts"]
+    if operation in ("single", "library"):
+        path = _export(repo, tmp_path / "stage", earlier if operation == "single" else None)
+        portable.prepare_import(path, None, sha256=portable.inspect_file(path).sha256)
+        repo = Repository(path)
+        repo.initialize(tmp_path / "unused")
+    if operation in ("rollback", "library"):
+        repo.rollback(earlier)
+    view = repo.snapshot(earlier if operation == "query" else None)
+    one, two = view.knowledge[_ID]["fragments"]
+    assert _CLAIM not in one["facts"] and two["facts"] == [_CLAIM]
+    if operation in ("single", "library"):
+        _issue(repo, (43, 40))
+        one, two = repo.snapshot().knowledge[_ID]["fragments"]
+        assert _CLAIM not in one["facts"] and two["facts"] == [_CLAIM]
+
+
+def test_repeated_historical_page_cannot_leave_an_approved_copy_of_a_refusal(repo):
+    _issue(repo, (43, 40), ambiguous=True)
+    earlier = repo.head().active
+    _issue(repo, (40, 40))
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    one, two, duplicate = repo.snapshot(earlier).knowledge[_ID]["fragments"]
+    assert not one["facts"] and not duplicate["facts"] and two["facts"] == [_CLAIM]
+
+
+@pytest.mark.parametrize("shifted", [False, True])
+def test_historical_refusal_keeps_other_facts_and_guards_shifted_ordinals(repo, tmp_path, shifted):
+    unrelated = "散热器带有金属背板"
+    before = (unrelated, _CLAIM, _CLAIM) if shifted else (_CLAIM, _CLAIM, unrelated)
+    _issue(repo, (43, 40), first=before)
+    earlier = repo.head().active
+    _issue(repo, (40, 40))
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    path = _export(repo, tmp_path / "stage", earlier)
+    portable.prepare_import(path, None, sha256=portable.inspect_file(path).sha256)
+    restored = Repository(path)
+    restored.initialize(tmp_path / "unused")
+    one, two = knowledge_store.entry(restored, _ID)["fragments"]
+    assert one["candidates"] == ([unrelated, None, None] if shifted else [None, _CLAIM, unrelated])
+    assert two["facts"] == [_CLAIM]
+    _issue(restored, (43, 40), first=before)
+    one, two = restored.snapshot().knowledge[_ID]["fragments"]
+    assert one["facts"] == ([unrelated] if shifted else [_CLAIM, unrelated]) and two["facts"] == [_CLAIM]
+
+
+def test_old_rendering_cannot_forge_a_sibling_opinion_hold_or_restage_the_approval(repo):
+    _issue(repo, (43, 40))
+    stale = repo.sources()[_PATH]
+    earlier = repo.head().active
+    _issue(repo, (40, 40))
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    repo.rollback(earlier)
+    with pytest.raises(ValueError, match="已撤销或拒绝"):
+        repo.stage(earlier, {_PATH: database.pair_raw(stale["knowledge"])}, sources={_PATH: stale})
+    item = repo.sources()[_PATH]["knowledge"]
+    second = item["fragments"][1]
+    second["proofs"][0].update(opinionOnly=True, withheld=True)
+    second.update(approved=[], facts=[], automatic=[])
+    forged = knowledge_store._source(item)
+    with pytest.raises(ValueError, match="否决记录"):
+        repo.stage(earlier, {_PATH: database.pair_raw(item)}, sources={_PATH: forged})
+    assert repo.head().pending is None
+
+
+@pytest.mark.parametrize("change", ["replace", "truncate", "plain"])
+def test_a_resealed_scope_does_not_replace_the_original_decision(repo, change):
+    _issue(repo, (40, 40))
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    before = repo.head()
+    with pytest.raises(ValueError, match="否决记录"):
+        with schema.writer(repo.path) as db:
+            (key, (kind, anchor, value)), = veto._read(db).items()
+            assert kind == "manualOpinion" and len(value) == 4
+            changes = {key: False}
+            altered = {"replace": [*value[:3], "c" * 64], "truncate": value[:3], "plain": value[0]}[change]
+            veto._add(changes, kind, anchor, altered)
+            repository._update_observations(db, veto.RECORD, changes)
+            veto.validate(db, portable=True)
+    assert repo.head() == before
+
+
+def test_changed_converter_policy_cannot_downgrade_a_historical_denial(repo):
+    previous = _issue(repo, (43, 40))
+    _issue(repo, (40, 40))
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    previous["frameSet"]["policy"] = "pptx-visible-v2"
+    with database.reader(repo.path) as db:
+        limits = veto.index(db)
+    assert veto._manual_hit(previous, limits)
+    with pytest.raises(ValueError, match="无法对应"):
+        limits.bind(previous, strict=True)
+    with pytest.raises(ValueError, match="转换策略"):
+        manual_frames.references(previous)
+
+
+@pytest.mark.parametrize("width", [40, 43])
+def test_a_shifted_denial_cannot_leak_between_two_readings_of_one_layout(repo, width):
+    other = "散热器带有金属背板"
+    _issue(repo, (width, 40), first=(_CLAIM, _CLAIM))
+    duplicated = repo.head().active
+    _issue(repo, (width, 40), first=(other, _CLAIM))
+    shifted = repo.head().active
+    _issue(repo, (40, 40))
+    _apply(repo, {_view(repo)[0]["itemId"]: "original"})
+    assert repo.snapshot(shifted).knowledge[_ID]["fragments"][0]["facts"] == [other]
+    assert repo.snapshot(duplicated).knowledge[_ID]["fragments"][0]["facts"] == [_CLAIM]

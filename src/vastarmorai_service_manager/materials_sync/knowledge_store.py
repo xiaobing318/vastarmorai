@@ -440,7 +440,7 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=No
 
     denied = evidence.denials if evidence else None
     if denied:
-        denied.bind(item)
+        denied = denied.bind(item)
     origin = _original(item) if denied and denied.manual else None
     if origin:
         holds = denied.scoped(origin, holds)
@@ -507,8 +507,17 @@ def check_safety(db, sources):
     if not incoming:
         return
     denials = veto.index(db)
-    for item in incoming.values():
-        denials.bind(item, strict=True)
+    if denials.bindings:
+        # A rollback or a single-edition import can make an older, already
+        # restricted rendering active. Re-reading those *same* sealed pixels
+        # still goes through veto.check. A replacement must prove its mapping.
+        active = database.read_head(db).active
+        for path, item in incoming.items():
+            row = db.execute("SELECT source FROM documents WHERE version=? AND path=? AND restriction=''",
+                             (active, path)).fetchone()
+            prior = json.loads(row[0])["knowledge"] if row else None
+            retained = knowledge_decisions.same(item, prior) and item.get("frameSet") == prior.get("frameSet")
+            denials.bind(item, strict=not retained)
     limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]))
     for source, in db.execute(
         f"""SELECT source FROM versions CROSS JOIN documents ON documents.version=versions.id

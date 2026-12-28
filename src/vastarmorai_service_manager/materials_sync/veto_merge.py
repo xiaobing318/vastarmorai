@@ -42,13 +42,20 @@ def _merge_frames(rows, additions):
         retained._merge(rows, key, value)
 
 
-def _positions(item):
-    """Relate a layout-bound occurrence to its own sealed page, never to the other pages."""
+def _positions(item, *, prior=None):
+    """Relate a layout-bound occurrence to its sealed page and its negative-only scope.
+
+    A new rendering must match the complete sealed page. For withdrawing an
+    already issued opinion, the ordered source page and value also identify
+    the possible copies even when the raster or the candidate order changed.
+    Neither the scope nor the reconstructed token can approve new evidence.
+    """
     layout = item.get("skipLayout")
     if not layout:
         return
     manifest = item.get("frameSet", {})
     frames = {f["location"]: f for f in manifest.get("frames", ())}
+    anchor = retained._original(item)
     for part in item["fragments"]:
         frame = frames.get(veto_scope(part["location"]))
         # An embedded illustration and slide text share a rendering. origin() below
@@ -57,6 +64,7 @@ def _positions(item):
         if frame:
             physical = proof.digest([manifest["policy"], frame, proof.origin(part, ""), part.get("visual"),
                                      part.get("channels"), part.get("text", ""), part.get("records", [])])
+            page = proof.digest([anchor, {k: v for k, v in frame.items() if k != "digest"}])
         decisions = []
         for kind in ("fact", "record", "observation"):
             verified = proof.decisions(part, layout, kind)
@@ -71,19 +79,32 @@ def _positions(item):
             decisions.extend(d for d in veto._opinion_slots(part, layout) if "stage" not in d)
         for decision in decisions:
             token = knowledge_decisions._position(item, decision)
+            role = [decision["kind"], decision.get("row", 0), decision["digest"],
+                    proof.is_inference(part, decision["kind"], decision["index"])]
             # Preserve the original ordinal even for equal readings on the same page.
-            identity = physical and proof.digest([
-                physical, decision["kind"], decision["index"], decision.get("row", 0), decision["digest"],
-                proof.is_inference(part, decision["kind"], decision["index"]),
-            ])
-            yield token, identity
+            identity = physical and proof.digest([physical, role[0], decision["index"], *role[1:]])
+            scope = proof.digest([page, *role]) if physical else None
+            prior_token = None
+            if prior:
+                prior_token = knowledge_decisions._position(item, dict(decision, origin=proof.origin(part, prior)))
+            yield token, identity, scope, prior_token
+
+
+def _historical(item, prior):
+    """Only suppress existing copies. Prefer an exact ordinal over coincident values."""
+    exact, related = defaultdict(set), defaultdict(set)
+    for token, _, scope, previous in _positions(item, prior=prior):
+        if scope:
+            exact[previous, scope].add(token)
+            related[scope].add(token)
+    return exact, related
 
 
 def _bind(item, requested):
     """Recover a destination denial from a private proof or its exported sparse marker."""
     if not requested or not (layout := item.get("skipLayout")):
         return
-    for token, identity in _positions(item):
+    for token, identity, _, _ in _positions(item):
         if token in requested:
             if requested[token] not in (None, (layout, None), (layout, identity)):
                 raise ValueError(_UNMAPPED)
@@ -96,7 +117,7 @@ def _bind(item, requested):
 
 def _matches(item):
     matches = defaultdict(list)
-    for key, position in _positions(item):
+    for key, position, _, _ in _positions(item):
         if position:
             matches[position].append(key)
     return matches
@@ -115,7 +136,7 @@ def _mapped(db, records, positions):
     result, grouped = {}, defaultdict(list)
     for key, (kind, anchor, token) in records.items():
         if kind in veto._OCCURRENCES:
-            grouped[anchor].append((kind, token[0] if isinstance(token, list) else token))
+            grouped[anchor].append((kind, token[0], token[3]) if isinstance(token, list) else (kind, token, None))
         else:
             result[key] = records[key]
     remaining = set(grouped)
@@ -126,18 +147,20 @@ def _mapped(db, records, positions):
             continue
         remaining.discard(anchor)
         incoming = None
-        for kind, token in grouped[anchor]:
+        for kind, token, scope in grouped[anchor]:
             binding = positions[anchor][token]
             if not binding:
                 raise ValueError(_UNMAPPED)
             layout, identity = binding
+            if bool(item.get("frameSet")) != bool(scope) or bool(identity) != bool(scope):
+                raise ValueError(_UNMAPPED)
             if layout != item.get("skipLayout"):
                 if not identity:
                     raise ValueError(_UNMAPPED)
                 if incoming is None:
                     incoming = _matches(item)
                 token = _resolve(incoming, identity)
-            value = [token, item["skipLayout"], identity] if identity else token
+            value = [token, item["skipLayout"], identity, scope] if identity else token
             veto._add(result, kind, anchor, value)
     if remaining:
         raise ValueError(_UNMAPPED)
@@ -192,7 +215,7 @@ def limits(db, records):
     for kind, anchor, token in records.values():
         if kind in veto._OCCURRENCES:
             if isinstance(token, list):
-                positions[anchor][token[0]] = tuple(token[1:])
+                positions[anchor][token[0]] = tuple(token[1:3])
             else:
                 positions[anchor].setdefault(token, None)
     published, official = defaultdict(dict), defaultdict(dict)
