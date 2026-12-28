@@ -11,7 +11,13 @@
 #include <LibreOfficeKit/LibreOfficeKit.h>
 /* LibreOfficeKitEnums.h, LibreOfficeKitDocumentType in SDK 26.2.7.3.
    That header's enum block also includes C++-only callback helpers. */
-enum { LOK_DOCTYPE_PRESENTATION = 2 };
+enum {
+    LOK_DOCTYPE_PRESENTATION = 2,
+    LOK_CALLBACK_STATUS_INDICATOR_START = 9, LOK_CALLBACK_STATUS_INDICATOR_SET_VALUE = 10,
+    LOK_CALLBACK_STATUS_INDICATOR_FINISH = 11, LOK_CALLBACK_DOCUMENT_PASSWORD = 20,
+    LOK_CALLBACK_DOCUMENT_PASSWORD_TO_MODIFY = 21, LOK_CALLBACK_ERROR = 22,
+    LOK_CALLBACK_JSDIALOG = 46
+};
 
 /* Public LokHookFunction2 declaration in LibreOfficeKitInit.h. The SDK's
    Windows convenience loader uses ANSI paths. Use the Unicode loader with
@@ -61,15 +67,38 @@ static void mark(unsigned char stage) {
     if (progress != INVALID_HANDLE_VALUE) WriteFile(progress, &stage, 1, &written, NULL);
 }
 
+/* The callback payload can contain document content. Record only the first
+   occurrence of each supported event. Never affirm a prompt or supply a password. */
+static void kit_event(int type, const char *payload, void *context) {
+    static volatile LONG seen;
+    const int events[] = {LOK_CALLBACK_STATUS_INDICATOR_START, LOK_CALLBACK_STATUS_INDICATOR_SET_VALUE,
+                          LOK_CALLBACK_STATUS_INDICATOR_FINISH, LOK_CALLBACK_DOCUMENT_PASSWORD,
+                          LOK_CALLBACK_DOCUMENT_PASSWORD_TO_MODIFY, LOK_CALLBACK_ERROR, LOK_CALLBACK_JSDIALOG};
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        if (type == events[i] && !(InterlockedOr(&seen, 1L << i) & (1L << i)))
+            mark((unsigned char)(100 + type));
+    }
+    if (type == LOK_CALLBACK_DOCUMENT_PASSWORD || type == LOK_CALLBACK_DOCUMENT_PASSWORD_TO_MODIFY) {
+        LibreOfficeKit *kit = context;
+        kit->pClass->setDocumentPassword(kit, payload, NULL);
+    }
+}
+
 static int convert(InitKit start, const char *program, const char *profile,
                    const char *input, const char *output) {
     mark(2);
     LibreOfficeKit *kit = start(program, profile);
-    if (!kit || !kit->pClass || !LIBREOFFICEKIT_HAS(kit, documentLoadWithOptions) ||
-        !kit->pClass->documentLoadWithOptions || !kit->pClass->destroy) return 32;
+    if (!kit || !kit->pClass || !LIBREOFFICEKIT_HAS(kit, setDocumentPassword) ||
+        !kit->pClass->documentLoadWithOptions || !kit->pClass->destroy ||
+        !kit->pClass->registerCallback || !kit->pClass->setDocumentPassword ||
+        !kit->pClass->setOptionalFeatures) return 32;
+    kit->pClass->registerCallback(kit, kit_event, kit);
+    kit->pClass->setOptionalFeatures(kit, 0);
     mark(3);
+    /* The kit's Batch option sets both LOKSilent dialog cancellation and
+       the UNO Silent property before the document loader runs. */
     LibreOfficeKitDocument *doc = kit->pClass->documentLoadWithOptions(
-        kit, input, "EnableMacrosExecution=false,MacroSecurityLevel=3");
+        kit, input, "Batch=true,EnableMacrosExecution=false,MacroSecurityLevel=3");
     if (!doc || !doc->pClass || !LIBREOFFICEKIT_DOCUMENT_HAS(doc, getDocumentType) ||
         !doc->pClass->getDocumentType || !doc->pClass->saveAs || !doc->pClass->destroy) return 33;
     mark(4);

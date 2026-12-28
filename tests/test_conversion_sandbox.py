@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from base64 import b64decode
+from collections import Counter
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes as C
 from dataclasses import replace
 from io import BytesIO
 import json
@@ -447,6 +449,56 @@ def _presentation() -> bytes:
     return target.getvalue()
 
 
+def _office_waits(process):
+    """Classify waits and windows of the synthetic test process only."""
+    api = platform._api
+    ptr, dword = platform._PTR, platform.DWORD
+    user = C.WinDLL("user32", use_last_error=True)
+    adv = platform._SECURITY
+    callback = C.WINFUNCTYPE(platform.BOOL, ptr, C.c_ssize_t)
+    enumerate_windows = api(user, "EnumThreadWindows", platform.BOOL, dword, callback, C.c_ssize_t)
+    owner = api(user, "GetWindowThreadProcessId", dword, ptr, ptr)
+    get_class = api(user, "GetClassNameW", C.c_int, ptr, platform.LPWSTR, C.c_int)
+    windows, waits = Counter(), Counter()
+
+    @callback
+    def classify(window, _):
+        pid = dword()
+        owner(window, C.byref(pid))
+        if pid.value == process.pid:
+            name = C.create_unicode_buffer(128)
+            get_class(window, name, len(name))
+            known = {"#32770", "SALFRAME", "SALSUBFRAME", "SALCOMMWND", "SALTMPRFRM",
+                     "OLEMAINTHREADWNDCLASS", "IME", "MSCTFIME UI", "TOOLTIPS_CLASS32"}
+            cls = name.value.upper()
+            windows[cls if cls in known else "other"] += 1
+        return True
+
+    class Node(C.Structure):
+        # WAITCHAIN_NODE_INFO on x64. Leave the object name and thread data opaque.
+        _fields_ = [("kind", dword), ("status", dword), ("detail", C.c_uint64 * 34)]
+
+    kinds = ("?", "critical", "message", "mutex", "alpc", "com", "thread-wait",
+             "process-wait", "thread", "activation", "unknown", "socket", "smb")
+    query = api(adv, "GetThreadWaitChain", platform.BOOL, ptr, C.c_size_t, dword, dword, ptr, ptr, ptr)
+    session = api(adv, "OpenThreadWaitChainSession", ptr, dword, ptr)(0, None)
+    try:
+        for thread in process.threads()[:24]:
+            enumerate_windows(thread.id, classify, 0)
+            nodes, count, cycle = (Node * 16)(), dword(16), platform.BOOL()
+            # No out-of-process traversal, COM callbacks or object names.
+            if session and query(session, 0, 0, thread.id, C.byref(count), nodes, C.byref(cycle)):
+                chain = tuple((kinds[n.kind] if n.kind < len(kinds) else "?", n.status)
+                              for n in nodes[:count.value])
+                waits[(bool(cycle.value), chain)] += 1
+            else:
+                waits[("unavailable", C.get_last_error())] += 1
+    finally:
+        if session:
+            api(adv, "CloseThreadWaitChainSession", None, ptr)(session)
+    print("Impress window classes", dict(windows), "wait chains", dict(waits))
+
+
 def _observe_office_startup(monkeypatch):
     """Observe only the synthetic slide. Keep paths, log lines and window text private."""
     prepare, poll = platform.prepare, platform._poll
@@ -466,6 +518,8 @@ def _observe_office_startup(monkeypatch):
                 cpu, io = process.cpu_times(), process.io_counters()
                 print("Impress seconds", round(elapsed, 2), "threads", process.num_threads(),
                       "CPU", round(cpu.user + cpu.system, 2), "read/write", io.read_bytes, io.write_bytes)
+                if elapsed >= 10 and len(thresholds) == 1:
+                    _office_waits(process)
             except (OSError, psutil.Error):
                 pass
         return result
@@ -481,9 +535,13 @@ def _observe_office_startup(monkeypatch):
             names = ("start", "load runtime", "initialize kit", "load presentation", "verify type",
                      "export PDF", "close document", "close kit", "finished")
             try:
-                stages = sandbox._read(root / "home" / "impress.stage", 8)
+                markers = sandbox._read(root / "home" / "impress.stage", 16)
+                stages = bytes(v for v in markers if v < 100)
+                events = {109: "start", 110: "progress", 111: "finish", 120: "password",
+                          121: "edit-password", 122: "error", 146: "dialog"}
                 if stages == bytes(range(1, len(stages) + 1)):
-                    print("Impress last stage", names[len(stages)], "PDF", (root / "out/input.pdf").is_file())
+                    print("Impress last stage", names[len(stages)], "PDF", (root / "out/input.pdf").is_file(),
+                          "callbacks", [events[v] for v in markers if v in events])
             except (ValueError, OSError):
                 print("Impress stage unavailable")
 
@@ -514,25 +572,32 @@ def test_packaged_impress_renders_bilingual_pptx_and_picture(monkeypatch):
 
 
 @_native
-def test_packaged_media_inputs_match_their_visible_sources():
-    from PySide6.QtGui import QImage
+def test_packaged_impress_omits_hidden_slides_and_notes(monkeypatch):
     from tests import scenario_fixtures as fixtures
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
-    # The same synthetic media exercise the compiled tools in the installed package
-    # and in the isolated preflight. Compare images before invoking any model.
-    tools = Path(_BUNDLE)
-    corpus = {case.key: case for case in fixtures.cases(502)}
-    slides = corpus["pptx"]
+    if sys.platform == "win32":
+        _observe_office_startup(monkeypatch)
+    slides = next(case for case in fixtures.cases(502) if case.key == "pptx")
     params = {k: {"type": "boolean", "value": "false"} for k in ("ExportHiddenSlides", "ExportNotesPages")}
     args = ["--convert-to", "pdf:impress_pdf_Export:" + json.dumps(params), "--outdir", "{outdir}", "{input}"]
-    pdf = _convert(tools, tool="soffice", args=args, output="input.pdf", suffix=".pptx", source=slides.data)
+    pdf = _convert(Path(_BUNDLE), tool="soffice", args=args, output="input.pdf", suffix=".pptx",
+                   source=slides.data, timeout=35)
     rendered = list(iter_fragments("slides.pdf", pdf))
     assert len(rendered) == 3 and all(page["image"] for page in rendered)
     text = ["".join(page["text"].split()) for page in rendered]
     assert not any(marker in page for marker in slides.forbidden for page in text)
     assert "".join(slides.facts[-1].original.split()) in text[-1]
 
+
+@_native
+def test_packaged_media_inputs_match_their_visible_sources():
+    from PySide6.QtGui import QImage
+    from tests import scenario_fixtures as fixtures
+
+    # Exercise the compiled tools before invoking any model.
+    tools = Path(_BUNDLE)
+    corpus = {case.key: case for case in fixtures.cases(502)}
     for key, codec in (("gif", "gif"), ("mp4", "h264"), ("webm", "vp9")):
         case = corpus[key]
         kwargs = dict(source=case.data, suffix=Path(case.name).suffix)

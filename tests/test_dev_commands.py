@@ -323,6 +323,8 @@ def test_ci_guard_requires_native_converters_and_rejects_skipped_probes():
         "test_real_limits_cancellation_and_cleanup",
         "test_packaged_ffprobe_and_ffmpeg",
         "test_packaged_impress_renders_bilingual_pptx_and_picture",
+        "test_packaged_impress_omits_hidden_slides_and_notes",
+        "test_packaged_media_inputs_match_their_visible_sources",
         *(["test_real_process_can_only_read_staged_data_and_cannot_connect[True]"] if WINDOWS else []),
     }
     guard.suites.clear()

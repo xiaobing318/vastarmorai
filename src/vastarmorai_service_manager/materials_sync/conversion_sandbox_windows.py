@@ -274,6 +274,11 @@ def _access(path: Path, owner: str, package: str, *, write=False):
 
 _OFFICE_SECURITY = b"""<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry">
+ <item oor:path="/org.openoffice.Office.Common/Misc">
+  <prop oor:name="UseDocumentOOoLockFile" oor:op="fuse"><value>false</value></prop>
+  <prop oor:name="TempFileNextToLocalFile" oor:op="fuse"><value>false</value></prop>
+  <prop oor:name="UseSystemFileDialog" oor:op="fuse"><value>false</value></prop>
+ </item>
  <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
   <prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop>
   <prop oor:name="DisableActiveContent" oor:op="fuse"><value>true</value></prop>
@@ -366,6 +371,9 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
     env.update({"SystemRoot": windows.value, "WINDIR": windows.value,
                 "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32")})
     if job.tool == "soffice":
+        # In addition to the read-only package DACL, advertise the staged
+        # copy's read-only status to Windows clients before opening it.
+        source.chmod(stat.S_IREAD)
         user = home / "profile" / "user"
         user.mkdir(parents=True)
         (user / "registrymodifications.xcu").write_bytes(_OFFICE_SECURITY)

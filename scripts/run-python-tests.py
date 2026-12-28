@@ -139,6 +139,8 @@ class RequiredTests:
             "tests/test_conversion_sandbox.py::test_real_limits_cancellation_and_cleanup",
             "tests/test_conversion_sandbox.py::test_packaged_ffprobe_and_ffmpeg",
             "tests/test_conversion_sandbox.py::test_packaged_impress_renders_bilingual_pptx_and_picture",
+            "tests/test_conversion_sandbox.py::test_packaged_impress_omits_hidden_slides_and_notes",
+            "tests/test_conversion_sandbox.py::test_packaged_media_inputs_match_their_visible_sources",
             "tests/test_gateway_model.py::test_default_limits_and_opt_in_relay",
             "tests/test_lifecycle.py::test_upgrade_requires_password_rotation_and_gateway_settings_wait_for_restart",
             "tests/test_session_large_record.py::test_large_saved_and_original_attachments_and_export[97-MiB]",
