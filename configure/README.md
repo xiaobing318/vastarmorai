@@ -6,19 +6,28 @@
 
 该目录中的预设各自对应 `TransformerModels` 下的一个同名目录，请求中的 `model` 填 INI 的段名，也就是下表文件名去掉 `.ini` 后的部分，保留大小写。
 
-| 预设                                             | 用途与主模型精度                         | 共享上下文（token） | MTP 来源与每轮草稿上限 |
-| ------------------------------------------------ | ---------------------------------------- | ------------------: | ---------------------- |
-| [SmartXH.ini](SmartXH.ini)                       | Qwen4-35B-A3B 图文对话，UD-Q6_K_XL       |              524288 | 内置，1                |
-| [Qwen3.8-27B.ini](Qwen3.8-27B.ini)               | Qwen3.8-27B 的 BF16 分片版，图文对话     |              262144 | 内置，3                |
-| [Qwen4-35B-A3B.ini](Qwen4-35B-A3B.ini)           | 长上下文图文对话，UD-Q6_K_XL             |              524288 | 内置，1                |
-| [Ornith-1.5-35B-A3B.ini](Ornith-1.5-35B-A3B.ini) | 图文对话，Q6_K                           |              262144 | 内置，1                |
-| [Ornith-1.5-122B.ini](Ornith-1.5-122B.ini)       | 图文对话，UD-Q4_K_XL                     |              262144 | 内置，3                |
-| [gemma-4-31B-it.ini](gemma-4-31B-it.ini)         | 图文对话，Q8_0                           |              262144 | 外置 F16，3            |
-| [Muse-Glimmer-30B.ini](Muse-Glimmer-30B.ini)     | 图文对话，BF16                           |              131072 | 未启用                 |
-| [Laguna-S-2.1.ini](Laguna-S-2.1.ini)             | 纯文本生成，UD-Q4_K_XL                   |              262144 | 未启用                 |
-| [embeddinggemma-2.ini](embeddinggemma-2.ini)     | 文本、图片和音频向量，F16                |               16384 | 不适用                 |
+| 预设                                                 | 用途与主模型精度                         | 共享上下文（token） | 推测解码与每轮草稿上限 |
+| ---------------------------------------------------- | ---------------------------------------- | ------------------: | ---------------------- |
+| [SmartXH.ini](SmartXH.ini)                           | Qwen4-35B-A3B 图文对话，UD-Q6_K_XL       |              524288 | 内置 MTP，1            |
+| [Qwen3.8-27B.ini](Qwen3.8-27B.ini)                   | Qwen3.8-27B 的 BF16 分片版，图文对话     |              262144 | 内置 MTP，3            |
+| [Qwen4-35B-A3B.ini](Qwen4-35B-A3B.ini)               | 长上下文图文对话，UD-Q6_K_XL             |              524288 | 内置 MTP，1            |
+| [Ornith-1.5-35B-A3B.ini](Ornith-1.5-35B-A3B.ini)     | 图文对话，Q6_K                           |              262144 | 内置 MTP，1            |
+| [Ornith-1.5-122B.ini](Ornith-1.5-122B.ini)           | 图文对话，UD-Q4_K_XL                     |              262144 | 内置 MTP，3            |
+| [gemma-4-31B-it.ini](gemma-4-31B-it.ini)             | 图文对话，Q8_0                           |              262144 | 外置 F16 MTP，3        |
+| [Muse-Glimmer-1.5-30B.ini](Muse-Glimmer-1.5-30B.ini) | 图文对话，BF16                           |              131072 | 外置 BF16 DFlash-2，7  |
+| [Muse-Glimmer-30B.ini](Muse-Glimmer-30B.ini)         | 图文对话，BF16                           |              131072 | 未启用                 |
+| [Laguna-S-2.1.ini](Laguna-S-2.1.ini)                 | 纯文本生成，UD-Q4_K_XL                   |              262144 | 未启用                 |
+| [embeddinggemma-2.ini](embeddinggemma-2.ini)         | 文本、图片和音频向量，F16                |               16384 | 不适用                 |
 
-MTP（多 token 预测）让模型先草拟后续 token，再验证是否接受。内置 MTP 使用主模型中的预测层。上表图文模型和默认嵌入预设需要各自 INI 中 `mmproj` 指定的投影文件。自行配置纯文本嵌入模型时可省略投影。
+推测解码先草拟后续 token，再由主模型验证。MTP（多 token 预测）使用内置或外置的预测层，DFlash-2 使用独立的草稿模型成块预测。上表图文模型和默认嵌入预设需要各自 INI 中 `mmproj` 指定的投影文件。自行配置纯文本嵌入模型时可省略投影。
+
+**Muse-Glimmer-1.5-30B** 需要同时支持 1.5 版视觉投影和 `draft-dflash2` 的 llama.cpp 构建。将以下三个文件放在 `modelsRoot/Muse-Glimmer-1.5-30B/` 下。旧版 Muse-Glimmer-30B 的分片和投影不能混用。
+
+- `Muse-Glimmer-1.5-30B-BF16.gguf` 是完整的主模型。
+- `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` 负责图片输入。
+- `dflash-Muse-Glimmer-1.5-30B-BF16.gguf` 用于 DFlash-2 推测解码。
+
+在实际运行配置中将 `llamaServer.modelsPreset` 设为 `./configure/Muse-Glimmer-1.5-30B.ini`。已有安装的配置目录若缺少该预设，先将 INI 复制到运行配置旁的 `configure/` 目录。模型原生长度为 1048576 token，预设的 8 个槽共享 131072 token。估算显存时还需计入视觉投影、草稿模型和推理缓冲区。
 
 SmartXH 对外沿用原模型名。切换到 Qwen4-35B-A3B 时，将两个 UD-Q6_K_XL 分片的文件名前缀统一改为 SmartXH，保留分片序号及总数，配套使用同目录的 `mmproj-F32.gguf`。已有部署还需核对实际运行配置引用的 INI。嵌入模型的投影文件保持不变。
 
@@ -194,4 +203,6 @@ Windows 源码入口为 `.\vastarmorai-dev.ps1`。`--RuntimeConfig FILE` 只能�
 | Wget 请求没有输出            | 将 `-qO-` 改为 `-O-` 后重试，查看连接或 HTTP 错误，确认终端 B 的 `BASE` 与当前服务地址一致。                                                         |
 | 请求提示模型不存在           | 查看 `/models` 返回的 ID，确认请求中的 `model` 没有带上 `.ini` 后缀，且端口与启动方式一致。                                                          |
 | 预设检查通过但加载时显存不足 | 先停止其他占用显存的模型，若仍不足，在预设副本中减小 `ctx-size` 后重启，Qwen4 已将共享容量从原生 1048576 降至 524288。                               |
-| 想确认 MTP 是否生效          | 检查启动日志中的草稿来源，生成较长文本后，原生 `/completion` 响应中 `timings.draft_n` 大于 0 表示发生过草拟，`draft_n_accepted` 是主模型接受的数量。 |
+| 想确认推测解码是否生效       | 核对启动日志中的 `draft-mtp` 或 `draft-dflash2`，再用 `/completion` 生成较长文本，查看响应中的 `timings`。                                           |
+
+`timings.draft_n > 0` 表示本次请求发生过草拟。`timings.draft_n_accepted` 是主模型接受的 token 数，可以为 0。未发生草拟时，这两项可能都不出现。若较长输出仍缺少这两项，请检查日志中是否有草稿模型加载或推测解码初始化失败的提示。

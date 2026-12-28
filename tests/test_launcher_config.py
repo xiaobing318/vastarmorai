@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import copy
 import json
 import os
@@ -149,7 +150,8 @@ def test_source_default_copies_template_and_keeps_sibling_model_paths(tmp_path, 
 def test_shipped_model_presets_and_default_files(tmp_path):
     presets = ROOT / "configure"
     for name in ("SmartXH", "Qwen3.8-27B", "Qwen4-35B-A3B", "Laguna-S-2.1", "Muse-Glimmer-30B",
-                 "Ornith-1.5-122B", "Ornith-1.5-35B-A3B", "embeddinggemma-2", "gemma-4-31B-it"):
+                 "Muse-Glimmer-1.5-30B", "Ornith-1.5-122B", "Ornith-1.5-35B-A3B",
+                 "embeddinggemma-2", "gemma-4-31B-it"):
         assert f"[{name}]" in portable_preset(presets / f"{name}.ini").splitlines()
 
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
@@ -172,6 +174,47 @@ def test_shipped_model_presets_and_default_files(tmp_path):
     rendered = config.render_preset().splitlines()
     assert f"model = {model_dir.as_posix()}/SmartXH-UD-Q6_K_XL-00001-of-00002.gguf" in rendered
     assert f"mmproj = {model_dir.as_posix()}/mmproj-F32.gguf" in rendered
+
+
+@pytest.mark.parametrize("missing", [None, "model", "mmproj", "spec-draft-model"])
+def test_muse_glimmer_1_5_preset(tmp_path: Path, missing: str | None) -> None:
+    name = "Muse-Glimmer-1.5-30B"
+    weights = {
+        "model": f"{name}/{name}-BF16.gguf",
+        "mmproj": f"{name}/mmproj-{name}-BF16.gguf",
+        "spec-draft-model": f"{name}/dflash-{name}-BF16.gguf",
+    }
+    path = configuration(tmp_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["llamaServer"]["modelsPreset"] = str(ROOT / "configure" / f"{name}.ini")
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    root = (tmp_path / raw["llamaServer"]["modelsRoot"]).resolve()
+    (root / name).mkdir()
+    for key, relative in weights.items():
+        if key != missing:
+            (root / relative).touch()
+    if missing is not None:
+        with pytest.raises(ValueError, match="Missing preset file") as error:
+            load_config(path)
+        assert str(error.value).endswith(f": {root / weights[missing]}")
+        return
+
+    config = load_config(path)
+    source = config.preset.read_text(encoding="utf-8-sig")
+    resolved = {key: (root / relative).as_posix() for key, relative in weights.items()}
+    for text, paths in ((source, weights), (config.render_preset(), resolved)):
+        preset = configparser.ConfigParser(allow_unnamed_section=True, interpolation=None)
+        preset.optionxform = str
+        preset.read_string(text)
+        assert preset.sections() == [configparser.UNNAMED_SECTION, name]
+        assert dict(preset[configparser.UNNAMED_SECTION]) == {"version": "1"}
+        expected = {
+            **paths,
+            "spec-type": "draft-dflash2", "spec-draft-n-max": "7", "spec-draft-ngl": "all",
+            "n-gpu-layers": "all", "split-mode": "layer",
+            "parallel": "8", "kv-unified": "true", "ctx-size": "131072", "jinja": "true",
+        }
+        assert {key: preset[name][key] for key in expected} == expected
 
 
 def test_managed_defaults_match_mcp_contracts_from_arbitrary_run_directory(tmp_path):
