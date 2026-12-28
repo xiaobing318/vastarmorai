@@ -497,6 +497,12 @@ class VisionRuntime:
                 # Plain imports and urgent safety decisions never wait for model readiness.
                 defer_inference, rotate = rotate, False
                 if knowledge and self.scheduler.available:
+                    if sheets and sheets.urgent():
+                        # Finish the safety decision before a sheet can pause on model readiness.
+                        rotate = defer_inference
+                        if not await knowledge.step(probe, defer_inference=True):
+                            raise _Pause
+                        continue
                     self._check_preference(self.scheduler.settings())
                     if sheets and await sheets.step(probe):
                         continue

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import time
 
@@ -19,6 +19,8 @@ class Worker:
         self.scheduler = vision.scheduler
         self.repository = self.scheduler.repository
         self.ready = self.scheduler.reviews_ready
+        self.intake = getattr(self.scheduler, "intake", None)
+        self._clear_generation = None
         self.current = None
         self._reset()
 
@@ -30,8 +32,23 @@ class Worker:
         self.attempts = 0
         self.next_attempt = 0
 
+    def urgent(self):
+        """Check persistent work after restart or a new admission. Never poll SQLite in a model callback."""
+        if self.intake is not None:
+            issued = self.intake.urgent_generation
+            if issued != self._clear_generation:
+                with self.scheduler.knowledge_work():
+                    if self.intake.urgent():
+                        return True
+                self._clear_generation = issued
+        return False
+
     def _cancelled(self):
-        return self.scheduler._cancelled() or self.vision._stop.is_set()
+        return (self.scheduler._cancelled() or self.vision._stop.is_set()
+                or self.intake is not None and self._clear_generation != self.intake.urgent_generation)
+
+    def _cutover(self):
+        return self.intake.review_cutover() if self.intake is not None else nullcontext()
 
     def _check(self, *, restricting=False):
         if not restricting and self._cancelled():
@@ -50,8 +67,11 @@ class Worker:
         ledger.validate(self.scheduler, op, items)
         self.guides = {k: row["guide"] for k, row in items.items() if row["choice"] == "guide"}
         decisions = {k: row["choice"] for k, row in items.items()}
-        revision, self.plan = self.processor.begin(self.repository, version=op.version, revision=op.revision,
-                                                   decisions=decisions, cancelled=self._cancelled)
+        # Only a refusal can rewrite an existing stamp before the final publication.
+        guard = self._cutover() if "original" in decisions.values() else nullcontext()
+        with guard:
+            revision, self.plan = self.processor.begin(self.repository, version=op.version, revision=op.revision,
+                                                       decisions=decisions, cancelled=self._cancelled)
         if revision != self.plan.revision or self.plan.positions.keys() != self.guides.keys():
             raise catalog.StaleRevision("审核位置不匹配")
         for key, position in self.plan.positions.items():
@@ -63,8 +83,9 @@ class Worker:
     def _receipt(self):
         # The supervisor enters this guard after both preloads and before
         # opening the write transaction. No private operation body crosses it.
-        self._check()
-        yield ledger.Cutover(self.current.id, self.current.digest, self.plan.revision)
+        with self._cutover():
+            self._check()
+            yield ledger.Cutover(self.current.id, self.current.digest, self.plan.revision)
 
     def _publish(self):
         self._check()
@@ -113,8 +134,9 @@ class Worker:
         except guidance.Unsafe as exc:
             # This read already owns a lifecycle lease. A stop request must not
             # interrupt a safety hold whose same-revision write is still valid.
-            self._check(restricting=True)
-            self.processor.unsafe(self.repository, self.plan, key, exc.verdict)
+            with self._cutover():
+                self._check(restricting=True)
+                self.processor.unsafe(self.repository, self.plan, key, exc.verdict)
             raise
         self._check()
         guidance.check(self.plan.positions[key], proposal)
@@ -129,7 +151,7 @@ class Worker:
         """Never let a paused inference spend retries or a delayed retry prevent unrelated work."""
         if not self.current and not self.ready.is_set():
             return False
-        if time.monotonic() < self.next_attempt:
+        if self.urgent() or time.monotonic() < self.next_attempt:
             return False
         try:
             if self.plan is None:
@@ -141,6 +163,9 @@ class Worker:
                             return False
                         self.ready.set()
                     self._begin()
+            else:
+                # A completed withdrawal retires a paused sheet even with no model available.
+                self._check()
             todo = next((key for key in self.guides if key not in self.verified), None)
             if todo is not None:
                 if not self.vision._allowed():
@@ -155,6 +180,8 @@ class Worker:
         except (CancelledError, _Pause, _Unreleased):
             raise
         except guidance.Retry:
+            if self._cancelled():
+                raise CancelledError from None
             if self.attempts < 3:
                 self.next_attempt = time.monotonic() + (1, 5, 30)[self.attempts]
                 self.attempts += 1

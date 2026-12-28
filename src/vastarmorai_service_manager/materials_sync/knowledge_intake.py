@@ -212,6 +212,7 @@ class Intake(knowledge_batch.BatchQueue):
         self._publishing = set()
         self._sweep_at = 0.0
         self.generation = 0
+        self.urgent_generation = 0
         self.additions = 0
         self.uid = repository.head().uuid
         self.path = _queue(repository.path, self.uid)
@@ -475,11 +476,26 @@ class Intake(knowledge_batch.BatchQueue):
 
     def _preempt(self, db) -> None:
         # Invalidate running requests. The persistent cursor is resumed after the safety operation.
+        self.urgent_generation += 1
         for row in db.execute("SELECT id FROM jobs WHERE status='running' "
                               "AND action IN ('enrich','reprocess','import')"):
             self._running.pop(row[0], None)
         db.execute("UPDATE jobs SET args=json_remove(args,'$.claim') WHERE status='running' "
                    "AND action IN ('enrich','reprocess','import')")
+
+    def urgent(self) -> bool:
+        if not self.path.exists():
+            return False
+        with self._db() as db:
+            return knowledge_batch.urgent(db)
+
+    @contextmanager
+    def review_cutover(self):
+        """Order a sheet write against urgent admission. Close queue SQLite before switching."""
+        with self._batch_gate:
+            if self.urgent():
+                raise CancelledError
+            yield
 
     def status(self) -> list[dict]:
         if not self.path.exists():
