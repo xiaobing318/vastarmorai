@@ -574,6 +574,41 @@ def test_packaged_impress_renders_bilingual_pptx_and_picture(monkeypatch):
     assert b"/Subtype/Image" in data.replace(b" ", b"")
 
 
+def _last_line(pdf):
+    """Check the actual position of each glyph in the two widely separated text boxes.
+
+    Windows may emit one PDF text run per fallback font. The extraction order of
+    those runs can differ from their horizontal order on the rendered page.
+    """
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtPdf import QPdfDocument
+
+    source = QBuffer()
+    source.setData(pdf)
+    assert source.open(QIODevice.OpenModeFlag.ReadOnly)
+    document = QPdfDocument()
+    try:
+        document.load(source)
+        page = document.pageCount() - 1
+        size = document.pagePointSize(page)
+        glyphs = []
+        for index in range(document.getAllText(page).endIndex()):
+            selected = document.getSelectionAtIndex(page, index, 1)
+            if not selected.text().strip():
+                continue
+            box = selected.boundingRectangle()
+            assert box.isValid() and box.left() >= 0 and box.right() <= size.width()
+            assert box.top() >= 0 and box.bottom() <= size.height()
+            glyphs.append((box.center().x(), box.center().y(), selected.text()))
+        baseline = max(y for _, y, _ in glyphs)
+        body = sorted((x, char) for x, y, char in glyphs if baseline - y < size.height() / 20)
+        assert len({x for x, _ in body}) == len(body)
+        return "".join(char for _, char in body)
+    finally:
+        document.close()
+        source.close()
+
+
 @_native
 def test_packaged_impress_omits_hidden_slides_and_notes(monkeypatch):
     from tests import scenario_fixtures as fixtures
@@ -590,7 +625,7 @@ def test_packaged_impress_omits_hidden_slides_and_notes(monkeypatch):
     assert len(rendered) == 3 and all(page["image"] for page in rendered)
     text = ["".join(page["text"].split()) for page in rendered]
     assert not any(marker in page for marker in slides.forbidden for page in text)
-    assert "".join(slides.facts[-1].original.split()) in text[-1]
+    assert _last_line(pdf) == "".join(slides.facts[-1].original.split())
 
 
 @_native
