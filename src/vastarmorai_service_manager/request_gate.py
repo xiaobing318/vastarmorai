@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_runtime.activity import BusinessActivity
@@ -20,6 +21,39 @@ from . import lifecycle_gate, state
 HEARTBEAT_TIMEOUT = 180.0
 STOP_GRACE = 2.0
 WRITE_TIMEOUT = 12.0
+
+
+async def while_connected(request: Request, operation, *, writes: Writes | None = None):
+    """Cancel a read on disconnect or final stop after consuming the request body."""
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    reading = asyncio.create_task(operation)
+    closed = asyncio.create_task(disconnected())
+    try:
+        if writes is not None:
+            with writes.condition:
+                if writes.stopping:
+                    raise TaskClosed
+                writes.streams.add(reading)
+        done, _ = await asyncio.wait((reading, closed), return_when=asyncio.FIRST_COMPLETED)
+        if closed in done:
+            raise ClientDisconnect
+    finally:
+        for task in (reading, closed):
+            task.cancel()
+        try:
+            await asyncio.gather(reading, closed, return_exceptions=True)
+        finally:
+            if writes is not None:
+                with writes.condition:
+                    writes.streams.discard(reading)
+                    writes.condition.notify_all()
+    # A read can finish before the event loop receives the cancellation.
+    if writes is not None and writes.stopping:
+        raise TaskClosed
+    return reading.result()
 
 
 class TaskClosed(RuntimeError):
@@ -37,6 +71,7 @@ class Writes:
         # Only the update worker and the database snapshot preparation compete
         # for this slot. Streaming a finished download does not block updates.
         self.materials_busy = False
+        self.preparing_export = False
         self.business = BusinessActivity()
         self.tasks: dict[str, float] = {}
         self.expire: Callable[[], None] | None = None

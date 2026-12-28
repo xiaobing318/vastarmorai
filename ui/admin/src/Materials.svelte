@@ -3,6 +3,7 @@
   import { ApiError, type api, type Localize } from './api';
   import { bytes, editionHint, label, libraryError, linkedIncomplete, linkedSummary, readMaterial, readReport, root, writeMaterial, taskStatus, timestamp,
     type Edition, type Filters, type Library, type Overview, type ReviewDecision, type Task } from './materials';
+  import { reviewScopes, reviewTotals, type ReviewFilter, type ReviewScope } from './material-reviews';
   import MaterialSchedule from './MaterialSchedule.svelte';
   import MaterialBrowser from './MaterialBrowser.svelte';
   import MaterialHistory from './MaterialHistory.svelte';
@@ -24,6 +25,8 @@
   let readError = $state<unknown>(null), commandError = $state<unknown>(null);
   let submitting = $state(false);
   let view = $state<View>('workbench');
+  let reviewFilter = $state<ReviewFilter>('pending');
+  let importScope = $state<ReviewScope>();
   const main = $derived(primaryView(view));
   const official = $derived(main === 'browse');
   const secondary = $derived(official ? website : main === 'reviews' ? tasks : []);
@@ -150,9 +153,11 @@
   async function settingsChanged() {
     await Promise.all([poll(), onreload()]);
   }
-  async function navigate(next: View, id = '') {
+  async function navigate(next: View, id = '', scope?: ReviewScope) {
     const previous = document.activeElement;
     if (next === 'history') historyId = id;
+    if (next === 'reviews' && next !== view) reviewFilter = scope ?? 'pending';
+    if (next === 'importReviews' && next !== view) importScope = scope;
     view = next;
     await tick();
     if (view === next && previous && !previous.isConnected && document.activeElement === document.body) {
@@ -305,8 +310,11 @@
       </details>
     {/if}
     {#if official && view !== 'collection' && (data.coverage || data.reviewCounts || data.external)}
+      {@const totals = reviewTotals(data.reviewCounts)}
       <div class="evidence">
-        <button onclick={() => view = 'reviews'}>{t('待审核', 'Pending review')} <b>{data.reviewCounts?.pending ?? '—'}</b></button>
+        {#each reviewScopes as scope}
+          <button data-review={scope} onclick={() => navigate('reviews', '', scope)}>{label(scope, t)} <b>{totals[scope] ?? '—'}</b></button>
+        {/each}
         <button onclick={() => view = 'coverage'}>{t('目录待核验', 'Listings to verify')} <b>{data.pendingReviewCount ?? '—'}</b></button>
         <button onclick={() => view = 'coverage'}>{t('受限资料', 'Restricted documents')} <b>{active?.restrictedCount ?? '—'}</b></button>
         <button onclick={() => view = 'coverage'}>{t('来源冲突', 'Source conflicts')}
@@ -349,7 +357,7 @@
     {/if}
     {#if view === 'knowledge' || view === 'importReviews' || view === 'jobs'}
       <section class="panel knowledge-pane" aria-label={viewLabel(view, t)}>
-        <MaterialKnowledge {t} {request} mode={view} revision={library.revision} {active} {busy} overview={data} overviewError={readError} onrefresh={poll} />
+        <MaterialKnowledge {t} {request} mode={view} {importScope} revision={library.revision} {active} {busy} overview={data} overviewError={readError} onrefresh={poll} />
       </section>
     {:else if view === 'analysis' && active}
       <section class="panel" aria-label={viewLabel(view, t)}>
@@ -361,10 +369,11 @@
       {/key}
     {:else if view === 'coverage'}
       <MaterialCoverage {t} overview={data} crawl={data.lastCoverage} discovery={data.discovery}
-        pending={data.pendingReviewCount} external={data.external} />
+        pending={data.pendingReviewCount} external={data.external} onreviews={scope => navigate('reviews', '', scope)} />
     {:else if view === 'reviews' && active}
       {#key active.version + '/' + library.revision + '/' + revision}
-        <MaterialReviews {t} {request} {active} {busy} pending={data.reviewCounts?.pending} revision={library.revision}
+        <MaterialReviews {t} {request} {active} {busy} counts={data.reviewCounts} revision={library.revision}
+          bind:decisionStatus={reviewFilter}
           onreview={decision => run('review', decision)} />
       {/key}
     {:else if view === 'versions'}

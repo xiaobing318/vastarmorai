@@ -2028,6 +2028,35 @@ def test_invalid_request_rate_is_rejected_before_network(site, rate):
     assert repo.head().pending is None
 
 
+def test_streaming_original_updates_bytes_while_waiting_for_ordered_commit(site, monkeypatch):
+    repo, pages = site
+    received = anyio.Event()
+    downloads = []
+    fetch = Fetcher.get
+
+    async def stream(self, url, **kwargs):
+        if url != PICTURE:
+            return await fetch(self, url, **kwargs)
+        downloads.append(url)
+        self.requests += 1
+        self.attempted.add(url)
+        self.bytes += 1
+        with anyio.fail_after(5):
+            await received.wait()
+        self.bytes += len(BODY) - 1
+        return Response(url, 200, {}, BODY)
+
+    def progress(value):
+        if value["phase"] == "assets" and value["bytes"] == len(pages[BRAND]) + 1:
+            assert (value["done"], value["total"]) == (0, 1)
+            received.set()
+
+    monkeypatch.setattr(Fetcher, "get", stream)
+    report = engine.run(repo, check=True, cancelled=lambda: False, progress=progress)
+    assert received.is_set() and downloads == [PICTURE]
+    assert report["complete"] and not report["candidate"]
+
+
 def test_cancel_drops_completed_pages_waiting_behind_a_stalled_request(site, monkeypatch):
     repo, pages = site
     stop = Event()

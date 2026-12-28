@@ -31,6 +31,20 @@ def _blind(*facts, blocked=False):
     return json.dumps({"blocked": blocked, "facts": facts}, ensure_ascii=False)
 
 
+@pytest.mark.parametrize("count", [11, 16])
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_overlong_blind_read_is_diagnosed_without_logging_or_reusing_content(caplog, count, blocked):
+    source = _source()
+    part = understand.extract(source)
+    understand._interpret(part, _proposal(_reading()))
+    labels = [f"private-label-{i}" for i in range(count)]
+    generate = AsyncMock(return_value=_blind(*labels, blocked=blocked))
+    await worker._verify(part, source, True, generate, "a" * 64, None)
+    assert generate.await_count == 1 and not part["proofs"] and not part["facts"]
+    assert part["safety"] == ("blocked" if blocked else "unknown")
+    assert f"facts={count} limit=10" in caplog.text and "private-label" not in caplog.text
+
+
 async def test_measurements_survive_checkpoint_and_chinese_question_without_sharing_the_first_reading(monkeypatch):
     rows = [_reading(), _reading(condition="FAST", value="45.2")]
     first = AsyncMock(return_value=_proposal(*rows))

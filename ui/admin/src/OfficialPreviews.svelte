@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { showMore } from './material-pages';
   import { onDestroy } from 'svelte';
   import { type api, type Localize } from './api';
   import { readMaterial, writeMaterial, libraryError, root } from './materials';
@@ -65,7 +66,7 @@
 
 {#snippet identity(item: Original)}
   <div class="identity">
-    <bdi>{item.name}</bdi>
+    <bdi data-page-start tabindex="-1">{item.name}</bdi>
     <div class="quiet">{t('所属官网资料', 'Official document')} · <bdi>{item.owner}</bdi></div>
     <div class="quiet">{t('画面示例', 'Example location')} · <bdi>{item.location}</bdi></div>
   </div>
@@ -109,7 +110,7 @@
           <p class="quiet">{t('未找到符合条件的原件。', 'No matching files.')}</p>
         {/each}
         {#if matches.length > limit}
-          <button class="text-action" onclick={() => limit += 20}>{t('显示更多', 'Show more')}</button>
+          <button class="text-action" onclick={event => showMore(event.currentTarget, () => limit += 20)}>{t('显示更多', 'Show more')}</button>
         {/if}
       </div>
     {:else}

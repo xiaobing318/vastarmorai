@@ -14,6 +14,9 @@
       import { checkActiveArchive, checkLiveSubscriptions } from './session-live-client-checks.js';
 
       const output = document.querySelector('#result');
+      const uncaught = [];
+      const capture = event => uncaught.push(event.message);
+      window.addEventListener('error', capture);
       const api = '/vastarmorai/admin/api';
       const csrf = 'fixture-csrf';
       const date = Date.UTC(2026, 11, 4, 5);
@@ -381,7 +384,11 @@
           await until(() => main().querySelector('.session-transcript'), 'No transcript after opening the Unicode title');
           expect(!main().querySelector('.session-record') && main().querySelector('h1').textContent !== display,
             'Detail repeats a ledger title');
+          const transcript = main().querySelector('.session-transcript');
           await press(compact ? '返回会话台账' : 'Back to sessions');
+          // A scroll queued by automatic positioning can arrive after leaving the reader.
+          transcript.dispatchEvent(new Event('scroll'));
+          expect(!uncaught.length, 'Uncaught session error: ' + uncaught.join(', '));
         }
         unsupported = true;
         await press(compact ? '刷新' : 'Refresh');
@@ -393,6 +400,7 @@
       } catch (error) {
         output.textContent = String(error);
       } finally {
+        window.removeEventListener('error', capture);
         HTMLAnchorElement.prototype.click = nativeClick;
         navigator.sendBeacon('/tests/layout-complete');
       }

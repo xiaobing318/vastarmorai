@@ -55,6 +55,32 @@ def published_index(tmp_path, path, result):
     return DatabaseIndex(MaterialSettings(root, 5, 10, 6000, 24000, database=db.path))
 
 
+@pytest.mark.parametrize("name", ["News5", "News6"])
+def test_news_preserves_reviewed_image_scope_only_for_matching_originals(tmp_path, manifest, name):
+    seed = document(f"SocialMedia/ProductNews/{name}.md")
+    photos = tuple(ORIGIN + urlsplit(u).path for u in seed.metadata["asset_urls"])
+    hashes = comparison.seed_hashes(manifest)
+    assets = {u: {"sha256": hashes[urlsplit(u).path]} for u in photos}
+    record = Record(seed.relative_path, ORIGIN + urlsplit(seed.source_url).path, seed.title, "news_article",
+                    seed.body.partition("## 图片核验与知识转录")[0], "key", ".news-info .info-con",
+                    {"published_date": seed.published_date}, asset_urls=photos)
+    result = verification.render(seed.relative_path, record, seed, assets, "2026-12-17", [], "")
+    index = published_index(tmp_path, seed.relative_path, result)
+    item, = index.search("SocialMedia", seed.title)["results"]
+    assert item["imageTranscriptionStatus"] == seed.metadata["image_transcription_status"]
+    assert "图片核验与知识转录" in result.body
+
+    expanded = replace(record, asset_urls=(*photos, ORIGIN + "/static/new.jpg"))
+    assert render(seed, expanded, assets).metadata["image_transcription_status"] == "partial"
+    changed = assets | {photos[0]: {"sha256": "0" * 64}}
+    for sources, withdrawn in ((changed, frozenset()), (assets, frozenset({photos[0]}))):
+        updated = verification.render(seed.relative_path, record, seed, sources, "2026-12-18", [], "",
+                                      withdrawn=withdrawn)
+        assert "image_transcription_status" not in updated.metadata
+        assert "图片核验与知识转录" in updated.metadata["invalidated_sections"]
+        assert "图片核验与知识转录" not in updated.body
+
+
 def test_reviewed_color_depends_on_exact_sku_and_first_introduction_image(manifest):
     seed, record, assets = product(manifest, "product40-1")
     doc = render(seed, record, assets)

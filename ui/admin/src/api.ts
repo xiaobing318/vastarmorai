@@ -88,6 +88,7 @@ export interface SettingsChange {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  imageIssue?: { position: number; reason: string };
   constructor(status: number, code: string, message: string) {
     super(message);
     this.status = status;
@@ -120,7 +121,13 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   });
   if (!response.ok) {
     const error = await response.json().catch(() => null);
-    throw new ApiError(response.status, String(error?.error ?? ''), String(error?.detail ?? ''));
+    const failure = new ApiError(response.status, String(error?.error ?? ''), String(error?.detail ?? ''));
+    const issue = error?.imageIssue;
+    if (upload && failure.status === 400 && failure.code === 'invalid_fields'
+        && Number.isSafeInteger(issue?.position) && issue.position > 0 && typeof issue.reason === 'string') {
+      failure.imageIssue = { position: issue.position, reason: issue.reason };
+    }
+    throw failure;
   }
   return response.status === 204 || method === 'HEAD' ? {} as T : await response.json() as T;
 }
@@ -151,6 +158,21 @@ export function readableError(error: unknown, t: Localize): string {
       '配置已被其他操作更新。请重新载入配置后再保存。',
       'Configuration has changed. Reload the settings before saving.',
     );
+  if (error.code === 'knowledge_queue_mismatch')
+    return t(
+      '导入队列与当前资料库不匹配。录入和任务处理已暂停。请停服核对原库及配套的原队列文件，恢复后再核对任务。不要删除队列或用副本替换。',
+      'The import queue does not match the library. Imports and task processing are paused. Stop the services and check the original library and its matching queue file. Do not delete or replace the queue with a copy. Check the tasks after recovery.',
+    );
+  if (error.imageIssue) {
+    const { position, reason } = error.imageIssue;
+    const description = new Map([
+      ['reference', 'Use a relative path within the selected folder and upload the page and image together. For a public site, you can also enter the HTTPS page address under “Public web page”.'],
+      ['missing', 'Image missing. Select the page and image in the same batch and keep their relative folder structure.'],
+      ['format', 'Invalid or unsupported image. Check that it is a PNG, JPEG, GIF, WebP or BMP.'],
+      ['size', 'The page and its images exceed 32 MiB. Reduce the image size and try again.'],
+    ]).get(reason);
+    if (description) return t(error.message, `Body image #${position}. ${description}`);
+  }
   const messages: Record<string, [string, string]> = {
     invalid_credentials: ['密码不正确，请重新输入。', 'Incorrect password. Try again.'],
     invalid_password: ['密码不符合长度或安全要求。', 'The password does not meet the length or security requirements.'],

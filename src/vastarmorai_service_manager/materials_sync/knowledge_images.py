@@ -16,9 +16,13 @@ from .assets import _mime
 
 
 IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif", ".bmp": "bmp"}
+RASTER_POLICY = "white-with-contrast-v2"
 _MAX_PIXELS = 40_000_000
 _OCR_PIXELS = 24_000_000
 _VIEW = 1536
+# Guard every Qt raster reader, including header probes and the embedding
+# re-read. A QBuffer callback may need the GIL while holding Qt's image
+# handler mutex, which QImage.fromData can wait for without releasing the GIL.
 _RASTER = threading.Lock()
 
 
@@ -62,24 +66,58 @@ def _png(data: bytes) -> tuple[bytes, list[dict]]:
     raise ValueError("PNG 图块结构无效")
 
 
-def opaque(image):
-    """Flatten visible pixels on a fresh white canvas without copying source metadata."""
-    from PySide6.QtCore import Qt
+def _composite(image, color, top=0, rows=None):
     from PySide6.QtGui import QImage, QPainter
 
-    canvas = QImage(image.size(), QImage.Format.Format_RGB32)
+    canvas = QImage(image.width(), rows or image.height(), QImage.Format.Format_RGB32)
     if canvas.isNull():
         raise ValueError("无法分配图像缓冲区")
-    canvas.fill(Qt.GlobalColor.white)
+    canvas.fill(color)
     with QPainter(canvas) as painter:
-        painter.drawImage(0, 0, image)
+        painter.drawImage(0, -top, image)
     return canvas
 
 
-def png_bytes(image) -> bytes:
+def _white_art(frame) -> bool:
+    """Use contrast only when white erases the entire frame and black reveals visible detail."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+
+    if not frame.hasAlphaChannel():
+        return False
+    # Compare opaque bands, never RGB hidden behind zero alpha. Bound each
+    # scratch canvas to 1 MiB even when rendering a crop of a very large frame.
+    step = max(1, 262144 // frame.width())
+    first, contrast = None, False
+    for top in range(0, frame.height(), step):
+        rows = min(step, frame.height() - top)
+        solid = QImage(frame.width(), rows, QImage.Format.Format_RGB32)
+        if solid.isNull():
+            raise ValueError("无法分配图像缓冲区")
+        solid.fill(Qt.GlobalColor.white)
+        if _composite(frame, Qt.GlobalColor.white, top, rows) != solid:
+            return False
+        if not contrast:
+            dark = _composite(frame, Qt.GlobalColor.black, top, rows)
+            if first is None:
+                first = dark.pixelColor(0, 0)
+            solid.fill(first)
+            contrast = dark != solid
+    return contrast
+
+
+def opaque(image, *, frame=None):
+    """Choose the background before scaling or cropping. Drop all source metadata."""
+    from PySide6.QtCore import Qt
+
+    dark = frame is not None and _white_art(frame)
+    return _composite(image, Qt.GlobalColor.black if dark else Qt.GlobalColor.white)
+
+
+def png_bytes(image, *, frame=None) -> bytes:
     from PySide6.QtCore import QBuffer, QIODevice
 
-    canvas = opaque(image)
+    canvas = opaque(image, frame=frame)
     output = QBuffer()
     output.open(QIODevice.OpenModeFlag.WriteOnly)
     if not canvas.save(output, "PNG") or not 0 < output.size() <= 16 << 20:
@@ -97,7 +135,7 @@ def _views(image, location: str, records: list[dict], target: str | None):
         if max(width, height) > _VIEW:
             overview = image.scaled(_VIEW, _VIEW, Qt.AspectRatioMode.KeepAspectRatio,
                                     Qt.TransformationMode.SmoothTransformation)
-        return png_bytes(overview)
+        return png_bytes(overview, frame=image)
 
     if not target or target == f"{location} 总览":
         yield f"{location} 总览", "", render_overview, records
@@ -114,7 +152,7 @@ def _views(image, location: str, records: list[dict], target: str | None):
     for x, y in positions:
         label = f"{location} 局部 {x},{y},{w},{h}"
         if not target or target == label:
-            yield label, "", lambda x=x, y=y: png_bytes(image.copy(x, y, w, h)), []
+            yield label, "", lambda x=x, y=y: png_bytes(image.copy(x, y, w, h), frame=image), []
 
 
 def chart_pair(overview: dict, detail: dict | None) -> bool:
@@ -194,7 +232,7 @@ def _decode(data: bytes, location: str, expected: str | None, target: str | None
         if native:
             # A model crop identifies its parent frame, never a scaled or partial preview.
             if any(_views(image, frame, records, target)):
-                yield target, "", partial(opaque, image), records
+                yield target, "", partial(opaque, image, frame=image), records
                 return
         else:
             yield from _views(image, frame, records, target)

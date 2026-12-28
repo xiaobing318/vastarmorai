@@ -86,6 +86,10 @@ async def read(position, group, visual, generate, draft, persist, *, context="",
 def propose(part, view):
     """Keep original occurrences ahead of any new model candidates at this source position."""
     literal = understand.extract(view)
+    if view.get("sheetName"):
+        part["sheetName"] = view["sheetName"]
+    if view.get("productCells"):
+        part["worksheet"] = view["productCells"]
     candidates = literal["candidates"]
     rows = literal["rows"]
     for text in part.get("pending", ()):

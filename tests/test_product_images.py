@@ -1,9 +1,12 @@
 """First-party PDFs and the one explicitly supported ZIP role, all offline."""
 
+from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
 import stat
+from struct import pack
 from zipfile import ZipFile, ZipInfo
+from zlib import crc32
 
 import pytest
 
@@ -32,6 +35,78 @@ def package(*entries):
         for name, data in entries:
             out.writestr(name, data)
     return buffer.getvalue()
+
+
+def legacy_name(name: str, *, alias: str | None = None):
+    """Store a local-codepage name and its CRC-bound Info-ZIP Unicode path."""
+    original = name.encode("gbk")
+    placeholder = b"X" * len(original)
+    if original.endswith(b"/"):
+        placeholder = placeholder[:-1] + b"/"
+    entry = ZipInfo(placeholder.decode())
+    encoded = (name if alias is None else alias).encode()
+    entry.extra = pack("<HHBI", 0x7075, 5 + len(encoded), 1, crc32(original)) + encoded
+    return entry, placeholder, original
+
+
+def legacy_archive(image, name, *, alias=None, additional=()):
+    entry, placeholder, original = legacy_name(name, alias=alias)
+    data = package((entry, image), *additional)
+    assert data.count(placeholder) == 2
+    return data.replace(placeholder, original)
+
+
+def test_archive_shares_the_raster_guard_from_header_probe_to_decode(originals, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_images
+
+    gui = pytest.importorskip("PySide6.QtGui")
+    calls = []
+
+    class Reader(gui.QImageReader):
+        def size(self):
+            assert knowledge_images._RASTER.locked()
+            calls.append("size")
+            return super().size()
+
+        def read(self):
+            assert knowledge_images._RASTER.locked()
+            calls.append("read")
+            return super().read()
+
+    monkeypatch.setattr(gui, "QImageReader", Reader)
+    name, png = "member.png", originals["chart.png"]
+    with closing(iter_product_images(package((name, png)))) as members:
+        assert next(members) == (name, png)
+        assert not knowledge_images._RASTER.locked()
+    assert calls == ["size", "read"]
+
+
+def test_unicode_extra_reopens_the_original_member_by_its_verified_name(originals):
+    image = originals["chart.png"]
+    name = "测试系列/正面.PNG"
+    data = legacy_archive(image, name)
+    assert list(iter_product_images(data)) == [(name, image)]
+    assert product_image_at(data, name) == image
+    assert list(iter_product_images(legacy_archive(b"", "测试系列/", additional=[(name, image)]))) == [(name, image)]
+    with pytest.raises(assets.InvalidOriginal):
+        product_image_at(data, name.encode("gbk").decode("cp437"))
+
+
+@pytest.mark.parametrize("name,alias", [
+    ("测试/左.png", "测试/右.png"), ("../测试.png", "测试.png"), ("测试.png", "../测试.png"),
+    ("测试.png", "测试.png\x00other"), ("测试/../正面.png", None), ("测试\\正面.png", None),
+])
+def test_legacy_and_unicode_paths_must_agree_and_both_be_safe(originals, name, alias):
+    with pytest.raises(assets.InvalidOriginal):
+        next(iter_product_images(legacy_archive(originals["chart.png"], name, alias=alias)))
+
+
+def test_unicode_extra_cannot_hide_a_duplicate_in_either_encoding(originals):
+    name = "测试/正面.PNG"
+    image = originals["chart.png"]
+    for duplicate in (name.lower(), name.encode("gbk").decode("cp437")):
+        with pytest.raises(assets.InvalidOriginal):
+            next(iter_product_images(legacy_archive(image, name, additional=[(duplicate, image)])))
 
 
 def test_business_roles_remain_separate():

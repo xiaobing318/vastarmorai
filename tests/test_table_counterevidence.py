@@ -195,3 +195,47 @@ async def test_table_veto_survives_two_batches_and_resuming_both_sources(monkeyp
     assert calls == [list(range(32)), [32], [32]]
     assert set(evidence_projection.approved(part, original)) == set(range(1, 32))
     assert [p["decision"] for p in part["proofs"]] == ["conflict", *(["supported"] * 31), "conflict"]
+
+
+@pytest.mark.parametrize("columns,second", [
+    ("输入(tokens) | 生成(tokens)", "512 | 128"),
+    ("输入(tokens) | 生成(tokens)", "2048 | 256"),
+    ("提示词长度（词元） | 上下文长度（词元）", "2048 | 256"),
+    ("输入令牌数 | 输出长度", "512 | 128"),
+    ("PP(tokens) | TG(tokens)", "2048 | 256"),
+    ("pp | ctx [tokens]", "2048 | 256"),
+    ("input_tokens | context_length", "512 | 128"),
+])
+@pytest.mark.parametrize("unit_in_header", [False, True])
+async def test_token_loads_qualify_the_rate_but_only_matching_loads_conflict(columns, second, unit_in_header):
+    rate, suffix = ("总吞吐量(tokens/s)", "") if unit_in_header else ("总吞吐量", " tokens/s")
+    text = (f"设备 | {columns} | {rate}\n--- | --- | --- | ---\n"
+            f"B601 | 2048 | 128 | 23{suffix}\nB601 | {second} | 27{suffix}")
+    fragment, = knowledge_files.iter_fragments("bench.md", text.encode())
+    part = knowledge_understand.extract(fragment)
+    part["safety"] = "allowed"
+    await knowledge_worker._verify(part, fragment, "", AsyncMock(side_effect=supported), "a" * 64, None)
+    assert [p["decision"] for p in part["proofs"]] == ["supported", "supported"]
+    first, other = part["candidates"]
+    duplicate = first.replace("23", "31")
+    rows = [first, other, duplicate]
+    assert evidence_review.conflicts(rows, rows) == {first, duplicate}
+    assert reading_conflicts.conflicts(rows, rows) == {first, duplicate}
+
+
+@pytest.mark.parametrize("label", [
+    "PP(tokens/s)", "TG(tokens/s)", "生成速度(tokens/s)", "输出吞吐量(tokens/s)", "输入(W)", "输出(V)",
+])
+def test_rate_or_electrical_output_is_still_a_measurement(label):
+    rows = [f"设备\t{label}\nB601\t{value}" for value in (23, 27)]
+    assert evidence_review.conflicts(rows, rows) == set(rows)
+
+
+@pytest.mark.parametrize("heading,row", [
+    ("设备\tPP\t单位", "B601\t{}\ttokens/s"),
+    ("设备\t单位\tTG", "B601\ttokens/s\t{}"),
+    ("设备\tTG", "B601\t{} tokens/s"),
+])
+def test_rate_units_in_the_row_also_keep_abbreviated_rates_as_measurements(heading, row):
+    rows = [heading + "\n" + row.format(value) for value in (23, 27)]
+    assert evidence_review.conflicts(rows, rows) == set(rows)

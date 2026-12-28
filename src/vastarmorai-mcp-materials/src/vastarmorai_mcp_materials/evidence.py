@@ -6,98 +6,26 @@ from dataclasses import replace
 from typing import Any
 
 from .documents import (
-    _evidence_status, _explicit_field_values, _extract_explicit_fields, _first_heading,
-    _product_content_view, _string_list,
+    _ATTACHMENT, _ATTACHMENT_SOURCE, _attachment_label, _evidence_status, _explicit_field_values,
+    _extract_explicit_fields,
+    _first_heading, _full_record, _product_content_view, _string_list,
 )
-from .passages import _truncate
-from .records import MaterialDocument, ReviewedField, _Evidence, _Query
-from .support import FAULT_TERMS, WARRANTY_TERMS, driver_systems, hotline_line, official_hotline
+from .passages import _parameter_audit, _truncate
+from .product_specs import (
+    _FAN_SIZE_FIELDS, _SPECIFICATION_REQUESTS, _attachment_returned, _download_returned, _requested_specs,
+    _unbound_parameter_field,
+)
+from .records import MaterialDocument, ReviewedField, _Evidence, _MaterialSnapshot, _Query
+from .support import (
+    FAULT_TERMS, WARRANTY_TERMS, consultation_line, driver_systems, hotline_line, official_hotline,
+)
 from .terms import (
-    _BOARD_EDITION, _BOARD_SERIES, _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR, _COLOR_FIELD_LABELS,
-    _DRIVER_VERSION, _GPU, _PRO_GPU, _SKU, _colors, _identities, _normalise, _search_text, _variants,
+    _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS,
+    _DRIVER_VERSION, _colors, _identities, _normalise, _search_text, _variants,
 )
 
 
-_FAN_SIZE_FIELDS = frozenset({"风扇直径", "风扇尺寸"})
 _FAN_DIAMETER = re.compile(r"(?<![\d.])(\d{2,3})\s*(?:mm|毫米)的?(?:大?直径)?风扇", re.I)
-_FAN_MEASUREMENT = r"(?:多少|几|\d{1,3}(?:\.\d{1,2})?)\s*(?:毫米|mm|厘米|cm)"
-# Consume specific terms first. For example, a memory clock cannot be evidenced
-# by a memory size or the chip's boost clock. Labels use _normalise spelling.
-_SPECIFICATION_REQUESTS = (
-    # A feature name in promotional copy, the dimensions of the whole card
-    # or the recommended PSU do not establish these component measurements.
-    (re.compile(r"(?:光追|光线追踪|光线|rt)(?:单元|核心|加速器)(?:数量|个数|数)?"),
-     frozenset({"光追单元数量", "光线追踪加速器数量", "光追核心数"})),
-    (re.compile(r"(?<![a-z0-9])tbp(?![a-z0-9])"), frozenset({"tbp", "典型板卡功耗"})),
-    (re.compile(r"(?<![a-z0-9])tdp(?![a-z0-9])"), frozenset({"tdp", "热设计功耗"})),
-    (re.compile(r"(?:整卡|板卡|显卡|典型|满载)?功耗"), frozenset({"功耗", "整卡功耗", "板卡功耗", "典型功耗"})),
-    (re.compile(rf"风扇的?(?:直径|尺寸|大小|有?多大|(?:是不是|是|有|为)?\s*{_FAN_MEASUREMENT})"
-                rf"|(?<![\d.]){_FAN_MEASUREMENT}\s*的?(?:大?直径)?风扇"), _FAN_SIZE_FIELDS),
-    (re.compile(r"风扇(?:个数|数量|数)"), frozenset({"风扇数量", "风扇个数"})),
-    (re.compile(r"供电相数|几相供电"), frozenset({"供电相数"})),
-    (re.compile(r"显存延迟"), frozenset({"显存延迟"})),
-    (re.compile(r"显存接口"), frozenset({"显存接口"})),
-    (re.compile(r"流处理器(?:数量|个数|数)?|stream processors?"), frozenset({"流处理器"})),
-    (re.compile(r"(?:显存)?位宽"), frozenset({"显存位宽"})),
-    (re.compile(r"(?:最大)?(?:显存)?带宽"), frozenset({"最大显存带宽"})),
-    (re.compile(r"显存(?:类型|种类)"), frozenset({"显存类型"})),
-    (re.compile(r"显存(?:频率|时钟|速率)"), frozenset({"显存频率"})),
-    (re.compile(r"显存(?!接口)(?:大小|容量|配置)?|vram"), _CAPACITY_FIELD_LABELS),
-    (re.compile(r"核心(?:频率|时钟)"), frozenset({"核心频率"})),
-    (re.compile(r"基础频率|基准频率|base clock"), frozenset({"基础频率"})),
-    (re.compile(r"游戏频率|game clock"), frozenset({"游戏频率"})),
-    (re.compile(r"加速频率|boost(?: clock|频率)?"), frozenset({"加速频率"})),
-    (re.compile(r"infinity\s*cache|无限缓存"), frozenset({"infinity cache", "infinitycache"})),
-    (re.compile(r"总线(?:标准|接口)?|pci(?:e| express)(?:版本|接口)?"), frozenset({"总线标准"})),
-    (re.compile(r"direct\s*x|dx\d+"), frozenset({"directx"})),
-    (re.compile(r"双\s*bios"), frozenset({"是否支持双bios"})),
-    (re.compile(r"风扇(?:不转|停转|启停|温控启停)|温控启停"), frozenset({"是否支持风扇温控启停"})),
-    (re.compile(r"尺寸|长度|宽度|厚度|高度|长宽高|多长"), frozenset({"显卡尺寸", "尺寸"})),
-    (re.compile(r"(?:外接)?供电(?:接口|插头)?|几针|pin"), frozenset({"供电接口"})),
-    (re.compile(r"(?:建议|推荐)?电源(?:功率)?"), frozenset({"建议电源"})),
-    (re.compile(r"(?:视频|显示)?输出(?:接口)?|(?<![a-z0-9])(?:hdmi|displayport|dp)(?![a-z])(?:接口)?"), frozenset({"输出接口"})),
-    (re.compile(r"上行接口"), frozenset({"上行接口"})),
-    (re.compile(r"[拓扩]展接口"), frozenset({"拓展接口", "扩展接口"})),
-    (re.compile(r"支[援持](?:的)?(?:操作)?系统"), frozenset({"支援系统", "支持系统"})),
-    (re.compile(r"材质|材料"), frozenset({"材质"})),
-    (re.compile(r"(?:外观)?颜色"), _COLOR_FIELD_LABELS),
-)
-_COMPARISON_WORDS = re.compile(
-    r"请问|请帮我|帮我|请|查询|查一下|列出|说明|给出|比较|对比|区别|差异|不同|一样|分别|详细|具体"
-    r"|瀚铠|显卡|产品|型号|编号|参数|规格|版本|系列|详情|两款|这两张|两张|这两款|各自|各项"
-    r"|是否|支持|有没有|有哪些|有何|是什么|什么|多少|几个|哪个|多大|以及|[的和与及是有吗呢]"
-    r"|vastarmor|radeon|amd|egpu dock|gpu|vs|sku"
-)
-
-
-def _requested_specs(text: str, reviews: tuple[ReviewedField, ...] = ()) -> tuple[frozenset[str], ...]:
-    for condition in sorted({row.condition for row in reviews if row.condition}, key=len, reverse=True):
-        text = text.replace(condition, " ")
-    text = re.sub(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])", "", text)
-    for identity in (_SKU, _GPU, _PRO_GPU, _CAPACITY, _BOARD_EDITION, _BOARD_SERIES, _COLOR):
-        text = identity.sub(" ", text)
-    requests = []
-    for pattern, labels in _SPECIFICATION_REQUESTS:
-        text, matches = pattern.subn(" ", text)
-        if matches:
-            requests.append(labels)
-    # Unqualified terms need all relevant rows, not an arbitrary single match.
-    if "频率" in text:
-        requests.extend(frozenset({key}) for key in ("基础频率", "游戏频率", "加速频率", "核心频率", "显存频率"))
-        text = text.replace("频率", " ")
-    if "接口" in text:
-        requests.extend((frozenset({"供电接口", "上行接口"}), frozenset({"输出接口", "拓展接口"})))
-        text = text.replace("接口", " ")
-    # The spreadsheet can name a field not present in the site's HTML template.
-    for label in sorted({row.label for row in reviews if len(row.label) > 1}, key=len, reverse=True):
-        if label in text:
-            requests.append(frozenset({label}))
-            text = text.replace(label, " ")
-    # A truncated page with only a matching model cannot establish an unknown
-    # specification. An empty set means no known field can satisfy this part.
-    if re.search(r"\w", _COMPARISON_WORDS.sub(" ", text)):
-        requests.append(frozenset())
-    return tuple(requests)
 
 
 def _source_reference(source: dict[str, Any]) -> str:
@@ -263,6 +191,8 @@ def _passage_supports(
             return False
     if document.category == "ServiceSupport":
         for intent in query.intents:
+            if intent == "warranty" and passage.strip() == consultation_line(passage):
+                return False
             terms = FAULT_TERMS.get(intent) or {
                 "warranty": WARRANTY_TERMS, "manual": ("使用说明",), "driver": ("驱动", "adrenalin"),
                 "install": ("安装",), "uninstall": ("卸载",), "bracket_install": ("支架",),
@@ -274,8 +204,8 @@ def _passage_supports(
 
 _SECTION_QUERIES = {
     "介绍图片中的已核验知识": r"介绍图|图文介绍|图片转录",
-    "参数附件核验": r"附件|参数表|xls",
-    "产品资料下载": r"参数下载|下载参数|附件|参数表|xls",
+    "参数附件核验": _ATTACHMENT_SOURCE,
+    "产品资料下载": rf"参数下载|下载参数|{_ATTACHMENT_SOURCE}",
     "官网兼容范围的不同表述": r"兼容(?:范围|性)?.{0,8}(?:差异|不同|矛盾|冲突)",
     "官网首页介绍": r"首页(?:介绍|图|轮播|海报)|banner",
     "图片核验与知识转录": r"图片核验|图片转录",
@@ -339,18 +269,21 @@ def _split_invalidated(
 
 def _apply_evidence_guidance(
     response: dict[str, Any], required: list[_Evidence], passages: dict[str, str],
-    spec_requests: tuple[frozenset[str], ...],
+    spec_requests: tuple[frozenset[str], ...], snapshot: _MaterialSnapshot,
 ) -> bool:
     """Return whether a verified source itself lacks an explicitly requested fact."""
     # A single missing topic is already described by status=no_results. Several
     # requested topics keep one no_results scope each so none is silently lost.
     if not required or (not response["results"] and len(required) < 2 and required[0].hit is None):
         return False
-    returned = {result["relativePath"] for result in response["results"]}
+    returned = {result["relativePath"]: result["content"] for result in response["results"]}
     has_driver_system = any(
         "driver" in item.query.intents and driver_systems(item.query.targets[0].text) for item in required
     )
     missing_fields = False
+    supplemental_skus: set[str] = set()
+    needs_parameter_sku = False
+    records_requested = any(_full_record(item.query.targets[0].text) for item in required)
     scopes: list[dict[str, Any]] = []
     source_references: dict[str, dict[str, Any]] = {}
     candidates: set[str] = set()
@@ -378,13 +311,46 @@ def _apply_evidence_guidance(
                 page_type = document.metadata.get("page_type")
                 passage = passages.get(document.relative_path)
                 absent = False
-                if page_type == "product_detail" and spec_requests:
+                supplemental = False
+                if (page_type == "product_detail" and not query.skus and _ATTACHMENT.search(target)
+                        and _unbound_parameter_field(target)):
+                    # A GPU name can resolve to several different workbook columns.
+                    needs_parameter_sku = True
+                    scope["returned"] = False
+                elif page_type == "product_detail" and spec_requests:
                     # A shared suffix covers both cards unless each names
                     # its own field. Unknown words constrain excerpts only.
                     if item.fields is not None:
                         requests = item.fields
                     elif len(required) > 1:
                         requests = _requested_specs(target, document.reviews) or spec_requests
+                    label = _attachment_label(target) if query.skus else None
+                    if label:
+                        shown = _attachment_returned(
+                            document, query, returned.get(document.relative_path, ""), snapshot, label, item.fields,
+                        )
+                        if isinstance(shown, tuple):
+                            requests = item.fields or shown
+                        else:
+                            supplemental = shown
+                            scope["returned"] = shown
+                            requests = ()
+                    elif _ATTACHMENT.search(target):
+                        # A download or full audit has no column to attest. A GPU
+                        # name still needs to appear in a shortened response.
+                        audit = _parameter_audit(document.body)
+                        content = returned.get(document.relative_path, "")
+                        complete = bool(audit and audit in content)
+                        if re.search("下载|链接", target):
+                            scope["returned"] = _download_returned(document, content, audit) and (
+                                complete or not re.search("完整|全部|记录|核验|校验|审核|sha", target)
+                            )
+                        else:
+                            scope["returned"] = complete
+                        requests = ()
+                    elif records_requested and query.skus and label is None and not all(requests):
+                        # A neighbouring audit record cannot substantiate a different, unresolved field.
+                        scope["returned"] = False
                     if any(requests):
                         fields = document.specification_fields
                         if document.content_body:
@@ -396,6 +362,13 @@ def _apply_evidence_guidance(
                 elif page_type == "official_channels" and official_hotline(query.text):
                     absent = not hotline_line(document.body)
                     if passage is not None and not hotline_line(passage):
+                        scope["returned"] = False
+                elif page_type == "warranty_policy" and "consultation_hours" in query.intents:
+                    line = consultation_line(document.body)
+                    absent = not line
+                    # Only credit the original complete field, never a nearby
+                    # repair deadline or a schedule cut at the content limit.
+                    if not line or line != consultation_line(returned.get(document.relative_path, "")):
                         scope["returned"] = False
                 elif page_type == "driver_entry":
                     # Conditions are already bound to the individual board.
@@ -419,6 +392,8 @@ def _apply_evidence_guidance(
                     scope["returned"] = any(line(cell) in shown for cell in hit.measurements)
                 elif scope["returned"] and passage is not None:
                     scope["returned"] = _passage_supports(query, document, passage, requests)
+                if supplemental and scope["returned"]:
+                    supplemental_skus.update(sku.upper() for sku in query.skus)
             if document.video_details is not None:
                 scope.update(document.video_details)
             if status != "verified":
@@ -426,7 +401,15 @@ def _apply_evidence_guidance(
         scopes.append(scope)
     if candidates:
         response["candidateSkus"] = sorted(candidates)
+    if needs_parameter_sku:
+        response["answerGuidance"] += (
+            "参数表中的字段需要按完整产品编号（SKU）核对。若型号唯一，使用对应编号和参数表字段重新查询。"
+            "存在多个版本时请先确认具体编号，不要用网页概览代替附件。"
+        )
     statuses = {scope["status"] for scope in scopes}
+    if supplemental_skus:
+        models = f" {'、'.join(sorted(supplemental_skus))} 的" if len(scopes) > 1 else ""
+        response["answerGuidance"] += f"引用{models}附件新增字段时，注明来自该型号的官网参数表。"
     if statuses == {"verified"} and all(scope["returned"] for scope in scopes):
         if len(scopes) > 1:
             response["evidenceScopes"] = scopes

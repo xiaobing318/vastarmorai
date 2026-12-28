@@ -79,7 +79,7 @@ def build_snapshot(source: database.Snapshot) -> _MaterialSnapshot:
     # whole candidate if even one document is malformed.
     documents = [
         parse_document(path, raw, restricted=path in source.restrictions, managed=True)
-        for path, raw in source.documents.items()
+        for path, raw in database.snapshot_rows(source.documents.items())
     ]
     for i, doc in enumerate(documents):
         # The same body may have been rechecked since the last content revision.
@@ -165,6 +165,10 @@ class _ReadyIndex:
     vectors: retrieval.Vectors
 
 
+class KnowledgeRevisionChanged(RuntimeError):
+    """The knowledge snapshot changed before the search result could be returned."""
+
+
 class DatabaseIndex(MaterialIndex):
     """Keep the published and prepared documents separate until the database commits."""
 
@@ -196,7 +200,7 @@ class DatabaseIndex(MaterialIndex):
             result = search(self.settings, head, snapshot.knowledge, query, limit)
             if self._still_current(snapshot):
                 return result
-        raise RuntimeError("资料已经变化，请重新查询")
+        raise KnowledgeRevisionChanged("资料已经变化，请重新查询")
 
     def _refresh_vectors(self, snapshot: _MaterialSnapshot, head: database.Head) -> None:
         # Loading and verification happen on the lifespan worker. Queries take

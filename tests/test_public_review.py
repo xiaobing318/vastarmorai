@@ -304,8 +304,10 @@ async def test_finished_loop_rescans_same_revision_after_private_decision(audit,
 
 async def test_paused_review_does_not_starve_official_queue(audit, monkeypatch):
     runtime = audit.vision
+    turns = []
 
-    async def official(_worker, _probe):
+    async def official(_worker, _probe, *, interleave):
+        turns.append(interleave)
         runtime._stop.set()
         return True
 
@@ -315,6 +317,7 @@ async def test_paused_review_does_not_starve_official_queue(audit, monkeypatch):
     runtime.generate = AsyncMock(side_effect=_Pause)
     async with asyncio.timeout(3):
         await runtime._loop(audit.probe)
+    assert turns == [False]
     runtime.generate.assert_awaited_once()
     assert not audit.saved
 

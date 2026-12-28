@@ -111,7 +111,9 @@ export class PreviewTurn {
 	}
 }
 
-export function observeMaterials(db: Dexie, first: DatabaseMessage, final: DatabaseMessage,
+export function observeMaterials(db: Dexie,
+	first: Pick<DatabaseMessage, 'id' | 'parent' | 'convId'>,
+	final: Pick<DatabaseMessage, 'id' | 'convId' | 'content'>,
 	display: (items: PreviewItem[]) => void) {
 	const { convId, id: answer, content } = final;
 	const subscription = liveQuery(async () => {

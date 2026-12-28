@@ -10,24 +10,24 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ## 1. 安装与首次启动
 
-从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.22.0 为例。后续版本请替换示例中的版本号。
+从 [GitHub Releases](https://github.com/xiaobing318/vastarmorai/releases) 下载与系统匹配的安装包和同版本的 `SHA256SUMS`。以下以 0.22.1 为例。后续版本请替换示例中的版本号。
 
 | 系统 | 安装包 | 校验后安装 |
 | --- | --- | --- |
-| Windows 11 x64 | `vastarmorai-0.22.0-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
-| Ubuntu 26.04 x64 | `vastarmorai-0.22.0-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.22.0-linux-x86_64.deb`，在应用菜单启动 |
+| Windows 11 x64 | `vastarmorai-0.22.1-windows-x86_64.msi` | 双击 MSI 为当前用户安装，使用桌面快捷方式启动 |
+| Ubuntu 26.04 x64 | `vastarmorai-0.22.1-linux-x86_64.deb` | 在下载目录执行 `sudo apt install ./vastarmorai-0.22.1-linux-x86_64.deb`，在应用菜单启动 |
 
-在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.22.0-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
+在下载目录核验完整性。Windows PowerShell 执行 `Get-FileHash .\vastarmorai-0.22.1-windows-x86_64.msi -Algorithm SHA256`，与清单中同名文件的值逐位比对。Ubuntu 执行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所选 DEB 显示 `OK`。任何不符都应停止。程序和更新流程未增加数字签名校验，同一来源的摘要无法独立证明发布者身份，请只使用可信来源的安装包。
 
 ### 选择用户配置
 
 **首次安装**　在启动页选择“新建配置”，或执行 `vastarmorai-cli --Initialize`。按第 2 节准备模型。配置完整时自动启动，已有后台服务时直接连接。
 
-**沿用 V5**　0.22.0 使用 V5 配置和格式 2 资料库。新部署请从空目录开始。已有兼容配置的用户先[停服并备份完整数据目录](docs/environment.md#7-切换目录与备份)，升级后核对原件、审核状态和当前使用的版本。新增的推理设置缺省为自动，原有采集参数保持不变。后台并发需按新策略重新校准，未校准时单路运行。
+**沿用 V5**　0.22.1 使用 V5 配置和格式 2 资料库。新部署请从空目录开始。已有兼容配置的用户先[停服并备份完整数据目录](docs/environment.md#7-切换目录与备份)，升级后核对原件、审核状态和当前使用的版本。新增的推理设置缺省为自动，原有采集参数保持不变。后台并发需按新策略重新校准，未校准时单路运行。
 
 **回滚前**　请保留配套的旧程序和停服备份。数据库格式号相同也可能存在功能差异。例如 0.20.0 无法读取仅保存原件的条目。首次初始化或启动时仍会自动移除两项旧扫描设置。若自定义预设曾依靠目录匹配模型，请在 INI 中用 `model` 指定模型文件或首分片，并按需填写投影和草稿模型路径。
 
-**从 V4 切换到 V5**　0.22.0 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
+**从 V4 切换到 V5**　0.22.1 只接受 `configurationVersion` 为数值 `5` 的[运行配置](vastarmorai.json)。程序拒绝 V4 配置及旧版目录布局，不会自动转换。0.11.0 的导入入口已移除。请勿直接修改旧文件中的版本号。
 
 1. 用旧版记下数据根目录、配置路径和模型位置，确认需要保留的会话、资料、附件和密钥。停止服务，退出所有窗口和独立 MCP，备份完整数据目录、外部自定义文件及旧安装包。
 2. 如需卸载并清理旧数据，请在切换前用旧版的卸载工具操作，先核对目标目录。清理范围仅限已登记且能确认归属的文件。**没有备份时，删除的数据无法恢复。**
@@ -36,7 +36,7 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 ### 文件存放位置
 
-程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.22.0\` 或 Linux 的 `/usr/lib/vastarmorai/0.22.0/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
+程序文件位于 Windows 的 `%LOCALAPPDATA%\Programs\vastarmorai\0.22.1\` 或 Linux 的 `/usr/lib/vastarmorai/0.22.1/`。请编辑启动页所示的用户文件，程序目录中的 `defaults/` 只提供模板和说明。
 
 源码版与安装版共用同一数据根目录，下文以 `H` 表示。Windows 默认使用 `%LOCALAPPDATA%\vastarmorai`，Linux 默认使用 `$XDG_DATA_HOME/vastarmorai`，未指定有效的系统数据目录时使用 `~/.local/share/vastarmorai`。设置 `VASTARMORAI_HOME` 可直接指定完整的根目录。Linux 优先读取 `~/.config/vastarmorai/vastarmorai.conf`，只有文件不存在时才读取环境变量。
 
@@ -112,7 +112,7 @@ Windows PowerShell 在版本化程序目录使用 `.\vastarmorai-cli.exe`，Linu
 | --- | --- |
 | `--Help` | 单独显示帮助 |
 | `--Version` | 显示程序版本 |
-| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.22.0` 要求匹配指定标签，不解包或安装 |
+| `--VerifyPackage --Package FILE --Sha256 HASH` | 只读校验本平台安装包的产品身份、架构、SHA-256 和版本。可加 `--Tag vastarmorai-v0.22.1` 要求匹配指定标签，不解包或安装 |
 | `--Initialize` | 初始化当前数据根目录并显示默认配置路径，已有 V5 配置会保留 |
 | `--Doctor` | 检查配置、模型路径、前端资源和端口等，不启动服务 |
 | `--Start`、`--Restart` | 前台启动或重启，增加 `--Detach` 切换为后台运行 |
@@ -244,6 +244,14 @@ V5 默认关闭定时更新，开启混合检索。嵌入服务使用自动模�
 默认组合最多同时接收 2 GiB 普通模型正文，最大组合为 64 GiB。还需为转发、数据复制和推理预留内存。公网反向代理可能设置了更低的大小或时间限制。控制和查询、恢复流、其他读取分别保留 4、8、16 路，使用较小的正文预算。MCP 和会话归档保留各自限制。
 
 新装和升级均以 `gateway.enableCorsProxy` 为准，缺省关闭。公网聊天、内置两个同源 MCP 和服务器侧联网搜索仍可用，系统代理不变。旧的 `--ui-mcp-proxy`、`--webui-mcp-proxy` 及其反向和下划线写法会被忽略。`--agent`、`-ag`、`--no-agent`、`-no-ag` 同时修改上游工具和代理开关，与受管设置冲突，启动前请从 `llamaServer.arguments` 移除。内置 MCP 无需启用 llama-server 的本机工具。
+
+### 聊天工具授权
+
+在聊天页选择 **Settings → Tools**，展开对应的 MCP 服务，分别检查工具是否启用和是否勾选 **Always allow**。同名工具的许可只属于所选服务。服务返回完整清单后，已撤下、定义变更或更换地址的工具需要重新确认。其他工具的许可保留。未保存的编辑和失败的探测不会撤销授权。
+
+同一浏览器中打开多个同源页面时，已保存的工具许可会同步到其他页面。各页仍须核对服务和工具定义。只在当前会话有效的许可不会转移到新页面。设置页也会列出已成功探测但尚未连接的服务工具，实际调用需要先建立连接。
+
+自定义服务若带用户名、密码、查询参数、地址片段、非空请求头或代理凭据，本页的授权在刷新后需要重新确认。浏览器无法写入本地存储时，授权变更可能无法跨刷新保存。更新前已勾选且没有旧定义记录的自定义工具，以首次成功读取的清单为准。若服务曾更换，请先取消旧许可，再核实地址和工具。
 
 ### 资料库工作台
 

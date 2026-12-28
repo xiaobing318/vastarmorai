@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import combinations
 import re
 
+from vastarmorai_mcp_materials import markdown_tables
 from vastarmorai_mcp_materials.knowledge_metrics import MEASUREMENT
 from vastarmorai_mcp_materials.knowledge_readings import (
     comparison_parts, comparison_sentence, terminal_value, unambiguous_metric,
@@ -144,8 +145,20 @@ def table_rows(text):
         yield _Reading(labels, False, _decimal(value) if labels else value, unit, key, comparison)
 
 
+def table_and_prose(text):
+    """Keep polarity checks, but never compare a typed terminal amount again without its heading."""
+    rows = table_rows(text)
+    if ("|" in text and "---" in text and (amount := MEASUREMENT.search(text))
+            and (pair := markdown_tables.row(text))):
+        rows = tuple(rows)
+        if any(row.labels and row.column[2] == len(pair[1]) - 1 for row in rows):
+            text = text[:amount.start()]
+    return rows, text
+
+
 def _readings(text):
-    yield from table_rows(text)
+    rows, text = table_and_prose(text)
+    yield from rows
     text = _CONTINUATION.sub(r"\1 ", text)
     for line in re.split(r"[\r\n。！？；;]|(?<!\d)\.(?=\s|$)", text):
         if reading := _line(line):

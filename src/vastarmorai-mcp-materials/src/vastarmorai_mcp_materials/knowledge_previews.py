@@ -7,6 +7,7 @@ import json
 from operator import itemgetter
 import re
 
+from .evidence_projection import digest
 from .fragment_scope import unavailable_frames, frame_key, searchable, serving_copy
 from . import database, knowledge, knowledge_metrics as metrics, knowledge_verify, preview_candidates
 from .preview_candidates import CANDIDATE_LIMIT as _LIMIT
@@ -120,7 +121,7 @@ def _pieces(fact: str) -> list[str]:
     return result
 
 
-def _fact_kind(part: dict, fact: str) -> str | None:
+def _fact_kind(part: dict, fact: str, markdown=None) -> str | None:
     # Later fragments of a long PDF page have no raster of their own.
     if _PAGE.fullmatch(part.get("location", "")):
         return "pdf"
@@ -128,6 +129,8 @@ def _fact_kind(part: dict, fact: str) -> str | None:
         # HTML and Office illustrations also carry neighbouring text. A
         # nearby paragraph does not attest to the contents of the image.
         return "image" if fact in part.get("approved", ()) else None
+    if markdown:
+        return "table"
     lines = fact.splitlines()
     header = knowledge._CELL.sub("", lines[0])
     return "table" if len(lines) > 1 and knowledge._table_heading(header) else "text"
@@ -207,16 +210,26 @@ def picture_lines(entry, candidate, exclusions):
     return lines
 
 
+def _markdown_candidate(entry, index, number, columns):
+    # A projected fact number can change after a sibling is revoked. Bind the
+    # selected columns to the sealed occurrence, including its physical line.
+    ref = entry["fragments"][index]["factRefs"][number]
+    key = digest([entry["stamp"], index, ref, columns])
+    return _candidate(entry, index, "table", fact=number, rows=[ref["row"]], columns=columns, markdown=key)
+
+
 def _fact_candidate(entry, block, fact, selection):
     part = entry["fragments"][block.index]
-    kind = _fact_kind(part, fact)
+    position = part["facts"].index(fact)
+    markdown = knowledge._markdown_row(part, position)
+    kind = _fact_kind(part, fact, markdown)
     if not kind:
         return None
-    projection = selection.focus(fact)
+    projection = selection.focus(fact, markdown)
     if not (block.verified or block.related or selection.query in _normalise(projection)
             or knowledge._terms(selection.query).intersection(knowledge._terms(_normalise(projection)))):
         return None
-    proof = {"fact": part["facts"].index(fact)}
+    proof = {"fact": position}
     if kind in {"image", "pdf"}:
         proof = _picture_proof(part, fact, projection)
     elif kind == "table":
@@ -224,13 +237,17 @@ def _fact_candidate(entry, block, fact, selection):
         wanted = iter(projection.splitlines())
         expected = next(wanted, None)
         rows, omitted = [], set()
-        for rendered, number, hidden in knowledge._table(lines, selection):
+        for rendered, number, hidden in knowledge._table(lines, selection, markdown):
             if rendered == expected:
                 rows.append(number)
                 omitted.update(hidden)
                 expected = next(wanted, None)
         if expected is not None or not rows:
             return None
+        if markdown:
+            columns = [key for key in knowledge._markdown_columns(markdown, selection)
+                       if key not in omitted and markdown[1][key]]
+            return _markdown_candidate(entry, block.index, position, columns) if columns else None
         # Exclude a column if any selected nonempty value was withheld. A
         # genuine sparse cell remains blank under its original heading.
         columns = [n for n, key in enumerate(knowledge._cells(lines[0])) if key not in omitted]
@@ -281,7 +298,7 @@ def candidates(entries: dict, retained: list, ranked: list, selection: knowledge
                 candidate = _fact_candidate(entries[block.owner], block, block.facts[number], selection)
                 if not candidate:
                     continue
-                if not block.verified:
+                if not block.verified and "markdown" not in candidate["proof"]:
                     returned.setdefault((entries[block.owner]["dataset"], block.facts[number]), row)
                 if candidate["kind"] in {"image", "pdf"}:
                     include(candidate, row)
@@ -342,7 +359,8 @@ def resolve(entries: dict, candidate: dict, *, exclusions: set | None = None) ->
         if type(number) is not int or number < 0:
             return None
         fact = part["facts"][number]
-        if not kind or kind != _fact_kind(part, fact) or not knowledge._public(fact):
+        markdown = knowledge._markdown_row(part, number)
+        if not kind or kind != _fact_kind(part, fact, markdown) or not knowledge._public(fact):
             return None
         if kind in {"image", "pdf"}:
             picture_lines(entry, candidate, exclusions)
@@ -353,6 +371,13 @@ def resolve(entries: dict, candidate: dict, *, exclusions: set | None = None) ->
                 return None
             text = "\n".join(pieces[i] for i in proof["parts"])
             return {"text": text} if knowledge._public(text) else None
+        if markdown:
+            titles, values = markdown
+            columns = proof["columns"]
+            if (not _indices(columns, len(titles)) or candidate != _markdown_candidate(entry, index, number, columns)
+                    or type(proof["rows"][0]) is not int):
+                return None
+            return {"columns": [titles[i] for i in columns], "rows": [[values[i] for i in columns]]}
         lines = fact.splitlines()
         titles = knowledge._cells(lines[0])
         if (set(proof) != {"stamp", "fact", "columns", "rows"}

@@ -321,6 +321,27 @@ def test_failure_persisting_interruption_holds_lease_for_verified_recovery(tmp_p
     assert states(path)[task["id"]] == (FIRST, "incomplete")
 
 
+@pytest.mark.parametrize("finishes", [True, False])
+def test_admin_listener_can_finish_pending_resolution_within_shared_stop_budget(monkeypatch, finishes):
+    root = Path(__file__).resolve().parents[1]
+    config = SimpleNamespace(path=state.default_config_path(), log_dir=state.paths().state / "logs",
+                             raw=json.loads((root / "vastarmorai.json").read_bytes()))
+    manager = Supervisor(config, run_id=FIRST)
+    calls = []
+
+    def join(timeout):
+        calls.append(timeout)
+
+    thread = SimpleNamespace(join=join, is_alive=lambda: not (finishes and calls))
+    manager.admin = SimpleNamespace(stop=lambda: None, thread=thread)
+    monkeypatch.setattr(lifecycle_gate, "maintenance_pending", lambda: False)
+    monkeypatch.setattr(manager, "log", lambda _: SimpleNamespace(exception=lambda *args: None))
+    assert manager.shutdown() is finishes
+    assert len(calls) == 1 and 0 < calls[0] <= 20
+    if not finishes:
+        assert "管理服务线程仍在运行" in manager.runtime["cleanupError"]
+
+
 @pytest.mark.parametrize("correct", [True, False])
 def test_supervisor_stops_admission_before_scheduler_and_requires_exact_gateway_reply(monkeypatch, correct):
     root = Path(__file__).resolve().parents[1]

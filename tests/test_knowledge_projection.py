@@ -363,3 +363,49 @@ async def test_partial_text_failure_was_not_a_pixel_send():
     result = await reader.read(4)
     assert result["skipDetails"] == [{"location": location, "reason": "missing", "attempts": 3}]
     assert reader.seen[location] == 4 and "textOnly" not in result
+
+
+@pytest.mark.parametrize("rounds", [1, 2, 3])
+async def test_retired_picture_attempts_resume_only_the_correct_input(repo, service, monkeypatch, rounds):
+    pytest.importorskip("PySide6.QtPdf")
+    runner, ready = service
+    location = "PDF 第 1 页"
+    sent = []
+
+    async def reply(client, slot, fragment, context):
+        if fragment["location"] == location:
+            sent.append((fragment["text"], bool(fragment["image"])))
+            if not fragment["image"]:
+                raise EmptyMaterial
+            if runner.vision.identities["visual"] != "A":
+                raise MissingSummary(location)
+        return {**worker.understand.extract(fragment), "summary": "柱状图"}
+
+    async def describe(client, slot, fragments):
+        return "设备资料"
+
+    monkeypatch.setattr(worker.understand, "understand", reply)
+    monkeypatch.setattr(worker.understand, "synthesize", describe)
+    submit(runner.queue, _pdf([_PAGE, _EXTRA]), "周期.pdf")
+    runner = await _resume(runner, ready, "A")
+    before = repo.head()
+    assert sent == [("1", True)]
+    runner.vision.identities["visual"] = ""
+    _select(runner.vision, "low")
+    assert not await runner.step(ready)
+    assert await runner.step(ready)
+    assert sent[-1] == ("1", False)
+    runner = await _resume(runner, ready, "A")
+    assert repo.head() == before and len(sent) == 2
+    runner.vision.identities["visual"] = "B"
+    _select(runner.vision, "low")
+    assert not await runner.step(ready)
+    for _ in range(rounds):
+        runner.retry_at = 0
+        assert await runner.step(ready)
+    runner = await _resume(runner, ready, "A")
+    assert repo.head() == before and sent[2:] == [("", True)] * rounds
+    await _resume(runner, ready, "C")
+    assert sent == [("1", True), ("1", False)] + [("", True)] * 3
+    item, = repo.snapshot().knowledge.values()
+    assert item["skipDetails"] == [{"location": location, "reason": "missing", "attempts": 3}]

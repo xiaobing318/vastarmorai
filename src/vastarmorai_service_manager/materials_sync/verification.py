@@ -469,6 +469,13 @@ def render(path: str, record: Record, previous: MaterialDocument | None, assets:
         metadata["image_transcription_status"] = qr_status
         if qr_status == "unverified" and not restricted:
             metadata["transcription_status"] = "not_required"
+    if record.page_type == "news_article" and previous and extra and not restricted:
+        # The retained transcript covers its original illustrations only.
+        original = previous.metadata.get("asset_urls", ())
+        same = len(original) == len(record.asset_urls) and all(
+            _same_link(old, current) for old, current in zip(original, record.asset_urls)
+        )
+        metadata["image_transcription_status"] = previous.metadata["image_transcription_status"] if same else "partial"
     # An attachment, title color or banner cannot verify claims in the introduction images.
     if (record.page_type == "product_detail" and not restricted
             and any(section.startswith(f"## {_PRODUCT_TRANSCRIPT}\n") for section in extra)):

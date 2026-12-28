@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ApiError, adminApiPrefix, knowledgeRoot as root, type api, type Localize } from './api';
-  import { approvalLabel, unverifiedCount, caption, deferredReason, proofLabel, proofState, type Proof, skipNote, skippedLocations, type EntryDetail } from './knowledge';
+  import { locationLabel, approvalLabel, unverifiedCount, caption, deferredReason, proofLabel, proofState, type Proof, skipNote, skippedLocations, type EntryDetail } from './knowledge';
   import { readMaterial, writeMaterial, unknownWrite, libraryError, type Edition } from './materials';
   import MaterialProcessing from './MaterialProcessing.svelte';
   import MaterialEvidence from './MaterialEvidence.svelte';
   import MaterialDownload from './MaterialDownload.svelte';
+  import KnowledgeComparison from './KnowledgeComparison.svelte';
 
   type Decision = { action: 'reprocess' | 'withdraw' | 'approve' | 'reject' | 'revoke';
     fragment?: number; fact?: number; text?: string; kind?: Proof['kind']; locator?: string };
@@ -19,7 +20,7 @@
   let read = $state.raw<{ revision: string; entry: EntryDetail }>();
   let error = $state<unknown>(null), writeError = $state<unknown>(null);
   let submitting = $state(false), decision = $state.raw<Decision>();
-  let index = $state(0), missing = $state(false);
+  let index = $state(0);
   const item = $derived(read?.entry);
   const original = $derived(adminApiPrefix + root + '/original?' + new URLSearchParams({ id, revision }));
   const stale = $derived(read && read.revision !== revision);
@@ -36,7 +37,6 @@
   async function load() {
     read = undefined;
     writeError = error = null;
-    missing = false;
     try {
       const result = await readMaterial<{ revision: string; entry: EntryDetail }>(request, root + '/entry?' + new URLSearchParams({ id }), signal);
       if (!signal.aborted) {
@@ -52,7 +52,16 @@
   }
 
   onMount(() => {
+    const opener = document.activeElement;
     dialog.showModal();
+    // Native focus restoration does not scroll after the list reflows behind the dialog.
+    dialog.addEventListener('close', () => {
+      if (!(opener instanceof HTMLButtonElement) || !opener.isConnected || document.activeElement !== opener) return;
+      const rect = opener.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight) {
+        opener.scrollIntoView({ block: 'center', inline: 'nearest' });
+      }
+    }, { once: true });
     void load();
     return () => controller.abort();
   });
@@ -128,7 +137,7 @@
           <p class="quiet">{t('这些位置没有有效说明，不参与问答。', 'These locations have no usable analysis and are excluded from answers.')}</p>
           <ul>
             {#each skippedLocations(item) as part}
-              <li>{part.location} · {skipNote(part, t)}</li>
+              <li>{locationLabel(part, t)} · {skipNote(part, t)}</li>
             {/each}
           </ul>
         </details>
@@ -156,7 +165,7 @@
           <select bind:value={index}>
             {#each item.fragments as part, i}
               <option value={i}>
-                {i + 1} · {part.location}
+                {i + 1} · {locationLabel(part, t)}
                 {#if part.unreviewedText?.length} · {t('待补原文', 'Unreviewed text')} {part.unreviewedText.length}{/if}
                 {#if unverifiedCount(part)} · {t('待补复核', 'Awaiting verification')} {unverifiedCount(part)}{/if}
                 {#if part.frameSafety} · {t('暂停公开', 'Not public')}{/if}
@@ -178,24 +187,12 @@
               {t('仅记录人工核准，当前仍不公开。', 'Manual approval records the decision only. This segment remains unavailable for public answers.')}
             </p>
           {/if}
-          <div class="compare">
-            <section>
-              <h3>{t('原本', 'Original')} · {fragment.location}</h3>
-              {#if /\.(png|jpe?g)$/i.test(item.name) && !missing}
-                <img src={original + '&inline=1'} alt={t('原图预览', 'Original image preview')}
-                  onerror={() => missing = true} />
-              {/if}
-              {#if fragment.text}<p class="transcript">{fragment.text}</p>{/if}
-              {#if fragment.visual && (!/\.(png|jpe?g)$/i.test(item.name) || missing)}
-                <p class="quiet">{t('此片段含图像，请下载原件按片段位置核对。', 'This segment contains an image. Download the original to review it at this location.')}</p>
-              {/if}
-              {#if fragment.records?.length}
-                <details>
-                  <summary>{t('原始记录', 'Source records')} · {fragment.records.length}</summary>
-                  <pre>{JSON.stringify(fragment.records, null, 2)}</pre>
-                </details>
-              {/if}
-            </section>
+          <KnowledgeComparison {t} {fragment} src={/\.(png|jpe?g)$/i.test(item.name) ? original + '&inline=1' : ''}>
+            {#snippet decisions(sourceRecord: number | undefined)}
+              <MaterialEvidence {t} part={fragment} {sourceRecord} disabled={!!controlsDisabled} held={!!fragment.frameSafety}
+                onreview={(action, proof, text) => ask({ action, fragment: index, kind: proof.kind, fact: proof.index, text,
+                  locator: locationLabel(fragment, t) + ' · ' + proofLabel(proof, t) })} />
+            {/snippet}
             <section>
               <h3>{t('理解副本', 'Analysis')}</h3>
               <p class="transcript">{fragment.summary || t('尚无模型说明。', 'No model analysis yet.')}</p>
@@ -212,10 +209,7 @@
                 </details>
               {/if}
             </section>
-          </div>
-          <MaterialEvidence {t} part={fragment} disabled={!!controlsDisabled} held={!!fragment.frameSafety}
-            onreview={(action, proof, text) => ask({ action, fragment: index, kind: proof.kind, fact: proof.index, text,
-              locator: fragment.location + ' · ' + proofLabel(proof, t) })} />
+          </KnowledgeComparison>
           {#if !fragment.proofs && fragment.pending?.length}
             <h3>{t('待审核', 'Pending review')} · {fragment.pending.length}</h3>
             {#each fragment.pending as text, i}
@@ -299,22 +293,16 @@
   header { position: sticky; top: 0; z-index: 1; background: white; border-bottom: 1px solid var(--line); }
   header button { flex: none; }
   article { font-size: 14px; line-height: 1.65; }
-  details, h3, label, .compare, .account-dialog > .quiet { margin-top: 14px; }
+  details, h3, label, .account-dialog > .quiet { margin-top: 14px; }
   summary { color: var(--green); }
   .mono { font-size: 13px; }
-  .compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 8px; }
-  section { padding: 14px; max-height: 48vh; overflow: auto; }
+  section { padding: 14px; max-height: 48vh; overflow: auto; background: #f7faf7; }
   section h3 { margin: 0 0 7px; }
-  section + section { background: #f7faf7; }
-  .transcript, pre { white-space: pre-wrap; }
-  img { width: 100%; height: auto; max-height: 40vh; object-fit: contain; }
+  .transcript { white-space: pre-wrap; }
   .decision { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); flex-wrap: wrap; }
   .claim { flex: 1 1 18rem; min-width: 0; }
   .claim strong { color: var(--green); font-size: 13px; }
   .claim .feedback { margin-top: 6px; }
   .decision .actions { margin: 0; }
   ul { margin: 8px 0; padding-left: 20px; }
-  @media (max-width: 680px) {
-    .compare { grid-template-columns: minmax(0, 1fr); }
-  }
 </style>

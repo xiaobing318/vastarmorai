@@ -175,6 +175,7 @@ class Downloads:
                 if self.writes.materials_busy:
                     raise AdminError(409, "materials_busy")
                 self.writes.materials_busy = True
+                self.writes.preparing_export = True
             self.writes.active += 1
         self.tickets[identifier] = ticket
         ticket.task = asyncio.create_task(self._prepare(identifier, ticket, digest))
@@ -211,6 +212,7 @@ class Downloads:
             with self.writes.condition:
                 # The prepared file is independent of the live database.
                 if ticket.database:
+                    self.writes.preparing_export = False
                     self.writes.materials_busy = False
                 self.writes.active -= 1
                 self.writes.condition.notify_all()

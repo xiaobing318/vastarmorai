@@ -7,6 +7,9 @@ import re
 from collections import OrderedDict
 
 from starlette.requests import Request
+from vastarmorai_mcp_materials.knowledge_metrics import TEST_MATERIAL, inference_query
+from vastarmorai_mcp_materials.knowledge_readings import manual_source_references
+from vastarmorai_mcp_materials.query import MAX_QUERY_CHARACTERS
 from vastarmorai_mcp_materials.support import FAULT_TERMS, OFFICIAL_PRIORITY, driver_system_labels, support_intents
 from vastarmorai_mcp_materials.terms import _BOARD_SERIES, _SKU, _identities, _normalise, _search_text
 
@@ -23,10 +26,12 @@ _MATERIALS = {"get_products_info", "get_service_support_info", "get_sales_networ
               "get_social_media_info", "get_about_vastarmor_info"}
 _KNOWLEDGE = "get_knowledge_info"
 _OFFICIAL = re.compile(r"官网|官方网站|官方(?:资料|参数|规格|文档|信息|数据)")
-_MANUAL = re.compile(r"录入的?(?:资料|数据|文档)|后台(?:资料|数据|录入)|本地资料|知识库")
+_MANUAL = re.compile(
+    rf"录入\s*(?:(?:的\s*)?(?:资料|数据|文档)|的\s*{TEST_MATERIAL})|后台(?:资料|数据|录入)|本地资料|知识库"
+)
 _KNOWLEDGE_QUERY = re.compile(
     r"资料库|测试环境|性能(?:测试|数据|实测|对比)|大模型推理|推理性能|"
-    r"吞吐量|并发推理|推理速度|tokens?\s*/\s*s|speed[- ]?bench", re.I,
+    r"并发推理|推理速度|tokens?\s*/\s*s|speed[- ]?bench", re.I,
 )
 _DOCUMENT_QUERY = re.compile(r"(?:根据|查询|查看|检索).{0,10}(?:资料|文档|表格|图表|报告|照片|图片|示意图|截图)")
 _KNOWLEDGE_FOLLOW = re.compile(r"卡|并发|配置|模型|量化|差距|实测|延迟|速度|性能|测试|数据|提速|图表|核对|详细|复核|原件|更快")
@@ -50,7 +55,8 @@ _KNOWLEDGE_RULE = (
     "对照官网时分别标明两类来源，在末尾列出已用的官网链接。未提及的附加条件和限制无需评价。"
     "比较时说明比较依据，区分实测与推断。不同对象只在用户要求时比较。"
     "画面观察只描述直接可见的内容，不据此猜测型号、身份、性能或用途。"
-    "所问条件没有数据时明确说明缺项。无需生成图片链接或承诺展示原件。"
+    "所问条件没有数据时明确说明缺项。资料预览由界面单独核验和展示，不能从工具文字判断有无图片。"
+    "用户要求看图时，可提示查看回答下方的相关资料（如有）。不生成图片链接，不断言图片已展示或无法展示。"
 )
 _LOOKUP = (
     "你只负责检索。立即为最后一个用户问题调用最匹配的资料工具，用上下文补齐主语，保留本轮条件。"
@@ -79,7 +85,7 @@ _LOOKUP_LIMIT = 1024
 _WEB_CHECK = "完整型号在本轮资料中查无记录时，只用联网工具核对官网原文，不再并行重复检索同一缺项。"
 _GROUNDING = (
     "凡是关于瀚铠或其官网、产品、服务的问题和追问，必须先调用对应的资料工具，拿到本轮结果后再回答。"
-    "用上下文补全型号和问题，官网页脚、客服热线和官方社交账号用 get_social_media_info，说明书用 "
+    "用上下文补全型号和问题，官网页脚、热线号码和官方社交账号用 get_social_media_info，说明书和售后咨询时间用 "
     "get_service_support_info。不能以旧对话中的工具结果代替本轮核验。"
     "只引用本轮工具返回的有效正文、链接和核验日期，明确区分历史记录和当期核验。"
     "用户要求简短引用说明书读数时，按原顺序抄录匹配的整条读数和适用条件，另列出处。"
@@ -189,6 +195,34 @@ def _customer_followup(text: str, previous: str, called: set[str]) -> bool:
     return False
 
 
+# An imported copy of a website file is one source. Keep a separate mention
+# of the live catalogue when the user explicitly compares the two.
+_SITE = rf"(?:(?:{_BRAND.pattern})\s*)?(?:{_OFFICIAL.pattern})"
+_IMPORT = r"(?:录入|上传|导入)(?:\s*(?:[到至]\s*)?(?:后台|本地|资料库|知识库))?\s*的"
+_IMPORTED_WEBSITE = re.compile(
+    rf"(?<!没有)(?<![未不]){_IMPORT}\s*{_SITE}"
+    rf"|(?:从|自)\s*{_SITE}\s*(?:下载(?:后|并|再)\s*)?{_IMPORT}(?:\s*{_SITE})?", re.I,
+)
+_EXCLUDED_SOURCE = re.compile(
+    r"(?:(?<![未不])排除掉?|(?:不(?:[要用必能可得应]|需要|允许)?|无[需须]|禁止|别|勿)\s*"
+    r"(?:(?:再|改为?|直接|另外)\s*)?"
+    r"(?:从|去|到|拿|补?查(?:询|看)?|看|[使引采]?用|参考|访问|检索|对[照比]|考虑|包含))\s*"
+    rf"(?:(?:后台|本地)\s*)?(?:已经?\s*)?(?:{_SITE}|{_MANUAL.pattern})", re.I,
+)
+
+
+def _sources(text: str) -> tuple[bool, bool]:
+    """Return the requested website and knowledge sources without modifying the model prompt."""
+    # Collapse only adjacent provenance words. A separate catalogue after
+    # a conjunction is a second source, unless that lookup is negated.
+    references = _IMPORTED_WEBSITE.sub("录入资料", " ".join(text.split()))
+    references = _EXCLUDED_SOURCE.sub(" ", references)
+    manual = bool(_MANUAL.search(references))
+    if manual and "官网" in references and "用量" in references:
+        references = manual_source_references(references)
+    return bool(_OFFICIAL.search(references)), manual
+
+
 def _requires_materials(messages: list[dict], called: set[str]) -> bool:
     """Only the first generation of an identifiable brand enquiry needs a mandatory lookup."""
     text = _question(messages[-1])
@@ -197,22 +231,29 @@ def _requires_materials(messages: list[dict], called: set[str]) -> bool:
         return False
     if not text or re.search(r"(?:不是|并非|非)\s*(?:瀚铠|瀚鎧|vastarmor)", text, re.I):
         return False
+    official, manual = _sources(text)
+    if manual and not official:
+        return False
     if _BRAND.search(text) or _SKU.search(_normalise(text)):
         return True
     text = _search_text(text)
     if _OTHER_VENDOR.search(text):
         return False
     if (_customer_subject(text)
-            or re.match(r"^\s*(?:请)?(?:根据|查询|查看|检索|对照)\s*(?:官网|官方资料)", text)
-            or _OFFICIAL.search(text) and _MANUAL.search(text)):
+            or re.match(r"^\s*请?(?:根据|检索|对照|[只仅]?查[询看]?|[只仅]看)\s*(?:官网|官方网站|官方资料)", text)
+            or official and manual):
         return True
     if _new_topic(text):
         return False
     # 'called' comes from the last user turn alone, never the entire conversation.
-    if _FOLLOW.search(text) and (_MATERIALS & called or _OFFICIAL.search(text) and _KNOWLEDGE in called):
+    if _FOLLOW.search(text) and (_MATERIALS & called or official and _KNOWLEDGE in called):
         return True
     previous = next((_question(m) for m in reversed(messages[:-1]) if m.get("role") == "user"), "")
     return bool(previous and _customer_followup(text, previous, called))
+
+
+def _knowledge_query(text: str) -> bool:
+    return bool(_KNOWLEDGE_QUERY.search(text) or len(text) <= MAX_QUERY_CHARACTERS and inference_query(text))
 
 
 def _requires_knowledge(messages: list[dict], called: set[str]) -> bool:
@@ -221,9 +262,10 @@ def _requires_knowledge(messages: list[dict], called: set[str]) -> bool:
     if isinstance(content, list) and any(part.get("type") != "text" for part in content):
         return False
     text = _question(last)
-    if _OFFICIAL.search(text) or re.search(r"翻译|润色|改写|写代码|写一篇|写首|创作", text):
+    official, manual = _sources(text)
+    if official or re.search(r"翻译|润色|改写|写代码|写一?篇|写一?首|创作", text):
         return False
-    if _MANUAL.search(text) or _KNOWLEDGE_QUERY.search(text):
+    if manual or _knowledge_query(text):
         return True
     document = _DOCUMENT_QUERY.search(text)
     if not document and (_KNOWLEDGE not in called or _new_topic(text)
@@ -281,7 +323,7 @@ def _picture_lookup(message: dict, called: set[str], pictures: set[str], earlier
     text = _question(message)
     content = message.get("content")
     if (isinstance(content, list) and any(p.get("type") != "text" for p in content)
-            or _TOPIC_SWITCH.search(text) or _OFFICIAL.search(text) or _MANUAL.search(text)
+            or _TOPIC_SWITCH.search(text) or any(_sources(text))
             or _BRAND.search(text) or _SKU.search(_normalise(text))
             or re.search(r"翻译|润色|改写|写代码|写一?篇|写一?首|创作|如何截图|怎么截图", text)):
         return set()
@@ -289,7 +331,7 @@ def _picture_lookup(message: dict, called: set[str], pictures: set[str], earlier
         # For explicit references across turns let the model disambiguate
         # among previously observed sources without passing stale evidence.
         sources = earlier | (pictures or called)
-        if sources and _KNOWLEDGE_QUERY.search(text):
+        if sources and _knowledge_query(text):
             sources.add(_KNOWLEDGE)
         return sources
     return pictures if _PICTURE_ATTRIBUTE.search(text) else set()
@@ -298,7 +340,7 @@ def _picture_lookup(message: dict, called: set[str], pictures: set[str], earlier
 def _needs_supplement(messages: list[dict], latest: int) -> bool:
     """An explicit two-source question starts with the website, then requests local evidence once."""
     text = _question(messages[latest])
-    if not (_OFFICIAL.search(text) and _MANUAL.search(text)):
+    if not all(_sources(text)):
         return False
     called = {call.get("function", {}).get("name")
               for message in messages[latest + 1:] if message.get("role") == "assistant"

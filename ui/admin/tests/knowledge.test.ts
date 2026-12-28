@@ -1,11 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { adminApiPrefix, api, knowledgeRoot, setCsrf } from '../src/api.ts';
-import { analysisLevels, gapCount, rangeLabel, reviewable, textGaps, unverifiedRows, unverifiedCount, proofState, reviewRows, approvalLabel, batchCounts, batchIssue, batchOutcome, decisionAccepted, skipNote, skippedLocations, deferredReason, fileIssue, jobControls, matchingOriginal, officialScope,
-  collectionCounts, entryState, filterEntries, mergeStatus, officialState, targetName, uploadOrder, type Entry, type Upload } from '../src/knowledge.ts';
+import { adminApiPrefix, api, knowledgeRoot, readableError, setCsrf } from '../src/api.ts';
+import { analysisLevels, gapCount, rangeLabel, reviewable, textGaps, unverifiedRows, unverifiedCount, proofState, reviewRows, approvalLabel, batchCounts, batchIssue, batchOutcome, decisionAccepted, skipNote, skippedLocations, deferredReason, fileIssue, jobControls, jobMessage, matchingOriginal, officialScope,
+  collectionCounts, entryState, filterEntries, importNotice, mergeStatus, officialState, targetName, uploadOrder, type Entry, type Upload } from '../src/knowledge.ts';
 
 const t = (_zh: string, en: string) => en;
 const item = (name: string, size = 42): Upload => ({ name, file: { size } as File });
+
+test('known job progress follows the UI language and diagnostics remain intact', () => {
+  const status = '已有有效理解，等待合并核对';
+  assert.equal(jobMessage(status, t), 'Current analysis is valid. Waiting for the final check.');
+  assert.equal(jobMessage(status, zh => zh), status);
+  assert.match(jobMessage('处理策略或资料已变化，重新核对', t), /Checking again/);
+  assert.match(jobMessage('等待理解成功后替换原件', t), /replaced after successful analysis/);
+  assert.equal(jobMessage('全部资料未变化', t), 'All materials are unchanged.');
+  assert.match(jobMessage('三次未取得有效摘要，等待人工核查', t), /three attempts/);
+  assert.match(jobMessage('撤销目标已变化', t), /undo have changed/);
+  for (const text of ['原件已暂存 (part 2)', 'error 42', 'constructor', 'ready']) assert.equal(jobMessage(text, t), text);
+});
 
 test('folder imports strip one root and preserve paths, NFC, spaces and document relationships', () => {
   const name = '试验 + 甲 1.png';
@@ -35,6 +47,49 @@ test('batch count and byte limits are independent and include an optional web pa
   assert.ok(batchIssue('set', batch, 'https://example.org/', t));
   batch[0] = item('0.png', 1024 * 1024 + 1);
   assert.ok(batchIssue('set', batch, '', t));
+});
+
+test('web import failures and omitted decorations use the selected language without hiding diagnostics', () => {
+  for (const [message, expected] of [
+    ['文件含二进制内容或不支持的控制字符', /control characters/],
+    ['网页正文大小超限或为空', /5 MiB/],
+    ['静态网页无法读取', /static HTML/],
+    ['网页无可见正文', /visible content/],
+    ['无法在时限内从公开网络获取完整网页', /timed out/i],
+    ['无法从公开网络获取网页，请检查网址和网络连接', /connection/i],
+    ['正文配图下载失败，原资料未更改', /required image/i],
+    ['网页正文配图超过 16 张或引用过长', /16/],
+    ['有 1 张装饰性配图未保存', /^1 decorative image was not saved\.$/],
+    ['有 23 张装饰性配图未保存', /^23 decorative images were not saved\.$/],
+  ] as const) {
+    assert.equal(importNotice(message, zh => zh), message);
+    assert.match(importNotice(message, t), expected);
+  }
+  for (const raw of ['有 1 张装饰性配图未保存 (detail)', 'constructor', 'unknown error'])
+    assert.equal(importNotice(raw, t), raw);
+});
+
+test('local web page image errors show the numbered cause in the selected language', async context => {
+  const upload = knowledgeRoot + '/upload?id=batch&name=page.html';
+  const file = new File(['<p>test</p>'], 'page.html');
+  const original = globalThis.fetch;
+  context.after(() => { globalThis.fetch = original; });
+  const detail = '正文配图 #2 需要处理。';
+  for (const [reason, hint] of [
+    ['reference', /relative path.*Public web page/], ['missing', /same batch/],
+    ['format', /PNG/], ['size', /32 MiB/], ['unknown', /正文配图/],
+  ] as const) {
+    const body = { error: 'invalid_fields', detail, imageIssue: { position: 2, reason } };
+    globalThis.fetch = async () => Response.json(body, { status: 400 });
+    await assert.rejects(api(upload, 'POST', file), err => {
+      assert.equal(readableError(err, zh => zh), detail);
+      const english = readableError(err, t);
+      assert.match(english, hint);
+      if (reason !== 'unknown') assert.match(english, /^Body image #2/);
+      return true;
+    });
+    await assert.rejects(api(knowledgeRoot + '/commit', 'POST', {}), err => readableError(err, t) === detail);
+  }
 });
 
 test('only application/octet-stream uploads use the binary body and keep the session protections', async t => {
@@ -207,6 +262,18 @@ test('uncovered text keeps Unicode positions separate from unverified candidates
   assert.deepEqual(filterEntries([entry], 'Text', '', 'unverified'), [entry]);
   assert.deepEqual(analysisLevels([{}, part, {actualByStage: {understand: 'low', confirm: 'high'}}]), ['low', 'high']);
   assert.deepEqual(analysisLevels([{actualByStage: {understand: '', confirm: 'webui-max'}}]), ['']);
+});
+
+test('source cells retain their exact column after filtering and never bind a different row or text', () => {
+  const base = {kind: 'fact', stage: 'verify', index: 0, evidence: 0, decision: 'supported', row: 17} as const;
+  const source = {row: 17, text: '板卡乙 —', locator: '原件!B17', placeholder: true};
+  const part = {proofs: [{...base, index: 1, withheld: true}, base], candidates: ['板卡甲 240 W', source.text],
+    rows: [17, 17], worksheet: [{...source, row: 16}, source]};
+  const [second, first] = reviewRows(part);
+  assert.equal(second.source?.locator, '原件!B17');
+  assert.ok(second.source?.placeholder);
+  assert.equal(first.source, undefined);
+  assert.equal(reviewRows({...part, candidates: ['板卡甲', '板卡甲']})[0].source, undefined);
 });
 
 test('repeated source rows and records keep their original positions and withheld support stays pending', () => {

@@ -1,29 +1,35 @@
 <script lang="ts">
+  import { showMore } from './material-pages';
   import { ApiError, type api, type Localize } from './api';
-  import { approvalLabel, proofLabel, proofResult } from './knowledge';
+  import { approvalLabel, locationLabel, proofLabel, proofResult } from './knowledge';
   import { displayEffort } from './material-settings';
+  import { canDecide, filterReviews, groupReviews, reviewScopes, type ReviewFilter } from './material-reviews';
   import MaterialDownload from './MaterialDownload.svelte';
-  import { readMaterial, label, libraryError, root, type Edition, type ReviewDecision, type Reviews, type ReviewStatus } from './materials';
+  import { readMaterial, label, libraryError, root, type Edition, type Overview, type ReviewDecision, type Reviews } from './materials';
 
-  let { t, request, active, revision, busy, onreview, pending }: {
+  let { t, request, active, revision, busy, onreview, counts, decisionStatus = $bindable('pending') }: {
     t: Localize; request: typeof api; active: Edition; revision: string; busy: boolean;
-    onreview: (decision: ReviewDecision) => void; pending?: number;
+    onreview: (decision: ReviewDecision) => void; counts: Overview['reviewCounts']; decisionStatus: ReviewFilter;
   } = $props();
-  const states: ReviewStatus[] = ['pending', 'approved', 'rejected', 'revoked'];
+  const states: ReviewFilter[] = [...reviewScopes, 'approved', 'rejected', 'revoked'];
   let items = $state.raw<Reviews['items']>();
   let failure = $state<unknown>(null), refresh = $state(0);
-  let decisionStatus = $state<ReviewStatus>('pending'), search = $state(''), limit = $state(20);
+  let search = $state(''), limit = $state(20);
   let selection = $state<string[]>([]), confirmation = $state<HTMLDialogElement>();
   let action = $state<ReviewDecision['action']>('approve');
-  const selectable = $derived(decisionStatus === 'pending' || decisionStatus === 'approved');
-  const filtered = $derived((items ?? []).filter(item => item.status === decisionStatus &&
-    [item.title, item.url, item.text, item.scope, item.condition ?? '', item.path]
-      .some(value => value.toLowerCase().includes(search.trim().toLowerCase()))));
-  const chosen = $derived(filtered.filter(item => selection.includes(item.id)));
-  const unverified = (item: Reviews['items'][number]) => item.status === 'pending' &&
-    (item.method !== 'understanding' || item.proof?.stage !== 'verify');
-  const blocked = $derived(chosen.some(item => !!item.error || unverified(item)));
-  const disabled = $derived(busy || !chosen.length || chosen.length > 50);
+  const open = $derived(decisionStatus === 'pending' || decisionStatus === 'unverified');
+  const selectable = $derived(open || decisionStatus === 'approved');
+  const groups = $derived(groupReviews((items ?? []).map(item => item.locator?.startsWith('工作表 ')
+    ? { ...item, locator: locationLabel({ location: item.locator }, t) } : item)));
+  const stale = $derived(counts && (counts.pending !== groups.pending.length + groups.unverified.length ||
+    (counts.unverifiedCount != null && counts.unverifiedCount !== groups.unverified.length)));
+  const filtered = $derived(filterReviews(groups[decisionStatus], search));
+  const shown = $derived(filtered.slice(0, limit));
+  const chosen = $derived(shown.filter(item => selection.includes(item.id)));
+
+  function disabled(next: ReviewDecision['action']) {
+    return busy || !canDecide(chosen, next);
+  }
 
   function reset() {
     selection = [];
@@ -49,12 +55,12 @@
   });
 
   function confirm(next: ReviewDecision['action']) {
-    if (disabled || (next === 'approve' && blocked)) return;
+    if (disabled(next)) return;
     action = next;
     confirmation?.showModal();
   }
   function submit() {
-    if (disabled || (action === 'approve' && blocked)) return;
+    if (disabled(action)) return;
     confirmation?.close();
     onreview({ version: active.version, revision, ids: chosen.map(item => item.id), action });
   }
@@ -72,19 +78,15 @@
   {#if failure}
     <p class="feedback error" role="alert">{libraryError(failure, t)}</p>
   {:else if items}
-    {#if pending != null && pending !== items.filter(item => item.status === 'pending').length}
+    {#if stale}
       <p class="feedback warning" role="status">{t('待审核队列已变化。刷新可查看最新候选，当前勾选将清空。',
         'New queue available. Refreshing clears the current selection.')}</p>
-    {/if}
-    {#if decisionStatus === 'pending' && filtered.some(unverified)}
-      <p class="feedback warning">{t('待补复核', 'Awaiting verification')} · {filtered.filter(unverified).length}
-        {t('缺少独立复核记录，不能核准。', 'A verification record is required for approval.')}</p>
     {/if}
     <div class="toolbar">
       <label>{t('审核状态', 'Review status')}
         <select bind:value={decisionStatus} onchange={reset}>
           {#each states as key}
-            <option value={key}>{label(key, t)} · {items.filter(item => item.status === key).length}</option>
+            <option value={key}>{label(key, t)} · {groups[key].length}</option>
           {/each}
         </select>
       </label>
@@ -94,22 +96,29 @@
           aria-label={t('筛选审核记录', 'Filter reviews')} />
       </label>
     </div>
+    {#if decisionStatus === 'unverified' && filtered.length}
+      <p class="feedback warning">{t('缺少独立复核记录，不能核准。可拒绝不正确的候选，或等待后台完成复核。',
+        'Verification is missing. Approval is unavailable. Reject incorrect candidates or wait for verification.')}</p>
+    {/if}
+    {#if search.trim() && filtered.length}
+      <p class="matches quiet" role="status">{t('匹配记录', 'Matches')} · {filtered.length} / {groups[decisionStatus].length}</p>
+    {/if}
     {#if selectable && filtered.length}
       <div class="bar">
         <span aria-live="polite">{t('已选择', 'Selected')} {chosen.length} / 50</span>
         <div class="actions">
-          {#if decisionStatus === 'pending'}
-            <button class="reject" disabled={disabled} onclick={() => confirm('reject')}>{t('拒绝', 'Reject')}</button>
-            <button class="primary" disabled={disabled || blocked} onclick={() => confirm('approve')}>{t('确认并发布', 'Approve and publish')}</button>
+          {#if open}
+            <button class="reject" disabled={disabled('reject')} onclick={() => confirm('reject')}>{t('拒绝', 'Reject')}</button>
+            <button class="primary" disabled={disabled('approve')} onclick={() => confirm('approve')}>{t('确认并发布', 'Approve and publish')}</button>
           {:else}
-            <button class="revoke" disabled={disabled} onclick={() => confirm('revoke')}>{t('撤销核准', 'Revoke approval')}</button>
+            <button class="revoke" disabled={disabled('revoke')} onclick={() => confirm('revoke')}>{t('撤销核准', 'Revoke approval')}</button>
           {/if}
         </div>
       </div>
     {/if}
-    {#each filtered.slice(0, limit) as item (item.id)}
+    {#each shown as item (item.id)}
       <article>
-        <h3>{item.title}</h3>
+        <h3 data-page-start tabindex="-1">{item.title}</h3>
         <p class="quiet">{item.path}</p>
         <dl>
           <dt>{t('适用范围', 'Applies to')}</dt><dd>{item.scope || '—'}</dd>
@@ -133,7 +142,7 @@
         {#if item.status === 'pending' && item.deferred}
           <p class="feedback warning">{t('暂缓核准', 'Approval deferred')} · {item.deferred}</p>
         {/if}
-        {#if unverified(item)}
+        {#if decisionStatus === 'unverified'}
           <p class="feedback warning">{t('此项待补复核，不能核准。', 'Verification pending. Approval unavailable.')}</p>
         {/if}
         {#if item.error}
@@ -149,10 +158,17 @@
         </footer>
       </article>
     {:else}
-      <p class="empty" role="status">{t('没有符合条件的审核记录。', 'No matching reviews.')}</p>
+      <p class="empty" role="status">
+        {t('没有符合条件的审核记录。', 'No matching reviews.')}
+        {#if decisionStatus === 'pending' && !search.trim() && groups.unverified.length}
+          <button class="text-action" data-review="unverified" onclick={() => { reset(); decisionStatus = 'unverified'; }}>
+            {t('查看待补复核的候选', 'View candidates awaiting verification')} · {groups.unverified.length}
+          </button>
+        {/if}
+      </p>
     {/each}
     {#if filtered.length > limit}
-      <button class="text-action" onclick={() => limit += 20}>{t('查看更多', 'Show more')} · {limit} / {filtered.length}</button>
+      <button class="text-action" onclick={event => showMore(event.currentTarget, () => limit += 20)}>{t('查看更多', 'Show more')} · {limit} / {filtered.length}</button>
     {/if}
   {:else}
     <p class="center-state" role="status">{t('正在载入…', 'Loading…')}</p>
@@ -176,7 +192,7 @@
   {/each}</ul>
   <div class="actions">
     <button onclick={() => confirmation?.close()}>{t('取消', 'Cancel')}</button>
-    <button class="primary" disabled={disabled || (action === 'approve' && blocked)} onclick={submit}>{label(action, t)}</button>
+    <button class="primary" disabled={disabled(action)} onclick={submit}>{label(action, t)}</button>
   </div>
 </dialog>
 
@@ -187,11 +203,12 @@
   }
   header div { flex: 1 1 24rem; }
   .toolbar, .bar, article { padding: 16px var(--inset); }
+  label, .toolbar { min-width: 0; }
   .field { flex: 1 1 15rem; min-width: 0; }
   select, input { max-width: 100%; }
   input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--green); }
   .bar { position: sticky; top: 0; z-index: 1; background: var(--wash); color: var(--green); padding-block: 10px; }
-  .feedback, .text-action { margin: 12px var(--inset); }
+  .feedback, .text-action, .matches { margin: 12px var(--inset); }
   article { border-top: 1px solid var(--line); }
   article .feedback { margin-inline: 0; }
   dl { display: grid; grid-template-columns: minmax(4rem, max-content) minmax(0, 1fr); gap: 8px 20px; line-height: 1.6; }

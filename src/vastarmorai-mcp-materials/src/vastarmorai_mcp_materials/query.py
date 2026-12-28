@@ -4,8 +4,11 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from .documents import _ATTACHMENT_SOURCE, _attachment_field, _attachment_label, _full_record
 from .records import _ProductTarget, _Query
-from .support import FAULT_TERMS, driver_system_labels, driver_systems, support_intents
+from .support import (
+    FAULT_TERMS, consultation_hours, driver_system_labels, driver_systems, separate_policy_requests, support_intents,
+)
 from .terms import (
     _BOARD_EDITION, _BOARD_SERIES, _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR, _COLOR_FIELD_LABELS,
     _DRIVER_VERSION, _GPU, _MODEL_FIELD_LABELS, _PRO_GPU, _SKU, _colors, _identities, _search_text,
@@ -18,6 +21,9 @@ MAX_QUERY_TOKENS = 1024
 MAX_QUERY_SEGMENTS = 16
 _LATIN_TOKEN = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*")
 _HAN_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
+_ATTACHMENT_PREFIX = re.compile(
+    r"(?:(?:请问|比较|对比|请)\s*)*(" + _ATTACHMENT_SOURCE + r"(?:核验)?)\s*" + _SKU.pattern
+)
 _IDENTITY_FIELD_SUFFIX = re.compile(
     r"(?<![a-z0-9])(?:" + "|".join(re.escape(label) for label in sorted(_MODEL_FIELD_LABELS, key=len, reverse=True))
     + r")\s*(?:(?:[:：]|是|为|is\b)\s*)*$"
@@ -121,10 +127,11 @@ def _variant_comparison(text: str, gpu_end: int) -> tuple[str, ...]:
     return (*parts, prefix + text[start:])
 
 
-def _product_targets(text: str) -> tuple[_ProductTarget, ...]:
+def _product_targets(text: str, *, device_pattern: re.Pattern | None = None) -> tuple[_ProductTarget, ...]:
+    devices = (device_pattern,) if device_pattern else (_GPU, _PRO_GPU)
     mentions = sorted(
         (match.start(), match.end(), kind, match[0])
-        for kind, pattern in (("sku", _SKU), ("gpu", _GPU), ("gpu", _PRO_GPU))
+        for kind, pattern in (("sku", _SKU), *(("gpu", pattern) for pattern in devices))
         for match in pattern.finditer(text)
     )
     starts = [0]
@@ -150,7 +157,7 @@ def _product_targets(text: str) -> tuple[_ProductTarget, ...]:
     parts = []
     for start, end in zip(starts, [*starts[1:], len(text)], strict=True):
         group = text[start:end]
-        gpu = _GPU.search(group) or _PRO_GPU.search(group)
+        gpu = next((match for device in devices if (match := device.search(group))), None)
         if gpu and not _SKU.search(group):
             parts.extend(_variant_comparison(group, gpu.end()))
         else:
@@ -246,7 +253,47 @@ def _expand_compared_gpus(text: str) -> str:
     return "".join(expanded) + text[start:]
 
 
-def _prepare_query(query: str) -> _Query:
+def _share_parameter(target: _ProductTarget, request: _ProductTarget | None) -> _ProductTarget:
+    """Keep the model being asked about, without transferring a different board's identity."""
+    if (request is None or len(request.skus) != 1 or request.gpus
+            or request.colors or request.variants or request.capacities):
+        return target
+    sku, = target.skus
+    text = _SKU.sub(sku, request.text)
+    return replace(target, text=text, tokens=frozenset(_query_tokens(text)))
+
+
+def _parameter_targets(targets: tuple[_ProductTarget, ...]) -> tuple[_ProductTarget, ...]:
+    """Bind each consecutive list of bare SKUs before deduplicating fully specified requests."""
+    scoped = []
+    pending = []
+    prefix = ""
+    previous = None
+    for target in targets:
+        # “参数表 A 和 B 的热管” places the source before the models and the field after them.
+        source = _ATTACHMENT_PREFIX.fullmatch(target.text)
+        if source or (len(target.skus) == 1 and not _full_record(target.text) and not _attachment_field(target.text)):
+            if source:
+                prefix, previous = source[1], target
+            pending.append(target)
+            continue
+        if prefix and not _full_record(target.text):
+            text = f"{prefix} {target.text}"
+            target = replace(target, text=text, tokens=frozenset(_query_tokens(text)))
+        scoped.extend(_share_parameter(member, target) for member in pending)
+        scoped.append(target)
+        previous, prefix = target, ""
+        pending.clear()
+    scoped.extend(_share_parameter(member, previous) for member in pending)
+    unique = {}
+    for target in scoped:
+        label = _attachment_label(target.text) if target.skus else None
+        key = (target.skus, target.gpus, target.capacities, target.colors, target.variants, label) if label else target
+        unique.setdefault(key, target)
+    return tuple(unique.values())
+
+
+def _prepare_query(query: str, *, products: bool = False) -> _Query:
     if not isinstance(query, str):
         raise ValueError("query 必须是字符串")
     if len(query) > MAX_QUERY_CHARACTERS:
@@ -265,10 +312,16 @@ def _prepare_query(query: str) -> _Query:
     # Keep positions for “A 和 B Win10 驱动，A 和 B Win7 驱动”. The second A
     # acquires its own constraints only after the list boundaries are known.
     occurrences = _product_targets(text)
-    targets = tuple(dict.fromkeys(occurrences))
+    skus, gpus = _identities(text)
+    shared_fields = False
+    if products and skus and len(occurrences) > 1 and "驱动" not in text:
+        shared_fields = _full_record(text)
+        if not shared_fields and sum(len(target.skus) for target in occurrences) > len(skus):
+            from .evidence import _requested_specs
+            shared_fields = any(_requested_specs(text))
+    targets = _parameter_targets(occurrences) if shared_fields else tuple(dict.fromkeys(occurrences))
     if len(targets) > MAX_QUERY_SEGMENTS:
         raise ValueError(_segment_budget_error())
-    skus, gpus = _identities(text)
     capacities, workload = _requested_capacities(text)
     prepared = _Query(text, tokens, segments, skus, gpus, capacities, _colors(text), support_intents(text),
                       targets, _video_requested(text), _catalog_requested(text), workload)
@@ -470,7 +523,9 @@ def _support_queries(query: _Query) -> tuple[_Query, ...]:
             for group in _support_clause_groups(base.text):
                 group_fault = any(intent in FAULT_TERMS for clause in group for intent in support_intents(clause))
                 for clause in group:
-                    intents = support_intents(clause, fault_context=has_fault)
+                    intents = support_intents(
+                        clause, fault_context=has_fault, contact_context="consultation_hours" in base.intents,
+                    )
                     if group_fault or has_fault and _proposed_fault_cure(clause):
                         # An explicitly separate question keeps its own scope,
                         # while a proposed cure still requires fault evidence.
@@ -505,6 +560,41 @@ def _support_queries(query: _Query) -> tuple[_Query, ...]:
                 if len(scopes) > MAX_QUERY_SEGMENTS:
                     raise ValueError(_segment_budget_error())
     return tuple(scopes)
+
+
+def _contact_scopes(
+    text: str, scopes: tuple[_Query, ...], phone: str, remainder: str,
+) -> tuple[tuple[_Query, ...], tuple[_Query, ...]]:
+    """Return searchable requests and separate receipts for unsupported owners."""
+    missing: list[_Query] = []
+    if policies := separate_policy_requests(text):
+        # Rebind the policy topics only. Retain independent driver, fault,
+        # tutorial and wallpaper requests in their original scopes.
+        scopes = tuple(scope for scope in scopes if (
+            set(scope.intents) - {"warranty", "consultation_hours"}
+            or scope.video_requested or scope.catalog_requested or re.search(r"壁纸|wallpapers?", scope.text)
+        ))
+        # Bound the combined expansion before preparing a query per owner.
+        if len(scopes) + len(policies) > MAX_QUERY_SEGMENTS:
+            raise ValueError(_segment_budget_error())
+        for policy in policies:
+            part = replace(_prepare_query(policy.text), intents=(policy.topic,), support_scopes=())
+            if policy.allowed:
+                scopes += (part,)
+            else:
+                missing.append(part)
+    elif consultation_hours(text):
+        # The time question may be in the removed phone clause itself.
+        if phone and (not remainder or not any(
+            s.intents or s.gpus or s.skus or s.video_requested or s.catalog_requested
+            or re.search(r"壁纸|wallpapers?", s.text) for s in scopes
+        )):
+            scopes = ()
+        if not any("consultation_hours" in scope.intents for scope in scopes):
+            scopes = (_prepare_query("售后咨询时间"), *scopes)
+    if len(scopes) > MAX_QUERY_SEGMENTS:
+        raise ValueError(_segment_budget_error())
+    return scopes, tuple(missing)
 
 
 def _release_request(query: _Query) -> bool:

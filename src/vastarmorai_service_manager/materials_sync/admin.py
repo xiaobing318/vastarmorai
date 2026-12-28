@@ -17,6 +17,7 @@ from ..request_gate import Writes
 from . import catalog
 from .downloads import DOWNLOAD_PATH, Downloads
 from .limits import crawl_options
+from .pipeline.worksheet import annotate
 
 
 _BASE = API_PATH + "/materials-sync"
@@ -238,6 +239,11 @@ class MaterialsAdmin:
                     raise AdminError(400, "invalid_fields")
                 if action == "document":
                     result = repository.document(key, **_query_selection(request))
+                    if result:
+                        source = result.get("source", {})
+                        for kind in ("knowledge", "understanding"):
+                            if copy := source.get(kind):
+                                annotate(copy.get("fragments", []))
                 else:
                     result = repository.report(key)
         except catalog.StaleRevision:

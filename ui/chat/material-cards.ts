@@ -8,6 +8,17 @@ export const TILE = 1024;
 export const MAX_ZOOM = 8;
 const MAX_TILES = 16;
 
+export function observeCard(node: HTMLElement, update: (nearby: boolean) => void) {
+	// One observer per card. A layout change can queue both exit and re-entry
+	// before delivery, so only the last event describes the current viewport.
+	const observer = new IntersectionObserver((entries) => {
+		const last = entries.at(-1);
+		if (last) update(last.isIntersecting);
+	}, { rootMargin: '200px' });
+	observer.observe(node);
+	return () => observer.disconnect();
+}
+
 export function fit(image: Size, frame: Size): number {
 	if (!frame.width || !frame.height) return 1;
 	return Math.min(1, frame.width / image.width, frame.height / image.height);

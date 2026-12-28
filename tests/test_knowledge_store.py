@@ -94,6 +94,44 @@ def _withdraw(repo):
     return store.withdraw(repo, _Publisher(repo), _ID, repo.head().revision, lambda: False)
 
 
+def test_manual_catalog_searches_titles_and_scopes_same_names_by_dataset(repo):
+    name = "渲染组 A/速度_%+01.PNG"
+    one = dict(_request(repo, dataset="Alpha 组"), name=name)
+    two = dict(_request(repo, identifier=_OTHER, dataset="Beta 组", data=b"second"), name=name)
+    _publish(repo, one, two)
+    published = repo.head()
+    for historical in (False, True):
+        if historical:
+            _withdraw(repo)
+            third = _request(repo, identifier="3" * 32, dataset="另一组", data=b"third")
+            _publish(repo, dict(third, name=name))
+            assert repo.documents(q=name, origin="manual")["total"] == 3
+        params = dict(origin="manual", version=published.active, revision=repo.head().revision)
+        assert repo.documents(q=name.lower(), **params)["total"] == 2
+        assert repo.documents(q="速度XX+01", **params)["total"] == 0
+        assert repo.documents(q="核准事实", **params)["total"] == 2
+        for hidden in ("manual", one["id"], two["digest"], "projection ="):
+            assert repo.documents(q=hidden, **params)["total"] == 0
+        assert repo.documents(q="source_status", origin="official")["total"] == 0
+        assert repo.documents(q="AH-TEST", origin="official")["total"] == 1
+        row, = repo.documents(q="速度_%+", source="bETA", **params)["items"]
+        assert row["title"] == name and row["dataset"] == "Beta 组" and not row["sourceUrl"]
+        assert not repo.documents(q=name, source="other", **params)["items"]
+        assert not repo.documents(q=name, origin="official")["items"]
+        assert repo.documents(q=".png", page_size=1, page=2, **params)["items"] == [row]
+        assert repo.documents(q=name, status="restricted", **params)["total"] == int(historical)
+        assert repo.documents(q=name, status="unverified", **params)["total"] == 0
+        assert repo.documents(q=name, status="citable", **params)["total"] == 2 - int(historical)
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_catalog_body_uses_complete_delimiters(ending):
+    raw = '+++\ntitle = "A+++B"\nsource_kind = "manual"\n+++\n\n内容+++记录'
+    assert catalog._body(raw.replace("\n", ending)) == "内容+++记录"
+    assert catalog._body("正文+++示例+++末尾") == "正文+++示例+++末尾"
+    assert catalog._body("+++\ndigest = \"hidden\"\n+++") == ""
+
+
 def test_manual_pair_does_not_enter_official_pipeline(repo):
     item = _request(repo)
     report = _publish(repo, item)
@@ -356,6 +394,10 @@ def test_staged_original_is_downloadable_without_business_content(repo, state):
     assert store.original(repo, _ID) == (item["data"], item["related"])
     staged = store.entry(repo, _ID)
     assert staged["fragments"] == [] and staged["state"] == state
+    row, = repo.documents(origin="manual", status="unverified")["items"]
+    assert row["analysisState"] == state and not row["restricted"] and not row["citable"]
+    assert not repo.documents(origin="manual", status="restricted")["items"]
+    assert not repo.documents(origin="manual", status="citable")["items"]
     assert not repo.snapshot().knowledge
     assert store.list_entries(repo)[0]["fragments"] == 0
 

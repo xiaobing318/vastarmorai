@@ -22,6 +22,27 @@ from . import state
 from .providers import is_service_id
 
 
+_ACCEPT_TIMEOUT = 1.0
+
+
+def _accepted_by_owner(owner: tuple[int, float], server: tuple, client: tuple) -> bool:
+    """Only a live, matching process with no accepted socket yet may retry."""
+    pid, created = owner
+    try:
+        proc = psutil.Process(pid)
+        if abs(proc.create_time() - created) < 0.001:
+            found = any(
+                conn.laddr == server[:2] and conn.raddr == client[:2]
+                and conn.status == psutil.CONN_ESTABLISHED
+                for conn in proc.net_connections("tcp")
+            )
+            if proc.is_running():
+                return found
+    except (psutil.Error, OSError):
+        pass
+    raise httpx.ConnectError("MCP process identity could not be verified")
+
+
 class RouteRegistry:
     def __init__(self, source: Path, acknowledgement: Path, upstreams: dict[str, str],
                  validate: Callable[[dict], dict[str, str]], *, managed: list[dict] | None = None):
@@ -129,32 +150,42 @@ class RouteRegistry:
             await asyncio.gather(watcher, return_exceptions=True)
 
     def connection_trace(self, route: str):
-        pid, created = self.owners[route]
+        owner = self.owners[route]
+        connect_deadline = None
 
-        def accepted_by_owner(server: tuple, client: tuple) -> bool:
+        async def accepted(server: tuple, client: tuple) -> bool:
+            # A busy MCP may accept well after the TCP handshake. Only poll the
+            # original socket, before HTTP headers or a body can be sent.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _ACCEPT_TIMEOUT
+            if connect_deadline is not None:
+                deadline = min(deadline, connect_deadline)
+            delay = 0.02
             try:
-                proc = psutil.Process(pid)
-                return abs(proc.create_time() - created) < 0.001 and any(
-                    conn.laddr == server[:2] and conn.raddr == client[:2]
-                    for conn in proc.net_connections("tcp")
-                )
-            except (psutil.Error, OSError):
-                return False
+                async with asyncio.timeout_at(deadline):
+                    while loop.time() < deadline and self.owners.get(route) == owner:
+                        if await asyncio.to_thread(_accepted_by_owner, owner, server, client):
+                            return loop.time() < deadline and self.owners.get(route) == owner
+                        await asyncio.sleep(delay)
+                        delay = min(delay * 2, 0.1)
+            except TimeoutError:
+                pass
+            return False
 
         async def trace(event: str, info: dict[str, Any]) -> None:
+            nonlocal connect_deadline
+            if event == "connection.connect_tcp.started":
+                timeout = info.get("timeout")
+                connect_deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+                return
             if event != "connection.connect_tcp.complete":
                 return
             stream = info["return_value"]
             try:
                 server = stream.get_extra_info("server_addr")
                 client = stream.get_extra_info("client_addr")
-                if server and client:
-                    for _ in range(5):
-                        if await asyncio.to_thread(accepted_by_owner, server, client):
-                            return
-                        # The accept loop can run just after the TCP handshake.
-                        await asyncio.sleep(0.02)
-                raise httpx.ConnectError("MCP connection owner could not be verified")
+                if not server or not client or not await accepted(server, client):
+                    raise httpx.ConnectError("MCP connection owner could not be verified")
             except BaseException:
                 with anyio.CancelScope(shield=True):
                     await stream.aclose()

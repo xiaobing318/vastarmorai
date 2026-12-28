@@ -42,6 +42,10 @@
         identityReview: true, identity: 'product-key', htmlArchive: 'digest',
         metadata: {}, source: {}, assets: [asset], body: '<img id="raw-text" src="unknown"> 仅限大陆地区',
       };
+      const imported = {...doc, title: '图表 A+1.png', section: 'Knowledge', sourceUrl: '', dataset: '测试 甲&乙',
+        path: 'Knowledge/image.md', analysisState: 'pending', sourceStatus: 'unavailable',
+        verifiedAt: 'unknown', restricted: false, citable: false, restriction: '', assets: [], body: '',
+        source: {knowledge: {dataset: '测试 甲&乙', name: '图表 A+1.png', state: 'pending'}}};
       const waits = [
         {path: 'Products/wait.md', name: '待理解件', id: 'wait', location: '第 3 页', attempts: 3, skipped: false},
         {path: 'Products/filter.md', name: '隔离样例', id: 'filter', location: '第 4 页', attempts: 2, skipped: false, reason: 'isolated'},
@@ -76,10 +80,11 @@
       const candidate = { id: 'abc', title: doc.title, path: doc.path, url: asset.url, sha256: asset.sha256, scope: '样例型号',
         text: '<b id="untrusted">测试</b>', locator: 'A2', method: 'understanding', proof: {kind:'fact',index:0,stage:'verify',decision:'uncertain',evidence:-1}, status: 'pending', basis: '样例原件',
         condition: '短背板' };
-      const candidates = [candidate,
+      const mixed = [candidate,
         { ...candidate, id: 'def', proof: undefined, locator: 'A3', method: 'understanding', error: '文件无法解析', deferred: '单位缺失' },
         { ...candidate, id: 'ghi', locator: 'A4', method: 'understanding', status: 'approved', automatic: true },
         { ...candidate, id: 'jkl', locator: 'A5', method: 'understanding', status: 'approved' }];
+      let candidates = Array.from({length: 30}, (_, i) => ({...mixed[1], id: 'missing-' + i, locator: 'B' + i}));
       const group = '.switcher [role=group] button:nth-child';
       const status = {
         available: true, version: 7, latestVersion: 6, revision: 'library:1', documentCount: 275, assetCount: 58, assetBytes: 1048576,
@@ -93,7 +98,7 @@
         coverage: { ServiceSupport: { ...counts, documents: 21, verified: 20, citable: 19, metadataOnly: 1, unavailable: 0 } },
         discovery: {...discovery, columns},
         external: {...external, issueCount: 107, issues: Array(100).fill(external.issues[0])},
-        reviewCounts: {pending: 2, approved: 2, rejected: 0, revoked: 0}, pendingReviewCount: 3,
+        reviewCounts: {pending: 30, unverifiedCount: 30, approved: 0, rejected: 0, revoked: 0}, pendingReviewCount: 3,
         visionStatus: 'paused', visionProgress: {
           done: 23, total: 42, cancelled: 5, resumed: 4, releaseMs: 231, unreleased: 0, reason: '前台问答优先',
         },
@@ -174,7 +179,8 @@
             return response({revision: status.revision, page: 1, pageSize: 10, total: 1, official: 1, manual: 0,
               items: [{source: 'official', title: doc.title, path: doc.path, fragment: 1, location: '附录', start: 3, end: 9}]});
           case 'GET /knowledge/status':
-            return response({ revision: status.revision, entries: [{id: 'row', dataset: 'Bench', name: 'row.csv', pending: 4}],
+            return response({ revision: status.revision, entries: [{id: 'row', dataset: 'Bench', name: 'row.csv', pending: 4},
+              {id: 'other', dataset: 'Other', name: 'missing.csv', pending: 1, unverifiedCount: 1}],
               jobs: [{id: 'test', status: 'failed', action: 'import', dataset: 'Bench'}] });
           case 'GET /knowledge/official-wait':
             waitReads++;
@@ -220,12 +226,16 @@
             parameters.push(Object.fromEntries(params));
             expect(params.get('revision') === status.revision && editions.some(v => v.version === Number(params.get('version'))),
               'Catalog requested a stale revision');
+            if (params.get('origin') === 'manual') {
+              return response({items: [imported], total: 1, page: 1, pageSize: 20});
+            }
             if (params.get('q') === 'late') {
               await slow.promise;
               return response({ items: [], total: 0, page: 1, pageSize: 20 });
             }
             return response({ items: [doc], total: 21, page: Number(params.get('page')), pageSize: 20 });
           case 'GET /document':
+            if (params.get('path') === imported.path) return response(imported);
             if (waits.some(item => item.path === params.get('path'))) {
               expect(params.get('revision') === status.revision && params.get('version') === String(status.version),
                 'Official check used the browsing edition');
@@ -276,7 +286,10 @@
             expect(body.ids.length === 1 && !body.text && !body.url, 'Invalid review selection or untrusted content submitted');
             const row = candidates.find(item => item.id === body.ids[0]);
             row.status = {approve: 'approved', revoke: 'revoked', reject: 'rejected'}[body.action];
-            status.reviewCounts.pending = candidates.filter(item => item.status === 'pending').length;
+            for (const key of ['pending', 'approved', 'rejected', 'revoked']) {
+              status.reviewCounts[key] = candidates.filter(item => item.status === key).length;
+            }
+            status.reviewCounts.unverifiedCount = candidates.filter(item => item.status === 'pending' && !item.proof).length;
             immediate = {...task, id: 'reviewed', kind: 'review', report: {complete: true}};
             return response({taskId: immediate.id}, 202);
           case 'GET /report':
@@ -327,7 +340,12 @@
         home.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
         expect(document.activeElement === $('[data-view=settings]'), 'End did not move to Shared settings');
         await click('.workbench .todo:nth-of-type(2)');
-        expect($('[data-view=importReviews][aria-pressed=true]') && text().includes('row.csv'), 'Import review not reachable across collections');
+        expect($('[data-view=importReviews][aria-pressed=true]') && $('.knowledge select').value === 'review'
+          && text().includes('row.csv') && !text().includes('missing.csv'), 'Import review opened the wrong queue');
+        await click('[data-view=workbench]');
+        await click('.workbench .todo:nth-of-type(4)');
+        expect($('.knowledge select').value === 'unverified' && !text().includes('row.csv') && text().includes('missing.csv'),
+          'Imports awaiting verification are not reachable across collections');
         await click('[data-view=official]');
         await click('[data-view=collection]');
         const initialReload = '.schedule .form-actions button[type=button]';
@@ -394,7 +412,9 @@
           })), overview: '全文概述', difference: '适用范围有变化',
           fragments: [excerpt, { ...excerpt, ...asset, location: '附图', name: '封面.jpg', visual: true,
             summary: '图例说明', text: '', pending: ['型号候选', '容量'], uncertain: '需确认型号',
-            automatic: ['容量'], deferred: {'型号候选': '归属不明'} }] };
+            automatic: ['容量'], deferred: {'型号候选': '归属不明'} },
+            { ...excerpt, location: '长表', candidates: Array(48).fill('长条款核对文字'.repeat(20)),
+              proofs: Array.from({length: 48}, (_, index) => ({kind: 'fact', index, stage: 'verify', decision: 'uncertain', evidence: -1})) }] };
         await click('.catalog tbody button');
         const panel = $('dialog[open] .understanding');
         expect(panel, 'Missing website analysis panel');
@@ -412,6 +432,35 @@
           .every(word => panel.textContent.includes(word)) && !panel.textContent.includes('条款说明'),
           'Fragment selection did not update the evidence pair');
         expect($('dialog[open]').scrollWidth <= $('dialog[open]').clientWidth, 'Website analysis overflow');
+        picker.selectedIndex = 2;
+        picker.dispatchEvent(new Event('change', { bubbles: true }));
+        await settle();
+        const detailDialog = panel.closest('dialog');
+        const sticky = detailDialog.querySelector('header');
+        const painted = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        detailDialog.style.cssText = 'width:240px;max-height:350px;overflow-anchor:none';
+        sticky.style.minHeight = '180px';
+        for (const n of [21, 41]) {
+          const selector = '.understanding > .text-action';
+          $(selector).focus();
+          await click(selector);
+          expect(document.activeElement.textContent === '候选事实 ' + n, 'Wrong newly revealed decision');
+        }
+        const anchor = document.activeElement;
+        for (const size of [350, 240]) {
+          detailDialog.style.width = size + 'px';
+          await painted();
+          const rect = anchor.getBoundingClientRect();
+          expect(document.activeElement === anchor && rect.top >= sticky.getBoundingClientRect().bottom &&
+            rect.bottom <= detailDialog.getBoundingClientRect().bottom, 'Decision lost after a dialog width change');
+        }
+        detailDialog.scrollTop = 0;
+        await painted();
+        detailDialog.style.width = '350px';
+        await painted();
+        expect(detailDialog.scrollTop === 0 && document.activeElement === anchor, 'Resize overrode manual reading position');
+        sticky.style.removeProperty('min-height');
+        detailDialog.removeAttribute('style');
         await click('dialog[open] header button');
         delete doc.source.understanding;
         ticket = 'https://example.invalid/redirect';
@@ -440,6 +489,22 @@
         };
         const selectedExport = '.switcher .download button:first-child';
         const fullExport = '.switcher .download button:nth-child(2)';
+        await click('button[lang=en]');
+        const header = $('.masthead-inner');
+        header.style.width = '300px';
+        header.style.paddingInline = '12px';
+        expect(header.scrollWidth <= header.clientWidth + 1
+          && $('.account-menu summary').getBoundingClientRect().right <= header.getBoundingClientRect().right
+          && getComputedStyle($('.language-switch button')).whiteSpace === 'nowrap',
+          'The account menu and language controls must fit a narrow header');
+        header.style.removeProperty('width');
+        header.style.removeProperty('padding-inline');
+        const exports = $('.switcher .download');
+        exports.style.maxWidth = '260px';
+        expect($(fullExport).textContent.includes('Export full library')
+          && exports.scrollWidth <= exports.clientWidth + 1, 'Narrow English export controls overflow');
+        exports.style.removeProperty('max-width');
+        await click('button[lang=zh-CN]');
         const previousWrites = writes.length;
         await click(selectedExport);
         expect(writes.length === previousWrites && downloads.length === 2 && !$('.download .error'),
@@ -889,6 +954,28 @@
         expect(parameters.at(-1).origin === 'manual' && parameters.at(-1).section === 'Knowledge' &&
           parameters.at(-1).version === '7' && !parameters.at(-1).q && !$('.official-tools'),
           'Version browser must show the selected edition’s imports independently of official filters');
+        expect($('.catalog').textContent.includes('测试 甲&乙') && !$('.catalog input[aria-label="筛选来源"]'),
+          'Missing collection or internal source filter in import history');
+        input('.catalog input[aria-label="搜索资料"]', '图表 A+1.png');
+        input('.catalog input[aria-label="筛选资料集"]', '甲&乙');
+        await click('.catalog form button');
+        expect(parameters.at(-1).q === '图表 A+1.png' && parameters.at(-1).source === '甲&乙'
+          && parameters.at(-1).origin === 'manual' && parameters.at(-1).version === '7', 'Lost historical import scope');
+        expect($('.catalog tbody').textContent.includes('待理解') && $('.catalog tbody').textContent.includes('暂不可引用')
+          && !$('.catalog tbody').textContent.includes('已受限'), 'Unreviewed imports shown as restricted');
+        await click('button[lang=en]');
+        expect($('.catalog footer .quiet').textContent.trim() === '1 document'
+          && $('.catalog tbody').textContent.includes('Pending analysis'), 'Wrong import count or analysis state');
+        input('.catalog select[aria-label="Citation status"]', 'unverified', 'change');
+        await settle();
+        expect(parameters.at(-1).status === 'unverified' && parameters.at(-1).q === '图表 A+1.png'
+          && parameters.at(-1).source === '甲&乙' && document.documentElement.scrollWidth <= innerWidth,
+          'Citation filter lost its scope or overflowed');
+        await click('.catalog tbody button');
+        expect($('dialog[open] article').textContent.includes('Pending analysis')
+          && !$('dialog[open] article').textContent.includes('is restricted'), 'Unreviewed detail incorrectly restricted');
+        await click('dialog[open] header button');
+        await click('button[lang=zh-CN]');
         await click('.materials button[data-view=archive]');
         await click('.editions article:last-child button:last-child');
         expect(writes.at(-1).path !== '/rollback' && $('dialog[open]').textContent.includes(published)
@@ -929,6 +1016,10 @@
           && links.every(a => a.target === '_blank' && a.relList.contains('noreferrer') && a.relList.contains('noopener'))
           && !$('#invalid-column'), 'Only public website sections should be navigable');
         expect($('.linked-issues summary').textContent.includes('100 / 107'), 'Truncated issue list hid the full count');
+        for (const group of ['.coverage', '.evidence']) {
+          expect($(group + ' [data-review=pending]').textContent.trim() === '待审核 0' &&
+            $(group + ' [data-review=unverified]').textContent.trim() === '待补复核 30', 'Inconsistent review counts in ' + group);
+        }
         await click('button[lang=en]');
         expect(discovered.textContent.includes('Direct entries 42') && discovered.textContent.includes('Unsupported')
           && $('.linked-issues summary').textContent.includes('Details retained')
@@ -950,16 +1041,59 @@
         expect($('.task .summary').textContent.includes('Linked sources incomplete · Queued 1 · Blocked 18')
           && document.documentElement.scrollWidth <= innerWidth, 'External task localization or overflow');
         await click('button[lang=zh-CN]');
-        await click('[data-view=reviews]');
-        expect(text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
-          && text().includes('文件无法解析') && text().includes('多模态理解') && text().includes('暂缓核准 · 单位缺失')
-          && !$('#untrusted'), 'Missing evidence or raw candidate injection');
-        expect(document.documentElement.scrollWidth <= innerWidth, 'Review overflow');
-        const first = '.reviews article input[type=checkbox]', last = '.reviews article:last-child input[type=checkbox]';
-        await click(last);
-        expect($('.reviews .primary').disabled && !$('.reviews .reject').disabled, 'Unverifiable candidate can be approved');
+        const first = '.reviews article input[type=checkbox]';
+        const reviewRows = () => document.querySelectorAll('.reviews article').length;
+        await click('[data-view=workbench]');
+        await click('.workbench [data-review=pending]');
+        expect($('.reviews select').value === 'pending' && $('.reviews .empty') && !$(first)
+          && $('.reviews option[value=pending]').textContent === '待审核 · 0'
+          && $('.reviews option[value=unverified]').textContent === '待补复核 · 30', 'Unverified records counted as reviewable');
+        await click('.reviews .empty [data-review=unverified]');
+        expect($('.reviews select').value === 'unverified' && reviewRows() === 20, 'Empty queue did not link to missing verification');
+        await click('[data-view=workbench]');
+        await click('.workbench [data-review=unverified]');
+        expect($('.reviews select').value === 'unverified' && reviewRows() === 20 && $('.reviews > .text-action').textContent.includes('20 / 30')
+          && !text().includes('待审核队列已变化') && !$('#untrusted'), 'Wrong workbench review scope or page size');
         await click(first);
-        await click(last);
+        await click('.reviews article:nth-of-type(2) input[type=checkbox]');
+        expect($('.reviews .primary').disabled && !$('.reviews .reject').disabled && $('.reviews .bar').textContent.includes('2 / 50'),
+          'Unverifiable batch can be approved');
+        $('.reviews > .text-action').focus();
+        await click('.reviews > .text-action');
+        expect(reviewRows() === 30 && $(first).checked, 'Loading more dropped the selection');
+        expect(document.activeElement === $('.reviews article:nth-of-type(21) h3'), 'Lost the new review heading on the last page');
+        input('.reviews input[type=search]', ' b29 ');
+        await settle();
+        expect(reviewRows() === 1 && !$(first).checked && $('.reviews .reject').disabled && $('.reviews .matches').textContent.includes('1 / 30'),
+          'Review search did not reset selection or reach the last page');
+        input('.reviews input[type=search]', '');
+        await click('button[lang=en]');
+        expect(reviewRows() === 20 && $('.reviews select').value === 'unverified'
+          && $('.reviews option[value=unverified]').textContent === 'Awaiting verification · 30'
+          && document.documentElement.scrollWidth <= innerWidth, 'Language change lost scope or review toolbar overflowed');
+        await click('button[lang=zh-CN]');
+        status.reviewCounts.unverifiedCount = 29;
+        await refresh();
+        expect(text().includes('待审核队列已变化'), 'A verification change was hidden by a constant pending total');
+        candidates = mixed;
+        Object.assign(status.reviewCounts, {pending: 2, unverifiedCount: 1, approved: 2});
+        await refresh();
+        await click('[data-view=official]');
+        await click('.evidence [data-review=pending]');
+        expect($('.reviews select').value === 'pending' && reviewRows() === 1 && $(first).value === 'abc', 'Wrong website shortcut');
+        await click('[data-view=official]');
+        await click('[data-view=coverage]');
+        await click('.coverage [data-review=unverified]');
+        expect($('.reviews select').value === 'unverified' && reviewRows() === 1 && $(first).value === 'def'
+          && text().includes('文件无法解析') && text().includes('暂缓核准 · 单位缺失'), 'Wrong coverage shortcut or missing deferral');
+        await click(first);
+        input('.reviews select', 'pending', 'change');
+        await settle();
+        expect(!$(first).checked && $('.reviews .primary').disabled && !text().includes('文件无法解析')
+          && text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
+          && text().includes('多模态理解') && !$('#untrusted'), 'Stale selection, missing evidence or raw candidate injection');
+        expect(document.documentElement.scrollWidth <= innerWidth, 'Review overflow');
+        await click(first);
         await click('.reviews .primary');
         expect($('dialog[open]')?.textContent.includes('短背板') && writes.at(-1).path === '/supplement', 'Missing review confirmation');
         status.revision = 'library:5';
@@ -970,6 +1104,8 @@
         await click('dialog[open] .primary');
         expect(candidate.status === 'approved' && writes.at(-1).body.version === 9
           && writes.at(-1).body.ids[0] === 'abc', 'Approval not bound to the active version');
+        input('.reviews select', 'unverified', 'change');
+        await settle();
         await click(first);
         await click('.reviews .reject');
         await click('dialog[open] .primary');

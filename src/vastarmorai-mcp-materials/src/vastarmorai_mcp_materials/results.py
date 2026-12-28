@@ -7,14 +7,18 @@ from typing import Any
 from . import official_metrics
 from .config import MaterialSettings
 from .documents import (
-    SITE_PAGES, _DRIVER_SECTION, _FULL_BODY_TERMS, _content_view, _evidence_status, _is_unverified, _string_list,
+    SITE_PAGES, _ATTACHMENT, _DRIVER_SECTION, _FULL_BODY_TERMS, _content_view, _evidence_status, _is_unverified,
+    _string_list,
 )
 from .evidence import _applicable_reviews, _apply_evidence_guidance, _requested_specs, _split_invalidated
-from .passages import _excerpt, _relevant_content, _specification_passage
+from .passages import _excerpt, _parameter_audit, _parameter_passage, _relevant_content, _specification_passage
 from .query import _missing_model
 from .ranking import _select_hits
 from .records import SearchHit, _Evidence, _MaterialSnapshot, _Query
-from .support import OFFICIAL_PRIORITY, WARRANTY_TERMS, WEB_FALLBACK, apply_customer_guidance, hotline_line, official_hotline
+from .support import (
+    OFFICIAL_PRIORITY, WARRANTY_TERMS, WEB_FALLBACK, apply_customer_guidance, consultation_hours,
+    consultation_line, hotline_line, official_hotline,
+)
 from .terms import _search_text
 from .wechat import album_request
 
@@ -90,7 +94,7 @@ def build_response(
         "results": results,
         "truncated": truncated,
     }
-    missing_fields = _apply_evidence_guidance(response, evidence, passages, spec_requests)
+    missing_fields = _apply_evidence_guidance(response, evidence, passages, spec_requests, snapshot)
     if any(hit.measurements for hit in selected) and not response.get("safeAnswer"):
         from .knowledge import _MEASUREMENT_GUIDANCE
 
@@ -193,9 +197,17 @@ def _render_results(
             content = line if len(line) <= allowance else ""
             if line and not was_truncated and re.search(r"微信|微博|二维码|网址", prepared.text):
                 content = view_body
+        elif (verified and document.metadata.get("page_type") == "warranty_policy"
+              and len(view_body) > allowance and consultation_hours(prepared.text)):
+            line = consultation_line(view_body)
+            content, was_truncated = (line if len(line) <= allowance else ""), True
         elif document.metadata.get("page_type") == "catalog" and album_request(prepared.text):
             was_truncated = len(view_body) > allowance
             content = "" if was_truncated else view_body
+        elif (document.metadata.get("page_type") == "product_detail" and len(view_body) > allowance
+              and _ATTACHMENT.search(prepared.text) and (audit := _parameter_audit(view_body))):
+            content = _parameter_passage(view_body, audit, spec_requests, allowance, reviews)
+            was_truncated = True
         elif (
             document.metadata.get("page_type") == "product_detail" and len(view_body) > allowance
             and (any(spec_requests) or prepared.capacities or prepared.colors or any(t.variants for t in prepared.targets))

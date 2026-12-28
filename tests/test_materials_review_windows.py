@@ -184,7 +184,7 @@ def worker(gallery):
     repo, _, _ = gallery
     return SimpleNamespace(repository=repo, capacity=SimpleNamespace(width=lambda stage: 4 if stage == "ocr" else 1),
                            _batch=0, _allowed=lambda: True, _report=Mock(),
-                           current=lambda stage: stage == "ocr",
+                           _block_reason=Mock(return_value=""), current=lambda stage: stage == "ocr",
                            dispatch=SimpleNamespace(ocr=AsyncMock()))
 
 
@@ -239,6 +239,20 @@ async def test_paused_wave_keeps_only_the_completed_prefix(worker, gallery, monk
     worker.dispatch.ocr.return_value = ["恢复", "重新识别", "完成"]
     assert await vision_ocr.batch(worker, None)
     assert [row["text"] for row in reviews.listing(repo)["items"]] == ["完成", "恢复", "重新识别", "完成"]
+
+
+async def test_wave_rechecks_publication_before_saving_each_transcription(worker, gallery, monkeypatch):
+    repo, _, urls = gallery
+    monkeypatch.setattr(vision_model, "raster", lambda data: "image")
+    worker.dispatch.ocr.return_value = ["完成", "过期", "过期", "过期"]
+    worker._block_reason.side_effect = ["", "publication"]
+    with pytest.raises(_Pause):
+        await vision_ocr.batch(worker, None)
+    assert worker._block_reason.call_count == 2
+    assert all(call.kwargs == {"ongoing_wave": True} for call in worker._block_reason.call_args_list)
+    assert worker._batch == 1 and _progress(repo) == (1, 3)
+    assert [row["text"] for row in reviews.listing(repo)["items"]] == ["完成"]
+    assert reviews.next_image(repo, MODEL)["url"] == urls[1]
 
 
 async def test_changed_ocr_effort_discards_results_before_saving(worker, monkeypatch):

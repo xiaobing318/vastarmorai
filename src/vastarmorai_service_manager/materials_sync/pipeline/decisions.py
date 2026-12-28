@@ -23,6 +23,10 @@ def proof_for_action(part: dict, action: str, kind: str, index: int, original: s
             return evidence_projection.manual(part, original, kind, index, "rejected")
     if proof is None or proof.get("manual") == "rejected":
         raise ValueError("原件证据缺失或审核决定已失效")
+    if action == "approve" and kind == "fact" and not part.get("url") and part.get("worksheet"):
+        fields = part["worksheet"]
+        if index >= len(fields) or not isinstance(fields[index], dict) or fields[index].get("placeholder"):
+            raise ValueError("原始单元格没有可核准的参数值")
     if (action == "revoke") != evidence_projection.supported(proof):
         raise ValueError("审核状态已变化，请重新核对原件")
     return proof

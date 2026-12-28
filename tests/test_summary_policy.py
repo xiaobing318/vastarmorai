@@ -156,6 +156,22 @@ async def test_completed_identities_survive_prompt_change_but_checkpoints_do_not
     assert all(changed.execution[key] != runtime.execution[key] for key in ("text", "visual"))
 
 
+async def test_raster_policy_changes_only_visual_execution_and_public_grants(service, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_images
+
+    monkeypatch.setattr(vision_model, "identities",
+                        lambda *_: dict(text="text", visual="visual", transcription="ocr", model="a" * 64))
+    initial = service.start()
+    copies = await initial.prepare(service.probe)
+    monkeypatch.setattr(knowledge_images, "RASTER_POLICY", "other-composite")
+    changed = service.start()
+    assert await changed.prepare(service.probe) == copies
+    assert initial.execution["text"] == changed.execution["text"]
+    assert initial.execution["visual"] != changed.execution["visual"]
+    assert initial.execution_for("ocr")["transcription"] != changed.execution_for("ocr")["transcription"]
+    assert initial.preview_generation != changed.preview_generation
+
+
 @pytest.mark.parametrize("outcome", [EmptyMaterial, MissingSummary])
 async def test_complete_business_outcomes_leave_other_slots_running(server, monkeypatch, outcome):
     complete = vision_model.deep_complete

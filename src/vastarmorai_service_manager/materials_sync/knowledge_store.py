@@ -20,6 +20,8 @@ from vastarmorai_mcp_materials.knowledge_metrics import veto_key, visual_key
 
 from .. import state
 from . import catalog, knowledge_decisions, knowledge_transfer, originals, ownership, review_overlap, review_safety
+from .pipeline import markdown_history
+from .pipeline.worksheet import source_location
 from .schema import encode, fingerprint, writer
 
 if TYPE_CHECKING:
@@ -353,7 +355,9 @@ def _text_gaps(path: Path, revision: str):
         rows = db.execute("""
             SELECT d.section='Knowledge', d.path, d.title, json_extract(d.source,'$.knowledge.dataset'),
                    json_extract(d.source,'$.knowledge.name'), f.key, json_extract(f.value,'$.name'),
-                   json_extract(f.value,'$.location'), json_extract(f.value,'$.unreviewedText')
+                   json_extract(f.value,'$.location'), json_extract(f.value,'$.unreviewedText'),
+                   CASE WHEN json_extract(f.value,'$.location') LIKE '工作表 % 行 %–%'
+                        THEN f.value END
             FROM documents AS d, json_each(d.source, CASE WHEN d.section='Knowledge'
                 THEN '$.knowledge.fragments' ELSE '$.understanding.fragments' END) AS f
             WHERE d.version=? AND instr(d.source,'"unreviewedText"')
@@ -362,11 +366,13 @@ def _text_gaps(path: Path, revision: str):
         """, (head.active,))
         gaps = []
         counts = {"official": 0, "manual": 0}
-        for manual, key, title, dataset, name, index, member, location, spans in rows:
+        for manual, key, title, dataset, name, index, member, location, spans, sheet in rows:
             source = "manual" if manual else "official"
-            for start, end in json.loads(spans):
+            ranges = json.loads(spans)
+            label = source_location(json.loads(sheet)) if sheet else location or ""
+            for start, end in ranges:
                 gaps.append(dict(source=source, path=key, title=name or title, dataset=dataset or "",
-                                 fragment=index, member=member or "", location=location, start=start, end=end))
+                                 fragment=index, member=member or "", location=label, start=start, end=end))
                 counts[source] += 1
         return gaps, counts
 
@@ -428,13 +434,22 @@ def original(repository: Repository, id: str, *, revision: str | None = None,
     return data, related
 
 
-def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None) -> bool:
+def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=None) -> bool:
     """Apply exact vetoes before checking the remaining machine approvals for overlap."""
     changed = knowledge_decisions.restore(item, evidence) if evidence is not None else False
+    if evidence is not None:
+        changed |= evidence.safety.apply(item, data)
     changed |= knowledge_decisions.apply_positions(item, holds, evidence)
+    document = markdown_history.applicable(item)
+    overlaps = {}
+    if document:
+        overlaps, restored = knowledge_decisions.markdown_vetoes(item, holds, evidence, data)
+        changed |= restored
     for part in item["fragments"]:
+        related = overlaps.get(part["location"])
+        table = document and (related or "|" in part.get("text", ""))
         rejected_keys = {veto_key(value) for value in part.get("rejected", ())}
-        if not holds and not rejected_keys:
+        if not holds and not rejected_keys and not (table and item.get("reviewPositions")):
             continue
         for fact in dict.fromkeys((*part.get("facts", ()), *part.get("pending", ()))):
             claim = veto_key(fact)
@@ -449,12 +464,85 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None) -> bool
                 part.setdefault("rejected", []).append(fact)
                 rejected_keys.add(claim)
             changed = True
+        if table:
+            from .pipeline import markdown
+            from .pipeline.decisions import project_facts
+
+            reasons = dict(part.get("deferred", {}))
+            if markdown.retain_vetoes(part, reasons, related):
+                project_facts(part, item.get("skipLayout"), reasons)
+                changed = True
         # A retained edition can already contain the rejection with no new exact hit.
         automatic = len(part.get("automatic", ()))
         review_overlap.defer(part)
         if len(part.get("automatic", ())) != automatic:
             changed = True
     return changed
+
+
+def check_safety(db, sources):
+    """A staged pair must already include the applicable constraints before readers preload it."""
+    incoming = {path: source["knowledge"] for path, source in sources.items() if path.startswith("Knowledge/")}
+    if not incoming:
+        return
+    limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]))
+    for source, in db.execute(
+        f"""SELECT source FROM versions CROSS JOIN documents ON documents.version=versions.id
+            WHERE confirmed=1 AND section='Knowledge' AND path IN (SELECT value FROM json_each(?))
+            AND {knowledge_decisions.SAFETY_FILTER}""", (json.dumps(list(incoming)),),
+    ):
+        limits.add(json.loads(source)["knowledge"])
+    if limits and any(limits.missing(item) for item in incoming.values()):
+        raise ValueError("录入候选缺少同一原件已发布的安全限制")
+
+
+def _rewrite(db, version, path, item, restriction, moves):
+    stamp = item["stamp"]
+    source = _source(item)
+    raw = database.pair_raw(item)
+    _, _, _, status, _ = fields(path, raw, source)
+    if stamp != item["stamp"]:
+        moves[stamp] = (item["id"], item["stamp"])
+    db.execute("UPDATE documents SET restriction=?,source=?,raw=?,status=? WHERE version=? AND path=?",
+               (restriction, encode(source), raw, status, version, path))
+
+
+def propagate_safety(db, version, parent):
+    """Commit new restrictions with the pointer, never during the two preload rounds."""
+    from .repository import _check_version, _seal
+
+    limits = knowledge_decisions.PublishedSafety(Path(db.execute("PRAGMA database_list").fetchone()[2]))
+    paths = []
+    for path, source in db.execute(
+        f"""SELECT path,source FROM documents AS d WHERE version=? AND section='Knowledge'
+            AND {knowledge_decisions.SAFETY_FILTER}
+            AND source IS NOT (SELECT p.source FROM documents AS p WHERE p.version=? AND p.path=d.path)""",
+        (version, parent),
+    ):
+        if limits.add(json.loads(source)["knowledge"]):
+            paths.append(path)
+    if not paths:
+        return
+    selected = json.dumps(paths)
+    moves = {}
+    for historical in catalog.confirmed(db):
+        if historical == version:
+            continue
+        dirty = False
+        for path, source, restriction in db.execute(
+            """SELECT path,source,restriction FROM documents WHERE version=? AND section='Knowledge'
+               AND path IN (SELECT value FROM json_each(?))""", (historical, selected),
+        ).fetchall():
+            item = json.loads(source)["knowledge"]
+            if not limits.apply(item):
+                continue
+            if not dirty:
+                _check_version(db, historical)
+            _rewrite(db, historical, path, item, restriction, moves)
+            dirty = True
+        if dirty:
+            _seal(db, historical)
+    knowledge_transfer.remember(db, moves, database.read_head(db).epoch)
 
 
 def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previews: bool = False,
@@ -499,13 +587,7 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
                 continue
             if not dirty:
                 _check_version(db, version)
-            stamp = item["stamp"]
-            source = _source(item)
-            if removed:
-                moves[stamp] = (item["id"], item["stamp"])
-            db.execute("UPDATE documents SET restriction=?,source=?,raw=?,status=? WHERE version=? AND path=?",
-                       (_RESTRICTED if block else restriction, encode(source), database.pair_raw(item), _status(item),
-                        version, path))
+            _rewrite(db, version, path, item, _RESTRICTED if block else restriction, moves)
             dirty = True
         if dirty:
             _seal(db, version)
@@ -699,11 +781,13 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         if ("data" in request and current and item["digest"] == current["digest"]
                 and item["relatedDigests"] == current["relatedDigests"]):
             previous = entry(repository, identifier, revision=head.revision)
-            if knowledge_decisions.same(item, previous):
+            prior = previous if knowledge_decisions.same(item, previous) else markdown_history.restrictions(
+                item, item.get("skipLayout"), request["data"], [previous])
+            if prior:
                 item["fragments"] = deepcopy(item["fragments"])
                 if "skipDetails" in item:
                     item["skipDetails"] = deepcopy(item["skipDetails"])
-                review_safety.seal(item, previous, manual=True)
+                review_safety.seal(item, prior, manual=True)
         for row in request.get("revoke", ()):
             if not current or current["digest"] != item["digest"]:
                 raise catalog.StaleRevision(_STALE)
@@ -714,12 +798,15 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
             revocations.update(_preview_veto(current, row["location"]))
         if request.get("revoke"):
             decisions.append(item)
-        if (holds or revocations or evidence.owners or evidence.positions or any(knowledge_decisions.rows(item))
+        if (holds or revocations or evidence.owners or evidence.positions or evidence.safety
+                or any(knowledge_decisions.rows(item))
                 or any(map(review_safety.held, item["fragments"]))):
             if item["fragments"] is request["fragments"]:
                 item["fragments"] = deepcopy(item["fragments"])
+            if "skipDetails" in item and item["skipDetails"] is request.get("skipDetails"):
+                item["skipDetails"] = deepcopy(item["skipDetails"])
             review_safety.apply(item["fragments"], manual=True)
-            _remove(item, holds.keys() | revocations, evidence)
+            _remove(item, holds.keys() | revocations, evidence, request.get("data"))
         sources[path] = _source(item)
         changes[path] = database.pair_raw(item)
         fields(path, changes[path], sources[path])

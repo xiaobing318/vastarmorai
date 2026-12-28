@@ -125,17 +125,29 @@ def test_deep_trace_requires_one_matching_stream_through_release(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
     (run / "supervisor.log").write_text("".join(
-        f"materials-vision {kind} monotonic_ns={stamp} purpose=verify\n"
+        f"materials-vision {kind} monotonic_ns={stamp} purpose=verify wave=22 request=25 slot=7\n"
         for stamp, kind in [(1, "dispatch"), (2, "streaming"), (5, "cancel"), (1_000_005, "released")]
     ), encoding="ascii")
-    events = latency._events(tmp_path, "vision")
-    assert latency._release_ms(events, 3, 0, purpose="verify") == (1, 1_000_005)
+    events = latency._vision_events(tmp_path, "run")
+    row = dict(purpose="verify", request=25, slot=7, accepted=True, streaming=True)
+    active = dict(wave=22, width=1, requests=[row])
+    assert latency._measure_wave(active, events, 3, 0, prefill=False)["slotReleaseMs"] == 1
     for purpose in ("understand", "ocr"):
         with pytest.raises(AssertionError):
-            latency._release_ms(events, 3, 0, purpose=purpose)
-    for changed in (events[1:], [events[0], *events[2:]], [*events[:-1], (1_000_005, "released", "ocr")]):
+            latency._measure_wave(dict(active, requests=[dict(row, purpose=purpose)]), events, 3, 0, prefill=False)
+    for changed in (events[1:], [events[0], *events[2:]], [*events[:-1], events[-1]._replace(purpose="ocr")],
+                    [events[0], events[1]._replace(stamp=4), *events[2:]]):
         with pytest.raises(AssertionError):
-            latency._release_ms(changed, 3, 0, purpose="verify")
+            latency._measure_wave(active, changed, 3, 0, prefill=False)
+
+
+def test_wait_for_deep_purpose_reports_the_observed_work(monkeypatch):
+    clock = iter((0, 1, 901))
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    monkeypatch.setattr(latency, "status", lambda _: dict(visionStatus="processing",
+                                                         visionProgress=dict(purpose="align", streaming=True)))
+    with pytest.raises(TimeoutError, match="verify.*1 samples.*processing.*align.*True"):
+        latency._vision_state(None, purposes=("verify",))
 
 
 def test_single_lane_probe_rejects_an_active_baseline_or_concurrent_wave(monkeypatch, tmp_path):
@@ -165,24 +177,28 @@ def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, ca
         if number < 0:
             return "warm", 100
         stamp = start + 6_000_000_000 * number
-        entries[str(number)] = (stamp + 10_000_000,)
+        entries[str(number)] = (stamp + 10_000_000, stamp + 140_000_000, 1, 2)
         # Both phases individually fit within five seconds, even in the failing case.
-        events.extend((stamp + t * 1_000_000, kind, state["purpose"]) for t, kind in (
-            (0, "dispatch"), (5, "streaming"), (110, "cancel"), (10 + total_ms, "released")))
+        events.extend(latency._VisionEvent(stamp + t * 1_000_000, kind, state["purpose"], number + 1, number + 12, 7)
+                      for t, kind in ((0, "dispatch"), (5, "streaming"), (110, "cancel"),
+                                      (10 + total_ms, "released")))
+        state["cancelled"] += 1
         return str(number), 101
 
-    def observe(client, *, cancelled=None, purposes=()):
-        if cancelled is None:
-            state["purpose"] = purposes[0]
-        else:
-            state["cancelled"] += 1
-        return {**state, "unreleased": 0, "resumed": max(0, state["cancelled"] - int(cancelled is not None))}
+    def observe(client, *, purposes):
+        state["purpose"] = purposes[0]
+        row = dict(request=state["cancelled"] + 12, purpose=purposes[0], slot=7, accepted=True, streaming=True)
+        return dict(**state, width=1, wave=state["cancelled"] + 1, requests=[row], resumed=state["cancelled"])
+
+    def status(_):
+        return dict(hybridStatus="ready", visionStatus="paused",
+                    visionProgress=dict(**state, active=0, unreleased=0, resumed=max(0, state["cancelled"] - 1)))
 
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "_vision_state", observe)
-    monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
-    monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id: entries if run_id == "run" else {})
-    monkeypatch.setattr(latency, "_events", lambda logs, kind, *, run_id: events if run_id == "run" else [])
+    monkeypatch.setattr(latency, "status", status)
+    monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id, unique: entries if run_id == "run" else {})
+    monkeypatch.setattr(latency, "_vision_events", lambda logs, run_id: events if run_id == "run" else [])
     if total_ms > 5000:
         with pytest.raises(AssertionError, match="超过 5 秒"):
             latency.vision_preemption(None, "http://localhost", "", tmp_path,

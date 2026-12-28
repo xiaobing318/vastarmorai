@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, NamedTuple
+
+from .terms import _GPU, _PRO_GPU, _SKU, _identities
 
 
-DOCK = re.compile(r"扩展坞|显卡坞|egpu\s*dock|(?<![a-z0-9])vst3d01(?![a-z0-9])")
+DOCK_TITLE = re.compile(r"扩展坞|显卡坞|egpu\s*dock|(?<![a-z0-9])vst3d01(?![a-z0-9])")
+DOCK = re.compile(DOCK_TITLE.pattern + r"|外(?:接|置)显卡盒|显卡(?:外接|外置|扩展)盒")
 _BITNESS = r"(?:x86[_-]64|x86|x64|x32|amd64|(?:32|64)(?:\s*(?:位|-?bit))?)"
 _OS_SEPARATOR = r"\s*(?:[,:/-]\s*)?"
 _DRIVER_OS = re.compile(
@@ -25,7 +29,7 @@ WEB_FALLBACK = (
 )
 WARRANTY_TERMS = (
     "质保", "三包", "售后", "送修", "送保", "返修", "返厂", "报修", "维修", "保多久", "保几年", "保多长",
-    "能保吗", "能不能保", "在保", "过保", "查保", "运费", "寄修", "寄回", "寄送", "防拆贴",
+    "能保吗", "能不能保", "在保", "过保", "查保", "运费", "寄修", "寄回", "寄送", "防拆贴", "审核通知",
 )
 FAULT_TERMS = {
     "drop_driver": ("掉驱动",),
@@ -42,7 +46,7 @@ FAULT_TERMS = {
 # these descriptions to the artifact guide when the user reports a symptom.
 _DISPLAY_ARTIFACT = re.compile(
     r"(?:出现|冒出|闪出|闪现|(?:屏幕|显示器|画面|开机|游戏)(?:上|中|时|后)?(?:突然|偶尔)?有)"
-    r"(?:了|很多|一片|一些|大片|随机|闪烁的|彩色的?){0,3}(?:色块|彩条|彩色条纹)"
+    r"(?:了|很多|一片|一些|大片|随机|闪烁的|彩色的?){0,3}(?:色块|彩块|彩色的?小?方块|彩条|彩色条纹)"
 )
 _DRIVER_CHANGE = r"(?:更新|升级|更换|重装|回退|回滚)"
 _DRIVER_CHANGE_BEFORE_FAULT = re.compile(
@@ -59,15 +63,161 @@ ROLLBACK_OUTCOME = re.compile(
 )
 
 
+_LOCAL_CONTACT = re.compile(
+    r"经销|代理|分销|零售商|销售方|商家|卖家|京东|天猫|店方|店家|店铺|"
+    r"(?:旗舰|自营|专营|实体|[这那]家|该|此|门|网)店|维修中心|维修点|维修网点|服务网点|售后网点"
+)
 _OTHER_CONTACT = re.compile(
-    r"经销|代理|分销|店铺|旗舰店|门店|商家|京东|天猫|收件|寄件|送修地址|寄修地址|申请表"
-    r"|隐私|条款|协议|质保政策|售后政策|维修中心|维修点|服务网点|售后网点|电话会议"
+    _LOCAL_CONTACT.pattern + r"|收件|寄件|送修地址|寄修地址|申请表|隐私|条款|协议|质保政策|售后政策|电话会议"
 )
 _HOTLINE = re.compile(
     r"(?:客服|客户服务|人工服务|售后|官方).{0,4}(?:电话|号码|热线)|服务热线"
     r"|(?:官网|首页|页脚|瀚铠).{0,8}(?:电话|热线|号码)|电话.{0,6}(?:客服|售后)"
     r"|联系.{0,4}客服|客服.{0,4}联系|^(?:热线|客服电话|服务电话|客服电话号码|客服|官方客服)$"
 )
+_HOURS = re.compile(
+    r"(?:咨询|接听|接线|工作|上班|办公|值班|服务)(?:的)?(?:时间|时段)"
+    r"|几点|周几|星期几|哪几天|(?:何时|什么时候).{0,6}(?:打|咨询|接听|接通|上班|下班)"
+    r"|(?:周[六日末]|星期[六日天]|假期|节假日).{0,8}(?:接听|有人接|接通|上班|值班)"
+)
+_CONTACT_SEPARATOR = re.compile(r"(以及|还有|另外|[，,；;。！？!?、和与及])")
+_PHONE_REQUEST = re.compile(r"电话|热线|号码")
+_PURCHASE = re.compile(r"购买|买[的了到过来下]?|下单|购入|购得|购卡|入手")
+_OWNER_END = re.compile(
+    rf"(?:显卡|{DOCK.pattern}|(?:{_LOCAL_CONTACT.pattern})(?:商|自营)?|{_GPU.pattern}|{_PRO_GPU.pattern}|{_SKU.pattern})"
+    r"\s*的?$"
+)
+_WARRANTY_QUESTION = re.compile("|".join(map(re.escape, WARRANTY_TERMS)) + r"|(?<![a-z0-9])rma(?![a-z0-9])")
+
+
+class _ContactClause(NamedTuple):
+    text: str
+    subject: str
+    card_policy: bool
+    hotline: bool
+    separator: str
+
+
+class PolicyRequest(NamedTuple):
+    text: str
+    topic: str
+    allowed: bool
+
+
+def _seller_subject(text: str) -> bool:
+    """A purchase location does not make a card warranty question about the store."""
+    sellers = list(_LOCAL_CONTACT.finditer(text))
+    if not sellers:
+        return False
+    # Both "在门店买的显卡" and "显卡在门店买的" name the card. When
+    # the verb comes first, require the product *after* the store too.
+    # "购买显卡的门店" and "购买前询问门店" still name the seller.
+    end = sellers[-1].end()
+    purchase = _PURCHASE.search(text, end)
+    if purchase:
+        product = text
+    else:
+        purchase = _PURCHASE.search(text, 0, sellers[0].start())
+        product = text[end:]
+    if not purchase or re.match(r"(?:之前|以后|前|后)", text[purchase.end():]):
+        return True
+    return "显卡" not in product and not any(_identities(product))
+
+
+def _contact_clauses(text: str) -> Iterator[_ContactClause]:
+    """Bind each request before removing phone clauses or deduplicating topics."""
+    subject = ""
+    local = card_policy = local_number = False
+    clauses = iter(_CONTACT_SEPARATOR.split(text))
+    for raw in clauses:
+        separator = next(clauses, "")
+        if not (part := raw.strip()):
+            continue
+        if _seller_subject(part):
+            subject, local, card_policy, local_number = part, True, False, False
+        elif DOCK.search(part):
+            subject, local, card_policy = part, False, False
+        elif re.search(r"官网|官方|瀚铠|显卡", part) or any(_identities(part)):
+            subject, local, card_policy = part, False, True
+        # Two distinct numbers can be requested, e.g. a regional distributor
+        # phone followed by the company hotline. Hours do not introduce a number.
+        hotline = bool(_HOTLINE.search(part) and not _OTHER_CONTACT.search(part))
+        if local and local_number and hotline and not _HOURS.search(part):
+            subject, local, card_policy = part, False, True
+        if local and _PHONE_REQUEST.search(part):
+            local_number = True
+        yield _ContactClause(part, subject, card_policy, hotline and not local, separator)
+
+
+def _needs_owner(text: str) -> bool:
+    if DOCK.search(text):
+        return True
+    return bool(_LOCAL_CONTACT.search(text) and (
+        _HOURS.search(text) or _PHONE_REQUEST.search(text) or _policy_terms(text, contact=True)
+    ) and any(_seller_subject(part) for part in _CONTACT_SEPARATOR.split(text)[::2]))
+
+
+def _continues_owner_list(part: _ContactClause) -> bool:
+    """A comma can separate names or close a purchase statement."""
+    if part.separator in (",", "，"):
+        if _PURCHASE.search(part.text):
+            return False
+    elif part.separator not in ("、", "和", "与", "及", "以及", "还有"):
+        return False
+    return bool(_OWNER_END.search(part.text) and not _PHONE_REQUEST.search(part.text))
+
+
+def separate_policy_requests(text: str) -> tuple[PolicyRequest, ...]:
+    """Keep distinct owners even when both questions refer to the same page."""
+    if not _needs_owner(text):
+        return ()
+    requests = {}
+    owners = {}
+    listing = False
+    for part in _contact_clauses(text):
+        questions = []
+        if hours := _HOURS.search(part.text):
+            questions.append(("consultation_hours", hours.start()))
+        cleaned = _LOCAL_CONTACT.sub(lambda m: " " * len(m[0]), part.text)
+        if warranty := _policy_terms(cleaned, contact=True):
+            questions.append(("warranty", warranty.start()))
+        # Bare names form a list. Keep it for every shared question, including
+        # those following a phone clause. A new subject starts a new list once
+        # the previous list has begun asking questions.
+        if part.text == part.subject or not owners:
+            if not listing:
+                owners.clear()
+            owners[part.subject] = part
+        listing = not questions and _continues_owner_list(part)
+        for topic, start in questions:
+            for owner in owners.values():
+                key = (topic, owner.subject, owner.card_policy)
+                if key in requests:
+                    continue
+                label = part.text
+                if owner.subject and owner.subject != part.text:
+                    label = owner.subject + "，" + part.text[start:]
+                requests[key] = PolicyRequest(label, topic, owner.card_policy)
+    return tuple(requests.values())
+
+
+def card_policy_allowed(text: str, *, hours: bool = False) -> bool:
+    if not _needs_owner(text):
+        return True
+    return any(r.allowed and (not hours or r.topic == "consultation_hours") for r in separate_policy_requests(text))
+
+
+def consultation_hours(text: str) -> bool:
+    """The card policy documents consultation hours independently of the footer number."""
+    return bool(_HOURS.search(text) and re.search(r"售后|客服|热线|人工服务|客户服务", text)
+                and card_policy_allowed(text, hours=True))
+
+
+def consultation_line(body: str) -> str:
+    """Keep the published schedule intact, including its days and qualifications."""
+    rows = [line.strip() for line in body.splitlines()
+            if re.match(r"^\s*(?:-\s+)?(?:咨询|接听)时间\s*[:：]", line)]
+    return rows[0] if len(rows) == 1 and re.search(r"[:：]\s*\S", rows[0]) else ""
 
 
 def hotline_topics(text: str) -> tuple[str, str]:
@@ -75,15 +225,18 @@ def hotline_topics(text: str) -> tuple[str, str]:
     if not _HOTLINE.search(text) and not re.search(r"热线|电话|客服", text):
         return "", text
     phone, rest = [], []
-    for part in re.split(r"以及|还有|另外|[，,；;。！？!?、和与及]", text):
-        if part := part.strip():
-            target = phone if _HOTLINE.search(part) and not _OTHER_CONTACT.search(part) else rest
-            target.append(part)
+    for part in _contact_clauses(text):
+        (phone if part.hotline else rest).append(part.text)
     return "，".join(phone), "，".join(rest) if phone else text
 
 
 def official_hotline(text: str) -> bool:
     return bool(hotline_topics(text)[0])
+
+
+def local_phone_only(text: str) -> bool:
+    """A shop number cannot be answered with the company's footer."""
+    return bool(_LOCAL_CONTACT.search(text) and _PHONE_REQUEST.search(text) and not official_hotline(text))
 
 
 _PHONE = re.compile(
@@ -106,9 +259,9 @@ def hotline_line(body: str) -> str:
     return rows[0][1] if len(rows) == 1 and hotline_value(rows[0][2]) else ""
 
 
-def verified_footer(body: str) -> str:
+def verified_footer(body: str, *, allow_number: bool = True) -> str:
     """Do not index or expose a broken footer via an unrelated banner or QR query."""
-    if hotline_line(body):
+    if allow_number and hotline_line(body):
         return body
     return "\n".join(line for line in body.splitlines() if not _HOTLINE_FIELD.fullmatch(line.strip()))
 
@@ -122,13 +275,21 @@ def needs_driver_symptom(text: str) -> bool:
     )
 
 
-def support_intents(text: str, *, fault_context: bool = False) -> tuple[str, ...]:
+def _policy_terms(text: str, *, contact: bool) -> re.Match[str] | None:
+    # The location of the schedule is not itself another request for coverage.
+    policy = re.sub(r"质保政策(?:中|里|上)|售后", lambda m: " " * len(m[0]), text) if contact else text
+    return _WARRANTY_QUESTION.search(policy)
+
+
+def support_intents(text: str, *, fault_context: bool = False, contact_context: bool = False) -> tuple[str, ...]:
     intents = [name for name, terms in FAULT_TERMS.items() if any(term in text for term in terms)]
     if "artifacts" not in intents and _DISPLAY_ARTIFACT.search(text):
         intents.append("artifacts")
     has_fault = bool(intents)
+    if consultation_hours(text):
+        intents.append("consultation_hours")
     if (
-        any(term in text for term in WARRANTY_TERMS) or re.search(r"(?<![a-z0-9])rma(?![a-z0-9])", text)
+        _policy_terms(text, contact=contact_context or bool(_HOURS.search(text)) or official_hotline(text))
         or "工包" in text and "驱动" not in text and not has_fault
     ):
         intents.append("warranty")
@@ -187,6 +348,18 @@ def apply_customer_guidance(
             redirect = "官网客服电话请调用 get_social_media_info，query 填“服务热线”。不要用其他资料中的电话代替。"
             response["answerGuidance"] = redirect + response["answerGuidance"]
             response["nextStep"] = redirect
+    if consultation_hours(text):
+        if category == "ServiceSupport":
+            response["answerGuidance"] = (
+                "接听时段只按本轮显卡政策中完整的咨询时间及适用范围回答，不推断节假日安排或保证有人接听。"
+                "只问时间时不必提供号码。" + response["answerGuidance"]
+            )
+        elif category == "SocialMedia":
+            step = "咨询时间另用 get_service_support_info 查询“售后咨询时间”，不能从页脚号码推断。"
+            response["nextStep"] = step
+            response["answerGuidance"] = step + response["answerGuidance"]
+    elif category == "ServiceSupport" and _HOURS.search(text) and not card_policy_allowed(text, hours=True):
+        response["answerGuidance"] += "不能用显卡政策中的咨询时间推断其他产品、门店或网点的服务时间。"
     if response.get("candidateSkus"):
         response["clarification"] = "请提供显卡标签上的完整产品编号（SKU），以便区分同一芯片的不同版本。"
         response["answerGuidance"] += (

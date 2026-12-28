@@ -133,10 +133,10 @@ def _recover(repository, saved, uid, dataset, holds, assets, links, sources, res
         reason = reason or store._RESTRICTED
     restrictions[path] = reason
     # Keep the private snapshot intact even if the candidate never passes preload.
-    for field in ("fragments", "reviewVetoes"):
+    for field in ("fragments", "reviewVetoes", "skipDetails"):
         if field in item:
             item[field] = deepcopy(item[field])
-    store._remove(item, holds, evidence)
+    store._remove(item, holds, evidence, saved["data"])
     sources[path] = store._source(item)
     return database.pair_raw(item)
 

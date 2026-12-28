@@ -142,9 +142,11 @@ def test_worker_observes_verified_gateway_and_all_mcp_peers(tmp_path):
         stack.callback(gate.close)
         assert not gate.ready(30)
         assert gate.ready(0)
+        assert not gate._probe.business_observed
         another.enter()
         direct.enter()
         assert not gate.ready(0)
+        assert gate._probe.business_observed
         direct.leave()
         assert not gate.ready(0) and not gate.ready(0)
         another.leave()
@@ -153,11 +155,14 @@ def test_worker_observes_verified_gateway_and_all_mcp_peers(tmp_path):
         app.state.writes.business.enter()
         app.state.writes.business.leave()
         assert not gate.ready(0)
+        assert gate._probe.business_observed
         assert not gate.ready(5)
+        assert not gate._probe.business_observed
         assert gate.ready(0)
         for bad in ({"active": False}, {"sequence": -1}, {"sampledNs": time.monotonic_ns() - 1_000_000_000}):
             overrides.update(bad)
             assert not gate.ready(0)
+            assert not gate._probe.business_observed
             overrides.clear()
         manager.route_generation += 1
         assert not gate.ready(0)

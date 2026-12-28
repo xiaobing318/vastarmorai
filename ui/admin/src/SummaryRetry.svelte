@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { knowledgeRoot, type api, type Localize } from './api';
-  import { type ImportWait, type OfficialWait } from './knowledge';
+  import { locationLabel, type ImportWait, type OfficialWait } from './knowledge';
   import { readMaterial, writeMaterial, unknownWrite, libraryError, root, type Edition, type MaterialDetail } from './materials';
   import { download } from './material-download';
   import MaterialDownload from './MaterialDownload.svelte';
@@ -92,7 +92,7 @@
 <dialog class="account-dialog analysis-check" aria-labelledby="check-title" bind:this={dialog}
   oncancel={event => { event.preventDefault(); if (!busy) finish(false); }}>
   <h2 id="check-title">{t('核查原件', 'Review original')}</h2>
-  <p><strong>{wait.name}</strong> · {wait.location}</p>
+  <p><strong>{wait.name}</strong> · {locationLabel(wait, t)}</p>
   <p class="quiet">{skipped
     ? t('已跳过。模型判定整份资料无有效信息，未生成理解副本。', 'Skipped. The model found no information to analyze and generated no analysis.')
     : wait.reason === 'isolated'

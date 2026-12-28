@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { createServer } from 'vite';
+import { adminServer } from './vite-unit.ts';
 import { canEditSettings, canRunAction, copySettings, passwordError, sameSettings, type Service } from '../src/api.ts';
+import { canDecide, filterReviews, groupReviews, reviewTotals } from '../src/material-reviews.ts';
+import type { Reviews } from '../src/materials.ts';
 
 test('new passwords count Unicode code points and enforce the UTF-8 byte limit', () => {
   const en = (_zh: string, english: string) => english;
@@ -70,13 +69,7 @@ test('changing the configured type leaves only the old running instance stoppabl
 });
 
 test('library reads bound stalled requests and release superseded or unmounted views', async context => {
-  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-reads-'));
-  let vite: Awaited<ReturnType<typeof createServer>> | undefined;
-  context.after(async () => {
-    try { await vite?.close(); }
-    finally { await rm(cacheDir, { recursive: true, force: true }); }
-  });
-  vite = await createServer({ cacheDir, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, watch: null, hmr: false } });
+  const vite = await adminServer(context);
   const { materialReader, materialReadTimeoutMs, libraryError } = await vite.ssrLoadModule('/src/materials.ts');
   const signals: AbortSignal[] = [];
   const held = Promise.withResolvers<unknown>();
@@ -113,33 +106,71 @@ test('library reads bound stalled requests and release superseded or unmounted v
 });
 
 test('analysis concurrency is optional, localized and read-only even before settings load', async context => {
-  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-schedule-'));
-  let vite: Awaited<ReturnType<typeof createServer>> | undefined;
-  context.after(async () => {
-    try { await vite?.close(); }
-    finally { await rm(cacheDir, { recursive: true, force: true }); }
-  });
-  vite = await createServer({ cacheDir, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, watch: null, hmr: false } });
+  const vite = await adminServer(context);
   const { render } = await vite.ssrLoadModule('svelte/server');
   const { default: MaterialSchedule } = await vite.ssrLoadModule('/src/MaterialSchedule.svelte');
   function schedule(fields: Record<string, unknown>, language = 'en', ready?: boolean,
-                    visionStatus = 'paused', multimodal = false) {
+                    visionStatus = 'paused', multimodal = false, runtime: Record<string, unknown> = {}) {
     return render(MaterialSchedule, { props: {
       t: (zh: string, en: string) => language === 'zh' ? zh : en,
-      overview: { visionStatus, visionProgress: { done: 1, total: 3, reason: 'Idle', ...fields },
+      overview: { ...runtime, visionStatus, visionProgress: { done: 1, total: 3, reason: 'Idle', ...fields },
         reasoning: ready === undefined ? undefined : { ready, identity: 'id', multimodal, levels: [] } },
     } }).body;
   }
   const legacy = schedule({});
   assert.match(legacy, /Paused.*1 \/ 3.*Idle/s);
   assert.doesNotMatch(legacy, /Analysis concurrency|Recalibrate/);
+  const pause = '等待业务空闲、索引或资料任务完成';
+  const paused = { reason: pause, calibration: 'missing', parallelReasonCode: 'missing' };
+  assert.match(schedule(paused), /No local calibration.*Waiting for foreground requests, indexing or material processing to finish/s);
+  assert.doesNotMatch(schedule(paused), /等待业务空闲/);
+  assert.ok(schedule(paused, 'zh').includes(pause));
+  for (const [reason, translated] of [
+    ['正在理解官网原文与附件', 'Analyzing official website content and attachments'],
+    ['正在核查资料画面是否适合公开', 'Checking whether the image can be shown publicly'],
+  ]) {
+    const processing = schedule({reason}, 'en', true, 'processing');
+    assert.ok(processing.includes(translated) && !processing.includes(reason), reason);
+    assert.ok(schedule({reason}, 'zh', true, 'processing').includes(reason));
+  }
+  assert.ok(schedule({reason: pause, reasonCode: 'future'}).includes(pause));
+  assert.ok(schedule({reason: 'constructor'}).includes('constructor'));
+  assert.match(schedule({reason: pause + ' <detail>'}), /等待业务空闲、索引或资料任务完成 &lt;detail/);
+  assert.match(schedule({reason: '视觉服务暂不可用，稍后重试 (TimeoutError)'}),
+    /Vision service temporarily unavailable.*\(TimeoutError\)/);
+  for (const detail of ['视觉服务暂不可用，稍后重试 (TimeoutError) 更多', '未知诊断 (TimeoutError)']) {
+    assert.ok(schedule({reason: detail}).includes(detail));
+  }
+  const building = schedule({reason: '等待后台推理槽释放'}, 'en', true, 'paused', true, {
+    hybridStatus: 'paused', indexProgress: {done: 2, total: 5, reason: '等待业务空闲或资料更新完成'},
+    embeddingReason: '已指定 CPU',
+  });
+  assert.match(building, /CPU selected.*Waiting for foreground requests or material updates.*background inference slot/s);
+  assert.doesNotMatch(building, /等待|指定/);
+  const failed = schedule({}, 'en', true, 'ready', true, {
+    hybridStatus: 'unavailable', embeddingReason: '嵌入服务超时',
+    indexProgress: {done: 0, total: 5, reason: '嵌入服务超时，稍后自动重试'},
+  });
+  assert.equal(failed.split('Embedding service timed out').length, 2);
+  assert.match(failed, /Will retry automatically/);
+  const retained = schedule({}, 'en', true, 'ready', true, {
+    revision: 'current', hybridStatus: 'ready',
+    knowledgeIndex: {revision: 'current', officialImageTotal: 5, officialImageDone: 2,
+      reason: '嵌入服务未提供视觉能力，保留文字索引'},
+  });
+  assert.match(retained, /Official image index.*2 \/ 5.*text index is retained/s);
   assert.match(schedule({ purpose: 'public_review' }), /Public preview checks.*Paused.*1 \/ 3/s);
   assert.match(schedule({ purpose: 'public_review' }, 'zh'), /公开预览审核.*已暂停.*1 \/ 3/s);
   const text = { reasonCode: 'no_projection', unreleased: 0, reason: 'legacy reason' };
   assert.match(schedule(text, 'zh', true, 'unavailable'), /图片识别不可用，资料理解仅文字.*1 \/ 3.*未配置视觉投影/s);
   assert.match(schedule(text, 'en', true, 'unavailable'), /Image recognition unavailable\. Text analysis available.*visual projector/s);
-  const lost = schedule({ reasonCode: 'unreleased', unreleased: 1, reason: 'legacy reason' }, 'en', true, 'unavailable');
+  const lost = schedule({ reasonCode: 'unreleased', unreleased: 1, reason: 'legacy reason',
+    parallelReason: 'legacy reason' }, 'en', true, 'unavailable');
   assert.match(lost, /Unavailable.*Automatic analysis is paused/s);
+  const stopped = '无法确认后台推理槽归属或释放，自动识别已暂停。请停止服务后重新启动';
+  const blocked = {reasonCode: 'unreleased', unreleased: 1, reason: stopped};
+  assert.match(schedule(blocked, 'en', false, 'unavailable'), /Automatic analysis is paused.*Stop and restart the services/s);
+  assert.ok(schedule(blocked, 'zh', false, 'unavailable').includes(stopped));
   for (const fallback of [lost, schedule(text, 'en', true), schedule(text, 'en', false, 'unavailable'),
     schedule(text, 'en', true, 'unavailable', true), schedule({ ...text, unreleased: 1 }, 'en', true, 'unavailable'),
     schedule({ ...text, purpose: 'public_review' }, 'en', true, 'unavailable'),
@@ -186,13 +217,7 @@ test('analysis concurrency is optional, localized and read-only even before sett
 });
 
 test('reasoning uses only verified native levels and explains pending and automatic modes', async context => {
-  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-effort-'));
-  let vite: Awaited<ReturnType<typeof createServer>> | undefined;
-  context.after(async () => {
-    try { await vite?.close(); }
-    finally { await rm(cacheDir, { recursive: true, force: true }); }
-  });
-  vite = await createServer({ cacheDir, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, watch: null, hmr: false } });
+  const vite = await adminServer(context);
   const { render } = await vite.ssrLoadModule('svelte/server');
   const { default: ReasoningField } = await vite.ssrLoadModule('/src/ReasoningField.svelte');
   const model = { model: '文本 <img>', identity: 'worker', ready: true, levels: ['brief', 'full'], multimodal: true,
@@ -221,6 +246,12 @@ test('reasoning uses only verified native levels and explains pending and automa
   const automatic = field({levels: [], effectiveByStage: {validity: '', understand: ''}, actualByStage: {}, multimodal: false}, 'zh');
   assert.match(automatic, /仅文字.*不另设预算.*<select[^>]*disabled.*自动.*模型默认/s);
   const waiting = field({ready: false, reason: 'Waiting for worker', notice: 'Model changed', actualByStage: {}});
+  const defaults = field({ready: false, reason: '等待重新核验模型能力', notice: '已切换模型，推理强度恢复自动'});
+  assert.match(defaults, /Model changed.*reset to Auto.*Waiting to recheck model capabilities/s);
+  assert.doesNotMatch(defaults, /已切换|等待重新核验/);
+  const paused = {ready: false, reason: '无法确认后台推理槽归属或释放，自动识别已暂停。请停止服务后重新启动'};
+  assert.match(field(paused), /Automatic analysis is paused.*Stop and restart the services/s);
+  assert.ok(!field(paused).includes(paused.reason) && field(paused, 'zh').includes(paused.reason));
   assert.match(waiting, /Verifying.*Model changed.*Waiting for worker/s);
   assert.doesNotMatch(waiting, /value="brief"|value="full"|>brief<|>full</);
   const pending = field({ready: false, actualByStage: {}}, 'zh', 'low');
@@ -236,11 +267,7 @@ test('reasoning uses only verified native levels and explains pending and automa
 });
 
 test('collection and shared settings isolate edits and retain only supported model bindings', async context => {
-  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-patches-'));
-  const vite = await createServer({ cacheDir, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, watch: null, hmr: false } });
-  context.after(async () => {
-    try { await vite.close(); } finally { await rm(cacheDir, { recursive: true, force: true }); }
-  });
+  const vite = await adminServer(context);
   const { settingsPatch, chooseEffort, canSubmitEfforts } = await vite.ssrLoadModule('/src/material-settings.ts');
   const model = {identity: 'a', ready: true, levels: ['tiny', 'high']};
   const saved = {enabled: true, dailyAt: '03:00', requestsPerSecond: 4, maxVersions: 3, validityEffort: 'auto',
@@ -268,12 +295,30 @@ test('collection and shared settings isolate edits and retain only supported mod
   assert.deepEqual(patch(), {maxVersions: 2});
 });
 
+test('queue identity errors keep the recovery instructions on both reads and writes', async context => {
+  const vite = await adminServer(context);
+  const { writeMaterial, readMaterial, libraryError } = await vite.ssrLoadModule('/src/materials.ts');
+  const { ApiError } = await vite.ssrLoadModule('/src/api.ts');
+  const signal = new AbortController().signal;
+  let calls = 0;
+  const fail = async () => {
+    calls++;
+    throw new ApiError(503, 'knowledge_queue_mismatch', '导入队列与当前资料库不匹配');
+  };
+  for (const op of [() => readMaterial(fail, 'status', signal), () => writeMaterial(fail, 'create', {}, signal)]) {
+    await assert.rejects(op(), error => {
+      const english = libraryError(error, (_: string, en: string) => en);
+      assert.match(english, /import queue.*original library.*Do not delete/i);
+      assert.doesNotMatch(english, /导入队列/);
+      assert.match(libraryError(error, (zh: string) => zh), /导入队列.*停服.*不要删除/);
+      return true;
+    });
+  }
+  assert.equal(calls, 2);
+});
+
 test('task reports require the submitted ID and timeouts never replay an uncertain write', async context => {
-  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-reports-'));
-  const vite = await createServer({ cacheDir, optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, watch: null, hmr: false } });
-  context.after(async () => {
-    try { await vite.close(); } finally { await rm(cacheDir, { recursive: true, force: true }); }
-  });
+  const vite = await adminServer(context);
   const { writeMaterial, readReport, materialReadTimeoutMs, materialWriteTimeoutMs } = await vite.ssrLoadModule('/src/materials.ts');
   const { signal } = new AbortController();
   const { promise, resolve } = Promise.withResolvers<unknown>();
@@ -299,13 +344,41 @@ test('task reports require the submitted ID and timeouts never replay an uncerta
   }
 });
 
+test('website reviews split pending facts by verification before search and pagination', () => {
+  const counts = { pending: 30, unverifiedCount: 30, approved: 0, rejected: 0, revoked: 0, queued: 0, done: 0, failed: 0, total: 0 };
+  assert.deepEqual(reviewTotals(counts), { pending: 0, unverified: 30 });
+  assert.deepEqual(reviewTotals(undefined), { pending: undefined, unverified: undefined });
+  assert.deepEqual(reviewTotals({...counts, pending: 37}), { pending: 7, unverified: 30 });
+  const base: Reviews['items'][number] = { id: 'verified', path: 'a', title: 'B', url: 'c', sha256: 'd', scope: 'Model',
+    method: 'understanding', text: 'fact', status: 'pending', locator: 'A1', basis: '', condition: '短背板',
+    proof: {kind: 'fact', index: 0, stage: 'verify', decision: 'uncertain', evidence: -1} };
+  const missing = Array.from({length: 30}, (_, i) => ({...base, id: String(i), proof: undefined, locator: 'B' + i}));
+  const grouped = groupReviews([...missing, base, {...base, id: 'legacy', method: 'vision'},
+    {...base, id: 'manual', proof: {...base.proof!, stage: 'manual'}},
+    {...base, id: 'approved', status: 'approved', proof: undefined},
+    {...base, id: 'rejected', status: 'rejected', proof: undefined},
+    {...base, id: 'revoked', status: 'revoked', proof: undefined}]);
+  assert.deepEqual(grouped.pending, [base]);
+  assert.equal(grouped.unverified.length, 32);
+  assert.deepEqual(filterReviews(grouped.unverified, ' b29 '), [missing[29]]);
+  assert.deepEqual(filterReviews(grouped.pending, 'b29'), []);
+  assert.deepEqual(filterReviews(grouped.pending, '短背板'), [base]);
+  assert.equal(canDecide(grouped.unverified, 'approve'), false);
+  assert.equal(canDecide(grouped.unverified, 'reject'), true);
+  assert.equal(canDecide(grouped.approved, 'revoke'), true);
+  assert.equal(canDecide(grouped.approved, 'reject'), false);
+  assert.equal(canDecide(grouped.rejected, 'approve'), false);
+  assert.equal(canDecide(grouped.revoked, 'revoke'), false);
+  const batch = Array.from({length: 50}, (_, i) => ({...base, id: 'v' + i}));
+  assert.equal(canDecide(batch, 'approve'), true);
+  assert.equal(canDecide([...batch, base], 'approve'), false);
+  for (const extra of [base, missing[0], {...base, id: 'error', error: 'invalid'}, {...base, id: 'empty', text: ''}]) {
+    assert.equal(canDecide([base, extra], 'approve'), false);
+  }
+});
+
 test('the workbench distinguishes active and latest and never invents counts during loading', async context => {
-  const cacheDir = await mkdtemp(join(tmpdir(), 'vai-workbench-'));
-  const vite = await createServer({ cacheDir, optimizeDeps: { noDiscovery: true },
-    server: { middlewareMode: true, watch: null, hmr: false } });
-  context.after(async () => {
-    try { await vite.close(); } finally { await rm(cacheDir, { recursive: true, force: true }); }
-  });
+  const vite = await adminServer(context);
   const { render } = await vite.ssrLoadModule('svelte/server');
   const { default: MaterialWorkbench } = await vite.ssrLoadModule('/src/MaterialWorkbench.svelte');
   const { default: MaterialEvidence } = await vite.ssrLoadModule('/src/MaterialEvidence.svelte');
@@ -321,6 +394,9 @@ test('the workbench distinguishes active and latest and never invents counts dur
     data: {reviewCounts: {pending: 22}}, revision: 0 } }).body;
   assert.match(html, /Active version.*2026-12-25.*Newest version.*2026-12-26/s);
   assert.match(html, /Website facts to review.*22.*Imported facts to review.*—.*Recent tasks/s);
+  const queue = render(MaterialWorkbench, {props: {t, active, latest, library: {items: [latest, active]},
+    data: {reviewCounts: {pending: 30, unverifiedCount: 30}}, revision: 0}}).body;
+  assert.match(queue, /data-review="pending".*Website facts to review.*>0<.*data-review="unverified".*Website verification missing.*>30</s);
   const item = {kind: 'fact', index: 1, row: 7, decision: 'supported', stage: 'verify', evidence: 0, withheld: true};
   const evidence = render(MaterialEvidence, { props: { t, onreview: () => {}, part: {proofs: [item],
     candidates: ['other', '<img>'], rows: [6, 7], actualByStage: {confirm: 'high'}, confirmReason: '初筛不确定'} } }).body;
@@ -343,8 +419,7 @@ test('the workbench distinguishes active and latest and never invents counts dur
 });
 
 test('the MCP workspace lists every instance in API order and renders editable or read-only details', async (context) => {
-  const vite = await createServer({ server: { middlewareMode: true, watch: null, hmr: false } });
-  context.after(() => vite.close());
+  const vite = await adminServer(context);
   const { render } = await vite.ssrLoadModule('svelte/server');
   const { default: McpServers } = await vite.ssrLoadModule('/src/McpServers.svelte');
   const base: Service = {
@@ -391,4 +466,21 @@ test('the MCP workspace lists every instance in API order and renders editable o
     assert.ok(readonly.includes(id === 'removed' ? '<dd>31900</dd>' : '<dd>—</dd>'));
   }
   assert.match(detail(null, []), /No MCP instances are available/);
+});
+
+test('a running backfill shows a localized progress update and keeps unknown diagnostics', async context => {
+  const vite = await adminServer(context);
+  const { render } = await vite.ssrLoadModule('svelte/server');
+  const { default: Jobs } = await vite.ssrLoadModule('/src/KnowledgeJobs.svelte');
+  const job = { id: 'job', dataset: 'library', action: 'enrich', status: 'running', done: 1, total: 2 };
+  const message = '已有有效理解，等待合并核对';
+  const jobs = [{ ...job, message }, { ...job, id: 'failed', status: 'failed', message: 'Source <problem>' }];
+  const show = (english: boolean) => render(Jobs, { props: {
+    jobs, batches: [], t: (zh: string, en: string) => english ? en : zh,
+  } }).body;
+  const en = show(true);
+  assert.match(en, /Job stage progress.*1 \/ 2.*Current analysis is valid.*Source &lt;problem(?:>|&gt;)/s);
+  assert.doesNotMatch(en, /<problem>/);
+  assert.ok(!en.includes(message));
+  assert.ok(show(false).includes(message));
 });

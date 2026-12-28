@@ -42,6 +42,10 @@ _BATCH = 16
 _FAILURES = (ValueError, OSError, RuntimeError, sqlite3.Error, httpx.HTTPError)
 
 
+class _EndTurn(Exception):
+    """A complete window is durable. Leave this document in the queue without cancelling siblings."""
+
+
 def request(scheduler, revision: str) -> None:
     """An explicit backfill also works on a pre-crawler, offline seed library."""
     if not scheduler.vision or not scheduler.intake:
@@ -398,7 +402,8 @@ def _miss(previous, outcome, image, visual):
     return row
 
 
-async def interpret(repository, record, visual, generate, draft, save, width=1, pool=None, *, attempt=1):
+async def interpret(repository, record, visual, generate, draft, save, width=1, pool=None, *, attempt=1,
+                    yield_turn=lambda: False):
     """Read a full pass, then retry only unresolved physical positions on the next pass."""
     if "state" in draft:
         return draft
@@ -512,8 +517,12 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
     pages = _parts(repository, record, errors, _saved(parts, ready, gaps, attempt, visual), gaps.copy())
     try:
         while group := await _cpu(pool, lambda: list(islice(pages, width))):
+            if yield_turn():
+                raise _EndTurn
             await _wave(read(*item) for item in group)
             del group
+            if yield_turn():
+                raise _EndTurn
     finally:
         await _cpu(pool, pages.close)
     valid = parts + [part for key in sorted(ready, key=int) for part in ready[key]]
@@ -574,6 +583,8 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
         draft["_synthesis"] = await _cpu(pool, progress.synthesis_key, draft)
         await _persist(pool, save, draft)
         for start in range(0, len(descriptions), width):
+            if yield_turn():
+                raise _EndTurn
             await _wave(describe(*entry) for entry in descriptions[start:start + width])
     draft.pop("_synthesis", None)
     draft.pop("_ready")
@@ -608,7 +619,7 @@ def _original(repository, part, visual):
     raise ValueError("无法重新定位到相同的原件片段")
 
 
-async def _review(repository, record, visual, generate, draft, save, width=1, pool=None):
+async def _review(repository, record, visual, generate, draft, save, width=1, pool=None, yield_turn=lambda: False):
     """Keep proofs in the private queue. Copies may carry a result label but never grant approval."""
     checked = draft.setdefault("_checked", {})
     parts = draft["fragments"]
@@ -717,6 +728,8 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
     while (start := draft.get("_cursor", 0)) < len(parts):
         # A restart can have fewer slots. Merging this window can also consume
         # completed positions beyond its end, so always resume at the new cursor.
+        if yield_turn():
+            raise _EndTurn
         await _wave(review(i) for i in range(start, min(start + width, len(parts))) if str(i) not in checked)
     if draft.pop("_checked", {}) or draft.get("_cursor", 0) != len(parts):
         raise StaleRevision("官网复核检查点不连续")
@@ -1026,8 +1039,9 @@ class OfficialWorker:
                                    ((p, _checkpoint(value)) for p, value in self.comparisons.items()))
         self.revision = revision
 
-    async def step(self, probe):
+    async def step(self, probe, *, interleave=False):
         vision = self.vision
+        additions = self.queue.additions
         requested = vision.backfill.is_set()
         targeted = getattr(self.queue, "official_retry_only", False)
         if requested:
@@ -1091,10 +1105,14 @@ class OfficialWorker:
         active = [p for p in selected if self.failures.get(self.stamps[p], 0) < 3]
         generation = self.queue.generation
         failed = {}
+        yielded = set()
 
         async def process(path, lanes):
             try:
-                return await self._process(path, probe, lanes, pool, generation, failed)
+                return await self._process(path, probe, lanes, pool, generation, failed, interleave, additions)
+            except _EndTurn:
+                yielded.add(path)
+                return None
             except StaleRevision:
                 self.revision = ""
                 with self.queue._db() as db:
@@ -1126,12 +1144,13 @@ class OfficialWorker:
         for path, draft in zip(active, outputs, strict=True):
             if draft is not None:
                 self.batch[path] = draft
-            elif self.failures.get(self.stamps[path], 0) < 3:
+            elif path not in yielded and self.failures.get(self.stamps[path], 0) < 3:
                 self.paths.appendleft(path)
                 self.first = True
+        self.paths.extendleft(path for path in reversed(active) if path in yielded)
         return True
 
-    async def _process(self, path, probe, width, pool, generation, failed):
+    async def _process(self, path, probe, width, pool, generation, failed, interleave, additions):
         vision = self.vision
         record = await _cpu(pool, official_store.read, self.repository, path, self.revision, review=True)
         binding = record["origin"]
@@ -1166,12 +1185,20 @@ class OfficialWorker:
                 draft["comparison"] = comparison
                 draft.pop("state", None)
         vision._report("processing", "正在理解官网原文与附件", done=self.total - len(self.paths), total=self.total)
+        dispatched = False
+
+        def yield_turn():
+            # While imports compete, share one complete window per document.
+            # Also catch a new batch committed in the gap between requests.
+            return (interleave and dispatched) or self.queue.additions != additions
 
         async def generate(request):
+            nonlocal dispatched
             if (generation != self.queue.generation or (await _cpu(pool, self.repository.head)).revision != self.revision
                     or vision._stop.is_set() or self.scheduler._cancelled()):
                 raise _Pause
             try:
+                dispatched = True
                 return await progress.dispatch(vision, probe, request, lambda: (
                     generation != self.queue.generation or self.scheduler._cancelled()))
             except (EmptyMaterial, MissingSummary, vision_model.EmptyResponse):
@@ -1193,14 +1220,15 @@ class OfficialWorker:
         try:
             if "state" not in draft:
                 draft = await interpret(self.repository, record, bool(vision.identities["visual"]), generate,
-                                        draft, save, width, pool, attempt=1 + (trial["attempts"] if trial else 0))
+                                        draft, save, width, pool, attempt=1 + (trial["attempts"] if trial else 0),
+                                        yield_turn=yield_turn)
                 await _persist(pool, save, draft)
             elif draft.get("skipped"):
                 # A pre-upgrade draft could already contain a zero-content result.
                 require_evidence(draft["fragments"], draft["skipped"])
             stage = "verify"
             await _review(self.repository, record, vision.identities["visual"], generate,
-                          draft, save, width, pool)
+                          draft, save, width, pool, yield_turn)
         except (MissingSummary, EmptyMaterial) as error:
             if stage != "understand":
                 raise

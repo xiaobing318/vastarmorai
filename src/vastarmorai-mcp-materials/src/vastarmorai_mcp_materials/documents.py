@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from .records import CATEGORY_DIRECTORIES, MaterialDocument, ReviewedField, _Query
-from .support import DOCK, verified_footer
+from .support import DOCK_TITLE, local_phone_only, verified_footer
 from .terms import (
-    _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS, _MODEL_FIELD_LABELS, _URL, _colors, _identities,
+    _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS, _MODEL_FIELD_LABELS, _SKU, _URL, _colors, _identities,
     _normalise, _search_text, _variants,
 )
 
@@ -43,7 +43,12 @@ _SCAFFOLDING_SECTIONS = frozenset({"参数附件核验", "介绍图片与核验�
 _KEPT_SCAFFOLDING_SUBSECTIONS = frozenset({"网页与附件的差异", "概览字段的记法差异"})
 _DRIVER_SECTION = "驱动下载"
 _REVIEW_SECTION = "\n\n## 官网原件核验摘录\n\n"
-_FULL_BODY_TERMS = ("附件", "核验", "校验", "sha")
+_FULL_BODY_TERMS = ("核验", "校验", "sha")
+_ATTACHMENT_SOURCE = r"(?:(?:官方|官网)\s*)?(?:(?:产品)?参数表|参数附件|附件|xlsx?|(?<![a-z0-9])excel(?![a-z0-9]))"
+_ATTACHMENT = re.compile(_ATTACHMENT_SOURCE + r"(?:核验记录|核验)?(?:\s*(?:里面?|上面?|中|内))?")
+_RECORD_ONLY = re.compile(
+    r"(?:完整|全部|原始|原件|下载|详情|核验|校验|审核|记录|链接|来源|字段|(?:原图\s*)?sha(?:[- ]?256)?|[的 ])*"
+)
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _IMAGE_HASH_LINE = re.compile(r"^\s*原图 SHA-256：")
 _INLINE_IMAGE_HASH = re.compile(r"[，,]?\s*原图 SHA-256：`[0-9a-fA-F]+`")
@@ -128,7 +133,7 @@ def parse_document(
         body = manual_image_evidence(body)
     if metadata.get("page_type") == "official_channels":
         body = verified_footer(body)
-    if managed and metadata.get("page_type") == "product_detail" and not DOCK.search(_normalise(title)):
+    if managed and metadata.get("page_type") == "product_detail" and not DOCK_TITLE.search(_normalise(title)):
         # Only the download page establishes a graphics card driver. A full
         # attachment query must not reopen a stale copy from a product page.
         body = re.sub(r"^##[ \t]+驱动下载[ \t]*\r?$.*?(?=^#{1,2}[ \t]|\Z)", "", body, flags=re.M | re.S)
@@ -310,11 +315,59 @@ def _product_content_view(body: str, *, drop_driver: bool) -> tuple[str, tuple[s
     return view + marker + reviews, tuple(omitted)
 
 
+def _full_record(text: str) -> bool:
+    return bool(_ATTACHMENT.search(text)) or any(term in text for term in _FULL_BODY_TERMS)
+
+
+def _attachment_terms(text: str) -> str:
+    text = _normalise(re.sub(r"[?!。,:、‘’“”\"']", " ", text)).strip(".; ")
+    text = re.sub(r"^(?:(?:请问|请|帮我|查一下|查询|给出|比较|对比|各自|分别|的)\s*)+", "", text)
+    text = re.sub(r"(?:[是为有]?\s*(?:什么|多少|几[个种根条项组]|如何|怎么样|多大))?[呢吗]?$", "", text).strip()
+    return text.removesuffix("分别").strip()
+
+
+def _attachment_field(text: str) -> str:
+    """Remove the framing of a question, leaving any extra fields or qualifiers intact."""
+    # A brand immediately before the SKU belongs to the product identity.
+    # A standalone citation instruction does not request a separate column.
+    if sku := _SKU.search(text):
+        if re.fullmatch(r"(?:请(?:问|帮我)?\s*)?(?:(?:查(?:询|看|一下)?|核对)\s*)?(?:瀚铠|vastarmor)\s*", text[:sku.start()]):
+            text = text[sku.start():]
+        text = re.sub(r"[,。!?:、]\s*(?:请)?(?:标注|注明|附上)来源[。.!?]*$", "", text)
+    source = _SKU.sub(" ", text)
+    field = _attachment_terms(_ATTACHMENT.sub(" ", source))
+    if _RECORD_ONLY.fullmatch(field):
+        return ""
+    # An entire noun like “参数附件核验记录” can form one side of the conjunction.
+    # Keep the original fields intact if any part still needs its own evidence.
+    if re.search(r"[和与及]", field):
+        request = _attachment_terms(_ATTACHMENT.sub(" 记录 ", source))
+        parts = re.split(r"以及|[和与及]", request)
+        if all(part.strip(" 的") and _RECORD_ONLY.fullmatch(part) for part in parts):
+            return ""
+    return field
+
+
+def _attachment_label(text: str) -> str | None:
+    """An empty label asks only for the record. None cannot establish an attachment fact."""
+    if not _full_record(text):
+        return None
+    field = _attachment_field(text)
+    return field if not field or _ATTACHMENT.search(text) else None
+
+
 def _content_view(document: MaterialDocument, query: _Query,
                   reviews: tuple[ReviewedField, ...]) -> tuple[str, tuple[str, ...]]:
     """Return the body used for content and excerpts and its omitted sections."""
-    full = not document.content_body or any(term in query.text for term in _FULL_BODY_TERMS)
+    full = not document.content_body or any(
+        _full_record(target.text) and (
+            len(query.targets) == 1 or (target.skus & document.skus if target.skus else target.gpus & document.gpus)
+        )
+        for target in query.targets
+    )
     body = document.body if full else document.content_body
+    if document.metadata.get("page_type") == "official_channels" and local_phone_only(query.text):
+        body = verified_footer(body, allow_number=False)
     if document.reviews:
         # One product detail can carry separate rows for multiple board variants.
         included = set(reviews)
@@ -425,14 +478,21 @@ def _explicit_field_values(fields: tuple[str, ...], labels: frozenset[str]) -> l
     return values
 
 
-def _parse_front_matter(raw: str) -> tuple[dict[str, Any], str]:
+def split_front_matter(raw: str) -> tuple[str | None, str]:
+    """Split on a complete delimiter line, including for titles containing +++."""
     if not raw.startswith("+++\n") and not raw.startswith("+++\r\n"):
-        return {}, raw
+        return None, raw
     lines = raw.splitlines(keepends=True)
     end = next((index for index in range(1, len(lines)) if lines[index].strip() == "+++"), None)
     if end is None:
         raise _UnterminatedFrontMatterError("unterminated TOML front matter")
-    front_matter = "".join(lines[1:end])
+    return "".join(lines[1:end]), "".join(lines[end + 1 :])
+
+
+def _parse_front_matter(raw: str) -> tuple[dict[str, Any], str]:
+    front_matter, body = split_front_matter(raw)
+    if front_matter is None:
+        return {}, body
     metadata = tomllib.loads(front_matter)
     for key in (
         "title", "source_url", "content_source_url", "page_type", "publisher", "applies_to", "column",
@@ -455,7 +515,7 @@ def _parse_front_matter(raw: str) -> tuple[dict[str, Any], str]:
             raise ValueError(f"{key} must be an array of non-empty strings")
     if "duration_seconds" in metadata and type(metadata["duration_seconds"]) is not int:
         raise ValueError("duration_seconds must be an integer")
-    return metadata, "".join(lines[end + 1 :])
+    return metadata, body
 
 
 def _first_heading(body: str) -> str:
@@ -466,7 +526,7 @@ def _first_heading(body: str) -> str:
     return ""
 
 
-def _extract_explicit_fields(body: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _field_rows(body: str) -> list[tuple[str, str]]:
     """Extract maintainable model and specification fields from Markdown leaves.
 
     Two-column tables and labelled list items represent a single page's explicit
@@ -502,6 +562,12 @@ def _extract_explicit_fields(body: str) -> tuple[tuple[str, ...], tuple[str, ...
         if labelled_item:
             fields.append((labelled_item.group(1).strip(), labelled_item.group(2).strip()))
 
+    return fields
+
+
+def _extract_explicit_fields(body: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Deduplicate only for search. Workbook checks use original values and units."""
+    fields = _field_rows(body)
     model_fields: list[str] = []
     specification_fields: list[str] = []
     seen_models: set[str] = set()

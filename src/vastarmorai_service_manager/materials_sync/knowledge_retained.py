@@ -9,6 +9,7 @@ from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.fragment_scope import frame_key
 
 from . import catalog, knowledge_decisions, review_safety
+from .pipeline import markdown_history
 from .schema import encode, fingerprint
 
 
@@ -142,13 +143,32 @@ def evidence(limits, layout, parts):
     return {"_holds": review_safety.pack(frames)}
 
 
+def covered(published, draft, limits):
+    """An automatic refresh can retire only if the serving copy covers every frame hold."""
+    pending = review_safety.restrictions(draft or {})
+    if not (pending or limits):
+        return True
+    layout = published.get("skipLayout")
+    if not layout or (pending and draft.get("skipLayout") != layout):
+        return False
+    issued = {_frame(layout, key): verdict for key, verdict in review_safety.restrictions(published).items()}
+    return (all(issued.get(key) in ("blocked", value) for key, value in limits.items())
+            and all(issued.get(_frame(layout, key)) in ("blocked", value) for key, value in pending.items()))
+
+
 def seal(queue, published, item, history=None):
     """Check again after a restart, including a previously completed private draft."""
     if not published:
         return
     layout = item.get("skipLayout")
     parts = [*item["fragments"], *item.get("skipDetails", ())]
-    saved = evidence(read(queue, published, history), layout, parts)
+    limits = read(queue, published, history)
+    saved = evidence(limits, layout, parts)
+    if (layout and markdown_history.applicable(published)
+            and (limits or published.get("skipLayout", layout) != layout)):
+        data = published.get("data") or markdown_history.read(published, queue.repository.path)
+        other = markdown_history.restrictions(published, layout, data, [published], limits)
+        saved.setdefault("_holds", []).extend(other.get("_holds", ()))
     if published.get("skipLayout") == layout:
         saved.update(published)
     review_safety.seal(item, saved, manual=True)
@@ -179,7 +199,7 @@ def collect(db, retained):
 
 def drafts(db, *, job=None, batch=None):
     """Extract only verifiable restriction candidates from pre-upgrade checkpoints."""
-    from .knowledge_worker import _binding
+    from .knowledge_projection import binding as _binding
 
     query = """SELECT action,item,checkpoint FROM pieces JOIN jobs ON jobs.id=pieces.job
                WHERE changed=1 AND action IN ('enrich','reprocess','import')
@@ -219,7 +239,11 @@ def _positions(db, issued, layout):
     assets = {a["name"]: original(db, a["digest"]) for a in issued["relatedDigests"]}
     outline = list(iter_fragments(issued["name"], data, assets, outline=True, outline_text=True))
     if layout_id(issued["digest"], issued["relatedDigests"], outline) != layout:
-        return set()
+        if not markdown_history.applicable(issued):
+            return set()
+        old, outline = markdown_history.edition(issued, data, legacy=True)
+        if old != layout:
+            return set()
     return {frame_key(part) for part in outline}
 
 

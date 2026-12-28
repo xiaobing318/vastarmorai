@@ -17,13 +17,14 @@ from vastarmorai_mcp_materials import evidence_projection as evidence
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, optional_charts
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key
 
-from . import evidence_review, knowledge_receipt, knowledge_retained, knowledge_store as store, knowledge_undo
-from . import knowledge_projection, knowledge_understand as understand, review_safety
+from . import evidence_review, knowledge_decisions, knowledge_receipt, knowledge_retained, knowledge_store as store
+from . import knowledge_projection, knowledge_understand as understand, knowledge_undo, review_safety
 from ..admin_auth import AdminError
 from .catalog import StaleRevision
 from .knowledge_files import TABLE_READER, iter_fragments
 from .knowledge_images import chart_pair
-from .pipeline import analysis, contracts, progress
+from .knowledge_projection import binding as _binding
+from .pipeline import analysis, contracts, markdown, markdown_history, progress
 from .pipeline.decisions import project_facts, proof_for_action
 from .pipeline.readers import cpu as _cpu
 from .schema import encode
@@ -96,7 +97,10 @@ def _review_at(item, part, action, kind, number):
         item["revoke"] = [{"location": part["location"], "fact": encode(value) if kind == "record" else value,
                            "kind": kind, "index": number, "digest": proof["digest"]}]
     if kind == "fact":
-        project_facts(part, original, part.get("deferred", {}))
+        reasons = dict(part.get("deferred", {}))
+        if markdown_history.applicable(item) and "|" in part.get("text", ""):
+            markdown.retain_vetoes(part, reasons)
+        project_facts(part, original, reasons)
     elif kind == "observation":
         allowed = evidence.approved(part, original, kind)
         if allowed:
@@ -124,7 +128,7 @@ def preserve_review(part: dict, previous: dict) -> None:
                      if veto_key(x) not in blocked]
     # A new scene reading has already separated observations from literal
     # text. Replaying omitted machine proposals would bypass that separation.
-    if not part.get("_scene") and not part.get("_observations") and not part.get("chart"):
+    if not part.get("_scene") and not part.get("_observations") and not part.get("chart") and not part.get("worksheet"):
         part["pending"].extend(previous.get("pending", ()))
         part["pending"].extend(automatic)
 
@@ -168,7 +172,10 @@ def _prepare(part, previous, original):
                 i = values.index(value)
             if kind == "fact" and proof.get("row", 0) != part["rows"][i]:
                 continue
-            part.setdefault("proofs", []).append(evidence.manual(part, original, kind, i, proof["manual"]))
+            decision = evidence.manual(part, original, kind, i, proof["manual"])
+            if kind == "fact" and "markdownHold" in proof and i == proof["index"]:
+                decision["markdownHold"] = proof["markdownHold"]
+            part.setdefault("proofs", []).append(decision)
     if part.get("proofs") or part.get("rejected"):
         project_facts(part, original, {})
     else:
@@ -183,6 +190,8 @@ async def _verify(part, fragment, model, generate, original, checkpoint):
     if not model:
         fragment["image"] = None
     decisions = await analysis.verify(part, fragment, model, part["pending"], generate, original, checkpoint)
+    if fragment.get("markdownRows"):
+        markdown.retain_vetoes(part, decisions)
     project_facts(part, original, decisions)
 
 
@@ -274,18 +283,6 @@ def _up_to_date(item, processors, execution):
             and item.get("executionProcessor", item.get("processor")) == _policy(item, execution))
 
 
-def _binding(item):
-    # A pre-upgrade cursor could count pages whose only content was extracted locally.
-    digest = item.get("digest")
-    related = item.get("relatedDigests")
-    if not digest and "data" in item:
-        digest = sha256(item["data"]).hexdigest()
-    # Existing entries bind the ordered attachment manifest through the pair stamp.
-    if related is None and not item.get("expectedStamp") and item.get("related"):
-        related = [{"name": key, "digest": sha256(value).hexdigest()} for key, value in item["related"].items()]
-    return ["summary-v1", item.get("id") or item.get("name"), digest, item.get("expectedStamp"), related]
-
-
 def _resume(item, checkpoint, execution, cancelled, previous, identities):
     """Keep the source decisions separate from the current model's generated content."""
     binding = _binding(item)
@@ -296,12 +293,14 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
         return _policy({"name": item["name"], "hasVisual": any(p["visual"] for p in layout)}, processors)
 
     prior = checkpoint.get("layout")
+    # Only in-flight Markdown drafts need a new extraction. Do not invalidate a published copy.
+    reader = {"markdownReader": 2} if markdown_history.applicable(item) else {}
     projector = bool(execution.get("visual"))
     synthesizing = "_synthesis" in checkpoint
     if synthesizing and item.get("digest") and sha256(item["data"]).hexdigest() != item["digest"]:
         raise ValueError("待综合的原件已变化，无法沿用已核准的内容")
     ready = False
-    if (prior and checkpoint.get("skipLayout")
+    if (prior and checkpoint.get("skipLayout") and reader.items() <= checkpoint.items()
             and (checkpoint.get("projector") == projector or not any(p["visual"] for p in prior))):
         current = signature(prior, execution)
         same_reader = checkpoint.get("_reader") == signature(prior, identities)
@@ -325,7 +324,7 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
     text = {part["location"]: part.pop("text") for part in layout}
     if ready and layout == prior and layout_id == checkpoint["skipLayout"]:
         return {**checkpoint, "processor": signature(layout, execution)}
-    result = {"fragments": [], "processor": signature(layout, execution), "binding": binding, "layout": layout,
+    result = {**reader, "fragments": [], "processor": signature(layout, execution), "binding": binding, "layout": layout,
               "_reader": signature(layout, identities), "skipLayout": layout_id, "projector": projector,
               "empty": {}, "unavailable": {}, "attempts": {}, "reasons": {}}
 
@@ -394,6 +393,42 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
     return result
 
 
+def _reconcile_positions(item, draft, gaps, execution, cancelled, identities):
+    """An ordinary retry may target an older draft of the same published pair."""
+    if not draft or draft.get("binding") != _binding(item):
+        return {**gaps, "binding": _binding(item)} if gaps else draft
+    current = knowledge_projection.deferred_positions(draft)
+    if current == (gaps or {}) or current is None:
+        return draft
+    seed = {"binding": _binding(item), "skipLayout": draft["skipLayout"], **(gaps or {})}
+    if seed["skipLayout"] != draft["skipLayout"]:
+        raise ValueError("原件布局已变化，请核对后重新理解")
+    seed["_holds"] = review_safety.pack(review_safety.restrictions(draft))
+    if not gaps or not draft.get("layout"):
+        return seed
+    blocked = set(gaps["skipped"])
+    finished = knowledge_projection.read_locations(draft)
+    if finished & blocked or not set(current.get("skipped", ())) <= blocked:
+        # The draft itself is stale. Keep holds without reusing superseded results.
+        return seed
+    # Recover unvisited text from the bound original for conflict checks,
+    # without repeating completed work or erasing the in-flight round.
+    restored = _resume(item, seed, execution, cancelled, None, identities)
+    if restored["layout"] != draft["layout"] or restored["skipLayout"] != draft["skipLayout"]:
+        raise ValueError("原件布局已变化，请核对后重新理解")
+    for label in restored["empty"]:
+        draft["unavailable"].pop(label, None)
+    for label in list(draft.get("missing", {})):
+        if restored["reasons"].get(label) == "missing":
+            restored["empty"].pop(label)
+            restored["reasons"].pop(label)
+        else:
+            draft["missing"].pop(label)
+    for field in ("empty", "attempts", "reasons", "textOnly", "imageAttempts"):
+        draft[field] = restored[field]
+    return draft
+
+
 def _remaining(layout, checkpoint, attempt):
     """A pause resumes this round. Only a new round can reopen its unresolved positions."""
     # A reopened draft can contain exhausted gaps from an earlier pass. They
@@ -423,6 +458,25 @@ def _remaining(layout, checkpoint, attempt):
     return positions, skip
 
 
+def _column_reader(item, checkpoint, previous, replacement):
+    """Do not reinterpret a legacy decision against a different set of row numbers."""
+    if not item["name"].lower().endswith(".xlsx"):
+        return False
+    if checkpoint and checkpoint.get("binding") == _binding(item):
+        if "columnReader" in checkpoint:
+            return checkpoint["columnReader"]
+        if checkpoint.get("verifying") or checkpoint.get("fragments"):
+            return False
+    for source in (previous, replacement):
+        if not source or source.get("columnReader") or source.get("digest") != item.get("digest"):
+            continue
+        if (source.get("reviewVetoes") or source.get("reviewPositions")
+                or any(p.get("rejected") or p.get("approved") or any(d.get("manual") for d in p.get("proofs", ()))
+                       for p in source.get("fragments", ()))):
+            return False
+    return True
+
+
 async def interpret(item, previous, checkpoint, identities, generate, save, cancelled, *, reload=None, pool=None,
                     execution=None, attempt=1, reprocess=False, retained=None, replacement=None, capture=None):
     """Advance by physical source position, independently of the number of accepted fragments."""
@@ -430,15 +484,18 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
     cpu = partial(_cpu, pool)
     execution = execution or identities
     resumed = await cpu(_resume, item, checkpoint, execution, cancelled, None if reprocess else previous, identities)
+    column_reader = _column_reader(item, checkpoint, previous, replacement)
+    if item["name"].lower().endswith(".xlsx"):
+        resumed["columnReader"] = column_reader
     text_only = resumed.setdefault("textOnly", {})
     image_attempts = resumed.setdefault("imageAttempts", {})
     # A new model or a fresh retry budget discards generated evidence, never a
     # restriction bound to these exact bytes, ordered attachments and positions.
     bound = [source for source in (checkpoint, previous, replacement) if source
-             and source.get("skipLayout") == resumed["skipLayout"]
              and source.get("binding", resumed["binding"]) == resumed["binding"]]
+    other = await cpu(markdown_history.restrictions, item, resumed["skipLayout"], item["data"], bound, retained)
     saved = knowledge_retained.evidence(retained, resumed["skipLayout"], resumed["layout"])
-    denied = review_safety.restrictions(*bound, saved)
+    denied = review_safety.restrictions(*(p for p in bound if p.get("skipLayout") == resumed["skipLayout"]), saved, other)
     if denied:
         resumed["_holds"] = review_safety.pack(denied)
     if previous is None and resumed is not checkpoint:
@@ -452,6 +509,7 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
     positions, skip = _remaining(layout, checkpoint, attempt)
     parts = checkpoint["fragments"]
     prior = {}
+    markdown_prior = knowledge_decisions.markdown_source(item, previous or replacement)
     if previous and previous.get("skipLayout", resumed["skipLayout"]) == resumed["skipLayout"]:
         prior = {part["location"]: part for part in previous["fragments"]}
     # Never pass a whole-frame description to a neighbour before all its views are accepted.
@@ -469,7 +527,7 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
             i = positions[location]
             if pages is None:
                 pages = await cpu(iter_fragments, *source, completed=i, resume_at=location, skip=skip,
-                                  cancelled=cancelled)
+                                  cancelled=cancelled, product_columns=column_reader)
                 streams.enter_context(closing(pages))
             fragment = await cpu(next, pages, None)
             if not fragment or fragment["location"] != location:
@@ -547,6 +605,9 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                     if item.get("id"):
                         part["owner"] = item["id"]
                     previous_part = prior.get(part["location"])
+                    if view.get("markdownRows") and previous_part and not any(previous_part.get("rows", ())):
+                        previous_part = markdown.previous_passages(previous_part, checkpoint["skipLayout"], part,
+                                                                  positional=bool(markdown_prior))
                     if fragment["records"]:
                         part["chart"] = True
                         part["pending"] = []
@@ -561,7 +622,8 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                         if original["data"] != item["data"] or original["related"] != item["related"]:
                             raise StaleRevision("复核原件已变化")
                         reread = await cpu(iter_fragments, original["name"], original["data"], original["related"],
-                                           completed=i, resume_at=location, skip=skip, cancelled=cancelled)
+                                           completed=i, resume_at=location, skip=skip, cancelled=cancelled,
+                                           product_columns=column_reader)
                         checks = streams.enter_context(closing(reread))
                     evidence = await cpu(next, (page for page in checks if page["location"] == location), None)
                     if location in text_only:
@@ -625,6 +687,8 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
     if skipped:
         require_evidence(parts, details)
     review_safety.apply(parts, manual=True, denied=denied)
+    if markdown_prior:
+        await cpu(knowledge_decisions.reread_markdown, item, markdown_prior, checkpoint["skipLayout"], parts)
     if previous is None and item.get("expected"):
         _check_replacement(parts)
     safe = [p for p in parts if p["summary"] and not review_safety.held(p)]
@@ -637,6 +701,7 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
     return {"fragments": parts, "processor": checkpoint["processor"], "binding": _binding(item),
             "model": model, "state": "ready" if model else "partial", "skipped": skipped,
             "hasVisual": visual, "overview": overview, "skipDetails": details,
+            **({"columnReader": True} if column_reader else {}),
             "skipLayout": checkpoint["skipLayout"], **({"textOnly": text_only} if text_only else {}),
             **({"imageAttempts": image_attempts} if image_attempts else {})}
 
@@ -687,6 +752,19 @@ class KnowledgeWorker:
             raise StaleRevision("已跳过变化、撤下或重新审核的条目")
         return existing
 
+    @staticmethod
+    def _refresh(job, previous):
+        return (job["action"] == "enrich" and not job.get("batchId") and not job.get("retryReading")
+                and not job.get("replacement") and previous["state"] == "ready")
+
+    def _already_serving(self, previous, identities, draft, history):
+        """A queued refresh can outlive the model change that requested it."""
+        processors = compatible(identities, self.vision.levels)
+        if not _up_to_date(previous, processors, self.vision.execution or identities):
+            return False
+        limits = knowledge_retained.read(self.queue, previous, history)
+        return knowledge_retained.covered(previous, draft, limits)
+
     def _replacement(self, item):
         revision = store.rebase(self.repository, item, replacement=True)
         if item["expected"] == item["digest"]:
@@ -705,6 +783,12 @@ class KnowledgeWorker:
         if cancelled():
             raise CancelledError
         revision = (await cpu(self.repository.head)).revision if identities else None
+        refresh = False
+
+        def positions(draft):
+            # A lease can be superseded by a review before the job reaches its merge.
+            if refresh and draft.get("skipLayout") and draft.get("binding") == _binding(item):
+                return knowledge_projection.deferred_positions(draft)
 
         def check_current():
             if revision is not None:
@@ -727,9 +811,25 @@ class KnowledgeWorker:
             execution = self.vision.execution or identities
             job["attemptPolicy"] = _policy(previous or item, execution)
             item = await cpu(self.queue.load, job, index)
-            retained = await cpu(knowledge_retained.read, self.queue, previous or item, history)
             capture = await cpu(knowledge_retained.Capture, previous or replacement, item)
             checkpoint = await cpu(self.queue.read, job, index)
+            refresh = self._refresh(job, previous)
+            if refresh and await cpu(self._already_serving, previous, identities, checkpoint, history):
+                # Keep unfinished work in place in case the model changes again before commit.
+                def keep():
+                    check_current()
+                    saved = dict(checkpoint or {})
+                    saved.setdefault("state", "current")
+                    self.queue.save(job, index, saved, complete="已有有效理解，等待合并核对")
+
+                await cpu(keep)
+                return
+            if checkpoint and checkpoint.get("state") == "current":
+                checkpoint.pop("state")
+            if refresh:
+                gaps = await cpu(self.queue.positions, item)
+                checkpoint = await cpu(_reconcile_positions, item, checkpoint, gaps, execution, cancelled, identities)
+            retained = await cpu(knowledge_retained.read, self.queue, previous or item, history)
             if checkpoint and checkpoint.get("state") in ("ready", "partial") and checkpoint.get("skipped"):
                 # Reopened pre-upgrade drafts can have passed the old, pre-isolation length test.
                 require_evidence(checkpoint["fragments"], checkpoint.get("skipDetails", ()))
@@ -741,7 +841,8 @@ class KnowledgeWorker:
                 check_current()
                 # The replacement's actual model is known only after its outline.
                 job["attemptPolicy"] = value["processor"]
-                self.queue.save(job, index, value, holds=capture.flush(self.repository, value["skipLayout"]))
+                self.queue.save(job, index, value, holds=capture.flush(self.repository, value["skipLayout"]),
+                                positions=positions(value))
 
             async def generate(request):
                 if cancelled():
@@ -774,7 +875,7 @@ class KnowledgeWorker:
 
         def finish():
             check_current()
-            self.queue.save(job, index, result, complete=message)
+            self.queue.save(job, index, result, complete=message, positions=positions(result))
 
         await cpu(finish)
 
@@ -889,6 +990,7 @@ class KnowledgeWorker:
                     continue
             elif action == "reprocess":
                 previous = self._current(entry)
+            source = entry
             # An explicit empty decision is terminal for the bound original. It has
             # no generated evidence to invalidate when the model or level changes.
             if result["state"] in ("empty", "retained"):
@@ -910,6 +1012,17 @@ class KnowledgeWorker:
             elif action in ("enrich", "reprocess") or job.get("replacement"):
                 if identities is None:
                     identities = await self.vision.prepare(probe)
+                if action == "enrich" and self._refresh(job, previous):
+                    if self._already_serving(previous, identities, result, history):
+                        self.checked = None
+                        continue
+                    if result.get("skipLayout") and not knowledge_projection.reconcile_completed(
+                            result, self.queue.positions(entry)):
+                        stale.add(entry["id"])
+                        continue
+                if result["state"] == "current":
+                    stale.add(entry["id"])
+                    continue
                 descriptor = {"name": entry["name"], "hasVisual": result["hasVisual"]}
                 policy = _policy(descriptor, self.vision.execution or identities)
                 job["attemptPolicy"] = policy
@@ -924,14 +1037,16 @@ class KnowledgeWorker:
                 if action == "import":
                     _check_replacement(result["fragments"])
                     self._replacement(entry)
-                knowledge_retained.seal(self.queue, entry if action == "import" else previous, result, history)
+                    source = self.queue.load(job, i)
+                knowledge_retained.seal(self.queue, source if action == "import" else previous, result, history)
                 # Private progress uses the execution fingerprint until every lane has passed this check.
                 result.update(processor=_policy(descriptor, identities), executionProcessor=policy,
                               reasoningEffort=self.vision.level)
                 if action != "import" and any(part.get("automatic") for part in result["fragments"]):
                     # Check the original bytes again after a restart or a long wait for siblings.
                     self.queue.load(job, i)
-            source = self.queue.load(job, i) if action == "import" else entry
+            if action == "import" and source is entry:
+                source = self.queue.load(job, i)
             items.append({**result, **source})
         if stale:
             self.queue.reopen(job, stale)
@@ -971,7 +1086,7 @@ class KnowledgeWorker:
         # worker pass finishes it and rediscovers any pending legacy reading.
         return False
 
-    async def step(self, probe, *, urgent_only=False):
+    async def step(self, probe, *, defer_inference=False):
         with self.scheduler.knowledge_work():
             if self._unrecorded:
                 self._retry(*self._unrecorded)
@@ -979,9 +1094,9 @@ class KnowledgeWorker:
             if knowledge_undo.recover(self.queue) or knowledge_undo.compensate(self):
                 self.checked = None
                 return True
-            job = self.queue.next_job(urgent_only=urgent_only)
+            job = self.queue.next_job(defer_inference=defer_inference)
             if not job:
-                if not urgent_only:
+                if not defer_inference:
                     self._schedule_missing(self.repository.head().revision)
                 return False
             if job["id"] == self.retry_job and time.monotonic() < self.retry_at:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from contextlib import contextmanager
@@ -122,6 +123,19 @@ def test_cli_rejects_unmanaged_paths_before_writes(tmp_path, monkeypatch, comman
                    home / "config/profiles" / ("b" * 24) / "vastarmorai.json"):
         assert cli.main([command, "--RuntimeConfig", str(config)]) == 1
     assert not home.exists()
+
+
+def test_managed_debug_log_omits_sse_payloads_but_keeps_warnings(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("VASTARMORAI_LOG_LEVEL", "DEBUG")
+    stream = logging.getLogger("sse_starlette.sse")
+    with caplog.at_level(logging.DEBUG, logger=stream.name):
+        assert cli.main(["_mcp", "--service-id", "vastarmorai-mcp-materials", "--type", "materials",
+                         "--run-directory", str(tmp_path)]) == 1
+        stream.debug("chunk: %s", "sample-response-data")
+        stream.warning("sample-transport-warning")
+        assert "sample-response-data" not in caplog.text
+        assert "sample-transport-warning" in caplog.text
 
 
 def test_private_roles_reject_unmanaged_paths_before_using_home(tmp_path, monkeypatch):

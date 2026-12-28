@@ -2,6 +2,7 @@
   import type { api, Localize } from './api';
   import { bytes, editionHint, label, libraryError, readMaterial, root, taskStatus, timestamp,
     type Edition, type Library, type Overview, type Task } from './materials';
+  import { reviewTotals, type ReviewScope } from './material-reviews';
   import MaterialTextGaps from './MaterialTextGaps.svelte';
   import { caption, reviewable } from './knowledge';
   import { knowledgeStatus } from './knowledge-status.svelte';
@@ -9,14 +10,14 @@
 
   let { t, request, data, library, active, latest, revision, navigate }: {
     t: Localize; request: typeof api; data: Overview; library: Library; active: Edition; latest: Edition;
-    revision: number; navigate: (view: View, id?: string) => void;
+    revision: number; navigate: (view: View, id?: string, scope?: ReviewScope) => void;
   } = $props();
 
   const feed = knowledgeStatus(() => request, () => library.revision);
   const imports = $derived(!feed.error && feed.status?.revision === library.revision ? feed.status : undefined);
   const pending = $derived(imports?.entries.reduce((n, entry) => n + reviewable(entry), 0));
   const missing = $derived(imports?.entries.reduce((n, entry) => n + (entry.unverifiedCount ?? 0), 0));
-  const official = $derived(data.reviewCounts);
+  const official = $derived(reviewTotals(data.reviewCounts));
   const held = $derived(imports?.jobs.filter(job => job.status === 'failed' || job.status === 'paused').length);
   const conflicts = $derived(imports?.batches?.filter(batch => batch.status === 'conflict').length);
   const jobs = $derived(imports?.jobs.slice(0, 3));
@@ -40,8 +41,9 @@
   <strong>{item.versionName}</strong>{#if hint}<small>{hint}</small>{/if}
 {/snippet}
 
-{#snippet link(view: View, title: string, count: number | null | undefined)}
-  <button class="todo" onclick={() => navigate(view)}>
+{#snippet link(view: View, title: string, count: number | null | undefined, scope: ReviewScope = 'pending')}
+  <button class="todo" data-review={view === 'reviews' || view === 'importReviews' ? scope : undefined}
+    onclick={() => navigate(view, '', scope)}>
     <span>{title}</span>
     <b class:attention={!!count}>{count ?? '—'}</b>
     <i class="chevron"></i>
@@ -81,10 +83,10 @@
     <header><h2>{t('待办', 'Needs attention')}</h2>
       <button class="text-action" onclick={() => navigate('reviews')}>{viewLabel('reviews', t, true)} <i class="chevron"></i></button>
     </header>
-    {@render link('reviews', t('官网事实待审核', 'Website facts to review'), official ? Math.max(0, official.pending - (official.unverifiedCount ?? 0)) : undefined)}
+    {@render link('reviews', t('官网事实待审核', 'Website facts to review'), official.pending)}
     {@render link('importReviews', t('录入事实待审核', 'Imported facts to review'), pending)}
-    {#if official?.unverifiedCount}{@render link('reviews', t('官网待补复核，不能核准', 'Website verification missing, approval unavailable'), official.unverifiedCount)}{/if}
-    {#if missing}{@render link('importReviews', t('录入待补复核，不能核准', 'Import verification missing, approval unavailable'), missing)}{/if}
+    {#if official.unverified}{@render link('reviews', t('官网待补复核，不能核准', 'Website verification missing, approval unavailable'), official.unverified, 'unverified')}{/if}
+    {#if missing}{@render link('importReviews', t('录入待补复核，不能核准', 'Import verification missing, approval unavailable'), missing, 'unverified')}{/if}
     {#key library.revision}<MaterialTextGaps {t} {request} revision={library.revision} />{/key}
     {@render link('jobs', t('录入任务失败或暂停', 'Failed or paused import jobs'), held)}
     {#if conflicts}{@render link('jobs', t('撤销冲突', 'Undo conflicts'), conflicts)}{/if}

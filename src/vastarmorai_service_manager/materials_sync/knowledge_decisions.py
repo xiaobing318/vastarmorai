@@ -9,6 +9,8 @@ import re
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key
 
+from . import review_safety
+from .pipeline import markdown, markdown_history
 from .reading_conflicts import same_reading_overlap
 
 
@@ -60,6 +62,113 @@ def _position(item, decision):
                          decision["index"], decision.get("row", 0), decision["digest"]])
 
 
+def markdown_source(item, previous):
+    if (not previous or not previous.get("skipLayout") or not item.get("id")
+            or not markdown_history.applicable(item) or previous.get("id") != item["id"]):
+        return None
+    current = dict(item, relatedDigests=markdown_history.links(item))
+    return previous if _binding(current)[:-1] == _binding(previous)[:-1] else None
+
+
+def reread_markdown(item, previous, layout, parts):
+    from .knowledge_store import _remove
+
+    if (layout == previous["skipLayout"] and not previous.get("reviewPositions")
+            and not any(p.get("manual") == "rejected" for row in previous["fragments"] for p in row.get("proofs", ()))):
+        return
+    target = dict(item, fragments=parts, skipLayout=layout, relatedDigests=markdown_history.links(item))
+    prior = _Evidence(None)
+    prior.add(previous)
+    _remove(target, set(), prior)
+
+
+def _withdrawn_passages(item, seal, views, holds, local, labels=None):
+    from .knowledge_store import _claims
+
+    for offset, _, view in markdown_history.intervals(views):
+        label = view["location"]
+        if labels is not None and label not in labels:
+            continue
+        scopes = [proof.origin({**view, **owner}, seal) for owner in ({"owner": item["id"]}, {})]
+        for part, i, start, stop, _ in markdown_history.spans(view, offset):
+            ref = proof.reference(part, "fact", i)
+            keys = [_position(item, dict(ref, kind="fact", origin=scope)) for scope in scopes]
+            matches = [key for key in keys if key in local or key in holds]
+            claims = _claims(item, label, part["candidates"][i])
+            if matches or not claims.isdisjoint(holds) or not claims.isdisjoint(local):
+                yield start, stop, matches[0] if matches else keys[0]
+
+
+def markdown_vetoes(item, holds, evidence, data):
+    """Recover exact original positions, even when only the local veto hashes survived."""
+    from .knowledge_store import _claims
+
+    original = item.get("skipLayout")
+    positions = item.get("reviewPositions", {})
+    archive = evidence and (evidence.positions or evidence.owners)
+    if not original or not (holds or positions or archive):
+        return {}, False
+    if data is None:
+        data = item.get("data")
+    if data is None and evidence and evidence.path:
+        data = markdown_history.read(item, evidence.path)
+    # A skipped table can have moved the boundary of a still-visible prose passage.
+    if data is None or b"|" not in data:
+        return {}, False
+    old, plain = markdown_history.edition(item, data, legacy=True)
+    new, tables = markdown_history.edition(item, data, legacy=False)
+    if original not in (old, new):
+        return {}, False
+    if original == new and (new != old or any(any(p.get("rows", ())) for p in item["fragments"])):
+        alternate, source, target = old, plain, tables
+    else:
+        alternate, source, target = new, tables, plain
+    local = set().union(*positions.values())
+    changed = False
+    if archive and alternate != original:
+        key = (*_binding(item)[:-1], alternate)
+        # A fully skipped sibling can be the last surviving copy of an exact original position.
+        portable = set().union(*evidence.positions.get(key, {}).values())
+        if portable:
+            changed = apply_positions(item, portable, None)
+            positions = item.get("reviewPositions", {})
+            local.update(portable)
+        for (label, _, _, _), values in evidence.owners.get(key, {}).items():
+            for value in values:
+                local.update(_claims(item, label, value))
+    skipped = set(item.get("skipped", ()))
+    denied = list(_withdrawn_passages(item, alternate, source, holds, local))
+    if skipped:
+        # Without a retained proof there is no row number to distinguish two coincident layouts.
+        denied.extend(_withdrawn_passages(item, original, target, holds, local, skipped))
+    if not denied:
+        return {}, changed
+    parts = {p["location"]: p for p in item["fragments"]}
+    translated = {}
+    updated = {label: set(keys) for label, keys in positions.items()}
+    for offset, end, view in markdown_history.intervals(target):
+        label = view["location"]
+        limits = [(a, b, key) for a, b, key in denied if a < end and b > offset]
+        if not limits:
+            continue
+        if label in skipped:
+            updated.setdefault(label, set()).update(key for _, _, key in limits)
+            continue
+        part = parts.get(label)
+        if not part or part["text"] != view["text"]:
+            continue
+        for extracted, i, start, stop, title in markdown_history.spans(view, offset):
+            if not markdown.same_literal(part, i, extracted["candidates"][i], extracted["rows"][i]):
+                continue
+            hits = [key for a, b, key in limits if a < stop and (start < b or title and title[0] < b <= title[1])]
+            if hits:
+                updated.setdefault(label, set()).update(hits)
+                translated.setdefault(label, {})[i] = proof.digest(sorted(hits))
+    if updated:
+        item["reviewPositions"] = {label: sorted(keys) for label, keys in updated.items()}
+    return translated, changed or positions != item.get("reviewPositions", {})
+
+
 def revoke_keys(item, row):
     """A text match alone must never withdraw every identical row."""
     from .knowledge_store import _claims
@@ -71,11 +180,11 @@ def revoke_keys(item, row):
     if not decision or decision.get("manual") != "rejected" or row.get("digest") != decision["digest"]:
         raise ValueError("撤销位置或原件证据已变化")
     keys = {_position(item, decision)}
-    if row["kind"] == "fact" and not decision.get("row"):
+    if row["kind"] == "fact" and (not decision.get("row") or markdown_history.applicable(item)):
         candidates = parts[0]["candidates"]
         text = candidates[row["index"]]
-        # A unique, non-tabular reading also has a literal label in earlier editions.
-        # The aliases cover historical renderings of the same measured quantity.
+        # A legacy Markdown fragment omits the file's leading blank lines. Its row offsets may
+        # differ, but the complete heading and body still identify a unique occurrence.
         if sum(veto_key(value) == veto_key(text) for value in candidates) == 1:
             keys.update(_claims(item, row["location"], text))
     return keys
@@ -114,7 +223,7 @@ def apply_positions(item, holds, evidence):
                 part.setdefault("observationCandidates", list(values))
                 part["unconfirmedObservations"] = True
                 allowed = proof.approved(part, original, kind)
-                if allowed:
+                if allowed and not review_safety.held(part):
                     part["observations"] = [values[i] for i in sorted(allowed)]
                 else:
                     part.pop("observations", None)
@@ -124,16 +233,80 @@ def apply_positions(item, holds, evidence):
     return changed or previous != item.get("reviewPositions", {})
 
 
+class PublishedSafety:
+    """Only confirmed manual pairs may supply a cross-version restriction."""
+
+    def __init__(self, path):
+        self.path = path
+        self._denied = {}
+
+    def __bool__(self):
+        return bool(self._denied)
+
+    def add(self, item):
+        # A title or the same fragment number alone does not prove the physical location.
+        if not item.get("skipLayout") or not (denied := review_safety.restrictions(item)):
+            return False
+        key = _binding(item)
+        limits = self._denied.setdefault(key[:-1], {}).setdefault(key[-1], {})
+        for frame, verdict in denied.items():
+            if limits.get(frame) != "blocked":
+                limits[frame] = verdict
+        return True
+
+    def missing(self, item, data=None):
+        """Return physical constraints to apply, without mutating a staged or preloaded pair."""
+        from vastarmorai_mcp_materials.fragment_scope import frame_key, worksheet_holds
+
+        if not self._denied:
+            return {}
+        key = _binding(item)
+        layout = key[-1]
+        if not layout or not (layouts := self._denied.get(key[:-1])):
+            return {}
+        denied = dict(layouts.get(layout, {}))
+        if markdown_history.applicable(item) and layouts.keys() - {layout}:
+            sources = [{"skipLayout": seal, "_holds": review_safety.pack(rows)}
+                       for seal, rows in layouts.items() if seal != layout]
+            if data is None:
+                data = markdown_history.read(item, self.path)
+            mapped = markdown_history.restrictions(item, layout, data, sources)
+            denied = review_safety.frames(mapped.get("_holds", ()), denied)
+        if not denied:
+            return {}
+        denied.update(worksheet_holds(item["fragments"], denied))
+        for part in (*item["fragments"], *item.get("skipDetails", ())):
+            verdict = denied.get(frame_key(part))
+            if verdict and part.get("safety") not in ("blocked", verdict):
+                return {"_holds": review_safety.pack(denied)}
+        return {}
+
+    def apply(self, item, data=None):
+        if not (extra := self.missing(item, data)):
+            return False
+        review_safety.seal(item, extra, manual=True)
+        return True
+
+
+# This prefilter only avoids decoding unrelated sources. The parsed pair is authoritative.
+SAFETY_FILTER = """(instr(source,'"blocked"')>0 OR instr(source,'"unknown"')>0)"""
+
+
 @dataclass
 class _Evidence:
-    path: Path
+    path: Path | None
+    safety: PublishedSafety = field(init=False)
     owners: dict = field(default_factory=dict)
     positions: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.safety = PublishedSafety(self.path)
 
     def add(self, item, fresh=()):
         from .knowledge_store import _claims
 
         key = _binding(item)
+        document = markdown_history.applicable(item)
         for label, keys in item.get("reviewPositions", {}).items():
             self.positions.setdefault(key, {}).setdefault(label, set()).update(keys)
         for row in (*item["fragments"], *item.get("reviewVetoes", ())):
@@ -141,12 +314,13 @@ class _Evidence:
             if fresh:
                 values = (*row.get("facts", ()), *row.get("pending", ()))
                 rejected.extend(text for text in values if not _claims(item, row["location"], text).isdisjoint(fresh))
+            if fresh or document:
                 # Resolve every new local key before resealing any edition. A sibling
                 # edition may have omitted that row but still needs its portable veto.
                 for kind in ("fact", "record", "observation"):
                     for decision in proof.decisions(row, item.get("skipLayout"), kind).values():
                         position = _position(item, decision)
-                        if position in fresh:
+                        if position in fresh or document and decision.get("manual") == "rejected":
                             self.positions.setdefault(key, {}).setdefault(row["location"], set()).add(position)
             if not rejected:
                 continue
@@ -170,7 +344,7 @@ def confirmed(db, owners=None, *, denials=False):
         query += " AND path IN (SELECT value FROM json_each(?))"
         args = (json.dumps([_path(owner) for owner in owners]),)
     if denials:
-        query += """ AND (instr(source,'"rejected"')>0 OR instr(source,'"reviewPositions"')>0)"""
+        query += f""" AND (instr(source,'"rejected"')>0 OR instr(source,'"reviewPositions"')>0 OR {SAFETY_FILTER})"""
     for source, in db.execute(query, args):
         yield json.loads(source)["knowledge"]
 
@@ -187,6 +361,7 @@ def history(db, decisions=(), *, holds=None, owners=None):
         saved = _saved_holds(db)
         fresh = {key for key, at in holds.items() if at > saved.get(key, 0)}
     for item in confirmed(db, owners, denials=not fresh):
+        evidence.safety.add(item)
         evidence.add(item, fresh)
     for item in decisions:
         evidence.add(item)

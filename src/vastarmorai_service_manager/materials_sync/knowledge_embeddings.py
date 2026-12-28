@@ -56,7 +56,7 @@ def _view(repository: Repository, revision: str, item: dict, index: int, officia
     from PySide6.QtGui import QImage
 
     from .knowledge_files import image_at
-    from .knowledge_images import png_bytes
+    from .knowledge_images import _RASTER, png_bytes
     from .knowledge_store import original
 
     fragment = checked_part(item, index)
@@ -71,7 +71,8 @@ def _view(repository: Repository, revision: str, item: dict, index: int, officia
         raise ValueError("原件缺少对应图像")
     if "pixelDigest" in fragment and sha256(png).hexdigest() != fragment["pixelDigest"]:
         raise ValueError("原图与已核读画面不符")
-    image = QImage.fromData(png, "PNG")
+    with _RASTER:
+        image = QImage.fromData(png, "PNG")
     if image.isNull():
         raise ValueError("无法读取图像片段")
     edge = client.IMAGE_EDGE

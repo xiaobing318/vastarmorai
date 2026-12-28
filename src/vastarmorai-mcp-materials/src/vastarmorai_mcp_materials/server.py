@@ -4,9 +4,9 @@ import json
 import logging
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Callable
@@ -15,6 +15,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings as FastMCPSettings
 from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.shared.session import RequestResponder
 from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_mcp_runtime.icons import svg_icon
 from vastarmorai_mcp_runtime.sessions import DeletedSessionCleanup as _DeletedSessionCleanup
@@ -28,7 +29,7 @@ from starlette.responses import JSONResponse
 from . import __version__, knowledge_verify, preview_candidates, preview_client
 from .config import AppConfig
 from .contract import KnowledgeResponse, SearchResponse
-from .database_index import DatabaseIndex
+from .database_index import DatabaseIndex, KnowledgeRevisionChanged
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
 from .support import OFFICIAL_PRIORITY, WEB_FALLBACK
 
@@ -100,7 +101,8 @@ _ANSWER_RULES = (
 SERVER_INSTRUCTIONS = (
     "本服务检索瀚铠（VASTARMOR）官网知识资料。瀚铠是 VASTARMOR 的中文品牌名，不要编造其他品牌别名。"
     "凡是涉及瀚铠产品、驱动、售后、故障、新闻评测、购买渠道或品牌信息的问题，先调用对应工具，再依据返回内容回答。\n"
-    "询问官网客服电话、客服热线或服务热线时，先调用 get_social_media_info，query 填“服务热线”，核对首页页脚的完整号码。\n"
+    "询问官网客服电话、客服热线或服务热线的号码时，先调用 get_social_media_info，query 填“服务热线”，核对首页页脚的完整号码。"
+    "接听时段另用 get_service_support_info 查询“售后咨询时间”。\n"
     f"{_TURN_RULE}\n"
     "工具路由：\n"
     "| 问题类型 | 工具 |\n"
@@ -160,6 +162,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "显存容量和颜色会作为筛选条件，例如“RX 9060 XT 16GB 白色”。对比可写“RX 9070 XT 与 RX 9060 XT 的区别”。"
             "一个 query 可以包含多个型号或多个子问题。query 传空字符串时返回产品总目录和各系列概览。"
             "指定型号不存在时返回 no_results，不得用相近型号替代。"
+            "用户指定参数表、附件或 Excel 时，query 保留“参数表”和已知的完整产品编号，按字段分别查询。"
+            "普通查询会省略参数附件核验记录。引用附件新增字段时须注明来自官网参数表。"
         ),
         query_examples="“RX 9070 XT 显卡长度”“AH-9060XT16DCBR4N 建议电源”“RX 9060 XT 16GB 白色”",
     ),
@@ -176,7 +180,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             "Wallpapers 官网高清壁纸（按分辨率下载）、SmartQA 智能问答入口“智能小瀚”。\n"
             "【适合使用】驱动下载与版本、怎样安装或卸载显卡和驱动、说明书内容、质保多久与怎样送修、送修申请渠道、"
             "掉驱动、黑屏、花屏（包括屏幕出现色块或游戏画面有彩条）、点不亮、卡顿等故障、显卡支架安装、壁纸下载、在线智能问答入口。\n"
-            "【不要使用】只问参数规格时改用 get_products_info。官网客服电话、服务热线、新闻、评测、视频、官方微信微博改用 get_social_media_info。"
+            "售后电话的接听时段用本工具查询“售后咨询时间”，不能根据工作日时段推断节假日安排。\n"
+            "【不要使用】只问参数规格时改用 get_products_info。官网客服电话号码、新闻、评测、视频、官方微信微博改用 get_social_media_info。"
             "购买渠道和经销商改用 get_sales_network_info。品牌和官网条款改用 get_about_vastarmor_info。"
             "需要查风扇温控启停等具体规格时按完整型号使用 get_products_info。\n"
             "【query 写法】中文关键词，并尽量带上型号或完整产品编号，例如“RX 9070 XT 驱动下载”"
@@ -201,7 +206,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="SocialMedia",
         title="瀚铠新闻评测与官方渠道查询",
         description=(
-            "查询瀚铠（VASTARMOR）官网客服电话、客服热线、服务热线时先调用本工具，query 填“服务热线”。"
+            "查询瀚铠（VASTARMOR）官网客服电话、客服热线、服务热线的号码时先调用本工具，query 填“服务热线”。"
+            "接听时段用 get_service_support_info 查询“售后咨询时间”。"
             "只按官网首页页脚核验的完整号码回答，附 sourceUrl。也检索社群媒体和官方联系渠道。\n"
             "【覆盖内容】SocialMedia 目录：ProductNews 官网产品新闻（发布日期、正文和已核验的新闻图片文字）、"
             "ProductReviews 产品评测（图文中的样卡、测试条件、图表与实测数据，以及纯视频的来源信息）、"
@@ -265,6 +271,24 @@ class _McpPropagationError(RuntimeError):
     """Add service context while propagating an already reported failure."""
 
 
+def _guard_cancelled_reply(server: Any) -> None:
+    """Keep SDK 1.29's request cancellation local to this Materials instance."""
+    dispatch = server._handle_request
+
+    @wraps(dispatch)
+    async def handle_request(message: RequestResponder, *args: Any, **kwargs: Any) -> None:
+        try:
+            await dispatch(message, *args, **kwargs)
+        except anyio.get_cancelled_exc_class():
+            # The SDK handles client cancellation inside the handler, but leaves
+            # the subsequent response write outside that guard. An escaping
+            # cancellation stops the entire session task group. Preserve shutdown.
+            if not message.cancelled:
+                raise
+
+    server._handle_request = handle_request
+
+
 class _ConfiguredFastMCP(FastMCP):
     """Apply session expiry through the SDK's public manager on every app build."""
 
@@ -273,12 +297,18 @@ class _ConfiguredFastMCP(FastMCP):
         database_index: DatabaseIndex | None = None, **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
+        _guard_cancelled_reply(self._mcp_server)
         self._session_idle_timeout_seconds = session_idle_timeout_seconds
         self._database_index = database_index
 
     async def read_resource(self, uri: AnyUrl | str) -> list[ReadResourceContents]:
         # Keep private references out of resource listings and SDK template logs.
-        return [await preview_client.read(str(uri), managed=self._database_index is not None)]
+        try:
+            return [await preview_client.read(str(uri), managed=self._database_index is not None)]
+        finally:
+            # HTTP connection cleanup can shield cancellation after the SDK has
+            # already answered the request. Let it skip a second response.
+            await anyio.lowlevel.checkpoint_if_cancelled()
 
     def streamable_http_app(self) -> Starlette:
         app = super().streamable_http_app()
@@ -567,17 +597,27 @@ def _register_tool(
 
             head = await current_head()
             for attempt in range(2):
-                if not attempt and query.strip() and knowledge_verify.configured():
-                    with preview_candidates.capture() as candidates:
+                preview = not attempt and query.strip() and knowledge_verify.configured()
+                capture = preview_candidates.capture() if preview else nullcontext()
+                try:
+                    with capture as candidates:
                         response = await run_search(query, limit)
+                except KnowledgeRevisionChanged:
+                    # The index detected the cutover before the final response check.
+                    current = await current_head()
+                    retry = not attempt and head.revision != current.revision
+                    _log_event("mcp_revision_changed", tool=name, attempt=attempt + 1, retry=retry)
+                    if not retry:
+                        break
+                    head = current
+                    continue
+                if candidates is not None:
                     response.meta = await preview_client.register(
                         index, head, response.structuredContent, candidates, limiter, query=query, limit=limit,
                     )
                     if response.meta and response.structuredContent:
                         text = json.dumps(response.structuredContent, ensure_ascii=False)
                         response.content = [TextContent(type="text", text=text)]
-                else:
-                    response = await run_search(query, limit)
 
                 # A withdrawal during selection invalidates the original text too.
                 # Discard both projections and retry once without optional previews.
@@ -590,6 +630,9 @@ def _register_tool(
             raise ValueError("资料已变化，请重新查询")
         finally:
             activity.leave()
+            # The last worker (including a final version check) shields cancellation.
+            # Deliver it before the SDK tries to reply again and drops the session.
+            await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def run_search(query: str, limit: int | None) -> CallToolResult:
         started = time.perf_counter()
@@ -639,6 +682,8 @@ def _register_tool(
                 content=[TextContent(type="text", text=text)],
                 structuredContent=result,
             )
+        except KnowledgeRevisionChanged:
+            raise
         except Exception as exc:
             _log_exception(
                 "mcp_tool", exc, tool=name, category=category,

@@ -6,6 +6,7 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import logging
 import re
 
 from vastarmorai_mcp_materials import evidence_projection
@@ -55,8 +56,14 @@ def _blind(reply, part, observe):
     review_safety.restrict(part, knowledge_understand.safety(result))
     seen = result.pop("observations", None)
     if (set(result) != {"blocked", "facts"} or type(result["blocked"]) is not bool
-            or not isinstance(result["facts"], list) or len(result["facts"]) > 10):
+            or not isinstance(result["facts"], list)):
         raise InvalidReview("独立读图结果无效")
+    if len(result["facts"]) > 10:
+        # Never discard the tail. It may contain a conflicting reading.
+        logging.getLogger(__name__).warning(
+            "独立读图超过约定条数，整次结果未采纳 (facts=%d limit=10)", len(result["facts"]),
+        )
+        raise InvalidReview("独立读图结果超出条数上限")
     readings, disputed, observations = [], [], []
     for value in result["facts"]:
         try:
@@ -132,7 +139,8 @@ def _range_key(series, unit):
 
 def _claims(text: str):
     """Compare explicit labels without removing model or condition qualifiers."""
-    for row in reading_conflicts.table_rows(text):
+    rows, text = reading_conflicts.table_and_prose(text)
+    for row in rows:
         if row.comparison == "=":
             yield ("table", row.column), (row.number, row.unit)
     text = _CONTINUATION.sub(r"\1 ", text)
@@ -292,6 +300,8 @@ def _sources(fragment, part):
     original = knowledge_understand.extract(fragment)
     values, rows = original["candidates"], original["rows"]
     uncertain = set(original["unconfirmedRows"])
+    if fragment.get("productCells") and part.get("worksheet") != fragment["productCells"]:
+        raise ValueError("工作簿原始行列与候选定位不符")
     if worksheet := fragment.get("worksheet"):
         if part.get("worksheet") != worksheet or len(worksheet) != len(part["candidates"]):
             raise ValueError("工作簿原始行列与候选定位不符")

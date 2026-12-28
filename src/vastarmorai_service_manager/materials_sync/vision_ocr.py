@@ -6,16 +6,32 @@ from hashlib import sha256
 from . import reviews, vision_model as model
 
 
-def _decode(item: dict) -> str:
+class _UnreadableOriginal(model.InvalidImage):
+    """Local decoding failed before the model could see this image."""
+
+
+def error_message(error: model.InvalidImage) -> str:
+    """Do not expose the image data, model reply or raw decoder exception."""
+    if isinstance(error, _UnreadableOriginal):
+        return "原图未发送给模型。图片转录仅支持可解码的单帧图片，请检查格式、32 MiB 文件上限和 2400 万像素上限。"
+    if isinstance(error, model.ContextOverflow):
+        return str(error)
+    return "未取得完整有效的模型转录，请核对原件和模型运行状态。"
+
+
+def decode(item: dict) -> str:
     if sha256(item["data"]).hexdigest() != item["sha256"]:
         raise ValueError("原件摘要不一致")
-    return model.raster(item["data"])
+    try:
+        return model.raster(item["data"])
+    except model.InvalidImage:
+        raise _UnreadableOriginal from None
 
 
 async def _raster(item: dict) -> str:
     # Cancelling an asyncio waiter cannot stop a running Qt decoder. Keep the
     # reservation until this single image has released its native resources.
-    task = asyncio.create_task(asyncio.to_thread(_decode, item))
+    task = asyncio.create_task(asyncio.to_thread(decode, item))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -49,10 +65,10 @@ async def batch(vision, probe) -> bool:
         results = dict(zip(images, replies, strict=True))
         for index, item in enumerate(items):
             result = results.get(index)
-            if isinstance(result, model.ContextOverflow):
-                text, error = "", str(result)
-            elif index not in results or isinstance(result, model.InvalidImage):
-                text, error = "", "图片格式、尺寸或转录内容不符合自动核验要求，请查看原件"
+            if index not in results:
+                text, error = "", error_message(_UnreadableOriginal())
+            elif isinstance(result, model.InvalidImage):
+                text, error = "", error_message(result)
             elif isinstance(result, BaseException):
                 # Completed later entries must never pass an interrupted predecessor.
                 raise result
@@ -60,8 +76,8 @@ async def batch(vision, probe) -> bool:
                 text, error = result, ""
             else:
                 raise ValueError("图片转录结果无效")
-            if (not vision._allowed() or not vision.current("ocr") or repository.vision_model != identity
-                    or repository.head().revision != revision):
+            if (vision._block_reason(ongoing_wave=True) or not vision.current("ocr")
+                    or repository.vision_model != identity or repository.head().revision != revision):
                 raise _Pause
             reviews.submit_image(repository, item, identity, text, error=error)
             vision._batch += 1

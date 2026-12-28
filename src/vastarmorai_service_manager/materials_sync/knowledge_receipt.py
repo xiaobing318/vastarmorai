@@ -113,6 +113,10 @@ def settle_reviews(db, moves, eligible, head, rollback):
     db.executemany("INSERT OR IGNORE INTO summary_outcomes SELECT entry,?,result FROM summary_outcomes "
                    "WHERE entry=? AND stamp=?",
                    ((after, entry, before) for before, (entry, after, _) in moves.items()))
+    # A review changes the edition stamp without changing the bytes or authorizing new reads.
+    db.executemany("INSERT OR IGNORE INTO deferred_positions SELECT entry,?,gaps FROM deferred_positions "
+                   "WHERE entry=? AND stamp=?",
+                   ((after, entry, before) for before, (entry, after, _) in moves.items()))
     if eligible:
         for uid, args in db.execute(
             "SELECT id,args FROM jobs WHERE status='failed' AND action IN ('enrich','reprocess') "

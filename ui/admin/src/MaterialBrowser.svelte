@@ -5,7 +5,7 @@
   import MaterialDownload from './MaterialDownload.svelte';
   import MaterialUnderstanding from './MaterialUnderstanding.svelte';
   import MaterialProcessing from './MaterialProcessing.svelte';
-  import { gapAction, gapReason, gapCount, rangeLabel, type EntryDetail } from './knowledge';
+  import { locationLabel, caption, gapAction, gapReason, gapCount, rangeLabel, type EntryDetail } from './knowledge';
 
   let { t, request, data, revision, origin = 'official', filters = $bindable(), query = $bindable() }: {
     t: Localize; request: typeof api; data: Edition; revision: string; origin?: 'official' | 'manual'; filters: Filters;
@@ -13,6 +13,11 @@
   } = $props();
   const statuses = ['citable', 'restricted', 'body_verified', 'changed_unverified', 'metadata_unchanged',
     'metadata_only', 'partial', 'unavailable', 'conflict'];
+  const importStatuses = ['citable', 'unverified', 'restricted'];
+  function citationLabel(status: string) {
+    if (status === 'restricted') return caption(status, t);
+    return status === 'citable' ? label(status, t) : t('暂不可引用', 'Not yet citable');
+  }
   let page = $state(1);
   let list = $state.raw<MaterialList | null>(null), listError = $state<unknown>(null);
   let selected = $state(''), dialog = $state<HTMLDialogElement>();
@@ -69,15 +74,21 @@
 </script>
 
 {#snippet verification(item: MaterialRow)}
-  <span class="status" class:failed={item.restricted || !!item.warning}
-    class:running={!item.restricted && !item.warning && item.citable === true}>
-    <span></span>{label(item.sourceStatus, t)}
-  </span>
-  {#if item.conflict}<small class="problem">{t('来源冲突', 'Source conflict')}</small>{/if}
-  {#if item.partial}<small class="problem">{label('partial', t)}</small>{/if}
-  {#if item.metadataOnly}<small>{label('metadata_only', t)}</small>
-  {:else if item.restricted || item.citable === false}<small class="problem">{label('restricted', t)}</small>
-  {:else if item.citable}<small class="eligible">{label('citable', t)}</small>{/if}
+  {#if item.section === 'Knowledge'}
+    <span class="status" class:failed={item.restricted} class:running={item.citable && !item.restricted}>
+      <span></span>{citationLabel(item.restricted ? 'restricted' : item.citable ? 'citable' : 'unverified')}
+    </span>
+  {:else}
+    <span class="status" class:failed={item.restricted || !!item.warning}
+      class:running={!item.restricted && !item.warning && item.citable === true}>
+      <span></span>{label(item.sourceStatus, t)}
+    </span>
+    {#if item.conflict}<small class="problem">{t('来源冲突', 'Source conflict')}</small>{/if}
+    {#if item.partial}<small class="problem">{label('partial', t)}</small>{/if}
+    {#if item.metadataOnly}<small>{label('metadata_only', t)}</small>
+    {:else if item.restricted || item.citable === false}<small class="problem">{label('restricted', t)}</small>
+    {:else if item.citable}<small class="eligible">{label('citable', t)}</small>{/if}
+  {/if}
   {#if item.warning}<small>{item.warning}</small>{/if}
 {/snippet}
 
@@ -94,21 +105,24 @@
         {/each}
       {/if}
     </select>
-    <select aria-label={t('核验与引用状态', 'Verification and citation')} value={filters.status}
+    <select aria-label={origin === 'manual' ? t('引用状态', 'Citation status') : t('核验与引用状态', 'Verification and citation')} value={filters.status}
       onchange={event => filter({status: event.currentTarget.value})}>
       <option value="">{t('全部状态', 'All statuses')}</option>
-      {#each statuses as status}<option value={status}>{label(status, t)}</option>{/each}
+      {#each origin === 'manual' ? importStatuses : statuses as status}
+        <option value={status}>{origin === 'manual' ? citationLabel(status) : label(status, t)}</option>
+      {/each}
     </select>
     <div class="field">
       <input type="search" maxlength="512"
         oncompositionstart={() => composing = true} oncompositionend={() => composing = false} bind:value={query.q} aria-label={t('搜索资料', 'Search materials')}
-        placeholder={t('搜索标题或正文', 'Search titles or text')}
+        placeholder={origin === 'manual' ? t('搜索文件名或正文', 'Search filenames or text') : t('搜索标题或正文', 'Search titles or text')}
         oninput={event => { if (!composing && !event.currentTarget.value) filter({q: ''}); }} />
     </div>
     <div class="field">
       <input type="search" maxlength="512"
-        oncompositionstart={() => composing = true} oncompositionend={() => composing = false} bind:value={query.source} aria-label={t('筛选来源', 'Filter by source')}
-        placeholder={t('来源网址', 'Source URL')}
+        oncompositionstart={() => composing = true} oncompositionend={() => composing = false} bind:value={query.source}
+        aria-label={origin === 'manual' ? t('筛选资料集', 'Filter by collection') : t('筛选来源', 'Filter by source')}
+        placeholder={origin === 'manual' ? t('资料集名称', 'Collection name') : t('来源网址', 'Source URL')}
         oninput={event => { if (!composing && !event.currentTarget.value) filter({source: ''}); }} />
     </div>
     <button>{t('搜索', 'Search')}</button>
@@ -122,12 +136,17 @@
   {:else if !list.items.length}
     <p class="empty" role="status">{t('没有符合条件的资料。', 'No matching documents.')}</p>
   {:else}
-    <table>
+    <table class:imports={origin === 'manual'}>
       <thead><tr>
         <th>{t('资料标题与来源', 'Title and source')}</th>
-        <th>{t('分类', 'Category')}</th>
-        <th>{t('核验状态', 'Verification')}</th>
-        <th>{t('核验日期', 'Verified on')}</th>
+        {#if origin === 'manual'}
+          <th>{t('处理状态', 'Analysis')}</th>
+          <th>{t('引用状态', 'Citation status')}</th>
+        {:else}
+          <th>{t('分类', 'Category')}</th>
+          <th>{t('核验状态', 'Verification')}</th>
+          <th>{t('核验日期', 'Verified on')}</th>
+        {/if}
       </tr></thead>
       <tbody>
         {#each list.items as row (row.path)}
@@ -136,17 +155,21 @@
               <button class="instance-toggle" aria-haspopup="dialog" onclick={() => open(row.path)}>
                 <span class="chevron"></span>{row.title}
               </button>
-              {#if row.sourceUrl}<small class="url" title={row.sourceUrl}>{row.sourceUrl}</small>{/if}
+              {#if origin === 'manual'}
+                {#if row.dataset}<small class="url">{row.dataset}</small>{/if}
+              {:else if row.sourceUrl}
+                <small class="url" title={row.sourceUrl}>{row.sourceUrl}</small>
+              {/if}
             </th>
-            <td>{label(row.section, t)}</td>
+            <td>{origin === 'manual' ? caption(row.analysisState ?? '—', t) : label(row.section, t)}</td>
             <td>{@render verification(row)}</td>
-            <td>{timestamp(row.verifiedAt)}</td>
+            {#if origin !== 'manual'}<td>{timestamp(row.verifiedAt)}</td>{/if}
           </tr>
         {/each}
       </tbody>
     </table>
     <footer>
-      <span class="quiet">{list.total} {t('条资料', 'documents')}</span>
+      <span class="quiet">{list.total} {t('条资料', list.total === 1 ? 'document' : 'documents')}</span>
       <div class="actions compact">
         <button disabled={page === 1} onclick={() => page--}>{t('上一页', 'Previous')}</button>
         <span aria-live="polite">{page} / {pages}</span>
@@ -172,7 +195,11 @@
     <article>
       <div class="actions">
         {label(detail.section, t)} · {@render verification(detail)}
-        {t('核验日期', 'Verified on')} {timestamp(detail.verifiedAt)}
+        {#if manual}
+          {caption(manual.state ?? '—', t)}
+        {:else}
+          {t('核验日期', 'Verified on')} {timestamp(detail.verifiedAt)}
+        {/if}
       </div>
       {#if manual}
         <p class="quiet">{t('资料集', 'Collection')} · {manual.dataset}</p>
@@ -185,7 +212,7 @@
               <p>{gapAction('manual', t)}</p>
               {#each manual.fragments as part, i}
                 {#each part.unreviewedText ?? [] as [start, end]}
-                  <p>{i + 1} · {part.location} · {rangeLabel(start, end, t)}</p>
+                  <p>{i + 1} · {locationLabel(part, t)} · {rangeLabel(start, end, t)}</p>
                 {/each}
               {/each}
             </details>
@@ -206,6 +233,8 @@
       {/if}
       {#if detail.metadataOnly}
         <p class="feedback warning">{t('此条仅含元数据，不能据此推断视频内容。', 'This entry only contains metadata. It cannot support claims about video content.')}</p>
+      {:else if manual && !detail.restricted && !detail.citable}
+        <p class="quiet">{t('此版本没有可用于问答的核准内容，原件可供核对。', 'This version has no approved evidence for answers. You can still inspect the original.')}</p>
       {:else if detail.restricted || detail.citable === false}
         <p class="feedback warning">{t('此资料已限制检索。以下存档仅供核对。', 'This item is restricted. Its archive is shown for review only.')} {detail.restriction}</p>
       {/if}
@@ -250,6 +279,8 @@
   th:first-child { padding-left: var(--inset); width: 49%; }
   th:nth-child(2) { width: 15%; }
   th:last-child { width: 16%; }
+  .imports th:is(:nth-child(2), :last-child) { width: 25%; }
+  .imports td:last-child { white-space: normal; }
   td:last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
   th, td { padding: 12px; overflow-wrap: anywhere; }
   tbody tr:hover { background: #f7faf7; }
@@ -285,5 +316,8 @@
   @media (max-width: 560px) {
     form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
     form button { grid-column: 1 / -1; grid-row: auto; }
+  }
+  @media (max-width: 480px) {
+    form { grid-template-columns: minmax(0, 1fr); }
   }
 </style>

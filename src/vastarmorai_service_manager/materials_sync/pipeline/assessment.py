@@ -3,6 +3,7 @@
 import json
 
 from .. import knowledge_understand, vision_model
+from .worksheet import source_location
 
 
 PROMPT = (
@@ -15,7 +16,7 @@ OUTCOMES = ("valid", "suspicious", "uncertain")
 
 
 async def screen(client, slot, fragment, detail=None):
-    data = {"位置": fragment["location"][:256], "原文": fragment["text"]}
+    data = {"位置": source_location(fragment)[:256], "原文": fragment["text"]}
     if fragment.get("records"):
         data["原生记录数"] = len(fragment["records"])
     if detail:

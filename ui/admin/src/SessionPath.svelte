@@ -257,6 +257,7 @@
     const resize = new ResizeObserver(revealEndpoint);
     resize.observe(content);
     resize.observe(scroller);
+    scroller.addEventListener('scroll', releaseOnScroll);
     scroller.addEventListener('click', releaseForDisclosure, true);
     function visibility() {
       if (document.hidden) inflight?.abort();
@@ -270,6 +271,7 @@
       clearTimeout(retryTimer);
       resize.disconnect();
       document.removeEventListener('visibilitychange', visibility);
+      scroller.removeEventListener('scroll', releaseOnScroll);
       scroller.removeEventListener('click', releaseForDisclosure, true);
       groupObserver.disconnect();
       rowObserver.disconnect();
@@ -284,7 +286,7 @@
   <button class="session-reader-return text-action" onclick={focusGraph}>{t('返回所选节点', 'Return to selected node')}</button>
 </div>
 <section class="session-transcript" class:follow-selection={followSelection} aria-label={t('对话路径', 'Conversation path')} bind:this={scroller}
-  onscroll={releaseOnScroll} onwheel={() => { followSelection = false; }} ontouchstart={() => { followSelection = false; }}>
+  onwheel={() => { followSelection = false; }} ontouchstart={() => { followSelection = false; }}>
   <div bind:this={content}>
   {#each groups as group (group.at(-1)!.id)}
     {@const first = group.at(-1)!.id}

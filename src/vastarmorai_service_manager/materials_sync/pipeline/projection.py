@@ -6,6 +6,8 @@ from vastarmorai_mcp_materials import database, evidence_projection, pixel_acces
 from vastarmorai_mcp_materials.fragment_scope import frame_key, searchable, unavailable_frames
 from vastarmorai_mcp_materials.knowledge_verify import mapped, record_facts
 
+from . import markdown_history
+
 
 def select(item: dict, payload: dict, permits=pixel_access.NONE):
     index = payload["index"]
@@ -40,6 +42,7 @@ def source(item, part, data, related, fragment, payload, facts, pixels):
         raise ValueError("原件或有序附件与副本不一致")
     if "pixelDigest" in part or part["location"] in item.get("textOnly", {}):
         fragment = knowledge_projection.verified_pixels(item, part, fragment, data, related)
+    fragment = markdown_history.reopen(item, part, data, fragment)
     if (fragment["location"] != part["location"] or fragment["text"] != part["text"]
             or bool(fragment["image"]) != part["visual"]
             or fragment["records"] != part.get("records", [])):
@@ -56,12 +59,15 @@ def source(item, part, data, related, fragment, payload, facts, pixels):
             rows.append({k: v for k, v in fragment["records"][index].items() if k != "source"})
         context["原图内嵌记录"] = rows
     elif fragment["text"]:
+        if part.get("worksheet") != fragment.get("productCells"):
+            raise ValueError("工作簿原始行列与候选定位不符")
         extracted = knowledge_understand.extract(fragment)
         approved = []
         for reference, fact in zip(payload["facts"], facts, strict=True):
             index = reference["index"]
             if index < len(extracted.get("candidates", ())):
-                if reference != evidence_projection.reference(extracted, "fact", index):
+                if (reference != evidence_projection.reference(extracted, "fact", index)
+                        or fact != extracted["candidates"][index]):
                     raise ValueError("原件文字或表格行列与核读证据不符")
                 approved.append(fact)
             elif reference["row"] or index < part.get("literalCount", 0):

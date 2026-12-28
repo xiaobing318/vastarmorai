@@ -17,24 +17,28 @@ from .evidence import invalidated_product_fields
 from .passages import _truncate
 from .query import (
     MAX_QUERY_CHARACTERS, MAX_QUERY_SEGMENTS, MAX_QUERY_TOKENS, _catalog_subject, _missing_model,
-    _prepare_query, _release_request, _target_query, _tutorial_scope,
+    _contact_scopes, _prepare_query, _release_request, _target_query, _tutorial_scope,
 )
 from .ranking import (
     _candidate_skus, _event_query, _overview_hits, _primary_sources, _prioritise_power_differences, _matches_target, _score, _sort_hits,
-    _topic_candidates, _wallpaper_hits,
+    _policy_candidates, _topic_candidates, _wallpaper_hits,
 )
 from .records import (
     CATEGORY_DIRECTORIES, MaterialDiagnostic, MaterialDocument, SearchHit, _Evidence, _MaterialSnapshot,
     _Query,
 )
 from .results import _CATEGORY_TOOLS, build_response
-from .support import DOCK, ROLLBACK_OUTCOME, driver_systems, hotline_topics, needs_driver_symptom, official_hotline
+from .support import (
+    DOCK, ROLLBACK_OUTCOME, driver_systems, hotline_topics, needs_driver_symptom, official_hotline,
+)
 from .terms import _identities, _normalise, _search_text
 from .wechat import album_navigation, album_request, latest_album, latest_request
 
 
 def _rank_hits(candidates: list[MaterialDocument], query: _Query, *, releases: bool) -> list[SearchHit]:
-    if official_hotline(query.text):
+    policy = (candidates and candidates[0].category == "ServiceSupport"
+              and query.intents in (("consultation_hours",), ("warranty",)))
+    if official_hotline(query.text) and not policy:
         # A restricted footer still needs to provide the source-only reply.
         hits = [SearchHit(doc, 1.0) for doc in candidates
                 if doc.category == "SocialMedia" and doc.metadata.get("page_type") == "official_channels"
@@ -66,7 +70,7 @@ class MaterialIndex(DirectoryIndex):
     ) -> dict[str, Any]:
         if category not in CATEGORY_DIRECTORIES:
             raise ValueError(f"Unsupported category: {category}")
-        prepared = _prepare_query(query)
+        prepared = _prepare_query(query, products=category == "Products")
         requested_limit = self.settings.default_limit if limit is None else limit
         if isinstance(requested_limit, bool) or not isinstance(requested_limit, int):
             raise ValueError("limit must be an integer")
@@ -112,6 +116,9 @@ class MaterialIndex(DirectoryIndex):
         ]
         hits: list[SearchHit]
         needs_model = False
+        if category in {"ServiceSupport", "SocialMedia"}:
+            # A phone clause can be the only place naming the dock or store.
+            candidates = _policy_candidates(candidates, normalised_query)
         phone, remainder = hotline_topics(prepared.text)
         split_album = category == "SocialMedia" and phone and latest_request(remainder or normalised_query)
         if category == "SocialMedia" and not phone and (topics := latest_request(normalised_query)):
@@ -132,6 +139,12 @@ class MaterialIndex(DirectoryIndex):
             return response
         release_request = not phone and not _event_query(prepared) and _release_request(prepared)
         releases = category == "SocialMedia" and release_request
+        if releases:
+            # A complete headline names the article before its models are split into separate searches.
+            exact = [doc for doc in candidates if doc.metadata.get("page_type") == "news_article"
+                     and doc.normalised_title == normalised_query]
+            if exact:
+                candidates = exact
         general_catalog = (
             prepared.catalog_requested and not (prepared.skus or prepared.gpus or prepared.intents)
             and _catalog_subject(prepared.text) in {
@@ -152,12 +165,15 @@ class MaterialIndex(DirectoryIndex):
         elif not overview:
             # Split a phone question from a different business topic before
             # assigning product, support or dealer constraints to that topic.
-            scoped = _prepare_query(remainder) if phone and remainder else prepared
+            scoped = _prepare_query(remainder, products=category == "Products") if phone and remainder else prepared
             scopes = (
                 scoped.support_scopes if category == "ServiceSupport" and scoped.support_scopes
                 else tuple(_target_query(scoped, target) for target in scoped.targets) if len(scoped.targets) > 1
                 else (scoped,)
             )
+            if category == "ServiceSupport":
+                scopes, unsupported = _contact_scopes(normalised_query, scopes, phone, remainder)
+                evidence.extend(_Evidence(scope, None) for scope in unsupported)
             if split_album:
                 # Relevance-ranked articles cannot establish publication order.
                 scopes = (_prepare_query(phone),)

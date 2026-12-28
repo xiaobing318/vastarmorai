@@ -1,0 +1,2070 @@
+diff --git a/tools/ui/src/lib/components/app/mcp/McpServerCard/McpServerCardToolsList.svelte b/tools/ui/src/lib/components/app/mcp/McpServerCard/McpServerCardToolsList.svelte
+index e4882bc..c8b17e2 100644
+--- a/tools/ui/src/lib/components/app/mcp/McpServerCard/McpServerCardToolsList.svelte
++++ b/tools/ui/src/lib/components/app/mcp/McpServerCard/McpServerCardToolsList.svelte
+@@ -28,7 +28,7 @@
+ 			<ChevronRight class="h-3.5 w-3.5" />
+ 		{/if}
+ 
+-		<span>{toolsCount} tools available · Show details</span>
++		<span>{toolsCount} tool{toolsCount === 1 ? '' : 's'} available · {isExpanded ? 'Hide' : 'Show'} details</span>
+ 	</Collapsible.Trigger>
+ 
+ 	<Collapsible.Content class="mt-2">
+diff --git a/tools/ui/src/lib/services/mcp.service.ts b/tools/ui/src/lib/services/mcp.service.ts
+index 369ed81..caa7f5a 100644
+--- a/tools/ui/src/lib/services/mcp.service.ts
++++ b/tools/ui/src/lib/services/mcp.service.ts
+@@ -6,7 +6,7 @@
+  * formatting. No reactive state; consumed by mcpStore and its managers.
+  */
+ 
+-import { isMaterialTransport, materialTransport, prioritizeTool, toolPreviews } from './material-previews';
++import { isMaterialTransport, materialTransport, toolPreviews } from './material-previews';
+ import { Client } from '@modelcontextprotocol/sdk/client';
+ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+ import {
+@@ -115,11 +115,11 @@ export class MCPService {
+ 		throwIfAborted(signal);
+ 
+ 		try {
+-			const result = await prioritizeTool(connection, () => connection.client.callTool(
++			const result = await connection.client.callTool(
+ 				{ arguments: params.arguments, name: params.name },
+ 				undefined,
+ 				{ signal, timeout: connection.requestTimeoutMs }
+-			));
++			);
+ 
+ 			return {
+ 				materialPreviews: toolPreviews(connection, result),
+@@ -190,6 +190,7 @@ export class MCPService {
+ 	 * @param capabilities - Optional client capability declaration
+ 	 * @param onPhase - Optional callback for connection phase progress updates
+ 	 * @param listChangedHandlers - Optional handlers for server-initiated list change notifications
++	 * @param current - Check ownership after the asynchronous handshake, before sending tools/list
+ 	 * @returns Full connection object with client, transport, tools, server info, and timing
+ 	 * @throws {Error} If transport creation or connection fails
+ 	 */
+@@ -199,7 +200,8 @@ export class MCPService {
+ 		clientInfo?: Implementation,
+ 		capabilities?: ClientCapabilities,
+ 		onPhase?: MCPPhaseCallback,
+-		listChangedHandlers?: ListChangedHandlers
++		listChangedHandlers?: ListChangedHandlers,
++		current?: () => boolean
+ 	): Promise<MCPConnection> {
+ 		const startTime = performance.now();
+ 		const effectiveClientInfo = clientInfo ?? DEFAULT_MCP_CONFIG.clientInfo;
+@@ -273,6 +275,14 @@ export class MCPService {
+ 				return;
+ 			}
+ 
++			// A missing HTTP session is handled by the requesting operation. Do not
++			// report each SDK notification as an independent protocol failure.
++			if (this.isSessionExpiredError(error) && transport instanceof StreamableHTTPClientTransport &&
++				transport.sessionId && isMaterialTransport(transport)) {
++				console.debug(`[MCPService][${serverName}] Managed MCP session unavailable`);
++				return;
++			}
++
+ 			console.error(`[MCPService][${serverName}] Protocol error after initialize:`,
+ 				isMaterialTransport(transport) ? 'Managed MCP request failed' : error);
+ 		};
+@@ -400,16 +410,30 @@ export class MCPService {
+ 			console.log(`[MCPService][${serverName}] Connected, listing tools...`);
+ 		}
+ 
+-		const tools = await this.listTools({
++		const discovery: MCPConnection = {
+ 			client,
++			clientCapabilities: effectiveCapabilities,
+ 			connectionTimeMs: 0,
++			instructions,
++			protocolVersion: DEFAULT_MCP_CONFIG.protocolVersion,
+ 			requestTimeoutMs:
+ 				serverConfig.requestTimeoutMs ?? DEFAULT_MCP_CONFIG.requestTimeoutSeconds * 1000,
++			serverCapabilities,
++			serverInfo,
+ 			serverName,
+ 			tools: [],
+ 			transport,
+ 			transportType
+-		});
++		};
++		let tools: Tool[];
++		try {
++			if (current && !current()) throw new Error('MCP server configuration changed');
++			tools = await this.listTools(discovery, current);
++		} catch (error) {
++			// An unfinished connection never reaches the store, so retire it here.
++			await this.disconnect(discovery, this.isSessionExpiredError(error));
++			throw error;
++		}
+ 		const connectionTimeMs = Math.round(performance.now() - startTime);
+ 
+ 		// Phase: Connected
+@@ -427,21 +451,7 @@ export class MCPService {
+ 			);
+ 		}
+ 
+-		return {
+-			client,
+-			clientCapabilities: effectiveCapabilities,
+-			connectionTimeMs,
+-			instructions,
+-			protocolVersion: DEFAULT_MCP_CONFIG.protocolVersion,
+-			requestTimeoutMs:
+-				serverConfig.requestTimeoutMs ?? DEFAULT_MCP_CONFIG.requestTimeoutSeconds * 1000,
+-			serverCapabilities,
+-			serverInfo,
+-			serverName,
+-			tools,
+-			transport,
+-			transportType
+-		};
++		return { ...discovery, connectionTimeMs, tools };
+ 	}
+ 
+ 	/**
+@@ -589,34 +599,32 @@ export class MCPService {
+ 	 *
+ 	 * @param connection - The active MCP connection to close
+ 	 */
+-	static async disconnect(connection: MCPConnection): Promise<void> {
+-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG) {
+-			console.log(`[MCPService][${connection.serverName}] Disconnecting...`);
+-		}
++	static async disconnect(connection: MCPConnection, expired = false): Promise<void> {
++		const { client, transport, serverName } = connection;
++		client.onerror = undefined;
++		// Voluntary teardown must not trigger the WebSocket reconnect handler.
++		if (connection.transportType === MCPTransportType.WEBSOCKET) transport.onclose = undefined;
+ 
+ 		try {
+-			// Terminate the session first for streamable-http transports to cleanly
+-			// close streams, matching the inspector's disconnect flow.
+-			if (connection.transport instanceof StreamableHTTPClientTransport) {
+-				await connection.transport.terminateSession();
++			if (!expired && transport instanceof StreamableHTTPClientTransport) {
++				await transport.terminateSession();
+ 			}
+-
+-			// Clear error handlers before closing to prevent noise from expected
+-			// abort errors during shutdown. The inspector avoids this entirely
+-			// by not setting onerror, but since we use it for protocol logging,
+-			// we must clear it before disconnect.
+-			connection.client.onerror = undefined;
+-
+-			if (connection.transport.onclose) {
+-				connection.transport.onclose = undefined;
+-			}
+-
+-			await connection.client.close();
+ 		} catch (error) {
+-			console.warn(`[MCPService][${connection.serverName}] Error during disconnect:`, error);
++			if (!this.isSessionExpiredError(error)) {
++				console.warn(`[MCPService][${serverName}] Session termination failed`,
++					isMaterialTransport(transport) ? '' : error);
++			}
++		} finally {
++			// Cancels the local SSE stream and its reconnect timer, including on DELETE failure.
++			await client.close();
+ 		}
+ 	}
+ 
++	static canRecoverSession(connection: MCPConnection, error: unknown): boolean {
++		return this.isSessionExpiredError(error) &&
++			connection.transport instanceof StreamableHTTPClientTransport && !!connection.transport.sessionId;
++	}
++
+ 	/**
+ 	 * Get a specific prompt with arguments.
+ 	 * Unlike list operations, this throws on failure since the caller explicitly
+@@ -763,28 +771,18 @@ export class MCPService {
+ 		}
+ 	}
+ 
+-	/**
+-	 * List tools from a connection.
+-	 * Silently returns empty array on failure (logged as warning).
+-	 *
+-	 * @param connection - The MCP connection to query
+-	 * @returns Array of available tools, or empty array on error
+-	 */
+-	static async listTools(connection: MCPConnection): Promise<Tool[]> {
+-		try {
+-			const result = await connection.client.listTools();
+-
+-			return result.tools ?? [];
+-		} catch (error) {
+-			// Let session-expired errors propagate for reconnection handling
+-			if (this.isSessionExpiredError(error)) {
+-				throw error;
+-			}
+-
+-			console.warn(`[MCPService][${connection.serverName}] Failed to list tools:`, error);
+-
+-			return [];
+-		}
++	/** Only a successful listing (or no tool capability) can establish an empty tool set. */
++	static async listTools(connection: MCPConnection, current?: () => boolean): Promise<Tool[]> {
++		if (!connection.serverCapabilities?.tools) return [];
++		const cursors = new Set<string>();
++		const tools = await this.paginate<Tool, { tools: Tool[]; nextCursor?: string }>(connection, cursor => {
++			if (current && !current()) throw new Error('MCP server configuration changed');
++			if (cursor && cursors.has(cursor)) throw new Error('MCP tool listing repeated a cursor');
++			if (cursor) cursors.add(cursor);
++			return connection.client.listTools(cursor ? { cursor } : undefined);
++		}, result => result.tools);
++		if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error('Ambiguous MCP tool list');
++		return tools;
+ 	}
+ 
+ 	/**
+diff --git a/tools/ui/src/lib/stores/agentic/gates.svelte.ts b/tools/ui/src/lib/stores/agentic/gates.svelte.ts
+index 6b52fa3..2d64ebb 100644
+--- a/tools/ui/src/lib/stores/agentic/gates.svelte.ts
++++ b/tools/ui/src/lib/stores/agentic/gates.svelte.ts
+@@ -10,7 +10,7 @@
+ import { ToolPermissionDecision } from '$lib/enums';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+ import { permissionsStore } from '$lib/stores/permissions.svelte';
+-import { toolsStore } from '$lib/stores/tools.svelte';
++import { toolsStore, type SelectedTool } from '$lib/stores/tools.svelte';
+ import type { DatabaseMessageExtra, SteeringMessage } from '$lib/types';
+ import { SvelteMap } from 'svelte/reactivity';
+ 
+@@ -131,15 +131,13 @@ export class AgenticGates {
+ 
+ 	async requestPermission(
+ 		conversationId: string,
+-		toolName: string,
+-		serverLabel: string,
++		entry: SelectedTool,
++		selection: ReadonlyMap<string, SelectedTool>,
+ 		signal?: AbortSignal
+ 	): Promise<ToolPermissionDecision> {
+-		const permissionKey = toolsStore.getPermissionKey(toolName);
+-
+-		if (permissionKey && permissionsStore.hasTool(permissionKey)) {
+-			return ToolPermissionDecision.ONCE;
+-		}
++		const permissionKey = entry.key;
++		const toolName = entry.definition.function.name;
++		const serverLabel = toolsStore.getToolServerLabel(entry);
+ 
+ 		this.pendingPermissions.set(conversationId, { serverLabel, toolName });
+ 
+@@ -154,18 +152,16 @@ export class AgenticGates {
+ 			this.permissionResolvers.set(conversationId, (decision) => {
+ 				this.pendingPermissions.set(conversationId, null);
+ 
++				if (signal?.aborted || !entry.available()) {
++					resolve(ToolPermissionDecision.DENY);
++					return;
++				}
+ 				if (decision === ToolPermissionDecision.ALWAYS && permissionKey) {
+ 					permissionsStore.allowTool(permissionKey);
+ 				} else if (decision === ToolPermissionDecision.ALWAYS_SERVER) {
+-					const serverToolKeys = toolsStore.allTools
+-						.filter((t) =>
+-							t.serverName
+-								? t.serverName === serverLabel
+-								: toolsStore.getToolServerLabel(t.definition.function.name) === serverLabel
+-						)
+-						.map((t) => toolsStore.getPermissionKey(t.definition.function.name)!)
+-						.filter((k): k is string => k !== null);
+-
++					const serverToolKeys = Array.from(selection.values())
++						.filter(t => t.source === entry.source && t.serverId === entry.serverId && t.available())
++						.map(t => t.key);
+ 					permissionsStore.allowTools(serverToolKeys);
+ 				}
+ 
+diff --git a/tools/ui/src/lib/stores/agentic/index.svelte.ts b/tools/ui/src/lib/stores/agentic/index.svelte.ts
+index eb3b9fe..f7fae54 100644
+--- a/tools/ui/src/lib/stores/agentic/index.svelte.ts
++++ b/tools/ui/src/lib/stores/agentic/index.svelte.ts
+@@ -38,6 +38,7 @@ import { AgenticGates } from '$lib/stores/agentic/gates.svelte';
+ import { conversationsStore } from '$lib/stores/conversations/index.svelte';
+ import { mcpStore } from '$lib/stores/mcp/index.svelte';
+ import { modelsStore } from '$lib/stores/models/index.svelte';
++import { permissionsStore } from '$lib/stores/permissions.svelte';
+ import { settingsStore } from '$lib/stores/settings/index.svelte';
+ import { toolsStore } from '$lib/stores/tools.svelte';
+ import type {
+@@ -45,7 +46,6 @@ import type {
+ 	AgenticFlowParams,
+ 	AgenticFlowResult,
+ 	AgenticSession,
+-	MCPToolCall,
+ 	SettingsConfigType,
+ 	ToolExecutionResult
+ } from '$lib/types';
+@@ -340,7 +340,9 @@ class AgenticStore {
+ 		);
+ 		// initialize every settings-enabled server; tool collection filters by this
+ 		// flow's policy, so switching policies never re-initializes connections
+-		const hasMcpServers = conversationsStore.preferences.policyEnabledServerIds().length > 0;
++		const hasMcpServers = !disabledToolCategories.has(ToolSource.MCP) &&
++			mcpStore.getServers().some(server => server.enabled && server.url.trim() &&
++				!disabledTools.has(toolsStore.getMcpServerToolsKey(server.id)));
+ 
+ 		if (hasMcpServers) {
+ 			const initialized = await mcpStore.ensureInitialized();
+@@ -350,13 +352,20 @@ class AgenticStore {
+ 			}
+ 		}
+ 
+-		const tools = toolsStore.getEnabledToolsForLLM(disabledTools, disabledToolCategories);
++		const selection = toolsStore.selectTools(disabledTools, disabledToolCategories, entry => {
++			// A permission dialog or a reconnect may outlive a policy change or a tab switch.
++			const active = conversationsStore.activeConversation;
++			const row = active?.id === conversationId ? active
++				: conversationsStore.conversations.find(conv => conv.id === conversationId);
++			return !!row && toolsStore.isEntryEnabled(entry,
++				new Set(row.disabledTools), new Set(row.disabledToolCategories));
++		});
+ 
+-		if (tools.length === 0) {
++		if (selection.size === 0) {
+ 			return { handled: false };
+ 		}
+ 
+-		console.log(`[AgenticStore] Starting agentic flow with ${tools.length} tools`);
++		console.log(`[AgenticStore] Starting agentic flow with ${selection.size} tools`);
+ 
+ 		const normalizedMessages: ApiChatMessageData[] =
+ 			await ChatService.normalizeMessagesForApi(messages);
+@@ -381,7 +390,7 @@ class AgenticStore {
+ 				messages: normalizedMessages,
+ 				options,
+ 				signal,
+-				tools
++				selection
+ 			});
+ 
+ 			return { handled: true };
+@@ -438,12 +447,12 @@ class AgenticStore {
+ 		conversationId: string;
+ 		messages: ApiChatMessageData[];
+ 		options: AgenticFlowOptions;
+-		tools: ReturnType<typeof toolsStore.getEnabledToolsForLLM>;
++		selection: ReturnType<typeof toolsStore.selectTools>;
+ 		agenticConfig: AgenticConfig;
+ 		callbacks: AgenticFlowCallbacks;
+ 		signal?: AbortSignal;
+ 	}): Promise<void> {
+-		const { agenticConfig, callbacks, conversationId, messages, options, signal, tools } = params;
++		const { agenticConfig, callbacks, conversationId, messages, options, signal, selection } = params;
+ 		const {
+ 			createAssistantMessage,
+ 			createToolResultMessage,
+@@ -525,6 +534,8 @@ class AgenticStore {
+ 				turn: turn + 1
+ 			};
+ 
++			const offered = new Map([...selection].filter(([, entry]) => entry.available()));
++			const tools = Array.from(offered.values(), entry => entry.definition);
+ 			try {
+ 				await ChatService.sendMessage(
+ 					sessionMessages as ApiChatMessageData[],
+@@ -759,14 +770,12 @@ class AgenticStore {
+ 				}
+ 
+ 				const toolName = toolCall.function.name;
+-				const serverLabel = toolsStore.getToolServerLabel(toolName);
+-				// Ask for permission before executing the tool
+-				const permission = await this.gates.requestPermission(
+-					conversationId,
+-					toolName,
+-					serverLabel,
+-					signal
+-				);
++				const entry = offered.get(toolName);
++				const permission = !entry?.available() ? ToolPermissionDecision.DENY :
++					permissionsStore.confirmed(entry.key) ? ToolPermissionDecision.ALWAYS :
++					await this.gates.requestPermission(conversationId, entry, offered, signal);
++				const saved = permission === ToolPermissionDecision.ALWAYS || permission === ToolPermissionDecision.ALWAYS_SERVER;
++				const stillAllowed = () => !saved || (!!entry && permissionsStore.confirmed(entry.key));
+ 
+ 				// A permission dialog can span a full service restart.
+ 				await new Promise((r) => setTimeout(r, 0));
+@@ -778,7 +787,7 @@ class AgenticStore {
+ 				}
+ 
+ 				const toolStartTime = performance.now();
+-				const toolSource = toolsStore.getToolSource(toolName);
++				const toolSource = entry?.source;
+ 
+ 				let result = '';
+ 				let toolSuccess = true;
+@@ -790,7 +799,10 @@ class AgenticStore {
+ 				// Cleared unconditionally below.
+ 				this.updateSession(conversationId, { executingToolCallId: toolCall.id });
+ 
+-				if (permission === ToolPermissionDecision.DENY) {
++				if (!entry?.available() || !stillAllowed()) {
++					result = 'Tool is unavailable for this conversation.';
++					toolSuccess = false;
++				} else if (permission === ToolPermissionDecision.DENY) {
+ 					result = 'Tool execution was denied by the user.';
+ 					toolSuccess = false;
+ 				} else {
+@@ -862,15 +874,15 @@ class AgenticStore {
+ 							result = executionResult.content;
+ 
+ 							if (executionResult.isError) toolSuccess = false;
+-						} else {
+-							const mcpCall: MCPToolCall = {
+-								function: { arguments: toolCall.function.arguments, name: toolName },
+-								id: toolCall.id
+-							};
+-							const executionResult = await mcpStore.executeTool(mcpCall, signal);
++						} else if (entry.mcp) {
++							const executionResult = await entry.mcp.execute(
++								toolCall.function.arguments, () => entry.available() && stillAllowed(), signal
++							);
+ 							previewItems = executionResult.materialPreviews;
+-
+ 							result = executionResult.content;
++							if (executionResult.isError) toolSuccess = false;
++						} else {
++							throw new Error('No local implementation for this tool');
+ 						}
+ 					} catch (error) {
+ 						if (isAbortError(error)) {
+diff --git a/tools/ui/src/lib/stores/mcp/health.svelte.ts b/tools/ui/src/lib/stores/mcp/health.svelte.ts
+index fffa6ea..ae7ad59 100644
+--- a/tools/ui/src/lib/stores/mcp/health.svelte.ts
++++ b/tools/ui/src/lib/stores/mcp/health.svelte.ts
+@@ -7,6 +7,7 @@
+  * probes draw from and promote into.
+  */
+ 
++import type { ListChangedHandlers } from '@modelcontextprotocol/sdk/types.js';
+ import { DEFAULT_MCP_CONFIG } from '$lib/constants';
+ import { HealthCheckStatus, MCPConnectionPhase, MCPLogLevel } from '$lib/enums';
+ import { MCPService } from '$lib/services/mcp.service';
+@@ -20,7 +21,6 @@ import type {
+ 	MCPServerConfig,
+ 	ServerCapabilities
+ } from '$lib/types';
+-import { detectMcpTransportFromUrl } from '$lib/utils';
+ 
+ // module-level so the timestamp is not flagged as reactive state by prefer-svelte-reactivity
+ function createConnectionErrorLog(message: string): MCPConnectionLog {
+@@ -40,34 +40,88 @@ function createConnectionErrorLog(message: string): MCPConnectionLog {
+ export interface McpHealthHost {
+ 	autoReconnect(serverName: string): Promise<void>;
+ 	getExistingConnection(serverId: string): MCPConnection | undefined;
+-	getRequestTimeoutMs(): number;
+-	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection): void;
+-	registerServerConfig(name: string, config: MCPServerConfig): void;
+-	removeConnection(serverId: string): void;
++	healthTarget(server: HealthCheckParams, promote: boolean, requireSaved: boolean): {
++		config?: MCPServerConfig;
++		current: () => boolean;
++		enabled: boolean;
++	} | undefined;
++	healthCheckGuard(connection: MCPConnection): {
++		pending?: Promise<void>;
++		current: () => boolean;
++		refresh: (latest: () => boolean, accepted: () => void) => Promise<void>;
++	} | undefined;
++	createDiscovery(name: string, config: MCPServerConfig): {
++		handlers: ListChangedHandlers;
++		publish(connection: MCPConnection, latest: () => boolean, accept: (ready: MCPConnection) => void): Promise<void>;
++	};
++	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection, config: MCPServerConfig): boolean;
++	recoverSession(connection: MCPConnection, error: unknown): Promise<boolean>;
+ }
+ 
+ export class MCPHealthCheckManager {
+ 	private _checks = $state<Record<string, HealthCheckState>>({});
++	private probes = new Map<string, { current: () => boolean }>();
++	private epoch = 0;
++
++	invalidateProbes(): void {
++		this.epoch++;
++		for (const [id, state] of Object.entries(this._checks)) {
++			if (!this.probes.get(id)?.current()) this.clear(id);
++			else if (state.status === HealthCheckStatus.CONNECTING) {
++				// Keep the matching card registered for the next active handshake.
++				this.setState(id, { status: HealthCheckStatus.IDLE });
++			}
++		}
++	}
+ 
+-	/** Raw per-server check states, for host-side capability scans. */
++	/** Capability scans must never borrow cached results from an earlier target. */
+ 	get checks(): Record<string, HealthCheckState> {
+-		return this._checks;
++		return Object.fromEntries(Object.entries(this._checks).filter(([id]) => this.probes.get(id)?.current()));
+ 	}
+ 
+ 	clear(serverId: string): void {
++		this.probes.delete(serverId);
+ 		const { [serverId]: _removed, ...rest } = this._checks;
+ 
+ 		this._checks = rest;
+ 	}
+ 
++	/** An active handshake supersedes any independent probe for the same endpoint. */
++	active(id: string, connection?: MCPConnection): void {
++		const probe = this.probes.get(id);
++		if (!probe?.current()) return;
++		this.probes.set(id, { current: probe.current });
++		if (connection) this.success(connection);
++		else this.failure(id);
++	}
++
++	private failure(id: string): void {
++		this.setState(id, { logs: [], message: 'MCP session unavailable', status: HealthCheckStatus.ERROR });
++	}
++
++	private success(connection: MCPConnection, logs: MCPConnectionLog[] = []): void {
++		this.setState(connection.serverName, {
++			capabilities: this.buildCapabilitiesInfo(connection.serverCapabilities, connection.clientCapabilities),
++			connectionTimeMs: connection.connectionTimeMs,
++			instructions: connection.instructions,
++			logs,
++			protocolVersion: connection.protocolVersion,
++			serverInfo: connection.serverInfo,
++			status: HealthCheckStatus.SUCCESS,
++			tools: connection.tools.map(({ description, name, title }) => ({ description, name, title })),
++			transportType: connection.transportType
++		});
++	}
++
+ 	constructor(private host: McpHealthHost) {}
+ 
+ 	getState(serverId: string): HealthCheckState {
+-		return this._checks[serverId] ?? { status: HealthCheckStatus.IDLE };
++		const state = this._checks[serverId];
++		return state && this.probes.get(serverId)?.current() ? state : { status: HealthCheckStatus.IDLE };
+ 	}
+ 
+ 	hasState(serverId: string): boolean {
+-		return serverId in this._checks && this._checks[serverId].status !== HealthCheckStatus.IDLE;
++		return this.getState(serverId).status !== HealthCheckStatus.IDLE;
+ 	}
+ 
+ 	/**
+@@ -76,51 +130,46 @@ export class MCPHealthCheckManager {
+ 	 * If promoteToActive is true and server is enabled, the connection will be kept
+ 	 * and promoted to an active connection instead of being disconnected.
+ 	 */
+-	async run(server: HealthCheckParams, promoteToActive = false): Promise<void> {
+-		const existingConnection = this.host.getExistingConnection(server.id);
+-
+-		if (existingConnection) {
+-			// Reuse existing connection - just refresh tools list
+-			try {
+-				const tools = await MCPService.listTools(existingConnection);
+-				const capabilities = this.buildCapabilitiesInfo(
+-					existingConnection.serverCapabilities,
+-					existingConnection.clientCapabilities
+-				);
+-
+-				this.setState(server.id, {
+-					capabilities,
+-					connectionTimeMs: existingConnection.connectionTimeMs,
+-					instructions: existingConnection.instructions,
+-					logs: [],
+-					protocolVersion: existingConnection.protocolVersion,
+-					serverInfo: existingConnection.serverInfo,
+-					status: HealthCheckStatus.SUCCESS,
+-					tools: tools.map((tool) => ({
+-						description: tool.description,
+-						name: tool.name,
+-						title: tool.title
+-					})),
+-					transportType: existingConnection.transportType
+-				});
++	async run(server: HealthCheckParams, promoteToActive = false, requireSaved = false): Promise<void> {
++		server = { ...server };
++		const target = this.host.healthTarget(server, promoteToActive, requireSaved);
++		if (!target) return;
++		const { config, current, enabled } = target;
++		const epoch = this.epoch;
++		if (this._checks[server.id] && !this.probes.get(server.id)?.current()) this.clear(server.id);
++		const probe = { current };
++		this.probes.set(server.id, probe);
++		const latest = () => {
++			if (this.epoch !== epoch || this.probes.get(server.id) !== probe) return false;
++			if (current()) return true;
++			this.clear(server.id);
++			return false;
++		};
++		const existing = this.host.getExistingConnection(server.id);
++		const guard = existing && this.host.healthCheckGuard(existing);
+ 
++		if (existing && guard) {
++			// A replacement handshake publishes its own success or failure. Never list a retired client.
++			if (guard.pending) {
++				await guard.pending.catch(() => {});
+ 				return;
++			}
++			try {
++				await guard.refresh(latest, () => this.success(existing));
+ 			} catch (error) {
+-				console.warn(
+-					`[MCPStore] Failed to reuse connection for ${server.id}, creating new one:`,
+-					error
+-				);
+-				// Connection may be stale, remove it and create new one
+-				this.host.removeConnection(server.id);
++				if (!latest() || !guard.current()) return;
++				if (MCPService.canRecoverSession(existing, error)) {
++					await this.host.recoverSession(existing, error).catch(() => {});
++				} else this.failure(server.id);
+ 			}
++			return;
+ 		}
+ 
+-		const trimmedUrl = server.url.trim();
+ 		const logs: MCPConnectionLog[] = [];
+ 
+ 		let currentPhase: MCPConnectionPhase = MCPConnectionPhase.IDLE;
+ 
+-		if (!trimmedUrl) {
++		if (!config) {
+ 			this.setState(server.id, {
+ 				logs: [],
+ 				message: 'Please enter a server URL first.',
+@@ -136,27 +185,22 @@ export class MCPHealthCheckManager {
+ 			status: HealthCheckStatus.CONNECTING
+ 		});
+ 
+-		const timeoutMs = this.host.getRequestTimeoutMs();
+-		const headers = this.parseHeaders(server.headers);
+-
+ 		try {
+-			const serverConfig: MCPServerConfig = {
+-				handshakeTimeoutMs: DEFAULT_MCP_CONFIG.connectionTimeoutMs,
+-				headers,
+-				requestTimeoutMs: timeoutMs,
+-				transport: detectMcpTransportFromUrl(trimmedUrl),
+-				url: trimmedUrl,
+-				useProxy: server.useProxy
+-			};
+-
+-			this.host.registerServerConfig(server.id, serverConfig);
+-
+-			const connection = await MCPService.connect(
++			let connection: MCPConnection | undefined;
++			const discovery = this.host.createDiscovery(server.id, config);
++			connection = await MCPService.connect(
+ 				server.id,
+-				serverConfig,
++				config,
+ 				DEFAULT_MCP_CONFIG.clientInfo,
+ 				DEFAULT_MCP_CONFIG.capabilities,
+ 				(phase, log) => {
++					if (phase === MCPConnectionPhase.DISCONNECTED) {
++						if (connection && promoteToActive && this.host.getExistingConnection(server.id) === connection) {
++							this.host.autoReconnect(server.id);
++						}
++						return;
++					}
++					if (!latest()) return;
+ 					currentPhase = phase;
+ 					logs.push(log);
+ 					this.setState(server.id, {
+@@ -164,43 +208,19 @@ export class MCPHealthCheckManager {
+ 						phase,
+ 						status: HealthCheckStatus.CONNECTING
+ 					});
+-
+-					if (phase === MCPConnectionPhase.DISCONNECTED && promoteToActive) {
+-						console.log(
+-							`[MCPStore][${server.id}] Connection lost during health check, starting auto-reconnect`
+-						);
+-						this.host.autoReconnect(server.id);
+-					}
+-				}
++				},
++				discovery.handlers,
++				latest
+ 			);
+-			const tools = connection.tools.map((tool) => ({
+-				description: tool.description,
+-				name: tool.name,
+-				title: tool.title
+-			}));
+-			const capabilities = this.buildCapabilitiesInfo(
+-				connection.serverCapabilities,
+-				connection.clientCapabilities
+-			);
+-
+-			this.setState(server.id, {
+-				capabilities,
+-				connectionTimeMs: connection.connectionTimeMs,
+-				instructions: connection.instructions,
+-				logs,
+-				protocolVersion: connection.protocolVersion,
+-				serverInfo: connection.serverInfo,
+-				status: HealthCheckStatus.SUCCESS,
+-				tools,
+-				transportType: connection.transportType
++			let promoted = false;
++			await discovery.publish(connection, latest, ready => {
++				this.success(ready, logs);
++				promoted = promoteToActive && enabled &&
++					this.host.promoteHealthCheckToConnection(server.id, ready, config);
+ 			});
+-
+-			if (promoteToActive && server.enabled) {
+-				this.host.promoteHealthCheckToConnection(server.id, connection);
+-			} else {
+-				await MCPService.disconnect(connection);
+-			}
++			if (!promoted) await MCPService.disconnect(connection);
+ 		} catch (error) {
++			if (!latest()) return;
+ 			const message = error instanceof Error ? error.message : 'Unknown error occurred';
+ 
+ 			if (logs.at(-1)?.phase !== MCPConnectionPhase.ERROR) {
+@@ -217,12 +237,7 @@ export class MCPHealthCheckManager {
+ 	}
+ 
+ 	async runForServers(
+-		servers: {
+-			id: string;
+-			enabled: boolean;
+-			url: string;
+-			headers?: string;
+-		}[],
++		servers: HealthCheckParams[],
+ 		skipIfChecked = true,
+ 		promoteToActive = false
+ 	): Promise<void> {
+@@ -239,7 +254,7 @@ export class MCPHealthCheckManager {
+ 		for (let i = 0; i < serversToCheck.length; i += BATCH_SIZE) {
+ 			const batch = serversToCheck.slice(i, i + BATCH_SIZE);
+ 
+-			await Promise.allSettled(batch.map((server) => this.run(server, promoteToActive)));
++			await Promise.allSettled(batch.map((server) => this.run(server, promoteToActive, true)));
+ 		}
+ 	}
+ 
+@@ -275,23 +290,6 @@ export class MCPHealthCheckManager {
+ 		};
+ 	}
+ 
+-	private parseHeaders(headersJson?: string): Record<string, string> | undefined {
+-		if (!headersJson?.trim()) {
+-			return undefined;
+-		}
+-
+-		try {
+-			const parsed = JSON.parse(headersJson);
+-
+-			if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
+-				return parsed as Record<string, string>;
+-		} catch {
+-			console.warn('[MCPStore] Failed to parse custom headers JSON:', headersJson);
+-		}
+-
+-		return undefined;
+-	}
+-
+ 	private setState(serverId: string, state: HealthCheckState): void {
+ 		this._checks = { ...this._checks, [serverId]: state };
+ 	}
+diff --git a/tools/ui/src/lib/stores/mcp/index.svelte.ts b/tools/ui/src/lib/stores/mcp/index.svelte.ts
+index 8118e83..b6daa7f 100644
+--- a/tools/ui/src/lib/stores/mcp/index.svelte.ts
++++ b/tools/ui/src/lib/stores/mcp/index.svelte.ts
+@@ -14,12 +14,13 @@ import { browser } from '$app/environment';
+ import { SETTINGS_KEYS } from '$lib/constants';
+ import { CACHE, DEFAULT_MCP_CONFIG, MCP_RECONNECT, MCP_SERVER_ID_PREFIX } from '$lib/constants';
+ import { ColorMode, HealthCheckStatus, MCPConnectionPhase, MCPRefType } from '$lib/enums';
+-import { configureMaterialReads } from '$lib/services/material-previews';
++import { configureMaterialReads, prioritizeTool } from '$lib/services/material-previews';
+ import { MCPService } from '$lib/services/mcp.service';
+ // direct imports between stores, not via the barrel, to avoid circular deps
+ import { MCPHealthCheckManager, type McpHealthHost } from '$lib/stores/mcp/health.svelte';
+ import { mcpResourceStore } from '$lib/stores/mcp/resources.svelte';
+ import { serverStore } from '$lib/stores/server.svelte';
++import { mcpIdentity, permissionsStore } from '$lib/stores/permissions.svelte';
+ import { settingsStore } from '$lib/stores/settings/index.svelte';
+ import type {
+ 	GetPromptResult,
+@@ -33,7 +34,6 @@ import type {
+ 	MCPServerConfig,
+ 	MCPServerDisplayInfo,
+ 	MCPServerSettingsEntry,
+-	MCPToolCall,
+ 	ServerStatus,
+ 	Tool,
+ 	ToolExecutionResult
+@@ -63,22 +63,23 @@ class MCPStore implements McpHealthHost {
+ 	// health checks: per-server connectivity probes with optional promotion to active connections
+ 	private health = new MCPHealthCheckManager(this);
+ 	private initPromise: Promise<boolean> | null = null;
+-	private reconnectingServers = new Set<string>(); // Guard against concurrent reconnections
++	private reconnectingServers = new WeakSet<MCPServerConfig>(); // Guard against concurrent reconnections
++	private proxyKeys = new WeakMap<MCPServerConfig, string>();
+ 	private serverConfigs = new Map<string, MCPServerConfig>(); // Store configs for reconnection
+ 	private serversCache: { raw: unknown; servers: MCPServerSettingsEntry[] } | null = null;
+ 	private toolsIndex = new Map<string, string>();
++	private recovering = new WeakMap<MCPConnection, Promise<void>>();
++	private checking = new WeakMap<MCPConnection, Tool[]>();
++	private replacements = new WeakMap<MCPConnection, MCPConnection>();
+ 
+ 	constructor() {
+ 		configureMaterialReads({
+-			ready: () => this.ensureInitialized(),
+-			get: server => this.getExistingConnection(server),
+-			recover: async (connection, error) => {
+-				if (!MCPService.isSessionExpiredError(error)) return false;
+-				if (this.getExistingConnection(connection.serverName) === connection) {
+-					await this.reconnectServer(connection.serverName);
+-				}
+-				return true;
+-			}
++			ready: () => this.ensureInitialized(false),
++			get: server => {
++				const active = this.getExistingConnection(server);
++				return active && !this.recovering.has(active) ? active : undefined;
++			},
++			recover: (connection, error) => this.recoverSession(connection, error)
+ 		});
+ 	}
+ 
+@@ -200,22 +201,10 @@ class MCPStore implements McpHealthHost {
+ 	 * the guard entry has been removed.
+ 	 */
+ 	async autoReconnect(serverName: string): Promise<void> {
+-		// Guard against concurrent reconnections
+-		if (this.reconnectingServers.has(serverName)) {
+-			console.log(`[MCPStore][${serverName}] Reconnection already in progress, skipping`);
+-
+-			return;
+-		}
+-
+ 		const serverConfig = this.serverConfigs.get(serverName);
+-
+-		if (!serverConfig) {
+-			console.error(`[MCPStore] No config found for ${serverName}, cannot reconnect`);
+-
+-			return;
+-		}
+-
+-		this.reconnectingServers.add(serverName);
++		if (!serverConfig || this.reconnectingServers.has(serverConfig)) return;
++		// A previous lifecycle may still be in its backoff timer after a reset.
++		this.reconnectingServers.add(serverConfig);
+ 		let backoff = MCP_RECONNECT.INITIAL_DELAY;
+ 		// Flag set by the phase callback when a DISCONNECTED event fires while
+ 		// reconnectingServers still holds this server (see JSDoc above).
+@@ -225,33 +214,27 @@ class MCPStore implements McpHealthHost {
+ 			while (true) {
+ 				await new Promise((resolve) => setTimeout(resolve, backoff));
+ 
++				if (!this.sameConfig(serverName, serverConfig)) return;
+ 				console.log(`[MCPStore][${serverName}] Auto-reconnecting...`);
+ 
+ 				try {
+-					// Per-attempt timeout: reject if the server doesn't respond in time,
+-					// then fall through to backoff logic as with any other failure.
+-					const timeoutPromise = new Promise<never>((_, reject) =>
+-						setTimeout(
+-							() =>
+-								reject(
+-									new Error(
+-										`Reconnect attempt timed out after ${MCP_RECONNECT.ATTEMPT_TIMEOUT_MS}ms`
+-									)
+-								),
+-							MCP_RECONNECT.ATTEMPT_TIMEOUT_MS
+-						)
+-					);
+-
++					let expired = false;
++					let timer: ReturnType<typeof setTimeout> | undefined;
+ 					needsReconnect = false;
+-					const listChangedHandlers = this.createListChangedHandlers(serverName);
++					let connection: MCPConnection | undefined;
++					const previous = this.connections.get(serverName);
++					const current = () => !expired && this.sameConfig(serverName, serverConfig) &&
++						this.connections.get(serverName) === previous;
++					const discovery = this.createDiscovery(serverName, serverConfig);
+ 					const connectPromise = MCPService.connect(
+ 						serverName,
+ 						serverConfig,
+ 						DEFAULT_MCP_CONFIG.clientInfo,
+ 						DEFAULT_MCP_CONFIG.capabilities,
+ 						(phase) => {
+-							if (phase === MCPConnectionPhase.DISCONNECTED) {
+-								if (this.reconnectingServers.has(serverName)) {
++							if (!expired && phase === MCPConnectionPhase.DISCONNECTED && this.sameConfig(serverName, serverConfig) &&
++								(!connection || this.connections.get(serverName) === connection)) {
++								if (this.reconnectingServers.has(serverConfig)) {
+ 									// Reconnect loop is active; defer to after it exits.
+ 									needsReconnect = true;
+ 								} else {
+@@ -262,14 +245,27 @@ class MCPStore implements McpHealthHost {
+ 								}
+ 							}
+ 						},
+-						listChangedHandlers
++						discovery.handlers,
++						current
+ 					);
+-					const connection = await Promise.race([connectPromise, timeoutPromise]);
+-
+-					this.connections.set(serverName, connection);
+-
+-					// Rebuild tool index for this server
+-					this.indexServerTools(serverName, connection.tools);
++					const timeoutPromise = new Promise<never>((_, reject) => {
++						timer = setTimeout(() => {
++							expired = true;
++							reject(new Error(`Reconnect attempt timed out after ${MCP_RECONNECT.ATTEMPT_TIMEOUT_MS}ms`));
++						}, MCP_RECONNECT.ATTEMPT_TIMEOUT_MS);
++					});
++					// The timeout does not cancel connect(). Retire any late socket without publishing it.
++					connection = await Promise.race([
++						connectPromise.then(async ready => {
++							if (expired) await MCPService.disconnect(ready);
++							return ready;
++						}),
++						timeoutPromise
++					]).finally(() => clearTimeout(timer));
++					await discovery.publish(connection, current, ready => {
++						this.publishSession(serverName, ready);
++						this.rebuildToolIndex();
++					});
+ 
+ 					console.log(`[MCPStore][${serverName}] Reconnected successfully`);
+ 
+@@ -280,11 +276,11 @@ class MCPStore implements McpHealthHost {
+ 				}
+ 			}
+ 		} finally {
+-			this.reconnectingServers.delete(serverName);
++			this.reconnectingServers.delete(serverConfig);
+ 
+ 			// If the phase callback signalled a disconnect while this function held
+ 			// the guard, kick off a fresh reconnect now that the guard is released.
+-			if (needsReconnect) {
++			if (needsReconnect && this.sameConfig(serverName, serverConfig)) {
+ 				console.log(
+ 					`[MCPStore][${serverName}] Deferred disconnect detected, restarting auto-reconnect`
+ 				);
+@@ -326,13 +322,14 @@ class MCPStore implements McpHealthHost {
+ 	 * Initialize every settings-enabled server. Policy filtering happens at tool
+ 	 * collection time, so switching conversation policies never re-initializes.
+ 	 */
+-	async ensureInitialized(): Promise<boolean> {
++	async ensureInitialized(repairMissing = true): Promise<boolean> {
+ 		if (!browser) {
+ 			return false;
+ 		}
+ 
+ 		const mcpConfig = this.buildMcpClientConfig(settingsStore.config);
+-		const signature = mcpConfig ? JSON.stringify(mcpConfig) : null;
++		const usesProxy = mcpConfig && Object.values(mcpConfig.servers).some(s => s.useProxy);
++		const signature = mcpConfig ? JSON.stringify([mcpConfig, usesProxy && this.proxyKey()]) : null;
+ 
+ 		if (!signature) {
+ 			await this.shutdown();
+@@ -340,55 +337,76 @@ class MCPStore implements McpHealthHost {
+ 			return false;
+ 		}
+ 
+-		if (this.isInitialized && this.configSignature === signature) {
+-			return true;
++		if (this.configSignature === signature) {
++			// Preview reads share the initial connection, but must not schedule a new
++			// handshake for every resource while another provider is unavailable.
++			if (!repairMissing && this.isInitialized) return true;
++			if (this.initPromise) return this.initPromise;
++			if (!repairMissing) return false;
++			const missing = Object.entries(mcpConfig!.servers).filter(([id]) => !this.connections.has(id));
++			if (!missing.length) return this.isInitialized;
++			return this.initialize(signature, mcpConfig!, missing);
+ 		}
+ 
+-		if (this.initPromise && this.configSignature === signature) {
+-			return this.initPromise;
++		if (this.connections.size > 0 || this.initPromise) {
++			await this.shutdown();
++			return this.ensureInitialized(repairMissing);
+ 		}
+ 
+-		if (this.connections.size > 0 || this.initPromise) await this.shutdown();
+-
+ 		return this.initialize(signature, mcpConfig!);
+ 	}
+ 
+-	async executeTool(toolCall: MCPToolCall, signal?: AbortSignal): Promise<ToolExecutionResult> {
+-		return this.executeToolByName(
+-			toolCall.function.name,
+-			this.parseToolArguments(toolCall.function.arguments),
+-			signal
+-		);
+-	}
+-
+-	async executeToolByName(
+-		toolName: string,
+-		args: Record<string, unknown>,
+-		signal?: AbortSignal
+-	): Promise<ToolExecutionResult> {
+-		const serverName = this.toolsIndex.get(toolName);
+-
+-		if (!serverName) throw new Error(`Unknown tool: ${toolName}`);
+-
+-		const connection = this.connections.get(serverName);
+-
+-		if (!connection) throw new Error(`Server "${serverName}" is not connected`);
+-
+-		try {
+-			return await MCPService.callTool(connection, { arguments: args, name: toolName }, signal);
+-		} catch (error) {
+-			if (MCPService.isSessionExpiredError(error)) {
+-				await this.reconnectServer(serverName);
+-
+-				const newConnection = this.connections.get(serverName);
+-
+-				if (!newConnection) throw new Error(`Failed to reconnect to "${serverName}"`);
++	/** Bind one advertised tool to its configuration and session lineage for this flow. */
++	bindTool(serverName: string, name: string) {
++		const config = this.serverConfigs.get(serverName);
++		let selected = this.connections.get(serverName);
++		const definition = selected?.tools.find(tool => tool.name === name);
++		const signature = mcpIdentity(definition);
++
++		const current = () => {
++			// Only a successful session recovery can advance an existing approval.
++			while (selected && this.replacements.has(selected)) selected = this.replacements.get(selected);
++			const checking = selected && this.checking.get(selected);
++			if (!selected || this.connections.get(serverName) !== selected ||
++				!config || !this.sameConfig(serverName, config) || !definition || (checking && !checking.includes(definition)) ||
++				selected.tools.find(tool => tool.name === name) !== definition ||
++				mcpIdentity(definition) !== signature) return;
++			return selected;
++		};
+ 
+-				return MCPService.callTool(newConnection, { arguments: args, name: toolName }, signal);
++		return {
++			available: () => !!current(),
++			execute: async (
++				args: string | Record<string, unknown>, allowed: () => boolean, signal?: AbortSignal
++			): Promise<ToolExecutionResult> => {
++				const params = { arguments: this.parseToolArguments(args), name };
++				const requireConnection = () => {
++					signal?.throwIfAborted();
++					const connection = current();
++					if (!connection || !allowed()) throw new Error('MCP tool is no longer available');
++					return connection;
++				};
++				const pending = this.recovering.get(requireConnection());
++				if (pending) await pending;
++				// Keep preview reads behind the entire foreground operation, including reconnect.
++				return prioritizeTool(requireConnection(), async () => {
++					for (let attempt = 0; ; attempt++) {
++						const connection = requireConnection();
++						try {
++							return await MCPService.callTool(connection, params, signal);
++						} catch (error) {
++							// Retry once, exclusively after an explicit session rejection.
++							if (attempt === 0 && await this.recoverSession(connection, error)) continue;
++							if (MCPService.canRecoverSession(connection, error) &&
++								!this.recovering.has(connection) && this.dropSession(connection)) {
++								await MCPService.disconnect(connection, true);
++							}
++							throw error;
++						}
++					}
++				});
+ 			}
+-
+-			throw error;
+-		}
++		};
+ 	}
+ 
+ 	/**
+@@ -848,15 +866,12 @@ class MCPStore implements McpHealthHost {
+ 	 * Promote a health check connection to an active connection.
+ 	 * This avoids the need to reconnect when the server is needed for agentic flows.
+ 	 */
+-	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection): void {
+-		this.indexServerTools(serverId, connection.tools);
+-
++	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection, config: MCPServerConfig): boolean {
++		if (this.initPromise || this.connections.has(serverId) || !this.matchesSettings(serverId, config)) return false;
++		this.serverConfigs.set(serverId, config);
+ 		this.connections.set(serverId, connection);
+-
+-		this.updateState({
+-			connectedServers: Array.from(this.connections.keys()),
+-			toolCount: this.toolsIndex.size
+-		});
++		this.rebuildToolIndex();
++		return true;
+ 	}
+ 
+ 	/**
+@@ -927,11 +942,6 @@ class MCPStore implements McpHealthHost {
+ 		}
+ 	}
+ 
+-	/** Store a server config so auto-reconnect can rebuild the session. */
+-	registerServerConfig(name: string, config: MCPServerConfig): void {
+-		this.serverConfigs.set(name, config);
+-	}
+-
+ 	/**
+ 	 * Release a connection reference.
+ 	 * By default, keeps connections alive for reuse (shutdownIfUnused=false).
+@@ -945,14 +955,6 @@ class MCPStore implements McpHealthHost {
+ 		}
+ 	}
+ 
+-	/**
+-	 * Drop a connection without disconnecting, e.g. when a health check finds
+-	 * it stale and recreates it.
+-	 */
+-	removeConnection(serverId: string): void {
+-		this.connections.delete(serverId);
+-	}
+-
+ 	/**
+ 	 * Remove a resource attachment from chat context.
+ 	 */
+@@ -975,12 +977,7 @@ class MCPStore implements McpHealthHost {
+ 	}
+ 
+ 	async runHealthChecksForServers(
+-		servers: {
+-			id: string;
+-			enabled: boolean;
+-			url: string;
+-			headers?: string;
+-		}[],
++		servers: HealthCheckParams[],
+ 		skipIfChecked = true,
+ 		promoteToActive = false
+ 	): Promise<void> {
+@@ -993,18 +990,8 @@ class MCPStore implements McpHealthHost {
+ 			this.initPromise = null;
+ 		}
+ 
+-		if (this.connections.size === 0) {
+-			return;
+-		}
+-
+-		await Promise.all(
+-			Array.from(this.connections.values()).map((conn) =>
+-				MCPService.disconnect(conn).catch((error) =>
+-					console.warn(`[MCPStore] Error disconnecting ${conn.serverName}:`, error)
+-				)
+-			)
+-		);
+-
++		this.health.invalidateProbes();
++		const closing = Array.from(this.connections.values()).filter(conn => !this.recovering.has(conn));
+ 		this.connections.clear();
+ 		this.toolsIndex.clear();
+ 		this.serverConfigs.clear();
+@@ -1015,6 +1002,7 @@ class MCPStore implements McpHealthHost {
+ 			isInitializing: false,
+ 			toolCount: 0
+ 		});
++		await Promise.all(closing.map(conn => MCPService.disconnect(conn).catch(console.warn)));
+ 	}
+ 
+ 	/**
+@@ -1149,43 +1137,103 @@ class MCPStore implements McpHealthHost {
+ 				if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
+ 					headers = parsed as Record<string, string>;
+ 			} catch {
+-				console.warn('[MCP] Failed to parse custom headers JSON:', entry.headers);
++				console.warn('[MCP] Failed to parse custom headers JSON');
+ 			}
+ 		}
+ 
+-		return {
++		const config = {
+ 			handshakeTimeoutMs: connectionTimeoutMs,
+ 			headers,
+ 			requestTimeoutMs: this.getRequestTimeoutMs(),
+ 			transport: detectMcpTransportFromUrl(entry.url),
+ 			url: entry.url,
+-			useProxy: entry.useProxy
++			useProxy: entry.useProxy ?? false
++		};
++		if (config.useProxy) this.proxyKeys.set(config, this.proxyKey());
++		return config;
++	}
++
++	private proxyKey(): string {
++		return settingsStore.config.apiKey?.toString().trim() ?? '';
++	}
++
++	/** Scope a probe to one saved target or to a disabled, throwaway add-dialog preview. */
++	healthTarget(server: HealthCheckParams, promote: boolean, requireSaved: boolean) {
++		const saved = this.getServerById(server.id);
++		const matches = (other: HealthCheckParams) =>
++			other.url.trim() === server.url.trim() && !!other.useProxy === !!server.useProxy &&
++			(other.headers?.trim() || '') === (server.headers?.trim() || '');
++		if (saved) {
++			// Enabling a row can pass the immediately preceding (disabled) component prop.
++			if (!matches(saved) || (saved.enabled !== server.enabled && !(promote && saved.enabled))) return;
++		} else if (requireSaved || server.enabled || promote || this.connections.has(server.id)) return;
++
++		const config = this.buildServerConfig({ ...server, url: server.url.trim() });
++		const current = () => {
++			const now = this.getServerById(server.id);
++			if (config?.useProxy && this.proxyKeys.get(config) !== this.proxyKey()) return false;
++			return saved ? !!now && now.enabled === saved.enabled && matches(now) : !now;
+ 		};
++		return { config, current, enabled: !!saved?.enabled };
+ 	}
+ 
+-	private createListChangedHandlers(serverName: string): ListChangedHandlers {
+-		return {
+-			prompts: {
+-				onChanged: (error: Error | null) => {
+-					if (error) {
+-						console.warn(`[MCPStore][${serverName}] Prompts list changed error:`, error);
++	private beginToolReview(name: string, config: MCPServerConfig) {
++		const pending = permissionsStore.pendingMcp(name);
++		return (tools: Tool[]) => permissionsStore.prepareMcp(name, config, tools, this.proxyKeys.get(config), pending);
++	}
+ 
+-						return;
+-					}
++	/** Buffer list changes through the handshake and any wait for sibling providers. */
++	createDiscovery(name: string, config: MCPServerConfig) {
++		let prepare = this.beginToolReview(name, config);
++		let owner: MCPConnection | undefined;
++		let changed = false;
++		const handlers: ListChangedHandlers = {
++			prompts: {
++				onChanged: error => {
++					if (error) console.warn(`[MCPStore][${name}] Prompts list changed error:`, error);
+ 				}
+ 			},
+ 			tools: {
+-				onChanged: (error: Error | null, tools: Tool[] | null) => {
+-					if (error) {
+-						console.warn(`[MCPStore][${serverName}] Tools list changed error:`, error);
+-
++				autoRefresh: false,
++				debounceMs: 0,
++				onChanged: () => {
++					if (!owner) {
++						changed = true;
+ 						return;
+ 					}
+-
+-					this.handleToolsListChanged(serverName, tools ?? []);
++					const server = this.getServerById(name);
++					if (server && this.healthCheckGuard(owner)?.current()) void this.runHealthCheck(server);
+ 				}
+ 			}
+ 		};
++
++		const publish = async (connection: MCPConnection, current: () => boolean, accept: (ready: MCPConnection) => void) => {
++			try {
++				let commit;
++				let refreshed = false;
++				do {
++					if (!current()) throw new Error('MCP server configuration changed');
++					if (changed) {
++						// Stop if the replacement list also changes before publication.
++						if (refreshed) throw new Error('MCP tool list changed during refresh');
++						refreshed = true;
++						changed = false;
++						prepare = this.beginToolReview(name, config);
++						connection.tools = await MCPService.listTools(connection, current);
++					}
++					commit = await prepare(connection.tools);
++				} while (changed);
++				if (!current()) throw new Error('MCP server configuration changed');
++				// Saved rows can be checked while disabled. Throwaway drafts have no authority.
++				if (this.getServerById(name)) commit();
++				owner = connection;
++				accept(connection);
++			} catch (error) {
++				await MCPService.disconnect(connection, MCPService.isSessionExpiredError(error));
++				throw error;
++			}
++		};
++		return { handlers, publish };
+ 	}
+ 
+ 	private async doInitialize(
+@@ -1199,22 +1247,7 @@ class MCPStore implements McpHealthHost {
+ 			serverEntries.map(async ([name, serverConfig]) => {
+ 				this.serverConfigs.set(name, serverConfig);
+ 
+-				const listChangedHandlers = this.createListChangedHandlers(name);
+-				const connection = await MCPService.connect(
+-					name,
+-					serverConfig,
+-					clientInfo,
+-					capabilities,
+-					(phase) => {
+-						if (phase === MCPConnectionPhase.DISCONNECTED) {
+-							console.log(`[MCPStore][${name}] Connection lost, starting auto-reconnect`);
+-							this.autoReconnect(name);
+-						}
+-					},
+-					listChangedHandlers
+-				);
+-
+-				return { connection, name };
++				return this.openSession(name, serverConfig, clientInfo, capabilities);
+ 			})
+ 		);
+ 
+@@ -1227,18 +1260,20 @@ class MCPStore implements McpHealthHost {
+ 			return false;
+ 		}
+ 
+-		for (const result of results) {
+-			if (result.status === 'fulfilled') {
+-				const { connection, name } = result.value;
+-
+-				this.connections.set(name, connection);
+-
+-				this.indexServerTools(name, connection.tools);
+-			} else {
+-				console.error(`[MCPStore] Failed to connect:`, result.reason);
++		await Promise.all(results.map(async (result, index) => {
++			const [name, config] = serverEntries[index];
++			const current = () => this.sameConfig(name, config) && !this.connections.has(name);
++			try {
++				if (result.status === 'rejected') throw result.reason;
++				const { connection, discovery } = result.value;
++				await discovery.publish(connection, current, ready => this.publishSession(name, ready));
++			} catch (error) {
++				if (current()) this.health.active(name);
++				console.error('[MCPStore] Failed to connect:', error);
+ 			}
+-		}
++		}));
+ 
++		this.rebuildToolIndex();
+ 		const successCount = this.connections.size;
+ 
+ 		if (successCount === 0 && serverEntries.length > 0) {
+@@ -1254,7 +1289,6 @@ class MCPStore implements McpHealthHost {
+ 		}
+ 
+ 		this.updateState({
+-			connectedServers: Array.from(this.connections.keys()),
+ 			error: null,
+ 			isInitializing: false,
+ 			toolCount: this.toolsIndex.size
+@@ -1284,51 +1318,36 @@ class MCPStore implements McpHealthHost {
+ 		);
+ 	}
+ 
+-	private handleToolsListChanged(serverName: string, tools: Tool[]): void {
+-		const connection = this.connections.get(serverName);
+-
+-		if (!connection) {
+-			return;
+-		}
+-
+-		for (const [toolName, ownerServer] of this.toolsIndex.entries()) {
+-			if (ownerServer === serverName) this.toolsIndex.delete(toolName);
+-		}
+-
+-		connection.tools = tools;
+-
+-		for (const tool of tools) {
+-			if (this.toolsIndex.has(tool.name))
+-				console.warn(
+-					`[MCPStore] Tool name conflict after list change: "${tool.name}" exists in "${this.toolsIndex.get(tool.name)}" and "${serverName}". Using tool from "${serverName}".`
+-				);
+-
+-			this.toolsIndex.set(tool.name, serverName);
+-		}
+-		this.updateState({ toolCount: this.toolsIndex.size });
++	/** Keep a binding only while its definition remains continuously present and unchanged. */
++	private mergeTools(previous: Tool[], tools: Tool[]): Tool[] {
++		const known = new Map(previous.map(tool => [tool.name, tool]));
++		return tools.map(tool => {
++			const old = known.get(tool.name);
++			return old && mcpIdentity(old) === mcpIdentity(tool) ? old : tool;
++		});
+ 	}
+ 
+-	/**
+-	 * Registers the tools exposed by a server into the global name->server index,
+-	 * warning on conflicts. Shared by connect, reconnect and auto-reconnect.
+-	 */
+-	private indexServerTools(serverName: string, tools: Tool[]): void {
+-		for (const tool of tools) {
+-			if (this.toolsIndex.has(tool.name))
+-				console.warn(
+-					`[MCPStore] Tool name conflict: "${tool.name}" exists in "${this.toolsIndex.get(tool.name)}" and "${serverName}". Using tool from "${serverName}".`
+-				);
+-
+-			this.toolsIndex.set(tool.name, serverName);
++	/** Display lookups follow configuration order even when a later server reconnects. */
++	private rebuildToolIndex(): void {
++		this.toolsIndex.clear();
++		const connectedServers: string[] = [];
++		for (const { id, enabled } of this.getServers()) {
++			const connection = this.connections.get(id);
++			if (!enabled || !connection) continue;
++			connectedServers.push(id);
++			for (const { name } of connection.tools) {
++				if (!this.toolsIndex.has(name)) this.toolsIndex.set(name, id);
++			}
+ 		}
++		this.updateState({ connectedServers, toolCount: this.toolsIndex.size });
+ 	}
+ 
+-	private async initialize(signature: string, mcpConfig: MCPClientConfig): Promise<boolean> {
++	private async initialize(
++		signature: string, mcpConfig: MCPClientConfig, serverEntries = Object.entries(mcpConfig.servers)
++	): Promise<boolean> {
+ 		this.updateState({ error: null, isInitializing: true });
+ 		this.configSignature = signature;
+ 
+-		const serverEntries = Object.entries(mcpConfig.servers);
+-
+ 		if (serverEntries.length === 0) {
+ 			this.updateState({ connectedServers: [], isInitializing: false, toolCount: 0 });
+ 
+@@ -1369,51 +1388,117 @@ class MCPStore implements McpHealthHost {
+ 		throw new Error(`Invalid tool arguments type: ${typeof args}`);
+ 	}
+ 
+-	/**
+-	 * Immediately reconnect to a server by creating a fresh transport and session.
+-	 * Used when a session-expired error (HTTP 404) is detected during tool execution.
+-	 * Per MCP spec 2025-11-25: client MUST discard session ID and re-initialize.
+-	 *
+-	 * Unlike autoReconnect (which uses exponential backoff for connectivity issues),
+-	 * this performs a single immediate reconnection attempt since the server is known
+-	 * to be reachable (it responded with 404).
+-	 */
+-	private async reconnectServer(serverName: string): Promise<void> {
+-		const serverConfig = this.serverConfigs.get(serverName);
++	/** Active listings are committed only for their original configured connection. */
++	healthCheckGuard(connection: MCPConnection) {
++		const name = connection.serverName;
++		const config = this.serverConfigs.get(name);
++		if (!config || !this.sameConfig(name, config)) return;
++		const current = () => this.connections.get(name) === connection &&
++			!this.recovering.has(connection) && this.sameConfig(name, config);
++		return {
++			pending: this.recovering.get(connection), current,
++			refresh: async (latest: () => boolean, accepted: () => void) => {
++				const prepare = this.beginToolReview(name, config);
++				const tools = await MCPService.listTools(connection, () => latest() && current());
++				if (!latest() || !current()) return;
++				const next = this.mergeTools(connection.tools, tools);
++				this.checking.set(connection, next);
++				try {
++					const commit = await prepare(next);
++					if (!latest() || !current()) return;
++					commit();
++					connection.tools = next;
++					this.rebuildToolIndex();
++					accepted();
++				} finally {
++					if (this.checking.get(connection) === next) this.checking.delete(connection);
++				}
++			}
++		};
++	}
+ 
+-		if (!serverConfig) {
+-			throw new Error(`[MCPStore] No config found for ${serverName}, cannot reconnect`);
+-		}
++	private publishSession(name: string, connection: MCPConnection): void {
++		this.connections.set(name, connection);
++		this.health.active(name, connection);
++	}
+ 
+-		// Disconnect stale connection (clears old transport + session ID)
+-		const oldConnection = this.connections.get(serverName);
++	private matchesSettings(name: string, config: MCPServerConfig): boolean {
++		const server = this.getServerById(name);
++		return !!server?.enabled && (!config.useProxy || this.proxyKeys.get(config) === this.proxyKey()) &&
++			JSON.stringify(this.buildServerConfig(server)) === JSON.stringify(config);
++	}
+ 
+-		if (oldConnection) {
+-			await MCPService.disconnect(oldConnection).catch(console.warn);
+-			this.connections.delete(serverName);
++	private sameConfig(name: string, config: MCPServerConfig): boolean {
++		return this.serverConfigs.get(name) === config && this.matchesSettings(name, config);
++	}
++
++	private dropSession(connection: MCPConnection): boolean {
++		if (this.connections.get(connection.serverName) !== connection) return false;
++		const config = this.serverConfigs.get(connection.serverName);
++		if (config && this.sameConfig(connection.serverName, config)) this.health.active(connection.serverName);
++		this.connections.delete(connection.serverName);
++		this.serverConfigs.delete(connection.serverName);
++		this.rebuildToolIndex();
++		return true;
++	}
++
++	/** Tools, previews and health checks share one replacement for each expired session. */
++	async recoverSession(old: MCPConnection, error: unknown): Promise<boolean> {
++		if (!MCPService.canRecoverSession(old, error)) return false;
++		if (this.replacements.has(old)) return true;
++		if (this.connections.get(old.serverName) !== old) return false;
++		let pending = this.recovering.get(old);
++		if (!pending) {
++			pending = this.replaceSession(old).finally(() => this.recovering.delete(old));
++			this.recovering.set(old, pending);
+ 		}
++		await pending;
++		return true;
++	}
+ 
+-		console.log(`[MCPStore][${serverName}] Session expired, reconnecting with fresh session...`);
++	private async replaceSession(old: MCPConnection): Promise<void> {
++		const serverName = old.serverName;
++		const serverConfig = this.serverConfigs.get(serverName);
++		const stillCurrent = () => this.connections.get(serverName) === old &&
++			!!serverConfig && this.sameConfig(serverName, serverConfig);
++		try {
++			await MCPService.disconnect(old, true);
++			if (!serverConfig || !stillCurrent()) throw new Error('MCP server configuration changed');
++			const { connection, discovery } = await this.openSession(serverName, serverConfig);
++			await discovery.publish(connection, stillCurrent, ready => {
++				ready.tools = this.mergeTools(old.tools, ready.tools);
++				this.replacements.set(old, ready);
++				this.publishSession(serverName, ready);
++				this.rebuildToolIndex();
++			});
++		} catch (error) {
++			this.dropSession(old);
++			throw error;
++		}
++	}
+ 
+-		const listChangedHandlers = this.createListChangedHandlers(serverName);
+-		const connection = await MCPService.connect(
++	private async openSession(
++		serverName: string, serverConfig: MCPServerConfig,
++		clientInfo = DEFAULT_MCP_CONFIG.clientInfo, capabilities = DEFAULT_MCP_CONFIG.capabilities
++	) {
++		let connection: MCPConnection | undefined;
++		const discovery = this.createDiscovery(serverName, serverConfig);
++		connection = await MCPService.connect(
+ 			serverName,
+ 			serverConfig,
+-			DEFAULT_MCP_CONFIG.clientInfo,
+-			DEFAULT_MCP_CONFIG.capabilities,
++			clientInfo,
++			capabilities,
+ 			(phase) => {
+-				if (phase === MCPConnectionPhase.DISCONNECTED) {
++				if (phase === MCPConnectionPhase.DISCONNECTED && this.sameConfig(serverName, serverConfig) &&
++					(!connection || this.connections.get(serverName) === connection)) {
+ 					console.log(`[MCPStore][${serverName}] Connection lost, starting auto-reconnect`);
+ 					this.autoReconnect(serverName);
+ 				}
+ 			},
+-			listChangedHandlers
++			discovery.handlers,
++			() => this.sameConfig(serverName, serverConfig)
+ 		);
+-
+-		this.connections.set(serverName, connection);
+-		this.indexServerTools(serverName, connection.tools);
+-
+-		console.log(`[MCPStore][${serverName}] Session recovered successfully`);
++		return { connection, discovery };
+ 	}
+ 
+ 	/**
+diff --git a/tools/ui/src/lib/stores/permissions.svelte.ts b/tools/ui/src/lib/stores/permissions.svelte.ts
+index f4eae4b..8d557f5 100644
+--- a/tools/ui/src/lib/stores/permissions.svelte.ts
++++ b/tools/ui/src/lib/stores/permissions.svelte.ts
+@@ -8,9 +8,33 @@
+ 
+ import { browser } from '$app/environment';
+ import { ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY } from '$lib/constants';
++import { archiveDigest } from '$lib/services/session-archive-wire';
++import type { MCPServerConfig, Tool } from '$lib/types';
+ import { SvelteSet } from 'svelte/reactivity';
+ 
++const SCOPE_KEY = ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY + '.mcp.v1';
++type Scope = { server: string; digest: string; privateContext?: string };
++
++/** JSON objects have no meaningful key order. Arrays, including schema tuples, do. */
++export function mcpIdentity(value: unknown): string {
++	return JSON.stringify(value, (_, item) =>
++		item && typeof item === 'object' && !Array.isArray(item)
++			? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
++			: item);
++}
++
++function matches(scope?: Scope, saved?: Scope): boolean {
++	return scope?.server === saved?.server &&
++		(scope?.privateContext ? 'session' : scope?.digest) === saved?.digest;
++}
++
+ class PermissionsStore {
++	private granted = new Map<string, Scope>();
++	private observed = new Map<string, Scope>();
++	private bootstrap = new Set<string>();
++	private managed = new Set<string>();
++	private revoked = new Set<string>();
++
+ 	private _tools = $state(new SvelteSet<string>());
+ 
+ 	get tools(): ReadonlySet<string> {
+@@ -18,56 +42,233 @@ class PermissionsStore {
+ 	}
+ 
+ 	allowTool(key: string): void {
+-		this._tools.add(key);
+-		this.persist();
++		this.allowTools([key]);
+ 	}
+ 
+ 	allowTools(keys: string[]): void {
+-		for (const key of keys) this._tools.add(key);
+-		this.persist();
++		const added: string[] = [];
++		for (const key of keys) {
++			const scope = this.observed.get(key);
++			if (key.startsWith('mcp-') && !scope) continue;
++			if (scope) this.granted.set(key, scope);
++			this.revoked.delete(key);
++			this._tools.add(key);
++			added.push(key);
++		}
++		this.persist(added, 'allow');
+ 	}
+ 
+ 	hasTool(key: string): boolean {
+-		return this._tools.has(key);
++		if (!this._tools.has(key)) return false;
++		return !key.startsWith('mcp-') ||
++			(this.granted.has(key) && this.observed.get(key) === this.granted.get(key));
+ 	}
+ 
+-	/**
+-	 * Load persisted permissions. Called by initStores() after migrations
+-	 * have run.
+-	 */
+-	initialize(): void {
+-		// browser-only init: skip on SSR to avoid localStorage side effects
+-		if (!browser) return;
+-
++	/** Snapshot this server's saved approvals before starting a complete discovery. */
++	pendingMcp(server: string): Map<string, Scope> {
++		const pending = new Map<string, Scope>();
+ 		try {
+-			const stored = localStorage.getItem(ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY);
++			const keys = this.readKeys();
++			for (const [key, scope] of this.readScopes()) {
++				if (scope.server === server && scope.digest !== 'session' && keys.has(key)) pending.set(key, scope);
++			}
++		} catch {
++			// Unreadable storage cannot establish an approval or its previous identity.
++		}
++		return pending;
++	}
+ 
+-			if (stored) {
+-				for (const name of JSON.parse(stored) as string[]) {
+-					if (typeof name === 'string') this._tools.add(name);
++	/** Only the owner of the latest accepted list may commit these permission changes. */
++	async prepareMcp(
++		server: string, config: MCPServerConfig, tools: Tool[], proxyKey?: string,
++		pending: ReadonlyMap<string, Scope> = this.pendingMcp(server)
++	) {
++		const url = new URL(config.url);
++		const managed = this.managed.has(server) && !config.useProxy &&
++			url.href === window.location.origin + '/' + server + '/mcp';
++		const headers = Object.entries(config.headers ?? {}).filter(([, value]) => String(value).trim());
++		const privateContext = url.username || url.password || url.search || url.hash || headers.length || proxyKey
++			? JSON.stringify([url.username, url.password, url.search, url.hash, headers, proxyKey]) : undefined;
++		const prefix = 'mcp-' + server + ':';
++		const listed = new Map<string, Scope>();
++		const legacy = new Map<string, string>();
++		await Promise.all(tools.map(async tool => {
++			// Credential-bearing components stay in memory and never enter a persistent digest.
++			const key = prefix + tool.name;
++			const data = [server, url.origin, url.pathname, !!config.useProxy, tool];
++			const digest = await archiveDigest(new Blob([mcpIdentity(data)]));
++			const prior = pending.get(key) ?? this.granted.get(key);
++			// Upgrade a saved digest of the exact original JSON only after revalidation.
++			if (prior && !privateContext && prior.digest !== digest) {
++				legacy.set(key, await archiveDigest(new Blob([JSON.stringify(data)])));
++			}
++			listed.set(key, { server, digest, privateContext });
++		}));
++
++		return () => {
++			this.sync();
++			// Include session and bootstrap approvals, and permissions for the actual old list.
++			// The stored digest from before the request wins over any later update.
++			const approvals = new Map<string, Scope | undefined>(pending);
++			for (const key of this._tools) {
++				if (key.startsWith(prefix) && !approvals.has(key)) approvals.set(key, this.granted.get(key));
++			}
++			for (const [key, scope] of this.observed) if (scope.server === server) this.observed.delete(key);
++			for (const [key, scope] of listed) this.observed.set(key, scope);
++			const changed = new Map<string, Scope | undefined>();
++			for (const [key, prior] of approvals) {
++				if (prior && prior.server !== server) continue;
++				const next = listed.get(key);
++				const upgrade = prior && prior.digest === legacy.get(key);
++				if (!next || (prior ? (!upgrade && prior.digest !== next.digest) || prior.privateContext !== next.privateContext
++					: this.bootstrap.has(key) && !managed)) {
++					this._tools.delete(key);
++					this.granted.delete(key);
++					changed.set(key, prior);
++				} else {
++					this.granted.set(key, next);
++					if (!prior || upgrade) changed.set(key, prior);
+ 				}
+ 			}
+-		} catch (err) {
+-			console.error(
+-				`Failed to load permissions from localStorage ("${ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY}"):`,
+-				err
+-			);
++			if (changed.size) this.persist(changed.keys(), 'refresh', changed);
++			else this.sync();
++		};
++	}
++
++	private readKeys(): Set<string> {
++		const values = JSON.parse(localStorage.getItem(ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY) ?? '[]');
++		if (!Array.isArray(values) || values.some(key => typeof key !== 'string')) throw new Error();
++		return new Set<string>(values);
++	}
++
++	private readScopes(): Map<string, Scope> {
++		const scopes = new Map<string, Scope>();
++		const stored = JSON.parse(localStorage.getItem(SCOPE_KEY) ?? '[]');
++		if (!Array.isArray(stored)) throw new Error();
++		for (const [key, server, digest] of stored) {
++			if (typeof server !== 'string' || typeof digest !== 'string' ||
++				typeof key !== 'string' || !key.startsWith('mcp-' + server + ':')) throw new Error();
++			scopes.set(key, { server, digest });
++		}
++		return scopes;
++	}
++
++	/** An event may already be obsolete by delivery. Resolve using both current records. */
++	private onStorage = (event: StorageEvent) => {
++		if (event.key === null || event.key === ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY || event.key === SCOPE_KEY) {
++			this.sync();
++		}
++	};
++
++	private sync(initial = false): void {
++		const accepted = new Map<string, Scope>();
++		const missing = new Map<string, undefined>();
++		let keys = new Set<string>();
++		try {
++			keys = this.readKeys();
++			for (const key of this.revoked) {
++				if (!keys.delete(key)) this.revoked.delete(key);
++			}
++			const scopes = this.readScopes();
++			for (const key of keys) {
++				if (!key.startsWith('mcp-')) continue;
++				const saved = scopes.get(key);
++				if (!saved) {
++					// A scope removed by a peer must not become a legacy grant on reload.
++					if (!initial && this.granted.has(key)) missing.set(key, undefined);
++					if (!initial && (!this._tools.has(key) || this.granted.has(key))) keys.delete(key);
++					continue;
++				}
++				const live = this.observed.get(key);
++				if (live && matches(live, saved) && (!live.privateContext || this.granted.get(key) === live)) {
++					accepted.set(key, live);
++				} else if (saved.digest !== 'session' && (initial || (!live && matches(this.granted.get(key), saved)))) {
++					accepted.set(key, saved);
++				} else keys.delete(key);
++			}
++		} catch {
++			for (const key of keys) if (key.startsWith('mcp-')) keys.delete(key);
++			console.warn('Unable to load saved MCP approvals');
++		}
++		this.granted = accepted;
++		for (const key of this._tools) if (!keys.has(key)) this._tools.delete(key);
++		for (const key of keys) this._tools.add(key);
++		if (missing.size) this.persist(missing.keys(), 'refresh', missing);
++	}
++
++	/** Check again at the permission gate, including before a queued storage event arrives. */
++	confirmed(key: string): boolean {
++		this.sync();
++		return this.hasTool(key);
++	}
++
++	initialize(): void {
++		if (!browser) return;
++		this.observed.clear();
++		this.revoked.clear();
++		this.bootstrap.clear();
++		this.managed.clear();
++		this.sync(true);
++		window.addEventListener?.('storage', this.onStorage);
++		try {
++			// The bootstrap marker records past processing. It never adds an allowed key.
++			const processed = JSON.parse(localStorage.getItem('vastarmorai.v3.preauthorizedTools') ?? '[]');
++			const managed = JSON.parse(localStorage.getItem('vastarmorai.v3.managedServerIds') ?? '[]');
++			if (!Array.isArray(processed) || !Array.isArray(managed)) throw new Error();
++			for (const id of managed) this.managed.add(id);
++			for (const key of processed) if (this._tools.has(key)) this.bootstrap.add(key);
++		} catch {
++			for (const key of this._tools) if (key.startsWith('mcp-')) this._tools.delete(key);
++			this.granted.clear();
+ 		}
+ 	}
+ 
+ 	revokeTool(key: string): void {
+ 		this._tools.delete(key);
+-		this.persist();
++		this.granted.delete(key);
++		this.persist([key], 'revoke');
+ 	}
+ 
+-	private persist(): void {
++	/** Merge just the touched keys into each record immediately before its write. */
++	private persist(keys: Iterable<string>, action: 'allow' | 'revoke' | 'refresh', prior?: Map<string, Scope | undefined>): void {
++		const touched = new Set(keys);
+ 		try {
+-			localStorage.setItem(ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY, JSON.stringify([...this._tools]));
+-		} catch (err) {
+-			console.error(
+-				`Failed to persist to localStorage ("${ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY}"):`,
+-				err
+-			);
++			const update = (key: string, values: unknown[]) => {
++				const next = JSON.stringify(values);
++				if ((localStorage.getItem(key) ?? '[]') !== next) localStorage.setItem(key, next);
++			};
++			const updateScopes = () => {
++				if (![...touched].some(key => key.startsWith('mcp-'))) return;
++				const scopes = this.readScopes();
++				for (const key of touched) {
++					if (prior && !matches(prior.get(key), scopes.get(key))) continue;
++					const scope = this.granted.get(key);
++					if (scope) scopes.set(key, scope);
++					else scopes.delete(key);
++				}
++				update(SCOPE_KEY, Array.from(scopes, ([key, scope]) => [
++					key, scope.server, scope.privateContext ? 'session' : scope.digest
++				]));
++			};
++
++			// Write revocations before removing scopes. Publish new keys only after their scope exists.
++			if (action === 'allow') updateScopes();
++			const scopes = prior && this.readScopes();
++			const saved = this.readKeys();
++			for (const key of touched) {
++				if (prior && (!saved.has(key) || !matches(prior.get(key), scopes?.get(key)))) {
++					touched.delete(key);
++					continue;
++				}
++				if (action === 'allow') saved.add(key);
++				else if (action === 'revoke' || !this.granted.has(key)) saved.delete(key);
++			}
++			update(ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY, [...saved]);
++			if (action !== 'allow') updateScopes();
++			this.sync();
++		} catch {
++			for (const key of touched) if (!this._tools.has(key)) this.revoked.add(key);
++			console.warn('Unable to persist tool approvals');
+ 		}
+ 	}
+ }
+diff --git a/tools/ui/src/lib/stores/tools.svelte.ts b/tools/ui/src/lib/stores/tools.svelte.ts
+index 1d41334..a0fd487 100644
+--- a/tools/ui/src/lib/stores/tools.svelte.ts
++++ b/tools/ui/src/lib/stores/tools.svelte.ts
+@@ -35,7 +35,10 @@ import type { OpenAIToolDefinition, ToolEntry, ToolGroup } from '$lib/types';
+ import { ApiError, buildSandboxToolDefinition } from '$lib/utils';
+ import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+ 
+-/** Stable selection identity for a tool, shared by the disabled set and the permission store */
++export type SelectedTool = ToolEntry & {
++	available: () => boolean;
++	mcp?: ReturnType<typeof mcpStore.bindTool>;
++};
+ 
+ class ToolsStore {
+ 	// default disabled tool categories, seeded into newly created conversations;
+@@ -260,44 +263,23 @@ class ToolsStore {
+ 		}
+ 	}
+ 
+-	/**
+-	 * Enabled tool definitions for sending to the LLM. Callers pass an
+-	 * explicit policy (the active conversation's, resolved with global
+-	 * defaults when absent); without arguments the store defaults apply.
+-	 * MCP tool schemas are normalized here so the wire payload is consistent
+-	 * across all four sources (server, browser/sandbox, MCP, custom JSON).
+-	 * The API identifies tools by name, so a name is sent at most once.
+-	 */
+-	getEnabledToolsForLLM(
+-		disabledTools: ReadonlySet<string> = this._disabledTools,
+-		disabledCategories: ReadonlySet<ToolSource> = this._disabledToolCategories
+-	): OpenAIToolDefinition[] {
+-		const enabledNames = new SvelteSet<string>();
+-
++	/** One flow-local selection drives the wire definition, approval and execution. */
++	selectTools(
++		disabledTools: ReadonlySet<string>,
++		disabledCategories: ReadonlySet<ToolSource>,
++		allowed: (entry: ToolEntry) => boolean
++	): Map<string, SelectedTool> {
++		const selected = new Map<string, SelectedTool>();
+ 		for (const entry of this.allTools) {
+-			if (this.isEntryEnabled(entry, disabledTools, disabledCategories)) {
+-				enabledNames.add(entry.definition.function.name);
+-			}
+-		}
+-
+-		const result: OpenAIToolDefinition[] = [];
+-		const seen = new SvelteSet<string>();
+-		const take = (def: OpenAIToolDefinition) => {
+-			const name = def.function.name;
++			const name = entry.definition.function.name;
++			if (!name || selected.has(name) || !this.isEntryEnabled(entry, disabledTools, disabledCategories)) continue;
+ 
+-			if (!enabledNames.has(name) || seen.has(name)) return;
+-
+-			seen.add(name);
+-			result.push(def);
+-		};
+-
+-		for (const def of this._serverTools) take(def);
+-		for (const def of this.browserTools) take(def);
+-		// mcpEntries() over mcpStore directly so wire shape stays normalized and aligned with the tools UI.
+-		for (const entry of this.mcpEntries()) take(entry.definition);
+-		for (const def of this.customTools) take(def);
+-
+-		return result;
++			const mcp = entry.source === ToolSource.MCP && entry.serverId
++				? mcpStore.bindTool(entry.serverId, name) : undefined;
++			const available = () => allowed(entry) && (entry.source !== ToolSource.MCP || !!mcp?.available());
++			if (available()) selected.set(name, { ...entry, available, mcp });
++		}
++		return selected;
+ 	}
+ 
+ 	/** Server-scoped tool key: disabling it disables all of that server's tools. */
+@@ -311,12 +293,8 @@ class ToolsStore {
+ 	}
+ 
+ 	/** Get the display label for the server that owns a given tool */
+-	getToolServerLabel(toolName: string): string {
+-		const entry = this.findEntryByName(toolName);
+-
+-		if (!entry) return '';
+-
+-		if (entry.serverName) return mcpStore.getServerDisplayName(entry.serverName);
++	getToolServerLabel(entry: ToolEntry): string {
++		if (entry.serverName) return entry.serverName;
+ 
+ 		if (entry.source === ToolSource.SERVER) return TOOL_SERVER_LABELS[ToolSource.SERVER];
+ 
+@@ -484,31 +462,6 @@ class ToolsStore {
+ 		return null;
+ 	}
+ 
+-	/** Get MCP tools from health check data, used when live connections aren't established yet */
+-	private getMcpToolsFromHealthChecks(): {
+-		serverId: string;
+-		serverName: string;
+-		tools: { name: string; description?: string }[];
+-	}[] {
+-		const result: ReturnType<ToolsStore['getMcpToolsFromHealthChecks']> = [];
+-
+-		for (const server of mcpStore.getServers()) {
+-			if (!server.enabled) continue;
+-
+-			const health = mcpStore.getHealthCheckState(server.id);
+-
+-			if (health.status === HealthCheckStatus.SUCCESS && health.tools.length > 0) {
+-				result.push({
+-					serverId: server.id,
+-					serverName: mcpStore.getServerLabel(server),
+-					tools: health.tools
+-				});
+-			}
+-		}
+-
+-		return result;
+-	}
+-
+ 	private groupLabel(entry: ToolEntry): string {
+ 		switch (entry.source) {
+ 			case ToolSource.MCP:
+@@ -562,41 +515,27 @@ class ToolsStore {
+ 		definition: OpenAIToolDefinition;
+ 	}[] {
+ 		const out: { serverId: string; serverName: string; definition: OpenAIToolDefinition }[] = [];
+-		const connections = mcpStore.getConnections();
+-
+-		if (connections.size > 0) {
+-			for (const [serverId, connection] of connections) {
++		// Configuration order determines priority. A cold listing is for display only.
++		for (const server of mcpStore.getServers()) {
++			if (!server.enabled) continue;
++			const serverId = server.id;
++			const connection = mcpStore.getExistingConnection(serverId);
++			if (connection && mcpStore.healthCheckGuard(connection)) {
+ 				const serverName = mcpStore.getServerDisplayName(serverId);
+-
+ 				for (const tool of connection.tools) {
+-					const rawSchema = (tool.inputSchema as Record<string, unknown>) ?? {
+-						properties: {},
+-						required: [],
+-						type: JsonSchemaType.OBJECT
+-					};
+-
++					const schema = tool.inputSchema as Record<string, unknown> | undefined;
+ 					out.push({
+-						definition: {
+-							function: {
+-								description: tool.description,
+-								name: tool.name,
+-								parameters: this.normalizeJsonSchema(rawSchema)
+-							},
+-							type: ToolCallType.FUNCTION
+-						},
++						definition: this.mcpDefinition(tool.name, tool.description, schema && this.normalizeJsonSchema(schema)),
+ 						serverId,
+ 						serverName
+ 					});
+ 				}
+-			}
+-		} else {
+-			for (const { serverId, serverName, tools } of this.getMcpToolsFromHealthChecks()) {
+-				for (const tool of tools) {
+-					out.push({
+-						definition: this.mcpDefinition(tool.name, tool.description),
+-						serverId,
+-						serverName
+-					});
++			} else {
++				const health = mcpStore.getHealthCheckState(serverId);
++				if (health.status !== HealthCheckStatus.SUCCESS) continue;
++				const serverName = mcpStore.getServerLabel(server);
++				for (const tool of health.tools) {
++					out.push({ definition: this.mcpDefinition(tool.name, tool.description), serverId, serverName });
+ 				}
+ 			}
+ 		}

@@ -28,6 +28,47 @@ def _parts(name: str) -> tuple[str, str]:
     return name, ""
 
 
+_TOKEN_COUNT = re.compile(r"(?:[km]\s*)?(?:tokens?|词元|令牌)", re.I)
+_LOAD_LENGTH = re.compile(
+    r"pp|tg|ctx|n[ _-](?:prompt|gen|ctx)|上下文|context"
+    r"|(?:输入|生成|输出|提示词|上下文)\s*(?:长度|容量|(?:tokens?|令牌|词元)\s*(?:数|数量|长度)?)"
+    r"|(?:input|prompt|generation|output|context|ctx)[ _-]+(?:length|len|size|tokens?(?:[ _-]+count)?)",
+    re.I,
+)
+_LOAD_ROLE = re.compile(r"输入|生成|输出|提示词|input|prompt|generation|output", re.I)
+
+
+def load_key(label: str, unit: str) -> str:
+    """Identify a token count used as a workload condition, never a rate or an electrical reading."""
+    count = _TOKEN_COUNT.fullmatch(unit)
+    if not ((not unit or count) and _LOAD_LENGTH.fullmatch(label) or count and _LOAD_ROLE.fullmatch(label)):
+        return ""
+    if re.match(r"pp|n[ _-]prompt|输入|提示词|input|prompt", label, re.I):
+        return "pp"
+    if re.match(r"tg|n[ _-]gen|生成|输出|generation|output", label, re.I):
+        return "tg"
+    return "ctx"
+
+
+def load_term(title: str, value: str, common: str) -> str | None:
+    """Return a labelled count, an empty match for incompatible units, or None for ordinary columns."""
+    name, unit = _parts(normalize("NFKC", title).strip())
+    match = re.fullmatch(r"(\d+)\s*(.*)", normalize("NFKC", value).strip())
+    if not match:
+        return None
+    if match[2].casefold() == "k" and not (unit or common):
+        return None  # The ordinary query grammar already handles explicit 2K, 8K, etc.
+    unit = match[2] or unit or common
+    key = load_key(name, unit)
+    if not key:
+        # Do not let the generic parser read the rate in "PP 23 tokens/s" as an input of 23.
+        return "" if unit and (_LOAD_LENGTH.fullmatch(name) or _LOAD_ROLE.fullmatch(name)) else None
+    scale = unit[:1].casefold()
+    if scale == "m":
+        return ""  # No million-token shorthand in the query grammar.
+    return f"{key} {match[1]}" + ("k" if scale == "k" else "")
+
+
 def heading(labels: list[str], sample: list[str] | None = None) -> bool:
     """Allow numbered dimensions and percentile labels, but not values such as 24 W or Q500."""
     labels = [normalize("NFKC", name).strip() for name in labels]

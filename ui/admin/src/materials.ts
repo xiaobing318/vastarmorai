@@ -1,5 +1,5 @@
 import { ApiError, readableError, type api, type Localize } from './api';
-import type { KnowledgeStatus, OfficialUnderstanding, Proof } from './knowledge';
+import type { Entry, KnowledgeStatus, OfficialUnderstanding, Proof } from './knowledge';
 
 export const root = '/materials-sync';
 export const materialReadTimeoutMs = 12_000;
@@ -39,7 +39,7 @@ export async function writeMaterial<T>(request: typeof api, path: string, body: 
     return await bounded<T>(request, path, signal, method, body, false);
   } catch (error) {
     if (signal.aborted || error instanceof ApiError && (error.status >= 400 && error.status < 500 && error.status !== 408
-        || ['settings_write_failed', 'materials_unavailable', 'maintenance'].includes(error.code))) throw error;
+        || ['settings_write_failed', 'materials_unavailable', 'knowledge_queue_mismatch', 'maintenance'].includes(error.code))) throw error;
     throw new ApiError(0, 'materials_write_unknown', '');
   }
 }
@@ -268,6 +268,8 @@ export interface Filters {
 
 export interface MaterialRow {
   title: string;
+  dataset?: string;
+  analysisState?: Entry['state'];
   path: string;
   section: string;
   sourceUrl: string;
@@ -392,7 +394,8 @@ const labels: Record<string, [string, string]> = {
   approve: ['确认', 'Approve'],
   reject: ['拒绝', 'Reject'],
   revoke: ['撤销', 'Revoke'],
-  pending: ['待审核', 'Pending'],
+  pending: ['待审核', 'Pending review'],
+  unverified: ['待补复核', 'Awaiting verification'],
   approved: ['已确认', 'Approved'],
   rejected: ['已拒绝', 'Rejected'],
   revoked: ['已撤销', 'Revoked'],

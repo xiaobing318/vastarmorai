@@ -131,7 +131,8 @@ def _managed_config(value: str | None) -> Path:
 def _private_role(argv: list[str]) -> int:
     level = os.environ.get("VASTARMORAI_LOG_LEVEL", "INFO").upper()
     logging.basicConfig(level=getattr(logging, level, logging.INFO))
-    for name in ("httpx", "httpcore"):
+    # SSE debug chunks include complete tool responses and preview data.
+    for name in ("httpx", "httpcore", "sse_starlette.sse"):
         logging.getLogger(name).setLevel(logging.WARNING)
     logging.getLogger("mcp").setLevel(logging.CRITICAL)
     if argv[0] == "_mcp":

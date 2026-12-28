@@ -166,7 +166,7 @@ def offline(config, tmp_path, monkeypatch):
     (native / "runtime.lock").touch()
     monkeypatch.setattr(lifecycle_gate, "_package", lambda: native)
     monkeypatch.setattr(lifecycle_gate, "_catalog", lambda: native)
-    package = {"version": "0.22.0", "generation": "a" * 32}
+    package = {"version": calibration.__version__, "generation": "a" * 32}
     monkeypatch.setattr(maintenance_system, "registration", lambda: maintenance_system.Installation(**package))
     return config, package, native
 
@@ -198,11 +198,14 @@ def test_offline_recalibration_requires_matching_tool_before_and_after_measureme
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
-def test_only_an_explicit_upgrade_accepts_an_install_change(offline):
+def test_only_an_explicit_upgrade_accepts_an_install_change(offline, monkeypatch):
     config, package, _ = offline
+    package["version"] = calibration.UPGRADE_FROM
+    monkeypatch.setattr(calibration, "__version__", calibration.UPGRADE_FROM)
     regular = calibration.token(config)
     ticket = calibration.token(config, upgrade=True)
-    package["version"] = "0.22.1"
+    package["version"] = calibration.UPGRADE_TO
+    monkeypatch.setattr(calibration, "__version__", calibration.UPGRADE_TO)
     with pytest.raises(ValueError):
         calibration.apply(config, KEY, [tier()], ticket)
     package["generation"] = "b" * 32

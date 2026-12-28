@@ -17,6 +17,7 @@ from vastarmorai_mcp_materials import table_columns
 from vastarmorai_mcp_materials.official_copies import MAX_TEXT as _MAX_TEXT, TABLE_READER as TABLE_READER
 
 from .knowledge_images import IMAGE_TYPES, image_fragments, opaque, png_bytes
+from .pipeline import markdown
 
 SUPPORTED_SUFFIXES = frozenset(IMAGE_TYPES) | {
     ".txt", ".md", ".markdown", ".csv", ".pdf", ".docx", ".pptx", ".xlsx", ".htm", ".html",
@@ -106,6 +107,7 @@ class _Table:
     # None means complete rows with no reliable heading. Empty marks raw-only fragments.
     header: str | None
     omissions: tuple[tuple[int, int], ...] = ()
+    sheet: str = ""
 
 
 def table_parts(rows, label: str = "", *, addresses=False, reliable=True):
@@ -117,7 +119,8 @@ def table_parts(rows, label: str = "", *, addresses=False, reliable=True):
     def emit(final=False):
         location = label if label and final and start == 1 else f"{label or 'CSV'} 行 {start}–{end}"
         title = None if heading and final and end == 1 else heading
-        return location, _Table("\n".join(page), title, tuple(omissions)), None, []
+        sheet = label.removeprefix("工作表 ") if addresses else ""
+        return location, _Table("\n".join(page), title, tuple(omissions), sheet), None, []
 
     def values(row):
         return [cell.partition("=")[2] for cell in row] if addresses else row
@@ -156,6 +159,47 @@ def table_parts(rows, label: str = "", *, addresses=False, reliable=True):
         end = last
     if page:
         yield emit(final=True)
+
+
+def table_rows(fragment: dict) -> Iterator[tuple[str, int]]:
+    header = fragment["tableHeader"]
+    if header == "" or fragment.get("continuedBefore") or fragment.get("continuedAfter"):
+        return
+    text = fragment["text"]
+    if excluded := fragment.get("tableOmissions"):
+        # Each exclusion covers one complete physical row including its internal line breaks.
+        visible = list(text)
+        for start, end in excluded:
+            visible[start:end] = " " * (end - start)
+        text = "".join(visible)
+    first = re.search(r" 行 (\d+)–\d+$", fragment["location"])
+    start = int(first[1]) if first else 1
+    lines = text.split("\n")
+    if header:
+        if lines[0] != header:
+            return
+        lines = lines[1:]
+        # Subsequent chunks repeat the first heading, retaining the original row numbers.
+        start = max(start, 2)
+    for number, row in enumerate(lines, start):
+        content = f"{header}\n{row}" if header else row
+        if row.strip() and len(content) <= _MAX_TEXT:
+            if fragment["location"].startswith("工作表 ") and (cell := re.match(r"[A-Z]{1,3}(\d+)=", row)):
+                number = int(cell[1])
+            yield content, number
+
+
+def _product_cells(fragment: dict, columns: dict) -> list[dict]:
+    """Anchor a complete product claim to its value in this physical fragment."""
+    fields = []
+    for line, row in table_rows(fragment):
+        for cell in line.splitlines()[-1].split("\t"):
+            address, _, value = cell.partition("=")
+            for field in columns.get(address, ()):
+                if row != field["row"] or field["value"] != value.strip():
+                    raise ValueError("工作簿原始行列与候选定位不符")
+                fields.append(field)
+    return fields
 
 
 def _csv(data: bytes):
@@ -240,7 +284,7 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
                    target: str | None = None, outline: bool = False, completed: int = 0,
                    resume_at: str = "", cancelled: Callable[[], bool] | None = None,
                    native: bool = False, skip: set[str] | None = None,
-                   outline_text: bool = False) -> Iterator[dict]:
+                   outline_text: bool = False, product_columns: bool = False) -> Iterator[dict]:
     """Read in source order. Sparse checkpoints skip rendering, never source numbering.
 
     Outline mode includes all remaining positions. Native mode resolves the exact original frame.
@@ -257,18 +301,31 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
         count = completed - (int(match[2] or 1) - 1)
     if cancelled and cancelled():
         raise CancelledError
+    columns = {}
+    if product_columns and suffix == ".xlsx" and not outline:
+        from .xlsx import local_fields
+
+        columns = local_fields(data)
     try:
         for location, text, image, records in _parts(suffix, data, related or {}, target, first_page, native):
             table = text if isinstance(text, _Table) else None
+            reader = None
             if table:
                 text = table.text
             else:
+                original = text
                 text = text.strip("\r\n") if "\t" in text else text.strip()
+                if suffix in (".md", ".markdown") and "|" in text:
+                    reader = markdown.Reader(original[:original.index(text)])
             pos = part = 0
+            split = False
             while pos < len(text) or not part:
                 end = pos + _MAX_TEXT
                 if end < len(text):
                     newline = text.rfind("\n", pos, end)
+                    if reader:
+                        # A CR at the very end of the window may be the first half of CRLF.
+                        newline = max(newline, text.rfind("\r", pos, end - int(text[end] == "\n")))
                     if newline >= pos:
                         end = newline + 1
                     else:
@@ -281,6 +338,15 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
                     raise ValueError("单份资料超过 512 个片段")
                 if cancelled and cancelled():
                     raise CancelledError
+                before, after = _cut(text, pos), _cut(text, end)
+                if reader and not outline:
+                    # Periods and spaces inside a cell cannot certify a complete Markdown row.
+                    first, split = split, reader.split_row(text, end)
+                    left = pos > 0 and text[pos - 1] not in "\r\n"
+                    right = end < len(text) and text[end - 1] not in "\r\n"
+                    rows = reader.rows(text[pos:end], left, right)
+                    before = first or (before and left)
+                    after = split or (after and right)
                 if count > completed:
                     label = location if len(text) <= _MAX_TEXT else f"{location} 第 {part + 1} 段"
                     view = image if not part else None
@@ -298,13 +364,22 @@ def iter_fragments(name: str, data: bytes, related: dict[str, bytes] | None = No
                                     "image": view() if callable(view) else view}
                         if table:
                             fragment["tableHeader"] = table.header
+                            if table.sheet:
+                                fragment["sheetName"] = table.sheet
                             if table.omissions:
                                 fragment["tableOmissions"] = [list(span) for span in table.omissions]
+                        if reader and rows:
+                            fragment["markdownRows"] = rows
+                        if reader and (first or split):
+                            fragment["markdownSplit"] = [first, split]
                         # A physical split can fall inside a number or separate it from its unit.
-                        if _cut(text, pos):
+                        if before:
                             fragment["continuedBefore"] = True
-                        if _cut(text, end):
+                        if after:
                             fragment["continuedAfter"] = True
+                        if columns and table and not before and not after:
+                            if table.sheet in columns and (fields := _product_cells(fragment, columns[table.sheet])):
+                                fragment["productCells"] = fields
                         yield fragment
                     del view
                     if cancelled and cancelled():

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import time
 import threading
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import httpx
 import psutil
@@ -384,44 +384,27 @@ def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, lo
     return busy - plain, idle_verified and overlap
 
 
-def _release_ms(events: list[tuple[int, str, int | str]], entered: int, previous: int,
-                *, purpose: str | None = None) -> tuple[float, int]:
-    """Require a fresh dispatch before the request and an actual, confirmed slot release after it."""
-    prior = [(k, p) for t, k, p in events if previous < t <= entered and k != "prefill"]
-    if purpose:
-        assert purpose in ("understand", "verify")
-        assert prior[-2:] == [("dispatch", purpose), ("streaming", purpose)], (
-            f"No streaming {purpose} request at preemption"
-        )
-    if prior and prior[-1][0] == "streaming":
-        prior.pop()
-    if not prior or prior[-1][0] != "dispatch":
-        raise AssertionError("No in-flight visual request when the foreground request started")
-    after = [(t, k, p) for t, k, p in events if t > entered]
-    if [k for _, k, _ in after[:2]] != ["cancel", "released"]:
-        raise AssertionError(f"Visual inference did not cancel and release its slot: {after[:2]}")
-    if purpose:
-        assert all(p == purpose for _, _, p in after[:2]), "Preemption purpose changed"
-    return (after[1][0] - after[0][0]) / 1_000_000, after[1][0]
-
-
-def _vision_state(client: httpx.Client, *, cancelled: int | None = None,
-                  purposes: tuple[str, ...] = ()) -> dict:
-    # A complete deep reading may precede a verification. This is only a probe watchdog.
-    deadline = time.monotonic() + (900 if purposes else 120 if cancelled is None else 60)
+def _vision_state(client: httpx.Client, *, purposes: tuple[str, ...] = ()) -> dict:
+    # Wait for a specific stable stream only in the deep reading test.
+    deadline = time.monotonic() + (900 if purposes else 120)
+    samples = 0
+    seen = set()
     while time.monotonic() < deadline:
         current = status(client)
         phase, progress = current.get("visionStatus"), current.get("visionProgress", {})
         if not phase or phase == "unavailable" or progress.get("unreleased", 0):
             raise RuntimeError(f"Vision {phase}, unreleased={progress.get('unreleased', 0)}")
-        if cancelled is None and phase == "processing":
-            if not purposes or (progress.get("streaming") and progress.get("purpose") in purposes
-                                and all(row.get("accepted") for row in progress.get("requests", []))):
+        samples += 1
+        if phase == "processing":
+            purpose = progress.get("purpose")
+            if purpose:
+                seen.add(purpose)
+            if not purposes or (progress.get("streaming") and purpose in purposes
+                                and progress.get("requests") and all(r["accepted"] for r in progress["requests"])):
                 return progress
-        if cancelled is not None and phase == "paused" and progress["cancelled"] > cancelled:
-            return progress
         time.sleep(.25 if purposes else .05)
-    raise TimeoutError(f"No visual work or no foreground preemption, last state {phase}")
+    raise TimeoutError(f"Waiting for {purposes or 'any'} after {samples} samples, last {phase}, "
+                       f"purpose={progress.get('purpose')}, streaming={progress.get('streaming')}, seen={sorted(seen)}")
 
 
 def _preemption_sample(active, number):
@@ -470,10 +453,12 @@ def _early_preemption(client, chat, model, logs, run_id, previous, paused):
 
 
 def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, *,
-                      deep: bool = False, model: str = "SmartXH", run_id: str | None = None,
+                      run_id: str, deep: bool = False, model: str = "SmartXH",
                       early: bool = False) -> None:
     """Use the managed worker and backlog from this live test. Do not inject fake visual tasks."""
-    if early and (not deep or not run_id):
+    if not run_id:
+        raise ValueError("抢占测试需要当前运行标识")
+    if early and not deep:
         raise ValueError("预填抢占要求深度推理和当前运行标识")
     if status(client)["hybridStatus"] not in ("disabled", "ready"):
         raise ValueError("Wait for a ready index or use a lexical profile before measuring vision")
@@ -491,8 +476,7 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
         baseline = [_request(chat, model)[1] for _ in range(TRIALS)]
         assert status(client)["visionStatus"] != "processing", "Vision active during baseline"
         previous = time.monotonic_ns()
-        if run_id is not None:
-            _check_quiet(logs, run_id, started, previous)
+        _check_quiet(logs, run_id, started, previous)
         probes, releases, purposes, cancellations, totals = [], [], [], [], []
         stable = 0
         for number in range(TRIALS):
@@ -508,46 +492,25 @@ def vision_preemption(client: httpx.Client, gateway: str, key: str, logs: Path, 
             # Do not wait for acceptance here. Preserve early stream races in the original 20 trials.
             confirmed = _preemption_sample(active, number + 1)
             stable += int(confirmed)
-            if early:
+            row, = active["requests"]
+            assert row["purpose"] == active["purpose"], "单路采样用途不一致"
+            if deep:
                 assert confirmed, "当前单路未确认受理或未开始流式输出"
             request_id, elapsed = _request(chat, model)
-            if early:
-                trial = _wave_release(client, logs, run_id, active, request_id, previous, prefill=False)
-                print(json.dumps({"run": run_id, "trial": number + 1, "firstTokenMs": elapsed, **trial}), flush=True)
-                assert trial["entryToReleaseNs"] <= 5_000_000_000, "从前台请求进入到后台槽释放超过 5 秒"
-                paused = status(client)["visionProgress"]
-                assert paused["cancelled"] == active["cancelled"] + 1 and not paused["unreleased"]
-                previous = trial["releasedNs"]
-                probes.append(elapsed)
-                releases.append(trial["slotReleaseMs"])
-                cancellations.append(trial["cancelMs"])
-                totals.append(trial["entryToReleaseMs"])
-                continue
-            paused = _vision_state(client, cancelled=active["cancelled"])
-            # The pause flag is set before the model is asked to free the
-            # slot. Wait for the separate acknowledgement and gateway trace.
-            deadline = time.monotonic() + 6
-            while time.monotonic() < deadline:
-                entries = _entries(logs, run_id=run_id)
-                events = _events(logs, "vision", run_id=run_id)
-                if request_id in entries and any(
-                        stamp > entries[request_id][0] and kind in ("released", "unreleased")
-                        for stamp, kind, _ in events):
-                    break
-                time.sleep(.1)
-            else:
-                raise TimeoutError("No matching gateway request and visual slot release trace")
-            entered = entries[request_id][0]
-            release, previous = _release_ms(events, entered, previous, purpose=purposes[-1] if deep else None)
-            totals.append((previous - entered) / 1_000_000)
-            cancellations.append(round(totals[-1] - release, 6))
+            trial = _wave_release(client, logs, run_id, active, request_id, previous,
+                                  prefill=False if deep else "any")
+            print(json.dumps({"run": run_id, "trial": number + 1, "firstTokenMs": elapsed, **trial}), flush=True)
+            assert trial["entryToReleaseNs"] <= 5_000_000_000, "从前台请求进入到后台槽释放超过 5 秒"
+            paused = status(client)["visionProgress"]
+            assert paused["cancelled"] == active["cancelled"] + 1 and not paused["unreleased"]
+            previous = trial["releasedNs"]
             probes.append(elapsed)
-            releases.append(release)
-            print(f"Vision {number + 1}/{TRIALS} {active.get('purpose', '')}, first token {elapsed:.1f} ms, "
-                  f"cancel in {cancellations[-1]:.1f} ms, slot released in {release:.1f} ms, "
-                  f"entry to release {totals[-1]:.1f} ms",
-                  flush=True)
-            assert totals[-1] <= 5000, "从前台请求进入到后台槽释放超过 5 秒"
+            releases.append(trial["slotReleaseMs"])
+            cancellations.append(trial["cancelMs"])
+            totals.append(trial["entryToReleaseMs"])
+            print(f"Vision {number + 1}/{TRIALS} {active['purpose']}, first token {elapsed:.1f} ms, "
+                  f"cancel in {cancellations[-1]:.1f} ms, slot released in {releases[-1]:.1f} ms, "
+                  f"entry to release {totals[-1]:.1f} ms", flush=True)
         plain, busy = sorted(baseline)[18], sorted(probes)[18]
         increment = round(busy - plain, 6)
         print(f"{model} visual preemption (ms)", json.dumps({
@@ -607,10 +570,13 @@ def _lane_details(row: dict) -> dict:
             if k in row}
 
 
-def _measure_wave(active: dict, events: list[_VisionEvent], entered: int, previous: int, *, prefill: bool | None) -> dict:
+def _measure_wave(active: dict, events: list[_VisionEvent], entered: int, previous: int, *,
+                  prefill: bool | Literal["any"] | None) -> dict:
     """Independently verify the status sample at the gateway's own monotonic entry time."""
     wave = active["wave"]
     records = [e for e in events if e.wave == wave]
+    if prefill == "any":
+        assert active["width"] == 1, "仅普通单路允许在首个进度信号之前抢占"
     lanes = []
     assert len([e for e in records if e.kind == "dispatch"]) == active["width"], "波次派发数量与宽度不符"
     assert {e.request for e in records} == {r["request"] for r in active["requests"]}, "波次请求标识不一致"
@@ -623,8 +589,12 @@ def _measure_wave(active: dict, events: list[_VisionEvent], entered: int, previo
         cancel, release = trace[-2].stamp, trace[-1].stamp
         if prefill is None:
             assert row["accepted"] and kinds[1] == "prefill", "未找到同槽受理前的预填事件"
-            assert all(a.stamp < b.stamp for a, b in pairwise(trace[:-1])), "预填事件时序无效"
-        assert previous < trace[0].stamp < trace[1].stamp <= entered < cancel <= release, "前台入口与后台波次未重叠"
+        assert all(a.stamp < b.stamp for a, b in pairwise(trace[:-1])), "预填事件时序无效"
+        assert previous < trace[0].stamp <= entered < cancel <= release, "前台入口与后台波次未重叠"
+        # A regular single request can enter while the worker still awaits its
+        # first signal. It must still prove ownership before cancellation.
+        if prefill != "any" or row["accepted"]:
+            assert trace[1].stamp <= entered, "前台入口与后台波次未重叠"
         first = next((e.stamp for e in trace if e.kind == "streaming"), None)
         streaming = first is not None and first <= entered
         assert not row["streaming"] or streaming, "未找到与后台状态一致的流式增量"
@@ -632,14 +602,14 @@ def _measure_wave(active: dict, events: list[_VisionEvent], entered: int, previo
         if "stage" in details:
             details["reasoningStage"] = details.pop("stage")
         lanes.append({**details, "slot": row["slot"], "request": row["request"], "purpose": row["purpose"],
-                      "stage": "streaming" if streaming else "prefill",
+                      "stage": "streaming" if streaming else "prefill" if trace[1].stamp <= entered else "dispatch",
                       "dispatchedNs": trace[0].stamp, "prefillNs": trace[1].stamp if kinds[1] == "prefill" else None,
                       "streamingNs": first, "cancelNs": cancel,
                       "cancelMs": (cancel - entered) / 1e6, "slotReleaseMs": (release - cancel) / 1e6,
                       "entryToReleaseMs": (release - entered) / 1e6, "releasedNs": release})
     for prior, following in pairwise(sorted(lanes, key=lambda r: r["dispatchedNs"])):
         assert prior["streamingNs"] and prior["streamingNs"] < following["dispatchedNs"], "上一槽未开始输出即派发下一槽"
-    if prefill is not None:
+    if prefill in (True, False):
         assert any(r["stage"] == "prefill" for r in lanes) == prefill, "前台请求到达时的预填状态不符合要求"
     tail = max(lanes, key=lambda r: r["releasedNs"])
     return {"wave": wave, "enteredNs": entered, "lanes": lanes, "lastSlot": tail["slot"],
@@ -649,7 +619,7 @@ def _measure_wave(active: dict, events: list[_VisionEvent], entered: int, previo
 
 
 def _wave_release(client, logs: Path, run_id: str, active: dict, request_id: str, previous: int,
-                  *, prefill: bool, early: dict | None = None) -> dict:
+                  *, prefill: bool | Literal["any"], early: dict | None = None) -> dict:
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         current = status(client)

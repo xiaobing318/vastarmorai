@@ -167,13 +167,15 @@ async def test_cancellation_waits_for_the_wave_and_releases_one_lease(dispatch):
     assert dispatch.waves == [[0, 1, 2, 3]]
 
 
-@pytest.mark.parametrize("change", ["generation", "revision", "worker", "unreleased", "transport", "close"])
+@pytest.mark.parametrize("change", ["generation", "additions", "revision", "worker", "unreleased", "transport", "close"])
 async def test_final_check_drops_results_before_delivery(dispatch, change):
     vision = dispatch.vision
 
     async def change_before_return(requests):
         if change == "generation":
             vision.scheduler.intake.generation += 1
+        elif change == "additions":
+            vision.scheduler.intake.additions = 1
         elif change == "revision":
             vision.repository.head().revision = "replaced"
         elif change == "worker":
@@ -207,6 +209,37 @@ async def test_unavailable_admission_never_starts_a_wave(dispatch, busy):
     assert not dispatch.waves
 
 
+@pytest.mark.parametrize("width", [1, 3])
+@pytest.mark.parametrize("source_invalid", [True, False])
+async def test_ocr_distinguishes_local_decode_from_incomplete_response(
+    dispatch, gallery, monkeypatch, width, source_invalid,
+):
+    repo, _, urls = gallery
+    vision = dispatch.vision
+    vision.repository = vision.scheduler.repository = repo
+    vision.capacity.target = width
+    private = "do-not-copy-raw-input"
+
+    def decode(_):
+        if source_invalid:
+            raise model.InvalidImage(private)
+        return "raster"
+
+    monkeypatch.setattr(model, "raster", decode)
+    call = AsyncMock(return_value=[model.InvalidImage(private) for _ in range(width)])
+    monkeypatch.setattr(vision.dispatch, "ocr", call)
+    assert await vision._step(dispatch.probe)
+    assert call.await_count == int(not source_invalid)
+    failed = [row for row in reviews.listing(repo)["items"] if row.get("error")]
+    assert [row["url"] for row in failed] == urls[:width]
+    for row in failed:
+        assert not row["text"] and row["status"] == "pending" and private not in row["error"]
+        if source_invalid:
+            assert "单帧" in row["error"] and "未发送" in row["error"]
+        else:
+            assert "模型" in row["error"] and "单帧" not in row["error"]
+
+
 async def test_ocr_step_shares_the_outer_lease_and_stops_at_twenty(dispatch, gallery, monkeypatch):
     repo, _, urls = gallery
     vision = dispatch.vision
@@ -220,6 +253,41 @@ async def test_ocr_step_shares_the_outer_lease_and_stops_at_twenty(dispatch, gal
     rows = reviews.listing(repo)["items"]
     assert [r["url"] for r in rows] == urls
     assert [r["text"] for r in rows] == [f"result-{image}" for image in dispatch.waves[0]]
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+@pytest.mark.parametrize("cause", ["snapshot", "publication", "stop", "model"])
+async def test_finished_ocr_saves_candidates_during_a_snapshot_only(dispatch, gallery, monkeypatch, width, cause):
+    repo, _, urls = gallery
+    vision = dispatch.vision
+    vision.repository = vision.scheduler.repository = repo
+    vision.capacity.target = width
+    images = iter(f"image-{i}" for i in range(width))
+    monkeypatch.setattr(model, "raster", lambda data: next(images))
+
+    async def prepare_copy():
+        with vision.writes.condition:
+            vision.writes.materials_busy = True
+            vision.writes.preparing_export = cause != "publication"
+            if cause == "stop":
+                vision.writes.draining = True
+            elif cause == "model":
+                repo.vision_model = "replaced"
+
+    dispatch.on_close = prepare_copy
+    if cause == "snapshot":
+        assert await vision._step(dispatch.probe)
+    else:
+        with pytest.raises(_Pause):
+            await vision._step(dispatch.probe)
+    assert not vision._allowed() and not vision.unreleased
+    assert dispatch.waves == [[f"image-{i}" for i in range(width)]]
+    saved = width if cause == "snapshot" else 0
+    assert vision._batch == saved
+    rows = reviews.listing(repo)["items"]
+    assert [row["url"] for row in rows if row["text"]] == urls[:saved]
+    assert [row["text"] for row in rows if row["text"]] == [f"result-image-{i}" for i in range(saved)]
+    assert all(row["status"] != "approved" for row in rows)
 
 
 async def test_ocr_downgrade_requeues_the_unadmitted_tail(dispatch, gallery, monkeypatch):

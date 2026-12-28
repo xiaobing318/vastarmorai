@@ -31,6 +31,15 @@ class Evidence:
         return self.frame is None or self.frame.allowed(db)
 
 
+def _record_caption(row):
+    # Put the workload first so narrow cards distinguish measurements of the same preset.
+    parts = [row["split"]] if row["split"] else []
+    parts.extend(f"{label} {row[key]}" for label, key in (("输入", "pp"), ("生成", "tg")) if row[key])
+    parts.extend((f"{row['gpu']} ×{row['cards']}", f"并发 {row['concurrency']}",
+                  knowledge_metrics.METRICS[row["metric"]][0], row["model"]))
+    return " ".join(parts)
+
+
 def _caption(snapshot, candidate, values, manual):
     if "text" in values:
         return values["text"]
@@ -46,9 +55,7 @@ def _caption(snapshot, candidate, values, manual):
     if "fact" in proof:
         return part["facts"][proof["fact"]]
     rows = (part["records"][i] for i in proof["records"])
-    return " · ".join(dict.fromkeys(
-        f"{r['gpu']} 并发 {r['concurrency']} {knowledge_metrics.METRICS[r['metric']][0]} {r['model']}" for r in rows
-    ))
+    return " · ".join(dict.fromkeys(_record_caption(row) for row in rows))
 
 
 def _resolve(state, candidate):

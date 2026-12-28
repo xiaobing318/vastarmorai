@@ -15,7 +15,9 @@ from vastarmorai_mcp_materials import knowledge_metrics as metrics, table_column
 from vastarmorai_mcp_materials.preview_observations import valid as valid_observation, visually_uncertain
 
 from . import reading_conflicts, review_safety, vision_model
-from .knowledge_files import _MAX_TEXT as ORIGINAL_LIMIT
+from .knowledge_files import _MAX_TEXT as ORIGINAL_LIMIT, table_rows
+from .pipeline import markdown
+from .pipeline.worksheet import excerpt_location, source_location
 from .summary_policy import EmptyMaterial, MissingSummary
 
 
@@ -32,10 +34,11 @@ _BOUNDARY = (
 )
 _CANDIDATES = (
     "facts 是可独立核对的图中证据数组。没有合适证据填 []。能直接引用的原文短句逐字抄成字符串。"
-    "测量表或图中标注的读数可逐条写成对象，仅填写图中能确定的字段。"
+    "图例、标题和分组标签本身只能写成原文字符串。不要把编号、刻度或曲线估值当成测量读数。"
+    "只有图表明确标出的测量读数才逐条写成对象。每个对象必须包含 value 和至少一项可辨认的标签。"
     "subject 是被测对象原名，condition 是行标签或分组及适用的图例、条件，metric 是指标名，"
     "value 是带符号并保留原始精度的数值字符串，unit 是单位原文。"
-    "逐行对齐对象和条件，公共单位可从同一列头或坐标轴读取，不明确的字段省略，不估读或补猜。"
+    "逐行对齐对象和条件，公共单位可从同一列头或坐标轴读取。可省略不明确的可选字段，不补猜。"
     "保留原语言、大小写、型号、限制和否定词。每项至多 512 字符，最多十项。"
 )
 _SAFETY = (
@@ -121,6 +124,7 @@ def fingerprints(preset: Path, cancelled: Callable[[], bool]) -> dict[str, str]:
     """Keep text copies usable when only the visual projector changed."""
     from . import legacy_prompt_identity as legacy
     from .evidence_review import FINGERPRINT, LAYOUT, _RULES
+    from .knowledge_images import RASTER_POLICY
     from .pipeline.assessment import PROMPT
 
     result = vision_model.identities(preset, cancelled)
@@ -133,7 +137,11 @@ def fingerprints(preset: Path, cancelled: Callable[[], bool]) -> dict[str, str]:
             # A new first-reading contract invalidates drafts, never a completed interpretation.
             current = _DECISION + _READ + _RULES + (_CHART + _PAIR if key == "visual" else "")
             current += _COUNTER_VERSION + PROMPT
+            if key == "visual":
+                current += RASTER_POLICY
             result[key + "Execution"] = hashlib.sha256((result[key] + current).encode()).hexdigest()
+    if result.get("transcription"):
+        result["transcriptionExecution"] = hashlib.sha256((result["transcription"] + RASTER_POLICY).encode()).hexdigest()
     return result
 
 
@@ -142,11 +150,13 @@ def _complete_span(fragment):
     text = fragment["text"]
     start, stop = 0, len(text)
     if fragment.get("continuedBefore") or fragment.get("continuedAfter"):
-        breaks = [m.end() for m in re.finditer(r"[。！？]|\r?\n|[.!?]\s+", text)]
+        prose, row = r"[。！？]|\r?\n|[.!?]\s+", r"\r\n|[\r\n]"
+        first, last = fragment.get("markdownSplit", (False, False))
         if fragment.get("continuedBefore"):
-            start = breaks[0] if breaks else stop
+            cut = re.search(row if first else prose, text)
+            start = cut.end() if cut else stop
         if fragment.get("continuedAfter"):
-            stop = breaks[-1] if breaks else 0
+            stop = max((m.end() for m in re.finditer(row if last else prose, text)), default=0)
     if start >= stop or len(text) > ORIGINAL_LIMIT:
         return "", [[0, len(text)]] if text else []
     omitted = [[i, j] for i, j in ((0, start), (stop, len(text))) if i < j]
@@ -183,52 +193,38 @@ def _passages(text: str) -> Iterator[str]:
         yield group
 
 
-def _table_rows(fragment: dict) -> Iterator[tuple[str, int]]:
-    header = fragment["tableHeader"]
-    if header == "" or fragment.get("continuedBefore") or fragment.get("continuedAfter"):
-        return
-    text = fragment["text"]
-    if excluded := fragment.get("tableOmissions"):
-        # Each exclusion covers one complete physical row including its internal line breaks.
-        visible = list(text)
-        for start, end in excluded:
-            visible[start:end] = " " * (end - start)
-        text = "".join(visible)
-    first = re.search(r" 行 (\d+)–\d+$", fragment["location"])
-    start = int(first[1]) if first else 1
-    lines = text.split("\n")
-    if header:
-        if lines[0] != header:
-            return
-        lines = lines[1:]
-        # Subsequent chunks repeat the first heading, retaining the original row numbers.
-        start = max(start, 2)
-    for number, row in enumerate(lines, start):
-        content = f"{header}\n{row}" if header else row
-        if row.strip() and len(content) <= ORIGINAL_LIMIT:
-            if fragment["location"].startswith("工作表 ") and (cell := re.match(r"[A-Z]{1,3}(\d+)=", row)):
-                number = int(cell[1])
-            yield content, number
-
-
 def extract(fragment: dict) -> dict:
     """Retain literal candidates by occurrence. Only independent review can grant authority."""
     text = fragment["text"]
     uncertain = []
-    if "tableHeader" in fragment:
-        pairs = list(_table_rows(fragment))
+    if cells := fragment.get("productCells"):
+        candidates = [cell["text"] for cell in cells]
+        rows = [cell["row"] for cell in cells]
+        uncertain = [i for i, cell in enumerate(cells) if cell["held"]]
+        omitted = fragment.get("tableOmissions", [])
+    elif "tableHeader" in fragment:
+        pairs = list(table_rows(fragment))
         candidates, rows = [fact for fact, _ in pairs], [row for _, row in pairs]
         uncertain = [i for i, fact in enumerate(candidates) if "\n" not in fact and not table_columns.statement(fact)]
         omitted = [[0, len(text)]] if text.strip() and not pairs else fragment.get("tableOmissions", [])
     else:
         complete, omitted = _complete_span(fragment)
-        candidates = list(_passages(complete))
-        rows = [0] * len(candidates)
+        if fragment.get("markdownRows"):
+            candidates, rows = [], []
+            for value, row, held in markdown.passages(fragment, complete, omitted, _passages, ORIGINAL_LIMIT):
+                if held:
+                    uncertain.append(len(candidates))
+                candidates.append(value)
+                rows.append(row)
+        else:
+            candidates = list(_passages(complete))
+            rows = [0] * len(candidates)
     return {
         "location": fragment["location"], "text": text, "visual": fragment.get("image") is not None,
         "records": fragment.get("records", []), "summary": "", "facts": [], "uncertain": "",
         "pending": candidates.copy(), "candidates": candidates, "rows": rows, "literalCount": len(candidates),
         "unreviewedText": omitted, "unconfirmedRows": uncertain,
+        **({"sheetName": fragment["sheetName"]} if fragment.get("sheetName") else {}),
     }
 
 
@@ -603,7 +599,7 @@ async def understand(client: httpx.AsyncClient, slot: int, fragment: dict, conte
         return (await _chart(client, slot, fragment))[0]
     result = extract(fragment)
     image = fragment.get("image")
-    source = {"相邻内容": context[:1200], "位置": result["location"][:256], "原文": result["text"][:4096]}
+    source = {"相邻内容": context[:1200], "位置": source_location(fragment)[:256], "原文": result["text"][:4096]}
     observe = ordinary_image(fragment)
     if observe:
         # No neighbouring descriptions, names or other illustrations in the visual observation pass.
@@ -638,7 +634,7 @@ def synthesis_prompt(fragments: list[dict]) -> tuple[str, str]:
         if len(body) > width:
             body = re.sub(r"[a-zA-Z0-9.+_×/-]+$", "", body[:width]) + "…"
             partial = True
-        sections.append(f"{part['location'][:32]} {body}")
+        sections.append(f"{excerpt_location(part)} {body}")
     note = f"仅根据 {len(fragments)} 个片段中 {len(sections)} 个片段的说明节选综合。\n" if partial else ""
     prompt = _BOUNDARY + _SYNTHESIS + "\n" + note + "\n".join(sections)
     return prompt, note
@@ -658,7 +654,7 @@ async def synthesize(client: httpx.AsyncClient, slot: int, fragments: list[dict]
     excerpt = "有效片段说明节选"
     for part in fragments:
         if part.get("summary"):
-            excerpt += f"\n{part['location'][:32]} {part['summary']}"
+            excerpt += f"\n{excerpt_location(part)} {part['summary']}"
             if len(excerpt) >= _OVERVIEW_LIMIT:
                 break
     return excerpt[:_OVERVIEW_LIMIT]

@@ -89,6 +89,39 @@ def _worker(repository, settings, report, *, visual=True, parallelism=None):
     )
 
 
+@pytest.mark.parametrize("width", [120, client.IMAGE_EDGE + 150])
+def test_index_shares_the_decoder_guard_then_releases_it_before_inference(
+        settings, repository, monkeypatch, width):
+    from vastarmorai_service_manager.materials_sync import knowledge_images
+
+    gui = pytest.importorskip("PySide6.QtGui")
+    _publish(repository, _png(width), counts=(1,))
+    decode = gui.QImage.fromData
+    vector = retrieval.checked_vector([1, 0, 0])
+    seen = []
+
+    def guarded(*args):
+        # Check before entering Qt so a regression fails without deadlocking pytest.
+        assert knowledge_images._RASTER.locked()
+        seen.append("decode")
+        return decode(*args)
+
+    def send(_settings, png, **_):
+        assert not knowledge_images._RASTER.locked()
+        assert decode(png).width() == min(width, client.IMAGE_EDGE)
+        seen.append("send")
+        return vector
+
+    monkeypatch.setattr(gui.QImage, "fromData", staticmethod(guarded))
+    monkeypatch.setattr(client, "request_embeddings", lambda _, prompts, **kw: [vector] * len(prompts))
+    monkeypatch.setattr(client, "request_image", send)
+    worker = _worker(repository, settings, [])
+    for _ in range(3):
+        if worker.due():
+            worker.advance(lambda: True)
+    assert seen == ["decode", "send"]
+
+
 def test_parallel_image_results_keep_source_order_and_one_writer(settings, repository, monkeypatch):
     _publish(repository, b"unused")
     events = []

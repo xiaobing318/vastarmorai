@@ -95,6 +95,76 @@ def test_rasters_are_passed_as_png_and_transparency_is_white(kind):
         list(iter_fragments("bad.jpg" if kind != "JPEG" else "bad.webp", raw))
 
 
+def _artwork(width=32, height=18, *, hidden=0x00AF3409, accent=None):
+    pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtCore import QBuffer, QIODevice, QRect
+    from PySide6.QtGui import QColor, QImage, QPainter
+
+    image = QImage(width, height, QImage.Format.Format_ARGB32)
+    image.fill(hidden)
+    image.setText("secret", "hidden metadata")
+    with QPainter(image) as painter:
+        painter.fillRect(QRect(2, 0, 6, height), QColor(255, 255, 255))
+        painter.fillRect(QRect(8, 0, 6, height), QColor(255, 255, 255, 128))
+    if accent is not None:
+        image.setPixel(width - 1, height - 1, accent)
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert image.save(buf, "PNG")
+    return bytes(buf.data())
+
+
+def test_white_art_survives_transcription_reread_and_review_without_hidden_pixels():
+    pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtGui import QImage
+    from vastarmorai_service_manager.materials_sync import preview_raster
+
+    data = _artwork()
+    part, = iter_fragments("art.png", data)
+    sent = part["image"]
+    assert knowledge_images.raster(data) == image_at("art.png", data, part["location"]) == sent
+    assert knowledge_images.raster(_artwork(hidden=0x000045CC)) == sent
+    native = preview_raster.from_bytes("art.png", data, part["location"])
+    assert preview_raster.overview(native) == preview_raster.tile(native, 0, 0) == sent
+    image = QImage.fromData(sent)
+    assert not image.hasAlphaChannel() and not image.textKeys()
+    assert image.pixel(0, 0) == 0xFF000000 and image.pixel(3, 0) == 0xFFFFFFFF
+    assert 125 <= image.pixelColor(9, 0).red() <= 130
+
+
+@pytest.mark.parametrize("accent", [None, 0xFF123456])
+def test_raster_background_uses_the_whole_frame_even_when_resuming_a_crop(accent):
+    pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtGui import QImage
+    from vastarmorai_service_manager.materials_sync import preview_raster
+
+    data = _artwork(2276, 343, accent=accent)
+    overview, left, right = iter_fragments("wide.png", data)
+    native = preview_raster.from_bytes("wide.png", data, left["location"])
+    background = 0xFF000000 if accent is None else 0xFFFFFFFF
+    assert native.pixel(0, 0) == background
+    assert native.pixel(native.width() - 1, native.height() - 1) == (accent or background)
+    for part in (overview, left, right):
+        image = QImage.fromData(part["image"])
+        assert image.pixel(image.width() // 2, 1) == background
+        assert image_at("wide.png", data, part["location"]) == part["image"]
+
+
+def test_uniform_white_alpha_and_cross_band_detail():
+    pytest.importorskip("PySide6.QtGui")
+    from PySide6.QtGui import QImage
+
+    frame = QImage(1024, 512, QImage.Format.Format_ARGB32)
+    frame.fill(0x80FFFFFF)
+    assert knowledge_images.opaque(frame, frame=frame).pixel(0, 0) == 0xFFFFFFFF
+    # Each band is uniform, but the second one has a different coverage.
+    for y in range(256, 512):
+        frame.scanLine(y)[:] = b"\xff" * (4 * frame.width())
+    rendered = knowledge_images.opaque(frame, frame=frame)
+    assert rendered.pixelColor(0, 0).red() == 128
+    assert rendered.pixel(0, 511) == 0xFFFFFFFF
+
+
 def test_jpeg_exif_orientation():
     data = _picture("JPEG")
     from PySide6.QtGui import QImage
@@ -132,7 +202,7 @@ def test_large_image_streams_views_and_keeps_checked_records_on_overview_only():
 def test_resuming_a_raster_skips_encoding_completed_tiles(monkeypatch):
     data = _picture(width=3400, height=900)
     encoded = []
-    monkeypatch.setattr(knowledge_images, "png_bytes", lambda view: encoded.append(view.width()) or b"image")
+    monkeypatch.setattr(knowledge_images, "png_bytes", lambda view, **kw: encoded.append(view.width()) or b"image")
     layout = list(iter_fragments("big.png", data, outline=True))
     assert not encoded and len(layout) == 4
     tail = list(iter_fragments("big.png", data, completed=2))

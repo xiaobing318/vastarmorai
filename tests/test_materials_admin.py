@@ -751,7 +751,7 @@ async def test_expiry_failure_and_drain_remove_temporary_exports(export_server, 
         await _login(client)
         _, failed = await _export(client)
         assert failed == {"status": "failed"} and not paths[0].exists()
-        assert not app.state.writes.materials_busy
+        assert not app.state.writes.materials_busy and not app.state.writes.preparing_export
         _, ready = await _export(client)
         assert (await client.post(BASE + "/export", json={})).status_code == 409
         await asyncio.sleep(0.3)
@@ -759,9 +759,11 @@ async def test_expiry_failure_and_drain_remove_temporary_exports(export_server, 
         assert (await client.get(ready["url"])).status_code == 404
         assert (await client.post(BASE + "/export", json={})).status_code == 202
         assert await asyncio.to_thread(started.wait, 5)
+        assert app.state.writes.preparing_export
         assert not app.state.writes.drain()
         assert await asyncio.to_thread(app.state.writes.drain, 5)
         assert not paths[2].exists() and not app.state.writes.materials_busy
+        assert not app.state.writes.preparing_export
 
 
 async def test_export_and_publication_share_admission_only_until_the_copy_is_ready(export_server, monkeypatch):

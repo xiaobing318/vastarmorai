@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import CancelledError
 from contextlib import contextmanager, nullcontext
-from hashlib import sha256
 import threading
 from typing import TYPE_CHECKING
 
@@ -246,7 +245,7 @@ class VisionRuntime:
     def _allowed(self) -> bool:
         return not self._block_reason()
 
-    def _block_reason(self, *, ongoing_review=False) -> str:
+    def _block_reason(self, *, ongoing_review=False, ongoing_wave=False) -> str:
         writes = self.writes
         if self.unreleased:
             return "unreleased"
@@ -254,11 +253,14 @@ class VisionRuntime:
             return "service"
         if writes.draining or writes.closed or lifecycle_gate.maintenance_pending():
             return "maintenance"
-        if writes.materials_busy:
-            if not getattr(self.scheduler, "registering_backfill", False):
-                return "publication"
-            if not ongoing_review:
-                return "backfill"
+        # A read-only snapshot serializes with publication but cannot invalidate
+        # an admitted wave. Interrupting its first prefill can lose slot ownership.
+        with writes.condition:
+            if writes.materials_busy and not (writes.preparing_export and (ongoing_wave or ongoing_review)):
+                if not getattr(self.scheduler, "registering_backfill", False):
+                    return "publication"
+                if not ongoing_review:
+                    return "backfill"
         if not self.scheduler.embedding.vision_allowed(background=True):
             return "index"
         return ""
@@ -429,9 +431,9 @@ class VisionRuntime:
         return self.identities
 
     async def _infer(self, probe: ActivityProbe, item: dict) -> str:
-        if sha256(item["data"]).hexdigest() != item["sha256"]:
-            raise ValueError("原件摘要不一致")
-        image = model.raster(item["data"])
+        from .vision_ocr import decode
+
+        image = decode(item)
         result, = await self.dispatch.ocr(probe, item["revision"], [image], positions=[item.get("id", item["sha256"])])
         if isinstance(result, BaseException):
             raise result
@@ -441,15 +443,13 @@ class VisionRuntime:
 
     async def _step(self, probe: ActivityProbe) -> bool:
         """OCR contributes private candidates. Only independent review can publish them."""
-        from . import reviews
+        from . import reviews, vision_ocr
 
         repository = self.repository
         with self._reserve():
             if not self.current("ocr"):
                 raise _Pause
             if self.capacity.width("ocr") > 1:
-                from . import vision_ocr
-
                 item = await vision_ocr.batch(self, probe)
             else:
                 identity = repository.vision_model
@@ -459,12 +459,10 @@ class VisionRuntime:
                     text, error = "", ""
                     try:
                         text = await self._infer(probe, item)
-                    except model.ContextOverflow as exc:
-                        error = str(exc)
-                    except model.InvalidImage:
-                        error = "图片格式、尺寸或转录内容不符合自动核验要求，请查看原件"
-                    if (not self._allowed() or not self.current("ocr") or repository.vision_model != identity
-                            or repository.head().revision != item["revision"]):
+                    except model.InvalidImage as exc:
+                        error = vision_ocr.error_message(exc)
+                    if (self._block_reason(ongoing_wave=True) or not self.current("ocr")
+                            or repository.vision_model != identity or repository.head().revision != item["revision"]):
                         raise _Pause
                     reviews.submit_image(repository, item, identity, text, error=error)
                     self._report("waiting", "等待下一张图片", done=item["done"] + 1)
@@ -478,6 +476,7 @@ class VisionRuntime:
             return bool(item)
 
     async def _loop(self, probe: ActivityProbe) -> None:
+        from .knowledge_intake import QueueMismatch
         from .knowledge_worker import KnowledgeWorker
         from .official_understanding import OfficialWorker
         from .public_review import PublicReviewWorker
@@ -493,12 +492,14 @@ class VisionRuntime:
             try:
                 # Offer one turn to the other queues after each generated document.
                 # Plain imports and urgent safety decisions never wait for model readiness.
-                urgent_only, rotate = rotate, False
+                defer_inference, rotate = rotate, False
                 if knowledge and self.scheduler.available:
                     self._check_preference(self.scheduler.settings())
                     before = self._dispatches
-                    if await knowledge.step(probe, urgent_only=urgent_only):
-                        rotate = before != self._dispatches
+                    if await knowledge.step(probe, defer_inference=defer_inference):
+                        # Publishing a finished batch takes no generation turn.
+                        # Other queues still go before the next manual reading.
+                        rotate = defer_inference or before != self._dispatches
                         continue
                 if not self._allowed():
                     raise _Pause
@@ -524,7 +525,7 @@ class VisionRuntime:
                     official_turn = True
                     finished = None
                 if finished == (revision, self._resident, self._bound_epoch) and not self.backfill.is_set():
-                    if urgent_only:
+                    if defer_inference:
                         continue
                     self._report("ready")
                     await asyncio.sleep(1)
@@ -536,7 +537,7 @@ class VisionRuntime:
                 # Alternate the original transcription queue and document understanding.
                 # A long legacy image backlog must not starve a newly updated page.
                 if official and (official_turn or not self.repository.vision_model or self.backfill.is_set()):
-                    if await official.step(probe):
+                    if await official.step(probe, interleave=defer_inference):
                         official_turn = False
                         continue
                 if not self.repository.vision_model:
@@ -559,6 +560,11 @@ class VisionRuntime:
                 if self._stop.is_set():
                     return
                 await asyncio.sleep(0.5)
+            except QueueMismatch as exc:
+                # The model cannot repair a mismatched local file. Keep the stop path interruptible.
+                self._report("unavailable", str(exc))
+                self.scheduler.log.warning(str(exc))
+                self._stop.wait(30)
             except Exception as exc:
                 # Never include model payloads, original data or request headers.
                 reason = f"视觉服务暂不可用，稍后重试 ({type(exc).__name__})"

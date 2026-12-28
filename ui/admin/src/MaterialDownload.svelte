@@ -53,7 +53,7 @@
 {/snippet}
 
 <div class="download">
-  <div class="actions compact">
+  <div class="actions">
     {#if sha256}
       {@render action(false, t('下载原件', 'Download original'))}
     {:else}
@@ -90,6 +90,6 @@
 
 <style>
   .download { max-width: 100%; overflow-wrap: anywhere; }
-  button { display: inline-flex; align-items: center; gap: 6px; padding: 8px; white-space: nowrap; }
+  button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 13px; max-width: 100%; }
   .quiet, .feedback { max-width: 26rem; font-size: 13px; }
 </style>

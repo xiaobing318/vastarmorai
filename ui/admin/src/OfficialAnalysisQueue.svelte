@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { knowledgeRoot, type api, type Localize } from './api';
-  import { type OfficialWait } from './knowledge';
+  import { locationLabel, type OfficialWait } from './knowledge';
   import { readMaterial, libraryError, type Edition } from './materials';
   import SummaryRetry from './SummaryRetry.svelte';
 
@@ -65,7 +65,7 @@
       {#each result.items as wait (wait.id)}
         <div class="record">
           <div>
-            <strong>{wait.name}</strong> · {wait.location}
+            <strong>{wait.name}</strong> · {locationLabel(wait, t)}
             <p class="quiet">{wait.skipped ? t('已跳过 · 模型判定无有效信息', 'Skipped · Model found no information') :
               wait.reason === 'isolated' ? t('待理解 · 隔离后无可用摘要', 'Pending analysis · No usable summary after filtering') :
               t('待理解 · 未获得有效摘要', 'Pending analysis · No usable summary')} · {t('已尝试', 'Attempts')} {wait.attempts}</p>

@@ -50,6 +50,7 @@ button:hover:not(:disabled) {
   border-color: #819e89;
   background: #f1f7f2;
 }
+[data-page-start]:focus-visible,
 button:focus-visible,
 summary:focus-visible,
 a:focus-visible,
@@ -88,6 +89,7 @@ button.primary:hover:not(:disabled) {
 .masthead-inner {
   min-height: 77px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 18px;
 }
@@ -120,6 +122,7 @@ button.primary:hover:not(:disabled) {
 }
 .language-switch button {
   color: var(--muted);
+  white-space: nowrap;
   border: 0;
   background: none;
   font-size: 13px;
@@ -659,6 +662,25 @@ input[type='radio'] {
   }
 }
 @media (max-width: 420px) {
+  .masthead-inner {
+    gap: 4px;
+    padding: 6px 12px;
+  }
+  .brand {
+    gap: 5px;
+  }
+  .brand span {
+    font-size: 18px;
+  }
+  .header-tools {
+    gap: 4px;
+  }
+  .account-menu {
+    padding-left: 6px;
+  }
+  .language-switch button {
+    padding-inline: 3px;
+  }
   .settings-rows .field {
     grid-template-columns: minmax(0, 1fr);
   }

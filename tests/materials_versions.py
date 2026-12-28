@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+import tomllib
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -79,28 +81,99 @@ def download(client: httpx.Client, target: Path, revision: str, *,
     return ticket["filename"]
 
 
+def _selection_rows(client: httpx.Client, scope: dict, **filters: str) -> list[tuple[str, str]]:
+    """Read a pinned revision, including the empty first page."""
+    page, size, paths = 1, 100, []
+    while True:
+        params = {**scope, **filters, "page": page, "pageSize": size}
+        result = client.get(API + "/documents", params=params).raise_for_status().json()
+        assert all(result[key] == value for key, value in scope.items())
+        if page == 1:
+            total = result["total"]
+            assert type(total) is int and total >= 0
+        assert result["total"] == total and result["page"] == page and result["pageSize"] == size
+        assert len(result["items"]) == min(size, total - len(paths))
+        paths.extend((row["path"], row["section"]) for row in result["items"])
+        if len(paths) == total:
+            return paths
+        page += 1
+
+
+def _verify_product_search(client: httpx.Client, scope: dict, products: dict[str, tuple[str, str]], path: str) -> None:
+    """Derive the expected results from archived titles and visible bodies, without the private headers."""
+    # The attachment sample can be a title-only page. Pick search witnesses independently.
+    preferred = dict.fromkeys((path, *products))
+    queries = [(path, products[path][0][:512].strip())]
+    for key in preferred:
+        title, body = products[key]
+        term = title[:512].strip()
+        if term and term.encode().lower() not in body.encode().lower():
+            queries[0] = key, term
+            break
+    for key in preferred:
+        title, body = products[key]
+        lines = (line.strip()[:512].strip() for line in body.splitlines())
+        term = next((s for s in lines if s and not s.startswith("#")
+                     and s.encode().lower() not in title.encode().lower()), None)
+        if term:
+            queries.append((key, term))
+            break
+
+    section = [(key, "Products") for key in products]
+    assert _selection_rows(client, scope, section="Products") == section
+    for witness, query in queries:
+        # SQLite lower() folds ASCII. UTF-8 bytes leave all other characters intact.
+        needle = query.encode().lower()
+        expected = [(key, "Products") for key, fields in products.items()
+                    if any(needle in text.encode().lower() for text in fields)]
+        assert (witness, "Products") in expected
+        assert _selection_rows(client, scope, section="Products", q=query) == expected
+    assert _selection_rows(client, scope, section="Products", q=uuid4().hex) == []
+
+
 def _verify_selection(client: httpx.Client, folder: Path, db: Path, revision: str, item: dict) -> None:
+    from vastarmorai_mcp_materials.documents import split_front_matter
+
     version = item["version"]
     scope = {"version": version, "revision": revision}
-    snapshot = database.snapshot(db, version)
-    listing = client.get(API + "/documents", params=scope).raise_for_status().json()
-    assert all(listing[field] == value for field, value in scope.items())
-    assert listing["total"] == item["documentCount"] == len(snapshot.documents)
-    assert all(doc["path"] in snapshot.documents for doc in listing["items"])
-    search = {**scope, "section": "Products", "q": "AH-9060XTLP16TSSB3N"}
-    documents = client.get(API + "/documents", params=search).raise_for_status()
-    for doc in documents.json()["items"]:
-        params = {**scope, "path": doc["path"]}
-        detail = client.get(API + "/document", params=params).raise_for_status().json()
-        assert all(detail[field] == value for field, value in scope.items())
-        assert snapshot.documents[doc["path"]].split("+++", 2)[-1].strip() == detail["body"]
-        assets = [a for a in detail["assets"] if a["sha256"]]
-        if assets and detail["metadata"].get("page_type") == "product_detail" and detail["sourceUrl"]:
-            assert search["q"] in detail["body"]
-            with TemporaryDirectory(dir=folder) as staging:
-                download(client, Path(staging) / "original", **scope, asset=assets[0]["sha256"])
-            return
-    raise AssertionError(f"未在 {item['versionName']} 的产品详情中找到 RX 9060 原件")
+    with database.reader(db) as connection:
+        rows = connection.execute(
+            "SELECT path,section FROM documents WHERE version=? ORDER BY path", (version,),
+        ).fetchall()
+        archive = connection.execute(
+            "SELECT d.path,d.title,d.raw,d.url,"
+            "(SELECT a.digest FROM links l JOIN assets a USING(version,url) "
+            "WHERE l.version=d.version AND l.path=d.path ORDER BY l.position LIMIT 1) "
+            "FROM documents d WHERE d.version=? AND d.section='Products' ORDER BY d.path", (version,),
+        )
+        products = {}
+        sample = None
+        for path, title, raw, url, digest in archive:
+            header, body = split_front_matter(raw)
+            products[path] = title.strip(), body.strip()
+            if sample is None and title.strip() and url and digest:
+                if tomllib.loads(header or "").get("page_type") == "product_detail":
+                    sample = path, url, digest
+    assert sample is not None, f"未在 {item['versionName']} 找到包含附件的产品详情页"
+
+    # The public snapshot excludes unsearchable pairs. The admin list includes every submitted original.
+    official = [row for row in rows if row[1] != "Knowledge"]
+    manual = [row for row in rows if row[1] == "Knowledge"]
+    assert len(rows) == item["documentCount"] and len(manual) == item["sections"].get("Knowledge", 0)
+    assert _selection_rows(client, scope) == rows
+    assert _selection_rows(client, scope, origin="official") == official
+    assert _selection_rows(client, scope, origin="manual") == manual
+    assert {key for key, _ in official} == set(database.snapshot(db, version).documents)
+
+    path, url, digest = sample
+    _verify_product_search(client, scope, products, path)
+    params = {**scope, "path": path}
+    detail = client.get(API + "/document", params=params).raise_for_status().json()
+    assert all(detail[field] == value for field, value in params.items())
+    assert detail["metadata"]["page_type"] == "product_detail" and detail["sourceUrl"] == url
+    assert detail["body"] == products[path][1] and digest in {a["sha256"] for a in detail["assets"]}
+    with TemporaryDirectory(dir=folder) as staging:
+        download(client, Path(staging) / "original", **scope, asset=digest)
 
 
 def _switch(client: httpx.Client, target: int) -> None:

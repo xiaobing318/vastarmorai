@@ -23,7 +23,7 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDo
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, comparison, evidence, knowledge_store, knowledge_transfer, originals, ownership
+from . import catalog, comparison, evidence, knowledge_decisions, knowledge_store, knowledge_transfer, originals, ownership
 from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
@@ -658,8 +658,9 @@ class Repository:
             _recover_activation(db)
             holds = knowledge_store.local_holds(db, marker)
             if holds or (not created and db.execute(
-                """SELECT 1 FROM documents WHERE section='Knowledge'
-                   AND (restriction<>'' OR instr(source,'"rejected"')>0) LIMIT 1"""
+                f"""SELECT 1 FROM documents WHERE section='Knowledge'
+                    AND (restriction<>'' OR instr(source,'"rejected"')>0
+                         OR {knowledge_decisions.SAFETY_FILTER}) LIMIT 1"""
             ).fetchone()):
                 knowledge_store.apply_holds(db, holds, recover_previews=True)
             _finish_missing(db)
@@ -791,9 +792,12 @@ class Repository:
             if _require_parent(db, parent).pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
             _check_version(db, parent)
+            # The same warning count can move from a picture package to a parameter workbook.
+            parameters = database.parameter_receipts(db, parent)
             reload = _update_sources(db, parent, sources, {}, refresh=True)
             originals.update_assets(db, parent, assets, links or {}, supplement=True)
-            if _sync_copies(db, parent, sources.keys() | (links or {}).keys(), assets) or reload:
+            if (_sync_copies(db, parent, sources.keys() | (links or {}).keys(), assets) or reload
+                    or parameters != database.parameter_receipts(db, parent)):
                 db.execute("UPDATE publication SET epoch=epoch+1")
             _seal(db, parent)
             _backfill_pages(db)
@@ -863,6 +867,7 @@ class Repository:
                 db.executemany("UPDATE documents SET restriction=? WHERE version=? AND path=?",
                                ((reason, version, path) for path, reason in restrictions.items()))
             _update_sources(db, version, sources or {}, changes)
+            knowledge_store.check_safety(db, sources or {})
             originals.update_assets(db, version, assets or {}, links or {}, supplement=False)
             _sync_copies(db, version, changes.keys() | (sources or {}).keys() | (links or {}).keys(),
                          assets or {}, understandings)
@@ -924,6 +929,8 @@ class Repository:
                 _update_observations(db, RECEIPTS, {receipt: version})
             editions = catalog.confirmed(db)
             removed = _retain(db, editions, max_versions) if fresh else []
+            if fresh and previous is not None:
+                knowledge_store.propagate_safety(db, version, parent)
             summary = {**(report or {}), "published": version, "version": version, "versionName": editions[version].name,
                        "prunedVersions": removed, "prunedVersionNames": [editions[v].name for v in removed]}
             if fresh:

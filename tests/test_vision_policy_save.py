@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from scripts.temporary_workspace import profile_environment
-from tests.test_knowledge_store import repo
+from tests.test_knowledge_store import _publish, _request, repo
 from tests.test_vision_wave import server
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.admin_settings import AdminSettings
@@ -181,12 +181,18 @@ def test_return_to_auto_during_an_unrelated_drain_preserves_equivalent_public_re
     assert bound.current("public_review") and _preview(queue) == before
 
 
-@pytest.mark.parametrize("case", ["low", "write-failure", "return-to-auto", "commit", "undo", "low-and-undo"])
+@pytest.mark.parametrize("case", [
+    "low", "write-failure", "return-to-auto", "replace", "mixed", "undo", "low-and-undo",
+])
 async def test_policy_invalidation_and_real_queue_mutations_are_distinct(
         case, settings, server, repo, monkeypatch, caplog, bound):
     caplog.set_level(logging.DEBUG, logger="test-wave")
     runtime = bound
     queue, levels = runtime.scheduler.intake, runtime.levels
+    replaces = case in ("replace", "mixed")
+    if replaces:
+        item = _request(repo, dataset="group")
+        _publish(repo, item)
     original = _preview(queue)
     assert original.generation and original.managed and runtime.level == "xhigh"
 
@@ -198,7 +204,10 @@ async def test_policy_invalidation_and_real_queue_mutations_are_distinct(
 
     def upload():
         uid = queue.create("owner", "group", repo.head().revision)
-        queue.upload(uid, "owner", "input.txt", b"synthetic")
+        if replaces:
+            queue.upload(uid, "owner", item["name"], b"replacement", web={})
+        if case != "replace":
+            queue.upload(uid, "owner", "input.txt", b"synthetic")
         return queue.commit(uid, "owner")
 
     if case in ("undo", "low-and-undo"):
@@ -209,8 +218,8 @@ async def test_policy_invalidation_and_real_queue_mutations_are_distinct(
     initial, generation = runtime._policy_epoch, queue.generation
     request = partial(vision_model.deep_complete, prompt="fixture")
     task = asyncio.create_task(PublicReviewWorker(runtime)._wave(server, [request], generation))
-    queue_change = case in ("undo", "low-and-undo", "commit")
-    policy_change = case not in ("commit", "undo")
+    queue_change = replaces or case in ("undo", "low-and-undo")
+    policy_change = not replaces and case != "undo"
     try:
         await server.wait(lambda: server.issued or task.done())
         if task.done():
@@ -236,7 +245,7 @@ async def test_policy_invalidation_and_real_queue_mutations_are_distinct(
         if case in ("undo", "low-and-undo"):
             queue.cancel_batch(uid, queue.batch_status(uid)[0]["revision"], "cancel")
             assert queue.cancelled(job)
-        if case == "commit":
+        if replaces:
             upload()
         assert queue.generation - generation == int(queue_change)
         assert runtime._policy_epoch - initial == int(policy_change) + int(case == "return-to-auto")
@@ -280,3 +289,90 @@ async def test_policy_invalidation_and_real_queue_mutations_are_distinct(
         assert runtime.current() and runtime.level == "xhigh"
         assert runtime.reasoning()["effectiveByStage"]["public_review"] == ("xhigh" if stored == "auto" else stored)
         assert _preview(queue).generation != original.generation and _preview(queue).managed
+
+
+def test_addition_notice_ignores_unchanged_or_replayed_batches(repo):
+    item = _request(repo)
+    _publish(repo, item)
+    queue = Intake(repo)
+    revision = repo.head().revision
+    previous = queue.generation, queue.additions
+    for add in (False, True):
+        batch = queue.create("owner", item["dataset"], revision, mode="append")
+        row = queue.upload(batch, "owner", item["name"], item["data"], web=item["related"])
+        assert row["change"] == "same"
+        if add:
+            queue.upload(batch, "owner", "new.txt", b"additional")
+        assert queue.commit(batch, "owner") == queue.commit(batch, "owner") == batch
+        assert (queue.generation, queue.additions) == (previous[0], previous[1] + int(add))
+
+
+@pytest.mark.parametrize("purpose", ["align", "public_review", "ocr"])
+@pytest.mark.parametrize("interrupt", ["none", "undo", "foreground", "timeout"])
+async def test_additions_during_the_first_slot_probe_yield_without_losing_ownership(
+        purpose, interrupt, server, bound, repo, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger="test-wave")
+    queue = bound.scheduler.intake
+    item = _request(repo)
+    _publish(repo, item)
+    before = repo.head()
+    server.progress = True
+    if interrupt == "timeout":
+        monkeypatch.setattr("vastarmorai_service_manager.materials_sync.vision_wave._POLICY_WAIT", .35)
+    first_read, proceed = asyncio.Event(), asyncio.Event()
+    snapshot = vision_model.slot_snapshot
+
+    async def stall(client):
+        if server.issued and not first_read.is_set():
+            first_read.set()
+            await proceed.wait()
+        return await snapshot(client)
+
+    monkeypatch.setattr(vision_model, "slot_snapshot", stall)
+    request = partial(vision_model.deep_complete, prompt="fixture")
+    request.purpose = purpose
+    if purpose == "ocr":
+        run = bound.dispatch.ocr(server, before.revision, ["fixture"])
+    elif purpose == "public_review":
+        run = PublicReviewWorker(bound)._wave(server, [request], queue.generation)
+    else:
+        run = bound.generate(server, request, lambda: False)
+    task = asyncio.create_task(run)
+    try:
+        await server.wait(lambda: first_read.is_set() or task.done())
+        if task.done():
+            task.result()
+        assert first_read.is_set()
+        batch = queue.create("owner", item["dataset"], before.revision, mode="append")
+        queue.upload(batch, "owner", "new.txt", b"first")
+        queue.commit(batch, "owner")
+        await server.wait(lambda: _events(caplog, "invalidated") or server.ended)
+        assert not server.ended
+        start, = _events(caplog, "invalidated")
+        assert start["batchAdded"] == start["submitted"] == "1"
+        assert start["policyChanged"] == start["accepted"] == start["hardCancel"] == "0"
+        more = queue.create("owner", "other", before.revision, mode="new")
+        queue.upload(more, "owner", "another.txt", b"second")
+        queue.commit(more, "owner")
+        if interrupt == "none":
+            proceed.set()
+        elif interrupt == "undo":
+            queue.cancel_batch(batch, queue.batch_status(batch)[0]["revision"])
+        elif interrupt == "foreground":
+            server.idle = False
+        with pytest.raises(_Pause if interrupt == "none" else _Unreleased):
+            await asyncio.wait_for(task, 1)
+        final, = _events(caplog, "discarded")
+        assert start["deadlineNs"] == final["deadlineNs"]
+        assert final["hardCancel"] == str(int(interrupt in ("undo", "foreground")))
+        assert final["accepted"] == str(int(interrupt == "none"))
+        assert bound.unreleased == (interrupt != "none") and repo.head() == before
+        assert server.ended == server.issued == [3]
+        assert queue.next_job()["id"] == (more if interrupt == "undo" else batch)
+    finally:
+        proceed.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if bound.dispatch.runner:
+            await bound.dispatch.runner

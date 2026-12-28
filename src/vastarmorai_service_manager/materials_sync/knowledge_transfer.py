@@ -24,9 +24,45 @@ _LEGACY_WAITS = """
 """
 
 
+def _initialize_positions(db):
+    """Capture pre-upgrade gaps before review settlement or cleanup can retire their drafts."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='deferred_positions'").fetchone():
+        return
+    db.execute("CREATE TABLE deferred_positions(entry TEXT, stamp TEXT, gaps TEXT NOT NULL,"
+               "PRIMARY KEY(entry,stamp)) STRICT")
+    from . import knowledge_projection
+
+    # Piece order survives retries and splits. Job timestamps also change on pause or resume.
+    rows = db.execute("""
+        SELECT item,checkpoint FROM pieces JOIN jobs ON job=id
+        WHERE changed=1 AND checkpoint IS NOT NULL AND action='enrich'
+        AND status IN ('queued','running','paused','failed')
+        AND job NOT IN (SELECT job FROM batch_jobs)
+        AND NOT coalesce(json_extract(args,'$.retryReading'),0)
+        AND NOT coalesce(json_extract(args,'$.replacement'),0)
+        ORDER BY pieces.rowid
+    """)
+    pending = {}
+    for raw, saved in rows:
+        item, draft = json.loads(raw), json.loads(saved)
+        # The pair stamp binds the ordered assets. Restoration rechecks the extracted layout.
+        if (not item.get("expectedStamp") or not item.get("digest") or item.get("expected") != item["digest"]
+                or draft.get("binding") != knowledge_projection.binding(item)
+                or not re.fullmatch("[0-9a-f]{64}", draft.get("skipLayout") or "")):
+            continue
+        key = item["id"], item["expectedStamp"]
+        if positions := knowledge_projection.merge_positions(pending.get(key), draft):
+            pending[key] = positions
+        else:
+            pending.pop(key, None)
+    db.executemany("INSERT INTO deferred_positions VALUES(?,?,?)",
+                   ((*key, encode(gaps)) for key, gaps in pending.items()))
+
+
 def initialize(db):
     """Upgrade older queues once. Unfinished readings and private replacements have no disposition."""
     db.execute(knowledge_retained.SCHEMA)
+    _initialize_positions(db)
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='summary_outcomes'").fetchone():
         return
     db.execute("CREATE TABLE summary_outcomes(entry TEXT,stamp TEXT,result TEXT NOT NULL,"
@@ -115,7 +151,7 @@ def imported(repository):
 
 
 def _local(path, uid, retained, pending):
-    from .knowledge_intake import _owner, _queue
+    from .knowledge_intake import QueueMismatch, _owner, _queue
 
     queue = _queue(path, uid)
     if not queue.exists():
@@ -126,7 +162,7 @@ def _local(path, uid, retained, pending):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
         if db.execute("SELECT * FROM owner").fetchall() != [identity] or _owner(queue, uid) != identity:
-            raise ValueError("导入队列与当前资料库不匹配")
+            raise QueueMismatch()
         if retained is not None:
             knowledge_retained.collect(db, retained)
             pending.update(knowledge_retained.drafts(db))

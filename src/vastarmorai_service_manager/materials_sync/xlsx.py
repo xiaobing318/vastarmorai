@@ -228,7 +228,7 @@ def located(field: dict, part: dict) -> dict | None:
     """Bind a vertical product field to the visible worksheet and its actual value cell."""
     sheet, _, address = field["locator"].rpartition("!")
     match = _CELL.fullmatch(address)
-    if not sheet or not match or part.get("visual"):
+    if not sheet or not match or part.get("visual") or part.get("sheetName", sheet) != sheet:
         return None
     if not re.fullmatch(r"工作表 " + re.escape(sheet) + r"(?: 行 \d+–\d+)?(?: 第 \d+ 段)?", part["location"]):
         return None
@@ -240,16 +240,13 @@ def located(field: dict, part: dict) -> dict | None:
             "fieldIndex": field["fieldIndex"]}
 
 
-def candidates(data: bytes, facts: dict) -> list[dict]:
-    """Match whole product codes, keeping neighbouring columns and unverified claims out of answers."""
+def _product_columns(data: bytes, skus: list[str] | None):
+    """The page can select columns. A local upload must identify every column on its own."""
     try:
         columns = _columns(data)
     except (BadZipFile, ZlibError, EOFError, etree.XMLSyntaxError, NotImplementedError) as exc:
         raise ValueError("参数表压缩包或 XML 损坏") from exc
-    skus = sku_list("/".join(facts.get("skus", ())))
-    intro = _reference(facts.get("overview", ()))
-    specs = _reference(facts.get("specifications", ()))
-    result, found = [], set()
+    found = set()
     for (sheet, col), values in columns.items():
         rows = sorted((row, value) for row, value in values.items() if value)
         if not rows:
@@ -257,24 +254,71 @@ def candidates(data: bytes, facts: dict) -> list[dict]:
         _require(len(rows) >= 2 and _MODEL.match(rows[1][1]), "尚未适配该参数表布局")
         header, summary = rows[1]
         models, overview = _header(summary)
-        for sku in skus:
-            if sku not in models:
-                continue
+        selected = [code for code in skus if code in models] if skus is not None else list(models)
+        if not selected:
+            continue
+        _require(len(rows) >= 4 and len(rows) % 2 == 0, "参数表字段或取值不完整")
+        fields = []
+        for (row, label), (next_row, value) in zip(rows[2::2], rows[3::2], strict=True):
+            _require(next_row == row + 1, "参数表字段和值不相邻")
+            fields.append((f"{sheet}!{col}{next_row}", label, value))
+        overview_fields = [(f"{sheet}!{col}{header}", k, v) for k, v in overview]
+        # Neither panel can resolve a disagreement in its own favour.
+        summary_values = {_key(label): _normal(_key(label), value) for label, value in overview}
+        conflicts = {key for _, label, value in fields if (key := _key(label)) in summary_values
+                     and summary_values[key] != _normal(key, value)}
+        for sku in selected:
             _require(sku not in found, f"参数表中 {sku} 对应多列，无法确认")
             found.add(sku)
-            _require(len(rows) >= 4 and len(rows) % 2 == 0, "参数表字段或取值不完整")
-            fields = []
-            for (row, label), (next_row, value) in zip(rows[2::2], rows[3::2], strict=True):
-                _require(next_row == row + 1, "参数表字段和值不相邻")
-                fields.append((f"{sheet}!{col}{next_row}", label, value))
-            overview_fields = [(f"{sheet}!{col}{header}", k, v) for k, v in overview]
-            # Both panels describe this SKU and variant. Neither can resolve a disagreement
-            # in its own favour, especially when the page does not mention the field at all.
-            summary_values = {_key(label): _normal(_key(label), value) for label, value in overview}
-            conflicts = {key for _, label, value in fields if (key := _key(label)) in summary_values
-                         and summary_values[key] != _normal(key, value)}
-            result.extend(_compare(overview_fields, {"概览": intro, "完整规格": specs}, sku, models[sku], conflicts))
-            result.extend(_compare(fields, {"完整规格": specs, "概览": intro}, sku, models[sku], conflicts))
+            yield rows[0][1], sku, models[sku], overview_fields, fields, conflicts
+
+
+def local_fields(data: bytes) -> dict:
+    """Index bounded static product columns from an upload, without inheriting any page decisions."""
+    from vastarmorai_mcp_materials.knowledge_products import Field
+
+    by_sheet = defaultdict(dict)
+    size = count = inspected = 0
+    try:
+        for title, sku, condition, overview, fields, conflicts in _product_columns(data, None):
+            inspected += len(overview) + len(fields)
+            _require(inspected <= 16384)
+            # A tab or an embedded line must not create a new column in the reviewed statement.
+            title = " ".join(title.splitlines()).strip()
+            _require(title and len(title) <= 256 and "\t" not in title + condition)
+            _require(not re.search(r"(?i)\b(?:ah-[a-z0-9-]+|vst\d[a-z0-9]+)\b", condition))
+            _compare(overview, {}, sku, condition, conflicts)
+            rows = _compare(fields, {}, sku, condition, conflicts)
+            for entry, (locator, label, value) in zip(rows, fields, strict=True):
+                sheet, _, address = locator.rpartition("!")
+                _require(not re.search(r" 行 \d+–\d+$| 第 \d+ 段$", sheet))
+                _require(not re.search(r"[\x00-\x1f\u0085\u2028\u2029]", label + value))
+                _require(not any(re.match(r"[A-Z]{1,3}\d+=", word) for word in (title, label, value)))
+                text = Field(sku, title, condition, label, value).statement()
+                size += len(text)
+                count += 1
+                _require(count <= 8192 and size <= 2 << 20)
+                target = by_sheet[sheet].setdefault(address, [])
+                target.append(dict(text=text, scope=sku, condition=condition, locator=locator,
+                                   field=entry["text"], fieldIndex=entry["fieldIndex"],
+                                   row=int(_CELL.fullmatch(address)[2]), value=value,
+                                   held=entry["status"] != "pending", placeholder=value in {"-", "—", "/"}))
+    except ValueError:
+        # Unsupported layouts stay on the ordinary reader, including all its validation.
+        return {}
+    return dict(by_sheet)
+
+
+def candidates(data: bytes, facts: dict) -> list[dict]:
+    """Match whole product codes, keeping neighbouring columns and unverified claims out of answers."""
+    skus = sku_list("/".join(facts.get("skus", ())))
+    intro = _reference(facts.get("overview", ()))
+    specs = _reference(facts.get("specifications", ()))
+    result, found = [], set()
+    for _, sku, variant, overview, fields, conflicts in _product_columns(data, skus):
+        found.add(sku)
+        result.extend(_compare(overview, {"概览": intro, "完整规格": specs}, sku, variant, conflicts))
+        result.extend(_compare(fields, {"完整规格": specs, "概览": intro}, sku, variant, conflicts))
     _require(found, "参数表未匹配官网完整产品编号")
     for sku in skus:
         if sku not in found:

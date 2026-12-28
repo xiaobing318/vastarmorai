@@ -1,11 +1,13 @@
 <script lang="ts">
   import type { Localize } from './api';
+  import { reviewScopes, reviewTotals, type ReviewScope } from './material-reviews';
   import { saveMode } from './material-download';
   import { bytes, label, linkedIncomplete, linkedSummary, publicColumn, timestamp, type CrawlCoverage, type Discovery, type EvidenceCounts,
     type ExternalCoverage, type Overview } from './materials';
 
-  let { t, overview, crawl, discovery, external, pending }: {
+  let { t, overview, crawl, discovery, external, pending, onreviews }: {
     t: Localize; overview?: Overview; crawl?: CrawlCoverage | null;
+    onreviews?: (scope: ReviewScope) => void;
     discovery?: Discovery | null; external?: ExternalCoverage | null; pending?: number | null;
   } = $props();
   const drivers = $derived(discovery?.drivers);
@@ -75,10 +77,19 @@
     </section>
     {#if overview.reviewCounts}
       {@const reviews = overview.reviewCounts}
+      {@const totals = reviewTotals(reviews)}
       <section class="panel">
         <header><h2>{t('审核与识别', 'Reviews and recognition')}</h2></header>
         <div class="metrics">
-          {@render metric(label('pending', t), reviews.pending)}
+          {#each reviewScopes as scope}
+            {#if onreviews}
+              <button class="text-action" data-review={scope} onclick={() => onreviews?.(scope)}>
+                {@render metric(label(scope, t), totals[scope])} <i class="chevron"></i>
+              </button>
+            {:else}
+              {@render metric(label(scope, t), totals[scope])}
+            {/if}
+          {/each}
           {@render metric(label('approved', t), reviews.approved)}
           {@render metric(label('rejected', t), reviews.rejected)}
           {@render metric(label('revoked', t), reviews.revoked)}
@@ -260,6 +271,8 @@
   }
   .category[open] b::before { transform: rotate(45deg); }
   .metrics { display: flex; flex-wrap: wrap; gap: 10px 24px; }
+  .metrics button { padding: 0; font: inherit; }
+  .metrics button .metric { color: var(--green); }
   .breakdown { font-size: 13px; padding: 12px; border-radius: 6px; background: var(--wash); margin-bottom: 14px; }
   .metric { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; color: var(--muted); font-weight: 460; }
   strong { color: var(--ink); font-weight: 660; font-variant-numeric: tabular-nums; }

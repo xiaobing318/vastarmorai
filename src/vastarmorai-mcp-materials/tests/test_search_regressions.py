@@ -31,6 +31,34 @@ def test_all_explicit_product_skus_survive_natural_language_questions(corpus: Ma
     assert tested > 0
 
 
+def test_full_news_headline_finds_its_article_before_newer_releases(corpus: MaterialIndex) -> None:
+    news = [doc for doc in corpus._current_snapshot().documents if doc.metadata["page_type"] == "news_article"]
+    assert news
+    for doc in news:
+        reply = corpus.search("SocialMedia", doc.title, limit=1)
+        assert [item["sourceUrl"] for item in reply["results"]] == [doc.source_url], doc.title
+
+
+def test_news_headline_keeps_model_groups_and_withdrawals_distinct(tmp_path: Path) -> None:
+    headline = "新品发布 RX 7200 和 RX 7300 显卡"
+    for name, title, date in (("earlier", headline, "2024-01-02"),
+                              ("later", "RX 7300 和 RX 7200 新款显卡上市", "2025-03-04")):
+        write_material(tmp_path, f"SocialMedia/{name}.md", title=title, page_type="news_article",
+                       source_url=f"https://example.com/{name}", body=f"发布日期：{date}\n{title}")
+    index = MaterialIndex(make_config(tmp_path).materials)
+    exact = index.search("SocialMedia", headline, limit=1)
+    assert exact["results"][0]["title"] == headline
+    latest = index.search("SocialMedia", "RX 7200 和 RX 7300 最新发布新闻", limit=1)
+    assert latest["results"][0]["publishedDate"] == "2025-03-04"
+
+    write_material(tmp_path, "SocialMedia/earlier.md", title=headline, page_type="news_article",
+                   source_url="https://example.com/earlier", source_status="changed_unverified",
+                   body="发布日期：2024-01-02\n已撤下的正文")
+    withdrawn = index.search("SocialMedia", headline, limit=1)
+    assert withdrawn["responseMode"] == "source_unverified"
+    assert "已撤下的正文" not in str(withdrawn)
+
+
 @pytest.mark.parametrize("category,page_type", [("Products", "product_detail"), ("ServiceSupport", "driver_entry")])
 def test_leaf_identity_excludes_models_mentioned_in_conflicting_attachments(
     tmp_path: Path, category: str, page_type: str,
@@ -810,7 +838,9 @@ def test_proposed_reinstallation_cure_still_requires_fault_evidence(
     assert {scope["topic"] for scope in response["evidenceScopes"]} == {"drop_driver"}
 
 
-@pytest.mark.parametrize("description", ["出现色块", "打游戏有彩条", "画面出现彩色条纹"])
+@pytest.mark.parametrize("description", ["出现色块", "打游戏有彩条", "画面出现彩色条纹",
+                                        "画面上有彩块", "屏幕闪出彩色小方块", "偶尔出现一片彩块",
+                                        "显示器上有彩色的方块", "画面出现了彩色的小方块"])
 def test_reported_display_patterns_find_fault_guidance(corpus: MaterialIndex, description: str) -> None:
     response = corpus.search("ServiceSupport", f"我的 9070 XT {description}，怎么处理？", limit=1)
     article, = response["results"]
@@ -870,12 +900,23 @@ def test_display_pattern_and_driver_requests_keep_separate_topics(corpus: Materi
     assert sum(scope["returned"] for scope in limited["evidenceScopes"]) == 1
 
 
-@pytest.mark.parametrize("query", ["RX 9070 XT 驱动下载", "彩条风格的壁纸", "红色色块壁纸下载"])
+@pytest.mark.parametrize("query", ["RX 9070 XT 驱动下载", "彩条风格的壁纸", "红色色块壁纸下载", "彩块风格壁纸"])
 def test_driver_and_wallpaper_requests_do_not_imply_a_display_fault(corpus: MaterialIndex, query: str) -> None:
     response = corpus.search("ServiceSupport", query)
     assert all(row["pageType"] != "technical_support_article" for row in response["results"])
     if "驱动" in query:
         assert response["results"][0]["pageType"] == "driver_entry"
+
+
+@pytest.mark.parametrize("term", ["显卡坞", "显卡扩展坞", "外置显卡盒", "显卡外接盒", "外接显卡盒"])
+def test_dock_names_select_the_product_and_exclude_card_warranty(corpus, term):
+    reference = corpus.search("Products", "eGPU Dock")["results"][0]
+    for query in (f"{term}的外壳用料", f"请问{term}有哪些接口？"):
+        rows = corpus.search("Products", query)["results"]
+        assert rows and all(row["relativePath"] == reference["relativePath"] for row in rows)
+    policy = corpus.search("ServiceSupport", f"{term}的售后送保流程")
+    assert not policy["results"] and "扩展坞" in policy["message"]
+    assert not corpus.search("Products", f"{term} VST999999 的参数")["results"]
 
 
 @pytest.mark.parametrize("category,query,gpu", [

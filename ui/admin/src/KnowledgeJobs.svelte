@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import { ApiError, knowledgeRoot as root, type api, type Localize } from './api';
   import { readMaterial, writeMaterial, unknownWrite, libraryError } from './materials';
-  import { batchCounts, caption, decisionAccepted, jobControls, type Batch, type BatchDecision, type ImportWait, type Job, type StatusUpdate } from './knowledge';
+  import { locationLabel, batchCounts, caption, decisionAccepted, jobControls, jobMessage, type Batch, type BatchDecision, type ImportWait, type Job, type StatusUpdate } from './knowledge';
   import SummaryRetry from './SummaryRetry.svelte';
   import KnowledgeBatch from './KnowledgeBatch.svelte';
 
@@ -90,7 +90,7 @@
     {@const counts = batchCounts(item, t)}
     {#if counts}<p class="quiet">{counts}</p>{/if}
   {/if}
-  {#if item.message}<p class="quiet">{item.message}</p>{/if}
+  {#if item.message}<p class="quiet">{jobMessage(item.message, t)}</p>{/if}
 {/snippet}
 
 {#snippet row(job: Job, allow = true)}
@@ -98,7 +98,7 @@
     <div>
       <strong>{job.dataset}</strong> · {caption(job.action, t)}
       {#if job.summaryWait}
-        <p><strong>{t('待理解', 'Pending analysis')}</strong> · {job.summaryWait.name} · {job.summaryWait.location}</p>
+        <p><strong>{t('待理解', 'Pending analysis')}</strong> · {job.summaryWait.name} · {locationLabel(job.summaryWait, t)}</p>
         <p class="quiet">{job.summaryWait.reason === 'isolated'
           ? t('隔离后无可用摘要，等待人工核查。', 'No usable summary remains after filtering. Manual review needed.')
           : t('未获得有效摘要，等待人工核查。', 'No usable summary. Manual review needed.')}

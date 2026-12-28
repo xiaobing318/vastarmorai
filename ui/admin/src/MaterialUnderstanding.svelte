@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { api, Localize } from './api';
   import MaterialProcessing from './MaterialProcessing.svelte';
-  import { unverifiedCount, deferredReason, matchingOriginal, officialScope, officialState, skipNote } from './knowledge';
+  import { locationLabel, unverifiedCount, deferredReason, matchingOriginal, officialScope, officialState, skipNote } from './knowledge';
   import type { Edition, MaterialDetail } from './materials';
   import MaterialEvidence from './MaterialEvidence.svelte';
   import MaterialDownload from './MaterialDownload.svelte';
@@ -37,7 +37,7 @@
         <summary>{t('已理解', 'Analyzed')} {analysis.fragments.length} · {t('未完成或跳过位置', 'Incomplete or skipped locations')} {analysis.skipped.length}</summary>
         <ul>
           {#each analysis.skipped as item}
-            <li>{item.name || item.url} · {item.location} · {skipNote(item, t)}
+            <li>{item.name || item.url} · {locationLabel(item, t)} · {skipNote(item, t)}
               {#if matchingOriginal(item, detail.assets)}
                 <MaterialDownload {t} {request} {revision} {edition} sha256={item.sha256} />
               {/if}
@@ -65,7 +65,7 @@
       <label>{t('对照片段', 'Compare fragment')}
         <select bind:value={index}>
           {#each analysis.fragments as part, i}
-            <option value={i}>{i + 1} / {analysis.fragments.length} · {part.location}{part.name ? ' · ' + part.name : ''}
+            <option value={i}>{i + 1} / {analysis.fragments.length} · {locationLabel(part, t)}{part.name ? ' · ' + part.name : ''}
               {#if part.unreviewedText?.length} · {t('待补原文', 'Unreviewed text')} {part.unreviewedText.length}{/if}
               {#if unverifiedCount(part)} · {t('待补复核', 'Awaiting verification')} {unverifiedCount(part)}{/if}
             </option>
@@ -74,7 +74,7 @@
       </label>
       <div class="pair">
         <div>
-          <h4>{t('原本', 'Original')} · {fragment.location}</h4>
+          <h4>{t('原本', 'Original')} · {locationLabel(fragment, t)}</h4>
           {#if fragment.name}<p>{fragment.name}</p>{/if}
           <p class="source">{fragment.url}</p>
           {#if fragment.sha256}<small class="mono">SHA-256 {fragment.sha256}</small>{/if}

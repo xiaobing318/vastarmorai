@@ -126,6 +126,24 @@ async def test_managed_peer_selection_and_key_rotation(channel, manager):
     server.model.complete.assert_awaited_once()
 
 
+@pytest.mark.parametrize(("reply", "selection", "note"), [
+    ('{"selected":[1]}', [FACTS[1]], "选中 1 项"),
+    ('{"selected":[]}', [], "选中 0 项"),
+    ('{"selected":[-1]}', None, "降级"),
+])
+async def test_verification_log_distinguishes_empty_selection_from_unavailability(
+        channel, manager, caplog, reply, selection, note):
+    query = "核对原件 测试环境"
+    server.model.complete.return_value = reply
+    logger = manager.materials_sync.log
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        assert await channel(query=query) == selection
+    logs = [r.getMessage() for r in caplog.records if r.name == logger.name and "原件核读 " in r.getMessage()]
+    assert len(logs) == 1 and note in logs[0]
+    assert ("选中" in logs[0]) == (selection is not None)
+    assert all(value not in logs[0] for value in (query, reply, *FACTS))
+
+
 async def test_wait_for_supervisor_accept_before_sending(channel, monkeypatch):
     check = Mock(side_effect=[False, False, True])
     monkeypatch.setattr(client, "owns_connection", check)

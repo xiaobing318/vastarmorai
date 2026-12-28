@@ -18,6 +18,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from .admin_auth import API_PATH, AdminError
+from .request_gate import while_connected
 from .session_archive import (
     LIVE_LEASE_REFRESH, MAX_SAFE_INT, ArchiveError, _json, archive_request_source, expire_live_reservations,
     live_archive_states, lookup_live_archive, published_message_hashes, reserve_live_archive, touch_live_archive,
@@ -87,23 +88,6 @@ async def _visible_result(path: Path, archive_id: str | None, result: dict) -> d
             result = {**result, "sessions": [row for row in rows if row["id"] in states
                                              and states[row["id"]][0] == row["epoch"]]}
     return result
-
-
-async def _while_connected(request: Request, operation):
-    async def disconnected():
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-    reading = asyncio.create_task(operation)
-    closed = asyncio.create_task(disconnected())
-    try:
-        done, _ = await asyncio.wait((reading, closed), return_when=asyncio.FIRST_COMPLETED)
-        if closed in done:
-            raise ClientDisconnect
-        return reading.result()
-    finally:
-        for task in (reading, closed):
-            task.cancel()
-        await asyncio.gather(reading, closed, return_exceptions=True)
 
 
 @asynccontextmanager
@@ -260,8 +244,8 @@ def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "") -
                 if epoch is not None:
                     await confirm(archive_id, epoch, hub.read_finals(archive_id, query["messageId"],
                                                                      include_session=not query["bodyOnly"]))
-                result = await _while_connected(request, hub.read(archive_id, query["messageId"], query["cursor"],
-                                                                  wait=query["wait"], body_only=query["bodyOnly"]))
+                result = await while_connected(request, hub.read(archive_id, query["messageId"], query["cursor"],
+                                                                 wait=query["wait"], body_only=query["bodyOnly"]))
                 if epoch is not None:
                     result = {**result, "epoch": epoch}
                 return _reply(result)
@@ -295,7 +279,7 @@ def admin_live_routes(path: Path, peer, auth, cookie_name: str) -> list[Route]:
             if readers.locked():
                 raise AdminError(429, "live_busy")
             async with readers:
-                result = await _while_connected(request, peer.read(query))
+                result = await while_connected(request, peer.read(query))
                 result = await _visible_result(path, archive_id, result)
                 if auth.session(request.cookies.get(cookie_name)) is None:
                     raise AdminError(401, "login_required")

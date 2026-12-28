@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 import json
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
+import time
 
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
@@ -20,6 +22,10 @@ from .fragment_scope import serving_copy, searchable
 
 APPLICATION_ID = 0x56414D53  # VAMS
 FORMAT = 2
+
+
+def missing_assets_warning(count: int) -> str:
+    return f"{count} 个原件本轮未能复查，已失效的原件暂停引用。"
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +175,109 @@ def link_digests(db: sqlite3.Connection, version: int, path: str) -> dict[str, s
     ))
 
 
+def _checked_parameters(path: str, raw: str, source: dict, sheets: list) -> tuple[str, str, str] | None:
+    """Bind a rehashed workbook independently of unrelated product pictures and introductions."""
+    if len(sheets) not in (1, 2):
+        return None
+    try:
+        gaps = source["missingAssets"]
+        warning = source.get("warning", "")
+        if (not isinstance(gaps, list) or warning != (missing_assets_warning(len(gaps)) if gaps else "")
+                or (gaps and len(sheets) != 2) or source.get("listingConflict")
+                or source.get("retiredFields") or source.get("reviewBase")
+                or source["withdrawn"] != [] or source["missing"] != 0 or source["conflicts"] != []):
+            return None
+        facts = source["facts"]
+        downloads = facts["downloads"]
+        pictures = {item["url"] for item in gaps}
+        # A URL shared with another download or driver is not exclusively a picture package.
+        other = {uri for name, uri in downloads if name != "产品图片"}
+        other.update(driver["url"] for driver in facts.get("drivers", ()))
+        if any(not isinstance(uri, str) or uri.partition("#")[0] in pictures for uri in other):
+            return None
+        if len(pictures) != len(gaps) or any(
+            not re.fullmatch(r"https://www\.vastarmor\.com(?:\.cn)?/[^?#\s]+\.zip", url)
+            or ["产品图片", url] not in downloads or url in source.get("pageAssets", ()) for url in pictures
+        ):
+            return None
+        sku, = facts["skus"]
+        checked = source["checkedAt"]
+        stamp = datetime.fromisoformat(checked)
+        verified = stamp.date().isoformat()
+        meta, body = official_copies.page(raw)
+        invalid = set(meta.get("invalidated_sections", ()))
+        # This receipt binds the original files only. Product evidence checks
+        # the requested fields separately, including expired measurements.
+        if (not (gaps or invalid) or invalid - {"介绍图片中的已核验知识", "官网首页介绍"}
+                or meta.get("revoked_fields")):
+            return None
+        # Unchanged text can predate a successful recheck. A warning never advances its date.
+        written = str(meta["verified_at"])
+        if (date.fromisoformat(written).isoformat() != written or written > verified
+                or (written != verified and (warning or source.get("verifiedDate") != verified))):
+            return None
+        official = source["officialText"]
+        if (stamp.tzinfo is None or source["identityKey"] != f"product_detail:{sku}"
+                or not meta["source_url"] == source["url"] == source["finalUrl"]
+                or not official_copies.eligible(meta["source_url"], source)
+                or source.get("lastAttemptAt", checked) != checked or source.get("verifiedDate", verified) != verified
+                or meta.get("source_status") != "body_verified" or meta.get("transcription_status") != "verified"
+                or not isinstance(official, str)
+                or not body.startswith(official.strip() + "\n\n## 参数附件核验\n")
+                or f"- 产品编号：{sku}" not in official.splitlines()
+                or any(f"- [产品图片]({url})" not in official.splitlines() for url in pictures)
+                or not re.fullmatch("[0-9a-f]{64}", source["htmlSha256"])
+                or not source["htmlSha256"] == source["checkedHtmlSha256"] == sheets[0][3]):
+            return None
+        url, = (uri for label, uri in downloads if label == "产品参数")
+        assets = {uri: (digest, json.loads(data)) for uri, digest, data, _ in sheets}
+        digest, current = assets[url]
+        archive = f"Products/_assets/parameters/{digest}.xlsx"
+        # A restored download may have only its original URL. The caller also
+        # checks the exact digest-addressed path printed in the published audit.
+        if len(sheets) == 2:
+            stored, local = assets[archive]
+            if not digest == stored == local["sha256"]:
+                return None
+        if (not re.fullmatch("[0-9a-f]{64}", digest) or digest != current["sha256"]
+                or current["finalUrl"] != url or not current["checkedAt"] == current["hashedAt"] == checked):
+            return None
+        return warning, url, posixpath.relpath(archive, posixpath.dirname(path))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def parameter_receipts(db: sqlite3.Connection, version: int) -> dict[str, tuple[str, str, str]]:
+    """Recheck flagged parameter tables using metadata from this revision."""
+    receipts = {}
+    rows = db.execute(
+        "SELECT path,raw,source FROM documents WHERE version=? AND section='Products' AND restriction='' "
+        "AND instr(raw,'## 参数附件核验') "
+        "AND (json_extract(source,'$.warning') IS NOT NULL OR instr(raw,'invalidated_sections'))", (version,),
+    )
+    for path, raw, encoded in rows:
+        sheets = db.execute(
+            "SELECT url,assets.digest,metadata,source_pages.digest FROM links "
+            "JOIN assets USING(version,url) JOIN source_pages USING(version,path) "
+            "WHERE version=? AND path=? AND url LIKE '%.xlsx' LIMIT 3", (version, path),
+        ).fetchall()
+        if checked := _checked_parameters(path, raw, json.loads(encoded), sheets):
+            receipts[path] = checked
+    return receipts
+
+
+def snapshot_rows[T](rows: Iterable[T]) -> Iterator[T]:
+    """Share the interpreter with activity probes during CPU-heavy work after the read transaction."""
+    start = time.monotonic()
+    for row in rows:
+        # A probe reacquires the GIL many times to check peer identities and sockets.
+        # Yield between documents without delaying every row or changing process-wide scheduling.
+        if time.monotonic() - start >= 0.001:
+            time.sleep(0)
+            start = time.monotonic()
+        yield row
+
+
 def snapshot(path: Path, version: int | None = None) -> Snapshot:
     """Read metadata and text in one short transaction. Never open a BLOB here."""
     documents, restrictions, warnings, checked_at, attempted_at = {}, {}, {}, {}, {}
@@ -215,16 +324,17 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
                 checked_at[key] = verified_date
             if attempted := attempt_date(checked, last_attempt):
                 attempted_at[key] = attempted
+        receipts = parameter_receipts(db, version)
     if not documents and not has_pair:
         raise ValueError("资料库缺少文档")
     # Filtering and rehashing old copies need no database lock.
     knowledge = {}
-    for entry, raw in pairs:
+    for entry, raw in snapshot_rows(pairs):
         view = _checked_pair(entry, raw)
         if searchable(view):
             knowledge[entry["id"]] = view
     official, sources = {}, {}
-    for key, (encoded, links) in copies.items():
+    for key, (encoded, links) in snapshot_rows(copies.items()):
         record = json.loads(encoded)
         documents[key], copy = official_copies.publication(key, documents[key], record, links)
         if copy:
@@ -236,5 +346,7 @@ def snapshot(path: Path, version: int | None = None) -> Snapshot:
         ) if name in record}
         if record.get("reviewedFacts"):
             sources[key]["available"] = official_copies.available(record, links)
+        if key in receipts:
+            sources[key]["checkedParameters"] = receipts[key]
     return Snapshot(current, version, documents, restrictions, warnings, checked_at, attempted_at, knowledge,
                     official, sources)

@@ -15,6 +15,28 @@ def _truncate(value: str, limit: int) -> tuple[str, bool]:
     return value[: limit - 1].rstrip() + "…", True
 
 
+def _parameter_audit(body: str) -> str:
+    """Keep the exact section, including any qualifications under its subheadings."""
+    heading = "\n## 参数附件核验\n"
+    _, marker, rest = ("\n" + body).partition(heading)
+    if not marker or heading in rest:
+        return ""
+    section = rest.partition("\n## ")[0].rstrip()
+    return marker[1:] + section if section else ""
+
+
+def _parameter_passage(body: str, audit: str, requests: tuple[frozenset[str], ...],
+                       limit: int, reviews: tuple[ReviewedField, ...]) -> str:
+    """Put the audit ahead of footer matches and never cut through a cell."""
+    if len(audit) > limit:
+        return audit[:limit - 1].rpartition("\n")[0] + "\n…"
+    remaining = limit - len(audit) - 1
+    if remaining < 2:
+        return audit
+    identity = _specification_passage(body, requests, remaining, reviews)
+    return identity + "\n" + audit
+
+
 def _specification_passage(body: str, requests: tuple[frozenset[str], ...], limit: int,
                            reviews: tuple[ReviewedField, ...] = ()) -> str:
     """Use complete identity and specification lines, never a series marketing paragraph."""

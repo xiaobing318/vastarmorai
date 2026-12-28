@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache, wraps
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 from vastarmorai_mcp_materials import database, database_index
+from vastarmorai_mcp_materials.documents import split_front_matter
 from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, parse_document
 
 from . import coverage
@@ -24,7 +26,8 @@ _SUMMARY = ("path,title,section,CASE WHEN section='Knowledge' THEN '' ELSE url E
 _SUMMARY_KEYS = ("path", "title", "section", "sourceUrl", "sourceStatus", "verifiedAt", "warning")
 _TASK_KEYS = ("id", "kind", "status", "startedAt", "finishedAt", "progress", "report")
 _TASK_FIELDS = "id,kind,status,started,finished,progress,report"
-_ELIGIBILITY_FILTERS = {"restricted": "restricted", "citable": "verified", "metadata_only": "metadata_only"}
+_ELIGIBILITY_FILTERS = {"restricted": "restricted", "citable": "verified", "metadata_only": "metadata_only",
+                        "unverified": "unverified"}
 SECTIONS = frozenset(("", *CATEGORY_DIRECTORIES, "Knowledge"))
 ORIGINS = frozenset(("", "official", "manual"))
 STATUS_FILTERS = frozenset(("", "body_verified", "changed_unverified", "unavailable", "metadata_unchanged",
@@ -81,9 +84,35 @@ def ensure(path: Path, *, version: int | None = None, revision: str | None = Non
         return head.revision
 
 
+@dataclass(slots=True)
+class _Eligibility:
+    lock: Lock = field(default_factory=Lock)
+    states: dict[str, str] | None = None
+
+
+_eligibility_cache_lock = Lock()
+
+
 @lru_cache(maxsize=16)
-def _eligibility(path: Path, version: int, revision: str) -> dict[str, str]:
+def _eligibility_entry(path: Path, version: int, revision: str) -> _Eligibility:
     """Cache only path states, never document bodies. A withdrawal also changes the revision."""
+    return _Eligibility()
+
+
+def _eligibility(path: Path, version: int, revision: str) -> dict[str, str]:
+    # lru_cache alone permits duplicate work on concurrent misses. Never hold
+    # the cache lock during a scan or make a withdrawal wait for an older scan.
+    with _eligibility_cache_lock:
+        entry = _eligibility_entry(path, version, revision)
+    with entry.lock:
+        if entry.states is None:
+            # The previous reader may have lost this revision while we waited.
+            ensure(path, version=version, revision=revision)
+            entry.states = _read_eligibility(path, version, revision)
+        return entry.states
+
+
+def _read_eligibility(path: Path, version: int, revision: str) -> dict[str, str]:
     try:
         snapshot = database.snapshot(path, version)
     except ValueError:
@@ -259,6 +288,10 @@ def overview(path: Path) -> dict:
                 "running": _task(running, editions) if running else None, "localChanges": json.loads(local[0]) if local else []}
 
 
+def _body(raw: str) -> str:
+    return split_front_matter(raw)[1].strip()
+
+
 def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_size: int = 25, *,
               version: int | None = None, revision: str | None = None, status: str = "", source: str = "",
               origin: str = "") -> dict:
@@ -266,11 +299,26 @@ def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_si
             or status not in STATUS_FILTERS):
         raise ValueError("无效的资料分类或分页参数")
     with _view(path, version, revision) as (db, head, selected, eligibility):
-        where = ("FROM documents WHERE version=? AND (?='' OR section=?) AND (?='' OR instr(lower(raw),lower(?))>0)"
-                 " AND (?='' OR instr(lower(url), lower(?))>0)")
-        args = (selected, section, section, q, q, source, source)
+        where = "FROM documents WHERE version=? AND (?='' OR section=?)"
+        args = (selected, section, section)
+        columns = _SUMMARY
         if origin:
             where += " AND section='Knowledge'" if origin == "manual" else " AND section<>'Knowledge'"
+        if q:
+            # Reject obvious misses in SQL before splitting the visible body from its private header.
+            db.create_function("document_body", 1, _body, deterministic=True)
+            where += (" AND (instr(lower(title),lower(?))>0 OR "
+                      "(instr(lower(raw),lower(?))>0 AND instr(lower(document_body(raw)),lower(?))>0))")
+            args += (q, q, q)
+        if origin == "manual":
+            # A manual URL is an internal identifier, not the source shown to administrators.
+            columns += ",json_extract(source,'$.knowledge.dataset'),json_extract(source,'$.knowledge.state')"
+            if source:
+                where += " AND instr(lower(json_extract(source,'$.knowledge.dataset')),lower(?))>0"
+                args += (source,)
+        elif source:
+            where += " AND instr(lower(url),lower(?))>0"
+            args += (source,)
         if status in _ELIGIBILITY_FILTERS:
             db.create_function("eligibility", 1, eligibility.get)
             where += " AND eligibility(path)=?"
@@ -283,10 +331,16 @@ def documents(path: Path, section: str = "", q: str = "", page: int = 1, page_si
             where += " AND status=?"
             args += (status,)
         total = db.execute("SELECT count(*) " + where, args).fetchone()[0]
-        rows = db.execute(f"SELECT {_SUMMARY} {where} ORDER BY path LIMIT ? OFFSET ?",
+        rows = db.execute(f"SELECT {columns} {where} ORDER BY path LIMIT ? OFFSET ?",
                           (*args, page_size, (page - 1) * page_size))
-        return {"version": selected, "revision": head.revision, "items": [_summary(row, eligibility) for row in rows],
-                "total": total, "page": page, "pageSize": page_size}
+        items = []
+        for row in rows:
+            item = _summary(row, eligibility)
+            if origin == "manual":
+                item["dataset"], item["analysisState"] = row[-2:]
+            items.append(item)
+        return {"version": selected, "revision": head.revision, "items": items, "total": total,
+                "page": page, "pageSize": page_size}
 
 
 def document(db_path: Path, path: str, *, version: int | None = None, revision: str | None = None) -> dict | None:
@@ -318,4 +372,4 @@ def document(db_path: Path, path: str, *, version: int | None = None, revision: 
     return {**result, "version": selected, "revision": head.revision, "restriction": reason,
             "identity": identity[0], "identityReview": bool(identity[1]),
             "htmlArchive": "stored" if archived else "digest" if source.get("htmlSha256") else "none",
-            "body": raw.split("+++", 2)[-1].strip(), "metadata": metadata, "source": source, "assets": assets}
+            "body": _body(raw), "metadata": metadata, "source": source, "assets": assets}

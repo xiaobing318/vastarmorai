@@ -14,6 +14,7 @@
       import { stallRead } from './material-read-checks';
       import { adminApiPrefix, api, knowledgeRoot, setCsrf } from '../src/api';
       import MaterialKnowledge from '../src/MaterialKnowledge.svelte';
+      import MaterialEvidence from '../src/MaterialEvidence.svelte';
       import '../src/app.css';
 
       const $ = selector => document.querySelector(selector);
@@ -126,7 +127,10 @@
                   {kind:'fact',index:1,row:7,decision:'supported',stage:'verify',evidence:1},
                   {kind:'fact',index:0,row:6,decision:'conflict',stage:'verify',evidence:-1,manual:'rejected'}]},
               {location: '表格末页', candidates: ['已核', '遗漏'], rows: [41, 42], text: '整行。半行', unreviewedText: [[3, 5]],
-                actualByStage: {understand:'low'}, proofs: [{kind:'fact',index:0,row:41,stage:'verify',decision:'supported',evidence:0}]}],
+                actualByStage: {understand:'low'}, proofs: [{kind:'fact',index:0,row:41,stage:'verify',decision:'supported',evidence:0}]},
+              {location: '图表', records: Array.from({length: 23}, (_, i) => ({metric: 'rate', median: i % 2})),
+                proofs: [{kind:'record',index:22,stage:'verify',decision:'supported',evidence:22},
+                  {kind:'record',index:0,stage:'verify',decision:'uncertain',evidence:-1}]}],
           }});
           expect(options.headers.get('X-CSRF-Token') === 'csrf' && options.method === 'POST', 'Missing CSRF');
           if (op === 'upload') {
@@ -621,6 +625,88 @@
         await decide('拒绝');
         expect(calls.at(-1).kind === 'fact' && calls.at(-1).fact === 1 && calls.at(-1).fragment === 6 &&
           calls.at(-1).action === 'reject', 'Unverified occurrence rejection used the wrong position');
+        await click('.records button', '查看');
+        await part(7);
+        await click('.compare summary');
+        const byNumber = '.compare select[aria-label="按原始编号查看记录"]';
+        const decisionsFilter = '.pair select[aria-label="查看复核结果"]';
+        await choose(byNumber, '22');
+        expect(!$(decisionsFilter) && !$('.unverified') && $('.pair article article strong').textContent === '原生记录 23',
+          'The decision did not follow the native record by its source number');
+        await choose(byNumber, '20');
+        expect($('.unverified')?.textContent.includes('原生记录 21') && !$('.pair').textContent.includes('撤销核准')
+          && !$('.pair').textContent.includes('确认并发布'), 'An unverified reading borrowed an actionable decision');
+        await choose(byNumber, '-1');
+        expect($('.compare pre') && $(decisionsFilter).value === 'pending', 'Full JSON did not restore decision filters');
+        await choose(byNumber, '22');
+        await click('.pair button', '返回复核列表');
+        expect(!$('.compare details').open && $(decisionsFilter).value === 'pending', 'Lost the previous review filter');
+        await click('.compare summary');
+        await choose(byNumber, '22');
+        await click('.pair button', '撤销核准');
+        expect($('dialog[open]:not(.pair)').textContent.includes('原生记录 23'), 'Wrong record confirmation');
+        await decide('撤销核准');
+        expect(calls.at(-1).kind === 'record' && calls.at(-1).fact === 22 && calls.at(-1).fragment === 7
+          && calls.at(-1).action === 'revoke', 'Wrong record occurrence on duplicate input');
+        // Use a short final page and repeated values to check the source position, not the string.
+        const page = async (selector, expected) => {
+          const more = $(selector);
+          more.focus();
+          await click(selector);
+          expect(document.activeElement.matches('[data-page-start]') && document.activeElement.textContent === expected,
+            'Lost the first newly revealed item in ' + selector);
+        };
+        await unmount(app);
+        const t = (zh, en) => zh;
+        data.entries = Array.from({length: 43}, (_, i) => ({...record, id: 'file-' + i, name: '测试 ' + (i + 1) + '.txt'}));
+        app = mount(MaterialKnowledge, {target: $('#app'), props: {
+          t, request: api, revision: 'r1', busy: false, active: {version: 1}, overview: {}, onrefresh: async () => {},
+        }});
+        await settle();
+        await page('.records > .text-action', data.entries[20].name);
+        await page('.records > .text-action', data.entries[40].name);
+        expect(!$('.records > .text-action') && document.querySelectorAll('.records article').length === 43,
+          'Last imports page missing or repeated');
+        const search = $('.knowledge input[type=search]');
+        const view = document.querySelectorAll('.records article button[aria-haspopup=dialog]')[40];
+        // A layout change behind a modal can leave a restored keyboard target off screen.
+        for (const moved of [false, true]) {
+          view.focus();
+          view.click();
+          await settle();
+          const pair = $('.pair[open]');
+          const closed = new Promise(resolve => pair.addEventListener('close', resolve, {once: true}));
+          window.scrollTo(0, 0);
+          expect(view.getBoundingClientRect().top > innerHeight, 'Expected the opener below the viewport');
+          pair.close();
+          if (moved) search.focus();
+          await closed;
+          await settle();
+          const rect = view.getBoundingClientRect();
+          if (moved) {
+            expect(document.activeElement === search && rect.top > innerHeight, 'Close scrolled away from the filter');
+          } else {
+            expect(document.activeElement === view && rect.top >= 0 && rect.bottom <= innerHeight,
+              'Restored detail opener is outside the viewport');
+          }
+        }
+        input(search, '测试');
+        await settle();
+        const more = $('.records > .text-action');
+        more.focus();
+        more.click();
+        search.focus();
+        await settle();
+        expect(document.activeElement === search, 'Pagination stole focus from the filter');
+
+        await unmount(app);
+        const records = Array.from({length: 46}, () => ({metric: 'rate', median: 3}));
+        const proofs = records.slice(0, 23).map((_, index) => ({kind:'record',index,stage:'verify',decision:'uncertain',evidence:-1}));
+        app = mount(MaterialEvidence, {target: $('#app'), props: {t, part: {records, proofs}}});
+        await click('.unverified summary');
+        await page('.unverified .text-action', '原生记录 44');
+        await page('#app > .text-action', '原生记录 21');
+        expect(!$('#app .text-action') && !$('#app button'), 'Read-only pagination created an action');
         $('#result').textContent = 'passed';
       } catch (error) {
         $('#result').textContent = error.stack || String(error);

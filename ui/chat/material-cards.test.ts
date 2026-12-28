@@ -1,7 +1,7 @@
 import { render } from 'svelte/server';
 import { afterEach, expect, it, vi } from 'vitest';
 import MaterialCards from '$lib/services/MaterialCards.svelte';
-import { fit, imageURL, MAX_ZOOM, move, TILE, visibleTiles } from '$lib/services/material-cards';
+import { fit, imageURL, MAX_ZOOM, move, observeCard, TILE, visibleTiles } from '$lib/services/material-cards';
 
 const chart = { width: 7680, height: 4320 };
 const frame = { width: 1280, height: 720 };
@@ -27,6 +27,28 @@ it('shows three placeholders without exposing stale labels, references or endpoi
 	}
 	expect(render(MaterialCards, { props: { items: [] } }).body).not.toContain('<section');
 	expect(render(MaterialCards, { props: { items: items.slice(0, 3) } }).body).not.toContain('aria-expanded');
+});
+
+it('tracks the last visibility change when a single delivery crosses the viewport twice', () => {
+	let deliver!: (entries: { isIntersecting: boolean }[]) => void;
+	const observe = vi.fn();
+	const disconnect = vi.fn();
+	vi.stubGlobal('IntersectionObserver', class {
+		observe = observe;
+		disconnect = disconnect;
+		constructor(callback: typeof deliver) {
+			deliver = callback;
+		}
+	});
+	const card = {} as HTMLElement;
+	const update = vi.fn();
+	const stop = observeCard(card, update);
+	expect(observe).toHaveBeenCalledWith(card);
+	deliver([{ isIntersecting: false }, { isIntersecting: true }]);
+	deliver([{ isIntersecting: true }, { isIntersecting: false }]);
+	expect(update.mock.calls).toEqual([[true], [false]]);
+	stop();
+	expect(disconnect).toHaveBeenCalledTimes(1);
 });
 
 it('fits portrait pages and centers images smaller than the viewer', () => {

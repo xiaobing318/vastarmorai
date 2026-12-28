@@ -256,3 +256,36 @@ async def test_only_main_site_originals_get_extended_transfer_time(monkeypatch, 
         transport.deadline = clock[0] + 10
         await transport.get(ORIGIN + "/static/file.gif", asset=True)
     assert limits == [75, 150, 45, 75, 9.5]
+
+
+@pytest.mark.parametrize(("asset", "round_limit", "expected"), [
+    (True, 900, [150, 150, 180, 240, 600]),
+    (True, 173, [150, 150, 173, 173, 173]),
+    (True, 25, [25, 25, 25, 25, 25]),
+    (False, 900, [75, 75, 75, 75]),
+])
+async def test_transfer_time_tracks_received_original_bytes_only(monkeypatch, clock, asset, round_limit, expected):
+    # Inspect the request scope directly. No network, real-time delay, or test-specific timeouts.
+    periods = []
+    start = None
+
+    async def chunks():
+        mb = 1024 * 1024
+        for length in [mb - 1, 1, 2 * mb, *([15 * mb] if asset else [])]:
+            periods.append(round(anyio.current_effective_deadline() - start, 2))
+            yield b"." * length
+        periods.append(round(anyio.current_effective_deadline() - start, 2))
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        nonlocal start
+        start = anyio.current_effective_deadline() - min(150 if asset else 75, round_limit)
+        assert kwargs["extensions"]["timeout"]["read"] == 20
+        yield httpcore.Response(200, headers={"content-length": str((18 if asset else 3) * 1024 * 1024)},
+                                content=chunks())
+
+    async with Fetcher(lambda: False) as transport:
+        transport.deadline = clock[0] + round_limit
+        monkeypatch.setattr(transport.pool, "stream", stream)
+        await transport.get(ORIGIN + ("/static/test.gif" if asset else "/"), asset=asset)
+        assert periods == expected and transport.in_flight == 0

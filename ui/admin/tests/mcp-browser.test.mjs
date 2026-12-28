@@ -59,6 +59,8 @@ async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {
   // keep the load event open until the page has checked the painted frames.
   const done = Promise.withResolvers();
   const vite = await createServer({
+    root: path.resolve(import.meta.dirname, '..'),
+    configLoader: 'runner',
     logLevel: 'error',
     plugins: waitForLayout ? [{
       name: 'browser-layout-test',

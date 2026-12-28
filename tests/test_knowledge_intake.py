@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import CancelledError
 from contextlib import asynccontextmanager
 import hashlib
+import threading
 from types import SimpleNamespace
 
+import anyio
+import httpcore
 import httpx
 import pytest
 
@@ -127,6 +131,65 @@ def test_local_images_are_batch_scoped_and_required(queue):
     assert queue.load(job, 1)["related"] == {"../pictures/a%20b.png": _PNG}
 
 
+@pytest.mark.parametrize("ref", [
+    "/assets/photo.png", "https://example.org/photo.png", "//example.org/photo.png",
+    "../../photo.png", "%2Fassets/photo.png", "%2e%2e/%2e%2e/photo.png",
+    r"..\photo.png", "file:///photo.png", "https://[invalid", "%ff.png", "",
+])
+def test_local_image_reference_never_falls_back_to_a_batch_or_external_path(ref):
+    page = f'<img alt="" src="/decor.png"><img src="{ref}?sample=hidden#private">'.encode()
+    with pytest.raises(ValueError, match="相对路径") as err:
+        knowledge_web.local_images("docs/page.html", page, lambda _: pytest.fail("invalid lookup"))
+    assert "公开网页" in str(err.value)
+    assert not any(s in str(err.value) for s in ("example.org", "photo.png", "hidden", "private"))
+
+
+@pytest.mark.parametrize(("image", "reason", "hint"), [
+    (None, "missing", "同一批次"), (b"not an image", "format", "格式"), (_PNG, "size", "32 MiB"),
+])
+def test_local_image_issue_is_specific_and_numbered(monkeypatch, image, reason, hint):
+    page = (b'<img src="/decor.png" alt=""><img src="a.png"><img src="a.png">'
+            b'<img src="../b.png?sample=hidden#private">')
+    if reason == "size":
+        monkeypatch.setattr(knowledge_web, "MAX_BYTES", len(page) + len(_PNG) + 1)
+    with pytest.raises(ValueError, match=hint) as err:
+        knowledge_web.local_images("docs/info.htm", page, {"docs/a.png": _PNG, "b.png": image}.get)
+    assert (err.value.reason, err.value.position) == (reason, 2)
+    assert "hidden" not in str(err.value) and "private" not in str(err.value)
+
+
+def test_body_image_number_ignores_an_earlier_decorative_use_of_the_same_source():
+    page = (b'<img alt="" src="a.png"><img src="b.png"><img src="b.png">'
+            b'<img role="none" src="decor.png"><img src="a.png">')
+    for available, missing in (("a.png", 1), ("b.png", 2)):
+        with pytest.raises(knowledge_web.LocalImageError) as err:
+            knowledge_web.local_images("page.html", page, {available: _PNG}.get)
+        assert (err.value.position, err.value.reason) == (missing, "missing")
+    images, warnings = knowledge_web.local_images("page.html", page, lambda _: _PNG)
+    assert list(images) == ["a.png", "b.png", "decor.png"] and not warnings
+
+
+async def test_local_html_upload_reports_reference_then_accepts_corrected_copy(queue, server):
+    async with _client(server) as client:
+        current = (await client.get(_ROOT + "status")).raise_for_status().json()
+        uid = (await client.post(_ROOT + "create", json={"dataset": "网页", "revision": current["revision"]})).json()["id"]
+
+        async def upload(name, raw):
+            return await client.post(_ROOT + "upload", params={"id": uid, "name": name}, headers=_BINARY, content=raw)
+
+        assert (await upload("images/a.png", _PNG)).status_code == 200
+        invalid = await upload("page.html", b'<img src="/images/a.png?sample=hidden">')
+        assert invalid.status_code == 400
+        assert invalid.json()["error"] == "invalid_fields"
+        assert invalid.json()["imageIssue"] == {"reason": "reference", "position": 1}
+        assert "相对路径" in invalid.json()["detail"] and "hidden" not in invalid.text
+        corrected = b'<img src="images/a.png"><img src="/optional.png" role="presentation">'
+        result = (await upload("page.html", corrected)).raise_for_status().json()
+        assert result["size"] == len(corrected) + len(_PNG)
+        assert result["warnings"] == ["有 1 张装饰性配图未保存"]
+        assert (await client.post(_ROOT + "control", json={"id": uid, "action": "cancel"})).status_code == 200
+
+
 def _publish(queue, data, name="first.txt"):
     class Publisher:
         def capture(self):
@@ -141,6 +204,23 @@ def _publish(queue, data, name="first.txt"):
             "fragments": [{"location": "正文", "facts": ["甲"], "pending": ["乙"], "approved": ["甲"]}]}
     knowledge_store.publish(repo, Publisher(), [item], lambda: False)
     return item["id"]
+
+
+@pytest.mark.parametrize("action", ["withdraw", "revoke", "reject"])
+def test_rotation_preempts_completed_work_for_safety_and_renews_its_claim(queue, action):
+    original = _publish(queue, b"hello")
+    revision = queue.repository.head().revision
+    uid = queue.enqueue([original], revision)
+    job = queue.next_job()
+    queue.save(job, 0, {"state": "skipped"}, complete="已处理")
+    urgent = queue.enqueue([original], revision, action=action)
+    assert queue.cancelled(job)
+    safety = queue.next_job(defer_inference=True)
+    assert safety["id"] == urgent
+    queue.finish(safety)
+    resumed = queue.next_job(defer_inference=True)
+    assert resumed["id"] == uid and resumed["done"] == 1 and resumed["token"] != job["token"]
+    assert queue.read(resumed, 0) == {"state": "skipped"}
 
 
 def test_unchanged_and_replacement_and_model_work(queue):
@@ -216,6 +296,106 @@ async def test_public_html_fetch_limits_and_redirects(monkeypatch):
         await knowledge_web.fetch_page(site)
 
 
+async def test_public_html_transfer_credits_only_received_required_bytes(monkeypatch):
+    site = "https://example.org/"
+    html = b'<img src="a"><img src="b"><img alt="" src="decoration">'
+    mib = 1024 ** 2
+    deadlines, limits = [], []
+
+    class Pool(_Pool):
+        @asynccontextmanager
+        async def stream(self, method, url, *, extensions, **options):
+            limits.append(extensions["timeout"])
+            page = url == site
+            sizes = {"a": [mib // 2 - len(html)], "b": [mib // 2 - 1, 1, 2 * mib, 15 * mib, mib],
+                     "decoration": [len(_PNG)]}
+            lengths = [len(html)] if page else sizes[url.removeprefix(site)]
+
+            async def body():
+                for index, size in enumerate(lengths):
+                    deadlines.append(anyio.current_effective_deadline())
+                    prefix = html if page else _PNG if not index else b""
+                    yield prefix.ljust(size, b".")
+                deadlines.append(anyio.current_effective_deadline())
+
+            headers = {"content-length": str(sum(lengths)), "content-type": "text/html" if page else "image/png"}
+            yield httpcore.Response(200, headers=headers, content=body())
+
+    monkeypatch.setattr(knowledge_web.network, "public_connection_pool", lambda: Pool({}))
+    start = anyio.current_time()
+    _, _, images, warnings = await knowledge_web.fetch_page(site)
+    assert list(images) == ["a", "b", "decoration"] and not warnings
+    assert all(limit == {"connect": 35, "read": 20, "write": 5, "pool": 5} for limit in limits)
+    assert deadlines[0] - start == pytest.approx(60, abs=1)
+    assert [round(d - deadlines[0]) for d in deadlines[:10]] == [0, 0, 0, 0, 0, 0, 30, 90, 540, 540]
+    assert deadlines[-1] == deadlines[-2] and deadlines[-1] - anyio.current_time() <= 10
+
+
+async def test_public_html_decoration_deadline_keeps_body_and_required_images(monkeypatch):
+    site = "https://example.org/"
+    html = b'<img alt="" src="slow"><img src="a"><img alt="" src="last">'
+    calls = []
+
+    class Pool(_Pool):
+        @asynccontextmanager
+        async def stream(self, method, url, **options):
+            calls.append(url)
+            if url == site + "slow":
+                await anyio.sleep_forever()
+            async with super().stream(method, url, **options) as response:
+                yield response
+
+    routes = {site: (200, [(b"content-type", b"text/html")], html), site + "a": (200, [], _PNG)}
+    monkeypatch.setattr(knowledge_web.network, "public_connection_pool", lambda: Pool(routes))
+    monkeypatch.setattr(knowledge_web, "_DECORATION_SECONDS", 0.01)
+    async with asyncio.timeout(3):
+        result = await knowledge_web.fetch_page(site)
+    assert calls == [site, site + "a", site + "slow"]
+    assert result == (site, html, {"a": _PNG}, ["有 2 张装饰性配图未保存"])
+
+
+async def test_public_html_required_deadline_rejects_preview_and_same_draft_can_retry(server, monkeypatch):
+    site = "https://example.org/"
+    html = b'<img src="chart.png">'
+    stalled = True
+
+    class Pool(_Pool):
+        @asynccontextmanager
+        async def stream(self, method, url, **options):
+            if stalled and url != site:
+                await anyio.sleep_forever()
+            async with super().stream(method, url, **options) as response:
+                yield response
+
+    routes = {site: (200, [(b"content-type", b"text/html")], html), site + "chart.png": (200, [], _PNG)}
+    monkeypatch.setattr(knowledge_web.network, "public_connection_pool", lambda: Pool(routes))
+    async with _client(server) as client:
+        current = (await client.get(_ROOT + "status")).raise_for_status().json()
+        uid = (await client.post(_ROOT + "create", json={"dataset": "网页", "revision": current["revision"]})).json()["id"]
+        async with asyncio.timeout(3):
+            with monkeypatch.context() as short:
+                short.setattr(knowledge_web, "_PAGE_SECONDS", 0.01)
+                error = await client.post(_ROOT + "url", json={"id": uid, "url": site})
+            assert error.status_code == 400 and "时限" in error.json()["detail"]
+            stalled = False
+            preview = (await client.post(_ROOT + "url", json={"id": uid, "url": site})).raise_for_status().json()
+        assert preview == {"name": site, "size": len(html) + len(_PNG), "warnings": [], "change": "new"}
+        assert (await client.post(_ROOT + "control", json={"id": uid, "action": "cancel"})).status_code == 200
+
+
+@pytest.mark.parametrize("failure", [httpcore.ReadTimeout, httpcore.ConnectError])
+async def test_public_html_network_diagnostics_distinguish_timeout(monkeypatch, failure):
+    class Pool(_Pool):
+        async def __aenter__(self):
+            raise failure("private diagnostics")
+
+    monkeypatch.setattr(knowledge_web.network, "public_connection_pool", lambda: Pool({}))
+    with pytest.raises(ValueError) as caught:
+        await knowledge_web.fetch_page("https://example.org/?test=private")
+    assert ("时限" in str(caught.value)) == (failure is httpcore.ReadTimeout)
+    assert "private" not in str(caught.value)
+
+
 @pytest.fixture
 async def server(queue, tmp_path, monkeypatch):
     directory = tmp_path / "admin"
@@ -237,6 +417,102 @@ async def _client(app):
         login = await client.post(admin_auth.API_PATH + "/login", json={"password": _PASSWORD})
         client.headers["X-CSRF-Token"] = login.json()["csrfToken"]
         yield client
+
+
+async def test_public_html_disconnect_stops_fetch_before_staging(queue, server, monkeypatch):
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def slow_fetch(url):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    async def disconnected(scope, receive, send):
+        consumed = False
+
+        async def next_message():
+            nonlocal consumed
+            if consumed:
+                await started.wait()
+                return {"type": "http.disconnect"}
+            event = await receive()
+            consumed = not event.get("more_body", False)
+            return event
+
+        await server(scope, next_message if scope["path"] == _ROOT + "url" else receive, send)
+
+    monkeypatch.setattr(knowledge_web, "fetch_page", slow_fetch)
+    async with _client(disconnected) as client:
+        current = (await client.get(_ROOT + "status")).raise_for_status().json()
+        uid = (await client.post(_ROOT + "create", json={"dataset": "网页", "revision": current["revision"]})).json()["id"]
+        async with asyncio.timeout(3):
+            response = await client.post(_ROOT + "url", json={"id": uid, "url": "https://example.org/"})
+        assert response.status_code == 204 and started.is_set() and closed.is_set()
+        with queue._db() as db:
+            assert not db.execute("SELECT 1 FROM pieces WHERE job=?", (uid,)).fetchall()
+        assert (await client.post(_ROOT + "control", json={"id": uid, "action": "cancel"})).status_code == 200
+
+
+@pytest.mark.parametrize("phase", ["waiting", "late", "finishing", "writing", "maintenance"])
+async def test_public_html_stop_cancels_read_but_drains_admitted_upload(server, queue, monkeypatch, phase):
+    gate = server.state.writes
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    upload = queue.upload
+    staged = []
+
+    async def fetch(url):
+        if phase in {"waiting", "late"}:
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                if phase != "late":
+                    raise
+        if phase == "finishing":
+            gate.begin_stop()
+        if phase == "maintenance":
+            assert not gate.drain()
+            gate.resume()
+        return url, b"<p>text</p>", {}, []
+
+    def stage(*args):
+        if phase == "writing":
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        staged.append(True)
+        return upload(*args)
+
+    monkeypatch.setattr(knowledge_web, "fetch_page", fetch)
+    monkeypatch.setattr(queue, "upload", stage)
+    async with _client(server) as client:
+        current = (await client.get(_ROOT + "status")).raise_for_status().json()
+        uid = (await client.post(_ROOT + "create", json={"dataset": "网页", "revision": current["revision"]})).json()["id"]
+        pending = asyncio.create_task(client.post(_ROOT + "url", json={"id": uid, "url": "https://example.org/"}))
+        try:
+            async with asyncio.timeout(3):
+                if phase in {"waiting", "late", "writing"}:
+                    await entered.wait()
+                    assert gate.active == 1
+                    gate.begin_stop()
+                    if phase == "writing":
+                        assert not gate.streams
+                        release.set()
+                response = await pending
+        finally:
+            release.set()
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        if phase in {"maintenance", "writing"}:
+            assert response.status_code == 200 and staged == [True]
+        else:
+            assert response.status_code == 503 and response.headers["X-Vastarmor-Gate"] == "stopping"
+            assert not staged
+        assert not gate.streams and not gate.active and not gate.failed
+        assert gate.finish_stop(timeout=0) == 0
 
 
 async def test_binary_upload_requires_correct_api_session_and_csrf(queue, server, monkeypatch):
@@ -328,7 +604,7 @@ def test_cancelled_processing_not_restarted_after_history_rollover(queue):
     identifier = _publish(queue, b"hello")
     revision = queue.repository.head().revision
     uid = queue.enqueue([identifier], revision)
-    assert queue.next_job(urgent_only=True) is None
+    assert queue.next_job(defer_inference=True) is None
     assert queue.status()[0]["status"] == "queued"
     queue.control(uid, "owner", "cancel")
     with queue._db() as db:

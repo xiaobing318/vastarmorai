@@ -666,6 +666,29 @@ async def test_documents_overlap_but_publish_once_in_source_order(pair, repo, mo
         assert sku in repo.sources()[path]["understanding"]["fragments"][0]["summary"]
 
 
+async def test_sharing_model_keeps_parallel_documents_in_order(pair, repo, monkeypatch):
+    engine, probe, other = pair
+    head, calls = repo.head(), []
+    both = asyncio.Barrier(2)
+
+    async def answer(client, slot, fragment, context):
+        calls.append(fragment["text"])
+        await both.wait()
+        return {**knowledge_understand.extract(fragment), "summary": "配置"}
+
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    async with asyncio.timeout(5):
+        assert await engine.step(probe, interleave=True)
+        assert len(calls) == 2 and list(engine.paths) == [_KEY, other]
+        assert not engine.batch and not engine.failures and repo.head() == head
+        for _ in range(4):
+            if not await engine.step(probe, interleave=True):
+                break
+    assert len(calls) == 2 and repo.head().active == head.active + 1
+    assert not engine.paths and not engine.batch and not engine.failures
+    assert set(repo.snapshot().official) == {_KEY, other}
+
+
 @pytest.mark.parametrize("failure", ["inference", "publish"])
 async def test_failed_lane_isolated_and_healthy_copy_published(pair, repo, monkeypatch, failure, caplog):
     caplog.set_level("DEBUG")
@@ -781,15 +804,11 @@ async def test_parallel_summary_and_difference_wait_for_all_fragments(repo):
     assert result["overview"] == "全文" and result["difference"] == "变更"
 
 
-@pytest.mark.parametrize("phase", ["read", "review"])
-@pytest.mark.parametrize("resume_width", [1, 2])
-async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
-        parallel, repo, monkeypatch, phase, resume_width):
+def _two_page_manual(engine, repo):
     from tests.test_knowledge_files import _pdf
     from tests.test_materials_reviews import _prepare, ORIGIN
-    from vastarmorai_service_manager.materials_sync import adapters, knowledge_files
+    from vastarmorai_service_manager.materials_sync import adapters
 
-    engine, probe = parallel
     repo.restrict({_KEY: "仅测试分页附件"})
     path, url = "ServiceSupport/UserManual/index.md", ORIGIN + "/static/upload/manual.pdf"
     record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
@@ -797,6 +816,62 @@ async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
                              facts={"applies_to": "graphics_cards"}, asset_urls=(url,), source_only=True)
     _prepare(repo, [record], _pdf())
     official.request(engine.scheduler, repo.head().revision)
+    return path
+
+
+@pytest.mark.parametrize("new_batch", [False, True])
+async def test_sharing_model_resumes_positions_and_proofs_before_publication(worker, repo, monkeypatch, new_batch):
+    engine, probe = worker
+    path = _two_page_manual(engine, repo)
+    head, rounds = repo.head(), []
+    generate = engine.vision.generate
+
+    async def record(probe, operation, cancelled):
+        rounds[-1].append(operation.purpose)
+        if operation.purpose == "synthesize":
+            assert len(operation.keywords["fragments"]) == 2
+            return "两页综合"
+        return await generate(probe, operation, cancelled)
+
+    persist = official._persist
+
+    async def checkpoint(pool, save, draft):
+        await persist(pool, save, draft)
+        if new_batch and len(rounds) == 1 and draft["fragments"]:
+            # A batch arriving while no model request is in flight must get a turn too.
+            engine.queue.additions += 1
+
+    monkeypatch.setattr(engine.vision, "generate", record)
+    monkeypatch.setattr(official, "_persist", checkpoint)
+    for i in range(8):
+        rounds.append([])
+        assert await engine.step(probe, interleave=not new_batch or i > 0)
+        assert not engine.failures and not engine.trials
+        if i == 0:
+            assert list(engine.paths) == [path] and not engine.batch
+        if repo.head() != head:
+            break
+        assert not repo.sources()[path].get("reviewedFacts")
+        if not engine.batch:
+            engine = official.OfficialWorker(engine.vision)
+    assert repo.head().active == head.active + 1
+    assert [r for r in rounds if r][:2] == [["validity", "understand"]] * 2
+    assert sum(r.count("understand") for r in rounds) == 2
+    assert sum(r.count("synthesize") for r in rounds) == 1
+    assert sum(bool("verify" in r) for r in rounds) == 2
+    source = repo.sources()[path]
+    assert [p["location"] for p in source["understanding"]["fragments"]] == ["PDF 第 1 页", "PDF 第 2 页"]
+    assert [(f["locator"], f["text"]) for f in source["reviewedFacts"]] == [("PDF 第 1 页", "Hello")]
+
+
+@pytest.mark.parametrize("phase", ["read", "review"])
+@pytest.mark.parametrize("resume_width", [1, 2])
+async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
+        parallel, repo, monkeypatch, phase, resume_width):
+    from vastarmorai_service_manager.materials_sync import knowledge_files
+
+    engine, probe = parallel
+    path = _two_page_manual(engine, repo)
     calls, renders = [], []
     second = asyncio.Event()
     blocked = True

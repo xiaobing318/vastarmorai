@@ -37,6 +37,35 @@ def _search(entries, query, *, limit=5, settings=SETTINGS):
     return reply, candidates
 
 
+def test_measurement_caption_distinguishes_groups_without_inventing_a_prompt_length():
+    from vastarmorai_service_manager.materials_sync import preview_refs
+
+    for group in ("throughput_4k", "throughput_16k", "qualitative"):
+        row = _record(split=group, channel="speed", mode="off", pp=0, metric="output_tps")
+        caption = preview_refs._record_caption(row)
+        assert caption.startswith(group + " 生成 128 ")
+        assert "输入" not in caption and "×2" in caption
+
+
+def test_measurement_caption_distinguishes_the_approved_load_on_each_image():
+    from types import SimpleNamespace
+    from vastarmorai_service_manager.materials_sync import preview_refs
+
+    entries = _library(*[_entry(records=[_record(pp=count)]) for count in (512, 2048)])
+    _, candidates = _search(entries, "R9700 双卡并发8 原生批量总吞吐量")
+    snapshot = SimpleNamespace(knowledge=entries)
+    assert len(candidates) == 2
+    labels = set()
+    for item in candidates:
+        caption = preview_refs._caption(snapshot, item, {}, True)
+        row = entries[item["owner"]]["fragments"][0]["records"][0]
+        assert caption.startswith(f"输入 {row['pp']} 生成 {row['tg']} ")
+        assert "R9700 ×2" in caption and "并发 8" in caption
+        assert len(caption) <= 96 and "private.pdf" not in caption
+        labels.add(caption)
+    assert len(labels) == 2
+
+
 def test_record_coverage_before_semantic_rank_and_review_fallback(monkeypatch):
     pair = [_record(), _record(3, 218.4)]
     entries = _library(_entry(records=[pair[0]]), _entry(records=pair),

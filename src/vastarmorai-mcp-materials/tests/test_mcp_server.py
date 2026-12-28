@@ -216,6 +216,8 @@ def test_mcp_2025_06_18_handshake_lists_and_calls_all_tools() -> None:
             assert "不能据此确认唯一原因或排除硬件问题" in descriptions["get_service_support_info"]
             assert "不把资料适用范围的说明当作官网原文引述" in descriptions["get_service_support_info"]
             assert "供电接口" in descriptions["get_products_info"]
+            assert "保留“参数表”" in descriptions["get_products_info"]
+            assert "省略参数附件核验记录" in descriptions["get_products_info"]
             assert "不能据此断定整套散热系统正常" in descriptions["get_products_info"]
             assert "publishedDate" in descriptions["get_social_media_info"]
             assert "驱动、安装、质保和故障问题改用 get_service_support_info" in descriptions[

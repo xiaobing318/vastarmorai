@@ -8,7 +8,7 @@ import pytest
 from tests.test_knowledge_search import CONFIG
 from tests.test_knowledge_store import _KEY, _OTHER, _PATH, _publish, _request, _withdraw, repo
 from tests.test_preview_selection_loopback import _image, _LEFT, _SHARED
-from vastarmorai_mcp_materials import knowledge_verify as channel, preview_client
+from vastarmorai_mcp_materials import knowledge, knowledge_verify as channel, preview_candidates, preview_client
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
 
@@ -96,6 +96,57 @@ async def test_withdrawal_after_registration_preserves_official_safe_answer(repo
     assert not reply.meta and "AH-TEST" not in reply.model_dump_json()
     assert result["materialsEpoch"] == repo.head().epoch and result["responseMode"] == "source_unverified"
     assert reply.content[0].text.endswith("SAFE_ANSWER:\n" + result["safeAnswer"])
+
+
+@pytest.mark.parametrize("event", ["replace", "withdraw", "restrict", "repeat", "failure"])
+@pytest.mark.parametrize("preview", [True, False])
+async def test_revision_changes_inside_knowledge_search(reader, repo, monkeypatch, event, preview):
+    mcp, _ = reader
+    initial = repo.head()
+    search = knowledge.search
+    attempts = []
+
+    def changing(*args):
+        result = search(*args)
+        attempts.append(preview_candidates.enabled())
+        if len(attempts) == 1:
+            assert result["results"] == [{"content": _OLD}]
+            if event == "replace":
+                _publish(repo, _text(repo, _NEW))
+            elif event == "withdraw":
+                _withdraw(repo)
+            else:
+                repo.restrict({_PATH: "正文待复核"})
+                if event == "failure":
+                    raise RuntimeError("资料已经变化，请重新查询")
+        elif event == "repeat":
+            repo.restrict({_KEY: "官网待复核"})
+        return result
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Discarded candidates must never be registered")
+
+    monkeypatch.setattr(knowledge, "search", changing)
+    monkeypatch.setattr(channel, "configured", lambda: preview)
+    monkeypatch.setattr(preview_client, "register", unexpected)
+    query = {"query": "海马计划"}
+    if event in {"failure", "repeat"}:
+        message = "录入资料暂不可用" if event == "failure" else "资料已变化"
+        with pytest.raises(ToolError, match=message) as error:
+            await mcp.call_tool(KNOWLEDGE_TOOL, query)
+        assert attempts == ([preview] if event == "failure" else [preview, False])
+        assert _OLD not in str(error.value)
+        return
+    reply = await mcp.call_tool(KNOWLEDGE_TOOL, query)
+    assert attempts == [preview, False]
+    assert not reply.meta and _OLD not in reply.model_dump_json()
+    latest = repo.head()
+    if event == "restrict":
+        assert latest.active == initial.active and latest.epoch > initial.epoch
+    result = reply.structuredContent
+    assert (result["materialsVersion"], result["materialsEpoch"]) == (latest.active, latest.epoch)
+    assert result["results"] == ([{"content": _NEW}] if event == "replace" else [])
+    assert json.loads(reply.content[0].text) == result
 
 
 async def test_second_change_aborts_without_returning_stale_text(reader, repo, monkeypatch):

@@ -1,11 +1,40 @@
 """Offline coverage of the small Linux package acceptance runner."""
 
+from contextlib import asynccontextmanager, nullcontext
+from hashlib import sha256
+import json
 from types import SimpleNamespace
+import zlib
 
 import httpx
 import pytest
 
 from tests import knowledge_live as live
+
+
+@pytest.mark.parametrize("hybrid", [True, False])
+@pytest.mark.parametrize("stop", [{"unreleased": 1}, {"reasonCode": "unreleased"}])
+def test_automatic_wait_distinguishes_a_temporary_pause_from_a_permanent_stop(monkeypatch, tmp_path, hybrid, stop):
+    states = iter([{"visionStatus": "paused"}, {"visionStatus": "unavailable", "visionProgress": stop}])
+    monkeypatch.setattr(live, "_status", lambda _: {"entries": [{"state": "pending"}], "jobs": []})
+    monkeypatch.setattr(live.materials_live, "status", lambda _: next(states))
+    monkeypatch.setattr(live.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="已停派"):
+        live._wait(None, tmp_path, hybrid, small=True)
+    assert not list(states)
+
+
+@pytest.mark.parametrize("hours", ["0", "25", "-1", "1.5"])
+def test_bad_live_deadline_is_rejected_before_any_test_setup(monkeypatch, hours, capsys):
+    monkeypatch.setattr(live.sys, "platform", "linux")
+    monkeypatch.setattr(live.sys, "argv", [
+        "tests.knowledge_live", "--package", "pkg", "--sha256", "digest", "--llama-install", "llama",
+        "--models-root", "models", "--samples", "samples", "--timeout-hours", hours,
+    ])
+    monkeypatch.setattr(live, "_files", lambda *a, **kw: pytest.fail("unexpected sample scan"))
+    with pytest.raises(SystemExit) as err:
+        live.main()
+    assert err.value.code == 2 and "--timeout-hours" in capsys.readouterr().err
 
 
 def test_calibration_checks_the_current_version_unless_exporting_for_upgrade(monkeypatch):
@@ -68,6 +97,369 @@ def test_small_import_uses_exactly_eight_sources_and_keeps_full_oracle_strict(tm
     (charts / live._SMALL_CHARTS[0]).unlink()
     with pytest.raises(AssertionError, match="02-decode"):
         live._files(tmp_path, small=True)
+
+
+def _chart(path, rows, *, width=1920):
+    def chunk(kind, data):
+        return len(data).to_bytes(4) + kind + data + zlib.crc32(kind + data).to_bytes(4)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", width.to_bytes(4) + (width * 9 // 16).to_bytes(4))
+                     + chunk(b"tEXt", b"Records\0" + json.dumps(rows).encode())
+                     + chunk(b"IDAT", path.name.encode()) + chunk(b"IEND", b""))
+
+
+def _numbered_samples(root, *, width=1920):
+    from tests.test_knowledge_recall import _MARKDOWN
+    from tests.test_knowledge_search import _record
+
+    (root / "SystemInfo.md").write_text(_MARKDOWN, encoding="utf-8")
+    groups = [[_record(cards, pp=pp) for cards in (2, 3)] for pp in (512, 1024, 2048, 4096)]
+    for name, rows in zip(live._SMALL_CHARTS, [*groups, groups[0], groups[1], groups[2] + groups[3]], strict=True):
+        path = root / name.replace("Qwen4-35B-A3B", "model-12")
+        _chart(path, rows, width=width)
+        if path.parent.name == "model-12":
+            _chart(path.parents[1] / "model-01" / path.name, [dict(r, quantization="Q4_K") for r in rows])
+    return live._files(root, small=True)
+
+
+def test_numbered_charts_follow_embedded_identity_and_keep_relative_names(tmp_path):
+    from tests.knowledge_formats import _plain_chart
+
+    files = _numbered_samples(tmp_path)
+    names = [name.replace("Qwen4-35B-A3B", "model-12") for name in live._SMALL_CHARTS]
+    assert list(files) == ["SystemInfo.md", *names]
+    assert all(path == tmp_path / name for name, path in files.items())
+    with pytest.raises(ValueError, match="1920×1080"):
+        _plain_chart(tmp_path)
+    with pytest.raises(AssertionError, match="96"):
+        live._files(tmp_path)
+    first = files[names[0]]
+    rows = live._records(first.read_bytes())
+    other = first.parents[1] / "model-01" / first.name
+    _chart(other, rows)
+    with pytest.raises(AssertionError, match="不唯一"):
+        live._files(tmp_path, small=True)
+    first.unlink()
+    _chart(other, [rows[0], dict(rows[1], model="different")])
+    with pytest.raises(AssertionError, match="缺失"):
+        live._files(tmp_path, small=True)
+
+
+@pytest.mark.parametrize("width,expected", [(1920, 8), (7680, 14)])
+def test_markdown_original_chart_gaps_and_approved_rows_are_counted_separately(tmp_path, monkeypatch,
+                                                                              width, expected):
+    from tests.evidence_fixtures import reviewed
+    from tests.test_knowledge_recall import _markdown
+
+    files = _numbered_samples(tmp_path, width=width)
+    entries, stored = [], []
+    for name, path in files.items():
+        data = path.read_bytes()
+        digest = sha256(data).hexdigest()
+        entry = dict(id=digest[:32], digest=digest, name=name, dataset="test", restricted=False)
+        entries.append(entry)
+        if path.suffix == ".md":
+            parts = _markdown()["fragments"]
+        else:
+            parts = [dict(location="图片 总览", visual=True, records=live._records(data))]
+            if width == 7680:
+                parts.append(dict(location="图片 局部 0,0,1,1", visual=True, records=[]))
+        item = dict(entry, state="ready", model="f" * 64, overview="ok", fragments=parts)
+        if width == 7680 and len(stored) == 1:
+            label = parts.pop()["location"]
+            item.update(skipped=[label], skipDetails=[dict(location=label, reason="detail", attempts=1)])
+        for part in parts:
+            part["summary"] = "ok"
+        reviewed(item)
+        if path.suffix == ".png":
+            parts[0]["proofs"] = [p for p in parts[0]["proofs"] if p["index"] % 2 == 0]
+        else:
+            parts[0]["proofs"] = [p for p in parts[0]["proofs"] if parts[0]["rows"][p["index"]] < 13]
+        stored.append((item, digest, data))
+
+    head = SimpleNamespace(revision="r", active=1)
+
+    def rows(*_):
+        return [(json.dumps(dict(sourceKind="manual", knowledge=item)), digest, data)
+                for item, digest, data in stored]
+
+    monkeypatch.setattr(live.database, "reader", lambda _: nullcontext(SimpleNamespace(execute=rows)))
+    monkeypatch.setattr(live.database, "read_head", lambda _: head)
+    monkeypatch.setattr(live, "_counts", lambda rows, **_: {"raw": len(rows)})
+    report = live._pairs(tmp_path, head, files, entries, small=True)
+    assert report["verifiedOriginals"] == 8 and report["fragments"] == expected
+    assert report["understood"] == report["citable"] == 8
+    assert report["omittedDetails"] == int(width == 7680)
+    assert report["raw"] == 16 and report["approvedRecords"] == report["withheldRecords"] == 8
+    assert report["byProjection"] == {
+        "across-hardwares": {"raw": 8, "approved": 4, "withheld": 4},
+        "across-models": {"raw": 8, "approved": 4, "withheld": 4},
+    }
+    assert report["approvedInBoth"] == 4
+    assert report["eligible"]["unique"] == 4 and report["eligible"]["coverage"] == [0, 1, 0]
+    assert report["eligible"]["recall"]["platform"]
+    assert not report["eligible"]["recall"]["matrix"]
+    assert "7965WX" not in json.dumps(report)
+    stored[0][0]["fragments"][0]["proofs"] = []
+    withheld = live._pairs(tmp_path, head, files, entries, small=True)
+    assert withheld["understood"] == 8 and withheld["citable"] == 7
+    assert not withheld["eligible"]["recall"]["platform"]
+    first = stored[1][0]["fragments"][0]
+    proofs, first["proofs"] = first["proofs"], []
+    one_sided = live._pairs(tmp_path, head, files, entries, small=True)
+    assert one_sided["byProjection"]["across-hardwares"] == {"raw": 8, "approved": 3, "withheld": 5}
+    assert one_sided["approvedInBoth"] == 3 and one_sided["eligible"]["unique"] == 4
+    first["proofs"] = proofs
+    if width == 7680:
+        stored[1][0]["skipDetails"][0]["reason"] = "missing"
+        with pytest.raises(AssertionError):
+            live._pairs(tmp_path, head, files, entries, small=True)
+        stored[1][0]["skipDetails"][0]["reason"] = "detail"
+    stored[0][0]["fragments"][0]["text"] += " changed"
+    with pytest.raises(AssertionError):
+        live._pairs(tmp_path, head, files, entries, small=True)
+
+
+async def test_live_mcp_scope_follows_approved_positions_only(monkeypatch, tmp_path):
+    from tests.test_knowledge_search import HEAD, SETTINGS, _entry, _record, knowledge
+
+    approved = _record(2, 1737.015747)
+    rows = [approved]
+    eligible = live._eligible(rows * 2, [])
+
+    async def call_tool(name, args):
+        assert name == live.KNOWLEDGE_TOOL
+        result = knowledge.search(SETTINGS, HEAD, {"test": _entry(records=rows)}, args["query"], 5)
+        return SimpleNamespace(isError=False, structuredContent=result,
+                               content=[SimpleNamespace(type="text", text=json.dumps(result))])
+
+    @asynccontextmanager
+    async def connect(*_):
+        yield SimpleNamespace(session=SimpleNamespace(call_tool=call_tool))
+
+    monkeypatch.setattr(live.customer_stack, "connect", connect)
+    result = await live._questions("local", HEAD, tmp_path, False, eligible=eligible, small=True)
+    assert result["overview"] and not result["exact"] and not result["covered"]
+    assert result["verification"] == [{"result": "notApproved"}]
+    rows.append(_record(3, 1698.837158))
+    with pytest.raises(AssertionError):
+        await live._questions("local", HEAD, tmp_path, False, eligible=eligible, small=True)
+    complete = await live._questions("local", HEAD, tmp_path, False, eligible=live._eligible(rows, []), small=True)
+    assert complete["exact"] and not complete["covered"]
+    rows.clear()
+    missing = await live._questions("local", HEAD, tmp_path, True, eligible=live._eligible([], []), recall=True)
+    assert not missing["overview"] and not missing["exact"] and not missing["covered"]
+    assert [row["result"] for row in missing["chartVerification"]] == ["notApproved"] * 2
+    assert missing["recall"]["platform"] is None and missing["recall"]["missing"] is True
+
+
+@pytest.fixture
+def chart_check(tmp_path, monkeypatch):
+    from tests.test_knowledge_recall import _markdown
+    from tests.test_knowledge_search import HEAD, SETTINGS, _entry, _record, knowledge
+
+    rows = [_record(2, 1737.015747), _record(3, 1698.837158)]
+    items = {"a": _markdown(), "b": _entry(records=rows, dataset="test")}
+    scope = live._eligible(rows, live.database.serving_pair(items["a"])["fragments"]) | {"markdown": True}
+    events = []
+
+    def select(settings, revision, entry, index, query, *, records=None, facts=None):
+        part = entry["fragments"][index]
+        if records is not None:
+            return knowledge.knowledge_verify.record_facts(part, query, records)
+        return [part["facts"][i] for i in facts]
+
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", select)
+    monkeypatch.setattr(live, "_verification_events", lambda _: events)
+
+    async def check(target=None, old="", new="", *, guidance=None, edit_rows=None):
+        async def call_tool(name, args):
+            query = args["query"]
+            result = knowledge.search(SETTINGS, HEAD, items, query, 5)
+            if query.startswith("请核对原"):
+                events.append("已完成 3ms")
+                if guidance is not None and target in query:
+                    result["answerGuidance"] = guidance
+                if edit_rows is not None and target in query:
+                    edit_rows(result["results"])
+            if old and target and ((target == "比较" and query == live._EXACT)
+                           or (query.startswith("请核对原图") and target in query)):
+                content = result["results"][0]["content"]
+                assert old in content
+                result["results"][0]["content"] = content.replace(old, new)
+            return SimpleNamespace(isError=False, structuredContent=result,
+                                   content=[SimpleNamespace(type="text", text=json.dumps(result))])
+
+        @asynccontextmanager
+        async def connect(*_):
+            yield SimpleNamespace(session=SimpleNamespace(call_tool=call_tool))
+
+        monkeypatch.setattr(live.customer_stack, "connect", connect)
+        return await live._questions("local", HEAD, tmp_path, True, eligible=scope, small=True)
+
+    return check
+
+
+@pytest.mark.parametrize("target", ["操作系统", "双卡", "三卡"])
+@pytest.mark.parametrize("guidance", ["", "本次未取得可返回的原件核读确认。", "本次原件核读仅确认第 2 项结果中列出的原文事实或测试记录。"])
+async def test_completed_event_requires_confirmation_for_the_returned_result(chart_check, monkeypatch, target, guidance):
+    async def no_delay(_):
+        pass
+
+    monkeypatch.setattr(live.asyncio, "sleep", no_delay)
+    with pytest.raises(AssertionError, match="原件核读未确认成功"):
+        await chart_check(target, guidance=guidance)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_strict_chart_check_accepts_full_rows_with_or_without_the_sample_note(chart_check, monkeypatch, legacy):
+    if legacy:
+        from tests.test_knowledge_search import knowledge
+        monkeypatch.setattr(knowledge.metrics, "sample_note", lambda _: [])
+    result = await chart_check()
+    assert result["exact"] and result["covered"]
+    assert all(row["verified"] and row["exact"] for row in result["chartVerification"])
+
+
+@pytest.mark.parametrize("target", ["双卡", "三卡"])
+@pytest.mark.parametrize("keep_original", [False, True], ids=["borrowed-reading", "duplicate-reading"])
+async def test_chart_receipt_only_confirms_its_own_reading(chart_check, target, keep_original):
+    def split_rows(rows):
+        header, reading = rows[0]["content"].split("\n", 1)
+        if not keep_original:
+            rows[0]["content"] = header
+        rows.append({"content": reading})
+
+    with pytest.raises(AssertionError, match="图表原件核读未确认成功"):
+        await chart_check(target, edit_rows=split_rows)
+
+
+@pytest.mark.parametrize("target,old,new", [
+    ("比较", "Q6_K", "Q4_K_M"), ("比较", "输入 2048", "输入 5555"), ("比较", "1737.015747", "1737.0157479"),
+    ("比较", "并发 8", "并发 4"), ("比较", "tokens/s", "秒"), ("比较", "R9700 × 2", "R9600D × 2"),
+    ("双卡", "Q6_K", "Q4_K_M"), ("双卡", "1737.015747", "11737.015747"), ("双卡", "tokens/s", "秒"),
+    ("三卡", "输入 2048", "输入 5555"), ("三卡", "× 3", "× 2"), ("三卡", "1698.837158", "1698.8371581"),
+    ("三卡", "本次仅核读一处原件，以下为选中的已确认记录。", "匹配 1 条去重记录。"),
+])
+async def test_completed_event_cannot_credit_another_measurement(chart_check, target, old, new):
+    message = "与获准原件不符" if target == "比较" else "图表原件核读未确认成功"
+    with pytest.raises(AssertionError, match=message):
+        await chart_check(target, old, new)
+
+
+async def _answers(approved, **answers):
+    questions = {case.question: case.name for case in live.knowledge_recall._CASES}
+
+    async def ask(question, *, first_only):
+        assert first_only
+        name = questions[question]
+        if name in ("missing", "unrelated"):
+            return ""
+        return answers[name]
+
+    return await live._recall_answers(ask, approved["recall"])
+
+
+async def test_matrix_first_hit_must_bind_the_approved_model_device_count_and_status():
+    from tests.test_knowledge_recall import _MATRIX, _markdown
+    from tests.test_knowledge_search import _search
+
+    item = _markdown((7,))
+    scope = live._eligible([], live.database.serving_pair(item)["fragments"])
+    question = next(c.question for c in live.knowledge_recall._CASES if c.name == "matrix")
+    answer = _search({"a": item}, question)
+    assert (await _answers(scope, matrix=answer))["matrix"]
+    for invalid in (answer.replace("Qwen4-", "Qwen5-"), answer.replace("× 2 有实测", "× 1 有实测"),
+                    answer.replace("× 1 —", "× 1 有实测"), answer.replace("A3B\t", "A3B\n"),
+                    _search({"a": _markdown((13, 14))}, question)):
+        with pytest.raises(AssertionError, match="'matrix': False"):
+            await _answers(scope, matrix=invalid)
+    withheld = live._eligible([], live.database.serving_pair(_markdown((7, 13, 14)))["fragments"])
+    assert (await _answers(withheld))["matrix"] is None
+    pdf = live._eligible([], [{"literals": [_MATRIX], "facts": [_MATRIX]}])
+    assert (await _answers(pdf, matrix=_MATRIX))["matrix"]
+    with pytest.raises(AssertionError, match="'matrix': False"):
+        await _answers(pdf, matrix=_MATRIX.replace("R9700 × 2", "R9700 × 1"))
+
+
+@pytest.mark.parametrize("device", ["Radeon AI PRO R9700 × 2", "Radeon AI PRO R9600D × 1", "Radeon 8060S Graphics × 1"])
+async def test_platform_requires_approved_cpu_and_memory_in_the_same_projection(device):
+    from tests.test_knowledge_recall import _markdown
+    from tests.test_knowledge_search import _search
+
+    item = _markdown((13, 14), device=device)
+    scope = live._eligible([], live.database.serving_pair(item)["fragments"])
+    question = next(c.question for c in live.knowledge_recall._CASES if c.name == "platform")
+    answer = _search({"a": item}, question)
+    full = _search({"a": item}, "测试环境")
+    valid = await _answers(scope, platform=answer, paraphrase=full)
+    assert valid["platform"] and valid["paraphrase"]
+    label = f"显卡配置 {device}\t"
+    for bad in (answer.replace(label, ""), answer.replace(device, "Radeon AI PRO R9700 × 3"),
+                answer.replace("系统内存 ", "系统内存 9"), answer.replace("处理器 AMD", "处理器 Other"),
+                answer.replace(" GiB", " MiB"), answer.replace("\t系统内存", "\n系统内存"),
+                answer.replace("Ubuntu 26.04.1", "Ubuntu 26.04.2")):
+        with pytest.raises(AssertionError, match="'platform': False"):
+            await _answers(scope, platform=bad, paraphrase=full)
+    with pytest.raises(AssertionError, match="'paraphrase': False"):
+        await _answers(scope, platform=answer, paraphrase=full.replace(label, ""))
+
+
+async def test_original_check_requires_the_device_and_ram_but_pdf_still_asks_for_r9700(tmp_path, monkeypatch):
+    from tests.test_knowledge_recall import _PLATFORM, _markdown
+    from tests.test_knowledge_search import HEAD, _search
+
+    item = _markdown((13, 14), device="Radeon AI PRO R9600D × 1")
+    scope = live._eligible([], live.database.serving_pair(item)["fragments"]) | {"markdown": True}
+    approved = _search({"a": item}, live._VERIFY_ENVIRONMENT)
+    observed = []
+
+    async def call_tool(name, args):
+        rows = []
+        if args["query"] in (live._VERIFY_ENVIRONMENT, live._VERIFY):
+            observed.append(args["query"])
+            rows = [{"content": answer}]
+        result = dict(source="后台录入资料", materialsVersion=HEAD.active, materialsEpoch=HEAD.epoch, results=rows,
+                      answerGuidance="本次原件核读仅确认第 1 项结果中列出的原文事实或测试记录。")
+        return SimpleNamespace(isError=False, structuredContent=result,
+                               content=[SimpleNamespace(type="text", text=json.dumps(result))])
+
+    @asynccontextmanager
+    async def connect(*_):
+        yield SimpleNamespace(session=SimpleNamespace(call_tool=call_tool))
+
+    monkeypatch.setattr(live.customer_stack, "connect", connect)
+    monkeypatch.setattr(live, "_verification_events", lambda _: ["已完成 3ms"] * len(observed))
+    for answer in (approved, approved.replace("显卡配置 Radeon AI PRO R9600D × 1\t", ""),
+                   approved.replace("\t系统内存 246.95 GiB", "")):
+        result = await live._questions("local", HEAD, tmp_path, False, eligible=scope, small=True)
+        assert result["verification"][0]["result"] == ("verified" if answer == approved else "fallback")
+    assert observed == [live._VERIFY_ENVIRONMENT] * 3
+    for answer in (_PLATFORM, _PLATFORM.replace("R9700", "R9600D")):
+        pdf = live._eligible([], [{"literals": [answer], "facts": [answer]}])
+        assert pdf["recall"]["platform"]
+        result = await live._questions("local", HEAD, tmp_path, False, eligible=pdf, small=True)
+        assert result["verification"][0]["result"] == ("verified" if answer == _PLATFORM else "notApproved")
+    assert observed[3:] == [live._VERIFY]
+
+
+@pytest.mark.parametrize("name,channel,metric,unit", [
+    ("bars", "batched", "total_tps", "tokens/s"), ("latency", "fixed", "latency_s", "秒"),
+    ("latency", "speed", "latency_s", "秒"),
+])
+async def test_first_chart_hit_requires_an_approved_reading_with_its_conditions(name, channel, metric, unit):
+    from tests.test_knowledge_search import _entry, _record, _search
+
+    row = _record(median=123.4, channel=channel, metric=metric)
+    question = next(c.question for c in live.knowledge_recall._CASES if c.name == name)
+    answer = _search({"a": _entry(records=[row])}, question)
+    scope = live._eligible([row], [])
+    assert (await _answers(scope, **{name: answer}))[name]
+    for bad in (answer.replace("123.4", "123.5"), answer.replace(f"123.4 {unit}", f"123.4\n{unit}"),
+                answer.replace("输入 2048", "输入 512")):
+        with pytest.raises(AssertionError, match=f"'{name}': False"):
+            await _answers(scope, **{name: bad})
 
 
 def test_model_diagnostic_checks_worker_limits_without_dumping_secrets(tmp_path, monkeypatch):
@@ -165,7 +557,8 @@ def test_final_package_check_requires_observation_except_on_old_baseline(tmp_pat
     monkeypatch.setattr(live.database, "head", lambda _: SimpleNamespace(active=1, revision="1"))
     monkeypatch.setattr(live, "_status", lambda _: current)
     monkeypatch.setattr(live, "_files", lambda *_, **kw: {})
-    monkeypatch.setattr(live, "_pairs", lambda *_, **kw: {"verifiedOriginals": 8, "understood": 8, "models": 1})
+    monkeypatch.setattr(live, "_pairs", lambda *_, **kw: {"verifiedOriginals": 8, "understood": 8,
+                                                         "models": 1, "eligible": {}})
 
     async def questions(*args, **opts):
         return True

@@ -36,6 +36,7 @@ export interface Evidence {
   text?: string;
   unreviewedText?: [number, number][];
   unconfirmedRows?: number[];
+  worksheet?: Array<{ locator: string; row: number; text: string; placeholder?: boolean } | null>;
   proofs?: Proof[];
   pending?: string[];
   rows?: number[];
@@ -151,7 +152,9 @@ export function reviewRows(part: Evidence & { location?: string }) {
     const witness = proof.evidence < 0 ? undefined : kind === 'record'
       ? JSON.stringify(part.records?.[proof.evidence]) : part.witnesses?.[kind]?.[proof.evidence];
     const text = typeof candidate === 'string' ? candidate : JSON.stringify(candidate);
-    rows.push({ key, proof, text, witness, state: proofState(proof) });
+    const cell = kind === 'fact' ? part.worksheet?.[index] : undefined;
+    const source = cell && cell.row === row && cell.text === text ? cell : undefined;
+    rows.push({ key, proof, text, witness, state: proofState(proof), source });
   }
   return rows.filter(row => !duplicates.has(row.key));
 }
@@ -166,6 +169,7 @@ export function confirmationReason(reason: string, t: Localize) {
 export interface Fragment extends Evidence {
   frameSafety?: 'blocked' | 'unknown';
   location: string;
+  sourceLocation?: string;
   text: string;
   visual: boolean;
   records: Record<string, unknown>[];
@@ -181,10 +185,26 @@ export interface Fragment extends Evidence {
 }
 
 export interface OfficialFragment extends Evidence, Pick<Fragment,
-  'location' | 'visual' | 'summary' | 'uncertain' | 'automatic' | 'deferred'> {
+  'location' | 'sourceLocation' | 'visual' | 'summary' | 'uncertain' | 'automatic' | 'deferred'> {
   url: string;
   sha256: string;
   name?: string;
+}
+
+// location binds the review. A skipped position may only have its ordinal among retained rows.
+export function locationLabel(part: { location: string; sourceLocation?: string }, t: Localize) {
+  if (part.sourceLocation) return localizeLocation(part.sourceLocation, t);
+  // Summary and review lists may lack the sheet name. Preserve the entire
+  // original label, including a name which itself ends in a row range.
+  if (/^工作表 .+ 行 \d+–\d+( 第 \d+ 段)?( 原始行 \d+)?$/s.test(part.location)) {
+    return part.location + t('（分段范围按非空行序号）', ' (ranges for segments use non-empty row positions)');
+  }
+  return part.location;
+}
+
+export function localizeLocation(label: string, t: Localize) {
+  return label.replace(/ 非空行序号 (?=\d+–\d+(?: 第 \d+ 段)?(?: 原始行 \d+)?$)/,
+    t(' 非空行序号 ', ' non-empty row positions '));
 }
 
 export function deferredReason({ deferred }: Pick<Fragment, 'deferred'>, fact: string) {
@@ -484,6 +504,34 @@ export function uploadOrder(files: Upload[]) {
   return [...files].sort((a, b) => html(a) - html(b));
 }
 
+const webNotices: Record<string, string> = {
+  '文件含二进制内容或不支持的控制字符': 'The file contains binary data or unsupported control characters.',
+  '网页正文大小超限或为空': 'The page is empty or exceeds 5 MiB.',
+  '静态网页无法读取': 'Cannot read the static HTML page.',
+  '网页无可见正文': 'The page has no visible content.',
+  '无法在时限内从公开网络获取完整网页': 'The public page download timed out. Retry or import a local copy with its images.',
+  '无法从公开网络获取网页，请检查网址和网络连接': 'Cannot fetch the public page. Check the URL and network connection.',
+  '正文配图下载失败，原资料未更改': 'A required image could not be downloaded. The original is unchanged.',
+  '网页正文配图超过 16 张或引用过长': 'The page has more than 16 required images or an image reference is too long.',
+  '网页地址过长': 'The page URL is too long.',
+  '网址应为可公开访问的 HTTPS 地址': 'Enter a publicly accessible HTTPS URL.',
+  '仅支持公开 HTTPS 网址，地址过长或协议无效': 'Use a public HTTPS URL. The address is too long or the protocol is invalid.',
+  '网页响应头过大': 'The response headers are too large.',
+  '页面或配图未返回完整的公开原件': 'The site did not return the complete original page or image.',
+  '请输入 HTML 网页地址': 'Enter the URL of an HTML page.',
+  '网页正文或配图超过大小限制': 'The page exceeds 5 MiB or the page and its images exceed 32 MiB.',
+  '网页或配图没有内容': 'The page or image is empty.',
+  '网址跳转次数过多': 'Too many redirects.',
+};
+
+export function importNotice(message: string, t: Localize) {
+  if (Object.hasOwn(webNotices, message)) return t(message, webNotices[message]);
+  const omitted = /^有 ([1-9]\d*) 张装饰性配图未保存$/.exec(message)?.[1];
+  if (omitted) return t(message, omitted === '1' ? '1 decorative image was not saved.' :
+    `${omitted} decorative images were not saved.`);
+  return message;
+}
+
 const labels: Record<string, [string, string]> = {
   restricted: ['已受限', 'Restricted'], open: ['处理中', 'Processing'], cancelling: ['正在撤销', 'Undoing'],
   conflict: ['撤销冲突', 'Undo conflict'], kept: ['已保留', 'Kept'],
@@ -499,6 +547,28 @@ const labels: Record<string, [string, string]> = {
 
 export function caption(key: string, t: Localize) {
   return Object.hasOwn(labels, key) ? t(...labels[key]) : key;
+}
+
+const progressMessages: Record<string, string> = {
+  '原件已暂存': 'Original staged',
+  '等待理解成功后替换原件': 'The original will be replaced after successful analysis.',
+  '全部资料未变化': 'All materials are unchanged.',
+  '三次未取得有效摘要，等待人工核查': 'No usable summary after three attempts. Manual review needed.',
+  '同一画面隔离后无可用内容，等待人工核查': 'No usable content after isolating the frame. Manual review needed.',
+  '批次发布记录或撤销快照不完整，请保留当前结果': 'The publication record or undo snapshot is incomplete. Keep the current results.',
+  '本批已发布的资料已被修改、撤下或删除，已暂停整批处理': 'Published items were changed, withdrawn or deleted. The batch is paused.',
+  '撤销目标已变化': 'The items selected for undo have changed.',
+  '已处理，等待合并发布': 'Processed. Waiting for publication.',
+  '已有有效理解，等待合并核对': 'Current analysis is valid. Waiting for the final check.',
+  '跳过已变更的条目': 'Skipped an item that changed.',
+  '处理策略或资料已变化，重新核对': 'Settings or materials changed. Checking again.',
+  '模型处理暂未完成，将自动重试': 'Analysis is incomplete. Retrying automatically.',
+  '已隔离失败条目': 'Failed items were set aside.',
+  '模型未发现有效信息，已跳过并保留原资料': 'No usable information found. The original was kept.',
+};
+
+export function jobMessage(message: string, t: Localize) {
+  return Object.hasOwn(progressMessages, message) ? t(message, progressMessages[message]) : message;
 }
 
 export function jobControls(status: Job['status'], batchId?: string | null) {

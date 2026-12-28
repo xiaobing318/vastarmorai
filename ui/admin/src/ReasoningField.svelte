@@ -2,7 +2,7 @@
   import { confirmationReason } from './knowledge';
   import type { Localize } from './api';
   import { stageKeys, stages, type Reasoning, type Stage } from './materials';
-  import { displayEffort, stageHint, stageLabel, unsupportedStage, type Values } from './material-settings';
+  import { displayEffort, runtimeMessage, stageHint, stageLabel, unsupportedStage, type Values } from './material-settings';
 
   let { t, model, draft, saved, disabled, onchoose }: {
     t: Localize; model: Reasoning | undefined; draft: Values; saved: Values;
@@ -27,9 +27,9 @@
   <p>{t('当前模型', 'Current model')} · <strong>{model?.model || '—'}</strong>
     {#if model?.ready} · {model.multimodal ? t('文字与图片', 'Text and images') : t('仅文字', 'Text only')}{/if}
   </p>
-  {#if model?.notice}<p class="feedback warning" role="status">{model.notice}</p>{/if}
+  {#if model?.notice}<p class="feedback warning" role="status">{runtimeMessage(model.notice, t)}</p>{/if}
   {#if !model?.ready}
-    <p class="quiet" role="status">{model?.reason || t('等待受管模型就绪后读取可用档位。', 'Waiting for the managed model to report its levels.')}</p>
+    <p class="quiet" role="status">{runtimeMessage(model?.reason, t) || t('等待受管模型就绪后读取可用档位。', 'Waiting for the managed model to report its levels.')}</p>
   {:else if !levels.length}
     <p class="quiet">{t('此模型没有原生推理档位，自动模式沿用默认思考，不另设预算。',
       'This model has no native levels. Auto keeps its default reasoning behavior.')}</p>

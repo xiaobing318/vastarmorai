@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { stageLabel } from './material-settings';
+  import { runtimeMessage, stageLabel, unreleasedWarning } from './material-settings';
   import type { Localize } from './api';
   import { label, schedulingReason, type Overview } from './materials';
 
@@ -16,8 +16,7 @@
   const visionReason = $derived(textOnly
     ? t('当前预设未配置视觉投影。', 'This preset has no visual projector.')
     : vision?.reasonCode === 'unreleased' && vision.unreleased > 0
-    ? t('无法确认后台推理槽归属或释放，自动识别已暂停。请停止服务后重新启动。',
-      'Background slot ownership or release could not be verified. Automatic analysis is paused. Stop and restart the services to resume.')
+    ? runtimeMessage(unreleasedWarning, t)
     : vision?.reason);
   const calibrationLabels = $derived({
     ready: t('已校准', 'Calibrated'), missing: t('尚未校准', 'Not calibrated'),
@@ -68,13 +67,13 @@
         {#if index && index.revision === overview.revision && index.officialImageTotal != null && index.officialImageDone != null}
           <span>{t('官网图像索引', 'Official image index')} <strong>{index.officialImageDone} / {index.officialImageTotal}</strong></span>
           {#if index.reason && index.reason !== progressReason && index.reason !== overview.embeddingReason}
-            <span>{index.reason}</span>
+            <span>{runtimeMessage(index.reason, t)}</span>
           {/if}
         {/if}
         {#if overview.embeddingReason && !progressReason?.includes(overview.embeddingReason)}
-          <span>{overview.embeddingReason}</span>
+          <span>{runtimeMessage(overview.embeddingReason, t)}</span>
         {/if}
-        {#if progressReason}<span>{progressReason}</span>{/if}
+        {#if progressReason}<span>{runtimeMessage(progressReason, t)}</span>{/if}
       </span>
     {/if}
     {#if vision && (calibration || parallelReason || vision.parallelLimit != null || vision.parallelTarget != null
@@ -93,7 +92,7 @@
       </span>
     {/if}
     {#if visionReason && visionReason !== parallelReason && visionReason !== vision?.parallelReason?.trim()}
-      <span class="quiet">{visionReason}</span>
+      <span class="quiet">{vision?.reasonCode ? visionReason : runtimeMessage(visionReason, t)}</span>
     {/if}
   </summary>
   {#if recalibrate}

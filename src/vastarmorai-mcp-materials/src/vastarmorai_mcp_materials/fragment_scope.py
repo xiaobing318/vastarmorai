@@ -64,10 +64,36 @@ def optional_charts(parts, skipped, details=()) -> set[tuple]:
     return optional
 
 
+def worksheet_holds(parts, denied, skipped=()):
+    """Each uploaded column depends on its title and row labels, which may span several chunks."""
+    sheets = {}
+    for part in parts:
+        if part.get("worksheet") and not part.get("url"):
+            key = frame_key(part)
+            sheet = re.sub(r" 行 \d+–\d+$", "", key[-1])
+            sheets.setdefault((*key[:3], sheet), []).append(key)
+    if not sheets:
+        return {}
+    reasons = {}
+    for label in skipped:
+        if isinstance(label, str):
+            sheet = re.sub(r"(?: 行 \d+–\d+)?(?: 第 \d+ 段)?$", "", label)
+            reasons[(None, None, None, sheet)] = "unknown"
+    for key, verdict in denied.items():
+        sheet = re.sub(r"(?: 行 \d+–\d+)?(?: 第 \d+ 段)?$", "", key[-1])
+        source = *key[:3], sheet
+        if reasons.get(source) != "blocked":
+            reasons[source] = verdict
+    return {part: reasons[sheet] for sheet, members in sheets.items() if sheet in reasons for part in members}
+
+
 def safety_blocks(item: dict) -> set[tuple]:
     """A new decision must explicitly allow the position. Legacy copies have no safety field."""
-    return {frame_key(part) for key in ("fragments", "skipped", "skipDetails") for part in item.get(key, ())
-            if isinstance(part, dict) and part.get("safety", "allowed") != "allowed"}
+    denied = {frame_key(part): part["safety"] for key in ("fragments", "skipped", "skipDetails")
+              for part in item.get(key, ()) if isinstance(part, dict) and part.get("safety", "allowed") != "allowed"}
+    if denied or item.get("skipped"):
+        denied.update(worksheet_holds(item.get("fragments", ()), denied, item.get("skipped", ())))
+    return set(denied)
 
 
 def unavailable_frames(item: dict) -> set[tuple]:

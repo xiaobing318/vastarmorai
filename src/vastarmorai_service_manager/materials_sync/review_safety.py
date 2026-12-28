@@ -3,7 +3,7 @@
 import json
 import re
 
-from vastarmorai_mcp_materials.fragment_scope import frame_key
+from vastarmorai_mcp_materials.fragment_scope import frame_key, worksheet_holds
 
 
 # Only protocol impersonation is rejected here. The model judges what quoted prose means.
@@ -108,12 +108,17 @@ def apply(parts: list[dict], *, manual: bool = False, denied: dict | None = None
     denied = frames(parts, denied)
     if not denied:
         return
+    if manual:
+        denied.update(worksheet_holds(parts, denied))
     for part in parts:
         verdict = denied.get(frame_key(part))
         if not verdict:
             continue
         restrict(part, verdict)
         part.pop("_observations", None)
+        if manual and part.get("observations") and any(p.get("kind") == "observation" for p in part.get("proofs", ())):
+            # Proof indices still refer to the original private observations.
+            part.setdefault("observationCandidates", part["observations"])
         part.pop("observations", None)
         part.pop("observationModel", None)
         if manual:

@@ -356,12 +356,15 @@ class View:
 
 
 def _frames(intake, snapshot, model, *, generation="", models=()):
+    from .knowledge_images import RASTER_POLICY
     from .public_review import POLICY
 
+    # Retain the original veto namespace. A new rendering needs a fresh
+    # approval and tile cursor, but must still honor a prior rejection.
     strategies = tuple(fingerprint([intake.uid, name, POLICY, "opaque-white-v1",
                                     preview_raster.EDGE, preview_raster._OVERLAP])
                        for name in models or (model,))
-    strategy = fingerprint([strategies[0], generation]) if generation else strategies[0]
+    strategy = fingerprint([strategies[0], generation, RASTER_POLICY])
 
     # Multiple pages and HTML illustrations can share the same asset list.
     @lru_cache(maxsize=64)

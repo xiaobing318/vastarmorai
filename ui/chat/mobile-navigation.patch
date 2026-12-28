@@ -1,0 +1,210 @@
+diff --git a/tools/ui/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte b/tools/ui/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte
+--- a/tools/ui/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte
++++ b/tools/ui/src/lib/components/app/navigation/SidebarNavigation/SidebarNavigation.svelte
+@@ -14,5 +14,5 @@
+ 		SidebarNavigationConversationList
+ 	} from '$lib/components/app';
+-	import { ROUTES } from '$lib/constants';
++	import { APP_NAME, ROUTES } from '$lib/constants';
+ 	import { TooltipSide } from '$lib/enums';
+ 	import { useKeyboardShortcuts } from '$lib/hooks/use-keyboard-shortcuts.svelte';
+@@ -21,4 +21,6 @@
+ 	import { chatStore, conversationsStore, deviceStore, settingsStore, uiStore } from '$lib/stores';
+ 	import { buildConversationTree } from '$lib/utils';
++	import { tick } from 'svelte';
++	import { activateMobileMenu } from '$lib/services/mobile-navigation';
+ 	import { circIn } from 'svelte/easing';
+ 	import { SvelteSet } from 'svelte/reactivity';
+@@ -49,9 +51,25 @@
+ 	});
+
++	const showSidebar = $derived(!isOnMobile || !page.url.hash.includes(ROUTES.SEARCH));
++	const mobileBar = $derived(isOnMobile && !uiStore.isSidebarExpanded);
++	let menu = $state<HTMLElement>();
++
++	$effect(() => {
++		if (isOnMobile && showSidebar && uiStore.isSidebarExpanded && menu) {
++			return activateMobileMenu(menu, toggleExpandedMode);
++		}
++	});
++
+ 	function toggleExpandedMode() {
++		if (!showSidebar) return;
+ 		uiStore.isSidebarExpanded = !uiStore.isSidebarExpanded;
+
+ 		if (!uiStore.isSidebarExpanded) {
+ 			hoveredTooltip = null;
++		}
++
++		// The link is replaced by a button when the menu closes.
++		if (isOnMobile && !uiStore.isSidebarExpanded) {
++			void tick().then(() => menu?.querySelector('button')?.focus({ preventScroll: true }));
+ 		}
+ 	}
+@@ -291,5 +309,4 @@
+ 	}
+
+-	let innerWidth = $state(0);
+ 	let pendingCollapse = $state<ReturnType<typeof setTimeout> | null>(null);
+
+@@ -322,9 +339,11 @@
+ </script>
+
+-<svelte:window bind:innerWidth onkeydown={handleKeydown} />
+-
+-{#if innerWidth > 768 || !page.url.hash.includes(ROUTES.SEARCH)}
++<svelte:window onkeydown={handleKeydown} />
++
++{#if showSidebar}
+ 	<aside
++		bind:this={menu}
+ 		class={[
++			isOnMobile && 'is-mobile',
+ 			'fixed md:sticky top-2 left-2 md:left-0 md:ml-2 md:mt-2 pt-2 z-10 w-[calc(100dvw-1rem)]',
+ 			'md:h-[calc(100dvh-1.125rem)]',
+@@ -348,6 +367,5 @@
+ 				onmouseenter={() => (logoHovered = true)}
+ 				onmouseleave={() => (logoHovered = false)}
+-				role="button"
+-				tabindex="0"
++				role="presentation"
+ 			>
+ 				<ActionIcon
+@@ -357,9 +375,11 @@
+ 						: 'bg-transparent!'} md:h-9 md:w-9 h-10 w-10 rounded-full md:hover:bg-foreground/10! pointer-events-auto"
+ 					href={uiStore.isSidebarExpanded ? ROUTES.START : undefined}
+-					icon={!uiStore.isSidebarExpanded && logoHovered && innerWidth > 768
++					icon={!uiStore.isSidebarExpanded && logoHovered && !isOnMobile
+ 						? PanelLeftOpen
+ 						: Logo}
+ 					iconSize="h-4.5 w-4.5 md:h-4 md:w-4"
+-					onclick={uiStore.isSidebarExpanded ? undefined : toggleExpandedMode}
++					onclick={!uiStore.isSidebarExpanded
++						? toggleExpandedMode
++						: isOnMobile ? scheduleMobileCollapse : undefined}
+ 					size="lg"
+ 					tooltip={uiStore.isSidebarExpanded ? undefined : 'Open Sidebar'}
+@@ -368,6 +388,14 @@
+ 			</div>
+
++			{#if mobileBar}
++				{@const current = conversationsStore.activeConversation}
++				<span class="min-w-0 flex-1 truncate px-2 text-sm font-medium" dir="auto">
++					{current && current.id === currentChatId ? current.name || APP_NAME : APP_NAME}
++				</span>
++			{/if}
++
+ 			{#if isOnMobile || (uiStore.isSidebarExpanded && !alwaysShowOnDesktop)}
+ 				<div
++					inert={mobileBar}
+ 					in:fade={{ delay: 50, duration: 150, easing: circIn }}
+ 					out:fade={{ duration: 100 }}
+@@ -392,4 +420,5 @@
+
+ 		<div
++			inert={mobileBar}
+ 			in:fade={{ duration: 200 }}
+ 			out:fade={{ duration: 200 }}
+@@ -402,5 +431,5 @@
+ 				bind:searchQuery
+ 				class="px-2"
+-				isExpandedMode={innerWidth > 768 ? uiStore.isSidebarExpanded : true}
++				isExpandedMode={isOnMobile || uiStore.isSidebarExpanded}
+ 				onManageModelsClick={() => openDialog(() => uiStore.openModelsManager())}
+ 				onMcpClick={() => openDialog(() => (mcpDialogOpen = true))}
+@@ -475,18 +504,21 @@
+
+ <style>
+-	aside {
+-		@media (max-width: 768px) {
+-			--size: 1.125rem;
+-		}
+-	}
+-
+-	@media (max-width: 768px) {
+-		aside {
+-			&:not(.is-expanded) {
+-				pointer-events: none;
+-			}
+-		}
+-
+-		aside.is-expanded::before {
++	aside.is-mobile {
++		--size: 1.125rem;
++
++		&:not(.is-expanded) {
++			inset: 0 0 auto;
++			width: 100%;
++			padding: 0.5rem;
++			border-radius: 0;
++			background: var(--background);
++			box-shadow: 0 1px var(--border);
++		}
++
++		[inert] {
++			display: none;
++		}
++
++		&.is-expanded::before {
+ 			content: '';
+ 			position: fixed;
+diff --git a/tools/ui/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte b/tools/ui/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte
+--- a/tools/ui/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte
++++ b/tools/ui/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte
+@@ -275,4 +275,12 @@
+ </script>
+
++<style>
++	@media (width < 48rem) {
++		:global(html:has(.chat-screen)) {
++			scroll-padding-top: 4rem;
++		}
++	}
++</style>
++
+ {#if dragAndDrop.isDragOver}
+ 	<ChatScreenDragOverlay />
+@@ -296,5 +304,5 @@
+ 	<div
+ 		style:--chat-form-bottom-position={chatFormBottomPosition}
+-		class="chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-1rem-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-12 pb-48 md:pb-4"
++		class="chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-1rem-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-16 pb-48 md:pb-4"
+ 		ondragenter={dragAndDrop.dragHandlers.dragenter}
+ 		ondragleave={dragAndDrop.dragHandlers.dragleave}
+diff --git a/tools/ui/src/lib/stores/device.svelte.ts b/tools/ui/src/lib/stores/device.svelte.ts
+--- a/tools/ui/src/lib/stores/device.svelte.ts
++++ b/tools/ui/src/lib/stores/device.svelte.ts
+@@ -11,5 +11,5 @@
+
+ import { browser } from '$app/environment';
+-import { DEFAULT_MOBILE_BREAKPOINT, MEDIA_QUERIES } from '$lib/constants';
++import { MEDIA_QUERIES } from '$lib/constants';
+ import { MediaQuery } from 'svelte/reactivity';
+
+@@ -43,5 +43,6 @@
+ 	readonly systemTheme = $state({ isDark: false });
+
+-	private mobile = new MediaQuery(`max-width: ${DEFAULT_MOBILE_BREAKPOINT - 1}px`);
++	// Match the md layout at fractional widths and non-default font sizes.
++	private mobile = new MediaQuery('(width < 48rem)');
+
+ 	get isMobile(): boolean {
+diff --git a/tools/ui/src/routes/+layout.svelte b/tools/ui/src/routes/+layout.svelte
+--- a/tools/ui/src/routes/+layout.svelte
++++ b/tools/ui/src/routes/+layout.svelte
+@@ -29,4 +29,5 @@
+ 		settingsStore,
+ 		tabsStore,
++		uiStore,
+ 		versionStore
+ 	} from '$lib/stores';
+@@ -329,5 +330,8 @@
+ 		     code blocks and tables scroll inside their own containers instead of
+ 		     stretching the page into a horizontal scrollbar -->
+-		<div class="min-w-0 flex-1">
++		<div
++			class="min-w-0 flex-1"
++			inert={deviceStore.isMobile && uiStore.isSidebarExpanded && !page.url.hash.includes(ROUTES.SEARCH)}
++		>
+ 			{@render children?.()}
+ 		</div>

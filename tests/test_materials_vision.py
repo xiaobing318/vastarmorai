@@ -518,7 +518,8 @@ async def test_long_review_stream_releases_slot_on_preemption(pipeline, reason):
     assert not runtime.snapshot()["visionProgress"]["streaming"]
 
 
-async def test_rotation_gives_official_worker_a_turn_during_bulk_import(pipeline, monkeypatch):
+@pytest.mark.parametrize("settle", [False, True])
+async def test_rotation_gives_official_worker_a_turn_during_bulk_import(pipeline, monkeypatch, settle):
     from vastarmorai_service_manager.materials_sync import knowledge_worker, official_understanding
 
     runtime, probe, _ = pipeline
@@ -526,15 +527,16 @@ async def test_rotation_gives_official_worker_a_turn_during_bulk_import(pipeline
     monkeypatch.setattr(runtime, "current", lambda: True)
     order = []
 
-    async def manual(_, _probe, *, urgent_only):
-        order.append("urgent" if urgent_only else "manual")
+    async def manual(_, _probe, *, defer_inference):
+        order.append("deferred" if defer_inference else "manual")
         assert len(order) <= 3
-        if not urgent_only:
+        if not defer_inference:
             runtime._dispatches += 1
             return True
-        return False
+        return settle and len(order) == 2
 
-    async def official(_, _probe):
+    async def official(_, _probe, *, interleave):
+        assert interleave
         order.append("official")
         runtime._stop.set()
         return True
@@ -543,7 +545,24 @@ async def test_rotation_gives_official_worker_a_turn_during_bulk_import(pipeline
     monkeypatch.setattr(official_understanding.OfficialWorker, "step", official)
     async with asyncio.timeout(3):
         await runtime._loop(probe)
-    assert order == ["manual", "urgent", "official"]
+    assert order == ["manual"] + ["deferred"] * (2 if settle else 1) + ["official"]
+
+
+async def test_private_queue_mismatch_is_distinct_from_a_model_failure(pipeline, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_intake, knowledge_worker
+
+    runtime, probe, _ = pipeline
+    runtime.scheduler.intake = SimpleNamespace(generation=1)
+
+    async def mismatched(*args, **kwargs):
+        runtime._stop.set()
+        raise knowledge_intake.QueueMismatch()
+
+    monkeypatch.setattr(knowledge_worker.KnowledgeWorker, "step", mismatched)
+    async with asyncio.timeout(3):
+        await runtime._loop(probe)
+    status = runtime.snapshot()
+    assert status["visionStatus"] == "unavailable" and "导入队列" in status["visionProgress"]["reason"]
 
 
 async def test_vision_independent_of_hybrid_and_rescans_without_manual_retry(pipeline):
@@ -677,7 +696,8 @@ async def test_explicit_backfill_after_idle_keeps_following_same_revision(pipeli
     monkeypatch.setattr(runtime, "_step", AsyncMock(return_value=False))
     calls = []
 
-    async def advance(worker, _probe):
+    async def advance(worker, _probe, *, interleave):
+        assert not interleave
         worker.revision = "rev"
         if runtime.backfill.is_set():
             runtime.backfill.clear()

@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 
 from . import reasoning_policy
+from .pipeline.worksheet import source_location
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +62,7 @@ def _source(generate, image):
             pictures.append(view)
             continue
         pictures.append(view.get("image"))
-        texts.extend((view.get("text", ""), view.get("location", "")))
+        texts.extend((view.get("text", ""), source_location(view)))
         if "tableHeader" in view:
             texts.append(json.dumps(view["tableHeader"], ensure_ascii=False))
         if records := view.get("records"):

@@ -36,6 +36,25 @@ async def _initial(worker, probe, repo, monkeypatch, replies):
     return row
 
 
+@pytest.mark.parametrize("safety", ["blocked", "unknown"])
+async def test_published_restriction_survives_return_to_same_original(service, repo, monkeypatch, safety):
+    worker, probe = service
+    old = await _initial(worker, probe, repo, monkeypatch, deque(["allowed", safety]))
+    owner = old["id"]
+    before = repo.head()
+    assert await _visible(repo, "manual", _CLAIM)
+    await _read_again(worker, probe, owner)
+    after = repo.head()
+    assert after.active != before.active and after.epoch == before.epoch + 1
+    assert store.entry(repo, owner)["fragments"][0]["safety"] == safety
+    repo.rollback(before.active)
+    part = store.entry(repo, owner)["fragments"][0]
+    assert part["safety"] == safety
+    assert not await _visible(repo, "manual", _CLAIM)
+    repo.rollback(after.active)
+    assert not await _visible(repo, "manual", _CLAIM)
+
+
 @pytest.mark.parametrize("route", ["retry", "cancel", "single", "all", "review"])
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_pending_reading_keeps_denial_without_moving_the_job(

@@ -1016,6 +1016,10 @@ class Supervisor:
         if self.admin is not None:
             try:
                 self.admin.stop()
+                # Cancelling a download cannot interrupt an OS resolver already running
+                # in the event loop's executor. Use only the remaining ordinary stop time.
+                if not maintaining and self.admin.thread.is_alive():
+                    self.admin.thread.join(timeout=max(0, deadline - time.monotonic()))
                 if self.admin.thread.is_alive():
                     raise RuntimeError("管理服务线程仍在运行")
             except Exception as exc:

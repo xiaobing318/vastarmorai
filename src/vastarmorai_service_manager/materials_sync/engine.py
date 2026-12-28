@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import anyio
 import psutil
 
+from vastarmorai_mcp_materials.database import missing_assets_warning
 from vastarmorai_mcp_materials.materials import parse_document
 
 from . import adapters, assets, comparison, coverage, discovery, external, reviews, verification
@@ -185,7 +186,12 @@ class _Round:
                         slot = _Pending[T](queue[len(slots)])
                         group.start_soon(slot.run, prepare)
                         slots.append(slot)
-                    await slots[0].ready.wait()
+                    # A large original can take minutes to finish. Refresh the byte
+                    # count without consuming later results or restarting a request.
+                    with anyio.move_on_after(1) as sample:
+                        await slots[0].ready.wait()
+                    if sample.cancelled_caught:
+                        continue
                     if fetcher.cancelled():
                         raise CancelledError
                     if phase == "assets":
@@ -1162,7 +1168,7 @@ class _Round:
                 known_dead.update(missing)
             source["withdrawn"] = [u for u in missing if u in known_dead]
             if missing:
-                source["warning"] = source.get("warning", "") + f"{len(missing)} 个原件本轮未能复查，已失效的原件暂停引用。"
+                source["warning"] = source.get("warning", "") + missing_assets_warning(len(missing))
             for note in source["conflicts"]:
                 self._report(path, "conflict", note, record.source_url)
             baseline = parse_document(path, self.reviewed[path]) if path in self.reviewed else None

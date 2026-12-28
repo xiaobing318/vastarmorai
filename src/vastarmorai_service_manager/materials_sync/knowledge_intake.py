@@ -54,6 +54,13 @@ CREATE TABLE images(
 """
 
 
+class QueueMismatch(ValueError):
+    """A private queue belongs to one database and one original file."""
+
+    def __init__(self):
+        super().__init__("导入队列与当前资料库不匹配，无法确认队列文件身份。请停服核对原库和配套的原队列文件。")
+
+
 def _queue(database_path: Path, uid: str) -> Path:
     if not re.fullmatch("[0-9a-f]{32}", uid):
         raise ValueError("资料库标识无效")
@@ -132,6 +139,7 @@ class Intake(knowledge_batch.BatchQueue):
         self._publishing = set()
         self._sweep_at = 0.0
         self.generation = 0
+        self.additions = 0
         self.uid = repository.head().uuid
         self.path = _queue(repository.path, self.uid)
 
@@ -156,7 +164,7 @@ class Intake(knowledge_batch.BatchQueue):
                     # A rejected first request must not roll back the queue's schema.
                     db.commit()
                 if db.execute("SELECT * FROM owner").fetchall() != [identity]:
-                    raise ValueError("导入队列与当前资料库不匹配")
+                    raise QueueMismatch()
                 if identity != self._schema_identity:
                     if not new:
                         db.executescript("BEGIN IMMEDIATE;" + knowledge_batch.SCHEMA)
@@ -348,7 +356,12 @@ class Intake(knowledge_batch.BatchQueue):
             db.execute("UPDATE jobs SET updated=?,owner='',args=?,status=?,message=? WHERE id=?",
                        (time.time(), args, "queued" if draft["total"] else "completed",
                         "" if draft["total"] else "全部资料未变化", uid))
-            self.generation += 1
+            # A new original requests a turn without invalidating any existing claim.
+            # Replacements, including the split half of a mixed batch, still interrupt.
+            if replacements:
+                self.generation += 1
+            elif draft["total"]:
+                self.additions += 1
         if not draft["total"]:
             self.cleanup_batches()
         return uid
@@ -540,7 +553,8 @@ class Intake(knowledge_batch.BatchQueue):
                 self._preempt(db)
             self.generation += 1
 
-    def next_job(self, *, urgent_only: bool = False) -> dict | None:
+    def next_job(self, *, defer_inference: bool = False) -> dict | None:
+        """During rotation, handle safety actions first and finish fully staged work."""
         if not self.path.exists():
             return None
         self._sweep()
@@ -548,11 +562,13 @@ class Intake(knowledge_batch.BatchQueue):
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT jobs.*,batch AS batchId FROM jobs LEFT JOIN batch_jobs ON job=id "
                              "WHERE status IN ('queued','running') "
-                             "AND (NOT ? OR action IN ('withdraw','revoke','reject')) ORDER BY CASE "
+                             "AND (NOT ? OR action IN ('withdraw','revoke','reject') OR "
+                             "(status='running' AND action IN ('import','enrich','reprocess') "
+                             "AND done=total AND done>0)) ORDER BY CASE "
                              "WHEN action IN ('withdraw','revoke','reject') THEN 0 "
                              "WHEN action='enrich' THEN 3 "
                              "WHEN action='reprocess' OR json_extract(args,'$.replacement') THEN 2 "
-                             "ELSE 1 END, jobs.rowid LIMIT 1", (urgent_only,)).fetchone()
+                             "ELSE 1 END, jobs.rowid LIMIT 1", (defer_inference,)).fetchone()
             if not row:
                 return None
             uid = row["id"]
@@ -684,9 +700,10 @@ class Intake(knowledge_batch.BatchQueue):
         db.execute("UPDATE jobs SET done=?,message=?,updated=?,args=? WHERE id=?",
                    (done, message[:512], time.time(), _encode(args), job["id"]))
 
-    def save(self, job: dict, i: int, value: dict, *, complete: str = "", holds=()) -> None:
-        """One transaction binds the checkpoint to its original and advances the visible cursor."""
+    def save(self, job: dict, i: int, value: dict, *, complete: str = "", holds=(), positions=None) -> None:
+        """Commit the source checkpoint, position decisions, frame holds and cursor together."""
         checkpoint = _encode(value)
+        gaps = _encode(positions) if positions else None
         item = job["items"][i]
         published = None
         if complete and value.get("state") == "retained" and value.get("skipLayout"):
@@ -706,6 +723,14 @@ class Intake(knowledge_batch.BatchQueue):
                                  (checkpoint, job["id"], name_key(item["name"]), _encode(item)))
             if not changed.rowcount:
                 raise CancelledError
+            if positions is not None:
+                # A null update (no reading) keeps old progress. An empty snapshot clears resolved gaps.
+                key = item["id"], item["expectedStamp"]
+                if gaps:
+                    db.execute("INSERT INTO deferred_positions VALUES(?,?,?) ON CONFLICT(entry,stamp) "
+                               "DO UPDATE SET gaps=excluded.gaps WHERE gaps<>excluded.gaps", (*key, gaps))
+                else:
+                    db.execute("DELETE FROM deferred_positions WHERE entry=? AND stamp=?", key)
             if holds:
                 knowledge_retained.store(db, holds)
             if complete:
@@ -716,6 +741,12 @@ class Intake(knowledge_batch.BatchQueue):
                 args["ready"].append(item["id"])
                 args.get("retries", {}).pop(item["id"], None)
                 self._progress(db, job, args, complete)
+
+    def positions(self, item):
+        with self._db() as db:
+            row = db.execute("SELECT gaps FROM deferred_positions WHERE entry=? AND stamp=?",
+                             (item["id"], item["expectedStamp"])).fetchone()
+        return json.loads(row[0]) if row else None
 
     def read(self, job: dict, i: int) -> dict | None:
         with self._db() as db:

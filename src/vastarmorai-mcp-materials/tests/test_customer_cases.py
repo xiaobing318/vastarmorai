@@ -381,6 +381,36 @@ def test_identity_alone_cannot_answer_unknown_fields(limited_index: MaterialInde
     assert [scope["returned"] for scope in response["evidenceScopes"]] == [False, False]
 
 
+@pytest.mark.parametrize("limit", [500, 1200, 40000])
+def test_connector_rates_need_their_own_evidence_even_when_both_related_fields_are_shown(limit: int) -> None:
+    index = MaterialIndex(make_config(ROOT, per_result_limit=limit, total_limit=limit * 4).materials)
+    first = "AH-R970032SVCSBR"
+    second = "AH-69XTALCBR 的显卡尺寸"
+    for field in (
+        "显示接口带宽", "显示 接口的最大带宽", "输出接口速率", "DP 接口带宽", "HDMI 带宽",
+        "显示接口支持的最大带宽", "DP 支持的带宽", "HDMI 能达到的理论带宽",
+        "显示频率", "显示尺寸", "PCIe 读取带宽", "PCI Express 传输带宽", "总线带宽",
+        "PCIe 5.0 ×16 的单向总吞吐量", "显示接口和 PCIe 带宽",
+    ):
+        question = f"{first} 的{field}"
+        for query, expected in [(question, [False]), (question + "和 " + second, [False, True]),
+                                (second + "，" + question, [True, False])]:
+            result = index.search("Products", query)
+            assert result["responseMode"] == "partial_evidence", query
+            assert [s["returned"] for s in result["evidenceScopes"]] == expected, query
+    for device, ports in [("AH-55XH4SSNR", ("DP", "HDMI", "DVI")),
+                          ("VST3D01", ("USB-C", "USB4", "雷电3", "TBT3"))]:
+        for port in ports:
+            query = f"{device} 的 {port} 带宽，{second}"
+            result = index.search("Products", query)
+            assert [s["returned"] for s in result["evidenceScopes"]] == [False, True], query
+    for field in ("显示接口", "显示接口和最大显存带宽", "最大显存带宽和显示接口", "总线标准与最大显存带宽",
+                  "显示接口及显卡尺寸", "输出接口和游戏频率", "DP、最大显存带宽"):
+        query = f"{first} 的{field}，{second}"
+        result = index.search("Products", query)
+        assert [s["returned"] for s in result["evidenceScopes"]] == [True, True], query
+
+
 def test_general_comparison_still_has_identity_evidence(limited_index: MaterialIndex) -> None:
     response = limited_index.search("Products", "RX 9060 XT LP 和 RX 9070 XT 星空 有哪些区别")
     assert [scope["returned"] for scope in response["evidenceScopes"]] == [True, True]

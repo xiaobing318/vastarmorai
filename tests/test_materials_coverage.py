@@ -1,12 +1,14 @@
 """Coverage counts must describe what the active tools can actually cite."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
 from starlette.requests import Request
 
-from vastarmorai_mcp_materials import database_index
+from vastarmorai_mcp_materials import database, database_index, official_copies
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import catalog, coverage, repository
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN, Record
@@ -92,6 +94,113 @@ def test_unpinned_poll_restarts_if_withdrawn_during_snapshot_parse(store, monkey
     assert result["revision"] == store.head().revision
     summary = result["items"][0] if "items" in result else result
     assert summary["citableCount"] == 0
+
+
+@pytest.mark.parametrize(("module", "name"), [
+    (database, "_checked_pair"), (official_copies, "publication"), (database_index, "parse_document"),
+])
+def test_cold_version_scan_yields_between_expensive_rows_and_rechecks_withdrawal(store, monkeypatch, module, name):
+    from tests.test_knowledge_store import _OTHER, _publish, _request
+
+    _publish(store, _request(store), _request(store, identifier=_OTHER, dataset="第二组", data=b"second"))
+    original = getattr(module, name)
+    work = []
+    pauses = []
+
+    def costly(*args, **kwargs):
+        work.append(name)
+        return original(*args, **kwargs)
+
+    def pause(delay):
+        pauses.append((delay, len(work)))
+        if len(pauses) == 1:
+            store.restrict({ARTICLE: "新闻已撤稿"})
+
+    # A simulated clock keeps the test independent of CPU and scheduler timing.
+    clock = SimpleNamespace(monotonic=lambda: len(work) * .01, sleep=pause)
+    monkeypatch.setattr(database, "time", clock)
+    monkeypatch.setattr(module, name, costly)
+    result = catalog.versions(store.path)
+    assert pauses and pauses[0] == (0, 1)
+    assert result["revision"] == store.head().revision
+    assert all(item["restrictedCount"] == 2 for item in result["items"])
+    assert sorted(item["citableCount"] for item in result["items"]) == [0, 2]
+    before = len(pauses)
+    assert catalog.versions(store.path) == result
+    assert len(pauses) == before
+
+
+def test_parallel_version_lists_share_one_cold_snapshot(store, monkeypatch):
+    scan = catalog._eligibility
+    parse = database_index.evidence_statuses
+    start = Barrier(4, timeout=5)
+    reads = []
+
+    def together(*args):
+        start.wait()
+        return scan(*args)
+
+    def counted(source):
+        reads.append(source.head.revision)
+        return parse(source)
+
+    monkeypatch.setattr(catalog, "_eligibility", together)
+    monkeypatch.setattr(database_index, "evidence_statuses", counted)
+    with ThreadPoolExecutor(4) as pool:
+        views = list(pool.map(catalog.versions, [store.path] * 4))
+    assert reads == [store.head().revision]
+    assert all(view == views[0] for view in views)
+
+
+def test_withdrawal_can_overtake_an_unfinished_cold_scan(store, monkeypatch):
+    parse = database_index.evidence_statuses
+    scan, snapshot = catalog._eligibility, database.snapshot
+    old = store.head().revision
+    scanning, resume = Event(), Event()
+    start = Barrier(4, timeout=5)
+    reads = []
+
+    def together(path, version, revision):
+        if revision == old:
+            start.wait()
+        return scan(path, version, revision)
+
+    def counted(*args, **kwargs):
+        source = snapshot(*args, **kwargs)
+        reads.append(source.head.revision)
+        return source
+
+    def slow(source):
+        if source.head.revision == old:
+            scanning.set()
+            assert resume.wait(10)
+        return parse(source)
+
+    monkeypatch.setattr(catalog, "_eligibility", together)
+    monkeypatch.setattr(database, "snapshot", counted)
+    monkeypatch.setattr(database_index, "evidence_statuses", slow)
+    with ThreadPoolExecutor(5) as pool:
+        pending = [pool.submit(catalog.versions, store.path) for _ in range(4)]
+        try:
+            assert scanning.wait(5)
+            store.restrict({ARTICLE: "新闻已撤稿"})
+            current = pool.submit(catalog.versions, store.path).result(timeout=5)
+            assert current["items"][0]["citableCount"] == 0
+        finally:
+            resume.set()
+        assert all(job.result(timeout=5) == current for job in pending)
+        assert reads == [old, current["revision"]]
+
+
+def test_failed_scan_does_not_cache_partial_counts(store, monkeypatch):
+    with monkeypatch.context() as change:
+        def fail(source):
+            raise ValueError("incomplete snapshot")
+
+        change.setattr(database_index, "evidence_statuses", fail)
+        with pytest.raises(ValueError, match="incomplete"):
+            catalog.versions(store.path)
+    assert catalog.versions(store.path)["items"][0]["citableCount"] == 2
 
 
 def test_independent_update_and_supplement_timestamps(store, monkeypatch):

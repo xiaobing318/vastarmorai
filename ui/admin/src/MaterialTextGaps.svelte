@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ApiError, knowledgeRoot, type api, type Localize } from './api';
-  import { gapAction, gapReason, rangeLabel, type TextSource } from './knowledge';
+  import { gapAction, gapReason, localizeLocation, rangeLabel, type TextSource } from './knowledge';
   import { libraryError, readMaterial } from './materials';
 
   type Page = {
@@ -42,7 +42,7 @@
           <strong>{item.source === 'official' ? t('官网', 'Website') : item.dataset} · {item.title}</strong>
           {#if item.source === 'official'}<small>{item.path}</small>{/if}
           {#if item.member}{item.member} · {/if}
-          {t('片段', 'Segment')} {item.fragment + 1} · {item.location} · {rangeLabel(item.start, item.end, t)}
+          {t('片段', 'Segment')} {item.fragment + 1} · {localizeLocation(item.location, t)} · {rangeLabel(item.start, item.end, t)}
         </article>
       {/each}
     {:else}

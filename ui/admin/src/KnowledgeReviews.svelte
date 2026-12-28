@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { showMore } from './material-pages';
   import type { Localize } from './api';
+  import type { ReviewScope } from './material-reviews';
   import { reviewable, type Entry } from './knowledge';
 
-  let { t, entries, open }: { t: Localize; entries: Entry[]; open: (id: string) => void } = $props();
-  let search = $state(''), limit = $state(20), scope = $state('open');
+  let { t, entries, initial, open }: { t: Localize; entries: Entry[]; initial?: ReviewScope; open: (id: string) => void } = $props();
+  let search = $state(''), limit = $state(20);
+  let scope = $derived<string>(initial === 'pending' ? 'review' : initial ?? 'open');
   const term = $derived(search.trim().normalize('NFC').toLowerCase());
   const matching = $derived(entries.filter(item => (scope === 'all' ||
     (scope === 'open' ? item.pending > 0 : scope === 'review' ? reviewable(item) > 0 : !!item.unverifiedCount)) &&
@@ -29,7 +32,7 @@
 </header>
 {#each matching.slice(0, limit) as item (item.id)}
   <article>
-    <div><strong>{item.name}</strong><p class="quiet">{item.dataset}</p></div>
+    <div><strong data-page-start tabindex="-1">{item.name}</strong><p class="quiet">{item.dataset}</p></div>
     <span>{t('待审核', 'Pending')} {reviewable(item)}</span>
     {#if item.unverifiedCount}
       <span>{t('待补复核，不能核准', 'Verification missing, approval unavailable')} {item.unverifiedCount}</span>
@@ -41,7 +44,7 @@
   <p class="empty">{t('没有符合条件的录入资料。', 'No matching imports.')}</p>
 {/each}
 {#if matching.length > limit}
-  <button class="text-action" onclick={() => limit += 20}>{t('查看更多', 'Show more')} · {limit} / {matching.length}</button>
+  <button class="text-action" onclick={event => showMore(event.currentTarget, () => limit += 20)}>{t('查看更多', 'Show more')} · {limit} / {matching.length}</button>
 {/if}
 
 <style>

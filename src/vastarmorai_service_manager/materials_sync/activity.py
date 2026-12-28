@@ -66,6 +66,8 @@ class ActivityProbe:
         self._manager = manager
         self._peers: dict[_Endpoint, LivePeer] = {}
         self._sequences: tuple[int, ...] | None = None
+        self._sampled_targets: tuple[_Endpoint, ...] = ()
+        self.business_observed = False
         self._last_unknown = 0
 
     async def _probe(self, targets: tuple[_Endpoint, ...]) -> list[dict | BaseException]:
@@ -83,6 +85,7 @@ class ActivityProbe:
                                         return_exceptions=True)
 
     async def ready(self, seconds: int) -> bool:
+        self.business_observed = False
         try:
             generation, targets = _targets(self._manager)
             start = time.monotonic_ns()
@@ -112,6 +115,14 @@ class ActivityProbe:
                 sequences.append(sample["sequence"])
             previous = self._sequences
             self._sequences = (generation, *sequences)
+            # Distinguish a verified foreground arrival from a failed probe,
+            # a replaced peer or the idle period after a completed request.
+            self.business_observed = bool(
+                self._sampled_targets == targets and previous and previous[0] == generation
+                and all(old <= new for old, new in zip(previous[1:], sequences, strict=True))
+                and (active or previous != self._sequences)
+            )
+            self._sampled_targets = targets
             # A complete short call can fall between samples. Never dispatch on
             # the very observation that detects it, even after a slow model load.
             return (not active and previous in (None, self._sequences)

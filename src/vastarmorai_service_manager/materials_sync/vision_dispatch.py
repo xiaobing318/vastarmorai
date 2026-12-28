@@ -61,6 +61,11 @@ class _Ticket:
     cost: int
 
 
+def _new_batch(queue):
+    additions = getattr(queue, "additions", 0)
+    return lambda: getattr(queue, "additions", 0) != additions
+
+
 class Dispatcher:
     def __init__(self, vision):
         self.vision = vision
@@ -74,22 +79,24 @@ class Dispatcher:
             self.vision._progress["waiting"] = max(0, len(self.queue) - self.reserved)
 
     async def submit(self, probe, generate, cancelled, *, execution, policy_changed, queue_changed):
+        added = _new_batch(self.vision.scheduler.intake)
         if getattr(generate, "func", None) is understand.synthesize:
             prompt, local = understand.synthesis_prompt(generate.keywords["fragments"])
             if not prompt:
-                if cancelled() or queue_changed() or policy_changed():
+                if cancelled() or queue_changed() or added() or policy_changed():
                     raise _Pause
                 return local
         result = asyncio.get_running_loop().create_future()
 
         def interrupted():
-            return result.cancelled() or queue_changed() or cancelled() or policy_changed()
+            return result.cancelled() or queue_changed() or added() or cancelled() or policy_changed()
 
         def expired():
             return (interrupted() or self.vision.repository.head().revision != execution.revision
                     or not self.vision.current(execution.purpose) or not execution.matches(generate))
 
         request = wave.Request(generate, interrupted, policy_changed=policy_changed, queue_changed=queue_changed,
+                               batch_added=added,
                                ticket_cancelled=result.cancelled, caller_cancelled=cancelled, execution=execution)
         self.queue.append(_Ticket(request, result, _cost(request)))
         self.waiting()
@@ -205,7 +212,8 @@ class Dispatcher:
                                          lambda snapshot: capacity.guard(snapshot, costs[:width]))
             review = execution.purpose == "public_review"
             if (vision.unreleased or await model.resident(target) != worker
-                    or vision.repository.head().revision != revision or vision._block_reason(ongoing_review=review)
+                    or vision.repository.head().revision != revision
+                    or vision._block_reason(ongoing_review=review, ongoing_wave=True)
                     or any(r.cancelled() for r in requests[:width])):
                 raise _Unreleased if vision.unreleased else _Pause
             success = all(map(_completed, results))
@@ -219,6 +227,7 @@ class Dispatcher:
         vision = self.vision
         queue = getattr(vision.scheduler, "intake", None)
         generation = getattr(queue, "generation", None)
+        added = _new_batch(queue)
 
         def changed():
             return queue is not None and queue.generation != generation
@@ -229,7 +238,8 @@ class Dispatcher:
             def stale():
                 return vision.superseded(execution)
 
-            return wave.Request(None, lambda: changed() or stale(), image, policy_changed=stale,
+            return wave.Request(None, lambda: changed() or added() or stale(), image, policy_changed=stale,
+                                batch_added=added,
                                 queue_changed=changed, caller_cancelled=lambda: False, execution=execution)
 
         if not images:

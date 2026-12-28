@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,15 @@ import httpx
 import pytest
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from vastarmorai_mcp_materials.server import create_mcp
+from vastarmorai_mcp_materials import database, knowledge_verify
+from vastarmorai_mcp_materials.database_index import DatabaseIndex
+from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
 
 from .helpers import make_config
+from .test_mcp_server import _sse_json
 
 
 HEADERS = {
@@ -83,6 +88,133 @@ async def _raw_request(
         "server": ("127.0.0.1", 8383), "client": ("127.0.0.1", 12345),
     }
     await app(scope, receive, send)
+
+
+def _paused_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, fail: bool,
+) -> tuple[FastMCP, asyncio.Event, asyncio.Event, asyncio.Event]:
+    config = make_config(tmp_path)
+    head = database.Head(active=1, previous=None, pending=None, epoch=1)
+    loop = asyncio.get_running_loop()
+    started, release, preview_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    searched = threading.Event()
+
+    def current_head(path: Path) -> database.Head:
+        if searched.is_set():
+            # Only stall the version check after retrieval.
+            searched.clear()
+            loop.call_soon_threadsafe(started.set)
+            asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=5)
+            if fail:
+                raise OSError("head unavailable")
+        return head
+
+    def search(query: str, limit: int | None) -> dict:
+        searched.set()
+        return {
+            "category": "Knowledge", "source": "后台录入资料", "status": "no_results",
+            "materialsVersion": 1, "materialsEpoch": 1, "results": [], "truncated": False, "answerGuidance": "",
+        }
+
+    async def preview_post(*args: Any) -> tuple[int, str, bytes]:
+        if stage == "preview-close":
+            # httpcore shields connection cleanup at the end of a preview exchange.
+            with anyio.CancelScope(shield=True):
+                started.set()
+                await release.wait()
+                preview_done.set()
+        elif stage == "send" and not started.is_set():
+            # Pause the original reply after the application handler has returned.
+            session = mcp.get_context().session
+            send = session._send_response
+
+            async def delayed_send(request_id: int | str, response: Any) -> None:
+                if request_id == 3 and not started.is_set():
+                    started.set()
+                    try:
+                        await release.wait()
+                    finally:
+                        preview_done.set()
+                await send(request_id, response)
+
+            monkeypatch.setattr(session, "_send_response", delayed_send)
+        return (404, "", b"") if fail else (200, "image/png", b"\x89PNG\r\n\x1a\n")
+
+    monkeypatch.setattr(database, "head", current_head)
+    monkeypatch.setattr(DatabaseIndex, "diagnostic_snapshot", lambda self: (0, ()))
+    monkeypatch.setattr(DatabaseIndex, "refresh_if_changed", lambda self: False)
+    mcp, index = create_mcp(replace(config, materials=replace(config.materials, database=tmp_path / "unused")))
+    monkeypatch.setattr(index, "search_knowledge", search)
+    monkeypatch.setattr(knowledge_verify, "configured", lambda: True)
+    monkeypatch.setattr(knowledge_verify, "post", preview_post)
+    return mcp, started, release, preview_done
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["final-head", "preview-close", "send"])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_cancel_during_final_work_or_reply_keeps_both_sessions_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, fail: bool,
+) -> None:
+    mcp, started, release, preview_done = _paused_server(tmp_path, monkeypatch, stage, fail)
+    method = "tools/call" if stage == "final-head" else "resources/read"
+    params = ({"name": KNOWLEDGE_TOOL, "arguments": {"query": ""}} if method == "tools/call"
+              else {"uri": "vastarmorai://preview/" + "a" * 32 + "/preview"})
+    request = {"jsonrpc": "2.0", "id": 3, "method": method, "params": params}
+    app = mcp.streamable_http_app()
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8383",
+    ) as client:
+        headers, other = await _initialize(client), await _initialize(client)
+        listening = asyncio.Event()
+
+        async def stream_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                assert message["status"] == 200
+                listening.set()
+
+        stream = asyncio.create_task(_raw_request(app, "GET", headers, stream_send))
+        call = asyncio.create_task(client.post("/mcp", headers=headers, json=request))
+        try:
+            with anyio.fail_after(3):
+                await listening.wait()
+                await started.wait()
+                cancelled = await client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3},
+                })
+                assert cancelled.status_code == 202
+                # Wait for the SDK's actual cancellation response before unblocking the handler.
+                reply = _sse_json(await call)
+                assert reply["id"] == 3 and "cancel" in reply["error"]["message"].lower()
+                assert (await client.get("/health/activity")).json()["active"] == int(method == "tools/call")
+                release.set()
+                if method == "resources/read":
+                    await preview_done.wait()
+                while (await client.get("/health/activity")).json()["active"]:
+                    await anyio.sleep(0)
+
+                for session in (other, headers):
+                    listed = await client.post("/mcp", headers=session, json=TOOLS_REQUEST)
+                    assert listed.status_code == 200
+                    assert _sse_json(listed)["result"]["tools"]
+                # The next uncancelled request must still return its own result or error.
+                retried = _sse_json(await client.post("/mcp", headers=headers, json=request | {"id": 4}))
+                if method == "tools/call":
+                    assert retried["result"]["isError"] is fail
+                    assert (await client.get("/health/activity")).json()["active"] == 0
+                elif fail:
+                    assert retried["error"]["code"] == -32002
+                else:
+                    assert retried["result"]["contents"][0]["mimeType"] == "image/png"
+                assert not stream.done()
+                for session in (other, headers):
+                    assert (await client.delete("/mcp", headers=session)).status_code == 200
+                await stream
+        finally:
+            release.set()
+            call.cancel()
+            stream.cancel()
+            await asyncio.gather(call, stream, return_exceptions=True)
 
 
 @pytest.mark.asyncio

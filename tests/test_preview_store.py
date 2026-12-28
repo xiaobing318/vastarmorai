@@ -49,6 +49,32 @@ def _allow(queue):
     store.save_review(queue, rev, "model", target, 3, "allowed")
 
 
+@pytest.mark.parametrize("status", ["allowed", "denied", "pending"])
+def test_changed_raster_policy_drops_approval_and_cursor_but_preserves_veto(repo, monkeypatch, status):
+    from vastarmorai_service_manager.materials_sync import knowledge_images
+
+    queue = _add(repo)
+    rev = repo.head().revision
+    with monkeypatch.context() as old:
+        old.setattr(knowledge_images, "RASTER_POLICY", "earlier")
+        before, = store.targets(queue, rev, "model")
+        store.save_review(queue, rev, "model", before, 1, status)
+        if status == "allowed":
+            item, = refs.register(queue, "A", "model", rev, [_candidate(repo)])
+
+    reopened = Intake(repo)
+    if status == "denied":
+        assert store.stats(reopened, "model")["denied"] == 1
+        assert not store.targets(reopened, rev, "model")
+        return
+    after, = store.targets(reopened, rev, "model")
+    assert after["key"] != before["key"] and after["cursor"] == 0
+    assert not refs.register(reopened, "A", "model", rev, [_candidate(repo)])
+    if status == "allowed":
+        with pytest.raises(catalog.StaleRevision):
+            refs.Renderer().read(reopened, "A", "model", item["ref"], "info", 0, 0)
+
+
 def test_native_tiles_bound_to_current_instance_model_and_approval(repo, monkeypatch):
     queue = _add(repo)
     rev = repo.head().revision

@@ -2,6 +2,8 @@
 
 import json
 import time
+from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 
@@ -18,8 +20,9 @@ from tests.test_official_wait import drain as finish
 from vastarmorai_mcp_materials import evidence_projection, official_copies
 from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_files, knowledge_store, knowledge_understand, knowledge_verify,
-    knowledge_worker, official_understanding as official, reviews,
+    knowledge_worker, official_understanding as official, reviews, xlsx,
 )
+from vastarmorai_service_manager.materials_sync.pipeline import assessment, contracts, progress, worksheet
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 
@@ -131,6 +134,113 @@ def test_multiline_cell_and_oversize_row_do_not_hide_the_next_complete_row():
     assert all(p["unreviewedText"] for p in parts if "断" in p["text"] or "555" in p["text"])
 
 
+@pytest.mark.parametrize("label", ["仪表", "测量记录 行 7–8"])
+async def test_sheet_windows_use_cell_addresses_in_prompts_and_admin_only(label, monkeypatch):
+    rows = [["B4=扭矩\nB999=示例\tC998=备注"], ["A9=力臂 12 mm"],
+            ["D724=力臂 10 mm"], ["B1048576=力臂 9 mm"]]
+    monkeypatch.setattr(knowledge_files, "_MAX_TEXT", len("\n".join(row[0] for row in rows[:2])))
+    name = f"工作表 {label}"
+    parts = list(knowledge_files.table_parts(rows, name, addresses=True))
+    assert len(parts) == 2
+    captured = []
+
+    async def complete(_client, _slot, prompt, *_args, **_kwargs):
+        captured.append(json.loads(prompt.rsplit("\n", 1)[1])["位置"])
+        if len(captured) % 2:
+            return '{"validity":"valid"}'
+        return '{"summary":"设备尺寸记录","blocked":false,"facts":[],"uncertain":""}'
+
+    monkeypatch.setattr(knowledge_understand.vision_model, "deep_complete", complete)
+    sealed = []
+    for position, table, image, records in parts:
+        view = dict(location=position, sheetName=table.sheet, text=table.text, image=image, records=records,
+                    tableHeader=table.header, tableOmissions=[list(span) for span in table.omissions])
+        assert await assessment.screen(None, 0, view) == "valid"
+        sealed.append(await knowledge_understand.understand(None, 0, view))
+    originals = [f"{name} 行 1–2", f"{name} 行 3–4"]
+    expected = [f"{name} 行 4–9", f"{name} 行 724–1048576"]
+    assert captured == [s for s in expected for _ in range(2)]
+    assert [part["location"] for part in sealed] == originals
+    prompt, _ = knowledge_understand.synthesis_prompt(sealed)
+    assert all(s in prompt for s in expected)
+    admin = [part.copy() for part in sealed]
+    worksheet.annotate(admin)
+    assert [part.pop("sourceLocation") for part in admin] == expected
+    assert admin == sealed
+
+
+@pytest.mark.parametrize("text", [
+    "A10=甲\nA7=乙", "A10=甲\tB99=乙\nA11=丙", "A10=甲\nA10=乙", "A4=甲\nA1048577=乙",
+    "A2=甲\nA3=乙\nB90=备注", "A7=甲\n残缺", "",
+])
+def test_ambiguous_sheet_boundaries_only_display_ordinals(text):
+    part = dict(location="工作表 台账 行 4–5", sheetName="台账", text=text, unreviewedText=[])
+    assert worksheet.source_location(part) == "工作表 台账 非空行序号 4–5"
+    assert worksheet.source_location(dict(part, location="CSV 行 4–5")) == "CSV 行 4–5"
+    assert worksheet.source_location(dict(part, location="工作表 台账")) == "工作表 台账"
+    assert worksheet.source_location(dict(part, location="工作表 台账 行 4–5 第 2 段")).endswith("非空行序号 4–5 第 2 段")
+
+
+def test_sheet_windows_require_retained_boundaries_and_keep_long_range_labels():
+    part = dict(location="工作表 " + "试验" * 15 + " 行 8–9", sheetName="试验" * 15,
+                text="B95432=甲\nC1032157=乙", summary="项目清单")
+    assert worksheet.source_location(part).endswith("非空行序号 8–9")
+    assert worksheet.source_location(dict(part, unreviewedText=[[0, 3]])).endswith("非空行序号 8–9")
+    assert worksheet.source_location(dict(part, location=None)) == ""
+    part["unreviewedText"] = []
+    assert worksheet.source_location(part).endswith("行 95432–1032157")
+    short = worksheet.excerpt_location(part)
+    assert len(short) == 32 and short.endswith("行 95432–1032157")
+    prompt, _ = knowledge_understand.synthesis_prompt([part, part])
+    assert prompt.count(short) == 2
+
+
+def test_single_page_sheet_names_can_end_in_a_range():
+    data = BytesIO()
+    names = ["测量记录 行 7–8", "测量记录 行 9–10"]
+    with ZipFile(BytesIO(_sheet([[], ["参数", "读数"], [], ["扭矩", "16 Nm"]]))) as original, ZipFile(data, "w") as output:
+        for key in original.namelist():
+            raw = original.read(key)
+            if key == "xl/workbook.xml":
+                raw = raw.decode().replace('<sheet name="记录" r:id="s"/>',
+                                           f'<sheet name="{names[0]}" r:id="s"/><sheet name="{names[1]}" r:id="t"/>').encode()
+            if key == "xl/_rels/workbook.xml.rels":
+                raw = raw.replace(b'</rels>', b'<r Id="t" Target="worksheets/b.xml"/></rels>')
+            if key == "xl/worksheets/a.xml":
+                output.writestr("xl/worksheets/b.xml", raw.replace(b"16 Nm", b"43 Nm"))
+            output.writestr(key, raw)
+    views = list(knowledge_files.iter_fragments("tables.xlsx", data.getvalue()))
+    assert [view["sheetName"] for view in views] == names
+    for view, name, reading in zip(views, names, ["16 Nm", "43 Nm"], strict=True):
+        label = "工作表 " + name
+        assert reading in view["text"]
+        assert view["location"] == worksheet.source_location(view) == label
+        sealed = knowledge_understand.extract(view)
+        worksheet.annotate([sealed])
+        assert sealed.pop("sourceLocation") == label
+        field = dict(locator=name + "!B4", scope="仪表", condition="", text=reading, fieldIndex=0)
+        assert xlsx.located(field, sealed)["row"] == 4
+        assert not xlsx.located(dict(field, locator="测量记录!B4"), sealed)
+        sealed.pop("sheetName")
+        assert worksheet.source_location(sealed) == label
+        worksheet.annotate([sealed])
+        assert "sourceLocation" not in sealed
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_unfinished_screening_resumes_only_if_model_location_is_unchanged(sparse, monkeypatch):
+    part = dict(location="工作表 记录 行 1–2", sheetName="记录", text=f"A1=参数\nA{4 if sparse else 2}=扭矩",
+                tableHeader=None, image=None)
+    position = contracts.Position("manual", "table", 1)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(contracts, "source_location", lambda view: view["location"])
+        prior = position.fingerprint([part])
+    saved = dict(input=prior, validity="valid", confirm=True, actualByStage={"validity": "low"})
+    restored = progress.restore({"_readings": {"1": saved}}, position, [part])
+    assert restored == ({"input": position.fingerprint([part]), "actualByStage": {}} if sparse else saved)
+    assert saved["confirm"]
+
+
 def _start(repo, runner, source, data, name="report.csv"):
     if source == "official":
         url = ORIGIN + "/static/upload/" + name
@@ -207,17 +317,25 @@ async def test_uncertain_columns_require_the_reviewed_position_and_human_approva
 
 @pytest.mark.parametrize("source", ["knowledge", "official"])
 @pytest.mark.parametrize("heading", [True, False])
+@pytest.mark.parametrize("suffix", ["csv", "xlsx"])
 async def test_long_table_resumes_at_next_review_batch_and_keeps_only_supported_physical_row(
-        repo, monkeypatch, source, heading):
+        repo, monkeypatch, source, heading, suffix):
     lines = ["型号,第1档功率(W)"] if heading else []
     for i in range(108):
         label = f"Q{i:04d}设备" + "仅用标准环境" * 8
         lines.append(f"{label},{i+11}" if heading else f"{label}的额定功率为 {i+11} W。")
-    data = "\n".join(lines).encode()
-    views = list(knowledge_files.iter_fragments("report.csv", data))
+    if suffix == "xlsx":
+        lines = [value for i, row in enumerate(lines) for value in (("", row) if i % 5 == 1 else (row,))]
+        data = _sheet([row.split(",") for row in lines])
+    else:
+        data = "\n".join(lines).encode()
+    name = f"report.{suffix}"
+    views = list(knowledge_files.iter_fragments(name, data))
     assert len(views) >= 2
-    all_rows = list(range(2 if heading else 1, len(lines) + 1))
+    all_rows = [i for i, row in enumerate(lines, 1) if row and (i > 1 or not heading)]
     second_rows = knowledge_understand.extract(views[1])["rows"]
+    if suffix == "xlsx":
+        assert worksheet.source_location(views[1]) == f"工作表 记录 行 {second_rows[0]}–{second_rows[-1]}"
     target = second_rows[len(second_rows) // 2]
     test_service = service.__wrapped__(repo, monkeypatch)
     runner, probe = worker.__wrapped__(test_service) if source == "official" else test_service
@@ -243,7 +361,7 @@ async def test_long_table_resumes_at_next_review_batch_and_keeps_only_supported_
         return response(*((i, i, "supported" if n == target else "uncertain") for i, n in enumerate(numbers)))
 
     monkeypatch.setattr(vision, "generate", generate)
-    _start(repo, runner, source, data)
+    _start(repo, runner, source, data, name)
     with pytest.raises(_Pause):
         await (finish if source == "official" else drain)(runner, probe)
     assert paused and acknowledged
@@ -264,7 +382,12 @@ async def test_long_table_resumes_at_next_review_batch_and_keeps_only_supported_
     value, = hit["facts"]
     assert ref["row"] == target and ref["digest"] == evidence_projection.digest(value)
     assert ref["index"] == second_rows.index(target)
-    assert lines[target - 1].replace(",", "\t") in value
+    if suffix == "xlsx":
+        expected = "\t".join(f"{col}{target}={cell}" for col, cell in zip("AB", lines[target - 1].split(",")))
+        assert expected in value
+        assert worksheet.source_location(private["fragments"][1]) == worksheet.source_location(views[1])
+    else:
+        assert lines[target - 1].replace(",", "\t") in value
     if source == "knowledge":
         prompt, image, count = knowledge_verify._prepare(repo, dict(
             id=item["id"], revision=repo.head().revision, stamp=visible["stamp"],

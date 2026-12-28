@@ -36,6 +36,16 @@ async def _checked(monkeypatch, official, doc, blind):
 
 
 @pytest.mark.parametrize("official", [False, True])
+@pytest.mark.parametrize("as_text", [True, False])
+async def test_legend_text_is_distinct_from_a_malformed_measurement(monkeypatch, official, as_text):
+    source = series("gpu", ("Device A", "Device B"))
+    legend = "Device A" if as_text else {"subject": "Device A", "condition": "Run 1"}
+    reply = json.dumps({"blocked": False, "facts": [legend]})
+    draft = await _checked(monkeypatch, official, source, reply)
+    assert [p["decision"] for p in draft["proofs"]] == ["supported" if as_text else "uncertain", "supported"]
+
+
+@pytest.mark.parametrize("official", [False, True])
 @pytest.mark.parametrize("field,names,label", [
     ("model", ("ALPHA", "BETA"), "R9700 alpha"),
     ("model", ("ALPHA XL", "ALPHA"), "R9700 ALPHA XL"),

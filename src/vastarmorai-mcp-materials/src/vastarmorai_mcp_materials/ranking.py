@@ -13,11 +13,27 @@ from .query import (
     _tutorial_vendor,
 )
 from .records import MaterialDocument, SearchHit, _ProductTarget, _Query
-from .support import DOCK, FAULT_TERMS, driver_systems
+from .support import DOCK, DOCK_TITLE, FAULT_TERMS, card_policy_allowed, driver_systems, local_phone_only
 from .terms import _CAPACITY, _CAPACITY_FIELD_LABELS, _COLOR_FIELD_LABELS, _search_text
 
 
 _EVENT = re.compile(r"活动|体验日|体验会|线下体验|沙龙|见面会|发布会|巡展|展会|展览|报名|签到|会场|赛程|赛事")
+_DISTRIBUTOR = re.compile(r"经销|代理商")
+_PURCHASE = re.compile(r"(?:网购|电商|购物)平台|购买(?:入口|渠道|链接)|(?:在?哪[里儿]|在哪)(?:能|可以)?(?:购买|买|下单)")
+_CHANNEL_WORDS = re.compile(
+    r"瀚[铠鎧]|vastarmor|你们|贵司|官方|官网|合作|授权|正规|线上|在线|网上|显卡|板卡|产品|"
+    r"请问|我想|想问|帮我|查询|列出|给出|提供|告诉我|哪些|哪个|哪家|什么|可以|购买|下单|"
+    r"入口|链接|地址|[请想买到从在能有的呢吗]"
+)
+
+
+def _store_request(query: _Query) -> bool:
+    """Only a generic channel question can bypass ordinary term matching."""
+    if query.intents or not _PURCHASE.search(query.text):
+        return False
+    # Keep unknown products, brands and other qualifiers for normal retrieval.
+    remainder = _CHANNEL_WORDS.sub(" ", _PURCHASE.sub(" ", query.text))
+    return not re.search(r"\w", remainder)
 
 
 def _event_query(query: _Query) -> bool:
@@ -153,8 +169,20 @@ def _wallpaper_hits(candidates: Sequence[MaterialDocument], query: _Query) -> li
     return hits
 
 
+def _policy_candidates(candidates: Sequence[MaterialDocument], text: str) -> Sequence[MaterialDocument]:
+    """Filter before ranking, including for split clauses and vector expansion."""
+    if local_phone_only(text) and not re.search(r"微信|微博|二维码|公众号|社群", text):
+        candidates = [doc for doc in candidates if doc.metadata.get("page_type") != "official_channels"]
+    if card_policy_allowed(text):
+        return candidates
+    return [doc for doc in candidates if doc.category != "ServiceSupport" or (
+        doc.metadata.get("applies_to") != "graphics_cards" and doc.metadata.get("page_type") != "warranty_policy"
+    )]
+
+
 def _topic_candidates(candidates: Sequence[MaterialDocument], query: _Query) -> Sequence[MaterialDocument]:
     """Shared lexical and vector gate. General columns never replace dedicated business evidence."""
+    candidates = _policy_candidates(candidates, query.text)
     if not any(doc.metadata.get("page_type") in SITE_PAGES for doc in candidates):
         return candidates
     if _event_query(query):
@@ -186,13 +214,14 @@ def _primary_sources(category: str, query: _Query, hits: list[SearchHit]) -> lis
     if category == "Products" and (query.skus or query.gpus):
         roles.add("product_detail")
     elif category == "ServiceSupport" and not query.video_requested:
-        for intent, role in (("warranty", "warranty_policy"), ("driver", "driver_entry"), ("manual", "user_manual")):
+        for intent, role in (("warranty", "warranty_policy"), ("consultation_hours", "warranty_policy"),
+                             ("driver", "driver_entry"), ("manual", "user_manual")):
             if query.intents == (intent,):
                 roles.add(role)
     elif category == "SalesNetwork":
-        if re.search(r"经销|代理商", query.text):
+        if _DISTRIBUTOR.search(query.text):
             roles.add("distributor_contacts")
-        if re.search(r"店铺|旗舰店|天猫|京东|拼多多|抖音", query.text):
+        if _store_request(query) or re.search(r"店铺|旗舰店|天猫|京东|拼多多|抖音", query.text):
             roles.add("partner_stores")
     elif category == "SocialMedia" and "新闻" in query.text and not re.search("评测|视频", query.text):
         roles.add("news_article")
@@ -205,7 +234,7 @@ def _primary_sources(category: str, query: _Query, hits: list[SearchHit]) -> lis
         and hit.document.source_url.startswith(("https://www.vastarmor.com.cn/", "https://www.vastarmor.com/"))
     ]
     # An outdated discussion cannot substitute for a missing policy or driver.
-    if category == "ServiceSupport" and query.intents in (("warranty",), ("driver",)):
+    if category == "ServiceSupport" and query.intents in (("warranty",), ("consultation_hours",), ("driver",)):
         return primary
     return primary or hits
 
@@ -294,7 +323,7 @@ def _intent_matches(document: MaterialDocument, intent: str, *, catalog_requeste
             and (page_type == "technical_support_catalog" or "TechnicalSupport" in legacy)
             and any(term in document.normalised_body for term in FAULT_TERMS[intent])
         )
-    if intent == "warranty":
+    if intent in {"warranty", "consultation_hours"}:
         return page_type == "warranty_policy" or "WarrantyPolicy" in legacy or "质保" in title or "三包" in title
     if intent == "manual":
         return is_manual or "使用说明" in title
@@ -315,10 +344,6 @@ def _score(document: MaterialDocument, query: _Query | str) -> float:
     models = document.normalised_models
     specifications = document.normalised_specifications
     intents = prepared.intents if document.category == "ServiceSupport" else ()
-    if document.category == "ServiceSupport" and (
-        document.metadata.get("applies_to") == "graphics_cards" or document.metadata.get("page_type") == "warranty_policy"
-    ) and any(DOCK.search(target.text) for target in prepared.targets):
-        return 0.0
     if prepared.catalog_requested and not _is_catalog(document):
         return 0.0
     if document.category == "SocialMedia" and not prepared.catalog_requested and _VIDEO_PAGE_QUERY.search(query):
@@ -347,8 +372,17 @@ def _score(document: MaterialDocument, query: _Query | str) -> float:
     if not matched_targets and not generic_support:
         return 0.0
     identity_match = any(target.skus or target.gpus for target in matched_targets)
+    if (document.category == "Products" and not (prepared.skus or prepared.gpus or prepared.catalog_requested)
+            and DOCK.search(query)):
+        # A named dock is a product family even when the title is in English.
+        if document.metadata.get("page_type") != "product_detail" or not DOCK_TITLE.search(title):
+            return 0.0
+        identity_match = True
     if (document.metadata.get("page_type") == "distributor_contacts"
             and (region := re.search(r"([\u4e00-\u9fff]{2,3})经销电话", query)) and region[1] in body):
+        return 300.0
+    if (document.category == "SalesNetwork" and document.metadata.get("page_type") == "partner_stores"
+            and _store_request(prepared)):
         return 300.0
     score = 0.0
     if catalog_title_match:

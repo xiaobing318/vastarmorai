@@ -22,7 +22,8 @@ WEBUI = ROOT / "ui/chat"
 LOCK = WEBUI / "source-lock.json"
 PATCHES = (
     "task-activity.patch", "build-version.patch", "session-hooks.patch", "archive-stream.patch",
-    "live-hooks.patch", "material-previews.patch", "task-recovery.patch",
+    "live-hooks.patch", "material-previews.patch", "task-recovery.patch", "mobile-navigation.patch",
+    "material-connection.patch",
 )
 SERVICE_SOURCES = {
     "task-activity.ts": "vastarmor-task.ts",
@@ -35,6 +36,7 @@ SERVICE_SOURCES = {
     "session-live-binding.ts": "session-live-binding.ts",
     "material-previews.ts": "material-previews.ts",
     "material-history.ts": "material-history.ts",
+    "mobile-navigation.ts": "mobile-navigation.ts",
     "material-cards.ts": "material-cards.ts",
     "MaterialAnswer.svelte": "MaterialAnswer.svelte",
     "MaterialCards.svelte": "MaterialCards.svelte",
@@ -54,6 +56,8 @@ UNIT_TESTS = {
     "session-live-delete.test.ts": "session-live-delete.test.ts",
     "material-previews.test.ts": "material-previews.test.ts",
     "material-cards.test.ts": "material-cards.test.ts",
+    "mobile-navigation.test.ts": "mobile-navigation.test.ts",
+    "material-connection.test.ts": "material-connection.test.ts",
 }
 BROWSER_TESTS = frozenset({
     "session-archive.test.ts",

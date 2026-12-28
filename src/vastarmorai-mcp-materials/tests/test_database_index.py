@@ -429,6 +429,14 @@ def test_reviewed_specifications_follow_each_sku_and_actual_passage(store):
     assert "web_search" not in str(short)
 
 
+def test_audit_request_does_not_hide_a_verified_row_for_a_second_board(store):
+    index = _reviewed_product(store, [("AH-02", "热管：3根")])
+    response = index.search("Products", "AH-01 完整参数附件核验记录；AH-02 的热管？")
+    assert [s["returned"] for s in response["evidenceScopes"]] == [True, True]
+    assert "热管：3根" in response["results"][0]["content"]
+    assert "该型号的官网参数表" not in response["answerGuidance"]
+
+
 def test_revoking_one_sku_preserves_the_other_and_current_official_text(store):
     index = _reviewed_product(store, [("AH-01", "风扇数量：2")], [("AH-02", "风扇数量"), ("AH-02", "显卡尺寸")])
     revoked = index.search("Products", "AH-02 风扇数量")

@@ -2,7 +2,7 @@
 	import { Expand, Maximize, Minus, Plus, RotateCw, X } from '@lucide/svelte';
 	import { readImage, readInfo, type PreviewInfo, type PreviewItem } from './material-previews';
 	import {
-		fit, imageURL, MAX_ZOOM, move, TILE, visibleTiles,
+		fit, imageURL, MAX_ZOOM, move, observeCard, TILE, visibleTiles,
 		type Point, type Size, type Tile, type View
 	} from './material-cards';
 
@@ -34,16 +34,13 @@
 
 	// Revalidate on returning to a history item, resuming a tab and opening the viewer.
 	function watch(node: HTMLElement) {
-		const observer = new IntersectionObserver(([entry]) => (nearby = entry.isIntersecting), {
-			rootMargin: '200px'
-		});
-		observer.observe(node);
+		const stop = observeCard(node, (value) => (nearby = value));
 		const resume = () => (active = !document.hidden);
 		resume();
 		document.addEventListener('visibilitychange', resume);
 		return {
 			destroy() {
-				observer.disconnect();
+				stop();
 				document.removeEventListener('visibilitychange', resume);
 			}
 		};

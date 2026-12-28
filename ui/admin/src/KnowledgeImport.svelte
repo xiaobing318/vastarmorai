@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { ApiError, knowledgeRoot as root, type api, type Localize } from './api';
   import { readMaterial, writeMaterial, unknownWrite, bytes, libraryError } from './materials';
-  import { accept, batchIssue, caption, fileIssue, suffix, targetName, uploadOrder,
+  import { accept, batchIssue, caption, fileIssue, importNotice, suffix, targetName, uploadOrder,
     type Entry, type StatusUpdate, type Preview, type Upload } from './knowledge';
 
   let { t, request, entries, revision, disabled, target, readError, onretry, oncancel, oncommit }: {
@@ -129,15 +129,15 @@
         progress++;
       }
       if (url.trim()) {
-        name = url.trim();
-        items.push(await request<Preview>(root + '/url', 'POST', { id, url: name }, signal));
+        name = t('公开网页', 'Public web page');
+        items.push(await request<Preview>(root + '/url', 'POST', { id, url: url.trim() }, signal));
         signal.throwIfAborted();
         progress++;
       }
       staged = { id, revision: snapshot, items };
     } catch (e) {
       if (signal.aborted) return;
-      error = (name ? name + ' · ' : '') + libraryError(e, t);
+      error = (name ? name + ' · ' : '') + importNotice(libraryError(e, t), t);
       await discard(false);
     } finally {
       if (!signal.aborted) operation = '';
@@ -214,7 +214,7 @@
         </div>
       {/if}
       <label class="field">{t('公开网页（可选）', 'Public web page (optional)')}
-        <input type="url" bind:value={url} placeholder="https://" autocomplete="off" />
+        <input type="url" bind:value={url} oninput={() => error = ''} placeholder="https://" autocomplete="off" />
       </label>
     </div>
     <div class="actions">
@@ -250,7 +250,7 @@
               <small>{t('原资料已受限。确认替换后，即使内容相同，新件也可能在当前服务版本恢复使用。历史版本的限制不变。',
                 'The original is restricted. Confirming replacement may restore use in the active version even for identical content. Earlier versions keep their restrictions.')}</small>
             {/if}
-            {#each item.warnings as warning}<small>{warning}</small>{/each}
+            {#each item.warnings as warning}<small>{importNotice(warning, t)}</small>{/each}
           </span>
           <span class="quiet">{bytes(item.size)}</span>
         </li>
@@ -295,7 +295,13 @@
     <div class="actions">
       {#if operation === 'upload'}
         <progress value={progress} max={count} aria-label={t('上传进度', 'Upload progress')}></progress>
-        <span role="status">{t('正在上传', 'Uploading')} {progress} / {count}</span>
+        <span role="status">
+          {#if url.trim() && progress === selected.length}
+            {t('正在获取公开网页和配图，大图可能需要几分钟。', 'Fetching the public page and its images. Large images may take a few minutes.')}
+          {:else}
+            {t('正在上传', 'Uploading')} {progress} / {count}
+          {/if}
+        </span>
       {:else if !uncertain && !cleanupFailed}
         <button class="primary" data-action="preview" disabled={disabled || locked || duplicate || !count || !dataset || !!invalid.length} onclick={preview}>
           {t('上传并预览', 'Upload and preview')}</button>

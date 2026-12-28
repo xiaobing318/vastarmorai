@@ -2,9 +2,10 @@
 
 import re
 
+from vastarmorai_mcp_materials import markdown_tables, table_columns
 from vastarmorai_mcp_materials.knowledge_metrics import READING_NUMBER
 
-from . import bounds
+from . import bounds, markdown
 
 
 _ADDRESS = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})=")
@@ -12,7 +13,8 @@ _UNIT = re.compile(r"单位|units?", re.I)
 _SUFFIX = re.compile(r"(.+?)[（(\[]([^()（）\[\]]+)[）)\]]")
 _DIMENSION = re.compile(
     r"编号|编码|序号|标识|批次|型号|货号|工位|测点|对象|档位|挡位|模式|条件|工况|范围|环境|配置|并发|日期|时间戳"
-    r"|^(?:设备|产品|版本|机型|平台|工位|记录)$"
+    r"|^(?:设备|产品|版本|机型|平台|工位|记录|模型|量化|显卡|显卡数量|卡数"
+    r"|gpu\s*(?:数量|卡数)|gpus?|cards?|(?:gpu|card) count)$"
     r"|\b(?:id|code|index|no|record|batch|model|sku|device|mode|condition|scope|setting|date|timestamp)\b", re.I,
 )
 _STATES = {
@@ -49,24 +51,34 @@ def _cells(line):
 
 def readings(text):
     """Index each field by its original column and all row labels, including explicit identifiers."""
-    if "\t" not in text or "\n" not in text:
+    if "\n" not in text and "\r" not in text:
         return
-    first, *rows = text.splitlines()
-    titles = _cells(first)
-    if (len(titles) < 2 or len(set(titles.values())) != len(titles)
-            or any(not name or READING_NUMBER.match(name) for name in titles.values())):
-        return
+    if "\t" in text:
+        first, *lines = text.splitlines()
+        titles = _cells(first)
+        if (len(titles) >= 2 and len(set(titles.values())) == len(titles)
+                and all(name and not READING_NUMBER.match(name) for name in titles.values())):
+            yield from _readings(titles, map(_cells, lines))
+    if "|" in text and "---" in text:
+        # An omitted fragment may supply a complete table instead of individual row proofs.
+        for _, left, right, heading in markdown.Reader("").rows(text, False, False):
+            if heading and (pair := markdown_tables.row(text[slice(*heading)] + text[left:right])):
+                # Keep literal cells positional. A value such as A7= is not an Excel address.
+                yield from _readings(dict(enumerate(pair[0])), (dict(enumerate(pair[1])),))
+
+
+def _readings(titles, rows):
     header = tuple(titles.items())
-    for row in rows:
-        cells = _cells(row)
+    units = [column for column, title in header if _UNIT.fullmatch(title)]
+    for cells in rows:
         if (not cells or not cells.keys() <= titles.keys()
                 or 0 in titles and cells.keys() != titles.keys()):
             continue
-        dimensions, numbers, states, common = [], [], {}, ""
+        dimensions, numbers, states = [], [], {}
+        common = cells.get(units[-1], "") if units else ""
         for column, title in header:
             value = cells.get(column, "")
-            if _UNIT.fullmatch(title):
-                common = value
+            if column in units:
                 continue
             if _DIMENSION.search(title.replace("_", " ")):
                 dimensions.append((column, value))
@@ -83,7 +95,12 @@ def readings(text):
             label, unit = title, ""
             if match := _SUFFIX.fullmatch(title):
                 label, unit = (field.strip() for field in match.groups())
-            numbers.append((column, label, comparison, number[0], suffix or unit))
+            unit = suffix or unit or common
+            # Token counts describe the test load. A rate such as PP (tokens/s) is a measurement.
+            if table_columns.load_key(label, unit):
+                dimensions.append((column, value))
+                continue
+            numbers.append((column, label, comparison, number[0], unit))
 
         # Unlabelled numbers next to explicit measurements may be identifiers or conditions.
         if not common and numbers and (states or any(unit for *_, unit in numbers)):
@@ -96,7 +113,7 @@ def readings(text):
         scope = tuple(dimensions)
         labels = " ".join(value for _, value in dimensions if value)
         for column, label, comparison, number, unit in numbers:
-            yield (header, scope, column), (labels, label), number, unit or common, comparison
+            yield (header, scope, column), (labels, label), number, unit, comparison
         # Capability and current operation are independent. Compare states only inside their field.
         for column, (family, polarity) in states.items():
             yield (header, scope, column, family), (), polarity, "", "="

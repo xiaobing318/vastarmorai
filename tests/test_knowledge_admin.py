@@ -1,5 +1,7 @@
 """End-to-end administration of the active edition through authenticated ASGI requests."""
 
+from hashlib import sha256
+import shutil
 from types import SimpleNamespace
 import uuid
 
@@ -22,6 +24,31 @@ async def app(service, tmp_path, monkeypatch):
                                     directory, 31811, tmp_path)
     async with server.router.lifespan_context(server):
         yield server
+
+
+async def test_copied_queue_reports_an_identity_conflict_without_rebinding_or_writing(app, repo, service):
+    intake = service.intake
+    async with _client(app) as client:
+        request = {"dataset": "设备录入", "revision": repo.head().revision}
+        created = (await client.post(_ROOT + "create", json=request)).raise_for_status().json()
+        original = intake.path
+        aside = original.with_suffix(".saved")
+        before = sha256(original.read_bytes()).digest()
+        original.rename(aside)
+        try:
+            shutil.copy2(aside, original)
+            for response in (await client.get(_ROOT + "status"), await client.post(_ROOT + "create", json=request)):
+                assert response.status_code == 503
+                body = response.json()
+                assert body["error"] == "knowledge_queue_mismatch" and "导入队列" in body["detail"]
+                assert str(repo.path.parent) not in response.text and created["id"] not in response.text
+                assert sha256(original.read_bytes()).digest() == before
+            invalid = await client.get(_ROOT + "status?batchId=invalid")
+            assert invalid.status_code == 400 and invalid.json()["error"] == "invalid_fields"
+        finally:
+            aside.replace(original)
+        restored = (await client.get(_ROOT + "status")).raise_for_status().json()
+        assert restored["revision"] == request["revision"] and not restored["entries"]
 
 
 async def test_manual_origin_and_revision_polling(app, repo, monkeypatch):

@@ -141,15 +141,28 @@ def test_console_redacts_key_and_stops_on_quit(monkeypatch, capsys):
     assert "private-value" not in output and output.count("key=[hidden]") == 1
 
 
-def test_vision_release_must_belong_to_fresh_foreground_preemption():
-    events = [(100, "dispatch", 0), (300, "cancel", 0), (1_000_300, "released", 0)]
-    assert latency._release_ms(events, 200, 0) == (1, 1_000_300)
-    for wrong in (events[1:], events[:2], events[:2] + [(500, "unreleased", 0)],
-                  events[:1] + [(120, "complete", 0)] + events[1:]):
+@pytest.mark.parametrize("entered,accepted,phase", [
+    (10, False, "dispatch"), (50, True, "prefill"), (95, True, "streaming"),
+])
+def test_vision_release_must_belong_to_fresh_foreground_preemption(entered, accepted, phase):
+    # The worker may produce its first token after the gateway starts serving the foreground.
+    row = dict(request=11, slot=7, purpose="validity", accepted=accepted, streaming=phase == "streaming")
+    active = dict(width=1, wave=8, requests=[row])
+    events = [latency._VisionEvent(t, k, "validity", 8, 11, 7) for t, k in (
+        (1, "dispatch"), (37, "prefill"), (94, "streaming"), (154, "cancel"), (408, "released"))]
+    trial = latency._measure_wave(active, events, entered, 0, prefill="any")
+    assert trial["entryToReleaseNs"] == 408 - entered and trial["lanes"][0]["stage"] == phase
+    for wrong in (events[1:], events[:-1], events[:1] + events[-2:], events[:3] + events[2:],
+                  events[:1] + [events[2], events[1]] + events[-2:],
+                  [*events[:3], events[2]._replace(kind="complete"), *events[3:]]):
         with pytest.raises(AssertionError):
-            latency._release_ms(wrong, 200, 0)
-    with pytest.raises(AssertionError):
-        latency._release_ms(events, 200, 100)
+            latency._measure_wave(active, wrong, entered, 0, prefill="any")
+    for change in ({"kind": "unreleased"}, {"slot": 6}, {"wave": 9}, {"request": 21}, {"purpose": "align"}):
+        with pytest.raises(AssertionError):
+            latency._measure_wave(active, [*events[:-1], events[-1]._replace(**change)], entered, 0, prefill="any")
+    for entry, prior in ((entered, 1), (0, -1), (154, 0)):
+        with pytest.raises(AssertionError):
+            latency._measure_wave(active, events, entry, prior, prefill="any")
 
 
 async def test_each_section_uses_a_fresh_pair_of_questions(monkeypatch, capsys):
@@ -220,25 +233,33 @@ def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch,
         if number < 0:
             return "warm", 100
         stamp = start + 100 * number
-        entries[str(number)] = (stamp + 10,)
-        events.extend([(stamp, "dispatch", 0), (stamp + 20, "cancel", 0), (stamp + 40, "released", 0)])
+        entries[str(number)] = (stamp + 10, stamp + 50, 1, 2)
+        events.extend(latency._VisionEvent(stamp + t, kind, "validity", number + 1, number + 71, 7)
+                      for t, kind in [(0, "dispatch"), (5, "prefill"), (12, "streaming"),
+                                      (20, "cancel"), (40, "released")])
         return str(number), 100 + extra
 
-    def state(client, *, cancelled=None):
-        return {"resumed": max(0, len(events) // 3 - (cancelled is not None)), "cancelled": len(events) // 3,
-                "unreleased": 0}
+    def state(client):
+        count = len(events) // 5
+        row = dict(request=count + 71, slot=7, purpose="validity", accepted=True, streaming=False)
+        return dict(wave=count + 1, requests=[row], width=1, purpose="validity", cancelled=count, resumed=count)
+
+    def status(_):
+        count = len(events) // 5
+        return dict(hybridStatus="ready", visionStatus="paused",
+                    visionProgress=dict(cancelled=count, resumed=max(0, count - 1), active=0, unreleased=0))
 
     monkeypatch.setattr(latency, "_request", request)
-    monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
+    monkeypatch.setattr(latency, "status", status)
     monkeypatch.setattr(latency, "_vision_state", state)
-    monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id: entries)
-    monkeypatch.setattr(latency, "_events", lambda logs, kind, *, run_id: events if kind == "vision" else [])
+    monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id, unique: entries)
+    monkeypatch.setattr(latency, "_vision_events", lambda logs, run_id: events)
     if extra > 300:
         with pytest.raises(AssertionError, match="budget"):
-            latency.vision_preemption(None, "http://localhost", "secret", tmp_path)
+            latency.vision_preemption(None, "http://localhost", "secret", tmp_path, run_id="run")
     else:
-        latency.vision_preemption(None, "http://localhost", "secret", tmp_path)
-    assert len(requests) == 41 and len(events) == 60
+        latency.vision_preemption(None, "http://localhost", "secret", tmp_path, run_id="run")
+    assert len(requests) == 41 and len(events) == 100
     assert "secret" not in capsys.readouterr().out
 
 

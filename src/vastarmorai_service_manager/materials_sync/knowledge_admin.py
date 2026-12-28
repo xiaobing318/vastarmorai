@@ -9,16 +9,19 @@ import re
 import sqlite3
 
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ..admin import AdminAPI, KNOWLEDGE_UPLOAD, _object
 from ..admin_auth import API_PATH, AdminError
+from ..request_gate import TaskClosed, while_connected
 from . import catalog, knowledge_store, knowledge_transfer, knowledge_web, review_safety
 from .admin import _revision
 from .downloads import Downloads
+from .knowledge_intake import QueueMismatch
 from .pipeline.decisions import proof_for_action
+from .pipeline.worksheet import annotate
 
 
 _ROOT = API_PATH + "/materials-sync/knowledge/"
@@ -102,6 +105,8 @@ def _read(scheduler, action: str, query) -> Response:
     # A sibling on the same page or image can veto even a human-approved fact.
     # Annotate only the private response, without changing the sealed copy or its stamp.
     denied = review_safety.frames(item["fragments"])
+    denied.update(review_safety.worksheet_holds(item["fragments"], denied, item.get("skipped", ())))
+    annotate(item["fragments"])
     for part in item["fragments"]:
         part.pop("frameSafety", None)
         key = review_safety.frame_key(part)
@@ -201,9 +206,18 @@ async def _write(request: Request, scheduler, action: str, session, downloads: D
             raise AdminError(409, "materials_busy", str(exc)) from None
     uid = _identifier(body["id"])
     if action == "url":
+        writes = request.app.state.writes
         await run_in_threadpool(intake.check, uid, owner)
-        page = await knowledge_web.fetch_page(body["url"])
-        return await run_in_threadpool(intake.upload, uid, owner, *page)
+        page = await while_connected(request, knowledge_web.fetch_page(body["url"]), writes=writes)
+
+        def stage():
+            # Only the network read is cancellable. Drain staging once admitted.
+            with writes.condition:
+                if writes.stopping:
+                    raise TaskClosed
+            return intake.upload(uid, owner, *page)
+
+        return await run_in_threadpool(stage)
     if action == "commit":
         return {"ok": True, "batchId": await run_in_threadpool(intake.commit, uid, owner)}
     elif action == "control":
@@ -232,8 +246,18 @@ def routes(api: AdminAPI, downloads: Downloads) -> list[Route]:
                 return await run_in_threadpool(_read, scheduler, action, request.query_params)
             result = await _write(request, scheduler, action, session, downloads)
             return JSONResponse(result, status_code=202 if action == "waiting-original" else 200)
+        except ClientDisconnect:
+            return Response(status_code=204)
+        except TaskClosed:
+            request.state.taskClosed = True
+            return JSONResponse({"error": "stopping"}, status_code=503, headers={"X-Vastarmor-Gate": "stopping"})
         except catalog.StaleRevision:
             raise AdminError(409, "stale_revision", "资料版本已变化，请刷新后重试") from None
+        except QueueMismatch as exc:
+            raise AdminError(503, "knowledge_queue_mismatch", str(exc)) from None
+        except knowledge_web.LocalImageError as exc:
+            return JSONResponse({"error": "invalid_fields", "detail": str(exc),
+                                 "imageIssue": {"position": exc.position, "reason": exc.reason}}, status_code=400)
         except (UnicodeError, RecursionError):
             raise AdminError(400, "invalid_fields") from None
         except ValueError as exc:

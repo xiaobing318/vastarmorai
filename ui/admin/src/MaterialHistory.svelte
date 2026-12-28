@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { showMore } from './material-pages';
   import { untrack } from 'svelte';
   import { readableError, type api, type Localize } from './api';
   import { bytes, editionHint, label, linkedIncomplete, linkedSummary, readMaterial, readReport, root, taskStatus, timestamp,
@@ -151,14 +152,14 @@
                 {#key type}
                   {#each matching.slice(0, limit) as change}
                     <details class="change">
-                      <summary><strong>{label(change.kind, t)}</strong> {change.path || change.source}</summary>
+                      <summary data-page-start><strong>{label(change.kind, t)}</strong> {change.path || change.source}</summary>
                       {#if change.source}<p class="quiet">{t('来源', 'Source')} {change.source}</p>{/if}
                       <pre>{#each (change.detail ?? '').split('\n') as line}<span class:removed={line.startsWith('-')} class:added={line.startsWith('+')}>{line + '\n'}</span>{/each}</pre>
                     </details>
                   {/each}
                 {/key}
                 {#if matching.length > limit}
-                  <button class="text-action" onclick={() => limit += 25}>{t('查看更多', 'Show more')}</button>
+                  <button class="text-action" onclick={event => showMore(event.currentTarget, () => limit += 25)}>{t('查看更多', 'Show more')}</button>
                 {/if}
               {:else if ['update', 'scheduled', 'check'].includes(task.kind) && task.status === 'success'
                 && report.complete === true && !report.published && !report.error}

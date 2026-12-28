@@ -107,7 +107,7 @@ class Reviewer:
         self.binding = self.digest([
             self.origin, protocol, model, self.level, policies, context, self.pixels, part.get("inputDigest"),
             fragment["text"], fragment.get("records", []), part.get("rows", []),
-            fragment.get("tableHeader"), fragment.get("worksheet"),
+            fragment.get("tableHeader"), fragment.get("worksheet") or fragment.get("productCells"),
             part.get("candidates", []), part.get("_observations", []),
             *([fragment["tableOmissions"]] if fragment.get("tableOmissions") else []),
         ])

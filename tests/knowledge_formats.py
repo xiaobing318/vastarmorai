@@ -18,7 +18,7 @@ import time
 import httpx
 
 from tests import customer_stack, knowledge_samples as samples, materials_live
-from tests.knowledge_live import _BASE, _records, _status
+from tests.knowledge_live import _BASE, _records, _sample_chart, _status
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
 from vastarmorai_service_manager import processes, state
@@ -51,9 +51,12 @@ def _isolated(client: httpx.Client, gateway: str, db: Path) -> None:
 
 def _plain_chart(root: Path) -> bytes:
     """Drop metadata in memory, preserving every compressed pixel and its CRC."""
-    path = root / "性能测试图表/across-hardwares/Qwen4-35B-A3B/03-batched-p02.png"
+    path = _sample_chart(root, "across-hardwares/Qwen4-35B-A3B/03-batched-p02.png")
     data = path.read_bytes()
-    assert _records(data) and int.from_bytes(data[16:20]) == 7680 and int.from_bytes(data[20:24]) == 4320
+    size = int.from_bytes(data[16:20]), int.from_bytes(data[20:24])
+    if size != (7680, 4320):
+        raise ValueError(f"formats 8k 需要 7680×4320 原图，当前图表为 {size[0]}×{size[1]}")
+    assert _records(data)
     pos, kept = 8, [data[:8]]
     while pos < len(data):
         end = pos + 12 + int.from_bytes(data[pos:pos + 4])

@@ -36,6 +36,8 @@ _PRODUCT_ARCHIVE = re.compile(_ASSET_BASE + "zip", re.I)
 _REDIRECTS = {301, 302, 303, 307, 308}
 _TRANSIENT = (httpcore.NetworkError, httpcore.TimeoutException, httpcore.ProtocolError, WebError, OSError)
 _ASSET_LIMIT = 32 * 1024 ** 2
+_ASSET_SECONDS = 150
+_ASSET_MAX_SECONDS = 600
 _ROUND_BYTES = 1024 ** 3
 
 
@@ -180,10 +182,14 @@ class Fetcher:
             self.in_flight += 1
             self.stats["peakInFlight"] = max(self.stats["peakInFlight"], self.in_flight)
             try:
-                # Large website GIFs may still be streaming after 75 seconds.
-                timeout = 150 if attempt.asset else 75
-                with anyio.fail_after(max(0, min(timeout, self.deadline - monotonic()))):
-                    return await self._read(url, headers, limit, attempt.wechat)
+                remaining = max(0, self.deadline - monotonic())
+                timeout = min(_ASSET_SECONDS if attempt.asset else 75, remaining)
+                with anyio.fail_after(timeout) as scope:
+                    transfer = None
+                    if attempt.asset:
+                        cap = scope.deadline + (min(_ASSET_MAX_SECONDS, remaining) - timeout)
+                        transfer = (scope, cap)
+                    return await self._read(url, headers, limit, attempt.wechat, transfer=transfer)
             except _TRANSIENT as exc:
                 self.check()
                 self.stats["networkErrors"] += 1
@@ -193,7 +199,10 @@ class Fetcher:
             finally:
                 self.in_flight -= 1
 
-    async def _read(self, url: str, headers: dict, limit: int, wechat: bool) -> Response:
+    async def _read(
+        self, url: str, headers: dict, limit: int, wechat: bool,
+        *, transfer: tuple[anyio.CancelScope, float] | None = None,
+    ) -> Response:
         async with self.pool.stream(
             "GET", url, headers=headers,
             extensions={"timeout": {"connect": 35, "write": 5, "read": 20, "pool": 5}},
@@ -225,7 +234,14 @@ class Fetcher:
                     self.check()
                     if len(data) + len(chunk) > limit:
                         raise ValueError("资源大小超出限制")
+                    previous = len(data)
                     data.extend(chunk)
+                    # Credit completed MiB from this response only, never its declared size.
+                    if transfer:
+                        earned = (len(data) >> 20) - (previous >> 20)
+                        if earned:
+                            scope, cap = transfer
+                            scope.deadline = min(cap, scope.deadline + 30 * earned)
             elif status in (404, 410):
                 # Drain small error responses for connection reuse without archiving them.
                 discarded = 0

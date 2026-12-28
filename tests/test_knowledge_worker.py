@@ -536,21 +536,57 @@ async def test_automatic_decisions_rechecked_even_when_omitted_and_revocation_wi
     assert set(part["rejected"]) == {"额定功耗：20 W", "型号：A"}
 
 
+@pytest.mark.parametrize("count", [1, 2])
+async def test_rotation_settles_a_complete_batch_before_public_image_review(service, repo, monkeypatch, count):
+    from vastarmorai_service_manager.materials_sync.public_review import PublicReviewWorker
+
+    runner, probe = service
+    vision = runner.vision
+    job = runner.queue.create("owner", "one", repo.head().revision)
+    for i in range(count):
+        runner.queue.upload(job, "owner", f"host-{i}.txt", f"host {i}".encode())
+    runner.queue.commit(job, "owner")
+    previous = vision.generate
+
+    async def generate(*args, **kwargs):
+        vision._dispatches += 1
+        return await previous(*args, **kwargs)
+
+    observed = []
+
+    async def public(_self, _probe, revision):
+        assert repo.head().revision == revision
+        observed.extend(row["state"] for row in store.list_entries(repo))
+        vision._stop.set()
+        return True
+
+    monkeypatch.setattr(vision, "generate", generate)
+    monkeypatch.setattr(PublicReviewWorker, "step", public)
+    async with asyncio.timeout(5):
+        await vision._loop(probe)
+    assert vision._dispatches > 0
+    assert observed == (["ready"] if count == 1 else ["pending", "pending"])
+    updates, = [row for row in runner.queue.status() if row["action"] == "enrich"]
+    assert updates["done"] == 1
+    assert updates["status"] == ("completed" if count == 1 else "running")
+
+
 async def test_staged_result_rewound_on_new_processor_and_no_publish_after_worker_exit(service, repo, monkeypatch):
     runner, probe = service
     submit(runner.queue)
-    for _ in range(3):
+    for _ in range(2):
         assert await runner.step(probe)
-    assert not await runner.step(probe, urgent_only=True)
+    assert not await runner.step(probe, defer_inference=True)
+    assert await runner.step(probe)
     row, = store.list_entries(repo)
     assert row["state"] == "pending" and runner.queue.next_job()["done"] == 1
     with monkeypatch.context() as patch:
         patch.setattr(runner.vision, "current", lambda: False)
         with pytest.raises(_Pause):
-            await runner.step(probe)
+            await runner.step(probe, defer_inference=True)
     assert repo.head().revision == row["revision"]
     runner.vision.identities["text"] = "text-v2"
-    assert await runner.step(probe)
+    assert await runner.step(probe, defer_inference=True)
     assert runner.queue.next_job()["done"] == 0 and repo.head().revision == row["revision"]
     await drain(runner, probe)
     assert store.entry(repo, row["id"])["model"] == "text-v2"

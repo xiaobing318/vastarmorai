@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { showMore } from './material-pages';
   import type { api, Localize } from './api';
   import { libraryError, type Edition, type Overview } from './materials';
+  import { runtimeMessage } from './material-settings';
   import { caption, collectionCounts, entryState, filterEntries, reviewable, suffix, type Entry } from './knowledge';
+  import type { ReviewScope } from './material-reviews';
   import { knowledgeStatus } from './knowledge-status.svelte';
   import KnowledgeReviews from './KnowledgeReviews.svelte';
   import KnowledgeImport from './KnowledgeImport.svelte';
@@ -9,9 +12,9 @@
   import KnowledgeJobs from './KnowledgeJobs.svelte';
   import KnowledgeDelete from './KnowledgeDelete.svelte';
 
-  let { t, request, overview, overviewError, revision, active, busy, mode = 'knowledge', onrefresh }: {
+  let { t, request, overview, overviewError, revision, active, busy, mode = 'knowledge', importScope, onrefresh }: {
     t: Localize; request: typeof api; overview: Overview; revision: string; active?: Edition; busy: boolean;
-    mode?: 'knowledge' | 'importReviews' | 'jobs'; overviewError?: unknown; onrefresh: () => Promise<void>;
+    mode?: 'knowledge' | 'importReviews' | 'jobs'; importScope?: ReviewScope; overviewError?: unknown; onrefresh: () => Promise<void>;
   } = $props();
   const feed = knowledgeStatus(() => request, () => revision, keepChoice);
   const status = $derived(feed.status), readError = $derived(feed.error);
@@ -64,7 +67,7 @@
   {#if status}
     {#if mode === 'importReviews'}
       {#if notice}<p class="feedback success" role="status">{notice}</p>{/if}
-      <KnowledgeReviews {t} entries={all} open={id => selected = id} />
+      <KnowledgeReviews {t} entries={all} initial={importScope} open={id => selected = id} />
     {:else if mode === 'jobs'}
         <KnowledgeJobs {disabled} {t} {request} {latestBatch} {revision} jobs={status.jobs} batches={status.batches ?? []}
           onrefresh={prior => { if (prior === latestBatch) notice = ''; return reload(); }} />
@@ -146,7 +149,7 @@
                 <article>
                   <div class="filename">
                     <small aria-hidden="true">{entry.name.startsWith('https://') ? 'URL' : suffix(entry.name).slice(1).toUpperCase()}</small>
-                    <span>{entry.name}</span>
+                    <span data-page-start tabindex="-1">{entry.name}</span>
                   </div>
                   <div>
                     <span class="status" class:failed={entry.restricted} class:running={state === 'ready'}>
@@ -171,7 +174,7 @@
                   t('首批资料尚未发布，请查看处理任务。', 'The first import is pending. Check the jobs below.')}</p>
               {/each}
               {#if entries.length > limit}
-                <button class="text-action" onclick={() => limit += 20}>{t('查看更多', 'Show more')} · {limit} / {entries.length}</button>
+                <button class="text-action" onclick={event => showMore(event.currentTarget, () => limit += 20)}>{t('查看更多', 'Show more')} · {limit} / {entries.length}</button>
               {/if}
             </div>
           {:else}
@@ -186,9 +189,9 @@
               {:else if index && index.revision === status.revision}
                 {t('文本索引', 'Text index')} {index.textDone} / {index.textTotal} ·
                 {t('图像索引', 'Image index')} {index.imageDone} / {index.imageTotal}
-                {#if index.reason} · {index.reason}{/if}
+                {#if index.reason} · {runtimeMessage(index.reason, t)}{/if}
               {:else}
-                {overview.embeddingReason || t('已发布内容可直接查询，向量索引就绪后可按语义检索。', 'Published material is directly searchable. Semantic search is available once indexing finishes.')}
+                {runtimeMessage(overview.embeddingReason, t) || t('已发布内容可直接查询，向量索引就绪后可按语义检索。', 'Published material is directly searchable. Semantic search is available once indexing finishes.')}
               {/if}
             </p>
             <button class="text-action" onclick={reload}>{t('刷新', 'Refresh')}</button>

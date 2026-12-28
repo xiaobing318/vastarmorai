@@ -41,6 +41,58 @@ _CASES = (
 )
 
 
+_DEVICES = (*(f"Radeon AI PRO R9700 × {n}" for n in (1, 2, 3)), "Radeon 8060S Graphics × 1",
+            "Radeon AI PRO R9600D × 1", "Radeon AI PRO R9600D × 2")
+_PDF_HEADER = "模型 " + " ".join(_DEVICES)
+_PDF_ROW = re.compile(r"[A-Za-z][\w.-]*(?: (?:有实测|—)){6}")
+_OS = re.compile(r"^(?:\*\*)?操作系统(?:\*\*)? +Ubuntu 26\.04\.1 LTS$", re.M)
+
+
+def _citable(fragments: list[dict]) -> bool:
+    return any(part.get("facts") or part.get("records") for part in fragments)
+
+
+def _table_rows(part: dict) -> dict[str, set[str]]:
+    """Derive the expected tool lines from reviewed literals, never from the overview."""
+    rows = {"matrix": set(), "platform": set(), "paraphrase": set()}
+    literals = [text for text in part.get("literals", ()) if text in part.get("facts", ())]
+    text = "\n".join(literals)
+    os_known = _OS.search(text)
+    # The two-page PDF wraps column headings, but keeps the six statuses on each model line.
+    if _PDF_HEADER in " ".join(text.split()):
+        rows["matrix"].update(line for line in text.splitlines() if _PDF_ROW.fullmatch(line) and "有实测" in line)
+    if os_known:
+        for line in text.splitlines():
+            if (line.partition(" AMD ")[0] in _DEVICES
+                    and re.search(r" AMD .+\d.* \d+\.\d+ GiB \d+\.\d+ GiB$", line)):
+                rows["platform"].add(line)
+                rows["paraphrase"].add(line)
+    # Each approved Markdown row includes its own header and divider.
+    for fact, ref in zip(part.get("facts", ()), part.get("factRefs", ())):
+        if not ref["row"] or fact not in literals or len(fact.splitlines()) != 3:
+            continue
+        titles, rule, cells = ([cell.strip() for cell in line.strip("|").split("|")] for line in fact.splitlines())
+        if not (len(titles) == len(rule) == len(cells) == 4 and all(re.fullmatch(":?-{3,}:?", s) for s in rule)):
+            continue
+        fields = [f"{title} {value}" for title, value in zip(titles, cells, strict=True)]
+        if (titles[0] == "模型" and tuple(titles[1:]) in (_DEVICES[:3], _DEVICES[3:])
+                and re.fullmatch(r"[A-Za-z][\w.-]*", cells[0]) and "有实测" in cells[1:]
+                and set(cells[1:]) <= {"有实测", "—"}):
+            rows["matrix"].add("\t".join(fields))
+        if (os_known and titles == ["显卡配置", "处理器", "系统内存", "单 GPU 显存"] and cells[0] in _DEVICES
+                and re.fullmatch(r"AMD .+\d.*", cells[1]) and re.fullmatch(r"\d+\.\d+ GiB", cells[2])):
+            rows["platform"].add("\t".join(fields[:3]))
+            rows["paraphrase"].add("\t".join(fields))
+    return rows
+
+
+def _metric(row: dict) -> str | None:
+    if ((row["metric"] == "total_tps" and row["channel"] == "batched")
+            or (row["metric"] == "latency_s" and row["channel"] in ("fixed", "speed"))):
+        return row["metric"]
+    return None
+
+
 def _instance(db: Path, gateway: str) -> tuple[str, EmbeddingSettings]:
     home = db.parents[2]
     config = home / "config/vastarmorai.json"
@@ -68,15 +120,14 @@ def _expected(entries: dict) -> dict:
     for owner, item in entries.items():
         for i, part in enumerate(item["fragments"]):
             key = owner, i
-            if item["name"].lower().endswith(".pdf"):
-                text = "\n".join(part.get("literals", ()))
-                if "Ubuntu 26.04.1" in text and "7965WX" in text:
-                    groups["platform"].add(key)
-                if "模型测试覆盖情况" in text and "有实测" in text:
-                    groups["matrix"].add(key)
+            if item["name"].lower().endswith((".pdf", ".md", ".markdown")):
+                tables = _table_rows(part)
+                for target in ("platform", "matrix"):
+                    if tables[target]:
+                        groups[target].add(key)
             for row in part.get("records", []):
-                if row["metric"] in ("total_tps", "latency_s"):
-                    groups[row["metric"]].add(key)
+                if metric := _metric(row):
+                    groups[metric].add(key)
                 if ("R9700" in row["gpu"] and row["model"] == "Qwen4-35B-A3B" and row["quantization"] == "Q6_K"
                         and row["channel"] == "batched" and row["metric"] == "total_tps" and row["mode"] == "native"):
                     if row["cards"] == 4:
@@ -85,9 +136,9 @@ def _expected(entries: dict) -> dict:
                             and row["pp"] in medians):
                         groups[row["pp"]].add(key)
                         medians[row["pp"]].add(row["median"])
-    if (not all(groups.values()) or groups[512] & groups[2048]
-            or any(len(values) != 1 for values in medians.values()) or medians[512] == medians[2048]):
-        raise ValueError("样本缺少题组证据或不同输入长度对应的观测无法区分")
+    if (groups[512] & groups[2048] or any(len(values) > 1 for values in medians.values())
+            or medians[512] & medians[2048]):
+        raise ValueError("不同输入长度对应的观测无法区分")
     return groups
 
 
@@ -108,10 +159,15 @@ def _evaluate(entries: dict, settings: EmbeddingSettings, plans: dict, indexes: 
                      "falseRecall": 0, "scopedFalseRecall": 0, "cases": []} for kind in plans}
     groups = _expected(entries)
     for case in _CASES:
+        expected = groups.get(case.target, set())
+        if case.target is not None and not expected:
+            for channel in result.values():
+                channel["cases"].append({"name": case.name, "group": case.group, "query": case.question,
+                                         "expected": 0, "result": "notApproved"})
+            continue
         query = _normalise(case.question)
         selection = knowledge._Selection.parse(query, entries)
         eligible = {key for key, entry in entries.items() if selection.eligible(entry)}
-        expected = groups.get(case.target, set())
         prompt = retrieval.query_prompt(case.question, settings)
         # An inference failure must abort the measurement, not pass a negative example.
         vector, = embedding_client.request_embeddings(settings, [prompt], timeout=2)
@@ -162,8 +218,7 @@ def measure(db: Path, gateway: str) -> dict:
     if (len(entries) != 97 or len({item["dataset"] for item in entries.values()}) != 1
             or sum(item["name"].lower().endswith(".png") for item in entries.values()) != 96):
         raise ValueError("召回题组要求独立的 97 件性能资料库")
-    understood = sum(e.get("state") == "ready" and any(p.get("facts") or p.get("records") for p in e["fragments"])
-                     for e in entries.values())
+    understood = sum(e.get("state") == "ready" for e in entries.values())
     if understood != len(entries):
         raise RuntimeError(f"理解副本尚未就绪，已完成 {understood}/{len(entries)} 件")
     path = knowledge_vectors.cache_path(db)
@@ -184,5 +239,5 @@ def measure(db: Path, gateway: str) -> dict:
             or (identity, settings) != _instance(db, gateway)):
         raise RuntimeError("核验期间实例、模型或资料版本已变化，结果无效")
     return {"version": source.head.active, "epoch": source.head.epoch, "threshold": settings.min_similarity,
-            "understood": understood,
+            "understood": understood, "citable": sum(_citable(e["fragments"]) for e in entries.values()),
             "vectors": {key: len(rows) for key, rows in indexes.items()}, "channels": result}

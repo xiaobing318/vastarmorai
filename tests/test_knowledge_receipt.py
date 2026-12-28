@@ -50,6 +50,9 @@ async def test_single_receipt_recovery_and_exports(service, repo, monkeypatch, a
     if action == "revoke":
         worker.queue.enqueue([entry["id"]], repo.head().revision, "approve", **position)
         await drain(worker, probe)
+    if action == "enrich":
+        # A matching ready copy needs no cutover. Change the reader to exercise a real publication.
+        worker.vision.identities["text"] = "new-reader"
     args = position if action in ("approve", "reject", "revoke") else {}
     uid = worker.queue.enqueue([entry["id"]], repo.head().revision, action, **args)
     assert await worker.step(probe)
@@ -58,6 +61,8 @@ async def test_single_receipt_recovery_and_exports(service, repo, monkeypatch, a
     receipt, = repo.knowledge_receipts()
     current = store.entry(repo, entry["id"])
     assert "publicationReceipt" not in current
+    if action == "enrich":
+        assert current["model"] == "new-reader" and current["stamp"] != entry["stamp"]
     part, = current["fragments"]
     decisions = evidence.decisions(part, current["skipLayout"])
     assert decisions[0]["decision"] == "supported" and "manual" not in decisions[0]

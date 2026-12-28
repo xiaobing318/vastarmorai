@@ -72,8 +72,11 @@ async def test_installed_full_update_uses_the_running_budget(monkeypatch, settin
             await installed.full_update(client, "http://localhost", tmp_path, manual=False)
 
 
-def test_installed_version_probes(monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_installed_version_probes(monkeypatch, mixed):
     """Drive the real admin selection, conflict and one-time download handlers."""
+    from tests.test_knowledge_store import _publish, _request
+
     config = state.default_config_path()
     root = config.parent.parent
     state.write_json(config, state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json"))
@@ -83,12 +86,17 @@ def test_installed_version_probes(monkeypatch):
     state.write_json(directory / "admin-auth.json", admin_auth.Credential.create(password.encode()).serialize())
     seed = root / "seed"
     (seed / _KEY).parent.mkdir(parents=True)
-    document = _DOCUMENT.replace("AH-CI", "AH-9060XTLP16TSSB3N")
+    document = _DOCUMENT.replace("测试卡", "测试卡 +++ 版本") if mixed else _DOCUMENT
     (seed / _KEY).write_text(document, encoding="utf-8")
     (seed / "Products/图.png").write_bytes(_IMAGE)
     repo = Repository(directory / "materials.sqlite3")
     repo.initialize(seed)
     for parent in (1, 2):
+        if mixed and parent == 2:
+            pending = _request(repo, identifier=uuid4().hex, dataset="待理解", data=b"pending")
+            pending.update(state="pending", model="", overview="", hasVisual=True, fragments=[])
+            _publish(repo, _request(repo), pending)
+            continue
         version = repo.stage(parent, {_KEY: document + f"\nrevision {parent + 1}"})
         repo.activate(version, parent)
 
@@ -112,6 +120,64 @@ def test_installed_version_probes(monkeypatch):
         assert versions.verify_admin(client, root, repo.path)["version"] == 3
         versions.save_snapshot(client, repo.path, root / "full.sqlite3")
         versions.save_snapshot(client, repo.path, root / "version.sqlite3", selected=1)
+
+
+@pytest.mark.parametrize("drift", [{}, {"revision": "new"}, {"version": 5}, {"total": 102}, {"page": 1}])
+def test_version_list_checks_pin_every_page(drift):
+    scope = {"version": 4, "revision": "pinned"}
+    expected = [(f"Knowledge/{i:03}.md", "Knowledge") for i in range(101)]
+
+    def respond(request):
+        query = request.url.params
+        assert query["version"] == "4" and query["revision"] == "pinned" and query["origin"] == "manual"
+        assert query["pageSize"] == "100" and query["page"] in {"1", "2"}
+        page = int(query["page"])
+        items = [{"path": k, "section": s} for k, s in expected[(page - 1) * 100:page * 100]]
+        result = dict(scope, total=len(expected), page=page, pageSize=100, items=items)
+        if page == 2:
+            result.update(drift)
+        return httpx.Response(200, json=result)
+
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(respond)) as client:
+        if drift:
+            with pytest.raises(AssertionError):
+                versions._selection_rows(client, scope, origin="manual")
+        else:
+            assert versions._selection_rows(client, scope, origin="manual") == expected
+
+
+@pytest.mark.parametrize("fault", ["", "no_query", "no_section", "title_only", "body_only", "first_only", "fallback"])
+def test_version_search_distinguishes_fields_and_no_match(fault):
+    scope = {"version": 8, "revision": "pinned"}
+    products = {"a": ("甲", ""), "b": ("乙", "产品编号 AA-01\n可搭配甲"), "c": ("丙", "测试款")}
+    queries = []
+
+    def respond(request):
+        query = request.url.params.get("q", "")
+        queries.append(query)
+        keys = {"": ["a", "b", "c"], "甲": ["a", "b"], "产品编号 AA-01": ["b"]}.get(query, [])
+        if fault == "no_query":
+            keys = list(products)
+        if fault == "title_only" and query:
+            keys = [k for k in keys if query in products[k][0]]
+        if fault == "body_only" and query:
+            keys = [k for k in keys if query in products[k][1]]
+        if fault == "first_only" and query:
+            keys = keys[:1]
+        if fault == "fallback" and not keys:
+            keys = ["a"]
+        items = [{"path": k, "section": "Products"} for k in keys]
+        if fault == "no_section" and not query:
+            items.append({"path": "other", "section": "Knowledge"})
+        return httpx.Response(200, json=dict(scope, total=len(items), page=1, pageSize=100, items=items))
+
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(respond)) as client:
+        if fault:
+            with pytest.raises(AssertionError):
+                versions._verify_product_search(client, scope, products, "a")
+        else:
+            versions._verify_product_search(client, scope, products, "a")
+            assert queries[:3] == ["", "甲", "产品编号 AA-01"] and len(queries) == 4
 
 
 def test_visible_token_requires_nonblank_content_and_complete_stream():

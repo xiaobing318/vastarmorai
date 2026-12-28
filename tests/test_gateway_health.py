@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config
-from vastarmorai_service_manager import gateway_health, processes, state
+from vastarmorai_service_manager import gateway_health, gateway_routes, processes, state
 from vastarmorai_service_manager.gateway import create_gateway_app
 from vastarmorai_service_manager.gateway_health import MaterialsHealth
 from vastarmorai_service_manager.gateway_routes import RouteRegistry
@@ -274,6 +274,101 @@ async def test_probe_verifies_tcp_owner_before_request_bytes(tmp_path):
         assert await health.status() == "unavailable"
         assert len(requests) == 1 and requests[0].startswith(b"GET /health ")
     await health.close()
+
+
+async def test_delayed_mcp_accept_sends_one_request_on_the_verified_socket(tmp_path, monkeypatch):
+    registry = registry_at(tmp_path)
+    check = gateway_routes._accepted_by_owner
+    attempts = []
+    async with local_endpoint(b"{}") as (port, requests):
+        url = f"http://127.0.0.1:{port}/mcp"
+        await publish(registry, [SERVICE_ID], {SERVICE_ID: url})
+
+        def delayed(owner, server, client):
+            assert not requests
+            attempts.append((owner, server, client))
+            return len(attempts) > 5 and check(owner, server, client)
+
+        monkeypatch.setattr(gateway_routes, "_accepted_by_owner", delayed)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            reply = await client.post(url, extensions={"trace": registry.connection_trace(ROUTE)})
+        assert reply.status_code == 200 and len(set(attempts)) == 1
+        assert len(requests) == 1 and requests[0].startswith(b"POST /mcp ")
+
+
+class PendingSocket:
+    closed = False
+
+    def get_extra_info(self, name):
+        return {"server_addr": ("127.0.0.1", 1), "client_addr": ("127.0.0.1", 2)}[name]
+
+    async def aclose(self):
+        self.closed = True
+
+
+def test_accept_requires_both_addresses_established_and_same_live_process(monkeypatch):
+    stream = PendingSocket()
+    server, client = stream.get_extra_info("server_addr"), stream.get_extra_info("client_addr")
+    connection = SimpleNamespace(laddr=server, raddr=client, status="LISTEN")
+    process = SimpleNamespace(create_time=lambda: 42, net_connections=lambda kind: [connection],
+                              is_running=lambda: True)
+    monkeypatch.setattr(gateway_routes.psutil, "Process", lambda pid: process)
+    check = gateway_routes._accepted_by_owner
+    owner = (1, 42)
+    assert not check(owner, server, client)
+    connection.status = gateway_routes.psutil.CONN_ESTABLISHED
+    assert not check(owner, client, client)
+    assert not check(owner, server, server)
+    assert check(owner, server, client)
+    process.is_running = lambda: False
+    with pytest.raises(httpx.ConnectError):
+        check(owner, server, client)
+
+
+@pytest.mark.parametrize("cause", ["timeout", "accept_cap", "withdraw", "identity"])
+async def test_accept_probe_stops_and_closes_unverified_socket(tmp_path, monkeypatch, cause):
+    registry = registry_at(tmp_path)
+    await publish(registry, [SERVICE_ID], MCP_URLS)
+    stream = PendingSocket()
+    trace = registry.connection_trace(ROUTE)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    attempts = []
+
+    def unseen(*args):
+        attempts.append(args)
+        loop.call_soon_threadsafe(started.set)
+        if cause == "identity":
+            raise httpx.ConnectError("process changed")
+        return False
+
+    monkeypatch.setattr(gateway_routes, "_accepted_by_owner", unseen)
+    monkeypatch.setattr(gateway_routes, "_ACCEPT_TIMEOUT", 0.08 if cause == "accept_cap" else 5)
+    await trace("connection.connect_tcp.started", {"timeout": 0.01 if cause == "timeout" else 5})
+    if cause == "timeout":
+        await asyncio.sleep(0.02)
+    async with asyncio.timeout(2):
+        if cause == "withdraw":
+            task = asyncio.create_task(trace("connection.connect_tcp.complete", {"return_value": stream}))
+            registry.lease(ROUTE, task)
+            try:
+                await started.wait()
+                await publish(registry, [])
+                assert task.cancelled() and not registry.active[ROUTE]
+                assert state.read_json(registry.acknowledgement) == {"generation": 1}
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        else:
+            with pytest.raises(httpx.ConnectError):
+                await trace("connection.connect_tcp.complete", {"return_value": stream})
+    assert stream.closed
+    if cause == "identity":
+        assert len(attempts) == 1
+    elif cause == "timeout":
+        assert not attempts
+    else:
+        assert attempts
 
 
 @pytest.mark.parametrize(("payload", "expected"), [

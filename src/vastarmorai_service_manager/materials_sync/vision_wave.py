@@ -34,6 +34,7 @@ class Request:
     ticket_cancelled: Callable[[], bool] | None = None
     caller_cancelled: Callable[[], bool] | None = None
     execution: Execution | None = None
+    batch_added: Callable[[], bool] | None = None
 
 
 @dataclass(slots=True)
@@ -67,7 +68,7 @@ class _Lane:
     def accepted(self):
         return bool(self.accepted_ns)
 
-    def observe(self, row: dict, cancelling: bool) -> None:
+    def observe(self, row: dict, cancelling: bool, admit_ns: int) -> None:
         # An SSE completion ID is unrelated to the server's numeric task ID.
         # Only use this nonce to detect reuse of a previously observed slot.
         current = row.get("id_task")
@@ -84,7 +85,9 @@ class _Lane:
                 self.late_busy = not self.accepted
             elif (self.signalled and self.submitted and self.sampled_ns and self.task and not self.task.done()
                   and not self.accepted):
-                self.accepted_ns = time.monotonic_ns()
+                now = time.monotonic_ns()
+                if not admit_ns or now < admit_ns:
+                    self.accepted_ns = now
 
 
 class _Wave:
@@ -110,12 +113,14 @@ class _Wave:
         self.queue = "unchecked"
         self.managed = any(r.policy_changed is not None for r in requests)
         self.invalidated = False
+        self.policy_changed = self.batch_added = False
         self.pause_ns = self.idle_ns = self.deadline_ns = 0
         self.confirm_until = 0.0
         self.policy_timer = None
         self.policy_stop = asyncio.Event()
         self.queue_changed = self.caller_cancelled = self.ticket_cancelled = False
         self.foreground = self.hard_cancel = False
+        self.admit_ns = 0
 
     def trace(self, lane, event):
         self.vision.scheduler.log.debug(
@@ -232,12 +237,13 @@ class _Wave:
                 "materials-vision-policy event=%s wave=%d request=%d slot=%d eventNs=%d submitted=%d accepted=%d "
                 "policyChanged=%d queueChanged=%d callerCancelled=%d ticketCancelled=%d hardCancel=%d "
                 "deadlineNs=%d resultDiscarded=%d normalTerminal=%d signalNs=%d sampleNs=%d sampledNs=%d "
-                "acceptedNs=%d pauseNs=%d cancelNs=%d foreground=%d lastIdleNs=%d purpose=%s",
+                "acceptedNs=%d pauseNs=%d cancelNs=%d foreground=%d lastIdleNs=%d purpose=%s batchAdded=%d "
+                "admissionDeadlineNs=%d",
                 event, self.wave, lane.request, lane.slot, time.monotonic_ns(), lane.submitted, lane.accepted,
-                self.invalidated, self.queue_changed, self.caller_cancelled, self.ticket_cancelled, self.hard_cancel,
+                self.policy_changed, self.queue_changed, self.caller_cancelled, self.ticket_cancelled, self.hard_cancel,
                 self.deadline_ns, event == "discarded", lane.terminal and lane.complete,
                 lane.signal_ns, lane.sample_ns, lane.sampled_ns, lane.accepted_ns, self.pause_ns, self.cancel_ns,
-                self.foreground, self.idle_ns, lane.purpose)
+                self.foreground, self.idle_ns, lane.purpose, self.batch_added, self.admit_ns)
 
     def pause(self, reason):
         self.trigger = self.trigger or reason
@@ -254,10 +260,14 @@ class _Wave:
                    for lane in self.lanes.values())
 
     def check_gate(self, *, ongoing=False):
+        # Another monitor can already have stopped the wave while a revision
+        # read was pending. Seal both dispatch and POST before run() wakes up.
+        if self.hard_cancel and not ongoing:
+            return False
         # Registering a private backfill cannot invalidate a running public review.
         # New dispatches and all real publications still use the full exclusion gate.
         review = ongoing and bool(self.lanes) and all(i.purpose == "public_review" for i in self.lanes.values())
-        reason = self.vision._block_reason(ongoing_review=review)
+        reason = self.vision._block_reason(ongoing_review=review, ongoing_wave=bool(self.lanes))
         if self.managed and not reason and not self.vision.scheduler.embedding.vision_allowed(
                 background=True, revision=self.revision):
             reason = "index-revision"
@@ -266,7 +276,13 @@ class _Wave:
         self.ticket_cancelled |= any(r.ticket_cancelled and r.ticket_cancelled() for r in self.requests)
         self.caller_cancelled |= any((r.caller_cancelled or r.cancelled)() for r in self.requests)
         hard = bool(reason or self.queue_changed or self.ticket_cancelled or self.caller_cancelled)
-        if not self.invalidated and any(r.policy_changed and r.policy_changed() for r in self.requests):
+        # Yield to pure additions like a settings change. Never grant this
+        # grace to a revoked claim, a replacement or a foreground request.
+        self.batch_added |= any(r.batch_added and r.batch_added() for r in self.requests)
+        self.policy_changed |= any(r.policy_changed and r.policy_changed() for r in self.requests)
+        if self.admit_ns and (self.policy_changed or self.batch_added or time.monotonic_ns() >= self.admit_ns):
+            self.pause("activity")
+        if not self.invalidated and (self.policy_changed or self.batch_added):
             self.invalidated = True
             self.hard_cancel |= hard
             self.pause_ns = time.monotonic_ns()
@@ -290,6 +306,29 @@ class _Wave:
                 raise _Pause
         return not self.invalidated
 
+    async def preempt(self):
+        # A foreground request can arrive between the private POST and its
+        # first progress event. The gateway continues serving it independently.
+        # Only finish proving ownership of one already submitted, live stream.
+        if (self.managed and len(self.requests) == 1 and self.unconfirmed() and not self.invalidated
+                and getattr(self.probe, "business_observed", False) is True):
+            self.foreground = self.hard_cancel = True
+            self.trigger = "activity"
+            self.pause_ns = time.monotonic_ns()
+            self.idle_ns = int(self.last_idle * 1e9)
+            self.deadline_ns = self.idle_ns + int(_DRAIN * 1e9)
+            # A cold foreground prefill can delay the first signal even on a
+            # different slot. Reserve half the original window for the drain.
+            self.admit_ns = (self.idle_ns + self.deadline_ns) // 2
+            self.policy_log("admission")
+            # Earlier idle replies can leave the sampler waiting for another
+            # stream event. Recheck the live lane within the original window.
+            self.changed.set()
+            while self.unconfirmed():
+                self.check_gate(ongoing=True)
+                await asyncio.sleep(min(_POLL, (self.admit_ns - time.monotonic_ns()) / 1e9))
+        self.pause("activity")
+
     async def activity(self):
         # Keep business probes independent of potentially slow model telemetry.
         while True:
@@ -297,10 +336,11 @@ class _Wave:
             self.check_gate(ongoing=True)
             try:
                 async with asyncio.timeout(0.25):
-                    if not await self.probe.ready(0):
-                        self.pause("activity")
+                    idle = await self.probe.ready(0)
             except TimeoutError:
                 self.pause("activity-timeout")
+            if not idle:
+                await self.preempt()
             self.last_idle = start
             self.ready.set()
             await asyncio.sleep(max(0, start + _POLL - time.monotonic()))
@@ -356,6 +396,8 @@ class _Wave:
                 self.observe(lane, rows)
                 if not accepted and lane.accepted:
                     self.status()
+        if self.admit_ns and not self.unconfirmed():
+            self.pause("activity")
         if not self.guard(rows):
             self.pause("capacity")
         if any(row["is_processing"] and (slot not in self.lanes or self.lanes[slot].complete)
@@ -368,7 +410,7 @@ class _Wave:
 
     def observe(self, lane, rows):
         try:
-            lane.observe(rows[lane.slot], bool(self.cancel_ns))
+            lane.observe(rows[lane.slot], bool(self.cancel_ns), self.admit_ns)
         except _Unreleased:
             self.uncertain = "slot-reused"
             raise
@@ -427,7 +469,8 @@ class _Wave:
                     self.dispatch(rows)
             if self.failed.is_set():
                 self.pause("stream")
-            early = any(i.signalled and not i.accepted and i.samples < 3 for i in active)
+            early = any(i.signalled and not i.accepted and (i.samples < 3 or self.admit_ns)
+                        for i in active)
             try:
                 await asyncio.wait_for(self.changed.wait(), _POLL if early else 1)
             except TimeoutError:
@@ -504,7 +547,7 @@ class _Wave:
         if self.hard_cancel and self.managed:
             self.policy_log("hard")
         if self.invalidated and not self.hard_cancel:
-            self.trigger = self.trigger or "policy"
+            self.trigger = self.trigger or ("policy" if self.policy_changed else "batch-added")
         self.trigger = self.trigger or self.uncertain or ("stream" if self.failed.is_set() else "owner")
         targets = [lane for lane in self.lanes.values() if not lane.complete]
         for lane in targets:
@@ -588,7 +631,7 @@ async def run(vision, probe, client, worker, revision, requests: list[Request], 
         except asyncio.CancelledError:
             await drain
             raise
-    if wave.invalidated:
+    if wave.invalidated or wave.admit_ns:
         wave.policy_log("discarded")
         return [_Unreleased() if vision.unreleased else _Pause() for _ in requests]
     return wave.results
