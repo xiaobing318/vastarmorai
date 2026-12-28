@@ -8,10 +8,110 @@ from types import SimpleNamespace
 import pytest
 from starlette.requests import ClientDisconnect
 
+from tests.test_admin import PASSWORD, existing_credential
 from tests.test_knowledge_store import _KEY, repo
+from vastarmorai_service_manager import admin_auth
 from vastarmorai_service_manager.admin_auth import AdminError, Session
 from vastarmorai_service_manager.materials_sync import catalog, downloads
+from vastarmorai_service_manager.materials_sync.admin import MaterialsAdmin
 from vastarmorai_service_manager.request_gate import Writes
+
+
+@pytest.fixture
+def auth(repo, monkeypatch):
+    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
+    existing_credential(repo.path.parent)
+    return admin_auth.AdminAuth(repo.path.parent)
+
+
+@pytest.mark.parametrize("when", ["claim", "before-headers"])
+async def test_revoked_download_releases_ticket_without_sending_headers(repo, auth, when):
+    token, owner = auth.login(PASSWORD)
+    manager = downloads.Downloads(Writes(), repo.path.parent)
+
+    def waiting(*, check_only=False):
+        if not check_only:
+            return "test.png", b"private"
+        if when == "claim":
+            auth.logout(token)
+
+    task = manager.start(owner, repo.path, None, revision=repo.head().revision, waiting=waiting)
+    ticket = manager.tickets[task]
+    await ticket.task
+    folder = ticket.folder.path
+    request = SimpleNamespace(method="GET", headers={}, path_params={"token": ticket.token})
+
+    async def send(message):
+        pytest.fail("headers escaped after session invalidation")
+
+    with pytest.raises(AdminError, match="login_required") as denied:
+        response = await manager.claim(owner, request)
+        assert when == "before-headers"
+        auth.logout(token)
+        await response({"asgi": {"spec_version": "2.4"}}, None, send)
+    assert denied.value.status == 401 and not manager.tickets and not folder.exists()
+
+
+@pytest.mark.parametrize("after", ["headers", "first-block"])
+@pytest.mark.parametrize("change", ["logout", "password", "expire", "evict", "during-read", "other-logout"])
+async def test_download_requires_the_same_live_session_at_every_write(repo, auth, monkeypatch, after, change):
+    now = 100.0
+    monkeypatch.setattr(admin_auth, "time", SimpleNamespace(monotonic=lambda: now))
+    token, owner = auth.login(PASSWORD)
+    other, _ = auth.login(PASSWORD)
+    expiry = owner.expires
+    endpoint = MaterialsAdmin(SimpleNamespace(auth=auth, cookie_name="test", db=repo.path), Writes())
+    manager = endpoint.downloads
+    data = b"a" * downloads.CHUNK_BYTES + b"private tail"
+    chunks, changed, finished = [], False, False
+
+    def waiting(*, check_only=False):
+        if not check_only:
+            return "test.png", data
+        if changed and change == "during-read":
+            auth.logout(token)  # After the worker read, before ASGI gets the bytes.
+
+    task = manager.start(owner, repo.path, None, revision=repo.head().revision, waiting=waiting)
+    ticket = manager.tickets[task]
+    await ticket.task
+    folder = ticket.folder.path
+    request = SimpleNamespace(method="GET", headers={}, path_params={"token": ticket.token}, cookies={"test": token})
+    response = await endpoint.download(request)
+
+    async def send(message):
+        nonlocal now, changed, finished
+        if message["type"] == "http.response.body":
+            if message["body"]:
+                assert not changed or change == "other-logout", "bytes escaped after session invalidation"
+                chunks.append(message["body"])
+            finished = not message["more_body"]
+        if not changed and (after == "headers" or chunks):
+            now += 10
+            if change == "logout":
+                auth.logout(token)
+                auth.login(PASSWORD)  # A new login cannot revive the old transfer.
+            elif change == "password":
+                await asyncio.to_thread(auth.change_password, other, PASSWORD, "replacement test password")
+            elif change == "expire":
+                now = expiry
+            elif change == "evict":
+                for _ in range(127):  # The 129th login evicts the first one.
+                    auth.login(PASSWORD)
+            elif change == "other-logout":
+                auth.logout(other)
+            changed = True
+
+    async with asyncio.timeout(5):
+        if change == "other-logout":
+            await response({"asgi": {"spec_version": "2.4"}}, None, send)
+            assert finished and b"".join(chunks) == data
+            assert auth.session(token) is owner and owner.expires == expiry
+        else:
+            with pytest.raises(ClientDisconnect):
+                await response({"asgi": {"spec_version": "2.4"}}, None, send)
+            assert not finished and len(chunks) == (0 if after == "headers" else 1)
+            assert auth.session(token) is None
+    assert changed and not manager.tickets and not folder.exists()
 
 
 @pytest.mark.parametrize("spec", ["2.3", "2.4"])

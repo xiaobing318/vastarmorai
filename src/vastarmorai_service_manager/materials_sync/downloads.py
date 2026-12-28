@@ -130,7 +130,7 @@ class _Download(StreamingResponse):
     """Stop reading on disconnect, close the file on Windows before removing it."""
 
     def __init__(self, path: Path, filename: str, release: Callable[[], None],
-                 verify: Callable[[], None] | None = None):
+                 verify: Callable[[], None] | None = None, *, owner: Session | None = None):
         super().__init__(self._chunks(), media_type="application/octet-stream", headers={
             "Accept-Ranges": "none",
             "Content-Disposition": f'attachment; filename="{quote(filename, safe="")}"',
@@ -138,6 +138,7 @@ class _Download(StreamingResponse):
         self.path = path
         self.release = release
         self.verify = verify
+        self.owner = owner
 
     def _read(self) -> bytes:
         chunk = self._source.read(CHUNK_BYTES)
@@ -153,7 +154,12 @@ class _Download(StreamingResponse):
         return chunk
 
     async def _chunks(self):
-        while chunk := await run_in_threadpool(self._read):
+        while True:
+            if self.owner and not self.owner.active:
+                raise ClientDisconnect
+            chunk = await run_in_threadpool(self._read)
+            if not chunk:
+                return
             yield chunk
 
     async def __call__(self, scope, receive, send):
@@ -161,6 +167,12 @@ class _Download(StreamingResponse):
         idle = asyncio.timeout(TRANSFER_IDLE_SECONDS)
 
         async def progress(message):
+            # Revocation can race the disk read or the return from its worker.
+            # Check immediately before handing bytes to ASGI, without a lock.
+            if self.owner and not self.owner.active:
+                if message["type"] == "http.response.start":
+                    raise AdminError(401, "login_required")
+                raise ClientDisconnect
             await send(message)
             idle.reschedule(loop.time() + TRANSFER_IDLE_SECONDS)
 
@@ -283,6 +295,9 @@ class Downloads:
             raise AdminError(503, "materials_unavailable") from None
         if self.tickets.get(identifier) is not ticket or ticket.transferring:
             raise AdminError(404, "materials_not_found")
+        if not ticket.owner.active:
+            self._drop(identifier)
+            raise AdminError(401, "login_required")
 
     async def status(self, owner: Session, identifier: str) -> dict:
         ticket = self._unclaimed(owner, identifier)
@@ -317,7 +332,7 @@ class Downloads:
                 ticket.expiry.cancel()
                 ticket.transferring = asyncio.current_task()
                 return _Download(ticket.folder.path / "snapshot", ticket.filename,
-                                 lambda: self._drop(identifier), ticket.verify)
+                                 lambda: self._drop(identifier), ticket.verify, owner=ticket.owner)
         raise AdminError(404, "materials_not_found")
 
     async def close(self):
