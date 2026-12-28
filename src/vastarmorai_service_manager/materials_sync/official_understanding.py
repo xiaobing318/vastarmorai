@@ -80,11 +80,7 @@ def _enabled(repository, queue) -> bool:
     if rollback:
         return False
     with database.reader(repository.path) as db:
-        return bool(db.execute(
-            "SELECT 1 FROM documents WHERE version=? AND section!='Knowledge' "
-            "AND (json_extract(source,'$.understanding') IS NOT NULL OR "
-            "json_extract(source,'$.htmlSha256') IS NOT NULL) LIMIT 1", (database.read_head(db).active,),
-        ).fetchone())
+        return official_wait.has_website(db, database.read_head(db).active)
 
 
 def _originals(repository, record, errors):

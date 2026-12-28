@@ -78,8 +78,7 @@ def pending(repository: Repository, processor: str, *, retry: bool = False,
         if stamps is not None:
             # Register a retry identity even when reading a document's private
             # decisions or checkpoint will subsequently fail.
-            stamps[path] = reviews_cache.key(execution, binding, trial["base"] if authorized else "",
-                                             source.get("reviewedFacts", []), source.get("conflicts", []))
+            stamps[path] = official_wait.failure_stamp(execution, binding, trial["base"] if authorized else "", source)
         ordered.append((meta.get("page_type") != "product_detail", not available, path))
     return head.revision, [path for _, _, path in sorted(ordered)]
 

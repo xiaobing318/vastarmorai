@@ -1,7 +1,7 @@
 """Wait for the active profile's own worker to finish before requesting a normal stop."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -56,14 +56,11 @@ def stopped(config: Path, run_id: str | None = None) -> None:
         raise RuntimeError("无法确认原实例和子进程已停止且完成落库")
 
 
-def _queue_busy(path: Path, uid: str) -> bool:
-    from .knowledge_intake import _owner, _queue, check_format
+@contextmanager
+def queue_reader(queue: Path, uid: str):
+    """Use the same read-only, owner-checked snapshot for preflight and final reconciliation."""
+    from .knowledge_intake import _owner, check_format
 
-    queue = _queue(path, uid)
-    if not queue.exists():
-        if checked_path(queue.with_suffix(".preview.json")).exists() or queue.with_name(queue.name + "-journal").exists():
-            raise ValueError("缺少与预览限制匹配的原队列")
-        return False
     owner = _owner(queue, uid)
     uri = ordinary_path(queue).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as db:
@@ -73,6 +70,21 @@ def _queue_busy(path: Path, uid: str) -> bool:
         check_format(db)
         if db.execute("SELECT * FROM owner").fetchall() != [owner] or _owner(queue, uid) != owner:
             raise ValueError("无法核实录入队列归属")
+        yield db
+        if _owner(queue, uid) != owner:
+            raise ValueError("无法核实录入队列归属")
+
+
+def _queue_busy(path: Path, uid: str) -> bool:
+    from . import website_drafts
+    from .knowledge_intake import _queue
+
+    queue = _queue(path, uid)
+    if not queue.exists():
+        if checked_path(queue.with_suffix(".preview.json")).exists() or queue.with_name(queue.name + "-journal").exists():
+            raise ValueError("缺少与预览限制匹配的原队列")
+        return False
+    with queue_reader(queue, uid) as db:
         jobs = {row[0] for row in db.execute("SELECT DISTINCT status FROM jobs")}
         batches = {row[0] for row in db.execute("SELECT DISTINCT status FROM batches")}
         if (jobs - {"completed", "cancelled", "queued", "running"}
@@ -83,7 +95,19 @@ def _queue_busy(path: Path, uid: str) -> bool:
         if "open" in batches or db.execute(
                 "SELECT 1 FROM job_intents UNION ALL SELECT 1 FROM batch_intents LIMIT 1").fetchone():
             raise RuntimeError(_BUSY)
-        return False
+        try:
+            snapshot = website_drafts.read(db)
+        except ValueError as exc:
+            raise RuntimeError(_BUSY) from exc
+    if snapshot.active or snapshot.trials:
+        with database.reader(path, timeout=.2) as db:
+            if database.read_head(db).uuid != uid:
+                raise RuntimeError(_CHANGED)
+            try:
+                return website_drafts.busy(db, snapshot)
+            except ValueError as exc:
+                raise RuntimeError(_BUSY) from exc
+    return False
 
 
 def busy(path: Path, uid: str | None) -> bool:

@@ -14,7 +14,7 @@ from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_s
 
 from . import (
     catalog, comparison, export_projection, knowledge_decisions, knowledge_retained as retained,
-    knowledge_store, knowledge_transfer, ownership, review_safety, reviews_cache, veto,
+    knowledge_store, knowledge_transfer, ownership, review_safety, reviews_cache, veto, website_drafts,
 )
 from .schema import encode
 
@@ -185,17 +185,18 @@ def _mapped(db, records, positions):
 
 def _check_queue(path, uid, records):
     """Refuse a replacement that would discard an interrupted negative decision."""
-    from . import preview_continuity, preview_store
+    from . import import_idle, preview_continuity, preview_store
     from .knowledge_intake import _queue
 
     queue = _queue(path, uid)
     if not queue.exists():
         if preview_continuity.path(queue).exists():
             raise ValueError(_UNMAPPED)
-        return
-    with preview_store.history(queue, uid) as history:
-        if history is None:
-            return
+        return website_drafts.Snapshot()
+    with import_idle.queue_reader(queue, uid) as history:
+        snapshot = website_drafts.read(history)
+        if not preview_continuity.verify(history, queue):
+            return snapshot
         covered = {value for kind, _, value in records.values() if kind == "preview"}
         images = {value for kind, _, value in records.values() if kind == "image"}
         rejected = {value for kind, _, value in records.values() if kind == "reject"}
@@ -205,6 +206,7 @@ def _check_queue(path, uid, records):
         if (not preview_store._holds(history) <= covered or not disabled <= images
                 or not set(pending.values()) <= bound & images):
             raise ValueError(_UNMAPPED)
+        return snapshot
 
 
 def limits(db, records):
@@ -213,7 +215,7 @@ def limits(db, records):
     if head.pending is not None:
         raise ValueError(_UNMAPPED)
     path = Path(db.execute("PRAGMA database_list").fetchone()[2])
-    _check_queue(path, head.uuid, records)
+    parked = website_drafts.capture(db, _check_queue(path, head.uuid, records), records)
     holds = knowledge_store.local_holds(db, ownership.registration(path) or {})
     if not knowledge_store._indexed(holds) or knowledge_store.preview_scope_unknown(holds):
         raise ValueError(_UNMAPPED)
@@ -271,7 +273,7 @@ def limits(db, records):
     if unresolved or not isinstance(withdrawn, dict) or any(not url or v is not True for url, v in withdrawn.items()):
         raise ValueError(_UNMAPPED)
     return dict(records=records, restricted=restricted, withdrawn=withdrawn, published=published, official=official,
-                positions=positions, safety={k: v for k, v in safety.items() if v}, website=website)
+                positions=positions, safety={k: v for k, v in safety.items() if v}, website=website, parked=parked)
 
 
 def _manual(item, key, published, evidence, safety):
@@ -295,10 +297,16 @@ def _manual(item, key, published, evidence, safety):
     return item["stamp"] != database.pair_stamp(item)
 
 
+def _attachment_members(db, filename, digest):
+    from .product_images import iter_product_images
+
+    data = reviews_cache.original(db, digest)
+    return iter_product_images(data) if filename.lower().endswith(".zip") else [(filename, data)]
+
+
 def check_official_frames(db, version, path, frames, fragments=(), *, verified=None):
     """Resolve physical locations against the supplied edition, never a sibling's copy."""
     from .knowledge_files import iter_fragments
-    from .product_images import iter_product_images
 
     invalid = "官网附件安全限制无法对应到原件位置"
     links = database.link_digests(db, version, path)
@@ -325,9 +333,7 @@ def check_official_frames(db, version, path, frames, fragments=(), *, verified=N
             stamp = proof.digest([version, digest, filename, sorted(missing)])
             if stamp in verified:
                 continue
-        data = reviews_cache.original(db, digest)
-        members = iter_product_images(data) if filename.lower().endswith(".zip") else [(filename, data)]
-        for name, contents in members:
+        for name, contents in _attachment_members(db, filename, digest):
             if not any(member == name for member, _ in missing):
                 continue
             for part in iter_fragments(name, contents, outline=True, outline_text=bool(paragraphs)):
@@ -365,13 +371,10 @@ def _pending_official(db, official, records):
 def _unread_attachment(db, url, digest, required, names, recorded):
     """Resolve unseen pages of a confirmed member or a wholly unread attachment."""
     from .knowledge_files import iter_fragments
-    from .product_images import iter_product_images
 
-    data = reviews_cache.original(db, digest)
     filename = PurePosixPath(urlsplit(url).path).name
-    members = iter_product_images(data) if filename.lower().endswith(".zip") else [(filename, data)]
     missing = required.copy()
-    for name, contents in members:
+    for name, contents in _attachment_members(db, filename, digest):
         present = names is None or name in names
         if not present and missing.isdisjoint(recorded):
             continue
@@ -500,6 +503,7 @@ def merge(db, target):
     if records != target["records"]:
         raise ValueError(_UNMAPPED)
     records = _mapped(db, records, target["positions"])
+    website_drafts.require(db, target["parked"])
     physical, page_holds = _website_evidence(db, target["website"])
     published = target["published"]
     if target["safety"]:

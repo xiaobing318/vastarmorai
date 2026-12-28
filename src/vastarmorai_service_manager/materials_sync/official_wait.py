@@ -22,6 +22,20 @@ def layout_key(binding):
     return official_copies.layout_key(binding, knowledge_files.TABLE_READER, knowledge_files._MAX_TEXT)
 
 
+def failure_stamp(execution, binding, base, source):
+    """The worker and stopped import must agree which attempt owns a pause."""
+    return reviews_cache.key(execution, binding, base, source.get("reviewedFacts", []), source.get("conflicts", []))
+
+
+def has_website(db, version):
+    """Distinguish a seeded library from one with actual website reads."""
+    return bool(db.execute(
+        "SELECT 1 FROM documents WHERE version=? AND section!='Knowledge' "
+        "AND (json_extract(source,'$.understanding') IS NOT NULL OR "
+        "json_extract(source,'$.htmlSha256') IS NOT NULL) LIMIT 1", (version,),
+    ).fetchone())
+
+
 def disposition(source, binding):
     row = source.get("summaryDisposition")
     if (isinstance(row, dict) and row.get("binding") == binding and row.get("state") in ("waiting", "skipped")
