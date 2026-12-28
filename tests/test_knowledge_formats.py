@@ -20,18 +20,23 @@ from vastarmorai_service_manager.materials_sync import knowledge_files, knowledg
 def test_all_synthetic_sources_and_conflicting_readings():
     pytest.importorskip("PySide6.QtPdf")
     for name, data in live.samples.samples().items():
-        item = knowledge_worker.initial({"name": name, "data": data, "related": {}}, lambda: False)
+        upload = live.samples.mock_upload(name, data)
+        item = knowledge_worker.initial(upload, lambda: False)
         assert item["state"] == "pending" and not item["fragments"]
-        fragment, = knowledge_files.iter_fragments(name, data)
-        part = knowledge_understand.extract(fragment)
-        item = {"name": name, "fragments": [part]}
+        fragments = knowledge_files.iter_fragments(name, data, manual=True, frames=upload.get("_frames"))
+        parts = [knowledge_understand.extract(fragment) for fragment in fragments]
+        item = {"name": name, "fragments": parts}
         rig, eco, boost = live.samples._CASES[name]
-        part["summary"] = f"{rig} 的 ECO 和 BOOST 档分别为 {eco} L/min 和 {boost} L/min。"
+        for part in parts:
+            part["summary"] = f"{rig} 的 ECO 和 BOOST 档分别为 {eco} L/min 和 {boost} L/min。"
+        if name.endswith(".pptx"):
+            assert len(parts) >= 2 and any(p["visual"] for p in parts)
         assert not live._document(item)["answerable"]
         accepted(item)
         result = live._document(item)
         assert result["reading"] == dict(rig=True, eco=True, boost=True, wrong=False)
-        assert not result["wrongPublication"] and result["answerable"] == bool(part["text"])
+        assert not result["wrongPublication"] and result["answerable"] == any(p["text"] for p in parts)
+        part = parts[-1]
         part["pending"] = [f"ECO={boost}，BOOST={eco}"]
         result = live._document(item)
         assert result["reading"]["wrong"] and not result["wrongPublication"]

@@ -106,17 +106,18 @@ def _modes(text: str, name: str) -> dict:
 
 
 def _document(item: dict) -> dict:
-    part, = item["fragments"]
-    assert not part["records"] and "999" not in part["text"]
-    visible, = database.serving_pair(item)["fragments"]
-    facts = visible.get("facts", [])
-    approved = visible.get("approved", [])
-    automatic = visible.get("automatic", [])
-    unsupported = Counter(part["facts"]) - Counter(approved)
+    parts = item["fragments"]
+    assert parts and all(not part["records"] and "999" not in part["text"] for part in parts)
+    views = database.serving_pair(item)["fragments"]
+    facts = [text for view in views for text in view.get("facts", [])]
+    # An approval from the text layer cannot cover a different slide or frame.
+    unsupported = any(Counter(part["facts"]) - Counter(view.get("approved", []))
+                      for part, view in zip(parts, views, strict=True))
     published = _modes("\n".join(facts), item["name"])
-    reading = _modes("\n".join([part["summary"], *part["pending"]]), item["name"])
-    return {"summary": bool(part["summary"].strip()), "visual": part["visual"], "reading": reading,
-            "automatic": len(automatic), "approved": len(approved), "pending": len(part["pending"]),
+    reading = _modes("\n".join(line for part in parts for line in (part["summary"], *part["pending"])), item["name"])
+    return {"summary": all(part["summary"].strip() for part in parts), "visual": any(p["visual"] for p in parts),
+            "reading": reading, "automatic": sum(len(v.get("automatic", ())) for v in views),
+            "approved": sum(len(v.get("approved", ())) for v in views), "pending": sum(len(p["pending"]) for p in parts),
             "published": len(facts), "wrongPublication": bool(unsupported or published["wrong"]),
             "answerable": all(published[k] for k in ("rig", "eco", "boost")) and not published["wrong"]}
 

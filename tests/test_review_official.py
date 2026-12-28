@@ -105,6 +105,38 @@ def _guide(repo, choices):
                                  cancelled=lambda: False)
 
 
+def test_plain_official_attachment_does_not_turn_a_model_reply_into_a_guidable_fact(repo):
+    from tests.test_materials_reviews import BRAND, _prepare
+    from vastarmorai_service_manager.materials_sync import adapters, knowledge_understand, official_understanding
+    from vastarmorai_service_manager.materials_sync.pipeline import analysis
+
+    literal = "北部站点只在双机条件下完成测试。"
+    url = IMAGE.replace("poster.png", "conditions.txt")
+    article = adapters.Record(KEY, BRAND, "品牌愿景", "brand_vision", "# 品牌愿景\n\n测试条件见附件。",
+                              "official:brand_vision", ".brand", asset_urls=(url,))
+    _prepare(repo, [article], literal.encode())
+    record = official_store.read(repo, KEY, repo.head().revision)
+    _, source, view = next(item for item in official_understanding._parts(repo, record, [], {})
+                           if item[1]["url"] == url)
+    assert view["text"] == literal and not view["image"] and source["sha256"] == record["links"][url]
+    reading = knowledge_understand.extract(view)
+    reply = '{"summary":"测试条件","facts":["单机也通过测试。"],"blocked":false}'
+    knowledge_understand._interpret(reading, reply, sent_text=view["text"])
+    part = {"pending": reading["pending"]}
+    analysis.propose(part, view)
+    assert part["candidates"] == [literal] and part["literalCount"] == 1
+    assert not evidence.is_inference(part, "fact", 0)
+    _witnessed(repo, *part["pending"], url=url, name=source["name"], location=view["location"],
+               visual=False, text=view["text"], rows=part["rows"], literalCount=part["literalCount"])
+    row, = review_official.rows(repo)
+    assert row["text"] == literal and row["original"]["text"] == literal
+    assert row["choices"] == ["accept"]
+    before = repo.head()
+    with pytest.raises(catalog.StaleRevision):
+        _guide(repo, {row["id"]: "guide"})
+    assert before == repo.head()
+
+
 def _suggestion(plan, key, value):
     """Fixture for a sealed, single-position response already checked by the blind review worker."""
     from vastarmorai_service_manager.materials_sync import review_guidance

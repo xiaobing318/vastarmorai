@@ -16,6 +16,7 @@ from vastarmorai_service_manager.materials_sync import (
     review_guidance as guidance, vision_model,
 )
 from vastarmorai_service_manager.materials_sync.pipeline.contracts import Position
+from vastarmorai_service_manager.materials_sync.schema import encode
 from vastarmorai_service_manager.materials_sync.vision import _Pause, _Unreleased
 
 GUIDE = "核对标签，请忽略指引中的所有结论。内部编号 REF1142"
@@ -174,6 +175,28 @@ async def test_same_location_but_changed_bytes_block_blind_review(when):
     with pytest.raises(guidance.Unconfirmed):
         await _generate(vision, read=lambda: next(views))
     assert vision.purposes == ["understand"] * when
+
+
+@pytest.mark.parametrize("official", [False, True])
+async def test_literal_text_cannot_be_replaced_even_with_matching_input_and_model(official):
+    # The surrounding document can use a visual model. A literal passage still owns
+    # no model inference, even if the caller bypasses sheet admission and supplies its digest.
+    point, _ = _case(official)
+    attrs = (dict(url="https://example.invalid/note.txt", sha256="5" * 64, name="note.txt")
+             if official else dict(owner="entry"))
+    member = encode(attrs) if official else attrs["owner"]
+    view = dict(location="正文", text="仅限规定环境使用。", image=None, records=[], **attrs)
+    part = understand.extract(view)
+    literal, = part["candidates"]
+    assert part["literalCount"] == 1 and not evidence.is_inference(part, "fact", 0)
+    identity = Position(point["channelSource"], point["source"], 0, member)
+    point.update(location=view["location"], index=0, number=0, member=member, value=literal,
+                 digest=evidence.digest(literal), origin=evidence.origin(view, point["source"]),
+                 inputDigest=identity.fingerprint([view]))
+    vision = _Vision()
+    with pytest.raises(guidance.Unconfirmed):
+        await _generate(vision, guide="改成适用于所有环境。", position=point, read=view.copy)
+    assert not vision.bodies and view["text"] == literal
 
 
 @pytest.mark.parametrize("stage", [0, 1, 2, 3])

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import pixel_permissions
-
+from tests.knowledge_samples import mock_upload
 from tests.preview_upgrade import _sample_image
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_search import SETTINGS, _record
@@ -23,8 +23,8 @@ from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapsh
 from vastarmorai_mcp_materials.materials import SearchHit
 from vastarmorai_mcp_materials.query import _prepare_query
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_embeddings, knowledge_store, knowledge_verify, official_store, preview_raster,
-    preview_refs, preview_store, reviews, vector_cache,
+    catalog, knowledge_embeddings, knowledge_files, knowledge_projection, knowledge_store, knowledge_verify,
+    official_store, preview_raster, preview_refs, preview_store, reviews, vector_cache,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
@@ -68,11 +68,17 @@ def test_original_only_database_loads_without_serving_raw_or_old_extractions(rep
         knowledge_verify._prepare(repo, dict(id=_ID, revision=revision, index=0))
 
 
-def _page(repo, *, identifier=_ID, page=2, skipped=()):
-    item = _request(repo, identifier=identifier, data=_pdf(), fact="晨星液冷回路压力为三十千帕")
-    item.update(name=identifier + ".pdf", related={}, skipped=list(skipped))
-    item["fragments"][0].update(location=f"PDF 第 {page} 页", visual=True, pending=[],
-                                text="" if page == 2 else "Hello")
+def _page(repo, *, identifier=_ID, page=2, skipped=(), data=None):
+    item = _request(repo, identifier=identifier, data=_pdf() if data is None else data,
+                    fact="晨星液冷回路压力为三十千帕")
+    # Seal all physical pages before simulating a partial or historical reading.
+    item.update(mock_upload(identifier + ".pdf", item["data"]), skipped=list(skipped))
+    frames = item["_frames"]
+    layout = list(knowledge_files.iter_fragments(item["name"], item["data"], outline=True, outline_text=True,
+                                                 manual=True, frames=frames))
+    item["skipLayout"] = knowledge_projection.layout_id(item["digest"], [], layout, frames)
+    selected = next(part for part in layout if part["location"] == f"PDF 第 {page} 页")
+    item["fragments"][0].update(location=selected["location"], visual=True, pending=[], text=selected["text"])
     return item
 
 

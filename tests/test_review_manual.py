@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from tests.review_responses import response
 from tests.test_knowledge_search import _record
 from tests.test_knowledge_frames import _item as _video
 from tests.test_knowledge_store import _ID, _OTHER, _Publisher, _publish, _request, repo
@@ -14,7 +15,7 @@ from tests.test_knowledge_understand import PNG
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_decisions, knowledge_files, knowledge_frames, knowledge_store as store,
-    preview_continuity, preview_raster, preview_store, review_guidance, review_manual, veto,
+    knowledge_worker, preview_continuity, preview_raster, preview_store, review_guidance, review_manual, veto,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.knowledge_projection import layout_id
@@ -59,6 +60,51 @@ def _apply(repo, decisions, *, head=None, publisher=None, cancelled=lambda: Fals
 
 def _view(repo):
     return list(review_manual.rows(repo))
+
+
+@pytest.mark.parametrize("mixed,verdict", [(False, "supported"), (True, "uncertain")])
+async def test_sealed_text_passage_is_not_an_actionable_model_opinion(repo, monkeypatch, mixed, verdict):
+    body = f'<p>{_LITERAL}</p><img src="photo.png">' if mixed else _LITERAL
+    original = dict(_request(repo, data=body.encode()), name="产品说明.html" if mixed else "产品说明.txt",
+                    related={"photo.png": PNG} if mixed else {})
+
+    async def complete(client, slot, prompt, image, **kwargs):
+        # A model can return an extra claim when asked about text. It is not a new occurrence.
+        return json.dumps(dict(summary="设备散热方式说明", blocked=False, facts=[] if image else [_CLAIM]))
+
+    async def generate(request):
+        if request.purpose == "validity":
+            return "valid"
+        if request.purpose == "align":
+            return response((0, 0, verdict))
+        if request.purpose == "synthesize":
+            return "设备散热方式说明"
+        assert request.purpose == "understand"
+        return await request(None, 0)
+
+    monkeypatch.setattr(knowledge_worker.understand.vision_model, "deep_complete", complete)
+    result = await knowledge_worker.interpret(original, None, {}, dict(text="plain", visual="mixed"),
+                                               generate, lambda _: None, lambda: False)
+    _publish(repo, {**original, **result})
+    head = repo.head()
+    item = store.entry(repo, _ID)
+    assert item["model"] == ("mixed" if mixed else "plain")
+    part = item["fragments"][0]
+    assert part["channels"] == dict(text=True, image=False, records=False)
+    assert part["literalCount"] == 1 and part["candidates"] == [_LITERAL]
+    decision = proof.decisions(part, item["skipLayout"])[0]
+    assert decision["decision"] == verdict and decision["stage"] == "verify"
+    assert not _view(repo)
+    # Even a caller who reconstructs the correct sealed occurrence cannot turn the literal into a choice.
+    key = review_manual._Point(item, 0, "fact", 0, _LITERAL, decision).key
+    with pytest.raises(catalog.StaleRevision):
+        review_manual.locate(repo, version=head.active, revision=head.revision, ids=[key])
+    with pytest.raises(catalog.StaleRevision):
+        review_manual.preview(repo, head.revision, _ID, 0)
+    for choice in ("accept", "original", "guide"):
+        with pytest.raises(catalog.StaleRevision):
+            _begin(repo, {key: choice})
+    assert repo.head() == head and store.entry(repo, _ID) == item
 
 
 def test_one_mixed_sheet_over_fifty_positions_has_two_preloads_and_one_receipt(repo, monkeypatch):
