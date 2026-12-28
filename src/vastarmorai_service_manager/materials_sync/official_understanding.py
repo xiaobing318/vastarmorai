@@ -402,6 +402,14 @@ def _miss(previous, outcome, image, visual):
     return row
 
 
+def _held_position(record, part):
+    """Resolve the ledger against the real member and position, even on an unprocessed edition."""
+    limits = record.get("denials")
+    if not limits or (part["url"], part["name"]) == (record.get("url"), "正文.md"):
+        return ""
+    return limits.unsafe_judgment(part)
+
+
 async def interpret(repository, record, visual, generate, draft, save, width=1, pool=None, *, attempt=1,
                     yield_turn=lambda: False):
     """Read a full pass, then retry only unresolved physical positions on the next pass."""
@@ -425,7 +433,8 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
         # chart crop proves the picture was sent. An unsupported row does not.
         crop = gaps.get(str(index + 1)) if detail else None
         paired = bool(crop and crop["reason"] == "missing")
-        for number, view in enumerate((fragment, detail) if detail else (fragment,)):
+        views = [fragment, detail] if detail else [fragment]
+        for number, view in enumerate(views):
             prior = gaps.get(str(index + number))
             if prior and (prior["location"] != view["location"] or any(prior.get(k) != v for k, v in source.items())
                           or prior.get("imageAttempts") and not view.get("image")):
@@ -433,6 +442,12 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
             if (prior and image and prior["reason"] == "missing" and "imageAttempts" not in prior
                     and (paired or not view["text"].strip() and not view.get("records"))):
                 gaps[str(index + number)] = {**prior, "imageAttempts": prior["attempts"]}
+        # Preserve the independent first read and its actual image budget. A refusal
+        # follows the full frame (including its crop) before any result can be reused.
+        site = {**source, "location": fragment["location"], "visual": image}
+        key = frame_key(site)
+        if denied.get(key) != "blocked" and (verdict := _held_position(record, site)):
+            denied[key] = verdict
         gap = gaps.get(str(index))
         if detail and not visual and not crop and gap and gap.get("textOutcome"):
             # Rebuild the unsent crop marker from the verified pair, without rereading the records.
@@ -448,7 +463,6 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
         pixels_only = bool(gap and gap.get("textOutcome") == "empty")
         if pixels_only and (not image or not visual):
             raise StaleRevision("待补图像已变化")
-        views = [fragment, detail] if detail else [fragment]
         reason = ""
         results = []
         try:
@@ -630,6 +644,11 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
     optional = optional_charts(parts, draft.get("skipped", ()))
 
     async def verify(index, part):
+        if verdict := _held_position(record, part):
+            review_safety.restrict(part, verdict)
+        # Native chart records otherwise bypass the proposal filter below.
+        if review_safety.held(part):
+            return []
         key = frame_key(part)
         if key in blocked and key not in optional and not part.get("pending"):
             return []
@@ -833,6 +852,9 @@ def _valid_draft(draft, record):
             return False
         if "_supplement" in draft and (i >= len(counts) or len(part["pending"]) < counts[i]):
             return False
+        verdict = _held_position(record, part)
+        if verdict and part.get("safety") not in (verdict, "blocked"):
+            return False
         if frame_key(part) in blocked:
             if (part["visual"] and (part["summary"] or part["uncertain"]) and frame_key(part) not in optional
                     or part["pending"] != part.get("candidates", [])
@@ -961,6 +983,7 @@ class OfficialWorker:
                 gaps.update(_unfinished(draft))
         prior = record.get("supplement")
         if prior and not base and prior["processor"] in self.aliases:
+            review_safety.seal(prior, record)
             return {**prior, "_layout": 3, "_layoutKey": _layout_key(record), "_stamp": record["stamp"],
                     "_round": base, "_origin": record["origin"], "executionProcessor": self.execution,
                     "_supplement": [len(p.get("pending", ())) for p in prior["fragments"]]}

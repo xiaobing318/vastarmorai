@@ -200,6 +200,19 @@ def read(repository: Repository, path: str, revision: str, *, review: bool = Fal
     marker = official_wait.disposition(source, origin) or {}
     restrictions = review_safety.restrictions(*(value for value in (previous_copy, marker)
                                                if value.get("skipOrigin", layout) == layout))
+    if review:
+        # A rollback can restore the exact same binding and old private checkpoint,
+        # while a later edition has already restricted one of its attachments.
+        limits = context["denials"]
+        scoped = [(digest, sorted(limits.unsafe[digest]), sorted(limits.unsafe_blocked.get(digest, ())))
+                  for digest in sorted(set(links.values())) if digest in limits.unsafe]
+        if scoped:
+            context["stamp"] = reviews_cache.key(context["stamp"], scoped)
+            for part in (*previous_copy.get("fragments", ()), *previous_copy.get("skipped", ())):
+                if part.get("sha256") in limits.unsafe and (part["url"], part["name"]) != (url, "正文.md"):
+                    verdict = limits.unsafe_judgment(part)
+                    if verdict and restrictions.get(frame_key(part)) != "blocked":
+                        restrictions[frame_key(part)] = verdict
     source.pop("reviewedFacts", None)
     source.pop("understanding", None)
     return {**context, "path": path, "raw": raw, "body": body, "previousBody": previous.get("excerpt", ""),
