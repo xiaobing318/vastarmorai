@@ -239,6 +239,8 @@ def profile_cleanup(monkeypatch):
             executable, args, env = stage(request, root, data, sid, profile)
             if office_probe:
                 assert executable.name == "vai-impress.exe" and not args
+                assert env["LOK_ALLOWED_EXTREF_PATHS"] and not any(env["LOK_ALLOWED_EXTREF_PATHS"].split(":"))
+                assert env["SAL_LOK_OPTIONS"] == "unipoll"
                 security = root / "home/profile/user/registrymodifications.xcu"
                 assert security.read_bytes() == platform._OFFICE_SECURITY
                 # Only the compiled C fixture accepts diagnostic arguments.
@@ -532,14 +534,15 @@ def _observe_office_startup(monkeypatch):
         finally:
             # The child has exited or has been reaped by the Job. Never report
             # arbitrary converter output or document contents.
-            names = ("start", "load runtime", "initialize kit", "load presentation", "verify type",
+            names = ("start", "load runtime", "initialize kit", "run loop", "register callback",
+                     "load presentation", "verify type",
                      "export PDF", "close document", "close kit", "finished")
             try:
-                markers = sandbox._read(root / "home" / "impress.stage", 16)
+                markers = sandbox._read(root / "home" / "impress.stage", 18)
                 stages = bytes(v for v in markers if v < 100)
                 events = {109: "start", 110: "progress", 111: "finish", 120: "password",
-                          121: "edit-password", 122: "error", 146: "dialog"}
-                if stages == bytes(range(1, len(stages) + 1)):
+                          121: "edit-password", 122: "error", 140: "signature", 146: "dialog"}
+                if len(stages) < len(names) and stages == bytes(range(1, len(stages) + 1)):
                     print("Impress last stage", names[len(stages)], "PDF", (root / "out/input.pdf").is_file(),
                           "callbacks", [events[v] for v in markers if v in events])
             except (ValueError, OSError):

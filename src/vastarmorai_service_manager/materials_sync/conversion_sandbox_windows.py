@@ -377,7 +377,10 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
         user = home / "profile" / "user"
         user.mkdir(parents=True)
         (user / "registrymodifications.xcu").write_bytes(_OFFICE_SECURITY)
-        env["LOK_ALLOWED_EXTREF_PATHS"] = (home / "no-external-links").as_uri()
+        # Kit parses a colon-separated list of native paths and skips empty
+        # entries. A separator survives Windows CRT startup and allows no files.
+        env["LOK_ALLOWED_EXTREF_PATHS"] = ":"
+        env["SAL_LOK_OPTIONS"] = "unipoll"  # The bridge owns the native event loop.
         env.update(dict.fromkeys(("SAL_DISABLE_OPENCL", "SAL_DISABLESKIA", "SAL_DISABLEGL",
                                   "SAL_DISABLE_PRINTERLIST", "SAL_DISABLE_DEFAULTPRINTER",
                                   "SAL_DISABLE_USERMIGRATION", "SAL_NOLOCK_PROFILE",
