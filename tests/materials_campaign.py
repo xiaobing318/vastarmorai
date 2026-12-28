@@ -154,7 +154,7 @@ class Campaign:
 
     def public_controls(self, model):
         """Run fresh, publishable counterparts. Never replace a primary sample or its measured outcome."""
-        from tests import materials_synthetic
+        from tests import materials_scenarios, materials_synthetic
 
         if model not in self.models:
             raise ValueError("对照组需要已核验的模型预设")
@@ -164,6 +164,10 @@ class Campaign:
             with self._control_instance(model) as (client, gateway, db, key):
                 if minimum:
                     _select_minimum(client, model, report)
+                else:
+                    info = materials_scenarios._capabilities(client, model, "auto")
+                    report.event("selected-auto", digests={"identity": info["identity"]},
+                                 supported=len(info["levels"]))
                 materials_synthetic.exercise(client, gateway, db, model, key, run=report, seed=self.args.seed,
                                              attribute=True, public_controls=True,
                                              converters=self.cli.parent.parent / "converters")

@@ -162,7 +162,7 @@ def test_calibration_stops_before_a_fresh_profile_loads_the_sealed_subset(campai
 
 @pytest.mark.parametrize("effort", ["auto", "minimum"])
 def test_public_controls_need_no_website_and_have_their_own_lifetimes(campaign, monkeypatch, effort):
-    from tests import deep_samples, materials_synthetic
+    from tests import deep_samples, materials_scenarios, materials_synthetic
 
     batch, events, clock = campaign
     batch.args.effort = effort
@@ -177,16 +177,58 @@ def test_public_controls_need_no_website_and_have_their_own_lifetimes(campaign, 
         assert run.info["case"] == ("public-controls-minimum" if effort == "minimum" else "public-controls")
         events.append((model, "controls"))
 
+    def ready(client, model, requested):
+        assert requested == "auto"
+        events.append((model, "auto"))
+        return {"identity": "5" * 64, "levels": ["low", "high"]}
+
+    monkeypatch.setattr(materials_scenarios, "_capabilities", ready)
     monkeypatch.setattr(deep_samples, "snapshot", synthetic)
     monkeypatch.setattr(matrix, "_select_minimum", lambda client, model, report: events.append((model, "select")))
     monkeypatch.setattr(materials_synthetic, "exercise", exercise)
     for model in batch.models:
         batch.public_controls(model)
-    sequence = ["start", "select", "controls", "stop"] if effort == "minimum" else ["start", "controls", "stop"]
+    sequence = ["start", "select" if effort == "minimum" else "auto", "controls", "stop"]
     assert events == [(model, step) for model in batch.models for step in sequence]
     assert not batch.source and not batch.sample and not batch.peaks and not batch.sustained
     with pytest.raises(ValueError):
         batch.public_controls("fourth")
+
+
+@pytest.mark.parametrize("fault", ["slow", "unavailable", "wrong-effort", "switched"])
+def test_auto_controls_require_ready_stage_selections_before_upload(campaign, monkeypatch, fault):
+    from tests import deep_samples, materials_scenarios, materials_stages as stages, materials_synthetic
+
+    batch, events, clock = campaign
+    batch.args.effort = "auto"
+    model = batch.models[0]
+
+    def synthetic(path, *, export):
+        path.write_bytes(b"synthetic")
+        return path
+
+    def status(client):
+        levels = ["low", "high"]
+        saved = stages.selections("low" if fault == "wrong-effort" else "auto")
+        effective = stages.effective(levels, saved)
+        served = batch.models[1] if fault == "switched" else model
+        return dict(reasoning=dict(ready=clock[0] >= 4 and fault != "unavailable", model=served,
+                                   identity="5" * 64, multimodal=True, levels=levels, savedByStage=saved,
+                                   effectiveByStage=effective, effective=effective["understand"]))
+
+    monkeypatch.setattr(deep_samples, "snapshot", synthetic)
+    monkeypatch.setattr(materials_scenarios, "time", matrix.time)
+    monkeypatch.setattr(materials_scenarios, "status", status)
+    monkeypatch.setattr(materials_synthetic, "exercise", lambda *a, **kw: events.append((model, "upload")))
+    if fault == "slow":
+        batch.public_controls(model)
+        assert clock[0] == 4
+        assert events == [(model, s) for s in ("start", "upload", "stop")]
+    else:
+        with pytest.raises(AssertionError if fault == "switched" else TimeoutError):
+            batch.public_controls(model)
+        assert clock[0] == (4 if fault == "switched" else 240)
+        assert events == [(model, s) for s in ("start", "stop")]
 
 
 def test_whole_set_only_one_capture_and_peak_model_gets_scheduled_soak(campaign):
