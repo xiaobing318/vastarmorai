@@ -1,4 +1,4 @@
-"""Windows x64. Create each converter inside an empty-capability LPAC and a bounded Job."""
+"""Windows x64. Zero-capability AppContainer and a bounded Job for each converter."""
 
 from __future__ import annotations
 
@@ -107,14 +107,6 @@ class _Process(C.Structure):
 
 class _Capabilities(C.Structure):
     _fields_ = [("sid", _PTR), ("capabilities", _PTR), ("count", DWORD), ("reserved", DWORD)]
-
-
-class _Group(C.Structure):
-    _fields_ = [("sid", _PTR), ("attributes", DWORD)]
-
-
-def _capabilities(sid):
-    return _Capabilities(sid, None, 0, 0)
 
 
 class _BasicLimits(C.Structure):
@@ -232,28 +224,22 @@ def _package_access(process, sid) -> tuple[bool, bool]:
         return _read_grant(token, _sid_text(sid)), _read_grant(token, "S-1-15-2-1")
 
 
-def _verify(process, capabilities: _Capabilities, job: WindowsJob, *, all_packages=False):
+def _verify(process, sid, job: WindowsJob, *, office: bool):
     member = BOOL()
     _require(_api(_KERNEL, "IsProcessInJob", BOOL, HANDLE, HANDLE, _PTR)(
         process, job.handle, C.byref(member)
     ))
     # TokenIsAppContainer, TokenCapabilities, TokenAppContainerSid.
-    sid = capabilities.sid
     groups = _token_info(process, 30)
     flags = [DWORD.from_buffer(_token_info(process, 29)).value, DWORD.from_buffer(groups).value]
     package = _token_info(process, 31)
     equal = _api(_SECURITY, "EqualSid", BOOL, _PTR, _PTR)
     _require(equal(_PTR.from_buffer(package), sid), "EqualSid")
     access = _package_access(process, sid)
-    if (not member.value or capabilities.count > 1 or flags != [1, capabilities.count]
-            or access != (True, all_packages)):
+    if not member.value or flags != [1, 0] or access != (True, office):
         error = ConversionError("unavailable")
         error.add_note(f"Job {member.value}, AppContainer/capabilities {flags}, package/all packages read {access}")
         raise error
-    if capabilities.count:
-        group = _Group.from_buffer(groups, C.sizeof(_PTR))
-        expected = _Group.from_address(capabilities.capabilities)
-        _require(equal(group.sid, expected.sid) and group.attributes & 4, "TokenCapabilities SID")
 
 
 def _sid_text(sid) -> str:
@@ -267,7 +253,7 @@ def _sid_text(sid) -> str:
 
 def _access(path: Path, owner: str, package: str, *, write=False):
     # Only new disposable directories get these ACLs. Restrict inheritance to
-    # the user, SYSTEM and the unique LPAC SID. Only scratch gets a low label.
+    # the user, SYSTEM and the unique package SID. Only scratch gets a low label.
     mask = "0x1301bf" if write else "FRFX"
     sddl = f"D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)(A;OICI;{mask};;;{package})"
     flags = 0x80000004  # PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
@@ -311,7 +297,7 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
     executable = tools / job.executable
 
     def copy(item: Path):
-        # Create files under the inherited LPAC ACL. CopyFile2 can copy security
+        # Create files under the inherited package ACL. CopyFile2 can copy security
         # metadata from the installed files, which do not grant this random SID.
         with item.open("rb") as src, (tools / item.relative_to(job.tools)).open("xb") as dst:
             while chunk := src.read(1 << 20):
@@ -346,9 +332,18 @@ def _stage(job: Job, root: Path, data: bytes, sid, profile: Path) -> tuple[Path,
            "LOCALAPPDATA": str(local), "TEMP": str(local_temp), "TMP": str(local_temp),
            "TMPDIR": str(temporary)}
     env.update({"SystemRoot": windows.value, "WINDIR": windows.value,
-                "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32"),
-                "SAL_DISABLE_OPENCL": "1", "SAL_DISABLESKIA": "1"})
-    return executable, job.arguments(source, out, home), env
+                "PATH": str(executable.parent) + ";" + str(Path(windows.value) / "System32")})
+    args = job.arguments(source, out, home)
+    if job.tool == "soffice":
+        # Direct invocation omits the Windows launcher's bootstrap and cwd.
+        # All URLs and directories refer to the private staged installation.
+        args[:0] = ["-env:INIFILENAME=vnd.sun.star.pathname:" + str(executable.parent / "redirect.ini"),
+                    "-env:OOO_CWD=1" + root.as_uri(), "-env:CrashDumpEnable=false"]
+        env.update(dict.fromkeys(("SAL_DISABLE_OPENCL", "SAL_DISABLESKIA", "SAL_DISABLEGL",
+                                  "SAL_DISABLE_PRINTERLIST", "SAL_DISABLE_DEFAULTPRINTER",
+                                  "SAL_DISABLE_USERMIGRATION", "SAL_NOLOCK_PROFILE",
+                                  "OOO_DISABLE_RECOVERY"), "1"))
+    return executable, args, env
 
 
 def _attributes(stack: ExitStack, items):
@@ -366,7 +361,7 @@ def _attributes(stack: ExitStack, items):
     return C.addressof(attributes)
 
 
-def _start(executable, args, env, stdout: int, capabilities, job: WindowsJob) -> _Process:
+def _start(executable, args, env, stdout: int, sid, job: WindowsJob, *, office: bool) -> _Process:
     with ExitStack() as startup:
         null = startup.enter_context(open(os.devnull, "r+b", buffering=0))
         handles = (HANDLE * 2)(msvcrt.get_osfhandle(null.fileno()), msvcrt.get_osfhandle(stdout))
@@ -374,15 +369,19 @@ def _start(executable, args, env, stdout: int, capabilities, job: WindowsJob) ->
             os.set_handle_inheritable(handle, True)
             startup.callback(os.set_handle_inheritable, handle, False)
         info = _Startup()
-        info.cb, info.flags = C.sizeof(info), 0x100  # STARTF_USESTDHANDLES
+        info.cb, info.flags = C.sizeof(info), 0x101  # STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW (SW_HIDE)
         info.stdin = info.stderr = handles[0]
         info.stdout = handles[1]
         items = [
             (0x20002, handles),                          # HANDLE_LIST
-            (0x20009, capabilities),                     # SECURITY_CAPABILITIES
+            (0x20009, _Capabilities(sid, None, 0, 0)),   # SECURITY_CAPABILITIES
             (0x2000D, HANDLE(job.handle)),               # JOB_LIST
-            (0x2000F, DWORD(1)),                         # ALL_APPLICATION_PACKAGES_OPT_OUT
         ]
+        # Impress uses Windows side-by-side activation and MPR at startup.
+        # They require the normal AppContainer system runtime grants. Both
+        # policies have zero capabilities and are verified before resume.
+        if not office:
+            items.append((0x2000F, DWORD(1)))             # ALL_APPLICATION_PACKAGES_OPT_OUT
         info.attributes = _attributes(startup, items)
         command = C.create_unicode_buffer(subprocess.list2cmdline([str(executable), *args]))
         # CreateProcessW needs a UTF-16 environment block with embedded NULs
@@ -417,20 +416,19 @@ def prepare(job: Job, root: Path, data: bytes):
         profile = _profile_root(name, sid)
         executable, args, env = _stage(job, root, data, sid, profile)
         limits = _job(stack)
-        yield lambda stdout: _launch(executable, args, env, stdout, sid, limits)
+        yield lambda stdout: _launch(executable, args, env, stdout, sid, limits, office=job.tool == "soffice")
 
 
 @contextmanager
-def _launch(executable, args, env, stdout, sid, limits):
+def _launch(executable, args, env, stdout, sid, limits, *, office: bool):
     with ExitStack() as stack:
-        capabilities = _capabilities(sid)
-        process = _start(executable, args, env, stdout, capabilities, limits)
+        process = _start(executable, args, env, stdout, sid, limits, office=office)
         stack.callback(_close, process.process)
         stack.callback(_close, process.thread)
         try:
             _require(process.pid and _api(_KERNEL, "GetProcessId", DWORD, HANDLE)(process.process)
                      == process.pid, "GetProcessId")
-            _verify(process.process, capabilities, limits)
+            _verify(process.process, sid, limits, office=office)
             _require(_api(_KERNEL, "ResumeThread", DWORD, HANDLE)(process.thread) == 1)
             yield lambda: _poll(limits, process.process)
         finally:

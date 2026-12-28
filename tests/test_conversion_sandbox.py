@@ -5,12 +5,11 @@ from __future__ import annotations
 from base64 import b64decode
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
-import ctypes as C
-from dataclasses import replace
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -56,6 +55,7 @@ def _probe_status(code):
     names = {1: "GetEnvironmentVariableW(TMPDIR)", 40: "profile TEMP marker", 41: "job TEMP marker",
              3: "GetEnvironmentVariableW(TEMP)", 4: "GetEnvironmentVariableW(TMP)", 5: "GetTempPathW",
              6: "unexpected TEMP", 7: "unexpected TMP", 8: "unexpected GetTempPathW",
+             50: "CreateActCtxW", 51: "LoadLibraryExW(MPR)", 52: "office result",
              45: "HOME", 46: "LOCALAPPDATA", 47: "profile suffix", 60: "list user directory",
              61: "create in user directory", 62: "read user file", 63: "write user file"}
     group, op = divmod(stage, 10)
@@ -81,9 +81,9 @@ def _convert(tools, **changes):
             notes = [*getattr(exc, "__notes__", ())]
             if isinstance(cause, OSError):
                 notes.extend(getattr(cause, "__notes__", ()))
-            if sys.platform == "win32" and options["args"][-1:] in (["probe"], ["private-access"]):
+            if sys.platform == "win32" and options["args"][-1:] in (["probe"], ["office-probe"]):
                 for note in tuple(notes):
-                    if note.startswith("ffprobe exit ") and (code := int(note.split()[-1])) >= 65536:
+                    if note.startswith(("ffprobe exit ", "soffice exit ")) and (code := int(note.split()[-1])) >= 65536:
                         notes.append(_probe_status(code))
             print("conversion", options["tool"], exc.reason, *stages, *notes)
         raise
@@ -208,13 +208,20 @@ def probe(tmp_path_factory):
     assert compiler, "a C compiler is required for the opt-in native security checks"
     command = [compiler, str(source), "-o", str(program)]
     if sys.platform == "win32":
-        command.extend(("-lws2_32", "-ladvapi32"))
+        command.append("-lws2_32")
         if "gcc" in Path(compiler).name.lower():
             command.append("-municode")
     env = os.environ.copy()
     env["PATH"] = str(Path(compiler).parent) + os.pathsep + env["PATH"]
     subprocess.run(command, check=True, cwd=tools, env=env)
+    if sys.platform == "win32":
+        shutil.copyfile(program, _tool(tools, "soffice"))
     return tools
+
+
+def _office_probe(tools, *, args, **options):
+    return _convert(tools, tool="soffice", args=[*args, "{output}", "office-probe"],
+                    output="input.pdf", **options)
 
 
 @pytest.fixture
@@ -251,7 +258,8 @@ def test_real_process_can_only_read_staged_data_and_cannot_connect(probe, tmp_pa
     _check_isolation(probe, tmp_path, monkeypatch, all_packages)
 
 
-def _check_isolation(probe, tmp_path, monkeypatch, all_packages):
+def _check_isolation(probe, tmp_path, monkeypatch, all_packages, *, office=False):
+    convert = _office_probe if office else _convert
     directory = tmp_path / "canary"
     directory.mkdir()
     if all_packages:
@@ -271,10 +279,10 @@ def _check_isolation(probe, tmp_path, monkeypatch, all_packages):
         listener.listen()
         args = ["{outdir}", "{input}", str(secret), str(listener.getsockname()[1]), "probe"]
         try:
-            assert _convert(probe, source=source, args=args) == b"isolated"
+            assert convert(probe, source=source, args=args) == b"isolated"
         except ConversionError:
             if sys.platform == "win32":
-                print(_convert(probe, args=["locations"]).decode("ascii"))
+                print(convert(probe, args=["locations"]).decode("ascii"))
             raise
     if all_packages:
         assert not list(temporary.iterdir())
@@ -289,7 +297,7 @@ def test_real_startup_refuses_an_incomplete_sandbox(probe, monkeypatch, tmp_path
     if sys.platform == "linux":
         monkeypatch.setattr(platform, "_LIBS", tmp_path)
     else:
-        def reject_token(*args):
+        def reject_token(*args, **kwargs):
             reached.append(True)
             raise OSError("injected token verification failure")
 
@@ -341,63 +349,6 @@ def test_packaged_ffprobe_and_ffmpeg():
     assert _convert(tools, tool="ffmpeg", args=args).startswith(b"\x89PNG\r\n\x1a\n")
 
 
-@contextmanager
-def _compatibility_probe(monkeypatch, policy):
-    """Select one fixed Windows test policy before creating the suspended process."""
-    if policy == "AppContainer":
-        attributes, verify = platform._attributes, platform._verify
-
-        def standard(stack, items):
-            # Keep the handle list, zero-capability container and job. The
-            # ordinary AppContainer includes the ALL APPLICATION PACKAGES group.
-            assert {key for key, _ in items} == {0x20002, 0x20009, 0x2000D, 0x2000F}
-            return attributes(stack, [(key, value) for key, value in items if key != 0x2000F])
-
-        def verify_standard(process, capabilities, job):
-            assert capabilities.count == 0
-            verify(process, capabilities, job, all_packages=True)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(platform, "_attributes", standard)
-            patch.setattr(platform, "_verify", verify_standard)
-            yield
-        return
-    assert policy in ("lpacRegistryRead", "registryRead")
-    ptr, dword = platform._PTR, platform.DWORD
-    derive = platform._api(C.WinDLL("kernelbase", use_last_error=True), "DeriveCapabilitySidsFromName",
-                           platform.BOOL, platform.LPCWSTR, ptr, ptr, ptr, ptr)
-    groups, caps = C.POINTER(ptr)(), C.POINTER(ptr)()
-    n_groups, n_caps = dword(), dword()
-    platform._require(derive(policy, C.byref(groups), C.byref(n_groups),
-                             C.byref(caps), C.byref(n_caps)), "DeriveCapabilitySidsFromName")
-    try:
-        assert n_caps.value == 1
-        grant = platform._Group(caps[0], 4)  # SE_GROUP_ENABLED
-        with monkeypatch.context() as patch:
-            patch.setattr(platform, "_capabilities",
-                          lambda sid: platform._Capabilities(sid, C.addressof(grant), 1, 0))
-            yield
-    finally:
-        for array, size in ((groups, n_groups), (caps, n_caps)):
-            for index in range(size.value):
-                platform._free(array[index])
-            platform._free(array)
-
-
-def _system_libraries(probe):
-    # The actual conversion below is the pass/fail criterion. Some Windows
-    # images resolve imports via KnownDLLs or side-by-side assemblies.
-    manifest = (b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
-                b'<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>'
-                b'<requestedExecutionLevel level="asInvoker" uiAccess="false"/>'
-                b'</requestedPrivileges></security></trustInfo></assembly>')
-    status = _convert(probe, args=["{input}", "system-libraries"],
-                      source=manifest, suffix=".manifest").decode("ascii")
-    print(status)
-    assert "system libraries checked=40 " in status
-    return "probe manifest=0" in status and "mpr.dll " not in status
-
-
 def _check_private_directory(probe):
     # Create a unique synthetic fixture with normal inherited profile ACLs.
     # Never open an existing document, list a real directory or edit its ACL.
@@ -410,67 +361,24 @@ def _check_private_directory(probe):
         with tempfile.NamedTemporaryFile(dir=directory, delete_on_close=False) as file:
             file.write(b"private")
             file.close()
-            result = _convert(probe, args=[str(directory), file.name, "private-access"])
+            result = _office_probe(probe, args=[str(directory), file.name, "private-access"])
             assert result == b"denied"
     finally:
         directory.rmdir()
-
-
-@contextmanager
-def _checked_policy(probe, monkeypatch, tmp_path, policy):
-    print("testing", policy)
-    with monkeypatch.context() as patch, _compatibility_probe(patch, policy):
-        _check_private_directory(probe)
-        folder = tmp_path / policy
-        folder.mkdir()
-        with patch.context() as control:
-            _check_isolation(probe, folder, control, policy != "AppContainer")
-        print("profile, external file and network denied")
-        yield _system_libraries(probe)
 
 
 @_probe
 @pytest.mark.usefixtures("profile_cleanup")
 @pytest.mark.skipif(sys.platform != "win32", reason="Tests Windows runtime loader")
 def test_windows_system_libraries(probe, monkeypatch, tmp_path):
-    _system_libraries(probe)
-    for policy in ("AppContainer", "lpacRegistryRead", "registryRead"):
-        with _checked_policy(probe, monkeypatch, tmp_path, policy):
-            pass
-
-
-def _office_loader_report(probe, monkeypatch, tmp_path):
-    _system_libraries(probe)
-    stage = platform._stage
-
-    def inspect(job, root, data, sid, profile):
-        office = replace(job, tool="soffice", tools=Path(_BUNDLE).absolute())
-        executable, _, env = stage(office, root, data, sid, profile)
-        diagnostic = executable.with_name("office-probe.exe")
-        # New file in the disposable read-only program directory, inheriting
-        # exactly the same package ACE as soffice.bin. Never edit the bundle.
-        with (job.tools / job.executable).open("rb") as src, diagnostic.open("xb") as dst:
-            shutil.copyfileobj(src, dst)
-        return diagnostic, ["program-libraries"], env
-
-    with monkeypatch.context() as patch:
-        patch.setattr(platform, "_stage", inspect)
-        print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
-    for policy in ("AppContainer", "lpacRegistryRead", "registryRead"):
-        with _checked_policy(probe, monkeypatch, tmp_path, policy) as ready:
-            if policy != "AppContainer" and not ready:
-                continue
-            try:
-                data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
-                                source=_presentation(), suffix=".pptx", timeout=120)
-            except ConversionError:
-                print(policy, "Impress failed")
-                with monkeypatch.context() as patch:
-                    patch.setattr(platform, "_stage", inspect)
-                    print(_convert(probe, args=["program-libraries"], timeout=120).decode("ascii"))
-            else:
-                print(policy, "PDF", data.startswith(b"%PDF-"), "Latin", b"LiberationSans" in data,
-                      "CJK", b"NotoSansCJKsc" in data, "picture", b"/Subtype/Image" in data.replace(b" ", b""))
+    _check_private_directory(probe)
+    _check_isolation(probe, tmp_path, monkeypatch, False, office=True)
+    manifest = (b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+                b'<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>'
+                b'<requestedExecutionLevel level="asInvoker" uiAccess="false"/>'
+                b'</requestedPrivileges></security></trustInfo></assembly>')
+    assert _office_probe(probe, args=["{input}", "system-libraries"],
+                         source=manifest, suffix=".manifest") == b"loaded"
 
 
 def _presentation() -> bytes:
@@ -531,16 +439,66 @@ def _presentation() -> bytes:
     return target.getvalue()
 
 
+def _observe_office_startup(monkeypatch):
+    """Observe only the synthetic slide. Keep paths, log lines and window text private."""
+    stage, prepare, poll = platform._stage, platform.prepare, platform._poll
+    started = time.monotonic()
+    thresholds = [25, 10, 3, 1]
+
+    def trace_stage(job, root, data, sid, profile):
+        executable, args, env = stage(job, root, data, sid, profile)
+        env["SAL_LOG"] = "+INFO.desktop.startuptime+WARN"
+        env["SAL_LOG_FILE"] = str(root / "home" / "startup.log")
+        return executable, args, env
+
+    def trace_poll(job, handle):
+        result = poll(job, handle)
+        elapsed = time.monotonic() - started
+        if result is not None:
+            print("Impress exit", result, "after", round(elapsed, 2))
+        elif thresholds and elapsed >= thresholds[-1]:
+            thresholds.pop()
+            try:
+                pid = platform._api(platform._KERNEL, "GetProcessId", platform.DWORD, platform.HANDLE)(handle)
+                process = psutil.Process(pid)
+                cpu, io = process.cpu_times(), process.io_counters()
+                print("Impress seconds", round(elapsed, 2), "threads", process.num_threads(),
+                      "CPU", round(cpu.user + cpu.system, 2), "read/write", io.read_bytes, io.write_bytes)
+            except (OSError, psutil.Error):
+                pass
+        return result
+
+    @contextmanager
+    def trace_prepare(job, root, data):
+        try:
+            with prepare(job, root, data) as launch:
+                yield launch
+        except ConversionError:
+            # Process and Job have already been reaped. Only report fixed
+            # milestones and source locations, never arbitrary converter text.
+            checks = ("home/profile", "home/profile/.lock", "home/profile/user",
+                      "home/profile/user/registrymodifications.xcu", "out/input.pdf")
+            try:
+                print("Impress milestones", {name: sandbox.checked_path(root / name).exists() for name in checks})
+                log = sandbox._read(root / "home" / "startup.log", 1 << 20)
+                markers = re.findall(rb"(?:app|officeipcthread|bootstrap|userinstall|pipe|salinst)\.cxx:\d+"
+                                     rb"|SetSplashScreenProgress\(\d+\)|Total Start Up time", log)
+                print("Impress log bytes", len(log), "markers", markers[-20:])
+            except (ValueError, OSError):
+                print("Impress log unavailable")
+            raise
+
+    monkeypatch.setattr(platform, "_stage", trace_stage)
+    monkeypatch.setattr(platform, "_poll", trace_poll)
+    monkeypatch.setattr(platform, "prepare", trace_prepare)
+
+
 @_native
-@pytest.mark.usefixtures("profile_cleanup")
-def test_packaged_impress_renders_bilingual_pptx_and_picture(probe, monkeypatch, tmp_path):
-    try:
-        data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
-                        source=_presentation(), suffix=".pptx", timeout=120)
-    except ConversionError:
-        if sys.platform == "win32":
-            _office_loader_report(probe, monkeypatch, tmp_path)
-        raise
+def test_packaged_impress_renders_bilingual_pptx_and_picture(monkeypatch):
+    if sys.platform == "win32":
+        _observe_office_startup(monkeypatch)
+    data = _convert(Path(_BUNDLE), tool="soffice", args=_PDF, output="input.pdf",
+                    source=_presentation(), suffix=".pptx", timeout=35)
     assert data.startswith(b"%PDF-")
     assert b"LiberationSans" in data and b"NotoSansCJKsc" in data
     assert b"/Subtype/Image" in data.replace(b" ", b"")
