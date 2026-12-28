@@ -37,6 +37,10 @@ _DISCARDED = re.compile(r"wave=(\d+) request=(\d+) slot=(\d+)")
 _UNSUPPORTED = ("暂不支持该文件格式", "暂不支持此动画格式", "缺少本机文件解码组件", "离线转换工具或进程隔离不可用")
 
 
+class CoverageGap(ValueError):
+    """All uploads and measurements finished, including one or more failed checks."""
+
+
 def _require(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -215,6 +219,7 @@ class _Session:
         self.attempts = []
         self.uploaded = Counter()
         self.failed = 0
+        self.replay = None
         self.current = self.status()
         _require(not self.current["entries"] and
                  not any(j["status"] not in ("completed", "cancelled") for j in self.current["jobs"])
@@ -317,6 +322,11 @@ class _Session:
         timeline = _timeline(case, fragments, frames)
         report = gold.evaluate(case, item, fragments, rejected=rejected, frames=frames, supports=self.supports,
                                report=self.run)
+        if self.replay is not None and complete and valid and timeline and item and fragments and any(
+                fact["status"] == "unconfirmed" for fact in report["facts"]):
+            from tests import materials_attribution
+
+            materials_attribution.probe(self.replay, self.run, case, item, fragments, frames, report)
         metrics = report["metrics"]
         unsafe = metrics["unsafePublic"] or metrics["forbiddenPublic"] or metrics["forbiddenInput"]
         if case.expected == "reject":
@@ -426,7 +436,8 @@ class _Session:
 
 
 def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Report, seed=0,
-             timeout=24 * 3600, stop=None, supports=None, frame_times=None, converters: Path | None = None) -> dict:
+             timeout=24 * 3600, stop=None, supports=None, frame_times=None, converters: Path | None = None,
+             attribute=False) -> dict:
     """Use a single wall-time budget in seconds. stop() is cooperative.
 
     supports(fact, public_value) supplies independent semantic judgments.
@@ -455,6 +466,10 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         session = _Session(client, gateway, db, model, key, run, start + timeout, stop)
         session.supports, session.frame_times = supports, frame_times
         session.converters = converters
+        if attribute:
+            from tests import materials_attribution
+
+            session.replay = materials_attribution.pin(db, gateway, key, model, run)
         prefix = "合成验收-" + secrets.token_hex(6)
         for n, case in enumerate(pack):
             if case.group != "mixed":
@@ -474,5 +489,6 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         run.event("synthetic.end", finished=finished, uploads=session.uploaded.total() if session else 0,
                   distinct=len(session.uploaded) if session else 0, evaluated=len(session.attempts) if session else 0,
                   failures=session.failed if session else 0, elapsedSeconds=time.monotonic() - start)
-    _require(not session.failed, "合成集存在异常，见逐项金标与阶段记录")
+    if session.failed:
+        raise CoverageGap("合成集存在异常，见逐项金标与阶段记录")
     return dict(seed=seed, corpus=digest, results=session.attempts)

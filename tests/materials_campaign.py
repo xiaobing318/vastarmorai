@@ -68,6 +68,10 @@ def _hold(client, gateway, db, run_id, started, report):
         time.sleep(min(60, 1800 - elapsed))
 
 
+class IncompleteComparison(RuntimeError):
+    """Completed workloads remain measurable even when their quality gates fail."""
+
+
 class Campaign:
     """Own immutable snapshots, never keep test credentials or reuse a deployment."""
 
@@ -140,6 +144,8 @@ class Campaign:
             self.selected = tuple(selected)
 
     def evaluate(self, model: str, *, official: Callable, synthetic: Callable):
+        from tests import materials_official_matrix, materials_synthetic
+
         if not self.sample or not self.source or not self.selected or model not in self.models or self.sustained:
             raise RuntimeError("需要冻结的分层样本和已验证的预设")
         self.peaks.pop(model, None)
@@ -150,15 +156,32 @@ class Campaign:
                 start = time.monotonic()
                 _, runtime = materials_live._runtime(db, gateway)
                 inputs = (client, gateway, db, model, key)
-                official(*inputs, run=report, selected=self.selected)
-                synthetic(*inputs, run=report, seed=self.args.seed, converters=self.cli.parent.parent / "converters")
+                # Keep independent measurements when a model missed evidence.
+                # Timeouts, identity changes and incomplete operations still abort.
+                gaps = []
+                try:
+                    official(*inputs, run=report, selected=self.selected)
+                except materials_official_matrix.CoverageGap:
+                    gaps.append("official")
+                try:
+                    synthetic(*inputs, run=report, seed=self.args.seed, attribute=True,
+                              converters=self.cli.parent.parent / "converters")
+                except materials_synthetic.CoverageGap:
+                    gaps.append("synthetic")
                 _hold(client, gateway, db, runtime["runId"], start, report)
             peaks, = observed
+            observed_seconds = peaks.last_check - peaks.first_check
+            report.event("worker-residency", seconds=observed_seconds, checks=peaks.checks,
+                         longestGap=peaks.max_gap, processLost=peaks.worker_lost)
+            if (peaks.worker_lost or peaks.max_gap > 60 or peaks.checks < 31 or observed_seconds < 1800):
+                raise RuntimeError("未能连续核实同一模型进程驻留满 30 分钟")
             if not peaks.samples or not peaks.aggregate_vram:
                 raise RuntimeError("未取得受管推理进程树的显存计数")
             report.event("workload", samples=peaks.samples, missed=peaks.skipped, rss=peaks.rss,
                          totalVram=peaks.aggregate_vram, devices=len(peaks.vram))
-        self.peaks[model] = peaks.aggregate_vram
+            self.peaks[model] = peaks.aggregate_vram
+            if gaps:
+                raise IncompleteComparison("、".join(gaps))
 
     def sustain(self):
         if not self.source or self.sustained:
@@ -206,9 +229,15 @@ def main():
     with campaign(args) as batch:
         batch.acquire()
         batch.select()
+        failures = []
         for model in batch.models:
-            batch.evaluate(model, official=materials_official_matrix.exercise, synthetic=materials_synthetic.exercise)
+            try:
+                batch.evaluate(model, official=materials_official_matrix.exercise, synthetic=materials_synthetic.exercise)
+            except IncompleteComparison as gap:
+                failures.append(IncompleteComparison(f"{model} {gap}"))
         batch.sustain()
+        if failures:
+            raise ExceptionGroup("实机运行结束，仍有未通过的质量检查", failures)
 
 
 if __name__ == "__main__":

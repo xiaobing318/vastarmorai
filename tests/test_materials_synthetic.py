@@ -419,7 +419,7 @@ def test_real_reader_private_copy_and_completed_per_position_trace(pack, tmp_pat
     monkeypatch.setattr(validation_report, "_source", lambda: "private")
     run = validation_report.Report(tmp_path, "S0", "synthetic", model="demo")
     session = SimpleNamespace(current=dict(entries=[item], revision=12), repo=repo, run=run, check=lambda: False,
-                              frame_times=None, supports=None, uploaded={case.key: 1})
+                              frame_times=None, supports=None, uploaded={case.key: 1}, replay=None)
     with run.recording():
         metrics, score = synthetic._Session.score(session, case, "private", complete, complete=True)
     assert metrics["ok"] and metrics["reviewedFragments"] == 1 and score["metrics"]["bound"]

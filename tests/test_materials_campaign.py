@@ -46,7 +46,7 @@ def campaign(tmp_path, monkeypatch):
         finally:
             events.append((args.model, "stop"))
         if args.record_peaks:
-            args.record_peaks(materials_resources.Peaks(samples=1, rss=7,
+            args.record_peaks(materials_resources.Peaks(samples=1, rss=7, checks=1801, max_gap=1., last_check=1800.,
                                                        aggregate_vram={"first": 10, "second": 15, "third": 5}[args.model],
                                                        vram={"1": 10, "2": 5}))
 
@@ -75,7 +75,8 @@ def _official(client, gateway, db, model, key, *, run, selected):
     assert selected == ("eligible",) and run.info["model"] == model and run.digests["embedding"]
 
 
-def _synthetic(client, gateway, db, model, key, *, run, seed, converters):
+def _synthetic(client, gateway, db, model, key, *, run, seed, converters, attribute):
+    assert attribute is True
     assert seed == 791 and run.info["model"] == model and run.digests["file"]
     assert converters == run.path.parent.parent / "converters"
 
@@ -101,6 +102,35 @@ def test_whole_set_only_one_capture_and_peak_model_gets_scheduled_soak(campaign)
     for path in batch.root.glob("*.jsonl"):
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         assert rows[-1]["step"] == "passed" and rows[0]["retryOf"] == "none"
+
+
+def test_completed_quality_gaps_are_reported_without_skipping_independent_exercises(campaign):
+    from tests import materials_official_matrix, materials_synthetic
+
+    batch, events, _ = campaign
+    batch.acquire()
+    batch.select()
+
+    def partial(*args, **kwargs):
+        raise materials_official_matrix.CoverageGap
+
+    def switched(*args, **kwargs):
+        raise materials_official_matrix.MatrixIncomplete("switched")
+
+    def incomplete(*args, **kwargs):
+        _synthetic(*args, **kwargs)
+        raise materials_synthetic.CoverageGap
+
+    with pytest.raises(matrix.IncompleteComparison, match="official、synthetic"):
+        batch.evaluate("first", official=partial, synthetic=incomplete)
+    path = batch.root / (batch.attempts["comparison", "first"] + ".jsonl")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rows[-1]["step"] == "failed" and rows[-2]["step"] == "workload"
+    assert set(batch.peaks) == {"first"} and events[-1] == ("first", "stop")
+    with pytest.raises(materials_official_matrix.MatrixIncomplete):
+        batch.evaluate("first", official=switched,
+                       synthetic=lambda *a, **kw: pytest.fail("should stop before scoring"))
+    assert not batch.peaks
 
 
 def test_failed_workload_retries_with_the_original_snapshot_and_fresh_profile(campaign):
@@ -156,4 +186,20 @@ def test_residency_cannot_add_time_across_a_crash(campaign, monkeypatch):
     monkeypatch.setattr(matrix.materials_live, "_runtime", lambda *a: (None, dict(runId=next(states), status="running")))
     with pytest.raises(RuntimeError):
         batch.evaluate("first", official=_official, synthetic=_synthetic)
+    assert not batch.peaks and events[-1] == ("first", "stop")
+
+
+@pytest.mark.parametrize("failure", [{"worker_lost": True}, {"max_gap": 60.1}, {"checks": 0}, {"last_check": 1799.}])
+def test_long_workload_must_observe_one_worker_throughout(campaign, monkeypatch, failure):
+    batch, events, clock = campaign
+    batch.acquire()
+    batch.select()
+    peaks = materials_resources.Peaks
+    monkeypatch.setattr(materials_resources, "Peaks", lambda **kw: peaks(**(kw | failure)))
+
+    def long_job(*a, **kw):
+        clock[0] += 1850
+
+    with pytest.raises(RuntimeError, match="驻留"):
+        batch.evaluate("first", official=long_job, synthetic=_synthetic)
     assert not batch.peaks and events[-1] == ("first", "stop")

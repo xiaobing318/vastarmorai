@@ -50,6 +50,10 @@ class MatrixIncomplete(RuntimeError):
     """No successful comparison is possible from this run."""
 
 
+class CoverageGap(MatrixIncomplete):
+    """All probes completed on one stable worker, but some evidence could not be verified."""
+
+
 def _require(test, reason):
     if not test:
         raise MatrixIncomplete(reason)
@@ -741,4 +745,5 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         reason = (str(exc) if isinstance(exc, MatrixIncomplete) else
                   "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else step)
         run.event("official-incomplete", **{"failure-" + reason: True}, **metrics)
-        raise MatrixIncomplete(reason) from None
+        error = CoverageGap if reason == "coverage" and step == "stability" else MatrixIncomplete
+        raise error(reason) from None

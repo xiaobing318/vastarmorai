@@ -494,8 +494,12 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             assert address.hostname == "127.0.0.1" and address.port == port
         model_presets.owned_runtime(config, runtime, root / "profile")
         setup = state.state_dir(config, base=home / "state") / runtime["runId"] / "admin-setup.code"
-        model_presets.verify_chat(runtime, model_name, reference, args.models_root, setup.parent / "models.ini",
-                                  key, raw["startup"]["llamaReadyTimeoutSeconds"])
+        pid, created = model_presets.verify_chat(runtime, model_name, reference, args.models_root,
+                                                  setup.parent / "models.ini", key,
+                                                  raw["startup"]["llamaReadyTimeoutSeconds"])
+        worker = processes.identity(pid)
+        if worker["createTime"] != created:
+            raise RuntimeError("预设核验后模型进程已更换")
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=15) as chat:
             items = chat.get("/models").raise_for_status().json()["data"]
@@ -520,7 +524,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             print(f"Private {model_name} {gateway} and admin {origin} ready", flush=True)
             from tests import materials_resources
 
-            with materials_watch.watching(root, env, runtime), materials_resources.monitor(runtime) as peaks:
+            with materials_watch.watching(root, env, runtime), materials_resources.monitor(runtime, worker=worker) as peaks:
                 yield client, gateway, db, password
                 if standard_embedding and (not getattr(args, "browser", False) or status(client)["hybridStatus"] == "ready"):
                     model_presets.verify_embedding(config, args.models_root, runtime["runId"])

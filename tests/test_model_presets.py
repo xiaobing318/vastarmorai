@@ -114,7 +114,7 @@ def test_real_worker_and_props_must_agree_with_rendered_preset(tmp_path, monkeyp
         return httpx.Response(200, json=props)
 
     def verify():
-        presets.verify_chat(runtime, name, source, tmp_path, rendered, "never-print-this", 1)
+        assert presets.verify_chat(runtime, name, source, tmp_path, rendered, "never-print-this", 1) == (1, 100)
 
     monkeypatch.setattr(presets, "httpx", SimpleNamespace(
         Client=lambda **kw: httpx.Client(transport=httpx.MockTransport(reply), **kw)))

@@ -156,7 +156,8 @@ def verify_props(props: dict, name: str, values: dict[str, str]) -> None:
         raise ValueError(f"{name} 实际模型、投影、上下文或槽数与预设不符")
 
 
-def verify_chat(runtime: dict, name: str, source: Path, root: Path, rendered: Path, key: str, timeout: int) -> None:
+def verify_chat(runtime: dict, name: str, source: Path, root: Path, rendered: Path, key: str,
+                timeout: int) -> tuple[int, float]:
     """The router can become ready before preload finishes. Only accept the owned, resident worker."""
     values = expected(source, root, name)
     if options(checked_path(rendered).read_text(encoding="utf-8-sig"), name) != values:
@@ -195,6 +196,7 @@ def verify_chat(runtime: dict, name: str, source: Path, root: Path, rendered: Pa
     tuning = {k: v for k, v in values.items() if k in _REPORT_FIELDS}
     print(json.dumps(dict(run=runtime["runId"], model=name, preset=source.name, workerPid=pid,
                           files=files, verifiedParameters=tuning), ensure_ascii=False), flush=True)
+    return pid, created
 
 
 def environment(profile: Path) -> dict[str, str]:

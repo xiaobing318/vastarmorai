@@ -37,6 +37,27 @@ def test_resource_monitor_releases_thread_on_exception(capsys):
     assert all(t.name != "materials-resources" for t in threading.enumerate())
 
 
+def test_residency_rejects_recycled_worker_and_heartbeat_gap():
+    worker = processes.identity(os.getpid())
+    sample = resources.Peaks()
+    sample.observe_worker(worker, 9.)
+    sample.observe_worker(dict(worker, createTime=0), 10.)
+    sample.observe_worker(worker, 11.)
+    assert sample.worker_lost
+    assert sample.max_gap == 1.
+    late = resources.Peaks()
+    late.observe_worker(worker, 11.)
+    late.observe_worker(worker, 72.)
+    assert late.max_gap == 61. and not late.worker_lost
+
+
+def test_monitor_observes_the_pinned_worker_at_both_boundaries():
+    owner = processes.identity(os.getpid())
+    with resources.monitor({"supervisor": owner, "runId": "live"}, 60, worker=owner) as peaks:
+        assert peaks.checks > 0
+    assert peaks.checks >= 2 and not peaks.worker_lost
+
+
 def test_stopped_report_ignores_other_runs_and_partial_work(store, tmp_path):
     for name in ("previous", "new"):
         path = tmp_path / name / "supervisor.log"
