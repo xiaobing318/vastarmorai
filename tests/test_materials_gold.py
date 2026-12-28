@@ -1,8 +1,10 @@
 """Synthetic reader, projection and review fixtures. No model or service is started."""
 from dataclasses import replace
+from io import BytesIO
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from zipfile import ZipFile
 
 import pytest
 
@@ -68,8 +70,21 @@ def _permit(entry, index, *, part_index=0, manual=False):
     _seal(entry)
 
 
-def _office_chart(key, seed=502):
+def _office_chart(key, seed=502, *, title_separator=None):
     case = next(c for c in fixtures._documents(seed) if c.key == key)
+    if title_separator is not None:
+        # A second fully generated original. The private-title case must still be exercised as-is.
+        result = BytesIO()
+        with ZipFile(BytesIO(case.data)) as source, ZipFile(result, "w") as archive:
+            for member in source.infolist():
+                data = source.read(member)
+                if member.filename.endswith(".xml"):
+                    data = data.replace(b" / ", title_separator.encode())
+                archive.writestr(member, data)
+        labels = tuple(replace(f, original=f.original.replace(" / ", title_separator),
+                               condition=replace(f.condition, text=f.condition.text.replace(" / ", title_separator))
+                               if f.condition else None) for f in case.facts)
+        case = replace(case, data=result.getvalue(), facts=labels)
     # Only the slide rasters are stand-ins. The XML and native series are read
     # from the same manual originals as in the installed comparison.
     frames = None
@@ -115,6 +130,20 @@ def test_native_chart_approval_is_verifiable_but_private_title_separators_are_fi
     assert _score(case, entry, views, fact) == "public_filtered"
     part["proofs"][0]["evidenceDigest"] = "0" * 64
     assert _score(case, _seal(entry), views, fact) == "unconfirmed"
+
+
+@pytest.mark.parametrize("key", ["xlsx", "pptx"])
+@pytest.mark.parametrize("separator", [" · ", " 资料/内部/ "])
+def test_approved_native_series_can_be_served_without_disclosing_a_path(key, separator):
+    case, views, chart, fact = _office_chart(key, 136, title_separator=separator)
+    entry = _entry(case, views)
+    _permit(entry, 0, part_index=chart)
+    if fact.condition:
+        page, = (i for i, v in enumerate(views) if v["location"] == fact.condition.location)
+        _permit(entry, 0, part_index=page)
+    served = database.serving_pair(entry)["fragments"][chart]["facts"]
+    assert served == ([] if "/" in separator else [views[chart]["text"]])
+    assert _score(case, entry, views, fact) == ("public_filtered" if "/" in separator else "covered")
 
 
 def test_native_chart_requires_all_points_by_label_order_index_and_series_without_answer_hints():

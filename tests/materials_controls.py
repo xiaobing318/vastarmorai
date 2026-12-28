@@ -67,8 +67,9 @@ def _series(fact: Fact, value: str) -> bool:
     lines = value.splitlines()
     if len(original) < 2 or len(lines) != 4 or original[0] != lines[0]:
         return False
-    subject, _, unit = original[0].partition(" / ")
-    if not subject or not unit or lines[1] != f"系列 1 tx {unit}":
+    # Compare the complete title above. Its final unit also has to be the series label.
+    subject, _, unit = original[0].rpartition(" ")
+    if not any(c.isalnum() for c in subject) or not unit or lines[1] != f"系列 1 tx {unit}":
         return False
     rows = [line.rpartition(" ") for line in original[1:]]
     labels = [name for name, _, _ in rows]
