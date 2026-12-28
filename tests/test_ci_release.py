@@ -15,7 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-TAG = "vastarmorai-v0.12.0"
+TAG = "vastarmorai-v0.23.0"
 COMMIT = "c" * 40
 OBJECT = "a" * 40
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="Release job runs on Ubuntu")
@@ -39,6 +39,7 @@ def test_ci_uses_pinned_actions_and_both_developer_entries():
     assert workflow.count("bash scripts/prepare-ci-zstd.sh") == 2
     assert "dist/${{ steps.verify.outputs.package }}" in workflow
     assert "workflow_dispatch:" in workflow and "needs: [resolve, build]" in workflow
+    assert "0.23.0" in workflow.split("permissions:", 1)[0]
     assert "sparse-checkout" not in workflow and "working-directory: vastarmorai" not in workflow
     assert workflow.count("contents: write") == 1
     prepare, release = workflow.split("\n  release:\n")
@@ -59,6 +60,16 @@ def test_native_materials_exchange_is_required_before_release():
     build, jobs = workflow.split("\n  materials-exchange:\n")
     exchange, prepare = jobs.split("\n  prepare:\n")
     assert "tests/materials_exchange.py create" in build
+    assert "needs.resolve.outputs.materials" not in workflow
+    assert "startsWith(steps.target.outputs.tag" not in workflow
+    # Every build, including a pull request, must send and receive both exports.
+    producer = build[build.index("      - name: Generate synthetic"):]
+    for line in (producer + exchange).splitlines():
+        if line.strip().startswith("if:"):
+            assert line.strip() in {
+                "if: always()", "if: runner.os == 'Windows'", "if: runner.os == 'Linux'",
+                "if: always() && runner.os == 'Linux'",
+            }
     assert "needs: [resolve, build]" in exchange
     assert "runner: windows-2025\n            producer: linux" in exchange
     assert "runner: ubuntu-26.04\n            producer: windows" in exchange
@@ -177,10 +188,36 @@ def event(monkeypatch, tmp_path):
     responses = {
         f"git/ref/tags/{TAG}": {"ref": f"refs/tags/{TAG}", "object": {"type": "tag", "sha": OBJECT}},
         f"git/tags/{OBJECT}": {"object": {"type": "commit", "sha": COMMIT}},
-        f"contents/pyproject.toml?ref={COMMIT}": b'[project]\nversion = "0.12.0"',
+        f"contents/pyproject.toml?ref={COMMIT}": b'[project]\nversion = "0.23.0"',
     }
     monkeypatch.setattr(target, "api", lambda path, raw=False: responses[path] if raw else json.dumps(responses[path]))
     return target, responses
+
+
+@pytest.mark.parametrize("tag", ["vastarmorai-v0.12.0", "vastarmorai-v0.22.65535"])
+@pytest.mark.parametrize("trigger", ["workflow_dispatch", "push"])
+def test_legacy_rebuild_stops_before_tag_lookup(tmp_path, event, monkeypatch, trigger, tag):
+    target, _ = event
+    monkeypatch.setattr(target, "api", lambda *a, **kw: pytest.fail("contacted GitHub"))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", trigger)
+    monkeypatch.setenv("INPUT_TAG", tag)
+    if trigger == "push":
+        monkeypatch.setenv("GITHUB_REF", "refs/tags/" + tag)
+        (tmp_path / "event").write_text(json.dumps({"deleted": False, "after": COMMIT}))
+    with pytest.raises(SystemExit, match=r"0\.23\.0"):
+        target.resolve_event()
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("trigger,ref", [("pull_request", "refs/pull/42/merge"), ("push", "refs/heads/main")])
+def test_untagged_build_uses_event_commit(tmp_path, event, monkeypatch, trigger, ref):
+    target, _ = event
+    monkeypatch.setenv("GITHUB_EVENT_NAME", trigger)
+    monkeypatch.setenv("GITHUB_REF", ref)
+    target.resolve_event()
+    assert (tmp_path / "output").read_text().splitlines() == [
+        "tag=", "object=", "commit=" + "d" * 40, "trusted=" + "e" * 40,
+    ]
 
 
 def test_manual_release_builds_tag_instead_of_main(tmp_path, event):
@@ -214,18 +251,18 @@ def test_manual_release_rejects_branch_and_version_mismatch(tmp_path, event, mon
     with pytest.raises(SystemExit, match="only from main"):
         target.resolve_event()
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    responses[f"contents/pyproject.toml?ref={COMMIT}"] = b'[project]\nversion = "0.12.1"'
+    responses[f"contents/pyproject.toml?ref={COMMIT}"] = b'[project]\nversion = "0.23.1"'
     with pytest.raises(SystemExit, match="project version"):
         target.resolve_event()
     assert not (tmp_path / "output").exists()
 
 
 @pytest.fixture
-def artifacts(tmp_path, monkeypatch, request):
+def artifacts(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_RUN_ID", "42")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     packages = load("release-packages")
-    version = getattr(request, "param", "0.12.0")
+    version = TAG.removeprefix("vastarmorai-v")
     directory = tmp_path / "verified artifacts"
     for platform, suffix in packages.SUFFIX.items():
         bundle = directory / platform
@@ -300,6 +337,9 @@ if args[0] == "api":
     elif "/releases?" in endpoint:
         assert "RELEASE_SHA256" not in os.environ
         assert "--paginate" in args and "--slurp" in args
+        if not data.get("previous"):
+            print(json.dumps([[]]))
+            sys.exit(0)
         previous = []
         for index, (platform, suffix) in enumerate((("linux", "deb"), ("windows", "msi"))):
             payload = platform.encode() * 4096 + b"0.12.0"
@@ -409,7 +449,7 @@ def test_publish_retry_and_conflict(publish):
     assert first["draft"] is False
     assets = first["assets"]
     assert set(assets) == {
-        "vastarmorai-0.12.0-windows-x86_64.msi", "vastarmorai-0.12.0-linux-x86_64.deb",
+        "vastarmorai-0.23.0-windows-x86_64.msi", "vastarmorai-0.23.0-linux-x86_64.deb",
         "SHA256SUMS", "update.json",
     }
     assert first["checksums"] == {k: v for k, v in assets.items() if k != "SHA256SUMS"}
@@ -420,13 +460,12 @@ def test_publish_retry_and_conflict(publish):
 
 
 @LINUX
-@pytest.mark.parametrize("artifacts", ["0.12.1"], indirect=True)
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_incremental_release_covers_verified_assets_only(publish, corrupt):
-    result = publish(corrupt=corrupt)
+    result = publish(previous=True, corrupt=corrupt)
     assets = result["assets"]
     assert result["checksums"] == {k: v for k, v in assets.items() if k != "SHA256SUMS"}
-    assert result["manifest"]["version"] == "0.12.1"
+    assert result["manifest"]["version"] == "0.23.0"
     assert set(result["manifest"]["packages"]) == {"windows", "linux"}
     assert len(assets) == (4 if corrupt else 6)
     for platform, item in result["manifest"]["packages"].items():
@@ -435,15 +474,14 @@ def test_incremental_release_covers_verified_assets_only(publish, corrupt):
             assert "delta" not in item
         else:
             delta = item["delta"]
-            assert delta["filename"] == f"vastarmorai-0.12.0-to-0.12.1-{platform}-x86_64.delta.zst"
+            assert delta["filename"] == f"vastarmorai-0.12.0-to-0.23.0-{platform}-x86_64.delta.zst"
             assert assets[delta["filename"]] == delta["sha256"]
 
 
 @LINUX
-@pytest.mark.parametrize("artifacts", ["0.12.1"], indirect=True)
 def test_draft_retry_removes_only_proven_obsolete_deltas(publish):
-    first = publish()
-    previous = {key: first[key] for key in ("assets", "sizes", "metadata")}
+    first = publish(previous=True)
+    previous = {key: first[key] for key in ("assets", "sizes", "metadata", "previous")}
     assert len(first["assets"]) == 6
     retry = publish(draft=True, corrupt=True, **previous)
     assert retry["writes"] == ["delete", "delete", "upload", "upload", "edit"]
@@ -493,10 +531,10 @@ def test_native_verification_before_live_test_and_recording(tmp_path, monkeypatc
     monkeypatch.setenv("RELEASE_TAG", TAG if tagged else "")
     monkeypatch.setenv("SOURCE_COMMIT", COMMIT)
     monkeypatch.setattr(sys, "path", list(sys.path))
-    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.12.0"\n')
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.23.0"\n')
     (tmp_path / "dist").mkdir()
     suffix = "windows-x86_64.msi" if windows else "linux-x86_64.deb"
-    package = tmp_path / "dist" / ("vastarmorai-0.12.0-" + suffix)
+    package = tmp_path / "dist" / ("vastarmorai-0.23.0-" + suffix)
     package.write_bytes(b"artifact")
     monkeypatch.setenv("BUILT_PACKAGE_SHA256", hashlib.sha256(b"artifact").hexdigest())
     calls = []
@@ -556,9 +594,9 @@ def test_missing_digest_or_replaced_package_blocks_native_execution(tmp_path, mo
         monkeypatch.delenv("BUILT_PACKAGE_SHA256", raising=False)
     else:
         monkeypatch.setenv("BUILT_PACKAGE_SHA256", digest)
-    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.12.0"\n')
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.23.0"\n')
     (tmp_path / "dist").mkdir()
-    (tmp_path / "dist" / "vastarmorai-0.12.0-linux-x86_64.deb").write_bytes(b"replaced")
+    (tmp_path / "dist" / "vastarmorai-0.23.0-linux-x86_64.deb").write_bytes(b"replaced")
     monkeypatch.setattr(driver.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected execution"))
     with pytest.raises(SystemExit, match="package digest|Package changed"):
         driver.main()
