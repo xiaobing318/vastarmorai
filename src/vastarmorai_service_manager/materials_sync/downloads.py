@@ -1,4 +1,4 @@
-"""Session-bound, one-use exports. Only snapshot preparation touches the live database."""
+"""Session-bound, one-use exports with revision checks before each write."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import StreamingResponse
 from vastarmorai_mcp_runtime.paths import checked_path
 
@@ -30,6 +30,7 @@ DOWNLOAD_PATH = API_PATH + "/materials-sync/download/"
 EXPORT_PREFIX = ".vastarmorai-export-"
 TICKET_SECONDS = 300
 TRANSFER_IDLE_SECONDS = 60
+CHUNK_BYTES = 1024 * 1024
 
 
 class _Workspace:
@@ -119,20 +120,40 @@ class _Ticket:
     transferring: asyncio.Task | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
 
+    def verify(self) -> None:
+        if self.waiting:
+            self.waiting(check_only=True)
+        catalog.ensure(self.source, version=self.version, revision=self.revision)
+
 
 class _Download(StreamingResponse):
     """Stop reading on disconnect, close the file on Windows before removing it."""
 
-    def __init__(self, path: Path, filename: str, release: Callable[[], None]):
+    def __init__(self, path: Path, filename: str, release: Callable[[], None],
+                 verify: Callable[[], None] | None = None):
         super().__init__(self._chunks(), media_type="application/octet-stream", headers={
             "Accept-Ranges": "none",
             "Content-Disposition": f'attachment; filename="{quote(filename, safe="")}"',
         })
         self.path = path
         self.release = release
+        self.verify = verify
+
+    def _read(self) -> bytes:
+        chunk = self._source.read(CHUNK_BYTES)
+        if chunk and self.verify:
+            try:
+                # Recheck after the file read, in the same worker. No live
+                # database transaction survives the handoff to a slow client.
+                self.verify()
+            except (OSError, ValueError, sqlite3.Error):
+                # Headers are already committed. Abort the incomplete download
+                # without sending another response or a success terminator.
+                raise ClientDisconnect from None
+        return chunk
 
     async def _chunks(self):
-        while chunk := await run_in_threadpool(self._source.read, 256 * 1024):
+        while chunk := await run_in_threadpool(self._read):
             yield chunk
 
     async def __call__(self, scope, receive, send):
@@ -231,7 +252,7 @@ class Downloads:
                 ticket.folder = None
         finally:
             with self.writes.condition:
-                # The prepared file is independent of the live database.
+                # Streaming checks the revision without holding the publication slot.
                 if ticket.database:
                     self.writes.preparing_export = False
                     self.writes.materials_busy = False
@@ -253,9 +274,7 @@ class Downloads:
     async def _verify(self, identifier: str, ticket: _Ticket) -> None:
         """Do not release a prepared snapshot if its safety revision is obsolete."""
         try:
-            if ticket.waiting:
-                await run_in_threadpool(ticket.waiting, check_only=True)
-            await run_in_threadpool(catalog.ensure, ticket.source, version=ticket.version, revision=ticket.revision)
+            await run_in_threadpool(ticket.verify)
         except catalog.StaleRevision:
             if not ticket.transferring:
                 self._drop(identifier)
@@ -298,7 +317,7 @@ class Downloads:
                 ticket.expiry.cancel()
                 ticket.transferring = asyncio.current_task()
                 return _Download(ticket.folder.path / "snapshot", ticket.filename,
-                                 lambda: self._drop(identifier))
+                                 lambda: self._drop(identifier), ticket.verify)
         raise AdminError(404, "materials_not_found")
 
     async def close(self):
