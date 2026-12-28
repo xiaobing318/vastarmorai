@@ -202,6 +202,29 @@ def test_all_originals_and_mixed_withdraw_resubmit_without_disclosing_data(site,
     assert site.events("synthetic.end") == [end]
 
 
+def test_public_controls_have_distinct_inputs_and_never_replace_the_main_result(site, pack):
+    from tests import scenario_public_controls
+
+    extra = scenario_public_controls.cases(37)
+    assert {c.digest for c in extra}.isdisjoint(c.digest for c in pack)
+    site.by_name = {c.name: c for c in extra}
+    site.run = validation_report.Report(site.run.folder, "S9", "public-controls", model="demo")
+    result = site.exercise(public_controls=True, supports=controls.labelled_visual)
+    assert [a["case"] for a in result["results"]] == [c.key for c in extra]
+    assert len(site.uploads) == site.calls["upload"] == site.calls["commit"] == 4
+    assert site.events("synthetic.start") == [{"seed": 37, "samples": 4}]
+    assert site.events("synthetic.end")[0]["finished"]
+    assert result["quality"]["eligible"] == result["quality"]["covered"] == sum(len(c.facts) for c in extra)
+
+
+@pytest.mark.parametrize("report_case,flag", [("comparison", True), ("public-controls-minimum", False)])
+def test_controls_cannot_be_used_as_a_short_primary_run(site, report_case, flag):
+    site.run = validation_report.Report(site.run.folder, "S9", report_case, model="demo")
+    with pytest.raises(ValueError, match="独立运行"):
+        site.exercise(public_controls=flag)
+    assert not site.calls
+
+
 @pytest.mark.parametrize("signal", [None, "application_signal", "model_signal", "unresolved"])
 def test_missing_visual_proof_is_not_a_semantic_pass(site, monkeypatch, signal):
     from tests import materials_attribution

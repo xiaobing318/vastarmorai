@@ -55,11 +55,12 @@ class _Package:
         return out.getvalue()
 
 
-def _chart(package, prefix, sku, eco, boost):
+def _chart(package, prefix, sku, eco, boost, *, public=False):
     # The same category and number caches are readable in a standalone slide and a workbook.
+    title = f"{sku} · FPS" if public else f"{sku} / FPS"
     package.part(f"{prefix}/charts/chart1.xml", "drawingml.chart", f"""
 <c:chartSpace xmlns:c="{_CHART}" xmlns:a="{_A}"><c:chart>
-<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{sku} / FPS</a:t></a:r></a:p></c:rich></c:tx></c:title>
+<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{title}</a:t></a:r></a:p></c:rich></c:tx></c:title>
 <c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>
 <c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>FPS</c:v></c:tx>
 <c:cat><c:strLit><c:ptCount val="2"/><c:pt idx="0"><c:v>ECO</c:v></c:pt><c:pt idx="1"><c:v>BOOST</c:v></c:pt>
@@ -73,7 +74,7 @@ def _chart(package, prefix, sku, eco, boost):
             '</a:graphicData></a:graphic>')
 
 
-def docx(sku: str, months: int, picture: bytes, private: str, *, external=False) -> bytes:
+def docx(sku: str, months: int, picture: bytes, private: str, *, external=False, public=False) -> bytes:
     main = "word/document.xml"
     package = _Package(main)
     package.links(main, ("figure", "image", EXTERNAL if external else "media/spec.png"))
@@ -81,6 +82,16 @@ def docx(sku: str, months: int, picture: bytes, private: str, *, external=False)
         package.files["word/media/spec.png"] = picture
     attr = "link" if external else "embed"
     pic = _BASE + "drawingml/2006/picture"
+    table = """<w:tc><w:p><w:r><w:t>返修步骤</w:t></w:r></w:p></w:tc>
+<w:tc><w:p><w:r><w:t>寄回前</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="4400"/></w:tblGrid>
+<w:tr><w:tc><w:p><w:r><w:t>拍照留存序列号</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl><w:p/></w:tc>"""
+    if public:
+        table = f"""<w:trPr><w:tblHeader/></w:trPr>
+<w:tc><w:p><w:r><w:t>产品型号</w:t></w:r></w:p></w:tc>
+<w:tc><w:p><w:r><w:t>返修说明</w:t></w:r></w:p></w:tc></w:tr><w:tr>
+<w:tc><w:p><w:r><w:t>{sku}</w:t></w:r></w:p></w:tc>
+<w:tc><w:p><w:r><w:t>寄回前请拍照留存序列号。</w:t></w:r></w:p></w:tc>"""
     package.part(main, "wordprocessingml.document.main", f"""
 <w:document xmlns:w="{_W}" xmlns:r="{_R}" xmlns:a="{_A}"
  xmlns:wp="{_BASE}drawingml/2006/wordprocessingDrawing" xmlns:pic="{pic}"><w:body>
@@ -97,15 +108,12 @@ def docx(sku: str, months: int, picture: bytes, private: str, *, external=False)
 <w:p><w:r><w:t>{sku} 自签收日起保修 {months} 个月。</w:t></w:r>
 <w:r><w:rPr><w:vanish/></w:rPr><w:t>{private}</w:t></w:r></w:p>
 <w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="4800"/></w:tblGrid><w:tr>
-<w:tc><w:p><w:r><w:t>返修步骤</w:t></w:r></w:p></w:tc>
-<w:tc><w:p><w:r><w:t>寄回前</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="4400"/></w:tblGrid>
-<w:tr><w:tc><w:p><w:r><w:t>拍照留存序列号</w:t></w:r></w:p></w:tc></w:tr>
-</w:tbl><w:p/></w:tc></w:tr></w:tbl>
+{table}</w:tr></w:tbl>
 <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>""")
     return package.finish()
 
 
-def xlsx(sku: str, price: int, eco: int, boost: int, private: str) -> bytes:
+def xlsx(sku: str, price: int, eco: int, boost: int, private: str, *, public=False) -> bytes:
     main = "xl/workbook.xml"
     package = _Package(main)
     package.part(main, "spreadsheetml.sheet.main", f"""
@@ -144,7 +152,7 @@ def xlsx(sku: str, price: int, eco: int, boost: int, private: str) -> bytes:
     drawing = "xl/drawings/drawing1.xml"
     package.links("xl/worksheets/sheet2.xml", ("drawing", "drawing", "../drawings/drawing1.xml"))
     package.links(drawing, ("chart", "chart", "../charts/chart1.xml"))
-    graphic = _chart(package, "xl", sku, eco, boost)
+    graphic = _chart(package, "xl", sku, eco, boost, public=public)
     package.part(drawing, "drawing", f"""
 <xdr:wsDr xmlns:xdr="{_BASE}drawingml/2006/spreadsheetDrawing" xmlns:a="{_A}" xmlns:r="{_R}"><xdr:oneCellAnchor>
 <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
@@ -203,12 +211,13 @@ def _shape(i, text, x=400000, y=240000, *, hidden=False, notes=False):
 <a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"""
 
 
-def pptx(sku: str, eco: int, boost: int, days: int, picture: bytes, private: str) -> bytes:
+def pptx(sku: str, eco: int, boost: int, days: int, picture: bytes, private: str, *, public=False) -> bytes:
     main = "ppt/presentation.xml"
     package = _Package(main)
     _masters(package)
     package.files["ppt/media/product.png"] = picture
-    graphic = _chart(package, "ppt", sku, eco, boost)
+    graphic = _chart(package, "ppt", sku, eco, boost, public=public)
+    condition = "测试条件为 1080p · 高画质。" if public else "条件：1080p / 高画质"
     photo = """
 <p:pic><p:nvPicPr><p:cNvPr id="3" name="产品正面"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
 <p:blipFill><a:blip r:embed="image"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
@@ -220,7 +229,7 @@ def pptx(sku: str, eco: int, boost: int, days: int, picture: bytes, private: str
 {graphic}</p:graphicFrame>"""
     slides = [
         (_shape(2, f"{sku} 产品演示") + photo, ("image", "image", "../media/product.png")),
-        (_shape(2, f"{sku} 游戏性能") + chart + _shape(4, "条件：1080p / 高画质", 7400000, 2400000)
+        (_shape(2, f"{sku} 游戏性能") + chart + _shape(4, condition, 7400000, 2400000)
          + _shape(5, f"{private}-SHAPE", hidden=True), ("chart", "chart", "../charts/chart1.xml")),
         (_shape(2, f"{private}-SLIDE"), None),
         (_shape(2, f"{sku} 客户服务") + _shape(3, f"收件后 {days} 个工作日内反馈检测结果。", 1200000, 1700000),

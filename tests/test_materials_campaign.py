@@ -160,6 +160,35 @@ def test_calibration_stops_before_a_fresh_profile_loads_the_sealed_subset(campai
     assert clock[0] == 1800 and batch.peaks == {"first": 10}
 
 
+@pytest.mark.parametrize("effort", ["auto", "minimum"])
+def test_public_controls_need_no_website_and_have_their_own_lifetimes(campaign, monkeypatch, effort):
+    from tests import deep_samples, materials_synthetic
+
+    batch, events, clock = campaign
+    batch.args.effort = effort
+
+    def synthetic(path, *, export):
+        assert export
+        path.write_bytes(b"synthetic")
+        return path
+
+    def exercise(client, gateway, db, model, key, *, run, seed, converters, attribute, public_controls):
+        assert seed == 791 and key and attribute and public_controls
+        assert run.info["case"] == ("public-controls-minimum" if effort == "minimum" else "public-controls")
+        events.append((model, "controls"))
+
+    monkeypatch.setattr(deep_samples, "snapshot", synthetic)
+    monkeypatch.setattr(matrix, "_select_minimum", lambda client, model, report: events.append((model, "select")))
+    monkeypatch.setattr(materials_synthetic, "exercise", exercise)
+    for model in batch.models:
+        batch.public_controls(model)
+    sequence = ["start", "select", "controls", "stop"] if effort == "minimum" else ["start", "controls", "stop"]
+    assert events == [(model, step) for model in batch.models for step in sequence]
+    assert not batch.source and not batch.sample and not batch.peaks and not batch.sustained
+    with pytest.raises(ValueError):
+        batch.public_controls("fourth")
+
+
 def test_whole_set_only_one_capture_and_peak_model_gets_scheduled_soak(campaign):
     batch, events, clock = campaign
     batch.acquire()

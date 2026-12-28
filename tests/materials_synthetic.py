@@ -577,7 +577,7 @@ class _Session:
 
 def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Report, seed=0,
              timeout=24 * 3600, stop=None, supports=None, frame_times=None, converters: Path | None = None,
-             attribute=False) -> dict:
+             attribute=False, public_controls=False) -> dict:
     """Use a single wall-time budget in seconds. stop() is cooperative.
 
     supports(fact, public_value) supplies independent semantic judgments.
@@ -589,14 +589,23 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
     start = time.monotonic()
     if stop and stop():
         raise InterruptedError("合成集验收已停止")
-    pack = fixtures.cases(seed, include_large=True)
+    separate = run.info["case"] in ("public-controls", "public-controls-minimum")
+    _require(separate is public_controls, "补充对照必须有独立运行记录")
+    if separate:
+        from tests import scenario_public_controls
+
+        pack = scenario_public_controls.cases(seed)
+        _require({row.key for row in pack} == {"public_docx", "public_xlsx", "public_pptx", "public_pdf"}
+                 and all(row.expected == "accept" and row.facts for row in pack), "公开对照样本不完整")
+    else:
+        pack = fixtures.cases(seed, include_large=True)
     cases = {case.key: case for case in pack}
-    _require(len(pack) == len(cases) == len({c.name for c in pack}) == _COUNT, "合成样本有缺失或重复")
-    steps = fixtures.mixed_steps(seed)
+    _require(len(pack) == len(cases) == len({c.name for c in pack}) == (4 if separate else _COUNT), "合成样本有缺失或重复")
+    steps = () if separate else fixtures.mixed_steps(seed)
     singles = [c.key for c in pack if c.group != "mixed" and c.key != "limit_fragments"]
-    order = [*singles, *(k for s in steps if s.action == "submit" for k in s.keys), "limit_fragments"]
+    order = singles if separate else [*singles, *(k for s in steps if s.action == "submit" for k in s.keys), "limit_fragments"]
     expected = Counter(order)
-    _require(set(expected) == cases.keys() and expected.total() == _COUNT + 1, "合成集执行计划不完整")
+    _require(set(expected) == cases.keys() and expected.total() == (4 if separate else _COUNT + 1), "合成集执行计划不完整")
     manifest = [[c.key, c.name, c.digest, c.expected, c.forbidden, c.frame_ms, c.empty_range,
                  [asdict(f) for f in c.facts]] for c in pack]
     digest = evidence_projection.digest(dict(seed=seed, order=order, cases=manifest,
@@ -614,8 +623,9 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         prefix = "合成验收-" + secrets.token_hex(6)
         for n, name in enumerate(singles):
             session.submit([cases[name]], f"{prefix}-{n}")
-        session.mixed(cases, seed, prefix + "-mixed")
-        session.submit([cases["limit_fragments"]], prefix + "-last")
+        if not separate:
+            session.mixed(cases, seed, prefix + "-mixed")
+            session.submit([cases["limit_fragments"]], prefix + "-last")
         session.check()
         session.guard()
         _require(session.uploaded == expected and [a["case"] for a in session.attempts] == order,

@@ -135,7 +135,8 @@ class Campaign:
         print(stage, model, report.run, flush=True)
         return report.recording()
 
-    def _calibrate(self, model, report):
+    @contextmanager
+    def _control_instance(self, model):
         from tests import deep_samples
 
         profile = self.root / ("calibration-" + uuid4().hex)
@@ -143,8 +144,30 @@ class Campaign:
         args = argparse.Namespace(**vars(self.args))
         args.model, args.hybrid, args.dual_mcp = model, True, True
         args.record_peaks = None
-        with installed.deployment(self.cli, profile, args, snapshot, key=secrets.token_hex(24)) as (client, *_):
+        key = secrets.token_hex(24)
+        with installed.deployment(self.cli, profile, args, snapshot, key=key) as (client, gateway, db, _):
+            yield client, gateway, db, key
+
+    def _calibrate(self, model, report):
+        with self._control_instance(model) as (client, *_):
             return _select_minimum(client, model, report)
+
+    def public_controls(self, model):
+        """Run fresh, publishable counterparts. Never replace a primary sample or its measured outcome."""
+        from tests import materials_synthetic
+
+        if model not in self.models:
+            raise ValueError("对照组需要已核验的模型预设")
+        minimum = getattr(self.args, "effort", "auto") == "minimum"
+        case = "public-controls-minimum" if minimum else "public-controls"
+        with self._report("S9", case, model) as report:
+            with self._control_instance(model) as (client, gateway, db, key):
+                if minimum:
+                    _select_minimum(client, model, report)
+                materials_synthetic.exercise(client, gateway, db, model, key, run=report, seed=self.args.seed,
+                                             attribute=True, public_controls=True,
+                                             converters=self.cli.parent.parent / "converters")
+            report.event("stopped-clean")
 
     @contextmanager
     def _deploy(self, model, report, archive=None, *, evaluating=False, record_peaks=None, comparison=None):
@@ -265,6 +288,8 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--models", nargs=3, required=True)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--public-controls", action="store_true",
+                        help="单独在三个全新合成库录入有明确标题和表头的阳性对照，不采集官网或折算主组得分")
     parser.add_argument("--effort", choices=("auto", "minimum"), default="auto",
                         help="分别执行自动档或在三套独立副本中用管理 API 选择各模型支持的首档")
     parser.set_defaults(installed=False, context=None, live=True, materials_only=True, full_update=False,
@@ -284,15 +309,20 @@ def main():
     from tests import materials_official_matrix, materials_synthetic
 
     with campaign(args) as batch:
-        batch.acquire()
-        batch.select()
         failures = []
+        if not args.public_controls:
+            batch.acquire()
+            batch.select()
         for model in batch.models:
             try:
-                batch.evaluate(model, official=materials_official_matrix.exercise, synthetic=materials_synthetic.exercise)
-            except IncompleteComparison as gap:
+                if args.public_controls:
+                    batch.public_controls(model)
+                else:
+                    batch.evaluate(model, official=materials_official_matrix.exercise, synthetic=materials_synthetic.exercise)
+            except (IncompleteComparison, materials_synthetic.CoverageGap) as gap:
                 failures.append(IncompleteComparison(f"{model} {gap}"))
-        batch.sustain()
+        if not args.public_controls:
+            batch.sustain()
         if failures:
             raise ExceptionGroup("实机运行结束，仍有未通过的质量检查", failures)
 

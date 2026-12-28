@@ -22,10 +22,18 @@ def _document(objects: list[bytes]) -> bytes:
     return bytes(out) + bytes(table) + trailer
 
 
-def manual(sku: str, days: int, graphic: Canvas, private: str, *, scan=False, missing=False, oversized=False) -> bytes:
+def manual(sku: str, days: int, graphic: Canvas, private: str, *, scan=False, missing=False, oversized=False,
+           public=False) -> bytes:
     """The second page has only raster evidence. A separate scan control has no text layer anywhere."""
     pages = [b"q 480 0 0 240 0 0 cm /Screen Do Q"]
-    if not scan:
+    if public and not scan:
+        first = "售后服务手册".encode("utf-16-be").hex()
+        last = "退货期限从签收日起计算。".encode("utf-16-be").hex()
+        pages.insert(0, (f"BT /CN 26 Tf 32 154 Td <{first}> Tj ET\n"
+                         f"BT /EN 18 Tf 32 98 Td (Service manual for model {sku}.) Tj ET").encode())
+        pages.append((f"BT /CN 21 Tf 32 154 Td <{last}> Tj ET\n"
+                      f"BT /EN 16 Tf 32 98 Td (Return {sku} within {days} days of delivery.) Tj ET").encode())
+    elif not scan:
         heading = "售后服务手册".encode("utf-16-be").hex().encode()
         pages.insert(0, b"BT /CN 26 Tf 40 162 Td <" + heading + b"> Tj ET\n" +
                      f"BT /EN 20 Tf 40 98 Td ({sku} / SERVICE MANUAL) Tj ET".encode())
