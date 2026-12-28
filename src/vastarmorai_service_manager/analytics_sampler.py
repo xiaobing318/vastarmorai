@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime, time as day_time, timedelta
@@ -83,8 +84,15 @@ def _owned_connection(router: dict, local: tuple, peer: tuple) -> bool:
     if not processes.is_alive(router):
         return False
     root = psutil.Process(router["pid"])
+    kind = "tcp6" if ":" in peer[0] else "tcp4"
+    # Most private peers own the accepted socket themselves. On Linux the
+    # per-process lookup avoids inspecting every process's file descriptors.
+    if sys.platform == "linux":
+        for conn in root.net_connections(kind=kind):
+            if conn.status == psutil.CONN_ESTABLISHED and conn.laddr == peer and conn.raddr == local:
+                return root.is_running() and processes.is_alive(router)
     peers = {proc.pid: proc for proc in [root, *root.children(recursive=True)]}
-    for conn in psutil.net_connections(kind="tcp6" if ":" in peer[0] else "tcp4"):
+    for conn in psutil.net_connections(kind=kind):
         if (conn.status == psutil.CONN_ESTABLISHED and conn.laddr == peer
                 and conn.raddr == local and conn.pid in peers):
             return peers[conn.pid].is_running()

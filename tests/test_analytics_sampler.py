@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import sqlite3
+import sys
 import threading
 from contextlib import closing
 from datetime import datetime
@@ -65,6 +66,23 @@ def test_only_owned_listeners_are_used():
         assert sampler._listeners(record)[listener.getsockname()[1]] == (os.getpid(), record["createTime"])
         with pytest.raises(ValueError):
             sampler._listeners({**record, "createTime": record["createTime"] - 60})
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs per-process connections")
+def test_owned_root_socket_checks_both_endpoints_without_walking_other_processes(monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as listener, \
+            socket.create_connection(listener.getsockname()) as sender, listener.accept()[0] as receiver:
+        record = identity(os.getpid())
+        local, remote = sender.getsockname(), receiver.getsockname()
+        monkeypatch.setattr(sampler.psutil, "net_connections", lambda **kw: pytest.fail("host-wide enumeration"))
+        assert sampler._owned_connection(record, local, remote)
+        assert not sampler._owned_connection({**record, "createTime": 0}, local, remote)
+        monkeypatch.setattr(sampler.psutil, "net_connections", lambda **kw: [])
+        wrong = ("127.0.0.1", 0)
+        assert not sampler._owned_connection(record, wrong, remote)
+        assert not sampler._owned_connection(record, local, wrong)
+        receiver.close()
+        assert not sampler._owned_connection(record, local, remote)
 
 
 def model(name, state, port):
