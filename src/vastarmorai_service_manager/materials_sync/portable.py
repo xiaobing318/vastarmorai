@@ -20,6 +20,14 @@ _SHARED = {*_MAINTENANCE, "reviewed", "missing", "columnOrigins", "withdrawn", v
            knowledge_retained.RECORD, knowledge_transfer.RECORD}
 _ASSET = {"sha256", "size", "mime", "finalUrl", "etag", "lastModified", "hashedAt", "checkedAt"}
 _INVALID = "请使用本版本导出的完整资料库文件"
+_AUDIT = {
+    "manual-downloads": dict(counts=dict, items=list, resources=list),
+    "source-manifest": dict(scope=dict, counts=dict, products=list, drivers=list, wechat=dict, news=list,
+                            wallpapers=list, dealers=list, shops=list, sources=list, image_evidence=dict,
+                            parameter_attachments=dict),
+    "parameter-source-differences": dict(matching_rule=str, summary=dict, products=list),
+    "source-conflicts": dict(items=list),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +70,17 @@ def _assets(db: sqlite3.Connection) -> None:
         raise ValueError("导出资料包含未引用的原件或画面")
     for data, size in db.execute("SELECT metadata,length(data) FROM assets JOIN blobs ON sha256=digest"):
         row = json.loads(data)
-        if (row.keys() - _ASSET or "size" in row and (type(row["size"]) is not int or row["size"] != size)
+        if (encode(row) != data or row.keys() - _ASSET
+                or "size" in row and (type(row["size"]) is not int or row["size"] != size)
                 or any(not isinstance(v, str) and v is not None for k, v in row.items() if k != "size")):
             raise ValueError("原件元数据或长度不一致")
+
+
+def _unique(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("维护记录包含重复字段")
+    return value
 
 
 def _baseline(db: sqlite3.Connection) -> None:
@@ -74,10 +90,14 @@ def _baseline(db: sqlite3.Connection) -> None:
     for name, text in db.execute("SELECT name,content FROM maintenance"):
         if name not in {*_MAINTENANCE, "reviewed", "withdrawn", "columnOrigins"}:
             continue
-        values = json.loads(text)
+        values = json.loads(text, object_pairs_hook=_unique)
         if not isinstance(values, dict):
             raise ValueError("资料来源维护记录无效")
-        if name in ("withdrawn", "columnOrigins"):
+        if name in _AUDIT:
+            fields = dict(schema_version=int, checked_at=str, **_AUDIT[name])
+            if values.keys() != fields.keys() or any(type(values[key]) is not kind for key, kind in fields.items()):
+                raise ValueError("资料清单或核验记录结构错误")
+        elif name in ("withdrawn", "columnOrigins"):
             if any(not key or value is not True for key, value in values.items()):
                 raise ValueError("原件核验状态无效")
         elif name == "reviewed":

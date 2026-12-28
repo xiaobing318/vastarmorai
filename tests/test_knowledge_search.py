@@ -277,10 +277,10 @@ def managed():
         publisher = SimpleNamespace(capture=repo.head, publish=lambda _, parent, version, *args, **kwargs:
                                     repo.activate(version, parent))
         owner = "f" * 32
-        private = ["private.pdf", "/tmp/私有", "D:\\报告", "https://test.test", owner, "a" * 64]
+        private = ["private.pdf", "private.txt", "/tmp/私有", "D:\\报告", "https://test.test", owner, "a" * 64]
         item = _entry(["海马计划由技术团队发起", *private], summary="仅供检索，不可公开", pending=["推测的补充"])
         payload = b"fixture"
-        item.update(id=owner, digest=sha256(payload).hexdigest(), expected="", data=payload, model="test",
+        item.update(id=owner, name="private.txt", digest=sha256(payload).hexdigest(), expected="", data=payload, model="test",
                     baseRevision=repo.head().revision)
         knowledge_store.publish(repo, publisher, [item], lambda: False)
         yield repo, publisher, private

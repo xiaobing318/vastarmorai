@@ -1,9 +1,11 @@
 """Exercise both portable formats on disk, including failures after inner seals are rebuilt."""
 
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pytest
@@ -57,6 +59,25 @@ def _history(repo):
     op = _guide(repo)
     assert repo.stage(2, {_KEY: _DOC + _DRAFT}) == 5
     return op
+
+
+@pytest.fixture(scope="module")
+def archives():
+    """Only read these two fixtures. Every mutation gets its own file and directory."""
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        seed = root / "seed"
+        (seed / _KEY).parent.mkdir(parents=True)
+        (seed / _KEY).write_text(_DOC, encoding="utf-8")
+        repo = repository.Repository(root / "user/materials.sqlite3")
+        repo.initialize(seed)
+        _history(repo)
+        yield repo, {False: _export(repo, root / "all"), True: _export(repo, root / "single", 3)}
+
+
+def _copy(archives, tmp_path, single=False):
+    _, paths = archives
+    return shutil.copyfile(paths[single], tmp_path / "materials.sqlite3")
 
 
 def _reseal(db):
@@ -113,9 +134,8 @@ def test_rollback_then_pending_edit_preserves_issued_numbers_without_private_rec
 
 
 @pytest.mark.parametrize("change", ["active", "epoch", "version", "sequence", "history", "scope"])
-def test_manifest_covers_an_otherwise_consistent_publication(repo, tmp_path, change):
-    _history(repo)
-    path = _export(repo, tmp_path / "export")
+def test_manifest_covers_an_otherwise_consistent_publication(archives, tmp_path, change):
+    path = _copy(archives, tmp_path)
     with writer(path) as db:
         if change == "version":
             db.execute("UPDATE documents SET raw=raw||'changed' WHERE version=1")
@@ -134,11 +154,12 @@ def test_manifest_covers_an_otherwise_consistent_publication(repo, tmp_path, cha
 
 @pytest.mark.parametrize("single", [True, False])
 @pytest.mark.parametrize("change", [
-    "orphan", "unlinked", "unknown_table", "candidate", "receipt", "private_review", "guide", "reused_number",
+    "orphan", "unlinked", "unknown_table", "operation", "receipt", "private_review", "guide", "reused_number",
+    "duplicate_metadata", "audit_shape",
 ])
-def test_fresh_seals_are_insufficient_for_unreleased_or_unrelated_rows(repo, tmp_path, single, change):
-    _history(repo)
-    path = _export(repo, tmp_path / "export", 3 if single else None)
+def test_fresh_seals_are_insufficient_for_unreleased_or_unrelated_rows(archives, tmp_path, single, change):
+    repo, _ = archives
+    path = _copy(archives, tmp_path, single)
     with writer(path) as db:
         if change in ("orphan", "unlinked"):
             payload = _GUIDE.encode()
@@ -149,7 +170,7 @@ def test_fresh_seals_are_insufficient_for_unreleased_or_unrelated_rows(repo, tmp
                            (_ASSET + ".other", digest, encode(dict(sha256=digest, size=len(payload)))))
         elif change == "unknown_table":
             db.execute("CREATE TABLE private_queue(text TEXT) STRICT")
-        elif change == "candidate":
+        elif change == "operation":
             db.execute("UPDATE publication SET operation=1")
         elif change == "receipt":
             db.execute("INSERT INTO maintenance VALUES(?,?)", (repository.RECEIPTS, encode({_RECEIPT: 3})))
@@ -161,6 +182,16 @@ def test_fresh_seals_are_insufficient_for_unreleased_or_unrelated_rows(repo, tmp
         elif change == "guide":
             db.execute("UPDATE maintenance SET content=? WHERE name='reviewed'",
                        (encode({_KEY: {"guide": _GUIDE}}),))
+        elif change == "duplicate_metadata":
+            row, = db.execute("SELECT metadata FROM assets WHERE version=3 AND url=?", (_ASSET,)).fetchone()
+            duplicate = '{"size":' + encode({"guide": _GUIDE}) + "," + row[1:]
+            assert json.loads(duplicate) == json.loads(row)
+            assert db.execute("SELECT json_extract(?, '$.size.guide')", (duplicate,)).fetchone() == (_GUIDE,)
+            db.execute("UPDATE assets SET metadata=? WHERE version=3 AND url=?", (duplicate, _ASSET))
+        elif change == "audit_shape":
+            counts = dict(total=0, new_or_changed=0, other_resources=0)
+            audit = dict(schema_version=1, checked_at="2026-12-01", counts=counts, items={"guide": _GUIDE}, resources=[])
+            db.execute("INSERT INTO maintenance VALUES('manual-downloads',?)", (encode(audit),))
         else:
             db.execute("UPDATE sqlite_sequence SET seq=2 WHERE name='versions'")
         _reseal(db)
@@ -168,9 +199,8 @@ def test_fresh_seals_are_insufficient_for_unreleased_or_unrelated_rows(repo, tmp
 
 
 @pytest.mark.parametrize("change", ["diagnostic", "guide", "unfinished", "false_single"])
-def test_full_export_must_have_a_valid_scope_and_sanitized_finished_history(repo, tmp_path, change):
-    _history(repo)
-    path = _export(repo, tmp_path / "export")
+def test_full_export_must_have_a_valid_scope_and_sanitized_finished_history(archives, tmp_path, change):
+    path = _copy(archives, tmp_path)
     with writer(path) as db:
         if change == "diagnostic":
             db.execute("UPDATE tasks SET progress=?", (encode({"stage": _GUIDE}),))
@@ -194,6 +224,29 @@ def test_a_sealed_package_cannot_silently_replace_a_different_preflight(repo, tm
     with pytest.raises(ValueError, match="摘要"):
         portable.prepare_import(staged, None, sha256=first.sha256)
     assert portable.inspect_file(staged) == second and portable.inspect_file(original) == first
+
+
+def _managed_search(path):
+    # Follow the managed MCP startup path in-process, without binding a socket.
+    from vastarmorai_mcp_materials.config import load_server_config
+    from vastarmorai_mcp_materials.server import create_mcp
+
+    config = Path(__file__).resolve().parents[1] / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.json"
+    _, index = create_mcp(load_server_config(config, database=path))
+    return index.search("Products", "AH-TEST")["results"]
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_managed_mcp_cannot_serve_the_export_before_localization(repo, tmp_path, single):
+    path = _export(repo, tmp_path / "managed", 1 if single else None)
+    transfer = portable.inspect_file(path)
+    assert _managed_search(repo.path)
+    with pytest.raises(ValueError):
+        _managed_search(path)
+    assert portable.inspect_file(path) == transfer
+    portable.prepare_import(path, None, sha256=transfer.sha256)
+    repository.Repository(path).initialize(tmp_path / "unused")
+    assert _managed_search(path)
 
 
 def test_hot_journal_is_preserved_even_with_an_otherwise_recoverable_export(repo, tmp_path):
