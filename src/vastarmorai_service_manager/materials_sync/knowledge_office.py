@@ -6,7 +6,6 @@ from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
-import math
 import posixpath
 import re
 from urllib.parse import unquote
@@ -16,6 +15,7 @@ from zlib import error as ZlibError
 from lxml import etree
 
 from . import knowledge_ooxml as ooxml
+from . import knowledge_sheet_formats as sheet_formats
 from .knowledge_images import image_fragments
 from .knowledge_ooxml import SHEET, enabled, require as _require
 
@@ -296,9 +296,11 @@ def _zero(value):
     return float(value) == 0
 
 
-def _visible_rows(package, sheet):
+def _visible_rows(package, sheet, formats):
     _require(sheet.tag == SHEET + "worksheet" and len(sheet.findall(SHEET + "sheetData")) == 1)
     hidden_columns, hidden_rows, shown_rows = set(), set(), set()
+    column_formats = {}
+    hide_zeros = any(not enabled(view.get("showZeros"), True) for view in sheet.iter(SHEET + "sheetView"))
     default = sheet.find(SHEET + "sheetFormatPr")
     zero_height = default is not None and (enabled(default.get("zeroHeight"))
                                            or _zero(default.get("defaultRowHeight", "1")))
@@ -312,6 +314,9 @@ def _visible_rows(package, sheet):
         _require(previous < first <= last)
         if enabled(column.get("hidden")) or _zero(column.get("width", "1")):
             hidden_columns.update(range(first, last + 1))
+        if "style" in column.attrib:
+            style = sheet_formats.resolve(formats, column.get("style"))
+            column_formats.update(dict.fromkeys(range(first, last + 1), style))
         previous = last
 
     def hidden(row, col):
@@ -330,6 +335,8 @@ def _visible_rows(package, sheet):
         else:
             shown_rows.add(number)
         previous = number
+        use_row = enabled(row.get("customFormat"), "s" in row.attrib)
+        row_format = sheet_formats.resolve(formats, row.get("s", "0")) if use_row else None
         last = 0
         for cell in row.iterchildren(SHEET + "c"):
             package.cells += 1
@@ -340,12 +347,21 @@ def _visible_rows(package, sheet):
             if hidden(number, column) or (number, column) in masked or cell.find(SHEET + "f") is not None:
                 row.remove(cell)
                 continue
+            render = row_format if use_row else column_formats.get(column, formats[0])
+            if "s" in cell.attrib:
+                render = sheet_formats.resolve(formats, cell.get("s"))
+            if render is None:
+                row.remove(cell)
+                continue
             values = cell.findall(SHEET + "v")
             _require(len(values) <= 1)
-            if cell.get("t", "n") == "n" and values and values[0].text:
-                value = values[0].text
-                _require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value)
-                         and math.isfinite(float(value)), "工作表数值无效")
+            kind = cell.get("t", "n")
+            if kind in {"n", "d"} and values and values[0].text:
+                displayed = sheet_formats.display(render, kind, values[0].text, hide_zeros)
+                if not displayed:
+                    row.remove(cell)
+                else:
+                    values[0].text = displayed
     return data, hidden
 
 
@@ -365,12 +381,10 @@ def _drawing(drawing, hidden):
             drawing.remove(anchor)
 
 
-def _worksheet(package, owner, root, label, shared):
-    from .knowledge_files import table_parts
-
+def _worksheet_rows(package, root, shared, formats):
     hidden = None
     if package.checked:
-        source, hidden = _visible_rows(package, root)
+        source, hidden = _visible_rows(package, root, formats)
     else:
         source = root
         for col in root.iter("{*}col"):
@@ -393,7 +407,7 @@ def _worksheet(package, owner, root, label, shared):
             if cell.find("{*}f") is not None:
                 continue
             kind = cell.get("t", "n")
-            value = cell.findtext("{*}v", "")
+            value = cell.findtext((SHEET if package.checked else "{*}") + "v", "")
             if kind == "s":
                 _require(re.fullmatch("[0-9]{1,7}", value) and int(value) < len(shared))
                 value = shared[int(value)]
@@ -407,8 +421,7 @@ def _worksheet(package, owner, root, label, shared):
                 cells.append(package.charge(f"{ref}={value}"))
         if cells:
             rows.append(cells)
-    yield from table_parts(rows, label, addresses=True)
-    yield from _media(package, owner, root, label, len(rows), table_lines=range(len(rows)), hidden=hidden)
+    return rows, hidden
 
 
 def _sheets(package, main, root):
@@ -464,6 +477,44 @@ def _presentation(package, main, root, frames):
         yield f"幻灯片 {n} 整页", "", partial(frames.read, page=n), []
 
 
+def _workbook(package, main, root):
+    shared = []
+    formats = None
+    if package.checked:
+        formats = sheet_formats.styles(package, main, root)
+        sources = [path for role, path in package.checked.relations[main].values()
+                   if role == ooxml.REL + "sharedStrings"]
+        _require(len(sources) <= 1)
+    else:
+        sources = ["xl/sharedStrings.xml"] if "xl/sharedStrings.xml" in package.archive.NameToInfo else []
+    if sources:
+        strings = package.xml(sources[0])
+        if package.checked:
+            _require(strings.tag == SHEET + "sst" and package.checked.types[sources[0]]
+                     == ooxml.MIME + "spreadsheetml.sharedStrings+xml")
+        shared = [_text(node) for node in strings.iter("{*}si")]
+    for name, path in list(_sheets(package, main, root)):
+        sheet = package.xml(path)
+        rows, hidden = _worksheet_rows(package, sheet, shared, formats)
+        yield name, path, sheet, rows, hidden
+
+
+def local_cells(data):
+    """Product headings and field names must come from the same visible cells as their values."""
+    main = _MAIN[".xlsx"]
+    with open_package(".xlsx", data, manual=True) as package:
+        retained = 0
+        for name, _, sheet, rows, _ in _workbook(package, main, package.xml(main)):
+            # Removing cells could pair an orphaned value with the next label.
+            # Leave this workbook to the ordinary addressed table reader instead.
+            retained += sum(1 for _ in sheet.iter(SHEET + "c"))
+            _require(retained == package.cells, "参数表含未显示的单元格")
+            for row in rows:
+                for cell in row:
+                    address, _, value = cell.partition("=")
+                    yield name, address, value.strip()
+
+
 def office_fragments(suffix: str, data: bytes, pictures=image_fragments, *, manual=False, frames=None,
                      cancelled=None):
     with open_package(suffix, data, pictures, manual=manual, cancelled=cancelled) as package:
@@ -477,18 +528,9 @@ def office_fragments(suffix: str, data: bytes, pictures=image_fragments, *, manu
         elif suffix == ".pptx":
             yield from _presentation(package, main, root, frames)
         else:
-            shared = []
-            if manual:
-                sources = [path for role, path in package.checked.relations[main].values()
-                           if role == ooxml.REL + "sharedStrings"]
-                _require(len(sources) <= 1)
-            else:
-                sources = ["xl/sharedStrings.xml"] if "xl/sharedStrings.xml" in package.archive.NameToInfo else []
-            if sources:
-                strings = package.xml(sources[0])
-                if manual:
-                    _require(strings.tag == SHEET + "sst" and package.checked.types[sources[0]]
-                             == ooxml.MIME + "spreadsheetml.sharedStrings+xml")
-                shared = [_text(node) for node in strings.iter("{*}si")]
-            for name, path in list(_sheets(package, main, root)):
-                yield from _worksheet(package, path, package.xml(path), f"工作表 {name}", shared)
+            from .knowledge_files import table_parts
+
+            for name, path, sheet, rows, hidden in _workbook(package, main, root):
+                label = f"工作表 {name}"
+                yield from table_parts(rows, label, addresses=True)
+                yield from _media(package, path, sheet, label, len(rows), table_lines=range(len(rows)), hidden=hidden)
