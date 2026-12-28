@@ -54,13 +54,17 @@ def _review(repo, action, fact):
     return dict(item, expected=item["digest"], expectedStamp=item["stamp"], baseRevision=repo.head().revision)
 
 
-async def _assert_veto(repo, *, human=False):
+async def _assert_veto(repo, *, human=False, portable=False):
     part, = store.entry(repo, _ID)["fragments"]
-    assert part["rejected"] == [FULL]
+    if portable:
+        assert FULL not in str(part) and part["frameBlocked"]
+        assert human or SHORT not in str(part)
+    else:
+        assert part["rejected"] == [FULL]
     assert set(part["automatic"]) == {FAST, UNIT}
     assert set(part["facts"]) == set(part["approved"]) == ({FAST, UNIT, SHORT} if human else {FAST, UNIT})
-    assert part["pending"] == ([] if human else [SHORT])
-    assert part.get("deferred", {}) == ({} if human else {SHORT: review_overlap.REASON})
+    assert part["pending"] == ([] if human or portable else [SHORT])
+    assert part.get("deferred", {}) == ({} if human or portable else {SHORT: review_overlap.REASON})
     assert not await _visible(repo, "manual", FULL)
     assert await _visible(repo, "manual", SHORT) == human
     assert await _visible(repo, "manual", FAST)
@@ -114,7 +118,7 @@ async def test_review_updates_retained_pairs_before_both_preloads(repo, tmp_path
     await _assert_veto(repo, human=human)
     for version in (old.active, None):
         migrated = _migrate(repo, tmp_path / str(version), version=version)
-        await _assert_veto(migrated, human=human)
+        await _assert_veto(migrated, human=human, portable=True)
 
 
 async def test_local_veto_and_restored_earlier_reading_apply_in_the_same_startup(repo, tmp_path):

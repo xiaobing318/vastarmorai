@@ -118,7 +118,12 @@ async def test_upgrade_old_approved_pair_without_inheriting_receipt(service, rep
     for selected in (None, version):
         output = repo.path.with_name(f"legacy-{selected}.sqlite3")
         backup.export_database(repo.path, output, version=selected)
-        assert Repository(output).sources(version)[_PATH]["knowledge"] == legacy
+        projected = Repository(output).sources(version)[_PATH]["knowledge"]
+        assert "第二条" not in str(projected)
+        assert "publicationReceipt" not in projected and legacy["publicationReceipt"].encode() not in output.read_bytes()
+        assert projected["stamp"] == database.pair_stamp(projected) != legacy["stamp"]
+        assert database.serving_pair(projected) == database.serving_pair(legacy)
+        assert repo.sources(version)[_PATH]["knowledge"] == legacy
 
 
 async def test_scoped_batch_settlement_keeps_unrelated_single_acknowledgement(service, repo, monkeypatch):

@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key
@@ -12,6 +13,9 @@ from vastarmorai_mcp_materials.knowledge_metrics import veto_key
 from . import review_safety
 from .pipeline import markdown, markdown_history
 from .reading_conflicts import same_reading_overlap
+
+if TYPE_CHECKING:
+    from .veto import Index
 
 
 def _binding(item):
@@ -185,7 +189,7 @@ def revoke_keys(item, row):
         text = candidates[row["index"]]
         # A legacy Markdown fragment omits the file's leading blank lines. Its row offsets may
         # differ, but the complete heading and body still identify a unique occurrence.
-        if sum(veto_key(value) == veto_key(text) for value in candidates) == 1:
+        if sum(veto_key(value) == veto_key(text) for value in candidates if value is not None) == 1:
             keys.update(_claims(item, row["location"], text))
     return keys
 
@@ -298,13 +302,17 @@ class _Evidence:
     safety: PublishedSafety = field(init=False)
     owners: dict = field(default_factory=dict)
     positions: dict = field(default_factory=dict)
+    denials: "Index | None" = None
 
     def __post_init__(self):
         self.safety = PublishedSafety(self.path)
 
     def add(self, item, fresh=()):
+        from .knowledge_retained import _original
         from .knowledge_store import _claims
 
+        if fresh and self.denials and self.denials.manual:
+            fresh = self.denials.scoped(_original(item), fresh, fresh=True)
         key = _binding(item)
         document = markdown_history.applicable(item)
         for label, keys in item.get("reviewPositions", {}).items():
@@ -351,9 +359,10 @@ def confirmed(db, owners=None, *, denials=False):
 
 def history(db, decisions=(), *, holds=None, owners=None):
     """Collect confirmed evidence and any new veto about to be committed before preload."""
+    from . import veto
     from .knowledge_store import _saved_holds
 
-    evidence = _Evidence(Path(db.execute("PRAGMA database_list").fetchone()[2]))
+    evidence = _Evidence(Path(db.execute("PRAGMA database_list").fetchone()[2]), denials=veto.index(db))
     # When restoring an older database, a newer registration may match a literal fact
     # in just one edition. Resolve that fact before any sibling edition is reissued.
     fresh = set()

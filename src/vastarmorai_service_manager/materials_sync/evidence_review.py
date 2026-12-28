@@ -359,7 +359,7 @@ async def _facts(reviewer, fragment, active, readings, disputed):
         aligned = await reviewer.align("fact", eligible, proposed, evidence[offset:], context=context)
         for i, vote in aligned.items():
             votes[i] = replace(vote, evidence=vote.evidence + offset) if vote.evidence >= 0 else vote
-    counter = [fragment["text"], *proposed, *readings, *part.get("_counter", ())]
+    counter = [fragment["text"], *(v for v in proposed if v is not None), *readings, *part.get("_counter", ())]
     blocked = conflicts(counter, (proposed[i] for i in active), grouped=False)
     for i, vote in votes.items():
         if vote.decision != "supported":

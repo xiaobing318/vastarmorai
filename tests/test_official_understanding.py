@@ -386,9 +386,11 @@ async def test_rejection_while_verified_draft_waits_for_publication(manual, repo
     old = next(row for row in reviews.listing(repo)["items"] if "ECO" in row["text"])
     engine.vision.identities["text"] += "-2"
     assert await engine.step(probe)
-    rev = repo.head().revision
+    before = repo.head()
     _publish(repo, _request(repo, "reject", old["id"]))
-    assert repo.head().revision == rev
+    assert repo.head().epoch == before.epoch + 1 and repo.head().active == before.active
+    # The previous draft cannot cross the changed safety epoch.
+    assert await engine.step(probe) and repo.head().active == before.active
     assert await engine.step(probe)
     assert not _body(repo, path)
     new = next(row for row in reviews.listing(repo)["items"] if "ECO" in row["text"])

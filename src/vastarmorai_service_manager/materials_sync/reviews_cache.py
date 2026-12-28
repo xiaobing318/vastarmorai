@@ -443,14 +443,25 @@ def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, st
                 or not isinstance(part.get("pending"), list)):
             continue
         literal = 0
-        if (limited and evidence_projection.valid_inputs(part) and part["pending"] == part.get("candidates")
-                and len(part["pending"]) == part.get("literalCount")):
-            literal = len(part["pending"])
+        issued = set()
+        if limited and evidence_projection.valid_inputs(part):
+            values = part.get("candidates", [])
+            if part["pending"] == values and len(values) == part.get("literalCount"):
+                literal = len(values)
+            elif (None in values and len(values) == part.get("literalCount")
+                  and part["pending"] == [text for text in values if text is not None]):
+                # A portable edition can have omitted earlier occurrences.
+                # Only an already issued proof can reopen its revocation action.
+                approved = evidence_projection.approved(part, copy["binding"])
+                issued = {row["index"] for row in source.get("reviewedFacts", ())
+                          if row.get("kind") == "fact" and row.get("status") == "approved"
+                          and type(row.get("index")) is int and row.get("proof")
+                          and approved.get(row["index"]) == row["proof"]}
         proofs = {}
         for other in (False, True) if native is None else (native,):
             for kind, index, text in official_evidence.candidates(part, native=other):
                 if limited and not (kind == "record" and frame_key(part) in optional
-                                    or kind == "fact" and 0 <= index < literal):
+                                    or kind == "fact" and (0 <= index < literal or index in issued)):
                     continue
                 if (not text.strip() or len(text) > 4096 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text)):
                     continue
@@ -591,6 +602,8 @@ def _image(queue: Queue, cache: dict, withdrawn: dict, item: dict, source: dict,
 
 def complete(db: sqlite3.Connection, slot: Local, queue: Queue, item: dict, text: str, error: str) -> None:
     """Recheck the processed image's live attachment without reading unrelated documents."""
+    from . import veto
+
     current = db.execute(
         "SELECT title,source,metadata FROM documents JOIN links USING(version,path) "
         "JOIN assets ON assets.version=links.version AND assets.url=links.url "
@@ -606,17 +619,20 @@ def complete(db: sqlite3.Connection, slot: Local, queue: Queue, item: dict, text
     image = {"text": "" if error else text.strip(), "error": error}
     slot.data["images"][item["id"]] = image
     slot.data["model"] = queue.model
-    _image(queue, slot.data, revoked(db), verified, source, image)
+    denied = {"rejected": slot.data["rejected"].keys() | veto.rejected(db)}
+    _image(queue, denied, revoked(db), verified, source, image)
     queue.cursor += 1
     slot.save(flush=not queue.peek())
 
 
 def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str, *, fresh: bool = False) -> Queue:
     """Reattach proposals to the exact active revision once, never carry a queue across a switch."""
+    from . import veto
+
     model = model or slot.data.get("model", "")
     if not fresh and slot.queue and (slot.queue.revision, slot.queue.model) == (head.revision, model):
         return slot.queue
-    cache = slot.data
+    cache = {**slot.data, "rejected": slot.data["rejected"].keys() | veto.rejected(db)}
     queue = Queue(head.revision, model, {}, (), 0, Counter())
     images = []
     withdrawn = revoked(db)

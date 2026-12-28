@@ -12,6 +12,7 @@ from tests.test_knowledge_store import repo
 from tests.test_knowledge_summary_queue import _answers, _waiting
 from tests.test_knowledge_transfer import _migrate
 from tests.test_knowledge_worker import service, submit, drain
+from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_admin, knowledge_receipt, knowledge_removal, knowledge_store as store,
     knowledge_transfer as transfer,
@@ -43,12 +44,12 @@ async def _held(service, monkeypatch, outcome, *, approve=False):
 
 def _export(repo, tmp_path, uid, outcome):
     head = repo.head()
-    stamp = store.entry(repo, uid)["stamp"]
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(_migrate, repo, tmp_path / str(version), version=version)
                    for version in (head.active, None)]
         for future in futures:
             exported = future.result()
+            stamp = store.entry(exported, uid)["stamp"]
             assert transfer.imported(exported)[stamp] == outcome
             assert transfer.REVIEWS.encode() not in exported.path.read_bytes()
             assert not exported.knowledge_receipts()
@@ -69,15 +70,24 @@ async def test_only_review_preserves_hold(service, repo, monkeypatch, tmp_path, 
         repo = _migrate(repo, tmp_path / "迁入", version=repo.head().active if where == "single" else None)
         runner, probe = create_worker.__wrapped__(repo, monkeypatch)
         calls = _answers(monkeypatch, {})
-    knowledge_admin._action(runner.queue, dict(id=uid, revision=repo.head().revision, action=action,
-                                               fragment=0, kind="fact", fact=1))
-    await drain(runner, probe)
-    after = store.entry(repo, uid)
-    assert before["stamp"] != after["stamp"] and before["digest"] == after["digest"]
+    command = dict(id=uid, revision=repo.head().revision, action=action, fragment=0, kind="fact", fact=1)
     part = before["fragments"][0]
     fact = part["candidates"][1]
     assert fact in part["approved" if action == "revoke" else "pending"]
-    assert fact in after["fragments"][0]["approved" if action == "approve" else "rejected"]
+    active = store.entry(repo, uid)
+    if where != "local" and action != "revoke":
+        # A portable suspension has no associated pending proposal to settle.
+        assert fact.encode() not in repo.path.read_bytes()
+        with pytest.raises(AdminError, match="invalid_fields"):
+            knowledge_admin._action(runner.queue, command)
+        after = store.entry(repo, uid)
+        assert after == active
+    else:
+        knowledge_admin._action(runner.queue, command)
+        await drain(runner, probe)
+        after = store.entry(repo, uid)
+        assert active["stamp"] != after["stamp"] and before["digest"] == after["digest"]
+        assert fact in after["fragments"][0]["approved" if action == "approve" else "rejected"]
     assert not repo.maintenance(transfer.REVIEWS)
     for model in ("text-v1", "other"):
         runner = restart(runner)
@@ -203,14 +213,13 @@ async def test_exports_cross_private_commit(service, repo, monkeypatch, tmp_path
     assert await runner.step(probe)
     await _interrupt(runner, probe, monkeypatch)
     head = repo.head()
-    stamp = store.entry(repo, before["id"])["stamp"]
     copy = transfer.transfer
     barrier = Barrier(3, timeout=10)
 
-    def pause(*args):
+    def pause(*args, **kwargs):
         barrier.wait()
         barrier.wait()
-        copy(*args)
+        copy(*args, **kwargs)
 
     monkeypatch.setattr(transfer, "transfer", pause)
     with ThreadPoolExecutor(2) as pool:
@@ -223,7 +232,9 @@ async def test_exports_cross_private_commit(service, repo, monkeypatch, tmp_path
         finally:
             barrier.wait()
         for future in futures:
-            assert transfer.imported(future.result())[stamp] == "retained"
+            exported = future.result()
+            stamp = store.entry(exported, before["id"])["stamp"]
+            assert transfer.imported(exported)[stamp] == "retained"
 
 
 async def test_renewal_checks_ordered_attachments_and_reissues_their_tokens(service, repo, monkeypatch):

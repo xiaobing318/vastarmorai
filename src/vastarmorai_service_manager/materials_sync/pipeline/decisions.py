@@ -39,6 +39,8 @@ def project_facts(part, original, reasons):
     rejected = dict.fromkeys(part.get("rejected", ()))
     vetoes = {veto_key(text) for text in rejected}
     for i, text in enumerate(part["candidates"]):
+        if text is None:
+            continue
         proof = decisions.get(i)
         if veto_key(text) in vetoes or proof and proof.get("manual") == "rejected":
             if veto_key(text) not in vetoes:

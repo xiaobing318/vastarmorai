@@ -1,7 +1,6 @@
 """Validate portable history and selected-version exports on a running private DEB."""
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -271,9 +270,9 @@ def _verify_audit_subset(notes: dict, copied: dict, paths: set[str]) -> None:
 
 def validate_export(source: Path, target: Path, selected: int | None = None) -> None:
     """Read every original and match links, evidence, tasks and all selected revisions."""
-    from vastarmorai_service_manager.materials_sync import knowledge_retained, knowledge_transfer
-    from vastarmorai_service_manager.materials_sync.knowledge_store import HOLD_RECORD
-    from vastarmorai_service_manager.materials_sync.repository import RECEIPTS
+    from vastarmorai_service_manager.materials_sync import (
+        export_history, export_projection, knowledge_retained, knowledge_transfer, repository, veto,
+    )
 
     with database.reader(source) as src, database.reader(target) as dst:
         live, copy = database.read_head(src), database.read_head(dst)
@@ -287,25 +286,50 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
         ids = [row[0] for row in src.execute("SELECT id FROM versions WHERE confirmed=1 ORDER BY id")]
         expected = ids if selected is None else [selected]
         assert [row[0] for row in dst.execute("SELECT id FROM versions ORDER BY id")] == expected
+        stamps = {}
         for version in expected:
             original = database.snapshot(source, version)
-            assert replace(original, head=copy) == database.snapshot(target, version)
-            for table in ("versions", "documents", "assets", "links", "identities", "source_pages"):
-                key = "id" if table == "versions" else "version"
-                query = f"SELECT * FROM {table} WHERE {key}=?"
+            restored = database.snapshot(target, version)
+            assert restored.head == copy and restored.version == version
+            assert original.restrictions == restored.restrictions
+            assert original.documents.keys() == restored.documents.keys()
+            for path in original.documents.keys() - original.restrictions.keys():
+                assert restored.documents[path] == original.documents[path]
+            assert (original.checked_at, original.attempted_at, original.warnings) == (
+                restored.checked_at, restored.attempted_at, restored.warnings)
+            assert original.knowledge.keys() == restored.knowledge.keys()
+            for left, right in ((original.knowledge, restored.knowledge), (original.official, restored.official)):
+                for key in left.keys() | right.keys():
+                    export_projection._check(left.get(key, {}), right.get(key, {}))
+            for connection in (src, dst):
+                repository._check_version(connection, version)
+            editions = "SELECT id,created,confirmed FROM versions WHERE id=?"
+            assert src.execute(editions, (version,)).fetchone() == dst.execute(editions, (version,)).fetchone()
+            documents = "SELECT * FROM documents WHERE version=? ORDER BY path"
+            for row, projected in zip(src.execute(documents, (version,)), dst.execute(documents, (version,)), strict=True):
+                assert projected == export_projection.document(src, row, stamps)
+            for table in ("assets", "links", "identities", "source_pages"):
+                query = f"SELECT * FROM {table} WHERE version=?"
                 assert sorted(src.execute(query, (version,))) == sorted(dst.execute(query, (version,))), table
-        # The rollback fence belongs to the source UUID and its local, unpublished jobs.
-        excluded = {"localChanges", "unconfirmed", "missingDraft", "lastRollback", RECEIPTS, HOLD_RECORD,
-                    knowledge_transfer.REVIEWS}
-        notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k not in excluded}
+        # Check a positive export contract independently of the production allowlist.
+        transferable = {"source-manifest", "source-conflicts", "manual-downloads", "parameter-source-differences",
+                        "reviewed", "missing", "columnOrigins", "withdrawn", knowledge_transfer.RECORD,
+                        knowledge_retained.RECORD}
+        notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k in transferable}
         extracted = {k: json.loads(v) for k, v in dst.execute("SELECT name,content FROM maintenance")}
-        assert not excluded.intersection(extracted)
-        stamps = {r[0] for r in dst.execute(
+        assert extracted.keys() <= transferable | {veto.RECORD, "revokedReviews"}
+        expected_denials = veto.project(src, selected)
+        veto.validate(dst, portable=True)
+        assert extracted.pop(veto.RECORD, {}) == expected_denials
+        revoked = {value for kind, _, value in expected_denials.values() if kind == "revoke"}
+        assert extracted.pop("revokedReviews", {}).keys() == revoked
+        issued_stamps = {r[0] for r in dst.execute(
             "SELECT json_extract(source,'$.knowledge.stamp') FROM documents WHERE section='Knowledge'")}
         inherited = notes.pop(knowledge_transfer.RECORD, {})
         dispositions = extracted.pop(knowledge_transfer.RECORD, {})
-        assert dispositions.keys() <= stamps and set(dispositions.values()) <= {"waiting", "retained"}
-        assert {k: v for k, v in inherited.items() if k in stamps}.items() <= dispositions.items()
+        assert dispositions.keys() <= issued_stamps and set(dispositions.values()) <= {"waiting", "retained"}
+        for k in inherited.keys() & stamps.keys():
+            assert dispositions[stamps[k][1]] in (inherited[k], "waiting")
         safety = extracted.pop(knowledge_retained.RECORD, {})
         known = knowledge_retained.scope(dst, json.dumps(notes.pop(knowledge_retained.RECORD, {})))
         assert safety.keys() <= known.keys()
@@ -314,21 +338,12 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
         assert notes.keys() == extracted.keys()
         if selected is not None:
             ids = dict(src.execute("SELECT path,identity FROM identities WHERE version=?", (selected,)))
-            if "revokedReviews" in notes:
-                aliases = {owner for owner, in src.execute(
-                    "SELECT alias FROM identities WHERE version=? "
-                    "UNION SELECT json_extract(source,'$.identityKey') FROM documents WHERE version=?",
-                    (selected, selected)) if owner}
-                notes["revokedReviews"] = {claim: owner for claim, owner in notes["revokedReviews"].items()
-                                            if owner in aliases}
             for name, reachable in (("reviewed", ids.keys()), ("missing", set(ids.values()))):
                 if name in notes:
                     notes[name] = {k: v for k, v in notes[name].items() if k in reachable}
             if "source-manifest" in notes:
                 _verify_audit_subset(notes, extracted, set(ids))
         assert extracted == notes
-        from vastarmorai_service_manager.materials_sync import export_history
-
         export_history.validate(dst)
         tasks = src.execute(
             "SELECT * FROM tasks WHERE finished IS NOT NULL AND status!='running' ORDER BY rowid"

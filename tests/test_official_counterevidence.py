@@ -119,7 +119,12 @@ async def test_same_original_conflict_after_checkpoint_restore_and_publication(r
     for current in (repo, _export(repo, tmp_path, repo.head().active if reverse else None)):
         source = current.sources()[_MANUAL]
         part, = source["understanding"]["fragments"]
-        assert part["automatic"] == [_BOOST] and "冲突" in part["deferred"][_ECO]
+        assert part["automatic"] == [_BOOST]
+        if current is repo:
+            assert "冲突" in part["deferred"][_ECO]
+        else:
+            assert _ECO not in part["pending"] and not part.get("deferred") and part["frameBlocked"]
+            assert _ECO not in str(reviews.listing(current))
         assert _OPPOSITE not in str(source) and _OPPOSITE not in str(reviews.listing(current))
         body = _body(current, _MANUAL)
         assert _BOOST in body and _ECO not in body and _OPPOSITE not in body

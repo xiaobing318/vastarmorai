@@ -34,19 +34,29 @@ def connection(intake, *, veto=False, update=False):
 @contextmanager
 def reader(intake):
     """Never create or migrate a private queue when checking a pixel grant."""
-    from .knowledge_intake import _owner, _queue
+    from .knowledge_intake import _queue
 
     path = _queue(intake.repository.path, intake.uid)
-    identity = _owner(path, intake.uid)
+    with history(path, intake.uid) as db:
+        if path != intake.path or db is None:
+            raise preview_continuity.Unavailable()
+        yield db
+
+
+@contextmanager
+def history(path, uid):
+    """Inspect a verified queue without initializing any private preview state."""
+    from .knowledge_intake import _owner
+
+    identity = _owner(path, uid)
     with closing(sqlite3.connect(ordinary_path(path).as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        if (path != intake.path or db.execute("SELECT * FROM owner").fetchall() != [identity]
-                or not preview_continuity.verify(db, path)):
+        if db.execute("SELECT * FROM owner").fetchall() != [identity]:
             raise preview_continuity.Unavailable()
-        yield db
-        if identity != _owner(path, intake.uid):
+        yield db if preview_continuity.verify(db, path) else None
+        if identity != _owner(path, uid):
             raise preview_continuity.Unavailable()
 
 
@@ -78,9 +88,15 @@ def bind_reasoning(intake, model, level, levels=(), *, managed, execution=""):
         return preview_policy.change(db, model, level, levels, managed=identity)
 
 
-def _disabled(intake) -> frozenset[str]:
+def _disabled(intake, revision) -> frozenset[str]:
+    from . import veto
+
+    with database.reader(intake.repository.path) as db:
+        if database.read_head(db).revision != revision:
+            raise StaleRevision("资料版本已变化")
+        banned, _ = veto.previews(db)
     with connection(intake) as db:
-        return frozenset(row[0] for row in db.execute("SELECT digest FROM preview_disabled"))
+        return frozenset(banned) | frozenset(row[0] for row in db.execute("SELECT digest FROM preview_disabled"))
 
 
 def _official_sources(intake, revision):
@@ -103,12 +119,14 @@ def _official_sources(intake, revision):
 def official_images(intake, revision: str) -> list[dict]:
     """One admin-only example per original, including originals with no textual claims."""
     sources = _official_sources(intake, revision)
-    disabled = _disabled(intake)
+    disabled = _disabled(intake, revision)
     return [dict(row, blocked=digest in disabled) for digest, row in sources.items()]
 
 
 def disable_official(intake, revision: str, key: str) -> None:
     """A veto follows identical bytes across aliases, publication changes and model revisions."""
+    from . import veto
+
     sources = _official_sources(intake, revision)
     digest = next((d for d, row in sources.items() if row["key"] == key), None)
     with intake.preview_lock:
@@ -116,6 +134,7 @@ def disable_official(intake, revision: str, key: str) -> None:
             raise StaleRevision("资料版本已变化")
         with connection(intake, update=True) as db:
             db.execute("INSERT OR IGNORE INTO preview_disabled VALUES(?)", (digest,))
+        veto.disable_image(intake.repository, revision, digest)
         intake.preview_view = None
 
 
@@ -213,6 +232,8 @@ def _recover(path, revision, missing):
 
 
 def _rejections(intake, revision, *, read_only=False):
+    from . import veto
+
     repo = intake.repository
     current, digests, origins, withdrawals = set(), set(), {}, {}
     legacy = False
@@ -224,6 +245,8 @@ def _rejections(intake, revision, *, read_only=False):
             content = row[0] if row else "{}"
             project = _recent_withdrawals if getsizeof(content) <= 8 << 20 else _withdrawals
             revoked, expected = project(content)
+            banned, portable = veto.previews(db)
+            digests.update(banned)
         except (TypeError, ValueError, RecursionError):
             raise preview_continuity.Unavailable() from None
         try:
@@ -251,7 +274,7 @@ def _rejections(intake, revision, *, read_only=False):
     # or the original official document is missing.
     with reader(intake) if read_only else connection(intake, update=True) as db:
         policy = preview_policy.read(db)
-        holds = _holds(db)
+        holds = _holds(db) | portable
         known = dict(db.execute("SELECT key,digest FROM preview_rejections"))
         additions = [(key, origins.get(key, "")) for key in current
                      if key not in known or not known[key] and key in origins]
@@ -292,7 +315,7 @@ def _rejections(intake, revision, *, read_only=False):
         if additions := recovered - holds:
             with connection(intake, update=True) as db:
                 db.executemany("INSERT OR IGNORE INTO preview_revocations VALUES(?)", ((key,) for key in additions))
-                holds = _holds(db)
+                holds = _holds(db) | portable
         unknown |= any(_seen(key, owner) not in holds for key, owner in missing)
     digests.update(digest for key, digest in withdrawals.items()
                    if key not in holds or not knowledge_store.preview_blocked(holds, digest, ""))

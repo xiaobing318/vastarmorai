@@ -32,6 +32,9 @@ export interface Proof {
   withheld?: boolean;
 }
 
+// Exports leave nulls where private text was removed to keep proof indices stable.
+type EvidenceSlots = (string | null)[];
+
 export interface Evidence {
   text?: string;
   unreviewedText?: [number, number][];
@@ -40,11 +43,11 @@ export interface Evidence {
   proofs?: Proof[];
   pending?: string[];
   rows?: number[];
-  candidates?: string[];
+  candidates?: EvidenceSlots;
   records?: Record<string, unknown>[];
-  observationCandidates?: string[];
+  observationCandidates?: EvidenceSlots;
   observations?: string[];
-  witnesses?: Partial<Record<Proof['kind'], string[]>>;
+  witnesses?: Partial<Record<Proof['kind'], EvidenceSlots>>;
   actualByStage?: Efforts & { confirm?: string };
   confirmReason?: string;
 }
@@ -80,10 +83,14 @@ export function gapAction(source: TextSource, t: Localize) {
       'Check the website and attachments. Once corrected at the source, use Update now and analyze archived materials on the Official website tab.');
 }
 
+function retainedCount(slots?: EvidenceSlots) {
+  return slots?.reduce((n, value) => value == null ? n : n + 1, 0) ?? 0;
+}
+
 export function unverifiedCount(part: Evidence, bound = part.proofs?.length ?? 0) {
-  const candidates = (part.candidates?.length ?? 0) + (part.records?.length ?? 0)
-    + (part.observationCandidates?.length ?? part.observations?.length ?? 0);
-  const legacy = part.proofs ? 0 : Math.min(part.candidates?.length ?? 0, part.pending?.length ?? 0);
+  const facts = retainedCount(part.candidates);
+  const candidates = facts + (part.records?.length ?? 0) + retainedCount(part.observationCandidates ?? part.observations);
+  const legacy = part.proofs ? 0 : Math.min(facts, part.pending?.length ?? 0);
   return Math.max(0, candidates - bound - legacy);
 }
 

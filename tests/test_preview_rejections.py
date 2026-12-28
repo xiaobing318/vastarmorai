@@ -19,7 +19,7 @@ from tests.test_official_previews import _approve, _piece, _search, _site
 from vastarmorai_mcp_materials import official_previews
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_intake, knowledge_store, preview_continuity, preview_refs as refs, preview_store as store,
-    reviews, reviews_cache as cache,
+    reviews, reviews_cache as cache, veto,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.repository import Repository
@@ -89,6 +89,12 @@ def test_reject_survives_cache_loss_without_official_copy_and_after_restart(copi
         with copies.queue._lock, copies.queue.preview_lock:
             assert pool.submit(official._publish, copies.repo, request).result(timeout=3) is None
     good = copies.path.read_bytes()
+    with pytest.raises(catalog.StaleRevision):
+        store.view(copies.queue, copies.revision, "model")
+    with pytest.raises(catalog.StaleRevision):
+        copies.reader.read(copies.queue, "A", "model", copies.other["ref"], "info", 0, 0)
+    copies.revision = copies.repo.head().revision
+    copies.other, = refs.register(copies.queue, "A", "model", copies.revision, copies.candidates)
     assert copies.row["sha256"] in store.view(copies.queue, copies.revision, "model").rejected
     if damage == "deleted":
         copies.path.unlink()
@@ -185,6 +191,7 @@ def test_regenerated_cache_cannot_certify_lost_history(legacy, writer):
         if writer == "reject":
             pending, = reviews.listing(repo)["items"]
             official._publish(repo, official._request(repo, "reject", pending["id"]))
+            rev = repo.head().revision
     assert legacy.path.exists()
     with cache.lock:
         cache._profiles.pop(legacy.path, None)
@@ -268,6 +275,9 @@ def test_restoring_older_private_database_cannot_undo_admin_opt_out(repo):
     prior = queue.path.read_bytes()
     item, = store.official_images(queue, revision)
     store.disable_official(queue, revision, item["key"])
+    with pytest.raises(catalog.StaleRevision):
+        store.official_images(queue, revision)
+    revision = repo.head().revision
     assert store.official_images(queue, revision)[0]["blocked"]
     current = queue.path.read_bytes()
     queue.path.write_bytes(prior)
@@ -518,6 +528,9 @@ def test_new_withdrawal_tracks_flattened_compatibility_claim_even_after_pruning(
 def _legacy_pdf_revoke(repo, row, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(store, "remember_revocations", lambda *_: None)
+        # The legacy library had no scoped portable revocation records either.
+        patch.setattr(veto, "record_official", lambda repo, rev, rows, **kw: repo.revoke_reviews(
+            rev, {key: r["owner"] for r in rows for key in cache.veto_claims(r)}))
         report = reviews.apply(repo, **official._request(repo, "revoke", row["id"]))
     repo.activate(report["candidate"], repo.head().active, max_versions=5)
     assert any(r["id"] == row["id"] and r["status"] == "revoked"

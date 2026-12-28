@@ -23,7 +23,7 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDo
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, comparison, evidence, knowledge_decisions, knowledge_store, knowledge_transfer, originals, ownership
+from . import catalog, evidence, knowledge_decisions, knowledge_store, knowledge_transfer, originals, ownership
 from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
@@ -77,6 +77,9 @@ def _check_version(db: sqlite3.Connection, version: int) -> None:
 
 def _check_revocations(db: sqlite3.Connection, version: int) -> None:
     """A historical document may retain an old transcript only under an active restriction."""
+    from . import veto
+
+    veto.check(db, version)
     row = db.execute("SELECT content FROM maintenance WHERE name='revokedReviews'").fetchone()
     if not row:
         return
@@ -134,7 +137,10 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
         raise ValueError("资料候选版本状态不一致")
     if db.execute("SELECT seed_digest FROM publication").fetchone()[0] != _seed_digest(db):
         raise ValueError("人工核验记录摘要不匹配")
+    from . import veto
+
     _receipts(db)
+    veto.validate(db)
     for version in versions:
         _check_version(db, version)
         _check_revocations(db, version)
@@ -412,6 +418,17 @@ def _restrict_versions(db: sqlite3.Connection, reasons: dict[int, dict[str, str]
             _seal(db, version)
     if db.total_changes:
         db.execute("UPDATE publication SET epoch=epoch+1")
+
+
+def _revoke_reviews(db: sqlite3.Connection, withdrawn: dict[str, str]) -> None:
+    """Restrict dependents in the same transaction as the verified negative decision."""
+    from . import veto
+
+    limits = veto.index(db)
+    limits.revoked.update(withdrawn)
+    restrictions = veto.restrictions(db, limits)
+    _update_observations(db, "revokedReviews", withdrawn)
+    _restrict_versions(db, restrictions, {})
 
 
 def _defer_missing(db: sqlite3.Connection, changes: dict[str, int] | None, candidate: int | None = None) -> None:
@@ -768,21 +785,7 @@ class Repository:
             head = database.read_head(db)
             if head.revision != revision or head.pending is not None:
                 raise catalog.StaleRevision("资料已变化，请重新核对原件")
-            restrictions = {}
-            for version in catalog.confirmed(db):
-                sources = {path: comparison.with_endpoint(json.loads(source), url)
-                           for path, source, url in db.execute(
-                               "SELECT path,source,url FROM documents WHERE version=?", (version,))}
-                affected = {path for path, source in sources.items()
-                            if any(item["claim"] in withdrawn and item["status"] == "approved"
-                                   for item in source.get("reviewedFacts", ()))}
-                if affected:
-                    restrictions[version] = {
-                        path: "所引用的官网原件核验结果已撤销"
-                        for path in comparison.affected_paths(comparison.dependents(sources), affected)
-                    }
-            _update_observations(db, "revokedReviews", withdrawn)
-            _restrict_versions(db, restrictions, {})
+            _revoke_reviews(db, withdrawn)
             return database.read_head(db).revision
 
     def refresh(self, parent: int, *, sources: dict[str, dict], assets: dict[str, dict],
@@ -799,6 +802,7 @@ class Repository:
             if (_sync_copies(db, parent, sources.keys() | (links or {}).keys(), assets) or reload
                     or parameters != database.parameter_receipts(db, parent)):
                 db.execute("UPDATE publication SET epoch=epoch+1")
+            _check_revocations(db, parent)
             _seal(db, parent)
             _backfill_pages(db)
             _defer_missing(db, missing)

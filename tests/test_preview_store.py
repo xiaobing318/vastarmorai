@@ -168,7 +168,9 @@ def test_loss_or_partial_write_of_rejection_blocks_official_previews(site, monke
         with pytest.raises(ValueError, match="拒绝记录"):
             reviews._publish(repository, request)
     assert store.stats(queue, "model")["unavailable"]
-    reviews._publish(repository, request)
+    assert repository.head().revision != request["revision"]
+    assert reviews.reviews.listing(repository)["items"][0]["status"] == "rejected"
+    reviews._publish(repository, reviews._request(repository, "reject", rejection["id"]))
     revision = repository.head().revision
     assert rejection["sha256"] in store.view(queue, revision, "model").rejected
     with reviews_cache.reading(repository.path) as (db, head):

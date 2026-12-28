@@ -27,11 +27,15 @@ def _migrate(repo, folder, *, version=None):
     return target
 
 
-def _check_reviewed_text(repo, uid, text):
+def _check_reviewed_text(repo, uid, text, *, portable=True):
     entry = store.entry(repo, uid)
     part, = entry["fragments"]
-    assert part["candidates"] == [text, "待核对的附加说明"]
-    assert part["pending"] == ["待核对的附加说明"]
+    pending = [] if portable else ["待核对的附加说明"]
+    assert part["candidates"] == [text, *pending]
+    assert part["pending"] == pending
+    if portable:
+        assert "待核对的附加说明".encode() not in repo.path.read_bytes()
+        assert part["frameBlocked"]
     approvals = evidence.approved(part, entry["skipLayout"])
     assert set(approvals) == {0} and approvals[0]["stage"] == "verify"
     assert approvals[0]["decision"] == "supported" and "manual" not in approvals[0]
@@ -63,7 +67,11 @@ async def test_migration_never_grants_new_round(service, repo, tmp_path, monkeyp
     old = repo.head().active
     source = repo.sources(old)
     target = _migrate(repo, tmp_path / "迁入 库", version=old if single else None)
-    assert target.sources(old) == source and target.maintenance(transfer.RECORD) == {row["stamp"]: outcome}
+    assert repo.sources(old) == source
+    projected = target.sources(old)
+    renewed = store.entry(target, uid)["stamp"]
+    assert target.snapshot().knowledge == repo.snapshot().knowledge
+    assert target.maintenance(transfer.RECORD) == {renewed: outcome}
     assert store.original(target, uid)[0] == outcome.encode()
     assert batch.encode() not in target.path.read_bytes()
     if outcome == "waiting":
@@ -90,7 +98,7 @@ async def test_migration_never_grants_new_round(service, repo, tmp_path, monkeyp
     await drain(runner, probe)
     current = store.entry(target, uid)
     assert current["state"] == "ready" and current["stamp"] != row["stamp"]
-    _check_reviewed_text(target, uid, outcome)
+    _check_reviewed_text(target, uid, outcome, portable=False)
     assert calls == {outcome: 1}
     assert "summaryDisposition" not in json.loads(knowledge_admin._read(
         runner.scheduler, "entry", {"id": uid}).body)["entry"]
@@ -100,12 +108,12 @@ async def test_migration_never_grants_new_round(service, repo, tmp_path, monkeyp
     assert not latest.maintenance(transfer.RECORD)
     assert row["stamp"].encode() not in latest.path.read_bytes()
     all_versions = _migrate(target, tmp_path / "all")
-    assert all_versions.maintenance(transfer.RECORD) == {row["stamp"]: outcome}
+    assert all_versions.maintenance(transfer.RECORD) == {renewed: outcome}
     all_versions.rollback(old)
     runner, probe = create_worker.__wrapped__(all_versions, monkeypatch)
     runner.vision.identities["text"] = "third"
     assert not await runner.step(probe)
-    assert not runner.queue.next_job() and all_versions.sources(old) == source
+    assert not runner.queue.next_job() and all_versions.sources(old) == projected
     if outcome == "waiting":
         assert uid not in all_versions.snapshot().knowledge
     else:
@@ -158,7 +166,7 @@ async def test_real_interruption_before_receipt_still_backfills(service, repo, t
     await drain(runner, probe)
     row, = store.list_entries(target)
     assert row["state"] == "ready"
-    _check_reviewed_text(target, row["id"], "interrupted")
+    _check_reviewed_text(target, row["id"], "interrupted", portable=False)
 
 
 async def test_legacy_waiting_queue_migrates_without_reopening_old_edition(service, repo, tmp_path, monkeypatch):
@@ -175,7 +183,8 @@ async def test_legacy_waiting_queue_migrates_without_reopening_old_edition(servi
         db.execute("CREATE TABLE retained_summaries(entry TEXT,stamp TEXT,PRIMARY KEY(entry,stamp)) STRICT")
     # A read-only export can run before the profile's first post-upgrade queue write.
     target = _migrate(repo, tmp_path / "legacy")
-    assert target.maintenance(transfer.RECORD) == {row["stamp"]: "waiting"}
+    renewed = store.entry(target, row["id"])["stamp"]
+    assert target.maintenance(transfer.RECORD) == {renewed: "waiting"}
     runner = restart(runner)
     errors.clear()
     runner.queue.control(job["id"], "", "retry", wait_id=wait["id"], revision=repo.head().revision)
@@ -185,4 +194,4 @@ async def test_legacy_waiting_queue_migrates_without_reopening_old_edition(servi
     runner = restart(runner)
     assert not await runner.step(probe)
     assert not runner.queue.next_job()
-    assert _migrate(repo, tmp_path / "rollback").maintenance(transfer.RECORD) == {row["stamp"]: "waiting"}
+    assert _migrate(repo, tmp_path / "rollback").maintenance(transfer.RECORD) == {renewed: "waiting"}

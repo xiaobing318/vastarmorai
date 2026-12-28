@@ -80,7 +80,7 @@ async def test_pending_reading_keeps_denial_without_moving_the_job(
         repo = _migrate(first, tmp_path / "second", version=first.head().active if route == "all" else None)
         assert task["id"].encode() not in repo.path.read_bytes()
         assert task["summaryWait"]["id"].encode() not in repo.path.read_bytes()
-        assert knowledge_transfer.imported(repo)[old["stamp"]] == "waiting"
+        assert knowledge_transfer.imported(repo)[store.entry(repo, owner)["stamp"]] == "waiting"
         worker = _reopen(worker, repo)
         assert not worker.queue.status()
     elif route == "retry":
@@ -235,10 +235,10 @@ async def test_export_before_private_snapshot_includes_an_interleaved_first_deni
     entered, resume = Event(), Event()
     transfer = knowledge_transfer.transfer
 
-    def paused(*args):
+    def paused(*args, **kwargs):
         entered.set()
         assert resume.wait(7)
-        return transfer(*args)
+        return transfer(*args, **kwargs)
 
     monkeypatch.setattr(knowledge_transfer, "transfer", paused)
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -251,7 +251,8 @@ async def test_export_before_private_snapshot_includes_an_interleaved_first_deni
         portable = target.result(timeout=7)
     assert portable.maintenance(retained.RECORD)
     assert not portable.maintenance(knowledge_transfer.RECORD)
-    assert store.entry(portable, row["id"])["stamp"] == row["stamp"]
+    assert portable.snapshot().knowledge == repo.snapshot().knowledge
+    assert store.original(portable, row["id"]) == store.original(repo, row["id"])
 
 
 @pytest.mark.parametrize("route", ["delete", "rollback", "reorder", "different", "return", "confirm"])

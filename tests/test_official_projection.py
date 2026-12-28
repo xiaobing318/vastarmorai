@@ -442,7 +442,15 @@ async def test_four_field_legacy_copy_does_not_authorize_replay(repo, worker, mo
     restored = Repository(tmp_path / "迁入 旧资料.sqlite3")
     backup.export_database(repo.path, restored.path, version=original if single else None)
     restored.initialize(tmp_path / "unused")
-    assert restored.sources()[_KEY]["understanding"] == legacy
+    projected = restored.sources()[_KEY]["understanding"]
+    assert projected["skipped"] == legacy["skipped"] and "skipOrigin" not in projected
+    assert not projected["overview"] and all(not part.get("summary") for part in projected["fragments"])
+    expected = repo.snapshot().official
+    for part in expected[_KEY]["fragments"]:
+        if part.get("literals") == []:
+            # An omitted proposal no longer contributes to literalCount.
+            part.pop("literals")
+    assert restored.snapshot().official == expected
     assert not official_store.pending(restored, "changed", retry=True)[1]
     _edit(restored, {}, assets={_PDF: _asset(restored, _columns(changed=True))})
     assert official_store.pending(restored, "changed", retry=True)[1] == [_KEY]

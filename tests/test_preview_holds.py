@@ -11,7 +11,7 @@ from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.materials_sync import (
     backup, catalog, knowledge_store as store, knowledge_worker, ownership, preview_refs as refs, preview_store as previews,
-    repository, schema,
+    repository, schema, veto,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
@@ -97,7 +97,9 @@ def test_later_pdf_segment_only_vetoes_the_same_page(repo):
     assert not store.preview_blocked(holds, "0" * 64, "PDF 第 2 页")
 
 
-def test_withdrawal_covers_older_alias_of_html_attachment(repo):
+def test_withdrawal_covers_older_alias_of_html_attachment(repo, tmp_path):
+    from tests.test_materials_reviews import _export
+
     data = _picture()
     _publish(repo, _image(repo, data, _OTHER))
     original = repo.head()
@@ -108,6 +110,9 @@ def test_withdrawal_covers_older_alias_of_html_attachment(repo):
     repo.rollback(original.active)
     assert list(repo.snapshot().knowledge) == [_OTHER]
     assert previews.stats(Intake(repo), "model")["denied"] == 1
+    moved = _export(repo, tmp_path, version=original.active)
+    assert list(moved.snapshot().knowledge) == [_OTHER]
+    assert previews.stats(Intake(moved), "model")["denied"] == 1
 
 
 def test_veto_precedes_cutover_and_invalidates_cached_view(repo):
@@ -381,7 +386,7 @@ def test_old_valid_marker_does_not_undo_an_intervening_veto(repo):
 
 
 @pytest.mark.parametrize("single", [True, False])
-def test_local_hold_record_never_enters_portable_exports(repo, single, tmp_path):
+def test_only_the_bound_denial_leaves_the_local_hold_record(repo, single, tmp_path):
     legacy, _ = _legacy_rollback(repo)
     repo.initialize(repo.path.parent / "absent")
     assert legacy in repo.maintenance(store.HOLD_RECORD)
@@ -389,7 +394,9 @@ def test_local_hold_record_never_enters_portable_exports(repo, single, tmp_path)
     backup.export_database(repo.path, output, version=repo.head().active if single else None)
     with database.reader(output) as db:
         assert not db.execute("SELECT content FROM maintenance WHERE name=?", (store.HOLD_RECORD,)).fetchone()
-    assert legacy.encode() not in output.read_bytes()
+        veto.validate(db, portable=True)
+        assert any(legacy in keys for keys in veto.index(db).manual.values())
+    assert "事实乙".encode() not in output.read_bytes()
 
 
 def test_partial_local_record_cannot_restore_a_preview(repo):

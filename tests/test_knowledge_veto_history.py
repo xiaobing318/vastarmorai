@@ -33,15 +33,21 @@ _SHORT = visual_fact(_reading(condition=""))
 _FAST = visual_fact(_reading(condition="FAST"))
 
 
-def _check(item, target):
+def _check(item, target, *, portable=False):
     part, = item["fragments"]
-    assert part["rejected"] == [_LABEL]
+    if portable:
+        assert _LABEL not in str(part) and not part.get("pending") and not part.get("deferred")
+        assert part["frameBlocked"]
+    else:
+        assert part["rejected"] == [_LABEL]
     if target == _FAST:
         assert part["automatic"] == [target]
     else:
         assert not any(part.get(field) for field in ("facts", "approved", "automatic"))
         assert target not in database.pair_raw(item)
-        if target != _LABEL:
+        if portable:
+            assert target not in str(part)
+        elif target != _LABEL:
             assert part["pending"] == [target]
             assert part["deferred"] == {target: review_overlap.REASON}
 
@@ -141,7 +147,7 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
     whole = _migrate(repo, tmp_path / "all")
     for current in (repo, single, whole):
         item = store.entry(current, uid)
-        _check(item, target)
+        _check(item, target, portable=current is not repo)
         assert await _visible(current, "manual", target) == (target == _FAST)
         assert store.original(current, uid) == (data, {})
         revision = current.head().revision
@@ -159,7 +165,7 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
     stable = repo.head().revision
     repo.initialize(tmp_path / "unused")
     assert repo.head().revision == stable
-    _check(store.entry(_migrate(repo, tmp_path / "again", version=active), uid), target)
+    _check(store.entry(_migrate(repo, tmp_path / "again", version=active), uid), target, portable=True)
     repo.rollback(prior["version"])
     assert store.entry(repo, uid)["fragments"][0]["rejected"] == [_LABEL]
 
@@ -255,7 +261,7 @@ def test_omitted_pdf_page_keeps_its_veto_on_return_and_checks_actual_supplement_
     assert restored["fragments"][0]["rejected"] == [_LABEL]
 
 
-def test_limit_one_does_not_guess_a_discarded_witness_from_a_hash(repo, monkeypatch):
+def test_limit_one_preserves_scoped_denial_without_the_discarded_witness(repo, monkeypatch):
     activate = repo.activate
     monkeypatch.setattr(repo, "activate", lambda *a, **kw: activate(*a, **{**kw, "max_versions": 1}))
     data = _picture()
@@ -266,7 +272,9 @@ def test_limit_one_does_not_guess_a_discarded_witness_from_a_hash(repo, monkeypa
         assert not list(decisions.confirmed(db, [_ID], denials=True))
     _publish(repo, _copy(repo, data, {}, name=_NAME))
     part, = store.entry(repo, _ID)["fragments"]
-    assert not part.get("rejected") and part["automatic"] == [_SHORT]
+    assert not part.get("rejected") and not part["automatic"]
+    assert part["pending"] == [_SHORT] and part["deferred"] == {_SHORT: review_overlap.REASON}
+    assert _LABEL not in str(part)
     exact = _copy(repo, data, {}, name=_NAME)
     exact["fragments"][0].update(automatic=[_LABEL], approved=[_LABEL], facts=[_LABEL])
     _publish(repo, exact)

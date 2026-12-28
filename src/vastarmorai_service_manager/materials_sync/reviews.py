@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 from vastarmorai_mcp_materials import database, evidence_projection, official_copies
 from vastarmorai_mcp_materials.materials import parse_document
 
-from . import catalog, evidence_review, review_overlap, review_safety, reviews_cache as cache, xlsx
+from . import catalog, evidence_review, review_overlap, review_safety, reviews_cache as cache, veto, xlsx
 from .knowledge_files import iter_fragments
 from .knowledge_images import IMAGE_TYPES
 from .pipeline import official_evidence
@@ -169,13 +169,15 @@ def merge(repository: Repository, path: str, rendered: Rendered, prior: dict, so
             source["retiredFields"] = names
     if not prior.get("reviewedFacts"):
         return _append(rendered, source, [])
-    revoked = repository.maintenance("revokedReviews")
+    with database.reader(repository.path) as db:
+        limits = veto.index(db)
+        limits.revoked.update(cache.revoked(db))
     records = []
     for row in prior["reviewedFacts"]:
         candidate = readings.get(row["id"]) if row["method"] == "understanding" else originals.get(row["input"])
         if _retained(row, candidate) or official_copies.retained_transcript(
                 path, source, row, available.get(row.get("url"), {}).get("sha256")):
-            records.append({**row, "status": "revoked"} if any(k in revoked for k in cache.veto_claims(row)) else row)
+            records.append({**row, "status": "revoked"} if veto.denied(row, prior, limits) else row)
     return _append(rendered, source, records)
 
 
@@ -338,7 +340,8 @@ def _select(db: sqlite3.Connection, head: database.Head, model: str, *,
         row = items.get(identifier)
         if not row or row["status"] not in (before, after):
             raise catalog.StaleRevision("原件或核验状态已变化")
-        if row["status"] == after:
+        # A failed private-cache flush may be retried against the new safety epoch.
+        if row["status"] == after and (action != "reject" or identifier in slot.data["rejected"]):
             continue
         if action == "approve" and (row.get("error") or not row["text"] or not _reviewed(row)):
             raise ValueError("当前原件、模型或佐证不符合确认条件")
@@ -420,6 +423,7 @@ def review_context(db, head, path: str, title: str, raw: str, source: dict, link
             if row["kind"] == "observation":
                 observations[location(part)] = evidence_projection.values(part, "observation")
     revoked = cache.revoked(db)
+    denials = veto.index(db)
     withdrawn = cache.withdrawn_readings(db, path, source.get("identityKey"), revoked)
     with cache.lock:
         slot = cache.local(db, head)
@@ -433,14 +437,15 @@ def review_context(db, head, path: str, title: str, raw: str, source: dict, link
         attachments = [row for row in cache.collect(db, head, slot, model).attachments.get(path, ())
                        if row["method"] == "xlsx" or model and row["model"] == model]
     return {"prior": pending, "deniedReadings": readings, "manualObservations": observations,
-            "reviewed": reviewed, "manual": manual, "blocked": blocked | set(revoked),
+            "reviewed": reviewed, "manual": manual, "blocked": blocked | set(revoked) | denials.rejected,
+            "denials": denials,
             "attachments": attachments, "supplement": official_evidence.supplement(prior, attachments),
             "stamp": cache.key(prior, reviewed, source.get("conflicts", []))}
 
 
 def proposals(record: dict, copy: dict, *, native: bool = False):
     """Check provenance at selection and again under the scheduler publication gate."""
-    source = {**record["source"], "understanding": copy}
+    source = {**record["source"], "understanding": copy, "reviewedFacts": record.get("reviewed", ())}
     rows = cache.proposals(record["path"], record["title"], record["raw"], source, record["links"], native=native)
     for part, text, row in rows:
         reason = row.get("error")
@@ -452,8 +457,9 @@ def proposals(record: dict, copy: dict, *, native: bool = False):
         if not reason and not date:
             key = row["url"], row["sha256"], row["locator"]
             prior = record.get("deniedReadings", {}).get(key, ())
-            if any(review_overlap.same_reading_overlap(text, old)
-                   for old in cache.confirmed_at(row, part, copy["binding"], prior)):
+            if (any(review_overlap.same_reading_overlap(text, old)
+                    for old in cache.confirmed_at(row, part, copy["binding"], prior))
+                    or record.get("denials") and record["denials"].overlaps_official(row, part)):
                 reason = review_overlap.REASON
         yield part, text, row, reason, date
 
@@ -651,6 +657,23 @@ def _withdrawn(db: sqlite3.Connection, selected: list[dict]) -> tuple[dict[str, 
     return claims, origins
 
 
+def _rejected(db, version, selected):
+    """An archived member is identified by the same proposal used for the decision."""
+    members = {}
+    for row in selected:
+        if row["method"] != "understanding" or not urlsplit(row["url"]).path.lower().endswith(".zip"):
+            yield row
+            continue
+        path = row["path"]
+        if path not in members:
+            title, raw, source = db.execute("SELECT title,raw,source FROM documents WHERE version=? AND path=?",
+                                            (version, path)).fetchone()
+            links = database.link_digests(db, version, path)
+            members[path] = {r["id"]: part["name"] for part, _, r in
+                             cache.proposals(path, title, raw, json.loads(source), links)}
+        yield dict(row, member=members[path][row["id"]])
+
+
 def apply(repository: Repository, *, version: int, revision: str, ids: list[str], action: str,
           cancelled: Callable[[], bool] = lambda: False) -> dict:
     """Accept identifiers only. The client never supplies text, scope, source or model."""
@@ -664,8 +687,26 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
         # A separate intake uses its own lock. Capture its library identity
         # before taking the shared cache lock, then commit the veto under it.
         intake = Intake(repository)
+        with cache.reading(repository.path) as (db, head):
+            selected = _select(db, head, repository.vision_model, version=version, revision=revision, ids=ids, action=action)
+            if cancelled():
+                raise CancelledError
+            if not selected:
+                return report
+            if action == "reject":
+                origins = list(_rejected(db, version, selected))
+                preview_store.remember_rejections(intake, selected)
+            else:
+                _, origins = _withdrawn(db, selected)
+                preview_store.remember_revocations(intake, origins)
+        # Never upgrade a shared reader or hold the private cache lock while acquiring the writer.
+        # A later cache, rendering, preload or activation failure cannot undo this commit.
+        revision = veto.record_official(repository, revision, origins, revoke=action == "revoke")
     with cache.reading(repository.path) as (db, head):
-        selected = _select(db, head, repository.vision_model, version=version, revision=revision, ids=ids, action=action)
+        if action not in ("reject", "revoke"):
+            selected = _select(db, head, repository.vision_model, version=version, revision=revision, ids=ids, action=action)
+        elif head.revision != revision or head.pending is not None:
+            raise catalog.StaleRevision("资料已变化，已保存拒绝或撤销限制")
         if cancelled():
             raise CancelledError
         if not selected:
@@ -673,9 +714,6 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
         report["counts"]["records"] = len(selected)
         if action == "reject":
             slot = cache.local(db, head)
-            # Record intent before replacing the cache. A partial write cannot
-            # silently restore previously denied pixels after a restart.
-            preview_store.remember_rejections(intake, selected)
             # The candidate ID changes with the processor. The claim also binds
             # the owner, original bytes, scope, condition and normalized text.
             slot.data["rejected"].update({k: date for row in selected for k in (row["id"], *cache.veto_claims(row))})
@@ -725,17 +763,12 @@ def apply(repository: Repository, *, version: int, revision: str, ids: list[str]
             sources[path] = source
             report["changes"].append({"path": path, "kind": "changed", "source": doc.source_url,
                                       "detail": "核准官网原件摘录" if action == "approve" else "撤销官网原件摘录"})
-        if action == "revoke":
-            withdrawn, origins = _withdrawn(db, selected)
-            preview_store.remember_revocations(intake, origins)
     if action == "approve":
         check = _original_checker(repository)
         for row, part in approvals:
             if cancelled():
                 raise CancelledError
             check(row, sources[row["path"]], part)
-    else:
-        revision = repository.revoke_reviews(revision, withdrawn)
     if cancelled():
         raise CancelledError
     report["candidate"] = repository.stage(version, changes, sources=sources, expected_revision=revision,

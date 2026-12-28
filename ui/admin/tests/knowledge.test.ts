@@ -264,6 +264,24 @@ test('uncovered text keeps Unicode positions separate from unverified candidates
   assert.deepEqual(analysisLevels([{actualByStage: {understand: '', confirm: 'webui-max'}}]), ['']);
 });
 
+test('an exported edition keeps proof positions without counting private candidate slots', () => {
+  const proof = {kind: 'fact', index: 2, stage: 'verify', decision: 'supported', evidence: 1} as const;
+  const part = {
+    candidates: [null, null, 'retained fact'], observationCandidates: [null, 'retained observation'],
+    witnesses: {fact: [null, 'source'], observation: [null, null, 'image']},
+    proofs: [proof, {...proof, kind: 'observation' as const, index: 1, evidence: 2}],
+  };
+  const rows = reviewRows(part);
+  assert.deepEqual(rows.map(row => [row.key, row.witness]), [['fact/2', 'source'], ['observation/1', 'image']]);
+  assert.equal(unverifiedCount(part), 0);
+  assert.equal(unverifiedCount(part, rows.length), 0);
+  assert.deepEqual(unverifiedRows(part), []);
+  const partial = {...part, proofs: [proof]};
+  assert.equal(unverifiedCount(partial), 1);
+  assert.deepEqual(unverifiedRows(partial).map(row => row.ref.index), [1]);
+  assert.equal(unverifiedCount({candidates: [null, 'legacy'], pending: ['legacy'], observations: ['visual']}), 1);
+});
+
 test('source cells retain their exact column after filtering and never bind a different row or text', () => {
   const base = {kind: 'fact', stage: 'verify', index: 0, evidence: 0, decision: 'supported', row: 17} as const;
   const source = {row: 17, text: '板卡乙 —', locator: '原件!B17', placeholder: true};

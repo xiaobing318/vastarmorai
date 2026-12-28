@@ -645,9 +645,20 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
             if not extras:
                 pending.extend(text for text in previous if text not in pending)
             pending.extend(text for text in reviews.attachment_candidates(record, part) if text not in pending)
-        part["candidates"] = pending.copy()
+        values = part.get("candidates", ())
+        start = extras[index] if extras else 0
+        if extras and None in values:
+            # Sparse exports preserve the original indices of issued proofs.
+            # New attachment readings must be appended beyond those positions.
+            prior = [text for text in values if text is not None]
+            if len(prior) < start or prior != pending[:len(prior)]:
+                raise ValueError("补录前的核验证据位置已变化")
+            start += len(values) - len(prior)
+            part["candidates"] = [*values, *pending[len(prior):]]
+        else:
+            part["candidates"] = pending.copy()
         rows = part.get("rows", [])
-        part["rows"] = [*rows, *([0] * (len(pending) - len(rows)))]
+        part["rows"] = [*rows, *([0] * (len(part["candidates"]) - len(rows)))]
         reviews.attachment_rows(part)
         if not pending and not part.get("_observations") and not part.get("records"):
             return []
@@ -669,7 +680,7 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
             parts[index] = updated
             await _persist(pool, save, draft)
 
-        active = [text for number, text, _ in eligible if not extras or number >= extras[index]]
+        active = [text for number, text, _ in eligible if not extras or number >= start]
         if active or not extras and (part.get("_observations") or part.get("records")):
             try:
                 fragment = await _cpu(pool, _original, repository, part, visual)

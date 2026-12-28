@@ -14,9 +14,20 @@ def valid_inputs(part: dict) -> bool:
     if "candidates" in part or "unconfirmedRows" in part:
         candidates = part.get("candidates")
         count = part.get("literalCount", 0)
-        if (not isinstance(candidates, list) or not all(isinstance(s, str) and s for s in candidates)
+        if (not isinstance(candidates, list)
+                or not all(s is None or isinstance(s, str) and s for s in candidates)
                 or type(count) is not int or not 0 <= count <= len(candidates)):
             return False
+        # Portable copies can omit an unpublished occurrence before a later
+        # approval. Its slot is neither evidence nor a reviewable proposal.
+        if None in candidates:
+            proofs = part.get("proofs")
+            if part.get("frameBlocked") is not True or not isinstance(proofs, list) or not candidates[-1]:
+                return False
+            issued = [p.get("index") for p in proofs if isinstance(p, dict) and p.get("kind") == "fact"]
+            positions = [i for i, value in enumerate(candidates) if value is not None]
+            if not all(type(i) is int for i in issued) or sorted(issued) != positions:
+                return False
         if "rows" in part:
             rows = part["rows"]
             if (not isinstance(rows, list) or len(rows) != len(candidates)
@@ -130,6 +141,8 @@ def reference(part: dict, kind: str, index: int) -> dict:
     if type(index) is not int or index < 0:
         raise ValueError("原件证据编号无效")
     value = values(part, kind)[index]
+    if value is None:
+        raise ValueError("原件证据位置为空")
     result = {"index": index, "digest": digest(value)}
     if kind == "fact":
         row = part["rows"][index] if "rows" in part else 0

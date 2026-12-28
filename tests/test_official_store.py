@@ -91,7 +91,9 @@ def test_copy_is_derived_evidence_without_editing_or_recursively_reading_origina
     dest = Repository(tmp_path / "export.sqlite3")
     backup.export_database(repo.path, dest.path)
     dest.initialize(Path("missing"))
-    _assert_copy(dest, copy)
+    assert dest.snapshot().official == repo.snapshot().official
+    assert dest.sources()[_KEY]["understanding"]["overview"] == ""
+    assert all(value.encode() not in dest.path.read_bytes() for value in ("仅用于检索", "理解正文"))
     assert dest.snapshot().knowledge == private
     dest.rollback()
     assert not dest.snapshot().official

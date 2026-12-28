@@ -267,7 +267,10 @@ async def test_skipped_frame_automatic_claim_cannot_reappear_after_another_decis
     await drain(runner, probe)
     assert manual in check(repo)["rejected"]
     copied = _migrate(repo, tmp_path / "迁入", version=repo.head().active)
-    check(copied)
+    sealed, = store.entry(copied, uid)["fragments"]
+    assert sealed["facts"] == [first["text"].strip()] and sealed["frameBlocked"]
+    assert manual not in str(sealed) and excluded not in sealed["candidates"]
+    assert copied.snapshot().knowledge == repo.snapshot().knowledge
     runner, probe = start(copied)
     runner.queue.enqueue([uid], copied.head().revision, "reprocess")
     await drain(runner, probe)

@@ -107,6 +107,19 @@ async def _visible(repo, source, fact):
     return found
 
 
+async def test_rejecting_a_qualified_reading_also_protects_automatic_rollback(repo, monkeypatch, tmp_path):
+    part = await _scan(repo, "official", monkeypatch, "first", _SHORT, data=_picture())
+    assert visual_fact(_SHORT) in part["automatic"]
+    approved = repo.head().active
+    await _scan(repo, "official", monkeypatch, "second", _FULL, initial=True)
+    await _decision(repo, "official", monkeypatch, "reject", visual_fact(_FULL))
+    repo.rollback(approved)
+    assert not await _visible(repo, "official", visual_fact(_SHORT))
+    migrated = _migrate(repo, tmp_path / "transfer", version=approved)
+    assert visual_fact(_SHORT).encode() not in migrated.path.read_bytes()
+    assert not await _visible(migrated, "official", visual_fact(_SHORT))
+
+
 @pytest.mark.parametrize("candidate,held", [
     ("R9700 · — · 生成速度: 42 tokens/s", True),
     ("R9700 · 一卡 · 生成速度: 42 tokens/s", True),
@@ -269,17 +282,14 @@ async def test_alias_cannot_reissue_a_traceable_human_veto(repo, monkeypatch, tm
         repo.initialize(tmp_path / "unused")
     else:
         repo = _migrate(repo, tmp_path / "transfer", version=repo.head().active if mode == "single" else None)
-    # An unpublished website rejection is local to this review database.
-    held = mode == "restart" or source != "official" or action != "reject"
     for index, condition in enumerate(("", "一卡")):
         alias = dict(rate, condition=condition, metric="生成速度")
         text = visual_fact(alias)
         part = await _scan(repo, source, monkeypatch, f"next-{index}", alias)
-        assert (text in part.get("automatic", ())) != held
-        assert await _visible(repo, source, text) != held
-        if held:
-            assert part["deferred"][text] == review_overlap.REASON
-            assert text in part["pending"] and text not in part.get("rejected", ())
+        assert text not in part.get("automatic", ())
+        assert not await _visible(repo, source, text)
+        assert part["deferred"][text] == review_overlap.REASON
+        assert text in part["pending"] and text not in part.get("rejected", ())
     independent = dict(alias, condition="双卡")
     other = await _scan(repo, source, monkeypatch, "other", independent)
     assert visual_fact(independent) in other["automatic"]
@@ -309,8 +319,7 @@ async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypat
         repo.rollback(version)
     else:
         repo.initialize(tmp_path / "unused")
-    portable = source != "official" or action != "reject"
-    held = mode != "replace" and (portable or mode not in ("single", "all"))
+    held = mode != "replace"
     for index, candidate in enumerate((_SHORT, _UNITLESS, _FULL)):
         item = visual_fact(candidate)
         changed = _picture(width=44) if mode == "replace" and not index else None

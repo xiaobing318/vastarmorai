@@ -10,7 +10,7 @@ from os.path import commonprefix
 import sqlite3
 from typing import TYPE_CHECKING
 
-from vastarmorai_mcp_materials import database, official_copies
+from vastarmorai_mcp_materials import database, evidence_projection, official_copies
 from vastarmorai_mcp_materials.documents import _evidence_status
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, optional_charts
 
@@ -230,9 +230,16 @@ def isolate(parts: list[dict], skipped: list[dict]) -> list[dict]:
             # or an attachment supplement from the same incomplete frame into that prefix.
             count = part.get("literalCount", 0)
             literals = part.get("candidates", [])[:count]
-            if len(literals) != count or part.get("pending", [])[:count] != literals:
+            pending = part.get("pending", [])
+            if None in literals:
+                # A sparse edition must contain exactly its remaining literal
+                # occurrences. A supplement cannot fill any omitted slot.
+                if (not evidence_projection.valid_inputs(part) or len(part["candidates"]) != count
+                        or pending != [value for value in literals if value is not None]):
+                    raise ValueError("同帧原文与候选位置不匹配")
+            elif len(literals) != count or pending[:count] != literals:
                 raise ValueError("同帧原文与候选位置不匹配")
-            part["pending"] = literals
+            part["pending"] = pending if None in literals else literals
             if "candidates" in part:
                 part["candidates"] = literals.copy()
             if "rows" in part:
@@ -297,8 +304,7 @@ def publish(repository: Repository, publisher: Publisher, revision: str, copies:
     for path, copy in copies.items():
         if cancelled():
             raise CancelledError
-        # Rejections don't change the revision. Re-read them while publication
-        # excludes other review writers, before replacing any paired Markdown.
+        # Recheck the safety epoch and decisions under the publication gate.
         record = read(repository, path, revision, review=True)
         if (record["binding"] != copy.get("binding")
                 or origins is not None and record["origin"] != origins.get(path)):

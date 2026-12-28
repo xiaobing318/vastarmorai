@@ -151,13 +151,18 @@ def test_refresh_reopen_export_and_revoke_without_resurrection(site, tmp_path):
     assert TRANSCRIPT not in _body(moved)
 
 
-def test_rejected_candidate_survives_rechecks_but_is_not_portable(site, tmp_path):
+def test_rejected_candidate_remains_private_but_its_hold_survives_transfer(site, tmp_path):
     repo, _ = site
     _image(repo)
     item, = reviews.listing(repo)["items"]
     request = _request(repo, "reject", item["id"])
+    before = repo.head()
     assert _publish(repo, request) is None
-    assert _publish(repo, request) is None
+    assert repo.head().active == before.active and repo.head().epoch == before.epoch + 1
+    with pytest.raises(catalog.StaleRevision):
+        _publish(repo, request)
+    assert _publish(repo, _request(repo, "reject", item["id"])) is None
+    assert repo.head().epoch == before.epoch + 1
     assert reviews.listing(repo)["items"][0]["status"] == "rejected"
     assert _run(repo)["candidate"] is None
     assert not reviews.next_image(repo, MODEL)
@@ -166,6 +171,9 @@ def test_rejected_candidate_survives_rechecks_but_is_not_portable(site, tmp_path
     moved = _export(repo, tmp_path)
     assert not reviews.listing(moved)["items"]
     assert TRANSCRIPT.encode() not in moved.path.read_bytes()
+    moved.vision_model = "other-weights"
+    _image(moved)
+    assert reviews.listing(moved)["items"][0]["status"] == "rejected"
     repo.vision_model = "new-weights"
     assert reviews.next_image(repo, repo.vision_model)
 

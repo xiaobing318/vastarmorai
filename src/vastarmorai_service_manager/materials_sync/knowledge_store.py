@@ -309,18 +309,18 @@ def _pending_count(part, original):
     total = 0
     for kind in ("fact", "record", "observation"):
         decisions = evidence_projection.decisions(part, original, kind)
-        total += len(evidence_projection.values(part, kind)) - sum(
+        total += sum(value is not None for value in evidence_projection.values(part, kind)) - sum(
             p.get("manual") == "rejected" or evidence_projection.supported(p) for p in decisions.values())
     return total
 
 
 def _unverified_count(part):
     """Count candidates without a bound decision separately from reviewable proposals."""
-    facts = len(part.get("candidates", ()))
+    facts = sum(value is not None for value in part.get("candidates", ()))
     if "proofs" not in part:
         facts = max(0, facts - len(part.get("pending", ())))
-    return (facts + len(part.get("records", ())) + len(evidence_projection.values(part, "observation"))
-            - len(part.get("proofs", ())))
+    observations = sum(v is not None for v in evidence_projection.values(part, "observation"))
+    return facts + len(part.get("records", ())) + observations - len(part.get("proofs", ()))
 
 
 @lru_cache(maxsize=2)
@@ -436,6 +436,12 @@ def original(repository: Repository, id: str, *, revision: str | None = None,
 
 def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=None) -> bool:
     """Apply exact vetoes before checking the remaining machine approvals for overlap."""
+    from .knowledge_retained import _original
+
+    denied = evidence.denials if evidence else None
+    origin = _original(item) if denied and denied.manual else None
+    if origin:
+        holds = denied.scoped(origin, holds)
     changed = knowledge_decisions.restore(item, evidence) if evidence is not None else False
     if evidence is not None:
         changed |= evidence.safety.apply(item, data)
@@ -474,8 +480,15 @@ def _remove(item: dict, holds: dict[str, int] | set[str], evidence=None, data=No
                 changed = True
         # A retained edition can already contain the rejection with no new exact hit.
         automatic = len(part.get("automatic", ()))
-        review_overlap.defer(part)
+        portable = {fact for fact in part.get("automatic", ())
+                    if origin and denied.overlaps(origin, part["location"], fact)}
+        review_overlap.defer(part, portable)
         if len(part.get("automatic", ())) != automatic:
+            # A portable comparison has no rejected text to replay in project_facts.
+            # A withheld machine proof may still receive a fresh, independent human decision.
+            for index, decision in evidence_projection.decisions(part, item.get("skipLayout")).items():
+                if not decision.get("manual") and part["candidates"][index] in portable:
+                    decision["withheld"] = True
             changed = True
     return changed
 
@@ -607,6 +620,7 @@ def apply_holds(db: sqlite3.Connection, holds: dict[str, int], *, recover_previe
 
 
 def _record(repository: Repository, revision: str, keys: set[str], *, decisions=()) -> str:
+    from . import veto
     from .repository import _local_state, _update_observations
 
     with writer(repository.path) as db:
@@ -622,14 +636,20 @@ def _record(repository: Repository, revision: str, keys: set[str], *, decisions=
             "SELECT coalesce(max(json_extract(source,'$.knowledge.publishedAt')),0) FROM documents "
             "WHERE section='Knowledge'"
         ).fetchone()
-        # A renewed veto must invalidate a replacement preview even if the clock moved backwards.
-        recorded = max(time_ns(), latest)
-        for key in keys:
-            holds[key] = max(recorded, holds.get(key, 0) + 1)
-        holds[_PREVIEW_INDEX] = _index_stamp(holds)
         # The same owner can have different originals and attachments in retained editions.
         # Collect all affected bytes before publishing either copy of the vetoes.
+        before = db.total_changes
+        previews = veto.remember_manual(db, decisions)
+        added = db.total_changes != before
+        # A renewed veto must invalidate a replacement preview even if the clock moved backwards.
+        recorded = max(time_ns(), latest)
+        for key in keys | previews:
+            holds[key] = max(recorded, holds.get(key, 0) + 1)
+        holds[_PREVIEW_INDEX] = _index_stamp(holds)
         apply_holds(db, holds, recover_previews=True, decisions=decisions)
+        if added and database.read_head(db).epoch == head.epoch:
+            # The first hold still invalidates tickets when no public fact had to be rewritten.
+            db.execute("UPDATE publication SET epoch=epoch+1")
         _update_observations(db, HOLD_RECORD, holds)
         # Write the local safety record before the commit. A restart can replay it after an interruption.
         state.write_json(repository.path.with_suffix(".registration.json"), marker)
@@ -798,7 +818,7 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
             revocations.update(_preview_veto(current, row["location"]))
         if request.get("revoke"):
             decisions.append(item)
-        if (holds or revocations or evidence.owners or evidence.positions or evidence.safety
+        if (holds or revocations or evidence.owners or evidence.positions or evidence.safety or evidence.denials.manual
                 or any(knowledge_decisions.rows(item))
                 or any(map(review_safety.held, item["fragments"]))):
             if item["fragments"] is request["fragments"]:
@@ -812,10 +832,10 @@ def publish(repository: Repository, publisher: Publisher, items: list[dict], can
         fields(path, changes[path], sources[path])
     if not changes:
         return {"revision": head.revision, "counts": {"records": 0}}
-    targets = publisher.capture()
     revision = head.revision
     if revocations:
         revision = _record(repository, revision, revocations, decisions=decisions)
+    targets = publisher.capture()
     guard = {"activation": intent(sources, revision, cancelled)} if intent else {}
     version = None
     report = {"complete": True, "counts": {"records": len(changes)}}

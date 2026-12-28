@@ -174,11 +174,14 @@ def _local(path, uid, retained, pending):
             yield from db.execute(_LEGACY_WAITS)
 
 
-def transfer(copy, path, uid, inherited, moves, safety="{}"):
-    """Filter before writing bytes. The pair stamp binds ID, original, ordered links and edition."""
-    scope = dict(copy.execute(
-        "SELECT json_extract(source,'$.knowledge.stamp'),json_extract(source,'$.knowledge.id') "
+def transfer(copy, path, uid, inherited, moves, safety="{}", *, stamps: dict[str, tuple[str, str]]):
+    """Settle against original stamps first, then bind outcomes to the projected editions."""
+    target = set(copy.execute(
+        "SELECT json_extract(source,'$.knowledge.id'),json_extract(source,'$.knowledge.stamp') "
         "FROM documents WHERE section='Knowledge'"))
+    if set(stamps.values()) != target:
+        raise ValueError("迁出原件与审核状态不匹配")
+    scope = {before: entry for before, (entry, _) in stamps.items()}
     if not scope:
         return
     records = {stamp: value for stamp, value in _checked(json.loads(inherited)).items() if stamp in scope}
@@ -188,4 +191,11 @@ def transfer(copy, path, uid, inherited, moves, safety="{}"):
     if limited:
         copy.execute("INSERT INTO maintenance VALUES(?,?)", (knowledge_retained.RECORD, encode(limited)))
     if records:
-        copy.execute("INSERT INTO maintenance VALUES(?,?)", (RECORD, encode(_checked(records))))
+        projected = {}
+        for before, value in _checked(records).items():
+            _, stamp = stamps[before]
+            # Two editions may differ only in private fields. A waiting
+            # original must stay suspended even when both project identically.
+            if projected.get(stamp) != "waiting":
+                projected[stamp] = value
+        copy.execute("INSERT INTO maintenance VALUES(?,?)", (RECORD, encode(_checked(projected))))
