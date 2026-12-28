@@ -628,6 +628,7 @@ def test_http_tail_is_drained_without_changing_visible_token_time(tail, capsys, 
 
     def respond(request):
         assert request.headers["Authorization"] == "Bearer private-header"
+        assert json.loads(request.content)["max_tokens"] == latency.ANSWER_BUDGET > 128
         return httpx.Response(200, stream=Body(), headers={"x-request-id": "private-id"})
 
     def request(chat):
@@ -645,6 +646,8 @@ def test_http_tail_is_drained_without_changing_visible_token_time(tail, capsys, 
     output = capsys.readouterr().out
     assert "private" not in output and latency.SHORT_PROMPT not in output and "localhost" not in output
     record = json.loads(output)
+    assert record["sawReasoning"] and not record["budgetExhausted"]
+    assert record["answerBudget"] == latency.ANSWER_BUDGET
     assert record["firstTokenMs"] == 55 and record["firstTokenNs"] - record["startedNs"] == 55_000_000
     assert record["outcome"] == ("ok" if tail == "complete" else "failed")
     assert record["sawDone"] == (tail != "missing")

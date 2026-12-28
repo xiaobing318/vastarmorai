@@ -27,6 +27,9 @@ _PREFILL_ATTEMPTS = 3
 _WAVE_WAIT = 900
 IDLE_SECONDS = 5
 SHORT_PROMPT = "请只回答一个汉字，好。"
+# Some templates use reasoning tokens even when enable_thinking is false.
+# Allow the same answer budget for every model and time only visible text.
+ANSWER_BUDGET = 2048
 _OBSERVATION: ContextVar[dict | None] = ContextVar("foreground_observation", default=None)
 _SAFE_WORDS = {
     "latencySample", "latencySummary", "gatewayBaseline", "vision", "deep", "index", "wave", "crawl",
@@ -89,13 +92,15 @@ def _scores(baseline, measured):
 def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[str, float]:
     """Time the first visible token. Drain the stream to avoid overlapping trials."""
     body = {"model": model, "messages": [{"role": "user", "content": SHORT_PROMPT}],
-            "stream": True, "temperature": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False}}
+            "stream": True, "temperature": 0, "max_tokens": ANSWER_BUDGET,
+            "chat_template_kwargs": {"enable_thinking": False}}
     first = None
     done = False
     record = _OBSERVATION.get()
     started = time.monotonic_ns()
     if record is not None:
-        record.update(startedNs=started, sawDone=False)
+        record.update(startedNs=started, sawDone=False, answerBudget=ANSWER_BUDGET,
+                      sawReasoning=False, budgetExhausted=False)
     with chat.stream("POST", "/v1/chat/completions", json=body) as stream:
         stream.raise_for_status()
         for line in stream.iter_lines():
@@ -110,7 +115,13 @@ def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[st
                     record.update(sawDone=True, doneNs=time.monotonic_ns())
                 continue
             for choice in json.loads(data)["choices"]:
-                content = choice.get("delta", {}).get("content")
+                delta = choice.get("delta", {})
+                if record is not None:
+                    if delta.get("reasoning_content"):
+                        record["sawReasoning"] = True
+                    if choice.get("finish_reason") == "length":
+                        record["budgetExhausted"] = True
+                content = delta.get("content")
                 if first is None and content and content.strip():
                     first = time.monotonic_ns()
                     if record is not None:
