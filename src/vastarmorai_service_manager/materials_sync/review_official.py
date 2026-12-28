@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -201,26 +201,49 @@ def _previews(page, banned, holds):
             yield index
 
 
-def _entries(repository, revision=None, document=None):
+def generation(repository, revision):
+    """A new private interpretation or rejection can arrive between two pages of the same revision."""
+    with cache.reading(repository.path) as (db, head):
+        if head.revision != revision or head.pending is not None:
+            raise catalog.StaleRevision(_STALE)
+        return cache.local(db, head).generation
+
+
+def documents(repository, head):
+    """A direct link can precede the first list request or outlive the in-memory directory."""
+    with cache.reading(repository.path) as (db, current):
+        if current.revision != head.revision or current.pending is not None:
+            raise catalog.StaleRevision(_STALE)
+        slot = cache.local(db, current)
+        return tuple(cache.collect(db, current, slot, repository.vision_model).by_path)
+
+
+def _entries(repository, revision=None, document=None, *, summary=False):
     from .review_manual import preview_access
 
     entries, requested, excluded = [], {}, set()
     with catalog._view(repository.path, revision=revision) as (db, head, version, eligibility):
         if head.pending is not None:
             raise catalog.StaleRevision(_STALE)
-        items, failure = _fresh(db, head, repository.vision_model)
-        banned, holds = veto.previews(db)
-        grouped = defaultdict(list)
-        for row in items.values():
-            if row.get("error") or row["status"] == "rejected" and not row.get("opinionOnly"):
-                banned.add(row["sha256"])
-            if document is None or row["path"] == document:
-                grouped[row["path"]].append(row)
-        for path, group in grouped.items():
+        banned, holds = (set(), ()) if summary else veto.previews(db)
+        with cache.lock:
+            slot = cache.local(db, head)
+            queue = cache.collect(db, head, slot, repository.vision_model)
+            failure = slot.data.get("error")
+            banned.update(queue.banned)
+            paths = (document,) if document is not None else queue.by_path
+            grouped = {p: {key: queue.items[key] for key in queue.by_path.get(p, ())} for p in paths}
+        for path, items in grouped.items():
+            if not items:
+                continue
             page = _page(db, version, path, eligibility, items)
-            previews = set(_previews(page, banned, holds)) if page.authorized and page.numbers else set()
-            for row in group:
+            previews = (set(_previews(page, banned, holds))
+                        if not summary and page.authorized and page.numbers else set())
+            for row in items.values():
                 entry = _decision(row, page, failure)
+                if summary:
+                    yield entry, None
+                    continue
                 point = page.positions.get(row["id"])
                 pos = (path, point[0]) if point else None
                 if pos and pos[1] in previews and "original" in entry and (
@@ -229,6 +252,8 @@ def _entries(repository, revision=None, document=None):
                 elif pos and not row.get("opinionOnly"):
                     excluded.add(pos)
                 entries.append((entry, page if document else None, pos))
+    if summary:
+        return
     try:
         permitted = preview_access(repository, head, requested, excluded, repository.vision_model, official=True)
     except (OSError, ValueError, sqlite3.Error):
@@ -241,9 +266,14 @@ def _entries(repository, revision=None, document=None):
         yield entry, page
 
 
-def rows(repository):
+def summaries(repository, head):
+    return Counter((row["document"], row.get("title") or row["document"], row.get("state", row["status"]))
+                   for row, _ in _entries(repository, head.revision, summary=True))
+
+
+def rows(repository, *, document=None):
     """Release both read locks before the caller starts pagination or other work."""
-    return [entry for entry, _ in _entries(repository)]
+    return [entry for entry, _ in _entries(repository, document=document)]
 
 
 def _preview_point(repository, revision, document, index):

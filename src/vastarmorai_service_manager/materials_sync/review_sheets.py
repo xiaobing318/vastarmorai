@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
 import json
 import re
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 
 from . import catalog, review_manual, review_official
 
@@ -79,34 +82,81 @@ def _window(rows, page, page_size):
     return dict(total=len(rows), items=rows[start:start + page_size])
 
 
+def _generation(repository, channel, revision):
+    private = review_official.generation(repository, revision) if channel == "official" else None
+    return repository.vision_model, private
+
+
+@dataclass
+class _Directory:
+    lock: Lock = field(default_factory=Lock)
+    documents: dict = field(default_factory=dict)
+    sections: dict = field(default_factory=dict)
+
+
+@lru_cache(maxsize=4)
+def _directory(path, channel, revision, generation):
+    # Lists have no preview keys, grants, evidence texts or private operation bodies.
+    return _Directory()
+
+
+def _build(repository, channel, head, generation):
+    grouped = {}
+    for (document, title, status), total in _SOURCES[channel].summaries(repository, head).items():
+        key = _target(channel, document)
+        if key not in grouped:
+            grouped[key] = _summary(channel, key, dict(document=document, title=title))
+        counts = grouped[key]["counts"]
+        if status in counts or status == "blocked":
+            counts["restricted" if status == "blocked" else status] += total
+    rows = list(grouped.values())
+    rows.sort(key=lambda r: (-r["counts"]["pending"], r["title"], r["sheetId"]))
+    _head(repository, head.active, head.revision)
+    if generation != _generation(repository, channel, head.revision):
+        raise catalog.StaleRevision(_STALE)
+    return rows
+
+
+def _pages(repository, channel, head, generation, *, listing=False):
+    index = _directory(repository.path, channel, head.revision, generation)
+    with index.lock:
+        if not listing and channel == "official":
+            if not index.documents:
+                index.documents = {_target(channel, p): p for p in review_official.documents(repository, head)}
+            return index
+        if not index.sections:
+            rows = _build(repository, channel, head, generation)
+            index.documents = {r["sheetId"]: r.get("entryId") or r.get("path") for r in rows}
+            index.sections = {"all": rows, "pending": [r for r in rows if r["counts"]["pending"]],
+                              "restricted": [r for r in rows if r["counts"]["restricted"]]}
+    return index
+
+
 def listing(repository, channel, version, revision, state="pending", page=1, page_size=20):
     if channel not in _SOURCES or state not in ("pending", "restricted", "all"):
         raise ValueError("审核范围无效")
     head = _head(repository, version, revision)
-    grouped = {}
-    for row in _SOURCES[channel].rows(repository):
-        key = _target(channel, row["document"])
-        if key not in grouped:
-            grouped[key] = _summary(channel, key, row)
-        counts = grouped[key]["counts"]
-        status = row.get("state", row["status"])
-        if status in counts or status == "blocked":
-            counts["restricted" if status == "blocked" else status] += 1
+    generation = _generation(repository, channel, revision)
+    index = _pages(repository, channel, head, generation, listing=True)
+    result = deepcopy(_window(index.sections[state], page, page_size))
     _head(repository, version, revision)
-    rows = [r for r in grouped.values() if state == "all" or r["counts"][state]]
-    rows.sort(key=lambda r: (-r["counts"]["pending"], r["title"], r["sheetId"]))
-    return dict(version=version, revision=revision, epoch=head.epoch, **_window(rows, page, page_size))
+    if generation != _generation(repository, channel, revision):
+        raise catalog.StaleRevision(_STALE)
+    return dict(version=version, revision=revision, epoch=head.epoch, **result)
 
 
 def _document(scheduler, sheet, version, revision):
     repository, channel = scheduler.repository, origin(sheet)
     head = _head(repository, version, revision)
-    model, config = repository.vision_model, policy(scheduler.vision)
+    generation, config = _generation(repository, channel, revision), policy(scheduler.vision)
+    document = _pages(repository, channel, head, generation).documents.get(sheet)
+    if not document:
+        raise catalog.StaleRevision(_STALE)
     rows = {}
     summary = None
-    for row in _SOURCES[channel].rows(repository):
-        if _target(channel, row["document"]) != sheet:
-            continue
+    for row in _SOURCES[channel].rows(repository, document=document):
+        if row["document"] != document:
+            raise catalog.StaleRevision(_STALE)
         key = row["itemId"]
         if key in rows:
             raise ValueError("审核证据标识重复")
@@ -117,9 +167,9 @@ def _document(scheduler, sheet, version, revision):
             summary["counts"][public["state"]] += 1
         rows[key] = (public, row.get("previewIndex"))
     _head(repository, version, revision)
-    if not summary or model != repository.vision_model or config != policy(scheduler.vision):
+    if not summary or generation != _generation(repository, channel, revision) or config != policy(scheduler.vision):
         raise catalog.StaleRevision(_STALE)
-    stamp = digest([head.uuid, revision, head.epoch, model, config, summary, list(rows.values())])
+    stamp = digest([head.uuid, revision, head.epoch, generation[0], config, summary, list(rows.values())])
     return {**summary, "version": version, "revision": revision, "epoch": head.epoch, "snapshot": stamp}, rows
 
 
@@ -139,12 +189,17 @@ def preview(scheduler, sheet, version, revision, epoch, snapshot, item):
     if not _PREVIEWS.acquire(blocking=False):
         raise RuntimeError("原件预览繁忙")
     try:
+        channel = origin(sheet)
+        generation, config = _generation(scheduler.repository, channel, revision), policy(scheduler.vision)
         summary, rows = checked(scheduler, sheet, version, revision, epoch, snapshot)
         if item not in rows or not rows[item][0]["original"].get("preview"):
             raise ValueError("该位置不能预览")
         owner = summary.get("entryId") or summary["path"]
         data = processor(sheet).preview(scheduler.repository, revision, owner, rows[item][1])
         _head(scheduler.repository, version, revision)
+        if (generation != _generation(scheduler.repository, channel, revision)
+                or config != policy(scheduler.vision)):
+            raise catalog.StaleRevision(_STALE)
         return data
     finally:
         _PREVIEWS.release()

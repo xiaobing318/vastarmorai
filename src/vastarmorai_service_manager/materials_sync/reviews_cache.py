@@ -85,6 +85,8 @@ class Queue:
     cursor: int = 0
     attachments: dict[str, list[dict]] = field(default_factory=dict)
     linked: set[tuple] = field(default_factory=set)
+    by_path: dict[str, list[str]] = field(default_factory=dict)
+    banned: set[str] = field(default_factory=set)
 
     def peek(self) -> dict | None:
         return self.images[self.cursor] if self.cursor < len(self.images) else None
@@ -100,6 +102,9 @@ class Queue:
                 if position in self.linked:
                     return
             self.items[row["id"]] = row
+            self.by_path.setdefault(row["path"], []).append(row["id"])
+            if row.get("error") or row["status"] == "rejected" and not row.get("opinionOnly"):
+                self.banned.add(row["sha256"])
             self.counts[row["status"]] += 1
             if row["status"] == "pending" and not reviewed(row):
                 self.counts["unverified"] += 1
@@ -138,10 +143,12 @@ class Local:
     dirty: int = 0
     queue: Queue | None = None
     window: ImageWindow | None = None
+    generation: object = field(default_factory=object)
 
     def save(self, *, flush: bool = False) -> None:
         if self.data.get("error"):
             raise ValueError(self.data["error"])
+        self.generation = object()
         self.dirty += 1
         if flush or self.dirty >= 20:
             self.flush()

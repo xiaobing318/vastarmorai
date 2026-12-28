@@ -1,8 +1,10 @@
 """Review model opinions in one sealed, manually supplied original."""
 
+from collections import Counter
 from concurrent.futures import CancelledError
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
 import json
 import re
@@ -183,7 +185,7 @@ def _status(point, permitted, conflicts):
         return "blocked", [], "原件不完整或受限"
     choices = ["original", "guide"] if _guideable(point) else ["original"]
     if (decision.get("decision") == "conflict" or "冲突" in part.get("deferred", {}).get(point.text, "")
-            or point.text in conflicts.get((item["id"], point.fragment), ())):
+            or (item["id"], point.fragment, decision["digest"]) in conflicts):
         return "blocked", [], "现有证据互相冲突"
     if "stage" in decision and proof.supported(decision):
         return "approved", choices, ""
@@ -201,33 +203,42 @@ def _head(db, version, revision):
     return head
 
 
-def _candidates(repository, version, revision):
+def _candidates(repository, version, revision, *, document=None, conflicts=None):
     """Check pending proposals against the same dataset before offering or accepting them."""
     points, views = [], {}
     with database.reader(repository.path) as db:
-        head = _head(db, version, revision)
-        for source, restriction in db.execute(
-            "SELECT source,restriction FROM documents WHERE version=? AND section='Knowledge' ORDER BY title,path",
-            (head.active,),
-        ):
+        _head(db, version, revision)
+        query = "SELECT source,restriction FROM documents WHERE version=? AND section='Knowledge'"
+        args = (version,)
+        if document is not None:
+            query += " AND path=?"
+            args += (store._path(document),)
+        for source, restriction in db.execute(query + " ORDER BY title,path", args):
             item = json.loads(source)["knowledge"]
-            if item["stamp"] != database.pair_stamp(item):
+            if item["stamp"] != database.pair_stamp(item) or document is not None and item["id"] != document:
                 raise catalog.StaleRevision(_STALE)
             item["restriction"] = restriction
-            view = views[item["id"]] = database.serving_pair(item)
+            if document is None:
+                view = views[item["id"]] = database.serving_pair(item)
             excluded = unavailable_frames(item)
             for point in _points(item):
                 permitted = _permitted(point, excluded)
                 points.append((point, permitted))
-                if (permitted and point.kind == "fact" and point.decision.get("decision") == "uncertain"
+                if (document is None and permitted and point.kind == "fact"
+                        and point.decision.get("decision") == "uncertain"
                         and "manual" not in point.decision and _witness(point)):
                     view["fragments"][point.fragment].setdefault("facts", []).append(point.text)
-    conflicts = knowledge_conflicts.disputes(views)
+    if document is None:
+        if conflicts is None:
+            conflicts = set()
+        conflicts.update((owner, number, proof.digest(value))
+                         for (owner, number), values in knowledge_conflicts.disputes(views).items()
+                         for value in values)
     for point, permitted in points:
         yield point, permitted, _status(point, permitted, conflicts)
 
 
-def _preview_access(repository, head, candidates):
+def _positions(candidates):
     """Remove only this administrative pending-opinion gate, never a physical image veto."""
     requested, excluded = {}, set()
     for point, permitted, (_, choices, _) in candidates:
@@ -240,16 +251,81 @@ def _preview_access(repository, head, candidates):
             excluded.add(pos)
         elif _guideable(point):
             requested[pos] = point
+    return requested, excluded
+
+
+def _name(item):
+    return item["name"].split("?", 1)[0].rsplit("/", 1)[-1][:256] or "网页资料"
+
+
+@dataclass(frozen=True)
+class _Index:
+    counts: Counter
+    conflicts: frozenset
+    requested: frozenset
+    excluded: frozenset
+
+
+@lru_cache(maxsize=4)
+def _index(repository, version, revision):
+    """Keep counts, disputes and physical positions. Never cache unpublished text or grants."""
+    conflicts, counts = set(), Counter()
+    candidates = list(_candidates(repository, version, revision, conflicts=conflicts))
+    for point, _, (status, _, _) in candidates:
+        state = "automatic" if status == "approved" and "manual" not in point.decision else status
+        counts[point.item["id"], _name(point.item), state] += 1
+    requested, excluded = _positions(candidates)
+    return _Index(counts, frozenset(conflicts), frozenset(requested), frozenset(excluded))
+
+
+def summaries(repository, head):
+    return _index(repository, head.active, head.revision).counts
+
+
+def _document(repository, head, document):
+    index = _index(repository, head.active, head.revision) if document is not None else None
+    candidates = list(_candidates(repository, head.active, head.revision, document=document,
+                                  conflicts=index.conflicts if index else None))
+    requested, excluded = _positions(candidates)
     model = next(iter(requested.values())).item["model"] if requested else None
-    return preview_access(repository, head, requested, excluded, model)
+    if index:
+        excluded.update(index.excluded)
+    try:
+        previews = preview_access(repository, head, requested, excluded, model,
+                                  eligible=index.requested if index else None)
+    except (OSError, ValueError, sqlite3.Error):
+        previews = {}
+    return candidates, previews
 
 
-def preview_access(repository, head, requested, excluded, model, *, official=False):
+@lru_cache(maxsize=2)
+def _intake(repository, uid):
+    # preview_store.view rechecks the queue, barriers, local denials and policy on each call.
+    intake = Intake(repository)
+    if intake.uid != uid:
+        raise catalog.StaleRevision(_STALE)
+    return intake
+
+
+@lru_cache(maxsize=2)
+def _uninitialized(intake, revision, model, official):
+    source = database.snapshot(intake.repository.path)
+    if source.head.revision != revision or source.head.pending is not None:
+        raise catalog.StaleRevision(_STALE)
+    snapshot = database_index.build_snapshot(source)
+    frames = preview_store._frames(intake, snapshot, model)
+    limits = (official_previews.blocked(snapshot, set()) if official
+              else knowledge_previews.blocked(snapshot.knowledge))
+    limits.update(pos for pos, frame in frames.items() if frame.official != official)
+    return frames, limits
+
+
+def preview_access(repository, head, requested, excluded, model, *, official=False, eligible=None):
     """Administrative previews share physical holds and veto aliases across both intake routes."""
     if not requested:
         return {}
     excluded = set(excluded)
-    intake = Intake(repository)
+    intake = _intake(repository, head.uuid)
     policy = None
     if intake.path.exists():
         with preview_store.history(intake.path, intake.uid) as db:
@@ -262,7 +338,7 @@ def preview_access(repository, head, requested, excluded, model, *, official=Fal
         if state.unknown or state.policy != policy or official and state.rejected is None:
             return {}
         frames, banned, holds = state.frames, state.banned, state.holds
-        excluded.update(state.exclusions - requested.keys())
+        limits = state.exclusions
     else:
         # A newly imported library can precede the first private preview queue.
         # Do not create it on a read or ignore portable denials in that interval.
@@ -270,29 +346,21 @@ def preview_access(repository, head, requested, excluded, model, *, official=Fal
             _head(db, head.active, head.revision)
             banned, holds = veto.previews(db)
         holds |= store.preview_holds(repository.path, head.uuid)
-        snapshot = database_index.build_snapshot(database.snapshot(repository.path))
-        frames = preview_store._frames(intake, snapshot, model)
-        limits = (official_previews.blocked(snapshot, set()) if official
-                  else knowledge_previews.blocked(snapshot.knowledge))
-        excluded.update(limits - requested.keys())
-        excluded.update(pos for pos, frame in frames.items() if frame.official != official)
+        frames, limits = _uninitialized(intake, head.revision, model, official)
+    excluded.update(limits - (eligible if eligible is not None else requested.keys()))
     blocked = preview_store._blocked_frames(intake, head.revision, frames, excluded, banned, holds)
     return {pos: p for pos, p in requested.items()
             if pos in frames and frames[pos].official == official and frames[pos].key not in blocked}
 
 
-def rows(repository):
+def rows(repository, *, document=None):
     """Return bounded administrator views. Never embed an original or a private draft."""
     head = repository.head()
-    candidates = list(_candidates(repository, head.active, head.revision))
-    try:
-        previews = _preview_access(repository, head, candidates)
-    except (OSError, ValueError, sqlite3.Error):
-        previews = {}
+    candidates, previews = _document(repository, head, document)
     catalog.ensure(repository.path, revision=head.revision)
     for point, permitted, (status, choices, reason) in candidates:
         part, item = point.part, point.item
-        name = item["name"].split("?", 1)[0].rsplit("/", 1)[-1][:256] or "网页资料"
+        name = _name(item)
         original = dict(name=name, sha256=item["digest"], visual=bool(part.get("visual")))
         row = dict(itemId=point.key, document=item["id"], title=name, location=part["location"],
                    text=point.text[:1600] if permitted else "受限内容", status=status, choices=choices,
@@ -501,11 +569,7 @@ def preview(repository, revision, document, index):
         raise catalog.StaleRevision(_STALE)
 
     def target():
-        candidates = _candidates(repository, head.active, revision)
-        try:
-            allowed = _preview_access(repository, head, candidates)
-        except (OSError, ValueError, sqlite3.Error):
-            raise catalog.StaleRevision(_STALE) from None
+        _, allowed = _document(repository, head, document)
         if (document, index) not in allowed:
             raise catalog.StaleRevision(_STALE)
         return allowed[document, index]
