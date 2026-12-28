@@ -498,10 +498,12 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
             print(f"Private {model_name} {gateway} and admin {origin} ready", flush=True)
             from tests import materials_resources
 
-            with materials_watch.watching(root, env, runtime), materials_resources.monitor(runtime):
+            with materials_watch.watching(root, env, runtime), materials_resources.monitor(runtime) as peaks:
                 yield client, gateway, db, password
                 if standard_embedding and (not getattr(args, "browser", False) or status(client)["hybridStatus"] == "ready"):
                     model_presets.verify_embedding(config, args.models_root, runtime["runId"])
+            if sink := getattr(args, "record_peaks", None):
+                sink(peaks)
     except Exception as exc:
         # Never echo raw command output, gateway credentials or private request logs.
         try:

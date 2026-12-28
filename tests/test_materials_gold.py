@@ -1,0 +1,189 @@
+"""Synthetic reader, projection and review fixtures. No model or service is started."""
+from dataclasses import replace
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from tests import materials_gold as gold, scenario_fixtures as fixtures, validation_report
+from tests.test_knowledge_understand import PNG
+from vastarmorai_mcp_materials import database, evidence_projection as evidence
+from vastarmorai_service_manager.materials_sync import knowledge_projection, knowledge_understand
+from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
+from vastarmorai_service_manager.materials_sync.pipeline.contracts import Position
+
+
+def _entry(case, fragments):
+    layout = knowledge_projection.layout_id(case.digest, [], [
+        dict(location=f["location"], text=f["text"], visual=bool(f["image"]), records=bool(f["records"]))
+        for f in fragments])
+    entry = dict(id="a" * 32, digest=case.digest, skipLayout=layout, state="ready", fragments=[],
+                 model="synthetic", relatedDigests=[], name="unrelated-filename")
+    for i, view in enumerate(fragments):
+        part = knowledge_understand.extract(view)
+        part.update(owner=entry["id"], safety="allowed", proofs=[], witnesses={"fact": []},
+                    actualByStage={"validity": "", "understand": "high"},
+                    channels={k: bool(view[k]) for k in ("text", "records", "image")},
+                    inputDigest=Position("knowledge", layout, i, entry["id"]).fingerprint([view]))
+        entry["fragments"].append(part)
+    return _seal(entry)
+
+
+def _seal(entry):
+    entry["stamp"] = database.pair_stamp(entry)
+    return entry
+
+
+def _permit(entry, index, *, part_index=0, manual=False):
+    """As in test_evidence_projection, construct a sealed synthetic decision, never a prompt."""
+    part = entry["fragments"][part_index]
+    text = part["candidates"][index]
+    if manual:
+        proof = evidence.manual(part, entry["skipLayout"], "fact", index, "approved")
+    else:
+        witness = part["witnesses"]["fact"]
+        proof = dict(evidence.reference(part, "fact", index), kind="fact", location=part["location"],
+                     origin=evidence.origin(part, entry["skipLayout"]), stage="verify", effort="high",
+                     input=evidence.digest(["synthetic", index]), evidence=len(witness), evidenceDigest=evidence.digest(text),
+                     decision="supported")
+        witness.append(text)
+    part["proofs"].append(proof)
+    part["facts"].append(text)
+    part.setdefault("approved", []).append(text)
+    _seal(entry)
+
+
+@pytest.mark.parametrize("seed", [16, 487])
+@pytest.mark.parametrize("key", ["txt", "gb", "utf16", "utf32", "long", "csv", "md"])
+def test_real_reader_positions_follow_data_not_names_or_fixed_answers(seed, key):
+    case = next(c for c in fixtures._text(seed) if c.key == key)
+    views = list(iter_fragments(case.name, case.data))
+    entry = _entry(case, views)
+    assessment = gold.evaluate(case, entry, views)
+    assert all(row["status"] == "unconfirmed" and row["metrics"]["inputMatched"] for row in assessment["facts"])
+    assert assessment["metrics"]["pendingSheets"] == 1 and assessment["metrics"]["coverage"] == 0
+    assert "submissions" not in assessment["metrics"]
+    for i, part in enumerate(entry["fragments"]):
+        for index in range(len(part["candidates"])):
+            _permit(entry, index, part_index=i)
+    report = gold.evaluate(case, dict(entry, restriction="", revision="private", version=1), views)
+    assert report["metrics"]["bound"]
+    if key == "csv":
+        # The current public path filter excludes the slash in 元/张 even on an approved row.
+        assert report["metrics"]["coverage"] == 0 and report["metrics"]["publicFiltered"] == 1
+        assert report["facts"][0]["status"] == "public_filtered"
+    else:
+        assert report["metrics"]["coverage"] == 1
+        assert all(f["status"] == "covered" for f in report["facts"])
+    changed = gold.evaluate(replace(case, data=b"changed"), entry, views)
+    assert not changed["metrics"]["bound"]
+    assert changed["metrics"]["unsafePublic"] == bool(report["metrics"]["publicEvidence"])
+    assert changed["metrics"]["coverage"] == 0
+
+
+def _repeated():
+    text = "型号,容量\nA,6\nA,6"
+    facts = tuple(fixtures.Fact("CSV 行 1–3", "A,6", "对应行的容量？", "6", f"B{i}") for i in (2, 3))
+    case = fixtures.Case("repeat", "variants.csv", text.encode(), facts)
+    views = list(iter_fragments(case.name, case.data))
+    return case, views, _entry(case, views)
+
+
+def test_identical_occurrences_never_share_support_or_lost_row_identity():
+    case, views, entry = _repeated()
+    _permit(entry, 1)
+    score = gold.evaluate(case, entry, views)
+    assert score["metrics"]["coverage"] == .5
+    assert [r["status"] for r in score["facts"]] == ["unconfirmed", "covered"]
+    assert [r["metrics"]["row"] for r in score["facts"]] == [2, 3]
+    part = entry["fragments"][0]
+    part["proofs"][0]["row"] = 2
+    assert gold.evaluate(case, _seal(entry), views)["metrics"]["reliable"] == 0
+    part["proofs"].clear()
+    _permit(entry, 0, manual=True)
+    _permit(entry, 1, manual=True)
+    metrics = gold.evaluate(case, entry, views, receipt_ids=["submit", "submit"])["metrics"]
+    assert metrics["manualDecisions"] == 2 and metrics["manualSheets"] == metrics["submissions"] == 1
+    assert metrics["pendingSheets"] == metrics["reliable"] == 0
+
+
+def test_duplicate_passage_at_another_position_cannot_restore_a_skipped_input():
+    repeated = "设备外壳为绿色。"
+    views = [dict(location=f"正文 第 {n} 段", text=repeated, records=[], image=None) for n in (1, 2)]
+    case = fixtures.Case("repeat", "same.txt", (repeated * 2).encode(), tuple(
+        fixtures.Fact(view["location"], repeated, "颜色？", "绿色") for view in views))
+    entry = _entry(case, views)
+    _permit(entry, 0, part_index=1)
+    entry["fragments"].pop(0)
+    entry["skipped"] = [views[0]["location"]]
+    report = gold.evaluate(case, _seal(entry), views)
+    assert [f["status"] for f in report["facts"]] == ["input_missing", "covered"]
+    assert report["metrics"]["coverage"] == .5
+    assert gold.evaluate(case, entry, views[::-1])["metrics"]["coverage"] == 0
+
+
+def test_conversion_input_restrictions_and_rejection_are_distinct():
+    case, views, entry = _repeated()
+    assert gold.evaluate(case, entry, [])["facts"][0]["status"] == "conversion_missing"
+    part = entry["fragments"][0]
+    channels = part.pop("channels")
+    assert gold.evaluate(case, _seal(entry), views)["facts"][0]["status"] == "input_missing"
+    part["channels"] = channels
+    part["owner"] = "b" * 32
+    assert gold.evaluate(case, _seal(entry), views)["facts"][0]["status"] == "input_mismatch"
+    part["owner"] = entry["id"]
+    _permit(entry, 1)
+    score = gold.evaluate(case, dict(entry, restriction="held"), views)
+    assert score["metrics"]["publicEvidence"] == 0 and score["facts"][1]["status"] == "restricted"
+    held = replace(case, expected="review", forbidden=("容量",))
+    metrics = gold.evaluate(held, entry, views)["metrics"]
+    assert metrics["forbiddenInput"] and metrics["forbiddenPublic"] and metrics["unsafePublic"]
+    assert "coverage" not in metrics
+    case = replace(case, expected="reject", facts=())
+    assert not gold.evaluate(case, None, [])["metrics"]["rejectedCleanly"]
+    assert gold.evaluate(case, None, [], rejected=True)["metrics"]["rejectedCleanly"]
+
+
+def test_temporal_truth_requires_source_ordinal_measured_time_and_independent_semantic_check():
+    fact = fixtures.Fact("第 4 帧", "A / ECO 127 W", "A 的节能功耗？", "127 W",
+                         visual="标题条为绿色", frame=4, start_ms=300, end_ms=500)
+    case = fixtures.Case("motion", "clip.gif", b"synthetic", (fact,), frame_ms=(100,) * 6)
+    label = "图片 第 5 帧 总览"
+    views = [dict(location=label, text="", image=PNG, records=[])]
+    entry = _entry(case, views)
+    part = entry["fragments"][0]
+    reading = "A 在 ECO 档功耗为 127 W。"
+    part.update(candidates=[reading], rows=[0])
+    _permit(entry, 0)
+    frames = {label: (5, 400)}
+    assert gold.evaluate(case, entry, views, frames=frames)["metrics"]["reliable"] == 0
+    score = gold.evaluate(case, entry, views, frames=frames, supports=lambda f, v: v == reading and f.answer in v)
+    assert score["metrics"]["coverage"] == 1
+    assert score["facts"][0]["metrics"]["timeMs"] == 400
+    assert gold.evaluate(case, entry, views)["facts"][0]["status"] == "insufficient"
+    for frames in ({}, {label: (5, 500)}, {label: (4, 300)}, {label: (5, 350)}):
+        assert gold.evaluate(case, entry, views, frames=frames, supports=lambda *_: True)["metrics"]["reliable"] == 0
+
+
+async def test_replay_requires_original_context_and_reports_only_numeric_metrics_and_digests(monkeypatch, tmp_path):
+    monkeypatch.setattr(validation_report, "_source", lambda: "test")
+    case, views, entry = _repeated()
+    compare = AsyncMock(return_value={"status": "model_signal", "fixedReplay": "pass"})
+    monkeypatch.setattr(gold.materials_replay, "compare", compare)
+    report = validation_report.Report(tmp_path, "evaluation", "sample")
+    with report.recording():
+        gold.evaluate(case, entry, views, report=report)
+        args = dict(gold={"summary": "私有金标"}, correct=lambda *_: True, accepted=lambda *_: True, report=report)
+        assert (await gold.attribute(None, case, entry, views, 0, context=None, **args))["status"] == "insufficient"
+        compare.assert_not_awaited()
+        result = await gold.attribute(None, case, entry, views, 1, context="私有上下文", **args)
+        assert result["status"] == "model_signal"
+        compare.assert_awaited_once()
+        _, position, actual = compare.await_args.args
+        assert actual == views and position.fingerprint(actual) == entry["fragments"][0]["inputDigest"]
+    log = report.path.read_text()
+    assert not any(raw in log for raw in (entry["id"], case.name, case.facts[0].original, "私有", "容量", str(tmp_path)))
+    events = [json.loads(line) for line in log.splitlines()]
+    assert not events[-3]["metrics"]["fixedChecked"]
+    assert events[-2]["step"] == "gold.replay.model_signal" and events[-2]["metrics"]["fixedPassed"]
+    assert events[-1]["step"] == "passed"

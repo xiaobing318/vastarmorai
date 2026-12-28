@@ -55,7 +55,7 @@ class Peaks:
 
 
 @contextmanager
-def monitor(runtime: dict, interval: float = 1.0) -> Iterator[None]:
+def monitor(runtime: dict, interval: float = 1.0) -> Iterator[Peaks]:
     """Run alongside the workload. Neither the shutdown signal nor cleanup waits for a sampling interval."""
     owner = runtime["supervisor"]
     end = threading.Event()
@@ -70,7 +70,7 @@ def monitor(runtime: dict, interval: float = 1.0) -> Iterator[None]:
     thread = threading.Thread(target=collect, name="materials-resources")
     thread.start()
     try:
-        yield
+        yield peaks
     finally:
         end.set()
         thread.join()
