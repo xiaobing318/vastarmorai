@@ -150,14 +150,12 @@ jobs:
                              env=env, check=True)
           PY
 
-      - name: Test both UIs, render Mermaid diagrams and run all suites
+      - name: Test both UIs and render Mermaid diagrams
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --BuildUi
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Test
           else
             bash ./vastarmorai-dev.sh --BuildUi
-            bash ./vastarmorai-dev.sh --Test
           fi
 
       - name: Build and record the staged package digest
@@ -174,6 +172,14 @@ jobs:
         env:
           BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}
         run: '"$PROJECT_PYTHON" -I -B scripts/verify-ci-package.py'
+
+      - name: Run all suites before accepting or exchanging any artifact
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Test
+          else
+            bash ./vastarmorai-dev.sh --Test
+          fi
 
       - name: Store this attempt's verified package and its manifest
         if: needs.resolve.outputs.tag != ''

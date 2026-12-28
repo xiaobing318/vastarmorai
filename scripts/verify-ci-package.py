@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tomllib
 
+from vastarmorai_service_manager.update_package import MAX_SIZE
+
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 
@@ -26,9 +28,13 @@ def main() -> None:
         raise SystemExit("Missing or invalid package digest from the build step")
     if package.is_symlink() or not package.is_file():
         raise SystemExit("Expected the native package produced by the build step")
+    size = package.stat().st_size
+    if not 0 < size <= MAX_SIZE:
+        raise SystemExit("Invalid release package size")
     with package.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise SystemExit("Package changed between build and verification")
+    print(f"Native package {package.name} {size} bytes SHA-256 {digest}", flush=True)
     command = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./vastarmorai-dev.ps1"]
                if WINDOWS else ["bash", "./vastarmorai-dev.sh"])
     subprocess.run([*command, "--VerifyPackage", "--Package", str(package), "--Sha256", digest,
