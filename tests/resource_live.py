@@ -27,6 +27,7 @@ def _request(url: str, model: str, key: str, marker: str) -> dict:
         started = time.monotonic()
         first = None
         frames = 0
+        saw_done = False
         with chat.stream("POST", "/v1/chat/completions", json={
             "model": model, "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 1800, "temperature": 0, "stream": True,
@@ -37,13 +38,17 @@ def _request(url: str, model: str, key: str, marker: str) -> dict:
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
-                    break
+                    # Consume the HTTP tail too. Closing after the SSE sentinel can
+                    # race the final chunk and be reported as a client disconnect.
+                    saw_done = True
+                    continue
+                assert not saw_done, "Unexpected SSE data after completion"
                 row = json.loads(data)
                 if row.get("choices") and row["choices"][0].get("delta"):
                     frames += 1
                     if first is None:
                         first = time.monotonic()
-        assert first is not None and frames
+        assert first is not None and frames and saw_done
         return {"frames": frames, "firstMs": round(1000 * (first - started), 1),
                 "streamMs": round(1000 * (time.monotonic() - started), 1)}
 
@@ -62,7 +67,11 @@ def _wait(client: httpx.Client, model: str, predicate, *, timeout: int = 65):
                 return report, current, row
         if time.monotonic() >= deadline:
             states = [(item["name"], item["status"]) for item in report["samples"][-1]["models"]] if report["samples"] else []
-            raise TimeoutError(f"未等到预期资源样本 {states}，请求记录 {len(report['requests'])} 条")
+            outcomes = [(r["route"], r["outcome"], r["status"]) for r in report["requests"]]
+            series = [r for point in report["samples"] for r in point["models"] if r["name"] == model]
+            rates = [r.get("generationTps") for r in series if r.get("generationTps") is not None]
+            raise TimeoutError(f"未等到预期资源样本 {states}，请求摘要 {outcomes}，"
+                               f"有效生成窗口 {len(rates)}，峰值 {max(rates, default=None)}")
         time.sleep(.5)
 
 
