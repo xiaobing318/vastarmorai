@@ -86,7 +86,7 @@ jobs:
       - name: Prepare WiX for the per-user MSI
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
+        run: &prepare-wix |
           $tools = Join-Path $env:RUNNER_TEMP 'wix-tools'
           dotnet tool install wix --tool-path $tools --version 7.0.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -96,7 +96,7 @@ jobs:
 
       - name: Prepare Debian packaging tools and Qt WebEngine libraries
         if: runner.os == 'Linux'
-        run: |
+        run: &prepare-deb |
           bash scripts/prepare-ci-zstd.sh
           sudo apt-get -o APT::Architecture-Variants=amd64v1 install -y --no-install-recommends dpkg util-linux \
             gcc make binutils apparmor bubblewrap libseccomp2 libcairo2 libharfbuzz0b \
@@ -108,7 +108,7 @@ jobs:
             libxshmfence1 libpulse0 libxkbfile1 libxcb-dri3-0 libgssapi-krb5-2 libatomic1 libwayland-server0
 
       - name: Prepare and check the project-local environment
-        run: |
+        run: &prepare-project |
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           if [[ "$RUNNER_OS" == Windows ]]; then
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Setup
@@ -119,11 +119,11 @@ jobs:
           fi
 
       - name: Prepare verified Chrome for Testing
-        run: '"$PROJECT_PYTHON" -I -B scripts/chrome.py --install --github-env'
+        run: &prepare-chrome '"$PROJECT_PYTHON" -I -B scripts/chrome.py --install --github-env'
 
       - name: Permit the pinned Chrome sandbox on Ubuntu
         if: runner.os == 'Linux'
-        run: |
+        run: &permit-chrome |
           [[ "$CHROME_BIN" =~ ^/[a-zA-Z0-9._/-]+$ && "$CHROME_BIN" == "$GITHUB_WORKSPACE"/.build-tools/chrome-for-testing/*/chrome-linux64/chrome ]]
           test "$(realpath "$CHROME_BIN")" = "$CHROME_BIN"
           profile="$(mktemp "$RUNNER_TEMP/vai-chrome.XXXXXXXX")"
@@ -157,6 +157,10 @@ jobs:
               tools = stage_converters(Path(work) / "converters",
                                        check_office=lambda root: check(root, "-k", "test_packaged_impress"))
               check(tools, "-k", "not test_packaged_impress")
+              subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "-q", "--tb=short",
+                              "tests/test_knowledge_motion.py", "tests/test_manual_office.py",
+                              "tests/test_knowledge_frames.py", "tests/test_materials_conversion_matrix.py"],
+                             env=dict(os.environ, VASTARMORAI_TEST_CONVERTERS=str(tools)), check=True)
           PY
 
       - name: Test both UIs and render Mermaid diagrams
@@ -167,9 +171,12 @@ jobs:
             bash ./vastarmorai-dev.sh --BuildUi
           fi
 
+      - name: Commit mixed document reviews in two Chrome sessions
+        run: '"$PROJECT_PYTHON" -I -B tests/review_browser.py'
+
       - name: Build and record the staged package digest
         id: package
-        run: |
+        run: &build-native |
           if [[ "$RUNNER_OS" == Windows ]]; then
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Build --SkipSync
           else
@@ -202,16 +209,17 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      - name: Generate a synthetic materials export
+      - name: Generate synthetic single-edition and full materials exports
         if: needs.resolve.outputs.materials == 'true'
         run: '"$PROJECT_PYTHON" -I -B tests/materials_exchange.py create'
 
-      - name: Store the synthetic database and checksum for the other platform
+      - name: Store only the synthetic exports and checksums for the other platform
         if: needs.resolve.outputs.materials == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: materials-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
           path: |
+            ${{ runner.temp }}/materials-exchange/edition.sqlite3
             ${{ runner.temp }}/materials-exchange/materials.sqlite3
             ${{ runner.temp }}/materials-exchange/exchange.json
           if-no-files-found: error
@@ -219,22 +227,22 @@ jobs:
 
       - name: Clean up the exported sample
         if: always() && needs.resolve.outputs.materials == 'true'
-        run: |
+        run: &clean-exchange |
           if [[ -d "$RUNNER_TEMP/materials-exchange" ]]; then
-            rm -f -- "$RUNNER_TEMP/materials-exchange/"{materials.sqlite3,exchange.json}
+            rm -f -- "$RUNNER_TEMP/materials-exchange/"{edition.sqlite3,materials.sqlite3,exchange.json}
             rmdir "$RUNNER_TEMP/materials-exchange"
           fi
 
       - name: Remove the temporary Chrome sandbox profile
         if: always() && runner.os == 'Linux'
-        run: |
+        run: &remove-chrome-profile |
           if [[ -n "$CHROME_PROFILE" && -f "$CHROME_PROFILE" ]]; then
             trap 'rm -f -- "$CHROME_PROFILE"' EXIT
             sudo apparmor_parser -R -K "$CHROME_PROFILE"
           fi
 
   materials-exchange:
-    name: Read the ${{ matrix.producer }} materials sample on ${{ matrix.runner }}
+    name: Import ${{ matrix.producer }} materials with the native CLI on ${{ matrix.runner }}
     needs: [resolve, build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -254,6 +262,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       PROJECT_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -262,26 +271,38 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
-      - name: Prepare only runtime dependencies for the exchange
+      # Each receiver builds and validates the same commit locally, including on pull requests.
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         if: needs.resolve.outputs.materials == 'true'
-        run: |
-          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-          host_python=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then host_python=python; fi
-          config="$RUNNER_TEMP/exchange-config.json"
-          trap 'rm -f -- "$config"' EXIT
-          "$host_python" -I -B - <<'PY' > "$config"
-          import json
-          from pathlib import Path
-          config = json.loads(Path("scripts/build-config.json").read_bytes())
-          config["dependencyGroups"] = []
-          print(json.dumps(config))
-          PY
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./vastarmorai-dev.ps1 --Setup --BuildConfig "$config"
-          else
-            bash ./vastarmorai-dev.sh --Setup --BuildConfig "$config"
-          fi
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Prepare WiX for the receiving MSI
+        if: needs.resolve.outputs.materials == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: *prepare-wix
+
+      - name: Prepare Debian packaging tools and runtime libraries
+        if: needs.resolve.outputs.materials == 'true' && runner.os == 'Linux'
+        run: *prepare-deb
+
+      - name: Verify the source commit and prepare the build environment
+        if: needs.resolve.outputs.materials == 'true'
+        run: *prepare-project
+
+      - name: Prepare verified Chrome for Testing
+        if: needs.resolve.outputs.materials == 'true'
+        run: *prepare-chrome
+
+      - name: Permit the pinned Chrome sandbox on Ubuntu
+        if: needs.resolve.outputs.materials == 'true' && runner.os == 'Linux'
+        run: *permit-chrome
+
+      - name: Rebuild the receiving platform's package and record its digest
+        if: needs.resolve.outputs.materials == 'true'
+        id: package
+        run: *build-native
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.resolve.outputs.materials == 'true'
@@ -289,17 +310,19 @@ jobs:
           name: materials-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.producer }}
           path: ${{ runner.temp }}/materials-exchange
 
-      - name: Verify offline import, original bytes and MCP results
+      - name: Verify the native package and exercise both exports through its frozen CLI
         if: needs.resolve.outputs.materials == 'true'
+        env:
+          BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}
         run: '"$PROJECT_PYTHON" -I -B tests/materials_exchange.py verify'
 
       - name: Clean up the imported sample
         if: always() && needs.resolve.outputs.materials == 'true'
-        run: |
-          if [[ -d "$RUNNER_TEMP/materials-exchange" ]]; then
-            rm -f -- "$RUNNER_TEMP/materials-exchange/"{materials.sqlite3,exchange.json}
-            rmdir "$RUNNER_TEMP/materials-exchange"
-          fi
+        run: *clean-exchange
+
+      - name: Remove the temporary Chrome sandbox profile
+        if: always() && needs.resolve.outputs.materials == 'true' && runner.os == 'Linux'
+        run: *remove-chrome-profile
 
   prepare:
     name: Verify packages and generate update assets

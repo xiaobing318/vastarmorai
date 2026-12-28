@@ -62,25 +62,56 @@ def test_native_materials_exchange_is_required_before_release():
     assert "needs: [resolve, build]" in exchange
     assert "runner: windows-2025\n            producer: linux" in exchange
     assert "runner: ubuntu-26.04\n            producer: windows" in exchange
-    assert "tests/materials_exchange.py verify" in exchange
+    files = [line.strip().split("/")[-1] for line in build.splitlines()
+             if line.strip().startswith("${{ runner.temp }}/materials-exchange/")]
+    assert files == ["edition.sqlite3", "materials.sqlite3", "exchange.json"]
+    assert "ref: ${{ needs.resolve.outputs.commit }}" in exchange
+    assert "run: &build-native" in build and "run: &prepare-project" in build
+    assert exchange.index("run: *prepare-project") < exchange.index("run: *build-native") < exchange.index(
+        "BUILT_PACKAGE_SHA256: ${{ steps.package.outputs.package_sha256 }}") < exchange.index("tests/materials_exchange.py verify")
+    assert "run: *clean-exchange" in exchange and "run: *remove-chrome-profile" in exchange
+    assert "actions/upload-artifact" not in exchange and "verified-" not in exchange
     assert "needs: [resolve, build, materials-exchange]" in prepare
 
 
-def test_materials_exchange_validates_commit_origin_checksum_and_mcp(tmp_path):
+def test_materials_exchange_validates_commit_origin_checksum_and_mcp(tmp_path, monkeypatch, capsys):
     from tests import materials_exchange as exchange
+    from vastarmorai_service_manager import cli
 
     folder = tmp_path / "exchange"
     exchange.create(folder, COMMIT)
-    assert {file.name for file in folder.iterdir()} == {"exchange.json", "materials.sqlite3"}
-    exchange.verify(folder, exchange._PLATFORM, COMMIT)
+    assert {file.name for file in folder.iterdir()} == {"exchange.json", "materials.sqlite3", "edition.sqlite3"}
+    root = tmp_path / "consumer"
+    root.mkdir()
+    monkeypatch.setenv("VASTARMORAI_HOME", str(root / "迁入库"))
+    calls = []
+
+    def invoke(args, *, refused=False):
+        calls.append((args[0], "--Replace" in args))
+        assert cli.main(args) == int(refused)
+        out, err = capsys.readouterr()
+        return err if refused else out
+
+    exchange._verify_files(folder, exchange._PLATFORM, COMMIT)
+    exchange._exercise(folder, root, invoke)
+    assert calls == [("--Initialize", False), ("--ImportMaterials", False),
+                     ("--ImportMaterials", False), ("--ImportMaterials", True)]
     with pytest.raises(ValueError, match="mismatch"):
         exchange.verify(folder, exchange._PLATFORM, "b" * 40)
     with pytest.raises(ValueError, match="mismatch"):
         exchange.verify(folder, "other", COMMIT)
-    with (folder / "materials.sqlite3").open("ab") as stream:
-        stream.write(b"changed")
+    extra = folder / "unexpected.txt"
+    extra.touch()
     with pytest.raises(ValueError, match="mismatch"):
         exchange.verify(folder, exchange._PLATFORM, COMMIT)
+    extra.unlink()
+    for name in ("edition.sqlite3", "materials.sqlite3"):
+        path = folder / name
+        data = path.read_bytes()
+        path.write_bytes(data + b"changed")
+        with pytest.raises(ValueError, match="mismatch"):
+            exchange.verify(folder, exchange._PLATFORM, COMMIT)
+        path.write_bytes(data)
 
 
 @LINUX
