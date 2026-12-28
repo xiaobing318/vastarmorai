@@ -37,7 +37,8 @@ def diagnostic(error, module):
     """Keep the failing check location without leaking raw SQL, paths, URLs or answer content."""
     row, trace = 0, error.__traceback__
     while trace:
-        if trace.tb_frame.f_globals.get("__name__") == module:
+        frame = trace.tb_frame
+        if frame.f_globals.get("__name__") == module and (not row or frame.f_code.co_name != "_require"):
             row = trace.tb_lineno
         trace = trace.tb_next
     details = {"checkLine": row}

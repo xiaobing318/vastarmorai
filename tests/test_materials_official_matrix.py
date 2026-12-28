@@ -142,6 +142,37 @@ def _document(page):
               body="# " + title + "\n- GPU容量：13 GB", content_body="")
 
 
+@pytest.mark.parametrize("kind", ["driver_entry", "product_series", "product_catalog"])
+def test_processing_a_directory_preserves_body_but_cannot_publish_interpretation(site, kind):
+    repo, _ = site
+    selected = matrix.materials_cohort._originals(repo)
+    _copy(repo)
+    page = matrix._pages(repo.path, repo.head(), selected)[KEY]
+    raw = page.raw.replace("brand_vision", kind)
+    reading = dict(page.copy, binding=matrix.official_copies.binding(KEY, raw, page.source, page.links))
+    page = replace(page, raw=raw, copy=reading, source=dict(page.source, understanding=reading))
+    projected, public = matrix.official_copies.publication(KEY, raw, page.source.copy(), page.links)
+    assert projected == raw and public
+    state = matrix.database.snapshot(repo.path)
+    snapshot = matrix.build_snapshot(replace(state, documents={KEY: raw}, official={KEY: public}))
+    assert not snapshot.errors and KEY not in snapshot.official
+    doc, = snapshot.documents
+    assert doc.body and doc.metadata["page_type"] == kind
+    details = matrix._decisions(page, set(), {}, [])
+    assert details["withheldCopies"] == 1 and details["publicEvidence"] == 0
+    with pytest.raises(matrix.MatrixIncomplete, match="publication"):
+        matrix._decisions(page, set(), public, [])
+
+
+def test_missing_interpretation_for_an_ordinary_published_page_remains_an_error(site):
+    repo, _ = site
+    selected = matrix.materials_cohort._originals(repo)
+    _copy(repo)
+    page = matrix._pages(repo.path, repo.head(), selected)[KEY]
+    with pytest.raises(matrix.MatrixIncomplete, match="publication"):
+        matrix._decisions(page, set(), {}, [])
+
+
 def _reply(head, query, doc, **changes):
     row = dict(title=doc.title, sourceUrl=doc.source_url, relativePath=doc.relative_path, pageType="product_detail",
                collectedAt="2026-01-31", verifiedAt="2026-02-01", transcriptionStatus="verified",

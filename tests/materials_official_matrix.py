@@ -31,7 +31,7 @@ from vastarmorai_mcp_materials import (
     pixel_access, vector_store,
 )
 from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_mcp_materials.documents import _evidence_status, _in_category, parse_document
+from vastarmorai_mcp_materials.documents import _evidence_status, _in_category, _is_catalog, parse_document
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 from vastarmorai_mcp_materials.preview_observations import OBSERVATION_PREFIX
 from vastarmorai_mcp_materials.server import TOOL_CATEGORIES
@@ -309,7 +309,12 @@ def _decisions(page, events, visible, listed):
     projected = page.source.copy()
     raw, public = official_copies.publication(path, page.raw, projected, page.links)
     rows = page.source.get("reviewedFacts", [])
-    _require(raw == page.raw and rows == projected.get("reviewedFacts", []) and public == visible, "publication")
+    # The catalog serves the original body of a directory or driver landing page,
+    # never its model copy. Still verify every private decision on the sealed input.
+    doc = parse_document(path, page.raw, managed=True)
+    withheld = _is_catalog(doc) or doc.metadata.get("page_type") == "driver_entry"
+    expected = {} if withheld else public
+    _require(raw == page.raw and rows == projected.get("reviewedFacts", []) and expected == visible, "publication")
     issued = {row["id"]: row for row in rows if row["status"] == "approved"}
     _require(len(issued) == len(rows), "duplicate-review")
     seen, public_count, verified, decisions = set(), 0, 0, 0
@@ -355,7 +360,8 @@ def _decisions(page, events, visible, listed):
     _require({uid for uid, row in catalog.items() if row["status"] == "approved"} == seen, "review-list")
     automated = sum(bool(row.get("automatic")) for row in issued.values())
     return dict(proofs=decisions, supported=verified, automatic=automated, manual=len(issued) - automated,
-                publicEvidence=public_count, pendingReview=sum(row["status"] == "pending" for row in catalog.values()),
+                publicEvidence=0 if withheld else public_count, withheldCopies=int(withheld),
+                pendingReview=sum(row["status"] == "pending" for row in catalog.values()),
                 rejected=sum(row["status"] == "rejected" for row in catalog.values()))
 
 
@@ -368,6 +374,7 @@ def _permitted(db, head, policy, snapshot):
         for (owner, i), frame in view.frames.items():
             if (frame.key in view.blocked or (owner, i) in view.exclusions or not frame.allowed(conn)):
                 continue
+            _require(owner in snapshot.official, "grant-without-copy")
             item = snapshot.official[owner]
             part = item["fragments"][i]
             if part.get("visual") and frame_key(part) not in unavailable_frames(item):
@@ -707,6 +714,9 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
                 detail.update(_positions(db, head, page, events, budget))
                 step = "decisions"
                 detail.update(_decisions(page, events, snapshot.official.get(path, {}), listed))
+                if detail.get("withheldCopies"):
+                    _require(path not in snapshot.official and not granted[path] and not indexed[path],
+                             "withheld-access")
                 detail.update(automaticSamples=int(detail["automatic"] > 0), manualSamples=int(detail["manual"] > 0))
             else:
                 _require(path not in snapshot.official and not granted[path] and not indexed[path], "unearned")
@@ -715,7 +725,7 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         metrics.update({k: totals[k] for k in (
             "positions", "processed", "skippedPositions", "sourceErrors", "noInformation", "missingDetails",
             "unsupported", "exhaustedPositions", "proofs", "supported", "automatic", "manual", "automaticSamples",
-            "manualSamples", "publicEvidence", "pendingReview", "rejected", "granted", "indexed",
+            "manualSamples", "publicEvidence", "withheldCopies", "pendingReview", "rejected", "granted", "indexed",
         )})
         step = "queries"
         metrics.update(asyncio.run(_queries(gateway, model, run, budget, head, pages, snapshot, db, policy, permits,

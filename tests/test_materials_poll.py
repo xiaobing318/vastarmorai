@@ -8,6 +8,20 @@ import pytest
 from tests import materials_poll as poll
 
 
+def test_failed_constraint_reports_the_call_site_not_the_shared_guard():
+    def _require(condition):
+        if not condition:
+            raise ValueError("private input")
+
+    def check():
+        _require(False)
+
+    with pytest.raises(ValueError) as caught:
+        check()
+    details = poll.diagnostic(caught.value, __name__)
+    assert details == {"checkLine": check.__code__.co_firstlineno + 1, "faultValue": True}
+
+
 def test_release_real_rollback_lock_after_first_observation(monkeypatch, tmp_path):
     path = tmp_path / "临时 读锁.sqlite3"
     with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path, timeout=0)) as reader:
