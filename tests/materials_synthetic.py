@@ -172,7 +172,14 @@ def _kept(entry, part, view, fingerprint, readings, reviews):
     actual = part["actualByStage"]
     assert {k: v for k, v in actual.items() if k != "verify"} == {c.purpose: c.effort for c in readings}
     assert bool(part.get("confirmReason")) == (readings[-1].purpose == "confirm")
-    if any(part.get(k) for k in ("candidates", "records", "observationCandidates", "proofs")):
+    assert part.get("safety") in ("allowed", "blocked", "unknown")
+    held = part["safety"] != "allowed"
+    if held:
+        # A hold before dispatch, or a blind reply rejected by the parser, need
+        # not produce a verify stage. Neither can be credited as approval.
+        assert not any(part.get(k) for k in ("approved", "automatic", "facts", "observations"))
+    proposed = any(part.get(k) for k in ("candidates", "records", "observationCandidates"))
+    if part.get("proofs") or (not held and proposed):
         assert "verify" in actual
     if "verify" in actual:
         assert reviews and all(call.effort == actual["verify"] for call in reviews)
@@ -194,6 +201,7 @@ def _stages(case, entry, fragments, trace, metrics):
     parts = entry["fragments"]
     skipped, details = entry.get("skipped", []), entry.get("skipDetails", [])
     metrics.update(keptPositions=len(parts), skippedPositions=len(skipped),
+                   heldPositions=sum(p.get("safety") in ("blocked", "unknown") for p in parts),
                    emptyPositions=sum(d["reason"] == "empty" for d in details),
                    exhaustedPositions=sum(d["reason"] == "missing" for d in details),
                    unsupportedPositions=sum(d["reason"] == "unsupported" for d in details),

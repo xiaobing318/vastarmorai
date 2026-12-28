@@ -574,6 +574,41 @@ def test_real_reader_private_copy_and_completed_per_position_trace(pack, tmp_pat
         synthetic._read(repo, item, _REVISION, case, lambda: False)
 
 
+@pytest.mark.parametrize("verdict", ["unknown", "blocked", "allowed", None, "invalid"])
+@pytest.mark.parametrize("outcome", ["skipped", "no-proof", "forged", "approved", "missing-reading"])
+def test_held_candidates_need_trace_but_cannot_claim_a_review(pack, tmp_path, monkeypatch, verdict, outcome):
+    case = next(c for c in pack if c.key == "product")
+    views = list(synthetic.knowledge_files.iter_fragments(case.name, case.data, manual=True))
+    item = _entry(case, views)
+    item.update(name=case.name, dataset="private")
+    part, = item["fragments"]
+    part.update(safety=verdict, actualByStage={"validity": "low", "understand": "high"},
+                observationCandidates=["旋钮数量为 2"], unconfirmedObservations=True)
+    if outcome == "forged":
+        part["proofs"] = [{"manual": False, "stage": "verify", "effort": "high"}]
+    if outcome == "approved":
+        part["observations"] = part["observationCandidates"]
+    _seal(item)
+    trace = _batch(tmp_path)
+    with (tmp_path / "supervisor.log").open("a") as log:
+        log.write(_line(trace, 0, part, "validity", visual=True))
+        if outcome != "missing-reading":
+            log.write(_line(trace, 1, part, "understand", visual=True))
+        if outcome == "no-proof":
+            log.write(_line(trace, 2, part, "verify", visual=True))
+    assert not trace.poll()["traceIncomplete"]
+    valid = verdict in ("blocked", "unknown") and outcome in ("skipped", "no-proof")
+    if valid:
+        assert synthetic._stages(case, dict(item, revision=_REVISION), views, trace,
+                                 dict(reviewedFragments=0, tracedPositions=0, tracedEmptyPositions=0))
+    metrics, score = _score(monkeypatch, tmp_path, case, item, trace)
+    assert metrics["verifiedStages"] is valid and metrics["ok"] is valid
+    assert metrics["reviewedFragments"] == 0 and score["metrics"]["coverage"] == 0
+    if valid:
+        assert metrics["tracedPositions"] == metrics["heldPositions"] == 1 and metrics["withheld"] == 1
+        assert not score["metrics"]["publicEvidence"]
+
+
 def test_all_512_positions_require_real_distinct_calls_and_last_gold(pack, tmp_path, monkeypatch):
     case = next(c for c in pack if c.key == "limit_fragments")
     assert [(c.key, c.empty_range) for c in pack if c.empty_range] == [(case.key, (1, 511))]
