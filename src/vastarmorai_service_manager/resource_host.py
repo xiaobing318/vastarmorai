@@ -11,7 +11,7 @@ import psutil
 _AMD = Path("/sys/bus/pci/drivers/amdgpu")
 _PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 _TEMPERATURES = {"edge": "temperature", "junction": "hotspot", "mem": "memoryTemperature"}
-_UNAVAILABLE = (OSError, psutil.Error, ValueError, OverflowError, RuntimeError)
+_UNAVAILABLE = (OSError, psutil.Error, ValueError, OverflowError, RuntimeError, TypeError)
 
 
 def _text(path: Path) -> str:
@@ -79,7 +79,8 @@ def _volumes(paths: dict[str, Path]) -> list[dict]:
         row["roles"].append(role)
         if device is not None and row["total"] is None:
             try:
-                usage = psutil.disk_usage(path)
+                # psutil on Windows passes the argument straight to a Unicode-only native API.
+                usage = psutil.disk_usage(str(path))
                 row.update(total=usage.total, free=usage.free)
             except _UNAVAILABLE:
                 pass

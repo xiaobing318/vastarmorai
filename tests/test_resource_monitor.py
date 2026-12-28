@@ -99,6 +99,19 @@ def test_host_first_read_zero_rates_resets_and_independent_failures(tmp_path, co
     assert probe.sample(5)["writeBps"] == 0
 
 
+def test_native_volume_probe_gets_a_unicode_path(tmp_path, counters):
+    def windows_usage(path):
+        if not isinstance(path, str):
+            raise TypeError("expected a unicode string")
+        return SimpleNamespace(total=81, free=2)
+
+    directory = tmp_path / "测试 数据"
+    directory.mkdir()
+    host.psutil.disk_usage = windows_usage
+    probe = host.HostSampler(directory, directory)
+    assert probe.sample(None)["volumes"] == [{"roles": ["data", "models"], "total": 81, "free": 2}]
+
+
 def test_missing_gpu_and_volume_probes_do_not_hide_healthy_fields(tmp_path, counters, monkeypatch):
     monkeypatch.setattr(host, "_cards", _unavailable)
     host.psutil.disk_usage = host.psutil.cpu_count = _unavailable
