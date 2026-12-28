@@ -293,11 +293,12 @@ def scope(copy, raw):
     return retained
 
 
-def collect(db, retained):
+def collect(db, retained, *, all_originals=False):
+    """Only stopped replacement consumes the whole queue. Exports stay scoped to their editions."""
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retained_safety'").fetchone():
         for original, key, verdict in db.execute("SELECT original,frame,verdict FROM retained_safety"):
-            if original in retained:
-                _merge(retained[original], key, verdict)
+            if all_originals or original in retained:
+                _merge(retained.setdefault(original, {}), key, verdict)
 
 
 def drafts(db, *, job=None, batch=None):

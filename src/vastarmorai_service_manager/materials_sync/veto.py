@@ -556,7 +556,7 @@ def project(db, version=None, *, target=False):
         detached = records.keys() - scoped.keys()
         if revoked != withdrawn or {records[k][0] for k in detached} - _SAFETY.keys() - _UNSAFE:
             raise ValueError(_INVALID)
-        return limits(db, records, detached=detached)
+        return limits(db, records)
     anchors, _, _ = scope
     for kind, digest, value in records.values():
         if kind in _UNSAFE and anchors.get(digest) == _PREVIEWS:

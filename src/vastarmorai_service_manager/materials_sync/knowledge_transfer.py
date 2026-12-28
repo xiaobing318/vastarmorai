@@ -96,15 +96,15 @@ def _read(db, key):
     return json.loads(row[0]) if row else {}
 
 
-def _project(path, uid, moves, scope, retained=None):
+def _project(path, uid, moves, scope, retained=None, *, all_originals=False):
     # An export can straddle both commits. Old outcomes are never removed by settlement.
     pending = {}
-    local = {(entry, stamp): result for entry, stamp, result in _local(path, uid, retained, pending)
-             if stamp in moves or scope.get(stamp) == entry}
+    rows = _local(path, uid, retained, pending, all_originals=all_originals)
+    local = {(entry, stamp): result for entry, stamp, result in rows if stamp in moves or scope.get(stamp) == entry}
     # The queue snapshot has closed before any historical originals are read.
     for original, key, verdict in knowledge_retained.recover(path, pending):
-        if original in retained:
-            knowledge_retained._merge(retained[original], key, verdict)
+        if all_originals or original in retained:
+            knowledge_retained._merge(retained.setdefault(original, {}), key, verdict)
     for before, (entry, after, _) in moves.items():
         if (entry, before) in local:
             local.setdefault((entry, after), local[entry, before])
@@ -123,7 +123,7 @@ def imported(repository):
     return records
 
 
-def _local(path, uid, retained, pending):
+def _local(path, uid, retained, pending, *, all_originals=False):
     from .knowledge_intake import QueueMismatch, _owner, _queue, check_format
 
     queue = _queue(path, uid)
@@ -138,7 +138,7 @@ def _local(path, uid, retained, pending):
         if db.execute("SELECT * FROM owner").fetchall() != [identity] or _owner(queue, uid) != identity:
             raise QueueMismatch()
         if retained is not None:
-            knowledge_retained.collect(db, retained)
+            knowledge_retained.collect(db, retained, all_originals=all_originals)
             pending.update(knowledge_retained.drafts(db))
         yield from db.execute("SELECT entry,stamp,result FROM summary_outcomes")
 
