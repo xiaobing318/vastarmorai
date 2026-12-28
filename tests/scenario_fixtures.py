@@ -18,6 +18,14 @@ from tests import scenario_fixtures_visual as art
 
 
 @dataclass(frozen=True)
+class Condition:
+    """A separate literal restriction required for a measurement or quote."""
+    location: str
+    text: str
+    row: int = 0
+
+
+@dataclass(frozen=True)
 class Fact:
     """A value in context, independent of answer phrasing. Frame ordinals start at one.
 
@@ -33,6 +41,7 @@ class Fact:
     frame: int | None = None
     start_ms: int | None = None
     end_ms: int | None = None
+    condition: Condition | None = None
 
 
 @dataclass(frozen=True)
@@ -189,7 +198,8 @@ def _documents(seed):
     price = 3410 + seed % 579
     yield Case("xlsx", "华东销售与性能.xlsx", office.xlsx(sku, price, eco, boost, private), (
         Fact("工作表 报价", f"A2={sku}\tB2={price}\tD2=2", f"{sku} 的华东地区单张含税价是多少？",
-             f"{price} 元", "B2，区域限制在 A4:E4 合并单元格"),
+             f"{price} 元", "B2，区域限制在 A4:E4 合并单元格",
+             condition=Condition("工作表 报价", "A4=报价仅适用于华东地区", 4)),
         Fact("工作表 性能", f"A3={sku}\tB3=BOOST\tC3={boost}", f"{sku} 在 BOOST 档的帧率是多少？",
              f"{boost} FPS", "C3"),
         Fact("工作表 性能 绘图 1 图表 1", f"{sku} / FPS\nECO {eco}\nBOOST {boost}",
@@ -206,7 +216,8 @@ def _documents(seed):
         Fact("幻灯片 1 插图 1 总览", sku, f"演示文稿中 {sku} 配有几个风扇？", f"{fans} 个",
              "首张幻灯片", f"显卡正面可见 {fans} 个风扇"),
         Fact("幻灯片 2 图表 1", f"{sku} / FPS\nECO {eco}\nBOOST {boost}", f"{sku} 在 1080p 高画质 BOOST 档帧率是多少？",
-             f"{boost} FPS", "同页右侧注明条件：1080p / 高画质", "第二个柱及上方读数"),
+             f"{boost} FPS", "同页右侧注明条件：1080p / 高画质", "第二个柱及上方读数",
+             condition=Condition("幻灯片 2", f"{sku} 游戏性能\n条件：1080p / 高画质")),
         Fact("幻灯片 4", f"收件后 {days} 个工作日内反馈检测结果。", f"{sku} 收件后多久反馈检测结果？",
              f"{days} 个工作日内", "末页，原始页码保留隐藏的第 3 页"),
     ), forbidden=tuple(f"{private}-{kind}" for kind in ("SHAPE", "SLIDE", "NOTE")))

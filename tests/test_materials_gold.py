@@ -87,6 +87,17 @@ def _score(case, entry, views, fact):
     return result["facts"][case.facts.index(fact)]["status"]
 
 
+def test_nested_table_without_a_reliable_header_is_not_a_model_failure_or_approved_evidence():
+    case = next(c for c in fixtures._documents(87) if c.key == "docx")
+    views = list(iter_fragments(case.name, case.data, manual=True, product_columns=True))
+    score = gold.evaluate(case, _entry(case, views), views)
+    fact = next(f for f in case.facts if "子表" in f.position)
+    item = score["facts"][case.facts.index(fact)]
+    assert item["status"] == "unconfirmed"
+    assert item["metrics"]["tableWithoutCandidate"] and item["metrics"]["inputMatched"]
+    assert not item["metrics"]["reliable"]
+
+
 @pytest.mark.parametrize("seed", [502, 16])
 @pytest.mark.parametrize("key", ["xlsx", "pptx"])
 def test_native_chart_approval_is_verifiable_but_private_title_separators_are_filtered(seed, key):
@@ -184,7 +195,7 @@ def test_workbook_quote_and_merged_regional_limit_must_both_be_supported_on_the_
     assert _score(case, _seal(entry), views, quote) == "unconfirmed"
 
 
-@pytest.mark.parametrize("elsewhere", ["sheet", "row", "column"])
+@pytest.mark.parametrize("elsewhere", ["sheet", "row", "column", "changed-region"])
 def test_regional_restriction_is_not_transferable_to_another_physical_cell(elsewhere):
     case, views, _, _ = _office_chart("xlsx")
     quote = case.facts[0]
@@ -192,6 +203,8 @@ def test_regional_restriction_is_not_transferable_to_another_physical_cell(elsew
     if elsewhere == "sheet":
         views[0]["text"] = original
         views[1]["text"] += "\n" + region
+    elif elsewhere == "changed-region":
+        views[0]["text"] = original + "\n" + region.replace("华东", "华北")
     else:
         views[0]["text"] = original + "\n" + region.replace("A4=", "A5=" if elsewhere == "row" else "B4=")
     entry = _entry(case, views)

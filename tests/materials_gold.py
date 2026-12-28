@@ -143,33 +143,20 @@ def _verified(proof):
 
 def _qualifier(fact, entry, fragments, by_label):
     """Check a separately annotated condition at its own input, approval and public position."""
-    matches = []
-    if controls.native_chart(fact) and "条件" in fact.position:
-        page = fact.location.rpartition(" 图表 ")[0]
-        condition = fact.position[fact.position.index("条件"):]
-        subject = fact.original.partition(" / ")[0]
-        for i, view in enumerate(fragments):
-            if view["location"] == page:
-                lines = view["text"].splitlines()
-                if len(lines) == 2 and lines[0].startswith(subject + " ") and lines[1] == condition:
-                    matches.append((i, 0, view["text"]))
-    elif fact.location.startswith("工作表 ") and "区域限制" in fact.position:
-        # A merged range has one owner. A number or a similar note from a
-        # different sheet cannot supply the restriction on this quote.
-        address = re.search(r"区域限制在 ([A-Z]{1,3})([1-9][0-9]*):[A-Z]{1,3}\2\b", fact.position)
-        if not address:
-            return False, False
-        cell = address[1] + address[2] + "="
-        for i, view in enumerate(fragments):
-            sheet = "工作表 " + view["sheetName"] if view.get("sheetName") else view["location"]
-            if "tableHeader" not in view or sheet != fact.location:
-                continue
-            for text, row in table_rows(view):
-                field = text.splitlines()[-1]
-                if row == int(address[2]) and field.startswith(cell) and field[len(cell):].strip():
-                    matches.append((i, row, text))
-    else:
+    if not (condition := fact.condition):
         return True, True
+    matches = []
+    for i, view in enumerate(fragments):
+        label = "工作表 " + view["sheetName"] if view.get("sheetName") else view["location"]
+        if label != condition.location:
+            continue
+        if not condition.row:
+            if view["text"] == condition.text:
+                matches.append((i, 0, view["text"]))
+        elif "tableHeader" in view:
+            for text, row in table_rows(view):
+                if row == condition.row and text.splitlines()[-1] == condition.text:
+                    matches.append((i, row, text))
     if len(matches) != 1:
         return False, False
     i, row, expected = matches[0]
@@ -311,6 +298,8 @@ def evaluate(case: Case, entry: dict | None, fragments: list[dict], *, frames=No
                         stage = "public_filtered"
                     else:
                         stage = "unconfirmed"
+                        if "tableHeader" in supplied and not knowledge_understand.extract(supplied)["literalCount"]:
+                            flags["tableWithoutCandidate"] = True
         rows.append(dict(status=stage, digests=hashes, metrics=flags))
         if report:
             report.event("gold." + stage, digests=hashes, **flags)
