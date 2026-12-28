@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import threading
 
 import pytest
@@ -60,7 +61,6 @@ def test_stopped_report_ignores_other_runs_and_partial_work(store, tmp_path):
 @pytest.mark.parametrize("event", ["finished", "lost", "other_run", "reused_pid", "moved_root"])
 def test_runner_death_requests_only_the_captured_run(tmp_path, event):
     import subprocess
-    import sys
     from scripts.temporary_workspace import profile_environment
     from tests import materials_watch
     from vastarmorai_service_manager import state
@@ -129,3 +129,57 @@ def test_reclaim_requires_independent_live_launcher_identity(tmp_path, monkeypat
         watch.recover(tmp_path, owner)
     assert bool(state.stop_request(directory, run)) == (not mismatch)
     assert stopped == ([] if mismatch else [runtime])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux package workload")
+@pytest.mark.parametrize("watchdog", [True, False], ids=["pipe", "next-run"])
+def test_runner_killed_with_a_live_private_stack(tmp_path, watchdog):
+    """Exercise real process identities and listeners, including loss of the monitor itself."""
+    import signal
+    import socket
+    import subprocess
+    from urllib.parse import urlsplit
+
+    from scripts.temporary_workspace import temporary_workspace
+    from tests import frozen_smoke, materials_watch
+
+    child = """
+from contextlib import nullcontext
+import json, os, signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from tests import customer_stack, materials_watch
+from vastarmorai_service_manager import state
+parent = Path(sys.argv[2])
+if sys.argv[3] == 'next-run':
+    materials_watch.watching = lambda *args: nullcontext()
+with customer_stack.deployment(model_paths=None, work_root=parent):
+    folder, = parent.glob('customer-stack-p3_*')
+    home = folder / 'stack/home'
+    runtime = state.read_state(state.state_dir(home / 'config/vastarmorai.json', base=home / 'state'))
+    assert runtime['status'] == 'running'
+    print(json.dumps({k: runtime[k] for k in ('supervisor', 'processes', 'endpoints')}), flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+    try:
+        result = subprocess.run([sys.executable, "-IB", "-c", child, frozen_smoke.PROJECT,
+                                 tmp_path, "pipe" if watchdog else "next-run"],
+                                text=True, capture_output=True, timeout=150)
+        assert result.returncode == -signal.SIGKILL, result.stderr
+        snapshot = json.loads(result.stdout.splitlines()[-1])
+        assert snapshot["processes"] and snapshot["endpoints"]
+        if watchdog:
+            frozen_smoke.require_stopped([snapshot], timeout=90)
+        else:
+            assert processes.is_alive(snapshot["supervisor"])
+    finally:
+        with temporary_workspace(tmp_path, "customer-stack-p3_", strict=True, recover=materials_watch.recover):
+            pass
+    frozen_smoke.require_stopped([snapshot])
+    assert not list(tmp_path.iterdir())
+    for endpoint in snapshot["endpoints"].values():
+        address = urlsplit(endpoint)
+        assert address.hostname == "127.0.0.1" and address.port
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((address.hostname, address.port))
