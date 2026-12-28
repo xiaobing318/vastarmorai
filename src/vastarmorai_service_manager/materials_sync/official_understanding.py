@@ -638,14 +638,28 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
     checked = draft.setdefault("_checked", {})
     parts = draft["fragments"]
     blocked = blocked_frames(draft)
+    denied = review_safety.restrictions(record, draft)
 
     original = draft.get("binding", "")
     extras = draft.get("_supplement", [])
     optional = optional_charts(parts, draft.get("skipped", ()))
 
+    # Synthesis precedes review. Older cursors can already contain a review
+    # refusal, while a hold from the first read was excluded from synthesis.
+    if any(review_safety.held(p) and p.get("summary") and
+           (p.get("_review") or isinstance(p.get("actualByStage"), dict) and "verify" in p["actualByStage"])
+           for p in parts):
+        draft["overview"] = ""
+
+    def replace(index, part):
+        if part.get("summary") and review_safety.held(part) and not review_safety.held(parts[index]):
+            draft["overview"] = ""
+        parts[index] = part
+
     async def verify(index, part):
         if verdict := _held_position(record, part):
             review_safety.restrict(part, verdict)
+        review_safety.inherit(part, denied)
         # Native chart records otherwise bypass the proposal filter below.
         if review_safety.held(part):
             return []
@@ -696,7 +710,7 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
                 eligible.append((row["index"] if "index" in row else pending.index(text), text, row["id"]))
 
         async def progress(updated):
-            parts[index] = updated
+            replace(index, updated)
             await _persist(pool, save, draft)
 
         active = [text for number, text, _ in eligible if not extras or number >= start]
@@ -742,9 +756,11 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
         part = parts[index].copy()
         observing = bool(part.get("_observations"))
         proofs = await verify(index, part)
+        review_safety.inherit(part, denied)
+        part.pop("_review", None)
         part.pop("_scene", None)
         part.pop("_disputed", None)
-        parts[index] = part
+        replace(index, part)
         checked[str(index)] = proofs
         cursor = draft.get("_cursor", 0)
         while str(cursor) in checked:
@@ -760,7 +776,13 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
         # completed positions beyond its end, so always resume at the new cursor.
         if yield_turn():
             raise _EndTurn
-        await _wave(review(i) for i in range(start, min(start + width, len(parts))) if str(i) not in checked)
+        # A blind read or alignment can restrict the whole page. Settle that
+        # position before dispatching a sibling, while independent pages run in parallel.
+        window = {}
+        for i in range(start, min(start + width, len(parts))):
+            if str(i) not in checked:
+                window.setdefault(frame_key(parts[i]), i)
+        await _wave(review(i) for i in window.values())
     if draft.pop("_checked", {}) or draft.get("_cursor", 0) != len(parts):
         raise StaleRevision("官网复核检查点不连续")
     if any(map(review_safety.held, parts)):
@@ -963,6 +985,7 @@ class OfficialWorker:
         gaps = {} if base else _terminal(record, record, strict=True)
         readings = {}
         denied = review_safety.restrictions(record)
+        prior = record.get("supplement")
         if row:
             draft = _restore(row[0])
             if (draft.get("binding") == record["binding"] and draft.get("_origin") == record["origin"]
@@ -979,14 +1002,19 @@ class OfficialWorker:
                         return {**draft, "executionProcessor": self.execution}
                 denied = review_safety.restrictions(record, draft)
                 readings = draft.get("_readings", {})
-                gaps.update(_terminal(record, draft))
-                gaps.update(_unfinished(draft))
-        prior = record.get("supplement")
+                saved = _terminal(record, draft)
+                saved.update(_unfinished(draft))
+                # Supplement publication settles the entire checkpoint. Resolve
+                # any outstanding positions with their original budgets first.
+                if readings or any(gaps.get(key) != gap for key, gap in saved.items()):
+                    prior = None
+                gaps.update(saved)
         if prior and not base and prior["processor"] in self.aliases:
-            review_safety.seal(prior, record)
-            return {**prior, "_layout": 3, "_layoutKey": _layout_key(record), "_stamp": record["stamp"],
-                    "_round": base, "_origin": record["origin"], "executionProcessor": self.execution,
-                    "_supplement": [len(p.get("pending", ())) for p in prior["fragments"]]}
+            review_safety.seal(prior, {"_holds": review_safety.pack(denied)})
+            if denied.keys() <= review_safety.restrictions(prior).keys():
+                return {**prior, "_layout": 3, "_layoutKey": _layout_key(record), "_stamp": record["stamp"],
+                        "_round": base, "_origin": record["origin"], "executionProcessor": self.execution,
+                        "_supplement": [len(p.get("pending", ())) for p in prior["fragments"]]}
         if not self.vision.identities["visual"]:
             for key, gap in gaps.items():
                 if (gap["reason"] == "missing" and gap["attempts"] < MAX_ATTEMPTS
@@ -1095,6 +1123,9 @@ class OfficialWorker:
                       for path, draft in self.batch.items() if "_disposition" not in draft}
             for copy in copies.values():
                 copy["reasoningEffort"] = vision.level
+                # Previously completed cursors can skip review on restart.
+                copy["fragments"] = [{k: v for k, v in part.items() if k != "_review"}
+                                     for part in copy["fragments"]]
             outcomes = {path: draft["_disposition"] for path, draft in self.batch.items() if "_disposition" in draft}
             origins = {path: self.batch[path]["_origin"] for path in copies}
             proofs = {path: set(draft.get("_proofs", ())) for path, draft in self.batch.items()}
