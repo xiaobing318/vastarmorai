@@ -25,7 +25,7 @@ from .session_archive import (
 )
 from .session_live_hub import LiveHub, validate_start
 from .session_live_fence import LiveRemovalFence
-from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH, RECENT_REQUESTS_PATH, WAVE_HEADER
+from .session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, LIVE_READ_PATH, RECENT_REQUESTS_PATH, SPARE_HEADER, WAVE_HEADER
 
 
 _ARCHIVE_ID = re.compile(r"[0-9a-f]{32}")
@@ -231,7 +231,13 @@ def gateway_live_routes(path: Path, origins, secret: str, *, run_id: str = "",
             if (len(waves) != 1 or not re.fullmatch("-?[1-9][0-9]{0,18}", waves[0])
                     or request.headers.get("content-length") != "0" or "transfer-encoding" in request.headers):
                 return _reply({"error": "invalid_wave"}, 400)
-            state.proxy.handoff.observe(int(waves[0]))
+            spare = request.headers.getlist(SPARE_HEADER)
+            if spare:
+                if len(spare) != 1 or not re.fullmatch("[a-f0-9]{64}", spare[0]) or int(waves[0]) <= 0:
+                    return _reply({"error": "invalid_wave"}, 400)
+                state.proxy.handoff.offer(int(waves[0]), spare[0])
+            else:
+                state.proxy.handoff.observe(int(waves[0]))
         return _reply({**state.writes.business_snapshot(), "routeGeneration": registry.generation if registry else 0})
 
     async def recent_requests(request: Request) -> Response:

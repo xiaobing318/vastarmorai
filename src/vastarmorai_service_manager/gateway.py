@@ -582,9 +582,9 @@ class _ModelExchange:
     async def _respond(self, body: BytesIO, send: Send) -> None:
         if (self.request.method == "POST" and _business_request(self.request.scope, self.proxy.settings)
                 and self.proxy.model_budget(self.request) is self.proxy._model_slots):
-            # The gateway has already announced foreground activity. Let an owned
-            # background slot retire before llama.cpp can reuse it for this body.
-            await self.proxy.handoff.before_generation()
+            # Only an independently verified foreground slot can overlap the background drain.
+            await self.proxy.handoff.before_generation(
+                self.request, body, self.proxy.settings.max_model_request_body_bytes)
         if (self.request.method == "POST" and self.request.url.path in {"/v1/chat/completions", "/chat/completions"}
                 and body.tell() <= 1024 * 1024 and "content-encoding" not in self.request.headers
                 and self.request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json"):

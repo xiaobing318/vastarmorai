@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import httpx
@@ -70,6 +71,17 @@ class ActivityProbe:
         self.business_observed = False
         self._last_unknown = 0
         self.wave = 0
+
+    async def offer_wave(self, wave: int, name: str) -> None:
+        """The existing lease and its eventual release are independent of this optional notification."""
+        if not self.business_observed or not wave or wave != self.wave or not self._sampled_targets:
+            return
+        if peer := self._peers.get(self._sampled_targets[0]):
+            try:
+                async with asyncio.timeout(.06):
+                    await peer.business_activity(wave=wave, spare=sha256(name.encode()).hexdigest())
+            except (AdminError, ValueError, OSError, RuntimeError, psutil.Error, httpx.HTTPError):
+                pass
 
     async def release_wave(self, wave: int) -> None:
         """Notify only the last verified gateway after the cancellation proof finishes."""

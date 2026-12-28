@@ -15,6 +15,7 @@ from .gateway_health import read_health
 LIVE_READ_PATH = "/vastarmorai/internal/session-live/read"
 ACTIVITY_PATH = "/vastarmorai/internal/business-activity"
 WAVE_HEADER = "X-Vastarmor-Inference-Wave"
+SPARE_HEADER = "X-Vastarmor-Idle-Slot-Model"
 RECENT_REQUESTS_PATH = "/vastarmorai/internal/recent-requests"
 RECENT_LIMIT = 20
 RECENT_FIELDS = ("route", "status", "outcome", "durationMs", "requestBytes", "responseBytes")
@@ -125,12 +126,16 @@ class LivePeer:
             pass
         return "unknown"
 
-    async def business_activity(self, *, wave: int = 0) -> dict:
+    async def business_activity(self, *, wave: int = 0, spare: str = "") -> dict:
         # Only the gateway peer has a run credential. Never forward it to MCP.
+        if spare and (not self._secret or wave <= 0):
+            raise ValueError("A spare slot belongs to an active gateway wave")
         if self._secret:
             path, headers = ACTIVITY_PATH, {LIVE_KEY_HEADER: self._secret}
             if wave:
                 headers[WAVE_HEADER] = str(wave)
+            if spare:
+                headers[SPARE_HEADER] = spare
         else:
             if wave:
                 raise ValueError("Only the verified gateway accepts a background wave")

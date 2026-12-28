@@ -508,11 +508,24 @@ class _Wave:
             raise _Unreleased
         self.residency = "confirmed"
 
+    def spare_available(self, targets, rows):
+        """Only slot zero is reserved for a single waiting chat. Every busy task must be ours."""
+        return (self.trigger == "activity" and not self.uncertain and not self.invalidated
+                and isinstance(self.probe, ActivityProbe) and getattr(self.probe, "business_observed", False)
+                and self.probe.wave == self.wave and 0 not in self.lanes and 0 in rows
+                and not rows[0]["is_processing"] and self.vision.target.name
+                and self.client.params.get("model") == self.vision.target.name
+                and all(lane.accepted and lane.observed is not None for lane in targets)
+                and all(i in self.lanes and not self.lanes[i].complete for i, row in rows.items()
+                        if row["is_processing"]))
+
     async def released(self, targets, deadline):
         # Only an already attributed task can survive a transient read failure.
         # Recheck its process before restarting the two-sample release proof.
         retries = 0
         stalled = 0
+        spare_reads = 0
+        offered = False
         while True:
             try:
                 if retries:
@@ -533,6 +546,7 @@ class _Wave:
                             # Drop the connection and both observations. The
                             # next authenticated round must start from zero.
                             self.quiet = 0
+                            spare_reads = 0
                             stalled += 1
                             self.diagnostic(targets, deadline, "retry", "SlowTrailer")
                             continue
@@ -551,6 +565,22 @@ class _Wave:
                     # Other slots may already be processing foreground work.
                     busy = any(rows[lane.slot]["is_processing"] for lane in targets)
                     self.quiet = 0 if busy else self.quiet + 1
+                    if not offered:
+                        spare_reads = spare_reads + 1 if busy and self.spare_available(targets, rows) else 0
+                        if spare_reads == 2:
+                            # This permits one request on a disjoint slot. It cannot release
+                            # any background reservation or replace its final identity check.
+                            offered = True
+                            try:
+                                async with asyncio.timeout(.15):
+                                    await self.confirm_resident()
+                            except (TimeoutError, httpx.TimeoutException):
+                                # A missed handoff must not consume the five-second drain.
+                                continue
+                            if model.alive(self.worker):
+                                self.vision.scheduler.log.debug(
+                                    "materials-vision-spare wave=%d slot=0 eventNs=%d", self.wave, time.monotonic_ns())
+                                await self.probe.offer_wave(self.wave, self.vision.target.name)
                     if self.quiet == 1:
                         self.first_quiet_ns = time.monotonic_ns()
                 self.both_quiet_ns = time.monotonic_ns()
@@ -567,6 +597,7 @@ class _Wave:
                     raise
                 self.diagnostic(targets, deadline, "retry", type(exc).__name__)
                 self.quiet = 0
+                spare_reads = 0
                 retries += 1
                 await asyncio.sleep(_POLL)
 
