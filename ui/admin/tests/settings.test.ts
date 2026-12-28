@@ -513,27 +513,27 @@ test('the workbench distinguishes active and latest and never invents counts dur
   const html = render(MaterialWorkbench, { props: { t, active, latest, library: {items: [latest, active]},
     data: {reviewCounts: {pending: 22}}, revision: 0 } }).body;
   assert.match(html, /Active version.*2026-12-25.*Newest version.*2026-12-26/s);
-  assert.match(html, /Website facts to review.*22.*Imported facts to review.*—.*Recent tasks/s);
+  assert.match(html, /Website review · Pending facts.*22.*Import review · Pending facts.*—.*Recent tasks/s);
   const queue = render(MaterialWorkbench, {props: {t, active, latest, library: {items: [latest, active]},
     data: {reviewCounts: {pending: 30, unverifiedCount: 30}}, revision: 0}}).body;
-  assert.match(queue, /data-review="pending".*Website facts to review.*>0<.*data-review="unverified".*Website verification missing.*>30</s);
+  assert.match(queue, /data-review="pending".*Website review · Pending facts.*>0<.*data-review="unverified".*Website verification missing.*>30</s);
   const item = {kind: 'fact', index: 1, row: 7, decision: 'supported', stage: 'verify', evidence: 0, withheld: true};
-  const evidence = render(MaterialEvidence, { props: { t, onreview: () => {}, part: {proofs: [item],
+  const evidence = render(MaterialEvidence, { props: { t, onrevoke: () => {}, part: {proofs: [item],
     candidates: ['other', '<img>'], rows: [6, 7], actualByStage: {confirm: 'high'}, confirmReason: '初筛不确定'} } }).body;
-  assert.match(evidence, /Empty result check.*high.*inconclusive.*Source row 7.*&lt;img.*Approval deferred.*Approve and publish/s);
-  assert.match(evidence, /View candidates awaiting verification.*other.*Reject/s);
-  assert.doesNotMatch(evidence, /<img>|Revoke approval/);
+  assert.match(evidence, /Empty result check.*high.*inconclusive.*Source row 7.*&lt;img.*Approval deferred/s);
+  assert.match(evidence, /View candidates awaiting verification.*other/s);
+  assert.doesNotMatch(evidence, /<img>|<button|Revoke approval|Approve and publish/);
   const { default: MaterialProcessing } = await vite.ssrLoadModule('/src/MaterialProcessing.svelte');
   const missing = {candidates: ['unsubmitted'], proofs: [], unreviewedText: [[1, 3]],
     text: '好<>', actualByStage: {understand: 'low'}};
   const processing = render(MaterialProcessing, {props: {t, item: {reasoningEffort: 'medium',
     fragments: [missing, {actualByStage: {understand: 'high'}}]}}}).body;
   assert.match(processing, /Unreviewed text.*Awaiting verification.*setting at publication.*medium.*Mixed.*low \/ high/s);
-  for (const onreview of [undefined, () => {}]) {
-    const gap = render(MaterialEvidence, {props: {t, onreview, part: missing}}).body;
+  for (const onrevoke of [undefined, () => {}]) {
+    const gap = render(MaterialEvidence, {props: {t, onrevoke, part: missing}}).body;
     assert.match(gap, /cannot be approved directly.*Characters 2–3.*&lt;.*Awaiting verification.*1/s);
-    assert.match(gap, onreview ? /Reanalyze/ : /Update now/);
-    assert.equal(gap.includes('Reject'), !!onreview);
+    assert.match(gap, onrevoke ? /Reanalyze/ : /Update now/);
+    assert.doesNotMatch(gap, /Reject|<button/);
     assert.doesNotMatch(gap, /Approve and publish|Revoke approval|Fact verification/);
   }
 });

@@ -11,6 +11,7 @@
     <script type="module">
       import { mount, unmount } from 'svelte';
       import { stallRead } from './material-read-checks';
+      import { sheetFixture } from './review-sheet-checks';
       import App from '../src/App.svelte';
       import '../src/app.css';
 
@@ -148,6 +149,7 @@
           close() { closed++; },
         }),
       };
+      const review = sheetFixture({status, response, candidate, expect});
       const language = localStorage.getItem('vastarmorai.admin.language');
       const { fetch, showSaveFilePicker } = window;
       const anchorClick = HTMLAnchorElement.prototype.click;
@@ -178,6 +180,7 @@
           }
           writes.push({ path, body });
         }
+        if (path.startsWith('/review-sheets')) return review.serve(path, params, body);
         switch (options.method + ' ' + path) {
           case 'GET /status': return expired ? response({}, 401) : response(status);
           case 'GET /knowledge/text-gaps':
@@ -347,11 +350,27 @@
         home.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true}));
         expect(document.activeElement === $('[data-view=settings]'), 'End did not move to Shared settings');
         await click('.workbench .todo:nth-of-type(2)');
-        expect($('[data-view=importReviews][aria-pressed=true]') && $('.knowledge select').value === 'review'
+        expect($('[data-view=importReviews][aria-pressed=true]') && $('.knowledge select').value === 'pending'
           && text().includes('row.csv') && !text().includes('missing.csv'), 'Import review opened the wrong queue');
+        await click('.sheets .inspect');
+        expect($('.sheet h2').textContent === 'row.csv' && document.querySelectorAll('.sheet article').length === 4
+          && $('.sheet aside').textContent.includes('样例原文 5'), 'Manual sheet did not follow the imported entry');
+        await click('.sheet [value=guide]');
+        input('.sheet textarea', '临时指引');
+        await settle();
+        $('.sheet').dispatchEvent(new Event('cancel', {cancelable: true}));
+        await settle();
+        expect($('[aria-labelledby=confirm-title][open]')?.textContent.includes('放弃本次审核'), 'Escape discarded unsaved decisions');
+        await click('[aria-labelledby=confirm-title] button');
+        expect($('.sheet textarea').value === '临时指引', 'Cancelled exit cleared the draft');
+        window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+        await settle();
+        window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+        await settle();
+        expect(!$('.sheet') && !text().includes('临时指引') && $('.sheets .inspect'), 'A restored tab retained an unsent draft');
         await click('[data-view=workbench]');
         await click('.workbench .todo:nth-of-type(4)');
-        expect($('.knowledge select').value === 'unverified' && !text().includes('row.csv') && text().includes('missing.csv'),
+        expect($('.knowledge select').value === 'restricted' && !text().includes('row.csv') && text().includes('missing.csv'),
           'Imports awaiting verification are not reachable across collections');
         await click('[data-view=official]');
         await click('[data-view=collection]');
@@ -1071,80 +1090,120 @@
         expect($('.task .summary').textContent.includes('Linked sources incomplete · Queued 1 · Blocked 18')
           && document.documentElement.scrollWidth <= innerWidth, 'External task localization or overflow');
         await click('button[lang=zh-CN]');
-        const first = '.reviews article input[type=checkbox]';
-        const reviewRows = () => document.querySelectorAll('.reviews article').length;
         await click('[data-view=workbench]');
         await click('.workbench [data-review=pending]');
-        expect($('.reviews select').value === 'pending' && $('.reviews .empty') && !$(first)
-          && $('.reviews option[value=pending]').textContent === '待审核 · 0'
-          && $('.reviews option[value=unverified]').textContent === '待补复核 · 30', 'Unverified records counted as reviewable');
-        await click('.reviews .empty [data-review=unverified]');
-        expect($('.reviews select').value === 'unverified' && reviewRows() === 20, 'Empty queue did not link to missing verification');
+        expect($('.sheets select').value === 'pending' && $('.sheets .empty') && !$('.reviews'), 'Incorrect pending documents');
         await click('[data-view=workbench]');
         await click('.workbench [data-review=unverified]');
-        expect($('.reviews select').value === 'unverified' && reviewRows() === 20 && $('.reviews > .text-action').textContent.includes('20 / 30')
-          && !text().includes('待审核队列已变化') && !$('#untrusted'), 'Wrong workbench review scope or page size');
-        await click(first);
-        await click('.reviews article:nth-of-type(2) input[type=checkbox]');
-        expect($('.reviews .primary').disabled && !$('.reviews .reject').disabled && $('.reviews .bar').textContent.includes('2 / 50'),
-          'Unverifiable batch can be approved');
-        $('.reviews > .text-action').focus();
-        await click('.reviews > .text-action');
-        expect(reviewRows() === 30 && $(first).checked, 'Loading more dropped the selection');
-        expect(document.activeElement === $('.reviews article:nth-of-type(21) h3'), 'Lost the new review heading on the last page');
-        input('.reviews input[type=search]', ' b29 ');
-        await settle();
-        expect(reviewRows() === 1 && !$(first).checked && $('.reviews .reject').disabled && $('.reviews .matches').textContent.includes('1 / 30'),
-          'Review search did not reset selection or reach the last page');
-        input('.reviews input[type=search]', '');
+        expect($('.sheets select').value === 'restricted' && document.querySelectorAll('.sheets article').length === 20,
+          'Restricted facts did not open paged documents');
+        await click('.sheets > .actions button:last-child');
+        expect(document.querySelectorAll('.sheets article').length === 1 && $('.sheets article h3').textContent.includes('21'),
+          'Second page did not query the next documents');
+        await click('.sheets > .actions button:first-child');
+        await click('.sheets .inspect');
+        expect(!$('.sheet input:enabled') && $('.sheet .primary').disabled && $('.sheet').textContent.includes('文件无法解析'),
+          'Restricted document offered a write or hid evidence');
+        await click('.sheet .close');
         await click('button[lang=en]');
-        expect(reviewRows() === 20 && $('.reviews select').value === 'unverified'
-          && $('.reviews option[value=unverified]').textContent === 'Awaiting verification · 30'
-          && document.documentElement.scrollWidth <= innerWidth, 'Language change lost scope or review toolbar overflowed');
+        expect($('.sheets select').value === 'restricted' && text().includes('Auto-approved') &&
+          document.documentElement.scrollWidth <= innerWidth, 'Sheet scope or layout lost on language change');
         await click('button[lang=zh-CN]');
-        status.reviewCounts.unverifiedCount = 29;
-        await refresh();
-        expect(text().includes('待审核队列已变化'), 'A verification change was hidden by a constant pending total');
         candidates = mixed;
+        Object.assign(review.sheet, {restricted: false, counts: {automatic: 1, pending: 53, restricted: 2}});
         Object.assign(status.reviewCounts, {pending: 2, unverifiedCount: 1, approved: 2});
         await refresh();
         await click('[data-view=official]');
         await click('.evidence [data-review=pending]');
-        expect($('.reviews select').value === 'pending' && reviewRows() === 1 && $(first).value === 'abc', 'Wrong website shortcut');
+        expect($('.sheets select').value === 'pending' && document.querySelectorAll('.sheets article').length === 1, 'Wrong website shortcut');
         await click('[data-view=official]');
         await click('[data-view=coverage]');
         await click('.coverage [data-review=unverified]');
-        expect($('.reviews select').value === 'unverified' && reviewRows() === 1 && $(first).value === 'def'
-          && text().includes('文件无法解析') && text().includes('暂缓核准 · 单位缺失'), 'Wrong coverage shortcut or missing deferral');
-        await click(first);
-        input('.reviews select', 'pending', 'change');
+        expect($('.sheets select').value === 'restricted', 'Wrong coverage shortcut');
+        input('.sheets select', 'pending', 'change');
         await settle();
-        expect(!$(first).checked && $('.reviews .primary').disabled && !text().includes('文件无法解析')
-          && text().includes('样例原件') && text().includes('样例型号') && text().includes('短背板') && text().includes(asset.sha256)
-          && text().includes('多模态理解') && !$('#untrusted'), 'Stale selection, missing evidence or raw candidate injection');
-        expect(document.documentElement.scrollWidth <= innerWidth, 'Review overflow');
-        await click(first);
-        await click('.reviews .primary');
-        expect($('dialog[open]')?.textContent.includes('短背板') && writes.at(-1).path === '/supplement', 'Missing review confirmation');
+        await click('.sheets .inspect');
+        const nextFactPage = '.sheet .pager button:last-child', previousFactPage = '.sheet .pager button:first-child';
+        const confirmSheet = '[aria-labelledby=confirm-title] .primary';
+        const fact = n => '.sheet article:nth-of-type(' + n + ') ';
+        expect(!$('#untrusted') && !$('#untrusted-original') && !$('.sheet img') && $('.sheet').textContent.includes('短背板')
+          && $('.sheet').textContent.includes('样例原件') && $('.sheet').textContent.includes('样例型号')
+          && $('.sheet').scrollWidth <= $('.sheet').clientWidth, 'Missing evidence, unsafe preview or narrow-screen overflow');
+        await click('.sheet .accept-page');
+        await click('.sheet .primary');
+        expect($('[aria-labelledby=confirm-title][open]') && writes.at(-1).path === '/supplement', 'Missing confirmation');
         status.revision = 'library:5';
         await refresh();
-        expect(!$('dialog[open]') && !$(first).checked && $('.reviews .primary').disabled, 'Stale selection or dialog survived');
-        await click(first);
-        await click('.reviews .primary');
-        await click('dialog[open] .primary');
-        expect(candidate.status === 'approved' && writes.at(-1).body.version === 9
-          && writes.at(-1).body.ids[0] === 'abc', 'Approval not bound to the active version');
-        input('.reviews select', 'unverified', 'change');
+        expect(!$('dialog[open]') && text().includes('旧选择已清空') && !review.batches.length, 'Stale confirmation survived');
+        await click('.sheets .inspect');
+        await click('.sheet .accept-page');
+        review.split = true;
+        await click(nextFactPage);
+        expect($('.sheet [role=alert]') && $('.sheet .primary').disabled, 'Accepted another snapshot on page two');
+        review.split = false;
+        await click('.sheet .close');
+        await click('.sheets .inspect');
+        await click(fact(2) + '[value=accept]');
+        await click('.sheet .primary');
+        await click(confirmSheet);
+        expect($('.submission .primary') && review.batches.length === 1, 'Lost stage acknowledgement was not reconciled');
+        await click('[data-view=workbench]');
+        await click('.workbench [data-review=pending]');
+        expect($('.submission') && !$('.submission .primary') && $('.sheets .inspect').disabled,
+          'Returned tab silently submitted or replaced an interrupted draft');
+        await click('.submission button');
+        expect(writes.at(-1).path.endsWith('/abort'), 'Staged operation was not discarded');
+        await click('.submission button');
+        await click('.sheets .inspect');
+        expect($(fact(1) + '[value=accept]').disabled && !$(fact(4) + 'input') && !$(fact(5) + 'input'),
+          'Automatic, restricted or conflicting facts exceeded their choices');
+        await click(fact(1) + '[value=original]');
+        expect($(fact(1)).textContent.includes('无文字的图像'), 'Missing image-only warning');
+        await click(fact(2) + '.inspect');
+        expect($('.sheet aside').textContent.includes('样例原文 1') && document.activeElement === $('.sheet aside'),
+          'Original did not follow the selected fact');
+        await click(fact(2) + '[value=guide]');
+        const guide = '请核对原表中的显存单位';
+        input('.sheet textarea', '   ');
         await settle();
-        await click(first);
-        await click('.reviews .reject');
-        await click('dialog[open] .primary');
-        expect(candidates[1].status === 'rejected', 'Candidate rejection did not persist');
-        input('.reviews select', 'approved', 'change');
+        expect($('.sheet .primary').disabled && $(nextFactPage).disabled && $('.sheet').textContent.includes('不直接进入答案'),
+          'Missing guidance constraints');
+        input('.sheet textarea', guide);
         await settle();
-        expect(text().includes('自动核准') && text().includes('人工核准') && !text().includes('单位缺失'),
-          'Approval origin missing or stale deferral');
-        await click(first);
+        await click(fact(3) + 'input[type=checkbox]');
+        await click('.sheet .accept-page');
+        await click(nextFactPage);
+        await click('.sheet .accept-page');
+        await click(previousFactPage);
+        expect($('.sheet textarea').value === guide && $(fact(3) + 'input[type=checkbox]').checked
+          && $(fact(6) + '[value=accept]').checked, 'Draft did not survive pagination');
+        await click(nextFactPage);
+        await click(nextFactPage);
+        await click('.sheet .accept-page');
+        await click('.sheet .primary');
+        expect($('[aria-labelledby=confirm-title]').textContent.includes('53'), 'Missing mixed-decision summary');
+        const send = $(confirmSheet);
+        send.click();
+        send.click();
+        await settle();
+        const operationKey = 'vastarmorai.admin.review.official';
+        expect($('.submission .primary') && review.batches[1].length === 1 && sessionStorage.getItem(operationKey) ===
+          review.batches[1][0].operationId && !JSON.stringify(sessionStorage).includes(guide), 'Receipt recovery or privacy failure');
+        await click('.submission .primary');
+        const decisions = review.batches[1].flatMap(chunk => chunk.items);
+        expect(review.batches[1].length === 2 && decisions.length === 53 && new Set(decisions.map(d => d.itemId)).size === 53
+          && decisions[0].choice === 'original' && decisions[1].choice === 'guide' && decisions[1].guide === guide
+          && decisions.slice(2).every(d => d.choice === 'accept' && Object.keys(d).length === 2)
+          && !decisions.some(d => ['fact-2', 'fact-3', 'fact-4'].includes(d.itemId))
+          && writes.filter(w => w.path === '/review-sheets/commit').length === 1, 'Mixed decisions were duplicated, omitted or leaked');
+        expect($('.submission') && !$('.submission .primary') && $('.submission').textContent.includes('正在处理'),
+          'Lost commit acknowledgement was resubmitted or marked complete');
+        await click('.submission button');
+        expect(!sessionStorage.getItem(operationKey) && text().includes('审核已完成'), 'Receipt was not finalized');
+        await click('.sheets .history');
+        expect(text().includes('自动核准') && text().includes('人工核准') && !$('.reviews option[value=pending]'),
+          'Approval origin missing or legacy queue still actionable');
+        await click('.reviews article input[type=checkbox]');
         await click('.reviews .revoke');
         await click('dialog[open] .primary');
         expect(candidate.status === 'revoked', 'Could not revoke an approved item');

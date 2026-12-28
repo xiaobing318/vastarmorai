@@ -67,7 +67,12 @@
   {#if status}
     {#if mode === 'importReviews'}
       {#if notice}<p class="feedback success" role="status">{notice}</p>{/if}
-      <KnowledgeReviews {t} entries={all} initial={importScope} open={id => selected = id} />
+      {#if active}
+        <KnowledgeReviews {t} {request} {active} {revision} {disabled} initial={importScope} origin="manual"
+          open={id => selected = id} onrefresh={reload} />
+      {:else}
+        <p class="feedback warning" role="alert">{t('版本信息不完整，请核对资料库。', 'Incomplete version information. Check the library.')}</p>
+      {/if}
     {:else if mode === 'jobs'}
         <KnowledgeJobs {disabled} {t} {request} {latestBatch} {revision} jobs={status.jobs} batches={status.batches ?? []}
           onrefresh={prior => { if (prior === latestBatch) notice = ''; return reload(); }} />

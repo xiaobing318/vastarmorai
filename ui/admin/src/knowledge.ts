@@ -461,7 +461,7 @@ export interface Preview {
   warnings: string[];
 }
 
-export const accept = '.txt,.md,.markdown,.csv,.png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.htm,.html';
+export const accept = '.txt,.md,.markdown,.csv,.png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.htm,.html,.mp4,.webm';
 
 export function suffix(name: string) {
   return name.slice(name.lastIndexOf('.')).toLowerCase();
@@ -511,7 +511,14 @@ export function uploadOrder(files: Upload[]) {
   return [...files].sort((a, b) => html(a) - html(b));
 }
 
-const webNotices: Record<string, string> = {
+const importNotices: Record<string, string> = {
+  '动态画面格式不符、数据损坏或时间轴不完整': 'Invalid animation or video format, damaged data or incomplete timeline.',
+  '画面边长超过 32768 或面积超过 4000 万像素': 'A frame exceeds 32,768 pixels per side or 40 million pixels in total.',
+  '无法读取画面时间轴': 'Cannot read the frame timeline.',
+  '仅支持 GIF、H.264 编码的 MP4 或 VP9 编码的 WebM': 'Use a GIF, an H.264 MP4 or a VP9 WebM file.',
+  '动态画面时长超过 5 分钟': 'The animation or video exceeds 5 minutes.',
+  '画面数据块过多': 'Too many frame data blocks.',
+  '动态画面超过 32 MiB': 'The animation or video exceeds 32 MiB.',
   '文件含二进制内容或不支持的控制字符': 'The file contains binary data or unsupported control characters.',
   '网页正文大小超限或为空': 'The page is empty or exceeds 5 MiB.',
   '静态网页无法读取': 'Cannot read the static HTML page.',
@@ -532,7 +539,7 @@ const webNotices: Record<string, string> = {
 };
 
 export function importNotice(message: string, t: Localize) {
-  if (Object.hasOwn(webNotices, message)) return t(message, webNotices[message]);
+  if (Object.hasOwn(importNotices, message)) return t(message, importNotices[message]);
   const omitted = /^有 ([1-9]\d*) 张装饰性配图未保存$/.exec(message)?.[1];
   if (omitted) return t(message, omitted === '1' ? '1 decorative image was not saved.' :
     `${omitted} decorative images were not saved.`);

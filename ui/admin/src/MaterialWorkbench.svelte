@@ -83,8 +83,8 @@
     <header><h2>{t('待办', 'Needs attention')}</h2>
       <button class="text-action" onclick={() => navigate('reviews')}>{viewLabel('reviews', t, true)} <i class="chevron"></i></button>
     </header>
-    {@render link('reviews', t('官网事实待审核', 'Website facts to review'), official.pending)}
-    {@render link('importReviews', t('录入事实待审核', 'Imported facts to review'), pending)}
+    {@render link('reviews', t('官网资料审核 · 待定事实', 'Website review · Pending facts'), official.pending)}
+    {@render link('importReviews', t('录入资料审核 · 待定事实', 'Import review · Pending facts'), pending)}
     {#if official.unverified}{@render link('reviews', t('官网待补复核，不能核准', 'Website verification missing, approval unavailable'), official.unverified, 'unverified')}{/if}
     {#if missing}{@render link('importReviews', t('录入待补复核，不能核准', 'Import verification missing, approval unavailable'), missing, 'unverified')}{/if}
     {#key library.revision}<MaterialTextGaps {t} {request} revision={library.revision} />{/key}

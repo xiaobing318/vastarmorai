@@ -8,7 +8,7 @@
   import MaterialDownload from './MaterialDownload.svelte';
   import KnowledgeComparison from './KnowledgeComparison.svelte';
 
-  type Decision = { action: 'reprocess' | 'withdraw' | 'approve' | 'reject' | 'revoke';
+  type Decision = { action: 'reprocess' | 'withdraw' | 'revoke';
     fragment?: number; fact?: number; text?: string; kind?: Proof['kind']; locator?: string };
 
   let { t, request, id, revision, active, disabled, waiting, onclose, onsubmit }: {
@@ -25,14 +25,6 @@
   const original = $derived(adminApiPrefix + root + '/original?' + new URLSearchParams({ id, revision }));
   const stale = $derived(read && read.revision !== revision);
   const controlsDisabled = $derived(disabled || submitting || stale || unknownWrite(writeError) || item?.restricted || !!item?.restriction);
-
-  const heldApproval = $derived(decision?.action === 'approve' && decision.fragment !== undefined &&
-    !!item?.fragments[decision.fragment]?.frameSafety);
-
-  function reviewLabel(action: Decision['action'], held: boolean) {
-    if (action !== 'approve') return caption(action, t);
-    return held ? t('记录核准', 'Record approval') : t('确认并发布', 'Approve and publish');
-  }
 
   async function load() {
     read = undefined;
@@ -177,6 +169,8 @@
             {/each}
           </select>
         </label>
+        <p class="quiet">{t('在「任务与审核」的「录入审核」中按份核对并提交决定。此处可维护原件和撤销核准。',
+          'Review this document in Tasks & review under Import review. Manage the original and revoke approvals here.')}</p>
         {#key index}
           {@const excerpts = fragment.facts?.filter(fact => !fragment.approved?.includes(fact))}
           {#if fragment.frameSafety}
@@ -184,13 +178,13 @@
               {fragment.frameSafety === 'blocked'
                 ? t('此位置或同一画面内的其他内容未通过安全审核。', 'This segment or another part of the same frame failed safety review.')
                 : t('此位置或同一画面内的其他内容尚未确认安全。', 'Safety is unconfirmed for this segment or another part of the same frame.')}
-              {t('仅记录人工核准，当前仍不公开。', 'Manual approval records the decision only. This segment remains unavailable for public answers.')}
+              {t('当前仍不公开。事实审核不能解除画面限制。', 'This segment remains unavailable for public answers. Fact review cannot lift image restrictions.')}
             </p>
           {/if}
           <KnowledgeComparison {t} {fragment} src={/\.(png|jpe?g)$/i.test(item.name) ? original + '&inline=1' : ''}>
             {#snippet decisions(sourceRecord: number | undefined)}
-              <MaterialEvidence {t} part={fragment} {sourceRecord} disabled={!!controlsDisabled} held={!!fragment.frameSafety}
-                onreview={(action, proof, text) => ask({ action, fragment: index, kind: proof.kind, fact: proof.index, text,
+              <MaterialEvidence {t} part={fragment} {sourceRecord} disabled={!!controlsDisabled}
+                onrevoke={(proof, text) => ask({ action: 'revoke', fragment: index, kind: proof.kind, fact: proof.index, text,
                   locator: locationLabel(fragment, t) + ' · ' + proofLabel(proof, t) })} />
             {/snippet}
             <section>
@@ -212,16 +206,12 @@
           </KnowledgeComparison>
           {#if !fragment.proofs && fragment.pending?.length}
             <h3>{t('待审核', 'Pending review')} · {fragment.pending.length}</h3>
-            {#each fragment.pending as text, i}
+            {#each fragment.pending as text}
               {@const reason = deferredReason(fragment, text)}
               <div class="decision">
                 <div class="claim">
                   <p class="transcript">{text}</p>
                   {#if reason}<p class="feedback warning">{t('暂缓核准', 'Approval deferred')} · {reason}</p>{/if}
-                </div>
-                <div class="actions compact">
-                  <button disabled={controlsDisabled} onclick={() => ask({action: 'reject', fragment: index, fact: i, text})}>{caption('reject', t)}</button>
-                  <button disabled={controlsDisabled} onclick={() => ask({action: 'approve', fragment: index, fact: i, text})}>{reviewLabel('approve', !!fragment.frameSafety)}</button>
                 </div>
               </div>
             {/each}
@@ -257,7 +247,7 @@
 <dialog class="account-dialog" aria-labelledby="decision-title" bind:this={confirm}
   oncancel={event => { if (submitting) event.preventDefault(); }}>
   {#if decision}
-    <h2 id="decision-title">{reviewLabel(decision.action, heldApproval)}</h2>
+    <h2 id="decision-title">{caption(decision.action, t)}</h2>
     <p class="impact">{item?.name}{#if decision.locator} · {decision.locator}{/if}{#if decision.text} · {decision.text}{/if}</p>
     <p class="quiet">
       {#if stale}
@@ -267,12 +257,6 @@
           'Withdrawal restricts this material and dependent claims in the active and retained versions. Users cannot reload its previews. Images already sent to a browser cannot be recalled.')}
       {:else if decision.action === 'reprocess'}
         {t('后台会使用当前模型重新分析原件。', 'The current model will analyze this original again.')}
-      {:else if heldApproval}
-        {t('仅记录人工核准，当前仍不公开。核准不能解除此位置或同一画面的安全限制。',
-          'This records manual approval only. The fact remains unavailable for public answers. Approval cannot lift a safety restriction on this segment or frame.')}
-      {:else if decision.action === 'approve'}
-        {t('请核对原件、型号、单位及适用条件。核准的事实还须符合公开条件，才能用于问答。',
-          'Check the source, model, unit and scope. Approved facts must also pass the checks for public use.')}
       {:else}
         {t('该事实将不能用于回答。', 'This fact will be excluded from answers.')}
       {/if}
@@ -280,7 +264,7 @@
     {#if writeError}<p class="feedback error" role="alert">{libraryError(writeError, t)}</p>{/if}
     <div class="actions">
       <button disabled={submitting} onclick={() => confirm.close()}>{t('取消', 'Cancel')}</button>
-      <button class="primary" disabled={controlsDisabled || (decision.action === 'reprocess' && waiting)} onclick={send}>{reviewLabel(decision.action, heldApproval)}</button>
+      <button class="primary" disabled={controlsDisabled || (decision.action === 'reprocess' && waiting)} onclick={send}>{caption(decision.action, t)}</button>
     </div>
   {/if}
 </dialog>
@@ -303,6 +287,5 @@
   .claim { flex: 1 1 18rem; min-width: 0; }
   .claim strong { color: var(--green); font-size: 13px; }
   .claim .feedback { margin-top: 6px; }
-  .decision .actions { margin: 0; }
   ul { margin: 8px 0; padding-left: 20px; }
 </style>
