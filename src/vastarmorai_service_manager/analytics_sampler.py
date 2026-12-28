@@ -316,7 +316,9 @@ class UsageSampler:
 
     async def _authorize(self, request: httpx.Request) -> None:
         url = request.url
-        if (url.scheme != "http" or url.host != "127.0.0.1" or url.port != self.router_port
+        # HTTPX normalizes an explicit HTTP port 80 to None.
+        port = 80 if url.port is None else url.port
+        if (url.scheme != "http" or url.host != "127.0.0.1" or port != self.router_port
                 or url.path not in ("/models", "/metrics", "/models/sse") or request.method != "GET"):
             raise ValueError("Unexpected destination for managed metrics")
         request.extensions["trace"] = self._verify_peer

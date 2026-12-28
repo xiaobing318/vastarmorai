@@ -194,7 +194,8 @@ async def connection(target: Target):
 
     async def authorize(request: httpx.Request) -> None:
         url = request.url
-        if (url.scheme != "http" or url.host != "127.0.0.1" or url.port != sampler.router_port
+        port = 80 if url.port is None else url.port
+        if (url.scheme != "http" or url.host != "127.0.0.1" or port != sampler.router_port
                 or (request.method, url.path) not in {("GET", "/slots"), ("GET", "/props"), ("GET", "/metrics"),
                                                       ("POST", "/v1/chat/completions")}
                 or sorted(url.params.multi_items()) != [("autoload", "false"), ("model", target.name)]):

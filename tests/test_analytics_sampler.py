@@ -25,6 +25,21 @@ class CapturingStore:
         self.samples.append(sample)
 
 
+@pytest.mark.parametrize("port", [80, 31812])
+async def test_metrics_authorization_resolves_only_default_http_port(port):
+    root = f"http://127.0.0.1:{port}"
+    reader = sampler.UsageSampler(CapturingStore(), root, identity(os.getpid()), "sample-run")
+    reader._bearer = b"local"
+    request = httpx.Request("GET", root + "/models")
+    await reader._authorize(request)
+    assert request.headers["Authorization"] == "Bearer local"
+    for foreign in (root.replace("http:", "https:"), "http://127.0.0.1:0", "http://127.0.0.1:31813"):
+        unexpected = httpx.Request("GET", foreign + "/models")
+        with pytest.raises(ValueError):
+            await reader._authorize(unexpected)
+        assert "Authorization" not in unexpected.headers
+
+
 def test_native_counter_format_preserves_exclusive_buckets():
     assert sampler._counts(
         "# TYPE llamacpp:prompt_tokens_total counter\n"

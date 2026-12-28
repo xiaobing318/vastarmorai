@@ -99,8 +99,9 @@ def _stream(text, finish="stop"):
     return "".join("data: " + json.dumps({"choices": [v]}) + "\n\n" for v in values) + "data: [DONE]\n\n"
 
 
-async def test_only_managed_destination_receives_vision_data(monkeypatch):
-    sampler = SimpleNamespace(router_port=10808, url="http://127.0.0.1:10808", _bearer=b"sample",
+@pytest.mark.parametrize("port", [80, 10808])
+async def test_only_managed_destination_receives_vision_data(monkeypatch, port):
+    sampler = SimpleNamespace(router_port=port, url=f"http://127.0.0.1:{port}", _bearer=b"sample",
                               _verify_peer=AsyncMock())
     calls = []
 
