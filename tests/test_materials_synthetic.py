@@ -62,7 +62,8 @@ class _Site:
         self.calls[route] += 1
         if route == "status":
             self.advance()
-            return httpx.Response(200, json=dict(revision=self.revision, entries=self.entries, jobs=self.jobs,
+            revision = getattr(self, "first_revision", self.revision) if self.calls[route] == 1 else self.revision
+            return httpx.Response(200, json=dict(revision=revision, entries=self.entries, jobs=self.jobs,
                                                   batches=self.batches))
         assert request.method == "POST"
         if route == "upload":
@@ -314,20 +315,13 @@ def test_cancel_uncommitted_draft_and_leave_other_operations_untouched(site):
 
 
 def test_stale_snapshot_is_refetched_and_session_renewed_before_opening_draft(site, monkeypatch):
-    status = synthetic.knowledge_live._status
+    site.first_revision = 0
     logins = []
-
-    def stale(client):
-        state = status(client)
-        if site.calls["status"] == 1:
-            state.update(revision=0)
-        return state
 
     def renew(_):
         logins.append(site.calls["create"])
         site.client._renew_at = site.now + 7200
 
-    monkeypatch.setattr(synthetic.knowledge_live, "_status", stale)
     monkeypatch.setattr(synthetic.installed, "time", synthetic.time)
     monkeypatch.setattr(site.client, "login", renew)
     site.client._password = "private-token"

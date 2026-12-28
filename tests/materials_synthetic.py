@@ -22,7 +22,7 @@ import httpx
 from tests import materials_controls as controls
 from tests import knowledge_live, materials_evidence as evidence, materials_gold as gold
 from tests import materials_installed as installed, materials_schedule, materials_stages as stages
-from tests import materials_traces as traces, scenario_fixtures as fixtures
+from tests import materials_poll, materials_traces as traces, scenario_fixtures as fixtures
 from tests.validation_report import Report
 from vastarmorai_mcp_materials import database, evidence_projection, manual_frames
 from vastarmorai_service_manager import processes
@@ -364,14 +364,18 @@ class _Session:
         _require(_identity(self.client, self.gateway, self.db) == self.identity
                  and processes.is_alive(self.worker), "运行实例、模型进程或资料库已切换")
 
+    def _snapshot(self):
+        self.guard()
+        state = self.client.get(_BASE + "status").raise_for_status().json()
+        if state["revision"] == self.repo.head().revision:
+            return state
+
     def status(self, *, cleanup=False):
         # The active generation can switch after the HTTP snapshot, before the local read.
         for _ in range(10):
             if not cleanup:
                 self.check()
-            self.guard()
-            state = knowledge_live._status(self.client)
-            if state["revision"] == self.repo.head().revision:
+            if (state := materials_poll.snapshot(self._snapshot)) is not None:
                 return state
         raise ValueError("管理接口与资料修订不符")
 
@@ -623,8 +627,12 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
         session.check()
         finished = True
     except httpx.HTTPError as exc:
-        run.event("synthetic.network", timeout=isinstance(exc, httpx.TimeoutException))
+        run.event("synthetic.network", timeout=isinstance(exc, httpx.TimeoutException),
+                  **materials_poll.diagnostic(exc, __name__))
         raise RuntimeError("隔离服务请求失败，未重发操作") from None
+    except Exception as exc:
+        run.event("synthetic.incomplete", **materials_poll.diagnostic(exc, __name__))
+        raise
     finally:
         run.event("synthetic.end", finished=finished, uploads=session.uploaded.total() if session else 0,
                   distinct=len(session.uploaded) if session else 0, evaluated=len(session.attempts) if session else 0,

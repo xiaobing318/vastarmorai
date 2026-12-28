@@ -21,7 +21,7 @@ import time
 import httpx
 
 from tests import customer_stack, knowledge_live, materials_campaign_chat, materials_cohort, materials_evidence as traces
-from tests import materials_installed as installed, materials_live, materials_replay, materials_stages as stages
+from tests import materials_installed as installed, materials_live, materials_poll, materials_replay, materials_stages as stages
 from tests import materials_tool_contract as wire, materials_visuals, pixel_permissions
 from tests.materials_versions import API
 from tests.validation_report import Report
@@ -565,23 +565,28 @@ def _preview_exhausted(db, head, policy):
                    for key in {frame.key for frame in view.frames.values()} - view.blocked)
 
 
+def _progress(client, db, pin):
+    head = database.head(db)
+    _require(head.uuid == pin.identity.library, "library")
+    if head.pending is not None:
+        return None
+    activity = client.get(API + "/status").raise_for_status().json()
+    current = client.get(knowledge_live._BASE + "status").raise_for_status().json()
+    if head.revision == current["revision"] == activity["revision"]:
+        return head, activity, current
+
+
 def _wait(client, db, selected, run, pin, info, budget):
     previous, asked, transient = {}, False, set()
     cached, quiet, pages = None, None, {}
     notice = 0
     while True:
         budget.remaining()
-        head = database.head(db)
-        _require(head.uuid == pin.identity.library, "library")
-        activity = client.get(API + "/status").raise_for_status().json()
-        current = client.get(knowledge_live._BASE + "status")
-        if current.status_code == 409 or head.pending is not None:
+        observed = materials_poll.snapshot(_progress, client, db, pin)
+        if not observed:
             budget.pause()
             continue
-        current = current.raise_for_status().json()
-        if head.revision != current["revision"] or head.revision != activity["revision"]:
-            budget.pause()
-            continue
+        head, activity, current = observed
         _require(not current["entries"] and activity["version"] == head.active, "scope")
         progress, preview = activity["visionProgress"], activity["publicPreview"]
         _require(not progress["unreleased"], "unreleased")
@@ -593,7 +598,7 @@ def _wait(client, db, selected, run, pin, info, budget):
         _require(all(actual[k] == info[k] for k in ("model", "identity", "levels", "savedByStage", "effectiveByStage")),
                  "model-changed")
         if head != cached:
-            pages = _pages(db, head, selected)
+            pages = materials_poll.snapshot(_pages, db, head, selected)
             if pages is None:
                 budget.pause()
                 continue
@@ -647,7 +652,7 @@ def _wait(client, db, selected, run, pin, info, budget):
             if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise
             index = None
-        if not index or database.head(db) != head:
+        if not index or materials_poll.snapshot(database.head, db) != head:
             budget.pause()
             continue
         wait = client.get(knowledge_live._BASE + "official-wait", params={"revision": head.revision, "pageSize": 100})
@@ -757,6 +762,7 @@ def exercise(client, gateway: str, db: Path, model: str, key: str, *, run: Repor
     except Exception as exc:
         reason = (str(exc) if isinstance(exc, MatrixIncomplete) else
                   "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else step)
-        run.event("official-incomplete", **{"failure-" + reason: True}, **metrics)
+        run.event("official-incomplete", **{"failure-" + reason: True}, **metrics,
+                  **materials_poll.diagnostic(exc, __name__))
         error = CoverageGap if reason == "coverage" and step == "stability" else MatrixIncomplete
         raise error(reason) from None

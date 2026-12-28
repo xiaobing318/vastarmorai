@@ -446,6 +446,28 @@ def test_cannot_report_success_with_a_different_execution(monkeypatch, report, t
     assert "failure-copy-execution" in report.path.read_text()
 
 
+def test_publish_lock_at_head_read_can_release_without_duplicate_backfill(monkeypatch, report, tmp_path):
+    page = _page(ready=False, auto=False)
+    client, posted, queried = _fake_arm(monkeypatch, [page])
+    original = matrix.database.head
+    count = 0
+
+    def locked(path):
+        nonlocal count
+        count += 1
+        if count == 2:
+            error = matrix.sqlite3.OperationalError("private/path")
+            error.sqlite_errorcode = matrix.sqlite3.SQLITE_BUSY
+            raise error
+        return original(path)
+
+    monkeypatch.setattr(matrix.database, "head", locked)
+    with report.recording():
+        result = matrix.exercise(client, "unused", tmp_path, "unit", "secret-key", run=report, selected=[page.original])
+    assert result["complete"] and len(queried) == len(posted) == 1
+    assert "private/path" not in report.path.read_text()
+
+
 def test_no_exception_text_or_paths_in_incomplete_report(monkeypatch, report, tmp_path):
     def failed(*args):
         raise ValueError("secret-key in /private/credentials")
@@ -454,3 +476,4 @@ def test_no_exception_text_or_paths_in_incomplete_report(monkeypatch, report, tm
         matrix.exercise(None, "unused", tmp_path, "unit", "secret-key", run=report, selected=[_page().original])
     data = report.path.read_text()
     assert "failure-profile" in data and not any(word in data for word in ("secret", "private", "credentials"))
+    assert "faultValue" in data and "checkLine" in data
