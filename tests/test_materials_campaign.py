@@ -1,0 +1,142 @@
+"""Exercise the campaign coordinator with isolated profiles and a monotonic test clock."""
+
+from argparse import Namespace
+from contextlib import contextmanager
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from tests import materials_campaign as matrix
+from tests import materials_resources
+
+
+@pytest.fixture
+def campaign(tmp_path, monkeypatch):
+    models = ("first", "second", "third")
+    preset = tmp_path / "profile.ini"
+    preset.write_bytes(b"ordinary")
+    monkeypatch.setattr(matrix.model_presets, "reference", lambda name: preset)
+    monkeypatch.setattr(matrix.capture, "inventory", lambda path: matrix.capture.Inventory(
+        matrix.digest_file(path), 2, 2, 2, 0))
+    clock = [0.]
+    monkeypatch.setattr(matrix, "time", SimpleNamespace(monotonic=lambda: clock[0],
+                                                       sleep=lambda n: clock.__setitem__(0, clock[0] + n)))
+    monkeypatch.setattr(matrix.materials_live, "_runtime", lambda *a: (tmp_path, dict(runId="run", status="running")))
+    monkeypatch.setattr(matrix.materials_versions, "status", lambda client: {
+        "hybridStatus": "ready", "visionProgress": {"unreleased": 0}})
+    profiles, keys, events = set(), set(), []
+
+    @contextmanager
+    def deployment(cli, profile, args, snapshot, *, key):
+        assert key and key not in keys and profile not in profiles and profile.parent == tmp_path
+        profiles.add(profile)
+        keys.add(key)
+        if args.hybrid:
+            assert args.dual_mcp and not args.capture_originals and snapshot.read_bytes() == b"subset"
+        else:
+            assert args.capture_originals and not args.dual_mcp
+            if snapshot:
+                assert snapshot.read_bytes() == b"frozen" and args.frozen_sha256 == matrix.digest_file(snapshot)
+        events.append((args.model, "start"))
+        try:
+            yield None, None, None, None
+        finally:
+            events.append((args.model, "stop"))
+        if args.record_peaks:
+            args.record_peaks(materials_resources.Peaks(samples=1, rss=7,
+                                                       aggregate_vram={"first": 10, "second": 15, "third": 5}[args.model],
+                                                       vram={"1": 10, "2": 5}))
+
+    def acquire(client, gateway, db, model, target, report):
+        target.write_bytes(b"frozen")
+        return matrix.capture.inventory(target)
+
+    def select(source, destination, *, seed, expected, run):
+        assert source.read_bytes() == b"frozen" and matrix.digest_file(source) == expected and seed == 791
+        destination.write_bytes(b"subset")
+        return ["eligible"]
+
+    def sustain(client, gateway, db, model, key, *, minutes, run):
+        assert minutes == 480 and run.info["model"] == model == "second" and run.digests["corpus"]
+        events.append((model, "scheduled"))
+
+    monkeypatch.setattr(matrix.installed, "deployment", deployment)
+    monkeypatch.setattr(matrix.capture, "acquire", acquire)
+    monkeypatch.setattr(matrix.cohort, "create", select)
+    monkeypatch.setattr(matrix.schedule, "sustain", sustain)
+    return matrix.Campaign(Namespace(models=models, seed=791, sha256="c" * 64, reports=tmp_path),
+                           tmp_path / "cli", tmp_path), events, clock
+
+
+def _official(client, gateway, db, model, key, *, run, selected):
+    assert selected == ("eligible",) and run.info["model"] == model and run.digests["embedding"]
+
+
+def _synthetic(client, gateway, db, model, key, *, run, seed):
+    assert seed == 791 and run.info["model"] == model and run.digests["file"]
+
+
+def test_whole_set_only_one_capture_and_peak_model_gets_scheduled_soak(campaign):
+    batch, events, clock = campaign
+    batch.acquire()
+    with pytest.raises(RuntimeError):
+        batch.acquire()
+    batch.select()
+    with pytest.raises(RuntimeError):
+        batch.select()
+    for name in batch.models:
+        with pytest.raises(ValueError):
+            batch.sustain()
+        batch.evaluate(name, official=_official, synthetic=_synthetic)
+    assert clock[0] == 3 * 1800
+    batch.sustain()
+    assert events[-3:] == [("second", "start"), ("second", "scheduled"), ("second", "stop")]
+    assert sum(step == "stop" for name, step in events) == 5
+    with pytest.raises(RuntimeError):
+        batch.sustain()
+    for path in batch.root.glob("*.jsonl"):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert rows[-1]["step"] == "passed" and rows[0]["retryOf"] == "none"
+
+
+def test_failed_workload_retries_with_the_original_snapshot_and_fresh_profile(campaign):
+    batch, events, _ = campaign
+    batch.acquire()
+    batch.select()
+
+    def fail(*args, **kwargs):
+        raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        batch.evaluate("first", official=fail, synthetic=_synthetic)
+    assert not batch.peaks and events[-1] == ("first", "stop")
+    prior = batch.attempts["comparison", "first"]
+    batch.evaluate("first", official=_official, synthetic=_synthetic)
+    path = batch.root / (batch.attempts["comparison", "first"] + ".jsonl")
+    assert json.loads(path.read_text().splitlines()[0])["retryOf"] == prior
+    batch.sample.path.write_bytes(b"different")
+    with pytest.raises(ValueError):
+        batch.evaluate("first", official=_official, synthetic=_synthetic)
+    assert not batch.peaks
+
+
+@pytest.mark.parametrize("names,peaks", [
+    (("a", "b"), dict(a=1, b=2)), (("a", "a", "b"), dict(a=1, b=2)),
+    (("a", "b", "c"), dict(a=1, b=2, c=None)), (("a", "b", "c"), dict(a=1, b=2, c=0)),
+    (("a", "b", "c"), dict(a=1, b=2, c=True)), (("a", "b", "c"), dict(a=1, b=2, c=3, d=4)),
+])
+def test_cannot_select_an_unmeasured_or_incomplete_peak(names, peaks):
+    with pytest.raises(ValueError):
+        matrix._highest(names, peaks)
+
+
+def test_residency_cannot_add_time_across_a_crash(campaign, monkeypatch):
+    batch, events, _ = campaign
+    batch.acquire()
+    batch.select()
+    states = iter(("first-run", "first-run", "another-run"))
+    monkeypatch.setattr(matrix.materials_live, "_runtime", lambda *a: (None, dict(runId=next(states), status="running")))
+    with pytest.raises(RuntimeError):
+        batch.evaluate("first", official=_official, synthetic=_synthetic)
+    assert not batch.peaks and events[-1] == ("first", "stop")

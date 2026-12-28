@@ -1,0 +1,212 @@
+"""One disposable, package-verified workspace for capture, model comparison and scheduled soak.
+
+This test deliberately uses a real website and GPUs. Run explicitly on an isolated Linux host.
+Only JSONL validation summaries survive the workspace. Do not use the installed system launchers.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+import secrets
+import signal
+import sys
+import time
+from uuid import uuid4
+
+from scripts.linux_package import stage_test_launchers
+from scripts.package_validation import verified_bundle
+from tests import materials_capture as capture, materials_cohort as cohort, materials_installed as installed
+from tests import materials_live, materials_schedule as schedule, materials_versions, model_presets
+from tests.validation_report import Report, digest_file
+
+
+@dataclass(frozen=True)
+class Archive:
+    path: Path
+    checksum: str
+    contents: capture.Inventory
+
+    @classmethod
+    def sealed(cls, path: Path):
+        return cls(path, digest_file(path), capture.inventory(path))
+
+    def verify(self) -> Path:
+        if (self.path.is_symlink() or digest_file(self.path) != self.checksum
+                or capture.inventory(self.path) != self.contents):
+            raise ValueError("冻结原件或对比样本已发生变化")
+        return self.path
+
+
+def _models(names) -> tuple[str, ...]:
+    result = tuple(names)
+    if len(result) != 3 or len(set(result)) != 3:
+        raise ValueError("需指定三份不同的完整推理预设")
+    return result
+
+
+def _highest(names, peaks) -> str:
+    if set(peaks) != set(_models(names)) or any(type(x) is not int or x <= 0 for x in peaks.values()):
+        raise ValueError("三款模型均须提供同次采样的实际显存峰值")
+    return max(names, key=peaks.__getitem__)
+
+
+def _hold(client, gateway, db, run_id, started, report):
+    # Count wall time from this deployment's readiness, never add separate restarts.
+    while True:
+        elapsed = time.monotonic() - started
+        _, now = materials_live._runtime(db, gateway)
+        state = materials_versions.status(client)
+        if (now["runId"] != run_id or now["status"] != "running" or state["visionProgress"]["unreleased"]
+                or state["hybridStatus"] == "unavailable"):
+            raise RuntimeError("模型稳定性验证期间进程或服务状态异常")
+        report.event("residency", seconds=elapsed)
+        if elapsed >= 1800:
+            return
+        time.sleep(min(60, 1800 - elapsed))
+
+
+class Campaign:
+    """Own immutable snapshots, never keep test credentials or reuse a deployment."""
+
+    def __init__(self, args, cli: Path, root: Path):
+        self.args, self.cli, self.root = args, cli, root
+        self.models = _models(args.models)
+        self.source: Archive | None = None
+        self.sample: Archive | None = None
+        self.selected = ()
+        self.peaks = {}
+        self.sustained = False
+        self.attempts = {}
+
+    def _report(self, stage, case, model, archive=None):
+        digests = dict(package=self.args.sha256, preset=digest_file(model_presets.reference(model)))
+        if archive:
+            digests.update(corpus=archive.contents.fingerprint, file=archive.checksum)
+        if stage == "S9":
+            digests["embedding"] = digest_file(model_presets.reference(model_presets.EMBEDDING))
+        report = Report(self.args.reports, stage, case, model=model, digests=digests,
+                        retry=self.attempts.get((case, model), "none"))
+        self.attempts[case, model] = report.run
+        print(stage, model, report.run, flush=True)
+        return report.recording()
+
+    @contextmanager
+    def _deploy(self, model, report, archive=None, *, evaluating=False, record_peaks=None):
+        start = time.monotonic()
+        key = secrets.token_hex(24)
+        args = argparse.Namespace(**vars(self.args))
+        args.model = model
+        args.hybrid = args.dual_mcp = evaluating
+        args.capture_originals = not evaluating
+        args.frozen_sha256 = archive.checksum if archive else None
+        args.record_peaks = record_peaks
+        snapshot = archive.verify() if archive else None
+        profile = self.root / ("case-" + uuid4().hex)
+        with installed.deployment(self.cli, profile, args, snapshot, key=key) as (client, gateway, db, _):
+            report.event("started-service", seconds=time.monotonic() - start)
+            yield client, gateway, db, key
+        if archive:
+            archive.verify()
+        report.event("stopped-clean")
+
+    def acquire(self):
+        if self.source:
+            raise RuntimeError("已完成原件采集，禁止重复抓取")
+        model = self.models[0]
+        with self._report("S8", "capture", model) as report:
+            path = self.root / (report.run + ".sqlite3")
+            with self._deploy(model, report) as (client, gateway, db, _):
+                captured = capture.acquire(client, gateway, db, model, path, report)
+            original = Archive.sealed(path)
+            if captured != original.contents:
+                raise ValueError("官网原件未完整冻结")
+            self.source = original
+
+    def select(self):
+        if not self.source or self.sample:
+            raise RuntimeError("必须从同一已冻结整库创建一次样本")
+        with self._report("S8", "selection", self.models[0], self.source) as report:
+            destination = self.root / (report.run + ".sqlite3")
+            selected = cohort.create(self.source.verify(), destination, expected=self.source.checksum,
+                                     seed=self.args.seed, run=report)
+            self.source.verify()
+            self.sample = Archive.sealed(destination)
+            self.selected = tuple(selected)
+
+    def evaluate(self, model: str, *, official: Callable, synthetic: Callable):
+        if not self.sample or not self.source or not self.selected or model not in self.models or self.sustained:
+            raise RuntimeError("需要冻结的分层样本和已验证的预设")
+        self.peaks.pop(model, None)
+        with self._report("S9", "comparison", model, self.sample) as report:
+            observed = []
+            with self._deploy(model, report, self.sample, evaluating=True,
+                              record_peaks=observed.append) as (client, gateway, db, key):
+                start = time.monotonic()
+                _, runtime = materials_live._runtime(db, gateway)
+                inputs = (client, gateway, db, model, key)
+                official(*inputs, run=report, selected=self.selected)
+                synthetic(*inputs, run=report, seed=self.args.seed)
+                _hold(client, gateway, db, runtime["runId"], start, report)
+            peaks, = observed
+            if not peaks.samples or not peaks.aggregate_vram:
+                raise RuntimeError("未取得受管推理进程树的显存计数")
+            report.event("workload", samples=peaks.samples, missed=peaks.skipped, rss=peaks.rss,
+                         totalVram=peaks.aggregate_vram, devices=len(peaks.vram))
+        self.peaks[model] = peaks.aggregate_vram
+
+    def sustain(self):
+        if not self.source or self.sustained:
+            raise RuntimeError("定时复查需要本轮冻结的官网整库")
+        model = _highest(self.models, self.peaks)
+        with self._report("S10", "scheduled-soak", model, self.source) as report:
+            report.event("selected-peak", totalVram=self.peaks[model])
+            with self._deploy(model, report, self.source) as (client, gateway, db, key):
+                schedule.sustain(client, gateway, db, model, key, minutes=480, run=report)
+        self.sustained = True
+
+
+@contextmanager
+def campaign(args):
+    with installed.workspace(args.work_root, "materials-campaign-") as root:
+        with verified_bundle(args.package.absolute(), args.sha256, work_root=root) as bundle:
+            stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
+            yield Campaign(args, bundle / "bin/vastarmorai-cli", root)
+    assert not root.exists()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("package", "work-root", "llama-install", "models-root", "reports"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--models", nargs=3, required=True)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.set_defaults(installed=False, context=None, live=True, materials_only=True, full_update=False,
+                        manual_update=False, latency=False, hybrid=True)
+    args = parser.parse_args()
+    if not __debug__ or sys.platform != "linux":
+        parser.error("需要启用断言的 Linux 隔离环境")
+    for args.model in _models(args.models):
+        model_presets.preflight(parser, args)
+
+    def stop(sig, _frame):
+        raise SystemExit(128 + sig)
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+
+    from tests import materials_official_matrix, materials_synthetic
+
+    with campaign(args) as batch:
+        batch.acquire()
+        batch.select()
+        for model in batch.models:
+            batch.evaluate(model, official=materials_official_matrix.exercise, synthetic=materials_synthetic.exercise)
+        batch.sustain()
+
+
+if __name__ == "__main__":
+    main()
