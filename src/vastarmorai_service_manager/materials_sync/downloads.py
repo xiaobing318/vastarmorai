@@ -9,8 +9,9 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
@@ -116,6 +117,7 @@ class _Ticket:
     token: str = ""
     expiry: asyncio.TimerHandle | None = None
     transferring: asyncio.Task | None = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
 
 
 class _Download(StreamingResponse):
@@ -181,30 +183,49 @@ class Downloads:
         ticket.task = asyncio.create_task(self._prepare(identifier, ticket, digest))
         return identifier
 
-    def _cancelled(self) -> bool:
+    def _unclaimed(self, owner: Session, identifier: str) -> _Ticket:
+        ticket = self.tickets.get(identifier)
+        if not ticket or ticket.owner is not owner or ticket.transferring or ticket.cancelled.is_set():
+            raise AdminError(404, "materials_not_found")
+        return ticket
+
+    def cancel(self, owner: Session, identifier: str) -> None:
+        ticket = self._unclaimed(owner, identifier)
+        ticket.cancelled.set()
+        # A pending worker still owns its file and admission slot. It must finish
+        # closing SQLite before cleanup. Claimed files belong to the stream instead.
+        if ticket.expiry:
+            self._drop(identifier)
+
+    def _cancelled(self, ticket: _Ticket) -> bool:
         with self.writes.condition:
-            return self.stopping or self.writes.draining
+            return ticket.cancelled.is_set() or self.stopping or self.writes.draining
 
     async def _prepare(self, identifier: str, ticket: _Ticket, digest: str | None):
         try:
             from . import backup
 
+            if self._cancelled(ticket):
+                return
             ticket.folder = await run_in_threadpool(_Workspace.create, self.directory)
+            if self._cancelled(ticket):
+                raise InterruptedError
             target = ticket.folder.path / "snapshot"
             selection = {"version": ticket.version, "revision": ticket.revision}
             if ticket.waiting:
                 ticket.filename = await run_in_threadpool(backup.export_waiting, ticket.waiting, target)
             elif digest is None:
                 ticket.filename = await run_in_threadpool(backup.export_database, ticket.source, target,
-                                                          self._cancelled, **selection)
+                                                          lambda: self._cancelled(ticket), **selection)
             else:
                 ticket.filename = await run_in_threadpool(backup.export_asset, ticket.source, digest, target, **selection)
-            if self._cancelled() or not checked_path(target).is_file():
+            if self._cancelled(ticket) or not checked_path(target).is_file():
                 raise InterruptedError
             ticket.token = secrets.token_hex(32)
         except Exception as exc:
             ticket.stale = isinstance(exc, catalog.StaleRevision)
-            logging.getLogger(__name__).warning("资料导出未完成 (%s)", type(exc).__name__)
+            if not ticket.cancelled.is_set():
+                logging.getLogger(__name__).warning("资料导出未完成 (%s)", type(exc).__name__)
             if ticket.folder:
                 ticket.folder.cleanup()
                 ticket.folder = None
@@ -216,7 +237,10 @@ class Downloads:
                     self.writes.materials_busy = False
                 self.writes.active -= 1
                 self.writes.condition.notify_all()
-            ticket.expiry = asyncio.get_running_loop().call_later(TICKET_SECONDS, self._drop, identifier)
+            if ticket.cancelled.is_set():
+                self._drop(identifier)
+            else:
+                ticket.expiry = asyncio.get_running_loop().call_later(TICKET_SECONDS, self._drop, identifier)
 
     def _drop(self, identifier: str) -> None:
         ticket = self.tickets.pop(identifier, None)
@@ -242,9 +266,7 @@ class Downloads:
             raise AdminError(404, "materials_not_found")
 
     async def status(self, owner: Session, identifier: str) -> dict:
-        ticket = self.tickets.get(identifier)
-        if not ticket or ticket.owner is not owner or ticket.transferring:
-            raise AdminError(404, "materials_not_found")
+        ticket = self._unclaimed(owner, identifier)
         if not ticket.expiry:
             return {"status": "pending"}
         if not ticket.token:

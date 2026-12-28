@@ -403,7 +403,8 @@ async def test_legacy_requests_bind_revision_and_reject_withdrawal(export_server
         assert not list(repo.path.parent.glob(downloads.EXPORT_PREFIX + "*"))
 
 
-async def test_legacy_ticket_poll_and_claim_racing_with_withdrawal(export_server, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_ticket_poll_and_claim_racing_with_withdrawal_or_cancellation(export_server, monkeypatch, cancel):
     from vastarmorai_service_manager.materials_sync import catalog
 
     scheduler, app = export_server
@@ -423,11 +424,17 @@ async def test_legacy_ticket_poll_and_claim_racing_with_withdrawal(export_server
         concurrent = asyncio.gather(client.get(ticket), client.get(ready["url"]))
         try:
             await asyncio.to_thread(waiting.wait, 5)
-            repo.restrict({_DOC_PATH: "核验失效"})
+            if cancel:
+                assert (await client.request("DELETE", ticket, json={})).status_code == 204
+            else:
+                repo.restrict({_DOC_PATH: "核验失效"})
         finally:
             release.set()
         for response in await concurrent:
-            assert response.status_code == 409 and response.json()["error"] == "stale_revision"
+            if cancel:
+                assert response.status_code == 404 and response.json()["error"] == "materials_not_found"
+            else:
+                assert response.status_code == 409 and response.json()["error"] == "stale_revision"
         assert not list(repo.path.parent.glob(downloads.EXPORT_PREFIX + "*"))
 
 
@@ -725,6 +732,72 @@ async def test_single_use_session_bound_download_and_cleanup(export_server, monk
         assert not paths[0].exists()
 
 
+async def test_cancel_ready_ticket_requires_its_own_session_and_frees_export_slot(export_server):
+    scheduler, app = export_server
+    async with _browser(app) as alice, _browser(app) as bob:
+        await _login(alice)
+        ticket, ready = await _export(alice)
+        assert (await bob.request("DELETE", ticket, json={})).status_code == 401
+        await _login(bob)
+        assert (await bob.request("DELETE", ticket, json={})).status_code == 404
+        for headers in ({"X-CSRF-Token": "wrong"}, {"Origin": "https://example.org"}):
+            assert (await alice.request("DELETE", ticket, headers=headers, json={})).status_code == 403
+        assert (await alice.request("DELETE", ticket, json={"filename": "snapshot"})).status_code == 400
+        assert (await alice.get(ticket)).json() == ready
+        scheduler.available = False  # Cleanup must survive a disabled scheduler.
+        assert (await alice.request("DELETE", ticket, json={})).status_code == 204
+        assert (await alice.get(ready["url"])).status_code == 404
+        assert (await alice.get(ticket)).status_code == 404
+        assert (await alice.request("DELETE", ticket, json={})).status_code == 404
+        assert not list(scheduler.repository.path.parent.glob(downloads.EXPORT_PREFIX + "*"))
+        scheduler.available = True
+        _, replacement = await _export(alice)
+        assert replacement["url"] != ready["url"] and (await alice.get(replacement["url"])).status_code == 200
+
+
+async def test_cancel_pending_ticket_waits_for_worker_before_cleanup_and_unlock(export_server, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import backup
+
+    scheduler, app = export_server
+    started, stopped, release = threading.Event(), threading.Event(), threading.Event()
+    writes = app.state.writes
+    paths = []
+
+    def prepare(db, target, cancelled, **selection):
+        paths.append(target.parent)
+        target.write_bytes(b"partial")
+        started.set()
+        while not release.wait(.005):
+            if cancelled():
+                stopped.set()
+                assert release.wait(5)
+                raise InterruptedError
+        return "materials.sqlite3"
+
+    monkeypatch.setattr(backup, "export_database", prepare)
+    async with _browser(app) as alice, _browser(app) as bob:
+        await _login(alice)
+        await _login(bob)
+        result = await alice.post(BASE + "/export", json={})
+        ticket = BASE + "/tickets/" + result.json()["taskId"]
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert (await bob.request("DELETE", ticket, json={})).status_code == 404
+            assert (await alice.get(ticket)).json() == {"status": "pending"}
+            assert (await alice.request("DELETE", ticket, json={})).status_code == 204
+            assert await asyncio.to_thread(stopped.wait, 5)
+            assert (await alice.get(ticket)).status_code == 404
+            assert writes.preparing_export and writes.materials_busy and writes.active == 1
+            assert paths[0].is_dir() and (await alice.post(BASE + "/export", json={})).status_code == 409
+        finally:
+            release.set()
+        async with asyncio.timeout(5):
+            while writes.active:
+                await asyncio.sleep(.005)
+        assert not paths[0].exists() and not writes.materials_busy and not writes.preparing_export
+        assert (await alice.post(BASE + "/export", json={})).status_code == 202
+
+
 async def test_expiry_failure_and_drain_remove_temporary_exports(export_server, monkeypatch):
     from vastarmorai_service_manager.materials_sync import backup
 
@@ -945,6 +1018,9 @@ async def test_shutdown_removes_file_during_download(export_server, monkeypatch)
     stream = asyncio.create_task(transfer())
     async with asyncio.timeout(2):
         await started.wait()
+        with pytest.raises(admin_auth.AdminError, match="materials_not_found"):
+            manager.cancel(owner, task)
+        assert (path / "snapshot").read_bytes() == b"snapshot"
         await manager.close()
     assert stream.cancelled() and not manager.tickets and not path.exists()
 

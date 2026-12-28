@@ -97,12 +97,46 @@ export class ApiError extends Error {
 }
 export const adminApiPrefix = '/vastarmorai/admin/api';
 export const knowledgeRoot = '/materials-sync/knowledge';
+export const adminReadTimeoutMs = 30_000;
 let csrf = '';
 export function setCsrf(token?: string) {
   csrf = token ?? '';
 }
 
+// Buffered replies can arrive even when the transport has already been aborted.
+export async function whileActive<T>(signal: AbortSignal, start: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let abort: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    const result = await Promise.race([start(), stopped]);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener('abort', abort!);
+  }
+}
+
 export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  if (method !== 'GET' && method !== 'HEAD') return send<T>(path, method, body, signal);
+
+  // Keep the deadline through both success and error bodies. View cancellation
+  // and shorter library deadlines still take precedence over this fallback.
+  const deadline = new AbortController();
+  const read = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(new ApiError(408, 'read_timeout', '')), adminReadTimeoutMs);
+  try {
+    return await whileActive(read, () => send<T>(path, method, body, read));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function send<T>(path: string, method: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const headers = new Headers({ Accept: 'application/json' });
   const readOnly = method === 'GET' || method === 'HEAD';
   const upload = method === 'POST' && path.startsWith(knowledgeRoot + '/upload?') && body instanceof File;
@@ -115,6 +149,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
     headers,
     credentials: 'same-origin',
     cache: 'no-store',
+    keepalive: method === 'DELETE' && path.startsWith('/materials-sync/tickets/'),
     signal,
     redirect: 'error',
     body: readOnly ? undefined : upload ? body : JSON.stringify(body ?? {}),
@@ -186,6 +221,7 @@ export function readableError(error: unknown, t: Localize): string {
     settings_unavailable: ['暂时无法读取服务配置。', 'Service settings are currently unavailable.'],
     settings_write_failed: ['未能保存配置。请检查目录权限后重试。', 'Settings could not be saved. Check directory permissions and try again.'],
     analytics_unavailable: ['暂时无法读取用量统计。', 'Usage analytics are currently unavailable.'],
+    read_timeout: ['读取管理数据超时，请重试。', 'The request timed out. Try again.'],
     materials_write_unknown: ['操作结果未知。请刷新并核对当前状态，系统不会自动重复提交。', 'Outcome unknown. Refresh and check the current state. This request will not be resent automatically.'],
     materials_entry_mismatch: ['返回的原件与所选资料不一致，请重新载入后核对。', 'The returned document does not match the selection. Reload to check again.'],
     materials_report_mismatch: ['任务报告与提交凭据不一致，请按任务号重新查询。', 'This report does not match the submitted task. Check again using the task ID.'],

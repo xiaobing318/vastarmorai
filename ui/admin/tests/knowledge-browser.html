@@ -61,7 +61,7 @@
         knowledgeIndex: {revision: 'r1', textDone: 3, textTotal: 6, imageDone: 4, imageTotal: 8}};
       const batch = {id: 'batch', dataset: 'Batch', status: 'open', revision: 'v1', total: 3, done: 1};
       let draft, createWaiting, failedCancel = false, lostCommit = false, statusQuery, delayedStatus, detailReads = 0;
-      let published = 0, delayedPage, heldTicket, cancelReply;
+      let published = 0, delayedPage, heldTicket, cancelReply, cancelledTickets = 0;
       const images = [{position: 3, attachment: 'e'.repeat(32)}, {position: 1, attachment: '1'.repeat(32)}];
       const longName = '长文件名'.repeat(45) + '.txt';
       const apiResponse = item => ({ok: true, status: 200, json: async () => structuredClone(item)});
@@ -74,7 +74,12 @@
         HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href')); };
         window.fetch = async (url, options) => {
           const {pathname, searchParams} = new URL(url, location.href);
-          if (pathname === adminApiPrefix + '/materials-sync/tickets/check' && options.method === 'GET') {
+          if (pathname === adminApiPrefix + '/materials-sync/tickets/check') {
+            if (options.method === 'DELETE') {
+              cancelledTickets++;
+              return {ok: true, status: 204};
+            }
+            expect(options.method === 'GET', 'Wrong ticket method');
             if (heldTicket) await heldTicket.promise;
             return apiResponse({status: 'ready', url: ticket});
           }
@@ -573,7 +578,7 @@
         await refresh();
         heldTicket.resolve();
         await settle();
-        expect(downloads.length === 2 && !$('.analysis-check .text-action') && $('.analysis-check .primary').disabled,
+        expect(downloads.length === 2 && cancelledTickets === 1 && !$('.analysis-check .text-action') && $('.analysis-check .primary').disabled,
           'Late image ticket survived a new review');
         await click('dialog[open] button', '返回');
         await click('button', '核查并重试');
@@ -584,7 +589,7 @@
         await refresh();
         heldTicket.resolve();
         await settle();
-        expect(downloads.length === 2 && $('.analysis-check .primary').disabled &&
+        expect(downloads.length === 2 && cancelledTickets === 2 && $('.analysis-check .primary').disabled &&
           calls.filter(call => call.op === 'waiting-attachments').length === 2, 'Late ticket survived batch cancellation');
         await click('dialog[open] button', '返回');
         data.jobs.pop();

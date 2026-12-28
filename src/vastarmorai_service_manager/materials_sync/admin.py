@@ -92,7 +92,7 @@ class MaterialsAdmin:
             *knowledge_routes(self.api, self.downloads),
             Route(_BASE + "/settings", self.settings, methods=["GET", "PUT"]),
             Route(_BASE + "/official-previews", self.official_previews, methods=["GET", "POST"]),
-            Route(_BASE + "/tickets/{identifier}", self.ticket),
+            Route(_BASE + "/tickets/{identifier}", self.ticket, methods=["GET", "DELETE"]),
             Route(DOWNLOAD_PATH + "{token}", self.download),
             *(Route(_BASE + "/" + action, self.read)
               for action in ("status", "versions", "documents", "document", "history", "report", "reviews")),
@@ -106,8 +106,13 @@ class MaterialsAdmin:
             raise AdminError(401, "login_required")
         return session
 
-    async def ticket(self, request: Request) -> JSONResponse:
-        return JSONResponse(await self.downloads.status(self._session(request), request.path_params["identifier"]))
+    async def ticket(self, request: Request) -> Response:
+        identifier = request.path_params["identifier"]
+        if request.method == "DELETE":
+            await _object(request, required=set())
+            self.downloads.cancel(self._session(request), identifier)
+            return Response(status_code=204)
+        return JSONResponse(await self.downloads.status(self._session(request), identifier))
 
     async def download(self, request: Request) -> Response:
         return await self.downloads.claim(self._session(request), request)
