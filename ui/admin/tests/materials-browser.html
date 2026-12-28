@@ -315,7 +315,7 @@
         app = mount(App, { target: $('#app') });
         await settle();
         const readAgain = '.materials > .feedback.error button';
-        const held = await stallRead('status', 'headers', () => click('#tab-3'));
+        const held = await stallRead('status', 'headers', () => click('nav [data-page=materials]'));
         await refresh();
         await held.timeout();
         expect($(readAgain) && !$('.materials > .center-state') && text().includes('资料库读取超时'),

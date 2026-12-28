@@ -10,9 +10,10 @@ import { createServer } from 'vite';
 import { testBrowser } from './browser-path.ts';
 
 const browser = testBrowser();
-if (!browser) throw Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
 test('mounted MCP workspace reconciles polling, instance changes and read-only links',
   t => runBrowserFixture(t, 'mcp-browser.html'));
+test('resources track live samples, keyboard inspection and paused reads at desktop and mobile widths',
+  t => runBrowserFixture(t, 'resources-browser.html', { size: '1440,1000' }));
 test('first setup, renewal and gateway edits preserve authentication and saved values',
   t => runBrowserFixture(t, 'gateway-browser.html', { size: '390,844' }));
 test('materials browsing, synchronization, migration and rollback remain safe on a narrow viewport',
@@ -39,19 +40,20 @@ test('reading the start of a 70,000-byte log line preserves its visible characte
   t => runBrowserFixture(t, 'logs-browser.html?wide', { size: '1440,1000' }));
 
 async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {}) {
-  // On Linux Chromium creates a Unix socket under TMPDIR. The build directory can exceed its path limit.
+  // On Linux Chrome creates a Unix socket under TMPDIR. The build directory can exceed its path limit.
   const linux = process.platform === 'linux';
   const knowledge = fixture === 'knowledge-browser.html';
-  const waitForLayout = knowledge || fixture.startsWith('session') || fixture.startsWith('logs-') || fixture === 'materials-browser.html';
+  const waitForLayout = knowledge || fixture.startsWith('session') || fixture.startsWith('logs-')
+    || fixture === 'materials-browser.html' || fixture === 'resources-browser.html';
   const override = process.env.VASTARMORAI_BROWSER_TMPDIR;
   const roots = override ? [override] : [tmpdir(), linux && process.env.XDG_RUNTIME_DIR];
-  // Chromium creates its own socket subdirectory. The separate profile may have a longer path.
+  // Chrome creates its own socket subdirectory. The separate profile may have a longer path.
   const root = roots.find(dir => dir && existsSync(dir) &&
     (!linux || Buffer.byteLength(path.resolve(dir)) <= 44));
   if (!root) throw Error('Set VASTARMORAI_BROWSER_TMPDIR to a short, writable temporary directory.');
   const profile = await mkdtemp(path.resolve(root, 'vai-'));
   t.after(() => rm(profile, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }));
-  // Chromium's virtual clock skips some ResizeObserver deliveries. For layout tests
+  // Chrome's virtual clock skips some ResizeObserver deliveries. For layout tests
   // keep the load event open until the page has checked the painted frames.
   const done = Promise.withResolvers();
   let receivedCompletion = false;
@@ -79,13 +81,14 @@ async function runBrowserFixture(t, fixture, { size, reducedMotion = false } = {
     await vite.listen();
     const url = 'http://127.0.0.1:' + vite.httpServer.address().port + '/tests/' + fixture;
     const { stdout } = await promisify(execFile)(browser, [
-      '--headless', '--disable-gpu', '--no-first-run', '--disable-extensions',
-      // Set both cases explicitly. Headless Chromium otherwise inherits the desktop's accessibility settings.
+      '--headless', '--disable-gpu', '--no-first-run', '--disable-extensions', '--disable-background-networking',
+      // Set both cases explicitly. Headless Chrome otherwise inherits the desktop's accessibility settings.
       reducedMotion ? '--force-prefers-reduced-motion' : '--force-prefers-no-reduced-motion',
       ...(size ? ['--window-size=' + size] : []),
       '--user-data-dir=' + profile, '--dump-dom', ...(waitForLayout ? [] : ['--virtual-time-budget=5000']), url,
     ], {
-      env: linux ? { ...process.env, TMPDIR: path.resolve(root) } : process.env,
+      env: linux ? { ...process.env, TMPDIR: path.resolve(root), HOME: profile,
+        XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile } : process.env,
       windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024,
     });
     const result = stdout.match(/<output id="result">([^<]*)<\/output>/)?.[1];
