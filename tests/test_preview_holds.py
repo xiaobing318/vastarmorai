@@ -4,6 +4,7 @@ from time import time_ns
 
 import pytest
 
+from tests.knowledge_samples import mock_upload
 from tests.portable_materials import localize
 from tests.preview_upgrade import _legacy_rollback, _sample_image as _image
 from tests.test_knowledge_files import _pdf, _picture
@@ -79,12 +80,14 @@ def test_later_veto_blocks_earlier_reference_and_alias_but_preserves_text(repo, 
 
 def test_later_pdf_segment_only_vetoes_the_same_page(repo):
     item = dict(_request(repo, data=_pdf()), name="report.pdf", related={})
+    item.update(mock_upload(item["name"], item["data"]))
     item["fragments"] = [
         {"location": f"PDF 第 {n} 页", "text": "测试", "facts": ["事实甲"], "visual": True} for n in (1, 2)
     ]
     _publish(repo, item)
     original = repo.head()
     later = dict(_request(repo, data=_pdf()), name="report.pdf", related={})
+    later.update(mock_upload(later["name"], later["data"]))
     later["fragments"] = [*item["fragments"], {"location": "PDF 第 2 页 第 3 段", "text": "补充",
                                                "facts": ["事实乙"], "approved": ["事实乙"]}]
     _publish(repo, later)
