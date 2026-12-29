@@ -5,10 +5,10 @@ from copy import deepcopy
 import pytest
 
 from tests.evidence_fixtures import accepted
-from tests.test_knowledge_previews import _library, _search
-from tests.test_knowledge_search import _entry
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import drain, service, submit
+from tests.fixtures.manual_preview import _library, _search
+from tests.fixtures.manual_search import _entry
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import drain, service, submit
 from vastarmorai_mcp_materials import database, knowledge_previews as previews
 from vastarmorai_service_manager.materials_sync import catalog, knowledge_files, knowledge_understand, preview_refs
 

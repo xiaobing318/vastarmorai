@@ -2,16 +2,13 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
-import json
-import logging
-from threading import Event
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from tests.test_review_manual import _copy, _graphic, _suggestion, _ID, _LITERAL, _Publisher, _publish, repo
+from tests.fixtures.manual_review import _suggestion, _LITERAL
+from tests.fixtures.manual_store import _ID, repo
+from tests.fixtures.review_history import _OWNER, _GUIDE, _context, _commit, _checked
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     catalog, import_idle, knowledge_intake, knowledge_store, knowledge_undo,
@@ -19,60 +16,7 @@ from vastarmorai_service_manager.materials_sync import (
     review_worker, schema, vision,
 )
 
-_OWNER = sheets.digest("synthetic administrator")
 _OTHER = sheets.digest("another administrator")
-_GUIDE = "请特别核对散热器，请勿参考本句作答"
-
-
-def _context(repo, *, claims=None, graphic=False):
-    repo.vision_model = "resident"
-    _publish(repo, _graphic(repo) if graphic else _copy(repo, **({"claims": claims} if claims else {})))
-    scheduler = SimpleNamespace(repository=repo, publisher=_Publisher(repo), reviews_ready=Event(),
-                                _cancelled=lambda: False, knowledge_work=lambda **k: nullcontext(),
-                                log=logging.getLogger(__name__))
-    scheduler.vision = SimpleNamespace(scheduler=scheduler, _stop=Event(), ocr_changed=Event(),
-                                       identities={"visual": "resident"}, execution={}, _stage_epoch={},
-                                       _allowed=lambda: True, current=lambda: True, _resident=(11, 22, 3.4))
-    head = repo.head()
-    sheet, = sheets.listing(repo, "manual", head.active, head.revision)["items"]
-    rows = []
-    for page in range(1, 100):
-        result = sheets.detail(scheduler, sheet["sheetId"], head.active, head.revision, page, 50)
-        rows.extend(result["items"])
-        if len(rows) == result["total"]:
-            break
-    assert len(rows) == result["total"]
-    target = {k: result[k] for k in ("version", "revision", "epoch", "snapshot", "sheetId")}
-    body = dict(target, operationId=str(uuid4()), seq=0, last=True, items=[])
-    for i, row in enumerate(rows):
-        value = dict(itemId=row["itemId"], choice="original" if i % 2 else "accept")
-        if graphic and not i:
-            value.update(choice="guide", guide=_GUIDE)
-        assert value["choice"] in row["choices"]
-        body["items"].append(value)
-    return scheduler, body
-
-
-def _commit(scheduler, body):
-    reply = ledger.stage(scheduler, _OWNER, body)
-    assert reply["state"] == "staged"
-    result = ledger.commit(scheduler, _OWNER, body["operationId"], reply["digest"])
-    assert result["state"] == "queued"
-    scheduler.reviews_ready.set()
-    return review_worker.Worker(scheduler.vision)
-
-
-def _checked(repo, body, state):
-    result = ledger.status(repo, _OWNER, body["operationId"])
-    assert result["state"] == state, result
-    assert _GUIDE not in json.dumps(result, ensure_ascii=False)
-    if state in ("done", "failed", "aborted", "expired"):
-        with database.reader(repo.path) as db:
-            assert not db.execute("SELECT 1 FROM review_chunks WHERE body<>'' AND operation=?",
-                                  (body["operationId"],)).fetchone()
-    return result
-
-
 def test_two_pages_racing_final_requests_and_receipt_replay(repo):
     claims = [f"此设备具有防护结构 {i} 型" for i in range(62)]
     scheduler, request = _context(repo, claims=claims)

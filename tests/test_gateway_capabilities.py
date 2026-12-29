@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, TOOLS, _root_config, _with_second_server
+from tests.fixtures.gateway import MCP_URLS, SERVICE_ID, TOOLS, _root_config, _with_second_server
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.gateway import create_gateway_app

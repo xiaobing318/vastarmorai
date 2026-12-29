@@ -12,11 +12,11 @@ from tests import pixel_permissions
 from starlette.applications import Starlette
 from vastarmorai_mcp_materials import database
 
-from tests import test_knowledge_verify as verification
-from tests.test_knowledge_files import _pdf
-from tests.test_knowledge_projection import _copy, _PAGE, _resume
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service, submit
+from tests.fixtures import manual_verification as verification
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_projection import _copy, _PAGE, _resume
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import service, submit
 from vastarmorai_service_manager.materials_sync import catalog, knowledge_store as store, knowledge_verify as server
 from vastarmorai_service_manager.materials_sync import knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial

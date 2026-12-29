@@ -5,9 +5,8 @@ from contextlib import nullcontext
 
 import pytest
 
-from tests.test_knowledge_batch import cancel, restart
-from tests.test_knowledge_store import repo, _publish, _request
-from tests.test_knowledge_worker import service, submit
+from tests.fixtures.manual_store import cancel, restart, repo, _publish, _request
+from tests.fixtures.manual_worker import service, submit
 from vastarmorai_service_manager.materials_sync import knowledge_removal, knowledge_store as store, knowledge_undo
 
 

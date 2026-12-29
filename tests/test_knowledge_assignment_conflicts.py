@@ -5,11 +5,10 @@ import json
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_previews import _library, _search
-from tests.test_knowledge_search import CONFIG, _entry
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
-from tests.test_preview_store import _allow
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_preview import _library, _search, _allow, _FULL, _OTHER_VALUE, _QUERY, _image
+from tests.fixtures.manual_search import CONFIG, _entry
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, _request, repo
 from vastarmorai_mcp_materials import knowledge, knowledge_metrics as metrics, knowledge_previews as previews
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
@@ -17,16 +16,9 @@ from vastarmorai_service_manager.materials_sync import catalog, knowledge_store,
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
 
-_FULL = "ORIOLE · QUIET · 排量: +18.60 L/min"
 _SHORT = "ORIOLE · — · 排量: +18.60 L/min"
-_OTHER_VALUE = "ORIOLE QUIET 排量 = 18.61 L/min"
-_QUERY = "ORIOLE 排量"
 _SPECIFIC = "ORIOLE 工位在 QUIET 档的排量是多少"
 _SIBLING = "辅助设备已校准"
-
-
-def _image(*facts, location="图片 总览", manual=False, **fields):
-    return _entry(facts, location=location, approved=list(facts), automatic=[] if manual else list(facts), **fields)
 
 
 @pytest.mark.parametrize("link", ["=", " ＝ ", "为", " 为 "])

@@ -25,10 +25,10 @@ sys.path.insert(0, str(ROOT))
 
 
 def _seed(work, directory):
-    from tests.test_knowledge_store import _DOC, _KEY, _publish
-    from tests.test_materials_reviews import KEY, _copy
-    from tests.test_official_previews import _site
-    from tests.test_review_manual import _copy as manual_copy
+    from tests.fixtures.manual_store import _DOC, _KEY, _publish
+    from tests.fixtures.website_review import KEY, _copy
+    from tests.fixtures.website_previews import _site
+    from tests.fixtures.manual_review import _copy as manual_copy
     from vastarmorai_mcp_materials import evidence_projection
     from vastarmorai_service_manager.materials_sync.repository import Repository
 
@@ -96,7 +96,7 @@ def _private_paths(work):
 
 @asynccontextmanager
 async def _server(work, password):
-    from tests.test_admin import existing_credential
+    from tests.fixtures.access import existing_credential
     from vastarmorai_service_manager import admin, state
     from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
     from vastarmorai_service_manager.materials_sync.review_worker import Worker
@@ -153,7 +153,8 @@ async def _login(browser, origin, password, errors):
     await field.fill(password)
     await field.press("Enter")
     await page.get_by_role("tab", name="资料库").click()
-    await page.locator(".workbench [data-review=pending]").first.click()
+    await page.locator(".workbench .other summary").click()
+    await page.locator(".workbench [data-target=reviews][data-review=deferred]").click()
     await page.locator(".sheets .inspect").click()
     await expect(page.locator(".sheet .facts article")).to_have_count(20)
     image = page.locator(".sheet aside img")
@@ -171,7 +172,7 @@ async def _submit(page):
 async def _official(first, second, origin, repo, worker):
     from playwright.async_api import expect
 
-    from tests.test_materials_reviews import _body
+    from tests.fixtures.website_review import _body
     from vastarmorai_service_manager.admin_auth import API_PATH
     from vastarmorai_service_manager.materials_sync import review_official
 
@@ -190,7 +191,10 @@ async def _official(first, second, origin, repo, worker):
         if start:
             await first.locator(".sheet .pager button:last-child").click()
         await expect(facts.first.locator(".fact")).to_have_text(rows[start]["text"])
-        await first.locator(".sheet .accept-page").click()
+        await expect(first.locator(".sheet .accept-page")).to_be_disabled()
+        # These fixtures are deliberately uncertain. Only individual decisions are valid.
+        for offset in range(2 if not start else 0, min(20, len(rows) - start)):
+            await facts.nth(offset).locator('[value="accept"]').check()
 
     # Pause only the second administrator's commit. Both staged bodies and both commits
     # reach the real API, in a deterministic order, with distinct cookies and CSRF tokens.
@@ -256,13 +260,16 @@ async def _official(first, second, origin, repo, worker):
 async def _manual(page, repo, worker):
     from playwright.async_api import expect
 
-    from tests.test_review_manual import _AUTO, _CLAIM, _ID, _LITERAL
+    from tests.fixtures.manual_review import _AUTO, _CLAIM, _LITERAL
+    from tests.fixtures.manual_store import _ID
     from vastarmorai_service_manager.materials_sync import knowledge_store
 
     initial = repo.head()
     original = knowledge_store.original(repo, _ID)
     await page.locator("[data-view=importReviews]").click()
+    await page.locator(".knowledge .sheets select").select_option("deferred")
     await page.locator(".knowledge .sheets .inspect").press("Enter")
+    await expect(page.locator(".sheet .accept-page")).to_be_disabled()
     await expect(page.locator(".sheet aside")).to_contain_text(_LITERAL)
     facts = page.locator(".sheet .facts article")
     pending = facts.filter(has_text=_CLAIM)

@@ -9,8 +9,8 @@ import time
 
 import pytest
 
-from tests.test_knowledge_store import _DOC, _KEY, repo
-from tests.test_preview_store import _add, _allow, _candidate
+from tests.fixtures.manual_store import _DOC, _KEY, repo
+from tests.fixtures.manual_preview import _add, _allow, _candidate
 from vastarmorai_service_manager.materials_sync import (
     preview_continuity as proof, preview_refs as refs, preview_store as store, reviews_cache,
 )
@@ -236,4 +236,3 @@ def test_verified_update_with_same_key_count_replaces_only_current_batch(repo, m
         db.execute("UPDATE preview_revocations SET key='f' WHERE key='e'")
     with store.connection(queue) as db:
         assert store._holds(db) == frozenset([*keys[:-1], "f"])
-

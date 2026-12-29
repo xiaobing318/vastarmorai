@@ -5,19 +5,16 @@ import json
 import pytest
 
 from tests.portable_materials import localize
-from tests import test_knowledge_worker as manual, test_official_understanding as site
-from tests.test_knowledge_files import _picture, _record
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, _body, _prepare
-from tests.test_official_gaps import _attach, _PDF
-from tests.test_official_previews import _search
-from tests.test_official_projection import _columns
-from tests.test_official_store import _IMAGE
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain, restart
-from tests.test_safety_retry import _attachment, _install, _MANUAL
-from tests.test_understanding_policy import _select
+from tests.fixtures import manual_worker as manual, website_worker as site
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_review import BRAND, IMAGE, KEY, _body, _prepare
+from tests.fixtures.website_store import _attach, _PDF, _columns, _IMAGE, _MANUAL
+from tests.fixtures.website_previews import _search
+from tests.fixtures.website_worker import worker, drain, restart, _switch, _draft
+from tests.fixtures.website_safety import _attachment, _install
+from tests.fixtures.reasoning import _select
 from vastarmorai_service_manager.materials_sync import (
     adapters, backup, knowledge_understand, official_understanding as official, official_wait, preview_store,
     review_safety, vision_model,
@@ -25,18 +22,6 @@ from vastarmorai_service_manager.materials_sync import (
 from vastarmorai_service_manager.materials_sync.knowledge_understand import understand as read_page
 from vastarmorai_service_manager.materials_sync.repository import Repository
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
-
-
-def _switch(engine, projector):
-    engine.vision.identities["visual"] = projector
-    _select(engine.vision, "low")
-    return restart(engine)
-
-
-def _draft(engine, key):
-    with engine.queue._db() as db:
-        row = db.execute("SELECT data FROM official_drafts WHERE path=?", (key,)).fetchone()
-    return official._restore(row[0]) if row else {}
 
 
 @pytest.mark.parametrize("kind,cut,mode,finish", [

@@ -7,17 +7,13 @@ import pytest
 
 from tests.pipeline_responses import staged
 
-from tests.test_knowledge_files import _picture, _record
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_official_gaps import _PDF, _attach
-from tests.test_official_projection import _columns
-from tests.test_official_roundtrip import _draft, _switch
-from tests.test_official_store import _IMAGE
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain, restart
-from tests.test_safety_retry import _MANUAL, _install
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_store import _PDF, _attach, _columns, _IMAGE, _MANUAL
+from tests.fixtures.website_worker import _draft, _switch, worker, drain, restart
+from tests.fixtures.website_safety import _install
+from tests.fixtures.reasoning import _select
 from vastarmorai_service_manager.materials_sync import official_store, official_understanding as site, official_wait
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 

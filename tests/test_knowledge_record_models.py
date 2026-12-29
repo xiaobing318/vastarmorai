@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.test_knowledge_search import _entry, _record, _search
+from tests.fixtures.manual_search import _entry, _record, _search
 from vastarmorai_mcp_materials.knowledge_metrics import conditions, distinct, reading_identity
 from vastarmorai_mcp_materials.knowledge_verify import record_facts
 

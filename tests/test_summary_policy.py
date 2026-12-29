@@ -6,14 +6,14 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from tests.test_admin_settings import deployment
-from tests.test_knowledge_readings import _reading
-from tests.test_knowledge_search import _record
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_understand import PNG, _fragment
-from tests.test_materials_vision import _stream
-from tests.test_reasoning_policy import service
-from tests.test_vision_wave import server
+from tests.fixtures.access import deployment
+from tests.fixtures.manual_readings import _reading
+from tests.fixtures.manual_search import _record
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_inputs import PNG, _fragment
+from tests.fixtures.vision import _stream
+from tests.fixtures.reasoning import service
+from tests.fixtures.vision_wave import server
 from vastarmorai_service_manager.materials_sync import knowledge_understand as reader, reasoning_policy, vision_model
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 

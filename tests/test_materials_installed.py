@@ -218,7 +218,7 @@ def test_reader_requires_a_verified_source_in_the_current_publication(tmp_path):
 @pytest.mark.parametrize("mixed", [False, True])
 def test_installed_version_probes(monkeypatch, mixed):
     """Drive the real admin selection, conflict and one-time download handlers."""
-    from tests.test_knowledge_store import _publish, _request
+    from tests.fixtures.manual_store import _publish, _request
 
     config = state.default_config_path()
     root = config.parent.parent

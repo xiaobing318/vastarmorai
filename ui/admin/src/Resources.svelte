@@ -1,60 +1,120 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { readableError, statusLabel, type Localize } from './api';
+  import ResourceSettings from './ResourceSettings.svelte';
   import ResourceTrend from './ResourceTrend.svelte';
   import {
-    bytes, currentModel, known, measure, modelKey, modelTrend, modelsWithRates, percent, resourceReader,
+    bytes, currentModel, known, measure, mergeResources, modelKey, modelsWithRates, percent, resourcePolling, resourceReader,
     stale, timeOf, trendStart, type Metric, type Model, type Reading, type ResourceReport,
+    type MonitorSettings, type MonitorValues,
   } from './resources';
   import './resources.css';
 
   let { t, request }: {
     t: Localize;
-    request: <T>(path: string, method: string, body: undefined, signal: AbortSignal) => Promise<T>;
+    request: <T>(path: string, method: string, body?: unknown, signal?: AbortSignal) => Promise<T>;
   } = $props();
 
   let report = $state.raw<ResourceReport>();
   let error = $state.raw<unknown>();
-  let minutes = $state(15);
+  let settings = $state.raw<MonitorSettings>();
+  let settingsError = $state.raw<unknown>();
+  let checking = $state(false);
+  const minutes = $derived(report?.windowMinutes ?? 5);
   let now = $state(Date.now() / 1000);
   const samples = $derived(report?.samples ?? []);
   const latest = $derived(samples.at(-1));
-  const interval = $derived(report?.intervalSeconds ?? 5);
+  const interval = $derived(report?.intervalSeconds ?? 0.5);
   const start = $derived(trendStart(samples, minutes * 60));
   const withRates = $derived(modelsWithRates(samples, minutes * 60));
   const hostOld = $derived(!!error || !!report?.stale || stale(latest?.at, now));
   const servicesOld = $derived(!!error || !!report?.servicesStale || stale(report?.servicesAt, now));
   const requestsOld = $derived(!!error || !!report?.requestsStale || stale(report?.requestsAt, now));
 
+  let cursor: string | undefined;
+  let active = false;
+  let saving = false;
+  const polling = resourcePolling(refresh);
+
   const reader = resourceReader(
-    signal => request<ResourceReport>('/resources', 'GET', undefined, signal),
-    data => {
-      report = data;
+    async signal => {
+      const path = cursor ? '/resources?cursor=' + encodeURIComponent(cursor) : '/resources';
+      const data = await request<ResourceReport>(path, 'GET', undefined, signal);
+      let config = settings, failure: unknown;
+      if (checking || !cursor || settingsError || data.revision !== config?.activeRevision) {
+        try {
+          config = await request<MonitorSettings>('/resource-settings', 'GET', undefined, signal);
+        } catch (e) {
+          failure = e ?? new Error('Settings unavailable');
+        }
+      }
+      return { data, config, failure };
+    },
+    ({ data, config, failure }) => {
+      checking = false;
+      report = mergeResources(report, data);
+      settings = config;
+      settingsError = failure;
+      cursor = data.cursor;
       now = Date.now() / 1000;
       error = undefined;
+      polling.settled(data.intervalSeconds * 1000, !!failure);
     },
-    reason => error = reason,
+    reason => {
+      checking = false;
+      error = reason;
+      polling.settled(interval * 1000, true);
+    },
   );
 
-  onMount(() => {
-    let timer: number;
-    function refresh() {
-      now = Date.now() / 1000;
-      if (!document.hidden) void reader.read();
+  function refresh() {
+    if (!active || document.hidden || saving) return;
+    now = Date.now() / 1000;
+    void reader.read();
+  }
+
+  function retry() {
+    if (active && !document.hidden && !saving) polling.start(interval * 1000);
+  }
+
+  function recheck() {
+    if (checking || !active || document.hidden || saving) return;
+    reader.cancel();
+    checking = true;
+    retry();
+  }
+
+  async function save(values: MonitorValues, revision: string) {
+    saving = true;
+    polling.stop();
+    reader.cancel();
+    try {
+      settings = await request<MonitorSettings>('/resource-settings', 'PUT',
+        { settings: values, revision }, AbortSignal.timeout(12_000));
+      settingsError = undefined;
+    } finally {
+      saving = false;
+      cursor = undefined;
+      if (active && !document.hidden) polling.start(settings?.settings.intervalMs ?? interval * 1000);
     }
+  }
+
+  onMount(() => {
+    active = true;
     function visibility() {
-      window.clearInterval(timer);
+      polling.stop();
       if (document.hidden) {
         reader.cancel();
+        cursor = undefined;
         return;
       }
-      refresh();
-      timer = window.setInterval(refresh, 5000);
+      retry();
     }
     visibility();
     document.addEventListener('visibilitychange', visibility);
     return () => {
-      window.clearInterval(timer);
+      active = false;
+      polling.stop();
       document.removeEventListener('visibilitychange', visibility);
       reader.cancel();
     };
@@ -142,7 +202,9 @@
     <div class="res-cell" class:blue={prefill}>
       <h4>{label}</h4>
       {#if values}<strong>{speed(prefill ? values.promptTps : values.generationTps)}</strong>{/if}
-      {@render graph(name + ' ' + label, modelTrend(model, prefill ? 'promptTps' : 'generationTps'), speed, undefined)}
+      <ResourceTrend samples={withRates.get(modelKey(model)!) ?? []} timeline={samples}
+        metric={point => prefill ? point.promptTps : point.generationTps}
+        label={name + ' ' + label} format={speed} interval={5} seconds={minutes * 60} />
       {#if values}
         <p>{t('原生均值', 'Native average')} {speed(prefill ? values.nativePromptTps : values.nativeGenerationTps)}</p>
       {/if}
@@ -156,28 +218,49 @@
       <h1>{t('资源监控', 'Resource monitor')}</h1>
       <div class="res-meta">
         {#if report}{@render stamp(latest?.at, hostOld)}{/if}
-        <span>{t('每', 'Every')} {interval} {t('秒刷新', 'seconds')}</span>
+        <span>{minutes} {t('分钟窗口', 'min window')} · {interval} {t('秒刷新', 's interval')}</span>
+        <span>{t('历史保留 10 分钟', '10 min retention')}</span>
         <span>{t('— 表示暂无读数', '— means no reading')}</span>
       </div>
     </div>
-    <div class="res-window">
-      <div class="res-switch res-period" role="group" aria-label={t('趋势时长', 'Trend window')}>
-        {#each [1, 5, 15] as option}
-          <button type="button" aria-pressed={minutes === option} onclick={() => minutes = option}>
-            {option} {t('分钟', 'min')}
-          </button>
-        {/each}
-      </div>
-      {#if latest && known(start)}
-        <p>{start < latest.at ? timeOf(start) + ' – ' + timeOf(latest.at) : t('首次采样', 'First sample')}</p>
+    {#if latest && known(start)}
+      <p class="quiet">{start < latest.at ? timeOf(start, latest.at) + ' – ' + timeOf(latest.at) : t('首次采样', 'First sample')}</p>
+    {/if}
+  </header>
+
+  {#if settings}
+    <ResourceSettings {t} config={settings} {save} {checking} {recheck} unavailable={!!settingsError} />
+  {/if}
+  {#if settingsError}
+    <p class="feedback warning res-settings-error" role="status">
+      {t('暂时无法读取监控设置，保存已暂停。', 'Saving is paused while the monitoring settings are unavailable.')}
+      {readableError(settingsError, t)}
+      <button class="text-action" onclick={retry}>{t('重试', 'Retry')}</button>
+    </p>
+  {/if}
+  {#if report}
+    {@const storage = report.storage}
+    <div class="res-meta res-storage">
+      <span class="res-state" class:live={storage.state === 'ok'}>
+        {t('监控数据库', 'Monitor database')}
+        {storage.state === 'pending' ? t('等待写入', 'Waiting for write') : statusLabel(storage.state, t)}
+      </span>
+      <span>{t('上次写入', 'Last write')} {timeOf(storage.lastWriteAt)}</span>
+      {#if storage.dropped}
+        <span>{t('丢失记录', 'Dropped records')} {measure(storage.dropped)}</span>
       {/if}
     </div>
-  </header>
+    {#if storage.state === 'degraded'}
+      <p class="feedback warning" role="status">
+        {t('监控数据库异常。当前仍在采集，部分历史可能无法保存。', 'Monitoring continues in memory. Some history may not be saved.')}
+      </p>
+    {/if}
+  {/if}
 
   {#if error}
     <div class="feedback warning" role="status">
       {readableError(error, t)}
-      <button class="text-action" onclick={() => reader.read()}>{t('重试', 'Retry')}</button>
+      <button class="text-action" onclick={retry}>{t('重试', 'Retry')}</button>
     </div>
   {:else if !report}
     <p class="center-state" role="status">{t('正在读取资源…', 'Loading resources…')}</p>
@@ -221,7 +304,10 @@
         <div class="res-volume">
           <h3>{(volume.roles ?? []).map(role => role === 'models' ? t('模型卷', 'Model volume') :
             role === 'data' ? t('数据卷', 'Data volume') : t('其他卷', 'Other volume')).join(' / ')}</h3>
-          {@render meter(percent(volume.free, volume.total))}
+          <div>
+            {@render meter(percent(volume.free, volume.total))}
+            {@render stamp(latest.volumesAt, hostOld || !!latest.volumesStale || stale(latest.volumesAt, now))}
+          </div>
           <p>{t('可用', 'Free')} <b>{bytes(volume.free)}</b> / {bytes(volume.total)}</p>
         </div>
       {/each}
@@ -247,7 +333,9 @@
         <section class="panel res-gpu">
           <div class="res-row">
             <h3 class="mono">{id}</h3>
-            <span>PCIe {gpu.linkSpeed?.replace(/ PCIe$/, '') || '—'} × {measure(gpu.linkWidth)}</span>
+            <span>PCIe {gpu.linkSpeed?.replace(/ PCIe$/, '') || '—'} × {measure(gpu.linkWidth)}
+              {@render stamp(gpu.linkAt, hostOld || stale(gpu.linkAt, now))}
+            </span>
           </div>
           <dl class="res-gauges">
             {#each gpuMetrics as metric}
@@ -278,7 +366,9 @@
     <h2 class="res-section">{t('模型与吞吐', 'Models and throughput')}</h2>
     {#each latest.models ?? [] as model (modelKey(model) ?? model)}
       {@const old = hostOld || stale(model.at, now)}
+      {@const slotOld = hostOld || stale(model.slotsAt, now)}
       {@const values = currentModel(latest, model) ? model : undefined}
+      {@const used = !slotOld && model.status === 'loaded' ? model.used : null}
       {@const name = modelTitle(model)}
       {@const key = modelKey(model)}
       {@const history = key && withRates.has(key)}
@@ -286,26 +376,32 @@
       <section class="panel res-model" class:compact>
         <header class="res-row">
           <h3>{name}</h3>
-          <span class="res-state" class:live={!old && !!values}>{status(model.status)}</span>
+          <span class="res-state" class:live={!hostOld && !stale(model.statusAt, now) && model.status === 'loaded'}>{status(model.status)}</span>
           {#if compact}
             {@render stat(t('配置总池', 'Configured pool'), model.context, ' tokens')}
             {@render stat(t('槽位', 'Slots'), model.slots, '')}
-            {@render stat(t('逻辑占用估算', 'Estimated logical use'), values?.used, ' tokens')}
+            {@render stat(t('逻辑占用估算', 'Estimated logical use'), used, ' tokens')}
             {@render stat(t('序列历史高水位', 'Sequence high-water mark'), model.highWater, ' tokens')}
             {@render stat(t('处理中', 'Active'), values?.active, '')}
             {@render stat(t('排队', 'Queued'), values?.queued, '')}
             {@render stat(t('原生预填均值', 'Native prefill average'), values?.nativePromptTps, ' tok/s')}
             {@render stat(t('原生生成均值', 'Native generation average'), values?.nativeGenerationTps, ' tok/s')}
           {/if}
-          {@render stamp(model.at, old)}
+          {@render stamp(model.statusAt, hostOld || stale(model.statusAt, now))}
+          {#if history}
+            <span>{t('吞吐', 'Throughput')} {@render stamp(model.at, old)}</span>
+          {/if}
+          {#if known(model.slotsAt)}
+            <span>{t('占用', 'Usage')} {@render stamp(model.slotsAt, slotOld)}</span>
+          {/if}
         </header>
         {#if !compact}
           <div class="res-model-grid">
             {@render throughput(model, name, values)}
             <div class="res-cell">
               <h4>{t('上下文逻辑占用估算 / 配置总池', 'Estimated logical context use / configured pool')}</h4>
-              <strong>{measure(values?.used)} <small>/ {measure(model.context)}</small></strong>
-              {@render meter(percent(values?.used, model.context))}
+              <strong>{measure(used)} <small>/ {measure(model.context)}</small></strong>
+              {@render meter(percent(used, model.context))}
               <p>{t('序列历史高水位', 'Sequence high-water mark')} {measure(model.highWater, ' tokens')}</p>
               <dl class="res-queue">
                 <div><dt>{t('处理中', 'Active')}</dt><dd>{measure(values?.active)}</dd></div>
@@ -371,7 +467,7 @@
           <tbody>
             {#each report.requests.slice(0, 20) as row}
               <tr>
-                <td>{timeOf(row.at)}</td>
+                <td>{timeOf(row.at)}{#if row.previousRun} <small>{t('重启前', 'Before restart')}</small>{/if}</td>
                 <td>{route(row.route)}</td>
                 <td class:failure={known(row.status) && row.status >= 400}>{measure(row.status)}</td>
                 <td class:failure={row.outcome === 'error'}>{outcome(row.outcome)}</td>
@@ -384,7 +480,7 @@
         </table>
       {:else}
         <p class="res-empty">{requestsOld ? t('暂时无法读取请求。', 'Requests unavailable.') :
-          t('本次启动后还没有结束的业务请求。', 'No business requests have ended during this run.')}</p>
+          t('最近 10 分钟内没有已结束的业务请求。', 'No completed requests in the last 10 minutes.')}</p>
       {/if}
     </div>
   {/if}

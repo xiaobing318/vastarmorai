@@ -193,6 +193,12 @@ class MaterialsAdmin:
                 # A finished task must never be paired with a snapshot taken before its commit.
                 status = scheduler.status()
                 result = {"available": True, **repository.overview(), **status}
+                # A cutover can precede the indexer's next poll or race this response.
+                # Compare the revision captured with the progress, never a later worker read.
+                indexed = result.pop("_indexedRevision", None)
+                if result.get("hybridStatus") == "ready" and (not indexed or indexed != result["revision"]):
+                    result["hybridStatus"] = "waiting"
+                    result["indexProgress"] = {"done": 0, "total": 0, "reason": "等待当前资料版本的索引就绪"}
                 if (intake := getattr(scheduler, "intake", None)) is not None:
                     from . import preview_store
 

@@ -5,11 +5,9 @@ from collections import Counter
 import pytest
 
 from tests.portable_materials import localize
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_summary_queue import _answers
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_store import restart, repo
+from tests.fixtures.manual_worker import _answers, service, submit, drain
+from tests.fixtures.reasoning import _select
 from vastarmorai_service_manager.materials_sync import (
     backup, knowledge_files, knowledge_store as store, knowledge_worker as worker,
 )
@@ -127,7 +125,7 @@ async def test_fresh_empty_material_exposes_only_verified_position_counts_in_det
 
 
 async def test_same_html_with_new_attachment_reopens_the_corresponding_position(repo, service, monkeypatch):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     runner, probe = service
     html = b'<p>intro</p><img src="p.png">'

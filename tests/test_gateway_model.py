@@ -2,35 +2,23 @@
 
 import asyncio
 import time
-from contextlib import asynccontextmanager
 
 import httpx
 import pytest
 
-from tests.test_gateway import (
-    MCP_URLS, SERVICE_ID, _TrackedStream, _read_http_request, _request, _root_config,
-    _set_upstream_client, _write_http_response,
+from tests.fixtures.gateway import (
+    MCP_URLS, SERVICE_ID, _TrackedStream, _read_http_request, _request, _root_config, _write_http_response, MODEL,
+    RESUME, clients,
 )
 from vastarmorai_service_manager import gateway
 from vastarmorai_service_manager.request_gate import HEARTBEAT_TIMEOUT
 
 
-MODEL = "/v1/chat/completions"
 CONTROL = MODEL + "/control"
 LOOKUP = "/v1/streams/lookup"
-RESUME = "/v1/stream"
 MCP = f"/{SERVICE_ID}/mcp"
 RELAY = "/cors-proxy?url=https://icons.example/data"
 MIB = 1024 * 1024
-
-
-@asynccontextmanager
-async def clients(upstream, **settings):
-    app = gateway.create_gateway_app(_root_config(**settings), "http://127.0.0.1:8283", MCP_URLS)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as internal:
-        _set_upstream_client(app, internal)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway") as browser:
-            yield app, browser
 
 
 def test_default_limits_and_opt_in_relay():

@@ -10,52 +10,15 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from threading import Thread
 
 import pytest
 
 from tests.portable_materials import localize
+from tests.fixtures.database import SEED, KEY, OTHER, DOC, root, store
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import backup, catalog
 from vastarmorai_service_manager.materials_sync.repository import Repository, is_owned
-
-
-SEED = Path(__file__).resolve().parents[1] / "src/vastarmorai-materials"
-KEY = "Products/test.md"
-OTHER = "Products/other.md"
-DOC = """+++
-title = "产品甲"
-section = "Products"
-source_url = "https://www.vastarmor.com.cn/vga/"
-source_status = "body_verified"
-verified_at = 2026-12-17
-transcription_status = "not_required"
-page_type = "product_detail"
-+++
-
-# 产品甲
-
-- 型号：AH-TEST
-"""
-
-
-@pytest.fixture
-def root():
-    with TemporaryDirectory() as path:
-        yield Path(path)
-
-
-@pytest.fixture
-def store(root):
-    seed = root / "seed"
-    (seed / KEY).parent.mkdir(parents=True)
-    (seed / KEY).write_text(DOC, encoding="utf-8")
-    (seed / OTHER).write_text(DOC, encoding="utf-8")
-    repo = Repository(root / "user/materials.sqlite3")
-    repo.initialize(seed)
-    shutil.rmtree(seed)
-    return repo
 
 
 def test_real_seed_and_preserve_local_edits(root):

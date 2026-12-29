@@ -1,20 +1,14 @@
 """Exercise managed targets and setting changes against local synthetic shards and a private HTTP transport."""
 
 import asyncio
-import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
-import psutil
 import pytest
 
-from tests.test_admin_settings import deployment
-from tests.test_knowledge_store import repo
-from tests.test_materials_vision import _runtime, _stream
+from tests.fixtures.access import deployment
+from tests.fixtures.manual_store import repo
+from tests.fixtures.reasoning import service
 from vastarmorai_service_manager.materials_sync import reasoning_policy as policy, vision, vision_model as model
-from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-from vastarmorai_service_manager.materials_sync.runtime import read_schedule
 
 
 @pytest.mark.parametrize("settings", ["", "[*]", "[A]\n[A]", "[A]\n[B]", "[A]B", "[]"])
@@ -74,64 +68,6 @@ def test_stage_execution_includes_purpose_and_actual_level_for_each_channel():
         assert len(hashes) == len(purposes) * 3
         assert hashes.isdisjoint(row[key] for row in policy.compatible(base))
     assert policy.execution({"visual": ""}, "low", purpose="verify")["visual"] == ""
-
-
-@pytest.fixture
-def service(tmp_path, deployment, repo, monkeypatch):
-    root = tmp_path / "运行 目录"
-    root.mkdir()
-    preset = root / "models.ini"
-    weights = root / "主模型.gguf"
-    projector = root / "视觉投影.gguf"
-    weights.write_bytes(b"GGUFweights")
-    projector.write_bytes(b"GGUFprojector")
-    process = psutil.Process()
-    worker = (41234, process.pid, process.create_time())
-    sampler = SimpleNamespace(router_port=40000, url="http://127.0.0.1:40000", _bearer=None,
-                              _verify_peer=AsyncMock(), loaded_models=AsyncMock())
-    state = SimpleNamespace(levels=["quick", "deep"], reject=[], sampler=sampler, props={}, calls=[],
-                            probe=SimpleNamespace(ready=AsyncMock(return_value=True)), bodies=[], store=deployment)
-
-    def switch(name):
-        state.name = name
-        state.sampler.loaded_models.return_value = {name: worker}
-        preset.write_text(f"[{name}]\nmodel={weights.as_posix()}\nmmproj={projector.as_posix()}", encoding="utf-8")
-
-    def start():
-        runtime = _runtime()
-        runtime.manager.directory = root
-        runtime.manager.store = deployment
-        runtime.manager.sampler = sampler
-        runtime.scheduler.settings = lambda: read_schedule(deployment.path)
-        runtime.scheduler.intake = Intake(repo)
-        return runtime
-
-    def execute(request):
-        assert request.extensions["trace"] is sampler._verify_peer
-        assert dict(request.url.params) == {"model": state.name, "autoload": "false"}
-        state.calls.append(request.url.path)
-        if request.url.path == "/slots":
-            return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
-        if request.url.path == "/props":
-            caps = dict(reasoning_effort_levels=state.levels, reasoning_effort_rejected=state.reject)
-            return httpx.Response(200, json=dict(model_alias=state.name, modalities={"vision": True},
-                                                 chat_template_caps=caps) | state.props)
-        assert request.url.path == "/v1/chat/completions"
-        state.bodies.append(json.loads(request.content))
-        return httpx.Response(200, text=_stream("结果"))
-
-    def save(runtime, effort, **others):
-        snapshot = deployment.materials_snapshot()
-        selections = dict(reasoningEffort=effort, **others)
-        if any(value != "auto" for value in selections.values()):
-            selections["reasoningModel"] = runtime.reasoning()["identity"]
-        return deployment.save_materials(snapshot["revision"], selections, vision=runtime)
-
-    state.switch, state.start, state.save = switch, start, save
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(execute), **kw))
-    switch("Model-A.1")
-    return state
 
 
 async def test_manual_level_survives_restart_not_worker_replacement(service, monkeypatch):

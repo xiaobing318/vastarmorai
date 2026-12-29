@@ -8,6 +8,8 @@ import time
 
 import uvicorn
 
+from .supervisor_shutdown import remaining
+
 
 class AdminListener:
     def __init__(self, app, listener: socket.socket):
@@ -29,11 +31,13 @@ class AdminListener:
         if not self.server.started:
             raise RuntimeError("管理服务未能启动")
 
-    def stop(self) -> None:
+    def stop(self, deadline: float | None = None) -> None:
         self.server.should_exit = True
-        if self.thread.ident is not None:
-            self.thread.join(5)
-            if self.thread.is_alive():
-                self.server.force_exit = True
-                self.thread.join(2)
-        self.listener.close()
+        try:
+            if self.thread.ident is not None:
+                self.thread.join(remaining(deadline, 5))
+                if self.thread.is_alive():
+                    self.server.force_exit = True
+                    self.thread.join(remaining(deadline, 2))
+        finally:
+            self.listener.close()

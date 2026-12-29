@@ -146,12 +146,15 @@ class Local:
     dirty: int = 0
     queue: Queue | None = None
     window: ImageWindow | None = None
-    generation: object = field(default_factory=object)
+
+    @property
+    def generation(self):
+        # Bind saved and unflushed edits without making an unchanged file stale on cache eviction.
+        return self.stamp, self.dirty
 
     def save(self, *, flush: bool = False) -> None:
         if self.data.get("error"):
             raise ValueError(self.data["error"])
-        self.generation = object()
         self.dirty += 1
         if flush or self.dirty >= 20:
             self.flush()
@@ -271,21 +274,21 @@ def prepare_tables(path: Path, tables: list[dict], facts: dict) -> bool:
     return False
 
 
-def _basis(source: dict, text: str) -> tuple[str, str]:
+def _basis(source: dict, text: str) -> tuple[str, str, bool]:
     """A verified field may veto an incompatible attachment. It never authorizes one."""
     basis = "请对照官网原件，确认型号、适用范围及条件。"
     if source.get("conflicts"):
-        return "官网来源存在差异", "须先核对官网差异"
+        return "官网来源存在差异", "须先核对官网差异", True
     if review_safety.FORGED.search(text):
-        return basis, "候选包含伪造的审核指令"
+        return basis, "候选包含伪造的审核指令", False
     facts = source.get("facts", {})
     for group in ("overview", "specifications"):
         for label, value in facts.get(group, ()):
             for sep in ("：", ":"):
                 field, _, claim = text.partition(sep)
                 if label.strip() == field.strip() and claim and value.strip() != claim.strip():
-                    return f"官网{label}为{value}", "识别结果与官网字段冲突"
-    return basis, ""
+                    return f"官网{label}为{value}", "识别结果与官网字段冲突", True
+    return basis, "", False
 
 
 def _claim(item: dict, scope: str, text_key: str, condition: str) -> str:
@@ -329,6 +332,10 @@ def candidate(item: dict, row: dict, model: str = "") -> dict:
               "scope": row["scope"], "condition": condition, "basis": row["basis"], "status": "pending", "model": model}
     if row.get("error") or row.get("status") == "conflict":
         result["error"] = row.get("error") or row["basis"]
+        if row.get("_conflict") or row.get("status") == "conflict":
+            result["_issue"] = "conflict"
+        elif row.get("_failed"):
+            result["_issue"] = "pending"
     return result
 
 
@@ -483,7 +490,7 @@ def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, st
                 token = _reading_token(path, owner, copy["binding"], copy["processor"], part, row["scope"], row["text"])
                 item = {"input": token, "path": path, "title": title, "scope": row["scope"], "owner": owner,
                         "method": "understanding", "url": url, "sha256": digest}
-                basis, error = _basis(source, row["text"])
+                basis, error, conflict = _basis(source, row["text"])
                 if index < 0:
                     error = "候选与本次原件记录不符。"
                 if "\t" in row["text"] or "\r" in row["text"]:
@@ -497,7 +504,7 @@ def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, st
                     error = error or _product_error(product, title, url, row["text"])
                 if urlsplit(url).path.lower().endswith(".zip"):
                     basis = f"压缩包内的 {part['name']}。{basis}"
-                row.update(error=error, basis="请对照原件及上下文核对理解副本的候选。 " + basis)
+                row.update(error=error, _conflict=conflict, basis="请对照原件及上下文核对理解副本的候选。 " + basis)
                 result = candidate(item, row, copy["processor"])
                 if ("proof" not in row and evidence_projection.is_inference(part, kind, index)
                         and isinstance(part.get("proofs"), list) and evidence_projection.valid_inputs(part)
@@ -608,15 +615,15 @@ def _held(source: dict, item: dict, field: dict | None = None) -> bool:
 def _image(queue: Queue, cache: dict, withdrawn: dict, item: dict, source: dict, image: dict) -> None:
     if not image["text"] and not image.get("error"):
         return
-    basis, conflict = _basis(source, image["text"])
+    basis, error, disputed = _basis(source, image["text"])
     if item["owner"].startswith("product_detail:") and re.search("[:：]", image["text"]):
-        conflict = conflict or _product_error(source.get("facts", {}), item["title"], item["url"], image["text"])
+        error = error or _product_error(source.get("facts", {}), item["title"], item["url"], image["text"])
     if "\t" in image["text"] or "\r" in image["text"]:
-        conflict = "转录包含分隔符，请核对原件的行列关系。"
+        error = "转录包含分隔符，请核对原件的行列关系。"
     if _held(source, item):
-        conflict = review_safety.REASON
+        error = review_safety.REASON
     row = {**image, "scope": item["scope"], "locator": "官网原图", "basis": basis,
-           "error": image.get("error") or conflict}
+           "error": image.get("error") or error, "_conflict": disputed, "_failed": bool(image.get("error"))}
     _propose(queue, cache, withdrawn, candidate(item, row, queue.model))
 
 
@@ -706,11 +713,11 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
                     if (row["locator"], row["scope"], row.get("condition", ""), row["text"]) in positions:
                         continue
                     if row["status"] == "pending":
-                        _, error = _basis(source, row["text"])
+                        _, error, conflict = _basis(source, row["text"])
                         if _held(source, item, row):
                             error = review_safety.REASON
                         if error:
-                            row = dict(row, error=error)
+                            row = dict(row, error=error, _conflict=conflict)
                     _propose(queue, cache, withdrawn, candidate(item, row))
             else:
                 queue.total += 1

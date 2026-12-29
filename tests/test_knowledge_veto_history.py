@@ -7,32 +7,23 @@ from hashlib import sha256
 import pytest
 
 from tests.evidence_fixtures import pending_reading
-from tests.document_inputs import mock_upload
-from tests.test_knowledge_decisions import _FULL, _LABEL, _search
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_projection import _PAGE, _EXTRA
-from tests.test_knowledge_readings import _blind, _proposal, _reading
-from tests.test_knowledge_reapply import _review
-from tests.test_knowledge_retained import _read_again
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_vectors import settings
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_preview_store import _allow
-from tests.test_review_overlap import _visible
+from tests.fixtures.manual_readings import _FULL, _LABEL, _search, _blind, _proposal, _reading
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_projection import _PAGE, _EXTRA
+from tests.fixtures.manual_rechecks import _review, _read_again
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, repo, _migrate
+from tests.fixtures.manual_vectors import settings
+from tests.fixtures.manual_worker import service, submit, drain
+from tests.fixtures.manual_preview import _allow
+from tests.fixtures.review_overlap import _visible
+from tests.fixtures.manual_veto import _NAME, _SHORT, _FAST, _copy
 from vastarmorai_mcp_materials import database, knowledge_vectors
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_decisions as decisions, knowledge_files, knowledge_projection, knowledge_removal,
-    knowledge_store as store, knowledge_understand, preview_refs, preview_store, publisher,
-    review_overlap, vision_model,
+    catalog, knowledge_decisions as decisions, knowledge_files, knowledge_removal, knowledge_store as store,
+    knowledge_understand, preview_refs, preview_store, publisher, review_overlap, vision_model,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.knowledge_understand import understand, visual_fact
-
-
-_NAME = "设备.png"
-_SHORT = visual_fact(_reading(condition=""))
-_FAST = visual_fact(_reading(condition="FAST"))
 
 
 def _check(item, target, *, portable=False):
@@ -171,24 +162,6 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
     _check(store.entry(_migrate(repo, tmp_path / "again", version=active), uid), target, portable=True)
     repo.rollback(prior["version"])
     assert store.entry(repo, uid)["fragments"][0]["rejected"] == [_LABEL]
-
-
-def _copy(repo, data, related, *, name="https://example.invalid/doc", owner=_ID, prior=False):
-    item = _request(repo, identifier=owner, dataset=owner, data=data)
-    item.update(mock_upload(name, data))
-    frames = item.get("_frames")
-    links = [{"name": key, "digest": sha256(blob).hexdigest()} for key, blob in related.items()]
-    layout = list(knowledge_files.iter_fragments(name, data, related, outline=True, outline_text=True,
-                                                 manual=True, frames=frames))
-    parts = [dict(location=row["location"], visual=row["visual"], text=row["text"], facts=[],
-                  pending=[], summary="测量记录", safety="allowed") for row in layout]
-    if prior:
-        parts[0].update(pending=[_LABEL], approved=[_FAST], facts=[_FAST])
-    else:
-        parts[0].update(automatic=[_SHORT], approved=[_SHORT], facts=[_SHORT])
-    item.update(name=name, related=related, fragments=parts, hasVisual=True,
-                skipLayout=knowledge_projection.layout_id(item["digest"], links, layout, frames))
-    return item
 
 
 def test_one_targeted_history_query_restores_neither_approvals_nor_unrelated_pairs(repo, monkeypatch):

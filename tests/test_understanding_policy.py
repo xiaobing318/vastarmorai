@@ -4,21 +4,15 @@ from hashlib import sha256
 
 import pytest
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _KEY, _publish, _request, repo
-from tests.test_knowledge_worker import drain, service, submit
-from tests.test_official_store import _copy, _install
-from tests.test_official_understanding import worker
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import _KEY, _publish, _request, repo
+from tests.fixtures.manual_worker import drain, service, submit
+from tests.fixtures.website_store import _copy, _install
+from tests.fixtures.website_worker import worker
+from tests.fixtures.reasoning import _select
 from vastarmorai_service_manager.materials_sync import (
-    knowledge_store as store, knowledge_worker as manual, official_understanding as official, reasoning_policy,
+    knowledge_store as store, knowledge_worker as manual, official_understanding as official,
 )
-
-
-def _select(vision, level):
-    # These tests isolate identity changes and cursor reuse with one advertised level per worker.
-    vision.levels = (level,)
-    vision.level = level
-    vision.execution = reasoning_policy.execution(vision.identities, level)
 
 
 @pytest.mark.parametrize("old_level", ["", "medium", "xhigh"])

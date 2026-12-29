@@ -5,14 +5,14 @@ import json
 import pytest
 
 from tests.review_responses import supported
-from tests.test_knowledge_files import _pdf, _picture, _record
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import IMAGE, KEY, _body
-from tests.test_official_pending_safety import _INPUT, _attachment, _interpret_text, _read, _text_attachment
-from tests.test_official_previews import _search, _site
-from tests.test_official_understanding import worker
-from tests.test_product_images import package
+from tests.fixtures.manual_inputs import _pdf, _picture, _record
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_review import IMAGE, KEY, _body
+from tests.fixtures.website_verification import _INPUT, _attachment, _interpret_text, _read, _text_attachment
+from tests.fixtures.website_previews import _search, _site
+from tests.fixtures.website_worker import worker
+from tests.fixtures.website_sources import package
 from vastarmorai_service_manager.materials_sync import official_understanding as official, preview_store
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 

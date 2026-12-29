@@ -8,23 +8,15 @@ import pytest
 from tests.evidence_fixtures import accepted
 from tests.pipeline_responses import staged
 from tests.review_responses import response, supported
-from tests.test_knowledge_search import HEAD, SETTINGS, _entry, _record, _search
-from tests.test_knowledge_store import _publish, repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_worker import drain, service, submit
+from tests.fixtures.manual_search import HEAD, SETTINGS, _entry, _record, _search
+from tests.fixtures.manual_store import _publish, repo, _migrate
+from tests.fixtures.manual_worker import drain, service, submit
+from tests.fixtures.manual_markdown import _read, _items, _confirm, _CR_TABLE, _read_edition, _write_edition
 from vastarmorai_mcp_materials import evidence_projection, knowledge
 from vastarmorai_service_manager.materials_sync import (
     knowledge_decisions, knowledge_files, knowledge_store, knowledge_understand, knowledge_worker,
 )
 from vastarmorai_service_manager.materials_sync.pipeline import decisions, projection
-
-
-def _read(text, name="notes.md"):
-    return list(knowledge_files.iter_fragments(name, text.encode()))
-
-
-def _items(parts):
-    return {"data": accepted({"dataset": "环境", "fragments": parts})}
 
 
 @pytest.mark.parametrize("name", ["notes.MD", "notes.markdown"])
@@ -1462,11 +1454,6 @@ _MIXED = "B802 功耗为 78 瓦，数字尚待核对。\n设备 | 功耗\n--- | 
 _BROKEN = "设备 | 结论\n--- | ---\nB600 | " + "X" * 370 + "\nB601 | 已通过。无需复核\nB602 | 不通过"
 
 
-@staged
-async def _confirm(request):
-    return {**knowledge_understand.extract(request.keywords["fragment"]), "summary": "记录说明"}
-
-
 async def _edition(text, legacy=False, previous=None, *, pending=()):
     data = text.encode()
     item = dict(name="notes.md", id="4" * 32, dataset="one", data=data, related={}, digest=sha256(data).hexdigest())
@@ -1705,34 +1692,6 @@ async def test_markdown_veto_survives_replacement_archive_and_return(repo, tmp_p
 
 
 _CR_TEXT = "\r".join(["| 设备 | 结论 |", "|---|---|", "| B601 | 已验证。 |", "| B602 | 已通过了。 |", "说明。\r" * 1100])
-_CR_TABLE = "\r".join(["甲" * 4000, "", "| 设备 | 结论 |", "|---|---|", "| B601 | 第一。已验证。 |",
-                        "| B602 | 第二。已通过。 |", "", "后文" + "丙" * 90])
-
-
-async def _read_edition(text, *, legacy=False, omit_first=False, **kwargs):
-    name = "notes.txt" if legacy else "notes.md"
-    data = text.encode()
-    item = dict(name=name, id="4" * 32, dataset="one", data=data, related={}, digest=sha256(data).hexdigest())
-    ids = dict(text="m", visual="v")
-
-    async def confirm(request):
-        if (omit_first and request.purpose in ("understand", "confirm")
-                and request.keywords["fragment"]["location"] == "正文 第 1 段"):
-            raise knowledge_worker.EmptyMaterial
-        return "综合" if request.purpose == "synthesize" else await _confirm(request)
-
-    result = await knowledge_worker.interpret(item, kwargs.pop("previous", None), {}, ids, confirm,
-                                              lambda _: None, lambda: False, **kwargs)
-    return {**item, **result, "name": "notes.md", "relatedDigests": []}
-
-
-def _write_edition(repo, item):
-    current = next(iter(knowledge_store.list_entries(repo)), {})
-    _publish(repo, dict(item, baseRevision=repo.head().revision, expected=current.get("digest", ""),
-                        expectedStamp=current.get("stamp", "")))
-    return knowledge_store.entry(repo, item["id"])
-
-
 @pytest.mark.parametrize("text,limits", [(_CR_TEXT, (0, 1)), (_CR_TABLE, (0,))], ids=["prose", "table"])
 @pytest.mark.parametrize("path", ["previous", "replacement", "retained", "publish"])
 async def test_old_cr_boundaries_preserve_markdown_safety(repo, path, text, limits):

@@ -5,22 +5,22 @@ from hashlib import sha256
 
 import pytest
 
-from tests.evidence_fixtures import reviewed
-from tests.document_inputs import workbook
-from tests.test_import_materials import profile
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_materials_reviews import BRAND, ORIGIN, _body, _export, _prepare
-from tests.test_materials_veto import _merge
-from tests.test_official_understanding import Publisher
-from tests.test_product_images import package
-from tests.test_review_official import IMAGE, KEY, _copy, _guide, _site, repo
+from tests.fixtures.database import profile
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.website_review import BRAND, _body, _export, _prepare, IMAGE, KEY, _copy
+from tests.fixtures.website_safety import _merge
+from tests.fixtures.website_sources import package
+from tests.fixtures.website_verification import (
+    _guide, _CLAIM, _read, _attachment, _PROSE, _INPUT, _text_attachment, _interpret_text,
+)
+from tests.fixtures.website_previews import _site
+from tests.fixtures.manual_store import repo
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
-    adapters, backup, official_store, publisher, repository, review_official, reviews, reviews_cache, veto, veto_merge,
+    adapters, backup, official_store, publisher, repository, review_official, reviews_cache, veto, veto_merge,
 )
 from vastarmorai_service_manager.materials_sync.import_materials import import_materials, inspect_import
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
-from vastarmorai_service_manager.materials_sync.pipeline import analysis
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
@@ -104,32 +104,6 @@ def test_unverifiable_hold_keeps_the_original_database(profile, tmp_path, monkey
     with pytest.raises(ValueError, match="无法对应"):
         import_materials(inspect_import(config, export), replace=True)
     assert repo.path.read_bytes() == before
-
-
-_CLAIM = "图中名称为青岚系列"
-
-
-def _read(repo, model, verdict="allowed", *, path=KEY, url=IMAGE, name="poster.png",
-          location="图片 总览", coordinator=None):
-    revision = repo.head().revision
-    record = official_store.read(repo, path, revision, review=True)
-    facts = [_CLAIM] if verdict == "allowed" else []
-    part = dict(name=name, url=url, sha256=record["links"][url], location=location,
-                text="", visual=True, uncertain="", safety=verdict, summary="", literalCount=0,
-                facts=facts, automatic=facts, pending=facts, candidates=facts)
-    copy = dict(processor=model, state="ready", overview="", binding=record["binding"], fragments=[part])
-    reviewed(copy, official=True)
-    part.pop("facts")
-    verified = {row["id"] for _, _, row, *_ in reviews.proposals(record, copy)}
-    official_store.publish(repo, coordinator or Publisher(repo), revision, {path: copy},
-                           lambda: False, proofs={path: verified})
-
-
-def _attachment(repo, data):
-    record = adapters.Record(KEY, BRAND, "品牌愿景", "brand_vision", "# 品牌愿景\n\n实际工作环境记录。",
-                             "official:brand_vision", ".brand", facts={"description_images": [IMAGE]},
-                             asset_urls=(IMAGE,))
-    _prepare(repo, [record], data)
 
 
 @pytest.mark.parametrize("path", [
@@ -323,33 +297,6 @@ def test_aborted_publication_leaves_previous_decisions_and_history_untouched(rep
     assert {version: repo.sources(version) for version in repo.confirmed_versions()} == original
 
 
-_PROSE = "独立的官网原文。"
-_TEXT_CLAIM = "AH-01 采用涡轮散热"
-_INPUT = "型号 AH-01，散热方式为涡轮散热。"
-
-
-def _text_attachment(repo, kind, *, data=None, product=False):
-    name = "card." + kind
-    url = IMAGE.replace("poster.png", name)
-    if data is None:
-        if kind == "xlsx":
-            data = workbook(("散热方案", [["型号", "散热方式"], ["AH-01", "涡轮散热"]]))
-        elif kind == "csv":
-            data = "型号,散热方式\nAH-01,涡轮散热\n".encode()
-        else:
-            data = _INPUT.encode()
-    facts = {"downloads": [["产品参数", url]]}
-    if product:
-        record = adapters.Record("Products/AH-01.md", ORIGIN + "/Alloy/01.html", "产品", "product_detail",
-                                 "# 产品\n\n- 产品编号：AH-01", "product_detail:01", ".product",
-                                 facts=dict(facts, skus=["AH-01"]), asset_urls=(url,))
-    else:
-        record = adapters.Record(KEY, BRAND, "品牌愿景", "brand_vision", "# 品牌愿景\n\n" + _PROSE,
-                                 "official:brand_vision", ".brand", facts=facts, asset_urls=(url,))
-    _prepare(repo, [record], data)
-    return record.path, url, name, data
-
-
 def test_shared_frame_checks_are_local_to_the_same_candidate_and_still_verify_each_owner(repo, monkeypatch):
     url = IMAGE.replace("poster.png", "poster.pdf")
     data = _pdf()
@@ -401,32 +348,6 @@ def test_reused_attachment_does_not_skip_validation_of_the_supplied_text(repo):
         veto_merge.check_official_frames(*args, [part], verified=verified)
         with pytest.raises(ValueError, match="无法对应"):
             veto_merge.check_official_frames(*args, [dict(part, text="另一条内容")], verified=verified)
-
-
-def _interpret_text(repo, attachment, verdict="allowed", *, number=0, position=None):
-    path, url, name, data = attachment
-    revision = repo.head().revision
-    record = official_store.read(repo, path, revision, review=True)
-    fragment = list(iter_fragments(name, data))[number]
-    assert not fragment["image"] and _TEXT_CLAIM not in fragment["text"]
-    part = dict(name=name, url=url, sha256=sha256(data).hexdigest(), visual=False, uncertain="",
-                safety=verdict, summary="", pending=[_TEXT_CLAIM])
-    analysis.propose(part, fragment)
-    if position:
-        part["location"] = position
-    assert part["candidates"].index(_TEXT_CLAIM) >= part["literalCount"]
-    model = "reader-B" if verdict == "allowed" else "reader-A"
-    copy = dict(processor=model, state="ready", overview="", binding=record["binding"], fragments=[part])
-    part.update(facts=[_TEXT_CLAIM], automatic=[_TEXT_CLAIM])
-    reviewed(copy, official=True)
-    part.pop("facts")
-    verified = {row["id"] for _, text, row, *_ in reviews.proposals(record, copy) if text == _TEXT_CLAIM}
-    official_store.publish(repo, Publisher(repo), revision, {path: copy}, lambda: False, proofs={path: verified})
-    source = repo.sources()[path]
-    exposed = any(r["text"] == _TEXT_CLAIM and r["method"] == "understanding" and r.get("automatic")
-                  for r in source.get("reviewedFacts", ()))
-    assert exposed == (_TEXT_CLAIM in _body(repo, path))
-    return exposed
 
 
 @pytest.mark.parametrize("kind", ["txt", "csv", "xlsx"])

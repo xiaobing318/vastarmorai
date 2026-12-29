@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tests.test_gateway import MCP_URLS, _root_config, _set_upstream_client
+from tests.fixtures.gateway import MCP_URLS, _root_config, _set_upstream_client
 from vastarmorai_service_manager import cli, config, gateway, state, supervisor, ui_assets
 
 

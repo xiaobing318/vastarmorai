@@ -2,24 +2,16 @@
 
 import pytest
 
-from tests.test_knowledge_batch import cancel
-from tests.test_knowledge_store import _KEY
-from tests.test_knowledge_worker import service, submit
-from tests.test_official_store import _copy as _official, _install
-from tests.test_preview_store import _add as _add_picture
-from tests.test_review_ledger import _OWNER, _checked, _commit
-from tests.test_review_manual import _AUTO, _ID, _OTHER, _copy, _publish, repo
-from tests.test_review_priority import _assert_urgent, _body
+from tests.fixtures.manual_store import cancel, _KEY, _ID, _OTHER, _publish, repo
+from tests.fixtures.manual_worker import service, submit
+from tests.fixtures.website_store import _copy as _official, _install
+from tests.fixtures.manual_preview import _add as _add_picture
+from tests.fixtures.review_history import _OWNER, _checked, _commit, _assert_urgent, _body
+from tests.fixtures.manual_review import _AUTO, _copy
+from tests.fixtures.pending import _seed
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_store as store, preview_store, review_ledger as ledger,
 )
-
-
-def _seed(repo):
-    _publish(repo, _copy(repo))
-    _publish(repo, _copy(repo, claims=[], uid=_OTHER, source="同一库的另一条原文"))
-    assert _AUTO in repo.snapshot().knowledge[_ID]["fragments"][0]["facts"]
-    return repo.head()
 
 
 def _write(repo, kind):

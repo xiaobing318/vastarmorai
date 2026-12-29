@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { allowed, reviewChunks, reviewPreview, validGuide, validReceipt, validStage, type SheetItem, type SheetPage } from '../src/review-sheets.ts';
+import { allowed, batchEligible, validCounts, reviewChunks, reviewPreview, validGuide, validReceipt, validStage, type SheetItem, type SheetPage } from '../src/review-sheets.ts';
 import { adminApiPrefix, api, knowledgeRoot, readableError, setCsrf } from '../src/api.ts';
 import { analysisLevels, gapCount, rangeLabel, reviewable, textGaps, unverifiedRows, unverifiedCount, proofState, reviewRows, approvalLabel, batchCounts, batchIssue, batchOutcome, decisionAccepted, skipNote, skippedLocations, deferredReason, fileIssue, jobControls, jobMessage, matchingOriginal, officialScope,
   collectionCounts, entryState, filterEntries, importNotice, mergeStatus, officialState, targetName, uploadOrder, type Entry, type Upload } from '../src/knowledge.ts';
@@ -332,9 +332,22 @@ test('short MP4 and WebM uploads share the 32 MiB file limit', () => {
 });
 
 test('sheet choices require both document and occurrence permission', () => {
-  const sheet = {sheetId: 'one', origin: 'official', title: 'Title', counts: {pending: 1, automatic: 0, restricted: 0}} as const;
-  const candidate: SheetItem = {itemId: 'x', text: 'value', state: 'pending', location: 'P1', original: {},
+  const sheet = {sheetId: 'one', origin: 'official', title: 'Title', counts: {pending: 1, automatic: 0, restricted: 0, deferred: 0, conflict: 0}} as const;
+  const candidate: SheetItem = {itemId: 'x', text: 'value', state: 'pending', queue: 'pending', location: 'P1', original: {},
     choices: ['accept', 'original', 'guide']};
+  assert.ok(validCounts(sheet.counts));
+  assert.ok(!validCounts({...sheet.counts, deferred: -1}));
+  assert.ok(!validCounts(sheet.counts, {...sheet.counts, conflict: 1}));
+  assert.ok(batchEligible('pending', sheet, candidate));
+  for (const scope of ['deferred', 'restricted', 'conflict', 'all'] as const) {
+    assert.equal(batchEligible(scope, sheet, candidate), false);
+  }
+  for (const queue of ['deferred', 'restricted', 'conflict', 'automatic', null] as const) {
+    assert.equal(batchEligible('pending', sheet, {...candidate, queue}), false);
+  }
+  assert.ok(allowed(sheet, {...candidate, queue: 'deferred'}, 'accept'));
+  assert.equal(allowed(sheet, {...candidate, queue: 'conflict'}, 'accept'), false);
+  assert.equal(batchEligible('pending', sheet, {...candidate, choices: ['original']}), false);
   assert.ok(allowed(sheet, candidate, 'accept'));
   for (const disabled of [{restricted: true}, {conflict: true}]) {
     for (const choice of candidate.choices) assert.equal(allowed({...sheet, ...disabled}, candidate, choice), false);

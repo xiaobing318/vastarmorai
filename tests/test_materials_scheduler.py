@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
+import json
 import logging
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from tests.test_knowledge_store import repo as materials_database
+from tests.fixtures.manual_store import repo as materials_database
 from vastarmorai_mcp_materials.database import Head
 from vastarmorai_service_manager import processes, state
 from vastarmorai_service_manager.admin_settings import AdminSettings, CrawlLimitsConflict
@@ -39,6 +40,56 @@ def test_beijing_slots():
     assert prior.isoformat() == "2026-12-16T03:00:00+08:00"
     assert following.isoformat() == "2026-12-17T03:00:00+08:00"
     assert daily_slots(datetime.fromisoformat("2026-12-16T19:00:00+00:00"), "03:00")[0] == following
+
+
+@pytest.mark.parametrize("worker_caught_up", [False, True])
+def test_admin_index_readiness_belongs_to_the_returned_revision(materials_database, monkeypatch, worker_caught_up):
+    from starlette.requests import Request
+    from vastarmorai_service_manager.materials_sync.admin import MaterialsAdmin
+
+    repo = materials_database
+    service = Scheduler(repo, Mock(), dict, logging.getLogger(__name__), hybrid=True)
+    service.set_available(True)
+    admin = MaterialsAdmin(SimpleNamespace(controller=SimpleNamespace(materials_sync=service), db=repo.path), Writes())
+    request = Request({"type": "http", "path": "/status", "headers": [], "query_string": b""})
+    index = service.embedding
+
+    def read():
+        result = json.loads(admin.read(request).body)
+        assert "_indexedRevision" not in result
+        return result
+
+    initial = repo.head()
+    index._indexed(initial.revision)
+    index._report("ready", 3, 3, "")
+    assert read()["hybridStatus"] == "ready"
+    overview = repo.overview
+
+    def switch_after_scheduler_snapshot():
+        repo.activate(repo.stage(initial.active, {}), initial.active)
+        if worker_caught_up:
+            index._indexed(repo.head().revision)
+            index._report("ready", 4, 4, "")
+        return overview()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "overview", switch_after_scheduler_snapshot)
+        switched = read()
+    assert switched["revision"] == repo.head().revision != initial.revision
+    assert switched["hybridStatus"] == "waiting"
+    progress = switched["indexProgress"]
+    assert progress["done"] == progress["total"] == 0 and progress["reason"]
+    if worker_caught_up:
+        current = read()
+        assert current["hybridStatus"] == "ready" and current["indexProgress"]["done"] == 4
+    else:
+        assert read()["hybridStatus"] == "waiting"
+        repo.rollback(initial.active)
+        assert repo.head().active == initial.active and repo.head().revision != initial.revision
+        assert read()["hybridStatus"] == "waiting"
+        index._report("building", 1, 3, "")
+        current = read()
+        assert current["hybridStatus"] == "building" and current["indexProgress"]["done"] == 1
 
 
 @pytest.fixture
@@ -590,6 +641,39 @@ def test_publication_finalization_is_atomic_and_respects_a_lost_ack(scheduler, m
         assert repo.confirmed_versions() == (parent,)
         if point == "preload":
             assert service.status()["error"] == "topology changed"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_shutdown_during_publication_recovers_exact_task_and_pointer(scheduler, materials_database, committed):
+    service, _, engine = scheduler
+    service.repository = repo = materials_database
+    parent = repo.head().active
+    publishing = threading.Event()
+
+    def publish(targets, old, version, cancelled, *, task, report):
+        if committed:
+            repo.activate(version, old, task=task, report=dict(report))
+        publishing.set()
+        assert service._stop.wait(5)
+        if cancelled():
+            raise CancelledError
+
+    engine.run.side_effect = lambda *a, **kw: {"complete": True, "candidate": repo.stage(parent, {})}
+    service.publisher.publish.side_effect = publish
+    task = service.submit("update")
+    assert publishing.wait(5) and service._writes.active == 1
+    service._writes.begin_stop()
+    service.stop()
+    assert service._writes.finish_stop(timeout=0) == 0
+    assert not service._worker.is_alive()
+    repo.initialize(repo.path.parent / "unused-seed")
+    result = repo.report(task)
+    assert result["status"] == ("success" if committed else "interrupted")
+    assert repo.head().pending is None
+    if committed:
+        assert repo.head().active == result["report"]["published"] != parent
+    else:
+        assert repo.head().active == parent and repo.confirmed_versions() == (parent,)
 
 
 def test_rollback_validates_displayed_pair(scheduler):

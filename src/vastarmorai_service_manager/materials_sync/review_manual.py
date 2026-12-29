@@ -16,7 +16,7 @@ from vastarmorai_mcp_materials import official_previews, preview_observations
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 
 from . import catalog, knowledge_decisions, knowledge_files, knowledge_frames, knowledge_projection
-from . import knowledge_retained, knowledge_store as store, knowledge_transfer, review_safety, veto
+from . import knowledge_retained, knowledge_store as store, knowledge_transfer, review_overlap, review_safety, veto
 from . import preview_continuity, preview_policy, preview_raster, preview_store
 from .knowledge_images import chart_pair
 from .knowledge_intake import Intake
@@ -178,27 +178,30 @@ def _guideable(point):
 
 
 def _status(point, permitted, conflicts):
+    """Return the decision, actions, explanation and workbench queue independently."""
     item, part, decision = point.item, point.part, point.decision
     if item.get("restriction"):
-        return "revoked", [], "原件已撤下"
+        return "revoked", [], "原件已撤下", None
     if proof.opinion_only(decision):
-        return "rejected", [], "已保留原件并拒绝此观点"
+        return "rejected", [], "已保留原件并拒绝此观点", None
     if (decision.get("manual") == "rejected"
             or point.kind == "fact" and any(knowledge_metrics.veto_key(t) == knowledge_metrics.veto_key(point.text)
                                             for t in part.get("rejected", ()))):
-        return "revoked", [], "此位置已有明确否决"
+        return "revoked", [], "此位置已有明确否决", None
     if not permitted:
-        return "blocked", [], "原件不完整或受限"
+        return "blocked", [], "原件不完整或受限", "restricted"
     choices = ["original", "guide"] if _guideable(point) else ["original"]
-    if (decision.get("decision") == "conflict" or "冲突" in part.get("deferred", {}).get(point.text, "")
+    reason = part.get("deferred", {}).get(point.text, "")
+    if (decision.get("decision") == "conflict" or "冲突" in reason
             or (item["id"], point.fragment, decision["digest"]) in conflicts):
-        return "blocked", [], "现有证据互相冲突"
+        return "blocked", [], "现有证据互相冲突", "conflict"
     if "stage" in decision and proof.supported(decision):
-        return "approved", choices, ""
+        return "approved", choices, "", None if "manual" in decision else "automatic"
+    queue = "pending" if reason == review_overlap.REASON else "deferred"
     if (decision.get("decision") != "uncertain" or not point.witness
             or point.kind == "fact" and (proof.needs_heading(part, point.index) or part.get("worksheet"))):
-        return "blocked", choices, "缺少可独立核对的原件依据"
-    return "pending", ["accept", *choices], "请对照原件与独立复核依据"
+        return "blocked", choices, reason if queue == "pending" else "缺少可独立核对的原件依据", queue
+    return "pending", ["accept", *choices], reason if queue == "pending" else "请对照原件与独立复核依据", queue
 
 
 def _head(db, version, revision):
@@ -247,7 +250,7 @@ def _candidates(repository, version, revision, *, document=None, conflicts=None)
 def _positions(candidates):
     """Remove only this administrative pending-opinion gate, never a physical image veto."""
     requested, excluded = {}, set()
-    for point, permitted, (_, choices, _) in candidates:
+    for point, permitted, (_, choices, _, _) in candidates:
         pos = point.item["id"], point.fragment
         if proof.opinion_only(point.decision):
             continue
@@ -277,9 +280,8 @@ def _index(repository, version, revision):
     """Keep counts, disputes and physical positions. Never cache unpublished text or grants."""
     conflicts, counts = set(), Counter()
     candidates = list(_candidates(repository, version, revision, conflicts=conflicts))
-    for point, _, (status, _, _) in candidates:
-        state = "automatic" if status == "approved" and "manual" not in point.decision else status
-        counts[point.item["id"], _name(point.item), state] += 1
+    for point, _, (_, _, _, queue) in candidates:
+        counts[point.item["id"], _name(point.item), queue] += 1
     requested, excluded = _positions(candidates)
     return _Index(counts, frozenset(conflicts), frozenset(requested), frozenset(excluded))
 
@@ -364,14 +366,14 @@ def rows(repository, *, document=None):
     head = repository.head()
     candidates, previews = _document(repository, head, document)
     catalog.ensure(repository.path, revision=head.revision)
-    for point, permitted, (status, choices, reason) in candidates:
+    for point, permitted, (status, choices, reason, queue) in candidates:
         part, item = point.part, point.item
         name = _name(item)
         original = dict(name=name, sha256=item["digest"], visual=bool(part.get("visual")))
         row = dict(itemId=point.key, document=item["id"], title=name, location=part["location"],
                    text=point.text[:1600] if permitted else "受限内容", status=status, choices=choices,
-                   reason=reason, original=original)
-        if status == "approved" and "manual" not in point.decision:
+                   reason=reason, original=original, queue=queue)
+        if queue == "automatic":
             row["state"] = "automatic"
         if permitted:
             if choices and (item["id"], point.fragment) in previews:
@@ -390,7 +392,7 @@ def _select(repository, version, revision, decisions):
             or any(not isinstance(uid, str) for uid in decisions)):
         raise ValueError("请按当前版本选择模型观点")
     found = {}
-    for point, _, (_, choices, _) in _candidates(repository, version, revision):
+    for point, _, (_, choices, _, _) in _candidates(repository, version, revision):
         uid = point.key
         if uid not in decisions:
             continue

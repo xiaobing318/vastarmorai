@@ -2,12 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 from dataclasses import replace
-from functools import partial
 import json
 import logging
-import os
 import struct
 from types import SimpleNamespace
 import threading
@@ -22,14 +19,10 @@ import pytest
 
 from tests import pixel_permissions
 from tests.evidence_fixtures import reviewed
+from tests.fixtures.manual_verification import NAME, _public, manager, channel
 from vastarmorai_mcp_materials import database, knowledge_metrics as metrics, knowledge_verify as client
-from vastarmorai_service_manager import admin, state
-from vastarmorai_service_manager.admin_listener import AdminListener
 from vastarmorai_service_manager.materials_sync import knowledge_store, knowledge_verify as server
-from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
-from vastarmorai_service_manager.supervisor import reserve_listener
 
-NAME = "vastarmorai-mcp-materials"
 FACTS = ["运行环境 Ubuntu。", "测试环境使用双卡。"]
 ENTRY = {"id": "a" * 32, "name": "private.txt", "restriction": "", "fragments": [
     {"location": "正文", "facts": FACTS, "text": "\n\n".join(FACTS), "visual": False, "summary": "不可作为依据的模型草稿"},
@@ -44,68 +37,11 @@ def _seal(item, data, related=None):
     return item
 
 
-def _public(item):
-    return database.serving_pair({k: v for k, v in item.items() if k != "restriction"})
-
-
 @pytest.fixture(autouse=True)
 def stub_original(monkeypatch):
     data = "\n\n".join(FACTS).encode()
     monkeypatch.setattr(knowledge_store, "entry", Mock(return_value=_seal(deepcopy(ENTRY), data)))
     monkeypatch.setattr(knowledge_store, "original", Mock(return_value=(data, {})))
-
-
-@pytest.fixture
-def manager(monkeypatch):
-    logger = logging.getLogger("test-knowledge-verify")
-    head = SimpleNamespace(revision="rev")
-    scheduler = SimpleNamespace(repository=SimpleNamespace(head=lambda: head), available=True, log=logger,
-                                vision=SimpleNamespace(unreleased=False, target=object()), embedding=EmbeddingRuntime(False, logger))
-    manager = SimpleNamespace(knowledge_keys={}, database_readers={NAME}, materials_sync=scheduler,
-                              route_generation=1, stop_event=threading.Event(), runtime={"status": "running"},
-                              sampler=object(), instance_states={NAME: {"status": "running"}})
-
-    @asynccontextmanager
-    async def connection(_sampler):
-        yield "managed-model"
-
-    monkeypatch.setattr(server.model, "connection", connection)
-    monkeypatch.setattr(server.model, "resident", AsyncMock(return_value=(1, 2, 3.0)))
-    monkeypatch.setattr(server.model, "slots", AsyncMock(return_value={1: True, 2: False}))
-    monkeypatch.setattr(server.model, "complete", AsyncMock(return_value='{"selected":[1]}'))
-    monkeypatch.setattr(server.model, "released", AsyncMock())
-    return manager
-
-
-@pytest.fixture
-def channel(manager, tmp_path, monkeypatch):
-    sock = reserve_listener("127.0.0.1", 0, "核读单元测试")
-    port = sock.getsockname()[1]
-    manager.config = SimpleNamespace(raw={"admin": {"port": port}})
-    descriptor = server.issue_peer(manager, NAME)
-    peer = json.loads(descriptor)
-    manager.mcp_owners = {NAME: {"pid": peer["pid"], "createTime": peer["createTime"]}}
-    monkeypatch.setenv("VASTARMORAI_KNOWLEDGE_PEER", descriptor)
-    monkeypatch.setattr(client, "_peer", {})
-    client.initialize()
-    assert "VASTARMORAI_KNOWLEDGE_PEER" not in os.environ
-    app = admin.create_admin_app(manager, state.default_config_path(), tmp_path, port, tmp_path / "static")
-    manager.preparation = SimpleNamespace(writes=app.state.writes)
-    listener = AdminListener(app, sock)
-    settings = SimpleNamespace(database=tmp_path / "materials.sqlite3")
-
-    async def verify(entry=None, query="请核对测试环境", records=None, *, facts=None):
-        if entry is None:
-            entry = _public(knowledge_store.entry.return_value)
-        return await anyio.to_thread.run_sync(partial(
-            client.verify, settings, "rev", entry, 0, query, facts=facts, records=records,
-        ))
-
-    try:
-        listener.start(5)
-        yield verify
-    finally:
-        listener.stop()
 
 
 async def test_managed_peer_selection_and_key_rotation(channel, manager):
@@ -213,8 +149,8 @@ async def test_visual_evidence_uses_rendered_original_not_summary(channel, grant
 
 @pytest.fixture
 def chart(manager):
-    from tests.test_knowledge_files import _picture
-    from tests.test_knowledge_search import _record
+    from tests.fixtures.manual_inputs import _picture
+    from tests.fixtures.manual_search import _record
 
     rows = [_record(3, 1698.837158), _record(1, 999.99), _record(2, 1737.015747)]
     png = _picture()
@@ -256,7 +192,7 @@ async def test_chart_rechecks_permission_before_sending_and_falls_back_to_native
 
 @pytest.mark.parametrize("reason", ["skipped", "blocked", "unknown"])
 async def test_projected_pair_verifies_independent_chart_but_rejects_stale_proof(chart, channel, reason):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
     query = "核对原图 R9700 双卡三卡 Qwen4-35B-A3B Q6_K 2048/128 ctx 98304 并发 8 批量总吞吐量"
@@ -426,7 +362,7 @@ async def test_partial_table_reopens_only_the_reviewed_occurrence(channel):
 
 @pytest.mark.parametrize("heading", ["工位", "仓库", "仓库" + "列" * 620], ids=["exact", "ranked", "wide"])
 async def test_search_reopens_last_of_33_approved_rows(channel, monkeypatch, tmp_path, heading):
-    from tests.test_knowledge_search import SETTINGS
+    from tests.fixtures.manual_search import SETTINGS
     from vastarmorai_mcp_materials import evidence_projection, knowledge
     from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_understand
 

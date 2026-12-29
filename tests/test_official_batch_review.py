@@ -7,18 +7,19 @@ import pytest
 from tests.document_inputs import _page
 from tests.evidence_fixtures import reviewed
 from tests.review_responses import supported
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import repo
-from tests.test_materials_reviews import ORIGIN, _body, _copy, _prepare, _publish, _request, site
-from tests.test_materials_xlsx import workbook
-from tests.test_official_understanding import Publisher
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import repo
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_review import _body, _copy, _prepare, _publish, _request, site
+from tests.fixtures.worksheets import workbook
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.website_store import _MANUAL
 from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_understand, official_store, official_understanding, reviews,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
 
-_MANUAL = "ServiceSupport/UserManual/index.md"
 _PRODUCT = "Products/SKU-A.md"
 
 
@@ -135,7 +136,7 @@ async def test_conflicting_blind_readings_cannot_be_published(repo, mixed):
 
 
 async def test_conflicts_across_pages_of_one_original_do_not_reach_the_publication(repo):
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
 
     data = _pdf()
     url = ORIGIN + "/static/upload/labels.pdf"
@@ -177,13 +178,13 @@ async def test_conflicts_across_pages_of_one_original_do_not_reach_the_publicati
 
 
 def test_existing_ocr_approval_takes_precedence_over_conflicting_reading(site):
-    from tests.test_materials_reviews import KEY, _image
+    from tests.fixtures.website_review import KEY, _image
 
     repo, _ = site
     old, new, other = "Column A width: 1 mm", "Column A width: 2 mm", "Column B width: 2 mm"
     _image(repo, text=old)
     pending, = reviews.listing(repo)["items"]
-    from tests.test_materials_reviews import _legacy_publish
+    from tests.fixtures.website_review import _legacy_publish
     _legacy_publish(repo, _request(repo, "approve", pending["id"]))
     _copy(repo, new, other)
     head = repo.head()

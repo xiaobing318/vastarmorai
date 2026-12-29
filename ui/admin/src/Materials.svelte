@@ -3,7 +3,8 @@
   import { ApiError, type api, type Localize } from './api';
   import { bytes, editionHint, label, libraryError, linkedIncomplete, linkedSummary, readMaterial, readReport, root, writeMaterial, taskStatus, timestamp,
     type Edition, type Filters, type Library, type Overview, type ReviewDecision, type Task } from './materials';
-  import { reviewScopes, reviewTotals, type ReviewScope } from './material-reviews';
+  import { reviewScopes, reviewTotals, scopeLabel, type ReviewScope } from './material-reviews';
+  import { validCounts, type ReviewCounts, type Sheets } from './review-sheets';
   import MaterialSchedule from './MaterialSchedule.svelte';
   import MaterialBrowser from './MaterialBrowser.svelte';
   import MaterialHistory from './MaterialHistory.svelte';
@@ -50,6 +51,56 @@
   let dialog = $state<HTMLDialogElement>();
   let target = $state.raw<{ from: Edition; to: Edition; snapshot: Library }>();
 
+  let reviewQueues = $state.raw<{ official?: ReviewCounts; manual?: ReviewCounts }>({});
+  let reviewError = $state<unknown>(), retryQueues = $state(0);
+  const queueTarget = $derived(view === 'workbench' ? 'both' : official && view !== 'collection' ? 'official' : '');
+  let refreshQueues: (() => void) | undefined;
+
+  // Request summary counts only on screens that use them. A single document
+  // suffices because totals are computed across all pages and all filters.
+  $effect(() => {
+    void retryQueues;
+    const version = active?.version, pinned = library?.revision;
+    reviewQueues = {};
+    reviewError = undefined;
+    if (!version || !pinned || !queueTarget) return;
+    const reader = new AbortController(), { signal } = reader;
+    let loading = false;
+    async function counts(origin: string) {
+      const query = new URLSearchParams({ origin, version: String(version), revision: pinned!,
+        state: 'pending', page: '1', pageSize: '1' });
+      const result = await readMaterial<Sheets>(request, root + '/review-sheets?' + query, signal);
+      if (result.version !== version || result.revision !== pinned || !Number.isSafeInteger(result.epoch) || !validCounts(result.totals))
+        throw new ApiError(409, 'stale_revision', '');
+      return result;
+    }
+    const both = queueTarget === 'both';
+    // Private evidence can change independently of the public library revision.
+    // Reuse the overview poll and skip a tick if a slow directory is still loading.
+    refreshQueues = async () => {
+      if (loading || signal.aborted || library?.revision !== pinned) return;
+      loading = true;
+      try {
+        const [site, imports] = await Promise.all([counts('official'), both ? counts('manual') : undefined]);
+        if (signal.aborted) return;
+        if (imports && site.epoch !== imports.epoch) throw new ApiError(409, 'stale_revision', '');
+        reviewQueues = { official: site.totals, manual: imports?.totals };
+        reviewError = undefined;
+      } catch (error) {
+        if (signal.aborted) return;
+        reviewQueues = {};
+        reviewError = error;
+      } finally {
+        loading = false;
+      }
+    };
+    refreshQueues();
+    return () => {
+      reader.abort();
+      refreshQueues = undefined;
+    };
+  });
+
   async function poll() {
     if (controller.signal.aborted) return;
     polling?.abort();
@@ -71,6 +122,7 @@
       if (data?.running && !result.running) revision++;
       library = versions;
       data = result;
+      refreshQueues?.();
       readError = null;
       // Another administrator's job can start between polls. Match only the returned task ID.
       if (submitted && (!result.running || result.taskId !== submitted)) {
@@ -212,6 +264,12 @@
       {#if data}{t('当前显示上次读取的状态。', 'Showing the last known state.')}{/if} <button class="text-action" onclick={() => poll()}>{t('重试', 'Retry')}</button>
     </div>
   {/if}
+  {#if reviewError && queueTarget}
+    <p class="feedback error" role="alert">
+      {t('审核统计暂不可用', 'Review counts unavailable')} · {libraryError(reviewError, t)}
+      <button class="text-action" onclick={() => retryQueues++}>{t('重试', 'Retry')}</button>
+    </p>
+  {/if}
   {#if commandError}
     <p class="feedback error" role="alert">
       {libraryError(commandError, t)}
@@ -259,7 +317,7 @@
     {/if}
 
     {#if view === 'workbench' && active && latest}
-      <MaterialWorkbench {t} {request} {data} {library} {active} {latest} {revision} {navigate} />
+      <MaterialWorkbench {t} {request} {data} {library} {active} {latest} {revision} {navigate} {reviewQueues} />
     {:else if view === 'workbench'}
       <p class="feedback warning" role="alert">{t('版本信息不完整，请核对资料库。', 'Incomplete version information. Check the library.')}</p>
     {/if}
@@ -310,10 +368,10 @@
       </details>
     {/if}
     {#if official && view !== 'collection' && (data.coverage || data.reviewCounts || data.external)}
-      {@const totals = reviewTotals(data.reviewCounts)}
+      {@const totals = reviewTotals(reviewQueues.official)}
       <div class="evidence">
         {#each reviewScopes as scope}
-          <button data-review={scope} onclick={() => navigate('reviews', '', scope)}>{label(scope, t)} <b>{totals[scope] ?? '—'}</b></button>
+          <button data-review={scope} onclick={() => navigate('reviews', '', scope)}>{scopeLabel(scope, t)} <b>{totals[scope] ?? '—'}</b></button>
         {/each}
         <button onclick={() => view = 'coverage'}>{t('目录待核验', 'Listings to verify')} <b>{data.pendingReviewCount ?? '—'}</b></button>
         <button onclick={() => view = 'coverage'}>{t('受限资料', 'Restricted documents')} <b>{active?.restrictedCount ?? '—'}</b></button>
@@ -368,7 +426,7 @@
         <MaterialHistory {t} {request} {data} {revision} items={library.items} initial={historyId} />
       {/key}
     {:else if view === 'coverage'}
-      <MaterialCoverage {t} overview={data} crawl={data.lastCoverage} discovery={data.discovery}
+      <MaterialCoverage {t} overview={data} queues={reviewQueues.official} crawl={data.lastCoverage} discovery={data.discovery}
         pending={data.pendingReviewCount} external={data.external} onreviews={scope => navigate('reviews', '', scope)} />
     {:else if view === 'reviews' && active}
       <MaterialReviews {t} {request} {active} {busy} revision={library.revision} initial={reviewFilter}

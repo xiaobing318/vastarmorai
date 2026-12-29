@@ -6,8 +6,8 @@ import pytest
 
 from tests.evidence_fixtures import reviewed
 from tests.portable_materials import localize
-from tests.test_knowledge_search import _record
-from tests.test_knowledge_store import _ID, _publish, _request, repo
+from tests.fixtures.manual_search import _record
+from tests.fixtures.manual_store import _ID, _publish, _request, repo
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import backup, knowledge_store as store, knowledge_worker
 from vastarmorai_service_manager.materials_sync.repository import Repository

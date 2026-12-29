@@ -1,41 +1,20 @@
 """Official copies follow their own page, attachments, scope and serving revision."""
 
 from concurrent.futures import CancelledError
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from tests.portable_materials import localize
-from tests.test_knowledge_store import _DOC, _KEY, _PATH, _publish, _request, repo
-from tests.test_knowledge_worker import service
+from tests.fixtures.manual_store import _DOC, _KEY, _PATH, _publish, _request, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_store import _URL, _IMAGE, _Publisher, _read, _copy, _install, _asset, _edit
 from vastarmorai_mcp_materials import official_copies
-from vastarmorai_service_manager.materials_sync import backup, catalog, official_store, originals
+from vastarmorai_service_manager.materials_sync import backup, catalog, official_store
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
-_URL = "https://www.vastarmor.com.cn/vga/"
-_IMAGE = _URL + "chart.png"
 _PRODUCT = "Products/new.md"
-
-
-class _Publisher:
-    def __init__(self, repo):
-        self.repo = repo
-
-    def capture(self):
-        return self.repo.head()
-
-    def publish(self, targets, parent, version, cancelled, *, task, report):
-        assert not cancelled()
-        assert self.repo.head().revision == targets.revision
-        assert self.repo.head().pending == version
-        assert self.repo.snapshot(version).official
-        self.repo.activate(version, parent, max_versions=5, task=task, report=report)
-
-
-def _read(repo, key=_KEY):
-    return official_store.read(repo, key, repo.head().revision)
 
 
 def _assert_copy(repo, expected):
@@ -48,28 +27,6 @@ def _assert_copy(repo, expected):
     for part, raw in zip(public["fragments"], expected["fragments"], strict=True):
         assert all(part[key] == raw[key] for key in ("url", "name", "sha256", "location"))
         assert not {"summary", "text", "deferred", "witnesses", "proofs"} & part.keys()
-
-
-def _copy(repo, *, state="ready", processor="P1"):
-    record = _read(repo)
-    return {"binding": record["binding"], "state": state, "processor": processor,
-            "overview": "仅用于检索", "fragments": [
-                {"url": record["url"], "name": "正文.md", "location": "第一段",
-                 "sha256": sha256(record["body"].encode()).hexdigest(), "summary": "理解正文", "visual": False}
-            ]}
-
-
-def _install(repo, copy, cancelled=lambda: False):
-    return official_store.publish(repo, _Publisher(repo), repo.head().revision, {_KEY: copy}, cancelled)
-
-
-def _asset(repo, data):
-    return {"sha256": originals.put_blob(repo.path, data), "mime": "image/png", "size": len(data)}
-
-
-def _edit(repo, changes, **kwargs):
-    parent = repo.head().active
-    repo.activate(repo.stage(parent, changes, **kwargs), parent, max_versions=5)
 
 
 def test_copy_is_derived_evidence_without_editing_or_recursively_reading_original(repo, tmp_path):
@@ -249,7 +206,7 @@ def test_a_pruned_comparison_requires_the_same_ordered_attachments(repo):
 
 
 def test_unverified_manual_can_only_receive_private_copies_of_its_own_attachments(repo):
-    from tests.test_materials_reviews import _prepare
+    from tests.fixtures.website_review import _prepare
     from vastarmorai_service_manager.materials_sync import adapters
 
     key = "ServiceSupport/UserManual/index.md"

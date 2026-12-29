@@ -1,12 +1,13 @@
 <script lang="ts">
   import type { Localize } from './api';
-  import { reviewScopes, reviewTotals, type ReviewScope } from './material-reviews';
+  import { reviewScopes, reviewTotals, scopeLabel, type ReviewScope } from './material-reviews';
+  import type { ReviewCounts } from './review-sheets';
   import { saveMode } from './material-download';
   import { bytes, label, linkedIncomplete, linkedSummary, publicColumn, timestamp, type CrawlCoverage, type Discovery, type EvidenceCounts,
     type ExternalCoverage, type Overview } from './materials';
 
-  let { t, overview, crawl, discovery, external, pending, onreviews }: {
-    t: Localize; overview?: Overview; crawl?: CrawlCoverage | null;
+  let { t, overview, queues, crawl, discovery, external, pending, onreviews }: {
+    t: Localize; overview?: Overview; queues?: ReviewCounts; crawl?: CrawlCoverage | null;
     onreviews?: (scope: ReviewScope) => void;
     discovery?: Discovery | null; external?: ExternalCoverage | null; pending?: number | null;
   } = $props();
@@ -77,17 +78,17 @@
     </section>
     {#if overview.reviewCounts}
       {@const reviews = overview.reviewCounts}
-      {@const totals = reviewTotals(reviews)}
+      {@const totals = reviewTotals(queues)}
       <section class="panel">
         <header><h2>{t('审核与识别', 'Reviews and recognition')}</h2></header>
         <div class="metrics">
           {#each reviewScopes as scope}
             {#if onreviews}
               <button class="text-action" data-review={scope} onclick={() => onreviews?.(scope)}>
-                {@render metric(label(scope, t), totals[scope])} <i class="chevron"></i>
+                {@render metric(scopeLabel(scope, t), totals[scope])} <i class="chevron"></i>
               </button>
             {:else}
-              {@render metric(label(scope, t), totals[scope])}
+              {@render metric(scopeLabel(scope, t), totals[scope])}
             {/if}
           {/each}
           {@render metric(label('approved', t), reviews.approved)}

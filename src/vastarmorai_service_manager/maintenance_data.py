@@ -16,8 +16,10 @@ from .materials_sync import DATABASE_FILES, VECTOR_DATABASE, VECTOR_FILES, VECTO
 from .materials_sync.ownership import is_owned, registration
 from .update_package import UpdateError, cache_records, cached_record, version_key
 
-_DATA_FILES = {"admin-auth.json"} | {
-    db + suffix for db in ("analytics.sqlite3", "sessions.sqlite3") for suffix in ("", "-wal", "-shm", "-journal")
+_SIDECARS = ("", "-wal", "-shm", "-journal")
+_RESOURCE_FILES = {"resources.sqlite3" + suffix for suffix in _SIDECARS}
+_DATA_FILES = {"admin-auth.json", "resource-monitor.json"} | {
+    db + suffix for db in ("analytics.sqlite3", "sessions.sqlite3") for suffix in _SIDECARS
 }
 _STATE_FILES = {"launcher.lock", "last-run.json", "stop-request.json"}
 _LOG = re.compile(
@@ -110,6 +112,9 @@ def _profile_files(entry: dict, user: UserPaths, keep: set[Path]) -> set[Path]:
         _safe(directory)
         original = entry["preexisting"][area]
         keep.update(directory / _relative(name) for name in original)
+        # Keep a preexisting monitoring database and its journals together.
+        if area == "data" and _RESOURCE_FILES.isdisjoint(original):
+            known.update(directory / name for name in _RESOURCE_FILES)
         if area == "data" and entry.get("vectorCacheEnrolled") is True:
             known.update(_vector_cache_files(user.cache / directory.name))
         if area == "data" and entry.get("knowledgeCacheEnrolled") is True:

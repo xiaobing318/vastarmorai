@@ -4,11 +4,12 @@ from threading import Event, Thread
 
 import pytest
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_removal import _body, service
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
-from tests.test_official_previews import KEY, _approve, _site
-from tests.test_preview_store import _add, _allow, _candidate
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_removal import _body, service
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, _request, repo
+from tests.fixtures.website_review import KEY
+from tests.fixtures.website_previews import _approve, _site
+from tests.fixtures.manual_preview import _add, _allow, _candidate
 from vastarmorai_mcp_materials import preview_observations
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_removal, preview_continuity, preview_refs as refs, preview_store as store, reasoning_policy,

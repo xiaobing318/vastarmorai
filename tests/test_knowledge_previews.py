@@ -2,39 +2,16 @@
 
 from copy import deepcopy
 from dataclasses import replace
-import json
 
 import pytest
 
-from tests.evidence_fixtures import accepted, reviewed
-from tests.test_knowledge_search import _entry, _record, HEAD, SETTINGS
-from tests.test_knowledge_tables import _document, _fragments
+from tests.evidence_fixtures import accepted
+from tests.fixtures.manual_search import _entry, _record, HEAD, SETTINGS
+from tests.fixtures.manual_tables import _document, _fragments
+from tests.fixtures.manual_preview import _library, _search
 from vastarmorai_mcp_materials import database, knowledge, knowledge_previews as previews, preview_candidates
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 from vastarmorai_service_manager.materials_sync.knowledge_understand import extract
-
-
-def _library(*items):
-    result = {}
-    for number, entry in enumerate(items, 1):
-        owner = f"{number:032x}"
-        entry.update(id=owner, digest=f"{number:064x}")
-        if "skipLayout" not in entry or any("proofs" not in part for part in entry["fragments"]):
-            reviewed(entry)
-        entry["stamp"] = database.pair_stamp(entry)
-        result[owner] = entry
-    return result
-
-
-def _search(entries, query, *, limit=5, settings=SETTINGS):
-    with preview_candidates.capture() as candidates:
-        reply = knowledge.search(settings, HEAD, entries, query, limit)
-    for candidate in candidates:
-        assert previews.resolve(entries, json.loads(json.dumps(candidate))) is not None
-        assert query not in json.dumps(candidate, ensure_ascii=False)
-    assert all(set(row) == {"content"} for row in reply["results"])
-    assert "private.pdf" not in json.dumps([reply, candidates])
-    return reply, candidates
 
 
 def test_measurement_caption_distinguishes_groups_without_inventing_a_prompt_length():

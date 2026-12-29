@@ -7,7 +7,7 @@ from contextlib import closing, nullcontext
 
 import pytest
 
-from tests.test_installation import NEXT_VERSION, sandbox
+from tests.fixtures.setup import NEXT_VERSION, sandbox
 from vastarmorai_service_manager import (
     cli, installation, lifecycle_gate, maintenance_data, migration, session_archive, state, taskflow, ui_assets,
 )

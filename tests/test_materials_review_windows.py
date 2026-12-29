@@ -9,22 +9,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from tests.test_materials_reviews import BRAND, IMAGE, MODEL, ORIGIN, PNG, _brand, _run, site
+from tests.fixtures.website_review import MODEL, PNG, _run, site, gallery
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import reviews, reviews_cache as cache, vision_model, vision_ocr
 from vastarmorai_service_manager.materials_sync.vision import _Pause
-
-
-@pytest.fixture
-def gallery(site):
-    repo, pages = site
-    urls = [IMAGE, *(ORIGIN + f"/static/upload/sample-{i}.png" for i in range(3))]
-    pages.update(dict.fromkeys(urls, PNG))
-    pages[urls[-1]] += b"new"
-    pictures = "".join(f'<img src="{url}">' for url in urls[1:])
-    pages[BRAND] = _brand().replace(b"</div></html>", f"{pictures}</div></html>".encode())
-    assert _run(repo)["candidate"]
-    return repo, pages, urls
 
 
 def _progress(repo):

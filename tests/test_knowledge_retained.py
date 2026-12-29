@@ -2,71 +2,27 @@
 
 from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-import json
 import time
 
 import pytest
 
 from tests import pixel_permissions
 
-from tests.test_knowledge_batch import cancel, restart
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_readings import _reading, _blind
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_vectors import _worker, settings
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_preview_store import _allow
-from tests.test_review_overlap import _visible
+from tests.fixtures.manual_store import cancel, restart, repo, _migrate
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_readings import _reading
+from tests.fixtures.manual_vectors import _worker, settings
+from tests.fixtures.manual_worker import service, submit, drain
+from tests.fixtures.manual_preview import _allow
+from tests.fixtures.review_overlap import _visible
+from tests.fixtures.manual_rechecks import _NAME, _CLAIM, _controlled, _read_again
 from vastarmorai_mcp_materials import embedding_client, evidence_projection, knowledge_vectors, retrieval, vector_store
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_retained as retained, knowledge_store as store, knowledge_understand,
-    knowledge_verify, preview_refs, preview_store, vision_model,
+    catalog, knowledge_retained as retained, knowledge_store as store, knowledge_verify, preview_refs,
+    preview_store,
 )
-from vastarmorai_service_manager.materials_sync.knowledge_understand import understand, visual_fact
+from vastarmorai_service_manager.materials_sync.knowledge_understand import visual_fact
 from vastarmorai_service_manager.materials_sync.publisher import Publisher
-
-
-_NAME = "信息 图.png"
-_CLAIM = visual_fact(_reading())
-
-
-def _controlled(monkeypatch, replies):
-    candidate = ()
-
-    async def generate(client, slot, prompt, image=None, **kwargs):
-        nonlocal candidate
-        if "blocked" not in prompt:
-            return "综合说明"
-        if "noInformation" not in prompt:
-            return _blind(*candidate)
-        state = replies.popleft()
-        if state == "absent":
-            raise vision_model.EmptyResponse
-        if state in ("empty", "veto", "missing"):
-            return json.dumps({"blocked": state == "veto", "summary": "", "noInformation": state == "empty"})
-        candidate = (_reading(condition="") if state == "short" else _reading(),)
-        row = {"summary": "首读说明", "facts": [_reading(subject="PIGEON")] if state == "other" else candidate}
-        if state == "unconfirmed":
-            candidate = ()
-        if state != "unknown":
-            row["blocked"] = state == "blocked"
-        return json.dumps(row)
-
-    monkeypatch.setattr(knowledge_understand, "understand", understand)
-    monkeypatch.setattr(vision_model, "deep_complete", generate)
-
-
-async def _read_again(worker, probe, owner, action="reprocess"):
-    options = {}
-    if action in ("approve", "reject", "revoke"):
-        item = store.entry(worker.repository, owner)
-        part = item["fragments"][0]
-        text = part["approved" if action == "revoke" else "pending"][0]
-        number, = [i for i, value in enumerate(part["candidates"]) if value == text]
-        options = dict(fragment=0, kind="fact", fact=number)
-    worker.queue.enqueue([owner], worker.repository.head().revision, action, **options)
-    await drain(worker, probe)
 
 
 @pytest.mark.parametrize("source,first,transfer", [
@@ -75,7 +31,7 @@ async def _read_again(worker, probe, owner, action="reprocess"):
 ])
 async def test_retained_verdict_is_independent_of_disposition_and_review_stamp(
         service, repo, tmp_path, monkeypatch, source, first, transfer):
-    from tests.test_knowledge_worker import service as create_worker
+    from tests.fixtures.manual_worker import service as create_worker
 
     worker, probe = service
     replies = deque([source, first, "empty", "allowed"])
@@ -391,7 +347,7 @@ async def test_restart_with_retained_private_result_before_cleanup(service, repo
 
 async def test_retained_transfer_does_not_follow_equal_bytes_into_another_dataset(
         service, repo, tmp_path, monkeypatch):
-    from tests.test_knowledge_worker import service as create_worker
+    from tests.fixtures.manual_worker import service as create_worker
 
     worker, probe = service
     replies = deque(["allowed", "veto", "empty", "allowed", "allowed", "allowed"])

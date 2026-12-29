@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests import test_export_projection as sample, test_materials_reviews as website
-from tests.test_knowledge_store import _ID, _PATH, _publish, _request, repo
-from tests.test_materials_reviews import site
+from tests.fixtures import export as sample, website_review as website
+from tests.fixtures.manual_store import _ID, _PATH, _publish, _request, repo
+from tests.fixtures.website_review import site
 from vastarmorai_mcp_materials import database, evidence_projection as evidence, manual_frames, official_copies
 from vastarmorai_service_manager.materials_sync import (
     backup, export_check, export_projection, knowledge_retained, knowledge_transfer, repository, reviews,
@@ -189,7 +189,7 @@ def test_transition_cannot_carry_a_decision_to_a_different_render():
 
 
 def test_workbook_projection_does_not_copy_a_private_neighbouring_cell():
-    from tests.test_knowledge_product_sheets import _book
+    from tests.fixtures.manual_tables import _book
     from vastarmorai_service_manager.materials_sync import xlsx
 
     cells = [cell for group in xlsx.local_fields(_book())["参数1"].values() for cell in group]
@@ -286,7 +286,7 @@ def test_official_publication_keeps_the_refusal_separate_from_an_independent_app
 
 
 def test_bundled_seed_has_no_unclassified_private_fields(tmp_path):
-    from tests.test_materials_repository import SEED
+    from tests.fixtures.database import SEED
 
     store = repository.Repository(tmp_path / "user" / "materials.sqlite3")
     store.initialize(SEED)

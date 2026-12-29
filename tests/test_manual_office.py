@@ -12,8 +12,8 @@ from zipfile import ZipFile
 import pytest
 
 from tests.office_inputs import chart, docx, pack, pptx, worksheet, xlsx
-from tests.test_knowledge_intake import _draft, queue
-from tests.test_manual_preview_frames import _png
+from tests.fixtures.manual_uploads import _draft, queue
+from tests.fixtures.layout import _png
 from vastarmorai_mcp_materials import manual_frames
 from vastarmorai_service_manager.materials_sync import knowledge_files as files
 from vastarmorai_service_manager.materials_sync import knowledge_frames
@@ -97,7 +97,7 @@ def test_hidden_word_styles_only_suppress_their_own_content():
 
 @pytest.mark.parametrize("kind", ["docx", "pptx"])
 def test_cropped_pictures_drop_private_pixels_and_chart_metadata(kind, monkeypatch):
-    from tests.test_knowledge_files import _record
+    from tests.fixtures.manual_inputs import _record
     from vastarmorai_service_manager.materials_sync.knowledge_images import png_bytes
 
     whole = QImage(12, 8, QImage.Format.Format_RGB32)

@@ -8,7 +8,7 @@ import psutil
 import pytest
 from starlette.requests import Request
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client
+from tests.fixtures.gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client
 from vastarmorai_service_manager.gateway import ADMIN_COOKIE, create_gateway_app
 from vastarmorai_service_manager.gateway_generation import GenerationProof, StreamBindings
 from vastarmorai_service_manager.state import read_json, write_json

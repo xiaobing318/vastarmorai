@@ -5,9 +5,8 @@ import json
 
 import pytest
 
-from tests.test_knowledge_batch import cancel, restart
-from tests.test_knowledge_store import repo, _publish, _request
-from tests.test_knowledge_worker import service, submit
+from tests.fixtures.manual_store import cancel, restart, repo, _publish, _request
+from tests.fixtures.manual_worker import service, submit
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_undo as undo
 
 
@@ -121,7 +120,8 @@ async def test_bad_replacement_freezes_the_entire_batch(service, repo, monkeypat
 
 
 async def test_only_published_row_missing_is_not_an_unpublished_batch(service, repo, monkeypatch):
-    from tests.test_knowledge_removal import _body, removal
+    from tests.fixtures.manual_removal import _body
+    from vastarmorai_service_manager.materials_sync import knowledge_removal as removal
 
     _retain_one(repo, monkeypatch)
     worker, probe = service

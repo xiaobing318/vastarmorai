@@ -4,15 +4,16 @@ from contextlib import contextmanager
 
 import pytest
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_published_safety import _image as manual_image, _limit
-from tests.test_knowledge_reapply import FAST, FULL, SHORT, _pair, _review
-from tests.test_knowledge_store import _ID, _KEY, _PATH, _publish, _withdraw, repo
-from tests.test_knowledge_veto_history import _LABEL, _copy as linked_document
-from tests.test_materials_reviews import (
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_veto import _image as manual_image, _limit, _copy as linked_document
+from tests.fixtures.manual_rechecks import FAST, FULL, SHORT, _pair, _review
+from tests.fixtures.manual_store import _ID, _KEY, _PATH, _publish, _withdraw, repo
+from tests.fixtures.manual_readings import _LABEL
+from tests.fixtures.website_review import (
     KEY, TRANSCRIPT, _body, _copy, _export, _image, _legacy_publish, _publish as publish_review, _request, site,
 )
-from tests.test_official_previews import _approve, _site
+from tests.fixtures.website_previews import _approve, _site
+from tests.fixtures.website_safety import _merge
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.fragment_scope import frame_key
 from vastarmorai_service_manager.materials_sync import (
@@ -70,14 +71,6 @@ def test_revoke_before_reader_capture_and_direct_stage(repo):
     with pytest.raises(ValueError):
         repo.stage(before.active, {_PATH: database.pair_raw(old["knowledge"])}, sources={_PATH: old})
     assert repo.head().pending is None
-
-
-def _merge(current, incoming):
-    with database.reader(current.path) as db:
-        target = veto.project(db, target=True)
-    with schema.writer(incoming.path) as db:
-        veto.reconcile(db, target)
-        repository._validate(db, full=True)
 
 
 @pytest.mark.parametrize("single", [True, False])

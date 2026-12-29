@@ -122,7 +122,7 @@ class Fixture:
 
 
 def _sample_image(repo: Repository, data: bytes, owner: str | None = None) -> dict:
-    from tests.test_knowledge_store import _ID, _request
+    from tests.fixtures.manual_store import _ID, _request
 
     item = _request(repo, identifier=owner or _ID, data=data)
     item.update(name=f"chart-{item['id'][0]}.png", related={})
@@ -132,8 +132,8 @@ def _sample_image(repo: Repository, data: bytes, owner: str | None = None) -> di
 
 def _legacy_rollback(repo: Repository) -> tuple[str, str]:
     """Leave a v0.19.2 fact-only registration for the old frozen CLI to replay at startup."""
-    from tests.test_knowledge_files import _picture
-    from tests.test_knowledge_store import _OTHER, _publish
+    from tests.fixtures.manual_inputs import _picture
+    from tests.fixtures.manual_store import _OTHER, _publish
 
     data = _picture()
     _publish(repo, _sample_image(repo, data), _sample_image(repo, data, _OTHER))
@@ -153,8 +153,8 @@ def _legacy_rollback(repo: Repository) -> tuple[str, str]:
 
 
 def _rejected_image(repo: Repository) -> tuple[str, str]:
-    from tests.test_knowledge_files import _picture
-    from tests.test_knowledge_store import _OTHER, _publish
+    from tests.fixtures.manual_inputs import _picture
+    from tests.fixtures.manual_store import _OTHER, _publish
 
     data = _picture()
     _publish(repo, _sample_image(repo, data), _sample_image(repo, data, _OTHER))

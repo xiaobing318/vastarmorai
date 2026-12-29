@@ -1410,3 +1410,47 @@ def test_posix_orphan_ignoring_sigterm_is_found_and_killed(tmp_path: Path):
             psutil.Process(orphan["pid"]).kill()
         managed.join_output()
         job.close()
+
+
+def test_monitor_settings_and_tail_survive_a_real_supervisor_restart(deployment: Deployment):
+    from vastarmorai_service_manager.admin_auth import API_PATH
+
+    config = deployment.config.read_bytes()
+    require_ok(deployment.command("--Start", "--Detach"))
+    initial = deployment.runtime()
+    origin = initial["endpoints"]["admin"]
+    target = {"windowMinutes": 9, "intervalMs": 100}
+    with httpx.Client(base_url=origin + API_PATH, headers={"Origin": origin}, trust_env=False) as client:
+        password = deployment.setup_admin(client, initial)
+        view = client.get("resource-settings").raise_for_status().json()
+        saved = client.put("resource-settings", json={"settings": target, "revision": view["revision"]})
+        assert saved.raise_for_status().json()["settings"] == target
+        before = client.get("resources").raise_for_status().json()
+
+    # Close the only admin session before collecting the tail of the first run.
+    deadline = time.monotonic() + 5
+    with httpx.Client(base_url=origin + API_PATH, headers={"Origin": origin}, trust_env=False) as client:
+        client.post("login", json={"password": password}).raise_for_status()
+        while True:
+            tail = client.get("resources", params={"cursor": before["cursor"]}).raise_for_status().json()
+            if len(tail["samples"]) >= 2:
+                break
+            assert time.monotonic() < deadline, "缺少后台采样"
+            time.sleep(.05)
+        assert not tail["reset"] and tail["storage"]["dropped"] == 0
+        assert all(s["intervalMs"] == 100 for s in tail["samples"][-2:])
+    assert deployment.config.read_bytes() == config
+    require_ok(deployment.command("--Restart", "--Detach"))
+    current = deployment.runtime()
+    assert initial["runId"] != current["runId"]
+    origin = current["endpoints"]["admin"]
+    with httpx.Client(base_url=origin + API_PATH, headers={"Origin": origin}, trust_env=False) as client:
+        client.post("login", json={"password": password}).raise_for_status()
+        restored = client.get("resource-settings").raise_for_status().json()
+        assert restored["settings"] == target
+        report = client.get("resources", params={"cursor": tail["cursor"]}).raise_for_status().json()
+        assert report["reset"] and report["samples"] and not report["storage"]["dropped"]
+        samples = report["samples"]
+        # The readings are unchanged, but a restart cannot vouch for live volume availability.
+        assert all({**sample, "volumesStale": True} in samples for sample in tail["samples"])
+        assert any(s["breakBefore"] and s["at"] > tail["samples"][-1]["at"] for s in samples)

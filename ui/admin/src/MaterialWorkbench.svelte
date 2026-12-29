@@ -4,20 +4,21 @@
     type Edition, type Library, type Overview, type Task } from './materials';
   import { reviewTotals, type ReviewScope } from './material-reviews';
   import MaterialTextGaps from './MaterialTextGaps.svelte';
-  import { caption, reviewable } from './knowledge';
+  import type { ReviewCounts } from './review-sheets';
+  import { caption } from './knowledge';
   import { knowledgeStatus } from './knowledge-status.svelte';
   import { viewLabel, type View } from './material-views';
 
-  let { t, request, data, library, active, latest, revision, navigate }: {
+  let { t, request, data, library, active, latest, revision, navigate, reviewQueues }: {
     t: Localize; request: typeof api; data: Overview; library: Library; active: Edition; latest: Edition;
+    reviewQueues: { official?: ReviewCounts; manual?: ReviewCounts };
     revision: number; navigate: (view: View, id?: string, scope?: ReviewScope) => void;
   } = $props();
 
   const feed = knowledgeStatus(() => request, () => library.revision);
   const imports = $derived(!feed.error && feed.status?.revision === library.revision ? feed.status : undefined);
-  const pending = $derived(imports?.entries.reduce((n, entry) => n + reviewable(entry), 0));
-  const missing = $derived(imports?.entries.reduce((n, entry) => n + (entry.unverifiedCount ?? 0), 0));
-  const official = $derived(reviewTotals(data.reviewCounts));
+  const manual = $derived(reviewTotals(reviewQueues.manual));
+  const official = $derived(reviewTotals(reviewQueues.official));
   const held = $derived(imports?.jobs.filter(job => job.status === 'failed' || job.status === 'paused').length);
   const conflicts = $derived(imports?.batches?.filter(batch => batch.status === 'conflict').length);
   const jobs = $derived(imports?.jobs.slice(0, 3));
@@ -42,10 +43,10 @@
 {/snippet}
 
 {#snippet link(view: View, title: string, count: number | null | undefined, scope: ReviewScope = 'pending')}
-  <button class="todo" data-review={view === 'reviews' || view === 'importReviews' ? scope : undefined}
+  <button class="todo" data-target={view} data-review={view === 'reviews' || view === 'importReviews' ? scope : undefined}
     onclick={() => navigate(view, '', scope)}>
     <span>{title}</span>
-    <b class:attention={!!count}>{count ?? '—'}</b>
+    <b class:attention={scope === 'pending' && !!count}>{count ?? '—'}</b>
     <i class="chevron"></i>
   </button>
 {/snippet}
@@ -83,15 +84,32 @@
     <header><h2>{t('待办', 'Needs attention')}</h2>
       <button class="text-action" onclick={() => navigate('reviews')}>{viewLabel('reviews', t, true)} <i class="chevron"></i></button>
     </header>
-    {@render link('reviews', t('官网资料审核 · 待定事实', 'Website review · Pending facts'), official.pending)}
-    {@render link('importReviews', t('录入资料审核 · 待定事实', 'Import review · Pending facts'), pending)}
-    {#if official.unverified}{@render link('reviews', t('官网待补复核，不能核准', 'Website verification missing, approval unavailable'), official.unverified, 'unverified')}{/if}
-    {#if missing}{@render link('importReviews', t('录入待补复核，不能核准', 'Import verification missing, approval unavailable'), missing, 'unverified')}{/if}
-    {#key library.revision}<MaterialTextGaps {t} {request} revision={library.revision} />{/key}
+    {@render link('reviews', t('官网需处理', 'Website decisions and conflicts'), official.pending)}
+    {@render link('importReviews', t('录入需处理', 'Import decisions and conflicts'), manual.pending)}
+    {#if reviewQueues.official?.conflict || reviewQueues.manual?.conflict}
+      <p class="conflicts">{t('其中证据冲突', 'Including conflicts')} · {t('官网', 'Website')} {reviewQueues.official?.conflict}
+        · {t('录入', 'Imports')} {reviewQueues.manual?.conflict}</p>
+    {/if}
     {@render link('jobs', t('录入任务失败或暂停', 'Failed or paused import jobs'), held)}
     {#if conflicts}{@render link('jobs', t('撤销冲突', 'Undo conflicts'), conflicts)}{/if}
-    {@render link('coverage', t('目录待核验', 'Listings to verify'), data.pendingReviewCount)}
-    {@render link('coverage', t('外链待补采', 'Linked sources to fetch'), data.external?.pending)}
+    {#if data.visionStatus === 'unavailable' || vision?.unreleased}
+      {@render link('analysis', t('理解服务异常', 'Analysis service issue'), vision?.unreleased || undefined)}
+    {/if}
+    {#if data.reviewCounts?.cacheUnavailable}
+      <p class="feedback warning" role="status">
+        {t('官网原件识别缓存暂不可用。请检查资料服务日志。', 'Website recognition cache unavailable. Check the materials service logs.')}
+      </p>
+    {/if}
+    <details class="other">
+      <summary>{t('已搁置、受限与资料覆盖', 'Deferred, restricted and coverage')}</summary>
+      {@render link('reviews', t('官网已搁置', 'Deferred website facts'), official.deferred, 'deferred')}
+      {@render link('importReviews', t('录入已搁置', 'Deferred imports'), manual.deferred, 'deferred')}
+      {@render link('reviews', t('官网受限事实', 'Restricted website facts'), official.restricted, 'restricted')}
+      {@render link('importReviews', t('录入受限事实', 'Restricted import facts'), manual.restricted, 'restricted')}
+      {#key library.revision}<MaterialTextGaps {t} {request} revision={library.revision} />{/key}
+      {@render link('coverage', t('目录待核验', 'Listings to verify'), data.pendingReviewCount)}
+      {@render link('coverage', t('外链待补采', 'Linked sources to fetch'), data.external?.pending)}
+    </details>
     {#if feed.error}
       <p class="feedback error" role="alert">{libraryError(feed.error, t)}
         <button class="text-action" onclick={feed.refresh}>{t('重试', 'Retry')}</button>
@@ -170,6 +188,9 @@
   header, .foot, .task-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
   header { margin-bottom: 12px; color: var(--ink); }
   .queue { padding-block: 14px; }
+  .conflicts { color: #8e440f; margin: 0 0 10px; }
+  .other summary { padding: 11px 0; border-top: 1px solid var(--line); }
+  .other b.attention { color: var(--muted); }
   .todo, .task-row, .subhead, .foot button { width: 100%; padding: 11px 0; text-align: left; font-size: 14px;
     border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; }
   .todo { display: grid; align-items: center; grid-template-columns: 1fr auto auto; gap: 14px; }

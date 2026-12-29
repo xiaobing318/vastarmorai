@@ -2,83 +2,17 @@
 
 import pytest
 
-from tests import test_supplement_holds
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service
-from tests.test_official_roundtrip import _draft, _switch
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain
-from tests.test_supplement_holds import KEY, MODEL, _OCR, _answers, _check, _install
-from vastarmorai_mcp_materials import database
+from tests.fixtures import website_holds
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_worker import _draft, _switch, worker, drain
+from tests.fixtures.website_review import KEY
+from tests.fixtures.website_holds import _install
+from tests.fixtures.website_rechecks import _retry, _editions, _capture, _finish
 from vastarmorai_service_manager.materials_sync import (
-    official_store, official_understanding as official, official_wait as waits, review_safety, reviews, website_drafts,
+    official_store, official_understanding as official, official_wait as waits, review_safety,
 )
-from vastarmorai_service_manager.materials_sync.summary_policy import MissingSummary
-
-
-def _retry(engine):
-    head = engine.repository.head()
-    waiting, = waits.status(engine.scheduler, head.revision)["items"]
-    assert waiting["path"] == KEY and waiting["attempts"] == 3
-    waits.retry(engine.scheduler, head.revision, KEY, waiting["id"])
-
-
-async def _editions(repo, worker, monkeypatch, verdict, *, gaps=False):
-    engine, probe = worker
-    _install(repo)
-
-    async def missing(probe, operation, cancelled):
-        if operation.purpose == "validity":
-            return "valid"
-        raise MissingSummary(operation.keywords["fragment"]["location"])
-
-    monkeypatch.setattr(engine.vision, "generate", missing)
-    official.request(engine.scheduler, repo.head().revision)
-    await drain(_switch(engine, "first"), probe)
-    waiting = repo.head().active
-    calls = _answers(engine, monkeypatch, verdict, gaps=gaps)
-    _retry(engine)
-    await drain(_switch(engine, "A"), probe)
-    ready = repo.head().active
-    assert ready != waiting and not waits.trials(engine.scheduler.intake)
-
-    # Stop B after the durable reading but before the next publication turn.
-    changed = _switch(engine, "B")
-    official.request(engine.scheduler, repo.head().revision)
-    assert await changed.step(probe) and repo.head().active == ready
-    draft = _draft(changed, KEY)
-    expected = [] if verdict == "allowed" else [verdict]
-    assert list(review_safety.restrictions(draft).values()) == expected
-    repo.rollback(waiting)
-    record = official_store.read(repo, KEY, repo.head().revision, review=True)
-    assert record["origin"] == draft["_origin"] and record["binding"] == draft["binding"]
-    assert record["source"]["summaryDisposition"]["state"] == "waiting"
-    return changed, probe, ready, calls
-
-
-def _capture(repo, engine, verdict):
-    with engine.queue._db() as db:
-        snapshot = website_drafts.read(db)
-    records = {}
-    with database.reader(repo.path) as db:
-        origins = website_drafts.capture(db, snapshot, records)
-        website_drafts.require(db, origins)
-    parked = _draft(engine, KEY)
-    if verdict == "allowed":
-        assert not origins and not records and not parked
-        return
-    assert parked and origins == {(KEY, parked["_origin"]): parked} and records
-    assert list(review_safety.restrictions(parked).values()) == [verdict]
-    assert parked["_round"] == snapshot.trials.get(parked["_origin"], {}).get("base", "")
-
-
-async def _finish(repo, engine, probe, verdict):
-    image = reviews.next_image(repo, MODEL)
-    reviews.submit_image(repo, image, MODEL, _OCR)
-    resumed = _switch(engine, "C")
-    await drain(resumed, probe)
-    _check(repo, resumed, verdict)
 
 
 @pytest.mark.parametrize("verdict", ["blocked", "unknown", "allowed"])
@@ -139,7 +73,7 @@ async def test_a_replaced_image_at_the_same_url_does_not_inherit_a_private_hold(
     engine, probe, _, _ = await _editions(repo, worker, monkeypatch, "blocked")
     previous = _draft(engine, KEY)
     _retry(engine)
-    monkeypatch.setattr(test_supplement_holds, "_picture", lambda: _picture(width=97))
+    monkeypatch.setattr(website_holds, "_picture", lambda: _picture(width=97))
     _install(repo)
     record = official_store.read(repo, KEY, repo.head().revision)
     assert record["origin"] != previous["_origin"] and record["binding"] != previous["binding"]

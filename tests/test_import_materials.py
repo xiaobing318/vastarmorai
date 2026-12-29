@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_materials_repository import DOC, KEY
+from tests.fixtures.database import KEY, profile, _files, deny_work_cleanup
 from vastarmorai_mcp_materials import vector_store
 from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import lifecycle_gate, processes, state
@@ -25,28 +25,6 @@ from vastarmorai_service_manager.materials_sync.import_materials import (
 )
 from vastarmorai_service_manager.materials_sync.repository import Repository
 from vastarmorai_service_manager.request_gate import Preparation, Writes
-
-
-@pytest.fixture
-def profile(tmp_path, monkeypatch):
-    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "中文 用户"))
-    monkeypatch.setattr(lifecycle_gate, "_catalog", lambda: tmp_path / "catalog")
-    config = state.default_config_path()
-    config.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).parents[1] / "vastarmorai.json", config)
-    seed = tmp_path / "seed"
-    (seed / KEY).parent.mkdir(parents=True)
-    (seed / KEY).write_text(DOC, encoding="utf-8")
-    source = Repository(tmp_path / "other" / "materials.sqlite3")
-    source.initialize(seed)
-    target = Repository(state.data_dir(config) / "materials.sqlite3")
-    transfer = tmp_path / "官方 录入.sqlite3"
-    backup.export_database(source.path, transfer)
-    return config, target, transfer, seed
-
-
-def _files(folder):
-    return {p.name: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir() if p.is_file()}
 
 
 def _original(profile):
@@ -77,18 +55,6 @@ def test_empty_inspection_and_import(profile):
     assert KEY in target.snapshot().documents
     with pytest.raises(RuntimeError):
         import_materials(plan)
-
-
-def deny_work_cleanup(monkeypatch, target):
-    rmdir = Path.rmdir
-
-    def deny(path):
-        if path.parent == target.parent and path.name.startswith("materials-backup-"):
-            assert not target.with_suffix(".import.json").exists() and not list(path.iterdir())
-            raise PermissionError("simulated cleanup failure")
-        return rmdir(path)
-
-    monkeypatch.setattr(Path, "rmdir", deny)
 
 
 @pytest.mark.parametrize("via_cli", [False, True])

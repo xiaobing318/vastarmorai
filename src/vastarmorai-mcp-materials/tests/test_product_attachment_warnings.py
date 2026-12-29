@@ -9,7 +9,7 @@ from vastarmorai_mcp_materials import database, database_index
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 from .helpers import make_config, write_material
-from .test_product_content_view import ARCHIVE, AUDIT, DOWNLOAD, MATCHING, ROW, SHARED_CLOCK, WEB_CLOCK
+from .product_details import ARCHIVE, AUDIT, DOWNLOAD, MATCHING, ROW, SHARED_CLOCK, WEB_CLOCK
 
 
 PAGE = "Products/cards/sample/test.md"

@@ -13,48 +13,15 @@ from types import SimpleNamespace
 
 import anyio
 import httpcore
-import httpx
 import pytest
 
 from tests.evidence_fixtures import witnessed
+from tests.fixtures.manual_uploads import _ROOT, _PASSWORD, _BINARY, queue, _draft, _client
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync import knowledge_intake as intake, knowledge_store, knowledge_web
-from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
-_ROOT = admin_auth.API_PATH + "/materials-sync/knowledge/"
-_ORIGIN = "http://127.0.0.1:31811"
-_PASSWORD = "local knowledge test"
-_BINARY = {"Content-Type": "application/octet-stream"}
 _PNG = b"\x89PNG\r\n\x1a\nopaque"
-_SEED = """+++
-title = "样例"
-section = "Products"
-source_url = "https://www.vastarmor.com.cn/vga/"
-source_status = "body_verified"
-verified_at = 2026-12-17
-transcription_status = "not_required"
-page_type = "product_detail"
-+++
-
-# 样例
-"""
-
-
-@pytest.fixture
-def queue(tmp_path):
-    seed = tmp_path / "seed"
-    (seed / "Products").mkdir(parents=True)
-    (seed / "Products/sample.md").write_text(_SEED, encoding="utf-8")
-    repo = Repository(tmp_path / "user/materials.sqlite3")
-    repo.initialize(seed)
-    return intake.Intake(repo)
-
-
-def _draft(queue):
-    return queue.create("owner", "资料集", queue.repository.head().revision)
-
-
 def test_byte_limit_includes_exact_size_and_rejected_replacement_cannot_change_checkpoint(queue, monkeypatch):
     from vastarmorai_service_manager.materials_sync import knowledge_worker
 
@@ -544,16 +511,6 @@ async def server(queue, tmp_path, monkeypatch):
                                  state.default_config_path(), directory, 31811, tmp_path)
     async with app.router.lifespan_context(app):
         yield app
-
-
-@asynccontextmanager
-async def _client(app):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=_ORIGIN,
-                                 headers={"Origin": _ORIGIN}) as client:
-        assert (await client.get(_ROOT + "status")).status_code == 401
-        login = await client.post(admin_auth.API_PATH + "/login", json={"password": _PASSWORD})
-        client.headers["X-CSRF-Token"] = login.json()["csrfToken"]
-        yield client
 
 
 async def test_public_html_disconnect_stops_fetch_before_staging(queue, server, monkeypatch):

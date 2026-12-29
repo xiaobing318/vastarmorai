@@ -8,13 +8,11 @@ from threading import Event
 
 import pytest
 
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_retained import _CLAIM, _NAME, _controlled, _read_again
-from tests.test_knowledge_store import _Publisher, repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_worker import drain, service, submit
-from tests.test_review_overlap import _visible
+from tests.fixtures.manual_store import restart, _Publisher, repo, _migrate
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_rechecks import _CLAIM, _NAME, _controlled, _read_again
+from tests.fixtures.manual_worker import drain, service, submit
+from tests.fixtures.review_overlap import _visible
 from vastarmorai_service_manager.materials_sync import (
     knowledge_removal, knowledge_retained as retained, knowledge_store as store, knowledge_transfer,
 )

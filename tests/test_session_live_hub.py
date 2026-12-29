@@ -8,7 +8,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from tests import test_session_archive as archive_fixture
+from tests.fixtures import session_archive as archive_fixture
 from vastarmorai_service_manager.session_archive import ArchiveError
 from vastarmorai_service_manager.session_live_hub import LiveHub
 from vastarmorai_service_manager.session_live_routes import gateway_live_routes

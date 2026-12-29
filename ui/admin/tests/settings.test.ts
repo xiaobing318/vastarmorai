@@ -267,6 +267,12 @@ test('analysis concurrency is optional, localized and read-only even before sett
   });
   assert.match(building, /CPU selected.*Waiting for foreground requests or material updates.*background inference slot/s);
   assert.doesNotMatch(building, /等待|指定/);
+  const waiting = '等待当前资料版本的索引就绪';
+  const cutover = { hybridStatus: 'waiting', indexProgress: { done: 0, total: 0, reason: waiting } };
+  const english = schedule({}, 'en', true, 'ready', true, cutover);
+  assert.match(english, /Waiting for the current materials index to be ready/);
+  assert.ok(!english.includes(waiting));
+  assert.ok(schedule({}, 'zh', true, 'ready', true, cutover).includes(waiting));
   const failed = schedule({}, 'en', true, 'ready', true, {
     hybridStatus: 'unavailable', embeddingReason: '嵌入服务超时',
     indexProgress: {done: 0, total: 5, reason: '嵌入服务超时，稍后自动重试'},
@@ -465,10 +471,10 @@ test('task reports require the submitted ID and timeouts never replay an uncerta
 });
 
 test('website reviews split pending facts by verification before search and pagination', () => {
-  const counts = { pending: 30, unverifiedCount: 30, approved: 0, rejected: 0, revoked: 0, queued: 0, done: 0, failed: 0, total: 0 };
-  assert.deepEqual(reviewTotals(counts), { pending: 0, unverified: 30 });
-  assert.deepEqual(reviewTotals(undefined), { pending: undefined, unverified: undefined });
-  assert.deepEqual(reviewTotals({...counts, pending: 37}), { pending: 7, unverified: 30 });
+  const counts = { pending: 2, conflict: 1, deferred: 30, restricted: 5, automatic: 20 };
+  assert.deepEqual(reviewTotals(counts), { pending: 3, deferred: 30, restricted: 5 });
+  assert.deepEqual(reviewTotals(undefined), { pending: undefined, deferred: undefined, restricted: undefined });
+  assert.deepEqual(reviewTotals({...counts, pending: 0, conflict: 0}), { pending: 0, deferred: 30, restricted: 5 });
   const base: Reviews['items'][number] = { id: 'verified', path: 'a', title: 'B', url: 'c', sha256: 'd', scope: 'Model',
     method: 'understanding', text: 'fact', status: 'pending', locator: 'A1', basis: '', condition: '短背板',
     proof: {kind: 'fact', index: 0, stage: 'verify', decision: 'uncertain', evidence: -1} };
@@ -510,13 +516,18 @@ test('the workbench distinguishes active and latest and never invents counts dur
   assert.equal(primaryView('collection'), 'browse');
   const active = {version: 1, versionName: '2026-12-25', assetBytes: 1024, documentCount: 61, verifiedCount: 8};
   const latest = {...active, version: 2, versionName: '2026-12-26'};
+  const counts = { pending: 20, conflict: 2, deferred: 30, restricted: 5, automatic: 20 };
   const html = render(MaterialWorkbench, { props: { t, active, latest, library: {items: [latest, active]},
-    data: {reviewCounts: {pending: 22}}, revision: 0 } }).body;
+    data: {reviewCounts: {pending: 100}}, revision: 0, reviewQueues: {official: counts} } }).body;
   assert.match(html, /Active version.*2026-12-25.*Newest version.*2026-12-26/s);
-  assert.match(html, /Website review · Pending facts.*22.*Import review · Pending facts.*—.*Recent tasks/s);
+  assert.match(html, /Website decisions and conflicts.*22.*Import decisions and conflicts.*—.*Recent tasks/s);
   const queue = render(MaterialWorkbench, {props: {t, active, latest, library: {items: [latest, active]},
-    data: {reviewCounts: {pending: 30, unverifiedCount: 30}}, revision: 0}}).body;
-  assert.match(queue, /data-review="pending".*Website review · Pending facts.*>0<.*data-review="unverified".*Website verification missing.*>30</s);
+    data: {reviewCounts: {pending: 100, unverifiedCount: 30, cacheUnavailable: true, failed: 42}}, revision: 0,
+    reviewQueues: {official: {...counts, pending: 0, conflict: 0}}}}).body;
+  assert.match(queue, /data-review="pending".*Website decisions and conflicts.*>0<.*<details[^>]*class="other[^>]*>.*data-review="deferred".*Deferred website facts.*>30</s);
+  assert.match(queue, /Website recognition cache unavailable/);
+  assert.doesNotMatch(queue, /Flagged candidates/);
+  assert.doesNotMatch(queue, /<details[^>]*open[^>]*>/);
   const item = {kind: 'fact', index: 1, row: 7, decision: 'supported', stage: 'verify', evidence: 0, withheld: true};
   const evidence = render(MaterialEvidence, { props: { t, onrevoke: () => {}, part: {proofs: [item],
     candidates: ['other', '<img>'], rows: [6, 7], actualByStage: {confirm: 'high'}, confirmReason: '初筛不确定'} } }).body;

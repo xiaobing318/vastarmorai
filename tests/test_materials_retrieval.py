@@ -8,54 +8,18 @@ import time
 import weakref
 from threading import Event, Thread
 from dataclasses import replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from tests.fixtures.retrieval import SETTINGS, VECTOR, FIRST, OTHER, repository
 from vastarmorai_mcp_materials import materials, retrieval, vector_store
-from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import embeddings, vector_cache
-from vastarmorai_service_manager.materials_sync.repository import Repository
 from vastarmorai_service_manager.request_gate import Writes
 
-SETTINGS = EmbeddingSettings(12345, "a" * 64, 123, 1.0, "example", str(
-    Path(__file__).with_name("materials-embedding-0123456789abcdef.key")), 3)
-VECTOR = retrieval.checked_vector([1, 0, 0])
 SECOND = retrieval.checked_vector([0, 1, 0])
-FIRST, OTHER = "AboutVASTARMOR/brand.md", "AboutVASTARMOR/company.md"
-
-
-@pytest.fixture
-def repository():
-    with TemporaryDirectory() as work:
-        root = Path(work)
-        for path, title, kind, route in (
-            (FIRST, "品牌愿景", "brand_vision", "brand"),
-            (OTHER, "公司介绍", "about", "about"),
-        ):
-            file = root / "seed" / path
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(f'''+++
-section = "AboutVASTARMOR"
-title = "{title}"
-page_type = "{kind}"
-source_url = "https://www.vastarmor.com.cn/{route}/"
-verified_at = "2026-12-17"
-source_status = "body_verified"
-transcription_status = "not_required"
-+++
-# {title}
-
-技术研发记录。''', encoding="utf-8")
-        store = Repository(root / "materials.sqlite3")
-        store.initialize(root / "seed")
-        yield store
-
-
 def test_prompts_respect_multibyte_budget_and_do_not_split_characters():
     title = "瀚铠"
     prefix = f"title: {title} | text: "

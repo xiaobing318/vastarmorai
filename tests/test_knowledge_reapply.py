@@ -4,55 +4,17 @@ import sqlite3
 
 import pytest
 
-from tests.evidence_fixtures import witnessed
 from tests.portable_materials import localize
-from tests.test_knowledge_batch import cancel, restart
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_readings import _reading
-from tests.test_knowledge_store import _ID, _PATH, _publish, _request, repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_worker import service
-from tests.test_review_overlap import _FULL, _SHORT, _visible, visual_fact
+from tests.fixtures.manual_store import cancel, restart, _ID, _PATH, _publish, repo, _migrate
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_worker import service
+from tests.fixtures.review_overlap import _visible
+from tests.fixtures.manual_rechecks import FULL, SHORT, FAST, UNIT, _pair, _review
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     backup, knowledge_store as store, knowledge_transfer, knowledge_undo, knowledge_worker, review_overlap,
 )
 from vastarmorai_service_manager.materials_sync.publisher import Publisher
-
-
-FULL = visual_fact(_FULL)
-SHORT = visual_fact(_SHORT)
-FAST = visual_fact(_reading(condition="FAST"))
-UNIT = visual_fact(_reading(condition="", unit="L/h"))
-
-
-def _pair(repo, action="revoke", *, reverse=False, human=False):
-    request = _request(repo, dataset="one", data=_picture())
-    automatic = [FAST, UNIT] if human else [SHORT, FAST, UNIT]
-    pending = [SHORT] if human else []
-    if action == "revoke":
-        automatic.insert(0, FULL)
-    elif action == "reject":
-        pending.append(FULL)
-    if reverse:
-        automatic.reverse()
-    part = dict(location="图片 总览", visual=True, text="", summary="工况", safety="allowed",
-                facts=list(automatic), approved=list(automatic), automatic=automatic, pending=pending)
-    request.update(name="同帧.png", related={}, fragments=[part], hasVisual=True)
-    if request["expected"]:
-        del request["data"], request["related"]
-    _publish(repo, witnessed(request) if human else request)
-    return store.entry(repo, _ID)
-
-
-def _review(repo, action, fact):
-    item = store.entry(repo, _ID)
-    field = "approved" if action == "revoke" else "pending"
-    part = item["fragments"][0]
-    assert fact in part[field]
-    index = part["candidates"].index(fact)
-    knowledge_worker.review(item, dict(action=action, fragment=0, kind="fact", fact=index))
-    return dict(item, expected=item["digest"], expectedStamp=item["stamp"], baseRevision=repo.head().revision)
 
 
 async def _assert_veto(repo, *, human=False, portable=False):

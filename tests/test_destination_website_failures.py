@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_destination_website_drafts import _checkpoint, _save
-from tests.test_import_materials import profile
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import BRAND, KEY
-from tests.test_official_pending_safety import _read, _site
-from tests.test_official_understanding import worker
+from tests.fixtures.website_review import _checkpoint, _save, BRAND, KEY
+from tests.fixtures.database import profile
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_verification import _read
+from tests.fixtures.website_previews import _site
+from tests.fixtures.website_worker import worker
 from vastarmorai_service_manager.materials_sync import (
     import_idle, official_store, official_understanding, official_wait,
 )

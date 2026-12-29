@@ -23,7 +23,7 @@ from vastarmorai_service_manager.materials_sync import vector_cache
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 from .helpers import make_config, write_material
-from .test_mcp_server import _initialize_session, _sse_json
+from .protocol import _initialize_session, _sse_json
 
 
 P = "Products/card.md"

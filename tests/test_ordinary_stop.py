@@ -17,7 +17,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.responses import Response
 
-from tests.test_gateway import MCP_URLS, _root_config, _set_upstream_client
+from tests.fixtures.gateway import MCP_URLS, _root_config, _set_upstream_client
 from vastarmorai_service_manager import cli, gateway, lifecycle_gate, processes, state, taskflow
 from vastarmorai_service_manager.request_gate import Preparation, TaskClosed, WriteGate, Writes
 from vastarmorai_service_manager.supervisor import Supervisor, stop_orphaned
@@ -333,7 +333,7 @@ def test_admin_listener_can_finish_pending_resolution_within_shared_stop_budget(
         calls.append(timeout)
 
     thread = SimpleNamespace(join=join, is_alive=lambda: not (finishes and calls))
-    manager.admin = SimpleNamespace(stop=lambda: None, thread=thread)
+    manager.admin = SimpleNamespace(stop=lambda deadline: None, thread=thread)
     monkeypatch.setattr(lifecycle_gate, "maintenance_pending", lambda: False)
     monkeypatch.setattr(manager, "log", lambda _: SimpleNamespace(exception=lambda *args: None))
     assert manager.shutdown() is finishes
@@ -353,10 +353,11 @@ def test_supervisor_stops_admission_before_scheduler_and_requires_exact_gateway_
     manager.preparation = Preparation(manager.directory, writes, manager.root / "maintenance-response.json")
     order = []
 
-    def stop_scheduler():
+    def stop_scheduler(deadline):
         assert not manager.accepting_commands and writes.stopping and writes.draining
         assert state.read_json(manager.directory / "gateway.quit") == {"runId": FIRST}
         assert state.read_state(manager.root)["status"] == "stopping"
+        assert 0 < deadline - time.monotonic() <= 20
         order.append("checkpoint")
 
     def wait(timeout):
@@ -369,15 +370,30 @@ def test_supervisor_stops_admission_before_scheduler_and_requires_exact_gateway_
     monkeypatch.setattr(lifecycle_gate, "maintenance_pending", lambda: False)
     manager.children = [SimpleNamespace(record={"name": "gateway"}, process=SimpleNamespace(wait=wait),
                                         join_output=lambda: None, threads=[])]
-    manager.materials_sync = SimpleNamespace(stop=stop_scheduler)
+    manager.materials_sync = SimpleNamespace(begin_stop=lambda: order.append("cancel"), stop=stop_scheduler)
     monkeypatch.setattr(manager, "log", lambda _: SimpleNamespace(exception=lambda *args: None))
     assert manager.shutdown() == correct
-    assert order == ["checkpoint", "closed"]
+    assert order == ["cancel", "checkpoint", "closed"]
     assert not (manager.directory / "gateway.stop").exists()
     if correct:
         assert manager.runtime["interruptedTasks"] == 3
     else:
         assert "不匹配" in manager.runtime["cleanupError"]
+
+
+def test_lost_stream_loop_does_not_prevent_cancelling_other_streams():
+    from unittest.mock import Mock
+
+    writes = Writes(FIRST)
+    lost, live = Mock(), Mock()
+    lost.get_loop.return_value.call_soon_threadsafe.side_effect = RuntimeError("Event loop is closed")
+    writes.streams.update((lost, live))
+    writes.begin_stop(grace=0)
+    live.get_loop.return_value.call_soon_threadsafe.assert_called_once_with(live.cancel)
+    writes.streams.clear()
+    with pytest.raises(RuntimeError, match="未能确认"):
+        writes.finish_stop(timeout=0)
+    assert writes.closed
 
 
 def test_cli_reports_failed_drain_and_preserves_diagnostics(monkeypatch):

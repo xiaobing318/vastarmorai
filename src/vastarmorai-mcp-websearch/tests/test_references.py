@@ -13,7 +13,7 @@ from vastarmorai_mcp_websearch import engines, search
 from vastarmorai_mcp_websearch.serp import Candidate
 from vastarmorai_mcp_websearch.server import create_app
 
-from .test_protocol import HEADERS, _connect, _rpc
+from .protocol import HEADERS, _connect, _rpc
 
 
 HEADING = "\n\n可选参考网址（按问题选用）\n"

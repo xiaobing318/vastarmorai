@@ -2,11 +2,11 @@
 
 import pytest
 
-from tests.test_knowledge_store import repo
-from tests.test_materials_reviews import IMAGE, KEY, PNG, _body, _copy, _publish, _request, site
-from tests.test_official_previews import _approve, _site
-from tests.test_official_understanding import Publisher
-from tests.test_product_images import package
+from tests.fixtures.manual_store import repo
+from tests.fixtures.website_review import IMAGE, KEY, PNG, _body, _copy, _publish, _request, site
+from tests.fixtures.website_previews import _approve, _site
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.website_sources import package
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_store, official_store, preview_store, reviews, reviews_cache as cache,
 )

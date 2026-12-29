@@ -2,8 +2,8 @@
 
 import pytest
 
-from tests.test_knowledge_previews import _library, _search
-from tests.test_knowledge_search import _entry
+from tests.fixtures.manual_preview import _library, _search
+from tests.fixtures.manual_search import _entry
 from vastarmorai_mcp_materials import knowledge
 
 
@@ -154,7 +154,7 @@ def test_neighboring_context_cannot_extend_a_reading_or_move_its_preview(device,
 @pytest.mark.parametrize("model", ["135", "X135"])
 @pytest.mark.parametrize("field", ["型号", "设备"])
 def test_identifier_requires_positive_evidence_before_scoring(monkeypatch, model, field):
-    from tests.test_knowledge_search import _record
+    from tests.fixtures.manual_search import _record
 
     items = _library(_reading("甲泵", "静音", 135), _entry(["甲泵 功率为 135 W"], visual=False),
                      _entry(["工况\t功率(W)\n静音\t135"], visual=False, rows=[2]), _entry(records=[_record()]))
@@ -823,7 +823,7 @@ def test_distinct_columns_of_one_metric_require_the_matching_unit_and_value(volt
         if style == "native":
             source = _entry([header + "\n" + values], visual=False, rows=[2])
         else:
-            from tests.test_knowledge_markdown import _items, _read
+            from tests.fixtures.manual_markdown import _items, _read
             from vastarmorai_service_manager.materials_sync import knowledge_understand
 
             page = f"| {header} |\n| --- | --- | --- |\n| {values} |"

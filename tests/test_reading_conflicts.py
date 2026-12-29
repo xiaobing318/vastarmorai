@@ -8,13 +8,14 @@ import pytest
 from tests.evidence_fixtures import assert_private_witness
 from tests.document_inputs import mock_upload
 from tests.review_responses import paired, response
-from tests.test_filtered_evidence import _publisher
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_readings import _blind, _proposal, _reading, _source
-from tests.test_knowledge_search import CONFIG
-from tests.test_knowledge_store import _ID, _request, repo
-from tests.test_materials_reviews import _prepare, ORIGIN, _body
-from tests.test_official_batch_review import _MANUAL
+from tests.fixtures.pipeline import _publisher
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_readings import _blind, _proposal, _reading, _source
+from tests.fixtures.manual_search import CONFIG
+from tests.fixtures.manual_store import _ID, _request, repo
+from tests.fixtures.website_review import _prepare, _body
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_store import _MANUAL
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import create_mcp, KNOWLEDGE_TOOL

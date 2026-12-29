@@ -6,13 +6,13 @@ import pytest
 
 from tests.pipeline_responses import matching
 from tests.portable_materials import localize
-from tests.test_knowledge_files import _pdf
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import ORIGIN, _prepare
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_understanding import worker
-from tests.test_official_wait import restart
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_review import _prepare
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_worker import worker, restart
 from vastarmorai_service_manager.materials_sync import (
     adapters, backup, knowledge_files, official_store, official_understanding as official,
 )

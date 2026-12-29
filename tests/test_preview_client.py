@@ -14,11 +14,11 @@ from mcp.shared.exceptions import McpError
 import pytest
 from starlette.testclient import TestClient
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_search import CONFIG
-from tests.test_knowledge_store import _withdraw, repo
-from tests.test_knowledge_verify import NAME, channel as loopback, manager
-from tests.test_preview_store import _add, _allow
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_search import CONFIG
+from tests.fixtures.manual_store import _withdraw, repo
+from tests.fixtures.manual_verification import NAME, channel as loopback, manager
+from tests.fixtures.manual_preview import _add, _allow
 from vastarmorai_mcp_materials import knowledge_verify as channel, preview_candidates, preview_client as client
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp

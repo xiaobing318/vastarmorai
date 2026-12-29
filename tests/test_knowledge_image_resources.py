@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.test_knowledge_search import _entry, _search
+from tests.fixtures.manual_search import _entry, _search
 from vastarmorai_mcp_materials import knowledge
 
 

@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 import re
 import secrets
 import threading
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -23,7 +23,22 @@ _GAUGES = {
     "llamacpp:prompt_tokens_seconds": "nativePromptTps",
     "llamacpp:predicted_tokens_seconds": "nativeGenerationTps",
 }
-_FIELDS = ("generation", "slots", "context", "used", "promptTps", "generationTps", *_GAUGES.values())
+_METRICS = ("promptTps", "generationTps", *_GAUGES.values())
+_FIELDS = ("generation", "slots", "slotsAt", "context", "used", *_METRICS)
+
+
+def observed_by(rows: list[dict], at: float) -> list[dict]:
+    """A wall clock rollback may leave independently cached readings in the future."""
+    result = []
+    for row in rows:
+        if (row.get("statusAt") or 0) > at:
+            continue
+        if (row.get("at") or 0) > at:
+            row = {**row, "at": None, **dict.fromkeys(_METRICS)}
+        if (row.get("slotsAt") or 0) > at:
+            row = {**row, "slotsAt": None, "slots": None, "used": None}
+        result.append(row)
+    return result
 
 
 def slot_usage(row: dict) -> int:
@@ -66,17 +81,29 @@ def _gauges(text: str) -> dict:
     return result
 
 
-def _row(name: str, at: float, status: str = "unavailable") -> dict:
-    return {"name": name, "at": at, "status": status, **dict.fromkeys(_FIELDS)}
+def _row(name: str, at: float, status_at: float, status: str = "unavailable") -> dict:
+    return {"name": name, "at": at, "statusAt": status_at, "status": status, **dict.fromkeys(_FIELDS)}
+
+
+@dataclass(frozen=True)
+class _Slots:
+    stamp: float
+    at: float
+    count: int
+    used: int
 
 
 @dataclass
 class _Point:
     row: dict
     stamp: float
+    status_stamp: float
     worker: Worker | None = None
     reading: WorkerReading | None = None
-    slots: tuple[float, int, int] | None = None
+    slots: _Slots | None = None
+
+    def unavailable(self) -> dict:
+        return _row(self.row["name"], self.row["at"], self.row["statusAt"])
 
     def rates(self, previous: _Point | None) -> None:
         old = previous.reading if previous else None
@@ -113,7 +140,7 @@ class ResourceModels:
         if not sample.healthy:
             confirmed = {}
             for name, old in previous.items():
-                points[name] = _Point(_row(name, old.row["at"]), old.stamp)
+                points[name] = _Point(old.unavailable(), old.stamp, old.status_stamp)
         for name, status in confirmed.items():
             # Keep canonical IDs (including owner/model), never paths, URLs or raw arguments.
             if (len(name) > 160 or name.lower().endswith(".gguf")
@@ -122,8 +149,8 @@ class ResourceModels:
             state = status["value"]
             if state not in ("loaded", "sleeping", "loading", "unloaded") or status.get("failed"):
                 state = "unavailable"
-            row = _row(name, sample.when, state)
-            points[name] = _Point(row, stamp)
+            row = _row(name, sample.when, sample.when, state)
+            points[name] = _Point(row, stamp, stamp)
             args = status.get("args")
             # context_length is trained or per-request context depending on the native build.
             row["context"] = _option(args, ("--ctx-size", "-c"))
@@ -138,7 +165,7 @@ class ResourceModels:
             reading = sample.workers[name]
             row["at"] = reading.read_until
             row.update(_gauges(text))
-            point = points[name] = _Point(row, seen, worker, reading)
+            point = points[name] = _Point(row, seen, stamp, worker, reading)
             point.rates(None if "" in gaps or name in gaps else previous.get(name))
         with self._lock:
             for name, point in points.items():
@@ -153,7 +180,7 @@ class ResourceModels:
         if rows and all("n_prompt_tokens" in row for row in rows.values()):
             total = sum(slot_usage(row) for row in rows.values())
             if type(total) is int and 0 <= total < 2**53:
-                slots = (monotonic(), len(rows), total)
+                slots = _Slots(monotonic(), time(), len(rows), total)
         with self._lock:
             point = self._points.get(name)
             if point and point.worker and worker == point.worker:
@@ -163,12 +190,16 @@ class ResourceModels:
         now = monotonic()
         rows = []
         with self._lock:
-            for name, point in self._points.items():
-                if now - point.stamp > _STALE:
-                    rows.append(_row(name, point.row["at"]))
+            for point in self._points.values():
+                if now - point.status_stamp > _STALE:
+                    rows.append(point.unavailable())
                     continue
                 row = point.row.copy()
-                if point.slots and now - point.slots[0] <= _STALE:
-                    _, row["slots"], row["used"] = point.slots
+                if now - point.stamp > _STALE:
+                    row.update(dict.fromkeys(_METRICS))
+                if slots := point.slots:
+                    row["slotsAt"] = slots.at
+                    if now - slots.stamp <= _STALE:
+                        row["slots"], row["used"] = slots.count, slots.used
                 rows.append(row)
         return rows

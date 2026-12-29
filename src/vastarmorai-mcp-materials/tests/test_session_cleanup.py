@@ -19,7 +19,7 @@ from vastarmorai_mcp_materials.database_index import DatabaseIndex
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
 
 from .helpers import make_config
-from .test_mcp_server import _sse_json
+from .protocol import _sse_json
 
 
 HEADERS = {

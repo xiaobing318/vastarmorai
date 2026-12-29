@@ -1,9 +1,10 @@
-<script lang="ts">
-  import { trend, timeOf, type Sample, type Metric } from './resources';
+<script lang="ts" generics="T extends Observation">
+  import { trend, timeOf, type Observation, type Metric } from './resources';
 
-  let { samples, metric, label, format, seconds, interval, ceiling }: {
-    samples: Sample[];
-    metric: Metric;
+  let { samples, metric, label, format, seconds, interval, ceiling, timeline }: {
+    samples: T[];
+    timeline?: Observation[];
+    metric: Metric<T>;
     label: string;
     format: (value: number) => string;
     seconds: number;
@@ -11,7 +12,8 @@
     ceiling?: number;
   } = $props();
 
-  const plot = $derived(trend(samples, metric, seconds, interval, ceiling));
+  let width = $state(320);
+  const plot = $derived(trend(samples, metric, seconds, interval, ceiling, width, timeline));
   let inspected = $state<number>();
   let focused = $state(false);
   const index = $derived(plot.points.findIndex(p => p.at === inspected));
@@ -21,12 +23,13 @@
 
   function inspect(event: PointerEvent & { currentTarget: HTMLInputElement }) {
     const box = event.currentTarget.getBoundingClientRect();
+    if (!box.width || !plot.points.length) return;
     const x = 320 * (event.clientX - box.left) / box.width;
     inspected = plot.points.reduce((a, b) => Math.abs(a.x - x) < Math.abs(b.x - x) ? a : b).at;
   }
 </script>
 
-<div class="res-plot">
+<div class="res-plot" bind:clientWidth={width}>
   <svg viewBox="0 0 320 50" preserveAspectRatio="none" aria-hidden="true">
     <path d="M0,3H320M0,25H320M0,47H320" stroke="var(--line)" stroke-dasharray="2 3"/>
     {#if point}

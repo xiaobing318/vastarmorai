@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from functools import cached_property
@@ -31,7 +32,9 @@ KNOWLEDGE_UPLOAD = API_PATH + "/materials-sync/knowledge/upload"
 
 class Controller(Protocol):
     def admin_snapshot(self) -> dict[str, dict[str, Any]]: ...
-    def resource_snapshot(self) -> dict: ...
+    def resource_snapshot(self, cursor: str | None = None) -> dict: ...
+    def resource_settings(self) -> dict: ...
+    def save_resource_settings(self, body: dict) -> dict: ...
     def admin_command(self, action: str, service_id: str, payload: dict) -> None: ...
 
 
@@ -285,12 +288,45 @@ class AdminAPI:
 
     async def resources(self, request: Request) -> Response:
         # Never turn a browser refresh into a probe of the model or gateway.
-        if request.query_params:
+        query = request.query_params
+        cursor = query.get("cursor", "")
+        if query and (len(query.multi_items()) != 1 or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", cursor)):
             raise AdminError(400, "invalid_fields")
+
+        def report() -> JSONResponse:
+            read = self.controller.resource_snapshot
+            return JSONResponse(read(cursor) if cursor else read())
+
         try:
-            return await run_in_threadpool(lambda: JSONResponse(self.controller.resource_snapshot()))
+            return await run_in_threadpool(report)
         except (RuntimeError, ValueError, OSError):
             raise AdminError(503, "resources_unavailable") from None
+
+    async def resource_settings(self, request: Request) -> Response:
+        from .admin_settings import RevisionConflict
+        from .resource_settings import ResourceSettingsUnavailable
+
+        if request.query_params:
+            raise AdminError(400, "invalid_fields")
+        write = request.method == "PUT"
+        try:
+            if write:
+                body = await _object(request, required={"revision", "settings"})
+                result = await run_in_threadpool(self.controller.save_resource_settings, body)
+            else:
+                result = await run_in_threadpool(self.controller.resource_settings)
+        except RevisionConflict:
+            raise AdminError(409, "stale_revision") from None
+        except ResourceSettingsUnavailable:
+            raise AdminError(503, "settings_unavailable") from None
+        except ValueError:
+            raise AdminError(400, "invalid_settings") from None
+        except (OSError, RuntimeError):
+            if write:
+                request.scope.setdefault("state", {})["persistenceFailed"] = True
+                raise AdminError(503, "settings_write_failed") from None
+            raise AdminError(503, "settings_unavailable") from None
+        return JSONResponse(result)
 
     async def analytics(self, request: Request) -> Response:
         text = request.query_params.get("year")
@@ -361,6 +397,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         Route(API_PATH + "/gateway-settings", api.gateway_settings, methods=["GET", "PUT"]),
         Route(API_PATH + "/services", api.services),
         Route(API_PATH + "/resources", api.resources),
+        Route(API_PATH + "/resource-settings", api.resource_settings, methods=["GET", "PUT"]),
         Route(API_PATH + "/analytics", api.analytics),
         *materials.routes(),
         verification_route(controller),

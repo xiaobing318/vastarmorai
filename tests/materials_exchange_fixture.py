@@ -2,7 +2,7 @@
 from base64 import b64decode
 from hashlib import sha256
 
-from tests.test_knowledge_store import _ID, _publish, _request
+from tests.fixtures.manual_store import _ID, _publish, _request
 from vastarmorai_mcp_materials import database, manual_frames
 from vastarmorai_service_manager.materials_sync import knowledge_frames, knowledge_motion, knowledge_store, knowledge_worker
 from vastarmorai_service_manager.materials_sync.repository import Repository

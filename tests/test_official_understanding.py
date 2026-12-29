@@ -8,35 +8,16 @@ import pytest
 
 from tests.document_inputs import _page
 from tests.pipeline_responses import staged
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import site
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_review import site
+from tests.fixtures.website_worker import Publisher, worker
 from vastarmorai_service_manager.materials_sync import knowledge_understand, official_understanding as official
 from vastarmorai_service_manager.materials_sync.catalog import StaleRevision
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 
 _PDF_TEXT = "Page label"
-
-
-class Publisher:
-    def __init__(self, repository):
-        self.repository = repository
-
-    def capture(self):
-        return self.repository.head()
-
-    def publish(self, targets, parent, version, cancelled, *, task, report):
-        assert not cancelled()
-        assert targets.active == parent == self.repository.head().active
-        self.repository.activate(version, parent, max_versions=5)
-
-
-@pytest.fixture
-def worker(service):
-    manual, probe = service
-    manual.scheduler.publisher = Publisher(manual.repository)
-    return official.OfficialWorker(manual.vision), probe
 
 
 async def test_explicit_backfill_does_not_mutate_or_feed_verified_evidence(worker, repo):
@@ -81,7 +62,8 @@ async def test_reopen_checkpoint_and_skip_drafts_on_source_change(worker, repo):
 
 
 async def test_damaged_difference_row_does_not_block_other_documents(worker, repo, monkeypatch):
-    from tests.test_official_store import _DOC, _edit
+    from tests.fixtures.manual_store import _DOC
+    from tests.fixtures.website_store import _edit
 
     engine, probe = worker
     other = "Products/z.md"
@@ -157,7 +139,7 @@ async def test_image_without_projector_remains_private(repo, monkeypatch):
 
 async def test_pdf_checkpoint_skips_rendered_pages_and_rejects_changed_sources(repo, monkeypatch):
     pytest.importorskip("PySide6.QtPdf")
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
     from vastarmorai_service_manager.materials_sync import knowledge_files
 
     pdf = _pdf()
@@ -202,7 +184,8 @@ async def test_pdf_checkpoint_skips_rendered_pages_and_rejects_changed_sources(r
 
 
 async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
-    from tests.test_materials_reviews import _body, _image, _prepare, _publish, _request, ORIGIN
+    from tests.fixtures.website_review import _body, _image, _prepare, _publish, _request
+    from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
     from vastarmorai_service_manager.materials_sync import adapters, reviews
 
     repo, _ = site
@@ -249,7 +232,8 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
 def manual(worker, repo, monkeypatch):
     """A page with an archived manual but no verified page text or OCR record."""
     import json
-    from tests.test_materials_reviews import _prepare, ORIGIN
+    from tests.fixtures.website_review import _prepare
+    from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
     from vastarmorai_service_manager.materials_sync import adapters
 
     repo.restrict({_KEY: "仅测试附件"})
@@ -283,7 +267,7 @@ def manual(worker, repo, monkeypatch):
 
 
 async def test_verified_manual_publication_is_atomic_current_and_revocable(manual, repo):
-    from tests.test_materials_reviews import _body, _publish, _request
+    from tests.fixtures.website_review import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews
 
     engine, probe, path, calls = manual
@@ -321,7 +305,7 @@ async def test_verified_manual_publication_is_atomic_current_and_revocable(manua
 
 @pytest.mark.parametrize("damage", ["[]", "{", "null", "checksum", "fragment", "cursor", "proof"])
 async def test_damaged_draft_never_reuses_verification(manual, repo, monkeypatch, damage):
-    from tests.test_materials_reviews import _body
+    from tests.fixtures.website_review import _body
 
     engine, probe, path, calls = manual
     assert await engine.step(probe)
@@ -349,7 +333,7 @@ async def test_damaged_draft_never_reuses_verification(manual, repo, monkeypatch
 
 
 async def test_review_retry_is_durable_and_preserves_current_edition(manual, repo, monkeypatch):
-    from tests.test_materials_reviews import _body
+    from tests.fixtures.website_review import _body
 
     engine, probe, path, _ = manual
     assert await engine.step(probe) and await engine.step(probe)
@@ -374,7 +358,7 @@ async def test_review_retry_is_durable_and_preserves_current_edition(manual, rep
 
 
 async def test_rejection_while_verified_draft_waits_for_publication(manual, repo, monkeypatch):
-    from tests.test_materials_reviews import _body, _publish, _request
+    from tests.fixtures.website_review import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews
 
     engine, probe, path, _ = manual
@@ -411,7 +395,7 @@ def witnessed_manual(manual, monkeypatch):
 
 async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_evidence(
         witnessed_manual, repo, monkeypatch):
-    from tests.test_materials_reviews import _body, _publish, _request
+    from tests.fixtures.website_review import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews
 
     engine, probe, path, _ = witnessed_manual
@@ -432,7 +416,7 @@ async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_ev
 
 
 async def test_untrusted_labels_cannot_publish_a_candidate(manual, repo):
-    from tests.test_materials_reviews import _body
+    from tests.fixtures.website_review import _body
     from vastarmorai_service_manager.materials_sync import reviews
 
     engine, probe, path, _ = manual
@@ -486,7 +470,7 @@ async def test_unavailable_reader_isolated_without_publishing_a_partial(manual, 
 
 
 async def test_chart_views_share_one_read_and_no_visual_fact_candidates(repo):
-    from tests.test_knowledge_files import _picture, _record
+    from tests.fixtures.manual_inputs import _picture, _record
 
     chart = _record(_picture(width=3400, height=900))
     url = "https://www.vastarmor.com.cn/plot.png"
@@ -515,7 +499,7 @@ async def test_chart_views_share_one_read_and_no_visual_fact_candidates(repo):
 
 
 async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
-    from tests.test_materials_reviews import _body
+    from tests.fixtures.website_review import _body
     from vastarmorai_service_manager.materials_sync import reviews
 
     engine, probe, path, _ = manual
@@ -543,7 +527,7 @@ async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
 
 @pytest.mark.parametrize("when", ["selection", "publication"])
 async def test_broken_decision_cache_never_replaces_an_approved_copy(witnessed_manual, repo, when):
-    from tests.test_materials_reviews import _body, _publish, _request
+    from tests.fixtures.website_review import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews, reviews_cache
 
     engine, probe, path, _ = witnessed_manual
@@ -579,7 +563,7 @@ async def test_broken_decision_cache_never_replaces_an_approved_copy(witnessed_m
 @pytest.mark.parametrize("stage", ["read", "resume", "review"])
 async def test_document_sqlite_failures_never_starve_other_paths(worker, repo, monkeypatch, stage):
     import sqlite3
-    from tests.test_knowledge_store import _DOC
+    from tests.fixtures.manual_store import _DOC
 
     engine, probe = worker
     other = "Products/z.md"
@@ -636,7 +620,7 @@ def parallel(worker, monkeypatch):
 
 @pytest.fixture
 def pair(parallel, repo):
-    from tests.test_knowledge_store import _DOC
+    from tests.fixtures.manual_store import _DOC
 
     engine, probe = parallel
     other = "Products/z.md"
@@ -820,8 +804,9 @@ async def test_parallel_summary_and_difference_wait_for_all_fragments(repo):
 
 
 def _two_page_manual(engine, repo):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_materials_reviews import _prepare, ORIGIN
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.website_review import _prepare
+    from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
     from vastarmorai_service_manager.materials_sync import adapters
 
     repo.restrict({_KEY: "仅测试分页附件"})

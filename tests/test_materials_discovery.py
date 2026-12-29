@@ -7,7 +7,7 @@ import anyio
 import httpcore
 import pytest
 
-from tests.test_material_adapters import CARD, OVERVIEW, driver, pagination, pairs, parse
+from tests.fixtures.website_sources import CARD, OVERVIEW, driver, pagination, pairs, parse
 from vastarmorai_service_manager.materials_sync.adapters import Page
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.discovery import Discovery

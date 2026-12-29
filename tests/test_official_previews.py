@@ -4,52 +4,19 @@ import time
 import pytest
 
 from tests import pixel_permissions
-from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import _DOC, _KEY, repo
-from tests.test_knowledge_vectors import _worker
-from tests.test_materials_reviews import (
-    BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _publish, _request, _witnesses,
-)
-from tests.test_materials_xlsx import workbook
-from tests.test_product_images import package
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_store import _DOC, _KEY, repo
+from tests.fixtures.manual_vectors import _worker
+from tests.fixtures.website_review import IMAGE, KEY, MODEL, _copy, _legacy_publish, _prepare, _publish, _request
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.worksheets import workbook
+from tests.fixtures.website_sources import package
+from tests.fixtures.website_previews import _site, _piece, _approve, _search
 from vastarmorai_mcp_materials import knowledge_vectors, official_previews, preview_candidates, retrieval
 from vastarmorai_mcp_materials.config import EmbeddingSettings, MaterialSettings
-from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapshot
+from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import adapters, catalog, preview_refs, preview_store, reviews
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-
-
-def _site(repo, claim="北部站点流量测试为 47 L/min", url=IMAGE, name="poster.png", location="图片 总览", data=None):
-    repo.vision_model = MODEL
-    record = adapters.Record(KEY, BRAND, "品牌愿景", "brand_vision", "# 品牌愿景\n\n实际工作环境记录。",
-                             "official:brand_vision", ".brand", facts={"description_images": [url]},
-                             asset_urls=(url,))
-    _prepare(repo, [record], data or _picture())
-    _copy(repo, claim, name=name, url=url, location=location)
-
-
-def _piece(copy, source, *claims, **fields):
-    """Bind a pending assessment to the exact page, crop or archive member."""
-    part = dict(source, pending=list(claims), candidates=list(claims), proofs=[], witnesses={}, **fields)
-    reviewed({"binding": copy["binding"], "fragments": [part]}, official=True)
-    _witnesses(part)
-    return part
-
-
-def _approve(repo):
-    rows = [row for row in reviews.listing(repo)["items"] if row["method"] == "understanding"]
-    assert rows and all(not row.get("error") and row["proof"]["stage"] == "verify" for row in rows)
-    _publish(repo, _request(repo, "approve", *(r["id"] for r in rows)))
-    return repo.sources()[KEY]["reviewedFacts"]
-
-
-def _search(repo, query="北部站点流量测试", category="AboutVASTARMOR", limit=4096):
-    index = DatabaseIndex(MaterialSettings(repo.path.parent, 5, 10, limit, limit, database=repo.path))
-    with preview_candidates.capture() as items:
-        result = index.search(category, query)
-    assert index.search(category, query) == result
-    return items, result
 
 
 def test_rejection_invalidates_issued_reference_without_a_new_edition(repo):

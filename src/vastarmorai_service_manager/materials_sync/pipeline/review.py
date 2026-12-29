@@ -44,6 +44,10 @@ class InvalidReview(ValueError):
     """The response is complete but cannot authorize the proposed release."""
 
 
+class _InvalidNumbering(InvalidReview):
+    """A numbered answer does not refer to the candidates or witnesses sent."""
+
+
 @dataclass(frozen=True, slots=True)
 class Vote:
     decision: str = "uncertain"
@@ -66,18 +70,21 @@ def _parse(reply, count, size, part):
         raise ValueError("复核未返回 JSON 对象")
     review_safety.restrict(part, knowledge_understand.safety(data))
     if (set(data) != {"blocked", "decisions"} or type(data["blocked"]) is not bool
-            or not isinstance(data["decisions"], list) or len(data["decisions"]) > count):
+            or not isinstance(data["decisions"], list)):
         raise InvalidReview("复核响应格式无效")
+    if len(data["decisions"]) > count:
+        raise _InvalidNumbering("复核决定超过候选数量")
     choices = {}
     for row in data["decisions"]:
         if not isinstance(row, dict) or set(row) != {"candidate", "evidence", "decision"}:
             raise InvalidReview("复核决定格式无效")
         i, j, status = row["candidate"], row["evidence"], row["decision"]
+        if status not in ("supported", "conflict", "uncertain"):
+            raise InvalidReview("复核决定格式无效")
         if (type(i) is not int or not 0 <= i < count or i in choices
                 or type(j) is not int or not -1 <= j < size
-                or status not in ("supported", "conflict", "uncertain")
                 or status == "supported" and j == -1):
-            raise InvalidReview("候选或证据编号无效")
+            raise _InvalidNumbering("候选或证据编号无效")
         choices[i] = status, j
     return choices
 
@@ -101,6 +108,7 @@ class Reviewer:
         context = context if type(context) is int and context > 0 else 0
         self.budget = min(32768, context * 3 // 5) if context else 12288
         options = getattr(generate, "__dict__", {})
+        self.log = options.get("review_log")
         levels, execution = options.get("effort"), options.get("execution_for")
         self.level = levels("verify") if callable(levels) else ""
         policies = [execution(phase) for phase in ("verify", "align")] if callable(execution) else []
@@ -113,9 +121,12 @@ class Reviewer:
         ])
         stored = part.get("_review", {})
         self.replies = {}
-        if (isinstance(stored, dict) and stored.get("binding") == self.binding
-                and isinstance(stored.get("replies"), dict)):
-            for key, row in stored["replies"].items():
+        self.retries = {}
+        if isinstance(stored, dict) and stored.get("binding") == self.binding:
+            # Losing the budget record cannot create a new budget for a resumed batch.
+            self.retries = stored["retries"].copy() if isinstance(stored.get("retries"), dict) else None
+            replies = stored.get("replies")
+            for key, row in (replies.items() if isinstance(replies, dict) else ()):
                 if (isinstance(row, dict) and all(isinstance(row.get(k), str)
                                                   for k in ("reply", "effort", "input", "execution"))
                         and row.get("checksum") == self._checksum(key, row)):
@@ -126,6 +137,26 @@ class Reviewer:
 
     def _checksum(self, key, row):
         return self.digest([key, row["reply"], row["effort"], row["input"], row["execution"]])
+
+    async def _save(self):
+        self.part["_review"] = {"binding": self.binding, "replies": self.replies.copy(),
+                                "retries": self.retries.copy() if self.retries is not None else None}
+        await self.checkpoint(self.part)
+
+    async def _reserve(self, kind, original, prompt, ids, sources):
+        """A missing reply after a committed reservation is unresolved, never a new send."""
+        if self.retries is None:
+            return False
+        batch = self.digest([self.binding, "align", original])
+        key = self.digest([self.binding, "align", prompt])
+        ticket = {"input": key, "candidates": list(ids), "evidence": list(sources)}
+        if batch in self.retries:
+            return self.retries[batch] == ticket and key in self.replies
+        self.retries[batch] = ticket
+        await self._save()
+        if self.log:
+            self.log.info("materials-review-retry kind=%s missing=%d", kind, len(ids))
+        return True
 
     async def ask(self, prompt, parse, image=None):
         """Only complete, validated model results can advance the private batch cursor."""
@@ -150,18 +181,15 @@ class Reviewer:
         if self.checkpoint and not previous:
             row["checksum"] = self._checksum(key, row)
             self.replies[key] = row
-            self.part["_review"] = {"binding": self.binding, "replies": self.replies.copy()}
-            await self.checkpoint(self.part)
+            await self._save()
         return result, row["effort"], row["input"]
 
-    async def align(self, kind, indices, candidates, evidence, *, context=None, rows=None):
+    async def align(self, kind, indices, candidates, evidence, *, context=None, rows=None, skip_retry=()):
         """Keep indices stable across batches. Only the two short dictionaries have local ids."""
         results = {}
         paired = kind in ("row", "record", "passage")
 
-        async def window(ids):
-            if review_safety.held(self.part):
-                return
+        def prepare(ids):
             sources = ids if paired else range(len(evidence))
             payload = {
                 "候选": dict(enumerate(candidates[i] for i in ids)),
@@ -172,23 +200,52 @@ class Reviewer:
                 payload["原行号"] = [rows[i] for i in ids]
             if context:
                 payload.update(context)
-            prompt = RULES + ALIGN + _TASKS[kind] + "\n" + _json(payload)
+            return sources, RULES + ALIGN + _TASKS[kind] + "\n" + _json(payload)
+
+        async def collect(ids, sources, prompt):
+            choices, effort, actual = await self.ask(
+                prompt, lambda raw: _parse(raw, len(ids), len(sources), self.part),
+            )
+            for local, i in enumerate(ids):
+                status, j = choices.get(local, ("uncertain", -1))
+                if paired and j != local and status == "supported":
+                    status = "conflict"
+                results[i] = Vote(status, sources[j] if j >= 0 else -1, effort, actual)
+            return choices
+
+        async def recover(ids, prompt, choices):
+            # Direct checks have no durable queue. An explicit uncertain vote
+            # or an entirely empty batch is not a partial numbered answer.
+            if not self.checkpoint or not choices or len(choices) == len(ids) or review_safety.held(self.part):
+                return
+            missing = [i for local, i in enumerate(ids) if local not in choices and i not in skip_retry]
+            if not missing:
+                return
+            subset, retry = prepare(missing)
+            if await self._reserve(kind, prompt, retry, missing, subset):
+                try:
+                    await collect(missing, subset, retry)
+                except _InvalidNumbering:
+                    # Ignore stale batch indices only after the safety check.
+                    if review_safety.held(self.part):
+                        raise
+                except vision_model.ContextOverflow:
+                    pass  # The retry is spent. Never split it into more requests.
+
+        async def window(ids):
+            if review_safety.held(self.part):
+                return
+            sources, prompt = prepare(ids)
             # UTF-8 bounds even byte-level tokenizers. Reserve space for thinking and the reply.
             if len(ids) == 1 or len(prompt.encode()) + len(ids) * 64 <= self.budget:
                 try:
-                    choices, effort, actual = await self.ask(
-                        prompt, lambda raw: _parse(raw, len(ids), len(sources), self.part),
-                    )
+                    choices = await collect(ids, sources, prompt)
                 except vision_model.ContextOverflow:
                     if len(ids) == 1:
                         results[ids[0]] = Vote()
                         return
                 else:
-                    for local, i in enumerate(ids):
-                        status, j = choices.get(local, ("uncertain", -1))
-                        if paired and j != local and status == "supported":
-                            status = "conflict"
-                        results[i] = Vote(status, sources[j] if j >= 0 else -1, effort, actual)
+                    await recover(ids, prompt, choices)
                     return
             half = len(ids) // 2
             await window(ids[:half])

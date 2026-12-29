@@ -1,21 +1,23 @@
 // These fixtures contain synthetic values only. The browser never contacts an external document.
 export function sheetFixture({ status, response, candidate, expect }) {
+  const counts = {pending: 0, deferred: 0, automatic: 0, restricted: 0, conflict: 0};
   const manual = [
-    {sheetId: 'row', origin: 'manual', title: 'row.csv', entryId: 'row', counts: {pending: 4, automatic: 0, restricted: 0}},
-    {sheetId: 'other', origin: 'manual', title: 'missing.csv', entryId: 'other', counts: {pending: 0, automatic: 0, restricted: 1}},
+    {sheetId: 'row', origin: 'manual', title: 'row.csv', entryId: 'row', counts: {...counts, pending: 4}},
+    {sheetId: 'other', origin: 'manual', title: 'missing.csv', entryId: 'other', counts: {...counts, deferred: 1}},
   ];
   const website = Array.from({length: 21}, (_, i) => ({
     sheetId: 'sheet-' + i, origin: 'official', title: candidate.title + ' ' + (i + 1), path: candidate.path,
-    counts: {pending: 0, automatic: 1, restricted: 30}, restricted: true,
+    counts: {...counts, restricted: i > 0 && i <= 9 ? 2 : 1}, restricted: true,
   }));
   const sheet = website[0];
-  const items = Array.from({length: 56}, (_, i) => ({
+  const items = Array.from({length: 58}, (_, i) => ({
     itemId: 'fact-' + i, location: 'P' + (i + 1), text: candidate.text, basis: candidate.basis,
-    proof: candidate.proof, scope: candidate.scope, condition: candidate.condition, state: 'pending',
+    proof: candidate.proof, scope: candidate.scope, condition: candidate.condition, state: 'pending', queue: i < 56 ? 'pending' : 'deferred',
     choices: ['accept', 'original', 'guide'], original: {text: '<b id="untrusted-original">样例原文 ' + i + '</b>'},
   }));
-  Object.assign(items[0], {state: 'automatic', choices: ['original', 'guide'], original: {visual: true, sha256: candidate.sha256}});
-  Object.assign(items[3], {state: 'restricted', choices: [], reason: '文件无法解析'});
+  Object.assign(items[0], {state: 'automatic', queue: 'automatic', choices: ['original', 'guide'], original: {visual: true, sha256: candidate.sha256}});
+  Object.assign(items[3], {state: 'restricted', queue: 'restricted', choices: [], reason: '文件无法解析'});
+  items[4].queue = 'conflict';
   items[4].proof = {...candidate.proof, decision: 'conflict'};
   let receipt;
   const batches = [];
@@ -25,17 +27,23 @@ export function sheetFixture({ status, response, candidate, expect }) {
     async serve(path, params, body) {
       if (!body && !path.includes('operations')) {
         const n = Number(params.get('page')), size = Number(params.get('pageSize'));
-        expect(n >= 1 && size === 20 && params.get('version') === String(status.version) &&
+        expect(n >= 1 && (size === 20 || (size === 1 && path === '/review-sheets')) && params.get('version') === String(status.version) &&
           params.get('revision') === status.revision, 'Wrong sheet revision or page');
         const page = rows => ({...binding(), total: rows.length, items: rows.slice((n - 1) * size, n * size)});
         if (path === '/review-sheets') {
           const visible = params.get('origin') === 'manual' ? manual : website;
           const state = params.get('state');
-          return response(page(visible.filter(item => state === 'all' || item.counts[state])));
+          const totals = {...counts};
+          for (const entry of visible) {
+            for (const key of Object.keys(counts)) totals[key] += entry.counts[key];
+          }
+          const matches = visible.filter(item => state === 'all' || item.counts[state] ||
+            (state === 'pending' && item.counts.conflict));
+          return response({...page(matches), totals});
         }
         if (path === '/review-sheets/row') return response({...manual[0], ...page(items.slice(5, 9)), snapshot: 'manual'});
         expect(path === '/review-sheets/sheet-0', 'Wrong source document');
-        return response({...sheet, ...page(items), snapshot: this.split && n === 2 ? 'changed' : 'one'});
+        return response({...sheet, ...page(sheet.restricted ? [items[3]] : items), snapshot: this.split && n === 2 ? 'changed' : 'one'});
       }
       if (path === '/review-sheets/stage') {
         const {operationId, sheetId, seq, last} = body;

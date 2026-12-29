@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.test_material_adapters import OVERVIEW, document, driver, pagination, pairs, parse
+from tests.fixtures.website_sources import OVERVIEW, document, driver, pagination, pairs, parse
 from vastarmorai_service_manager.materials_sync.adapters import parse_column, parse_page, parse_single
 from vastarmorai_service_manager.materials_sync.adapters.columns import eligible, eligible_single, section_for
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN

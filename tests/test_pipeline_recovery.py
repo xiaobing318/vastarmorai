@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from tests.test_knowledge_store import repo
-from tests.test_materials_reviews import site
+from tests.fixtures.manual_store import repo
+from tests.fixtures.website_review import site
 from vastarmorai_service_manager.materials_sync import knowledge_understand, knowledge_worker
 from vastarmorai_service_manager.materials_sync import official_understanding as official
 from vastarmorai_service_manager.materials_sync.vision import _Pause
@@ -14,8 +14,8 @@ from vastarmorai_service_manager.materials_sync.vision import _Pause
 @pytest.mark.parametrize("single", [True, False])
 async def test_migrated_manual_approval_does_not_hide_an_identical_pending_row(repo, monkeypatch, tmp_path, single):
     from tests.review_responses import response
-    from tests.test_knowledge_transfer import _migrate
-    from tests.test_knowledge_worker import service, submit, drain
+    from tests.fixtures.manual_store import _migrate
+    from tests.fixtures.manual_worker import service, submit, drain
     from vastarmorai_mcp_materials import evidence_projection
     from vastarmorai_service_manager.materials_sync import knowledge_store as store
 
@@ -80,9 +80,10 @@ async def test_migrated_manual_approval_does_not_hide_an_identical_pending_row(r
 
 
 def _manual(repo, data):
-    from tests.test_knowledge_store import _KEY
-    from tests.test_materials_reviews import ORIGIN, _prepare
-    from tests.test_official_projection import _MANUAL, _PDF
+    from tests.fixtures.manual_store import _KEY
+    from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+    from tests.fixtures.website_review import _prepare
+    from tests.fixtures.website_store import _MANUAL, _PDF
     from vastarmorai_service_manager.materials_sync import adapters
 
     repo.restrict({_KEY: "仅测试附件"})
@@ -98,13 +99,13 @@ async def test_changing_only_interpretation_mid_review_preserves_earlier_batches
     import zlib
 
     from tests.pipeline_responses import matching
-    from tests.test_knowledge_files import _picture, _record
-    from tests.test_knowledge_store import _KEY
-    from tests.test_knowledge_worker import service, submit, drain
-    from tests.test_official_gaps import _attach
-    from tests.test_official_store import _IMAGE
-    from tests.test_official_understanding import worker
-    from tests.test_understanding_policy import _select
+    from tests.fixtures.manual_inputs import _picture, _record
+    from tests.fixtures.manual_store import _KEY
+    from tests.fixtures.manual_worker import service, submit, drain
+    from tests.fixtures.website_store import _attach
+    from tests.fixtures.website_store import _IMAGE
+    from tests.fixtures.website_worker import worker
+    from tests.fixtures.reasoning import _select
     from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store as store
 
     png = _picture()
@@ -169,11 +170,11 @@ async def test_changing_only_interpretation_mid_review_preserves_earlier_batches
 @pytest.mark.parametrize("source", ["official", "knowledge"])
 @pytest.mark.parametrize("case", ["missing-projection", "incomplete-first", "incomplete-sibling"])
 async def test_unseen_pixels_or_truncated_ranges_block_the_frame_but_not_verified_text(repo, monkeypatch, source, case):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_worker import service, submit, drain
-    from tests.test_official_projection import _MANUAL
-    from tests.test_official_understanding import worker
-    from tests.test_official_wait import drain as finish
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_worker import service, submit, drain
+    from tests.fixtures.website_store import _MANUAL
+    from tests.fixtures.website_worker import worker
+    from tests.fixtures.website_worker import drain as finish
     from vastarmorai_mcp_materials.fragment_scope import checked_part, frame_key, unavailable_frames
     from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store as store
 
@@ -233,9 +234,9 @@ async def test_unseen_pixels_or_truncated_ranges_block_the_frame_but_not_verifie
 
 async def test_skipped_frame_automatic_claim_cannot_reappear_after_another_decision_or_transfer(
         repo, monkeypatch, tmp_path):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_transfer import _migrate
-    from tests.test_knowledge_worker import service, submit, drain
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_store import _migrate
+    from tests.fixtures.manual_worker import service, submit, drain
     from vastarmorai_mcp_materials import evidence_projection
     from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store as store
     from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial
@@ -297,7 +298,7 @@ async def test_skipped_frame_automatic_claim_cannot_reappear_after_another_decis
 
 async def test_reordering_related_originals_cannot_reuse_a_screened_position():
     from copy import deepcopy
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     source = dict(name="page.html", data=b'<p>Text</p><img src="a.png"><img src="b.png">',
                   related={"a.png": _picture(), "b.png": _picture(width=80)})
@@ -320,8 +321,8 @@ async def test_reordering_related_originals_cannot_reuse_a_screened_position():
 
 
 async def test_changed_revision_after_delivery_rechecks_the_original_before_saving(repo, monkeypatch):
-    from tests.test_knowledge_store import _KEY
-    from tests.test_knowledge_worker import service, submit
+    from tests.fixtures.manual_store import _KEY
+    from tests.fixtures.manual_worker import service, submit
 
     runner, probe = service.__wrapped__(repo, monkeypatch)
     submit(runner.queue)
@@ -345,11 +346,11 @@ async def test_changed_revision_after_delivery_rechecks_the_original_before_savi
 @pytest.mark.parametrize("restricted", [False, True])
 async def test_excluded_pdf_segment_keeps_verified_original_but_never_exposes_its_frame(
         repo, monkeypatch, source, restricted):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_worker import service, submit, drain
-    from tests.test_official_projection import _MANUAL
-    from tests.test_official_understanding import worker
-    from tests.test_official_wait import drain as finish
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_worker import service, submit, drain
+    from tests.fixtures.website_store import _MANUAL
+    from tests.fixtures.website_worker import worker
+    from tests.fixtures.website_worker import drain as finish
     from vastarmorai_mcp_materials.fragment_scope import checked_part, frame_key, unavailable_frames
     from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store as store
     from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
@@ -408,12 +409,12 @@ async def test_excluded_pdf_segment_keeps_verified_original_but_never_exposes_it
 async def test_changing_interpretation_during_following_page_does_not_reopen_finished_review(
         repo, monkeypatch, source, interrupted):
     from tests.pipeline_responses import matching
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_worker import service, submit, drain
-    from tests.test_official_projection import _MANUAL
-    from tests.test_official_understanding import worker
-    from tests.test_official_wait import drain as finish
-    from tests.test_understanding_policy import _select
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_worker import service, submit, drain
+    from tests.fixtures.website_store import _MANUAL
+    from tests.fixtures.website_worker import worker
+    from tests.fixtures.website_worker import drain as finish
+    from tests.fixtures.reasoning import _select
     from vastarmorai_service_manager.materials_sync import knowledge_store as store
 
     data = _pdf([b"BT /F1 5 Tf 3 44 Td (First sheet) Tj ET", b"BT /F1 5 Tf 3 44 Td (Second sheet) Tj ET"])
@@ -488,12 +489,12 @@ async def test_late_official_transcription_updates_publication_level_only(site, 
     import asyncio
 
     from tests.pipeline_responses import matching
-    from tests.test_knowledge_files import _picture
-    from tests.test_knowledge_worker import service
-    from tests.test_materials_reviews import IMAGE, KEY, MODEL, TRANSCRIPT, _run
-    from tests.test_official_understanding import worker
-    from tests.test_official_wait import drain
-    from tests.test_understanding_policy import _select
+    from tests.fixtures.manual_inputs import _picture
+    from tests.fixtures.manual_worker import service
+    from tests.fixtures.website_review import IMAGE, KEY, MODEL, TRANSCRIPT, _run
+    from tests.fixtures.website_worker import worker
+    from tests.fixtures.website_worker import drain
+    from tests.fixtures.reasoning import _select
     from vastarmorai_service_manager.materials_sync import reviews
 
     repo, pages = site
@@ -539,7 +540,7 @@ async def test_synthesis_resume_rechecks_original_layout_model_and_proofs():
     from hashlib import sha256
 
     from tests.pipeline_responses import staged
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
     from vastarmorai_service_manager.materials_sync.pipeline import progress
 
     data = _pdf([b"BT /F1 5 Tf 3 44 Td (First sheet) Tj ET", b"BT /F1 5 Tf 3 44 Td (Second sheet) Tj ET"])
@@ -587,7 +588,7 @@ async def test_synthesis_resume_rechecks_original_layout_model_and_proofs():
 
 @pytest.mark.parametrize("complete_sentence", [False, True])
 async def test_uncovered_replacement_requires_more_than_a_summary(repo, monkeypatch, complete_sentence):
-    from tests.test_knowledge_worker import service, submit, drain
+    from tests.fixtures.manual_worker import service, submit, drain
     from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store as store
 
     runner, probe = service.__wrapped__(repo, monkeypatch)

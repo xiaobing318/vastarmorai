@@ -100,7 +100,7 @@ def test_unpinned_poll_restarts_if_withdrawn_during_snapshot_parse(store, monkey
     (database, "_checked_pair"), (official_copies, "publication"), (database_index, "parse_document"),
 ])
 def test_cold_version_scan_yields_between_expensive_rows_and_rechecks_withdrawal(store, monkeypatch, module, name):
-    from tests.test_knowledge_store import _OTHER, _publish, _request
+    from tests.fixtures.manual_store import _OTHER, _publish, _request
 
     _publish(store, _request(store), _request(store, identifier=_OTHER, dataset="第二组", data=b"second"))
     original = getattr(module, name)

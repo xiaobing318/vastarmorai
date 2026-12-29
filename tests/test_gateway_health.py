@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config
+from tests.fixtures.gateway import MCP_URLS, SERVICE_ID, _root_config
 from vastarmorai_service_manager import gateway_health, gateway_routes, processes, state
 from vastarmorai_service_manager.gateway import create_gateway_app
 from vastarmorai_service_manager.gateway_health import MaterialsHealth

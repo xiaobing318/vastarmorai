@@ -2,16 +2,14 @@
 
 from base64 import b64decode
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from io import BytesIO
 import json
 import struct
 from weakref import ref
-from zipfile import ZIP_DEFLATED, ZipFile
-import zlib
 
 import httpx
 import pytest
 
+from tests.fixtures.manual_inputs import _picture, _record, _pdf, _mixed_pdf, _R, _office
 from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_images, knowledge_understand
 from vastarmorai_service_manager.materials_sync.knowledge_files import html_image_sources, image_at, iter_fragments
 
@@ -58,19 +56,6 @@ def test_csv_preserves_quoted_cells():
 def test_invalid_documents_cannot_claim_a_fragment(ext, payload):
     with pytest.raises(ValueError):
         list(iter_fragments("input." + ext, payload))
-
-
-def _picture(kind="PNG", width=30, height=20):
-    pytest.importorskip("PySide6.QtGui")
-    from PySide6.QtCore import QBuffer, QIODevice
-    from PySide6.QtGui import QImage
-
-    image = QImage(width, height, QImage.Format.Format_ARGB32)
-    image.fill(0x0080FF00)
-    buf = QBuffer()
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    assert image.save(buf, kind)
-    return bytes(buf.data())
 
 
 def test_static_html_local_and_https_share_only_supplied_images():
@@ -184,15 +169,6 @@ def test_jpeg_exif_orientation():
     assert (image.width(), image.height()) == (20, 30)
 
 
-def _record(png, changes=None, *, corrupt=False):
-    row = dict(source="A", model="Q1", gpu="PRO R1", cards=2, quantization="Q4", channel="batched",
-               metric="total_tps", category="", mode="native", split="", pp=1024, tg=128, ctx=8192,
-               concurrency=2, rounds=1, sample_count=1, median=42, minimum=42, maximum=42)
-    chunk = b"tEXtRecords\0" + json.dumps([row | (changes or {})]).encode()
-    check = zlib.crc32(chunk) ^ int(corrupt)
-    return png[:-12] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", check) + png[-12:]
-
-
 def test_large_image_streams_views_and_keeps_checked_records_on_overview_only():
     raster = _picture(width=3400, height=900)
     from PySide6.QtGui import QImage
@@ -243,39 +219,11 @@ def test_invalid_embedded_records_do_not_override_visual_evidence(bad):
         assert part["image"] and not part["records"]
 
 
-def _pdf(content=None):
-    # A text page and a scan-like page by default. No desktop app or files required.
-    if content is None:
-        content = (b"BT /F1 14 Tf 10 40 Td (Hello) Tj ET",
-                   b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q")
-    count = len(content)
-    pages = b" ".join(b"%d 0 R" % (i + 3) for i in range(count))
-    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Count %d /Kids [%s] >>" % (count, pages)]
-    for i in range(count):
-        objects.append(b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 %d 0 R >> >> "
-                       b"/MediaBox [0 0 120 80] /Contents %d 0 R >>" % (2 * count + 3, count + 3 + i))
-    objects.extend(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(chunk), chunk) for chunk in content)
-    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    data = b"%PDF-1.5\n"
-    size = len(objects) + 1
-    xref = b"xref\n0 %d\n0000000000 65535 f \n" % size
-    for number, obj in enumerate(objects, 1):
-        xref += b"%010d 00000 n \n" % len(data)
-        data += b"%d 0 obj\n%s\nendobj\n" % (number, obj)
-    return data + xref + b"trailer\n<< /Root 1 0 R /Size %d >>\nstartxref\n%d\n%%%%EOF" % (size, len(data))
-
-
-def _mixed_pdf():
-    # A white page, an inline raster without a text layer and a very light mark.
-    return _pdf([b"q Q", b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q",
-                 b"0.99 g 10 10 60 60 re f"])
-
-
 async def test_pdf_white_scan_and_faint_pages_reach_visual_request_in_order():
     pytest.importorskip("PySide6.QtPdf")
     from PySide6.QtGui import QImage
 
-    from tests.test_knowledge_understand import _stream
+    from tests.fixtures.manual_inputs import _stream
 
     data = _mixed_pdf()
     expected = [f"PDF 第 {i} 页" for i in range(1, 4)]
@@ -351,17 +299,6 @@ def test_pdf_resumes_by_page_without_losing_a_dense_page_tail(monkeypatch, compl
     with pytest.raises(CancelledError):
         next(pages)
     assert rendered == [0]
-
-
-_R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
-
-
-def _office(parts):
-    buf = BytesIO()
-    with ZipFile(buf, "w", ZIP_DEFLATED) as archive:
-        for name, data in ({"[Content_Types].xml": "<Types/>"} | parts).items():
-            archive.writestr(name, data)
-    return buf.getvalue()
 
 
 def test_word_preserves_blank_text_runs_and_paragraph_breaks():

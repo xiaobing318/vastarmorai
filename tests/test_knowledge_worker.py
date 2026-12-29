@@ -5,85 +5,17 @@ from collections import Counter
 from concurrent.futures import CancelledError
 from copy import deepcopy
 import json
-import logging
 import threading
-from types import SimpleNamespace
 
 import pytest
 
 from tests.pipeline_responses import staged
-from tests.review_responses import response
 
-from tests.test_knowledge_store import repo, _Publisher
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import service, submit, drain
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-from vastarmorai_service_manager.materials_sync.scheduler import Scheduler
-from vastarmorai_service_manager.materials_sync.vision import VisionRuntime, _Pause
-from vastarmorai_service_manager.request_gate import Writes
-
-
-@pytest.fixture
-def service(repo, monkeypatch):
-    scheduler = Scheduler(repo, _Publisher(repo), lambda: {"idleSeconds": 5}, logging.getLogger("knowledge"))
-    scheduler._writes = Writes()
-    scheduler.intake = Intake(repo)
-    scheduler.set_available(True)
-    vision = VisionRuntime(None, scheduler)
-    monkeypatch.setattr(VisionRuntime, "parallelism", 1, raising=False)
-    vision.writes = scheduler._writes
-    vision.identities = {"text": "text-v1", "visual": "visual-v1"}
-    vision.ready_for_model = True
-
-    async def ready(_duration):
-        return vision.ready_for_model
-
-    @staged
-    async def generate(_probe, operation, cancelled):
-        assert not cancelled()
-        assert not scheduler._writes.materials_busy
-        return await operation(None, 0)
-
-    async def generate_with_witness(probe, operation, cancelled):
-        if getattr(operation, "purpose", "") == "align":
-            data = json.loads(operation.keywords["prompt"].rsplit("\n", 1)[1])
-            if data["候选"] == {"0": "待核对的附加说明"} and data["证据"]:
-                # The synthetic reviewer located the reopened passage but deferred its interpretation.
-                return response((0, 0, "uncertain"))
-        return await generate(probe, operation, cancelled)
-
-    async def prepare(probe):
-        return vision.identities
-
-    async def defer(client, slot, **request):
-        return '{"blocked": false, "facts": []}'
-
-    async def answer(client, slot, fragment, context):
-        return {**worker.understand.extract(fragment), "summary": "测试设备运行环境",
-                "pending": ["待核对的附加说明"]}
-
-    monkeypatch.setattr(worker.understand, "understand", answer)
-    monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", defer)
-    monkeypatch.setattr(vision, "prepare", prepare)
-    monkeypatch.setattr(vision, "current", lambda *_: True)
-    monkeypatch.setattr(vision, "generate", generate_with_witness)
-    scheduler.vision = vision
-    return worker.KnowledgeWorker(vision), SimpleNamespace(ready=ready)
-
-
-def submit(queue, data=b"system", name="readme.txt"):
-    job = queue.create("owner", "one", queue.repository.head().revision)
-    queue.upload(job, "owner", name, data)
-    queue.commit(job, "owner")
-    return job
-
-
-async def drain(runner, probe):
-    for i in range(10):
-        runner.retry_at = 0
-        if not await runner.step(probe):
-            assert not runner.vision.writes.materials_busy and runner.vision.writes.active == 0
-            return
-    pytest.fail("任务未完成")
+from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 
 async def test_initial_release_without_model_then_resume_review_and_withdraw(service, repo):
@@ -344,7 +276,7 @@ async def test_replacement_requires_completed_copy_and_keeps_checkpoint(service,
 
 async def test_replacement_pdf_resumes_after_restart_at_the_unfinished_page(service, repo, monkeypatch):
     pytest.importorskip("PySide6.QtPdf")
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
     from vastarmorai_service_manager.materials_sync import knowledge_files
 
     runner, probe = service
@@ -468,7 +400,7 @@ async def test_withdrawal_interrupts_running_replacement_before_publication(serv
 
 async def test_visual_verification_resumes_without_repeating_understanding_and_reopens_source(service, repo, monkeypatch):
     from tests.pipeline_responses import matching
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
     from vastarmorai_service_manager.materials_sync import knowledge_images
 
     runner, probe = service
@@ -518,7 +450,7 @@ async def test_visual_verification_resumes_without_repeating_understanding_and_r
 
 
 async def test_automatic_decisions_rechecked_even_when_omitted_and_revocation_wins(service, repo, monkeypatch):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     runner, probe = service
     submit(runner.queue, _picture(), "read.png")
@@ -645,7 +577,7 @@ async def test_model_exit_after_preloading_discards_the_candidate_before_cutover
 
 
 async def test_three_verification_failures_survive_restarts_until_policy_change(service, repo, monkeypatch):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     runner, probe = service
     submit(runner.queue, _picture(), "image.png")
@@ -675,7 +607,7 @@ async def test_three_verification_failures_survive_restarts_until_policy_change(
 @pytest.mark.parametrize("kind", ["html", "docx"])
 async def test_multiple_embedded_charts_resume_in_pairs_and_synthesize(kind):
     from tests.document_inputs import illustrated_word
-    from tests.test_knowledge_files import _picture, _record
+    from tests.fixtures.manual_inputs import _picture, _record
 
     png = _record(_picture(width=2600, height=300))
     if kind == "html":
@@ -729,7 +661,7 @@ async def test_multiple_embedded_charts_resume_in_pairs_and_synthesize(kind):
 
 
 async def test_conflicting_visual_power_is_withheld_even_if_blind_read_agrees(service, monkeypatch, repo):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     runner, probe = service
     uid = runner.queue.create("owner", "one", repo.head().revision)
@@ -759,7 +691,7 @@ async def test_conflicting_visual_power_is_withheld_even_if_blind_read_agrees(se
 
 
 async def test_recheck_reads_many_images_in_one_independent_pass(monkeypatch):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     related = {f"{i}.png": _picture(width=i + 10) for i in range(6)}
     item = {"name": "report.html", "related": related,
@@ -788,7 +720,7 @@ async def test_recheck_reads_many_images_in_one_independent_pass(monkeypatch):
 
 
 async def test_cross_page_disputes_withhold_automatic_readings_after_synthesis_restart():
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
 
     disputed = ("BIRCH ECO flow: 26 L/min", "BIRCH ECO flow: 76 L/min")
     other = "BIRCH BOOST flow: 76 L/min"

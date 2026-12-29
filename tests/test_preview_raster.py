@@ -8,10 +8,10 @@ import pytest
 
 from tests.evidence_fixtures import reviewed
 from tests.document_inputs import _encode, _gif, _rotated
-from tests.test_knowledge_files import _R, _office, _pdf, _picture, _record
-from tests.test_knowledge_store import _ID, _KEY, _publish, _request, _withdraw, repo
-from tests.test_official_store import _IMAGE, _asset, _copy, _install
-from tests.test_product_images import package
+from tests.fixtures.manual_inputs import _R, _office, _pdf, _picture, _record
+from tests.fixtures.manual_store import _ID, _KEY, _publish, _request, _withdraw, repo
+from tests.fixtures.website_store import _IMAGE, _asset, _copy, _install
+from tests.fixtures.website_sources import package
 from vastarmorai_service_manager.materials_sync import catalog, knowledge_files, knowledge_images
 from vastarmorai_service_manager.materials_sync import preview_raster as raster
 

@@ -45,6 +45,14 @@
 
 若检出时未保留执行位，可在上述 Linux 命令前加 `bash`。脚本无需手动激活虚拟环境。Windows 执行策略阻止运行时，请先按本机组织的策略核实并允许所用脚本。
 
+Ubuntu 开发机准备好上面的系统工具和 Node.js 后，可以用一条命令同步锁定依赖、构建前端并执行本地应用回归。任一步失败都会停止后续步骤。此命令跳过外部浏览器，正式发行仍需完成浏览器检查。
+
+```bash
+./vastarmorai-dev.sh --Setup && ./vastarmorai-dev.sh --BuildUi --SkipBrowser && RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test
+```
+
+已有完整缓存的 Linux 隔离构建可在准备环境后设置 `UV_OFFLINE=1`、`npm_config_offline=true`，并用 `VASTARMORAI_LLAMA_SOURCE` 指向包含锁定提交的本地仓库。两个离线开关同时启用时，打包所需的转换器和字体只使用验证过的本地归档，缺失或校验失败时停止。首次 `--Setup` 仍需要网络。
+
 ```mermaid
 flowchart TD
   A["获取源码"] --> B["--Setup"]
@@ -82,7 +90,7 @@ Python 测试默认使用仓库的 `build` 目录。若需要验证不同路径�
 
 开发入口也支持 `--Help`、`--Version` 和[主程序使用指南](../README.md)中的六种服务操作。源码版与安装版共用数据根目录 `H`。Linux 优先读取 [`~/.config/vastarmorai/vastarmorai.conf`](environment.md#5-linux-设置方法)，即使 `XDG_CONFIG_HOME` 不同也使用同一文件。仅在该文件不存在时，才可通过终端变量 `VASTARMORAI_HOME` 指定独立的开发目录。Windows 仍可直接设置环境变量。初始化前请用 `--Status --Json` 核对 `configPath`。
 
-主项目与管理端 0.23.0 对应 Materials MCP 0.9.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V6。如仍在使用 V5 及更早配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
+主项目与管理端 0.24.0 对应 Materials MCP 0.9.0、WebSearch MCP 0.2.5。启动、初始化、打包与配置编辑只接受 V6。如仍在使用 V5 及更早配置或旧目录布局，请先按[旧版切换步骤](../README.md#选择用户配置)停服备份，另选空目录。0.11.0 数据导入已移除。
 
 首次使用时，在 Windows 执行 `.\.venv\Scripts\vastarmorai-cli.exe --Initialize`，在 Linux 执行 `./.venv/bin/vastarmorai-cli --Initialize`。按输出路径检查 `H/config/vastarmorai.json`。源码版首次初始化会以仓库模板为基准解析外部 llama.cpp 和模型根目录。准备好这些文件后可按以下示例启动。
 
@@ -95,7 +103,7 @@ Python 测试默认使用仓库的 `build` 目录。若需要验证不同路径�
 
 从源码启动 GUI 时，先完成 `--Setup` 和 `--Dev`。使用 Windows 的 `.\.venv\Scripts\vastarmorai-gui.exe` 或 Linux 的 `./.venv/bin/vastarmorai-gui`。GUI 和服务命令默认使用同一份用户配置。`--RuntimeConfig FILE` 仅允许当前数据根目录下的默认配置或已登记配置，不能直接编辑外部文件。安装版才提供系统升级与卸载。
 
-要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.23.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
+要操作已安装版本，可在版本查询或服务命令中加 `--InstallDir DIR`，例如 `./vastarmorai-dev.sh --Version --InstallDir /usr/lib/vastarmorai/0.24.0`。该选项与 `--RuntimeConfig` 互斥。Windows 使用相同参数并指定 Windows 版本目录。
 
 同一数据根目录和配置只允许启动一套服务。并行启动多份配置前，请为各自的 `gateway.port` 和 `admin.port` 预留互不冲突的固定端口。配置文件的规范化绝对路径决定 `H/data` 与 `H/state` 下的实例子目录。日志统一写入 `H/state/logs/<运行 ID>/`，不支持自定义日志目录。
 
@@ -470,6 +478,37 @@ flowchart TD
 .venv/bin/python -IB tests/run-live-session-stack.py -- .venv/bin/python -IB tests/check-live-session-browser.py
 ```
 
+**并行运行应用测试**　正常执行 `--Setup` 会按 `uv.lock` 准备开发组中的 pytest-xdist 和 execnet。现有开发环境在切换到此版本后也需重新同步。先按上文构建两个前端。在本机完整回归时，可设置 `VASTARMORAI_TEST_WORKERS`，用同一个测试入口让多个进程分担等待时间。
+
+```bash
+VASTARMORAI_TEST_WORKERS=auto RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test
+```
+
+```powershell
+$previousWorkers = $env:VASTARMORAI_TEST_WORKERS
+try {
+    $env:VASTARMORAI_TEST_WORKERS = "auto"
+    .\vastarmorai-dev.ps1 --Test
+} finally {
+    $env:VASTARMORAI_TEST_WORKERS = $previousWorkers
+}
+```
+
+Linux 本地完整回归默认使用 `auto`，Windows 默认串行。设为 `1` 可强制串行。指定 `2` 到 `8` 可限制并发进程数，实际数量不超过可用处理器数。`auto` 取可用处理器数的一半，至少 1 个，最多 8 个。Linux 使用 [pytest-xdist 的 worksteal 调度](https://pytest-xdist.readthedocs.io/en/stable/distribution.html)，允许空闲进程分担较长的队列。Windows 按文件分配，减少重复构建测试替身。每个进程都有独立的用户目录、临时目录和缓存。控制进程检查所有进程收集的用例及其顺序，并核对逐项执行与收尾记录。崩溃时不自动重放。
+
+CI、定向运行和真实模型验证不随该变量并行。定位只在并发时出现的问题时，先保留首次失败的用例标识和进程数，再在同一版本以单进程复测。不要把串行通过当作并行通过。真实模型对照独立于日常应用回归。
+
+**资源监控回归**　在上述环境中运行下列两条命令。它们为模拟模型与真实监管器创建临时目录，使用两个管理会话验证同一轮采样，结束后自动清理。短测只核对协议。完整测量在存储就绪后，以 10 分钟窗口和 0.1 秒间隔连续运行 660 秒。要求漏拍率不超过 1%，两个会话的增量响应 P95 均小于 100 毫秒，第 601 至 630 秒与第 631 至 660 秒的监管器 RSS 中位数增量不超过 32 MiB。
+
+```bash
+.venv/bin/python -B -m tests.resource_stress --smoke
+.venv/bin/python -B -m tests.resource_stress
+```
+
+真实模型的 `tests.resource_live` 可加 `--api-only` 只查接口。前端独立测量使用管理端开发服务下的 `/tests/resources-browser.html?measure`。保持页面在前台，在 6,000 点和三张模拟显卡下取 100 次趋势更新的 P95，目标小于 100 毫秒。普通交互回归使用同一地址去掉查询参数。
+
+管理服务下的 `GET /vastarmorai/admin/api/resource-settings` 返回设置、默认值、范围和修订号。用同一路径的 `PUT` 提交 `settings` 与 `revision`。新值在独立文件原子替换后生效，过期修订返回 409。首次读取 `GET /vastarmorai/admin/api/resources` 返回当前窗口，后续传回上次的 `cursor`。遇到 `reset` 应替换整个序列。采样时钟回拨、重启或改变设置都会使旧游标失效。
+
 直接运行 pytest 时，`--basetemp` 只能指向本次测试独占的临时目录。pytest 可能删除并重建指定目录。项目在其外部隔离收集期用户目录、配置、缓存和临时环境，不额外接管指定目录。
 
 使用 `spawn` 的用例结束后，Python 资源跟踪进程可能仍占用测试工作区。直接运行 pytest 时，若退出时提示 `Test workspace still in use`，清理会延期。下次在同一父目录下创建同前缀的工作区时，脚本会重新核对归属、目录身份和进程状态，确认空闲后自动回收。无法核实的目录保留待查。
@@ -494,7 +533,7 @@ flowchart TD
 
 ### 资料库启停与故障恢复
 
-使用隔离配置，从 0.23.0 全新配置起步，另测单版、整库迁入和同机停服恢复。先记下运行号、资料版本及代次、原件和副本摘要。按[实机验收](materials-sync.md#复测录入资料)核对两种来源，记录各次请求的结果。不要清空日常资料库。
+使用隔离配置，从 0.24.0 全新配置起步，另测单版、整库迁入和同机停服恢复。先记下运行号、资料版本及代次、原件和副本摘要。按[实机验收](materials-sync.md#复测录入资料)核对两种来源，记录各次请求的结果。不要清空日常资料库。
 
 1. 在浏览器和 Qt 桌面窗口分别用中英文、宽窄布局复测键盘和鼠标操作。支持对应档位时，分别为四个阶段保存 `low → high → low`，核对冷启动、保存后重新核验、轮询失联及恢复、另一次编辑尚未保存的状态。检查所选值、禁用状态、生效值、设置修订、实际请求和预览重审代次。不能因轮询写回设置。分别测试仅改初筛、理解或事实复核时保留预览许可，仅改审图并往返时旧许可失效。再测同效切换、只改上下文、换模后同名档位、没有原生档位和主动恢复自动。
 2. 在真实推理流运行时分别点窗口关闭按钮、**服务 → 关闭窗口**、**停止服务并编辑配置** 和 **停止服务并退出**。前两项重开后应连接原服务，后两项核对停服、在途请求取消和槽位释放，重新启动后核对新运行号及原资料。另测重复关闭和关闭与预载、核销、撤销交错。分别记录系统窗口操作、Qt 模拟事件和定向命令行停服的证据。
@@ -616,6 +655,17 @@ const update = {
 
 ### 同一批原件的模型对照
 
+Linux 上可用 `tests.model_trials` 对同一份 DEB 分别运行 Qwen3.8-27B、Qwen4-35B-A3B 和 Muse-Glimmer-1.5-30B。用 UTF-8 JSON 文件提供 `product` 和 `service` 两个对象。每个对象填写官网 HTTPS 来源 `url`、公开原文 `text`、问题 `question` 及在原文中连续出现的短答案 `expected`。程序只读本地文本，并生成无文字层的对照图表，不访问来源网址。
+
+```bash
+.venv/bin/python -B -m tests.model_trials "$DEB" "$SHA256" \
+  --samples "$SAMPLES" --models-root "$MODELS" --llama-install "$INSTALL" --work-root "$WORK"
+```
+
+五个路径分别指向待验证安装包、输入 JSON、权重根目录、包含 `bin/llama-server` 的安装目录和已有的临时工作目录。摘要使用本轮构建记录的 SHA-256。录入完成后分别核对资料库向量缓存、当前修订的录入文字和获准图像的索引进度。每款模型先预热一次，再把三个问题各问三次。
+
+逐题检查答案、工具调用、原件位置和引文，特别留意单位、否定词及中文数字。字面命中仅用于初筛。如果工具只返回长段中的一行，自动比对可能无法确认原件位置，需要对照已发布事实人工复核。型号与参数分行、查询和图表使用不同语言时，应记录原始查询，再用固定回复回放，区分检索未命中与模型误读。测试结束自动回收部署目录，另行提供的样本和重定向日志由创建方管理。
+
 比较模型时，固定应用版本、原件字节、来源关系、检索方式、嵌入预设和查询条件。各模型使用独立临时配置与资料库，依次加载各自的原始预设。先核对服务进程、模型分片、视觉投影、草稿模型和实际生效的推理档位。记录内存、显存和各阶段耗时，说明设备占用或输入差异对结果的影响。
 
 ```mermaid
@@ -676,28 +726,28 @@ CI 在 Linux 和 Windows 分别临时生成最小中文资料和图片，验证�
 
 - `--BuildConfig FILE` 选择开发环境配置。已经同步锁定依赖时，可改用 `--SkipSync`，两项不能并用。
 - `--Replace` 允许替换本地已有的同版本构建产物，不触发系统升级。
-- Windows 发布 `vastarmorai-0.23.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.23.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
+- Windows 发布 `vastarmorai-0.24.0-windows-x86_64.msi`，使用固定的升级标识为当前用户安装。Linux 发布 `vastarmorai-0.24.0-linux-x86_64.deb`，包名 `vastarmorai`，架构 `amd64`，包管理脚本负责系统事务，用户资源由应用初始化。
 
 ### 隔离验包
 
-在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。本机自行构建时，`--Build` 在发布安装包前计算摘要，写入本次 `build/logs/build-*.log` 的 `Package SHA-256` 行。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.23.0，传入 `--Tag` 时标签须与项目版本匹配。
+在对应原生平台校验同版本安装包。`--Sha256` 使用从可信渠道取得的 64 位十六进制摘要。本机自行构建时，`--Build` 在发布安装包前计算摘要，写入本次 `build/logs/build-*.log` 的 `Package SHA-256` 行。仅对来历不明的文件现场计算摘要无法验证其来源。以下示例校验 0.24.0，传入 `--Tag` 时标签须与项目版本匹配。
 
 ```powershell
 $Expected = Read-Host "请输入可信 SHA-256 值"
-.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.23.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.23.0
+.\vastarmorai-dev.ps1 --VerifyPackage --Package .\dist\vastarmorai-0.24.0-windows-x86_64.msi --Sha256 $Expected --Tag vastarmorai-v0.24.0
 ```
 
 ```bash
 read -r -p "请输入可信 SHA-256 值 " EXPECTED
-./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.23.0-linux-x86_64.deb \
-  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.23.0
+./vastarmorai-dev.sh --VerifyPackage --Package ./dist/vastarmorai-0.24.0-linux-x86_64.deb \
+  --Sha256 "$EXPECTED" --Tag vastarmorai-v0.24.0
 ```
 
 验包核对完整性、平台、版本、元数据、文件结构、入口、图标、Qt WebEngine 桌面资源、资料、许可和文档链接，并在隔离目录使用模拟模型验证冻结程序。
 
 `tests/chrome_smoke.py` 在新的 Chrome 配置中完成首次设置、登录、调整窗口和页面缩放。它先让浏览器取消下载，再重试并核对归档消息的 SHA-256。使用内置资料时，还会检查中文组合输入期间的轮询、回车、上屏、预览和取消草稿，并验证资料库导出的下载凭据、文件名和 SQLite 内容。自动化通过 Chrome 调试协议发送输入法事件和控制下载，系统输入法候选窗口、真实选词和原生保存对话框须另行实测。真实安装、图标启动、系统授权、升级、卸载和中断恢复需另在 Windows 11 与 Ubuntu 26.04 测试机上验证。
 
-**Linux 隔离升级演练**　以普通用户运行，保持 Python 断言开启。先在当前 0.23.0 源码目录运行 `./vastarmorai-dev.sh --Setup`，确保开发环境与基包同版。将 `DEB` 和 `SHA256` 设为已验包的候选路径和可信构建记录中的摘要。以下两种方式任选其一。
+**Linux 隔离升级演练**　以普通用户运行，保持 Python 断言开启。先在当前 0.24.0 源码目录运行 `./vastarmorai-dev.sh --Setup`，确保开发环境与基包同版。将 `DEB` 和 `SHA256` 设为已验包的候选路径和可信构建记录中的摘要。以下两种方式任选其一。
 
 - 第一条命令在临时源码副本中构建 `NEXT_VERSION` 指定的较高版本，结束后回收测试包。`--build` 会先复制本项目的工具及缓存。请确认 `.build-tools/ui/node/`、`build/cache/uv/` 和 `.build-tools/chat-ui/<commit>.zip` 已存在。`<commit>` 取自 `ui/chat/source-lock.json`。仅在系统中安装 Node.js 不能替代该目录。
 - 已有独立测试包时使用第二条命令，将 `TEST_DEB` 和 `TEST_SHA256` 设为较高版本的包路径和可信摘要。
@@ -733,7 +783,7 @@ read -r -p "请输入可信 SHA-256 值 " EXPECTED
 
 工作流位于 `.github/workflows/vastarmorai.yml`。对 `main` 的拉取请求和推送执行 Windows x64 与 Ubuntu x64 检查、测试、构建和验包。草稿 PR 也执行原生转换、真实 Chrome、双管理员审核、打包和完整测试。两端分别从同一提交构建，仅交换本次功能测试所需的单版、整库导出件及校验信息。导入作业用本平台重新构建并校验的冻结 CLI 检查空库迁入、替换备份、原件、封存画面、既有否决和 MCP 读取。Windows 冷构建、验包和完整测试共用 180 分钟的作业时限。Ubuntu 构建及两端交叉验证的单作业时限均为 120 分钟。不得在这些作业中上传真实模型、官网库或本机运行记录。普通 PR 不发布版本。
 
-1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.23.0`。
+1. **自动发布**由推送符合 `vastarmorai-vX.Y.Z` 格式的版本标签触发，例如 `vastarmorai-v0.24.0`。
 2. **手动发布**在 GitHub Actions 选择该工作流和 **Run workflow**，选择 `main`，输入已有标签。手动任务使用标签对应提交的代码重新构建，不会创建或移动标签。
 
 当前工作流仅构建 `0.23.0` 起的版本。更早的标签缺少本轮随包转换、外部 Chrome 或资料迁入验收工具，解析阶段会提示版本不受支持。已发布的历史安装包仍可下载，可用的旧版升级基包仍按原规则核验。标签版本必须匹配 `pyproject.toml`，主版本和次版本各不超过 255，补丁号不超过 65535，各段不得有多余的前导零。只读任务核对安装包并生成更新清单和可用的差异包。发布任务复核交接摘要后再次检查标签和提交，校验同次运行的两份产物后发布 Windows MSI、Linux DEB、`update.json`、可用的 `*.delta.zst` 和 `SHA256SUMS`。同一标签串行处理。继续处理草稿时，只清理能用原有校验清单核实且本次不再需要的差异包。已发布资产摘要完全一致时可安全重试，有差异则报告冲突，不能覆盖。

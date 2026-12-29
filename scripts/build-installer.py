@@ -849,7 +849,9 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
         helper = "vastarmorai-maintenance" + (".exe" if platform_name == "windows" else "")
         (bundle.parent / helper).rename(bundle / helper)
         stage_tools(ROOT, bundle, platform_name)
-        stage_converters(bundle / "converters", platform=platform_name)
+        offline = all(os.environ.get(key, "").lower() in ("1", "true")
+                      for key in ("UV_OFFLINE", "npm_config_offline"))
+        stage_converters(bundle / "converters", platform=platform_name, offline=offline)
         stage_deployment(ROOT, bundle / "defaults", platform_name, None, sources=sources)
         if ROOT / "src/vastarmorai-materials" in sources.materials.values():
             verify_materials_seed(bundle / "defaults")

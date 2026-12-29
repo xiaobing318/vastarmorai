@@ -11,72 +11,15 @@ import sys
 import threading
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from tests.portable_materials import localize
-from vastarmorai_service_manager import admin, admin_auth, state
+from tests.fixtures.materials_admin import BASE, ORIGIN, server, _browser, _login
+from vastarmorai_service_manager import admin_auth, state
 from vastarmorai_service_manager.materials_sync import downloads
 
 
-BASE = admin_auth.API_PATH + "/materials-sync"
-ORIGIN = "http://127.0.0.1:31811"
-PASSWORD = "test only materials admin"
 DIGEST = "a" * 64
-
-
-class _Scheduler:
-    def __init__(self, directory):
-        self.available = True
-        self.repository = SimpleNamespace(
-            path=directory / "materials.sqlite3",
-            overview=lambda: {"version": 2, "previousVersion": 1, "running": None},
-            documents=lambda section, text, page, size: {"filter": [section, text, page, size]},
-            document=lambda path: {"body": "资料"} if path == "Products/doc.md" else None,
-            history=lambda: {"items": [{"id": "old"}]},
-            report=lambda task: {"id": task} if task == "old" else None,
-        )
-        self.running = False
-
-    def status(self):
-        return {"running": self.running}
-
-    def save_settings(self, store, revision, settings):
-        return store.save_materials(revision, settings, busy=self.running)
-
-    def submit(self, action, expected=None, review=None):
-        if self.running:
-            raise RuntimeError("busy")
-        if action == "rollback" and expected != (2, 1):
-            raise ValueError("stale")
-        if action == "review":
-            if review["revision"] != "current":
-                raise ValueError("stale")
-            self.review = review
-        self.running = True
-        return action + "-task"
-
-
-@pytest.fixture
-async def server(tmp_path, monkeypatch):
-    config = state.default_config_path()
-    state.write_json(config, state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json"))
-    directory = state.data_dir(config)
-    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
-    state.write_json(directory / "admin-auth.json", admin_auth.Credential.create(PASSWORD.encode()).serialize())
-    controller = SimpleNamespace(materials_sync=_Scheduler(directory))
-    app = admin.create_admin_app(controller, config, directory, 31811, tmp_path)
-    async with app.router.lifespan_context(app):
-        yield controller.materials_sync, app
-
-
-def _browser(app):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers={"Origin": ORIGIN})
-
-
-async def _login(client):
-    response = await client.post(admin_auth.API_PATH + "/login", json={"password": PASSWORD})
-    client.headers["X-CSRF-Token"] = response.json()["csrfToken"]
 
 
 async def test_materials_admin_browsing_and_revision(server):
@@ -276,7 +219,7 @@ async def export_server(server):
 @pytest.mark.parametrize("change", ["exit", "ambiguous", "worker", "effort", "identity", "visual",
                                     "generation", "queue", "runtime", "library"])
 async def test_public_preview_stats_do_not_outlive_the_worker_or_generation(server, monkeypatch, change):
-    from tests.test_materials_vision import _runtime
+    from tests.fixtures.vision import _runtime
     from vastarmorai_service_manager.materials_sync import preview_store, vision_model
 
     scheduler, app = server
@@ -334,7 +277,8 @@ async def test_public_preview_stats_do_not_outlive_the_worker_or_generation(serv
 
 async def test_admin_can_only_disable_current_official_previews_even_without_claims(export_server):
     from tests.evidence_fixtures import reviewed
-    from tests.test_official_previews import KEY, _search, _site
+    from tests.fixtures.website_review import KEY
+    from tests.fixtures.website_previews import _search, _site
     from vastarmorai_service_manager.materials_sync import catalog, preview_refs, preview_store
     from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 

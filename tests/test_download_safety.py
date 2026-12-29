@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 from starlette.requests import ClientDisconnect
 
-from tests.test_admin import PASSWORD, existing_credential
-from tests.test_knowledge_store import _KEY, repo
+from tests.fixtures.access import PASSWORD, existing_credential
+from tests.fixtures.manual_store import _KEY, repo
 from vastarmorai_service_manager import admin_auth
 from vastarmorai_service_manager.admin_auth import AdminError, Session
 from vastarmorai_service_manager.materials_sync import catalog, downloads

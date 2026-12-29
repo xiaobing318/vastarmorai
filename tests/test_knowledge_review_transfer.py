@@ -9,14 +9,10 @@ from uuid import uuid4
 import pytest
 
 from tests.evidence_fixtures import witnessed
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_receipt import _interrupt
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_summary_queue import _answers, _waiting
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_review_ledger import _checked, _commit, _context, _GUIDE
-from tests.test_review_manual import _ID, _suggestion
+from tests.fixtures.manual_store import restart, _interrupt, repo, _migrate, _ID
+from tests.fixtures.manual_worker import _answers, _waiting, service, submit, drain
+from tests.fixtures.review_history import _checked, _commit, _context, _GUIDE
+from tests.fixtures.manual_review import _suggestion
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_admin, knowledge_receipt, knowledge_removal, knowledge_store as store,
@@ -159,7 +155,7 @@ async def test_sheet_stamp_and_receipt_fail_atomically(service, repo, monkeypatc
 
 @pytest.mark.parametrize("outcome", ["waiting", "retained"])
 async def test_imported_sheet_carries_disposition_without_local_ticket(service, repo, monkeypatch, tmp_path, outcome):
-    from tests.test_knowledge_worker import service as create_worker
+    from tests.fixtures.manual_worker import service as create_worker
 
     scheduler, original, _, _ = await _held_sheet(service, monkeypatch, "accept", outcome)
     assert await _commit(scheduler, original).step(service[1])
@@ -190,7 +186,7 @@ async def test_imported_sheet_carries_disposition_without_local_ticket(service, 
 @pytest.mark.parametrize("outcome", ["waiting", "retained"])
 @pytest.mark.parametrize("action", ["approve", "reject", "revoke"])
 async def test_only_review_preserves_hold(service, repo, monkeypatch, tmp_path, action, outcome, where):
-    from tests.test_knowledge_worker import service as create_worker
+    from tests.fixtures.manual_worker import service as create_worker
 
     runner, probe = service
     before, calls = await _held(service, monkeypatch, outcome, approve=action == "revoke")
@@ -369,8 +365,8 @@ async def test_exports_cross_private_commit(service, repo, monkeypatch, tmp_path
 
 
 async def test_renewal_checks_ordered_attachments_and_reissues_their_tokens(service, repo, monkeypatch):
-    from tests.test_knowledge_files import _picture
-    from tests.test_knowledge_store import _publish, _request
+    from tests.fixtures.manual_inputs import _picture
+    from tests.fixtures.manual_store import _publish, _request
     from vastarmorai_service_manager.materials_sync import knowledge_worker
 
     images = {"z.png": _picture(width=64), "a.png": _picture(width=72)}
@@ -402,7 +398,7 @@ async def test_renewal_checks_ordered_attachments_and_reissues_their_tokens(serv
 
 def test_review_proof_rejects_reordered_links(repo):
     from contextlib import contextmanager
-    from tests.test_knowledge_store import _publish, _request, _Publisher
+    from tests.fixtures.manual_store import _publish, _request, _Publisher
 
     original = dict(_request(repo), related={"a": b"same", "b": b"same"})
     _publish(repo, original)

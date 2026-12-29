@@ -164,6 +164,17 @@ def busy(path: Path, uid: str | None) -> bool:
     return False
 
 
+def pending_import_stop(manager) -> dict | None:
+    """A valid import lease can be waiting for existing writes before admission closes."""
+    entry = state.read_json(manager.directory / REQUEST)
+    if (not entry or entry.get("error") or entry.get("runId") != manager.run_id
+            or not re.fullmatch("[0-9a-f]{32}", str(entry.get("token")))
+            or type(entry.get("expires")) is not int or entry["expires"] < time.monotonic_ns()
+            or not processes.is_alive(entry.get("owner"))):
+        return None
+    return entry
+
+
 def poll_import_stop(manager) -> None:
     """Only the supervisor may close admission, after existing workers have released their slots."""
     request = manager.directory / REQUEST
@@ -172,13 +183,8 @@ def poll_import_stop(manager) -> None:
     writes = manager.preparation.writes
     try:
         with state.LauncherLock(manager.root, timeout=0):
-            entry = state.read_json(request)
-            if not entry or entry.get("error"):
-                return
-            if (entry.get("runId") != manager.run_id or not processes.is_alive(entry.get("owner"))
-                    or not re.fullmatch("[0-9a-f]{32}", str(entry.get("token")))
-                    or type(entry.get("expires")) is not int or entry["expires"] < time.monotonic_ns()
-                    or manager.preparation.request or lifecycle_gate.maintenance_pending()):
+            entry = pending_import_stop(manager)
+            if not entry or manager.preparation.request or lifecycle_gate.maintenance_pending():
                 return
             with writes.condition:
                 if writes.failed or writes.closed or writes.draining:

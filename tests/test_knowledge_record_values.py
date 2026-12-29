@@ -2,7 +2,8 @@
 
 import pytest
 
-from tests.test_knowledge_previews import _entry, _library, _record, _search
+from tests.fixtures.manual_search import _entry, _record
+from tests.fixtures.manual_preview import _library, _search
 from vastarmorai_mcp_materials import knowledge, knowledge_verify
 
 

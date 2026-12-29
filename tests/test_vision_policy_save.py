@@ -13,8 +13,8 @@ import httpx
 import pytest
 
 from scripts.temporary_workspace import profile_environment
-from tests.test_knowledge_store import _publish, _request, repo
-from tests.test_vision_wave import server
+from tests.fixtures.manual_store import _publish, _request, repo
+from tests.fixtures.vision_wave import server
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.admin_settings import AdminSettings
 from vastarmorai_service_manager.materials_sync import preview_policy, preview_store, vision_model

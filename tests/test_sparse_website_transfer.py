@@ -2,14 +2,15 @@
 
 import pytest
 
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import repo
-from tests.test_materials_portable import _export
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, _body, _prepare
-from tests.test_materials_veto import _merge
-from tests.test_official_pending_safety import _CLAIM, _attachment, _read, _site
-from tests.test_product_images import package
-from tests.test_pruned_transfer_safety import _one, _refuse, _replace
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_store import repo
+from tests.fixtures.export import _export
+from tests.fixtures.website_review import BRAND, IMAGE, KEY, _body, _prepare
+from tests.fixtures.website_safety import _merge
+from tests.fixtures.website_verification import _CLAIM, _attachment, _read
+from tests.fixtures.website_previews import _site
+from tests.fixtures.website_sources import package
+from tests.fixtures.pending import _one, _refuse, _replace
 from vastarmorai_service_manager.materials_sync import adapters, repository, reviews, schema, verification, veto
 
 

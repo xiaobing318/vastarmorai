@@ -5,9 +5,9 @@ import json
 from mcp.server.fastmcp.exceptions import ToolError
 import pytest
 
-from tests.test_knowledge_search import CONFIG
-from tests.test_knowledge_store import _KEY, _OTHER, _PATH, _publish, _request, _withdraw, repo
-from tests.test_preview_selection_loopback import _image, _LEFT, _SHARED
+from tests.fixtures.manual_search import CONFIG
+from tests.fixtures.manual_store import _KEY, _OTHER, _PATH, _publish, _request, _withdraw, repo
+from tests.fixtures.preview import _image, _LEFT, _SHARED
 from vastarmorai_mcp_materials import knowledge, knowledge_verify as channel, preview_candidates, preview_client
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp

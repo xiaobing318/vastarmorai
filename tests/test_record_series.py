@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.review_responses import official_draft, response
-from tests.test_pipeline_review import chart, part, read
+from tests.fixtures.pipeline import chart, part, read
 from vastarmorai_service_manager.materials_sync import knowledge_worker, official_understanding
 from vastarmorai_service_manager.materials_sync.pipeline.native_records import objections
 

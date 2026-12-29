@@ -7,8 +7,8 @@ import pytest
 from tests.document_inputs import mock_upload
 from tests.portable_materials import localize
 from tests.preview_upgrade import _legacy_rollback, _sample_image as _image
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _request, _withdraw, repo
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_store import _ID, _OTHER, _PATH, _publish, _request, _withdraw, repo
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.materials_sync import (
@@ -102,7 +102,7 @@ def test_later_pdf_segment_only_vetoes_the_same_page(repo):
 
 
 def test_withdrawal_covers_older_alias_of_html_attachment(repo, tmp_path):
-    from tests.test_materials_reviews import _export
+    from tests.fixtures.website_review import _export
 
     data = _picture()
     _publish(repo, _image(repo, data, _OTHER))

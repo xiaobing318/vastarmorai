@@ -9,21 +9,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.fixtures.access import PASSWORD, existing_credential
 from vastarmorai_service_manager import admin, admin_auth, admin_setup, state
 from vastarmorai_service_manager.admin_auth import API_PATH, AdminAuth, AdminError
 
 
 ORIGIN = "http://127.0.0.1:31811"
 SERVICE = "vastarmorai-mcp-materials"
-
-
-PASSWORD = "local test only password"
-
-
-def existing_credential(directory, password=PASSWORD):
-    path = directory / "admin-auth.json"
-    state.write_json(path, admin_auth.Credential.create(password.encode()).serialize())
-    return path
 
 
 def signed_up_app(controller, config, directory, port, assets):
@@ -141,6 +133,96 @@ async def test_resources_read_only_local_authenticated_snapshot(server, tmp_path
         assert failed.status_code == 503 and "private" not in failed.text
         await client.post(API_PATH + "/logout", json={})
         assert (await client.get(path)).status_code == 401
+
+
+async def test_resources_allow_one_bounded_cursor_and_no_other_fields(server):
+    controller, app = server
+    controller.resource_snapshot = lambda cursor=None: {"cursor": cursor}
+    path = API_PATH + "/resources"
+    async with browser(app) as client:
+        await sign_in(client)
+        for query in ("cursor=", "cursor=a&cursor=b", "other=x&cursor=a", "cursor=a+b", "cursor=" + "a" * 129):
+            assert (await client.get(f"{path}?{query}")).status_code == 400
+        cursor = "run_1:23-a.b"
+        assert (await client.get(path, params={"cursor": cursor})).json() == {"cursor": cursor}
+
+
+async def test_resource_settings_session_conflicts_and_write_gate(server, tmp_path):
+    from vastarmorai_service_manager.resource_monitor import ResourceMonitor
+
+    controller, app = server
+    path = API_PATH + "/resource-settings"
+    monitor = ResourceMonitor(tmp_path, tmp_path, models=list, requests=list, services=list)
+    controller.resource_settings = monitor.settings
+    controller.save_resource_settings = monitor.save_settings
+    controller.resource_snapshot = monitor.snapshot
+    async with browser(app) as first, browser(app) as second:
+        assert (await first.get(path)).status_code == 401
+        assert (await first.put(path, json={})).status_code == 401
+        await sign_in(first)
+        await sign_in(second)
+        before = (await first.get(path)).raise_for_status().json()
+        assert (await second.get(path)).json() == before
+        report = API_PATH + "/resources"
+        cursor = (await second.get(report)).raise_for_status().json()["cursor"]
+        assert not (await second.get(report, params={"cursor": cursor})).json()["reset"]
+        body = {"revision": before["revision"], "settings": {"windowMinutes": 10, "intervalMs": 100}}
+        for headers in ({"Origin": "http://example.com"}, {"X-CSRF-Token": ""}):
+            assert (await first.put(path, json=body, headers=headers)).status_code == 403
+        for invalid in ({}, {**body, "revision": 0}, {**body, "extra": 1},
+                        {**body, "settings": {"windowMinutes": 5, "intervalMs": 101}}):
+            assert (await first.put(path, json=invalid)).status_code == 400
+        assert (await first.put(path + "?other=1", json=body)).status_code == 400
+        assert (await first.get(path)).json() == before
+        saved = (await first.put(path, json=body)).raise_for_status().json()
+        assert saved["settings"] == body["settings"] and saved["revision"] != before["revision"]
+        current = (await second.get(report, params={"cursor": cursor})).raise_for_status().json()
+        assert current["reset"] and current["revision"] == saved["revision"]
+        assert current["intervalSeconds"] == 0.1 and current["windowMinutes"] == 10
+        conflict = await second.put(path, json=body)
+        assert conflict.status_code == 409 and conflict.json() == {"error": "stale_revision"}
+        assert (await second.get(path)).json() == saved
+        assert app.state.writes.drain()
+        blocked = await first.put(path, json={**body, "revision": saved["revision"]})
+        assert blocked.status_code == 503 and blocked.json() == {"error": "maintenance"}
+        assert (await first.get(path)).json() == saved
+
+
+async def test_resource_settings_preserve_last_save_and_hide_storage_errors(server, tmp_path, monkeypatch):
+    from vastarmorai_service_manager.resource_settings import ResourceSettings
+
+    controller, app = server
+    path = API_PATH + "/resource-settings"
+    store = ResourceSettings(tmp_path)
+    controller.resource_settings = store.snapshot
+    controller.save_resource_settings = store.save
+    async with browser(app) as client:
+        await sign_in(client)
+        before = store.snapshot()
+        body = {"revision": before["revision"], "settings": {"windowMinutes": 7, "intervalMs": 200}}
+
+        def fail(*_):
+            raise OSError("private failure details")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(state, "write_json", fail)
+            reply = await client.put(path, json=body)
+            assert reply.status_code == 503 and reply.json() == {"error": "settings_write_failed"}
+        assert (await client.get(path)).json() == before
+        damaged = tmp_path / "resource-monitor.json"
+        damaged.write_bytes(b"{")
+        reply = await client.put(path, json=body)
+        assert reply.status_code == 409 and reply.json() == {"error": "stale_revision"}
+        broken = (await client.get(path)).raise_for_status().json()
+        assert broken["invalid"] and broken["activeRevision"] == before["revision"]
+        reply = await client.put(path, json={**body, "revision": broken["revision"]})
+        assert reply.status_code == 503 and reply.json() == {"error": "settings_unavailable"}
+        assert damaged.read_bytes() == b"{"
+        damaged.rename(tmp_path / "broken.json")
+        repaired = (await client.get(path)).raise_for_status().json()
+        assert not repaired["invalid"] and repaired["revision"] != broken["revision"]
+        saved = await client.put(path, json={**body, "revision": repaired["revision"]})
+        assert saved.raise_for_status().json()["settings"] == body["settings"]
 
 
 async def test_change_persists_hash_and_revokes_every_session(server, tmp_path):

@@ -4,37 +4,19 @@ from concurrent.futures import CancelledError
 
 import pytest
 
-from tests import test_published_safety_embedded as embedded, test_review_manual as manual
-from tests.test_knowledge_frames import _item
-from tests.test_knowledge_markdown import _CR_TABLE, _read_edition, _write_edition
-from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _request, repo
-from tests.test_manual_preview_frames import _png
-from tests.test_materials_portable import _export
-from tests.test_published_safety_layout import _deny as _deny_slide, _refuse_replacement, _restricted
-from tests.test_review_manual import _AUTO, _begin, _graphic, _view
-from tests.test_veto_layout import _issue, _slides
+from tests.fixtures import embedded, manual_review as manual
+from tests.fixtures.manual_uploads import _item
+from tests.fixtures.manual_markdown import _CR_TABLE, _read_edition, _write_edition
+from tests.fixtures.manual_store import _ID, _OTHER, _PATH, _publish, _request, repo
+from tests.fixtures.layout import _png, _deny as _deny_slide, _refuse_replacement, _restricted, _issue, _slides
+from tests.fixtures.export import _export
+from tests.fixtures.manual_review import _AUTO, _begin, _graphic, _view
+from tests.fixtures.pending import _pending, _denied, _reading
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_frames, knowledge_retained, knowledge_worker, portable, repository, review_manual, schema, veto,
 )
 from vastarmorai_service_manager.materials_sync.repository import Repository
-
-
-def _pending(repo, movie=False):
-    item = _graphic(repo, movie=movie)
-    item.pop("skipLayout")
-    item.update(knowledge_worker.initial(item, lambda: False))
-    _publish(repo, item)
-    issued = repo.sources()[_PATH]["knowledge"]
-    assert issued["state"] == "pending" and not issued["fragments"] and not issued.get("skipLayout")
-    return repo.head().active
-
-
-def _denied(repo, verdict):
-    first, *others = repo.sources()[_PATH]["knowledge"]["fragments"]
-    assert first["safety"] == verdict and not first.get("facts")
-    for part in others:
-        assert part["safety"] == "allowed" and part["facts"] == [_AUTO]
 
 
 def _deny(repo, verdict):
@@ -135,17 +117,6 @@ def test_pending_slide_redaction_survives_pruning_export_and_a_new_rendering(rep
     restored.initialize(tmp_path / "unused")
     _issue(restored, (43, 42))
     _restricted(restored, "blocked")
-
-
-def _reading(repo, data, verdict=None, *, gap=False, model="initial-processor"):
-    item = _graphic(repo, movie=True, data=data)
-    item["model"] = model
-    if gap:
-        label = item["fragments"].pop(0)["location"]
-        item.update(skipped=[label], skipDetails=[dict(location=label, reason="missing", attempts=2, safety=verdict)])
-    elif verdict:
-        item["fragments"][0]["safety"] = verdict
-    return item
 
 
 @pytest.mark.parametrize("verdict", ["blocked", "unknown"])

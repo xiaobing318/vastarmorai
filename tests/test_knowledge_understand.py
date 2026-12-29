@@ -8,24 +8,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from tests.test_knowledge_search import _record
+from tests.fixtures.manual_search import _record
+from tests.fixtures.manual_inputs import PNG, _fragment, _stream
 from vastarmorai_service_manager.materials_sync import knowledge_understand as knowledge, vision_model as model
-
-
-PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-)
-
-
-def _fragment(text="", image=None, records=None):
-    return {"location": "第 2 页", "text": text, "image": image, "records": records or []}
-
-
-def _stream(reply):
-    mid = len(reply) // 2
-    values = [{"delta": {"content": reply[:mid]}}, {"delta": {"content": reply[mid:]}},
-              {"delta": {}, "finish_reason": "stop"}]
-    return "".join("data: " + json.dumps({"choices": [value]}) + "\n\n" for value in values) + "data: [DONE]\n"
 
 
 def test_projection_change_only_invalidates_visual_copies(tmp_path, monkeypatch):

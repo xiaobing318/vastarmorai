@@ -169,6 +169,8 @@ def _drain_log(home: Path, runtime: dict) -> None:
 _INITIALIZED: dict[Path, tuple] = {}
 _PRIMARY = "vastarmorai-mcp-materials"
 _SECOND = _PRIMARY + "-2"
+DIAGNOSTIC_FAILURE = "资料验收诊断读取失败 "
+CLEANUP_FAILURE = "隔离环境清理核对失败 "
 
 
 @contextmanager
@@ -550,7 +552,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         try:
             _drain_log(home, runtime)
         except OSError as failure:
-            exc.add_note(f"资料验收诊断读取失败 {type(failure).__name__}")
+            exc.add_note(f"{DIAGNOSTIC_FAILURE}{type(failure).__name__}")
         raise
     finally:
         original = sys.exception()
@@ -567,7 +569,7 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
         except Exception as exc:
             if original is None:
                 raise
-            original.add_note(f"隔离环境清理核对失败 {type(exc).__name__}: {exc}")
+            original.add_note(f"{CLEANUP_FAILURE}{type(exc).__name__}: {exc}")
 
 
 def _check_cleanup(home: Path, db: Path, runtime: dict, key: str) -> None:

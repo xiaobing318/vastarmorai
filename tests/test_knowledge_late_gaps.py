@@ -4,47 +4,14 @@ from collections import Counter
 
 import pytest
 
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_summary_queue import _waiting
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_store import restart, repo
+from tests.fixtures.manual_worker import _waiting, service, submit, drain
+from tests.fixtures.reasoning import _select
+from tests.fixtures.manual_projection import reads, _advance
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_files, knowledge_store as store, knowledge_worker as worker,
+    catalog, knowledge_store as store, knowledge_worker as worker,
 )
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
-
-
-@pytest.fixture
-def reads(service, monkeypatch):
-    runner, _ = service
-    _select(runner.vision, "low")
-    monkeypatch.setattr(knowledge_files, "_MAX_TEXT", 8)
-    outcomes = {"blank": EmptyMaterial, "early": MissingSummary}
-    counts = Counter()
-    answer = worker.understand.understand
-
-    async def read(client, slot, fragment, context):
-        key = fragment["text"].strip()
-        counts[key] += 1
-        if issue := outcomes.get(key):
-            raise issue()
-        return await answer(client, slot, fragment, context)
-
-    async def combine(client, slot, fragments):
-        assert len(fragments) >= 2
-        return "合并后的说明"
-
-    monkeypatch.setattr(worker.understand, "understand", read)
-    monkeypatch.setattr(worker.understand, "synthesize", combine)
-    return counts, outcomes
-
-
-async def _advance(service, count):
-    runner, probe = service
-    for _ in range(count):
-        runner.retry_at = 0
-        assert await runner.step(probe)
 
 
 @pytest.mark.parametrize("rounds", [1, 2, 3])

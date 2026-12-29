@@ -3,18 +3,19 @@
 from dataclasses import replace
 from copy import deepcopy
 import time
-from types import SimpleNamespace
 
 import pytest
 
 from tests import pixel_permissions
-from tests.document_inputs import mock_upload
 from tests.preview_upgrade import _sample_image
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_search import SETTINGS, _record
-from tests.test_knowledge_store import _ID, _KEY, _OTHER, _PATH, _publish, _request, _withdraw, repo
-from tests.test_knowledge_vectors import settings
-from tests.test_official_previews import KEY, ORIGIN, _approve, _search, _site
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_search import SETTINGS, _record
+from tests.fixtures.manual_store import _ID, _KEY, _OTHER, _PATH, _publish, _request, _withdraw, repo
+from tests.fixtures.manual_vectors import settings
+from tests.fixtures.website_review import KEY
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_previews import _approve, _search, _site
+from tests.fixtures.pipeline import _publisher, _page
 from vastarmorai_mcp_materials import (
     database, knowledge, knowledge_previews, knowledge_vectors, official_previews, preview_candidates,
     retrieval, vector_store,
@@ -23,16 +24,10 @@ from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapsh
 from vastarmorai_mcp_materials.materials import SearchHit
 from vastarmorai_mcp_materials.query import _prepare_query
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_embeddings, knowledge_files, knowledge_projection, knowledge_store, knowledge_verify,
-    official_store, preview_raster, preview_refs, preview_store, reviews, vector_cache,
+    catalog, knowledge_embeddings, knowledge_store, knowledge_verify, official_store, preview_raster,
+    preview_refs, preview_store, reviews, vector_cache,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-
-
-def _publisher(repo):
-    def publish(targets, parent, version, cancelled, **kwargs):
-        repo.activate(version, parent)
-    return SimpleNamespace(capture=lambda: None, publish=publish)
 
 
 @pytest.mark.parametrize("state,legacy", [("pending", True), ("pending", False), ("skipped", False)])
@@ -66,20 +61,6 @@ def test_original_only_database_loads_without_serving_raw_or_old_extractions(rep
         preview_raster.load(repo, revision, _ID, 0)
     with pytest.raises(ValueError, match="原件片段不可用"):
         knowledge_verify._prepare(repo, dict(id=_ID, revision=revision, index=0))
-
-
-def _page(repo, *, identifier=_ID, page=2, skipped=(), data=None):
-    item = _request(repo, identifier=identifier, data=_pdf() if data is None else data,
-                    fact="晨星液冷回路压力为三十千帕")
-    # Seal all physical pages before simulating a partial or historical reading.
-    item.update(mock_upload(identifier + ".pdf", item["data"]), skipped=list(skipped))
-    frames = item["_frames"]
-    layout = list(knowledge_files.iter_fragments(item["name"], item["data"], outline=True, outline_text=True,
-                                                 manual=True, frames=frames))
-    item["skipLayout"] = knowledge_projection.layout_id(item["digest"], [], layout, frames)
-    selected = next(part for part in layout if part["location"] == f"PDF 第 {page} 页")
-    item["fragments"][0].update(location=selected["location"], visual=True, pending=[], text=selected["text"])
-    return item
 
 
 def test_compressed_page_remains_at_its_original_location_and_rollback_requires_new_proof(repo):

@@ -2,9 +2,8 @@
 
 import pytest
 
-from tests.test_knowledge_batch import cancel, restart
-from tests.test_knowledge_store import _publish, _request, repo
-from tests.test_knowledge_worker import service
+from tests.fixtures.manual_store import cancel, restart, _publish, _request, repo
+from tests.fixtures.manual_worker import service
 from vastarmorai_service_manager.materials_sync import catalog, knowledge_store as store
 
 

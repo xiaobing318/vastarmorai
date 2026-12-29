@@ -137,7 +137,7 @@
                 <option value="">{t('全部状态', 'All statuses')}</option>
                 <option value="unverified">{t('待补复核', 'Awaiting verification')}</option>
                 <option value="unreviewed">{t('待补原文', 'Unreviewed text')}</option>
-                <option value="review">{t('待审核', 'Pending review')}</option>
+                <option value="review">{t('已复核未决', 'Reviewed, unresolved')}</option>
                 {#each ['pending', 'partial', 'ready', 'skipped', 'restricted'] as state}
                   <option value={state}>{caption(state, t)}</option>
                 {/each}
@@ -164,8 +164,8 @@
                       <small class="coverage">{t('已理解', 'Analyzed')} {entry.fragments} · {t('跳过', 'Skipped')} {entry.skipped.length}</small>
                     {/if}
                     {#if entry.unreviewedTextCount}<b>{t('待补原文', 'Unreviewed text')} {entry.unreviewedTextCount}</b>{/if}
-                    {#if entry.unverifiedCount}<b>{t('待补复核，不能核准', 'Verification missing, approval unavailable')} {entry.unverifiedCount}</b>{/if}
-                    {#if reviewable(entry)}<b>{t('待审核', 'Pending review')} {reviewable(entry)}</b>{/if}
+                    {#if entry.unverifiedCount}<b>{t('缺少复核依据', 'Missing verification')} {entry.unverifiedCount}</b>{/if}
+                    {#if reviewable(entry)}<b>{t('已复核未决', 'Reviewed, unresolved')} {reviewable(entry)}</b>{/if}
                   </div>
                   <div class="actions">
                     <button class="text-action" aria-haspopup="dialog" aria-label={t('查看', 'View') + ' ' + entry.name}

@@ -13,7 +13,7 @@ import tomllib
 import pytest
 
 from tests import upgrade_build, upgrade_download as download
-from tests.test_updater import CURRENT, NEW, NEW_BYTES, OLD_BYTES, PATCH_NAME, github, sha
+from tests.fixtures.releases import CURRENT, NEW, NEW_BYTES, OLD_BYTES, PATCH_NAME, github, sha
 from vastarmorai_service_manager.update_package import UpdateError, filename, inspect_package
 
 

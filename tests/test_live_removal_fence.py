@@ -5,7 +5,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from tests.test_session_archive import ORIGIN, SOURCE
+from tests.fixtures.session_archive import ORIGIN, SOURCE
 from vastarmorai_service_manager import session_archive, session_live_routes
 from vastarmorai_service_manager.session_live_fence import LiveRemovalFence
 

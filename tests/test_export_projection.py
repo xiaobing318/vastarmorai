@@ -7,39 +7,20 @@ import sqlite3
 
 import pytest
 
-from tests.evidence_fixtures import reviewed
 from tests.portable_materials import localize
 from tests.review_responses import response
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _ID, _PATH, _publish, _request, repo
-from tests import test_materials_reviews as website
-from tests.test_materials_reviews import site
-from tests.test_official_understanding import Publisher
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import _ID, _PATH, repo
+from tests.fixtures import website_review as website
+from tests.fixtures.website_review import site
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.export import _PUBLIC, _PRIVATE, _NOTE, _manual
 from vastarmorai_mcp_materials import database, evidence_projection as evidence
 from vastarmorai_service_manager.materials_sync import (
     backup, export_projection, knowledge_store, knowledge_transfer, knowledge_worker, official_store,
     official_understanding, reviews,
 )
 from vastarmorai_service_manager.materials_sync.repository import Repository
-
-
-_PUBLIC = "已核验的独立读数"
-_PRIVATE = "私有候选不得出现在备份文件中"
-_NOTE = "未公开的模型内部说明"
-
-
-def _manual(repo):
-    item = _request(repo)
-    item.update(overview=_NOTE, prompt=_NOTE)
-    part, = item["fragments"]
-    part.update(visual=True, summary=_NOTE, uncertain=_NOTE, candidates=[_PRIVATE, _PUBLIC],
-                pending=[_PRIVATE], deferred={_PRIVATE: _NOTE}, facts=[_PUBLIC], approved=[_PUBLIC],
-                automatic=[_PUBLIC], literalCount=0)
-    reviewed(item)
-    part["witnesses"].update(pixels=[_NOTE])
-    part["witnesses"]["fact"].append(_PRIVATE)
-    part["proofs"][1]["prompt"] = _NOTE
-    _publish(repo, item)
 
 
 def _export(repo, target, single):

@@ -5,22 +5,12 @@ import sqlite3
 
 import pytest
 
-from tests.test_knowledge_store import repo, _publish, _request
-from tests.test_knowledge_worker import service, submit, drain
+from tests.fixtures.manual_store import repo, _publish, _request, cancel, restart
+from tests.fixtures.manual_worker import service, submit, drain
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_undo as undo
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-from vastarmorai_service_manager.materials_sync.knowledge_worker import KnowledgeWorker
 from vastarmorai_service_manager.materials_sync.publisher import Publisher
-
-
-def cancel(queue, uid, action="cancel"):
-    queue.cancel_batch(uid, queue.batch_status(uid)[0]["revision"], action)
-
-
-def restart(worker):
-    worker.scheduler.intake = Intake(worker.repository)
-    return KnowledgeWorker(worker.vision)
 
 
 def test_create_replay_cancel_before_create_and_commit_identity(repo):

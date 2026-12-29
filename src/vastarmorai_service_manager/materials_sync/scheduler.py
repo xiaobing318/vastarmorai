@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from .. import lifecycle_gate, state
+from ..supervisor_shutdown import drain_deadline, remaining
 from .embedding_runtime import EmbeddingRuntime
 from .limits import CrawlLimits
 
@@ -143,22 +144,38 @@ class Scheduler:
         return (not self.available or not self._writes or self._writes.draining or self._writes.closed
                 or self.scheduled_task_cancelled)
 
-    def stop(self) -> None:
+    def begin_stop(self) -> None:
         self._stop.set()
-        try:
+        if self.vision:
+            self.vision.begin_stop()
+        self.embedding.begin_stop()
+
+    def stop(self, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = drain_deadline()
+        self.begin_stop()
+        failures = []
+        for runtime in (self.vision, self.embedding):
+            if runtime is None:
+                continue
             try:
-                if self.vision:
-                    self.vision.stop()
-            finally:
-                self.embedding.stop()
+                runtime.stop(deadline)
+            except Exception as exc:
+                failures.append(str(exc))
+        # An accepted submit can still be in repository.start while holding this lock.
+        if not self._lock.acquire(timeout=remaining(deadline)):
+            raise RuntimeError("，".join([*failures, "资料任务接纳未结束"]))
+        try:
+            worker = self._worker
         finally:
-            with self._lock:
-                worker = self._worker
-            for thread in (self._timer, worker):
-                if thread and thread.is_alive():
-                    thread.join(timeout=35)
-                    if thread.is_alive():
-                        raise RuntimeError("资料更新任务未完成清理")
+            self._lock.release()
+        for thread in (self._timer, worker):
+            if thread and thread.is_alive():
+                thread.join(timeout=remaining(deadline))
+                if thread.is_alive():
+                    failures.append(f"资料更新任务未完成清理（{thread.name}）")
+        if failures:
+            raise RuntimeError("，".join(failures))
 
     def _loop(self) -> None:
         while not self._stop.is_set():

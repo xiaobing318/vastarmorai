@@ -124,7 +124,11 @@ class Writes:
             self.draining = True
             self.finish_by = time.monotonic() + grace
             for stream in self.streams:
-                stream.get_loop().call_soon_threadsafe(stream.cancel)
+                try:
+                    stream.get_loop().call_soon_threadsafe(stream.cancel)
+                except RuntimeError:
+                    # A closed loop cannot confirm completion. Still signal the others.
+                    self.failed = True
 
     def finish_stop(self, timeout: float = WRITE_TIMEOUT) -> int:
         """Allow authenticated finishes briefly. Never extend that deadline with traffic."""

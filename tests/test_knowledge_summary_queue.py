@@ -1,39 +1,14 @@
 """A summary round belongs to one original and its durable task, including after a split."""
 
-from collections import Counter
 import sqlite3
 
 import pytest
 
-from tests.test_knowledge_batch import restart, cancel
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service, submit, drain
+from tests.fixtures.manual_store import restart, cancel, repo
+from tests.fixtures.manual_worker import service, submit, drain, _answers, _waiting
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import catalog, knowledge_store as store, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.summary_policy import MissingSummary, EmptyMaterial
-
-
-def _answers(monkeypatch, results):
-    calls = Counter()
-    answer = worker.understand.understand
-
-    async def infer(client, slot, fragment, context):
-        key = fragment["text"].strip()
-        calls[key] += 1
-        if error := results.get(key):
-            raise error()
-        return await answer(client, slot, fragment, context)
-
-    monkeypatch.setattr(worker.understand, "understand", infer)
-    return calls
-
-
-def _waiting(queue):
-    job, = [job for job in queue.status() if job.get("summaryWait")]
-    assert job["status"] == "failed"
-    wait = job["summaryWait"]
-    assert wait["attempts"] == 3 and wait["location"]
-    return job, wait
 
 
 async def test_original_only_retry_is_bound_to_one_durable_task(service, repo, monkeypatch):

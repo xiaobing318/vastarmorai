@@ -9,7 +9,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-from tests.test_gateway_model import MODEL, clients
+from tests.fixtures.gateway import MODEL, clients
 from vastarmorai_service_manager.gateway_priority import InferenceHandoff
 
 

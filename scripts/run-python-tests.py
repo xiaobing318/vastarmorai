@@ -1,6 +1,7 @@
 """Run native regression tests with isolated, automatically removed artifacts."""
 from __future__ import annotations
 
+from collections import Counter
 import os
 import signal
 import subprocess
@@ -56,7 +57,20 @@ def run_worker(command: list[str], env: dict[str, str]) -> int:
         job.close()
 
 
-def main(arguments: list[str] | None = None) -> int:
+def _workers(environment: dict[str, str], *, full: bool) -> int:
+    """Parallelize full local Linux runs. Never recursively fan out nested test launchers."""
+    value = environment.pop("VASTARMORAI_TEST_WORKERS", "auto" if sys.platform == "linux" else "1")
+    if not full or any(environment.get(key, "").lower() in {"1", "true"} for key in ("CI", "GITHUB_ACTIONS")):
+        return 1
+    available = os.process_cpu_count() or 1
+    if value == "auto":
+        return min(8, max(1, available // 2))
+    if len(value) != 1 or value not in "12345678":
+        raise ValueError("VASTARMORAI_TEST_WORKERS must be auto or an integer from 1 to 8")
+    return min(available, int(value))
+
+
+def main(arguments: list[str] | None = None, *, full: bool = False) -> int:
     python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         print("Run vastarmorai-dev --Setup with dev and build dependency groups first.", file=sys.stderr)
@@ -64,6 +78,8 @@ def main(arguments: list[str] | None = None) -> int:
     from scripts.temporary_workspace import prepare_test_profile, temporary_workspace
 
     environment = os.environ.copy()
+    workers = _workers(environment, full=full)
+    pool = ["--local-workers", str(workers)] if workers > 1 else []
     # Allow a fast, executable scratch volume without changing the project or nested test runs.
     alternate = environment.pop("VASTARMORAI_TEST_ROOT", "")
     build_root = Path(alternate) if alternate else ROOT / "build"
@@ -82,15 +98,61 @@ def main(arguments: list[str] | None = None) -> int:
         environment["UV_CACHE_DIR"] = str(isolated / "uv-cache")
         environment["UV_PROJECT_ENVIRONMENT"] = str(ROOT / ".venv")
         environment["UV_PYTHON_DOWNLOADS"] = "never"
-        environment.pop("PYTEST_ADDOPTS", None)
-        environment.pop("PYTEST_PLUGINS", None)
+        for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_XDIST_WORKER",
+                    "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
+            environment.pop(key, None)
         environment.pop("PYTHONPATH", None)
         result = run_worker(
             [str(python), "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()), "--run-suite",
-             *(sys.argv[1:] if arguments is None else arguments), "--basetemp", str(isolated / "pytest")],
+             *pool, *(sys.argv[1:] if arguments is None else arguments), "--basetemp", str(isolated / "pytest")],
             env=environment,
         )
     return 130 if result in (-2, 130) else int(bool(result))
+
+
+class ParallelTests:
+    """Verify the controller received each collected test once, including setup skips."""
+
+    def __init__(self, workers: int):
+        self.workers = workers
+        self.collections = 0
+        self.ids = ()
+        self.match = True
+        self.setup = Counter()
+        self.outcome = Counter()
+        self.teardown = Counter()
+
+    def pytest_xdist_node_collection_finished(self, node, ids):
+        self.collections += 1
+        if self.collections == 1:
+            self.ids = tuple(ids)
+        elif self.ids != tuple(ids):
+            self.match = False
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "setup":
+            self.setup[report.nodeid] += 1
+            if report.skipped:
+                self.outcome[report.nodeid] += 1
+        elif report.when == "call":
+            self.outcome[report.nodeid] += 1
+        elif report.when == "teardown":
+            self.teardown[report.nodeid] += 1
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        if exitstatus or session.exitstatus:
+            return  # Preserve collection failures, worker crashes and interruption status.
+        expected = Counter(self.ids)
+        if not expected or not self.match or self.collections != self.workers or len(expected) != len(self.ids):
+            print("Parallel workers did not collect the same unique test ids", file=sys.stderr)
+            session.exitstatus = 1
+        for phase, received in (("setup", self.setup), ("outcome", self.outcome), ("teardown", self.teardown)):
+            if received != expected:
+                print(f"Parallel {phase} mismatch. Missing {list(expected - received)[:5]}, "
+                      f"unexpected or repeated {list(received - expected)[:5]}", file=sys.stderr)
+                session.exitstatus = 1
+        if not session.exitstatus:
+            print(f"\nVerified {len(expected)} unique tests across {self.workers} workers.", flush=True)
 
 
 def expected_skip(nodeid: str, reason: str, *, windows: bool) -> bool:
@@ -203,6 +265,18 @@ if __name__ == "__main__":
 
         plugins = [RequiredTests()] if os.environ.get("GITHUB_ACTIONS") == "true" else []
         options = ["--tb=short", "--durations=20"] if plugins else []
-        raise SystemExit(pytest.main([*options, *sys.argv[2:]], plugins=plugins))
+        args = sys.argv[2:]
+        if args[:1] == ["--local-workers"]:
+            import importlib.util
+
+            if not all(importlib.util.find_spec(name) for name in ("xdist", "execnet")):
+                sys.exit("Run vastarmorai-dev --Setup to install pytest-xdist and execnet "
+                         "or set VASTARMORAI_TEST_WORKERS=1.")
+            # On Windows the lifecycle fixture builds a frozen executable once per worker.
+            strategy = "loadfile" if os.name == "nt" else "worksteal"
+            plugins.append(ParallelTests(int(args[1])))
+            options += ["-n", args[1], "--dist", strategy, "--max-worker-restart=0"]
+            args = args[2:]
+        raise SystemExit(pytest.main([*options, *args], plugins=plugins))
     signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
     raise SystemExit(main())

@@ -7,10 +7,10 @@ import pytest
 from tests.evidence_fixtures import reviewed
 from tests.portable_materials import localize
 from tests.review_responses import paired
-from tests.test_knowledge_previews import _library, _search
-from tests.test_knowledge_readings import _blind, _reading, _source
-from tests.test_knowledge_search import _entry
-from tests.test_knowledge_store import _ID, _publish, _request, repo
+from tests.fixtures.manual_preview import _library, _search
+from tests.fixtures.manual_readings import _blind, _reading, _source
+from tests.fixtures.manual_search import _entry
+from tests.fixtures.manual_store import _ID, _publish, _request, repo
 from vastarmorai_mcp_materials import database, knowledge, knowledge_metrics as metrics, knowledge_previews as previews
 from vastarmorai_service_manager.materials_sync import backup, evidence_review, knowledge_decisions, ownership
 from vastarmorai_service_manager.materials_sync import knowledge_retained, veto

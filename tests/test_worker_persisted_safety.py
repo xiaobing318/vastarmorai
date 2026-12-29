@@ -2,13 +2,12 @@
 
 import pytest
 
-from tests import test_published_safety_embedded as embedded
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_markdown import _read_edition, _write_edition
-from tests.test_knowledge_published_safety import _limit
-from tests.test_knowledge_store import _ID, _withdraw, repo
-from tests.test_knowledge_worker import drain, service
-from tests.test_review_manual import _begin, _view
+from tests.fixtures import embedded
+from tests.fixtures.manual_store import restart, _ID, _withdraw, repo
+from tests.fixtures.manual_markdown import _read_edition, _write_edition
+from tests.fixtures.manual_veto import _limit
+from tests.fixtures.manual_worker import drain, service
+from tests.fixtures.manual_review import _begin, _view
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.fragment_scope import frame_key
 from vastarmorai_service_manager.materials_sync import (

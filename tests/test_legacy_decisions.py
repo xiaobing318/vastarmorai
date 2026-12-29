@@ -4,12 +4,11 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 
 import pytest
 
-from tests.test_knowledge_files import _picture, _record
-from tests.test_knowledge_store import _KEY
-from tests.test_knowledge_worker import service
-from tests.test_review_ledger import _checked, _OWNER
-from tests.test_review_manual import _copy, _publish, _request, _view, _AUTO, _CLAIM, _ID, _OTHER, _Publisher, repo
-from tests.test_review_priority import _body
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.manual_store import _KEY, _publish, _request, _ID, _OTHER, _Publisher, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.review_history import _checked, _OWNER, _body
+from tests.fixtures.manual_review import _copy, _view, _AUTO, _CLAIM
 from vastarmorai_mcp_materials import evidence_projection as proof
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import (

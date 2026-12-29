@@ -10,7 +10,7 @@ PUBLIC_MANUALS = (
 
 PRIVATE_DIRECTORIES = {".runtime", ".run", ".build-tools", ".venv", "logs", ".settings"}
 PRIVATE_FILENAMES = {
-    "admin-auth.json", "vastarmorai-secrets.json", "vastarmorai.local.json",
+    "admin-auth.json", "resource-monitor.json", "vastarmorai-secrets.json", "vastarmorai.local.json",
     "materials.registration.json", "materials.activation.json", "materials.migration.json",
     "materials.import.json", "materials-import-stop.json",
     "materials-vectors.registration.json", "materials-embedding.json",

@@ -5,28 +5,14 @@ import json
 
 import pytest
 
-from tests.portable_materials import localize
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_store import repo, Repository
-from tests.test_knowledge_summary_queue import _answers, _waiting
-from tests.test_knowledge_worker import service, submit, drain
+from tests.fixtures.manual_store import restart, repo, _migrate
+from tests.fixtures.manual_worker import _answers, _waiting, service, submit, drain
 from vastarmorai_mcp_materials import evidence_projection as evidence
 from vastarmorai_service_manager.materials_sync import (
-    backup, catalog, knowledge_admin, knowledge_store as store, knowledge_transfer as transfer, knowledge_undo,
+    catalog, knowledge_admin, knowledge_store as store, knowledge_transfer as transfer, knowledge_undo,
 )
-from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake, QueueMismatch
+from vastarmorai_service_manager.materials_sync.knowledge_intake import QueueMismatch
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
-
-
-def _migrate(repo, folder, *, version=None):
-    folder.mkdir()
-    target = Repository(folder / "materials.sqlite3")
-    backup.export_database(repo.path, target.path, version=version)
-    localize(target.path)
-    target.initialize(folder / "unused")
-    assert target.head().uuid != repo.head().uuid and not Intake(target).path.exists()
-    assert not target.knowledge_receipts()
-    return target
 
 
 def _check_reviewed_text(repo, uid, text, *, portable=True):
@@ -49,7 +35,7 @@ def _check_reviewed_text(repo, uid, text, *, portable=True):
 @pytest.mark.parametrize("single", [True, False])
 @pytest.mark.parametrize("outcome", ["waiting", "retained"])
 async def test_migration_never_grants_new_round(service, repo, tmp_path, monkeypatch, single, outcome):
-    from tests.test_knowledge_worker import service as create_worker
+    from tests.fixtures.manual_worker import service as create_worker
 
     runner, probe = service
     errors = {"waiting": MissingSummary}
@@ -142,7 +128,7 @@ async def test_unpublished_replacement_has_no_portable_hold(service, repo, tmp_p
 
 
 async def test_real_interruption_before_receipt_still_backfills(service, repo, tmp_path, monkeypatch):
-    from tests.test_knowledge_worker import service as create_worker
+    from tests.fixtures.manual_worker import service as create_worker
 
     runner, probe = service
     batch = submit(runner.queue, b"interrupted")

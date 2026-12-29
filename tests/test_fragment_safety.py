@@ -9,14 +9,15 @@ from tests import pixel_permissions
 
 from tests.evidence_fixtures import reviewed
 from tests.preview_upgrade import _sample_image
-from tests.test_filtered_evidence import _page
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_search import SETTINGS, _record
-from tests.test_knowledge_store import _ID, _PATH, _publish, _request, repo
-from tests.test_knowledge_vectors import settings
-from tests.test_materials_reviews import IMAGE, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _request as _review
-from tests.test_materials_xlsx import workbook
-from tests.test_official_previews import KEY, _approve, _search, _site
+from tests.fixtures.pipeline import _page
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_search import SETTINGS, _record
+from tests.fixtures.manual_store import _ID, _PATH, _publish, _request, repo
+from tests.fixtures.manual_vectors import settings
+from tests.fixtures.website_review import IMAGE, MODEL, _copy, _legacy_publish, _prepare, _request as _review, KEY
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.worksheets import workbook
+from tests.fixtures.website_previews import _approve, _search, _site
 from vastarmorai_mcp_materials import (
     database, knowledge, knowledge_previews, knowledge_vectors, official_previews, preview_candidates, vector_store,
 )

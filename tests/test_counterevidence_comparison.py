@@ -7,14 +7,13 @@ import pytest
 
 from tests.evidence_fixtures import assert_private_witness
 from tests.pipeline_responses import staged
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_readings import _blind, _proposal, _reading, _source
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, _prepare, _body
-from tests.test_official_understanding import Publisher
-from tests.test_product_images import package
-from tests.test_review_overlap import _scan, _decision, _visible
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_readings import _blind, _proposal, _reading, _source
+from tests.fixtures.manual_store import repo, _migrate
+from tests.fixtures.website_review import BRAND, IMAGE, KEY, _prepare, _body
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.website_sources import package
+from tests.fixtures.review_overlap import _scan, _decision, _visible
 from vastarmorai_mcp_materials import database, knowledge_metrics
 from vastarmorai_service_manager.materials_sync import (
     adapters, evidence_review as review, knowledge_files, knowledge_understand as u, knowledge_worker as worker,

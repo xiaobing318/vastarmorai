@@ -7,12 +7,10 @@ import pytest
 
 from tests.pipeline_responses import staged
 
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_summary_queue import _waiting
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_official_store import _copy, _install
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain as drain_official
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import _waiting, service, submit, drain
+from tests.fixtures.website_store import _copy, _install
+from tests.fixtures.website_worker import worker, drain as drain_official
 from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_store, knowledge_understand
 from vastarmorai_service_manager.materials_sync import official_understanding as official, official_wait
 from vastarmorai_service_manager.materials_sync.knowledge_understand import understand

@@ -10,13 +10,13 @@ import pytest
 from tests import pixel_permissions
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_previews import _library
-from tests.test_knowledge_search import HEAD, SETTINGS, _entry
-from tests.test_knowledge_store import _ID, _publish, _request, _withdraw, repo
-from tests.test_knowledge_vectors import _worker, settings
-from tests.test_materials_reviews import KEY
-from tests.test_official_previews import _search as official_search, _site
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_preview import _library
+from tests.fixtures.manual_search import HEAD, SETTINGS, _entry
+from tests.fixtures.manual_store import _ID, _publish, _request, _withdraw, repo
+from tests.fixtures.manual_vectors import _worker, settings
+from tests.fixtures.website_review import KEY
+from tests.fixtures.website_previews import _search as official_search, _site
 from vastarmorai_mcp_materials import database, embedding_client, knowledge, knowledge_vectors, preview_candidates, retrieval
 from vastarmorai_mcp_materials import preview_observations as visual
 from vastarmorai_mcp_materials.database_index import build_snapshot

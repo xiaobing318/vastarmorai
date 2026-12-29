@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from tests.test_installation import sandbox
+from tests.fixtures.setup import sandbox
 from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import installation, lifecycle_gate, maintenance_system, state
 from vastarmorai_service_manager.materials_sync import vision_calibration as calibration

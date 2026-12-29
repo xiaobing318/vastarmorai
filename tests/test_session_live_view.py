@@ -7,9 +7,9 @@ from threading import Event
 
 import pytest
 
-from tests.test_session_admin import PREFIX, clients, login, message, publish
-from tests.test_session_archive import body, packets
-from tests.test_session_tree_admin import allow_index_reads_only
+from tests.fixtures.session_admin import PREFIX, clients, message, publish, allow_index_reads_only
+from tests.admin_client import login
+from tests.fixtures.session_archive import body, packets
 from vastarmorai_service_manager import session_admin, session_archive
 from vastarmorai_service_manager.admin_auth import API_PATH
 

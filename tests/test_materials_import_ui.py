@@ -237,7 +237,7 @@ def test_running_service_is_checked_after_import_without_automatic_restart(engin
 @pytest.mark.parametrize("deny_cleanup", [False, True])
 def test_offline_desktop_imports_and_backs_up_without_models_or_automatic_start(
         engine, window, tmp_path, monkeypatch, deny_cleanup):
-    from tests.test_import_materials import deny_work_cleanup
+    from tests.fixtures.database import deny_work_cleanup
     from tests.materials_exchange import _DOCUMENT, _IMAGE, _KEY
     from vastarmorai_mcp_runtime.paths import bind_home, home_lease
     from vastarmorai_service_manager.materials_sync.backup import export_database

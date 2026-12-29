@@ -3,7 +3,7 @@
 import pytest
 
 from tests.pipeline_responses import staged
-from tests.test_knowledge_search import _search
+from tests.fixtures.manual_search import _search
 from vastarmorai_mcp_materials import database, evidence_projection
 from vastarmorai_service_manager.materials_sync import evidence_review, knowledge_understand, knowledge_worker
 

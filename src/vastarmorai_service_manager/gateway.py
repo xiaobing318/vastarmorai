@@ -27,7 +27,7 @@ import httpx
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_runtime.endpoints import positive_timeout
@@ -38,6 +38,7 @@ from . import __version__, lifecycle_gate, state
 from .config import gateway_capacity, read_json
 from .gateway_generation import GenerationProof, StreamBindings, TASK_HEADER, TURN_HEADER, grounded_chat
 from .gateway_relay import PublicRelayTransport
+from .gateway_stream import ProxyStream, ProxyStreamingResponse, disconnected, upload_chunks, while_connected
 from .gateway_health import MaterialsHealth
 from .gateway_priority import InferenceHandoff
 from .gateway_routes import LeasedRoutes, RouteRegistry
@@ -434,123 +435,6 @@ def parse_gateway_settings(raw: dict[str, Any]) -> GatewaySettings:
     )
 
 
-async def _disconnected(receive: Receive) -> None:
-    while (await receive())["type"] != "http.disconnect":
-        await asyncio.sleep(0)
-
-
-async def _while_connected[T](operation: Coroutine[Any, Any, T], closed: asyncio.Task[None]) -> T:
-    """Keep one ASGI reader from completed upload through response delivery."""
-    responding = asyncio.create_task(operation)
-    handed_off = False
-    try:
-        done, _ = await asyncio.wait((responding, closed), return_when=asyncio.FIRST_COMPLETED)
-        if responding not in done:
-            closed.result()
-            raise ClientDisconnect
-        result = responding.result()
-        if closed in done and isinstance(result, Response):
-            raise ClientDisconnect
-        if isinstance(result, _ProxyStreamingResponse):
-            # MCP and relay hand the response to Starlette after receiving headers.
-            result.listener = closed
-            handed_off = True
-        return result
-    finally:
-        if not handed_off:
-            with anyio.CancelScope(shield=True):
-                responding.cancel()
-                closed.cancel()
-                pending, _ = await asyncio.gather(responding, closed, return_exceptions=True)
-                # Upstream headers may arrive in the same turn as a disconnect or cancellation.
-                if isinstance(pending, _ProxyStreamingResponse):
-                    await pending.aclose()
-
-
-class _ProxyStreamingResponse(StreamingResponse):
-    """Own the upstream and optional proxy slot for the entire ASGI response."""
-
-    def __init__(self, content: AsyncIterator[bytes], *, upstream: httpx.Response, **kwargs: Any):
-        self.upstream = upstream
-        self.release_slot: Callable[[], None] | None = None
-        self.listener: asyncio.Task[None] | None = None
-        self._sending = False
-        self._closed = False
-        super().__init__(self._iterate(content), **kwargs)
-
-    async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            with anyio.CancelScope(shield=True):
-                if self.listener is not None:
-                    self.listener.cancel()
-                    await asyncio.gather(self.listener, return_exceptions=True)
-                await self.upstream.aclose()
-        finally:
-            if self.release_slot is not None:
-                self.release_slot()
-                self.release_slot = None
-
-    async def _iterate(self, content: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-        try:
-            async for chunk in content:
-                yield chunk
-        finally:
-            # Direct consumers finish here. ASGI still has the final body to send.
-            if not self._sending:
-                await self.aclose()
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        self._sending = True
-        try:
-            # Starlette would start another reader on ASGI 2.0 and wait for a
-            # failed send on 2.4. Continue watching even an idle upstream.
-            listener, self.listener = self.listener, None
-            if listener is None:
-                await super().__call__(scope, receive, send)
-            else:
-                await _while_connected(self.stream_response(send), listener)
-        finally:
-            # This also covers failure sending response.start, before iteration.
-            await self.aclose()
-
-
-async def _upload_chunks(body: BytesIO) -> AsyncIterator[bytes]:
-    """Avoid an extra full-size copy in the socket buffer or the retained httpx request."""
-    with body:
-        body.seek(0)
-        while chunk := body.read(256 * 1024):
-            yield chunk
-
-
-class _ProxyStream(httpx.AsyncByteStream):
-    """Finish the transport close if cancellation races httpx's automatic EOF close."""
-
-    def __init__(self, stream: httpx.AsyncByteStream):
-        self.stream = stream
-
-    def __aiter__(self) -> AsyncIterator[bytes]:
-        return self.stream.__aiter__()
-
-    async def aclose(self) -> None:
-        # httpx marks the response closed *before* awaiting the transport. A
-        # second response.aclose() cannot resume an interrupted transport close.
-        if sys.exception() is not None:
-            # Explicit cleanup already runs under a shield. Preserve the original
-            # stream exception as context if cleanup itself fails.
-            await self.stream.aclose()
-            return
-        closing = asyncio.create_task(self.stream.aclose())
-        try:
-            await asyncio.shield(closing)
-        except asyncio.CancelledError:
-            with anyio.CancelScope(shield=True):
-                await closing
-            raise
-
-
 @dataclass(slots=True)
 class _ModelExchange:
     """One owner for admission, upload, upstream headers and the downstream stream."""
@@ -594,7 +478,7 @@ class _ModelExchange:
                 body.write(payload)
                 body.truncate()
         response = await self.proxy._forward(self.request, self.target, body=body, inject_html=True)
-        if isinstance(response, _ProxyStreamingResponse):
+        if isinstance(response, ProxyStreamingResponse):
             # The same listener watches headers and the stream, even on ASGI 2.4
             # where StreamingResponse normally waits for the next failing send.
             try:
@@ -624,7 +508,7 @@ class _ModelExchange:
                     await error(scope, receive, send)
                     return
                 # Start the listener only after consuming the entire ASGI request.
-                await _while_connected(self._respond(body, send), asyncio.create_task(_disconnected(receive)))
+                await while_connected(self._respond(body, send), asyncio.create_task(disconnected(receive)))
 
 
 class GatewayProxy:
@@ -737,8 +621,8 @@ class GatewayProxy:
                         body.extend(chunk)
             except TimeoutError:
                 return JSONResponse({"error": "request_body_timeout"}, status_code=408)
-            response = await _while_connected(forward(bytes(body)), asyncio.create_task(_disconnected(request.receive)))
-            if isinstance(response, _ProxyStreamingResponse):
+            response = await while_connected(forward(bytes(body)), asyncio.create_task(disconnected(request.receive)))
+            if isinstance(response, ProxyStreamingResponse):
                 response.release_slot = slots.release
                 release_slot = False
             return response
@@ -804,7 +688,7 @@ class GatewayProxy:
                 url = checked_public_url(str(outgoing.url))
                 remote = await self.relay_client.send(outgoing, stream=True, follow_redirects=False)
                 if not remote.is_closed:
-                    remote.stream = _ProxyStream(remote.stream)
+                    remote.stream = ProxyStream(remote.stream)
                 if remote.next_request is None:
                     # Only the remote tool protocol and representation metadata
                     # belong on this origin. Never apply remote origin-wide policies.
@@ -814,7 +698,7 @@ class GatewayProxy:
                     response_headers["content-security-policy"] = "sandbox; default-src 'none'"
                     response_headers["x-content-type-options"] = "nosniff"
                     response_headers["service-worker-allowed"] = "/cors-proxy/"
-                    return _ProxyStreamingResponse(remote.aiter_bytes(), upstream=remote,
+                    return ProxyStreamingResponse(remote.aiter_bytes(), upstream=remote,
                                                    status_code=remote.status_code, headers=response_headers)
                 redirect = remote.next_request
                 await remote.aclose()
@@ -870,7 +754,7 @@ class GatewayProxy:
         content: bytes | AsyncIterator[bytes]
         if isinstance(body, BytesIO) and body.tell():
             headers["content-length"] = str(body.tell())
-            content = _upload_chunks(body)
+            content = upload_chunks(body)
         else:
             content = body if isinstance(body, bytes) else b""
         upstream_request = client.build_request(request.method, target, headers=headers, content=content)
@@ -898,7 +782,7 @@ class GatewayProxy:
 
         try:
             if not upstream.is_closed:
-                upstream.stream = _ProxyStream(upstream.stream)
+                upstream.stream = ProxyStream(upstream.stream)
             return await self._response(request, upstream, inject_html, task_token)
         except BaseException:
             # Response construction can fail before the streaming response takes ownership.
@@ -1054,7 +938,7 @@ class GatewayProxy:
                         await persist_evidence()
                     if retry_on_close:
                         request.scope.setdefault("state", {})["persistenceFailed"] = True
-        return _with_cookies(_ProxyStreamingResponse(
+        return _with_cookies(ProxyStreamingResponse(
             stream(),
             upstream=upstream,
             status_code=upstream.status_code,

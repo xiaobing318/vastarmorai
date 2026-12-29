@@ -2,20 +2,19 @@
 
 import pytest
 
-from tests import test_supplement_holds
-from tests.test_destination_website_drafts import _checkpoint, _save
-from tests.test_import_materials import profile
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_portable import _export
-from tests.test_materials_reviews import KEY, _body
-from tests.test_official_pending_safety import _CLAIM, _read, _site
-from tests.test_official_roundtrip import _draft, _switch
-from tests.test_official_stale_holds import _editions, _finish, _retry
-from tests.test_official_understanding import worker
-from tests.test_pruned_transfer_safety import _one, _refuse, _replace
-from tests.test_supplement_holds import _install
+from tests.fixtures import website_holds
+from tests.fixtures.website_review import _checkpoint, _save, KEY, _body
+from tests.fixtures.database import profile
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.export import _export
+from tests.fixtures.website_verification import _CLAIM, _read
+from tests.fixtures.website_previews import _site
+from tests.fixtures.website_worker import _draft, _switch, worker
+from tests.fixtures.website_rechecks import _editions, _finish, _retry
+from tests.fixtures.pending import _one, _refuse, _replace
+from tests.fixtures.website_holds import _install
 from vastarmorai_service_manager.materials_sync import official_history, official_store, official_understanding as official
 
 
@@ -43,7 +42,7 @@ async def test_return_to_the_first_of_two_images_restores_only_its_own_holds(rep
     engine, probe, ready, calls = await _editions(repo, worker, monkeypatch, verdict)
     _retry(engine)
     with monkeypatch.context() as replacement:
-        replacement.setattr(test_supplement_holds, "_picture", lambda: _picture(width=97))
+        replacement.setattr(website_holds, "_picture", lambda: _picture(width=97))
         _install(repo)
     official.request(engine.scheduler, repo.head().revision)
     await _finish(repo, engine, probe, "allowed")

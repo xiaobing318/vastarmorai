@@ -13,6 +13,7 @@ import psutil
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import lifecycle_gate
+from ..supervisor_shutdown import remaining
 from . import reasoning_policy, vision_model as model
 from .activity import ActivityProbe
 from .catalog import StaleRevision
@@ -103,16 +104,16 @@ class VisionRuntime:
         self._worker = threading.Thread(target=self._run, name="materials-vision", daemon=True)
         self._worker.start()
 
-    def stop(self) -> None:
+    def begin_stop(self) -> None:
         self._stop.set()
-        if self._worker:
-            from . import reviews
 
+    def stop(self, deadline: float | None = None) -> None:
+        self.begin_stop()
+        if self._worker:
             if self._worker.is_alive():
-                self._worker.join(timeout=35)
+                self._worker.join(timeout=remaining(deadline))
                 if self._worker.is_alive():
                     raise RuntimeError("资料视觉识别线程未停止")
-            reviews.flush(self.repository)
             self._worker = None
         self.repository.vision_model = ""
 
@@ -602,3 +603,8 @@ class VisionRuntime:
             reason = f"视觉识别不可用，请核对模型、投影和图片解码组件 ({type(exc).__name__})"
             self._report("unavailable", reason)
             self.scheduler.log.warning(reason)
+        finally:
+            # Include the cache lock and final disk write in the worker's join budget.
+            from . import reviews
+
+            reviews.flush(self.repository)

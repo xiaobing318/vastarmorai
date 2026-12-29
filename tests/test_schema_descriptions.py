@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_materials_repository import DOC, KEY
+from tests.fixtures.database import DOC, KEY
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_service_manager import cli, providers, state, update_delta, update_package
 from vastarmorai_service_manager.config import child_settings, load_config, read_json

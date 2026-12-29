@@ -5,7 +5,9 @@ export const reviewPageSize = 20;
 export const guideLimit = 1000;
 export const choices = ['accept', 'original', 'guide'] as const;
 export type Choice = typeof choices[number];
-export type SheetFilter = 'pending' | 'restricted' | 'all';
+export type SheetFilter = 'pending' | 'deferred' | 'restricted' | 'conflict' | 'all';
+export type Queue = Exclude<SheetFilter, 'all'> | 'automatic';
+export type ReviewCounts = Record<Queue, number>;
 
 export interface Sheet {
   sheetId: string;
@@ -13,7 +15,7 @@ export interface Sheet {
   title: string;
   path?: string;
   entryId?: string;
-  counts: { automatic: number; pending: number; restricted: number };
+  counts: ReviewCounts;
   restricted?: boolean;
   conflict?: boolean;
 }
@@ -28,6 +30,7 @@ export interface SheetItem {
   condition?: string;
   proof?: Proof;
   state: 'automatic' | 'pending' | 'restricted' | 'approved' | 'rejected' | 'revoked';
+  queue: Queue | null;
   choices: Choice[];
   reason?: string;
   original: {
@@ -48,7 +51,7 @@ interface Page<T> {
   items: T[];
 }
 
-export type Sheets = Page<Sheet>;
+export type Sheets = Page<Sheet> & { totals: ReviewCounts };
 export type SheetPage = Page<SheetItem> & Sheet & { snapshot: string };
 
 export interface Decision {
@@ -78,10 +81,29 @@ export interface Receipt {
 
 export function allowed(sheet: Sheet, item: SheetItem, choice: Choice) {
   if (sheet.restricted || sheet.conflict || !item.choices?.includes(choice)) return false;
+  if (item.queue === 'conflict' || item.proof?.decision === 'conflict') return false;
   if (item.state === 'restricted') return choice === 'guide';
-  if (item.proof?.decision === 'conflict') return false;
   if (item.state === 'pending') return true;
   return choice !== 'accept' && (item.state === 'automatic' || item.state === 'approved');
+}
+
+export function batchEligible(scope: SheetFilter, sheet: Sheet, item: SheetItem) {
+  return scope === 'pending' && item.queue === 'pending' && item.state === 'pending' && allowed(sheet, item, 'accept');
+}
+
+export function queueLabel(queue: Queue, t: Localize) {
+  switch (queue) {
+    case 'pending': return t('待处理', 'Pending');
+    case 'conflict': return t('证据冲突', 'Conflicting evidence');
+    case 'deferred': return t('已搁置', 'Deferred');
+    case 'restricted': return t('受限', 'Restricted');
+    case 'automatic': return t('自动通过', 'Auto-approved');
+  }
+}
+
+export function validCounts(a: ReviewCounts, b: ReviewCounts = a) {
+  return (['pending', 'conflict', 'deferred', 'restricted', 'automatic'] as const)
+    .every(key => Number.isSafeInteger(a?.[key]) && a[key] >= 0 && a[key] === b?.[key]);
 }
 
 // Build the local image path from the pinned sheet. Never fetch a URL supplied by an original.
@@ -158,12 +180,9 @@ export function validReceipt(id: string, reply: Receipt, chunks?: ReviewChunk[])
   return ['queued', 'processing', 'done', 'failed', 'aborted', 'expired'].includes(reply.state);
 }
 
-export function sheetCounts({ counts }: Sheet, t: Localize) {
-  return [
-    t('自动通过', 'Auto-approved') + ' ' + counts.automatic,
-    t('待定', 'Pending') + ' ' + counts.pending,
-    t('受限', 'Restricted') + ' ' + counts.restricted,
-  ].join(' · ');
+export function sheetCounts({ counts }: Pick<Sheet, 'counts'>, t: Localize) {
+  return (['pending', 'conflict', 'deferred', 'restricted', 'automatic'] as const)
+    .map(queue => queueLabel(queue, t) + ' ' + counts[queue]).join(' · ');
 }
 
 const reasons: Record<string, string> = {

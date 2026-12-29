@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests import test_materials_reviews as official
+from tests.fixtures import website_review as official
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, _request, repo
+from tests.fixtures.website_review import site
+from tests.fixtures.website_previews import _approve, _piece, _search, _site
 from tests.document_inputs import mock_upload
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
-from tests.test_materials_reviews import site
-from tests.test_official_previews import _approve, _piece, _search, _site
 from vastarmorai_mcp_materials import official_previews
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_intake, knowledge_store, preview_continuity, preview_refs as refs, preview_store as store,

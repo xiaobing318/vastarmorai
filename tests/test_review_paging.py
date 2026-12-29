@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import repo, _publish
-from tests.test_materials_reviews import IMAGE, ORIGIN, _prepare, _witnesses
-from tests.test_official_previews import _site
-from tests.test_review_manual import _copy, _graphic, _OTHER
-from tests.test_knowledge_understand import PNG
+from tests.fixtures.manual_inputs import _picture, PNG
+from tests.fixtures.manual_store import repo, _publish, _OTHER
+from tests.fixtures.website_review import IMAGE, _prepare, _witnesses
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_previews import _site
+from tests.fixtures.manual_review import _copy, _graphic
 from vastarmorai_mcp_materials import database, database_index, evidence_projection as evidence, official_copies
 from vastarmorai_service_manager.materials_sync import (
     adapters, catalog, preview_raster, preview_store, review_manual, review_official, review_sheets as sheets,
@@ -89,17 +89,26 @@ def test_hundreds_of_documents_are_not_reparsed_for_every_request(repo, monkeypa
     head = repo.head()
     bound = head.active, head.revision
     calls = _counts(monkeypatch)
-    first = sheets.listing(repo, channel, *bound)
+    first = sheets.listing(repo, channel, *bound, state="deferred")
     assert first["total"] == count
+    assert first["totals"] == dict(pending=0, conflict=0, deferred=count, restricted=0,
+                                   automatic=count if channel == "manual" else 0)
     unit = "_points" if channel == "manual" else "_page"
     assert calls[unit] == count and not calls["_blocked_frames"]
     calls.clear()
-    second = sheets.listing(repo, channel, *bound, page=2)
+    # In the previous queue, all 200 witnessed but uncertain facts occupied the default inbox.
+    inbox = sheets.listing(repo, channel, *bound)
+    assert inbox["total"] == 0 and inbox["totals"] == first["totals"]
+    first["totals"].clear()
+    second = sheets.listing(repo, channel, *bound, state="deferred", page=2)
+    assert second["totals"] == inbox["totals"]
     assert second["total"] == count and first["items"][0] not in second["items"]
     assert not calls
     uid = first["items"][0]["sheetId"]
     detail = sheets.detail(scheduler, uid, *bound)
     assert calls[unit] == 1 and calls["build_snapshot"] <= 1
+    assert detail["counts"] == first["items"][0]["counts"]
+    assert [r["queue"] for r in detail["items"] if r["state"] == "pending"] == ["deferred"]
     row = detail["items"][0]
     assert row["original"]["preview"]
     for _ in range(2):
@@ -117,25 +126,28 @@ def test_simultaneous_first_pages_are_isolated_and_preserve_cross_document_dispu
     calls = _counts(monkeypatch)
 
     def fetch(n):
-        return sheets.listing(repo, "manual", *bound, state="restricted", page=n, page_size=1)
+        return sheets.listing(repo, "manual", *bound, state="conflict", page=n, page_size=1)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         first, second, again, other = pool.map(fetch, (1, 2, 1, 2))
     assert first == again and second == other and first["total"] == 2
+    inbox = sheets.listing(repo, "manual", *bound)
+    assert inbox["total"] == 2 and inbox["totals"]["conflict"] == 2
+    assert sheets.listing(repo, "manual", *bound, state="restricted")["total"] == 0
     assert calls["_points"] == 2
-    first["items"][0]["counts"]["restricted"] = 0
+    first["items"][0]["counts"]["conflict"] = 0
     assert fetch(1) == again and fetch(1) != first
     scheduler = SimpleNamespace(repository=repo, vision=None)
     for page in (again, second):
         detail = sheets.detail(scheduler, page["items"][0]["sheetId"], *bound)
-        assert detail["counts"]["restricted"] == 1
+        assert detail["counts"]["conflict"] == 1
         assert not detail["items"][0]["choices"]
     assert calls["_points"] == 4
     _publish(repo, _copy(repo, ["澄海额定功耗为 120 W"], uid=_OTHER))
     with pytest.raises(catalog.StaleRevision):
         fetch(1)
     active = repo.head()
-    assert sheets.listing(repo, "manual", active.active, active.revision)["total"] == 2
+    assert sheets.listing(repo, "manual", active.active, active.revision, state="deferred")["total"] == 2
 
 
 def test_manual_witness_is_verified_once_per_point_and_reloaded_on_the_next_read(repo, monkeypatch):
@@ -168,7 +180,7 @@ def test_private_denial_or_policy_change_during_render_invalidates_a_warm_docume
     scheduler.vision = SimpleNamespace(identities={"visual": "test"}, execution={}, _stage_epoch={})
     head = repo.head()
     bound = head.active, head.revision
-    first = sheets.listing(repo, "manual", *bound)["items"][0]
+    first = sheets.listing(repo, "manual", *bound, state="deferred")["items"][0]
     target = scheduler, first["sheetId"], *bound
     detail = sheets.detail(*target)
     item = detail["items"][0]
@@ -201,7 +213,7 @@ def test_current_private_official_rejection_invalidates_counts_and_snapshots_wit
     scheduler = _seed(repo, "official", 2)
     head = repo.head()
     bound = head.active, head.revision
-    first = sheets.listing(repo, "official", *bound)["items"][0]
+    first = sheets.listing(repo, "official", *bound, state="deferred")["items"][0]
     target = scheduler, first["sheetId"], *bound
     detail = sheets.detail(*target)
     key = detail["items"][0]["itemId"]
@@ -214,7 +226,7 @@ def test_current_private_official_rejection_invalidates_counts_and_snapshots_wit
             slot.queue = None
             slot.save()
     assert repo.head() == head
-    assert sheets.listing(repo, "official", *bound)["total"] == 1
+    assert sheets.listing(repo, "official", *bound, state="deferred")["total"] == 1
     assert sheets.detail(*target)["items"][0]["state"] == "rejected"
     with pytest.raises(catalog.StaleRevision):
         sheets.checked(*target, head.epoch, detail["snapshot"])
@@ -226,7 +238,7 @@ def test_cold_and_warm_manual_previews_retain_official_exclusions_for_same_bytes
     scheduler = SimpleNamespace(repository=repo, vision=None)
     head = repo.head()
     bound = head.active, head.revision
-    row, = sheets.listing(repo, "manual", *bound)["items"]
+    row, = sheets.listing(repo, "manual", *bound, state="deferred")["items"]
     for _ in range(2):
         detail = sheets.detail(scheduler, row["sheetId"], *bound)
         assert all("preview" not in entry["original"] for entry in detail["items"])
@@ -241,13 +253,13 @@ def test_direct_official_link_resolves_one_page_without_a_prior_listing(repo, mo
     calls = _counts(monkeypatch)
     detail = sheets.detail(scheduler, key, head.active, head.revision)
     assert calls["_page"] == 1 and detail["items"][0]["original"]["preview"]
-    assert sheets.listing(repo, "official", head.active, head.revision)["total"] == 6
+    assert sheets.listing(repo, "official", head.active, head.revision, state="deferred")["total"] == 6
 
 
 def test_reused_imported_frames_are_superseded_by_a_new_private_queue(repo, monkeypatch):
     _publish(repo, _graphic(repo))
     head = repo.head()
-    row, = sheets.listing(repo, "manual", head.active, head.revision)["items"]
+    row, = sheets.listing(repo, "manual", head.active, head.revision, state="deferred")["items"]
     target = SimpleNamespace(repository=repo, vision=None), row["sheetId"], head.active, head.revision
     calls = _counts(monkeypatch)
     detail = sheets.detail(*target)
@@ -261,3 +273,24 @@ def test_reused_imported_frames_are_superseded_by_a_new_private_queue(repo, monk
         db.execute("INSERT INTO preview_disabled VALUES (?)", (item["original"]["sha256"],))
     with pytest.raises(catalog.StaleRevision):
         sheets.preview(*request)
+
+
+@pytest.mark.parametrize("flush", [True, False])
+def test_same_revision_private_generation_invalidates_even_an_unchanged_sheet(repo, flush):
+    scheduler = _seed(repo, "official", 2)
+    head = repo.head()
+    bound = head.active, head.revision
+    first = sheets.listing(repo, "official", *bound, state="all")["items"][0]
+    target = scheduler, first["sheetId"], *bound
+    before = sheets.detail(*target)
+    with reviews_cache.reading(repo.path) as (db, current):
+        slot = reviews_cache.local(db, current)
+        # A different original was interpreted. No new denial changes the preview.
+        slot.data["images"]["f" * 64] = {"text": "另一个原件的读取结果", "error": ""}
+        slot.queue = None
+        slot.save(flush=flush)
+    assert repo.head() == head
+    assert before["items"] == sheets.detail(*target)["items"]
+    with pytest.raises(catalog.StaleRevision):
+        sheets.checked(*target, head.epoch, before["snapshot"])
+    assert sheets.listing(repo, "official", *bound)["totals"]["deferred"] == 2

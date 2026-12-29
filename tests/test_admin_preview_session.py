@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.requests import ClientDisconnect
 
-from tests.test_materials_admin import BASE, PASSWORD, _browser, _login, server
+from tests.fixtures.materials_admin import BASE, PASSWORD, _browser, _login, server
 from vastarmorai_service_manager import admin_auth
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.materials_sync import knowledge_admin, review_admin

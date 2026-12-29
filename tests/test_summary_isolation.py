@@ -4,14 +4,12 @@ from collections import Counter
 
 import pytest
 
-from tests.test_knowledge_files import _picture, _record
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_summary import Reading
-from tests.test_knowledge_worker import drain, service, submit
-from tests.test_official_gaps import _attach
-from tests.test_official_store import _IMAGE
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain as finish, restart
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_summaries import Reading
+from tests.fixtures.manual_worker import drain, service, submit
+from tests.fixtures.website_store import _attach, _IMAGE
+from tests.fixtures.website_worker import worker, drain as finish, restart
 from vastarmorai_mcp_materials.fragment_scope import checked_part, isolated_copy
 from vastarmorai_service_manager.materials_sync import (
     knowledge_files, knowledge_store as store, knowledge_understand as model, official_store,
@@ -148,8 +146,8 @@ async def test_only_the_optional_paired_chart_detail_keeps_summary_but_never_reo
 
 
 async def test_real_mcp_keeps_independent_pdf_text_without_the_mixed_page_summary(repo, service, monkeypatch):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_search import CONFIG
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_search import CONFIG
     from vastarmorai_mcp_materials.config import load_server_config
     from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
 

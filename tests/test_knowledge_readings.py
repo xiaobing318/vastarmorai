@@ -6,29 +6,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.review_responses import official_draft, paired, response as verdict
-from tests.test_knowledge_previews import _library, _search
+from tests.fixtures.manual_preview import _library, _search
+from tests.fixtures.manual_readings import _reading, _source, _proposal, _blind
 from vastarmorai_mcp_materials.knowledge_metrics import visual_key
 from vastarmorai_service_manager.materials_sync import evidence_review as review
 from vastarmorai_service_manager.materials_sync import knowledge_understand as understand, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync import official_understanding as official
 from vastarmorai_service_manager.materials_sync.vision import _Pause
-
-
-def _reading(**changes):
-    return {"subject": "ORIOLE", "condition": "QUIET", "metric": "排量", "value": "+18.60", "unit": "L/min", **changes}
-
-
-def _source(**changes):
-    return {"location": "图片 总览", "image": b"synthetic visual", "text": "", "records": [], **changes}
-
-
-def _proposal(*facts):
-    return json.dumps({"summary": "未核实的解释不得作为独立证据", "blocked": False,
-                       "facts": facts, "uncertain": ""}, ensure_ascii=False)
-
-
-def _blind(*facts, blocked=False):
-    return json.dumps({"blocked": blocked, "facts": facts}, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("count", [11, 16])

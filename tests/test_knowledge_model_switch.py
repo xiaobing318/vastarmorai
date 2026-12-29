@@ -5,11 +5,10 @@ from collections import deque
 
 import pytest
 
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_retained import _controlled
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import drain, service, submit
+from tests.fixtures.manual_store import restart, repo
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_rechecks import _controlled
+from tests.fixtures.manual_worker import drain, service, submit
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 

@@ -9,11 +9,12 @@ from pathlib import PurePosixPath
 import httpx
 import pytest
 
-from tests import document_inputs as inputs, test_knowledge_files as fixtures
+from tests import document_inputs as inputs
+from tests.fixtures import manual_inputs as fixtures
+from tests.fixtures.manual_store import repo
+from tests.fixtures.vision import _stream
+from tests.fixtures.website_sources import package
 from tests.review_responses import supported
-from tests.test_knowledge_store import repo
-from tests.test_materials_vision import _stream
-from tests.test_product_images import package
 from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_understand, knowledge_worker
 from vastarmorai_service_manager.materials_sync import official_understanding, vision_model
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN

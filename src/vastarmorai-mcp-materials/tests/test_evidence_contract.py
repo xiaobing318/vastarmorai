@@ -10,7 +10,7 @@ from starlette.testclient import TestClient
 from vastarmorai_mcp_materials.server import create_mcp
 
 from .helpers import make_config, write_material
-from .test_mcp_server import MCP_HEADERS, _initialize_session, _sse_json
+from .protocol import MCP_HEADERS, _initialize_session, _sse_json
 
 
 def _call_support(

@@ -9,45 +9,12 @@ import pytest
 
 from tests.document_inputs import document, mock_upload, scan_pdf
 from tests.pipeline_responses import staged
-from tests.test_knowledge_files import _mixed_pdf, _picture, _record
-from tests.test_knowledge_understand import _stream
+from tests.fixtures.manual_inputs import _mixed_pdf, _picture, _record, _stream
+from tests.fixtures.manual_summaries import Reading
 from vastarmorai_service_manager.materials_sync import knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.knowledge_files import SUPPORTED_SUFFIXES, _MAX_TEXT
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 from vastarmorai_service_manager.materials_sync.vision import _Pause
-
-
-class Reading:
-    """Reopen only durable checkpoint data between attempts, as a restarted worker would."""
-
-    def __init__(self, item, decide):
-        self.item = item
-        self.initial = worker.initial(item, lambda: False)
-        assert self.initial["state"] == "pending" and self.initial["fragments"] == []
-        self.decide = decide
-        self.seen = Counter()
-        self.saved = None
-
-    def save(self, checkpoint):
-        self.saved = deepcopy(checkpoint)
-
-    @staged
-    async def generate(self, request):
-        if request.purpose == "verify":
-            return '{"blocked":false,"facts":[]}'
-        if request.func is worker.understand.synthesize:
-            return "综合说明"
-        part = request.keywords.get("fragment") or request.keywords["overview"]
-        label = part["location"]
-        self.seen[label] += 1
-        summary = self.decide(label, self.seen[label])
-        result = {**worker.understand.extract(part), "summary": summary}
-        return [result] if request.func is worker.understand.understand_chart else result
-
-    async def read(self, attempt, *, model="v1", visual="v1"):
-        return await worker.interpret(self.item, self.initial, deepcopy(self.saved),
-                                      {"text": model, "visual": visual}, self.generate,
-                                      self.save, lambda: False, attempt=attempt)
 
 
 def _text():
@@ -221,7 +188,7 @@ async def test_policy_change_rechecks_generated_content_but_keeps_explicit_skips
 
 @pytest.mark.parametrize("gap", [EmptyMaterial, MissingSummary])
 async def test_incomplete_pdf_frame_is_never_context_or_synthesis_input(monkeypatch, gap):
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
     from vastarmorai_service_manager.materials_sync import knowledge_files
 
     pytest.importorskip("PySide6.QtPdf")
@@ -270,7 +237,7 @@ async def test_incomplete_pdf_frame_is_never_context_or_synthesis_input(monkeypa
 
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_partial_missing_projector_is_recoverable_on_the_identical_source(legacy):
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
 
     pytest.importorskip("PySide6.QtPdf")
     reader = Reading({"name": "部分.pdf", "data": _pdf(), "related": {}}, lambda *_: "可读")

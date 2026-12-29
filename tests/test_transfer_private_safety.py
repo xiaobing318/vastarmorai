@@ -2,13 +2,12 @@
 
 import pytest
 
-from tests import test_review_manual as manual
-from tests.test_knowledge_frames import _item
-from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _withdraw, repo
-from tests.test_manual_preview_frames import _png
-from tests.test_materials_portable import _export
-from tests.test_pending_safety import _pending, _reading
-from tests.test_pruned_transfer_safety import _one, _refuse, _replace
+from tests.fixtures import manual_review as manual
+from tests.fixtures.manual_uploads import _item
+from tests.fixtures.manual_store import _ID, _OTHER, _PATH, _publish, _withdraw, repo
+from tests.fixtures.layout import _png
+from tests.fixtures.export import _export
+from tests.fixtures.pending import _pending, _reading, _one, _refuse, _replace
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_retained as retained, knowledge_store, portable, review_manual, veto,

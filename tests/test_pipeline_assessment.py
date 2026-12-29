@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from tests.test_knowledge_store import repo
+from tests.fixtures.manual_store import repo
 from vastarmorai_service_manager.materials_sync import knowledge_understand, knowledge_worker
 from vastarmorai_service_manager.materials_sync import official_understanding as official
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
@@ -132,7 +132,7 @@ def test_duplicate_native_table_rows_start_unapproved_and_keep_physical_numbers(
 async def test_normal_stream_replies_choose_actual_efforts_and_resend_original(screen, purposes):
     import httpx
 
-    from tests.test_knowledge_understand import _stream
+    from tests.fixtures.manual_inputs import _stream
     from vastarmorai_service_manager.materials_sync import vision_model
     from vastarmorai_service_manager.materials_sync.pipeline import analysis, contracts
 

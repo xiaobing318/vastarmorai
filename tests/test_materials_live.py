@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager, contextmanager
 import io
 import json
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -71,14 +70,19 @@ def test_stats_keeps_collection_but_omits_content(monkeypatch, tmp_path, capsys,
 
 @pytest.mark.parametrize("exit_reason", [None, KeyboardInterrupt, SystemExit, TimeoutError])
 def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monkeypatch, capsys):
-    gateway = "http://127.0.0.1:19001"
-    runtime = {"runId": "run-test", "endpoints": {"gateway": gateway, "admin": "http://127.0.0.1:19002"}}
+    gateway = "http://gateway.test"
+    launcher = tmp_path / "隔离 启动器" / "vastarmorai-cli"
+    args = SimpleNamespace(cli=launcher, package=None, work_root=tmp_path / "build", model="fixture-vision")
+    runtime = {"runId": "run-test", "endpoints": {"gateway": gateway, "admin": "http://admin.test"}}
     closed = []
+    login = None
     secret = "local-test-password"
 
     @contextmanager
     def fake_deployment(cli, root, args, snapshot, *, key):
-        assert cli == Path("/usr/bin/vastarmorai-cli") and key and not snapshot
+        nonlocal login
+        assert cli == launcher and key and not snapshot
+        login = root.parent / "browser-login"
         runtime["configPath"] = str(root / "home/config/vastarmorai.json")
         try:
             yield None, gateway, root / "home/data/profile/materials.sqlite3", secret
@@ -86,8 +90,7 @@ def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monke
             closed.append(True)
 
     def inside(client, gateway, db, key, *, model):
-        assert model == "Qwen3.8-27B"
-        login = db.parents[4] / "browser-login"
+        assert model == args.model
         assert login.read_text() == secret
         if os.name != "nt":
             assert login.stat().st_mode & 0o777 == 0o600
@@ -100,11 +103,11 @@ def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monke
     monkeypatch.setattr(live, "console", inside)
     if exit_reason:
         with pytest.raises(exit_reason):
-            live.run(SimpleNamespace(package=None, work_root=tmp_path / "build", model="Qwen3.8-27B"))
+            live.run(args)
     else:
-        live.run(SimpleNamespace(package=None, work_root=tmp_path / "build", model="Qwen3.8-27B"))
+        live.run(args)
     assert closed == [True]
-    assert not list((tmp_path / "build").iterdir())
+    assert not list(args.work_root.iterdir())
     assert secret not in capsys.readouterr().out
 
 

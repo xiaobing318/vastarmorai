@@ -8,7 +8,7 @@ import time
 import httpx
 import pytest
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client
+from tests.fixtures.gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client
 from vastarmorai_service_manager.admin_listener import AdminListener
 from vastarmorai_service_manager.gateway import create_gateway_app
 from vastarmorai_service_manager.processes import identity

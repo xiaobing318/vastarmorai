@@ -143,6 +143,9 @@ def test_environment_ignores_external_selection_and_keeps_caches_local(tmp_path:
     assert env["UV_CACHE_DIR"] == str(tmp_path / "build/cache/uv")
     assert env["UV_PYTHON_DOWNLOADS"] == "never"
     assert not {"UV_INDEX_URL", "UV_PYTHON", "PYTHONPATH", "VIRTUAL_ENV", "PYTHONHOME"} & env.keys()
+    offline = setup.environment(config, {**inherited, "UV_OFFLINE": "true", "npm_config_offline": "true"})
+    assert offline["UV_OFFLINE"] == "1" and offline["npm_config_offline"] == "true"
+    assert "UV_INDEX_URL" not in offline
 
 
 @pytest.mark.parametrize("windows", [True, False])

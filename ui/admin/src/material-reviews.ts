@@ -1,16 +1,28 @@
-import type { Overview, ReviewDecision, Reviews, ReviewStatus } from './materials';
+import type { ReviewCounts } from './review-sheets';
+import type { Localize } from './api';
+import type { ReviewDecision, Reviews, ReviewStatus } from './materials';
 
-export const reviewScopes = ['pending', 'unverified'] as const;
+export const reviewScopes = ['pending', 'deferred', 'restricted'] as const;
 export type ReviewScope = typeof reviewScopes[number];
 export type ReviewFilter = ReviewStatus | 'unverified';
 type Item = Reviews['items'][number];
 
-// The API's pending total includes candidates that lack independent verification.
-export function reviewTotals(counts: Overview['reviewCounts']) {
+// The default document filter covers both explicit decisions and conflicts.
+// Count occurrences across all sheets, independently of document pagination.
+export function reviewTotals(counts?: ReviewCounts) {
   return {
-    pending: counts ? Math.max(0, counts.pending - (counts.unverifiedCount ?? 0)) : undefined,
-    unverified: counts?.unverifiedCount,
+    pending: counts ? counts.pending + counts.conflict : undefined,
+    deferred: counts?.deferred,
+    restricted: counts?.restricted,
   };
+}
+
+export function scopeLabel(scope: ReviewScope, t: Localize) {
+  switch (scope) {
+    case 'pending': return t('需处理', 'Needs attention');
+    case 'deferred': return t('已搁置', 'Deferred');
+    case 'restricted': return t('受限事实', 'Restricted facts');
+  }
 }
 
 function verified(item: Item) {

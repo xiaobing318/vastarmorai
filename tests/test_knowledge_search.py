@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.evidence_fixtures import accepted, reviewed
+from tests.fixtures.manual_search import ROOT, CONFIG, SETTINGS, HEAD, _record, _entry, _search
 from vastarmorai_mcp_materials import database, knowledge
 from vastarmorai_mcp_materials.config import MaterialSettings, load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, TOOL_CATEGORIES, create_mcp
@@ -19,30 +20,6 @@ from vastarmorai_service_manager.config import gateway_configuration
 from vastarmorai_service_manager.gateway_generation import grounded_chat
 from vastarmorai_service_manager.materials_sync import knowledge_store
 from vastarmorai_service_manager.materials_sync.repository import Repository
-
-
-ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.json"
-SETTINGS = MaterialSettings(Path("."), 5, 10, 6000, 24000)
-HEAD = database.Head(2, 1, None, 5, "0" * 32)
-
-
-def _record(cards=2, median=143.1, **changes):
-    return {"source": "A1", "model": "Qwen4-35B-A3B", "quantization": "Q6_K", "gpu": "Radeon AI PRO R9700",
-            "mode": "native", "split": "", "channel": "batched", "category": "", "metric": "total_tps",
-            "pp": 2048, "tg": 128, "ctx": 98304, "concurrency": 8, "sample_count": 1, "rounds": 1,
-            "minimum": median, "median": median, "maximum": median, "cards": cards, **changes}
-
-
-def _entry(facts=(), *, dataset="本机", records=(), **part):
-    return reviewed({"dataset": dataset, "name": "private.pdf", "overview": "未核实概述", "fragments": [
-        {"facts": list(facts), "records": list(records), "visual": True, "location": "第一页", **part},
-    ]})
-
-
-def _search(items, query, *, settings=SETTINGS, limit=5):
-    result = knowledge.search(settings, HEAD, items, query, limit)
-    return "\n".join(row["content"] for row in result["results"])
 
 
 @pytest.mark.parametrize("address", [
@@ -551,7 +528,7 @@ def test_picture_followup_keeps_unmarked_chart_or_pdf_alongside_ordinary_photo(r
 
 @pytest.mark.parametrize("ext", ["txt", "md", "csv", "png", "jpg"])
 def test_neighbor_hit_cannot_bypass_approval_subject_or_mode(monkeypatch, ext):
-    from tests.test_knowledge_files import _picture
+    from tests.fixtures.manual_inputs import _picture
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
     from vastarmorai_service_manager.materials_sync.knowledge_understand import extract
 

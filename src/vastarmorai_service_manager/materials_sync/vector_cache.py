@@ -12,6 +12,7 @@ from vastarmorai_mcp_materials import database, retrieval, vector_store as store
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
 from .. import state
+from ..state import publish_new as _publish
 
 
 _SCHEMA = f"""
@@ -66,24 +67,6 @@ def _registered(path: Path, *, allow_damage: bool = False) -> bool:
 def is_owned(path: Path) -> bool:
     """Uninstall requires a valid SQLite header as well as the file registration."""
     return _registered(path)
-
-
-def _publish(source: Path, target: Path) -> None:
-    """Use the same atomic no-overwrite primitive as package installation."""
-    if os.name == "nt":
-        source.rename(target)
-        return
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(libc, "renameat2"):
-        raise OSError("向量缓存需要支持原子发布的文件系统")
-    rename = libc.renameat2
-    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    # AT_FDCWD and RENAME_NOREPLACE prevent replacing a concurrent creation.
-    if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(target))
 
 
 def _sync_parent(path: Path) -> None:

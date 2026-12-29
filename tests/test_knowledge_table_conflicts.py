@@ -5,11 +5,11 @@ import json
 import pytest
 
 from tests.evidence_fixtures import accepted
-from tests.test_knowledge_previews import _library, _search
-from tests.test_knowledge_search import CONFIG, _entry
-from tests.test_knowledge_store import _ID, _OTHER, _Publisher, _publish, _request, repo
-from tests.test_knowledge_tables import _fragments
-from tests.test_review_manual import _apply, _copy
+from tests.fixtures.manual_preview import _library, _search
+from tests.fixtures.manual_search import CONFIG, _entry
+from tests.fixtures.manual_store import _ID, _OTHER, _Publisher, _publish, _request, repo
+from tests.fixtures.manual_tables import _fragments
+from tests.fixtures.manual_review import _apply, _copy
 from vastarmorai_mcp_materials import database, knowledge, knowledge_conflicts, knowledge_previews
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp

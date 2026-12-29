@@ -7,21 +7,20 @@ from contextlib import asynccontextmanager
 from functools import partial
 from hashlib import sha256
 import json
-import logging
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
-from tests.test_materials_reviews import CURRENT, site as reviewed_site
-from tests.test_vision_wave import server as wave_server
+from tests.fixtures.website_review import CURRENT, site as reviewed_site
+from tests.fixtures.vision_wave import server as wave_server
+from tests.fixtures.vision import _stream, _runtime
 from vastarmorai_service_manager import materials_sync
 from vastarmorai_service_manager.materials_sync import vision, vision_model as model, vision_wave
-from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
 from vastarmorai_service_manager.preset import render_preset
-from vastarmorai_service_manager.request_gate import Writes
 
 
 def test_projector_and_weights_both_affect_recognition(tmp_path):
@@ -92,11 +91,6 @@ def test_only_bounded_rasters_are_passed_to_llama(monkeypatch, fmt, size, expect
             bounds.setattr(model, key, bound)
             with pytest.raises(model.InvalidImage):
                 model.raster(raw)
-
-
-def _stream(text, finish="stop"):
-    values = [{"delta": {"content": text}}, {"delta": {}, "finish_reason": finish}]
-    return "".join("data: " + json.dumps({"choices": [v]}) + "\n\n" for v in values) + "data: [DONE]\n\n"
 
 
 @pytest.mark.parametrize("port", [80, 10808])
@@ -283,19 +277,6 @@ async def test_release_requires_repeated_idle_slot_observations(monkeypatch):
     assert probe.await_count == len(states)
 
 
-def _runtime(hybrid=False):
-    log = logging.getLogger("test-vision")
-    embedding = EmbeddingRuntime(hybrid, log)
-    head = SimpleNamespace(revision="rev")
-    repo = SimpleNamespace(vision_model="model", head=lambda: head)
-    scheduler = SimpleNamespace(embedding=embedding, available=True, repository=repo,
-                                submit=Mock(), log=log, settings=lambda: {"idleSeconds": 5})
-    manager = SimpleNamespace(sampler=object())
-    runtime = vision.VisionRuntime(manager, scheduler)
-    runtime.writes = Writes()
-    return runtime
-
-
 def test_index_admission_preempts_vision_before_its_next_chunk():
     runtime = _runtime(hybrid=True)
     index = runtime.scheduler.embedding
@@ -316,19 +297,31 @@ def test_index_admission_preempts_vision_before_its_next_chunk():
     assert runtime._worker is None
 
 
-def test_stop_flushes_short_batch_after_join_once(monkeypatch):
+def test_stop_includes_final_short_batch_flush_in_join_budget(monkeypatch):
     from vastarmorai_service_manager.materials_sync import reviews
 
     runtime = _runtime()
-    worker = runtime._worker = Mock()
-    worker.is_alive.side_effect = [True, False]
-    flush = Mock()
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(_):
+        entered.set()
+        release.wait(5)
+
+    flush = Mock(side_effect=delayed)
     monkeypatch.setattr(reviews, "flush", flush)
+    monkeypatch.setattr(runtime, "_loop", AsyncMock())
+    runtime.start(runtime.writes)
+    try:
+        assert entered.wait(3)
+        with pytest.raises(RuntimeError, match="线程未停止"):
+            runtime.stop(deadline=0)
+        assert runtime._worker.is_alive()
+    finally:
+        release.set()
+        runtime.stop()
     runtime.stop()
-    runtime.stop()
-    worker.join.assert_called_once()
     flush.assert_called_once_with(runtime.repository)
-    assert not runtime.repository.vision_model
+    assert runtime._worker is None and not runtime.repository.vision_model
 
 
 @pytest.fixture

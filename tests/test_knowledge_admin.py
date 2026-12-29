@@ -2,29 +2,17 @@
 
 from hashlib import sha256
 import shutil
-from types import SimpleNamespace
 import uuid
 
 import pytest
 
-from tests.test_filtered_evidence import _page
-from tests.test_knowledge_files import _pdf
-from tests.test_knowledge_intake import _BINARY, _PASSWORD, _ROOT, _client
-from tests.test_knowledge_removal import service
-from tests.test_knowledge_store import repo, _ID, _KEY, _OTHER, _PATH, _publish, _request
-from vastarmorai_service_manager import admin, admin_auth, state
+from tests.fixtures.pipeline import _page
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_uploads import _BINARY, _ROOT, _client, app
+from tests.fixtures.manual_removal import service
+from tests.fixtures.manual_store import repo, _ID, _KEY, _OTHER, _PATH, _publish, _request
+from vastarmorai_service_manager import admin_auth
 from vastarmorai_service_manager.materials_sync import knowledge_store, knowledge_worker
-
-
-@pytest.fixture
-async def app(service, tmp_path, monkeypatch):
-    directory = tmp_path / "管理 服务"
-    monkeypatch.setattr(admin_auth, "PASSWORD_ITERATIONS", 25)
-    state.write_json(directory / "admin-auth.json", admin_auth.Credential.create(_PASSWORD.encode()).serialize())
-    server = admin.create_admin_app(SimpleNamespace(materials_sync=service), state.default_config_path(),
-                                    directory, 31811, tmp_path)
-    async with server.router.lifespan_context(server):
-        yield server
 
 
 async def test_copied_queue_reports_an_identity_conflict_without_rebinding_or_writing(app, repo, service):
@@ -205,7 +193,7 @@ async def test_confirmed_removal_is_revision_bound(app, repo, scope):
 
 
 def _damaged_batch(queue, revision, missing, *, mixed=False):
-    from tests.test_knowledge_batch import cancel
+    from tests.fixtures.manual_store import cancel
 
     batch = queue.create("owner", "第一组", revision, mode="append")
     target = next(row for row in knowledge_store.list_entries(queue.repository) if row["id"] == _ID)
@@ -224,7 +212,7 @@ def _damaged_batch(queue, revision, missing, *, mixed=False):
 @pytest.mark.parametrize("missing", [("batch_items",), ("batch_manifest",), ("batch_items", "batch_manifest")])
 @pytest.mark.parametrize("mixed", [True, False])
 async def test_missing_batch_rows_protect_only_the_affected_scope(app, repo, service, missing, mixed):
-    from tests.test_knowledge_batch import cancel
+    from tests.fixtures.manual_store import cancel
     from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
     _publish(repo, _request(repo), dict(_request(repo, identifier=_OTHER), name="同组.txt"),
@@ -309,7 +297,7 @@ async def test_waiting_original_uses_single_use_ticket_and_rechecks_the_wait(app
 
 
 async def test_missing_summary_round_can_only_restart_from_current_admin_wait(app, service, repo, monkeypatch):
-    from tests.test_knowledge_worker import drain, service as processing, submit
+    from tests.fixtures.manual_worker import drain, service as processing, submit
     from vastarmorai_service_manager.materials_sync import knowledge_worker, summary_policy
 
     worker, probe = processing.__wrapped__(repo, monkeypatch)
@@ -348,9 +336,9 @@ async def test_waiting_illustrations_bind_dom_position_and_current_private_bytes
         app, service, repo, monkeypatch, finish):
     import asyncio
     from hashlib import sha256
-    from tests.test_knowledge_batch import cancel, restart
-    from tests.test_knowledge_files import _picture
-    from tests.test_knowledge_worker import drain, service as processing
+    from tests.fixtures.manual_store import cancel, restart
+    from tests.fixtures.manual_inputs import _picture
+    from tests.fixtures.manual_worker import drain, service as processing
     from vastarmorai_service_manager.materials_sync import knowledge_worker, summary_policy
 
     html = (b'<img src="a.png" alt=""><img src="z.png?secret"><img src="b.png">'

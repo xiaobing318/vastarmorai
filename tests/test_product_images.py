@@ -11,8 +11,8 @@ from zlib import crc32
 import pytest
 
 from tests.document_inputs import _page, raster, scan_pdf
-from tests.test_material_adapters import CARD, PRODUCT, document, parse
-from tests.test_materials_engine import BODY, site, update
+from tests.fixtures.website_sources import CARD, PRODUCT, document, parse, package
+from tests.fixtures.website_engine import BODY, site, update
 from vastarmorai_service_manager.materials_sync import adapters, assets, fetcher, product_images
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.product_images import iter_product_images, product_image_at
@@ -27,14 +27,6 @@ _PDF = _BASE + "manual.pdf"
 def png():
     pytest.importorskip("PySide6.QtGui")
     return raster(".png")
-
-
-def package(*entries):
-    buffer = BytesIO()
-    with ZipFile(buffer, "w") as out:
-        for name, data in entries:
-            out.writestr(name, data)
-    return buffer.getvalue()
 
 
 def legacy_name(name: str, *, alias: str | None = None):

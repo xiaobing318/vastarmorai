@@ -6,15 +6,13 @@ import json
 import pytest
 
 from tests.evidence_fixtures import pending_reading
-from tests.test_knowledge_files import _pdf
-from tests.test_knowledge_projection import _EXTRA, _PAGE, _resume
-from tests.test_knowledge_readings import _blind, _proposal, _reading
-from tests.test_knowledge_search import SETTINGS
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_worker import drain, service, submit
-from tests.test_understanding_policy import _select
-from vastarmorai_mcp_materials import database, knowledge, preview_candidates
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_projection import _EXTRA, _PAGE, _resume
+from tests.fixtures.manual_readings import _blind, _proposal, _reading, _FULL, _LABEL, _search
+from tests.fixtures.manual_store import repo, _migrate
+from tests.fixtures.manual_worker import drain, service, submit
+from tests.fixtures.reasoning import _select
+from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_decisions, knowledge_store as store, knowledge_understand, preview_refs, preview_store, vision_model,
 )
@@ -22,15 +20,7 @@ from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.knowledge_understand import understand, visual_fact
 
 
-_FULL = _reading()
-_LABEL = visual_fact(_FULL)
 _FIRST = "PDF 第 1 页"
-
-
-def _search(repo):
-    with preview_candidates.capture() as refs:
-        answer = knowledge.search(SETTINGS, repo.head(), repo.snapshot().knowledge, "ORIOLE 排量", 5)
-    return [r["content"] for r in answer["results"]], list(refs)
 
 
 @pytest.mark.parametrize("action", ["reject", "revoke"])

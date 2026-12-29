@@ -5,11 +5,12 @@ import json
 
 import pytest
 
-from tests.test_knowledge_search import SETTINGS, HEAD, _record
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_vectors import settings
-from tests.test_official_previews import KEY, _approve, _site
-from tests.test_preview_store import _add, _allow, _candidate
+from tests.fixtures.manual_search import SETTINGS, HEAD, _record
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_vectors import settings
+from tests.fixtures.website_review import KEY
+from tests.fixtures.website_previews import _approve, _site
+from tests.fixtures.manual_preview import _add, _allow, _candidate
 from vastarmorai_mcp_materials import (
     database, evidence_projection as evidence, fragment_scope, knowledge, knowledge_metrics,
     knowledge_previews, knowledge_vectors, official_copies,

@@ -180,7 +180,7 @@ def _upload(client: httpx.Client, dataset: str, revision: str, files: dict[str, 
 
 def _wave_import(client, gateway, db, count: int) -> dict:
     """Submit distinct, legible batch and item numbers without a text layer or answer key."""
-    from tests.test_knowledge_files import _pdf
+    from tests.fixtures.manual_inputs import _pdf
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
     from vastarmorai_service_manager.materials_sync.knowledge_intake import _MAX_COUNT
 

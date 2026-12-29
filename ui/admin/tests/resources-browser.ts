@@ -1,6 +1,6 @@
 import { mount } from 'svelte';
 import App from '../src/App.svelte';
-import type { ResourceReport } from '../src/resources';
+import type { MonitorSettings, MonitorValues, ResourceReport } from '../src/resources';
 import '../src/app.css';
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -18,35 +18,58 @@ function expect(condition: unknown, message: string) {
   if (!condition) throw Error(message);
 }
 
-function snapshot(): ResourceReport {
-  const now = Date.now() / 1000;
+const measure = parent.location.search === '?measure';
+const defaults: MonitorValues = { windowMinutes: 5, intervalMs: 500 };
+const config: MonitorSettings = {
+  settings: measure ? { windowMinutes: 10, intervalMs: 100 } : defaults,
+  defaults, ranges: { windowMinutes: { min: 1, max: 10, step: 1 }, intervalMs: { min: 100, max: 5000, step: 100 } },
+  revision: 'r1', activeRevision: 'r1', invalid: false,
+};
+let revision = 1;
+let settingsDown = false;
+let checks = 0;
+let tick = 0;
+const epoch = Date.now() / 1000;
+function snapshot(delta = false): ResourceReport {
+  const { windowMinutes, intervalMs } = config.settings;
+  const intervalSeconds = intervalMs / 1000;
+  const now = epoch + tick * intervalSeconds;
+  const count = Math.floor(windowMinutes * 60 / intervalSeconds);
   const gib = 1024 ** 3;
   return {
-    intervalSeconds: 5, stale: false,
-    samples: Array.from({ length: 180 }, (_, i) => {
-      const at = now - 5 * (179 - i);
+    windowMinutes, intervalSeconds, stale: false, cursor: config.revision + '.' + tick,
+    snapshotAt: now, reset: !delta, revision: config.revision,
+    storage: { state: 'ok', lastWriteAt: now, dropped: 0 },
+    samples: Array.from({ length: delta ? 1 : count }, (_, j) => {
+      const i = count - 1 + tick - (delta ? 0 : count - j - 1);
+      const at = epoch + (i - count + 1) * intervalSeconds;
+      const observed = at - i % Math.round(5 / intervalSeconds) * intervalSeconds;
+      const sleeping = i >= count * .75;
       return {
-        at, cpuPercent: i % 100, logicalCpus: 24,
-        ramUsed: 24 * gib, ramAvailable: 40 * gib, ramTotal: 64 * gib,
-        readBps: 0, writeBps: null, volumes: [{ roles: ['data', 'models'], free: 99 * gib, total: 120 * gib }],
+        at, intervalMs, cpuPercent: i % 100, logicalCpus: 24,
+        ramUsed: (24 + i % 4) * gib, ramAvailable: 40 * gib, ramTotal: 64 * gib,
+        readBps: i % 72, writeBps: measure ? i % 100 : null,
+        volumesAt: observed, volumes: [{ roles: ['data', 'models'], free: 99 * gib, total: 120 * gib }],
         gpus: ['01', '03', '05'].map(id => ({
-          pci: '0000:' + id + ':00.0', vramTotal: 24 * gib, vramUsed: i * gib / 10,
+          pci: '0000:' + id + ':00.0', vramTotal: 24 * gib, vramUsed: (i % 200) * gib / 10,
           usage: i % 85, powerWatts: 130, temperature: 45, hotspot: 55,
-          memoryTemperature: null, linkSpeed: '32 GT/s', linkWidth: 16,
+          memoryTemperature: null, linkSpeed: '32 GT/s', linkWidth: 16, linkAt: observed,
         })),
         models: [{
-          at, role: 'main', name: 'demo-model', generation: 'a', status: 'loaded',
+          at: observed, slotsAt: at, statusAt: observed, role: 'main', name: 'demo-model', generation: 'a', status: 'loaded',
           active: 1, queued: 0, slots: 8, used: 6500, context: 65536, highWater: 3100,
           generationTps: 12, promptTps: 123, nativePromptTps: 150, nativeGenerationTps: 32,
         }, {
-          at, role: 'main', name: 'sleeping-model', status: i < 120 ? 'loaded' : 'sleeping',
-          generation: 'b', generationTps: i < 120 ? 14 : 999,
-        }, { at, role: 'embedding', name: 'demo-model', status: 'loaded', slots: 4, context: 16384 }],
+          at: observed, statusAt: observed, role: 'main', name: 'sleeping-model', status: sleeping ? 'sleeping' : 'loaded',
+          generation: 'b', generationTps: sleeping ? 999 : 14,
+        }, { at: observed, statusAt: observed, role: 'embedding', name: 'demo-model',
+          status: 'loaded', slots: 4, context: 16384 }],
       };
     }),
     servicesAt: now, servicesStale: false, services: [{ id: 'gateway', status: 'ready', restarts: 0 }],
     requestsAt: now, requestsStale: false,
     requests: Array.from({ length: 21 }, (_, i) => ({
+      previousRun: i >= 18,
       at: now - i, route: i ? 'mcp' : 'llama_completion', outcome: i ? 'complete' : 'error',
       status: i ? 200 : 503, durationMs: 10 + i, requestBytes: 512, responseBytes: 1024,
     })),
@@ -58,7 +81,14 @@ const reads: RequestInit[] = [];
 let hidden = false;
 let waiting: Promise<Response> | undefined;
 let report = snapshot();
-Object.defineProperty(document, 'hidden', { get: () => hidden });
+let sent: number | undefined;
+let deltas = 0;
+function change(settings: MonitorValues) {
+  config.settings = settings;
+  config.revision = config.activeRevision = 'r' + ++revision;
+  report = snapshot();
+}
+Object.defineProperty(document, 'hidden', { get: () => hidden || (measure && document.visibilityState !== 'visible') });
 function visibility(value: boolean) {
   hidden = value;
   document.dispatchEvent(new Event('visibilitychange'));
@@ -67,6 +97,30 @@ window.fetch = async (url, options = {}) => {
   if (url === prefix + '/session') return Response.json({ authenticated: true, csrfToken: 'test' });
   if (url === prefix + '/services') return Response.json({ services: [], revision: 'test',
     configuredKeys: {}, autoEngineCatalog: [], defaultAutoEngineOrder: [] });
+  if (url === prefix + '/resource-settings') {
+    if (options.method === 'PUT') {
+      expect(new Headers(options.headers).get('X-CSRF-Token') === 'test', 'No CSRF token');
+      const body = JSON.parse(String(options.body));
+      if (body.revision !== config.revision) return Response.json({ error: 'stale_revision' }, { status: 409 });
+      change(body.settings);
+    } else {
+      checks++;
+      if (settingsDown) return Response.json({ error: 'settings_unavailable' }, { status: 503 });
+    }
+    return Response.json(config);
+  }
+  if (url === prefix + '/resources?cursor=' + report.cursor) {
+    reads.push(options);
+    deltas++;
+    if (measure) {
+      tick++;
+      report = snapshot(true);
+      const response = Response.json(report);
+      sent = performance.now();
+      return response;
+    }
+    return waiting ?? Response.json({ ...report, reset: false, samples: [] });
+  }
   if (url === prefix + '/resources') {
     reads.push(options);
     return waiting ?? Response.json(report);
@@ -85,15 +139,16 @@ async function exercise() {
   services.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
   await waitFor('.res-requests td');
   expect(document.activeElement === resources && resources.ariaSelected === 'true', 'Keyboard tab selection failed');
-  expect(reads.length === 1 && reads[0].method === 'GET' && reads[0].cache === 'no-store' &&
+  expect(reads.length >= 1 && reads[0].method === 'GET' && reads[0].cache === 'no-store' &&
     reads[0].credentials === 'same-origin' && !reads[0].body, 'Unauthenticated or cacheable resource read');
+  if (measure) return measureTrends();
   const page = get('.resource-page');
   expect([...page.querySelectorAll('h2')].map(h => h.textContent).join() ===
     '主机,显卡,模型与吞吐,服务状态,最近请求', 'Incorrect resource section order');
   expect(document.querySelectorAll('.res-gpu').length === 3 && page.textContent?.includes('32 GT/s × 16'),
     'Missing GPU or PCIe telemetry');
   const mode = (field: string) => get('.res-gpu-mode input[value=' + field + ']') as HTMLInputElement;
-  for (const [field, value] of [['vramUsed', '17.9 GiB'], ['powerWatts', '130 W'], ['usage', '9%']]) {
+  for (const [field, value] of [['vramUsed', '19.9 GiB'], ['powerWatts', '130 W'], ['usage', '4%']]) {
     const control = mode(field);
     control.focus();
     control.click();
@@ -116,26 +171,86 @@ async function exercise() {
   await settle();
   expect(get('.res-model details input').ariaValueText?.endsWith('14 tok/s'), 'Missing historical throughput');
   const rows = document.querySelectorAll('.res-requests tbody tr');
+  expect(rows[19]?.textContent?.includes('重启前') && !rows[0]?.textContent?.includes('重启前'),
+    'Restored request history should be distinguishable from live rows');
   expect(rows.length === 20 && rows[0].textContent?.includes('503') && rows[19].textContent?.includes('29 ms'),
     'Requests were reordered or the last-20 limit was lost');
   const cpu = get('input[aria-label=CPU]') as HTMLInputElement;
-  expect(cpu.max === '179' && get('.res-period [aria-pressed=true]').textContent?.trim() === '15 分钟',
-    'The initial trend must show 15 minutes');
+  const minutes = get('[name=windowMinutes]') as HTMLInputElement;
+  const seconds = get('[name=intervalSeconds]') as HTMLInputElement;
+  const apply = get('.res-settings button.primary') as HTMLButtonElement;
+  expect(+cpu.max > 100 && minutes.value === '5' && seconds.value === '0.5', 'Incorrect defaults');
   cpu.focus();
+  const latest = cpu.ariaValueText;
   cpu.stepDown();
   cpu.dispatchEvent(new Event('input', { bubbles: true }));
   await settle();
-  expect(cpu.ariaValueText?.endsWith('78%') && cpu.parentElement?.textContent?.includes('78%'),
+  expect(cpu.ariaValueText !== latest && cpu.parentElement?.textContent?.includes(cpu.ariaValueText!),
     'Keyboard-accessible point inspection failed');
-  get('.res-period button').click();
+  function edit(field: HTMLInputElement, value: string) {
+    field.value = value;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  edit(minutes, '11');
+  edit(seconds, '0.15');
+  expect(!minutes.checkValidity() && !seconds.checkValidity(), 'Invalid range or step accepted');
+  edit(minutes, '1');
+  edit(seconds, '0.1');
   await settle();
-  expect(cpu.max === '12', 'One-minute trend did not retain the correct range');
+  const deadline = performance.now() + 3000;
+  while (!deltas && performance.now() < deadline) await settle();
+  expect(deltas && minutes.value === '1' && seconds.value === '0.1', 'Incremental refresh dropped draft');
+  change({ windowMinutes: 7, intervalMs: 500 });
+  apply.click();
+  await waitFor('.res-settings .warning button');
+  expect(minutes.value === '1' && seconds.value === '0.1' && apply.disabled, 'Conflict lost draft');
+  get('.res-settings .warning button:last-child').click();
+  await settle();
+  apply.click();
+  await waitFor('.res-settings .saved');
+  expect(config.settings.windowMinutes === 1 && config.settings.intervalMs === 100, '0.1s did not apply');
+  edit(minutes, '2');
+  settingsDown = true;
+  visibility(true);
+  visibility(false);
+  await waitFor('.res-settings-error button');
+  expect(apply.matches(':disabled') && minutes.value === '2', 'Missing settings allowed writes or erased the draft');
+  settingsDown = false;
+  config.invalid = true;
+  get('.res-settings-error button').click();
+  await waitFor('.res-settings .invalid-file');
+  expect(get('.res-settings').textContent?.includes('resource-monitor.json') &&
+    minutes.value === '2', 'Broken settings file not protected');
+  config.invalid = false;
+  config.revision = 'repaired';
+  config.settings = { windowMinutes: 4, intervalMs: 100 };
+  get('.res-settings .recheck').click();
+  await waitFor('.res-settings .warning button');
+  expect(apply.disabled && minutes.value === '2', 'Recheck discarded an edit or accepted a stale revision');
+  get('.res-settings .warning button').click();
+  await settle();
+  expect(!apply.disabled && minutes.value === '4', 'Repaired settings require an explicit apply action');
+  const before = checks;
+  const countBefore = deltas;
+  const until = performance.now() + 3000;
+  while (deltas === countBefore && performance.now() < until) await settle();
+  expect(deltas > countBefore && checks === before, 'Disk revision caused a settings request loop');
+  get('.res-settings .actions button:first-child').click();
+  await settle();
+  expect(minutes.value === '5' && seconds.value === '0.5' && config.settings.intervalMs === 100, 'Reset wrote the file');
+  edit(minutes, '1');
+  edit(seconds, '5');
+  await settle();
+  apply.click();
+  await waitFor('.res-settings .saved');
+  await settle();
+  expect(cpu.max === '11' && config.settings.intervalMs === 5000, 'One-minute trend has wrong number of readings');
 
   frameElement!.setAttribute('width', '390');
   get('.language-switch [lang=en]').click();
   await settle();
   expect(innerWidth === 390 && document.documentElement.scrollWidth <= innerWidth, 'Mobile layout escaped its viewport');
-  expect(resources.textContent === 'Resources' && get('.res-period [aria-pressed=true]').textContent?.trim() === '1 min' &&
+  expect(resources.textContent === 'Resources' && minutes.value === '1' && page.textContent?.includes('Sampling interval') &&
     page.textContent?.includes('Recent requests') && page.textContent.includes('Sleeping') &&
     page.textContent.includes('Main model · demo-model') && page.textContent.includes('Embedding model · demo-model'),
     'Language switch lost the current window or failed to translate content');
@@ -146,14 +261,15 @@ async function exercise() {
     'GPU controls do not fit the mobile viewport');
 
   const delayed = Promise.withResolvers<Response>();
+  const count = reads.length;
   waiting = delayed.promise;
   visibility(false);
   visibility(false);
-  expect(reads.length === 2, 'Overlapping requests');
+  expect(reads.length === count + 1, 'Overlapping requests');
   visibility(true);
-  expect(reads[1].signal?.aborted, 'Hidden workspace kept a snapshot request running');
+  expect(reads[count].signal?.aborted, 'Hidden workspace kept a snapshot request running');
   waiting = undefined;
-  report = { ...snapshot(), requestsStale: true };
+  report = { ...snapshot(), requestsStale: true, storage: { state: 'degraded', dropped: 3, lastWriteAt: null } };
   visibility(false);
   await waitFor('.res-stamp.old');
   delayed.resolve(Response.json({ error: 'expired' }, { status: 401 }));
@@ -161,6 +277,8 @@ async function exercise() {
   expect(page.isConnected && document.querySelectorAll('.res-stamp.old').length === 1 &&
     get('.res-stamp.old').textContent?.includes('Last known') && get('.res-requests td'),
     'A stale read signed out the user or a failed request feed erased valid readings');
+  expect(get('.res-storage').textContent?.includes('Dropped records') &&
+    page.textContent?.includes('Monitoring continues in memory'), 'Database failure is invisible');
   const leaving = Promise.withResolvers<Response>();
   waiting = leaving.promise;
   visibility(false);
@@ -172,6 +290,57 @@ async function exercise() {
   resources.click();
   await waitFor('.login-wrap');
   expect(!document.querySelector('.resource-page'), 'Session expiry left telemetry visible');
+}
+
+// Opt in with ?measure. Record the first 100 updates, including slow ones.
+// Separate layout work from the browser's next two animation frames. A
+// throttled renderer can delay many callbacks until the same frame.
+async function measureTrends() {
+  const layout: number[] = [], frames: number[] = [], ticks: number[] = [];
+  let hiddenCount = 0, frame = 0, last = performance.now();
+  function track() {
+    const now = performance.now();
+    ticks.push(now - last);
+    last = now;
+    frame = requestAnimationFrame(track);
+  }
+  frame = requestAnimationFrame(track);
+  function changed() {
+    if (document.visibilityState !== 'visible') hiddenCount++;
+  }
+  document.addEventListener('visibilitychange', changed);
+  const observer = new MutationObserver(() => {
+    if (sent === undefined || layout.length >= 100) return;
+    const started = sent;
+    sent = undefined;
+    // Force pending layout before recording the DOM update duration.
+    document.querySelector('.res-host-grid')!.getBoundingClientRect();
+    layout.push(performance.now() - started);
+    requestAnimationFrame(() => requestAnimationFrame(() => frames.push(performance.now() - started)));
+  });
+  observer.observe(get('.res-host-grid .res-cell svg path[stroke=currentColor]'), {
+    attributes: true, attributeFilter: ['d'],
+  });
+  const started = performance.now();
+  while (frames.length < 100 && performance.now() - started < 30000) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  observer.disconnect();
+  cancelAnimationFrame(frame);
+  document.removeEventListener('visibilitychange', changed);
+  const summary = (values: number[]) => {
+    if (!values.length) return 'none';
+    values.sort((a, b) => a - b);
+    const p = (q: number) => values[Math.ceil(values.length * q) - 1].toFixed(2);
+    return values.length + ' observations, median ' + p(.50) + ' ms, P95 ' + p(.95) + ' ms';
+  };
+  const metrics = parent.document.createElement('p');
+  metrics.textContent = '6000 samples, 3 GPUs, 10 Hz. Layout ' + summary(layout) +
+    '. Two frames ' + summary(frames) + '. Frame interval ' + summary(ticks) +
+    '. Visibility ' + document.visibilityState + ', hidden ' + hiddenCount + ' times.';
+  parent.document.querySelector('#result')!.after(metrics);
+  visibility(true);
+  expect(!hiddenCount && frames.length === 100, 'Incomplete foreground measurement');
 }
 
 try {

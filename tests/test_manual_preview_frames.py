@@ -10,20 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_store import _ID, _PATH, repo
+from tests.fixtures.manual_store import _ID, _PATH, repo
+from tests.fixtures.layout import _png
 from vastarmorai_mcp_materials import database, knowledge_previews, manual_frames, pixel_access
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_images, knowledge_store, preview_raster as raster, preview_store as store,
+    catalog, knowledge_store, preview_raster as raster, preview_store as store,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-
-
-def _png(width=40):
-    from PySide6.QtGui import QImage
-
-    canvas = QImage(width, 12, QImage.Format.Format_RGB32)
-    canvas.fill(0xFF67102D)
-    return knowledge_images.png_bytes(canvas)
 
 
 def _fixture(ext="mp4", *, width=40):

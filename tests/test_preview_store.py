@@ -10,44 +10,16 @@ import pytest
 from starlette.applications import Starlette
 
 from tests.document_inputs import mock_upload
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _ID, _publish, _request, _withdraw, repo
-from tests import test_materials_reviews as reviews
-from tests.test_materials_reviews import site
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import _ID, _publish, _request, _withdraw, repo
+from tests.fixtures import website_review as reviews
+from tests.fixtures.website_review import site
+from tests.fixtures.manual_preview import _add, _candidate, _allow
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_verify, preview_raster, preview_refs as refs, preview_routes as routes,
     preview_store as store, reviews_cache,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-
-
-def _add(repo, *, pending=False):
-    item = _request(repo, data=b'<img src="../image.png">')
-    item["related"]["../image.png"] = _picture(width=1048)
-    part = item["fragments"][0]
-    part.update(location="网页插图 1 总览", visual=True, pending=[])
-    item["fragments"].append(dict(part, location="网页插图 1 局部 0,0,512,512", pending=["待审"] if pending else []))
-    item["fragments"].append(dict(part, location="第二段", visual=False, facts=["正常摘要"], approved=[]))
-    _publish(repo, item)
-    return Intake(repo)
-
-
-def _candidate(repo, text=False):
-    stamp = repo.snapshot().knowledge[_ID]["stamp"]
-    proof = {"stamp": stamp, "fact": 0}
-    if text:
-        proof["parts"] = [0]
-    return {"owner": _ID, "index": 2 if text else 0, "kind": "text" if text else "image", "proof": proof}
-
-
-def _allow(queue):
-    rev = queue.repository.head().revision
-    target, = store.targets(queue, rev, "model")
-    store.save_review(queue, rev, "model", target, 1, "pending")
-    with pytest.raises(catalog.StaleRevision):
-        store.save_review(queue, rev, "model", target, 3, "allowed")
-    target, = store.targets(queue, rev, "model")
-    store.save_review(queue, rev, "model", target, 3, "allowed")
 
 
 @pytest.mark.parametrize("status", ["allowed", "denied", "pending"])
@@ -277,7 +249,8 @@ def test_successful_revisit_keeps_the_active_reference_recent(repo):
 
 @pytest.mark.parametrize("reverse", [True, False])
 def test_refusal_of_same_pixels_propagates_between_sources_and_survives_restart(repo, reverse):
-    from tests.test_official_previews import KEY, _site, _approve, _search
+    from tests.fixtures.website_review import KEY
+    from tests.fixtures.website_previews import _site, _approve, _search
 
     data = _picture(width=55)
     _site(repo, data=data)
@@ -307,8 +280,8 @@ def test_refusal_of_same_pixels_propagates_between_sources_and_survives_restart(
 
 
 def test_denial_before_other_owner_approval_blocks_only_same_page(repo):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_store import _OTHER
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_store import _OTHER
 
     items = []
     for owner in [_ID, _OTHER]:

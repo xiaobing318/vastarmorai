@@ -14,8 +14,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client
-from tests.test_gateway_model import MODEL, RESUME, clients
+from tests.fixtures.gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client, MODEL, RESUME, clients
 from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_service_manager import gateway, processes
 from vastarmorai_service_manager.admin_listener import AdminListener

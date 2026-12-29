@@ -1,18 +1,18 @@
 """Only verified, parked destination holds may cross a stopped website replacement."""
 
-from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
-from tests.test_import_materials import _files, profile
-from tests.test_knowledge_files import _picture
-from tests.test_materials_portable import _export
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, _body, _prepare
-from tests.test_official_pending_safety import _CLAIM, _read, _site
-from tests.test_official_understanding import Publisher
-from tests.test_product_images import package
-from tests.test_pruned_transfer_safety import _refuse, _replace
+from tests.fixtures.database import _files, profile
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.export import _export
+from tests.fixtures.website_review import BRAND, IMAGE, KEY, _body, _prepare, _PRIVATE, _checkpoint, _save
+from tests.fixtures.website_verification import _CLAIM, _read
+from tests.fixtures.website_previews import _site
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.website_sources import package
+from tests.fixtures.pending import _refuse, _replace
 from vastarmorai_service_manager.materials_sync import (
     adapters, import_idle, official_store, official_understanding as worker, official_wait,
     portable, reviews_cache, veto,
@@ -20,33 +20,6 @@ from vastarmorai_service_manager.materials_sync import (
 from vastarmorai_service_manager.materials_sync.import_materials import import_materials, inspect_import
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.repository import Repository
-
-
-_PRIVATE = "未完成的官网候选不得迁入"
-
-
-def _checkpoint(repo, *, verdict="unknown", parked=True):
-    record = official_store.read(repo, KEY, repo.head().revision, review=True)
-    copy = repo.sources()[KEY]["understanding"]
-    part = dict(deepcopy(copy["fragments"][0]), safety=verdict if parked else "allowed", summary=_PRIVATE)
-    draft = dict(binding=record["binding"], _origin=record["origin"], _layout=3,
-                 _layoutKey=worker._layout_key(record), _round="", _gaps={}, _holds=[],
-                 processor="reader-B", executionProcessor="reader-B",
-                 _stamp=record["stamp"], _ready={"1": [part]}, fragments=[], overview=_PRIVATE)
-    assert worker._valid_draft(draft, record)
-    raw = worker._checkpoint(draft)
-    if parked:
-        raw = worker._park(raw, (record["origin"], record["binding"]))
-        assert raw and _PRIVATE not in raw and worker._restore(raw)["_holds"][0]["safety"] == verdict
-    return raw
-
-
-def _save(repo, raw):
-    queue = Intake(repo)
-    with queue._db() as db:
-        db.execute("CREATE TABLE IF NOT EXISTS official_drafts(path TEXT PRIMARY KEY,data TEXT) STRICT")
-        db.execute("INSERT OR REPLACE INTO official_drafts VALUES(?,?)", (KEY, raw))
-    return queue
 
 
 @pytest.mark.parametrize("single", [False, True])

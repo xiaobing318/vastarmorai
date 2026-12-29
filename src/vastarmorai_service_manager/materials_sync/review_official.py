@@ -18,14 +18,14 @@ from vastarmorai_mcp_materials import database, evidence_projection as evidence,
 from vastarmorai_mcp_materials.fragment_scope import frame_key, unavailable_frames
 from vastarmorai_mcp_materials.materials import parse_document
 
-from . import catalog, official_wait, review_safety, reviews, reviews_cache as cache, veto
+from . import catalog, official_wait, review_overlap, review_safety, reviews, reviews_cache as cache, veto
 from .pipeline import constraints, contracts, official_evidence
 from .schema import encode, writer
 
 
 _STALE = "官网原件、审核证据或资料修订已变化，请重新核对"
 _INVALID = "请在同一份官网资料中选择有效的审核决定"
-_PRIVATE = {"owner", "model", "input", "claim", "_viewpoint"}
+_PRIVATE = {"owner", "model", "input", "claim", "_viewpoint", "_issue"}
 
 
 @dataclass
@@ -129,8 +129,8 @@ def _witness(part, row):
     return value
 
 
-def _restricted(result, reason):
-    result.update(status="blocked", text="受限内容", reason=reason)
+def _restricted(result, reason, queue="restricted"):
+    result.update(status="blocked", text="受限内容", reason=reason, queue=queue)
     for key in ("basis", "condition", "proof", "deferred", "error", "state"):
         result.pop(key, None)
     return result
@@ -138,17 +138,28 @@ def _restricted(result, reason):
 
 def _decision(row, page, failure):
     result = {k: v for k, v in row.items() if k not in _PRIVATE}
-    result.update(itemId=row["id"], document=page.path, location=row["locator"], choices=[], text=row["text"][:1600])
+    result.update(itemId=row["id"], document=page.path, location=row["locator"],
+                  choices=[], text=row["text"][:1600], queue=None)
     if row.get("automatic") and row["status"] == "approved":
-        result["state"] = "automatic"
+        result["state"] = result["queue"] = "automatic"
     point = page.positions.get(row["id"])
+    # Grouping never expands the decision or preview permissions.
+    queue = "restricted"
+    if row["status"] not in ("rejected", "revoked"):
+        if row["id"] in page.conflicts or (row.get("proof") or {}).get("decision") == "conflict":
+            queue = "conflict"
+        elif row.get("_issue") in ("pending", "conflict"):
+            queue = row["_issue"]
+        elif (not failure and not point and row["status"] == "pending" and not row.get("error")
+              and row["method"] != "understanding" and page.authorized):
+            queue = "deferred"
     error = failure or row.get("error")
     if not page.authorized or not page.source.get("fingerprint") or page.source.get("identityReview"):
         error = "该官网资料尚未通过来源核验"
     if not point or point[0] not in page.permitted or not knowledge._public(row["text"]):
         error = error or "请等待同一原件及位置的独立复核"
     if error:
-        return _restricted(result, error)
+        return _restricted(result, error, queue)
     _, part, candidate = point
     if row["status"] in ("rejected", "revoked"):
         return result
@@ -169,7 +180,7 @@ def _decision(row, page, failure):
     if (row["id"] in page.conflicts or decision.get("decision") == "conflict"
             or "冲突" in candidate.get("deferred", "")):
         result.pop("state", None)
-        result.update(status="blocked", reason="复核与原件存在冲突，暂不能采纳")
+        result.update(status="blocked", reason="复核与原件存在冲突，暂不能采纳", queue="conflict")
         return result
     if evidence.is_inference(part, kind, index):
         result["choices"].append("original")
@@ -179,11 +190,13 @@ def _decision(row, page, failure):
     if witness:
         result["basis"] = witness[:600]
     if row["status"] == "pending":
+        result["queue"] = "pending" if candidate.get("deferred") == review_overlap.REASON else "deferred"
         if witness and decision.get("decision") == "uncertain" and not (
                 kind == "fact" and evidence.needs_heading(part, index)):
             result["choices"].insert(0, "accept")
         else:
-            result.update(status="blocked", reason="缺少独立复核证据")
+            result.update(status="blocked", reason=review_overlap.REASON if result["queue"] == "pending"
+                          else "缺少独立复核证据")
     if candidate.get("deferred"):
         result.setdefault("reason", candidate["deferred"])
     return result
@@ -276,7 +289,7 @@ def _entries(repository, revision=None, document=None, *, summary=False):
 
 
 def summaries(repository, head):
-    return Counter((row["document"], row.get("title") or row["document"], row.get("state", row["status"]))
+    return Counter((row["document"], row.get("title") or row["document"], row["queue"])
                    for row, _ in _entries(repository, head.revision, summary=True))
 
 

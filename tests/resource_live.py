@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,7 +14,6 @@ import time
 
 import httpx
 
-from scripts.chrome import chrome_workspace, find_chrome
 from scripts.package_validation import verified_bundle
 from tests import materials_installed as installed, model_presets
 from tests.validation_report import Report, digest_file
@@ -66,7 +65,7 @@ def _wait(client: httpx.Client, model: str, predicate, *, timeout: int = 65):
         reply = client.get(API_PATH + "/resources").raise_for_status()
         assert reply.headers.get("cache-control") == "no-store"
         report = reply.json()
-        assert len(report["samples"]) <= 180 and len(report["requests"]) <= 20
+        assert len(report["samples"]) <= 6000 and len(report["requests"]) <= 20
         if report["samples"] and not report["stale"]:
             current = report["samples"][-1]
             row = next(_main_rows([current], model), None)
@@ -83,51 +82,44 @@ def _wait(client: httpx.Client, model: str, predicate, *, timeout: int = 65):
         time.sleep(.5)
 
 
-def _history(client, page, name, initial, run):
-    """Keep both authenticated tabs open across a real full window and its eviction."""
+def _history(client, pause, name, initial, run):
+    """Check the selected window and its eviction while any open tabs keep polling."""
     first = initial["samples"][0]["at"]
-    expiry = first + 15 * 60
-    deadline = time.monotonic() + 16 * 60
+    window = initial["windowMinutes"] * 60
+    interval = initial["intervalSeconds"]
+    expiry = first + window
+    deadline = time.monotonic() + window + 60
     maximum, largest = 0, 0.0
     while time.monotonic() < deadline:
         report = client.get(API_PATH + "/resources").raise_for_status().json()
         assert not report["stale"] and not report["requestsStale"] and not report["servicesStale"]
         samples = report["samples"]
         timestamps = [item["at"] for item in samples]
-        assert 1 <= len(samples) <= 180 and timestamps[-1] - timestamps[0] < 900
+        assert 1 <= len(samples) <= 6000 and timestamps[-1] - timestamps[0] < window
         assert all(left < right for left, right in zip(timestamps, timestamps[1:]))
         assert any(row["status"] == "loaded" for row in _main_rows(samples[-1:], name))
         maximum = max(maximum, len(samples))
         largest = max(largest, max((b - a for a, b in zip(timestamps, timestamps[1:])), default=0))
         if timestamps[-1] >= expiry + 10:
-            assert first < timestamps[0] and maximum == 180
+            assert first < timestamps[0] and maximum >= .99 * window / interval
             assert largest < 15
             run.event("history", samples=maximum, longestIntervalSec=round(largest, 3),
                       seconds=round(timestamps[-1] - first, 3), evicted=True)
             print(f"Observed {maximum} samples and eviction, longest gap {largest:.3f}s", flush=True)
             return
-        page.wait_for_timeout(5000)
-    raise TimeoutError("未观察到完整 15 分钟资源趋势轮转")
+        pause()
+    raise TimeoutError("未观察到所选监视窗口的资源趋势轮转")
 
 
-def _exercise(args, client, gateway, password, key, run):
+@contextmanager
+def _view(args, client, password, run):
+    if args.api_only:
+        yield lambda: time.sleep(5)
+        return
+
     from playwright.sync_api import expect, sync_playwright
+    from scripts.chrome import chrome_workspace, find_chrome
 
-    initial, sample, row = _wait(client, args.model, lambda report, m: not report["requestsStale"])
-    settings = model_presets.expected(model_presets.reference(args.model), args.models_root, args.model)
-    for src, dst in (("ctx-size", "context"), ("parallel", "slots")):
-        if src in settings:
-            assert row[dst] == int(settings[src]), (dst, row[dst], settings[src])
-    cards = {gpu["pci"] for gpu in sample["gpus"]}
-    assert len(cards) == len(sample["gpus"])
-    if args.gpus is not None:
-        assert len(cards) == args.gpus
-    assert all(gpu["vramTotal"] and gpu["vramUsed"] is not None for gpu in sample["gpus"])
-    assert not initial["servicesStale"] and initial["services"]
-    run.event("loaded", gpus=len(cards), volumes=len(sample["volumes"]), logicalCpus=sample["logicalCpus"],
-              startupSamples=len(initial["samples"]))
-    print(f"Loaded {args.model}, {len(cards)} GPUs, {row['context']} context, {row['slots']} slots", flush=True)
-    marker = secrets.token_hex(16)
     with chrome_workspace() as chrome_env, sync_playwright() as playwright:
         with playwright.chromium.launch(executable_path=str(find_chrome().path), chromium_sandbox=True,
                                        env=chrome_env, args=["--disable-gpu"]) as browser:
@@ -147,46 +139,69 @@ def _exercise(args, client, gateway, password, key, run):
             other.goto(str(client.base_url))
             other.get_by_role("tab", name=tab).click()
             expect(other.locator(".res-requests")).to_be_visible()
-            before = sample["at"]
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                request = pool.submit(_request, gateway, args.model, key, marker)
-                while not request.done():
-                    snap = client.get(API_PATH + "/resources").raise_for_status().json()
-                    assert marker not in json.dumps(snap)
-                    time.sleep(.5)
-                stream = request.result()
-            # The model sampler and the host sampler each publish every five seconds.
-            # Check by the underlying metric timestamp, including the sample published
-            # immediately after completion. The counter only settles on slot release.
-            report, sample, row = _wait(client, args.model, lambda r, m:
-                r["samples"][-1]["at"] > before and any(
-                    item["at"] >= before and (item.get("generationTps") or 0) > 0
-                    for item in _main_rows(r["samples"], args.model)) and any(
-                    req["route"] == "llama_completion" and req["outcome"] == "complete"
-                    and req["status"] == 200 for req in r["requests"]))
-            series = [item for item in _main_rows(report["samples"], args.model) if item["at"] >= before]
-            busy = any(item.get("active") for item in series)
-            run.event("stream", **stream, observedBusy=busy,
-                      peakWindowTps=max(item.get("generationTps") or 0 for item in series))
-            if stream["streamMs"] > 15000:
-                assert busy, "长请求跨越多个窗口，但未采到活跃请求"
-            text = json.dumps(report)
-            for secret in (marker, key, password, str(args.models_root), str(args.llama_install)):
-                assert secret not in text
-            assert sample["at"] > before
+            yield lambda: page.wait_for_timeout(5000)
             expect(page.locator(".res-requests tbody tr").first).to_be_visible(timeout=14_000)
-            if args.history:
-                _history(client, page, args.model, initial, run)
             for width in (1430, 390):
                 page.set_viewport_size({"width": width, "height": 950})
                 page.wait_for_function("document.documentElement.scrollWidth <= innerWidth + 1", timeout=5000)
                 if args.screenshots:
                     page.screenshot(path=str(run.folder / f"{run.run}-{width}.png"), full_page=True)
             assert not errors
-            run.event("resources", sampleCount=len(report["samples"]), requests=len(report["requests"]),
-                      elapsedWindows=round((sample["at"] - before) / 5, 2))
-            print(json.dumps({**stream, "observedBusy": busy, "samples": len(report["samples"]),
-                              "requests": len(report["requests"]), "gpus": len(sample["gpus"])}, ensure_ascii=False))
+
+
+def _exercise(args, client, gateway, password, key, run):
+    initial, sample, row = _wait(client, args.model, lambda report, m: not report["requestsStale"])
+    settings = model_presets.expected(model_presets.reference(args.model), args.models_root, args.model)
+    for src, dst in (("ctx-size", "context"), ("parallel", "slots")):
+        if src in settings:
+            assert row[dst] == int(settings[src]), (dst, row[dst], settings[src])
+    cards = {gpu["pci"] for gpu in sample["gpus"]}
+    assert len(cards) == len(sample["gpus"])
+    if args.gpus is not None:
+        assert len(cards) == args.gpus
+    assert all(gpu["vramTotal"] and gpu["vramUsed"] is not None for gpu in sample["gpus"])
+    assert not initial["servicesStale"] and initial["services"]
+    run.event("loaded", gpus=len(cards), volumes=len(sample["volumes"]), logicalCpus=sample["logicalCpus"],
+              startupSamples=len(initial["samples"]))
+    print(f"Loaded {args.model}, {len(cards)} GPUs, {row['context']} context, {row['slots']} slots", flush=True)
+    marker = secrets.token_hex(16)
+    with _view(args, client, password, run) as pause:
+        before = sample["at"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            request = pool.submit(_request, gateway, args.model, key, marker)
+            cursor = initial["cursor"]
+            while not request.done():
+                snap = client.get(API_PATH + "/resources", params={"cursor": cursor}).raise_for_status().json()
+                cursor = snap["cursor"]
+                assert marker not in json.dumps(snap)
+                time.sleep(.5)
+            stream = request.result()
+        # Model throughput and host metrics have independent sampling clocks.
+        # Check by the underlying metric timestamp, including the sample published
+        # immediately after completion. The counter only settles on slot release.
+        report, sample, row = _wait(client, args.model, lambda r, m:
+            r["samples"][-1]["at"] > before and any(
+                item["at"] >= before and (item.get("generationTps") or 0) > 0
+                for item in _main_rows(r["samples"], args.model)) and any(
+                req["route"] == "llama_completion" and req["outcome"] == "complete"
+                and req["status"] == 200 for req in r["requests"]))
+        series = [item for item in _main_rows(report["samples"], args.model) if item["at"] >= before]
+        busy = any(item.get("active") for item in series)
+        run.event("stream", **stream, observedBusy=busy,
+                  peakWindowTps=max(item.get("generationTps") or 0 for item in series))
+        if stream["streamMs"] > 15000:
+            assert busy, "长请求跨越多个窗口，但未采到活跃请求"
+        text = json.dumps(report)
+        for secret in (marker, key, password, str(args.models_root), str(args.llama_install)):
+            assert secret not in text
+        assert sample["at"] > before
+        if args.history:
+            _history(client, pause, args.model, initial, run)
+    run.event("resources", browser=not args.api_only, sampleCount=len(report["samples"]),
+              requests=len(report["requests"]),
+              elapsedWindows=round((sample["at"] - before) / report["intervalSeconds"], 2))
+    print(json.dumps({**stream, "observedBusy": busy, "samples": len(report["samples"]),
+                      "requests": len(report["requests"]), "gpus": len(sample["gpus"])}, ensure_ascii=False))
 
 
 def main():
@@ -198,8 +213,10 @@ def main():
     parser.add_argument("--sha256")
     parser.add_argument("--reports", required=True, type=Path)
     parser.add_argument("--retry", default="none")
-    parser.add_argument("--screenshots", action="store_true")
-    parser.add_argument("--history", action="store_true", help="Observe a complete 15 minute rolling window")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--screenshots", action="store_true")
+    mode.add_argument("--api-only", action="store_true", help="Run resource and model checks without a browser")
+    parser.add_argument("--history", action="store_true", help="Observe a complete configured rolling window")
     parser.add_argument("--gpus", type=int)
     parser.set_defaults(materials_only=True, hybrid=True, full_update=False, latency=False, context=None)
     args = parser.parse_args()

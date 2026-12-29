@@ -6,7 +6,7 @@ from hashlib import sha256
 import pytest
 
 from tests.portable_materials import localize
-from tests.test_materials_engine import BRAND, KEY, PICTURE, brand, site, update
+from tests.fixtures.website_engine import BRAND, KEY, PICTURE, brand, site, update
 from vastarmorai_mcp_materials.config import MaterialSettings
 from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapshot
 from vastarmorai_service_manager.materials_sync import adapters

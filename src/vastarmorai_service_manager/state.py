@@ -60,7 +60,8 @@ def checked_database(path: Path) -> Path:
 
 def checked_data_directory(directory: Path) -> Path:
     checked_path(directory / "admin-auth.json")
-    for database in ("analytics.sqlite3", "sessions.sqlite3", "materials.sqlite3"):
+    checked_path(directory / "resource-monitor.json")
+    for database in ("analytics.sqlite3", "sessions.sqlite3", "materials.sqlite3", "resources.sqlite3"):
         checked_database(directory / database)
     return directory
 
@@ -137,6 +138,24 @@ def read_json(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         raise ValueError(f"运行记录必须是 JSON 对象：{path}")
     return data
+
+
+def publish_new(source: Path, target: Path) -> None:
+    """Atomically publish a staged file without replacing a concurrent creation."""
+    if os.name == "nt":
+        source.rename(target)
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise OSError("当前文件系统不支持原子发布新文件")
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    # AT_FDCWD and RENAME_NOREPLACE prevent replacing a concurrent creation.
+    if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(target))
 
 
 def write_json(path: Path, value: dict[str, Any]) -> None:

@@ -11,7 +11,7 @@ import anyio
 import pytest
 
 from tests.portable_materials import localize
-from tests.test_materials_reviews import _legacy_publish, _publish, _request
+from tests.fixtures.website_review import _legacy_publish, _publish, _request
 from vastarmorai_mcp_materials import database, official_copies
 from vastarmorai_mcp_materials.config import MaterialSettings
 from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapshot

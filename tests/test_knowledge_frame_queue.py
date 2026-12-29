@@ -10,9 +10,9 @@ import zlib
 
 import pytest
 
-from tests.test_knowledge_intake import queue
-from tests.test_knowledge_motion import _chunk
-from tests.test_knowledge_store import _Publisher, _publish, _request
+from tests.fixtures.manual_uploads import queue
+from tests.fixtures.manual_inputs import _chunk
+from tests.fixtures.manual_store import _Publisher, _publish, _request
 from vastarmorai_mcp_materials import database, manual_frames
 from vastarmorai_service_manager.materials_sync import (
     knowledge_frame_queue as frames, knowledge_frames, knowledge_intake as intake,

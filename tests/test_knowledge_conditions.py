@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.test_knowledge_search import _entry, _record, _search
+from tests.fixtures.manual_search import _entry, _record, _search
 from vastarmorai_mcp_materials.knowledge_metrics import conditions
 
 
@@ -398,7 +398,8 @@ def test_trailing_comparison_of_two_metrics_keeps_both_subjects(phrase):
 @pytest.mark.parametrize("markdown", [True, False])
 @pytest.mark.parametrize("other", ["128", "64"])
 def test_query_keeps_table_load_and_display_units(inputs, outputs, term, markdown, other):
-    from tests.test_knowledge_markdown import _items, _read, knowledge_understand
+    from tests.fixtures.manual_markdown import _items, _read
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     header = ["设备", inputs, outputs, "总吞吐量(tokens/s)"]
     rows = [["B601", "2048", "128", "23"], ["B601", "512", other, "27"]]
@@ -438,7 +439,8 @@ def test_table_rates_and_other_units_cannot_answer_a_token_count(title, value, u
 
 
 def test_device_lists_and_matrix_columns_apply_the_same_groups():
-    from tests.test_knowledge_markdown import _items, _read, knowledge_understand
+    from tests.fixtures.manual_markdown import _items, _read
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     q = "B812 双卡、三卡与 B715 单卡"
     query = conditions(q + " 批量总吞吐 输入2048 生成128 并发8")
@@ -460,7 +462,8 @@ def test_device_lists_and_matrix_columns_apply_the_same_groups():
 
 @pytest.mark.parametrize("topic", ["显卡配置", "设备配置", "硬件配置"])
 def test_general_environment_question_preserves_the_device_in_every_answer_row(topic):
-    from tests.test_knowledge_markdown import _items, _read, knowledge_understand
+    from tests.fixtures.manual_markdown import _items, _read
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     table = (f"处理器 | {topic} | 系统内存 | 单 GPU 显存\n--- | --- | --- | ---\n"
              "ARM 24 | B881 × 2 | 175 GiB | 16 GiB\nARM 24 | B881 × 3 | 175 GiB | 32 GiB")
@@ -476,7 +479,8 @@ def test_general_environment_question_preserves_the_device_in_every_answer_row(t
     ("ARM 24", "175 GiB", False), ("ARM 32", "175 GiB", True), ("ARM 24", "64 GiB", True),
 ])
 def test_one_environment_table_is_not_several_sources_when_only_the_card_count_changes(cpu, memory, ambiguous):
-    from tests.test_knowledge_markdown import _items, _read, knowledge_understand
+    from tests.fixtures.manual_markdown import _items, _read
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     table = ("## 测试环境与硬件配置\n\n**操作系统** Ubuntu\n\n"
              "处理器 | 显卡配置 | 系统内存\n--- | --- | ---\n"

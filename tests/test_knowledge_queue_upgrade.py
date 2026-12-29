@@ -4,11 +4,10 @@ from collections import Counter
 
 import pytest
 
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_late_gaps import _advance, reads
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_store import restart, repo
+from tests.fixtures.manual_projection import _advance, reads
+from tests.fixtures.manual_worker import service, submit, drain
+from tests.fixtures.reasoning import _select
 from vastarmorai_service_manager.materials_sync import knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake, QueueMismatch
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
@@ -182,8 +181,8 @@ async def test_restart_counts_independent_sent_requests_only_once(repo, service,
 ])
 @pytest.mark.parametrize("path", ["direct", "return", "pause", "publish"])
 async def test_restart_accounts_for_only_actual_image_requests(repo, service, monkeypatch, path, kind, prior):
-    from tests.test_knowledge_files import _pdf, _picture
-    from tests.test_knowledge_projection import _EXTRA, _PAGE
+    from tests.fixtures.manual_inputs import _pdf, _picture
+    from tests.fixtures.manual_projection import _EXTRA, _PAGE
 
     pytest.importorskip("PySide6.QtPdf")
     runner, ready = service
@@ -275,8 +274,8 @@ async def test_restart_accounts_for_only_actual_image_requests(repo, service, mo
 @pytest.mark.parametrize("path", ["direct", "return", "pause", "publish"])
 async def test_restart_accounts_for_text_confirmed_empty_without_charging_the_image(
         repo, service, monkeypatch, rounds, path):
-    from tests.test_knowledge_files import _pdf
-    from tests.test_knowledge_projection import _EXTRA, _PAGE
+    from tests.fixtures.manual_inputs import _pdf
+    from tests.fixtures.manual_projection import _EXTRA, _PAGE
     from vastarmorai_service_manager.materials_sync import knowledge_store
 
     pytest.importorskip("PySide6.QtPdf")

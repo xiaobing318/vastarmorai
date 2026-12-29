@@ -127,9 +127,12 @@ def load_config(config_path: Path | str, root: Path = ROOT) -> BuildConfig:
 def environment(config: BuildConfig, base_env: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
     # User settings must not redirect project installations or select another interpreter.
+    offline = env.get("UV_OFFLINE", "").lower() in ("1", "true")
     for key in list(env):
         if key.startswith("UV_") or key in {"VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH"}:
             del env[key]
+    if offline:
+        env["UV_OFFLINE"] = "1"
     env.update({
         "UV_PROJECT_ENVIRONMENT": str(config.root / ".venv"),
         "UV_CACHE_DIR": str(config.root / "build/cache/uv"),
@@ -223,7 +226,7 @@ from zoneinfo import ZoneInfo
 ZoneInfo("Asia/Singapore")
 ZoneInfo("Asia/Shanghai")
 if "dev" in config["dependencyGroups"]:
-    modules += ["pytest", "pytest_asyncio"]
+    modules += ["pytest", "pytest_asyncio", "xdist", "execnet"]
 if "build" in config["dependencyGroups"]:
     modules += ["PyInstaller", "PySide6.QtWebEngineWidgets", "playwright.sync_api"]
 for name in modules:

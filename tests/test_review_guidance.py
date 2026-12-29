@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tests.test_knowledge_understand import PNG
-from tests.test_knowledge_store import repo
+from tests.fixtures.manual_inputs import PNG
+from tests.fixtures.manual_store import repo
 from vastarmorai_mcp_materials import evidence_projection as evidence
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_understand as understand, official_understanding, reasoning_policy,
@@ -331,7 +331,8 @@ async def test_conflict_with_original_text_is_not_a_prompt():
 
 
 async def test_manual_guide_survives_merge_without_issuing_private_fields(repo):
-    from tests.test_review_manual import _begin, _graphic, _publish, _Publisher, _view
+    from tests.fixtures.manual_review import _begin, _graphic, _view
+    from tests.fixtures.manual_store import _publish, _Publisher
     from vastarmorai_service_manager.materials_sync import knowledge_store, review_manual
 
     vision = _Vision()
@@ -352,7 +353,9 @@ async def test_manual_guide_survives_merge_without_issuing_private_fields(repo):
 
 
 async def test_official_guide_reopens_and_merges_the_exact_attachment(repo):
-    from tests.test_review_official import KEY, _activate, _guide, _site
+    from tests.fixtures.website_review import KEY
+    from tests.fixtures.website_verification import _activate, _guide
+    from tests.fixtures.website_previews import _site
     from vastarmorai_service_manager.materials_sync import review_official
 
     vision = _Vision()

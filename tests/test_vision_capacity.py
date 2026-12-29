@@ -141,7 +141,7 @@ def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
 
 
 async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_label(tmp_path, monkeypatch):
-    from tests.test_materials_vision import _runtime
+    from tests.fixtures.vision import _runtime
 
     vision = _runtime()
     vision.manager.config = SimpleNamespace(path=tmp_path / "config")
@@ -167,7 +167,7 @@ async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_labe
 
 
 def test_stalled_sampler_revokes_index_and_ui_until_three_valid_samples(tmp_path, monkeypatch):
-    from tests.test_materials_vision import _runtime
+    from tests.fixtures.vision import _runtime
 
     vision = _runtime()
     control = runtime(tmp_path)
@@ -227,7 +227,7 @@ def test_known_full_kv_pauses_even_one_request_and_stops_growth(tmp_path):
 @pytest.mark.parametrize("hybrid", [True, False])
 @pytest.mark.parametrize("change", ["default", "manual", "other", "custom", "arguments", "device"])
 async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypatch, hybrid, change):
-    from tests.test_materials_vision import _runtime
+    from tests.fixtures.vision import _runtime
     from vastarmorai_service_manager.installation import default_root
     from vastarmorai_service_manager.preset import render_preset
 
@@ -288,7 +288,7 @@ def test_recovery_does_not_interchange_tiers(tmp_path):
 
 @pytest.mark.parametrize("parallel,visual", [(2, "vision"), (8, "")])
 async def test_serial_profile_keeps_known_kv_limit(tmp_path, monkeypatch, parallel, visual):
-    from tests.test_materials_vision import _runtime
+    from tests.fixtures.vision import _runtime
 
     vision = _runtime()
     vision.manager.config = SimpleNamespace(path=tmp_path / "config")
@@ -332,7 +332,7 @@ def test_unknown_request_shape_cannot_claim_verified_multislot_capacity(tmp_path
 
 
 def test_index_only_selects_eligible_measured_widths_at_or_below_limit(tmp_path):
-    from tests.test_materials_vision import _runtime
+    from tests.fixtures.vision import _runtime
 
     vision = _runtime()
     control = runtime(tmp_path)

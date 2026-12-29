@@ -11,11 +11,11 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _publish, _request, repo
-from tests.test_materials_vision import _runtime
-from tests.test_vision_wave import server
-from vastarmorai_service_manager import materials_sync
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import _publish, _request, repo
+from tests.fixtures.vision import _runtime
+from tests.fixtures.vision_wave import server
+from tests.fixtures.public_review import audit
 from vastarmorai_service_manager.materials_sync import (
     knowledge_images, knowledge_worker, official_understanding, preview_raster, preview_store, public_review,
     vision as runtime_module, vision_capacity, vision_dispatch, vision_model, vision_wave,
@@ -26,39 +26,6 @@ from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 _ALLOW = '{"decision":"allowed"}'
 _DENY = '{"decision":"denied"}'
-
-
-@pytest.fixture
-def audit(monkeypatch):
-    qt = pytest.importorskip("PySide6.QtGui")
-    image = qt.QImage(1450, 1024, qt.QImage.Format.Format_RGB32)
-    image.fill(qt.QColor("white"))
-    image.setPixelColor(1449, 1023, qt.QColor("red"))
-    load = Mock(return_value=image)
-    monkeypatch.setattr(preview_raster, "load", load)
-    runtime = _runtime()
-    runtime.identities = dict(visual="model")
-    runtime.current = lambda *args: True
-    runtime.scheduler.knowledge_work = nullcontext
-    queue = runtime.scheduler.intake = SimpleNamespace(generation=1)
-    probe = SimpleNamespace(ready=AsyncMock(return_value=True))
-    target = dict(index=3, owner="private", key="frame", cursor=0, failures=0, official=False)
-    saved = []
-
-    def save(intake, revision, model, row, cursor, status):
-        assert intake is queue and revision == "rev" and model == "model"
-        assert row["key"] == target["key"] and row["cursor"] == target["cursor"]
-        saved.append((cursor, status))
-        target.update(cursor=cursor, failures=target["failures"] + (status == "retry"))
-
-    def targets(intake, revision, model):
-        assert intake is queue and revision == "rev" and model == "model"
-        return [target.copy()] if target["failures"] < 3 else []
-
-    store = SimpleNamespace(targets=Mock(side_effect=targets), save_review=save)
-    monkeypatch.setattr(materials_sync, "preview_store", store, raising=False)
-    return SimpleNamespace(vision=runtime, worker=public_review.PublicReviewWorker(runtime), target=target,
-                           image=image, load=load, probe=probe, queue=queue, saved=saved, store=store)
 
 
 async def test_overview_then_all_native_crops_are_charged_and_checkpointed(audit, monkeypatch):

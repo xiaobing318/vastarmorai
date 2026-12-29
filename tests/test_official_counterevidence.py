@@ -7,14 +7,15 @@ import pytest
 
 from tests.evidence_fixtures import reviewed
 from tests.review_responses import response
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import IMAGE, KEY, ORIGIN, _body, _copy, _export, _prepare, _publish, _request
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_previews import _site
-from tests.test_official_understanding import Publisher, worker
-from tests.test_product_images import package
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_review import IMAGE, KEY, _body, _copy, _export, _prepare, _publish, _request
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_previews import _site
+from tests.fixtures.website_worker import Publisher, worker
+from tests.fixtures.website_sources import package
 from vastarmorai_service_manager.materials_sync import (
     adapters, catalog, knowledge_files, official_store, official_understanding as official, reviews,
 )

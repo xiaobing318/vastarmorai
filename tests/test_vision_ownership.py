@@ -8,10 +8,10 @@ from threading import Event
 import pytest
 
 from tests import materials_installed
-from tests.test_knowledge_store import _Publisher, repo
-from tests.test_public_review import audit
-from tests.test_vision_dispatch import dispatch
-from tests.test_vision_wave import server
+from tests.fixtures.manual_store import _Publisher, repo
+from tests.fixtures.public_review import audit
+from tests.fixtures.vision import dispatch
+from tests.fixtures.vision_wave import server
 from vastarmorai_service_manager.materials_sync import official_understanding as official, vision_model as model
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.scheduler import Scheduler

@@ -49,6 +49,7 @@ def configure(generate, vision):
     generate.effort = vision.effort
     generate.execution_for = vision.execution_for
     generate.context = vision.context
+    generate.review_log = getattr(getattr(vision, "scheduler", None), "log", None)
 
 
 def effort(generate, purpose):

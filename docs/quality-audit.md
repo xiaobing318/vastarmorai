@@ -1,11 +1,11 @@
-# 0.23.0 质量审计与回归入口
+# 0.24.0 质量审计与回归入口
 
-本轮比较基准是 `da8a99bd`。在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查。运行记录按实际测量生成，脚本说明本身不能作为通过证据。
+本轮比较基准是 `66a6c17d`。在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查。运行记录按实际测量生成，脚本说明本身不能作为通过证据。
 
 ```bash
 umask 077
 mkdir -p build/validation
-.venv/bin/python -IB tests/repository_inventory.py --base da8a99bd \
+.venv/bin/python -IB tests/repository_inventory.py --base 66a6c17d \
   --revision "$(git rev-parse HEAD)" --out build/validation/tracked.jsonl
 .venv/bin/python -IB tests/validation_report.py --reports build/validation --summary
 ```
@@ -22,9 +22,44 @@ mkdir -p build/validation
 2. 仓库测试使用即时准备的最小输入，验证解析、取证、审核、索引和发布规则。隔离应用上的真实资料验证单独记录，见[同一批原件的模型对照](development.md#同一批原件的模型对照)。处理成功、证据可用和回答正确分别判断。
 3. 在同一提交上完成两端构建和单版、整库双向迁入。只向对端传送在作业中创建的最小测试库及摘要，保留真实官网、模型和运行记录在隔离测试机上。确认原件、画面、已核准观点和限制，再核对源目录移除后的 MCP 引用。
 
+## 标准业务场景与回归入口
+
+应用断言只检查受控输入下的协议、状态、数据与资源回收。测试模块从 `tests/fixtures/`、领域辅助文件或各 MCP 自己的测试辅助模块取得共享对象。`test_collection.py` 检查测试模块是否错误地依赖其他待收集模块。真实模型的输出与耗时单独评估。
+
+| 编号 | 场景与核对点 | 主要入口 |
+| --- | --- | --- |
+| T01 | 初始化、重复启动、运行身份 | `test_lifecycle.py` |
+| T02 | 独立资料服务、并发读者和查询隔离 | `test_lifecycle.py`、`test_materials_reader_consistency.py` |
+| T03 | A → B → A、旧代次拒绝和索引切换 | `test_materials_reader_consistency.py`、`test_materials_repository.py` |
+| T04 | 官网手动更新、未变化与失败回放 | `test_materials_engine.py` |
+| T05 | 定时、错过补跑、重复任务 | `test_materials_scheduler.py` |
+| T06 | 任务阶段、进度计数和刷新 | `test_materials_scheduler.py`、`knowledge.test.ts` |
+| T07 | 推理档位与实际请求参数 | `test_reasoning_policy.py`、`test_vision_stages.py` |
+| T08 | 切换推理策略、排除迟到结果 | `test_vision_policy_wave.py` |
+| T09 | 资料集、文本、图片、表格和附件 | `test_knowledge_admin.py`、`test_knowledge_files.py`、`test_manual_sheet_formats.py` |
+| T10 | 替换、删除、旧引用 | `test_knowledge_intake.py`、`test_knowledge_removal.py` |
+| T11 | 撤销、撤下与跨版本限制 | `test_knowledge_batch.py`、`test_knowledge_restricted_replacement.py` |
+| T12 | 补核预算、搁置、证据和决定权限 | `test_review_retry.py`、`test_review_paging.py`、`test_review_priority.py` |
+| T13 | 单版和整库导出、下载中断 | `test_materials_admin.py` |
+| T14 | 空库迁入、备份替换 | `test_import_materials.py` |
+| T15 | 迁入失败、回滚、重启 | `test_import_materials.py`、`test_veto_layout.py` |
+| T16 | 流式生成取消、归档与连接释放 | `test_gateway.py`、`test_ordinary_stop.py` |
+| T17 | 工具等待、停止和任务终态 | `test_ordinary_stop.py`、`task-activity.test.mjs` |
+| T18 | 发布时停服、回执与重启 | `test_supervisor_shutdown.py`、`test_materials_scheduler.py`、`test_knowledge_receipt.py` |
+| T19 | 异常退出、冷却试探与主动停止 | `test_mcp_recovery.py` |
+| T20 | 两个管理会话并发提交和修订冲突 | `test_admin.py`、`test_review_paging.py` |
+| T21 | 资源监视精度、落盘、降级和吞吐 | `test_resource_monitor.py`、`test_resource_store.py`、`tests.resource_stress` |
+| T22 | 仓库外运行、空格和中文路径 | `test_dev_commands.py`、`test_launcher_config.py` |
+| T23 | 中断、进程树、临时文件与锁 | `test_temporary_workspace.py`、`test_lifecycle.py`、`test_parallel_runner.py` |
+| T24 | 搜索降级、网关超时和断流 | `test_gateway_health.py`、`test_gateway.py`、Websearch 的 `test_paid_fallback.py` |
+
+**拆分依据**　网关的模型转发、MCP 与中继复用一个断连监听和流清理模块 `gateway_stream.py`，避免各自管理上游释放和槽位归还。监管器由 `supervisor_shutdown.py` 协调排空，避免多个停止动作重复消耗同一预算。监视偏好、探测、历史调度和存储分别由 `resource_settings.py`、`resource_host.py`、`resource_monitor.py` 和 `resource_store.py` 处理。官网与录入共用独立补核流程，来源各自负责原件与权限复验。
+
+**保留边界**　采集器保留原件准备与发布顺序。官网理解和后台录入沿用各自的持久断点与发布回执，检索规则继续由 Materials MCP 统一解释。会话归档的分片接纳、封存与恢复保留现有事务。检查这些区域时，优先通过行为测试发现需要调整的逻辑，不按文件长度拆分。
+
 ## 历史记录与旧样本
 
-下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.23.0 入口执行。
+下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.24.0 入口执行。
 
 0.22.1 实测基线为 `33d25970`。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
 

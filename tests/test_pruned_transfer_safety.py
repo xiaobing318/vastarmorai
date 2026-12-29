@@ -2,45 +2,21 @@
 
 import pytest
 
-from tests import test_review_manual as manual
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_frames import _item
-from tests.test_knowledge_store import _ID, _OTHER, _publish, repo
-from tests.test_manual_preview_frames import _png
-from tests.test_materials_portable import _export
-from tests.test_materials_reviews import IMAGE, KEY, _body, _publish as _review, _request
-from tests.test_official_pending_safety import (
-    _CLAIM, _PROSE, _attachment, _interpret_text, _read, _site, _text_attachment,
+from tests.fixtures import manual_review as manual
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_uploads import _item
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, repo
+from tests.fixtures.layout import _png
+from tests.fixtures.export import _export
+from tests.fixtures.website_review import IMAGE, KEY, _body, _publish as _review, _request
+from tests.fixtures.website_verification import (
+    _CLAIM, _PROSE, _attachment, _interpret_text, _read, _text_attachment,
 )
-from tests.test_official_previews import _approve
-from tests.test_pending_safety import _denied, _pending, _reading
-from tests.test_product_images import package
+from tests.fixtures.website_previews import _site, _approve
+from tests.fixtures.pending import _denied, _pending, _reading, _one, _replace, _refuse
+from tests.fixtures.website_sources import package
 from vastarmorai_mcp_materials import database
-from vastarmorai_service_manager.materials_sync import knowledge_retained, portable, repository, reviews, schema, veto
-from vastarmorai_service_manager.materials_sync.repository import Repository
-
-
-def _one(repo, monkeypatch):
-    activate = repo.activate
-    monkeypatch.setattr(repo, "activate", lambda *a, **kw: activate(*a, **{**kw, "max_versions": 1}))
-
-
-def _replace(repo, path):
-    files = repo.path, repo.path.with_suffix(".registration.json")
-    before = [p.read_bytes() for p in files]
-    portable.prepare_import(path, repo.path, sha256=portable.inspect_file(path).sha256)
-    assert [p.read_bytes() for p in files] == before
-    restored = Repository(path)
-    restored.initialize(path.parent / "unused")
-    return restored
-
-
-def _refuse(repo, path):
-    files = repo.path, repo.path.with_suffix(".registration.json"), path
-    before = [p.read_bytes() for p in files]
-    with pytest.raises(ValueError, match="无法对应|不匹配"):
-        portable.prepare_import(path, repo.path, sha256=portable.inspect_file(path).sha256)
-    assert [p.read_bytes() for p in files] == before
+from vastarmorai_service_manager.materials_sync import knowledge_retained, repository, reviews, schema, veto
 
 
 @pytest.mark.parametrize("verdict", ["blocked", "unknown"])

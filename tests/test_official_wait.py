@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from tests.portable_materials import localize
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _DOC, _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_official_store import _IMAGE, _asset, _copy, _edit, _install
-from tests.test_official_understanding import worker
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import _DOC, _KEY, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_store import _IMAGE, _asset, _copy, _edit, _install
+from tests.fixtures.website_worker import worker, drain, restart
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     backup, catalog, import_idle, official_store, official_understanding as official, official_wait as waits,
@@ -31,19 +31,6 @@ def missing(worker, monkeypatch):
 
     monkeypatch.setattr(official.understand, "understand", answer)
     return calls
-
-
-async def drain(engine, probe):
-    for _ in range(15):
-        engine.retry = 0
-        if not await engine.step(probe):
-            return
-    pytest.fail("官网理解未按期停止")
-
-
-def restart(engine):
-    engine.scheduler.intake = Intake(engine.repository)
-    return official.OfficialWorker(engine.vision)
 
 
 async def test_missing_budget_survives_backfill_restart_model_switch_and_retry_replay(repo, worker, missing):
@@ -230,8 +217,8 @@ async def test_rollback_between_opt_in_and_selection_cannot_replay_retry(repo, w
 @pytest.mark.parametrize("interrupt", [False, True])
 async def test_targeted_retry_publication_releases_the_stopped_import_even_after_interruption(
         repo, worker, monkeypatch, outcome, interrupt):
-    from tests.test_official_stale_holds import _capture, _editions, _finish, _retry
-    from tests.test_supplement_holds import KEY
+    from tests.fixtures.website_rechecks import _capture, _editions, _finish, _retry
+    from tests.fixtures.website_review import KEY
 
     engine, probe, _, _ = await _editions(repo, worker, monkeypatch, "blocked")
     _retry(engine)

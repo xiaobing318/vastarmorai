@@ -7,44 +7,22 @@ import time
 import pytest
 
 from tests.review_responses import supported
-from tests.test_knowledge_batch import restart as manual_restart
-from tests.test_knowledge_files import _pdf, _picture, _record
-from tests.test_knowledge_search import SETTINGS
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import drain as manual_drain, service, submit
-from tests.test_materials_reviews import _prepare, _body, ORIGIN
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain as official_drain, restart as official_restart
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_store import restart as manual_restart, repo
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_search import SETTINGS
+from tests.fixtures.manual_worker import drain as manual_drain, service, submit
+from tests.fixtures.website_review import _body
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_worker import worker, drain as official_drain, restart as official_restart
+from tests.fixtures.reasoning import _select
+from tests.fixtures.website_safety import _install, _A, _B, _attachment
 from vastarmorai_mcp_materials import database_index, knowledge, knowledge_vectors
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_service_manager.materials_sync import (
-    adapters, knowledge_files, knowledge_store as store, knowledge_understand, knowledge_verify,
+    knowledge_files, knowledge_store as store, knowledge_understand, knowledge_verify,
     official_understanding as official, official_wait, preview_store, vision_model,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_understand import understand as read_page
-
-
-def _install(repo, name, data):
-    page = adapters.Record(_MANUAL, ORIGIN + "/Manual/", "使用说明", "user_manual", "# 使用说明",
-                           "user_manual:graphics_cards", ".manual", facts={"applies_to": "graphics_cards"},
-                           asset_urls=(ORIGIN + "/static/upload/" + name,), source_only=True)
-    _prepare(repo, [page], data)
-
-
-_A, _B = "MOONLATCH", "RIVERBANK"
-
-
-def _attachment(kind):
-    if kind == "text":
-        return "sample.txt", _A.encode()
-    if kind == "chart":
-        return "sample.png", _record(_picture(width=3400, height=900))
-    if kind == "image":
-        return "sample.png", _picture()
-    markers = [_A, _B] if kind == "pair" else [_A]
-    return "sample.pdf", _pdf([f"BT /F1 8 Tf 10 40 Td ({key} list) Tj ET".encode() for key in markers])
 
 
 @pytest.mark.parametrize("site", [False, True], ids=["manual", "official"])

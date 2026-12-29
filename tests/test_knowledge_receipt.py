@@ -1,6 +1,5 @@
 """New standalone jobs leave no receipt in a sealed manual pair or a portable export."""
 
-from concurrent.futures import CancelledError
 from hashlib import sha256
 import secrets
 import sqlite3
@@ -8,9 +7,8 @@ import sqlite3
 import pytest
 
 from tests.evidence_fixtures import witnessed
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_store import repo, _ID, _PATH, _publish, _request
-from tests.test_knowledge_worker import drain, service, submit
+from tests.fixtures.manual_store import restart, repo, _ID, _PATH, _publish, _request, _interrupt
+from tests.fixtures.manual_worker import drain, service, submit
 from vastarmorai_mcp_materials import database, evidence_projection as evidence
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import backup, knowledge_receipt, knowledge_store as store
@@ -25,20 +23,6 @@ def _pending_fact(repo, owner, index, text):
     assert part["candidates"][index] == text and text in part["pending"]
     assert proof["digest"] == evidence.digest(text) and not evidence.supported(proof)
     return {"fragment": 0, "kind": "fact", "fact": index}
-
-
-async def _interrupt(worker, probe, monkeypatch):
-    publisher = worker.scheduler.publisher
-    publish = publisher.publish
-
-    def interrupted(*args, **kwargs):
-        publish(*args, **kwargs)
-        raise CancelledError
-
-    with monkeypatch.context() as patch:
-        patch.setattr(publisher, "publish", interrupted)
-        with pytest.raises(CancelledError):
-            await worker.step(probe)
 
 
 @pytest.mark.parametrize("action", ["approve", "reject", "revoke", "enrich", "reprocess"])

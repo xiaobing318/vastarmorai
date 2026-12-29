@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.test_materials_retrieval import FIRST, SETTINGS, VECTOR, repository
+from tests.fixtures.retrieval import FIRST, SETTINGS, VECTOR, repository
 from vastarmorai_mcp_materials import database, vector_store
 from vastarmorai_mcp_materials.config import MaterialSettings
 from vastarmorai_mcp_materials.database_index import DatabaseIndex

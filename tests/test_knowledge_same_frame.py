@@ -6,12 +6,10 @@ import json
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_assignment_conflicts import _FULL, _OTHER_VALUE, _QUERY, _image
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_previews import _library, _search
-from tests.test_knowledge_search import CONFIG, _entry
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
-from tests.test_preview_store import _allow
+from tests.fixtures.manual_preview import _FULL, _OTHER_VALUE, _QUERY, _image, _library, _search, _allow
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_search import CONFIG, _entry
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, _request, repo
 from vastarmorai_mcp_materials import knowledge, knowledge_metrics, knowledge_previews, knowledge_readings
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp

@@ -1,12 +1,13 @@
 """Only generated GGUF fixtures, never the configured model store."""
 from concurrent.futures import CancelledError
 from pathlib import Path
+import re
 from unittest.mock import Mock
 
 import pytest
 
 from vastarmorai_service_manager.materials_sync import knowledge_understand, vision_model
-from vastarmorai_service_manager.preset import render_preset
+from vastarmorai_service_manager.preset import MODEL_PATH_KEYS, portable_preset, render_preset
 
 
 def _shards(root: Path, role: str) -> tuple[Path, Path]:
@@ -20,19 +21,20 @@ def _fingerprints(preset: Path):
     return knowledge_understand.fingerprints(preset, lambda: False)
 
 
-@pytest.mark.parametrize("name", ["Qwen3.8-27B", "Qwen4-35B-A3B", "Muse-Glimmer-1.5-30B"])
-def test_managed_presets_hash_each_configured_part_once(tmp_path, monkeypatch, name):
-    source = Path(__file__).resolve().parents[1] / f"configure/{name}.ini"
+@pytest.mark.parametrize("source", sorted((Path(__file__).resolve().parents[1] / "configure").glob("*.ini")),
+                         ids=lambda source: source.stem)
+def test_managed_presets_hash_each_configured_part_once(tmp_path, monkeypatch, source):
     files = {}
-    for line in source.read_text(encoding="utf-8-sig").splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() not in {"model", "mmproj", "spec-draft-model"}:
+    for line in portable_preset(source).splitlines():
+        key, _, value = re.split(r"[#;]", line, maxsplit=1)[0].partition("=")
+        if key.strip() not in MODEL_PATH_KEYS:
             continue
         first = tmp_path / value.strip()
         assert first.resolve().is_relative_to(tmp_path.resolve())
         first.parent.mkdir(parents=True, exist_ok=True)
-        second = first.with_name(first.name.replace("-00001-of-00002", "-00002-of-00002"))
-        files[key.strip()] = {first, second}
+        split = re.fullmatch(r"(.+)-00001-of-(\d{5})", first.stem)
+        files[key.strip()] = ({first.with_name(f"{split[1]}-{i:05d}-of-{split[2]}{first.suffix}")
+                               for i in range(1, int(split[2]) + 1)} if split else {first})
         for path in files[key.strip()]:
             path.write_bytes(b"GGUF" + path.name.encode())
     preset = tmp_path / "models.ini"
@@ -40,16 +42,24 @@ def test_managed_presets_hash_each_configured_part_once(tmp_path, monkeypatch, n
     digest = Mock(wraps=vision_model._file_digest)
     monkeypatch.setattr(vision_model, "_file_digest", digest)
     before = _fingerprints(preset)
-    assert digest.call_count == 3 and {c.args[0] for c in digest.call_args_list} == set.union(*files.values())
-    if name.startswith("Muse"):
-        changed, = files["spec-draft-model"]
-    else:
-        changed = max(files["model"])
-        assert "-00002-of-" in changed.name
-    changed.write_bytes(b"GGUFnew weights")
-    after = _fingerprints(preset)
-    for field in ("model", "text", "visual", "transcription", "textExecution", "visualExecution"):
-        assert before[field] != after[field]
+    expected = set.union(*files.values())
+    assert digest.call_count == len(expected) and {c.args[0] for c in digest.call_args_list} == expected
+    projectors = {"mmproj", "mm", "LLAMA_ARG_MMPROJ"}
+    drafts = {"spec-draft-model", "model-draft", "md", "LLAMA_ARG_SPEC_DRAFT_MODEL"}
+    for changed in sorted(expected):
+        roles = {role for role, parts in files.items() if changed in parts}
+        original = changed.read_bytes()
+        changed.write_bytes(b"GGUFnew weights")
+        after = _fingerprints(preset)
+        changed.write_bytes(original)
+        affected = {"model"}
+        if roles - projectors:
+            affected.update({"text", "textExecution"})
+        if files.keys() & projectors:
+            affected.update({"visual", "transcription", "visualExecution", "transcriptionExecution"})
+        if roles & drafts:
+            affected.add("preset")
+        assert {k for k in before if before[k] != after[k]} == affected
 
 
 @pytest.mark.parametrize("missing", ["mmproj", "spec-draft-model"])

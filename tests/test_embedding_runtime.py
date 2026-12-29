@@ -249,6 +249,7 @@ def test_resources_use_verified_embedding_observation_and_expire_without_a_new_p
     runtime._placement("one", "GPU", 512, "", "observed")
     first = runtime.resource_model()
     assert first["status"] == "loaded" and first["slots"] == 8
+    assert first["statusAt"] == first["at"] == 100
     for tick in (5, 10, 15):
         clock.return_value = tick
         monitor()
@@ -260,11 +261,19 @@ def test_resources_use_verified_embedding_observation_and_expire_without_a_new_p
     resident.side_effect = None
     resident.return_value = worker
     monitor()
-    assert runtime.resource_model() == {**first, "at": 120}
+    assert runtime.resource_model() == {**first, "at": 120, "statusAt": 120}
+    runtime._retiring = True
+    runtime._verified()
+    assert runtime.resource_model() == {**first, "at": 120, "statusAt": 120, "status": "unavailable"}
+    runtime._retiring = False
     runtime._placement("two", "", 0, "")
     assert "slots" not in runtime.resource_model()
     runtime._placement("two", "CPU", 0, "", limits={"slots": 1})
     assert runtime.resource_model()["generation"] != first["generation"]
+    restarted = EmbeddingRuntime(True, logging.getLogger(__name__))
+    restarted._placement("one", "GPU", 0, "", limits={"slots": 8})
+    restarted._placement("one", "GPU", 512, "", "observed")
+    assert restarted.resource_model()["generation"] != first["generation"]
 
 
 def test_ready_health_checks_are_periodic_and_exclude_foreground_load(monkeypatch):

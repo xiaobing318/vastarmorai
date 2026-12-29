@@ -23,6 +23,7 @@ from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import lifecycle_gate, processes, state
 from ..analytics_sampler import loaded_workers
+from ..supervisor_shutdown import remaining
 
 if TYPE_CHECKING:
     from ..config import LauncherConfig
@@ -164,7 +165,7 @@ class EmbeddingRuntime:
         self._indexed_revision = None
         self._image_retry = 0.0
         self._resource_limits: dict[str, int] = {}
-        self._resource_generation = 0
+        self._resource_generation = secrets.token_hex(6)
         self._placement("", "", 0, "")
         self._report("waiting" if enabled else "disabled", 0, 0, "等待资料服务启动" if enabled else "")
 
@@ -172,9 +173,10 @@ class EmbeddingRuntime:
                    *, limits: dict[str, int] | None = None) -> None:
         with self._lock:
             if not digest:
-                self._resource_limits = limits or {}
+                self._resource_limits = dict(limits or {})
                 if limits is not None:
-                    self._resource_generation += 1
+                    # The resource database can outlive a supervisor run.
+                    self._resource_generation = secrets.token_hex(6)
             self._resource_at, self._resource_stamp = time.time(), time.monotonic()
             self._details = {"embeddingModel": model, "embeddingDevice": device,
                              "embeddingDimensions": dimensions, "embeddingReason": reason}
@@ -203,6 +205,7 @@ class EmbeddingRuntime:
     def snapshot(self) -> dict:
         with self._lock:
             return {"hybridStatus": self.status, "indexProgress": dict(self.progress),
+                    "_indexedRevision": self._indexed_revision,
                     "knowledgeIndex": dict(self._knowledge) or None, **self._details}
 
     def resource_model(self) -> dict | None:
@@ -219,8 +222,8 @@ class EmbeddingRuntime:
                 status = "loading"
             else:
                 status = "unavailable"
-            return {"name": name, "at": self._resource_at, "status": status,
-                    "generation": f"embedding-{self._resource_generation}", **self._resource_limits}
+            return {"name": name, "at": self._resource_at, "statusAt": self._resource_at,
+                    "status": status, "generation": self._resource_generation, **self._resource_limits}
 
     def _knowledge_progress(self, value: dict) -> None:
         with self._lock:
@@ -563,10 +566,13 @@ class EmbeddingRuntime:
                     self._report("unavailable", 0, 0, "等候确认嵌入进程已停止")
                 self._stop.wait(2)
 
-    def stop(self) -> None:
+    def begin_stop(self) -> None:
         self._stop.set()
+
+    def stop(self, deadline: float | None = None) -> None:
+        self.begin_stop()
         if self._worker:
-            self._worker.join(timeout=15)
+            self._worker.join(timeout=remaining(deadline, 15))
             if self._worker.is_alive():
                 raise RuntimeError("资料索引线程未停止")
             self._placement("", "", 0, "嵌入服务已停止")

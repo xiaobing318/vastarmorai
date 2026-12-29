@@ -21,6 +21,7 @@ import httpx
 import psutil
 
 from . import processes, resource_models
+from .supervisor_shutdown import remaining
 
 if TYPE_CHECKING:
     from .analytics import UsageStore
@@ -251,7 +252,7 @@ class UsageSampler:
         except Exception:
             pass
 
-    def stop(self) -> None:
+    def stop(self, deadline: float | None = None) -> None:
         self.stopping.set()
         if self.loop is not None and self.wakeup is not None:
             try:
@@ -259,7 +260,7 @@ class UsageSampler:
             except RuntimeError:
                 pass  # event loop has already stopped
         if self.thread.ident is not None:
-            self.thread.join(timeout=2 * _SAMPLE_BUDGET + 6)
+            self.thread.join(timeout=remaining(deadline, 2 * _SAMPLE_BUDGET + 6))
             if self.thread.is_alive():
                 raise RuntimeError("Token 统计采集器未能按时停止")
 

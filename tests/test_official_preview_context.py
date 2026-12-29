@@ -1,10 +1,10 @@
 """Bind the selector's private context to the exact official picture and returned lines."""
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import repo
-from tests.test_materials_reviews import IMAGE, KEY, MODEL, _copy, _publish, _request
-from tests.test_official_previews import _approve, _piece, _search, _site
-from tests.test_product_images import package
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import repo
+from tests.fixtures.website_review import IMAGE, KEY, MODEL, _copy, _publish, _request
+from tests.fixtures.website_previews import _approve, _piece, _search, _site
+from tests.fixtures.website_sources import package
 from vastarmorai_mcp_materials import official_previews
 from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import preview_refs, preview_store

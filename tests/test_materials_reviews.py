@@ -6,119 +6,13 @@ import shutil
 
 import pytest
 
-from tests.portable_materials import localize
+from tests.fixtures.website_review import (
+    KEY, BRAND, IMAGE, PNG, MODEL, TRANSCRIPT, CURRENT, _brand, _run, site, _image, _request, _publish,
+    _legacy_publish, _export, _body, _prepare, _copy,
+)
 from vastarmorai_mcp_materials import database, vector_store
-from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_service_manager.materials_sync import adapters, backup, catalog, engine, reviews, verification
+from vastarmorai_service_manager.materials_sync import adapters, catalog, reviews, verification
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
-from vastarmorai_service_manager.materials_sync.fetcher import Fetcher, Response
-from vastarmorai_service_manager.materials_sync.repository import Repository
-
-KEY = "AboutVASTARMOR/BrandVision/index.md"
-BRAND = ORIGIN + "/brand/"
-IMAGE = ORIGIN + "/static/upload/poster.png"
-PNG = b"\x89PNG\r\n\x1a\nimage"
-MODEL = "SmartXH-test"
-TRANSCRIPT = "仅在原件出现的测试文字"
-CURRENT = "当期官网品牌愿景"
-
-
-def _brand():
-    return f"""<html><div class="about-title">品牌愿景</div>
-        <div class="about-con"><p>{CURRENT}</p><img src="{IMAGE}"></div></html>""".encode()
-
-
-def _run(repo, *, check=False):
-    report = engine.run(repo, check=check, cancelled=lambda: False, progress=lambda value: None)
-    if report["candidate"]:
-        repo.activate(report["candidate"], repo.head().active)
-    return report
-
-
-@pytest.fixture
-def site(tmp_path, monkeypatch):
-    pages = {BRAND: _brand(), IMAGE: PNG}
-
-    async def get(self, url, *, asset=False, conditional=None):
-        data = pages[url]
-        self.requests += 1
-        self.bytes += len(data)
-        return Response(url, 200, {}, data)
-
-    monkeypatch.setattr(Fetcher, "get", get)
-    monkeypatch.setattr(adapters, "SEEDS", (BRAND,))
-    seed = tmp_path / "seed"
-    (seed / KEY).parent.mkdir(parents=True)
-    (seed / KEY).write_text(f'''+++
-section = "AboutVASTARMOR"
-title = "品牌愿景"
-source_url = "{BRAND}"
-page_type = "brand_vision"
-source_status = "body_verified"
-transcription_status = "not_required"
-+++
-
-# 品牌愿景
-
-旧版
-''', encoding="utf-8")
-    repo = Repository(tmp_path / "live/materials.sqlite3")
-    repo.initialize(seed)
-    repo.vision_model = MODEL
-    assert _run(repo)["candidate"] == 2
-    return repo, pages
-
-
-def _image(repo, text=TRANSCRIPT, *, error=""):
-    item = reviews.next_image(repo, repo.vision_model)
-    assert item["data"] == PNG and item["done"] < item["total"]
-    reviews.submit_image(repo, item, repo.vision_model, text, error=error)
-    return item
-
-
-def _request(repo, action, *ids):
-    head = repo.head()
-    return {"version": head.active, "revision": head.revision, "ids": list(ids), "action": action}
-
-
-def _publish(repo, request):
-    reviews.validate(repo, **request)
-    report = reviews.apply(repo, **request)
-    candidate = report["candidate"]
-    if candidate:
-        repo.activate(candidate, repo.head().active)
-    return candidate
-
-
-def _legacy_publish(repo, request):
-    """Recreate a pre-pipeline manual decision for rollback, retention and veto tests only."""
-    from unittest.mock import patch
-    assert request["action"] == "approve"
-    check = reviews._approval_errors
-
-    def legacy(db, head, eligibility, items, selected, failure):
-        # Historical OCR and spreadsheet rows did not have modern review sheets.
-        pending = [row for row in selected if row["method"] not in ("vision", "xlsx") or row.get("error")]
-        return check(db, head, eligibility, items, pending, failure)
-
-    with patch.object(reviews, "_approval_errors", legacy):
-        return _publish(repo, request)
-
-
-def _export(repo, tmp_path, version=None):
-    dest = tmp_path / ("all" if version is None else str(version))
-    dest.mkdir()
-    copied = Repository(dest / "materials.sqlite3")
-    backup.export_database(repo.path, copied.path, version=version)
-    localize(copied.path)
-    copied.initialize(Path("no-seed"))
-    assert copied.head().uuid != repo.head().uuid
-    return copied
-
-
-def _body(repo, path=KEY):
-    return next(doc.body for doc in build_snapshot(repo.snapshot()).documents if doc.relative_path == path)
-
 
 def test_refresh_reopen_export_and_revoke_without_resurrection(site, tmp_path):
     repo, pages = site
@@ -271,23 +165,6 @@ def test_cache_loss_and_full_rotation_cannot_clear_a_revocation(site):
     assert record["status"] == "revoked" and "matched" not in record
 
 
-def _prepare(repo, records, data):
-    digest = repo.put_blob(data)
-    changes, sources, links, assets = {}, {}, {}, {}
-    for record in records:
-        url, = record.asset_urls
-        assets[url] = {"sha256": digest, "mime": "image/png" if url.endswith(".png") else "application/octet-stream"}
-        source = {"identityKey": record.identity_key, "fingerprint": verification.fingerprint(record),
-                  "finalUrl": record.source_url, "officialText": record.body, "facts": record.facts}
-        base = verification.render(record.path, record, None, assets, "2026-12-17", [], "")
-        result = reviews.merge(repo, record.path, base, {}, source, assets)
-        changes[record.path] = result.raw
-        sources[record.path] = source
-        links[record.path] = [url]
-    parent = repo.head().active
-    repo.activate(repo.stage(parent, changes, sources=sources, assets=assets, links=links), parent)
-
-
 def test_same_image_bound_to_two_skus_is_reviewed_and_revoked_separately(site):
     repo, _ = site
     _image(repo, "")
@@ -327,7 +204,7 @@ def test_manual_approval_does_not_restore_unverified_material(site):
 
 
 def test_xlsx_candidates_require_matching_sku_and_nonconflicting_fields(site):
-    from tests.test_materials_xlsx import workbook
+    from tests.fixtures.worksheets import workbook
 
     repo, _ = site
     url = ORIGIN + "/static/upload/card.xlsx"
@@ -359,6 +236,7 @@ def test_unrelated_private_cache_is_preserved_and_cannot_publish(site):
     unrelated.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="缓存"):
         reviews.next_image(repo, MODEL)
+    assert repo.overview()["reviewCounts"]["cacheUnavailable"]
     assert repo.overview()["reviewCounts"]["failed"] == 1
     assert not _run(repo)["candidate"]
     assert CURRENT in _body(repo)
@@ -524,7 +402,7 @@ def test_product_review_scope_and_revoked_label_do_not_republish_old_value(site)
 def test_sheet_qualifier_binds_claim_body_metadata_and_cannot_reuse_old_proposal(site):
     from vastarmorai_mcp_materials.materials import parse_document
     from vastarmorai_service_manager.materials_sync import reviews_cache as cache
-    from tests.test_materials_xlsx import workbook
+    from tests.fixtures.worksheets import workbook
     import json
 
     repo, _ = site
@@ -639,42 +517,6 @@ def test_dynamic_column_images_require_separate_review_per_owner(kind):
     assert not list(inputs(KEY, "服务说明", source, assets))
 
 
-def _witnesses(part):
-    """Give each uncertain proposal an independently addressable synthetic observation."""
-    from vastarmorai_mcp_materials.evidence_projection import digest
-
-    for proof in part["proofs"]:
-        if proof["kind"] == "fact" and proof["stage"] == "verify" and proof["evidence"] == -1:
-            value = part["candidates"][proof["index"]]
-            lines = part.setdefault("witnesses", {}).setdefault("fact", [])
-            proof.update(evidence=len(lines), evidenceDigest=digest(value))
-            if part.get("visual"):
-                proof["blindInput"] = digest(["blind", part["location"]])
-            lines.append(value)
-
-
-def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", witnessed=True, **fragment):
-    from vastarmorai_mcp_materials import official_copies
-
-    source = repo.sources()[path]
-    raw = repo.snapshot().documents[path]
-    links = {u: repo.assets()[u]["sha256"] for u in repo.links()[path]}
-    source["understanding"] = {
-        "processor": processor, "state": "ready", "overview": "仅用于检索",
-        "binding": official_copies.binding(path, raw, source, links),
-        "fragments": [{"url": url, "sha256": links[url], "name": "image.png", "location": "原件局部", "text": "",
-                       "summary": "模型摘要不得直接回答", "visual": True, "uncertain": "",
-                       "pending": list(claims), "safety": "allowed", **fragment}],
-    }
-    if claims and "proofs" not in fragment:
-        from tests.evidence_fixtures import reviewed
-        reviewed(source["understanding"], official=True)
-        if witnessed:
-            _witnesses(source["understanding"]["fragments"][0])
-    parent = repo.head().active
-    repo.activate(repo.stage(parent, {}, understandings={path: source["understanding"]}), parent)
-
-
 @pytest.mark.parametrize("change", ["bytes", "withdraw", "revoke"])
 def test_pdf_only_manual_keeps_review_on_identical_recrawl_only(site, monkeypatch, change):
     from tests.document_inputs import _pdf
@@ -785,7 +627,7 @@ def test_interpretation_excludes_page_only_and_missing_or_unrelated_assets(site)
 
 @pytest.mark.parametrize("suffix", ["pdf", "zip", "xlsx"])
 def test_new_official_file_approval_respects_explicit_product_fields(site, suffix):
-    from tests.test_materials_xlsx import workbook
+    from tests.fixtures.worksheets import workbook
 
     repo, _ = site
     url = ORIGIN + "/static/upload/panel." + suffix

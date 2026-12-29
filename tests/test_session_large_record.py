@@ -13,7 +13,7 @@ import pytest
 from starlette.applications import Starlette
 
 from tests.admin_client import login, reader_app
-from tests.test_session_admin import ADMIN, CHAT, PREFIX, clients, message, publish
+from tests.fixtures.session_admin import ADMIN, CHAT, PREFIX, clients, message, publish
 from vastarmorai_service_manager import session_archive
 
 

@@ -8,14 +8,14 @@ import pytest
 from tests.evidence_fixtures import accepted
 from tests.document_inputs import workbook
 from tests.review_responses import response, supported
-from tests.test_knowledge_search import _search
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_tables import _fragments, _sheet
-from tests.test_knowledge_worker import drain, service, submit
-from tests.test_materials_reviews import ORIGIN, _prepare, _publish, _request
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain as finish
+from tests.fixtures.manual_search import _search
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_tables import _fragments, _sheet
+from tests.fixtures.manual_worker import drain, service, submit
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_review import _prepare, _publish, _request
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_worker import worker, drain as finish
 from vastarmorai_mcp_materials import evidence_projection, official_copies
 from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_files, knowledge_store, knowledge_understand, knowledge_verify,

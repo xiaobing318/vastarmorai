@@ -30,7 +30,7 @@ from vastarmorai_mcp_runtime.runtime import published_runtime_path
 
 from . import lifecycle_gate, processes, state
 from .logging_utils import capture_child_output
-from .mcp_recovery import McpRecovery, StartupUnavailable
+from .mcp_recovery import McpRecovery, ReadinessTimeout, StartupUnavailable
 
 
 class StopRequested(Exception):
@@ -43,7 +43,7 @@ class Retirement:
     record: dict[str, Any] | None
     status: str
     error: str | None
-    unexpected: bool = False
+    exited_at: float | None = None
 
 
 def role_command(role: str, *arguments: str) -> list[str]:
@@ -457,8 +457,11 @@ class Supervisor:
         *, allow_port_retry: bool = False, expected_pid: int | None = None,
     ) -> bool:
         deadline = self.stage_deadline(timeout)
+        timed_out = False
+        responded = False
         while time.monotonic() < deadline:
             self.checkpoint()
+            timed_out = False
             ownership = processes.listener_ownership("127.0.0.1", port, child.record, expected_pid=expected_pid)
             if ownership == "foreign":
                 if allow_port_retry:
@@ -469,13 +472,19 @@ class Supervisor:
             if ownership == "owned":
                 try:
                     status, _ = read_http(url, min(2.0, max(0.1, deadline - time.monotonic())))
+                    responded = True
                     if 200 <= status < 300 and processes.listener_ownership(
                         "127.0.0.1", port, child.record, expected_pid=expected_pid
                     ) == "owned" and processes.is_alive(child.record):
                         return True
-                except (urllib.error.URLError, TimeoutError, OSError):
-                    pass
-            self.stop_event.wait(self.poll)
+                except urllib.error.HTTPError:
+                    # An empty or unreadable index can return 503 before a later timeout.
+                    responded = True
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
+            self.stop_event.wait(min(self.poll, max(0, deadline - time.monotonic())))
+        if timed_out and not responded and expected_pid is not None and self.recovery.starting == child.record["name"]:
+            raise ReadinessTimeout(f"等待服务就绪超时：{url}")
         raise StartupUnavailable(f"等待服务就绪超时：{url}")
 
     def candidate_ports(self, preferred: int, limit: int):
@@ -513,6 +522,9 @@ class Supervisor:
             child_config["server"].update(preferredPort=candidate, portSearchLimit=1)
             state.write_json(config_path, child_config)
             checked_path(runtime_path).unlink(missing_ok=True)
+            if self.recovery.starting == service_id:
+                self.check_stop()
+                self.recovery.check_wait()
             child = self.spawn(service_id, role_command(
                 "_mcp", "--service-id", service_id, "--type", service["type"],
                 "--run-directory", str(self.directory), *extra,
@@ -557,7 +569,14 @@ class Supervisor:
             owner = processes.identity(pid)
         except (processes.psutil.Error, OSError) as exc:
             raise RuntimeError(f"{service_id} 的监听进程无法验证") from exc
-        self.wait_health(child, base_url + "/health", port, max(0, deadline - time.monotonic()), expected_pid=pid)
+        try:
+            self.wait_health(child, base_url + "/health", port, max(0, deadline - time.monotonic()), expected_pid=pid)
+        except ReadinessTimeout:
+            # The next outer frame releases the child and its ownership evidence.
+            if self.runtime["processes"].get(service_id) is not child.record:
+                raise RuntimeError(f"{service_id} 的进程归属记录已变化") from None
+            self.recovery.verify_replacement(base_url, owner)
+            raise
         if not processes.is_alive(owner):
             raise RuntimeError(f"{service_id} 的监听进程在就绪检查期间退出")
         self.mcp_owners[service_id] = {"pid": pid, "createTime": owner["createTime"]}
@@ -604,6 +623,9 @@ class Supervisor:
         })
 
     def publish_routes(self) -> None:
+        recovering = self.recovery.starting in self.runtime["endpoints"]
+        if recovering:
+            self.recovery.check_wait()
         self.route_generation += 1
         self.write_routes()
         if "gateway" not in self.runtime["processes"]:
@@ -611,6 +633,8 @@ class Supervisor:
         deadline = self.stage_deadline(self.config.raw["startup"]["gatewayReadyTimeoutSeconds"])
         while time.monotonic() < deadline:
             self.check_stop()
+            if recovering:
+                self.recovery.check_wait()
             if not processes.is_alive(self.runtime["processes"]["gateway"]):
                 raise RuntimeError("网关意外退出")
             ack = state.read_json(self.ack_file)
@@ -626,7 +650,7 @@ class Supervisor:
         self.refresh_snapshot()
         try:
             url = self.start_mcp(service)
-            self.recovery.before_publish(url)
+            self.recovery.verify_replacement(url)
         except (OSError, ValueError, RuntimeError, processes.psutil.Error) as exc:
             status.update(status="failed", error=str(exc), port=None, effectiveSettings=None)
             self.database_readers.discard(name)
@@ -649,6 +673,7 @@ class Supervisor:
 
     def stop_instance(self, name: str, *, final_status: str = "stopped", error: str | None = None,
                       unexpected: bool = False) -> None:
+        exited_at = time.monotonic() if unexpected else None
         status = self.instance_states[name]
         status["status"] = "stopping"
         if name in self.database_readers:
@@ -657,7 +682,7 @@ class Supervisor:
         self.refresh_snapshot()
         self.runtime["endpoints"].pop(name, None)
         self.retirements[name] = Retirement(self.route_generation + 1,
-                                            self.runtime["processes"].get(name), final_status, error, unexpected)
+                                            self.runtime["processes"].get(name), final_status, error, exited_at)
         self.publish_routes()
         self.finish_retirement(name)
 
@@ -668,8 +693,8 @@ class Supervisor:
             self.release_child(name)
             self.instance_states[name].update(status=retirement.status, port=None,
                                               error=retirement.error, effectiveSettings=None)
-            if retirement.unexpected and retirement.record and retirement.error:
-                self.recovery.schedule(name, retirement.error)
+            if retirement.exited_at is not None and retirement.record and retirement.error:
+                self.recovery.schedule(name, retirement.error, exited_at=retirement.exited_at)
         del self.retirements[name]
 
     def reconcile_retirements(self) -> None:
@@ -697,10 +722,20 @@ class Supervisor:
         with self.commands_lock:
             return copy.deepcopy(self.snapshot)
 
-    def resource_snapshot(self) -> dict:
+    def resource_snapshot(self, cursor: str | None = None) -> dict:
         if self.resources is None:
             raise RuntimeError("资源采集尚未就绪")
-        return self.resources.snapshot()
+        return self.resources.snapshot(cursor)
+
+    def resource_settings(self) -> dict:
+        if self.resources is None:
+            raise RuntimeError("资源采集尚未就绪")
+        return self.resources.settings()
+
+    def save_resource_settings(self, body: dict) -> dict:
+        if self.resources is None:
+            raise RuntimeError("资源采集尚未就绪")
+        return self.resources.save_settings(body)
 
     def _resource_services(self) -> list[dict]:
         with self.commands_lock:
@@ -942,6 +977,7 @@ class Supervisor:
         peer = LivePeer(gateway["host"], gateway["port"], gateway_child.record, self._live_key)
         self.resources = ResourceMonitor(
             data, self.config.models_root, models=self._resource_models, services=self._resource_services,
+            logger=self.log("supervisor"),
             requests=lambda: recent_requests(gateway["host"], gateway["port"], gateway_child.record, self._live_key),
         )
         self.resources.start()
@@ -1028,6 +1064,8 @@ class Supervisor:
             self.runtime["interruptedTasks"] = count
 
     def shutdown(self) -> bool:
+        from .supervisor_shutdown import Shutdown
+
         with self.commands_lock:
             self.accepting_commands = False
             while not self.commands.empty():
@@ -1036,106 +1074,25 @@ class Supervisor:
                     future.set_exception(RuntimeError("服务正在停止"))
         self.runtime["status"] = "stopping"
         maintaining = self.gateway_commit is not None or lifecycle_gate.maintenance_pending()
-        failures = []
-        quit_gateway = False
-        deadline = time.monotonic() + 20
-        if not maintaining:
-            if self.preparation:
-                self.preparation.writes.begin_stop()
-            if any(child.record["name"] == "gateway" for child in self.children):
-                try:
-                    state.write_json(self.directory / "gateway.quit", {"runId": self.run_id})
-                    quit_gateway = True
-                except (OSError, ValueError) as exc:
-                    failures.append(f"无法通知网关停止接单：{exc}")
-            try:
-                self.persist(force=True)
-            except (OSError, ValueError) as exc:
-                failures.append(f"无法保存停机状态：{exc}")
-        if self.resources is not None:
-            self.resources.stop()
-        if self.materials_sync is not None:
-            try:
-                self.materials_sync.stop()
-            except Exception as exc:
-                failures.append(f"资料更新服务停止失败：{exc}")
-                self.log("supervisor").exception("资料更新线程未停止")
-        if not maintaining and self.preparation:
-            try:
-                self.preparation.writes.finish_stop(timeout=max(0, deadline - time.monotonic()))
-            except (RuntimeError, ValueError, OSError) as exc:
-                failures.append(f"管理服务未能确认写入完成：{exc}")
-                self.log("supervisor").exception("管理服务排空失败")
-        if self.admin is not None:
-            try:
-                self.admin.stop()
-                # Cancelling a download cannot interrupt an OS resolver already running
-                # in the event loop's executor. Use only the remaining ordinary stop time.
-                if not maintaining and self.admin.thread.is_alive():
-                    self.admin.thread.join(timeout=max(0, deadline - time.monotonic()))
-                if self.admin.thread.is_alive():
-                    raise RuntimeError("管理服务线程仍在运行")
-            except Exception as exc:
-                failures.append(f"管理服务停止失败：{exc}")
-                self.log("supervisor").exception("admin 停止失败，继续回收子进程")
-        if self.gateway_commit is not None or quit_gateway:
-            try:
-                self.drain_gateway(timeout=max(0, deadline - time.monotonic()) if quit_gateway else 20)
-            except (OSError, RuntimeError, ValueError) as exc:
-                failures.append(str(exc))
-                self.log("supervisor").exception("网关停止失败，继续回收子进程")
-        if self.sampler is not None:
-            try:
-                self.sampler.stop()
-            except Exception as exc:
-                failures.append(f"统计采集器停止失败：{exc}")
-                self.log("supervisor").exception("analytics 停止失败，继续回收子进程")
-        if self.admin_reservation is not None:
-            self.admin_reservation.close()
-        if self.gateway_reservation is not None:
-            self.gateway_reservation.close()
-            self.gateway_reservation = None
-        try:
-            self.persist(force=True)
-        except (OSError, ValueError) as exc:
-            failures.append(f"停止记录写入失败：{exc}")
-            self.log("supervisor").error("无法更新停止记录，继续清理已知进程：%s", exc)
-        for record in reversed(list(self.runtime["processes"].values())):
-            try:
-                processes.terminate_owned(record)
-            except (OSError, RuntimeError, processes.psutil.Error):
-                self.log("supervisor").exception("回收 %s 失败", record["name"])
-        for job in self.jobs.values():
-            if os.name != "nt":
-                continue
-            job.terminate()
-            deadline = time.monotonic() + 5
-            while job.pids() and time.monotonic() < deadline:
-                time.sleep(0.05)
-        for child in self.children:
-            child.join_output()
-            if any(thread.is_alive() for thread in child.threads):
-                failures.append(f"{child.record['name']} 日志尚未完成写入")
-        # A kill can time out just before exit. Decide from final process identities and
-        # kernel Job membership, including descendants retired by TerminateJobObject.
-        cleaned = (all(tree_stopped(record) for record in self.runtime["processes"].values())
-                   and all(not job.pids() for job in self.jobs.values()))
-        if cleaned and not maintaining and failures:
-            try:
+        cleanup = Shutdown(self, maintaining)
+        cleanup.drain()
+        cleanup.release()
+        # Termination can time out just before exit. Decide from the final identities.
+        cleaned = False
+        with cleanup.step("无法确认进程已退出"):
+            cleaned = (all(tree_stopped(record) for record in self.runtime["processes"].values())
+                       and all(not job.pids() for job in self.jobs.values()))
+        if cleaned and not maintaining and cleanup.failures:
+            with cleanup.step("遗留聊天任务恢复失败"):
                 _recover_tasks(self.root, self.runtime)
-            except (RuntimeError, OSError, ValueError) as exc:
-                failures.append(f"遗留聊天任务恢复失败：{exc}")
         if cleaned and self.sampler is not None:
-            try:
+            with cleanup.step("用量采集终止状态写入失败"):
                 self.sampler.confirm_stopped()
-            except Exception as exc:
-                failures.append(f"用量采集终止状态写入失败：{exc}")
-                self.log("supervisor").exception("无法记录用量采集终止状态")
         if any(getattr(handler, "write_failed", False)
                for logger in self.loggers.values() for handler in logger.handlers):
-            failures.append("日志写入失败")
-        if failures:
-            self.runtime["cleanupError"] = "，".join(failures)
+            cleanup.failures.append("日志写入失败")
+        if cleanup.failures:
+            self.runtime["cleanupError"] = "，".join(cleanup.failures)
             return False
         return cleaned
 

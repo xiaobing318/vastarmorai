@@ -1,17 +1,56 @@
 """Public readings and previews must agree with the active evidence."""
 
+import asyncio
+from pathlib import Path
+
 from lxml import etree
 import pytest
 
 from tests.evidence_fixtures import accepted
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, _withdraw, repo
+from tests.fixtures.manual_store import _DOC, _ID, _KEY, _OTHER, _publish, _request, _withdraw, repo
 from vastarmorai_mcp_materials import database, evidence_projection, knowledge_previews, preview_candidates
-from vastarmorai_mcp_materials.config import MaterialSettings
+from vastarmorai_mcp_materials.config import MaterialSettings, load_server_config
 from vastarmorai_mcp_materials.database_index import DatabaseIndex
+from vastarmorai_mcp_materials.server import create_mcp
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_files, knowledge_office, knowledge_understand, preview_refs,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
+
+
+async def test_two_mcp_readers_follow_publication_and_rollback_without_stale_results(repo):
+    config = Path(__file__).resolve().parents[1] / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.json"
+    readers = [create_mcp(load_server_config(config, database=repo.path)) for _ in range(2)]
+
+    async def check(expected, absent):
+        head = repo.head()
+        replies = await asyncio.gather(*(mcp.call_tool("get_products_info", {"query": "样例"}) for mcp, _ in readers))
+        for reply in replies:
+            result = reply.structuredContent
+            assert (result["materialsVersion"], result["materialsEpoch"]) == (head.active, head.epoch)
+            assert expected in result["results"][0]["content"] and absent not in reply.model_dump_json()
+
+    first = repo.head()
+    old, new = "AH-TEST", "AH-UPDATED"
+    await check(old, new)
+    second = repo.stage(first.active, {_KEY: _DOC.replace(old, new)}, expected_revision=first.revision)
+    for current, target, visible, hidden in ((first.active, second, old, new), (second, first.active, new, old)):
+        if target == first.active:
+            repo.prepare_rollback(target)
+        head = repo.head()
+        for _, index in readers:
+            index.refresh_if_changed()
+            health = index.health()
+            assert (health["materialsVersion"], health["materialsPrepared"]) == (current, target)
+            assert health["materialsOperation"] == head.operation
+        await check(visible, hidden)
+        repo.activate(target, current, generation=head.operation, expected_epoch=head.epoch)
+        await check(hidden, visible)
+    assert repo.head().active == first.active and repo.head().epoch == first.epoch + 2
+    with pytest.raises(catalog.StaleRevision):
+        repo.stage(first.active, {_KEY: _DOC}, expected_revision=first.revision)
+    assert repo.head().pending is None
+    await check(old, new)
 
 
 def _original(repo, owner, name, text):

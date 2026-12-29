@@ -7,13 +7,12 @@ import pytest
 from tests.pipeline_responses import staged
 
 from tests.portable_materials import localize
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_official_store import _IMAGE, _URL, _asset, _edit
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain, restart
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_store import _IMAGE, _URL, _PDF, _attach
+from tests.fixtures.website_worker import worker, drain, restart
+from tests.fixtures.reasoning import _select
 from vastarmorai_service_manager.materials_sync import (
     backup, knowledge_files, official_store, official_understanding as official, preview_store,
 )
@@ -21,14 +20,7 @@ from vastarmorai_service_manager.materials_sync.repository import Repository
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
 
-_PDF = _URL + "two.pdf"
 _ONE, _TWO = "PDF 第 1 页", "PDF 第 2 页"
-
-
-def _attach(repo, url, data):
-    asset = _asset(repo, data)
-    _edit(repo, {}, links={_KEY: [url]}, assets={url: asset})
-    return asset["sha256"]
 
 
 def _answers(monkeypatch, issues):
@@ -260,7 +252,7 @@ async def test_manual_retry_authorization_cannot_replay_on_older_mixed_edition(r
 
 @pytest.mark.parametrize("visual", [True, False])
 async def test_optional_chart_crop_counts_only_an_actual_joint_request(repo, visual):
-    from tests.test_knowledge_files import _record
+    from tests.fixtures.manual_inputs import _record
 
     _attach(repo, _IMAGE, _record(_picture(width=3400, height=900)))
     record = official_store.read(repo, _KEY, repo.head().revision, review=True)

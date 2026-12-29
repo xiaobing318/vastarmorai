@@ -12,15 +12,15 @@ from uuid import uuid4
 
 import pytest
 
-from tests.test_knowledge_files import _pdf
-from tests.test_knowledge_frames import _load
-from tests.test_knowledge_intake import queue
-from tests.test_knowledge_reapply import FAST, FULL, SHORT, _pair, _review
-from tests.test_knowledge_store import _DOC, _ID, _KEY, _Publisher, _publish, repo
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_uploads import _load, queue
+from tests.fixtures.manual_rechecks import FAST, FULL, SHORT, _pair, _review
+from tests.fixtures.manual_store import _DOC, _ID, _KEY, _Publisher, _publish, repo
+from tests.fixtures.export import _export
 from vastarmorai_mcp_materials import database, manual_frames
 from vastarmorai_service_manager import __version__
 from vastarmorai_service_manager.materials_sync import (
-    backup, knowledge_frames, knowledge_store, knowledge_worker, portable, repository, review_ledger,
+    knowledge_frames, knowledge_store, knowledge_worker, portable, repository, review_ledger,
 )
 from vastarmorai_service_manager.materials_sync.schema import encode, fingerprint, writer
 
@@ -30,13 +30,6 @@ _DRAFT = "未发布的候选版本-483"
 _RECEIPT = "ed1fc0" * 5 + "ec"
 _ASSET = "https://www.vastarmor.com.cn/issued.png"
 _ORIGINAL = b"only the attachment of the published edition"
-
-
-def _export(repo, folder, version=None):
-    folder.mkdir()
-    path = folder / "materials.sqlite3"
-    backup.export_database(repo.path, path, version=version, revision=repo.head().revision)
-    return path
 
 
 def _guide(repo):

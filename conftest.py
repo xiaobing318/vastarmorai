@@ -23,7 +23,12 @@ def pytest_configure(config: pytest.Config) -> None:
                 and base == Path(os.environ.get("TMPDIR", "")) / "pytest"
                 and os.environ.get("VASTARMORAI_HOME") == str(base.parent / "user")):
             return  # The native runner owns the profile and its cleanup.
-        if root.resolve().is_relative_to(base):
+        if (hasattr(config, "workerinput") and base.parent == Path(os.environ.get("TMPDIR", "")) / "pytest"
+                and os.environ.get("VASTARMORAI_HOME") == str(base.parent.parent / "user")):
+            # xdist assigns each worker its own basetemp. Keep its profile and
+            # temporary caches beside the pytest tree under the controller's lease.
+            root, prefix = base.parent.parent, "worker-"
+        elif root.resolve().is_relative_to(base):
             root = base.parent
         elif base.is_relative_to(root.resolve()):
             # Never consider a caller's verification-* directory for recovery.

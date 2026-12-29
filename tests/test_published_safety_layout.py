@@ -4,14 +4,13 @@ from copy import deepcopy
 
 import pytest
 
-from tests import test_published_safety_embedded as embedded, test_review_manual
-from tests.test_knowledge_frames import _item
-from tests.test_knowledge_published_safety import _limit
-from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, repo
-from tests.test_manual_preview_frames import _png
-from tests.test_materials_portable import _export
-from tests.test_review_manual import _AUTO, _begin, _graphic, _view
-from tests.test_veto_layout import _CLAIM, _incoming, _issue
+from tests.fixtures import embedded, manual_review
+from tests.fixtures.manual_uploads import _item
+from tests.fixtures.manual_veto import _limit
+from tests.fixtures.manual_store import _ID, _OTHER, _PATH, _publish, repo
+from tests.fixtures.layout import _png, _incoming, _issue, _deny, _restricted, _refuse_replacement
+from tests.fixtures.export import _export
+from tests.fixtures.manual_review import _AUTO, _begin, _graphic, _view, _CLAIM
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_materials.fragment_scope import frame_key
 from vastarmorai_service_manager.materials_sync import (
@@ -20,22 +19,6 @@ from vastarmorai_service_manager.materials_sync import (
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.repository import Repository
-
-
-def _deny(repo, verdict):
-    first, second = _view(repo)
-    assert first["itemId"] != second["itemId"] and "guide" in first["choices"]
-    uid = first["itemId"]
-    review_manual.unsafe(repo, _begin(repo, {uid: "guide"}), uid, verdict)
-
-
-def _restricted(repo, verdict, version=None):
-    one, two, *duplicates = repo.snapshot(version).knowledge[_ID]["fragments"]
-    assert all(not p.get("facts") for p in [one, *duplicates])
-    assert two["facts"] == [_CLAIM]
-    one, two, *duplicates = repo.sources(version)[_PATH]["knowledge"]["fragments"]
-    assert all(p["safety"] == verdict and not p.get("automatic") for p in [one, *duplicates])
-    assert two["safety"] == "allowed"
 
 
 @pytest.mark.parametrize("verdict", ["blocked", "unknown"])
@@ -77,14 +60,6 @@ def test_import_preserves_exact_frame_across_all_confirmed_layouts(repo, tmp_pat
     _restricted(restored, verdict)
 
 
-def _refuse_replacement(repo, path):
-    files = (repo.path, repo.path.with_suffix(".registration.json"), path)
-    before = [p.read_bytes() for p in files]
-    with pytest.raises(ValueError, match="无法对应"):
-        portable.prepare_import(path, repo.path, sha256=portable.inspect_file(path).sha256)
-    assert [p.read_bytes() for p in files] == before
-
-
 @pytest.mark.parametrize("matching", [False, True])
 def test_an_identical_image_is_not_a_substitute_for_the_held_owner(repo, tmp_path, matching):
     same = _graphic(repo, uid=_OTHER)
@@ -112,11 +87,11 @@ def test_an_identical_image_is_not_a_substitute_for_the_held_owner(repo, tmp_pat
 
 
 def test_same_frame_number_at_another_time_in_one_rollback_copy_aborts_import(repo, tmp_path, monkeypatch):
-    monkeypatch.setattr(test_review_manual, "PNG", _png())
+    monkeypatch.setattr(manual_review, "PNG", _png())
     sample = _item()
     sample["frameSet"]["frames"][1]["atUs"] += 1
     with monkeypatch.context() as context:
-        context.setattr(test_review_manual, "_video", lambda: sample)
+        context.setattr(manual_review, "_video", lambda: sample)
         _publish(repo, _graphic(repo, (_CLAIM,), movie=True))
     _publish(repo, _graphic(repo, (_CLAIM,), movie=True))
     path = _export(repo, tmp_path / "stage")

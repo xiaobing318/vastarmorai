@@ -198,6 +198,7 @@ def stats(db: sqlite3.Connection) -> dict:
         return {**{status: counts[status] for status in ("pending", "approved", "rejected", "revoked")},
                 "queued": waiting, "done": queue.total - waiting, "total": queue.total,
                 "unverifiedCount": counts["unverified"],
+                "cacheUnavailable": bool(slot.data.get("error")),
                 "failed": counts["failed"] + int(bool(slot.data.get("error")))}
 
 
@@ -244,7 +245,7 @@ def listing(repository: Repository) -> dict:
         slot = cache.local(db, head)
         queue = cache.collect(db, head, slot, repository.vision_model)
         errors = _approval_errors(db, head, eligibility, queue.items, queue.items.values(), slot.data.get("error"))
-        private = {"model", "input", "claim", "owner", "_viewpoint"}
+        private = {"model", "input", "claim", "owner", "_viewpoint", "_issue"}
         items = [{k: v for k, v in row.items() if k not in private} for row in queue.items.values()]
         for row in items:
             if row["status"] != "pending":

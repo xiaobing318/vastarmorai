@@ -9,8 +9,8 @@ import anyio
 import pytest
 
 from tests import pixel_permissions
-from tests.test_knowledge_vectors import _official, _png, _publish, repository, settings
-from tests.test_knowledge_verify import channel, manager
+from tests.fixtures.manual_vectors import _official, _png, _publish, repository, settings
+from tests.fixtures.manual_verification import channel, manager
 from vastarmorai_mcp_materials import embedding_client, knowledge_vectors as vectors, pixel_access, retrieval
 from vastarmorai_service_manager.materials_sync import (
     knowledge_embeddings, pixel_access as service, preview_store,

@@ -397,7 +397,7 @@ def test_package_changed_before_authorization_is_rejected(package):
 
 
 def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated):
-    from tests.test_installation import _registered_profile
+    from tests.fixtures.setup import _registered_profile
 
     first = isolated.config / "vastarmorai.json"
     second = _registered_profile(isolated, first)
@@ -418,12 +418,16 @@ def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated):
         for root in (data, runtime):
             root.mkdir()
             (root / "sentinel").touch()
-        for name in ("analytics.sqlite3", "sessions.sqlite3", "admin-auth.json"):
+        for name in ("analytics.sqlite3", "sessions.sqlite3", "admin-auth.json", "resource-monitor.json",
+                     "resources.sqlite3", "resources.sqlite3-journal", "resources.sqlite3-shm", "resources.sqlite3-wal"):
             (data / name).touch()
         (runtime / "last-run.json").touch()
+        prior = ["analytics.sqlite3"]
+        if config == second:
+            prior.extend(["resource-monitor.json", "resources.sqlite3"])
         entries.append({
             "config": str(config), "data": str(data), "runtime": str(runtime), "logs": str(isolated.state / "logs"),
-            "preexisting": {"runtime": [], "logs": [], "data": ["analytics.sqlite3"]},
+            "preexisting": {"runtime": [], "logs": [], "data": prior},
         })
     state.write_json(isolated.config / "managed-configs.json", {"version": 1, "profiles": entries})
     run = isolated.state / "logs" / ("f" * 32)
@@ -438,6 +442,9 @@ def test_catalog_keeps_unclaimed_files_and_protects_stopped_configs(isolated):
         data, runtime = Path(entry["data"]), Path(entry["runtime"])
         assert (data / "sentinel").is_file() and (runtime / "sentinel").is_file()
         assert (data / "analytics.sqlite3").is_file()
+        for name in ("resource-monitor.json", "resources.sqlite3", "resources.sqlite3-journal",
+                     "resources.sqlite3-shm", "resources.sqlite3-wal"):
+            assert (data / name).is_file() == (entry["config"] == str(second))
         assert not (data / "sessions.sqlite3").exists()
         assert not (data / "admin-auth.json").exists() and not (runtime / "last-run.json").exists()
     assert (model / "external.gguf").is_file() and not second.exists()
@@ -555,7 +562,7 @@ def test_unclaimed_update_and_webengine_cache_sentinels_survive(isolated):
 
 
 def test_installer_layout_round_trip_removes_only_owned_paths(tmp_path, monkeypatch):
-    from tests.test_installation import sandbox
+    from tests.fixtures.setup import sandbox
     from vastarmorai_service_manager import installation
 
     user = sandbox(tmp_path, monkeypatch)

@@ -7,13 +7,14 @@ import struct
 import pytest
 
 from tests.review_responses import response
-from tests.test_knowledge_files import _picture, _record
-from tests.test_materials_reviews import (
-    BRAND, CURRENT, IMAGE, KEY, MODEL, ORIGIN, _body, _copy, _export, _image, _legacy_publish,
-    _prepare, _publish, _request, _run, site,
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.website_review import (
+    BRAND, CURRENT, IMAGE, KEY, MODEL, _body, _copy, _export, _image, _legacy_publish, _prepare, _publish,
+    _request, _run, site,
 )
-from tests.test_materials_xlsx import workbook
-from tests.test_official_understanding import Publisher
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.worksheets import workbook
+from tests.fixtures.website_worker import Publisher
 from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_images, knowledge_understand, official_store, official_understanding, reviews,
 )
@@ -290,7 +291,7 @@ async def _native_chart(site, records):
 
 
 async def test_native_records_use_original_occurrences_and_never_the_preview_sample(site, tmp_path):
-    from tests.test_knowledge_search import CONFIG, _record as measurement
+    from tests.fixtures.manual_search import CONFIG, _record as measurement
     from vastarmorai_mcp_materials.config import load_server_config
     from vastarmorai_mcp_materials.server import create_mcp
 
@@ -362,7 +363,7 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
     from dataclasses import replace
 
     from tests.review_responses import supported
-    from tests.test_knowledge_search import SETTINGS, _record as measurement
+    from tests.fixtures.manual_search import SETTINGS, _record as measurement
     from vastarmorai_mcp_materials.database_index import DatabaseIndex
 
     records = [measurement(concurrency=i, median=n) for i, n in ((7, 151), (7, 152), (8, 153), (8, 153), (9, 154))]

@@ -5,13 +5,11 @@ from hashlib import sha256
 
 import pytest
 
-from tests.test_import_materials import profile
-from tests.test_knowledge_worker import service
-from tests.test_materials_portable import _export
-from tests.test_materials_repository import DOC, KEY
-from tests.test_official_understanding import Publisher, worker
-from tests.test_official_wait import drain
-from tests.test_pruned_transfer_safety import _refuse, _replace
+from tests.fixtures.database import profile, DOC, KEY
+from tests.fixtures.manual_worker import service
+from tests.fixtures.export import _export
+from tests.fixtures.website_worker import Publisher, worker, drain
+from tests.fixtures.pending import _refuse, _replace
 from vastarmorai_mcp_materials import official_copies
 from vastarmorai_service_manager.materials_sync import (
     import_idle, official_history, official_store, official_understanding as official, official_wait,

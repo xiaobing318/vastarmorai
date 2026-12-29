@@ -4,7 +4,7 @@
   import type { TextSource } from './knowledge';
   import { libraryError, readMaterial, root, type Edition } from './materials';
   import type { ReviewScope } from './material-reviews';
-  import { reviewPageSize, sheetCounts, type Receipt, type ReviewChunk, type Sheet, type SheetFilter, type Sheets } from './review-sheets';
+  import { validCounts, reviewPageSize, sheetCounts, type Receipt, type ReviewChunk, type Sheet, type SheetFilter, type Sheets } from './review-sheets';
   import ReviewSheet from './ReviewSheet.svelte';
   import ReviewSubmission from './ReviewSubmission.svelte';
 
@@ -12,7 +12,7 @@
     t: Localize; request: typeof api; origin: TextSource; active: Edition; revision: string; disabled: boolean;
     initial?: ReviewScope; open?: (id: string) => void; history?: () => void; onrefresh: () => Promise<void>;
   } = $props();
-  let scope = $derived<SheetFilter>(initial === 'unverified' ? 'restricted' : 'pending');
+  let scope = $derived<SheetFilter>(initial ?? 'pending');
   let page = $state(1), retry = $state(0), failure = $state<unknown>();
   let list = $state.raw<Sheets>(), selected = $state.raw<Sheet>();
   let editor = $state.raw<ReturnType<typeof ReviewSheet>>();
@@ -56,8 +56,9 @@
       .then(reply => {
         if (signal.aborted) return;
         if (reply.version !== version || reply.revision !== revision || !Number.isSafeInteger(reply.epoch)
+          || !validCounts(reply.totals)
           || new Set(reply.items.map(sheet => sheet.sheetId)).size !== reply.items.length
-          || reply.items.some(sheet => !sheet.sheetId || sheet.origin !== origin)) throw new ApiError(409, 'stale_revision', '');
+          || reply.items.some(sheet => !sheet.sheetId || sheet.origin !== origin || !validCounts(sheet.counts))) throw new ApiError(409, 'stale_revision', '');
         if (page > 1 && !reply.items.length) page = 1;
         else list = reply;
       })
@@ -130,13 +131,18 @@
   {/if}
   <div class="filters">
     <label>{t('资料范围', 'Documents')}
-      <select bind:value={scope} onchange={() => page = 1}>
-        <option value="pending">{t('含待定事实', 'With pending facts')}</option>
+      <select disabled={!!operation} bind:value={scope} onchange={() => page = 1}>
+        <option value="pending">{t('需处理（待决定或证据冲突）', 'Needs attention (decision or conflict)')}</option>
+        <option value="conflict">{t('含证据冲突', 'With conflicts')}</option>
+        <option value="deferred">{t('已搁置', 'Deferred')}</option>
         <option value="restricted">{t('含受限事实', 'With restricted facts')}</option>
         <option value="all">{t('全部资料', 'All documents')}</option>
       </select>
     </label>
-    {#if list}<span role="status">{t('资料数', 'Documents')} · {list.total}</span>{/if}
+    {#if list}
+      <span role="status">{t('资料数', 'Documents')} · {list.total}</span>
+      <span>{t('全部事实', 'All facts')} · {sheetCounts({counts: list.totals}, t)}</span>
+    {/if}
   </div>
   {#if failure}
     <p class="feedback error" role="alert">{libraryError(failure, t)}</p>
@@ -181,7 +187,7 @@
 </section>
 
 {#if selected && list}
-  <ReviewSheet bind:this={editor} {t} {request} {active} {revision} sheet={selected} epoch={list.epoch} {disabled}
+  <ReviewSheet bind:this={editor} {t} {request} {active} {revision} sheet={selected} epoch={list.epoch} {scope} {disabled}
     onclose={reload => { selected = undefined; if (reload) void refresh(); }} onsubmit={submit} />
 {/if}
 

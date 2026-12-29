@@ -1,30 +1,9 @@
 """Exercise the branch reader through the same archive and admin routes as the WebUI."""
 import json
-import sqlite3
-from contextlib import contextmanager
 
-from tests.test_session_admin import PREFIX, clients, login, message, publish
+from tests.fixtures.session_admin import PREFIX, clients, message, publish, allow_index_reads_only
+from tests.admin_client import login
 from vastarmorai_service_manager import session_admin, session_archive
-
-
-def allow_index_reads_only(monkeypatch, *, labels=False):
-    open_db = session_archive.open_db
-    forbidden = {("archives", "header"), ("archive_message_rows", "view"), ("archive_payloads", "data")}
-    if not labels:
-        forbidden.add(("archive_tree_labels", "text"))
-
-    @contextmanager
-    def indexed_only(path):
-        with open_db(path) as db:
-            def authorize(action, table, column, *_):
-                if action == sqlite3.SQLITE_READ and (table, column) in forbidden:
-                    return sqlite3.SQLITE_DENY
-                return sqlite3.SQLITE_OK
-
-            db.set_authorizer(authorize)
-            yield db
-
-    monkeypatch.setattr(session_archive, "open_db", indexed_only)
 
 
 async def test_tree_is_paged_index_only_and_tool_ownership_uses_the_entire_session(tmp_path, monkeypatch):

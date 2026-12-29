@@ -1,116 +1,25 @@
 """An overlapping model reading needs human inspection. It is not itself a new veto."""
 
-import json
-from dataclasses import replace
 
 import pytest
 
-from tests.evidence_fixtures import pending_reading, reviewed
-from tests.review_responses import response, supported
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_readings import _reading, _proposal, _blind
-from tests.test_knowledge_search import CONFIG
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_worker import service, submit, drain
-from tests.test_materials_reviews import ORIGIN, _prepare, _request, _publish, _body
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_understanding import Publisher
-from vastarmorai_mcp_materials.config import load_server_config
-from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
+from tests.evidence_fixtures import reviewed
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_readings import _reading
+from tests.fixtures.manual_store import repo, _migrate
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_review import _request, _publish
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.review_overlap import _FULL, _SHORT, _scan, _decision, _visible
 from vastarmorai_service_manager.materials_sync import (
-    adapters, knowledge_store as store, knowledge_understand, official_store,
-    official_understanding as official, review_overlap, reviews, reviews_cache, vision_model,
+    knowledge_store as store, official_store, review_overlap, review_sheets, reviews, reviews_cache,
 )
-from vastarmorai_service_manager.materials_sync.knowledge_understand import understand, visual_fact
+from vastarmorai_service_manager.materials_sync.knowledge_understand import visual_fact
 
 
-_URL = ORIGIN + "/static/upload/review.png"
-_PAGE = adapters.Record(_MANUAL, ORIGIN + "/Manual/", "使用说明", "user_manual", "# 使用说明",
-                        "user_manual:graphics_cards", ".manual", facts={"applies_to": "graphics_cards"},
-                        asset_urls=(_URL,), source_only=True)
-_FULL = _reading()
-_SHORT = _reading(condition="")
 _UNITLESS = _reading(unit="")
 _RATE = _reading(subject="R9700", condition="单卡", metric="解码速度", value="42", unit="tokens/s")
-
-
-async def _website(repo, model, data):
-    async def generate(operation):
-        if getattr(operation, "purpose", "") == "validity":
-            return "valid"
-        return await operation(None, 0)
-
-    if data:
-        page = replace(_PAGE, asset_urls=(_URL.replace(".png", ".pdf"),)) if data.startswith(b"%PDF") else _PAGE
-        _prepare(repo, [page], data)
-    revision = repo.head().revision
-    record = official_store.read(repo, _MANUAL, revision, review=True)
-    draft = dict(binding=record["binding"], processor=model, fragments=[], overview="")
-    await official.interpret(repo, record, True, generate, draft, lambda: None)
-    draft = official._restore(official._checkpoint(draft))
-    await official._review(repo, record, True, generate, draft, lambda: None)
-    copy = {k: v for k, v in draft.items() if not k.startswith("_")}
-    proofs = {_MANUAL: set(draft.get("_proofs", []))}
-    official_store.publish(repo, Publisher(repo), revision, {_MANUAL: copy}, lambda: False, proofs=proofs)
-    return repo.sources()[_MANUAL]["understanding"]["fragments"][0]
-
-
-async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initial=False, witnessed=False):
-    async def read(client, slot, prompt, *args, **kwargs):
-        if "候选" in prompt.splitlines()[-1]:
-            if source == "official" and witnessed:
-                data = json.loads(prompt.splitlines()[-1])
-                assert data["候选"] == data["证据"]
-                return response((0, 0, "uncertain"))
-            return supported(prompt)
-        if "noInformation" in prompt:
-            return _proposal(candidate)
-        assert "ORIOLE" not in prompt
-        return _blind() if initial and not witnessed else _blind(candidate)
-
-    repo.vision_model = model
-    if source == "manual":
-        worker, probe = service.__wrapped__(repo, monkeypatch)
-        if witnessed:
-            pending_reading(worker.vision, lambda: True)
-        monkeypatch.setattr(knowledge_understand, "understand", understand)
-        worker.vision.identities["visual"] = model
-    monkeypatch.setattr(vision_model, "deep_complete", read)
-    if source == "official":
-        return await _website(repo, model, data)
-    if data:
-        submit(worker.queue, data, "review.pdf" if data.startswith(b"%PDF") else "review.png")
-    await drain(worker, probe)
-    await drain(worker, probe)  # An idle pass schedules the reading for the new model.
-    row, = store.list_entries(repo)
-    assert row["model"] == model
-    return store.entry(repo, row["id"])["fragments"][0]
-
-
-async def _decision(repo, source, monkeypatch, action, fact):
-    if source == "official":
-        row, = [row for row in reviews.listing(repo)["items"] if row["text"] == fact]
-        _publish(repo, _request(repo, action, row["id"]))
-    else:
-        worker, probe = service.__wrapped__(repo, monkeypatch)
-        row, = store.list_entries(repo)
-        worker.vision.identities["visual"] = row["model"]
-        part = store.entry(repo, row["id"])["fragments"][0]
-        position = part["candidates"].index(fact)
-        worker.queue.enqueue([row["id"]], repo.head().revision, action, fragment=0, fact=position, kind="fact")
-        await drain(worker, probe)
-
-
-async def _visible(repo, source, fact):
-    mcp, _ = create_mcp(load_server_config(CONFIG, database=repo.path))
-    tool = "get_service_support_info" if source == "official" else KNOWLEDGE_TOOL
-    answer = await mcp.call_tool(tool, {"query": fact.partition(" ")[0]})
-    assert json.loads(answer.content[0].text) == answer.structuredContent
-    found = any(fact in row["content"] for row in answer.structuredContent["results"])
-    if source == "official":
-        assert found == (fact in _body(repo, _MANUAL))
-    return found
 
 
 async def test_rejecting_a_qualified_reading_also_protects_automatic_rollback(repo, monkeypatch, tmp_path):
@@ -351,7 +260,7 @@ async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypat
 
 @pytest.mark.parametrize("source", ["manual", "official"])
 async def test_publication_rechecks_a_previously_verified_machine_proposal(repo, source, monkeypatch):
-    from tests.test_knowledge_store import _Publisher
+    from tests.fixtures.manual_store import _Publisher
 
     await _scan(repo, source, monkeypatch, "first", _FULL, data=_picture(), initial=True)
     await _decision(repo, source, monkeypatch, "reject", visual_fact(_FULL))
@@ -381,10 +290,22 @@ async def test_publication_rechecks_a_previously_verified_machine_proposal(repo,
     assert not await _visible(repo, source, text)
 
 
+@pytest.mark.parametrize("source", ["manual", "official"])
+async def test_reworded_machine_reading_close_to_a_human_veto_needs_attention(repo, source, monkeypatch):
+    await _scan(repo, source, monkeypatch, "first", _FULL, data=_picture(), initial=True)
+    await _decision(repo, source, monkeypatch, "reject", visual_fact(_FULL))
+    part = await _scan(repo, source, monkeypatch, "second", _SHORT)
+    assert part["deferred"][visual_fact(_SHORT)] == review_overlap.REASON
+    head = repo.head()
+    inbox = review_sheets.listing(repo, source, head.active, head.revision)
+    assert inbox["total"] == 1 and inbox["totals"]["pending"] == 1
+    assert not await _visible(repo, source, visual_fact(_SHORT))
+
+
 def test_legacy_rejection_recovered_only_for_exact_member_at_same_location(repo):
-    from tests.test_materials_reviews import IMAGE, KEY
-    from tests.test_official_previews import _site
-    from tests.test_product_images import package
+    from tests.fixtures.website_review import IMAGE, KEY
+    from tests.fixtures.website_previews import _site
+    from tests.fixtures.website_sources import package
 
     asset = package(("front.png", _picture()), ("rear.png", _picture()))
     _site(repo, visual_fact(_FULL), url=IMAGE.replace(".png", ".zip"), name="front.png", data=asset)

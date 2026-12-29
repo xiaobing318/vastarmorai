@@ -6,11 +6,10 @@ import pytest
 
 from tests.evidence_fixtures import reviewed
 from tests.review_responses import supported
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_files import _picture, _record
-from tests.test_knowledge_readings import _blind, _reading
-from tests.test_knowledge_store import _ID, _publish, _request, repo
-from tests.test_knowledge_worker import drain, service, submit
+from tests.fixtures.manual_store import restart, _ID, _publish, _request, repo
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.manual_readings import _blind, _reading
+from tests.fixtures.manual_worker import drain, service, submit
 from vastarmorai_mcp_materials.fragment_scope import frame_key
 from vastarmorai_service_manager.materials_sync import (
     knowledge_files, knowledge_projection, knowledge_retained, knowledge_store, knowledge_understand, review_safety,

@@ -229,7 +229,7 @@ export interface Overview extends Versions {
   pendingReviewCount?: number | null;
   discovery?: Discovery | null;
   external?: ExternalCoverage | null;
-  reviewCounts?: Record<ReviewStatus, number> & { unverifiedCount?: number; queued: number; failed: number; done: number; total: number } | null;
+  reviewCounts?: Record<ReviewStatus, number> & { cacheUnavailable?: boolean; unverifiedCount?: number; queued: number; failed: number; done: number; total: number } | null;
   publicPreview?: {
     unavailable: boolean; refreshing?: boolean; pending: number; allowed: number; retry: number; denied: number;
   };

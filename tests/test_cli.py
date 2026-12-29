@@ -269,7 +269,7 @@ def test_initialize_selects_managed_configuration(tmp_path, monkeypatch, capsys)
     (True, True, "OK 嵌入模型预设"), (True, False, "WARN 嵌入模型不可用"), (False, False, "INFO 已停用混合检索"),
 ])
 def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypatch, capsys, hybrid, available, message):
-    from tests.test_installation import sandbox
+    from tests.fixtures.setup import sandbox
     from vastarmorai_service_manager import lifecycle_gate
 
     user = sandbox(tmp_path, monkeypatch)

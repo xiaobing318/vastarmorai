@@ -3,62 +3,13 @@
 import pytest
 
 from tests.evidence_fixtures import accepted
-from tests.document_inputs import workbook
 from tests.pipeline_responses import staged
 
-from tests.test_knowledge_files import _office, _R
-from tests.test_knowledge_search import _search
+from tests.fixtures.manual_search import _search
+from tests.fixtures.manual_tables import _fragments, _document
 from vastarmorai_service_manager.materials_sync import knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 from vastarmorai_service_manager.materials_sync.knowledge_understand import extract
-
-
-def _sheet(rows):
-    return workbook(("记录", rows))
-
-
-def _fragments(suffix, rows):
-    data = _sheet(rows) if suffix == "xlsx" else "\n".join(",".join(row) for row in rows).encode()
-    return [extract(part) for part in iter_fragments("long." + suffix, data)]
-
-
-def _document(suffix, rows):
-    word = suffix == "docx"
-    p = "w" if word else "a"
-
-    def paragraph(value):
-        return f"<{p}:p><{p}:r><{p}:t>{value}</{p}:t></{p}:r></{p}:p>"
-
-    def table(values, merged=False):
-        output = []
-        for i, row in enumerate(values):
-            cells = []
-            for j, value in enumerate(row):
-                span = merged and i == 1 and j == 2
-                attr = ' gridSpan="2"' if span and not word else ""
-                content = paragraph(value)
-                if span and word:
-                    content = '<w:tcPr><w:gridSpan w:val="2"/></w:tcPr>' + content
-                if not word:
-                    content = f"<a:txBody>{content}</a:txBody>"
-                cells.append(f"<{p}:tc{attr}>{content}</{p}:tc>")
-            output.append(f"<{p}:tr>{''.join(cells)}</{p}:tr>")
-        body = f"<{p}:tbl>{''.join(output)}</{p}:tbl>"
-        return body if word else f"<p:graphicFrame><a:graphic><a:graphicData>{body}</a:graphicData></a:graphic></p:graphicFrame>"
-
-    content = (paragraph("测试计划") + table(rows) + paragraph("另一条产线")
-               + table([rows[0], ("A98", "ECO", "37", "54")])
-               + table([rows[0], ("A97", "ECO", "59", "31")], merged=True))
-    if word:
-        return _office({"word/document.xml": '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                                              f'<w:body>{content}</w:body></w:document>'})
-    return _office({
-        "ppt/presentation.xml": f'<presentation {_R}><sldId r:id="s"/></presentation>',
-        "ppt/_rels/presentation.xml.rels": '<rl><Relationship Id="s" Target="slides/a.xml"/></rl>',
-        "ppt/slides/a.xml": '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
-                            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-                            f'<p:cSld><p:spTree>{content}</p:spTree></p:cSld></p:sld>',
-    })
 
 
 @pytest.mark.parametrize("suffix", ["docx", "pptx"])

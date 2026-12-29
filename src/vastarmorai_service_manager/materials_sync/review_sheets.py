@@ -15,6 +15,8 @@ from . import catalog, review_manual, review_official
 _SOURCES = {"manual": review_manual, "official": review_official}
 _VIEW = re.compile(r"(manual|official)-[0-9a-f]{64}")
 _PREVIEWS = BoundedSemaphore(2)
+_QUEUES = ("pending", "conflict", "deferred", "restricted", "automatic")
+_FILTERS = ("pending", "conflict", "deferred", "restricted", "all")
 _STALE = "资料、证据或审核策略已变化，请重新核对"
 
 
@@ -64,7 +66,7 @@ def _public(row):
     index = row.get("previewIndex")
     if type(index) is int and index >= 0 and original.get("visual"):
         original["preview"] = True
-    result.update(state=state, choices=choices, original=original)
+    result.update(state=state, queue=row["queue"], choices=choices, original=original)
     return result
 
 
@@ -72,7 +74,7 @@ def _summary(channel, sheet, row):
     key = "entryId" if channel == "manual" else "path"
     return {"origin": channel, "sheetId": sheet, key: row["document"],
             "title": row.get("title") or row["document"],
-            "counts": dict(pending=0, automatic=0, restricted=0)}
+            "counts": dict.fromkeys(_QUEUES, 0)}
 
 
 def _window(rows, page, page_size):
@@ -92,6 +94,7 @@ class _Directory:
     lock: Lock = field(default_factory=Lock)
     documents: dict = field(default_factory=dict)
     sections: dict = field(default_factory=dict)
+    totals: dict = field(default_factory=dict)
 
 
 @lru_cache(maxsize=4)
@@ -102,15 +105,15 @@ def _directory(path, channel, revision, generation):
 
 def _build(repository, channel, head, generation):
     grouped = {}
-    for (document, title, status), total in _SOURCES[channel].summaries(repository, head).items():
+    for (document, title, queue), total in _SOURCES[channel].summaries(repository, head).items():
         key = _target(channel, document)
         if key not in grouped:
             grouped[key] = _summary(channel, key, dict(document=document, title=title))
         counts = grouped[key]["counts"]
-        if status in counts or status == "blocked":
-            counts["restricted" if status == "blocked" else status] += total
+        if queue is not None:
+            counts[queue] += total
     rows = list(grouped.values())
-    rows.sort(key=lambda r: (-r["counts"]["pending"], r["title"], r["sheetId"]))
+    rows.sort(key=lambda r: (-r["counts"]["conflict"], -r["counts"]["pending"], r["title"], r["sheetId"]))
     _head(repository, head.active, head.revision)
     if generation != _generation(repository, channel, head.revision):
         raise catalog.StaleRevision(_STALE)
@@ -127,13 +130,18 @@ def _pages(repository, channel, head, generation, *, listing=False):
         if not index.sections:
             rows = _build(repository, channel, head, generation)
             index.documents = {r["sheetId"]: r.get("entryId") or r.get("path") for r in rows}
-            index.sections = {"all": rows, "pending": [r for r in rows if r["counts"]["pending"]],
-                              "restricted": [r for r in rows if r["counts"]["restricted"]]}
+            # Counts are mutually exclusive facts across this origin. A mixed document
+            # can occur in multiple filters, but each fact contributes to one total.
+            index.totals = {key: sum(r["counts"][key] for r in rows) for key in _QUEUES}
+            index.sections = {key: [r for r in rows if r["counts"][key]]
+                              for key in ("conflict", "deferred", "restricted")}
+            index.sections.update(all=rows, pending=[r for r in rows if r["counts"]["pending"]
+                                                     or r["counts"]["conflict"]])
     return index
 
 
 def listing(repository, channel, version, revision, state="pending", page=1, page_size=20):
-    if channel not in _SOURCES or state not in ("pending", "restricted", "all"):
+    if channel not in _SOURCES or state not in _FILTERS:
         raise ValueError("审核范围无效")
     head = _head(repository, version, revision)
     generation = _generation(repository, channel, revision)
@@ -142,7 +150,7 @@ def listing(repository, channel, version, revision, state="pending", page=1, pag
     _head(repository, version, revision)
     if generation != _generation(repository, channel, revision):
         raise catalog.StaleRevision(_STALE)
-    return dict(version=version, revision=revision, epoch=head.epoch, **result)
+    return dict(version=version, revision=revision, epoch=head.epoch, totals=index.totals.copy(), **result)
 
 
 def _document(scheduler, sheet, version, revision):
@@ -163,13 +171,13 @@ def _document(scheduler, sheet, version, revision):
         if not summary:
             summary = _summary(channel, sheet, row)
         public = _public(row)
-        if public["state"] in summary["counts"]:
-            summary["counts"][public["state"]] += 1
+        if public["queue"] is not None:
+            summary["counts"][public["queue"]] += 1
         rows[key] = (public, row.get("previewIndex"))
     _head(repository, version, revision)
     if not summary or generation != _generation(repository, channel, revision) or config != policy(scheduler.vision):
         raise catalog.StaleRevision(_STALE)
-    stamp = digest([head.uuid, revision, head.epoch, generation[0], config, summary, list(rows.values())])
+    stamp = digest([head.uuid, revision, head.epoch, generation, config, summary, list(rows.values())])
     return {**summary, "version": version, "revision": revision, "epoch": head.epoch, "snapshot": stamp}, rows
 
 

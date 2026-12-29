@@ -13,15 +13,20 @@ async def check_resources(admin: Page) -> None:
     reply = await response.value
     assert reply.ok and reply.headers.get("cache-control") == "no-store"
     report = await reply.json()
-    assert report["intervalSeconds"] == 5 and len(report["samples"]) <= 180
+    assert 0.1 <= report["intervalSeconds"] <= 5 and 1 <= report["windowMinutes"] <= 10
+    assert report["reset"] and report["cursor"] and len(report["samples"]) <= 6000
     assert len(report["requests"]) <= 20
     await expect(tab).to_have_attribute("aria-selected", "true")
     page = admin.locator(".resource-page")
     await expect(page.locator(".res-volume").first).to_be_visible(timeout=15_000)
     await expect(page.locator(".res-requests")).to_be_visible()
-    await expect(page.locator(".res-period button[aria-pressed=true]")).to_have_text(re.compile(r"^15 "))
-    await page.locator(".res-period button").first.click()
-    await expect(page.locator(".res-period button[aria-pressed=true]")).to_have_text(re.compile(r"^1 "))
+    minutes = page.locator("input[name=windowMinutes]")
+    seconds = page.locator("input[name=intervalSeconds]")
+    await expect(minutes).to_have_value(str(report["windowMinutes"]))
+    await expect(seconds).to_have_value(f"{report['intervalSeconds']:g}")
+    await minutes.fill("1")
+    await seconds.fill("0.1")
+    await expect(page.locator(".res-settings button.primary")).to_be_enabled()
     services = admin.get_by_role("tab", name=re.compile(r"^(服务管理|Services)$"))
     await services.click()
     await expect(page).to_have_count(0)

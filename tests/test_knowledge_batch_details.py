@@ -6,14 +6,11 @@ from contextlib import nullcontext
 import httpx
 import pytest
 
-from tests.test_knowledge_admin import app
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_intake import _client, _ORIGIN, _ROOT
-from tests.test_knowledge_removal import service
-from tests.test_knowledge_store import repo, _ID, _OTHER, _publish, _request, _withdraw
-from tests.test_knowledge_summary_queue import _answers, _waiting
-from tests.test_knowledge_worker import service as worker_service, submit, drain
+from tests.fixtures.manual_uploads import app, _client, _ORIGIN, _ROOT
+from tests.fixtures.manual_store import restart, repo, _ID, _OTHER, _publish, _request, _withdraw
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_removal import service
+from tests.fixtures.manual_worker import _answers, _waiting, service as worker_service, submit, drain
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import knowledge_removal, knowledge_store, knowledge_undo
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake, QueueMismatch

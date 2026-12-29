@@ -7,8 +7,8 @@ import pytest
 
 from tests.pipeline_responses import staged
 
-from tests.test_knowledge_files import _pdf
-from tests.test_knowledge_store import repo, _KEY
+from tests.fixtures.manual_inputs import _pdf
+from tests.fixtures.manual_store import repo, _KEY
 from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_understand as model
 from vastarmorai_service_manager.materials_sync import official_understanding as official
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
@@ -198,7 +198,7 @@ async def test_same_location_in_distinct_attachments_retries_only_the_unresolved
 
 
 async def test_chart_missing_only_the_optional_detail_preserves_its_independent_overview(repo):
-    from tests.test_knowledge_files import _picture, _record
+    from tests.fixtures.manual_inputs import _picture, _record
 
     chart = _record(_picture(width=3400, height=900))
     url = "https://www.vastarmor.com.cn/plot.png"

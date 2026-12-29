@@ -4,29 +4,15 @@ from concurrent.futures import CancelledError
 
 import pytest
 
-from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_store import repo
-from tests.test_materials_reviews import CURRENT, IMAGE, KEY, _body, _copy, _export, _image, _request, site
-from tests.test_official_previews import _search, _site
-from tests.test_official_understanding import Publisher
+from tests.fixtures.manual_store import repo
+from tests.fixtures.website_review import CURRENT, IMAGE, KEY, _body, _copy, _export, _image, _request, site
+from tests.fixtures.website_previews import _search, _site
+from tests.fixtures.website_verification import _apply, _activate, _guide, _automatic
 from vastarmorai_mcp_materials import database, evidence_projection as evidence
 from vastarmorai_service_manager.materials_sync import (
     catalog, official_store, preview_refs, preview_store, review_official, reviews, veto,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-
-
-def _apply(repo, choices, *, cancelled=lambda: False):
-    head = repo.head()
-    return review_official.apply(repo, version=head.active, revision=head.revision, decisions=choices,
-                                 cancelled=cancelled)
-
-
-def _activate(repo, report):
-    head = repo.head()
-    assert report["revision"] == head.revision and head.pending == report["candidate"]
-    if head.pending:
-        repo.activate(head.pending, head.active)
 
 
 _witnessed = _copy
@@ -73,10 +59,35 @@ def _blocked_approval(repo, row, *others):
     assert listed[row["itemId"]]["error"]
 
 
+def test_mixed_official_queues_are_counted_once_without_expanding_permissions(site):
+    from types import SimpleNamespace
+    from vastarmorai_service_manager.materials_sync import review_sheets as sheets
+
+    repo, _ = site
+    _witnessed(repo, "显存容量：8 GB", "显存容量：16 GB", "颜色：白色")
+    before = repo.head()
+    bound = before.active, before.revision
+    inbox = sheets.listing(repo, "official", *bound)
+    sheet, = inbox["items"]
+    counts = dict(pending=0, conflict=2, deferred=1, restricted=0, automatic=0)
+    assert inbox["totals"] == counts == sheet["counts"]
+    for scope in ("all", "deferred", "conflict"):
+        assert sheets.listing(repo, "official", *bound, state=scope) == inbox
+    scheduler = SimpleNamespace(repository=repo, vision=None)
+    pages = [sheets.detail(scheduler, sheet["sheetId"], *bound, page, 1) for page in (1, 2, 3)]
+    assert all(p["counts"] == counts and p["snapshot"] == pages[0]["snapshot"] for p in pages)
+    first, second, last = [p["items"][0] for p in pages]
+    assert all(row["queue"] == "conflict" and row["state"] == "restricted"
+               and not row["choices"] for row in (first, second))
+    assert last["state"] == "pending" and last["queue"] == "deferred" and "accept" in last["choices"]
+    assert before == repo.head()
+
+
 def test_previously_queued_unwitnessed_approval_cannot_resume_after_restart(site):
     repo, _ = site
     _copy(repo, "未核对证据", witnessed=False)
     row, = review_official.rows(repo)
+    assert row["queue"] == "deferred"
     assert row["proof"]["evidence"] == -1 and "accept" not in row["choices"]
     repo.initialize(repo.path.parent / "unused")
     _blocked_approval(repo, row)
@@ -139,7 +150,7 @@ def test_a_committed_refusal_preempts_the_old_official_approval_path(site, monke
     service._writes = Writes()
     service.intake = Intake(repo)
     service.set_available(True)
-    sheet, = sheets.listing(repo, "official", original.active, original.revision)["items"]
+    sheet, = sheets.listing(repo, "official", original.active, original.revision, state="deferred")["items"]
     detail = sheets.detail(service, sheet["sheetId"], original.active, original.revision)
     row, = detail["items"]
     key = row["itemId"]
@@ -208,14 +219,8 @@ def test_locate_is_pinned_to_the_exact_approved_source(repo):
         review_official.locate(repo, **params)
 
 
-def _guide(repo, choices):
-    head = repo.head()
-    return review_official.begin(repo, version=head.active, revision=head.revision, decisions=choices,
-                                 cancelled=lambda: False)
-
-
 def test_plain_official_attachment_does_not_turn_a_model_reply_into_a_guidable_fact(repo):
-    from tests.test_materials_reviews import BRAND, _prepare
+    from tests.fixtures.website_review import BRAND, _prepare
     from vastarmorai_service_manager.materials_sync import adapters, knowledge_understand, official_understanding
     from vastarmorai_service_manager.materials_sync.pipeline import analysis
 
@@ -388,11 +393,28 @@ def test_failed_positive_work_cannot_reopen_a_negative_opinion(site, monkeypatch
         reviews.validate(repo, **_request(repo, "approve", old["id"]))
 
 
+def test_ocr_failure_stays_in_the_inbox_without_any_authorization(site):
+    from types import SimpleNamespace
+    from vastarmorai_service_manager.materials_sync import review_sheets as sheets
+
+    repo, _ = site
+    _image(repo, error="原图过大")
+    head = repo.head()
+    inbox = sheets.listing(repo, "official", head.active, head.revision)
+    sheet, = inbox["items"]
+    assert inbox["totals"] == sheet["counts"] == dict(pending=1, conflict=0, restricted=0, deferred=0, automatic=0)
+    scheduler = SimpleNamespace(repository=repo, vision=None)
+    item, = sheets.detail(scheduler, sheet["sheetId"], head.active, head.revision)["items"]
+    assert item["state"] == "restricted" and item["queue"] == "pending" and not item["choices"]
+    assert "_issue" not in item and "_issue" not in reviews.listing(repo)["items"][0]
+    assert not repo.overview()["reviewCounts"]["cacheUnavailable"]
+
+
 def test_ocr_unverified_and_wrong_targets_cannot_gain_authority(site):
     repo, _ = site
     _image(repo)
     row, = review_official.rows(repo)
-    assert "accept" not in row["choices"]
+    assert row["queue"] == "deferred" and "accept" not in row["choices"]
     before = repo.head()
     with pytest.raises((ValueError, catalog.StaleRevision)):
         _apply(repo, {row["itemId"]: "accept"})
@@ -436,19 +458,6 @@ def test_verify_stage_alone_cannot_authorize_untrusted_or_conflicting_text(repo,
 
 _REJECT = "只在私人候选中出现的模型观点"
 _KEEP = "北部站点流量测试为 47 L/min"
-
-
-def _automatic(repo, *values):
-    _site(repo)
-    head = repo.head()
-    copy = repo.sources()[KEY]["understanding"]
-    part, = copy["fragments"]
-    part.update(facts=list(values), pending=list(values), automatic=list(values), candidates=list(values))
-    reviewed(copy, official=True)
-    part.pop("facts")
-    record = official_store.read(repo, KEY, head.revision, review=True)
-    ids = {row["id"] for _, _, row, *_ in reviews.proposals(record, copy)}
-    official_store.publish(repo, Publisher(repo), head.revision, {KEY: copy}, lambda: False, proofs={KEY: ids})
 
 
 def test_original_withdraws_auto_opinion_without_banning_an_independently_allowed_frame(repo):

@@ -6,28 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config
+from tests.fixtures.gateway import MCP_URLS, SERVICE_ID, _root_config, managed_gateway
 from vastarmorai_mcp_runtime.paths import home_lease, linux_home_file
 from vastarmorai_service_manager import gateway, state
 from vastarmorai_service_manager.gateway_routes import LeasedRoutes, RouteRegistry
-
-
-def managed_gateway(tmp_path, monkeypatch, **settings):
-    monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "user"))
-    path = state.default_config_path()
-    root = state.state_dir(path)
-    run_id = "a" * 32
-    state.write_state(root, {"runId": run_id, "configPath": str(path)})
-    directory = root / run_id
-    config = directory / "gateway.json"
-    raw = {
-        **_root_config(**settings), "mcpUrls": MCP_URLS,
-        "routeFile": str(directory / "mcp-routes.json"),
-        "routeAckFile": str(directory / "mcp-routes.ack.json"),
-        "usageDb": str(state.data_dir(path) / "analytics.sqlite3"),
-    }
-    state.write_json(config, raw)
-    return config, raw
 
 
 @pytest.mark.parametrize("managed", [True, False])

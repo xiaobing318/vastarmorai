@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import httpx
 import pytest
 
-from tests.test_gateway import MCP_URLS, _root_config
+from tests.fixtures.gateway import MCP_URLS, _root_config
 from vastarmorai_service_manager import gateway, session_live_ipc as ipc
 from vastarmorai_service_manager.materials_sync import activity, vision_model as model, vision_wave as wave
 

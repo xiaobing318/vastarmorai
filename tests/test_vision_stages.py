@@ -6,12 +6,12 @@ from functools import partial
 
 import pytest
 
-from tests.test_admin_settings import deployment
-from tests.test_knowledge_store import repo
-from tests.test_reasoning_policy import service
-from tests.test_vision_dispatch import dispatch
-from tests.test_vision_policy_wave import trial
-from tests.test_vision_wave import server
+from tests.fixtures.access import deployment
+from tests.fixtures.manual_store import repo
+from tests.fixtures.reasoning import service
+from tests.fixtures.vision import dispatch
+from tests.fixtures.vision_policy import trial
+from tests.fixtures.vision_wave import server
 from tests.vision_telemetry import LiveSample
 from vastarmorai_service_manager.materials_sync import reasoning_policy, vision_model as model
 from vastarmorai_service_manager.materials_sync.vision import _Pause

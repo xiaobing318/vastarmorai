@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from tests.test_session_archive import body, browser, header, manifest, message, packets, post, stage
+from tests.fixtures.session_archive import body, browser, header, manifest, message, packets, post, stage
 from vastarmorai_service_manager import session_archive as archive
 
 

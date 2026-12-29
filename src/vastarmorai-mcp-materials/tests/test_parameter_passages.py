@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from .test_product_content_view import AUDIT, DOWNLOAD, ROW, attachment_index
+from .product_details import AUDIT, DOWNLOAD, ROW, attachment_index
 
 
 def _long_page():

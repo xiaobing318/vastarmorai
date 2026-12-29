@@ -174,16 +174,13 @@ def test_install_dir_rejects_linked_paths(cold: Path) -> None:
     assert subprocess.run(args, cwd=cold.parent, timeout=30).returncode == 1
 
 
-@pytest.mark.skipif(WINDOWS, reason="Requires native POSIX signals")
-@pytest.mark.parametrize("interrupt", ["SIGTERM", "SIGINT"])
-def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, interrupt: str) -> None:
-    import signal
-    import time
-
-    import psutil
+def _test_checkout(cold: Path, workers: int) -> dict[str, str]:
+    import importlib.util
 
     from vastarmorai_service_manager.ui_assets import directory_digest, ui_write_lock
 
+    if workers > 1 and not all(importlib.util.find_spec(name) for name in ("xdist", "execnet")):
+        pytest.skip("Run --Setup to install pytest-xdist for parallel worker checks")
     (cold / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
     # Keep nested pytest discovery inside this checkout. The parent conftest
     # cannot release an interrupted runner's profile before its child exits.
@@ -204,17 +201,38 @@ def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, inte
         record.write_text(json.dumps(batch))
 
     (cold / "tests").mkdir()
+    env = os.environ.copy()
+    env.pop("GITHUB_ACTIONS", None)
+    env.pop("CI", None)
+    env.pop("VASTARMORAI_TEST_ROOT", None)
+    env["VASTARMORAI_TEST_WORKERS"] = str(workers)
+    return env
+
+
+@pytest.mark.skipif(WINDOWS, reason="Requires native POSIX signals")
+@pytest.mark.parametrize("interrupt", ["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("workers", [1, 2])
+def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, interrupt: str, workers: int) -> None:
+    import signal
+    import time
+
+    import psutil
+
+    from vastarmorai_service_manager.ui_assets import ui_write_lock
+
+    env = _test_checkout(cold, workers)
     (cold / "tests/test_child.py").write_text(
-        "import pathlib, subprocess, sys, tempfile, time\n"
+        "import os, pathlib, subprocess, sys, tempfile, time\n"
         "def test_sleep():\n"
         "    work = pathlib.Path(tempfile.gettempdir())\n"
+        "    if 'PYTEST_XDIST_WORKER' in os.environ:\n"
+        "        assert work.name.startswith('worker-')\n"
+        "        work = work.parent\n"
         "    assert work.parent == pathlib.Path.cwd() / 'build' and work.name.startswith('verification-')\n"
         "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'])\n"
         "    pathlib.Path('worker').write_text(str(child.pid))\n"
         "    time.sleep(90)\n"
     )
-    env = os.environ.copy()
-    env.pop("GITHUB_ACTIONS", None)
     outer = subprocess.Popen(command(cold, "--Test"), cwd=cold, env=env)
     child = None
     try:
@@ -245,6 +263,44 @@ def test_outer_test_interrupt_reaps_workers_and_removes_scratch(cold: Path, inte
                 child.wait(timeout=5)
             except psutil.NoSuchProcess:
                 pass
+
+
+@pytest.mark.skipif(WINDOWS, reason="Requires native POSIX symlinks")
+def test_parallel_full_run_isolates_workers_and_counts_skips(cold: Path, tmp_path: Path) -> None:
+    env = _test_checkout(cold, 2)
+    root = tmp_path / "test volume"
+    root.mkdir()
+    env["VASTARMORAI_TEST_ROOT"] = str(root)
+    (cold / "tests/test_pool.py").write_text("""
+import os, pathlib, pytest, tempfile
+
+work = pathlib.Path(tempfile.gettempdir())
+assert 'VASTARMORAI_TEST_WORKERS' not in os.environ
+for name in ('HOME', 'TMPDIR', 'VASTARMORAI_HOME', 'UV_CACHE_DIR', 'PYINSTALLER_CONFIG_DIR'):
+    assert pathlib.Path(os.environ[name]).is_relative_to(work)
+worker = os.environ.get('PYTEST_XDIST_WORKER', 'serial')
+pathlib.Path('seen-' + worker).write_text(str(work), encoding='utf-8')
+
+@pytest.mark.parametrize('number', range(12))
+def test_once(number, tmp_path):
+    pathlib.Path('processed-' + str(number)).touch(exist_ok=False)
+    assert pathlib.Path(os.environ['VASTARMORAI_HOME']).is_relative_to(work)
+    assert tmp_path.is_relative_to(work.parent if worker != 'serial' else work)
+
+@pytest.mark.skip(reason='setup skip')
+def test_skip():
+    pass
+""", encoding="utf-8")
+    result = subprocess.run(command(cold, "--Test"), cwd=cold.parent, env=env, text=True,
+                            capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    locations = {Path(path.read_text(encoding="utf-8")) for path in cold.glob("seen-*")}
+    expected = min(2, os.process_cpu_count() or 1)
+    assert len(locations) == expected and all(path.is_relative_to(root) for path in locations)
+    assert len(list(cold.glob("processed-*"))) == 12
+    if expected == 2:
+        assert "Verified 13 unique tests across 2 workers" in result.stdout
+    assert "12 passed, 1 skipped" in result.stdout and not list(root.iterdir())
 
 
 def test_ci_runner_fails_on_partial_collection_or_unexpected_skips() -> None:

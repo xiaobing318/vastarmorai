@@ -54,6 +54,7 @@ class Router:
         monkeypatch.setattr(analytics_sampler, "_listeners", lambda _: self.listeners.copy())
         monkeypatch.setattr(analytics_sampler, "time", SimpleNamespace(time=lambda: self.epoch))
         monkeypatch.setattr(resource_models, "monotonic", lambda: self.clock)
+        monkeypatch.setattr(resource_models, "time", lambda: self.epoch)
 
     def submit(self, sample):
         self.samples.append(sample)
@@ -92,6 +93,7 @@ async def test_two_verified_reads_native_and_settled_rates_are_distinct(router):
     first, = await router.sample()
     assert first == {
         "name": "owner/model", "at": router.epoch, "generation": first["generation"], "status": "loaded",
+        "statusAt": router.epoch, "slotsAt": None,
         "active": 1, "queued": 0, "context": 262144, "slots": 2, "used": None, "highWater": 1000,
         "promptTps": None, "generationTps": None, "nativePromptTps": 360.5, "nativeGenerationTps": 42,
     }
@@ -101,7 +103,7 @@ async def test_two_verified_reads_native_and_settled_rates_are_distinct(router):
     router.prompt, router.output = 30, 22
     router.epoch += 200  # wall-clock corrections never enter a rate
     second, = await router.sample(4)
-    assert second == {**first, "at": router.epoch, "promptTps": 5, "generationTps": .5}
+    assert second == {**first, "at": router.epoch, "statusAt": router.epoch, "promptTps": 5, "generationTps": .5}
     second["active"] = 123
     assert router.reader.resource_models()[0]["active"] == 1
     assert router.calls == [("/models", {}), ("/metrics", {"model": "owner/model", "autoload": "false"}),
@@ -228,16 +230,49 @@ async def test_slot_estimate_is_scoped_to_matching_generation_and_expires_indepe
     reader.observe_slots("owner/model", (9001, 202, 1.0), rows)
     assert reader.resource_models()[0]["used"] is None
     reader.observe_slots("owner/model", worker, rows)
+    observed = router.epoch
     rows[0]["n_prompt_tokens"] = 9999
     for _ in range(3):
         view, = await router.sample()
-        assert view["used"] == 312
+        assert view["used"] == 312 and view["slotsAt"] == observed
     router.clock += .1
-    assert reader.resource_models()[0]["used"] is None
+    view, = reader.resource_models()
+    assert view["used"] is None and view["slotsAt"] == observed
     reader.observe_slots("owner/model", worker, rows)
     router.listeners[9001] = (303, 3.0)
     restarted, = await router.sample()
-    assert restarted["used"] is None
+    assert restarted["used"] is restarted["slotsAt"] is None
+
+
+async def test_slot_updates_and_status_confirmation_do_not_renew_throughput(router, monkeypatch):
+    reader = router.reader
+    models = reader._models
+
+    async def delayed_confirmation(client):
+        if router.calls and router.calls[-1][0] == "/metrics":
+            router.epoch += .25
+            router.clock += .25
+        return await models(client)
+
+    monkeypatch.setattr(reader, "_models", delayed_confirmation)
+    router.gauges = "llamacpp:requests_processing 1"
+    original, = await router.sample()
+    assert original["active"] == 1
+    assert original["statusAt"] == original["at"] + .25
+    for count in (0, 9, 9):
+        router.epoch += .125
+        router.clock += .125
+        reader.observe_slots("owner/model", (9001, 202, 2.0), {
+            0: {"n_prompt_tokens": count}, 1: {"n_prompt_tokens": 0},
+        })
+        assert reader.resource_models() == [{**original, "slotsAt": router.epoch, "used": count}]
+    router.clock += 14.5
+    current, = reader.resource_models()
+    assert current["active"] is None and current["status"] == "loaded" and current["used"] == 9
+    router.clock += .25
+    expired, = reader.resource_models()
+    assert expired["status"] == "unavailable" and expired["used"] is None
+    assert len(router.calls) == 3
 
 
 async def test_slot_totals_distinguish_unknown_idle_cache_from_explicit_zero(router):

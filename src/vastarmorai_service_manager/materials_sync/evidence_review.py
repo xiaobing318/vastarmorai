@@ -128,7 +128,7 @@ _LINK = re.compile(r"(?:\s+(?:is|are|was|of)|为|是|[:：=＝])$", re.I)
 _BOUND = re.compile(r"(<=|>=|≤|≥|<|>|不超过|不低于|不大于|不小于|小于等于|大于等于|小于|大于)$")
 
 _PATTERNS = (MEASUREMENT, _NEGATIVE, _ASSIGN, _CONTINUATION, _LINK, _BOUND)
-FINGERPRINT = sha256(json.dumps(["7", IDENTITY, _BLIND, _BLIND_SWITCH,
+FINGERPRINT = sha256(json.dumps(["8", IDENTITY, _BLIND, _BLIND_SWITCH,
                                  *((r.pattern, r.flags) for r in _PATTERNS)]).encode()).hexdigest()
 
 
@@ -343,31 +343,34 @@ async def _facts(reviewer, fragment, active, readings, disputed):
                 votes[i] = Vote("conflict")
         else:
             eligible.append(i)
+    counter = [fragment["text"], *(v for v in proposed if v is not None), *readings, *part.get("_counter", ())]
+    blocked = conflicts(counter, (proposed[i] for i in active), grouped=False)
+    ambiguous = {i for i in active if _affected(proposed[i], disputed)} if disputed else set()
+    skip = ambiguous | {i for i in active if proposed[i] in blocked}
     if paired:
-        votes.update(await reviewer.align("row", paired, proposed, original, rows=rows))
+        votes.update(await reviewer.align("row", paired, proposed, original, rows=rows, skip_retry=skip))
     if passages:
         context = {"原文": fragment["text"]}
         if readings:
             context["图像盲读"] = readings
-        votes.update(await reviewer.align("passage", passages, proposed, original, context=context))
+        votes.update(await reviewer.align("passage", passages, proposed, original, context=context, skip_retry=skip))
     if eligible:
         context = {"原文": fragment["text"]} if fragment["text"] else {}
         # A new visual interpretation needs its own blind witness, even with a text layer.
         offset = len(original) if part.get("visual") and "literalCount" in part else 0
         if readings and not offset:
             context["盲读起始编号"] = len(original)
-        aligned = await reviewer.align("fact", eligible, proposed, evidence[offset:], context=context)
+        aligned = await reviewer.align("fact", eligible, proposed, evidence[offset:], context=context, skip_retry=skip)
         for i, vote in aligned.items():
             votes[i] = replace(vote, evidence=vote.evidence + offset) if vote.evidence >= 0 else vote
-    counter = [fragment["text"], *(v for v in proposed if v is not None), *readings, *part.get("_counter", ())]
-    blocked = conflicts(counter, (proposed[i] for i in active), grouped=False)
     for i, vote in votes.items():
-        if vote.decision != "supported":
-            continue
-        fact = proposed[i]
-        if not evidence[vote.evidence] or fact in blocked or constraints.inconsistent(fact, evidence[vote.evidence]):
+        if proposed[i] in blocked:
             votes[i] = vote.veto()
-        elif disputed and _affected(fact, disputed):
+        elif vote.decision != "supported":
+            continue
+        elif not evidence[vote.evidence] or constraints.inconsistent(proposed[i], evidence[vote.evidence]):
+            votes[i] = vote.veto()
+        elif i in ambiguous:
             votes[i] = replace(vote, decision="uncertain")
     if previous:
         return {i: replace(vote, evidence=vote.evidence + len(previous)) if vote.evidence >= 0 else vote
@@ -380,8 +383,9 @@ async def _records(reviewer, fragment, readings, prior, disputed):
     proposals = reviewer.part["records"]
     context = {"图像盲读": readings} if readings else {}
     active = [i for i in range(len(proposals)) if ("record", i) not in prior]
-    votes = await reviewer.align("record", active, proposals, original, context=context)
     conflicts, ambiguous = native_records.objections(original, readings, disputed)
+    votes = await reviewer.align("record", active, proposals, original, context=context,
+                                 skip_retry=conflicts | ambiguous)
     for index in ambiguous:
         if index in votes and votes[index].decision == "supported":
             votes[index] = replace(votes[index], decision="uncertain")

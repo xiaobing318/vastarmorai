@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import threading
+import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -23,6 +26,12 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setenv("VASTARMORAI_HOME", str(tmp_path / "isolated"))
     path = state.default_config_path()
     config = json.loads((Path(__file__).resolve().parents[1] / "vastarmorai.json").read_bytes())
+    models = tmp_path / "模型 目录"
+    models.mkdir()
+    (models / "example.gguf").touch()
+    preset = tmp_path / "test.ini"
+    preset.write_text("[example]\nmodel = example.gguf\n", encoding="utf-8")
+    config["llamaServer"].update(modelsRoot=str(models), modelsPreset=str(preset))
     service = next(item for item in config["mcpServers"] if item["type"] == "websearch")
     config["mcpServers"] = [service]
     service["settings"].pop("referencesFile", None)
@@ -109,6 +118,164 @@ def test_sliding_window_drops_only_expired_attempts(machine, monkeypatch):
     clock.now = 606
     manager.recovery.tick()
     assert starts == [1, 6, 606]
+
+
+def test_uninterrupted_startup_failures_cannot_age_out_their_own_budget(machine, monkeypatch):
+    manager, name, clock = machine
+    starts = []
+
+    def slow(service):
+        starts.append(clock.now)
+        clock.now += 601
+        raise mcp_recovery.StartupUnavailable("no discovery")
+
+    monkeypatch.setattr(manager, "start_mcp", slow)
+    queue_failure(manager, name)
+    for delay in (1, 5, 30, 900, 900):
+        clock.now += delay
+        manager.recovery.tick()
+    assert starts == [1, 607, 1238]
+    assert "已暂停" in manager.admin_snapshot()[name]["error"]
+
+
+@pytest.mark.parametrize("reason", [
+    "timeout", "wrapped", "503", "503_then_timeout", "refused", "absent", "changed", "uncertain", "replaced",
+])
+def test_only_confirmed_mcp_listener_timeout_is_eligible_for_cooldown(machine, monkeypatch, reason):
+    manager, name, clock = machine
+    port = manager.config.raw["mcpServers"][0]["preferredPort"]
+    runtime_path = manager.directory / f"{name}.runtime.json"
+    state.write_json(runtime_path, {"serviceId": name, "pid": 12, "port": port})
+    manager.recovery.starting = name
+    manager.recovery._revision = manager.store.launch_snapshot()[1]
+    record = {"name": name, "pid": 12}
+    manager.runtime["processes"][name] = record
+    child = SimpleNamespace(record=record, process=SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(manager, "checkpoint", lambda: None)
+    monkeypatch.setattr(manager.stop_event, "wait", lambda delay: setattr(clock, "now", clock.now + delay))
+    monkeypatch.setattr(processes, "identity", lambda pid: {"pid": pid, "createTime": 1})
+    monkeypatch.setattr(processes, "is_alive", lambda item: True)
+
+    def ownership(host, candidate, current, *, expected_pid):
+        assert candidate == port and current is record and expected_pid == 12
+        if reason == "absent":
+            return "none"
+        return "foreign" if reason == "changed" and clock.now else "owned"
+
+    def read(url, timeout):
+        if reason == "503_then_timeout" and not clock.now:
+            raise urllib.error.HTTPError(url, 503, "empty index", None, None)
+        clock.now += timeout
+        if reason == "503":
+            raise urllib.error.HTTPError(url, 503, "not available", None, None)
+        if reason == "refused":
+            raise ConnectionRefusedError
+        if reason == "wrapped":
+            raise urllib.error.URLError(TimeoutError())
+        if reason == "uncertain":
+            record["identityUncertain"] = True
+        if reason == "replaced":
+            manager.runtime["processes"][name] = record.copy()
+        raise TimeoutError
+
+    monkeypatch.setattr(processes, "listener_ownership", ownership)
+    monkeypatch.setattr(supervisor, "read_http", read)
+    with pytest.raises(RuntimeError) as caught:
+        manager.wait_mcp(name, child, runtime_path, port, 1)
+    assert isinstance(caught.value, mcp_recovery.ReadinessTimeout) == (reason in {"timeout", "wrapped"})
+    assert name not in manager.mcp_owners
+
+
+@pytest.fixture
+def cooldown(machine, monkeypatch):
+    manager, name, clock = machine
+    starts = []
+
+    def unavailable(service):
+        starts.append(clock.now)
+        raise mcp_recovery.ReadinessTimeout("slow listener")
+
+    monkeypatch.setattr(manager, "start_mcp", unavailable)
+    queue_failure(manager, name)
+    for clock.now in (1, 6, 36, 635.99):
+        manager.recovery.tick()
+    assert starts == [1, 6, 36] and "冷却 600 秒" in manager.admin_snapshot()[name]["error"]
+    clock.now = 636
+    return manager, name, clock, starts
+
+
+def test_failed_cooldown_probe_never_rearms_the_sliding_budget(cooldown, caplog):
+    manager, name, clock, starts = cooldown
+    with caplog.at_level(logging.INFO):
+        for clock.now in (636, 1236, 1237, 3600):
+            manager.recovery.tick()
+    assert starts == [1, 6, 36, 636]
+    assert manager.admin_snapshot()[name]["restarts"] == 4
+    assert "已暂停" in manager.admin_snapshot()[name]["error"]
+    assert manager.run_id in caplog.text and "probe=True" in caplog.text and "elapsedMs=" in caplog.text
+
+
+@pytest.mark.parametrize("elapsed, retry", [(599.99, False), (600, True)])
+def test_probe_stability_uses_observed_exit_before_delayed_route_ack(cooldown, monkeypatch, elapsed, retry):
+    manager, name, clock, starts = cooldown
+
+    def ready(service):
+        starts.append(clock.now)
+        manager.instance_states[name].update(status="running")
+
+    monkeypatch.setattr(manager, "start_instance", ready)
+    manager.recovery.tick()
+    assert starts[-1] == 636
+    manager.runtime["processes"][name] = {"name": name}
+    manager.runtime["endpoints"][name] = "http://127.0.0.1/mcp"
+    monkeypatch.setattr(manager, "release_child", manager.runtime["processes"].pop)
+    monkeypatch.setattr(manager, "publish_routes", lambda: setattr(clock, "now", clock.now + 15))
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    clock.now += elapsed
+    manager.stop_instance(name, final_status="failed", error="exit", unexpected=True)
+    clock.now += 1
+    manager.recovery.tick()
+    assert len(starts) == (5 if retry else 4)
+    if not retry:
+        assert "未稳定运行" in manager.instance_states[name]["error"]
+
+
+@pytest.mark.parametrize("cause", ["operator", "configuration", "model", "retirement"])
+def test_cooldown_probe_revalidates_control_state_and_files(cooldown, cause):
+    manager, name, clock, starts = cooldown
+    if cause == "operator":
+        manager.change_instance("stop", name, {})
+    elif cause == "configuration":
+        document, _ = manager.store.launch_snapshot()
+        document["startup"]["mcpReadyTimeoutSeconds"] += 1
+        state.write_json(manager.config.path, document)
+    elif cause == "model":
+        (manager.config.models_root / "example.gguf").unlink()
+    else:
+        manager.retirements[name] = supervisor.Retirement(1, None, "failed", None)
+    manager.recovery.tick()
+    clock.now += 600
+    manager.recovery.tick()
+    assert starts == [1, 6, 36]
+    assert manager.instance_states[name]["status"] == ("stopped" if cause == "operator" else "failed")
+
+
+def test_cooldown_probe_waits_for_import_even_before_admission_closes(cooldown):
+    from vastarmorai_service_manager.materials_sync import import_idle
+    from vastarmorai_service_manager.request_gate import Writes
+
+    manager, _, _, starts = cooldown
+    manager.preparation = SimpleNamespace(request=None, writes=Writes())
+    path = manager.directory / import_idle.REQUEST
+    lease = {"runId": manager.run_id, "token": "a" * 32, "owner": processes.identity(os.getpid()),
+             "waiting": True, "expires": time.monotonic_ns() + 30_000_000_000}
+    state.write_json(path, lease)
+    manager.recovery.tick()
+    assert starts == [1, 6, 36]
+    state.write_json(path, {**lease, "expires": 0})
+    manager.recovery.tick()
+    assert starts == [1, 6, 36, 636]
 
 
 @pytest.mark.parametrize("reason", ["disabled", "removed", "changed", "invalid", "stopped"])

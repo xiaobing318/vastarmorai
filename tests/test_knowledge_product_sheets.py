@@ -7,11 +7,11 @@ import time
 
 import pytest
 
-from tests.document_inputs import workbook
 from tests.review_responses import response, supported
-from tests.test_knowledge_search import _entry, _search
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import drain, service, submit
+from tests.fixtures.manual_search import _entry, _search
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import drain, service, submit
+from tests.fixtures.manual_tables import _columns, _book, _reply, _read
 from vastarmorai_mcp_materials import database, evidence_projection
 from vastarmorai_service_manager.materials_sync import (
     knowledge_files, knowledge_store, knowledge_understand, knowledge_verify, knowledge_worker, xlsx,
@@ -19,38 +19,14 @@ from vastarmorai_service_manager.materials_sync import (
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 
-def _columns(*columns):
-    """Each tuple holds a title, a model header and alternating names and values."""
-    return workbook(("参数1", zip(*columns, strict=True)))
+def _support_columns(*indices):
+    """Map the chosen original cells to this batch's local numbering, including retries."""
+    def read(request):
+        payload = json.loads(request.keywords["prompt"].rsplit("\n", 1)[1])
+        assert payload["证据"] == payload["候选"]
+        return response(*((local, local) for local, index in enumerate(payload["原序号"]) if index in indices))
 
-
-def _book():
-    return _columns(
-        ("Radeon RX 6500 XT", "型号：\nAH-51XT", "显卡尺寸", "225 mm", "游戏频率", "2500 MHz"),
-        ("Radeon RX 6600 XT", "型号：\nAH-51XT2", "显卡尺寸", "316 mm", "游戏频率", "2500 MHz"),
-    )
-
-
-def _reply(read, request):
-    if request.purpose == "validity":
-        return "valid"
-    if request.purpose == "understand":
-        fragment = request.keywords["fragment"]
-        return {**knowledge_understand.extract(fragment), "summary": "规格记录", "safety": "allowed"}
-    if request.purpose == "synthesize":
-        return "参数概览"
-    assert request.purpose == "align"
-    return read(request)
-
-
-async def _read(data, read=supported, previous=None, checkpoint=None, save=lambda _: None):
-    async def generate(request):
-        return _reply(read, request)
-
-    item = dict(name="设备 表.XLSX", data=data, digest=sha256(data).hexdigest(), related={})
-    result = await knowledge_worker.interpret(item, previous, checkpoint, dict(text="v1", visual="image"),
-                                              generate, save, lambda: False)
-    return dict(result, name=item["name"], digest=item["digest"], relatedDigests=[], dataset="设备")
+    return read
 
 
 async def test_same_workbook_column_requires_fresh_decisions_and_retains_original_row():
@@ -63,10 +39,13 @@ async def test_same_workbook_column_requires_fresh_decisions_and_retains_origina
         payload = json.loads(request.keywords["prompt"].rsplit("\n", 1)[1])
         sent.append(payload["原行号"])
         assert payload["证据"] == payload["候选"]
+        if len(sent) > 1:
+            assert payload["原序号"] == [1]
+            return response((0, 0, "uncertain"))
         return response((0, 1), (2, 2), (3, 3, "uncertain"))
 
     item = await _read(data, selective)
-    assert sent == [[4, 4, 6, 6]]
+    assert sent == [[4, 4, 6, 6], [4]]
     part, = item["fragments"]
     assert [f["locator"] for f in part["worksheet"]] == ["参数1!A4", "参数1!B4", "参数1!A6", "参数1!B6"]
     approved = evidence_projection.approved(part, item["skipLayout"])
@@ -237,10 +216,26 @@ async def test_capacity_filter_is_bound_to_a_confirmed_field_in_the_same_copy():
         assert not _search(mixed, prefix + " 16G TBP")
         assert not _search(mixed, prefix + " 包装尺寸")
     # A matching SKU alone or a private candidate for capacity cannot qualify a different copy.
-    hidden = await _read(make("12 GB", "198 W"), read=lambda _: response((1, 1), (2, 2)))
+    hidden = await _read(make("12 GB", "198 W"), read=_support_columns(1, 2))
     assert "198 W" in _search({"third": hidden}, "AH-676A TBP")
     answer = _search({"first": first, "third": dict(hidden, dataset="容量未审")}, "AH-676A 12GB TBP")
     assert "232 W" in answer and "198 W" not in answer
+
+
+async def test_stale_full_batch_vote_on_retry_neither_loses_tbp_nor_authorizes_capacity():
+    data = _columns(("Radeon RX 6700 XT", "型号：\nAH-676A", "显存大小", "12 GB", "TBP", "198 W", "显卡尺寸", "225 mm"))
+    sent = []
+
+    def stale(request):
+        sent.append(json.loads(request.keywords["prompt"].rsplit("\n", 1)[1])["原序号"])
+        return response((1, 1), (2, 2))
+
+    item = await _read(data, read=stale)
+    assert sent == [[0, 1, 2], [0]]
+    part, = item["fragments"]
+    assert set(evidence_projection.approved(part, item["skipLayout"])) == {1, 2}
+    assert "198 W" in _search({"item": item}, "AH-676A TBP")
+    assert not _search({"item": item}, "AH-676A 12GB TBP")
 
 
 def _specimens():
@@ -255,7 +250,7 @@ def _specimens():
 
 
 async def test_product_claim_cannot_drop_an_identifier(monkeypatch):
-    from tests.test_knowledge_previews import _library, _search as preview
+    from tests.fixtures.manual_preview import _library, _search as preview
     from vastarmorai_mcp_materials import knowledge
 
     entries = _library(await _read(_specimens()))
@@ -272,7 +267,7 @@ async def test_product_claim_cannot_drop_an_identifier(monkeypatch):
 @pytest.mark.parametrize("field", ["产品编号", "型号", "SKU"])
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_shared_product_identifier_preserves_each_binding(field, reverse, monkeypatch):
-    from tests.test_knowledge_previews import _library, _search as preview
+    from tests.fixtures.manual_preview import _library, _search as preview
 
     from vastarmorai_mcp_materials import knowledge, knowledge_previews
 
@@ -317,7 +312,7 @@ async def test_shared_product_identifier_keeps_separate_conditions(pair):
 
 @pytest.mark.parametrize("pair", ["AH-810P", "AH-810P和AH-730P", "AH-730P、AH-810P"])
 async def test_product_number_stops_at_the_requested_property(pair):
-    from tests.test_knowledge_previews import _library, _search as preview
+    from tests.fixtures.manual_preview import _library, _search as preview
     from vastarmorai_mcp_materials import knowledge_previews
 
     entries = _library(await _read(_specimens()))
@@ -347,7 +342,7 @@ async def test_each_product_question_keeps_its_own_measurement():
 
 
 async def test_declared_capacity_is_ordered_and_cannot_change_a_product_variant(monkeypatch):
-    from tests.test_knowledge_previews import _library, _search as preview
+    from tests.fixtures.manual_preview import _library, _search as preview
     from vastarmorai_mcp_materials import knowledge, knowledge_previews
 
     entries = _library(await _read(_specimens()))
@@ -408,7 +403,7 @@ async def test_product_reading_requires_a_complete_value_and_consistent_unit():
 
 
 async def test_product_value_filters_semantic_hits_before_reread_and_preview(monkeypatch):
-    from tests.test_knowledge_previews import _library, _search as preview
+    from tests.fixtures.manual_preview import _library, _search as preview
     from vastarmorai_mcp_materials import knowledge, knowledge_previews
 
     entries = _library(await _read(_specimens()))
@@ -556,7 +551,7 @@ async def test_display_fields_never_widen_the_set_sent_to_verification(indices, 
 
     sheet = _columns(("Radeon RX 6500 XT", "型号：\nAH-582P", "供电接口", "8 pin", "输出接口", "DP x 3",
                       "显卡尺寸", "202 mm", "最大显存带宽", "320 GB/s", "游戏频率", "2180 MHz"))
-    item = await _read(sheet, read=lambda _: response(*((i, i) for i in (*indices, 2, 3, 4))))
+    item = await _read(sheet, read=_support_columns(*indices, 2, 3, 4))
     calls = []
 
     def check(settings, revision, entry, index, query, *, facts):

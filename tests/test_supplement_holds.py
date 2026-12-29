@@ -1,35 +1,16 @@
 """Late OCR must not turn a superseded worker's private refusal into public evidence."""
 
-import json
 
 import pytest
 
-from tests.pipeline_responses import matching
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _KEY, _publish, _request, repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, MODEL, _body, _prepare
-from tests.test_official_previews import _search
-from tests.test_official_roundtrip import _draft, _switch
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain, restart
+from tests.fixtures.manual_store import _publish, _request, repo
+from tests.fixtures.manual_worker import service
+from tests.fixtures.website_review import IMAGE, KEY, MODEL, _body
+from tests.fixtures.website_worker import _draft, _switch, worker, drain, restart
+from tests.fixtures.website_holds import _OCR, _EARLIER, _install, _answers, _check
 from vastarmorai_service_manager.materials_sync import (
-    adapters, official_store, official_understanding as official, preview_store, review_safety, reviews,
+    official_store, official_understanding as official, review_safety, reviews,
 )
-from vastarmorai_service_manager.materials_sync.summary_policy import MissingSummary
-
-
-_OCR = "MOONLATCH 工作压力上限为 12 Pa"
-_EARLIER = "DRIFTARC 指示灯为蓝色"
-
-
-def _install(repo):
-    repo.vision_model = MODEL
-    repo.restrict({_KEY: "仅测试官网图片"})
-    page = adapters.Record(KEY, BRAND, "品牌愿景", "brand_vision", "# 品牌愿景\n\n独立可用的官网正文。",
-                           "official:brand_vision", ".brand", facts={"description_images": [IMAGE]},
-                           asset_urls=(IMAGE,))
-    _prepare(repo, [page], _picture())
 
 
 def _transcribe(repo):
@@ -39,50 +20,6 @@ def _transcribe(repo):
     record = official_store.read(repo, KEY, repo.head().revision, review=True)
     frame, = [p for p in record["supplement"]["fragments"] if p["visual"]]
     assert reviews.attachment_candidates(record, frame) == [_OCR]
-
-
-def _answers(engine, monkeypatch, verdict, *, gaps=False, earlier=False):
-    calls = []
-
-    async def generate(probe, operation, cancelled):
-        model = engine.vision.identities["visual"]
-        if operation.purpose == "validity":
-            return "valid"
-        if operation.purpose in ("understand", "confirm"):
-            view = operation.keywords["fragment"]
-            if not view["image"]:
-                return {"summary": "独立官网正文", "safety": "allowed"}
-            calls.append((model, "read"))
-            if gaps and (model == "B" or calls.count(("A", "read")) == 2):
-                raise MissingSummary(view["location"], blocked=model == "B" and verdict == "blocked")
-            if earlier and model == "A":
-                return {"summary": "图示设备", "safety": "allowed", "pending": [_EARLIER]}
-            return {"summary": "图示设备", "safety": verdict if model == "B" else "allowed"}
-        if operation.purpose == "synthesize":
-            return "官网概述"
-        calls.append((model, operation.purpose))
-        if operation.purpose == "verify":
-            first = earlier and calls.count(("A", "verify")) == 1
-            return json.dumps({"blocked": False, "facts": [_EARLIER if first else _OCR]})
-        assert operation.purpose == "align"
-        return matching(operation)
-
-    monkeypatch.setattr(engine.vision, "generate", generate)
-    return calls
-
-
-def _check(repo, engine, verdict):
-    allowed = verdict == "allowed"
-    copy = repo.sources()[KEY]["understanding"]
-    frame, = [p for p in copy["fragments"] if p["visual"]]
-    assert "独立可用的官网正文" in _body(repo)
-    candidates, results = _search(repo, "MOONLATCH")
-    targets = preview_store.targets(engine.queue, repo.head().revision, "A")
-    visible = dict(automatic=bool(frame.get("automatic")), body=_OCR in _body(repo),
-                   search="MOONLATCH" in str(results["results"]), candidates=bool(candidates),
-                   preview=any(t["owner"] == KEY for t in targets))
-    assert visible == dict.fromkeys(visible, allowed)
-    assert frame["safety"] == verdict
 
 
 @pytest.mark.parametrize("verdict", ["allowed", "blocked", "unknown"])
@@ -156,7 +93,7 @@ async def test_new_ocr_cannot_replace_an_unfinished_position_or_reset_its_budget
 @pytest.mark.parametrize("verdict", ["blocked", "unknown"])
 async def test_reselection_cannot_erase_a_same_source_hold_before_the_first_read(
         repo, worker, monkeypatch, change, verdict):
-    from tests.test_official_stale_holds import _editions, _finish, _retry
+    from tests.fixtures.website_rechecks import _editions, _finish, _retry
 
     engine, probe, ready, _ = await _editions(repo, worker, monkeypatch, verdict)
     waiting = repo.head().active
@@ -188,7 +125,7 @@ async def test_reselection_cannot_erase_a_same_source_hold_before_the_first_read
 
 async def test_a_misplaced_retry_cursor_drops_its_position_without_losing_the_bound_refusal(
         repo, worker, monkeypatch):
-    from tests.test_official_stale_holds import _editions, _finish
+    from tests.fixtures.website_rechecks import _editions, _finish
 
     engine, probe, ready, _ = await _editions(repo, worker, monkeypatch, "blocked", gaps=True)
     repo.rollback(ready)

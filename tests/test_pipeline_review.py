@@ -2,34 +2,18 @@
 
 from copy import deepcopy
 import json
-import struct
 from unittest.mock import AsyncMock
-import zlib
 
 import pytest
 
 from tests.review_responses import official_draft, response, supported
-from tests.test_knowledge_files import _picture, _record
-from vastarmorai_service_manager.materials_sync import evidence_review as review, knowledge_files, vision_model
+from tests.fixtures.pipeline import part, read, chart
+from vastarmorai_service_manager.materials_sync import evidence_review as review, vision_model
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 
 def source(text="", **values):
     return {"location": "附件 1", "text": text, "records": [], "image": None, **values}
-
-
-def part(fragment, candidates, **more):
-    return {k: fragment[k] for k in ("location", "text", "records")} | {
-        "safety": "allowed", "summary": "私有说明", "pending": candidates, "candidates": candidates, **more,
-    }
-
-
-def read(request):
-    assert request.purpose == "align" and request.func is vision_model.deep_complete
-    assert request.keywords.get("image") is None and "max_tokens" not in request.keywords
-    prompt = request.keywords["prompt"]
-    assert "私有说明" not in prompt
-    return json.loads(prompt.rsplit("\n", 1)[1])
 
 
 @pytest.mark.parametrize("official", [False, True])
@@ -474,18 +458,6 @@ async def test_unreviewed_or_reassigned_row_is_not_supported_even_for_identical_
     assert [p["decision"] for p in draft["proofs"]] == ["conflict", "supported", "uncertain"]
 
 
-def chart(size):
-    png = _picture()
-    doc = next(knowledge_files.iter_fragments("chart.png", _record(png)))
-    native, = doc["records"]
-    records = [dict(native, concurrency=i + 1) for i in range(size)]
-    chunk = b"tEXtRecords\0" + json.dumps(records).encode()
-    png = png[:-12] + struct.pack(">I", len(chunk) - 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + png[-12:]
-    doc = next(knowledge_files.iter_fragments("chart.png", png))
-    assert doc["records"] == records
-    return doc
-
-
 async def test_records_use_reopened_source_and_resume_only_unfinished_batches():
     doc = chart(103)
     draft = part(doc, [])
@@ -519,7 +491,8 @@ async def test_records_use_reopened_source_and_resume_only_unfinished_batches():
     resumed = json.loads(json.dumps(saved))
     await review.verify_part(resumed, doc, "v", [], generate, origin="c" * 64, checkpoint=save)
     assert "_review" not in resumed
-    assert blind == [doc["image"]] and [i for batch in sent for i in batch] == list(range(103))
+    assert blind == [doc["image"]] and [i for batch in sent[:-1] for i in batch] == list(range(103))
+    assert sent[-1] == [102]  # The only omission gets one attempt, even when it stays unanswered.
     assert [proof["index"] for proof in resumed["proofs"]] == list(range(103))
     assert [proof["decision"] for proof in resumed["proofs"]] == ["conflict", *(["supported"] * 101), "uncertain"]
 

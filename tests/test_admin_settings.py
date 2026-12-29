@@ -1,44 +1,23 @@
 from __future__ import annotations
 
-import copy
 import json
 import multiprocessing
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
-from pathlib import Path
 
 import httpx
 import pytest
 
 from tests import isolated_settings
+from tests.fixtures.access import deployment
 from vastarmorai_service_manager import admin_settings, state
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_settings import AdminSettings, RevisionConflict
 from vastarmorai_service_manager.materials_sync.limits import CrawlLimits
 
 
-ROOT = Path(__file__).resolve().parents[1]
 GATEWAY_API = API_PATH + "/gateway-settings"
-
-
-@pytest.fixture
-def deployment(tmp_path, tmp_path_factory, monkeypatch):
-    path, home, identity = isolated_settings.initialize(tmp_path, tmp_path_factory.getbasetemp(), monkeypatch)
-    config = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
-    config["mcpServers"][0]["settings"]["root"] = "corpus"
-    isolated_settings.verify(home, identity, path)
-    (path.parent / "corpus").mkdir()
-    search = config["mcpServers"][1]
-    search["settings"] = {"provider": "auto"}
-    second = copy.deepcopy(search)
-    second.update(id="vastarmorai-mcp-secondary", enabled=False, settings={"provider": "brave"})
-    config["mcpServers"].append(second)
-    isolated_settings.verify(home, identity, path)
-    state.write_json(path, config)
-    store = AdminSettings(path)
-    store.test_root = (home, identity)
-    return store
 
 
 def _secondary_profile(store):

@@ -2,27 +2,13 @@
 
 import pytest
 
-from tests.portable_materials import localize
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_files import _pdf, _picture, _record
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import drain, service, submit
-from tests.test_understanding_policy import _select
+from tests.fixtures.manual_store import restart, repo
+from tests.fixtures.manual_inputs import _pdf, _picture, _record
+from tests.fixtures.manual_worker import service, submit
+from tests.fixtures.reasoning import _select
+from tests.fixtures.manual_projection import _PAGE, _EXTRA, _resume, _copy
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
-
-
-_PAGE = b"0 g 10 15 20 25 re f 40 15 20 40 re f 70 15 20 55 re f BT /F1 6 Tf 55 4 Td (1) Tj ET"
-_EXTRA = b"BT /F1 6 Tf 5 4 Td (Second page) Tj ET"
-
-
-async def _resume(runner, ready, projector):
-    runner.vision.identities["visual"] = projector
-    _select(runner.vision, "low")
-    runner = restart(runner)
-    for _ in range(3):
-        await drain(runner, ready)
-    return runner
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -87,17 +73,6 @@ async def test_no_image_or_crop_is_sent_until_projection_is_available(repo, serv
     assert entry["state"] == "ready"
 
 
-def _copy(repo, tmp_path, mode):
-    from vastarmorai_service_manager.materials_sync import backup
-    from vastarmorai_service_manager.materials_sync.repository import Repository
-
-    copy = Repository(tmp_path / "新目录 测试.sqlite3")
-    backup.export_database(repo.path, copy.path, version=repo.head().active if mode == "single" else None)
-    localize(copy.path)
-    copy.initialize(tmp_path / "unused")
-    return copy
-
-
 async def _interrupt(runner, probe, sent, count):
     runner.vision.identities["visual"] = "A"
     _select(runner.vision, "low")
@@ -120,8 +95,8 @@ async def _interrupt(runner, probe, sent, count):
 ])
 async def test_projector_round_trip_charges_only_sent_images(
         repo, service, monkeypatch, tmp_path, cut, mode, outcome, footer):
-    from tests import test_knowledge_worker as harness
-    from tests.test_knowledge_summary_queue import _waiting
+    from tests.fixtures import manual_worker as harness
+    from tests.fixtures.manual_worker import _waiting
 
     pytest.importorskip("PySide6.QtPdf")
     runner, ready = service
@@ -200,7 +175,7 @@ async def test_projector_round_trip_charges_only_sent_images(
 @pytest.mark.parametrize("kind,cut,mode,success", [
     ("docx", 1, "restart", True), ("html", 2, "single", True), ("docx", 1, "full", False)])
 async def test_unsupported_count_never_strips_a_paired_chart(repo, service, monkeypatch, tmp_path, kind, cut, mode, success):
-    from tests import test_knowledge_worker as harness
+    from tests.fixtures import manual_worker as harness
     from tests.document_inputs import illustrated_word
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 
@@ -267,7 +242,7 @@ async def test_unsupported_count_never_strips_a_paired_chart(repo, service, monk
 
 @pytest.mark.parametrize("kind,proof", [("footer", True), ("footer", False), ("records", False), ("unseen", False)])
 async def test_legacy_partial_reopens_only_verified_input_roles(kind, proof):
-    from tests.test_knowledge_summary import Reading
+    from tests.fixtures.manual_summaries import Reading
 
     pytest.importorskip("PySide6.QtPdf")
     if kind == "footer":
@@ -310,7 +285,7 @@ async def test_legacy_partial_reopens_only_verified_input_roles(kind, proof):
 
 @pytest.mark.parametrize("footer", [False, True])
 async def test_legacy_private_missing_reply_is_evidence_of_a_pixel_attempt(footer):
-    from tests.test_knowledge_summary import Reading
+    from tests.fixtures.manual_summaries import Reading
 
     pytest.importorskip("PySide6.QtPdf")
     page = _PAGE if footer else _PAGE.split(b" BT ")[0]
@@ -341,7 +316,7 @@ async def test_legacy_private_missing_reply_is_evidence_of_a_pixel_attempt(foote
 
 
 async def test_partial_text_failure_was_not_a_pixel_send():
-    from tests.test_knowledge_summary import Reading
+    from tests.fixtures.manual_summaries import Reading
 
     pytest.importorskip("PySide6.QtPdf")
     location = "PDF 第 1 页"

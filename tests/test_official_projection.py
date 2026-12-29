@@ -6,27 +6,17 @@ import zlib
 
 import pytest
 
-from tests.test_knowledge_files import _pdf, _picture, _record
-from tests.test_knowledge_store import _KEY, repo
-from tests.test_knowledge_worker import service
-from tests.test_materials_reviews import ORIGIN, _prepare, site
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_gaps import _PDF, _attach
-from tests.test_official_store import _IMAGE, _asset, _edit, _install
-from tests.test_official_understanding import worker
-from tests.test_official_wait import drain, restart
+from tests.fixtures.manual_inputs import _picture, _record
+from tests.fixtures.manual_store import _KEY, repo
+from tests.fixtures.manual_worker import service
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_review import _prepare, site
+from tests.fixtures.website_store import _MANUAL, _PDF, _attach, _IMAGE, _asset, _edit, _install, _columns
+from tests.fixtures.website_worker import worker, drain, restart
 from vastarmorai_service_manager.materials_sync import (
     adapters, backup, knowledge_files, official_store, official_understanding as official,
 )
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
-
-
-def _columns(changed=False):
-    # Only the page number is extractable. Three bars are drawn directly on the PDF page.
-    drawing = b"0 g 10 15 20 25 re f 40 15 20 40 re f 70 15 20 55 re f"
-    if changed:
-        drawing += b" 100 15 12 33 re f"
-    return _pdf([drawing + b" BT /F1 6 Tf 55 4 Td (1) Tj ET"])
 
 
 def _page(repo, mixed):
@@ -182,7 +172,7 @@ async def test_unseen_pair_sends_both_images_without_repeating_record_text(repo,
 
 
 def _multi_record_chart(paired):
-    from tests.test_knowledge_search import _record as measurement
+    from tests.fixtures.manual_search import _record as measurement
 
     rows = [measurement(concurrency=i, median=10 * i + .0625) for i in range(1, 36)]
     png = _picture(width=3400 if paired else 800, height=900)
@@ -272,7 +262,7 @@ async def test_recovered_chart_frame_requires_every_original_record_and_separate
     from copy import deepcopy
 
     from tests.review_responses import response
-    from tests.test_materials_reviews import IMAGE, KEY, _publish, _request, _run
+    from tests.fixtures.website_review import IMAGE, KEY, _publish, _request, _run
     from vastarmorai_mcp_materials import evidence_projection, official_copies
     from vastarmorai_mcp_materials.fragment_scope import checked_part
     from vastarmorai_service_manager.materials_sync import preview_raster, preview_store, public_review, reviews
@@ -385,8 +375,8 @@ async def test_recovered_chart_frame_requires_every_original_record_and_separate
 
 async def test_manual_chart_defers_rows_until_projection_and_rechecks_all_after_blank_readings(
         repo, service, monkeypatch):
-    from tests.test_knowledge_projection import _resume
-    from tests.test_knowledge_worker import submit
+    from tests.fixtures.manual_projection import _resume
+    from tests.fixtures.manual_worker import submit
     from vastarmorai_service_manager.materials_sync import knowledge_store
 
     runner, probe = service

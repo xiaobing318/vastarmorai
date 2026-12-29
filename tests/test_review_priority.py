@@ -9,32 +9,15 @@ from uuid import uuid4
 
 import pytest
 
-from tests.test_knowledge_batch import restart
-from tests.test_knowledge_worker import service, submit
-from tests.test_review_ledger import _commit, _checked, _GUIDE, _OWNER
-from tests.test_review_manual import _graphic, _publish, _ID, _OTHER, _AUTO, _CLAIM, _Publisher, repo
+from tests.fixtures.manual_store import restart, _publish, _ID, _OTHER, _Publisher, repo
+from tests.fixtures.manual_worker import service, submit
+from tests.fixtures.review_history import _commit, _checked, _OWNER, _body, _assert_urgent
+from tests.fixtures.manual_review import _graphic, _AUTO, _CLAIM
 from vastarmorai_service_manager.materials_sync import (
-    catalog, knowledge_receipt, knowledge_store as store, knowledge_worker, publisher,
-    review_guidance, review_ledger, review_sheets, review_worker, schema, vision,
+    catalog, knowledge_receipt, knowledge_store as store, knowledge_worker, publisher, review_guidance,
+    review_ledger, review_worker, schema, vision,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
-
-
-def _body(scheduler, entry, *, guided=False, refuse=False):
-    repo = scheduler.repository
-    head = repo.head()
-    sheets = review_sheets.listing(repo, "manual", head.active, head.revision)["items"]
-    sheet, = [row for row in sheets if row["entryId"] == entry]
-    detail = review_sheets.detail(scheduler, sheet["sheetId"], head.active, head.revision)
-    items = []
-    if guided:
-        items.append(dict(itemId=detail["items"][0]["itemId"], choice="guide", guide=_GUIDE))
-    if refuse:
-        items.append(dict(itemId=detail["items"][1]["itemId"], choice="original"))
-    if not items:
-        items.append(dict(itemId=detail["items"][0]["itemId"], choice="accept"))
-    target = {k: detail[k] for k in ("version", "revision", "epoch", "snapshot", "sheetId")}
-    return dict(target, operationId=str(uuid4()), seq=0, last=True, items=items)
 
 
 def _submit(scheduler, entry, **choices):
@@ -52,18 +35,6 @@ def _sheet(repo, service, *, guided):
 def _urgent(runner, revision, action):
     options = {} if action == "withdraw" else dict(kind="fact", fragment=0, fact=int(action == "revoke"))
     return runner.queue.enqueue([_ID], revision, action, **options)
-
-
-def _assert_urgent(repo, runner, uid, action):
-    row, = [job for job in runner.queue.status() if job["id"] == uid]
-    assert row["status"] == "completed", row
-    item = store.entry(repo, _ID)
-    part, = item["fragments"]
-    if action == "withdraw":
-        assert item["restriction"]
-    else:
-        assert (_AUTO if action == "revoke" else _CLAIM) in part["rejected"]
-    assert _CLAIM not in part["facts"]
 
 
 @pytest.mark.parametrize("condition,action", [

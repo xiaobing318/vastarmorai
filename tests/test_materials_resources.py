@@ -8,7 +8,7 @@ import threading
 import pytest
 
 from tests import materials_resources as resources
-from tests.test_materials_repository import root, store
+from tests.fixtures.database import root, store
 from vastarmorai_service_manager import processes
 
 

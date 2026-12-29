@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import vision_index_probe as index
-from tests import test_vision_calibrate as fixtures
+from tests.fixtures import vision_calibration as fixtures
 from tests.vision_calibrate import Calibration
 
 

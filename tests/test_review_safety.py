@@ -9,11 +9,12 @@ import pytest
 from tests.document_inputs import _page, mock_upload
 from tests.pipeline_responses import staged
 from tests.review_responses import supported
-from tests.test_knowledge_store import _ID, _Publisher, _request, repo
-from tests.test_knowledge_understand import _stream
-from tests.test_materials_reviews import ORIGIN, _body, _prepare
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_understanding import Publisher
+from tests.fixtures.manual_store import _ID, _Publisher, _request, repo
+from tests.fixtures.manual_inputs import _stream
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_review import _body, _prepare
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_worker import Publisher
 from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_store, knowledge_understand, knowledge_worker, official_store,
     official_understanding as official, review_safety, reviews, vision_model,

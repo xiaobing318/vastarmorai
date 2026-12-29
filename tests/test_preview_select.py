@@ -7,7 +7,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from tests.test_knowledge_verify import NAME, channel, manager
+from tests.fixtures.manual_verification import NAME, channel, manager
 from vastarmorai_mcp_materials import knowledge_verify as client
 from vastarmorai_service_manager.materials_sync import knowledge_verify as server, preview_refs
 

@@ -8,38 +8,15 @@ import zlib
 
 import pytest
 
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_intake import _draft, queue
-from tests.test_knowledge_store import _Publisher
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_uploads import queue, _item, _load
+from tests.fixtures.manual_store import _Publisher
 from vastarmorai_mcp_materials import database, manual_frames
 from vastarmorai_service_manager.materials_sync import (
     backup, knowledge_files, knowledge_frame_queue, knowledge_frames, knowledge_intake, knowledge_motion,
     knowledge_store, knowledge_worker, originals, preview_raster,
 )
 from vastarmorai_service_manager.materials_sync.schema import encode, fingerprint, writer
-
-
-def _item(ext="webm", n=2):
-    data = b"synthetic original"
-    item = {"name": f"目录/示例.{ext}", "digest": fingerprint(data)}
-    manifest = item["frameSet"] = {"source": item["digest"], "frames": []}
-    if ext in {"pdf", "pptx"}:
-        manifest.update(tools={"qtPdf": "6.12.1"}, policy="pdf-page-v1")
-        if ext == "pptx":
-            manifest["policy"] = "pptx-visible-v1"
-            manifest["tools"]["libreoffice"] = "26.2.7.3"
-        for i in range(1, n + 1):
-            page = i if ext == "pdf" else 2 * i
-            location = f"PDF 第 {page} 页" if ext == "pdf" else f"幻灯片 {page} 整页"
-            manifest["frames"].append(dict(page=page, location=location, digest="a" * 64))
-    else:
-        manifest.update(tools={"ffmpeg": "8.1.4"}, policy="display-time-v1", durationUs=300_000_000)
-        kind = "图片" if ext == "gif" else "视频"
-        for i in range(n):
-            frame = 1 + 17 * i
-            location = "图片 总览" if ext == "gif" and n == 1 else f"{kind} 第 {frame} 帧 总览"
-            manifest["frames"].append(dict(frame=frame, atUs=i * 1000, location=location, digest="b" * 64))
-    return item
 
 
 @pytest.mark.parametrize("ext,limit", [("gif", 8), ("mp4", 8), ("webm", 8), ("pdf", 512), ("pptx", 512)])
@@ -111,14 +88,6 @@ def test_still_gif_and_noncontiguous_slides_are_distinct_from_pdf_pages():
     item["frameSet"]["frames"][1].update(page=3, location="PDF 第 3 页")
     with pytest.raises(ValueError):
         manual_frames.references(item)
-
-
-def _load(queue, name, data):
-    uid = _draft(queue)
-    queue.upload(uid, "owner", name, data)
-    queue.commit(uid, "owner")
-    job = queue.next_job()
-    return job, queue.load(job, 0)
 
 
 def test_pdf_is_rendered_once_even_after_private_queue_restart(queue, monkeypatch):

@@ -1,21 +1,19 @@
 """Cross-version restrictions apply to published locations, never to another copy or a private attempt."""
 
 from concurrent.futures import CancelledError
-from copy import deepcopy
 import sqlite3
 
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_files import _pdf, _picture
-from tests.test_knowledge_product_sheets import _columns, _read
-from tests.test_knowledge_projection import _PAGE, _EXTRA
-from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _request, repo
-from tests.test_knowledge_transfer import _migrate
-from tests.test_knowledge_veto_history import _copy, _NAME, _SHORT
+from tests.fixtures.manual_inputs import _pdf, _picture
+from tests.fixtures.manual_tables import _columns, _read
+from tests.fixtures.manual_projection import _PAGE, _EXTRA
+from tests.fixtures.manual_store import _ID, _OTHER, _PATH, _publish, _request, repo, _migrate
+from tests.fixtures.manual_veto import _copy, _SHORT, _limit, _image
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
-    knowledge_decisions, knowledge_store as store, knowledge_transfer, review_safety,
+    knowledge_decisions, knowledge_store as store, knowledge_transfer,
 )
 
 
@@ -24,17 +22,6 @@ def _pair(repo, version):
     assert database.pair_stamp(item) == item["stamp"]
     assert database.serving_pair(item) == repo.snapshot(version).knowledge[_ID]
     return item
-
-
-def _limit(item, index=0, verdict="blocked"):
-    changed = deepcopy(item)
-    changed["fragments"][index]["safety"] = verdict
-    review_safety.apply(changed["fragments"], manual=True)
-    return changed
-
-
-def _image(repo, data, owner=_ID):
-    return _copy(repo, data, {}, name=_NAME, owner=owner)
 
 
 @pytest.mark.parametrize("single", [True, False])

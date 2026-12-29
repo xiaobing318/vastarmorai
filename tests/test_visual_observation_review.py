@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.review_responses import paired, response as verdict, supported
-from tests.test_knowledge_files import _picture
+from tests.fixtures.manual_inputs import _picture
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import (
     evidence_review as review, knowledge_understand as understand,

@@ -37,6 +37,7 @@ const runtimeMessages = new Map([
   ['无法确认主模型已稳定加载，改用 CPU', 'Could not verify that the main model is fully loaded. Using the CPU.'],
   ['GPU 加载、探测或运行失败，改用 CPU', 'GPU loading, probing or inference failed. Using the CPU.'],
   ['资料或向量缓存已更改', 'Materials or the vector cache changed'],
+  ['等待当前资料版本的索引就绪', 'Waiting for the current materials index to be ready'],
   ['等待业务空闲或资料更新完成', 'Waiting for foreground requests or material updates to finish'],
   ['嵌入服务未提供视觉能力，保留文字索引', 'Image embeddings are unavailable. The text index is retained.'],
   ['图像请求中断，保留文字检索，稍后重试', 'Image request interrupted. Text search remains available. Will retry.'],

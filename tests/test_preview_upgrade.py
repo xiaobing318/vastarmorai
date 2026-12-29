@@ -12,8 +12,8 @@ import sys
 import pytest
 
 from tests import preview_upgrade as upgrade
-from tests.test_knowledge_intake import queue
-from tests.test_knowledge_store import repo
+from tests.fixtures.manual_uploads import queue
+from tests.fixtures.manual_store import repo
 from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager.materials_sync import preview_store
 

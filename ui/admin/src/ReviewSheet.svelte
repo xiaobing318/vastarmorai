@@ -4,13 +4,13 @@
   import { adminApiPrefix, ApiError, type api, type Localize } from './api';
   import { locationLabel, proofLabel, proofResult } from './knowledge';
   import { label, libraryError, readMaterial, root, type Edition } from './materials';
-  import { allowed, choiceLabel, choices, guideIssue, guideLimit, reviewChunks, reviewPageSize, reviewPreview, reviewReason, sheetCounts, validGuide,
-    type Draft, type ReviewChunk, type Sheet, type SheetItem, type SheetPage } from './review-sheets';
+  import { allowed, batchEligible, validCounts, queueLabel, choiceLabel, choices, guideIssue, guideLimit, reviewChunks, reviewPageSize, reviewPreview, reviewReason, sheetCounts, validGuide,
+    type Draft, type SheetFilter, type ReviewChunk, type Sheet, type SheetItem, type SheetPage } from './review-sheets';
   import KnowledgeComparison from './KnowledgeComparison.svelte';
   import MaterialDownload from './MaterialDownload.svelte';
 
-  let { t, request, active, revision, disabled, sheet, epoch, onclose, onsubmit }: {
-    t: Localize; request: typeof api; active: Edition; revision: string; disabled: boolean; sheet: Sheet; epoch: number;
+  let { t, request, active, revision, disabled, sheet, epoch, scope, onclose, onsubmit }: {
+    t: Localize; request: typeof api; active: Edition; revision: string; disabled: boolean; sheet: Sheet; epoch: number; scope: SheetFilter;
     onclose: (reload: boolean) => void; onsubmit: (parts: ReviewChunk[]) => void;
   } = $props();
   let dialog: HTMLDialogElement, confirmation: HTMLDialogElement, heading: HTMLHeadingElement;
@@ -30,7 +30,7 @@
   const invalid = $derived(selected.some(item => item.choice === 'guide' && !validGuide(item.guide)));
   const ready = $derived(!blocked && !!selected.length && !invalid);
   const unanswered = $derived(detail?.items.filter(item =>
-    item.state === 'pending' && allowed(detail!, item, 'accept') && !drafts.has(item.itemId)) ?? []);
+    batchEligible(scope, detail!, item) && !drafts.has(item.itemId)) ?? []);
 
   onMount(() => dialog.showModal());
 
@@ -47,6 +47,7 @@
         if (signal.aborted) return;
         if (reply.version !== version || reply.revision !== revision || reply.epoch !== epoch ||
           reply.sheetId !== sheet.sheetId || reply.origin !== sheet.origin || !reply.snapshot ||
+          !validCounts(reply.counts, sheet.counts) ||
           (snapshot && (reply.snapshot !== snapshot || reply.total !== total)) ||
           new Set(reply.items.map(item => item.itemId)).size !== reply.items.length ||
           reply.items.some(item => {
@@ -172,9 +173,13 @@
     <div class="tools">
       <span class="quiet">{t('事实审核与公开画面授权相互独立。', 'Fact review and public image permissions are separate.')}</span>
       <button class="accept-page" disabled={blocked || !unanswered.length} onclick={acceptPage}>
-        {t('接受本页未选的待定项', 'Accept undecided items on this page')} · {unanswered.length}
+        {t('接受本页未选的待处理项', 'Accept undecided items on this page')} · {unanswered.length}
       </button>
     </div>
+    {#if detail.counts.deferred || scope !== 'pending'}
+      <p class="policy">{t('批量接受仅限「需处理」筛选中允许核准的待处理项。已搁置项保留原件，可按权限逐项处理。',
+        'Batch acceptance only covers undecided items in Needs attention. Deferred items keep their originals and can be reviewed individually where permitted.')}</p>
+    {/if}
     <div class="pairing">
       <aside bind:this={preview} tabindex="-1" aria-label={t('原件预览', 'Original preview')}>
         {#key current.itemId}
@@ -201,11 +206,9 @@
           {@const draft = drafts.get(itemId)}
           {@const location = locationLabel(item, t)}
           {@const editable = choices.some(choice => allowed(detail!, item, choice))}
-          <article class:current={index === i}>
+          <article class:current={index === i} data-queue={item.queue}>
             <div class="row">
-              <strong>{(page - 1) * reviewPageSize + i + 1} · {item.state === 'automatic'
-                ? t('自动通过', 'Auto-approved') : item.state === 'pending'
-                ? t('待定', 'Pending') : item.state === 'restricted' ? t('受限', 'Restricted') : label(item.state, t)}</strong>
+              <strong>{(page - 1) * reviewPageSize + i + 1} · {item.queue ? queueLabel(item.queue, t) : label(item.state, t)}</strong>
               <button class="inspect" aria-pressed={index === i} onclick={() => inspect(i)}>
                 {t('核对原件', 'Check original')} · <bdi>{location}</bdi>
               </button>
@@ -308,6 +311,7 @@
   header { border-bottom: 1px solid var(--line); }
   header div { flex: 1 1 20rem; min-width: 0; }
   .tools { padding-bottom: 0; }
+  .policy { margin-inline: var(--inset); color: var(--muted); }
   .pairing { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 16px; align-items: start; }
   aside, .facts { overflow: auto; max-height: 57dvh; }
   aside:focus-visible, textarea:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }

@@ -10,15 +10,12 @@ import zlib
 import pytest
 
 from tests import motion_inputs as media
+from tests.fixtures.manual_inputs import _chunk
 from vastarmorai_service_manager.materials_sync import knowledge_motion as motion
 
 
 _BUNDLE = os.environ.get("VASTARMORAI_TEST_CONVERTERS")
 _native = pytest.mark.skipif(not _BUNDLE, reason="requires packaged converters")
-
-
-def _chunk(tag, payload):
-    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload))
 
 
 def _png(width=1):

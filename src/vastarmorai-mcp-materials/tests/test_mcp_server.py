@@ -20,6 +20,7 @@ import anyio
 import httpx
 from starlette.testclient import TestClient
 
+from .protocol import MCP_HEADERS, _sse_json, _initialize_session
 from vastarmorai_mcp_materials import __version__
 from vastarmorai_mcp_materials import cli as mcp_cli
 from vastarmorai_mcp_materials import server as mcp_server
@@ -29,12 +30,6 @@ from vastarmorai_mcp_runtime.runtime import remove_owned_runtime
 
 from .helpers import make_config, write_material
 
-
-MCP_HEADERS = {
-    "accept": "application/json, text/event-stream",
-    "content-type": "application/json",
-    "origin": "http://127.0.0.1:8282",
-}
 
 _HAN = re.compile(r"[一-鿿]")
 _DESCRIPTION_SECTIONS = ("【覆盖内容】", "【适合使用】", "【不要使用】", "【query 写法】", "【回答规则】")
@@ -46,13 +41,6 @@ _ROUTING_WORDS = {
     "get_about_vastarmor_info": ("隐私", "使用条款"),
 }
 _CORE_OUTPUT_FIELDS = {"answerGuidance", "status", "category", "query", "results", "truncated"}
-
-
-def _sse_json(response) -> dict[str, Any]:  # type: ignore[no-untyped-def]
-    for line in response.text.splitlines():
-        if line.startswith("data:"):
-            return json.loads(line[5:].strip())
-    raise AssertionError(f"No SSE data found in response: {response.text}")
 
 
 def _assert_tool_listing(tools: list[dict[str, Any]], *, max_limit: int, default_limit: int) -> None:
@@ -480,30 +468,6 @@ def test_nested_startup_failure_logs_only_one_original_traceback(
     assert errors[0]["errorMessage"] == errors[1]["errorMessage"]
     assert errors[1]["stage"] == "application"
     assert sum(record.exc_info is not None for record in records) == 1
-
-
-def _initialize_session(client: TestClient) -> dict[str, str]:
-    response = client.post(
-        "/mcp", headers=MCP_HEADERS,
-        json={
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18", "capabilities": {},
-                "clientInfo": {"name": "pytest", "version": "1"},
-            },
-        },
-    )
-    assert response.status_code == 200
-    headers = MCP_HEADERS | {
-        "mcp-session-id": response.headers["mcp-session-id"],
-        "mcp-protocol-version": "2025-06-18",
-    }
-    initialized = client.post(
-        "/mcp", headers=headers,
-        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-    )
-    assert initialized.status_code == 202
-    return headers
 
 
 def test_idle_session_expires_and_activity_renews_its_deadline(tmp_path: Path) -> None:

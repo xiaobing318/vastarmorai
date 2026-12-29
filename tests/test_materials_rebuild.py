@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import pytest
 
 from tests import materials_installed as installed, materials_latency as latency, materials_live as live
-from tests import materials_rebuild, materials_recovery, test_knowledge_store as samples
+from tests import materials_rebuild, materials_recovery
+from tests.fixtures import manual_store as samples
 from vastarmorai_mcp_materials import database, retrieval, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
@@ -26,6 +27,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux DEB accep
 _ROUTES = ("normal", "latency", "live_index")
 _PRE = ("head", "file", "review", "restriction", "model", "dimensions", "mapping", "generation")
 _POST = ("head", "review", "model", "checksum", "mapping", "same_generation")
+_MODEL = "fixture-rebuild"
 _ADMIN = "http://127.0.0.1:12"
 _GATEWAY = "http://127.0.0.1:13"
 
@@ -152,7 +154,7 @@ class _Scenario:
                     embeddingDimensions=self.spec.dimensions, embeddingDevice="cpu", embeddingReason="")
 
     def request(self, _, model):
-        assert model == "Qwen3.8-27B"
+        assert model == _MODEL
         self.requests += 1
         if self.requests == latency.TRIALS + 1:
             self.baseline()
@@ -197,9 +199,9 @@ class _Scenario:
         self.latency = route != "normal"
         client = SimpleNamespace(base_url=_ADMIN)
         if route == "live_index":
-            live.latency(client, _GATEWAY, self.db, "", "index", model="Qwen3.8-27B")
+            live.latency(client, _GATEWAY, self.db, "", "index", model=_MODEL)
             return 0
-        args = SimpleNamespace(model="Qwen3.8-27B", latency=self.latency, start_request="test", probe_timeout=fault)
+        args = SimpleNamespace(model=_MODEL, latency=self.latency, start_request="test", probe_timeout=fault)
         document = installed._reader_document(self.db, self.repo.head())
         return installed.verify_hybrid(client, _GATEWAY, self.db, document, "", args)
 
@@ -225,7 +227,7 @@ def scenario(tmp_path, monkeypatch):
         monkeypatch.setattr(latency, "status", lambda _: dict(hybridStatus="paused", indexProgress=dict(done=1)))
         monkeypatch.setattr(latency, "_busy_stream", lambda *_: (1, "last"))
         monkeypatch.setattr(latency, "_check_trace", lambda _, ids, *, run_id, model: (
-            run_id == "c" * 32 and model == "Qwen3.8-27B" and ids[-1] == "last"))
+            run_id == "c" * 32 and model == _MODEL and ids[-1] == "last"))
         monkeypatch.setattr(latency, "_entries", case.entries)
         yield case
 

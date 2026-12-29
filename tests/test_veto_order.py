@@ -3,14 +3,14 @@
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import _ID, _PATH, _publish, repo
-from tests.test_materials_portable import _export as _stage
-from tests.test_materials_reviews import BRAND, IMAGE, KEY, _body, _copy, _export, _prepare
-from tests.test_official_understanding import Publisher
-from tests.test_review_manual import _AUTO, _CLAIM, _apply, _graphic, _image, _view
-from tests.test_review_official import _activate, _apply as _official_apply, _automatic
-from tests.test_veto_layout import _issue
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import _ID, _PATH, _publish, repo
+from tests.fixtures.export import _export as _stage
+from tests.fixtures.website_review import BRAND, IMAGE, KEY, _body, _copy, _export, _prepare
+from tests.fixtures.website_worker import Publisher
+from tests.fixtures.manual_review import _AUTO, _CLAIM, _apply, _graphic, _image, _view
+from tests.fixtures.website_verification import _activate, _apply as _official_apply, _automatic
+from tests.fixtures.layout import _issue
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import (

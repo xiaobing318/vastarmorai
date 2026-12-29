@@ -65,7 +65,7 @@ def main(operation: str, arguments: list[str]) -> int:
         with ui_read_lock(ROOT) as stamp:
             validate_frontends(ROOT, stamp)
             runner = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))
-            return runner["main"](["-q", "-rs"])
+            return runner["main"](["-q", "-rs"], full=True)
 
     if operation == "--Build":
         options = []

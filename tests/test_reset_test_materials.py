@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from scripts import reset_test_materials as reset
-from tests.test_installation import _materials_database, sandbox
+from tests.fixtures.setup import _materials_database, sandbox
 from vastarmorai_mcp_materials import vector_store
 from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import installation, maintenance_system, state

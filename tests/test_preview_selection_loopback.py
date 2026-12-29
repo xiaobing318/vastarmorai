@@ -6,37 +6,18 @@ import json
 from mcp.shared.exceptions import McpError
 import pytest
 
-from tests.test_knowledge_search import CONFIG
-from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, _withdraw, repo
-from tests.test_knowledge_verify import channel, manager
+from tests.fixtures.manual_search import CONFIG
+from tests.fixtures.manual_store import _ID, _OTHER, _publish, _withdraw, repo
+from tests.fixtures.manual_verification import channel, manager
+from tests.fixtures.preview import _SHARED, _LEFT, _image
 from vastarmorai_mcp_materials.config import load_server_config
 from vastarmorai_mcp_materials.server import KNOWLEDGE_TOOL, create_mcp
-from vastarmorai_service_manager.materials_sync import knowledge_images, knowledge_verify, preview_store
+from vastarmorai_service_manager.materials_sync import knowledge_verify, preview_store
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
 
-_SHARED = "图中可见蓝色圆形和红色方块"
-_LEFT = "蓝色圆形位于红色方块的左侧"
 _RIGHT = "蓝色圆形位于红色方块的右侧"
 _ASK = "Show a blue disk on the left of a red square"
-
-
-def _image(repo, owner, relation):
-    gui = pytest.importorskip("PySide6.QtGui")
-    image = gui.QImage(144, 72, gui.QImage.Format.Format_RGB32)
-    image.fill(0xFFFFFF)
-    circle, square = (8, 80) if relation == _LEFT else (80, 8)
-    with gui.QPainter(image) as painter:
-        painter.setBrush(gui.QColor("blue"))
-        painter.drawEllipse(circle, 8, 56, 56)
-        painter.fillRect(square, 8, 56, 56, gui.QColor("red"))
-    item = _request(repo, identifier=owner, data=knowledge_images.png_bytes(image))
-    item.update(name=f"private-{owner}.png", related={}, fragments=[{
-        "location": "图片 总览", "visual": True, "text": "", "summary": "未核准的补充说明",
-        "facts": [], "approved": [], "pending": [], "observations": [_SHARED, relation],
-        "observationModel": "visual-model",
-    }])
-    return item
 
 
 async def test_selected_observation_and_picture_share_permissions(repo, channel, manager):

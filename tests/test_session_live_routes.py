@@ -9,11 +9,10 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from tests import test_session_archive as archive_fixture
+from tests.fixtures import session_archive as archive_fixture
+from tests.fixtures.gateway import MCP_URLS, _root_config, _set_upstream_client, managed_gateway
+from tests.fixtures.session_admin import ADMIN, CHAT, PREFIX
 from tests.admin_client import login, reader_app
-from tests.test_gateway import MCP_URLS, _root_config, _set_upstream_client
-from tests.test_gateway_paths import managed_gateway
-from tests.test_session_admin import ADMIN, CHAT, PREFIX
 from vastarmorai_service_manager import cli, gateway, session_archive, session_live_routes
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.admin_listener import AdminListener

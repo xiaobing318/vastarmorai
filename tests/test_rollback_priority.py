@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_knowledge_batch import cancel, restart
-from tests.test_knowledge_worker import service, submit
-from tests.test_materials_reviews import _body, _publish, _request as _official_request
-from tests.test_official_previews import _site
-from tests.test_pending_veto import _seed
-from tests.test_review_manual import _AUTO, _ID, repo
-from tests.test_review_priority import _assert_urgent
+from tests.fixtures.manual_store import cancel, restart, _ID, repo
+from tests.fixtures.manual_worker import service, submit
+from tests.fixtures.website_review import _body, _publish, _request as _official_request
+from tests.fixtures.website_previews import _site
+from tests.fixtures.pending import _seed
+from tests.fixtures.manual_review import _AUTO
+from tests.fixtures.review_history import _assert_urgent
 from vastarmorai_service_manager.materials_sync import catalog, knowledge_admin, publisher, review_official, reviews
 
 

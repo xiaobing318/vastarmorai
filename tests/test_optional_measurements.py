@@ -5,12 +5,13 @@ import json
 
 import pytest
 
-from tests.test_knowledge_files import _picture
-from tests.test_knowledge_store import repo
-from tests.test_knowledge_worker import service, submit
-from tests.test_materials_reviews import ORIGIN, _body, _prepare
-from tests.test_official_batch_review import _MANUAL
-from tests.test_official_understanding import worker
+from tests.fixtures.manual_inputs import _picture
+from tests.fixtures.manual_store import repo
+from tests.fixtures.manual_worker import service, submit
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
+from tests.fixtures.website_review import _body, _prepare
+from tests.fixtures.website_store import _MANUAL
+from tests.fixtures.website_worker import worker
 from vastarmorai_mcp_materials import database, fragment_scope, official_copies
 from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_store, knowledge_understand, official_understanding, reviews_cache, vision_model,

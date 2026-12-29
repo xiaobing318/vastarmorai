@@ -39,7 +39,16 @@ SMARTXH_FILES = (
 @contextmanager
 def deployment(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False,
                model_name: str = model_presets.DEFAULT, work_root: Path | None = None) -> Iterator[str]:
-    """Start only our own services and retire that run even on a failed assertion."""
+    """Expose just the gateway to tool-loop scenarios."""
+    with running_stack(model_paths=model_paths, web_tools=web_tools, model_name=model_name,
+                       work_root=work_root) as (_, runtime):
+        yield runtime["endpoints"]["gateway"]
+
+
+@contextmanager
+def running_stack(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False,
+                  model_name: str = model_presets.DEFAULT, work_root: Path | None = None) -> Iterator[tuple[Path, dict]]:
+    """Provide a verified private profile and run, retiring it even on a failed assertion."""
     parent = work_root or Path(tempfile.gettempdir())
     from tests import materials_watch
 
@@ -107,9 +116,9 @@ def deployment(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False
                                           raw["startup"]["llamaReadyTimeoutSeconds"])
             if sys.platform == "linux":
                 with materials_watch.watching(root, env, current):
-                    yield current["endpoints"]["gateway"]
+                    yield root, current
             else:
-                yield current["endpoints"]["gateway"]
+                yield root, current
         finally:
             model_presets.stop_private(config, root / "profile", tracked,
                                        lambda run_id: launcher("--Stop", "--RunId", run_id))
