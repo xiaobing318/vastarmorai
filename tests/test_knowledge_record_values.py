@@ -215,6 +215,35 @@ def test_chart_identifiers_match_their_respective_fields(verified, fields):
     assert verified == [[0]]
 
 
+@pytest.mark.parametrize("field", ["工位 甲泵", "工位：甲泵", "测点=主机", "站点为西区"])
+def test_station_constraints_do_not_depend_on_clause_order(verified, field):
+    row = _record()
+    entries = _library(_entry(records=[row]))
+    for prefix in ("", "请核读原件，"):
+        for pair in (f"R9700，{field}，", f"{field}，R9700 ", f"R9700；{field}。"):
+            query = prefix + pair + "双卡总吞吐量为143.1 tokens/s"
+            with pytest.raises(ValueError, match="条件"):
+                knowledge_verify.record_facts({"records": [row]}, query, [0])
+            reply, refs = _search(entries, query)
+            assert not reply["results"] and not refs
+    assert not verified
+
+
+@pytest.mark.parametrize("first,second", [("Qwen4", "Llama3"), ("DeepSeek-V3", "Qwen4"), ("Qwen3", "Qwen4")])
+def test_shared_software_field_keeps_each_requested_model(verified, first, second):
+    rows = [_record(model=name) for name in (first, second, "GLM-5")]
+    entries = _library(_entry(records=rows))
+    for heading in ("", "模型 "):
+        for prefix in ("", "请核读原件，"):
+            query = prefix + f"模型 {first} 和 {heading}{second} 双卡总吞吐量为143.1 tokens/s"
+            assert len(knowledge_verify.record_facts({"records": rows}, query, [0, 1])) == 2
+            with pytest.raises(ValueError, match="条件"):
+                knowledge_verify.record_facts({"records": rows}, query, [2])
+            answer, refs = _search(entries, query)
+            assert answer["results"] and [ref["proof"]["records"] for ref in refs] == [[0, 1]]
+    assert verified == [[0, 1], [0, 1]]
+
+
 def test_shared_hardware_field_keeps_distinct_chart_rows(verified):
     rows = [_record(), _record(gpu="RX 9070 XT"), _record(gpu="RX 7900 XT")]
     entries = _library(_entry(records=rows))

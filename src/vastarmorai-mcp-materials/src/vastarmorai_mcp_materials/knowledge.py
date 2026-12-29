@@ -413,7 +413,8 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
     codes = set(selection.codes.values() if selection.codes is not None else subjects.CODE.findall(query))
     codes.difference_update(subjects.CODE.findall(_normalise(_CELL.sub("", lines[0]))))
     codes.difference_update(selection.labels.get("mode", ()))
-    identifiers = [key for key, name in columns.items() if subjects.identifier(_normalise(name), selection.named)]
+    identifiers = [key for key, name in columns.items()
+                   if subjects.identifier(_normalise(name), selection.named or selection.bindings)]
     if selection.named and not identifiers:
         return
     filters = selection.bindings
@@ -660,9 +661,9 @@ class _Selection:
 
     def _project(self, text: str, markdown=None, stamp: str = "") -> str:
         subject, mode, scope = self.subject, self.mode, self.scope
-        reading = metrics.reading_parts(text) if self.codes or self.quantities else None
+        reading = metrics.reading_parts(text) if self.bindings or self.codes or self.quantities else None
         if reading:
-            if self.codes and not subjects.reading_matches(self, reading):
+            if (self.bindings or self.codes) and not subjects.reading_matches(self, reading):
                 return ""
             if self.quantities:
                 if mode and _normalise(reading[1]) != mode:
@@ -753,14 +754,18 @@ class _Selection:
             ):
                 clauses = [line]
             for i, clause in enumerate(clauses):
-                if self.bindings and not (subject or reading or table):
-                    if not subjects.leading_identifier(self.bindings, clause):
+                if self.bindings and not (reading or table):
+                    if not subjects.leading_identifier(self.bindings, clause, station_fields):
                         continue
                 if plain_lookup and not table:
                     prefix = knowledge_table_claims.text_context(self.quantities, clause)
                     if prefix is None or (subject and not inherited and not subjects.subject_label(prefix, subject)):
                         continue
-                    if self.codes and not (identifiers or scope.fields.keys() - {"metric", "channel"}) and not any(
+                    if self.bindings:
+                        if any(not any(subjects.subject_label(prefix, code) for code in values)
+                               for name, values in self.bindings.items() if name not in station_fields):
+                            continue
+                    elif self.codes and not (identifiers or scope.fields.keys() - {"metric", "channel"}) and not any(
                             subjects.subject_label(prefix, code) for code in self.codes.values()):
                         continue
                 if not table and self.resources and not scope.hardware_topic and not _resource_statement(clause, self):

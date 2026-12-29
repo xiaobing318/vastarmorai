@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 
 from . import knowledge_metrics as metrics, knowledge_table_claims, table_columns
-from .terms import _normalise
+from .terms import _SKU, _normalise
 
 
 STATIONS = {"工位", "测点", "站点", "机组", "机台", "产线", "机架"}
@@ -24,8 +24,8 @@ CODE = re.compile(
 _SERIAL_SUFFIX = r"(?:编号|编码|单号|产品号|设备号|序列号)"
 _IDENTIFIER = re.compile(rf".*(?:型号|{_SERIAL_SUFFIX})|id")
 _SERIAL = re.compile(
-    rf"(?:^|[\s,、。;:()])([\u4e00-\u9fff]{{0,12}}{_SERIAL_SUFFIX}|id)"
-    r"(?:\s*[:=为是]\s*|\s+)([\w./-]+)(?=$|[\s,、。;:()])"
+    rf"(?:^|[\s,、。;:()])([\u4e00-\u9fff]{{0,12}}(?:{_SERIAL_SUFFIX}|型号)|设备名称|设备|机型|id)"
+    r"(?:\s*[:=为是]\s*|\s+)([\w./-]+?)(?=$|[\s,、。;:()在的])"
 )
 NAMED_CODE = re.compile(rf"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]+)\d{{1,18}}({_MODEL_SUFFIX})?(?![a-z0-9_.-])")
 _SOFTWARE = {"模型", "模型名称", "模型型号", "推理模型", "软件模型", "软件型号", "model"}
@@ -67,13 +67,15 @@ def _mode_context(question: str) -> tuple[str, str]:
     return ("" if name in FILLER or name in STATIONS else name), match[2]
 
 
-_STATION_FIRST = re.compile(r"^(" + _STATION_TITLE + r")(?:\s*[:=为是]\s*|\s+)([\w.-]{1,40}?)(?=$|[\s,、。;:()在的])")
+_STATION_FIRST = re.compile(
+    r"(?:^|(?<=[,、。;:()]))\s*(" + _STATION_TITLE + r")(?:\s*[:=为是]\s*|\s+)([\w.-]{1,40}?)(?=$|[\s,、。;:()在的])"
+)
 
 
 def station_fields(text: str) -> list[tuple[str, str]]:
     """Keep the exact column name, including when written before the subject."""
-    if field := _STATION_FIRST.match(text):
-        return [(field[2], field[1])]
+    if given := [(m[2], m[1]) for m in _STATION_FIRST.finditer(text)]:
+        return given
     return [(m[1], text[m.end(1):m.end()].strip()) for m in STATION.finditer(text)]
 
 
@@ -159,7 +161,7 @@ class Request:
             # The exact station column is part of the evidence. Never
             # replace it by another column just because the cell is equal.
             field = self.stations[0][1]
-            bindings.setdefault(field, set()).add(subject)
+            bindings[field] = {subject}
         if quantities and not self.modes:
             before = _REQUEST.sub("", query[max(named or codes, default=0):].lstrip())
             after = _normalise(original[quantities[-1].end:]).lstrip(" ,、:([")
@@ -170,7 +172,7 @@ class Request:
         if not self.stations and not (named or scope.devices or scope.models or scope.quant):
             # A metric such as latency identifies the reading, not its owner.
             subject = self.context if self.mode else ""
-            if not subject and not codes:
+            if not (subject or codes or bindings):
                 subject, qualifier = _value_subject(quantities, labels)
                 if qualifier and not mode:
                     mode = qualifier
@@ -230,21 +232,39 @@ def _query_codes(query, names, titles):
     return codes, named
 
 
-def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
-    """Read the entire value after a field, without turning every number into a device."""
-    tokens = {m.end(): m[0] for m in _FIELD_VALUE.finditer(query)}
+def _field_tokens(query: str, codes: dict[int, str]) -> dict[int, str]:
+    """Keep one complete identifier per start position, including mixed scripts."""
+    tokens = {m.start(): m[0] for m in _FIELD_VALUE.finditer(query)}
     for end, code in codes.items():
-        # Keep a confirmed local-language name. ASCII fragments inside one
-        # delimited identifier must never become alternatives to the full value.
         if not code.isascii() and not query.startswith("/", end):
-            tokens[end] = code
+            tokens[end - len(code)] = code
+    text = _REQUEST.sub("", query)
+    for match in _SERIAL.finditer(text):
+        start = len(query) - len(text) + match.start(2)
+        value = match[2]
+        field = match[1]
+        if field in _GENERIC or field in _HARDWARE or field in _SKUS:
+            if sku := _SKU.match(query, start):
+                value = sku[0]
+            elif known := tokens.get(start):
+                if re.fullmatch(metrics.GPU_PATTERN, known):
+                    value = known
+        if (field.endswith("型号") or field in _HARDWARE) and (
+                value in FILLER or _GENERIC_OWNER.fullmatch(value) or metrics.attribute_request(value)):
+            continue
+        if not value.isascii() or start not in tokens:
+            tokens[start] = value
+    return tokens
+
+
+def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
+    """Only bind tokens to the field that names them, ignoring overlapping suffixes."""
     filters = {}
-    # An issued number can start with local characters and be followed by a separator.
-    for title, value in _SERIAL.findall(_REQUEST.sub("", query)):
-        filters.setdefault(title, set()).add(value)
     last, previous = 0, ""
-    for end, code in sorted(tokens.items()):
-        start = end - len(code)
+    for start, code in sorted(_field_tokens(query, codes).items()):
+        if start < last and (previous or last in named):
+            continue
+        end = start + len(code)
         prefix = query[:start].rstrip().rstrip("为是:=").rstrip()
         title = max((name for name in titles if prefix.endswith(name)), key=len, default="")
         if not title:
@@ -343,7 +363,8 @@ def explicit_identifiers(query: str) -> dict[str, set[str]]:
 
 
 def unbound_identifiers(bindings: dict[str, set[str]], *, devices: set[str],
-                        skus: frozenset[str] = frozenset()) -> dict[str, set[str]]:
+                        skus: frozenset[str] = frozenset(),
+                        models: frozenset[tuple[str, ...]] = frozenset()) -> dict[str, set[str]]:
     """Leave recognized product and GPU selectors to the per-target checks.
 
     A shared field can cover multiple independent questions. A value in the wrong
@@ -355,6 +376,8 @@ def unbound_identifiers(bindings: dict[str, set[str]], *, devices: set[str],
             codes = codes - skus
         if field in _HARDWARE or field in _GENERIC:
             codes = {c for c in codes if re.sub(r"[ -]", "", c) not in devices}
+        if models and (field in _SOFTWARE or field in _GENERIC):
+            codes = {c for c in codes if not metrics.named_model(c, models)}
         if codes:
             result[field] = codes
     return result
@@ -381,10 +404,12 @@ def identifies(bindings, *, device: str, model: str = "", sku: str = "") -> bool
     return True
 
 
-def leading_identifier(bindings, clause: str) -> bool:
+def leading_identifier(bindings, clause: str, stations) -> bool:
     """The value at the end of a sentence is not its owner."""
     text = _normalise(clause)
     for field, names in bindings.items():
+        if field in stations:
+            continue
         if field not in _NAMED_FIELDS and not text.startswith(field):
             return False
         head = text.removeprefix(field).lstrip(" :=为是")
@@ -396,8 +421,17 @@ def leading_identifier(bindings, clause: str) -> bool:
 def reading_matches(selection, reading):
     """Apply identifier and operating-point constraints before ranking or producing previews."""
     device, mode, metric = map(_normalise, reading[:3])
-    if selection.bindings and not identifies(selection.bindings, device=device):
-        return False
+    if selection.bindings:
+        # A standalone reading can name a station directly, but cannot
+        # establish a different column such as an order number.
+        station = selection.bindings.keys() & STATIONS
+        for field in station:
+            values = selection.bindings[field]
+            if device not in values and not any(t == field and name in values for name, t in station_fields(device)):
+                return False
+        other = {name: values for name, values in selection.bindings.items() if name not in station}
+        if not identifies(other, device=device):
+            return False
     if selection.named:
         return device in selection.named.values() and named_mode(
             selection, [metric], {"mode": {mode} if mode else set()})

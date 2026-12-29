@@ -398,6 +398,7 @@ def test_single_character_conditions_belong_to_the_original_field(name):
 @pytest.mark.parametrize(("first", "second"), [
     ("Z9", "Z7"), ("2025-001", "2025-001-2"), ("K-19.7", "K-19.70"),
     ("AB-02-14", "AB-02-14A"), ("XP", "XP-2"), ("中-12", "中-123"), ("甲泵", "甲泵-2"),
+    ("Z9", "Z9甲"), ("Z9甲", "Z9乙"),
 ])
 def test_queries_with_two_identifiers_require_both_columns(first, second):
     def pair(receipt, device, mode, watts):
@@ -413,6 +414,37 @@ def test_queries_with_two_identifiers_require_both_columns(first, second):
         assert len(reply["results"]) == 1
     reply, previews = _search(entries, f"订单编号 {first}/004 型号 ZX9 增强 功率")
     assert not reply["results"] and not previews
+
+
+@pytest.mark.parametrize("field", ["订单编号 XP", "订单编号 A-17-49", "型号 XP", "序列号 甲-12"])
+def test_a_reading_requires_all_declared_identifiers(monkeypatch, field):
+    entries = _library(_reading("甲泵", "静音", 75), _reading("ZX9", "增强", 75))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *a, **k: pytest.fail("wrong identifier"))
+    for query in (f"功率为 75 W，{field}", f"{field} 功率为 75 W", f"{field} 功率"):
+        for prefix in ("", "请核读原件，"):
+            reply, previews = _search(entries, prefix + query)
+            assert not reply["results"] and not previews
+
+
+@pytest.mark.parametrize("field", ["订单编号", "型号", "设备", "工位"])
+@pytest.mark.parametrize("value", ["XP", "甲泵", "A-01-02", "Z9甲", "中-1"])
+def test_declared_identity_uses_complete_values_across_readings_and_tables(field, value):
+    entries = _library(_table(value, 75, field=field), _reading(value, "增强", 75),
+                       _entry([f"{field} {value} 功率为75 W"], visual=False),
+                       _table("ZX1", 75, field=field), _reading("WX3", "增强", 75))
+    _, refs = _search(entries, f"{field} {value} 功率为75 W")
+    # A standalone device or station label doesn't imply a separate order number.
+    assert sorted(int(p["owner"]) for p in refs) == ([1, 3] if field == "订单编号" else [1, 2, 3])
+
+
+@pytest.mark.parametrize("query", [
+    "工位 甲泵，订单编号 XP 功率为75 W", "甲泵在静音档的功率为75 W，订单编号 XP",
+])
+def test_naming_a_station_does_not_satisfy_an_unreported_order(query):
+    entries = _library(_reading("甲泵", "静音", 75), _entry(["甲泵 静音 功率为75 W"], visual=False))
+    reply, refs = _search(entries, query)
+    assert not reply["results"] and not refs
 
 
 @pytest.mark.parametrize("prefix", ["请给我", "我想查", "能否提供", "请告诉我"])

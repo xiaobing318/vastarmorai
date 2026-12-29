@@ -482,6 +482,11 @@ def model_key(name: str) -> tuple[str, ...]:
     return tuple(_COMPONENT.findall(_QUANT.sub("", _normalise(name))))
 
 
+def named_model(code: str, models: frozenset[tuple[str, ...]]) -> bool:
+    key = model_key(code)
+    return bool(key) and any(name[:len(key)] == key for name in models)
+
+
 def matches_identifier(device: str, model: str, codes: set[str]) -> bool:
     """Use the same whole GPU codes and model-name boundaries as the query filters."""
     if device:
@@ -490,8 +495,8 @@ def matches_identifier(device: str, model: str, codes: set[str]) -> bool:
         if keys & _parts(_GPU, text) or any(code.isalpha() and text.startswith(code + " ") for code in codes):
             return True
     if model:
-        actual = model_key(model)
-        return any(actual[:len(key)] == key for code in codes if not code.isdecimal() and (key := model_key(code)))
+        actual = frozenset((model_key(model),))
+        return any(named_model(code, actual) for code in codes if not code.isdecimal())
     return False
 
 
@@ -1135,6 +1140,12 @@ _CHART_VALUE = re.compile(
 )
 
 
+def attribute_request(text: str) -> bool:
+    """An adjacent column name or a coverage question need not identify a device."""
+    return bool(_HARDWARE_ATTRIBUTE.fullmatch(text) or MODEL_COVERAGE.match(text)
+                or re.fullmatch(_AXIS, text) or chart_heading(text))
+
+
 def chart_heading(text: str) -> bool:
     """A statistic can be part of the field, even if no table carries that heading."""
     return any(pattern.fullmatch(text) for pattern in _CHART_LABELS.values())
@@ -1197,7 +1208,8 @@ def record_filter(query: str, quantities=None, *, full_query: str = "") -> Calla
     # field constraints even when a product boundary falls inside a field assignment.
     bindings = subjects.explicit_identifiers(full_query or query)
     if bindings:
-        bindings = subjects.unbound_identifiers(bindings, devices=_parts(_GPU, _normalise(full_query or query)))
+        text = _normalise(full_query or query)
+        bindings = subjects.unbound_identifiers(bindings, devices=_parts(_GPU, text), models=_record_models(text))
     if quantities is None:
         quantities = claims.lookup(query)
     # Request syntax is not a heading. Keep offsets in the original query for unit and name checks.

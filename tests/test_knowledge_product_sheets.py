@@ -315,6 +315,19 @@ async def test_shared_product_identifier_keeps_separate_conditions(pair):
     assert {row.split()[1] for row in rows} == {"AH-810P", "AH-730P"}
 
 
+@pytest.mark.parametrize("pair", ["AH-810P", "AH-810P和AH-730P", "AH-730P、AH-810P"])
+async def test_product_number_stops_at_the_requested_property(pair):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge_previews
+
+    entries = _library(await _read(_specimens()))
+    ids = {code for code in ("AH-810P", "AH-730P") if code in pair}
+    for prefix in ("产品编号 ", "产品编号为", "SKU: "):
+        reply, refs = preview(entries, prefix + pair + "的显卡尺寸")
+        assert reply["results"]
+        assert {knowledge_previews.resolve(entries, ref)["rows"][0][0] for ref in refs} == ids
+
+
 async def test_each_product_question_keeps_its_own_measurement():
     entries = {"book": await _read(_specimens())}
     for query in ("显卡尺寸为 225.0mm", "显卡尺寸，225 mm", "225 mm 是 AH-810P 的尺寸吗",
