@@ -395,18 +395,24 @@ def test_single_character_conditions_belong_to_the_original_field(name):
     assert len(_search(rows, f"{name} 转速")[0]["results"]) == 2
 
 
-@pytest.mark.parametrize("order", ["Z9", "Z7"])
-def test_queries_with_two_identifiers_require_both_columns(order):
+@pytest.mark.parametrize(("first", "second"), [
+    ("Z9", "Z7"), ("2025-001", "2025-001-2"), ("K-19.7", "K-19.70"),
+    ("AB-02-14", "AB-02-14A"), ("XP", "XP-2"), ("中-12", "中-123"), ("甲泵", "甲泵-2"),
+])
+def test_queries_with_two_identifiers_require_both_columns(first, second):
     def pair(receipt, device, mode, watts):
         content = f"订单编号\t型号\t档位\t功率(W)\n{receipt}\t{device}\t{mode}\t{watts}"
         return _entry([content], visual=False, rows=[2])
 
-    entries = _library(pair("Z9", "ZX9", "增强", 75), pair("Z7", "ZX9", "增强", 70),
-                       pair("Z9", "ZX8", "增强", 85), pair("Z9", "ZX9", "标准", 55),
+    entries = _library(pair(first, "ZX9", "增强", 75), pair(second, "ZX9", "增强", 70),
+                       pair(first, "ZX8", "增强", 85), pair(first, "ZX9", "标准", 55),
                        _reading("ZX9", "增强", 75))
-    reply, previews = _search(entries, f"订单编号 {order} 型号 ZX9 增强 功率")
-    assert [int(p["owner"]) for p in previews] == [1 if order == "Z9" else 2]
-    assert len(reply["results"]) == 1
+    for index, order in enumerate((first, second), start=1):
+        reply, previews = _search(entries, f"订单编号 {order} 型号 ZX9 增强 功率")
+        assert [int(p["owner"]) for p in previews] == [index]
+        assert len(reply["results"]) == 1
+    reply, previews = _search(entries, f"订单编号 {first}/004 型号 ZX9 增强 功率")
+    assert not reply["results"] and not previews
 
 
 @pytest.mark.parametrize("prefix", ["请给我", "我想查", "能否提供", "请告诉我"])

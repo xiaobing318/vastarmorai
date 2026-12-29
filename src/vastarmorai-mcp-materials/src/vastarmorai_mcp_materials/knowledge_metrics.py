@@ -478,13 +478,21 @@ def model_matches(found: str, wanted: str) -> bool:
     return len(found) == len(wanted) or not (wanted[-1].isdigit() and found[len(wanted)].isdigit())
 
 
+def model_key(name: str) -> tuple[str, ...]:
+    return tuple(_COMPONENT.findall(_QUANT.sub("", _normalise(name))))
+
+
 def matches_identifier(device: str, model: str, codes: set[str]) -> bool:
     """Use the same whole GPU codes and model-name boundaries as the query filters."""
-    keys = {re.sub(r"[-_ .]", "", code) for code in codes}
-    if keys & _parts(_GPU, _normalise(device)):
-        return True
-    return any(model_matches(found, wanted) for found in _parts(_MODEL, _normalise(model))
-               for wanted in keys if wanted and not wanted.isdecimal())
+    if device:
+        keys = {re.sub(r"[-_ .]", "", code) for code in codes}
+        text = _normalise(device)
+        if keys & _parts(_GPU, text) or any(code.isalpha() and text.startswith(code + " ") for code in codes):
+            return True
+    if model:
+        actual = model_key(model)
+        return any(actual[:len(key)] == key for code in codes if not code.isdecimal() and (key := model_key(code)))
+    return False
 
 
 def _quant_match(found: str, wanted: str) -> bool:
@@ -722,7 +730,7 @@ class Conditions:
                 if not any(all(_quant_match(value, q) for q in group) for group in options for value in actual):
                     return False
         if self.record_models:
-            name = tuple(_COMPONENT.findall(_QUANT.sub("", _normalise(row["model"]))))
+            name = model_key(row["model"])
             return any(name[:len(wanted)] == wanted for wanted in self.record_models)
         return not self.models or any(model_matches(f, w) for f in _parts(_MODEL, _normalise(row["model"]))
                                       for w in self.models)
@@ -1179,13 +1187,17 @@ def _missing_chart_unit(question: str, measured: set[int]) -> bool:
     return False
 
 
-def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
+def record_filter(query: str, quantities=None, *, full_query: str = "") -> Callable[[dict], bool]:
     """Every explicit reading must be the reported median of this one record."""
     from unicodedata import normalize
     from . import knowledge_subjects as subjects, knowledge_table_claims as claims
 
     query = normalize("NFKC", query)
-    bindings = subjects.explicit_identifiers(query)
+    # Official comparisons can be split into separate target strings. Retain explicit
+    # field constraints even when a product boundary falls inside a field assignment.
+    bindings = subjects.explicit_identifiers(full_query or query)
+    if bindings:
+        bindings = subjects.unbound_identifiers(bindings, devices=_parts(_GPU, _normalise(full_query or query)))
     if quantities is None:
         quantities = claims.lookup(query)
     # Request syntax is not a heading. Keep offsets in the original query for unit and name checks.

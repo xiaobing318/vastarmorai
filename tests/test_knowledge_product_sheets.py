@@ -269,6 +269,52 @@ async def test_product_claim_cannot_drop_an_identifier(monkeypatch):
         assert len(answer["results"]) == len(refs) == 1, field
 
 
+@pytest.mark.parametrize("field", ["产品编号", "型号", "SKU"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_shared_product_identifier_preserves_each_binding(field, reverse, monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+
+    from vastarmorai_mcp_materials import knowledge, knowledge_previews
+
+    book = await _read(_specimens())
+    entries = _library(book)
+    checked = []
+
+    def verify(settings, revision, entry, index, query, *, facts):
+        checked.extend(entry["fragments"][index]["facts"][n] for n in facts)
+        return checked
+
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
+    codes = ["AH-810P", "AH-730P"]
+    sizes = ["225 mm", "316 mm"]
+    if reverse:
+        codes.reverse()
+        sizes.reverse()
+    for prefix in ("", field + " "):
+        pair = f"{field} {codes[0]} 和 {prefix}{codes[1]} 的显卡尺寸分别为 "
+        query = pair + " 和 ".join(sizes)
+        rows = _search({"book": book}, query).splitlines()
+        assert len(rows) == 2
+        assert all(any(code in row and size in row for row in rows) for code, size in zip(codes, sizes))
+        checked.clear()
+        reply, previews = preview(entries, "请核读原件，" + query)
+        assert reply["results"] and len(checked) == len(previews) == 2
+        rows = [knowledge_previews.resolve(entries, p)["rows"][0] for p in previews]
+        assert {(row[0], row[-1]) for row in rows} == set(zip(codes, sizes))
+        assert not _search({"book": book}, pair + " 和 ".join(reversed(sizes)))
+
+
+@pytest.mark.parametrize("pair", [
+    "型号 RX 6900 XT 和 RX 7600 的显卡尺寸",
+    "产品编号 AH-810P 16G 和 AH-730P 8G 的显卡尺寸",
+    "产品编号 AH-810P 的显卡尺寸 225 mm 和 AH-730P 的显卡尺寸 316 mm",
+])
+async def test_shared_product_identifier_keeps_separate_conditions(pair):
+    rows = _search({"book": await _read(_specimens())}, pair).splitlines()
+    assert len(rows) == 2
+    assert {row.split()[1] for row in rows} == {"AH-810P", "AH-730P"}
+
+
 async def test_each_product_question_keeps_its_own_measurement():
     entries = {"book": await _read(_specimens())}
     for query in ("显卡尺寸为 225.0mm", "显卡尺寸，225 mm", "225 mm 是 AH-810P 的尺寸吗",
@@ -593,6 +639,7 @@ async def test_capacity_reading_uses_its_own_heading_and_unit(label, value, unit
 @pytest.mark.parametrize(("heading", "value"), [
     ("显存大小(GiB)", "16 GB"), ("显存大小(GB)", "16 GiB"), ("显存大小(GB)", "8"),
     ("显存大小(GB)", "16 W"), ("显存大小(Gb)", "16 GB"),
+    ("显存大小", "8 W"), ("显存大小", "8"), ("显存大小", "16"), ("显存大小", "8、16"),
 ])
 async def test_capacity_disagreement_within_one_column_does_not_affect_its_neighbor(heading, value):
     data = _columns(
@@ -600,12 +647,25 @@ async def test_capacity_disagreement_within_one_column_does_not_affect_its_neigh
         ("板卡 16 GB", "型号：\nAH-314 短背板", "显存大小(GB)", "16.0 G", "TBP", "70 W"),
     )
     entries = {"item": await _read(data)}
-    for query in ("显存大小", "显存大小 16 GB", "显存大小 16 GiB", "16G TBP", "16 GiB TBP", "8GB TBP"):
+    for query in ("16G TBP", "16 GiB TBP", "8GB TBP", "显存大小", "显存大小 16 GB", "显存大小 16 GiB"):
         assert not _search(entries, "AH-313 " + query)
     assert "65 W" in _search(entries, "AH-313 TBP")
     line, = _search(entries, "AH-313 和 AH-314 的 16GB 版 TBP").splitlines()
     assert "70 W" in line and "短背板" in line
     assert "16.0 G" in _search(entries, "AH-314 显存大小 16 GB")
+
+
+@pytest.mark.parametrize("value", ["-", "未知"])
+async def test_missing_capacity_reading_needs_independent_variant_evidence(value):
+    data = _columns(
+        ("板卡 16 GB", "型号：\nAH-313", "显存大小", value, "TBP", "65 W"),
+        ("板卡", "型号：\nAH-314", "显存大小", value, "TBP", "70 W"),
+    )
+    entries = {"item": await _read(data)}
+    assert not _search(entries, "AH-313 显存大小 16 GB")
+    line, = _search(entries, "AH-313 和 AH-314 的 16G 版 TBP").splitlines()
+    assert "65 W" in line
+    assert "70 W" in _search(entries, "AH-314 TBP")
 
 
 async def test_capacity_condition_stays_with_its_own_sku_and_never_consumes_a_reading():

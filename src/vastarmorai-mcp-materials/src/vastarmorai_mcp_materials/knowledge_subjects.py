@@ -21,9 +21,22 @@ CODE = re.compile(
     rf"(?<![a-z0-9_.-])(?:{metrics.GPU_PATTERN}|[a-z]{{1,12}}[-_]?\d{{1,18}}(?:{_MODEL_SUFFIX})?|\d{{1,18}})"
     r"(?![a-z0-9_.-])"
 )
-_IDENTIFIER = re.compile(r".*(?:型号|编号|编码|单号|产品号|设备号)|id")
+_SERIAL_SUFFIX = r"(?:编号|编码|单号|产品号|设备号|序列号)"
+_IDENTIFIER = re.compile(rf".*(?:型号|{_SERIAL_SUFFIX})|id")
+_SERIAL = re.compile(
+    rf"(?:^|[\s,、。;:()])([\u4e00-\u9fff]{{0,12}}{_SERIAL_SUFFIX}|id)"
+    r"(?:\s*[:=为是]\s*|\s+)([\w./-]+)(?=$|[\s,、。;:()])"
+)
 NAMED_CODE = re.compile(rf"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]+)\d{{1,18}}({_MODEL_SUFFIX})?(?![a-z0-9_.-])")
-_NAMED_FIELDS = {"设备", "设备名称", "机型", "产品", "对象", "model", "device", "sku"}
+_SOFTWARE = {"模型", "模型名称", "模型型号", "推理模型", "软件模型", "软件型号", "model"}
+_HARDWARE = {"设备", "设备名称", "机型", "设备型号", "硬件型号", "显卡型号", "gpu型号", "device"}
+_SKUS = {"sku", "产品号", "产品编号"}
+_GENERIC = {"型号", "产品", "产品型号", "对象"}
+_NAMED_FIELDS = _SOFTWARE | _HARDWARE | _SKUS | _GENERIC
+# Explicit fields can contain codes outside the device grammar (including numeric order numbers).
+_FIELD_VALUE = re.compile(
+    rf"(?<![a-z0-9_./-])(?:{metrics.GPU_PATTERN}|[a-z0-9]+(?:[._/-][a-z0-9]+)*)(?![a-z0-9_./-])"
+)
 _NAME_PREFIX = re.compile(r"(?:请问|查(?:询|找|一下|看)?|告诉我|给我|给出|提供|了解|关于|比较|对比|分别|以及|[与和或的在第]|"
                           r"(?:型号|编号|编码|单号|产品号|设备号|设备|机型|工位)(?:为|是)?)$")
 _MEASURED_UNIT = re.compile(rf"(?:{table_columns.UNIT.pattern}|{metrics.MEASUREMENT_UNIT.pattern})"
@@ -54,7 +67,7 @@ def _mode_context(question: str) -> tuple[str, str]:
     return ("" if name in FILLER or name in STATIONS else name), match[2]
 
 
-_STATION_FIRST = re.compile(r"^(" + _STATION_TITLE + r")(?:\s+|\s*[:=为是]\s*)([\w.-]{1,40}?)(?=$|\s|在|的)")
+_STATION_FIRST = re.compile(r"^(" + _STATION_TITLE + r")(?:\s*[:=为是]\s*|\s+)([\w.-]{1,40}?)(?=$|[\s,、。;:()在的])")
 
 
 def station_fields(text: str) -> list[tuple[str, str]]:
@@ -218,18 +231,32 @@ def _query_codes(query, names, titles):
 
 
 def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
-    """An explicitly named identifier must refer to the same field across tables."""
+    """Read the entire value after a field, without turning every number into a device."""
+    tokens = {m.end(): m[0] for m in _FIELD_VALUE.finditer(query)}
+    for end, code in codes.items():
+        # Keep a confirmed local-language name. ASCII fragments inside one
+        # delimited identifier must never become alternatives to the full value.
+        if not code.isascii() and not query.startswith("/", end):
+            tokens[end] = code
     filters = {}
+    # An issued number can start with local characters and be followed by a separator.
+    for title, value in _SERIAL.findall(_REQUEST.sub("", query)):
+        filters.setdefault(title, set()).add(value)
     last, previous = 0, ""
-    for end, code in sorted(codes.items()):
+    for end, code in sorted(tokens.items()):
         start = end - len(code)
         prefix = query[:start].rstrip().rstrip("为是:=").rstrip()
         title = max((name for name in titles if prefix.endswith(name)), key=len, default="")
         if not title:
             # Strip request words and preceding conditions, not the field itself.
             field = re.split(r"[\s,、。;:()]+", _REQUEST.sub("", prefix))[-1]
-            if _IDENTIFIER.fullmatch(field) or field in _NAMED_FIELDS:
+            if hint := re.search(r"(?:^|[\s,、。;:()])(gpu|显卡|设备|硬件|软件|模型)\s+型号$", prefix):
+                field = hint[1] + "型号"
+            if _IDENTIFIER.fullmatch(field) or field in _NAMED_FIELDS or field in STATIONS:
                 title = field
+        if title in _SOFTWARE and not metrics.model_key(code):
+            # Quantization after a model heading already has a separate filter.
+            title = ""
         if not title and end in named:
             if previous and last in named and query[last:start].strip() in (",", "、", "和", "与", "或", "及"):
                 title = previous
@@ -309,23 +336,44 @@ def explicit_identifiers(query: str) -> dict[str, set[str]]:
     """Recognize an explicit field even if a chart has no neighbouring tables."""
     question = _normalise(query)
     codes, _ = _query_codes(question, set(), set())
-    return _bindings(question, set(), codes, {})
+    bindings = _bindings(question, set(), codes, {})
+    for name, field in station_fields(_REQUEST.sub("", question)):
+        bindings.setdefault(field, set()).add(name)
+    return bindings
 
 
-_MODELS = _NAMED_FIELDS | {"型号", "产品型号", "显卡型号", "设备型号", "gpu型号"}
+def unbound_identifiers(bindings: dict[str, set[str]], *, devices: set[str],
+                        skus: frozenset[str] = frozenset()) -> dict[str, set[str]]:
+    """Leave recognized product and GPU selectors to the per-target checks.
+
+    A shared field can cover multiple independent questions. A value in the wrong
+    field or without a target must still be checked against the original row.
+    """
+    result = {}
+    for field, codes in bindings.items():
+        if field in _SKUS or field in _GENERIC:
+            codes = codes - skus
+        if field in _HARDWARE or field in _GENERIC:
+            codes = {c for c in codes if re.sub(r"[ -]", "", c) not in devices}
+        if codes:
+            result[field] = codes
+    return result
 
 
 def identifies(bindings, *, device: str, model: str = "", sku: str = "") -> bool:
     """Require every requested field to have its own identifier on the same source."""
     if not bindings:
         return True
-    names = {_normalise(s) for s in (device, model, sku) if s}
     for field, codes in bindings.items():
-        if field in ("sku", "产品号", "产品编号"):
+        if field in _SKUS:
             if not sku or _normalise(sku) not in codes:
                 return False
-        elif field in _MODELS:
-            if not (codes & names or metrics.matches_identifier(device, model, codes)):
+        elif field in _NAMED_FIELDS:
+            gpu = "" if field in _SOFTWARE else device
+            software = "" if field in _HARDWARE else model
+            product = sku if field in _GENERIC else ""
+            names = {_normalise(s) for s in (gpu, software, product) if s}
+            if not (codes & names or metrics.matches_identifier(gpu, software, codes)):
                 return False
         else:
             # E.g. an order or station number is not a GPU identifier.
@@ -337,7 +385,7 @@ def leading_identifier(bindings, clause: str) -> bool:
     """The value at the end of a sentence is not its owner."""
     text = _normalise(clause)
     for field, names in bindings.items():
-        if field not in _MODELS and not text.startswith(field):
+        if field not in _NAMED_FIELDS and not text.startswith(field):
             return False
         head = text.removeprefix(field).lstrip(" :=为是")
         if not any(head.startswith(name) and subject_label(head, name) for name in names):

@@ -115,8 +115,8 @@ class Field(NamedTuple):
         value = normalize("NFKC", self.value).strip()
         match = _MEMORY.fullmatch(value) or _MEMORY.fullmatch(f"{value} {header}")
         if not match:
-            # An incompatible cell must also disqualify a size from the model.
-            return {None} if header or _MEMORY.search(value) else set()
+            # A bare number, wrong unit or multiple readings cannot borrow the model's unit.
+            return {None} if header or metrics.READING_NUMBER.search(value) else set()
         return {(claims.number_key(match[1]), _capacity_unit(unit)) for unit in (header, match[2]) if unit}
 
     def capacities(self) -> set[_Capacity | None]:

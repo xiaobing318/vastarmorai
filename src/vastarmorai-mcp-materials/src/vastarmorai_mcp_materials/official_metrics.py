@@ -75,7 +75,7 @@ def rank(snapshot: _MaterialSnapshot, candidates: list[MaterialDocument], query:
     # A trailing question can qualify a list of cards. A target with its
     # own measurement must keep the value stated for that target.
     request = query.text if "metric" in filters.fields else prepared.text
-    accepts = metrics.record_filter(request)
+    accepts = metrics.record_filter(request, full_query=prepared.text)
     if len(prepared.targets) > 1 and (shared := metrics.conditions(prepared.text)).benchmark:
         # “GPU A and GPU B at concurrency 8” shares the load, never the device identity.
         filters.benchmark = True

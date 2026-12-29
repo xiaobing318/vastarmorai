@@ -168,7 +168,12 @@ def test_device_suffix_and_seconds_bind_to_separate_fields(verified, query, inde
     assert verified == [[index]]
 
 
-@pytest.mark.parametrize("field", ["设备 135，", "订单编号 135 ", "设备 X135 ", "工位编号 135 "])
+@pytest.mark.parametrize("field", [
+    "设备 135，", "订单编号 135 ", "设备 X135 ", "工位编号 135 ", "工位 135，", "工位 135 ",
+    "工位 甲泵，", "序列号 001-A ", "订单编号为中-12，", "订单编号 甲泵，",
+    "订单编号 2026-001 ", "设备号 AC-02-14，", "单号 K/19.7 ", "订单编号 XP，",
+    "显卡型号 Qwen4，", "设备型号 Qwen4 ", "GPU 型号 Qwen4，", "模型 R9700，",
+])
 def test_chart_cannot_attest_an_unreported_identifier(verified, field):
     row = _record()
     entries = _library(_entry(records=[row]))
@@ -193,6 +198,34 @@ def test_statistic_and_device_are_not_new_owners(verified, phrase):
         answer, refs = _search(entries, query)
         assert len(answer["results"]) == len(refs) == 1
     assert verified == [[0]]
+
+
+@pytest.mark.parametrize("fields", [
+    "显卡型号 R9700", "模型 Qwen4", "显卡型号 R9700，模型 Qwen4-35B-A3B", "设备型号 R9700，模型 Qwen4",
+    "显卡型号 Radeon AI PRO R9700",
+])
+def test_chart_identifiers_match_their_respective_fields(verified, fields):
+    row = _record()
+    entries = _library(_entry(records=[row]))
+    for prefix in ("", "请核读原件，"):
+        query = prefix + fields + " 双卡总吞吐量为143.1 tokens/s"
+        assert knowledge_verify.record_facts({"records": [row]}, query, [0])
+        answer, refs = _search(entries, query)
+        assert len(answer["results"]) == len(refs) == 1
+    assert verified == [[0]]
+
+
+def test_shared_hardware_field_keeps_distinct_chart_rows(verified):
+    rows = [_record(), _record(gpu="RX 9070 XT"), _record(gpu="RX 7900 XT")]
+    entries = _library(_entry(records=rows))
+    for prefix in ("", "请核读原件，"):
+        query = prefix + "显卡型号 R9700 和 RX 9070 XT 双卡总吞吐量为143.1 tokens/s"
+        assert len(knowledge_verify.record_facts({"records": rows}, query, [0, 1])) == 2
+        with pytest.raises(ValueError, match="条件"):
+            knowledge_verify.record_facts({"records": rows}, query, [2])
+        answer, refs = _search(entries, query)
+        assert answer["results"] and [ref["proof"]["records"] for ref in refs] == [[0, 1]]
+    assert verified == [[0, 1]]
 
 
 def test_device_name_in_a_single_text_reading_is_not_a_second_quantity():

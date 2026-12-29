@@ -578,6 +578,7 @@ class _Selection:
     bindings: dict[str, set[str]]
     resources: frozenset[str] = frozenset()
     products: knowledge_products.Selection = knowledge_products.Selection()
+    product_bindings: dict[str, set[str]] = field(default_factory=dict)
     device_fields: set[str] = field(default_factory=set)
     capacity: str = ""
     reading_labels: tuple[str, ...] = ()
@@ -619,8 +620,11 @@ class _Selection:
         if resources:
             question, limits = metrics.reading_quantizations(query, knowledge_readings.resource_question, reading_labels)
             reading, groups = knowledge_readings.resource_query(question, scope, reading_labels, bool(limits))
+        product_bindings = subjects.unbound_identifiers(
+            bindings, skus=products.skus, devices={d for target in products.targets for d in target.devices},
+        )
         return cls(query, scope, subject, mode, labels, bindings, resources, products,
-                   named=named, codes=codes, quantities=quantities,
+                   product_bindings=product_bindings, named=named, codes=codes, quantities=quantities,
                    device_fields=fields, capacity=capacity, reading_labels=reading_labels,
                    reading_query=reading, reading_groups=groups, reading_limits=limits,
                    reading_scope=scope.reading_conditions() if resources else None)
@@ -692,7 +696,7 @@ class _Selection:
                 return ""
             if mode or residual or scope.models or scope.quant or self.query and scope.benchmark:
                 return ""
-            if not subjects.identifies(self.bindings, device=product.model, sku=product.sku):
+            if not subjects.identifies(self.product_bindings, device=product.model, sku=product.sku):
                 return ""
             return self.products.select(product, stamp)
         if not self.products.allows(text):
@@ -749,7 +753,7 @@ class _Selection:
             ):
                 clauses = [line]
             for i, clause in enumerate(clauses):
-                if self.bindings and self.codes and not (subject or reading or table):
+                if self.bindings and not (subject or reading or table):
                     if not subjects.leading_identifier(self.bindings, clause):
                         continue
                 if plain_lookup and not table:
