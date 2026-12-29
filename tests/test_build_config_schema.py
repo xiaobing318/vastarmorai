@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 
 import jsonschema
 import pytest
@@ -126,7 +127,9 @@ def test_schema_rejects_trailing_newline_in_python_version() -> None:
 
 
 @pytest.mark.parametrize("schema", ["./buildConfig.schema.json", "./buildconfig.schema.json"])
-def test_legacy_external_file_passes_the_dependency_check(tmp_path: Path, schema: str) -> None:
+def test_legacy_external_file_passes_the_dependency_check(tmp_path: Path, schema: str, monkeypatch) -> None:
+    # A relocated checkout can use the test runner's isolated environment.
+    monkeypatch.setattr("scripts.toolchain.venv_python", lambda _: Path(sys.executable))
     config = json.loads((SCRIPTS / "build-config.json").read_text(encoding="utf-8"))
     config["$schema"] = schema
     path = tmp_path / "外部构建 配置.json"

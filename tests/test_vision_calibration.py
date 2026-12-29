@@ -15,6 +15,33 @@ from vastarmorai_service_manager.materials_sync import vision_calibration as cal
 KEY = "a" * 64
 
 
+@pytest.mark.parametrize("change", ["none", "inode", "size", "modification", "during-read"])
+def test_private_read_checks_the_same_handle_before_and_after_read(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+
+    path = tmp_path / "width"
+    path.write_bytes(b"3")
+    reads = 0
+
+    def snapshot(fd):
+        nonlocal reads
+        reads += 1
+        info = os.fstat(fd)
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + (change == "inode"),
+                               st_size=info.st_size + (change == "size"),
+                               st_mtime_ns=info.st_mtime_ns + (change == "modification"),
+                               st_ctime_ns=1 + (change == "during-read" and reads > 1))
+
+    # Exercise both clock domains without changing process-wide platform detection.
+    monkeypatch.setattr(calibration, "os", SimpleNamespace(name="nt", fstat=snapshot, open=os.open,
+                                                         fdopen=os.fdopen, O_RDONLY=os.O_RDONLY))
+    if change == "none":
+        assert calibration.read_private_bytes(path, 3) == b"3"
+    else:
+        with pytest.raises(ValueError, match="变化"):
+            calibration.read_private_bytes(path, 3)
+
+
 def tier(width=2):
     return dict(width=width, bindings=[KEY], vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
                 p95=-30.5, release=5000.0, recoveries=19, trials=20, prefill=True, embedding=width, overlap=False)

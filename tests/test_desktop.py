@@ -667,6 +667,9 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     config.unlink()
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(Path(__file__).resolve().parents[1]), raising=False)
+    if frozen:
+        # Resolve the MSI path inside the window fixture's profile without consulting the host shell.
+        monkeypatch.setattr(desktop.lifecycle_gate, "local_app_data", lambda: Path(os.environ["LOCALAPPDATA"]))
     assert window.default
     calls = []
 

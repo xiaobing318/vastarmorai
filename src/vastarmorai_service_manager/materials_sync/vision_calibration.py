@@ -42,9 +42,14 @@ def read_private_bytes(path: Path, limit: int) -> bytes:
     before = _stamp(_private(path, limit))
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
-        if _stamp(os.fstat(stream.fileno())) != before:
+        opened = _stamp(os.fstat(stream.fileno()))
+        # On Windows compare ctime within each API. Compare the volume, file ID,
+        # size and last write time across both the path and the open handle.
+        if opened[:4] != before[:4] or (os.name != "nt" and opened != before):
             raise ValueError("校准文件在打开时已变化")
         data = stream.read(limit + 1)
+        if _stamp(os.fstat(stream.fileno())) != opened:
+            raise ValueError("校准文件在读取中已变化")
     if len(data) != before[2] or _stamp(_private(path, limit)) != before:
         raise ValueError("校准文件在读取中已变化")
     return data
