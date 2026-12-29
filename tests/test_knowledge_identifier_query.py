@@ -416,6 +416,91 @@ def test_queries_with_two_identifiers_require_both_columns(first, second):
     assert not reply["results"] and not previews
 
 
+@pytest.mark.parametrize(("short", "long"), [("XP", "XP.004"), ("XP", "XP/004"), ("K-19", "K-19.7"),
+                                             ("Z9", "Z9甲"), ("甲泵", "甲泵-12")])
+def test_a_typed_order_cannot_match_a_prefix_in_prose(short, long):
+    values = [short, long]
+    entries = _library(*[_entry([f"订单编号 {name} 功率为75 W"], visual=False) for name in values])
+    for sep in (" ", "", "为"):
+        _, refs = _search(entries, f"订单编号{sep}{short} 功率为75 W")
+        assert [int(p["owner"]) for p in refs] == [1]
+        _, refs = _search(entries, f"订单编号{sep}{long} 功率为75 W")
+        # A slash in the original sentence can cause the private-path filter to withhold it.
+        assert [int(p["owner"]) for p in refs] == ([] if "/" in long else [2])
+
+
+@pytest.mark.parametrize("label", [
+    "订单编号 X1 备注 型号 ZX9", "型号 ZX9 对照 型号 ZX7", "型号 ZX9.4 订单编号 ZX9",
+])
+def test_a_mention_outside_the_leading_field_group_cannot_prove_the_reading(label):
+    entries = _library(_entry([f"{label} 功率为75 W"], visual=False))
+    answer, refs = _search(entries, "型号 ZX9 功率为75 W")
+    assert not answer["results"] and not refs
+
+
+@pytest.mark.parametrize("order", ["Z9", "Z9甲", "甲-12", "K-19.7"])
+def test_two_identifiers_in_prose_belong_to_the_same_reading(order):
+    rows = [f"订单编号 {order} 型号 ZX9", f"型号 ZX9 订单编号 {order}",
+            f"订单编号 {order} 型号 ZX1", f"订单编号 ZX9 型号 {order}"]
+    entries = _library(*[_entry([f"{head} 功率为75 W"], visual=False) for head in rows])
+    for sep in (" ", "", "是"):
+        _, refs = _search(entries, f"订单编号{sep}{order} 型号 ZX9 功率为75 W")
+        assert sorted(int(p["owner"]) for p in refs) == [1, 2]
+
+
+@pytest.mark.parametrize("field", ["订单编号", "设备编号", "供应商编码"])
+def test_the_explicit_field_cannot_be_shortened_to_an_available_column(field):
+    suffix = field[-2:]
+    coarse = _table("XP", 75, field=suffix)
+    exact = _table("XP", 75, field=field)
+    for sep in (" ", "", "为"):
+        for items, owners in [([coarse], []), ([coarse, exact], [2])]:
+            _, refs = _search(_library(*items), f"{field}{sep}XP 功率为75 W")
+            assert [int(p["owner"]) for p in refs] == owners
+
+
+@pytest.mark.parametrize("name", ["甲泵", "ZX9", "中-1"])
+@pytest.mark.parametrize("field", ["设备", "型号", "工位"])
+def test_a_mode_after_a_typed_identifier_constrains_readings(name, field):
+    entries = _library(_reading(name, "静音", 9), _reading(name, "增强", 9))
+    for mode, owners in (("静音", [1]), ("增强", [2]), ("未知", [])):
+        _, refs = _search(entries, f"{field} {name} {mode}档功率为9 W")
+        assert [int(p["owner"]) for p in refs] == owners
+
+
+@pytest.mark.parametrize("value", ["Z9甲", "甲泵", "中-1"])
+@pytest.mark.parametrize("field", ["型号", "设备"])
+def test_shorter_neighbours_do_not_change_a_full_identifier_or_mode(value, field):
+    known = [_reading(value, "静音", 75), _reading(value, "增强", 75),
+             _entry([f"{field} {value} 静音档功率为75 W"], visual=False)]
+    for extras in ([], [_table("Z9", 75), _reading("Z9", "增强", 75)]):
+        entries = _library(*known, *extras)
+        for suffix, owners in [(" 功率为75 W", [1, 2, 3]), ("在静音模式下功率为75 W", [1, 3]),
+                              (" 未知档功率为75 W", [])]:
+            _, refs = _search(entries, f"{field} {value}" + suffix)
+            assert sorted(int(p["owner"]) for p in refs) == owners
+
+
+@pytest.mark.parametrize("field", ["订单编号", "型号", "设备", "工位"])
+@pytest.mark.parametrize("value, neighbour", [("Z9甲", "Z9"), ("甲-35", "甲-3"), ("甲泵", "乙机")])
+def test_mixed_identifiers_survive_an_adjacent_field_and_a_shorter_name(field, value, neighbour):
+    items = _library(_table(value, 75, field=field), _table(neighbour, 75, field=field),
+                     _entry([f"{field} {value} 功率为75 W"], visual=False))
+    for separator in ("", " ", "为"):
+        _, refs = _search(items, f"{field}{separator}{value} 功率为75 W")
+        assert sorted(int(p["owner"]) for p in refs) == [1, 3]
+
+
+@pytest.mark.parametrize("point", ["乙机", "乙机7", "XP"])
+def test_multiple_station_fields_require_distinct_evidence(point):
+    row = f"工位\t测点\t功率(W)\n甲泵\t{point}\t75"
+    entries = _library(_reading("无关", "静音", 75), _table("甲泵", 75, field="工位"),
+                       _entry([row], visual=False, rows=[2]))
+    for prefix in (f"工位 甲泵，测点 {point}", f"测点 {point}，工位 甲泵"):
+        _, refs = _search(entries, prefix + "，功率为75 W")
+        assert [int(p["owner"]) for p in refs] == [3]
+
+
 @pytest.mark.parametrize("field", ["订单编号 XP", "订单编号 A-17-49", "型号 XP", "序列号 甲-12"])
 def test_a_reading_requires_all_declared_identifiers(monkeypatch, field):
     entries = _library(_reading("甲泵", "静音", 75), _reading("ZX9", "增强", 75))

@@ -601,7 +601,7 @@ _PRESET = re.compile(
     r"(?<![a-z0-9])(?:(模型|model\b)\s*[:为是]?\s*)?((?!model\b)[a-z][a-z0-9]*(?:[._ -]+[a-z0-9]+)*)"
 )
 _FOLLOWING_QUANT = re.compile(rf"[ _-]*{_QUANT.pattern}")
-_COMPONENT = re.compile(r"[a-z]+|\d+[a-z0-9]*|(?<=\d)\.(?=\d)")
+_COMPONENT = re.compile(r"[a-z]+|[\u4e00-\u9fff]+|\d+[a-z0-9]*|(?<=\d)\.(?=\d)")
 _QUANT_LIMIT = re.compile(rf"(?:[仅只](?:限|查(?:询)?|看|用|要)|限定?){_QUANT_LABEL}\Z")
 
 
@@ -650,9 +650,23 @@ def _record_models(text: str) -> frozenset[tuple[str, ...]]:
     return frozenset(tuple(_COMPONENT.findall(name)) for name, _ in _model_labels(text))
 
 
+_LOCAL_MODEL = re.compile(
+    r"(?<!\w)(推理模型|软件模型|模型名称|模型|model)(?:\s*[:=为是]\s*|\s+)([\u4e00-\u9fff][\w.-]*)"
+)
+
+
+def model_heading(value: str, phrase: str) -> bool:
+    """Do not treat a request for model coverage or a test result as a software name."""
+    if value.isascii():
+        return False
+    name = value.removeprefix("的")
+    return bool(MODEL_COVERAGE.match(phrase) or PERFORMANCE_OVERVIEW.fullmatch(name)
+                or attribute_request(name) or name == "量化")
+
+
 def _model_labels(text: str):
     """A versioned software name can span several words, even two known model families."""
-    if not re.search("[a-z]", text):
+    if "模型" not in text and not re.search("[a-z]", text):
         return
     # Do not let a GPU, a quantization or an input length extend the software name.
     text = _PAIRED_VERSION.sub(r"\1-\2", text)
@@ -663,6 +677,12 @@ def _model_labels(text: str):
         masked = re.sub(r"(?<![a-z0-9_-])p50(?![a-z0-9_-])",
                         lambda m: m[0] if re.search(r"(?:模型|model)\s*[:为是]?\s*$", text[:m.start()]) else ",,,",
                         masked)
+    # A local-language label can contain a version that also looks like a bare
+    # ASCII model. Parse it once, keeping the original offsets for value checks.
+    for label in _LOCAL_MODEL.finditer(masked):
+        if not model_heading(label[2], text[label.start():]):
+            yield label[2], label
+    masked = _LOCAL_MODEL.sub(lambda m: "," * len(m[0]), masked)
     for label in _PRESET.finditer(masked):
         # A leading chart heading can precede the preset in a tool query.
         # Keep explicit model names, internal words and hyphenated names intact.
@@ -1138,6 +1158,11 @@ _CHART_VALUE = re.compile(
     rf"(?:(?P<link>(?:大?约)?{_VALUE_LINK})\s*)?)"
     rf"(?<![a-z])(?P<number>{READING_NUMBER.pattern})", re.I,
 )
+
+
+def field_request(field: str, phrase: str) -> bool:
+    """A count or an inventory heading requests data without assigning a particular value."""
+    return bool(_QUANTIFIED_AXIS.fullmatch(field) or _INVENTORY_PREFIX.match(phrase))
 
 
 def attribute_request(text: str) -> bool:

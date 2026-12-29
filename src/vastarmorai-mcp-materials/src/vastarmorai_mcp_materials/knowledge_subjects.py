@@ -1,6 +1,7 @@
 """Bind user-specified subjects, identifiers and operating points to approved evidence."""
 
 from dataclasses import dataclass
+from itertools import chain
 import re
 
 from . import knowledge_metrics as metrics, knowledge_table_claims, table_columns
@@ -23,9 +24,17 @@ CODE = re.compile(
 )
 _SERIAL_SUFFIX = r"(?:编号|编码|单号|产品号|设备号|序列号)"
 _IDENTIFIER = re.compile(rf".*(?:型号|{_SERIAL_SUFFIX})|id")
+# Adjacent local names need their own boundary, so a question such as
+# “型号和系统内存” keeps both requested fields.
+_ASSIGN = (
+    r"(?:\s*[:=为是]\s*|\s+|(?=[a-z0-9])|(?=[\u4e00-\u9fff]{1,12}[._/-][a-z0-9])"
+    rf"|(?<=(?:设备|机型|型号|{_STATION_TITLE}))(?=[^\W\d_a-z在的与和及或]+(?:$|[\s,、。;:()])))"
+)
 _SERIAL = re.compile(
-    rf"(?:^|[\s,、。;:()])([\u4e00-\u9fff]{{0,12}}(?:{_SERIAL_SUFFIX}|型号)|设备名称|设备|机型|id)"
-    r"(?:\s*[:=为是]\s*|\s+)([\w./-]+?)(?=$|[\s,、。;:()在的])"
+    rf"(?:^|[\s,、。;:()])([\u4e00-\u9fff]{{0,12}}(?:{_SERIAL_SUFFIX}|型号)|设备名称|设备|机型|"
+    r"推理模型|软件模型|模型名称|模型|model|id)"
+    rf"(?:{_ASSIGN}|(?<=编号)|(?<=编码)|(?<=序列号)|(?<=单号))"
+    rf"({metrics.GPU_PATTERN}|[\w./-]+?)(?=$|[\s,、。;:()在的])"
 )
 NAMED_CODE = re.compile(rf"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]+)\d{{1,18}}({_MODEL_SUFFIX})?(?![a-z0-9_.-])")
 _SOFTWARE = {"模型", "模型名称", "模型型号", "推理模型", "软件模型", "软件型号", "model"}
@@ -49,8 +58,8 @@ _MODE_END = re.compile(r"(?:在|的|处于|使用)?\s*([\w-]{1,40}?)\s*(?:档位
 
 def subject_label(text: str, name: str) -> bool:
     # A longer name can end in the requested one, including across scripts.
-    end = r"(?=$|[^\w-]|在|的|处于|" + _STATION_TITLE + ")"
-    return bool(re.search(r"(?<![\w-])" + re.escape(name) + end, _normalise(text)))
+    end = r"(?=$|[^\w./-]|[./](?!\w)|在|的|处于|" + _STATION_TITLE + ")"
+    return bool(re.search(r"(?<![\w./-])" + re.escape(name) + end, _normalise(text)))
 
 
 _SUBJECT_MODE = re.compile(
@@ -68,7 +77,7 @@ def _mode_context(question: str) -> tuple[str, str]:
 
 
 _STATION_FIRST = re.compile(
-    r"(?:^|(?<=[,、。;:()]))\s*(" + _STATION_TITLE + r")(?:\s*[:=为是]\s*|\s+)([\w.-]{1,40}?)(?=$|[\s,、。;:()在的])"
+    rf"(?:^|(?<=[,、。;:()]))\s*({_STATION_TITLE}){_ASSIGN}([\w./-]{{1,40}}?)(?=$|[\s,、。;:()在的])"
 )
 
 
@@ -152,19 +161,19 @@ class Request:
             modes.add(operating)
         return cls(tuple(subjects), frozenset(modes), context if operating else "")
 
-    def resolve(self, query, original, scope, quantities, labels, names, titles):
+    def resolve(self, query, original, scope, quantities, labels, names, titles, headings):
         """Refine labels using the actual columns and confirmed device names."""
         subject, mode = self.station, self.mode
         codes, named = _query_codes(query, names, titles)
-        bindings = _bindings(query, titles, codes, named)
-        if subject:
+        bindings, last_field = _bindings(query, titles, codes, named, headings)
+        if self.stations:
             # The exact station column is part of the evidence. Never
             # replace it by another column just because the cell is equal.
-            field = self.stations[0][1]
-            bindings[field] = {subject}
-        if quantities and not self.modes:
-            before = _REQUEST.sub("", query[max(named or codes, default=0):].lstrip())
-            after = _normalise(original[quantities[-1].end:]).lstrip(" ,、:([")
+            for field in {title for _, title in self.stations}:
+                bindings[field] = {name for name, title in self.stations if title == field}
+        if (quantities or last_field) and not self.modes:
+            before = _REQUEST.sub("", query[max(last_field, max(named or codes, default=0)):].lstrip())
+            after = _normalise(original[quantities[-1].end:]).lstrip(" ,、:([") if quantities else ""
             after = re.sub(r"^(?:的)?(?:型号|机型|产品|设备)\s*[(\[]?", "", after)
             if marked := _MODE_END.match(before) or _MODE_END.match(after):
                 mode = marked[1]
@@ -232,17 +241,23 @@ def _query_codes(query, names, titles):
     return codes, named
 
 
-def _field_tokens(query: str, codes: dict[int, str]) -> dict[int, str]:
+def _field_tokens(query: str, codes: dict[int, str], headings) -> dict[int, str]:
     """Keep one complete identifier per start position, including mixed scripts."""
     tokens = {m.start(): m[0] for m in _FIELD_VALUE.finditer(query)}
     for end, code in codes.items():
         if not code.isascii() and not query.startswith("/", end):
             tokens[end - len(code)] = code
     text = _REQUEST.sub("", query)
-    for match in _SERIAL.finditer(text):
+    for match in chain(_SERIAL.finditer(text), _STATION_FIRST.finditer(text)):
         start = len(query) - len(text) + match.start(2)
         value = match[2]
         field = match[1]
+        if field in _SOFTWARE and metrics.model_heading(value, text[match.start(1):]):
+            continue
+        if query[start - 1:start].isalnum() and (bare := tokens.get(start)) and value.startswith(bare):
+            # Allow an assigned number and the requested column to touch.
+            if value[len(bare):] in headings:
+                value = bare
         if field in _GENERIC or field in _HARDWARE or field in _SKUS:
             if sku := _SKU.match(query, start):
                 value = sku[0]
@@ -250,30 +265,30 @@ def _field_tokens(query: str, codes: dict[int, str]) -> dict[int, str]:
                 if re.fullmatch(metrics.GPU_PATTERN, known):
                     value = known
         if (field.endswith("型号") or field in _HARDWARE) and (
-                value in FILLER or _GENERIC_OWNER.fullmatch(value) or metrics.attribute_request(value)):
+                metrics.field_request(field, text[match.start(1):]) or value in FILLER or _GENERIC_OWNER.fullmatch(value)
+                or metrics.attribute_request(value)):
             continue
         if not value.isascii() or start not in tokens:
             tokens[start] = value
     return tokens
 
 
-def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
+def _bindings(query, titles, codes, named, headings=()) -> tuple[dict[str, set[str]], int]:
     """Only bind tokens to the field that names them, ignoring overlapping suffixes."""
     filters = {}
-    last, previous = 0, ""
-    for start, code in sorted(_field_tokens(query, codes).items()):
+    last, previous, bound = 0, "", 0
+    for start, code in sorted(_field_tokens(query, codes, headings).items()):
         if start < last and (previous or last in named):
             continue
         end = start + len(code)
         prefix = query[:start].rstrip().rstrip("为是:=").rstrip()
-        title = max((name for name in titles if prefix.endswith(name)), key=len, default="")
-        if not title:
-            # Strip request words and preceding conditions, not the field itself.
-            field = re.split(r"[\s,、。;:()]+", _REQUEST.sub("", prefix))[-1]
-            if hint := re.search(r"(?:^|[\s,、。;:()])(gpu|显卡|设备|硬件|软件|模型)\s+型号$", prefix):
-                field = hint[1] + "型号"
-            if _IDENTIFIER.fullmatch(field) or field in _NAMED_FIELDS or field in STATIONS:
-                title = field
+        field = re.split(r"[\s,、。;:()]+", _REQUEST.sub("", prefix))[-1]
+        if hint := re.search(r"(?:^|[\s,、。;:()])(gpu|显卡|设备|硬件|软件|模型)\s+型号$", prefix):
+            field = hint[1] + "型号"
+        if _IDENTIFIER.fullmatch(field) or field in _NAMED_FIELDS or field in STATIONS:
+            title = field
+        else:
+            title = max((name for name in titles if prefix.endswith(name)), key=len, default="")
         if title in _SOFTWARE and not metrics.model_key(code):
             # Quantization after a model heading already has a separate filter.
             title = ""
@@ -284,8 +299,14 @@ def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
                 title = next((s for s in STATIONS if query[end:].lstrip().startswith(s)), "")
         if title:
             filters.setdefault(title, set()).add(code)
+            bound = end
+            # A shorter name on another row cannot split an explicit identifier.
+            for stop in tuple(named):
+                if start < stop < end:
+                    del named[stop]
+                    del codes[stop]
         last, previous = end, title
-    return filters
+    return filters, bound
 
 
 def named_mode(selection, headings, labels):
@@ -298,6 +319,9 @@ def named_mode(selection, headings, labels):
     last = max(selection.named)
     prefix = selection.query[:start].rstrip()
     tail = selection.query[last:]
+    if len(selection.bindings.keys() & STATIONS) > 1:
+        # The other station columns are checked individually against this row.
+        tail = _STATION_FIRST.sub(" ", tail).lstrip(", ")
     if len(selection.named) > 1:
         # Independent arms cannot be flattened into a Cartesian product of
         # all devices and conditions. Keep only shared, unambiguous qualifiers.
@@ -356,7 +380,7 @@ def explicit_identifiers(query: str) -> dict[str, set[str]]:
     """Recognize an explicit field even if a chart has no neighbouring tables."""
     question = _normalise(query)
     codes, _ = _query_codes(question, set(), set())
-    bindings = _bindings(question, set(), codes, {})
+    bindings, _ = _bindings(question, set(), codes, {})
     for name, field in station_fields(_REQUEST.sub("", question)):
         bindings.setdefault(field, set()).add(name)
     return bindings
@@ -406,14 +430,26 @@ def identifies(bindings, *, device: str, model: str = "", sku: str = "") -> bool
 
 def leading_identifier(bindings, clause: str, stations) -> bool:
     """The value at the end of a sentence is not its owner."""
+    required = bindings.keys() - stations
+    if not required:
+        return True
     text = _normalise(clause)
-    for field, names in bindings.items():
-        if field in stations:
-            continue
-        if field not in _NAMED_FIELDS and not text.startswith(field):
+    given = {}
+    end = 0
+    for match in _SERIAL.finditer(text):
+        if text[end:match.start()].strip():
+            # A separate comparison or comment cannot identify the owner.
             return False
-        head = text.removeprefix(field).lstrip(" :=为是")
-        if not any(head.startswith(name) and subject_label(head, name) for name in names):
+        field, value = match.groups()
+        given.setdefault(field, set()).add(value)
+        end = match.end(2)
+    for field in required:
+        names = bindings[field]
+        if field in given:
+            if not given[field] <= names:
+                return False
+        elif field not in _NAMED_FIELDS or not any(
+                text.startswith(name) and subject_label(text, name) for name in names):
             return False
     return True
 

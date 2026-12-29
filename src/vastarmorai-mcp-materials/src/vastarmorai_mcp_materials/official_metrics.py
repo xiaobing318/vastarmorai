@@ -76,13 +76,10 @@ def rank(snapshot: _MaterialSnapshot, candidates: list[MaterialDocument], query:
     # own measurement must keep the value stated for that target.
     request = query.text if "metric" in filters.fields else prepared.text
     accepts = metrics.record_filter(request, full_query=prepared.text)
-    if len(prepared.targets) > 1 and (shared := metrics.conditions(prepared.text)).benchmark:
-        # “GPU A and GPU B at concurrency 8” shares the load, never the device identity.
-        filters.benchmark = True
-        filters.fields = shared.fields | filters.fields
-        filters.quant = filters.quant or shared.quant
-        filters.models = filters.models or shared.models
-    if not filters.benchmark:
+    # A chart row must satisfy both this card's own fields and any shared
+    # filters, including model versions and explicit quantization exclusions.
+    shared = metrics.conditions(prepared.text) if len(prepared.targets) > 1 else None
+    if not (filters.benchmark or shared and shared.benchmark):
         return hits
     selected = []
     target = query.targets[0]
@@ -92,8 +89,9 @@ def rank(snapshot: _MaterialSnapshot, candidates: list[MaterialDocument], query:
         if (not rows or query.skus and query.skus != doc.skus or not query.colors <= doc.colors
                 or not query.capacities <= doc.capacities or not target.variants <= doc.variants):
             continue
-        matches = tuple(cell for cell in rows if filters.matches(cell.record) and accepts(cell.record) and
-                        (not query.gpus or query.gpus <= _identities(_search_text(cell.record["gpu"]))[1]))
+        matches = tuple(cell for cell in rows if filters.matches(cell.record)
+                        and (not shared or shared.matches(cell.record)) and accepts(cell.record)
+                        and (not query.gpus or query.gpus <= _identities(_search_text(cell.record["gpu"]))[1]))
         if matches:
             selected.append(SearchHit(doc, score, matches))
     if not selected:

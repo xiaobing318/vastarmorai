@@ -151,7 +151,7 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
     if mode:
         labels["mode"] = {mode}
     titles, products, capacities = set(), set(), {}
-    reading_labels, names = set(), set()
+    reading_labels, names, headings = set(), set(), set()
     # Only an exact original subject can turn a loose code into a named
     # operating point. Counts, row numbers and hardware filters stay separate.
     simple = {m[0] for m in subjects.CODE.finditer(query) if not subjects.COUNT_OR_UNIT.match(query, m.end())}
@@ -195,6 +195,8 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
                 for key, title in columns.items():
                     name = _normalise(title)
                     if not subjects.identifier(name, named):
+                        if (base := re.split(r"[（(\[]", name)[0]) and base in query:
+                            headings.add(base)
                         continue
                     if name in query:
                         titles.add(name)
@@ -221,7 +223,7 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
     # Review instructions request a fresh read. They are not a field name or a transfer direction.
     selection = knowledge_products.Selection.parse(_VERIFY.sub(" ", product_query).strip(), products, capacities)
     candidates = tuple(sorted((v for v in reading_labels if v in query), key=len, reverse=True))
-    return labels, titles, selection, candidates, names, quantities
+    return labels, titles, selection, candidates, names, quantities, headings
 
 
 def _markdown_columns(markdown, selection):
@@ -602,12 +604,12 @@ class _Selection:
         # Trailing digits in a product code are not the count in “2 显卡”.
         scope = metrics.conditions(_SKU.sub(" 产品编号 ", query))
         resources = _resource_terms(query, gpu=bool(scope.devices or scope.fields.get("cards")))
-        labels, titles, products, reading_labels, names, quantities = _row_labels(
+        labels, titles, products, reading_labels, names, quantities, headings = _row_labels(
             query, entries or {}, request.station, request.mode, blocked or {}, resources, quantities, product_query,
         )
         quantities = knowledge_table_claims.excluding_names(original, quantities, names.union(reading_labels))
         subject, mode, bindings, codes, named = request.resolve(
-            query, original, scope, quantities, labels, names, titles,
+            query, original, scope, quantities, labels, names, titles, headings,
         )
         fields = set()
         if scope.hardware_topic and not resources:
@@ -754,7 +756,7 @@ class _Selection:
             ):
                 clauses = [line]
             for i, clause in enumerate(clauses):
-                if self.bindings and not (reading or table):
+                if self.bindings and not (reading or table or plain_lookup):
                     if not subjects.leading_identifier(self.bindings, clause, station_fields):
                         continue
                 if plain_lookup and not table:
@@ -762,8 +764,7 @@ class _Selection:
                     if prefix is None or (subject and not inherited and not subjects.subject_label(prefix, subject)):
                         continue
                     if self.bindings:
-                        if any(not any(subjects.subject_label(prefix, code) for code in values)
-                               for name, values in self.bindings.items() if name not in station_fields):
+                        if not subjects.leading_identifier(self.bindings, prefix, station_fields):
                             continue
                     elif self.codes and not (identifiers or scope.fields.keys() - {"metric", "channel"}) and not any(
                             subjects.subject_label(prefix, code) for code in self.codes.values()):

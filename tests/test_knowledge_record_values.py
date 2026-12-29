@@ -131,6 +131,23 @@ def test_matching_caption_cannot_restore_a_rejected_chart_record(metric, claim):
         knowledge_verify.record_facts({"records": [row]}, query, [0])
 
 
+@pytest.mark.parametrize("title", ["模型", "推理模型", "模型名称", "model"])
+@pytest.mark.parametrize("name", ["晨光", "青云-3", "云杉A7"])
+def test_explicit_local_model_names_constrain_both_search_and_verification(title, name):
+    rows = [_record(), _record(model=name), _record(model="另一" + name)]
+    entries = _library(_entry(records=rows))
+    for value in (name, "未列模型"):
+        query = f"{title} {value}，R9700 双卡总吞吐量为143.1 tokens/s"
+        _, refs = _search(entries, query)
+        assert [ref["proof"]["records"] for ref in refs] == ([[1]] if value == name else [])
+        for i in range(len(rows)):
+            if i == 1 and value == name:
+                assert knowledge_verify.record_facts({"records": rows}, query, [i])
+            else:
+                with pytest.raises(ValueError, match="条件"):
+                    knowledge_verify.record_facts({"records": rows}, query, [i])
+
+
 @pytest.mark.parametrize("name, label", [("Cedar-Max", "Cedar Max"), ("P95", "模型 P95")])
 def test_chart_statistic_inside_a_requested_preset(name, label):
     row = _record(model=name)
