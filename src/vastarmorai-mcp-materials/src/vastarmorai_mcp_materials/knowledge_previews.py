@@ -9,7 +9,7 @@ import re
 
 from .evidence_projection import digest
 from .fragment_scope import unavailable_frames, frame_key, searchable, serving_copy, veto_scope
-from . import database, knowledge, knowledge_metrics as metrics, knowledge_verify, preview_candidates
+from . import database, knowledge, knowledge_metrics as metrics, knowledge_products, knowledge_verify, preview_candidates
 from .preview_candidates import CANDIDATE_LIMIT as _LIMIT
 from .terms import _normalise
 
@@ -236,7 +236,7 @@ def _fact_candidate(entry, block, fact, selection):
     kind = _fact_kind(part, fact, markdown)
     if not kind:
         return None
-    projection = selection.focus(fact, markdown)
+    projection = selection.focus(fact, markdown, entry.get("stamp", ""))
     if not (block.verified or block.related or selection.query in _normalise(projection)
             or knowledge._terms(selection.query).intersection(knowledge._terms(_normalise(projection)))):
         return None
@@ -245,6 +245,13 @@ def _fact_candidate(entry, block, fact, selection):
         proof = _picture_proof(part, fact, projection)
     elif kind == "table":
         lines = fact.splitlines()
+        if not markdown and knowledge_products.Field.read(fact):
+            # The product, its condition and the selected specification
+            # already form one verified row. Do not infer a second layout.
+            if not projection:
+                return None
+            columns = list(range(len(knowledge._cells(lines[0]))))
+            return _candidate(entry, block.index, kind, fact=position, rows=[1], columns=columns)
         wanted = iter(projection.splitlines())
         expected = next(wanted, None)
         rows, omitted = [], set()

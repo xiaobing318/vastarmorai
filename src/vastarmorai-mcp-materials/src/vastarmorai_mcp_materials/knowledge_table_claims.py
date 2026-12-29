@@ -136,30 +136,39 @@ def compatible(lookup: Quantity, title: str, value: str, unit: str = "") -> bool
     return bool(units) and all(lookup.matches(match[1], symbol) for symbol in units)
 
 
-def matches_text(quantities: tuple[Quantity, ...], source: str) -> bool:
+def text_context(quantities: tuple[Quantity, ...], source: str) -> str | None:
     """A flat line can prove one terminal reading, never a join across subjects."""
     text = knowledge_readings.comparison_sentence(normalize("NFKC", source))
     if not text or "," in text:
-        return False
+        return None
     if assignment := knowledge_readings.terminal_value(text):
         label, unit, value = assignment
     elif (match := metrics.MEASUREMENT.search(text) or TERMINAL.search(text)):
         label = text[:match.start()].rstrip()
         if not label or label[-1] in ":=<>!≤≥≠≈~±":
-            return False
+            return None
         value, unit = match.groups()
     else:
-        return False
+        return None
+    # Two assignments can share a line without any punctuation. The
+    # first subject is not a qualifier of the terminal reading.
+    if "、" in label or any(item[2] for item in _QUANTITY.finditer(label)):
+        return None
     label = _normalise(label)
+    context = None
     for q in quantities:
         if not q.matches(value, unit):
-            return False
+            return None
         # A longer label such as rated power must not satisfy a shorter
         # field merely because both end with the same word.
-        metric = q.metric or q.bind(label).bind(label.rsplit(" ", 1)[-1]).metric
+        metric = q.metric or q.bind(label.rsplit(" ", 1)[-1]).metric or q.bind(label).metric
         if not metric or not label.endswith(metric) or not _METRIC_START.search(label[:-len(metric)]):
-            return False
-    return True
+            return None
+        prefix = label[:-len(metric)].rstrip()
+        if context is not None and prefix != context:
+            return None
+        context = prefix
+    return context
 
 
 def _cells(fact: str, row: int):

@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import re
 from typing import NamedTuple
+from unicodedata import normalize
 
-from . import knowledge_metrics as metrics
+from . import knowledge_metrics as metrics, knowledge_table_claims as claims, table_columns
 from .product_specs import _requested_specs
 from .query import _product_targets
 from .records import ReviewedField
@@ -52,6 +53,36 @@ def _sizes(text: str) -> set[str]:
     return {size + ("gb" if unit == "g" else unit) for size, unit in _MEMORY.findall(text)}
 
 
+def _has_other_spec(prefix: str, reviews: tuple[ReviewedField, ...]) -> bool:
+    return any(group - _CAPACITY_FIELD_LABELS for group in _requested_specs(prefix, reviews))
+
+
+def _product_text(query: str, reviews: tuple[ReviewedField, ...]) -> str:
+    """Normalize product identities without folding distinct units such as mW and MW."""
+    text = normalize("NFKC", query.replace("™", " ").replace("®", " "))
+    pieces, start = [], 0
+    for value in claims.lookup(text):
+        raw = text[value.start:value.end]
+        if _DEVICE.fullmatch(raw.casefold()):
+            continue
+        if _MEMORY.fullmatch(raw.casefold()):
+            # The product parser expects lowercase capacity variants. Cache sizes
+            # and other fields using the same symbols still need the original unit.
+            prefix = _search_text(_QUESTIONS.split(text[:value.start])[-1])
+            if re.match(r"\s*(?:显存)?版", text[value.end:]) or not _has_other_spec(prefix, reviews):
+                continue
+        pieces.extend((_search_text(text[start:value.start]), raw))
+        start = value.end
+    pieces.append(_search_text(text[start:]))
+    return metrics.HARDWARE_BOUNDARY.sub(r"\g<0> ", " ".join(pieces).strip())
+
+
+def _label(title: str) -> str:
+    title = _normalise(title)
+    name, unit = table_columns.measurement_title(title)
+    return name if table_columns.UNIT.fullmatch(unit) else title
+
+
 class Field(NamedTuple):
     sku: str
     model: str
@@ -80,22 +111,42 @@ class Field(NamedTuple):
         return cls(*parts[:3], label, parts[3])
 
 
+class _Question(NamedTuple):
+    labels: frozenset[str]
+    values: tuple[claims.Quantity, ...]
+
+    def for_product(self, index: int, count: int) -> _Question:
+        # Only an explicit one-to-one list assigns different values by position.
+        if len(self.values) == count > 1 and self.values[0].prefix.endswith("分别"):
+            return _Question(self.labels, (self.values[index],))
+        return self
+
+    def matches(self, field: Field) -> bool:
+        label = _label(field.label)
+        if label not in self.labels:
+            return False
+        # The specification resolver already checked the alias (e.g. 尺寸 for 显卡尺寸).
+        return all(claims.compatible(replace(value, metric=label), field.label, field.value)
+                   for value in self.values)
+
+
 @dataclass(frozen=True)
 class _Target:
     skus: frozenset[str]
     devices: frozenset[str]
     options: frozenset[str]
     conditions: frozenset[str]
-    labels: frozenset[str]
+    questions: tuple[_Question, ...]
     capacities: frozenset[str]
     general: bool
     bare: bool
     shared: bool
 
-    def ask(self, question: _Target) -> _Target:
+    def ask(self, question: _Target, index: int = 0, count: int = 1) -> _Target:
         # In “A 16GB 和 B 8GB 的尺寸” the capacities stay local. A suffix such as
         # “A 和 B 的 16GB 版尺寸” also constrains an unqualified A.
-        return replace(self, labels=question.labels, general=question.general,
+        questions = tuple(q.for_product(index, count) for q in question.questions)
+        return replace(self, questions=questions, general=question.general,
                        capacities=self.capacities or (question.capacities if question.shared else frozenset()),
                        conditions=self.conditions or (question.conditions if question.shared else frozenset()),
                        options=self.options or (question.options if question.shared else frozenset()))
@@ -103,8 +154,7 @@ class _Target:
     def matches(self, field: Field) -> bool:
         if (self.skus and _normalise(field.sku) not in self.skus
                 or self.conditions and _normalise(field.condition) not in self.conditions
-                or self.labels and _normalise(field.label) not in self.labels
-                or not self.labels and not self.general):
+                or not self.general and not any(q.matches(field) for q in self.questions)):
             return False
         model = _search_text(field.model + " " + field.condition)
         if self.devices and not self.devices <= _devices(model):
@@ -120,24 +170,34 @@ def _bind_questions(requests: list[_Target]):
         if request.bare:
             pending.append(request)
             continue
-        for product in pending:
-            yield product.ask(request)
+        for index, product in enumerate((*pending, request)):
+            yield product.ask(request, index, len(pending) + 1)
         pending.clear()
-        yield request
         previous = request
     for product in pending:
         yield product.ask(previous) if previous else product
 
 
-def _labels(text: str, reviews: tuple[ReviewedField, ...], labels: set[str]) -> tuple[frozenset, bool]:
+def _questions(
+    text: str, reviews: tuple[ReviewedField, ...], labels: set[str],
+) -> tuple[tuple[_Question, ...], frozenset[str], bool]:
     """Bind each specification independently. Unsupported measures never widen a sibling."""
-    text = _INSTRUCTION.sub(" ", _MEMORY.sub(" ", text))
+    text = _INSTRUCTION.sub(" ", _DEVICE.sub(" ", text))
     text = re.sub(r"(?:^|\s)(?:中|中所)(?=\s|的|$)", " ", text)
     text = re.sub(r"参数表|规格表|两者", " ", text)
-    found, bare = set(), True
+    found, sizes, bare = [], set(), True
+    pending = ()
     for part in _QUESTIONS.split(text):
         if not part.strip():
             continue
+        # A size before a specification identifies a memory variant. A measurement
+        # assigned to a different field must be checked there, even if its unit is GB.
+        for match in reversed(list(_MEMORY.finditer(part))):
+            prefix = part[:match.start()]
+            if not match[0].endswith(("版", "版本")) and _has_other_spec(prefix, reviews):
+                continue
+            sizes.update(_sizes(match[0]))
+            part = prefix + " " + part[match.end():]
         if (_USAGE.search(part) or _LINK.search(part) and _TRANSFER.search(part)
                 or any(topic.search(part) for topic in _SERVICE) and not _BOARD.search(part)
                 or any(match[0].replace("的", "") not in labels for match in _COMPONENT_SIZE.finditer(part))):
@@ -145,17 +205,37 @@ def _labels(text: str, reviews: tuple[ReviewedField, ...], labels: set[str]) -> 
             continue
         # A count or citation request can qualify a connector without changing its name.
         part = re.sub(r"能?(?:支持|提供)?\s*\d+\s*(?:个|路)(?=\s*(?:hdmi|dp|displayport))", " ", part)
+        values = claims.lookup(part)
         requested = _requested_specs(part, reviews)
+        if values:
+            bare = False
+            if len(values) != 1:
+                continue
+            # In a phrase such as "120 mm 风扇" the value identifies the specification.
+            if not all(requested):
+                value, = values
+                part = part[:value.start].rstrip(" :=为是") + " " + part[value.end:]
+                requested = _requested_specs(part, reviews)
         if not requested:
+            # Punctuation may separate a value from its heading.
+            if values and found:
+                found[-1] = _Question(found[-1].labels, found[-1].values + values)
+            else:
+                pending += values
             continue
         bare = False
+        if not all(requested) and re.search(r"(?<![a-z0-9_.-])\d", _SKU.sub(" ", part)):
+            continue  # An unrecognised unit or partial reading cannot reduce to just a label.
         names = {label for group in requested for label in group}
         explicit = {name for name in labels if len(name) > 1 and name in part
                     and any(label in name for label in names)}
         # An empty group marks an unrecognised qualifier. A word like 显存 alone
         # cannot attest to the quantity in 显存温度, even with a positive vector match.
-        found.update(explicit if not all(requested) else names | explicit)
-    return frozenset(found), bare
+        wanted = explicit if not all(requested) else names | explicit
+        if wanted:
+            found.append(_Question(frozenset(wanted), pending + values))
+        pending = ()
+    return tuple(found), frozenset(sizes), bare
 
 
 @dataclass(frozen=True)
@@ -168,6 +248,7 @@ class Selection:
 
     @classmethod
     def parse(cls, query: str, fields: set[tuple[str, str, str]], capacities=None) -> Selection:
+        original, query = query, _normalise(query)
         words = _TOKEN.findall(query)
         codes = {sku for sku, _, _ in fields}
         # Matching just the AH-... prefix in a longer token would silently change products.
@@ -179,22 +260,23 @@ class Selection:
         if not fields:
             return cls(skus, topics=topics)
         families = {sku.partition("-")[0] for sku in codes if "-" in sku}
-        labels = {name for _, _, name in fields}
+        labels = {_label(name) for _, _, name in fields}
         conditions = {c for _, c, _ in fields if c}
         reviews = tuple(ReviewedField(frozenset(), name) for name in labels)
         targets = []
-        for target in _product_targets(_search_text(query), device_pattern=_DEVICE):
+        for target in _product_targets(_product_text(original, reviews), device_pattern=_DEVICE):
             text = target.text
             specific = target.skus | frozenset(code for code in _TOKEN.findall(text)
                                                if code in codes or "-" in code and code.partition("-")[0] in families)
             skus |= specific
             devices = _devices(text)
-            requested_sizes = frozenset(_sizes(text))
             shared = bool(_SHARED.search(text))
-            variants = {c for c in conditions if c in text} | set(re.findall(r"[长短]背板", text))
+            folded = text.casefold()
+            variants = {c for c in conditions if c in folded} | set(re.findall(r"[长短]背板", text))
             for variant in sorted(variants, key=len, reverse=True):
-                text = text.replace(variant, " ")
-            wanted, bare = _labels(text, reviews, labels)
+                text = re.sub(re.escape(variant), " ", text, flags=re.I)
+            wanted, requested_sizes, bare = _questions(text, reviews, labels)
+            requested_sizes |= _sizes(" ".join(variants))
             general = not query or bare and bool(specific or devices or _GENERAL.search(text))
             targets.append(_Target(specific, devices, target.variants | target.colors, frozenset(variants),
                                    wanted, requested_sizes, general, bare, shared))

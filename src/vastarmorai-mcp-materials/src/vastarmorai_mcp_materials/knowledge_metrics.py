@@ -621,7 +621,7 @@ def _record_quantizations(text: str) -> frozenset[frozenset[str]]:
 
 
 def _record_models(text: str) -> frozenset[tuple[str, ...]]:
-    return frozenset(tuple(_COMPONENT.findall(name)) for name in _model_labels(text))
+    return frozenset(tuple(_COMPONENT.findall(name)) for name, _ in _model_labels(text))
 
 
 def _model_labels(text: str):
@@ -643,7 +643,7 @@ def _model_labels(text: str):
         name = label[2] if label[1] else _CHART_HEADING.sub("", label[2])
         if (label[1] or _MODEL.search(name) or re.search(r"\d", name)
                 or _FOLLOWING_QUANT.match(text, label.end())):
-            yield name
+            yield name, label
 
 
 def model_label(text: str) -> bool:
@@ -1095,11 +1095,46 @@ _OTHER_STAT = re.compile(
     r"(?<![a-z0-9_-])(?:average|avg|mean|min(?:imum)?|max(?:imum)?|peak|percentile|"
     r"p(?!50(?![.\d]))\d+(?:\.\d+)?)(?![a-z0-9_-])", re.I,
 )
-_CHART_LABELS = {
-    key: re.compile(rf"(?:{_COUNT}卡)?(?:原生)?(?:{title}|{_METRIC_TERMS[key]})"
-                    r"(?:\s*(?:的\s*)?(?:中位数|中位值|median|p50))?$")
+_CHART_FIELDS = {
+    key: rf"(?:{title}|{key}|{_METRIC_TERMS[key]})"
+         r"(?:\s*(?:的\s*)?(?:中位[数值]|median|p50(?:\s*值)?))?"
     for key, (title, _) in METRICS.items()
 }
+_CHART_LABELS = {
+    key: re.compile(rf"(?:{_COUNT}卡)?(?:原生)?{label}$") for key, label in _CHART_FIELDS.items()
+}
+_CHART_VALUE = re.compile(
+    rf"(?:^|(?:{'|'.join(_CHART_FIELDS.values())}|吞吐量?)\s*"
+    r"(?:(?P<link>[:=]|等于|(?:大?约)?[为是])\s*)?)"
+    rf"(?<![a-z])(?P<number>{READING_NUMBER.pattern})", re.I,
+)
+
+
+def _non_median(question: str) -> bool:
+    """Keep statistics in multi-word presets and explicitly named models inside their own labels."""
+    if not _OTHER_STAT.search(question):
+        return False
+    text = _normalise(question)
+    masked = list(text)
+    for name, label in _model_labels(text):
+        if label[1] or not _OTHER_STAT.fullmatch(name):
+            end = label.end(2)
+            masked[end - len(name):end] = " " * len(name)
+    return bool(_OTHER_STAT.search("".join(masked)))
+
+
+def _missing_chart_unit(question: str, measured: set[int]) -> bool:
+    """A number assigned to a metric needs a parsed unit, even when other values were recognized."""
+    for match in _CHART_VALUE.finditer(question):
+        start = match.start("number")
+        if start in measured:
+            continue
+        # Bare card counts, splits and loads may follow a field or lead a question.
+        tail = _normalise_conditions(question[start:])
+        if match["link"] or not any(pattern.match(tail) for pattern in (
+                _GPU, _CARDS, _GPU_COUNT, _READING_CARDS, _SPLIT, _TOKEN_PAIR, _POSTFIX_CONCURRENCY)):
+            return True
+    return False
 
 
 def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
@@ -1110,14 +1145,19 @@ def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
     query = normalize("NFKC", query)
     if quantities is None:
         quantities = claims.lookup(query)
+    # Request syntax is not a heading. Keep offsets in the original query for unit and name checks.
+    question = requested_test(query.lstrip()).lstrip()
+    start = len(query) - len(question)
+    if _non_median(question) or _missing_chart_unit(question, {q.start - start for q in quantities}):
+        return lambda row: False
     if quantities:
         # Presets in other comparison arms can also carry sizes such as “8B”.
-        quantities = claims.excluding_names(query, quantities, _model_labels(query.casefold()))
+        names = (name for name, _ in _model_labels(query.casefold()))
+        quantities = claims.excluding_names(query, quantities, names)
     if not quantities:
         return lambda row: True
-    non_median = _OTHER_STAT.search(query)
     leading = {key for key, pattern in _METRIC_TERMS.items()
-               if re.search(pattern, query, re.I)} if not quantities[0].prefix else set()
+               if re.search(pattern, question, re.I)} if quantities[0].start == start else set()
 
     def matches(row):
         names = row["gpu"], row["model"]
@@ -1127,13 +1167,11 @@ def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
         for q in claims.excluding_names(query, quantities, names):
             # A SPEED-Bench split can follow a second token count.
             if (not q.metric and q.value[1].lower() == "k" and row["split"] == f"throughput_{q.value[0]}k"
-                    and re.search(r"(?:^|\d|throughput|延迟|吞吐量?)\s*$", query[:q.start], re.I)):
+                    and re.search(r"(?:^|\d|throughput|延迟|吞吐量?)\s*$", query[start:q.start], re.I)):
                 continue
-            if non_median:
-                return False
             # A leading number has no heading to its left. Only one explicit
             # metric in the question can identify what is being checked.
-            if not q.prefix:
+            if q.start == start:
                 if leading != {metric} or not q.matches(str(row["median"]), METRICS[metric][1]):
                     return False
                 continue

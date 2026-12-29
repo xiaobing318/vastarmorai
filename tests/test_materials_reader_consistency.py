@@ -29,6 +29,8 @@ def test_two_readers_return_only_the_original_with_the_requested_measurement(rep
     readers = (DatabaseIndex(settings), DatabaseIndex(settings))
     for query, owner in (("功率为9瓦的型号", _ID), ("功率为12 W 的型号", _OTHER),
                          ("甲泵在静音模式下功率是多少", _ID), ("乙泵在静音模式下功率是多少", _OTHER),
+                         ("甲泵 功率为9 W", _ID), ("乙泵 功率为12 W", _OTHER),
+                         ("乙泵 功率为9 W", None), ("丙泵 功率为12 W", None),
                          ("功率为11 W 的型号", None), ("丙泵在静音模式下功率是多少", None)):
         for index in readers:
             with preview_candidates.capture() as candidates:

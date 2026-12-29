@@ -92,6 +92,83 @@ def test_subject_can_bind_to_the_identifying_column_only(monkeypatch, field, mod
         assert len(answer["results"]) == len(owners)
 
 
+@pytest.mark.parametrize("title", ["工位", "机组", "测点", "产线"])
+@pytest.mark.parametrize("prefix", ["", "请问"])
+def test_station_field_is_not_an_alias_for_a_different_column(monkeypatch, title, prefix):
+    fields = ["工位", "机组", "测点", "产线", "型号"]
+    items = _library(*[_table("甲泵", n + 3, field=f, mode="节能") for n, f in enumerate(fields)])
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in items})
+    answer, refs = _search(items, f"{prefix}甲泵{title}在节能档的功率是多少？")
+    assert [int(p["owner"]) for p in refs] == [1 + fields.index(title)]
+    assert len(answer["results"]) == 1
+
+
+@pytest.mark.parametrize("metric, unit", [("功率", "W"), ("延迟", "ms")])
+@pytest.mark.parametrize("form", ["{name} {metric}为9 {unit}", "{name}在静音模式下{metric}为9 {unit}"])
+@pytest.mark.parametrize("kind", ["plain", "structured", "table", "mixed"])
+def test_plain_subject_survives_a_metric_or_the_absence_of_mode(monkeypatch, metric, unit, form, kind):
+    def source(name, syntax):
+        if syntax == "table":
+            return _entry([f"设备\t工况\t{metric}({unit})\n{name}\t静音\t9"], visual=False, rows=[2])
+        if syntax == "structured":
+            field = f"{name} · 静音 · {metric}: 9 {unit}"
+            return _entry([field], approved=[field])
+        return _entry([f"{name} 静音 {metric}为9 {unit}"], visual=False)
+    kinds = ["table", "plain", "structured"] if kind == "mixed" else [kind]
+    entries = _library(*(source(n, t) for t in kinds for n in ("甲泵", "乙泵", "备用甲泵")))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+    for name in ("甲泵", "乙泵", "丙泵"):
+        reply, refs = _search(entries, form.format(name=name, metric=metric, unit=unit), limit=10)
+        assert len(reply["results"]) == len(refs) == (0 if name == "丙泵" else len(kinds))
+        assert all(name in r["content"] and "备用" not in r["content"] for r in reply["results"])
+
+
+@pytest.mark.parametrize("separator", ["、", " ", "，", "；", "。", "\n"])
+@pytest.mark.parametrize("order", [True, False])
+def test_two_assignments_in_one_fact_cannot_exchange_subjects(monkeypatch, separator, order):
+    lines = ["甲泵 静音 功率为9 W", "乙泵 静音 功率为12 W"]
+    text = separator.join(lines if order else reversed(lines))
+    items = _library(_entry([text], visual=False))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in items})
+    for name, watts in (("甲泵", 12), ("乙泵", 9)):
+        answer, refs = _search(items, f"{name}在静音模式下功率为{watts} W")
+        assert not answer["results"] and not refs
+
+
+def test_plain_value_is_neither_a_model_identifier_nor_another_subject(monkeypatch):
+    data = _library(_entry(["风38 增强 功率: 135 W"], visual=False),
+                    _entry(["甲泵 功率为 9 W\n乙泵 功率为 9 W"], visual=False))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in data})
+    answer, refs = _search(data, "型号 135 功率为 135 W")
+    assert not answer["results"] and not refs
+    answer, refs = _search(data, "甲泵 功率为 9 W")
+    assert answer["results"] == [{"content": "甲泵 功率为 9 W"}]
+    assert [int(p["owner"]) for p in refs] == [2]
+
+
+@pytest.mark.parametrize("query", ["甲泵工位在静音模式下功率为9 W", "工位 甲泵 在静音模式下功率为9 W",
+                                   "甲泵工位在静音模式下功率是多少"])
+def test_explicit_station_keeps_standalone_readings_but_excludes_another_named_column(monkeypatch, query):
+    rows = _library(_entry(["甲泵工位 静音 功率为9 W"], visual=False),
+                    _entry(["甲泵机组 静音 功率为9 W"], visual=False), _table("甲泵", 9, field="工位", mode="静音"),
+                    _table("甲泵", 9, field="机组", mode="静音"), _reading("甲泵", "静音", 9))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in rows})
+    answer, refs = _search(rows, query)
+    assert sorted(int(p["owner"]) for p in refs) == [1, 3, 5]
+    assert len(answer["results"]) == 3
+
+
+@pytest.mark.parametrize("query", ["甲泵 静音档功率为9 W", "甲泵 静音 功率为9 W", "甲泵 静音模式下功率为9 W"])
+def test_separate_subject_and_operating_point_are_bound_to_the_same_value(monkeypatch, query):
+    rows = _library(_entry(["甲泵 静音 功率为9 W"], visual=False),
+                    _entry(["乙泵 静音 功率为9 W"], visual=False), _table("甲泵", 9, field="型号", mode="静音"),
+                    _table("乙泵", 9, field="型号", mode="静音"), _reading("甲泵", "静音", 9))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in rows})
+    answer, refs = _search(rows, query)
+    assert sorted(int(p["owner"]) for p in refs) == [1, 3, 5]
+    assert len(answer["results"]) == 3
+
+
 def test_trailing_station_and_ambiguous_mode_comparison_do_not_relax_row_filters():
     items = _library(_table("青藤82", 398, field="工位"), _table("82", 177, field="工位"),
                      _table("青藤82", 279), _table("寒松94", 82, mode="节能"))

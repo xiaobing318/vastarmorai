@@ -254,6 +254,66 @@ def _specimens():
     )
 
 
+async def test_each_product_question_keeps_its_own_measurement():
+    entries = {"book": await _read(_specimens())}
+    for query in ("显卡尺寸为 225.0mm", "显卡尺寸，225 mm", "225 mm 是 AH-810P 的尺寸吗",
+                  "AH-810P 16G 和 AH-730P 8GB 的尺寸是 225 mm"):
+        line, = _search(entries, query).splitlines()
+        assert "AH-810P" in line and "225 mm" in line
+    for query in ("显卡尺寸 225 cm", "显卡尺寸 225 ft", "RX 7600 显卡尺寸是 225 mm",
+                  "AH-730P 显卡尺寸为 8 GB", "R9700 最大显存带宽 640 Gb/s", "R9700 TBP 250 W"):
+        assert not _search(entries, query)
+    result = _search(entries, "AH-321R 的 TBP 为 300 瓦和显卡尺寸 225 mm，以及 AH-810P 的最大显存带宽")
+    assert len(result.splitlines()) == 2 and "300 W" in result and "512 GB/s" in result
+    result = _search(entries, "AH-810P 的显卡尺寸 316 mm 和 AH-730P 的显卡尺寸 316 mm")
+    assert "AH-730P" in result and "AH-810P" not in result
+    pair = "AH-810P 和 AH-730P 的显卡尺寸分别为 "
+    assert len(_search(entries, pair + "225 mm 和 316 mm").splitlines()) == 2
+    assert not _search(entries, pair + "316 mm 和 225 mm")
+
+
+async def test_product_reading_requires_a_complete_value_and_consistent_unit():
+    data = _columns(("板卡", "型号：\nAH-301 长背板\nAH-302 短背板", "TBP(W)", "75",
+                     "基础频率(MHz)", "18 GHz", "游戏频率", "约 20 MHz", "显卡尺寸", "90",
+                     "风扇直径", "80 mm", "缓存容量", "64 MB"))
+    entries = {"book": await _read(data)}
+    line, = _search(entries, "短背板的 TBP 是 75 W").splitlines()
+    assert "AH-302" in line and "短背板" in line
+    assert len(_search(entries, "板卡 TBP 75 W").splitlines()) == 2
+    for subject in ("短背板工位", "另一设备", "其他板卡"):
+        assert not _search(entries, subject + " TBP 75 W")
+    for spec in ("长背板 TBP 75 W", "TBP 75 mW", "基础频率 18 MHz", "基础频率 18 GHz",
+                 "游戏频率 20 MHz", "显卡尺寸 90 mm", "90 mm 风扇", "缓存容量 64 Mb"):
+        assert not _search(entries, "AH-302 " + spec)
+    assert "90" in _search(entries, "AH-302 的显卡尺寸")
+    assert "80 mm" in _search(entries, "AH-302 的 80 mm 风扇")
+    assert "64 MB" in _search(entries, "AH-302 的缓存容量 64 MB")
+
+
+async def test_product_value_filters_semantic_hits_before_reread_and_preview(monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge, knowledge_previews
+
+    entries = _library(await _read(_specimens()))
+    owner, = entries
+    checked = []
+
+    def verify(settings, revision, entry, index, query, *, facts):
+        checked.extend(entry["fragments"][index]["facts"][n] for n in facts)
+        return checked
+
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *_: {(owner, 0): 1.0})
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
+    prefix = "请核读原件，AH-810P 16GB 和 AH-730P 8GB 的显卡尺寸是不是 "
+    answer, refs = preview(entries, prefix + "301 mm")
+    assert answer["status"] == "no_results" and not refs and not checked
+    answer, refs = preview(entries, prefix + "225 mm")
+    assert answer["status"] == "ok" and len(checked) == len(refs) == 1
+    assert "AH-810P" in checked[0] and "225 mm" in checked[0]
+    row, = knowledge_previews.resolve(entries, refs[0])["rows"]
+    assert row[0] == "AH-810P" and row[-1] == "225 mm"
+
+
 @pytest.mark.parametrize(("first", "second", "join"), [
     ("AH-810P 16GB", "AH-730P", "和"),
     ("AH-810P", "AH-730P 8GB", "以及"),

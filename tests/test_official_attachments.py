@@ -383,6 +383,17 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
     first, last = result["content"].splitlines()
     assert "原生记录 3" in first and "153 tokens/s" in first
     assert "原生记录 5" in last and "154 tokens/s" in last
+    for lookup, expected in [
+        (query + "为153 tokens/s", {153}), (query + "为154 tokens/s", {154}),
+        (query + "的最高值是多少", set()), (query + "为153 tps", set()),
+        (query + "为153 W", set()), (query + "为23 tokens/s", set()),
+        ("R9700 和 RX 9070 XT 双卡批量总吞吐量为155 tokens/s", {155}),
+        ("R9700 和 RX 9070 XT 双卡批量总吞吐量为153 tokens/s", {153}),
+        ("R9700 双卡批量总吞吐量为153 tokens/s 和 RX 9070 XT 双卡批量总吞吐量为155 tokens/s", {153, 155}),
+    ]:
+        for reader in (index, DatabaseIndex(settings)):
+            found = reader.search(category, lookup)
+            assert {n for n in range(151, 156) if f"{n} tokens/s" in str(found)} == expected, lookup
     for other in ("R9700 质保", "R9700 并发7 批量总吞吐量", "R9700 三卡批量总吞吐量"):
         assert "tokens/s" not in str(index.search(category, other))
     short = DatabaseIndex(replace(settings, per_result_character_limit=len(first) + 5))
