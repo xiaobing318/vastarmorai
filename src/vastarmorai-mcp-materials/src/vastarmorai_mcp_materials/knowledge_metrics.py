@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from operator import itemgetter
 import re
 
-from .terms import _normalise
+from .terms import _SKU, _normalise
 
 
 _LABELS = {"source", "model", "gpu", "quantization", "channel", "metric", "category", "mode", "split"}
@@ -487,12 +487,31 @@ def named_model(code: str, models: frozenset[tuple[str, ...]]) -> bool:
     return bool(key) and any(name[:len(key)] == key for name in models)
 
 
+_CARD_CODE = re.compile(rf"(?<![\w./-]){GPU_PATTERN}(?![\w./-])")
+
+
+def device_codes(device: str) -> set[str]:
+    """A source label can include a marketing name but not an ambiguous code prefix."""
+    return {re.sub(r"[ -]", "", m[0]) for m in _CARD_CODE.finditer(_normalise(device))}
+
+
+def device_qualifier(value: str, code: str) -> bool:
+    """Separate only a known attribute, card count or second device from a complete identifier."""
+    if value == code or not value.startswith(code) or not (_GPU.fullmatch(code) or _SKU.fullmatch(code)):
+        return False
+    tail = value[len(code):]
+    if join := re.match(_COMPARE, tail):
+        return bool(_GPU.match(tail, join.end()) or _SKU.match(tail, join.end()))
+    return bool(_CARDS.match(tail) or _GPU_COUNT.match(tail) or _HARDWARE_ATTRIBUTE.match(tail)
+                or chart_heading(tail))
+
+
 def matches_identifier(device: str, model: str, codes: set[str]) -> bool:
     """Use the same whole GPU codes and model-name boundaries as the query filters."""
     if device:
         keys = {re.sub(r"[-_ .]", "", code) for code in codes}
         text = _normalise(device)
-        if keys & _parts(_GPU, text) or any(code.isalpha() and text.startswith(code + " ") for code in codes):
+        if keys & device_codes(text) or any(code.isalpha() and text.startswith(code + " ") for code in codes):
             return True
     if model:
         actual = frozenset((model_key(model),))
@@ -601,13 +620,27 @@ _PRESET = re.compile(
     r"(?<![a-z0-9])(?:(模型|model\b)\s*[:为是]?\s*)?((?!model\b)[a-z][a-z0-9]*(?:[._ -]+[a-z0-9]+)*)"
 )
 _FOLLOWING_QUANT = re.compile(rf"[ _-]*{_QUANT.pattern}")
-_COMPONENT = re.compile(r"[a-z]+|[\u4e00-\u9fff]+|\d+[a-z0-9]*|(?<=\d)\.(?=\d)")
+_COMPONENT = re.compile(r"[a-z\u4e00-\u9fff]+|\d+[a-z0-9\u4e00-\u9fff]*|(?<=\d)\.(?=\d)")
 _QUANT_LIMIT = re.compile(rf"(?:[仅只](?:限|查(?:询)?|看|用|要)|限定?){_QUANT_LABEL}\Z")
+
+
+def _separator_text(text: str) -> str:
+    """Find separators outside explicit names, retaining offsets into the original string."""
+    return _LOCAL_MODEL.sub(lambda m: "." * len(m[0]), text)
+
+
+def _split_presets(text: str, pattern: str) -> list[str]:
+    parts = []
+    pos = 0
+    for match in re.finditer(pattern, _separator_text(text)):
+        parts.append(text[pos:match.start()])
+        pos = match.end()
+    return [*parts, text[pos:]]
 
 
 def _preset_groups(text: str):
     """Commas between attributes stay local until a new configuration starts."""
-    for arm in re.split(rf"{_COMPARE}|[、/](?=\s*{_QUANT.pattern})", text):
+    for arm in _split_presets(text, rf"{_COMPARE}|[、/](?=\s*{_QUANT.pattern})"):
         start = 0
         seen = set()
         for item in re.finditer("[^,、]+", arm):
@@ -647,12 +680,13 @@ def _record_quantizations(text: str) -> frozenset[frozenset[str]]:
 
 
 def _record_models(text: str) -> frozenset[tuple[str, ...]]:
-    return frozenset(tuple(_COMPONENT.findall(name)) for name, _ in _model_labels(text))
+    return frozenset(key for name, _ in _model_labels(text) if (key := model_key(name)))
 
 
 _LOCAL_MODEL = re.compile(
-    r"(?<!\w)(推理模型|软件模型|模型名称|模型|model)(?:\s*[:=为是]\s*|\s+)([\u4e00-\u9fff][\w.-]*)"
+    r"(?<!\w)(推理模型|软件模型|软件型号|模型型号|模型名称|模型|model)(?:\s*[:=为是]\s*|\s+)([\u4e00-\u9fff][\w.-]*)"
 )
+_NEXT_MODEL = re.compile(rf"(\s+(?:{_COMPARE}|/)\s+|\s*、\s*)([\u4e00-\u9fff][\w.-]*)")
 
 
 def model_heading(value: str, phrase: str) -> bool:
@@ -664,9 +698,35 @@ def model_heading(value: str, phrase: str) -> bool:
                 or attribute_request(name) or name == "量化")
 
 
+def _local_names(text: str, masked: str | None = None):
+    # A connector inside a name is not a field separator. Keep the original
+    # span before masking and inherit an explicit heading across distinct alternatives.
+    for label in _LOCAL_MODEL.finditer(text):
+        if not model_heading(label[2], text[label.start():]):
+            yield label
+            yield from _local_siblings(text, label.end())
+    if masked is None:
+        masked = _PRESET_BOUNDARY.sub(lambda m: "," * len(m[0]), text)
+    for label in _PRESET.finditer(masked):
+        if label[1]:
+            yield from _local_siblings(text, label.end())
+
+
+def _local_siblings(text: str, offset: int):
+    while True:
+        if quant := _FOLLOWING_QUANT.match(text, offset):
+            offset = quant.end()
+        if not (label := _NEXT_MODEL.match(text, offset)):
+            return
+        if model_heading(label[2], "模型 " + label[2]) or _PRESET_BOUNDARY.fullmatch(label[2]):
+            return
+        yield label
+        offset = label.end()
+
+
 def _model_labels(text: str):
     """A versioned software name can span several words, even two known model families."""
-    if "模型" not in text and not re.search("[a-z]", text):
+    if "模型" not in text and "软件型号" not in text and not re.search("[a-z]", text):
         return
     # Do not let a GPU, a quantization or an input length extend the software name.
     text = _PAIRED_VERSION.sub(r"\1-\2", text)
@@ -679,10 +739,12 @@ def _model_labels(text: str):
                         masked)
     # A local-language label can contain a version that also looks like a bare
     # ASCII model. Parse it once, keeping the original offsets for value checks.
-    for label in _LOCAL_MODEL.finditer(masked):
-        if not model_heading(label[2], text[label.start():]):
+    if "模型" in text or "软件型号" in text or "model" in text:
+        chars = list(masked)
+        for label in _local_names(text, masked):
             yield label[2], label
-    masked = _LOCAL_MODEL.sub(lambda m: "," * len(m[0]), masked)
+            chars[label.start():label.end()] = "," * len(label[0])
+        masked = "".join(chars)
     for label in _PRESET.finditer(masked):
         # A leading chart heading can precede the preset in a tool query.
         # Keep explicit model names, internal words and hyphenated names intact.
@@ -986,7 +1048,7 @@ def _outer_clauses(text: str, *, commas: bool = True) -> list[str]:
     closing = {"(": ")", "[": "]", "【": "】"}
     stack, parts = [], []
     start = 0
-    for match in _GROUP_BREAK.finditer(text):
+    for match in _GROUP_BREAK.finditer(_separator_text(text)):
         token = match[0]
         if token in closing:
             stack.append(closing[token])
@@ -1057,7 +1119,7 @@ def _comparison_plans(text: str, varied: dict[str, set]):
             if commas and not re.search("[,、]", text):
                 continue
             parts = (_outer_clauses(text, commas=commas) if outer
-                     else re.split(_COMPARE + ("|[,、]" if commas else ""), text))
+                     else _split_presets(text, _COMPARE + ("|[,、]" if commas else "")))
             if parts:
                 choices.append(_comparison_groups(parts, varied, bind_workloads=bind_workloads))
         if not choices:
@@ -1088,6 +1150,12 @@ def _comparisons(text: str, scope: Conditions, *, records: bool = False):
     if len(varied) < 2 and not (len(channels) > 1 or channels and re.search(r"原生|native", text)):
         return ()
 
+    if "record_model" in varied:
+        # After splitting, each arm must still know which words name the
+        # software. Expand the shared heading only in the comparison text.
+        positions = {label.start(2) for label in _local_names(text) if label.re is _NEXT_MODEL}
+        for start in sorted(positions, reverse=True):
+            text = text[:start] + "模型 " + text[start:]
     comparisons = []
     for bindings, groups, workloads in _comparison_plans(text, varied):
         if workloads and not records:
@@ -1234,7 +1302,8 @@ def record_filter(query: str, quantities=None, *, full_query: str = "") -> Calla
     bindings = subjects.explicit_identifiers(full_query or query)
     if bindings:
         text = _normalise(full_query or query)
-        bindings = subjects.unbound_identifiers(bindings, devices=_parts(_GPU, text), models=_record_models(text))
+        bindings = subjects.unbound_identifiers(bindings, devices=_parts(_GPU, text),
+                                                models=_record_models(text), record=True)
     if quantities is None:
         quantities = claims.lookup(query)
     # Request syntax is not a heading. Keep offsets in the original query for unit and name checks.

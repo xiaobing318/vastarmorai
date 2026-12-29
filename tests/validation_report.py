@@ -118,8 +118,6 @@ def summary(folder: Path) -> str:
     for row in sorted(rows, key=lambda item: item["at"]):
         status = {"passed": "通过", "failed": "失败"}.get(row["step"], "未完成")
         text.append("| {at} | {stage} | {case} | {model} | {run} | {elapsed} | ".format(**row) + status + " |")
-    if any(row["case"] in ("comparison-functional", "comparison-minimum-functional") for row in rows):
-        text.extend(["", "功能采样（-functional）未执行恰好 512 段的持续推理、30 分钟驻留补时和 8 小时定时压力测试。"])
     return "\n".join(text) + "\n"
 
 

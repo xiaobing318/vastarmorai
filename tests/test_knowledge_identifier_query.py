@@ -409,9 +409,10 @@ def test_queries_with_two_identifiers_require_both_columns(first, second):
                        pair(first, "ZX8", "增强", 85), pair(first, "ZX9", "标准", 55),
                        _reading("ZX9", "增强", 75))
     for index, order in enumerate((first, second), start=1):
-        reply, previews = _search(entries, f"订单编号 {order} 型号 ZX9 增强 功率")
-        assert [int(p["owner"]) for p in previews] == [index]
-        assert len(reply["results"]) == 1
+        for fields in (f"订单编号 {order} 型号 ZX9", f"型号 ZX9 订单编号 {order}"):
+            reply, previews = _search(entries, f"{fields} 增强 功率")
+            assert [int(p["owner"]) for p in previews] == [index]
+            assert len(reply["results"]) == 1
     reply, previews = _search(entries, f"订单编号 {first}/004 型号 ZX9 增强 功率")
     assert not reply["results"] and not previews
 
@@ -491,10 +492,37 @@ def test_mixed_identifiers_survive_an_adjacent_field_and_a_shorter_name(field, v
         assert sorted(int(p["owner"]) for p in refs) == [1, 3]
 
 
-@pytest.mark.parametrize("point", ["乙机", "乙机7", "XP"])
+@pytest.mark.parametrize("column", ["测点", "型号", "设备"])
+def test_overlapping_subject_keys_do_not_turn_one_label_into_two_columns(column):
+    items = _library(_reading("甲泵", "静音", 75), _entry([f"{column} 甲泵 功率为75 W"], visual=False))
+    answer, refs = _search(items, f"工位 甲泵，{column} 甲泵，功率为75 W")
+    assert not answer["results"] and not refs
+
+
+@pytest.mark.parametrize("sep", ["", " ", "为", "是", "="])
+def test_unrelated_header_never_changes_an_explicit_identifier(sep):
+    adjacent = _entry(["序号\t甲\n3\t8"], visual=False, rows=[2])
+    facts = [_entry([f"订单编号 {value} 功率为75 W"], visual=False) for value in ("Z9", "Z9甲")]
+    for extras in ([], [adjacent]):
+        _, refs = _search(_library(*facts, *extras), f"订单编号{sep}Z9甲 功率为75 W")
+        assert [int(p["owner"]) for p in refs] == [2]
+
+
+@pytest.mark.parametrize("code", ["R9700", "RX 9070 XT", "B771"])
+@pytest.mark.parametrize("field", ["型号", "设备"])
+def test_assigned_card_uses_its_own_complete_identifier(code, field):
+    identifiers = [code, code + "甲", code + "乙"]
+    items = _library(*[_table(name, 75, field=field) for name in identifiers],
+                     *[_reading(name, "静音", 75) for name in identifiers])
+    for index, name in enumerate(identifiers, 1):
+        _, refs = _search(items, f"{field} {name} 功率为75 W")
+        assert sorted(int(p["owner"]) for p in refs) == [index, index + 3]
+
+
+@pytest.mark.parametrize("point", ["乙机", "乙机7", "XP", "甲泵"])
 def test_multiple_station_fields_require_distinct_evidence(point):
     row = f"工位\t测点\t功率(W)\n甲泵\t{point}\t75"
-    entries = _library(_reading("无关", "静音", 75), _table("甲泵", 75, field="工位"),
+    entries = _library(_reading("甲泵", "静音", 75), _table("甲泵", 75, field="工位"),
                        _entry([row], visual=False, rows=[2]))
     for prefix in (f"工位 甲泵，测点 {point}", f"测点 {point}，工位 甲泵"):
         _, refs = _search(entries, prefix + "，功率为75 W")

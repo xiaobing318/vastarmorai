@@ -131,10 +131,59 @@ def test_matching_caption_cannot_restore_a_rejected_chart_record(metric, claim):
         knowledge_verify.record_facts({"records": [row]}, query, [0])
 
 
+@pytest.mark.parametrize("title", ["设备", "型号", "显卡型号"])
+@pytest.mark.parametrize("card", ["R9700", "RX 9070 XT"])
+def test_chart_gpu_id_keeps_mixed_suffixes_out_of_generic_rows(title, card):
+    rows = [_record(gpu=label) for label in (card, card + "甲", card + "乙")]
+    entries = _library(_entry(records=rows))
+    for i, name in enumerate((card, card + "甲", card + "乙")):
+        query = f"{title} {name}，双卡总吞吐量为143.1 tokens/s"
+        _, refs = _search(entries, query)
+        assert [p["proof"]["records"] for p in refs] == [[i]]
+        for choice in range(len(rows)):
+            if choice == i:
+                assert knowledge_verify.record_facts({"records": rows}, query, [choice])
+            else:
+                with pytest.raises(ValueError, match="条件"):
+                    knowledge_verify.record_facts({"records": rows}, query, [choice])
+
+
+@pytest.mark.parametrize("first, second, partial", [
+    ("晨光", "云杉A7", "A7"), ("云杉A7", "晨光", "A7"), ("Qwen4", "云杉A7", "A7"),
+    ("晨光", "太和-3", "太"), ("青云", "松林", "林"),
+])
+@pytest.mark.parametrize("separator", [" 和 ", "、", " 与 ", " 或 "])
+def test_inherited_software_heading_never_accepts_a_version_suffix(first, second, partial, separator):
+    rows = [_record(model=name) for name in (first, second, partial)]
+    query = f"模型 {first}{separator}{second} 双卡总吞吐量为143.1 tokens/s"
+    _, refs = _search(_library(_entry(records=rows)), query)
+    assert [p["proof"]["records"] for p in refs] == [[0, 1]]
+    assert len(knowledge_verify.record_facts({"records": rows}, query, [0, 1])) == 2
+    with pytest.raises(ValueError, match="条件"):
+        knowledge_verify.record_facts({"records": rows}, query, [2])
+
+
+@pytest.mark.parametrize("first, second", [
+    ("晨光", "云杉A7"), ("太和-3", "云杉A7"), ("Qwen4", "太和-3"), ("晨光", "和美A7"),
+])
+@pytest.mark.parametrize("label", ["", "模型 "])
+@pytest.mark.parametrize("join", [" ", "-"])
+def test_an_inherited_model_keeps_its_own_quantization(first, second, label, join):
+    rows = [_record(model=name, quantization=level)
+            for name in (first, second, "A7", "太") for level in ("Q6_K", "Q8_0")]
+    query = f"模型 {first}{join}Q6_K 和 {label}{second}{join}Q8_0 双卡批量总吞吐量为143.1 tokens/s"
+    _, refs = _search(_library(_entry(records=rows)), query)
+    assert [p["proof"]["records"] for p in refs] == [[0, 3]]
+    assert len(knowledge_verify.record_facts({"records": rows}, query, [0, 3])) == 2
+    for index in (1, 2, 4, 5, 6, 7):
+        with pytest.raises(ValueError, match="条件"):
+            knowledge_verify.record_facts({"records": rows}, query, [index])
+
+
 @pytest.mark.parametrize("title", ["模型", "推理模型", "模型名称", "model"])
-@pytest.mark.parametrize("name", ["晨光", "青云-3", "云杉A7"])
+@pytest.mark.parametrize("name", ["晨光", "青云-3", "云杉A7", "太和-3"])
 def test_explicit_local_model_names_constrain_both_search_and_verification(title, name):
-    rows = [_record(), _record(model=name), _record(model="另一" + name)]
+    rows = [_record(), _record(model=name), _record(model="另一" + name), _record(model=name + "甲")]
     entries = _library(_entry(records=rows))
     for value in (name, "未列模型"):
         query = f"{title} {value}，R9700 双卡总吞吐量为143.1 tokens/s"

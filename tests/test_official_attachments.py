@@ -399,6 +399,8 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
         ("R9700 和 RX 9070 XT 双卡 模型 Qwen4 批量总吞吐量为153 tokens/s", {153}),
         ("R9700 和 RX 9070 XT 双卡 不含 Q6_K 的批量总吞吐量为153 tokens/s", set()),
         ("模型 晨光，" + query + "为153 tokens/s", set()),
+        ("设备 R9700甲，双卡批量总吞吐量为153 tokens/s", set()),
+        ("显卡型号 RX 9070 XT乙，双卡批量总吞吐量为155 tokens/s", set()),
         ("GPU 型号 Qwen4，" + query, set()),
         ("工位 135，" + query, set()), ("订单编号 2026-001 " + query, set()),
         ("R9700，工位 甲泵，双卡批量总吞吐量", set()), ("R9700，工位：甲泵，双卡批量总吞吐量", set()),

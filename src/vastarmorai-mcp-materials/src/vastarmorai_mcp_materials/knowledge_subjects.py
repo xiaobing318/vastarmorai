@@ -5,7 +5,7 @@ from itertools import chain
 import re
 
 from . import knowledge_metrics as metrics, knowledge_table_claims, table_columns
-from .terms import _SKU, _normalise
+from .terms import _normalise
 
 
 STATIONS = {"工位", "测点", "站点", "机组", "机台", "产线", "机架"}
@@ -34,7 +34,7 @@ _SERIAL = re.compile(
     rf"(?:^|[\s,、。;:()])([\u4e00-\u9fff]{{0,12}}(?:{_SERIAL_SUFFIX}|型号)|设备名称|设备|机型|"
     r"推理模型|软件模型|模型名称|模型|model|id)"
     rf"(?:{_ASSIGN}|(?<=编号)|(?<=编码)|(?<=序列号)|(?<=单号))"
-    rf"({metrics.GPU_PATTERN}|[\w./-]+?)(?=$|[\s,、。;:()在的])"
+    rf"({metrics.GPU_PATTERN}[\w./-]*?|[\w./-]+?)(?=$|[\s,、。;:()在的])"
 )
 NAMED_CODE = re.compile(rf"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]+)\d{{1,18}}({_MODEL_SUFFIX})?(?![a-z0-9_.-])")
 _SOFTWARE = {"模型", "模型名称", "模型型号", "推理模型", "软件模型", "软件型号", "model"}
@@ -201,6 +201,8 @@ class Request:
             pattern = (rf"(?<![a-zA-Z0-9_-])([A-Z]{{2,32}})\s+(?i:{re.escape(operating)})(?![a-zA-Z0-9_-])"
                        r"|(?i:\bat\s+)([A-Z]{2,32})(?![a-zA-Z0-9_-])")
             names = {(left or right).casefold() for left, right in re.findall(pattern, original)}
+            for given in bindings.values():
+                names.difference_update(given)
             if len(names) == 1 and operating not in names:
                 subject, mode = next(iter(names)), operating
                 labels["station"] = names
@@ -254,16 +256,15 @@ def _field_tokens(query: str, codes: dict[int, str], headings) -> dict[int, str]
         field = match[1]
         if field in _SOFTWARE and metrics.model_heading(value, text[match.start(1):]):
             continue
-        if query[start - 1:start].isalnum() and (bare := tokens.get(start)) and value.startswith(bare):
-            # Allow an assigned number and the requested column to touch.
-            if value[len(bare):] in headings:
+        if match.start(2) == match.end(1) and match.end() == len(text) and (bare := tokens.get(start)):
+            # Split a glued column only when the same row proves the field,
+            # its complete value and the trailing heading. Explicit assignments stay intact.
+            if value.startswith(bare) and (field, bare, value[len(bare):]) in headings:
                 value = bare
         if field in _GENERIC or field in _HARDWARE or field in _SKUS:
-            if sku := _SKU.match(query, start):
-                value = sku[0]
-            elif known := tokens.get(start):
-                if re.fullmatch(metrics.GPU_PATTERN, known):
-                    value = known
+            known = tokens.get(start)
+            if known and metrics.device_qualifier(value, known):
+                value = known
         if (field.endswith("型号") or field in _HARDWARE) and (
                 metrics.field_request(field, text[match.start(1):]) or value in FILLER or _GENERIC_OWNER.fullmatch(value)
                 or metrics.attribute_request(value)):
@@ -319,9 +320,13 @@ def named_mode(selection, headings, labels):
     last = max(selection.named)
     prefix = selection.query[:start].rstrip()
     tail = selection.query[last:]
-    if len(selection.bindings.keys() & STATIONS) > 1:
-        # The other station columns are checked individually against this row.
-        tail = _STATION_FIRST.sub(" ", tail).lstrip(", ")
+    if len(selection.bindings) > 1:
+        # The table matcher checks these fields separately, in any order.
+        def field(match):
+            title, value = match.groups()
+            return " " if value in selection.bindings.get(title, ()) else match[0]
+
+        tail = _STATION_FIRST.sub(field, _SERIAL.sub(field, tail)).lstrip(", ")
     if len(selection.named) > 1:
         # Independent arms cannot be flattened into a Cartesian product of
         # all devices and conditions. Keep only shared, unambiguous qualifiers.
@@ -388,7 +393,8 @@ def explicit_identifiers(query: str) -> dict[str, set[str]]:
 
 def unbound_identifiers(bindings: dict[str, set[str]], *, devices: set[str],
                         skus: frozenset[str] = frozenset(),
-                        models: frozenset[tuple[str, ...]] = frozenset()) -> dict[str, set[str]]:
+                        models: frozenset[tuple[str, ...]] = frozenset(),
+                        record: bool = False) -> dict[str, set[str]]:
     """Leave recognized product and GPU selectors to the per-target checks.
 
     A shared field can cover multiple independent questions. A value in the wrong
@@ -399,7 +405,10 @@ def unbound_identifiers(bindings: dict[str, set[str]], *, devices: set[str],
         if field in _SKUS or field in _GENERIC:
             codes = codes - skus
         if field in _HARDWARE or field in _GENERIC:
-            codes = {c for c in codes if re.sub(r"[ -]", "", c) not in devices}
+            remaining = {c for c in codes if re.sub(r"[ -]", "", c) not in devices}
+            # Multiple targets can share a field label. For chart records the
+            # actual GPU must also carry one of those complete card codes.
+            codes = remaining | devices if record and codes != remaining else remaining
         if models and (field in _SOFTWARE or field in _GENERIC):
             codes = {c for c in codes if not metrics.named_model(c, models)}
         if codes:
@@ -460,6 +469,10 @@ def reading_matches(selection, reading):
     if selection.bindings:
         # A standalone reading can name a station directly, but cannot
         # establish a different column such as an order number.
+        if len(selection.bindings) > 1:
+            # This format carries only one subject. Even equal values cannot
+            # fill two distinct columns without source labels.
+            return False
         station = selection.bindings.keys() & STATIONS
         for field in station:
             values = selection.bindings[field]
@@ -487,7 +500,7 @@ def id_matches(title: str, value: str, codes: set[str], scope: metrics.Condition
     if title.endswith("型号") and (scope.devices or codes & scope.models):
         devices = {code.replace("-", "").replace(" ", "") for code in codes} & scope.devices
         actual = metrics.conditions(value)
-        return bool(devices & actual.devices) or any(
+        return bool(devices & metrics.device_codes(value)) or any(
             metrics.model_matches(model, code) for model in actual.models for code in codes & scope.models
         )
     return False

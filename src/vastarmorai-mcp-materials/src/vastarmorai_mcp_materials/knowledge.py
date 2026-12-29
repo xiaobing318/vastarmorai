@@ -191,12 +191,12 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
                 if quantities and fact not in excluded and _public(fact):
                     for title in columns.values():
                         quantities = tuple(q.bind(title) for q in quantities)
-                identifiers = []
+                identifiers, requested = [], set()
                 for key, title in columns.items():
                     name = _normalise(title)
                     if not subjects.identifier(name, named):
-                        if (base := re.split(r"[（(\[]", name)[0]) and base in query:
-                            headings.add(base)
+                        if (base := re.split(r"[（(\[]", name)[0]) and query.endswith(base):
+                            requested.add(base)
                         continue
                     if name in query:
                         titles.add(name)
@@ -212,6 +212,7 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
                         if (value in query and (value in simple or subjects.NAMED_CODE.fullmatch(value))
                                 and _public(fact)):
                             names.add(value)
+                            headings.update((_normalise(columns[key]), value, title) for title in requested)
                     for key, role in roles.items():
                         if (role == "station" and subject) or (role == "mode" and mode):
                             continue
@@ -781,7 +782,8 @@ class _Selection:
                     scoped = subjects.station_fields(_normalise(clause))
                     if not scoped and inherited:
                         scoped = subjects.station_fields(_normalise(header))
-                    if scoped and not any(name == subject and title in station_fields for name, title in scoped):
+                    if (scoped or len(self.bindings) > 1) and not any(
+                            name == subject and title in station_fields for name, title in scoped):
                         continue
                 if subject and any(name != subject for name in subjects.STATION.findall(_normalise(clause))):
                     continue
