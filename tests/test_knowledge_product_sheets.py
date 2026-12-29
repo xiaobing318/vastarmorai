@@ -272,6 +272,49 @@ async def test_each_product_question_keeps_its_own_measurement():
     assert not _search(entries, pair + "316 mm 和 225 mm")
 
 
+async def test_declared_capacity_is_ordered_and_cannot_change_a_product_variant(monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge, knowledge_previews
+
+    entries = _library(await _read(_specimens()))
+    owner, = entries
+    checked = []
+
+    def verify(settings, revision, entry, index, query, *, facts):
+        checked.extend(entry["fragments"][index]["facts"][n] for n in facts)
+        return checked
+
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *_: {(owner, 0): 1.0})
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
+    for pair in ("AH-810P 和 AH-730P", "RX 6900 XT 和 RX 7600", "RX 6900 XT 16GB 和 RX 7600 8GB"):
+        prefix = "请核读原件，" + pair + " 的显存大小分别为 "
+        answer, refs = preview(entries, prefix + "8 GB 和 16 GB")
+        assert answer["status"] == "no_results" and not refs and not checked
+        answer, refs = preview(entries, prefix + "16 G 和 8 GB")
+        assert answer["status"] == "ok" and len(checked) == len(refs) == 2
+        rows = [knowledge_previews.resolve(entries, ref)["rows"][0] for ref in refs]
+        assert {(row[0], row[-1]) for row in rows} == {("AH-810P", "16 GB"), ("AH-730P", "8 GB")}
+        checked.clear()
+        line, = _search(entries, pair + " 的显存容量分别为 16 GiB 和 8 GB").splitlines()
+        assert "AH-730P" in line
+    assert not _search(entries, "AH-810P 8GB 版的显存大小是 16 GB")
+    line, = _search(entries, "AH-810P 16GB 版的显存大小是 8 GB 和显卡尺寸").splitlines()
+    assert "225 mm" in line
+
+
+@pytest.mark.parametrize("reading", ["225 ft", "225"])
+async def test_unusable_separated_reading_blocks_its_own_field_in_either_order(reading):
+    entries = {"book": await _read(_book())}
+    for question in ("显卡尺寸，" + reading, reading + "，显卡尺寸"):
+        assert not _search(entries, question)
+        for query in ("AH-51XT " + question + " 和游戏频率", "AH-51XT 游戏频率和 " + question,
+                      "AH-51XT2 " + question + " 和 AH-51XT 游戏频率"):
+            line, = _search(entries, query).splitlines()
+            assert line.startswith("产品编号 AH-51XT\t") and "2500 MHz" in line
+        line, = _search(entries, question.replace(reading, "225 mm")).splitlines()
+        assert "225 mm" in line
+
+
 async def test_product_reading_requires_a_complete_value_and_consistent_unit():
     data = _columns(("板卡", "型号：\nAH-301 长背板\nAH-302 短背板", "TBP(W)", "75",
                      "基础频率(MHz)", "18 GHz", "游戏频率", "约 20 MHz", "显卡尺寸", "90",

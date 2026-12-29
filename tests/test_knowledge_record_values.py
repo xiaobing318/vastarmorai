@@ -89,6 +89,11 @@ def test_model_size_never_discards_the_adjacent_measurement():
     ("143.1 tokens/s 是 R9700 的最大总吞吐量吗", False),
     ("23 tps 是 R9700 的总吞吐量吗", False), ("143.1 是 R9700 的总吞吐量吗", False),
     ("143.1 tokens/s 是 R9700 双卡 Qwen4 35B A3B Q6_K 的总吞吐量吗", True),
+    ("R9700 总吞吐量是不是 23 tps", False), ("R9700 总吞吐量是不是 23", False),
+    ("R9700 总吞吐量是否为 143.1 tps", False), ("R9700 总吞吐量等于143.1 tokens/s", True),
+    ("R9700 总吞吐量是不是143.1 tokens/s", True),
+    ("R9700 总吞吐量是否为143.1 tokens/s", True), ("R9700 总吞吐量是否等于23 tokens/s", False),
+    ("143.1 tokens/s 是不是 R9700 的总吞吐量", True),
     ("R9700 总吞吐量的 P50 是多少", True), ("R9700 总吞吐量 2 卡 2048/128 8 并发", True),
     ("R9700 总吞吐量 P50 为23 tokens/s", False), ("R9700 Cedar-V5 总吞吐量 P50 为143.1 tokens/s", False),
 ])
@@ -133,6 +138,40 @@ def test_chart_statistic_inside_a_requested_preset(name, label):
     answer, refs = _search(_library(_entry(records=[row])), query)
     assert answer["results"] and refs[0]["proof"]["records"] == [0]
     assert knowledge_verify.record_facts({"records": [row]}, query, [0])
+
+
+@pytest.mark.parametrize("prefix", ["", "请核读原件，"])
+def test_card_count_with_a_value_selects_the_requested_configuration(verified, prefix):
+    query = prefix + "双卡 总吞吐量为143.1 tokens/s"
+    rows = [_record(1), _record(2)]
+    assert knowledge_verify.record_facts({"records": rows}, query, [1])
+    answer, refs = _search(_library(_entry(records=rows)), query)
+    assert answer["results"] and [r["proof"]["records"] for r in refs] == [[1]]
+    assert verified == ([[1]] if prefix else [])
+
+
+@pytest.mark.parametrize("query, index", [
+    ("8060S 双卡批量总吞吐量", 0), ("8060S 双卡批量总吞吐量是不是 143.1 tokens/s", 0),
+    ("143.1 tokens/s 是 8060S 的总吞吐量吗", 0),
+    ("8060S 延迟为8060秒", 1), ("8060S 延迟为8060s", 1), ("R9700 延迟为8060s", 2), ("8060s 是 R9700 的延迟吗", 2),
+])
+def test_device_suffix_and_seconds_bind_to_separate_fields(verified, query, index):
+    rows = [_record(gpu="AMD Radeon 8060S Graphics"),
+            _record(gpu="8060S", metric="latency_s", median=8060), _record(metric="latency_s", median=8060)]
+    entries = _library(_entry(records=rows))
+    for prefix in ("", "请核读原件，"):
+        answer, refs = _search(entries, prefix + query)
+        assert answer["results"] and [r["proof"]["records"] for r in refs] == [[index]]
+        for other in set(range(len(rows))) - {index}:
+            with pytest.raises(ValueError, match="条件"):
+                knowledge_verify.record_facts({"records": rows}, prefix + query, [other])
+    assert verified == [[index]]
+
+
+def test_device_name_in_a_single_text_reading_is_not_a_second_quantity():
+    entries = _library(_entry(["8060S 总吞吐量为143.1 tokens/s"]))
+    assert _search(entries, "8060S 总吞吐量等于143.1 tokens/s")[0]["results"]
+    assert not _search(entries, "8060S 总吞吐量等于23 tokens/s")[0]["results"]
 
 
 def test_chart_conflict_precedes_reverse_lookup():

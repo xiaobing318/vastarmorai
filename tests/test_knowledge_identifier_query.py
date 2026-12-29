@@ -104,7 +104,8 @@ def test_station_field_is_not_an_alias_for_a_different_column(monkeypatch, title
 
 
 @pytest.mark.parametrize("metric, unit", [("功率", "W"), ("延迟", "ms")])
-@pytest.mark.parametrize("form", ["{name} {metric}为9 {unit}", "{name}在静音模式下{metric}为9 {unit}"])
+@pytest.mark.parametrize("form", ["{name} {metric}为9 {unit}", "{name}的{metric}为9 {unit}",
+                                  "{name}在静音模式下{metric}为9 {unit}"])
 @pytest.mark.parametrize("kind", ["plain", "structured", "table", "mixed"])
 def test_plain_subject_survives_a_metric_or_the_absence_of_mode(monkeypatch, metric, unit, form, kind):
     def source(name, syntax):
@@ -133,6 +134,38 @@ def test_two_assignments_in_one_fact_cannot_exchange_subjects(monkeypatch, separ
     for name, watts in (("甲泵", 12), ("乙泵", 9)):
         answer, refs = _search(items, f"{name}在静音模式下功率为{watts} W")
         assert not answer["results"] and not refs
+
+
+@pytest.mark.parametrize("device", ["甲泵", "R9700"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", ["乙泵 内存 16 GB", "乙泵 CPU 功率为 12 W", "乙泵 测试环境 功率为 12 W"])
+def test_neighboring_context_cannot_extend_a_reading_or_move_its_preview(device, reverse, other):
+    from vastarmorai_mcp_materials import knowledge_previews
+
+    line = f"{device} 功率为 9 W"
+    text = "\n".join([other, line] if reverse else [line, other])
+    library = _library(_entry([text], visual=False))
+    answer, refs = _search(library, f"{device} 功率为9 W")
+    assert answer["results"] == [{"content": line}]
+    ref, = refs
+    assert knowledge_previews.resolve(library, ref) == {"text": line}
+
+
+@pytest.mark.parametrize("model", ["135", "X135"])
+@pytest.mark.parametrize("field", ["型号", "设备"])
+def test_identifier_requires_positive_evidence_before_scoring(monkeypatch, model, field):
+    from tests.test_knowledge_search import _record
+
+    items = _library(_reading("甲泵", "静音", 135), _entry(["甲泵 功率为 135 W"], visual=False),
+                     _entry(["工况\t功率(W)\n静音\t135"], visual=False, rows=[2]), _entry(records=[_record()]))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in items})
+    for measure in ("功率为135 W", "功率", "总吞吐量为143.1 tokens/s"):
+        query = f"{field} {model} {measure}"
+        answer, refs = _search(items, query)
+        assert not answer["results"] and not refs, query
+    matched = _library(_reading(model, "静音", 135))
+    answer, refs = _search(matched, f"{field} {model} 功率为135 W")
+    assert len(answer["results"]) == len(refs) == 1
 
 
 def test_plain_value_is_neither_a_model_identifier_nor_another_subject(monkeypatch):

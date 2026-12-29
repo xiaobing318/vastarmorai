@@ -367,6 +367,9 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
 
     records = [measurement(concurrency=i, median=n) for i, n in ((7, 151), (7, 152), (8, 153), (8, 153), (9, 154))]
     records.append(measurement(gpu="RX 9070 XT", concurrency=8, median=155))
+    records.append(measurement(gpu="8060S", median=156))
+    records.extend([measurement(gpu="8060S", metric="latency_s", median=8060),
+                    measurement(metric="latency_s", median=8060)])
     repo = await _native_chart(site, records)
 
     async def answer(operation):
@@ -385,6 +388,10 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
     assert "原生记录 5" in last and "154 tokens/s" in last
     for lookup, expected in [
         (query + "为153 tokens/s", {153}), (query + "为154 tokens/s", {154}),
+        (query + "是不是23 tps", set()), (query + "是不是23", set()),
+        (query + "等于153 tokens/s", {153}), ("153 tokens/s 是不是 R9700 的总吞吐量", {153}),
+        ("8060S 双卡批量总吞吐量", {156}), ("8060S 双卡批量总吞吐量为153 tokens/s", set()),
+        ("请核读原件，156 tokens/s 是 8060S 的总吞吐量吗", {156}),
         (query + "的最高值是多少", set()), (query + "为153 tps", set()),
         (query + "为153 W", set()), (query + "为23 tokens/s", set()),
         ("R9700 和 RX 9070 XT 双卡批量总吞吐量为155 tokens/s", {155}),
@@ -393,7 +400,10 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
     ]:
         for reader in (index, DatabaseIndex(settings)):
             found = reader.search(category, lookup)
-            assert {n for n in range(151, 156) if f"{n} tokens/s" in str(found)} == expected, lookup
+            assert {n for n in range(151, 157) if f"{n} tokens/s" in str(found["results"])} == expected, lookup
+    for device in ("8060S", "R9700"):
+        row, = index.search(category, f"{device} 双卡延迟为8060s")["results"]
+        assert f"{device} × 2" in row["content"] and row["content"].count("8060 秒") == 1
     for other in ("R9700 质保", "R9700 并发7 批量总吞吐量", "R9700 三卡批量总吞吐量"):
         assert "tokens/s" not in str(index.search(category, other))
     short = DatabaseIndex(replace(settings, per_result_character_limit=len(first) + 5))

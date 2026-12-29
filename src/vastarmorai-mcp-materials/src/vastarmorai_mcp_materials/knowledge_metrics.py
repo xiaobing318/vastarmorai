@@ -455,7 +455,11 @@ def _benchmark(text: str, fields: dict, named: bool) -> bool:
 
 
 def _parts(pattern: re.Pattern, text: str) -> set[str]:
-    values = pattern.findall(text)
+    if pattern is _GPU:
+        values = [m[0] for m in pattern.finditer(text) if not text[m.start()].isdigit()
+                  or numeric_device(text, *m.span())]
+    else:
+        values = pattern.findall(text)
     if pattern is _MODEL:
         # A caller may append the quantization to a model name or send it
         # separately. Check it as a distinct condition in both cases.
@@ -1103,11 +1107,32 @@ _CHART_FIELDS = {
 _CHART_LABELS = {
     key: re.compile(rf"(?:{_COUNT}卡)?(?:原生)?{label}$") for key, label in _CHART_FIELDS.items()
 }
+# Exact value links are shared with the query-side quantity parser.
+_VALUE_LINK = r"(?:(?:是不是|(?:是否\s*)?(?:等于|[为是]))(?:\s*[:=])?|[:=])"
+VALUE_LINK_END = re.compile(rf"{_VALUE_LINK}\s*$")
+_VALUE_LINK_AFTER = re.compile(rf"\s*{_VALUE_LINK}")
 _CHART_VALUE = re.compile(
     rf"(?:^|(?:{'|'.join(_CHART_FIELDS.values())}|吞吐量?)\s*"
-    r"(?:(?P<link>[:=]|等于|(?:大?约)?[为是])\s*)?)"
+    rf"(?:(?P<link>(?:大?约)?{_VALUE_LINK})\s*)?)"
     rf"(?<![a-z])(?P<number>{READING_NUMBER.pattern})", re.I,
 )
+
+
+def numeric_device(text: str, start: int, end: int) -> bool:
+    """A numeric GPU name ending in S can also spell a reading in seconds."""
+    if not _GPU.fullmatch(text[start:end].casefold()):
+        return False
+    before = text[:start].casefold().strip()
+    if _REQUEST.fullmatch(before):
+        return not _VALUE_LINK_AFTER.match(text, end)
+    # A sign or a fractional part can precede the same digit sequence.
+    before = before.rstrip("+−-").rstrip()
+    if not before or before.endswith(".") or _CHART_LABELS["latency_s"].search(before):
+        return False
+    if link := VALUE_LINK_END.search(before):
+        # In a reverse lookup the reading is on the other side of the link.
+        return bool(MEASUREMENT.search(before[:link.start()]))
+    return True
 
 
 def _non_median(question: str) -> bool:

@@ -34,7 +34,7 @@ _INSTRUCTION = re.compile(
 )
 _LINK = re.compile(r"pci(?:e| express)|总线|链路|接口|网络|传输|上行|下行|(?:读写|读|写)(?:取|入)?\s*(?=带宽|吞吐|速度|速率)|read|write")
 _TRANSFER = re.compile(r"带宽|吞吐|速率|速度|bandwidth|throughput")
-_QUESTIONS = re.compile(r"以及|还有|并且|分别问|[，,、;；。!?！？和与及]|\b(?:and|vs)\b")
+_QUESTIONS = re.compile(r"(以及|还有|并且|分别问|[，,、;；。!?！？和与及]|\b(?:and|vs)\b)")
 # Keep devices from the performance corpus distinct from shorter product names.
 _DEVICE = re.compile(
     rf"(?<![-_.])(?:{metrics.GPU_PATTERN}|(?<![a-z0-9])(?:rx?|rtx|gtx|mi)[ -]*\d{{3,5}}[a-z][a-z0-9]*)"
@@ -49,27 +49,35 @@ def _devices(text: str) -> frozenset[str]:
     return frozenset(re.sub(r"[ -]", "", m[0]) for m in _DEVICE.finditer(text))
 
 
+def _capacity_unit(unit: str) -> str:
+    unit = unit.casefold()
+    return "gb" if unit == "g" else unit
+
+
 def _sizes(text: str) -> set[str]:
-    return {size + ("gb" if unit == "g" else unit) for size, unit in _MEMORY.findall(text)}
-
-
-def _has_other_spec(prefix: str, reviews: tuple[ReviewedField, ...]) -> bool:
-    return any(group - _CAPACITY_FIELD_LABELS for group in _requested_specs(prefix, reviews))
+    return {size + _capacity_unit(unit) for size, unit in _MEMORY.findall(text)}
 
 
 def _product_text(query: str, reviews: tuple[ReviewedField, ...]) -> str:
     """Normalize product identities without folding distinct units such as mW and MW."""
     text = normalize("NFKC", query.replace("™", " ").replace("®", " "))
-    pieces, start = [], 0
+    pieces, start, capacity_end = [], 0, 0
     for value in claims.lookup(text):
         raw = text[value.start:value.end]
         if _DEVICE.fullmatch(raw.casefold()):
             continue
         if _MEMORY.fullmatch(raw.casefold()):
-            # The product parser expects lowercase capacity variants. Cache sizes
-            # and other fields using the same symbols still need the original unit.
+            # Only variants belong to the product identity. Keep an assigned size
+            # out of the lowercase variant grammar until its question is bound.
+            if re.match(r"\s*(?:显存)?版", text[value.end:]):
+                continue
             prefix = _search_text(_QUESTIONS.split(text[:value.start])[-1])
-            if re.match(r"\s*(?:显存)?版", text[value.end:]) or not _has_other_spec(prefix, reviews):
+            requested = _requested_specs(prefix, reviews)
+            continuation = capacity_end and _QUESTIONS.fullmatch(text[capacity_end:value.start].strip())
+            if continuation or any(group & _CAPACITY_FIELD_LABELS for group in requested):
+                raw = raw.upper()
+                capacity_end = value.end
+            elif not any(requested):
                 continue
         pieces.extend((_search_text(text[start:value.start]), raw))
         start = value.end
@@ -121,10 +129,12 @@ class _Question(NamedTuple):
             return _Question(self.labels, (self.values[index],))
         return self
 
-    def matches(self, field: Field) -> bool:
+    def matches(self, field: Field, capacity: tuple | None) -> bool:
         label = _label(field.label)
         if label not in self.labels:
             return False
+        if self.values and label in _CAPACITY_FIELD_LABELS:
+            return all((q.value[0], _capacity_unit(q.value[1])) == capacity for q in self.values)
         # The specification resolver already checked the alias (e.g. 尺寸 for 显卡尺寸).
         return all(claims.compatible(replace(value, metric=label), field.label, field.value)
                    for value in self.values)
@@ -151,10 +161,10 @@ class _Target:
                        conditions=self.conditions or (question.conditions if question.shared else frozenset()),
                        options=self.options or (question.options if question.shared else frozenset()))
 
-    def matches(self, field: Field) -> bool:
+    def matches(self, field: Field, capacity: tuple | None) -> bool:
         if (self.skus and _normalise(field.sku) not in self.skus
                 or self.conditions and _normalise(field.condition) not in self.conditions
-                or not self.general and not any(q.matches(field) for q in self.questions)):
+                or not self.general and not any(q.matches(field, capacity) for q in self.questions)):
             return False
         model = _search_text(field.model + " " + field.condition)
         if self.devices and not self.devices <= _devices(model):
@@ -187,14 +197,19 @@ def _questions(
     text = re.sub(r"参数表|规格表|两者", " ", text)
     found, sizes, bare = [], set(), True
     pending = ()
-    for part in _QUESTIONS.split(text):
+    parts = _QUESTIONS.split(text)
+    for i in range(0, len(parts), 2):
+        part = parts[i]
         if not part.strip():
             continue
+        # In "clock and 200 mm, size" the comma binds more closely than "and".
+        follows = bool(found) and (i + 1 == len(parts) or parts[i - 1] in ",、" or parts[i + 1] not in ",、")
         # A size before a specification identifies a memory variant. A measurement
         # assigned to a different field must be checked there, even if its unit is GB.
         for match in reversed(list(_MEMORY.finditer(part))):
             prefix = part[:match.start()]
-            if not match[0].endswith(("版", "版本")) and _has_other_spec(prefix, reviews):
+            if not match[0].endswith(("版", "版本")) and (
+                    any(_requested_specs(prefix, reviews)) or found and _MEMORY.fullmatch(part.strip())):
                 continue
             sizes.update(_sizes(match[0]))
             part = prefix + " " + part[match.end():]
@@ -218,13 +233,19 @@ def _questions(
                 requested = _requested_specs(part, reviews)
         if not requested:
             # Punctuation may separate a value from its heading.
-            if values and found:
+            if values and follows:
                 found[-1] = _Question(found[-1].labels, found[-1].values + values)
-            else:
+            elif pending is not None:
                 pending += values
             continue
         bare = False
-        if not all(requested) and re.search(r"(?<![a-z0-9_.-])\d", _SKU.sub(" ", part)):
+        residual = _SKU.sub(" ", part)
+        if not all(requested) and re.search(r"(?<![a-z0-9_.-])\d", residual):
+            if not any(requested) and metrics.READING_NUMBER.match(residual.lstrip(" :=为是")):
+                if follows:
+                    found.pop()
+                else:
+                    pending = None  # An invalid reading precedes its heading.
             continue  # An unrecognised unit or partial reading cannot reduce to just a label.
         names = {label for group in requested for label in group}
         explicit = {name for name in labels if len(name) > 1 and name in part
@@ -232,7 +253,7 @@ def _questions(
         # An empty group marks an unrecognised qualifier. A word like 显存 alone
         # cannot attest to the quantity in 显存温度, even with a positive vector match.
         wanted = explicit if not all(requested) else names | explicit
-        if wanted:
+        if wanted and pending is not None:
             found.append(_Question(frozenset(wanted), pending + values))
         pending = ()
     return tuple(found), frozenset(sizes), bare
@@ -302,7 +323,13 @@ class Selection:
 
     def select(self, field: Field, stamp: str = "") -> str:
         key = stamp, field.sku, field.model, field.condition
-        if not any(target.matches(field) and (not target.capacities
+        # A capacity reading needs both this cell and unique evidence for this copy.
+        capacity = None
+        if _label(field.label) in _CAPACITY_FIELD_LABELS and (match := _MEMORY.fullmatch(_normalise(field.value))):
+            unit = _capacity_unit(match[2])
+            if (*key, match[1] + unit) in self.sizes:
+                capacity = claims.number_key(match[1]), unit
+        if not any(target.matches(field, capacity) and (not target.capacities
                    or any((*key, size) in self.sizes for size in target.capacities)) for target in self.targets):
             return ""
         return "\t".join(filter(None, (f"产品编号 {field.sku}", f"型号 {field.model}",

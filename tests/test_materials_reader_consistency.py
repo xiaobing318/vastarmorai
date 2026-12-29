@@ -23,7 +23,7 @@ def _original(repo, owner, name, text):
 
 def test_two_readers_return_only_the_original_with_the_requested_measurement(repo):
     text = "甲泵 静音 功率为 9 W"
-    _publish(repo, _original(repo, _ID, "a.txt", text),
+    _publish(repo, _original(repo, _ID, "a.txt", text + "\n丙泵 内存 16 GB"),
              _original(repo, _OTHER, "b.csv", "型号,工况,功率(W)\n乙泵,静音,12"))
     settings = MaterialSettings(repo.path.parent, 5, 10, 6000, 24000, database=repo.path)
     readers = (DatabaseIndex(settings), DatabaseIndex(settings))
@@ -31,6 +31,7 @@ def test_two_readers_return_only_the_original_with_the_requested_measurement(rep
                          ("甲泵在静音模式下功率是多少", _ID), ("乙泵在静音模式下功率是多少", _OTHER),
                          ("甲泵 功率为9 W", _ID), ("乙泵 功率为12 W", _OTHER),
                          ("乙泵 功率为9 W", None), ("丙泵 功率为12 W", None),
+                         ("型号 9 功率为9 W", None), ("甲泵的功率为9 W", _ID),
                          ("功率为11 W 的型号", None), ("丙泵在静音模式下功率是多少", None)):
         for index in readers:
             with preview_candidates.capture() as candidates:

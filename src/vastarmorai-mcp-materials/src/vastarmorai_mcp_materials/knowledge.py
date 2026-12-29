@@ -701,7 +701,7 @@ class _Selection:
             if source.devices or source.models or "显卡" in text:
                 return ""
         plain_lookup = self.quantities and not reading
-        if not (subject or mode or identifiers or self.labels or scope.fields or scope.topic or plain_lookup
+        if not (subject or mode or identifiers or self.labels or self.bindings or scope.fields or scope.topic or plain_lookup
                 or self.resources or markdown or "\t" in text):
             return text
         lines = text.splitlines()
@@ -727,15 +727,15 @@ class _Selection:
         # An environment page often has a shared OS and CPU heading above the
         # device rows. Only retain this prefix before the first named device.
         context = []
-        prefix = (not table and not self.resources and bool(scope.devices)
-                  and not (scope.fields or scope.quant or scope.models or subject or mode)
-                  and bool(_PLATFORM.search(text)))
+        collect_context = (not table and not plain_lookup and not self.resources and bool(scope.devices)
+                           and not (scope.fields or scope.quant or scope.models or subject or mode)
+                           and bool(_PLATFORM.search(text)))
         station_fields = self.bindings.keys() & subjects.STATIONS if subject and not table else set()
         for line in rows:
-            if prefix:
+            if collect_context:
                 identity = metrics.conditions(line)
                 if identity.devices or identity.models or identity.quant:
-                    prefix = False
+                    collect_context = False
                 elif _CONTEXT.search(line) and not _PAGE.search(line):
                     context.append(line)
             # Resource claims already bind each reading to the labels before
@@ -747,6 +747,9 @@ class _Selection:
             ):
                 clauses = [line]
             for i, clause in enumerate(clauses):
+                if self.bindings and self.codes and not (subject or reading or identifiers or table):
+                    if not subjects.leading_identifier(self.bindings, clause):
+                        continue
                 if plain_lookup and not table:
                     prefix = knowledge_table_claims.text_context(self.quantities, clause)
                     if prefix is None or (subject and not inherited and not subjects.subject_label(prefix, subject)):
@@ -788,11 +791,18 @@ class _Selection:
             matches[:0] = [header] if heading else context
         return "\n".join(matches)
 
+    @property
+    def permits_records(self) -> bool:
+        """Only a chart's device or model can establish a requested identifier."""
+        if self.subject or self.mode or self.products.skus or self.products.malformed:
+            return False
+        return not self.bindings or bool(self.scope.devices or self.scope.models or self.scope.record_models)
+
     def eligible(self, entry: dict, accepts_record=None) -> bool:
         if accepts_record is None:
             accepts_record = metrics.record_filter(self.query, self.quantities)
         for part in entry["fragments"]:
-            if (not (self.subject or self.mode or self.products.skus or self.products.malformed)
+            if (self.permits_records
                     and any(self.scope.matches(row) and accepts_record(row) for row in part.get("records", []))):
                 return True
             if any(self.focus(fact, markdown, entry.get("stamp", "")) for fact, markdown in _approved_rows(part)):
@@ -1082,7 +1092,7 @@ def search(settings: MaterialSettings, head: Head, entries: dict[str, dict], que
     platform_query = not measurements and _platform_query(selection)
     # An otherwise matching row can be contradicted by the very value we would filter out.
     records = {}
-    if not (selection.subject or selection.mode or selection.products.skus or selection.products.malformed):
+    if selection.permits_records:
         records = metrics.distinct(entries if selection.quantities else eligible, scope, for_platform=platform_query)
         records = {name: [row for row in rows if accepts_record(row)] for name, rows in records.items()}
     # Rank collections by their strongest matching chart, keeping all rows

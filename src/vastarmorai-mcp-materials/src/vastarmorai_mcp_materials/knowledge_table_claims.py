@@ -81,21 +81,28 @@ class Quantity:
         return bool(self.metric and self.metric == metric.casefold())
 
 
+def _measurements(text: str):
+    for match in _QUANTITY.finditer(text):
+        unit = match[2]
+        if unit and not (unit.casefold() == "s" and metrics.numeric_device(text, *match.span())):
+            yield match
+
+
 def lookup(query: str) -> tuple[Quantity, ...]:
     """Preserve each named quantity. Token counts and operating modes use other fields."""
     query = normalize("NFKC", query)
     selected = []
     lengths = None
-    for match in _QUANTITY.finditer(query):
+    for match in _measurements(query):
         unit = match[2]
-        if not unit or MODE_POSTFIX.match(query, match.end()):
+        if MODE_POSTFIX.match(query, match.end()):
             continue
         if unit.casefold() in ("k", "tokens", "token"):
             if lengths is None:
                 lengths = metrics.token_lengths(query)
             if match.start() in lengths:
                 continue
-        before = query[:match.start()].casefold().rstrip(" :=为是")
+        before = metrics.VALUE_LINK_END.sub("", query[:match.start()]).casefold().rstrip()
         if not table_columns.is_load(before, unit):
             selected.append(Quantity(before, _quantity(match[1], unit), *match.span()))
     return tuple(selected)
@@ -115,7 +122,7 @@ def excluding_names(query: str, quantities: tuple[Quantity, ...], names) -> tupl
         return quantities
 
     def measured(q):
-        if q.metric or query[:q.start].rstrip().endswith(("为", "是", "=", ":")):
+        if q.metric or metrics.VALUE_LINK_END.search(query, 0, q.start):
             return True
         end = len(_normalise(query[:q.end]))
         start = end - len(_normalise(query[q.start:q.end]))
@@ -152,7 +159,7 @@ def text_context(quantities: tuple[Quantity, ...], source: str) -> str | None:
         return None
     # Two assignments can share a line without any punctuation. The
     # first subject is not a qualifier of the terminal reading.
-    if "、" in label or any(item[2] for item in _QUANTITY.finditer(label)):
+    if "、" in label or any(_measurements(label)):
         return None
     label = _normalise(label)
     context = None
