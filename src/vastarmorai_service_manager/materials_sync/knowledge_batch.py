@@ -254,15 +254,22 @@ class BatchQueue:
                 db.execute("UPDATE batch_decisions SET revision=?,action=? WHERE batch=?",
                            (revision, action, batchId))
                 result = {"ok": True, "batch": self._batches(db, batchId)[0], "replayed": False}
-                members = db.execute("SELECT job FROM batch_jobs WHERE batch=?", (batchId,)).fetchall()
+                members = db.execute("SELECT b.job,j.status FROM batch_jobs b LEFT JOIN jobs j ON j.id=b.job "
+                                     "WHERE b.batch=?", (batchId,)).fetchall()
+                # Retiring a rejected batch with no claim or publication changes no live input.
+                # Cancelling a different wave between POST and its first slot sample would
+                # make that wave's ownership unprovable and stop all subsequent background work.
+                failed_only = bool(members) and all(state == "failed" and uid not in self._running
+                                                    for uid, state in members)
                 db.execute("UPDATE jobs SET status='cancelled',args='{}',message='',updated=? "
                            "WHERE id IN (SELECT job FROM batch_jobs WHERE batch=?) AND status<>'completed'",
                            (time.time(), batchId))
-            for uid, in members:
+            for uid, _ in members:
                 self._running.pop(uid, None)
             if result["batch"]["status"] == "cancelling":
                 self.urgent_generation += 1
-            self.generation += 1
+            if not failed_only or result["batch"]["status"] != "cancelled":
+                self.generation += 1
         self.cleanup_batches()
         return result
 
