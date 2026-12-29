@@ -38,10 +38,12 @@ def _fragment():
     return part
 
 
-def test_withheld_fact_requires_an_explicit_decision():
+def test_withheld_fact_can_be_refused_but_cannot_be_approved():
     part = _fragment()
     part["proofs"][1]["withheld"] = True
-    assert proof_for_action(part, "approve", "fact", 1, _ORIGINAL) == part["proofs"][1]
+    with pytest.raises(ValueError):
+        proof_for_action(part, "approve", "fact", 1, _ORIGINAL)
+    assert proof_for_action(part, "reject", "fact", 1, _ORIGINAL) is part["proofs"][1]
     with pytest.raises(ValueError):
         proof_for_action(part, "approve", "fact", 1, "b" * 64)
     with pytest.raises(ValueError):
@@ -49,7 +51,7 @@ def test_withheld_fact_requires_an_explicit_decision():
 
 
 @pytest.mark.parametrize("action,kind,index,position", [
-    ("approve", "record", 1, 4), ("reject", "record", 2, 2),
+    ("reject", "record", 1, 4), ("reject", "record", 2, 2),
     ("revoke", "fact", 1, 1), ("revoke", "observation", 0, 3),
 ])
 def test_unfiltered_decision_survives_admission(monkeypatch, action, kind, index, position):
@@ -65,7 +67,7 @@ def test_unfiltered_decision_survives_admission(monkeypatch, action, kind, index
 
 
 @pytest.mark.parametrize("action,kind,index", [
-    ("approve", "record", 0), ("approve", "fact", 1), ("reject", "observation", 0),
+    ("approve", "record", 0), ("approve", "record", 1), ("approve", "fact", 1), ("reject", "observation", 0),
     ("revoke", "record", 1), ("revoke", "record", 0), ("revoke", "fact", True),
     ("revoke", "fact", -1), ("approve", "fact", 0), ("approve", "unknown", 0),
     ("reprocess", "record", 1), ("withdraw", "record", 1),

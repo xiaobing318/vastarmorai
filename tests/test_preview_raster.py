@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 
 from tests.evidence_fixtures import reviewed
-from tests.knowledge_samples import _encode, _gif, _rotated
+from tests.document_inputs import _encode, _gif, _rotated
 from tests.test_knowledge_files import _R, _office, _pdf, _picture, _record
 from tests.test_knowledge_store import _ID, _KEY, _publish, _request, _withdraw, repo
 from tests.test_official_store import _IMAGE, _asset, _copy, _install

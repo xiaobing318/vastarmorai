@@ -85,7 +85,8 @@ def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monke
         finally:
             closed.append(True)
 
-    def inside(client, gateway, db, key):
+    def inside(client, gateway, db, key, *, model):
+        assert model == "Qwen3.8-27B"
         login = db.parents[4] / "browser-login"
         assert login.read_text() == secret
         if os.name != "nt":
@@ -93,16 +94,15 @@ def test_temporary_login_and_isolated_stack_cleanup(exit_reason, tmp_path, monke
         if exit_reason:
             raise exit_reason()
 
-    monkeypatch.setattr(live.smoke, "PROJECT", tmp_path)
     monkeypatch.setattr(live.installed, "deployment", fake_deployment)
     monkeypatch.setattr(live.state, "read_state", lambda _: runtime)
     monkeypatch.setattr(live, "check_snapshot", lambda *a: {})
     monkeypatch.setattr(live, "console", inside)
     if exit_reason:
         with pytest.raises(exit_reason):
-            live.run(SimpleNamespace(package=None))
+            live.run(SimpleNamespace(package=None, work_root=tmp_path / "build", model="Qwen3.8-27B"))
     else:
-        live.run(SimpleNamespace(package=None))
+        live.run(SimpleNamespace(package=None, work_root=tmp_path / "build", model="Qwen3.8-27B"))
     assert closed == [True]
     assert not list((tmp_path / "build").iterdir())
     assert secret not in capsys.readouterr().out
@@ -125,7 +125,8 @@ async def test_query_uses_new_or_previous_conversation_and_validates_tool(monkey
     follow = await live.query("http://localhost", "test-secret", "follow", "追问", previous)
     assert [r["content"] for r in new] == ["另问"]
     assert [r["content"] for r in follow] == ["初次", "追问"] and len(previous) == 1
-    assert "test-secret" not in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "test-secret" not in output and json.loads(output.splitlines()[-1])["problem"] == "没有调用资料工具"
     with pytest.raises(ValueError):
         await live.query("http://localhost", "", "tool", "web_open https://example.test", [])
 
@@ -165,61 +166,7 @@ def test_vision_release_must_belong_to_fresh_foreground_preemption(entered, acce
             latency._measure_wave(active, events, entry, prior, prefill="any")
 
 
-async def test_each_section_uses_a_fresh_pair_of_questions(monkeypatch, capsys):
-    calls = []
-
-    async def probe(gateway, key, command, argument, messages, problems):
-        calls.append((command, argument, messages))
-        if command == "follow":
-            problems.append({"question": argument, "reason": "没有调用资料工具"})
-        return [argument]
-
-    monkeypatch.setattr(live, "query", probe)
-    await live.sections("http://localhost", "private", "")
-    expected = []
-    for primary, boundary in live.SECTIONS.values():
-        expected.extend([("ask", primary, []), ("follow", boundary, [primary])])
-    assert calls == expected
-    output = capsys.readouterr().out
-    assert '"needsReview": true' in output and output.count("没有调用资料工具") == len(live.SECTIONS)
-    with pytest.raises(ValueError):
-        await live.sections("http://localhost", "private", "未知")
-
-
-def test_benchmark_runs_one_profile_at_a_time_and_cleans_snapshot(monkeypatch, tmp_path):
-    gateway = "http://127.0.0.1:19003"
-    runtime = {"runId": "test", "endpoints": {"gateway": gateway, "admin": "http://127.0.0.1:19004"}}
-    events = []
-
-    @contextmanager
-    def deployment(cli, root, args, snapshot, *, key):
-        events.append((root.name, args.hybrid))
-        if snapshot:
-            assert snapshot.read_bytes() == b"export"
-        runtime["configPath"] = str(root / "home/config/vastarmorai.json")
-        try:
-            yield args, gateway, root / "home/data/profile/materials.sqlite3", "local-login"
-        finally:
-            events.append((root.name, "closed"))
-
-    async def measure(gateway, db):
-        return db.parents[3].name
-
-    monkeypatch.setattr(live.smoke, "PROJECT", tmp_path)
-    monkeypatch.setattr(live.installed, "deployment", deployment)
-    monkeypatch.setattr(live.state, "read_state", lambda _: runtime)
-    monkeypatch.setattr(live, "check_snapshot", lambda *_: {"running": False, "hybridStatus": "ready"})
-    monkeypatch.setattr(live, "status", lambda args: {"hybridStatus": "ready" if args.hybrid else "disabled"})
-    monkeypatch.setattr(live.sys, "stdin", io.StringIO("benchmark\n"))
-    monkeypatch.setattr(live, "save_snapshot", lambda client, db, dest: dest.write_bytes(b"export"))
-    monkeypatch.setattr(live.materials_benchmark, "measure", measure)
-    monkeypatch.setattr(live.materials_benchmark, "compare", lambda old, new: int((old, new) != ("control", "stack")))
-    live.run(SimpleNamespace(package=None, hybrid=True))
-    assert events == [("stack", True), ("stack", "closed"), ("control", False), ("control", "closed")]
-    assert not list((tmp_path / "build").iterdir())
-
-
-@pytest.mark.parametrize("extra", [300, 301])
+@pytest.mark.parametrize("extra", [300, 300.000001])
 def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch, capsys):
     start = latency.time.monotonic_ns() + 30_000_000_000
     requests = []
@@ -227,11 +174,11 @@ def test_vision_p95_requires_twenty_fresh_releases(extra, tmp_path, monkeypatch,
     events = []
 
     def request(chat, model):
-        assert model == "SmartXH"
+        assert model == latency.model_presets.DEFAULT
         number = len(requests) - latency.TRIALS - 1
         requests.append(number)
         if number < 0:
-            return "warm", 100
+            return f"warm{number}", 100
         stamp = start + 100 * number
         entries[str(number)] = (stamp + 10, stamp + 50, 1, 2)
         events.extend(latency._VisionEvent(stamp + t, kind, "validity", number + 1, number + 71, 7)

@@ -352,7 +352,7 @@
         button('取消', oldDialog).click();
         expect(!confirmation() && deleted.length === 0, 'Cancel sent a deletion');
         // Reproduce the browser's queued close notification arriving after a reopen.
-        // Headless Chromium can defer its native animation-frame queue until after DOM capture.
+        // Headless Chrome can defer its native animation-frame queue until after DOM capture.
         deleteSelection().click();
         await tick();
         oldDialog.dispatchEvent(new Event('close'));

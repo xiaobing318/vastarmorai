@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import sqlite3
+import sys
 import threading
 from contextlib import closing
 from datetime import datetime
@@ -23,6 +24,21 @@ class CapturingStore:
 
     def submit(self, sample):
         self.samples.append(sample)
+
+
+@pytest.mark.parametrize("port", [80, 31812])
+async def test_metrics_authorization_resolves_only_default_http_port(port):
+    root = f"http://127.0.0.1:{port}"
+    reader = sampler.UsageSampler(CapturingStore(), root, identity(os.getpid()), "sample-run")
+    reader._bearer = b"local"
+    request = httpx.Request("GET", root + "/models")
+    await reader._authorize(request)
+    assert request.headers["Authorization"] == "Bearer local"
+    for foreign in (root.replace("http:", "https:"), "http://127.0.0.1:0", "http://127.0.0.1:31813"):
+        unexpected = httpx.Request("GET", foreign + "/models")
+        with pytest.raises(ValueError):
+            await reader._authorize(unexpected)
+        assert "Authorization" not in unexpected.headers
 
 
 def test_native_counter_format_preserves_exclusive_buckets():
@@ -50,6 +66,23 @@ def test_only_owned_listeners_are_used():
         assert sampler._listeners(record)[listener.getsockname()[1]] == (os.getpid(), record["createTime"])
         with pytest.raises(ValueError):
             sampler._listeners({**record, "createTime": record["createTime"] - 60})
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs per-process connections")
+def test_owned_root_socket_checks_both_endpoints_without_walking_other_processes(monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as listener, \
+            socket.create_connection(listener.getsockname()) as sender, listener.accept()[0] as receiver:
+        record = identity(os.getpid())
+        local, remote = sender.getsockname(), receiver.getsockname()
+        monkeypatch.setattr(sampler.psutil, "net_connections", lambda **kw: pytest.fail("host-wide enumeration"))
+        assert sampler._owned_connection(record, local, remote)
+        assert not sampler._owned_connection({**record, "createTime": 0}, local, remote)
+        monkeypatch.setattr(sampler.psutil, "net_connections", lambda **kw: [])
+        wrong = ("127.0.0.1", 0)
+        assert not sampler._owned_connection(record, wrong, remote)
+        assert not sampler._owned_connection(record, local, wrong)
+        receiver.close()
+        assert not sampler._owned_connection(record, local, remote)
 
 
 def model(name, state, port):

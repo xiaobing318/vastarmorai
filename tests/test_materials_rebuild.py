@@ -42,6 +42,7 @@ class _Scenario:
         self.repo = repository.Repository(self.db)
         self.repo.initialize(root / "seed")
         samples._publish(self.repo, samples._request(self.repo))
+        self.document, = build_snapshot(self.repo.snapshot()).documents
         self.cache = vector_store.cache_path(self.db)
         self.folder = state.state_dir(config, base=home / "state")
         self.runtime = dict(runId="c"*32, configPath=str(config), status="running", supervisor=dict(pid=2, createTime=2),
@@ -150,11 +151,19 @@ class _Scenario:
                     indexProgress=dict(total=self.total, done=self.total), embeddingModel=self.spec.model,
                     embeddingDimensions=self.spec.dimensions, embeddingDevice="cpu", embeddingReason="")
 
-    def request(self, _):
+    def request(self, _, model):
+        assert model == "Qwen3.8-27B"
         self.requests += 1
-        if self.requests == 21:
+        if self.requests == latency.TRIALS + 1:
             self.baseline()
         return str(self.requests), 10.
+
+    def entries(self, _, *, run_id, unique=None):
+        assert run_id == "c" * 32
+        if unique is None:
+            return {"last": (0, latency.IDLE_SECONDS * 10**9, 1, 2)}
+        assert unique == {str(i) for i in range(2, latency.TRIALS + 2)}
+        return {str(i): (2*i, 2*i + 1, 2*i, 2*i + 1) for i in range(2, self.requests + 1)}
 
     def embedding(self, *_, **kw):
         width = self.spec.dimensions
@@ -165,26 +174,34 @@ class _Scenario:
     @asynccontextmanager
     async def connect(self, *_):
         async def call(name, args):
+            assert name == "get_products_info" and args == {"query": self.document.title}
             self.queries += 1
             head = self.repo.head()
             stale = self.post == "reply" and self.removed
-            if self.post == "late_review" and self.queries == 6:
+            if self.post == "late_review" and self.removed:
                 self.change("review")
-            lost = self.post == "lost" and self.removed and self.queries == 4
-            path = installed.PROBES[args["query"]]
+            row = dict(relativePath=self.document.relative_path, sourceUrl=self.document.source_url, content="found")
+            if self.removed and self.post == "wrong_path":
+                row["relativePath"] = "Products/other.md"
+            if self.removed and self.post == "wrong_source":
+                row["sourceUrl"] = "https://example.invalid/"
+            if self.removed and self.post == "no_content":
+                row["content"] = " "
+            lost = self.post == "lost" and self.removed
             return SimpleNamespace(isError=False, structuredContent=dict(
                 materialsVersion=head.active + (self.post == "version" and self.removed), materialsEpoch=head.epoch + stale,
-                results=[] if lost else [dict(relativePath=path, content="found")]))
+                status="no_results" if lost else "ok", results=[] if lost else [row]))
         yield SimpleNamespace(session=SimpleNamespace(call_tool=call))
 
     def launch(self, route, *, fault=False):
         self.latency = route != "normal"
         client = SimpleNamespace(base_url=_ADMIN)
         if route == "live_index":
-            live.latency(client, _GATEWAY, self.db, "", "index")
+            live.latency(client, _GATEWAY, self.db, "", "index", model="Qwen3.8-27B")
             return 0
-        args = SimpleNamespace(latency=self.latency, start_request="test", probe_timeout=fault)
-        return installed.verify_hybrid(client, _GATEWAY, self.db, set(), "", args)
+        args = SimpleNamespace(model="Qwen3.8-27B", latency=self.latency, start_request="test", probe_timeout=fault)
+        document = installed._reader_document(self.db, self.repo.head())
+        return installed.verify_hybrid(client, _GATEWAY, self.db, document, "", args)
 
 
 @pytest.fixture
@@ -207,8 +224,9 @@ def scenario(tmp_path, monkeypatch):
         monkeypatch.setattr(latency, "startup_verified", lambda *_: True)
         monkeypatch.setattr(latency, "status", lambda _: dict(hybridStatus="paused", indexProgress=dict(done=1)))
         monkeypatch.setattr(latency, "_busy_stream", lambda *_: (1, "last"))
-        monkeypatch.setattr(latency, "_check_trace", lambda *_: True)
-        monkeypatch.setattr(latency, "_entries", lambda _: {"last": (0, 10**10)})
+        monkeypatch.setattr(latency, "_check_trace", lambda _, ids, *, run_id, model: (
+            run_id == "c" * 32 and model == "Qwen3.8-27B" and ids[-1] == "last"))
+        monkeypatch.setattr(latency, "_entries", case.entries)
         yield case
 
 
@@ -216,7 +234,7 @@ def scenario(tmp_path, monkeypatch):
 def test_stable_generation_replaced(scenario, route):
     assert scenario.launch(route) == 0
     assert scenario.triggered and scenario.removed and scenario.original != scenario.generation
-    assert scenario.queries == (0 if route == "live_index" else 6)
+    assert scenario.queries == (0 if route == "live_index" else 2)
 
 
 @pytest.mark.parametrize("route", _ROUTES)
@@ -247,12 +265,12 @@ def test_rebuild_rejects_changed_rows_or_target(scenario, route, drift):
 
 
 @pytest.mark.parametrize("route", ["normal", "latency"])
-@pytest.mark.parametrize("drift", ["reply", "version", "lost", "late_review"])
+@pytest.mark.parametrize("drift", ["reply", "version", "lost", "late_review", "wrong_path", "wrong_source", "no_content"])
 def test_rebuild_requires_matching_recall(scenario, route, drift):
     scenario.post = drift
     with pytest.raises((ValueError, AssertionError)):
         scenario.launch(route)
-    assert scenario.removed and scenario.queries >= 4
+    assert scenario.removed and scenario.queries == 2
 
 
 @pytest.mark.parametrize("fault", [

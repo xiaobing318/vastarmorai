@@ -14,10 +14,12 @@ import time
 
 import httpx
 from vastarmorai_mcp_materials import evidence_projection as evidence
+from vastarmorai_mcp_materials import manual_frames
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, optional_charts
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key
 
-from . import evidence_review, knowledge_decisions, knowledge_receipt, knowledge_retained, knowledge_store as store
+from . import evidence_review, knowledge_decisions, knowledge_frames, knowledge_receipt, knowledge_retained
+from . import knowledge_store as store
 from . import knowledge_projection, knowledge_understand as understand, knowledge_undo, review_safety
 from ..admin_auth import AdminError
 from .catalog import StaleRevision
@@ -25,7 +27,7 @@ from .knowledge_files import TABLE_READER, iter_fragments
 from .knowledge_images import chart_pair
 from .knowledge_projection import binding as _binding
 from .pipeline import analysis, contracts, markdown, markdown_history, progress
-from .pipeline.decisions import project_facts, proof_for_action
+from .pipeline.decisions import opinion_key, project_facts, proof_for_action, single_approval
 from .pipeline.readers import cpu as _cpu
 from .schema import encode
 from .reasoning_policy import compatible
@@ -59,31 +61,30 @@ def review(item: dict, command: dict) -> None:
     try:
         part = item["fragments"][position]
         if "kind" in command:
-            _review_at(item, part, action, command["kind"], number)
+            _review_at(item, position, action, command["kind"], number)
             return
         if "proofs" in part:
             raise ValueError("请按原始编号审核证据")
+        if action == "approve":
+            raise ValueError("该事实已处理或缺少独立复核依据")
         fact = part["approved" if action == "revoke" else "pending"].pop(number)
     except (KeyError, IndexError):
         raise ValueError("审核候选已变化，请刷新后重试") from None
     part.get("deferred", {}).pop(fact, None)
-    if action == "approve":
-        if fact in part["facts"] or veto_key(fact) in {veto_key(x) for x in part.get("rejected", ())}:
-            raise ValueError("该事实已处理")
-        part.setdefault("approved", []).append(fact)
-        part["facts"].append(fact)
-    else:
-        part.setdefault("rejected", []).append(fact)
-        item["revoke"] = [{"location": part["location"], "fact": fact}]
-        if action == "revoke":
-            part["facts"].remove(fact)
-            if fact in part.get("automatic", ()):
-                part["automatic"].remove(fact)
+    part.setdefault("rejected", []).append(fact)
+    item["revoke"] = [{"location": part["location"], "fact": fact}]
+    if action == "revoke":
+        part["facts"].remove(fact)
+        if fact in part.get("automatic", ()):
+            part["automatic"].remove(fact)
 
 
-def _review_at(item, part, action, kind, number):
+def _review_at(item, position, action, kind, number):
+    part = item["fragments"][position]
     original = item["skipLayout"]
     proof = proof_for_action(part, action, kind, number, original)
+    if action == "approve" and evidence.is_inference(part, kind, number):
+        opinion_key(item, position, kind, number, proof)
     value = evidence.values(part, kind)[number]
     decision = "approved" if action == "approve" else "rejected"
     if decision == "approved" and kind == "fact" and any(
@@ -250,7 +251,8 @@ def _defer_conflicts(parts: list[dict], omitted) -> None:
 def initial(item: dict, cancelled) -> dict:
     """Validate all originals, but publish no evidence until the model has supplied a summary."""
     visual = False
-    for fragment in iter_fragments(item["name"], item["data"], item["related"], cancelled=cancelled):
+    for fragment in iter_fragments(item["name"], item["data"], item["related"], cancelled=cancelled,
+                                   manual=True, frames=item.get("_frames")):
         visual |= fragment["image"] is not None
     return {"fragments": [], "overview": "", "state": "pending", "model": "", "hasVisual": visual}
 
@@ -283,7 +285,7 @@ def _up_to_date(item, processors, execution):
             and item.get("executionProcessor", item.get("processor")) == _policy(item, execution))
 
 
-def _resume(item, checkpoint, execution, cancelled, previous, identities):
+def _resume(item, checkpoint, execution, cancelled, previous, identities, retained=None):
     """Keep the source decisions separate from the current model's generated content."""
     binding = _binding(item)
     if not checkpoint or checkpoint.get("binding") != binding:
@@ -300,28 +302,40 @@ def _resume(item, checkpoint, execution, cancelled, previous, identities):
     if synthesizing and item.get("digest") and sha256(item["data"]).hexdigest() != item["digest"]:
         raise ValueError("待综合的原件已变化，无法沿用已核准的内容")
     ready = False
+    reusable = None
     if (prior and checkpoint.get("skipLayout") and reader.items() <= checkpoint.items()
             and (checkpoint.get("projector") == projector or not any(p["visual"] for p in prior))):
         current = signature(prior, execution)
         same_reader = checkpoint.get("_reader") == signature(prior, identities)
         ready = synthesizing and same_reader and progress.valid_synthesis(checkpoint, checkpoint["skipLayout"])
         if checkpoint.get("processor") == current and (not synthesizing or ready):
-            return checkpoint
+            reusable = checkpoint
         complete = checkpoint["fragments"]
         # A gap being held for the next round is not a new page in flight.
         visited = len(complete) + sum(len(checkpoint.get(k, ())) for k in ("empty", "missing", "unavailable"))
         if (not synthesizing and same_reader and visited < len(prior)
                 and progress.review_started([*complete, checkpoint.get("verifying", {})])):
-            return {**checkpoint, "processor": current}
+            reusable = {**checkpoint, "processor": current}
+    sealed = isinstance(retained, knowledge_retained.PhysicalLimits)
+    if reusable is not None:
+        if not sealed or retained.bind(dict(item, skipLayout=checkpoint["skipLayout"], fragments=prior,
+                                            skipDetails=[]), checkpoint=True):
+            return reusable
 
     # Only the private checkpoint keeps the omitted text, for conflict checks. After
     # a cutover, recover it from the original without rendering or inferring again.
     layout = list(iter_fragments(item["name"], item["data"], item["related"], outline=True, outline_text=True,
-                                 cancelled=cancelled))
+                                 cancelled=cancelled, manual=True, frames=item.get("_frames")))
     digest = item.get("digest") or sha256(item["data"]).hexdigest()
     assets = [{"name": k, "digest": sha256(v).hexdigest()} for k, v in item["related"].items()]
-    layout_id = knowledge_projection.layout_id(digest, assets, layout)
+    layout_id = knowledge_projection.layout_id(digest, assets, layout, item.get("_frames"))
+    if sealed:
+        retained.bind(dict(item, relatedDigests=assets, skipLayout=layout_id, fragments=layout, skipDetails=[]))
     text = {part["location"]: part.pop("text") for part in layout}
+    if reusable is not None:
+        if layout != prior or layout_id != checkpoint["skipLayout"]:
+            raise ValueError("原件布局已变化，请核对后重新理解")
+        return reusable
     if ready and layout == prior and layout_id == checkpoint["skipLayout"]:
         return {**checkpoint, "processor": signature(layout, execution)}
     result = {**reader, "fragments": [], "processor": signature(layout, execution), "binding": binding, "layout": layout,
@@ -483,7 +497,8 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
     source = item["name"], item["data"], item["related"]
     cpu = partial(_cpu, pool)
     execution = execution or identities
-    resumed = await cpu(_resume, item, checkpoint, execution, cancelled, None if reprocess else previous, identities)
+    resumed = await cpu(_resume, item, checkpoint, execution, cancelled, None if reprocess else previous, identities,
+                        retained)
     column_reader = _column_reader(item, checkpoint, previous, replacement)
     if item["name"].lower().endswith(".xlsx"):
         resumed["columnReader"] = column_reader
@@ -527,7 +542,8 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
             i = positions[location]
             if pages is None:
                 pages = await cpu(iter_fragments, *source, completed=i, resume_at=location, skip=skip,
-                                  cancelled=cancelled, product_columns=column_reader)
+                                  cancelled=cancelled, product_columns=column_reader,
+                                  manual=True, frames=item.get("_frames"))
                 streams.enter_context(closing(pages))
             fragment = await cpu(next, pages, None)
             if not fragment or fragment["location"] != location:
@@ -589,6 +605,9 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                             reasons[label] = "empty"
                     await cpu(save, checkpoint)
                     continue
+            if len(results) > 1:
+                # A chart and its crop share a frame, including a resumed paired result.
+                denied = review_safety.frames(results, denied)
             for offset, (part, source_part) in enumerate(zip(results, group)):
                 if capture:
                     capture.observe(source_part, part.get("safety"))
@@ -612,18 +631,22 @@ async def interpret(item, previous, checkpoint, identities, generate, save, canc
                         part["chart"] = True
                         part["pending"] = []
                     _prepare(part, previous_part, checkpoint["skipLayout"])
-                if part["pending"] or part.get("_observations") or part["records"]:
+                if review_safety.held(part):
+                    part.pop("_review", None)
+                    project_facts(part, checkpoint["skipLayout"], dict.fromkeys(part["pending"], review_safety.REASON))
+                elif part["pending"] or part.get("_observations") or part["records"]:
                     checkpoint["verifying"] = part
                     if len(results) > 1 and not offset:
                         checkpoint["_paired"] = results[1:]
                     await cpu(save, checkpoint)
                     if checks is None:
                         original = await cpu(reload) if reload else item
-                        if original["data"] != item["data"] or original["related"] != item["related"]:
+                        if (original["data"] != item["data"] or original["related"] != item["related"]
+                                or original.get("frameSet") != item.get("frameSet")):
                             raise StaleRevision("复核原件已变化")
                         reread = await cpu(iter_fragments, original["name"], original["data"], original["related"],
                                            completed=i, resume_at=location, skip=skip, cancelled=cancelled,
-                                           product_columns=column_reader)
+                                           product_columns=column_reader, manual=True, frames=original.get("_frames"))
                         checks = streams.enter_context(closing(reread))
                     evidence = await cpu(next, (page for page in checks if page["location"] == location), None)
                     if location in text_only:
@@ -752,6 +775,15 @@ class KnowledgeWorker:
             raise StaleRevision("已跳过变化、撤下或重新审核的条目")
         return existing
 
+    def _approval(self, job):
+        if len(job["items"]) != 1 or job.get("batchId"):
+            raise ValueError("每次只能核准一条录入资料")
+        current = self._current(job["items"][0])
+        if current["revision"] != job["baseRevision"]:
+            raise StaleRevision("当前资料版本已变化，请刷新后重新确认")
+        key = single_approval(self.repository, current, job.get("fragment"), job.get("kind"), job.get("fact"))
+        return current, key
+
     @staticmethod
     def _refresh(job, previous):
         return (job["action"] == "enrich" and not job.get("batchId") and not job.get("retryReading")
@@ -763,6 +795,8 @@ class KnowledgeWorker:
         if not _up_to_date(previous, processors, self.vision.execution or identities):
             return False
         limits = knowledge_retained.read(self.queue, previous, history)
+        if isinstance(limits, knowledge_retained.PhysicalLimits):
+            limits.bind(previous, knowledge_decisions.PublishedSafety(self.repository.path).load_original)
         return knowledge_retained.covered(previous, draft, limits)
 
     def _replacement(self, item):
@@ -783,6 +817,8 @@ class KnowledgeWorker:
         if cancelled():
             raise CancelledError
         revision = (await cpu(self.repository.head)).revision if identities else None
+        if revision is not None and getattr(history, "revision", revision) != revision:
+            raise _Pause
         refresh = False
 
         def positions(draft):
@@ -797,11 +833,14 @@ class KnowledgeWorker:
                     raise _Pause
 
         if action == "import" and not item["expected"]:
-            result = await cpu(initial, await cpu(self.queue.load, job, index), cancelled)
-        elif action in ("approve", "reject", "revoke"):
+            loaded = await cpu(self.queue.load, job, index)
+            await cpu(knowledge_frames.prepare, self.queue, job, index, loaded, cancelled)
+            result = await cpu(initial, loaded, cancelled)
+        elif action == "approve":
+            await cpu(self._approval, job)
+            result = {"state": "ready"}
+        elif action in ("reject", "revoke"):
             result = await cpu(self._current, item)
-            if action == "approve" and result["revision"] != job["baseRevision"]:
-                raise StaleRevision("当前资料版本已变化，请刷新后重新确认")
             review(result, job)
         else:
             # A confirmed replacement may lift the withdrawal, never grant an
@@ -811,6 +850,7 @@ class KnowledgeWorker:
             execution = self.vision.execution or identities
             job["attemptPolicy"] = _policy(previous or item, execution)
             item = await cpu(self.queue.load, job, index)
+            await cpu(knowledge_frames.prepare, self.queue, job, index, item, cancelled)
             capture = await cpu(knowledge_retained.Capture, previous or replacement, item)
             checkpoint = await cpu(self.queue.read, job, index)
             refresh = self._refresh(job, previous)
@@ -968,6 +1008,25 @@ class KnowledgeWorker:
         if not job.get("batchId") and knowledge_receipt.legacy_published(self.repository, job):
             self.checked = None
             return True
+        if action == "approve":
+            from . import review_manual
+
+            # A completed checkpoint may have been prepared under weaker rules.
+            # Rebuild from the original decision and issue the normal one-use receipt.
+            item, key = await asyncio.to_thread(self._approval, job)
+            intent = partial(knowledge_receipt.prepare, self.queue, job)
+            with self.scheduler.knowledge_work(publish=True):
+                if key:
+                    review_manual.apply(self.repository, self.scheduler.publisher, version=item["version"],
+                                        revision=job["baseRevision"], decisions={key: "accept"},
+                                        cancelled=cancelled, intent=intent)
+                else:
+                    review(item, job)
+                    item.update(expected=item["digest"], expectedStamp=item["stamp"], baseRevision=job["baseRevision"])
+                    store.publish(self.repository, self.scheduler.publisher, [item], cancelled, intent=intent,
+                                  expected_revision=job["baseRevision"])
+                knowledge_undo.recover(self.queue)
+            return False
         items = []
         identities = None
         stale = set()
@@ -990,6 +1049,8 @@ class KnowledgeWorker:
                     continue
             elif action == "reprocess":
                 previous = self._current(entry)
+            if manual_frames.required(entry) and (action in ("enrich", "reprocess") or job.get("replacement")):
+                entry = self.queue.bound(job, i)
             source = entry
             # An explicit empty decision is terminal for the bound original. It has
             # no generated evidence to invalidate when the model or level changes.
@@ -1060,8 +1121,6 @@ class KnowledgeWorker:
         with self.scheduler.knowledge_work(publish=True):
             if identities and not self.vision.current():
                 raise _Pause
-            if action == "approve" and self.repository.head().revision != job["baseRevision"]:
-                raise StaleRevision("当前资料版本已变化，请刷新后重新确认")
             if job.get("batchId") and items:
                 store.publish(self.repository, self.scheduler.publisher, items, stop_publish,
                               intent=partial(knowledge_undo.prepare, self.queue, job))

@@ -20,7 +20,7 @@ from vastarmorai_mcp_materials import database, evidence_projection as evidence
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, optional_charts
 
 from . import evidence_review, knowledge_understand as understand, official_store, reviews, reviews_cache, vision_model
-from . import official_wait, review_overlap, review_safety
+from . import official_history, official_wait, review_overlap, review_safety
 from .catalog import StaleRevision
 from .knowledge_files import SUPPORTED_SUFFIXES, TABLE_READER, iter_fragments
 from .knowledge_images import chart_pair
@@ -44,6 +44,10 @@ _FAILURES = (ValueError, OSError, RuntimeError, sqlite3.Error, httpx.HTTPError)
 
 class _EndTurn(Exception):
     """A complete window is durable. Leave this document in the queue without cancelling siblings."""
+
+
+class _StaleCheckpoint(StaleRevision):
+    """A saved position or cursor cannot be resumed on the selected original."""
 
 
 def request(scheduler, revision: str) -> None:
@@ -80,11 +84,7 @@ def _enabled(repository, queue) -> bool:
     if rollback:
         return False
     with database.reader(repository.path) as db:
-        return bool(db.execute(
-            "SELECT 1 FROM documents WHERE version=? AND section!='Knowledge' "
-            "AND (json_extract(source,'$.understanding') IS NOT NULL OR "
-            "json_extract(source,'$.htmlSha256') IS NOT NULL) LIMIT 1", (database.read_head(db).active,),
-        ).fetchone())
+        return official_wait.has_website(db, database.read_head(db).active)
 
 
 def _originals(repository, record, errors):
@@ -161,7 +161,7 @@ def _parts(repository, record, errors, saved, gaps=None):
                     if previous := saved.pop(number, None):
                         label = position["location"]
                         if any(previous.get(k) != v for k, v in source.items()) or previous["location"] != label:
-                            raise StaleRevision("官网原件位置已变化")
+                            raise _StaleCheckpoint("官网原件位置已变化")
                         skip.add(label)
                         matched.add(number)
             with closing(iter_fragments(name, data, skip=skip)) as pages:
@@ -170,7 +170,7 @@ def _parts(repository, record, errors, saved, gaps=None):
                     while offset in matched:
                         offset += 1
                     if offset in saved:
-                        raise StaleRevision("官网原件位置已变化")
+                        raise _StaleCheckpoint("官网原件位置已变化")
                     detail = None
                     if fragment["records"] and fragment["location"].endswith(" 总览"):
                         detail = next(pages, None)
@@ -191,7 +191,7 @@ def _parts(repository, record, errors, saved, gaps=None):
         except ValueError:
             errors.append(f"{name} 有无法解码的内容，请对照原件")
     if saved:
-        raise StaleRevision("已处理的官网原件缺失或片段数量已变化")
+        raise _StaleCheckpoint("已处理的官网原件缺失或片段数量已变化")
 
 
 async def _wave(operations):
@@ -351,14 +351,29 @@ def _saved(parts, ready, gaps, attempt, visual):
     return saved
 
 
-def _park(data, identities):
-    """When an active copy needs no work, retain only source-bound limits for a future pass."""
+def _bound_draft(data, identities, base, *, reset=False):
+    """Only a verified hold on this source and layout can cross a retry boundary."""
     draft = _restore(data)
     origin, binding = identities
-    record = {"origin": origin}
-    if (draft.get("_origin") != origin or draft.get("binding") != binding
-            or draft.get("_layout") != 2 and draft.get("_layoutKey") != _layout_key(record)):
+    if draft.get("_origin") != origin or draft.get("binding") != binding:
+        return {}
+    current = draft.get("_layoutKey") == official_wait.layout_key(origin)
+    if reset or base is not None and draft.get("_round") != base:
+        if not current or not (denied := review_safety.restrictions(draft)):
+            return {}
+        return {"_round": base, "_holds": review_safety.pack(denied)}
+    if current or draft.get("_layout") == 2 and "_layoutKey" not in draft:
+        return draft
+    return {}
+
+
+def _park(data, identities, *, base=None, reset=False):
+    """When an active copy needs no work, retain only source-bound limits for a future pass."""
+    draft = _bound_draft(data, identities, base, reset=reset)
+    if not draft:
         return None
+    origin, binding = identities
+    record = {"origin": origin}
     gaps = _terminal(record, draft)
     gaps.update(_unfinished(draft))
     denied = review_safety.restrictions(draft)
@@ -368,6 +383,18 @@ def _park(data, identities):
     positions = {key: {k: gap[k] for k in fields if k in gap} for key, gap in gaps.items()}
     return _checkpoint({"_origin": origin, "binding": binding, "_layoutKey": _layout_key(record),
                         "_round": draft.get("_round", ""), "_gaps": positions, "_holds": review_safety.pack(denied)})
+
+
+def park_saved(db, path, identities, base, *, reset=False):
+    """Compact the private row inside the transaction owning this round."""
+    data = official_history.select(db, path, identities)
+    if not data:
+        return
+    limits = _park(data, identities, base=base, reset=reset)
+    if not limits:
+        db.execute("DELETE FROM official_drafts WHERE path=?", (path,))
+    elif limits.encode() != data:
+        db.execute("UPDATE official_drafts SET data=? WHERE path=?", (limits, path))
 
 
 def _miss(previous, outcome, image, visual):
@@ -402,6 +429,20 @@ def _miss(previous, outcome, image, visual):
     return row
 
 
+def _held_position(record, part):
+    """Resolve the ledger against the real member and position, even on an unprocessed edition."""
+    limits = record.get("denials")
+    if not limits or (part["url"], part["name"]) == (record.get("url"), "正文.md"):
+        return ""
+    return limits.unsafe_judgment(part)
+
+
+def _article_held(denied, url):
+    # One excluded paragraph bars the entire window, even beyond the first 4000 characters.
+    # A linked Markdown file can have the same name and bytes as the article.
+    return any(key[:2] == (url, "正文.md") for key in denied)
+
+
 async def interpret(repository, record, visual, generate, draft, save, width=1, pool=None, *, attempt=1,
                     yield_turn=lambda: False):
     """Read a full pass, then retry only unresolved physical positions on the next pass."""
@@ -425,14 +466,21 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
         # chart crop proves the picture was sent. An unsupported row does not.
         crop = gaps.get(str(index + 1)) if detail else None
         paired = bool(crop and crop["reason"] == "missing")
-        for number, view in enumerate((fragment, detail) if detail else (fragment,)):
+        views = [fragment, detail] if detail else [fragment]
+        for number, view in enumerate(views):
             prior = gaps.get(str(index + number))
             if prior and (prior["location"] != view["location"] or any(prior.get(k) != v for k, v in source.items())
                           or prior.get("imageAttempts") and not view.get("image")):
-                raise StaleRevision("官网原件位置已变化")
+                raise _StaleCheckpoint("官网原件位置已变化")
             if (prior and image and prior["reason"] == "missing" and "imageAttempts" not in prior
                     and (paired or not view["text"].strip() and not view.get("records"))):
                 gaps[str(index + number)] = {**prior, "imageAttempts": prior["attempts"]}
+        # Preserve the independent first read and its actual image budget. A refusal
+        # follows the full frame (including its crop) before any result can be reused.
+        site = {**source, "location": fragment["location"], "visual": image}
+        key = frame_key(site)
+        if denied.get(key) != "blocked" and (verdict := _held_position(record, site)):
+            denied[key] = verdict
         gap = gaps.get(str(index))
         if detail and not visual and not crop and gap and gap.get("textOutcome"):
             # Rebuild the unsent crop marker from the verified pair, without rereading the records.
@@ -447,8 +495,7 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
             raise RuntimeError("待补图文位置与送图记录不符")
         pixels_only = bool(gap and gap.get("textOutcome") == "empty")
         if pixels_only and (not image or not visual):
-            raise StaleRevision("待补图像已变化")
-        views = [fragment, detail] if detail else [fragment]
+            raise _StaleCheckpoint("待补图像已变化")
         reason = ""
         results = []
         try:
@@ -482,7 +529,7 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
                 # Omit concluded text, retaining the full native rows for independent review.
                 view = {**view, "text": ""}
             if any(view[k] != result.get(k, view[k]) for k in ("location", "text")):
-                raise StaleRevision("官网原件位置已变化")
+                raise _StaleCheckpoint("官网原件位置已变化")
             gaps.pop(key, None)
             part = {"location": view["location"], "text": view["text"], "summary": result["summary"],
                     "pending": result.get("pending", []), "uncertain": result.get("uncertain", "")}
@@ -563,15 +610,16 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
     if excluded:
         require_evidence(valid, excluded)
     review_safety.apply(valid, denied=denied)
-    withheld = review_safety.frames(valid)
+    withheld = review_safety.frames(valid, denied)
     usable = [part for part in valid if part["summary"] and frame_key(part) not in withheld]
     descriptions = []
     if not usable:
         draft["overview"] = ""
     elif not draft.get("overview"):
         descriptions.append(("overview", contracts.request("synthesize", understand.synthesize, fragments=usable)))
-    if body_excluded or any(part.get("name") == "正文.md" and frame_key(part) in withheld for part in valid):
+    if body_excluded or _article_held(withheld, record.get("url")):
         draft.pop("difference", None)
+        draft.pop("comparison", None)
     elif record.get("previousBody") and record["body"] and not draft.get("difference"):
         offset = record.get("comparisonOffset", 0)
         comparison = {"前版": record["previousBody"][:4000], "本版": record["body"][offset:offset + 4000]}
@@ -624,12 +672,31 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
     checked = draft.setdefault("_checked", {})
     parts = draft["fragments"]
     blocked = blocked_frames(draft)
+    denied = review_safety.restrictions(record, draft)
 
     original = draft.get("binding", "")
     extras = draft.get("_supplement", [])
     optional = optional_charts(parts, draft.get("skipped", ()))
 
+    # Synthesis precedes review. Older cursors can already contain a review
+    # refusal, while a hold from the first read was excluded from synthesis.
+    if any(review_safety.held(p) and p.get("summary") and
+           (p.get("_review") or isinstance(p.get("actualByStage"), dict) and "verify" in p["actualByStage"])
+           for p in parts):
+        draft["overview"] = ""
+
+    def replace(index, part):
+        if part.get("summary") and review_safety.held(part) and not review_safety.held(parts[index]):
+            draft["overview"] = ""
+        parts[index] = part
+
     async def verify(index, part):
+        if verdict := _held_position(record, part):
+            review_safety.restrict(part, verdict)
+        review_safety.inherit(part, denied)
+        # Native chart records otherwise bypass the proposal filter below.
+        if review_safety.held(part):
+            return []
         key = frame_key(part)
         if key in blocked and key not in optional and not part.get("pending"):
             return []
@@ -645,9 +712,20 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
             if not extras:
                 pending.extend(text for text in previous if text not in pending)
             pending.extend(text for text in reviews.attachment_candidates(record, part) if text not in pending)
-        part["candidates"] = pending.copy()
+        values = part.get("candidates", ())
+        start = extras[index] if extras else 0
+        if extras and None in values:
+            # Sparse exports preserve the original indices of issued proofs.
+            # New attachment readings must be appended beyond those positions.
+            prior = [text for text in values if text is not None]
+            if len(prior) < start or prior != pending[:len(prior)]:
+                raise ValueError("补录前的核验证据位置已变化")
+            start += len(values) - len(prior)
+            part["candidates"] = [*values, *pending[len(prior):]]
+        else:
+            part["candidates"] = pending.copy()
         rows = part.get("rows", [])
-        part["rows"] = [*rows, *([0] * (len(pending) - len(rows)))]
+        part["rows"] = [*rows, *([0] * (len(part["candidates"]) - len(rows)))]
         reviews.attachment_rows(part)
         if not pending and not part.get("_observations") and not part.get("records"):
             return []
@@ -666,10 +744,10 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
                 eligible.append((row["index"] if "index" in row else pending.index(text), text, row["id"]))
 
         async def progress(updated):
-            parts[index] = updated
+            replace(index, updated)
             await _persist(pool, save, draft)
 
-        active = [text for number, text, _ in eligible if not extras or number >= extras[index]]
+        active = [text for number, text, _ in eligible if not extras or number >= start]
         if active or not extras and (part.get("_observations") or part.get("records")):
             try:
                 fragment = await _cpu(pool, _original, repository, part, visual)
@@ -712,9 +790,11 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
         part = parts[index].copy()
         observing = bool(part.get("_observations"))
         proofs = await verify(index, part)
+        review_safety.inherit(part, denied)
+        part.pop("_review", None)
         part.pop("_scene", None)
         part.pop("_disputed", None)
-        parts[index] = part
+        replace(index, part)
         checked[str(index)] = proofs
         cursor = draft.get("_cursor", 0)
         while str(cursor) in checked:
@@ -730,9 +810,15 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
         # completed positions beyond its end, so always resume at the new cursor.
         if yield_turn():
             raise _EndTurn
-        await _wave(review(i) for i in range(start, min(start + width, len(parts))) if str(i) not in checked)
+        # A blind read or alignment can restrict the whole page. Settle that
+        # position before dispatching a sibling, while independent pages run in parallel.
+        window = {}
+        for i in range(start, min(start + width, len(parts))):
+            if str(i) not in checked:
+                window.setdefault(frame_key(parts[i]), i)
+        await _wave(review(i) for i in window.values())
     if draft.pop("_checked", {}) or draft.get("_cursor", 0) != len(parts):
-        raise StaleRevision("官网复核检查点不连续")
+        raise _StaleCheckpoint("官网复核检查点不连续")
     if any(map(review_safety.held, parts)):
         draft["skipOrigin"] = _layout_key(record)
 
@@ -759,8 +845,39 @@ def _restore(data):
 
 def _valid_comparison(value):
     return (all(type(value.get(k)) is int and value[k] >= 0 for k in ("version", "offset", "active", "epoch"))
-            and all(isinstance(value.get(k), str) for k in ("excerpt", "digest", "binding", "identity", "checksum"))
+            and all(isinstance(value.get(k), str) and value[k] for k in ("excerpt", "identity", "url", "previousPath"))
+            and all(isinstance(value.get(k), str) and len(value[k]) == 64
+                    for k in ("digest", "checksum", "binding", "origin", "previousOrigin", "previousBinding"))
             and len(value["excerpt"]) <= 4000 and sha256(value["excerpt"].encode()).hexdigest() == value["checksum"])
+
+
+def _private_comparisons(db, comparisons):
+    """Check only the two indexed originals of each window before pinning it across pruning."""
+    sql = "SELECT NULL,CAST(data AS BLOB) FROM official_drafts WHERE path IN (:path,:previousPath)"
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='official_source_holds'").fetchone():
+        sql += (" UNION ALL SELECT origin,CAST(data AS BLOB) FROM official_source_holds "
+                "WHERE (path=:path AND origin=:origin) OR (path=:previousPath AND origin=:previousOrigin)")
+    for path, value in comparisons.items():
+        bindings = {value["origin"]: value["binding"], value["previousOrigin"]: value["previousBinding"]}
+        for parked, data in db.execute(sql, {**value, "path": path}):
+            draft = _restore(data)
+            origin = draft.get("_origin")
+            if not isinstance(origin, str) or parked is not None and parked != origin:
+                break
+            if origin not in bindings:
+                continue
+            if (draft.get("binding") != bindings[origin] or draft.get("_layoutKey") != official_wait.layout_key(origin)
+                    or _article_held(review_safety.restrictions(draft), value["url"])):
+                break
+            if origin == value["previousOrigin"]:
+                # The current pass can still fill its own gaps. Never quote a prior unresolved passage.
+                gaps, skipped = draft.get("_gaps", {}), draft.get("skipped", [])
+                if (not isinstance(gaps, dict) or not isinstance(skipped, list)
+                        or any(not _valid_gap(g) or (g["url"], g["name"]) == (value["url"], "正文.md")
+                               for g in (*gaps.values(), *skipped))):
+                    break
+        else:
+            yield path, value
 
 
 def _valid_draft(draft, record):
@@ -821,6 +938,9 @@ def _valid_draft(draft, record):
                 or not all(isinstance(v, str) for v in part.get("deferred", {}).values())):
             return False
         if "_supplement" in draft and (i >= len(counts) or len(part["pending"]) < counts[i]):
+            return False
+        verdict = _held_position(record, part)
+        if verdict and part.get("safety") not in (verdict, "blocked"):
             return False
         if frame_key(part) in blocked:
             if (part["visual"] and (part["summary"] or part["uncertain"]) and frame_key(part) not in optional
@@ -896,10 +1016,12 @@ class OfficialWorker:
     def _save(self, path, draft, generation):
         data = _checkpoint(draft)
         with self.queue._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             if (self.queue.generation != generation or self.vision._stop.is_set() or self.scheduler._cancelled()
                     or self.repository.head().revision != self.revision):
                 raise _Pause
             progress.require_current(self.vision)
+            official_wait.require_writable(db, path)
             db.execute("INSERT OR REPLACE INTO official_drafts VALUES(?,?)", (path, data))
 
     def _failure(self, path, stage, error):
@@ -911,7 +1033,8 @@ class OfficialWorker:
         )
         try:
             with self.queue._db() as db:
-                db.execute("INSERT OR REPLACE INTO official_failures VALUES(?,?,?)", (path, stamp, attempts))
+                db.execute("INSERT OR REPLACE INTO official_failures(path,stamp,attempts,execution) VALUES(?,?,?,?)",
+                           (path, stamp, attempts, self.execution))
         except (sqlite3.Error, OSError, ValueError):
             # The staging store itself might be unavailable. Still advance
             # the in-memory queue and keep the last published edition.
@@ -924,17 +1047,19 @@ class OfficialWorker:
 
     def _resume(self, path, record):
         with self.queue._db() as db:
-            row = db.execute("SELECT CAST(data AS BLOB) FROM official_drafts WHERE path=?", (path,)).fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            if self.repository.head().revision != self.revision:
+                raise StaleRevision("官网资料已变化")
+            data = official_history.select(db, path, (record["origin"], record["binding"]))
         base = self.trials.get(record["origin"], {}).get("base", "")
         # An explicit retry starts a fresh round. Backfill and model changes do not.
         gaps = {} if base else _terminal(record, record, strict=True)
         readings = {}
         denied = review_safety.restrictions(record)
-        if row:
-            draft = _restore(row[0])
-            if (draft.get("binding") == record["binding"] and draft.get("_origin") == record["origin"]
-                    and draft.get("_round") == base
-                    and (draft.get("_layout") == 2 or draft.get("_layoutKey") == _layout_key(record))):
+        prior = record.get("supplement")
+        if data:
+            draft = _bound_draft(data, (record["origin"], record["binding"]), base)
+            if draft:
                 same = (draft.get("processor") == self.processor
                         or draft.get("_supplement") and draft.get("processor") in self.aliases)
                 if same and draft.get("_stamp") == record["stamp"] and _valid_draft(draft, record):
@@ -946,13 +1071,19 @@ class OfficialWorker:
                         return {**draft, "executionProcessor": self.execution}
                 denied = review_safety.restrictions(record, draft)
                 readings = draft.get("_readings", {})
-                gaps.update(_terminal(record, draft))
-                gaps.update(_unfinished(draft))
-        prior = record.get("supplement")
+                saved = _terminal(record, draft)
+                saved.update(_unfinished(draft))
+                # Supplement publication settles the entire checkpoint. Resolve
+                # any outstanding positions with their original budgets first.
+                if readings or any(gaps.get(key) != gap for key, gap in saved.items()):
+                    prior = None
+                gaps.update(saved)
         if prior and not base and prior["processor"] in self.aliases:
-            return {**prior, "_layout": 3, "_layoutKey": _layout_key(record), "_stamp": record["stamp"],
-                    "_round": base, "_origin": record["origin"], "executionProcessor": self.execution,
-                    "_supplement": [len(p.get("pending", ())) for p in prior["fragments"]]}
+            review_safety.seal(prior, {"_holds": review_safety.pack(denied)})
+            if denied.keys() <= review_safety.restrictions(prior).keys():
+                return {**prior, "_layout": 3, "_layoutKey": _layout_key(record), "_stamp": record["stamp"],
+                        "_round": base, "_origin": record["origin"], "executionProcessor": self.execution,
+                        "_supplement": [len(p.get("pending", ())) for p in prior["fragments"]]}
         if not self.vision.identities["visual"]:
             for key, gap in gaps.items():
                 if (gap["reason"] == "missing" and gap["attempts"] < MAX_ATTEMPTS
@@ -975,14 +1106,15 @@ class OfficialWorker:
         self.processor = _processor(self.vision.identities)
         self.execution = _processor(self.vision.execution or self.vision.identities)
         enabled = _enabled(self.repository, self.queue)
-        self.trials = official_wait.trials(self.queue) if self.queue.path.exists() else {}
+        self.trials = official_wait.recover_trials(self.queue)
         if enabled or any(t["base"] for t in self.trials.values()):
             self.stamps = {}
+            self.selected = {}
             self.aliases = frozenset(_processor(ids) for ids in compatible(self.vision.identities, self.vision.levels))
             parked = {}
             pending = partial(official_store.pending, self.repository, self.processor, parked=parked,
                               execution=self.execution, compatible=self.aliases, trials=self.trials, targeted_only=not enabled)
-            actual, paths = pending(retry=requested or bool(self.revisit), stamps=self.stamps)
+            actual, paths = pending(retry=requested or bool(self.revisit), stamps=self.stamps, selected=self.selected)
             if actual != revision:
                 raise StaleRevision("官网资料已变化")
             if requested:
@@ -996,15 +1128,26 @@ class OfficialWorker:
             self.isolate.intersection_update(paths)
             self.total = len(paths)
             with self.queue._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if self.repository.head().revision != revision:
+                    raise StaleRevision("官网资料已变化")
                 db.execute("CREATE TABLE IF NOT EXISTS official_drafts(path TEXT PRIMARY KEY,data TEXT) STRICT")
                 db.execute("CREATE TABLE IF NOT EXISTS official_differences(path TEXT PRIMARY KEY,data TEXT) STRICT")
-                db.execute("CREATE TABLE IF NOT EXISTS official_failures("
-                           "path TEXT PRIMARY KEY,stamp TEXT,attempts INTEGER) STRICT")
+                # Neither ordinary backfill nor a source switch owns an unsettled cutover.
+                reserved = set(official_wait.cutovers(db))
+                if reserved:
+                    paths = [p for p in paths if p not in reserved]
+                    self.paths = deque(paths)
+                    self.total = len(paths)
+                    for path in reserved:
+                        parked.pop(path, None)
                 if requested:
                     self.failures.clear()
                 stale = []
-                for path, stamp, attempts in db.execute("SELECT path,stamp,attempts FROM official_failures"):
-                    if self.stamps.get(path) == stamp:
+                for path, stamp, attempts, execution in official_wait.failure_rows(db, initialize=True).fetchall():
+                    if path in reserved:
+                        continue
+                    if self.stamps.get(path) == stamp and execution == self.execution:
                         self.failures[stamp] = max(attempts, self.failures.get(stamp, 0))
                     else:
                         stale.append((path,))
@@ -1021,22 +1164,29 @@ class OfficialWorker:
                 # A targeted retry after rollback did not inspect the other documents.
                 obsolete = set()
                 if enabled:
-                    obsolete = {r[0] for r in db.execute("SELECT path FROM official_drafts")} - set(paths)
-                for path in obsolete.intersection(parked):
-                    data, = db.execute("SELECT CAST(data AS BLOB) FROM official_drafts WHERE path=?",
-                                       (path,)).fetchone()
-                    limits = _park(data, parked[path])
-                    if limits:
-                        if limits.encode() != data:
-                            db.execute("UPDATE official_drafts SET data=? WHERE path=?", (limits, path))
-                        obsolete.remove(path)
-                db.executemany("DELETE FROM official_drafts WHERE path=?", ((p,) for p in obsolete))
-            self.comparisons = official_store.comparisons(self.repository, revision, paths, saved)
-            if saved != self.comparisons:
+                    obsolete = {r[0] for r in db.execute("SELECT path FROM official_drafts")} - set(paths) - reserved
+                else:
+                    for path, identities in parked.items():
+                        official_wait.park_owned(db, path, identities, self.trials[identities[0]])
+                if retained := obsolete.intersection(parked):
+                    # A retry may have registered after selection. Use the round under the queue lock.
+                    trials = official_wait.registered(db)
+                    for path in retained:
+                        origin, _ = parked[path]
+                        if trials.get(origin) == self.trials.get(origin):
+                            park_saved(db, path, parked[path], trials.get(origin, {}).get("base", ""))
+                    obsolete -= retained
+                for path in obsolete:
+                    official_history.select(db, path, None)
+            windows = official_store.comparisons(self.repository, revision, paths, saved)
+            self.comparisons = {}
+            if saved or windows:
                 with self.queue._db() as db:
-                    db.execute("DELETE FROM official_differences")
-                    db.executemany("INSERT INTO official_differences VALUES(?,?)",
-                                   ((p, _checkpoint(value)) for p, value in self.comparisons.items()))
+                    self.comparisons = dict(_private_comparisons(db, windows))
+                    if saved != self.comparisons:
+                        db.execute("DELETE FROM official_differences")
+                        db.executemany("INSERT INTO official_differences VALUES(?,?)",
+                                       ((p, _checkpoint(value)) for p, value in self.comparisons.items()))
         self.revision = revision
 
     async def step(self, probe, *, interleave=False):
@@ -1061,8 +1211,13 @@ class OfficialWorker:
                       for path, draft in self.batch.items() if "_disposition" not in draft}
             for copy in copies.values():
                 copy["reasoningEffort"] = vision.level
+                # Previously completed cursors can skip review on restart.
+                copy["fragments"] = [{k: v for k, v in part.items() if k != "_review"}
+                                     for part in copy["fragments"]]
             outcomes = {path: draft["_disposition"] for path, draft in self.batch.items() if "_disposition" in draft}
             origins = {path: self.batch[path]["_origin"] for path in copies}
+            retries = {path: (trial, self.execution, self.batch[path]["_stamp"])
+                       for path, key in origins.items() if (trial := self.trials.get(key)) and trial["base"]}
             proofs = {path: set(draft.get("_proofs", ())) for path, draft in self.batch.items()}
             try:
                 # Recheck even restored proofs. Never decode omitted pages under the publication gate.
@@ -1074,7 +1229,8 @@ class OfficialWorker:
                 with self.scheduler.knowledge_work(publish=True):
                     official_store.publish(self.repository, self.scheduler.publisher, self.revision, copies,
                                            lambda: self.scheduler._cancelled() or not vision.current(), proofs=proofs,
-                                           dispositions=outcomes, origins=origins, vetted=vetted)
+                                           dispositions=outcomes, origins=origins, vetted=vetted,
+                                           receipt=partial(official_wait.remember, self.queue, retries) if retries else None)
             except _FAILURES as exc:
                 # A crash after activation must not republish or charge an
                 # already accepted document. Retry failed batches individually.
@@ -1088,7 +1244,8 @@ class OfficialWorker:
             self.revision = ""
             successful = [(key, self.trials[key]["id"]) for key in origins.values() if key in self.trials]
             issued = [(path, origin, self.execution, self.batch[path]["_stamp"]) for path, origin in origins.items()]
-            official_wait.settle(self.queue, successful, published=issued)
+            paused = [(path, self.selected[path], self.trials[marker["binding"]]) for path, marker in outcomes.items()]
+            official_wait.settle(self.queue, successful, published=issued, paused=paused)
             self.first = False
             self.revisit.difference_update(self.batch)
             self.isolate.difference_update(self.batch)
@@ -1113,10 +1270,15 @@ class OfficialWorker:
             except _EndTurn:
                 yielded.add(path)
                 return None
-            except StaleRevision:
+            except StaleRevision as exc:
                 self.revision = ""
-                with self.queue._db() as db:
-                    db.execute("DELETE FROM official_drafts WHERE path=?", (path,))
+                # Reselect a changed edition or round without touching its newer checkpoint.
+                if isinstance(exc, _StaleCheckpoint) and self.queue.generation == generation:
+                    identities = self.selected[path]
+                    with self.queue._db() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if self.repository.head().revision == revision:
+                            official_wait.park_owned(db, path, identities, self.trials.get(identities[0]), reset=True)
                 raise
             except _FAILURES as exc:
                 failed.setdefault(path, ("read", type(exc).__name__))
@@ -1158,7 +1320,7 @@ class OfficialWorker:
         if trial and trial["base"] and not official_wait.disposition(record["source"], binding):
             # A rollback or activation before private settlement removed the authorization.
             # Use the serving edition's exclusions instead of replaying the private round.
-            official_wait.settle(self.queue, [(binding, trial["id"])])
+            official_wait.retire(self.queue, path, record, trial)
             self.trials.pop(binding)
             trial = None
         draft = await _cpu(pool, self._resume, path, record)
@@ -1174,10 +1336,15 @@ class OfficialWorker:
             return disposition(trial)
         previous = self.comparisons.get(path)
         comparison = None
-        if previous and previous["binding"] == record["binding"]:
+        holds = record["denials"].articles
+        if (previous and previous["binding"] == record["binding"] and previous["origin"] == binding
+                and binding not in holds and previous["previousOrigin"] not in holds
+                and not _article_held(review_safety.restrictions(draft), record["url"])):
             record["previousBody"] = previous["excerpt"]
             record["comparisonOffset"] = previous.get("offset", 0)
-            comparison = {**{key: previous[key] for key in ("version", "digest")}, "offset": record["comparisonOffset"]}
+            comparison = {key: previous[key] for key in ("version", "digest", "offset", "origin", "previousOrigin")}
+        else:
+            record["previousBody"] = ""
         if draft.get("comparison") != comparison:
             draft.pop("difference", None)
             draft.pop("comparison", None)

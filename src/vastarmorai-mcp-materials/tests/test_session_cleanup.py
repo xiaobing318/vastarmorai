@@ -99,7 +99,7 @@ def _paused_server(
     started, release, preview_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
     searched = threading.Event()
 
-    def current_head(path: Path) -> database.Head:
+    def current_head(index: DatabaseIndex) -> database.Head:
         if searched.is_set():
             # Only stall the version check after retrieval.
             searched.clear()
@@ -140,7 +140,7 @@ def _paused_server(
             monkeypatch.setattr(session, "_send_response", delayed_send)
         return (404, "", b"") if fail else (200, "image/png", b"\x89PNG\r\n\x1a\n")
 
-    monkeypatch.setattr(database, "head", current_head)
+    monkeypatch.setattr(DatabaseIndex, "_serving_head", current_head)
     monkeypatch.setattr(DatabaseIndex, "diagnostic_snapshot", lambda self: (0, ()))
     monkeypatch.setattr(DatabaseIndex, "refresh_if_changed", lambda self: False)
     mcp, index = create_mcp(replace(config, materials=replace(config.materials, database=tmp_path / "unused")))

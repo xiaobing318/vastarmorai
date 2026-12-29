@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from tests.evidence_fixtures import pending_reading
 from tests.test_knowledge_files import _pdf
 from tests.test_knowledge_projection import _EXTRA, _PAGE, _resume
 from tests.test_knowledge_readings import _blind, _proposal, _reading
@@ -49,12 +50,13 @@ async def test_recheck_original_after_a_gap_and_two_exports(repo, monkeypatch, t
         if not kw.get("json_object") and not image:
             return "设备说明"
         assert "ORIOLE" not in prompt
-        return _blind() if phase == "offer" else _blind(candidate)
+        return _blind() if phase == "offer" and action == "reject" else _blind(candidate)
 
     def start(repository):
         worker, probe = service.__wrapped__(repository, monkeypatch)
         worker.vision.identities["visual"] = "A"
         _select(worker.vision, "low")
+        pending_reading(worker.vision, lambda: phase == "offer" and action == "revoke")
         monkeypatch.setattr(knowledge_understand, "understand", understand)
         monkeypatch.setattr(vision_model, "deep_complete", complete)
         return worker, probe
@@ -126,8 +128,8 @@ async def test_recheck_original_after_a_gap_and_two_exports(repo, monkeypatch, t
             assert set(repo.confirmed_versions()) == {parent, version}
 
     repo = _migrate(repo, tmp_path / "first", version=repo.head().active if route == "skip" else None)
-    if route != "supplement":
-        assert store.entry(repo, uid)["reviewVetoes"][0]["rejected"] == [_LABEL]
+    assert "reviewVetoes" not in store.entry(repo, uid)
+    assert _LABEL.encode() not in repo.path.read_bytes()
     repo = _migrate(repo, tmp_path / "second", version=repo.head().active)
     assert store.original(repo, uid) == (data, {})
     start_version = repo.head().active
@@ -137,9 +139,12 @@ async def test_recheck_original_after_a_gap_and_two_exports(repo, monkeypatch, t
         item = await run("reprocess")
         part = item["fragments"][0]
         assert part["location"] == _FIRST and part["text"] == "1"
-        assert part["rejected"] == [_LABEL] and "reviewVetoes" not in item
+        assert "reviewVetoes" not in item
         if candidate != _FULL:
+            assert _LABEL not in str(part)
             assert visual_fact(candidate) in part["pending"] and part["automatic"] == ["1"]
+        else:
+            assert _LABEL in part["rejected"] and _LABEL not in part["pending"]
         assert not _search(repo)[0]
         assert _LABEL not in database.pair_raw(item)
 
@@ -158,7 +163,7 @@ async def test_recheck_original_after_a_gap_and_two_exports(repo, monkeypatch, t
     if route == "supplement":
         # A layout or pixel mismatch cannot be used to join the two views.
         prior["fragments"][0]["pixelDigest"] = "0" * 64
-        result["fragments"][0].pop("rejected")
+        result["fragments"][0].pop("rejected", None)
         with pytest.raises(ValueError, match="像素"):
             knowledge_decisions.inherit(repo, result, prior)
 

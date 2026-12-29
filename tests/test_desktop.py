@@ -667,6 +667,9 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     config.unlink()
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(Path(__file__).resolve().parents[1]), raising=False)
+    if frozen:
+        # Resolve the MSI path inside the window fixture's profile without consulting the host shell.
+        monkeypatch.setattr(desktop.lifecycle_gate, "local_app_data", lambda: Path(os.environ["LOCALAPPDATA"]))
     assert window.default
     calls = []
 
@@ -680,8 +683,7 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     window.begin()
     until(lambda: window.job is None)
     assert window.setup.welcome.isVisible() and not calls
-    assert all("导入" not in button.text() for button in window.setup.findChildren(QPushButton))
-    assert all("导入" not in action.text() for action in window.menuBar().actions()[0].menu().actions())
+    assert not window.setup.import_materials.isEnabled() and not window.import_action.isEnabled()
     checks = window.setup.table
     assert checks.rowCount() == 4
     paths = {checks.item(i, 1).text(): checks.item(i, 2).text() for i in range(checks.rowCount())}
@@ -696,6 +698,7 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     until(lambda: window.job is None)
     assert not window.setup.welcome.isVisible() and calls == [True]
     assert window.setup.form.isVisible() and window.maintenance.isEnabled()
+    assert window.setup.import_materials.isEnabled() and window.import_action.isEnabled()
     assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "auto"
     assert set(window.setup.fields) == {"installDirectory", "modelsRoot", "modelsPreset"}
     assert set(window.setup.embedding_fields) == {"modelsPreset"}

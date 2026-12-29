@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import closing
 import math
 import sqlite3
@@ -16,10 +15,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests import retrieval_benchmark
-from tests.retrieval_benchmark import (
-    Case, Corpus, compare_models, evidence_rank, questions, report, synchronized_cases, vector_hit,
-)
 from vastarmorai_mcp_materials import materials, retrieval, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
@@ -55,45 +50,10 @@ transcription_status = "not_required"
 +++
 # {title}
 
-技术研发在上海和深圳。''', encoding="utf-8")
+技术研发记录。''', encoding="utf-8")
         store = Repository(root / "materials.sqlite3")
         store.initialize(root / "seed")
         yield store
-
-
-def test_questions_are_distinct_and_grounded_in_verified_content():
-    cases = questions() + questions(holdout=True)
-    assert len(cases) == len(set(case.query for case in cases)) == 150
-    assert Counter(case.group for case in questions()) == {
-        "natural": 60, "driver": 15, "exact": 25, "conflict": 5, "withdrawn": 4, "unverified": 4, "absent": 7,
-    }
-    docs = {d.relative_path: d for d in Corpus(set()).pinned.documents}
-    for case in cases:
-        if case.group == "absent":
-            assert case.path in materials.CATEGORY_DIRECTORIES
-            continue
-        doc = docs[case.path]
-        if case.group == "unverified":
-            assert not list(retrieval.document_keys(doc))
-        else:
-            assert materials._evidence_status(doc.metadata) == "verified"
-            if case.group != "withdrawn":
-                assert case.supports(doc.content_body or doc.body)
-
-
-def test_synchronized_annotations_preserve_the_original_benchmark():
-    original = questions() + questions(holdout=True)
-    updated = synchronized_cases(original)
-    changes = []
-    for before, after in zip(original, updated, strict=True):
-        assert before == replace(after, evidence=before.evidence)
-        if before != after:
-            assert "-" not in (before.evidence, after.evidence)
-            changes.append(before.evidence.replace(" ", "") == after.evidence.replace(" ", ""))
-    assert Counter(changes) == {True: 5, False: 3}
-    assert original == questions() + questions(holdout=True)
-    with pytest.raises(ValueError, match="Unmatched evidence"):
-        synchronized_cases(questions())
 
 
 def test_prompts_respect_multibyte_budget_and_do_not_split_characters():
@@ -174,7 +134,7 @@ def test_fusion_preserves_identity_and_filters_weak_or_unrelated_scores(reposito
     scores = retrieval.vector_scores(VECTOR, ["a", "b"], {"a": [SECOND, VECTOR], "b": [SECOND]})
     assert scores == {"a": 1.0, "b": 0.0}
     assert retrieval.fuse(["a", "a", "b"], ["b", "c"]) == ["b", "a", "c"]
-    q = materials._prepare_query("你们在哪些城市搞技术开发？")
+    q = materials._prepare_query("技术")
     hits = retrieval.hybrid_hits(candidates, q, [], {FIRST: 0.7, OTHER: 0.699})
     assert [hit.document.relative_path for hit in hits] == [FIRST]
     assert not retrieval.hybrid_hits(candidates, q, [], {FIRST: 0.7}, 0.8)
@@ -190,14 +150,29 @@ def test_fusion_preserves_identity_and_filters_weak_or_unrelated_scores(reposito
         assert not retrieval.hybrid_hits(candidates, materials._prepare_query(text), [], {FIRST: 0.99})
 
 
-def test_scoped_and_restricted_corpus_queries_never_request_semantic_expansion():
-    cases = questions() + questions(holdout=True)
-    corpus = Corpus({case.path for case in cases if case.group == "withdrawn"})
-    corpus.rerank = Mock(side_effect=AssertionError("unexpected semantic expansion"))
-    for case in cases:
-        if case.group in {"exact", "driver", "unverified", "withdrawn"}:
-            corpus.search(case.category, case.query)
-    corpus.rerank.assert_not_called()
+def test_scoped_and_restricted_hits_never_request_semantic_expansion(repository, monkeypatch):
+    from vastarmorai_mcp_materials import database_index
+
+    repository.restrict({FIRST: "待核验"})
+    monkeypatch.setattr(embeddings, "request_embeddings", Mock(return_value=[VECTOR]))
+    _refresh(repository)
+    index = database_index.DatabaseIndex(materials.MaterialSettings(
+        repository.path.parent, 3, 5, 2000, 6000, repository.path, embedding=SETTINGS,
+    ))
+    encode = Mock(return_value=[VECTOR])
+    monkeypatch.setattr(database_index, "request_embeddings", encode)
+    index.refresh_if_changed()
+    assert index.search("AboutVASTARMOR", "技术研发")["results"][0]["relativePath"] == OTHER
+    encode.assert_called_once()
+    encode.reset_mock()
+
+    assert not index.search("AboutVASTARMOR", "AH-TEST 技术研发")["results"]
+    assert index.search("AboutVASTARMOR", "Windows 11 技术研发")["results"]
+    # A restricted primary hit must not be replaced by another document matching the second term.
+    reply = index.search("AboutVASTARMOR", "品牌愿景 技术研发")
+    assert reply["responseMode"] == "source_unverified" and reply["results"]
+    assert all(not row["content"] for row in reply["results"])
+    encode.assert_not_called()
 
 
 def _target(repository, settings=SETTINGS):
@@ -516,114 +491,6 @@ def test_timeout_hands_control_back_to_lifecycle_before_retry(repository, monkey
                              Writes(), Mock(), lambda: True)
     assert generate.call_count == 1
     assert not vector_store.load(vector_store.cache_path(repository.path), _target(repository))
-
-
-def test_vector_ranking_needs_evidence_in_document_and_reports_best_chunk():
-    doc = SimpleNamespace(relative_path=FIRST, category="AboutVASTARMOR", title="标题",
-                          metadata={"source_status": "body_verified", "transcription_status": "verified"},
-                          body="甲" * 1000 + "唯一答案", content_body="")
-    chunks = list(retrieval.document_keys(doc))
-    vectors = {doc.relative_path: [VECTOR] + [SECOND] * (len(chunks) - 1)}
-    docs = {doc.relative_path: doc}
-    case = Case("natural", "问题", doc.relative_path, "唯一答案")
-    result = evidence_rank(case, docs, vectors, VECTOR)
-    assert vector_hit(result) and not result["chunkEvidence"]
-    result = evidence_rank(replace(case, evidence="没有依据"), docs, vectors, VECTOR)
-    assert result["vectorRank"] == 1 and not vector_hit(result)
-
-
-def test_benchmark_embeds_shared_prompts_once_in_document_order(monkeypatch):
-    target = vector_store.Manifest("r", "m", "d", 3, {"a": "one", "b": "two"},
-                                   {FIRST: ("b", "a", "b"), OTHER: ("a",)})
-    embed = Mock(side_effect=lambda _, text: VECTOR if text == "one" else SECOND)
-    monkeypatch.setattr(retrieval_benchmark, "embed", embed)
-    result = retrieval_benchmark._document_vectors(SETTINGS, target)
-    assert result == {FIRST: (SECOND, VECTOR, SECOND), OTHER: (VECTOR,)}
-    assert result[FIRST][1] is result[OTHER][0] and embed.call_count == 2
-    monkeypatch.setattr(retrieval_benchmark, "embed", lambda *_: VECTOR)
-    with pytest.raises(ValueError, match="Collapsed"):
-        retrieval_benchmark._document_vectors(SETTINGS, target)
-
-
-@pytest.mark.parametrize("limit", [96, 64])
-def test_benchmark_keeps_oversized_questions_distinct_from_negatives(monkeypatch, limit):
-    def embed(settings, prompt, *, timeout=2.0):
-        assert 0 < len(prompt.encode()) <= settings.input_bytes
-        return VECTOR if len(prompt.encode()) % 2 else SECOND
-
-    monkeypatch.setattr(retrieval_benchmark, "embed", embed)
-    cases = questions() + questions(holdout=True)
-    result = retrieval_benchmark.evaluate(replace(SETTINGS, input_bytes=limit))
-    rows = result["rows"]
-    assert [row["query"] for row in rows] == [case.query for case in cases]
-    unscored = []
-    for case, row in zip(cases, rows, strict=True):
-        if case.evidence == "-":
-            assert row["vectorRank"] is None and not row.get("vectorOverBudget")
-            assert isinstance(row["lexical"], list) and isinstance(row["hybrid"], list)
-        elif len(retrieval.query_prompt(case.query, SETTINGS).encode()) > limit:
-            assert row["vectorOverBudget"] and row["vectorRank"] is None and not vector_hit(row)
-            unscored.append(case.query)
-        else:
-            assert row["vectorRank"] >= 1
-        if row["hybridOverBudget"]:
-            assert row["hybrid"] == row["lexical"]
-
-    summary = report("probe", result)
-    assert (summary["positives"], summary["negatives"]) == (125, 25)
-    assert summary["vectorScored"] == 125 - len(unscored)
-    assert summary["vectorUnscored"] == unscored and not summary["hybridPass"]
-    if limit == 96:
-        assert len(unscored) == 2
-    else:
-        fallbacks = [row for row in rows if row["hybridOverBudget"]]
-        assert {"natural", "absent"} <= {row["group"] for row in fallbacks}
-        assert summary["hybridOverBudget"] == [row["query"] for row in fallbacks]
-
-
-def test_incomplete_benchmark_cannot_pass_even_with_gains_and_no_regressions():
-    gain = dict(group="natural", path="p", query="自然语言", vectorRank=1, lexical=None, hybrid=1,
-                documentEvidence=True, chunkEvidence=True)
-    exact = dict(gain, group="exact", query="精确", lexical=1)
-    unscored = dict(group="exact", path="p", query="精确", vectorRank=None, vectorOverBudget=True,
-                    lexical=1, hybrid=1)
-    results = dict(lexicalP95ms=1, hybridP95ms=21, rows=[gain, exact])
-    assert report("probe", results)["hybridPass"]
-    summary = report("probe", dict(results, rows=[gain, unscored]))
-    assert not summary["regressions"] and not summary["hybridPass"]
-    assert summary["vectorUnscored"] == ["精确"]
-    for before, after in ((exact, unscored), (unscored, exact), (unscored, unscored)):
-        comparison = compare_models([gain, before], [gain, after])
-        assert not comparison["pureVectorPass"] and comparison["vectorUnscored"] == ["精确"]
-    negative = dict(group="absent", path="x", query="无证据", lexical=[], hybrid=[],
-                    vectorRank=None, hybridOverBudget=True)
-    summary = report("probe", dict(results, rows=[gain, negative]))
-    assert not summary["vectorUnscored"] and summary["hybridOverBudget"] == ["无证据"]
-    assert not summary["hybridPass"]
-
-
-def test_pure_vector_gate_does_not_average_away_failures():
-    first = dict(group="natural", path="test", query="第一题", lexical=1, vectorRank=1, documentEvidence=True)
-    last = dict(first, group="exact", query="第二题", vectorRank=6)
-    for group in ["natural", "exact", "driver", "conflict"]:
-        hit = dict(first, group=group)
-        miss = dict(last, group="exact" if group == "natural" else group)
-        assert not compare_models([hit, miss], [dict(hit, vectorRank=6), dict(miss, vectorRank=1)])["pureVectorPass"]
-    reject = dict(group="absent", path="test", query="无证据", lexical=[], hybrid=[], vectorRank=None)
-    assert not compare_models([reject], [dict(reject, hybrid=["invalid"])])["pureVectorPass"]
-    assert not compare_models([first], [dict(first, documentEvidence=False)])["pureVectorPass"]
-    assert compare_models([first, last], [first, dict(last, vectorRank=3)])["pureVectorPass"]
-
-
-def test_hybrid_gate_rejects_new_content_and_missing_exact_answer():
-    natural = dict(group="natural", path="p", query="自然语言", vectorRank=1, lexical=None, hybrid=1,
-                   documentEvidence=True, chunkEvidence=True)
-    negative = dict(group="withdrawn", path="x", query="已撤下", lexical=[], hybrid=[], vectorRank=None)
-    exact = dict(natural, group="exact", query="精确", lexical=1)
-    results = dict(lexicalP95ms=1, hybridP95ms=21, rows=[natural, exact, negative])
-    assert report("probe", results)["hybridPass"]
-    assert not report("probe", dict(results, rows=[natural, dict(exact, hybrid=None)]))["hybridPass"]
-    assert not report("probe", dict(results, rows=[natural, dict(negative, hybrid=["x"])]))["hybridPass"]
 
 
 @pytest.mark.parametrize("failure", ["stage_flush", "registration", "marker_sync", "rename", "published"])

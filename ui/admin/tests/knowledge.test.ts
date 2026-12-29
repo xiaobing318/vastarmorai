@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { allowed, reviewChunks, reviewPreview, validGuide, validReceipt, validStage, type SheetItem, type SheetPage } from '../src/review-sheets.ts';
 import { adminApiPrefix, api, knowledgeRoot, readableError, setCsrf } from '../src/api.ts';
 import { analysisLevels, gapCount, rangeLabel, reviewable, textGaps, unverifiedRows, unverifiedCount, proofState, reviewRows, approvalLabel, batchCounts, batchIssue, batchOutcome, decisionAccepted, skipNote, skippedLocations, deferredReason, fileIssue, jobControls, jobMessage, matchingOriginal, officialScope,
   collectionCounts, entryState, filterEntries, importNotice, mergeStatus, officialState, targetName, uploadOrder, type Entry, type Upload } from '../src/knowledge.ts';
@@ -264,6 +265,24 @@ test('uncovered text keeps Unicode positions separate from unverified candidates
   assert.deepEqual(analysisLevels([{actualByStage: {understand: '', confirm: 'webui-max'}}]), ['']);
 });
 
+test('an exported edition keeps proof positions without counting private candidate slots', () => {
+  const proof = {kind: 'fact', index: 2, stage: 'verify', decision: 'supported', evidence: 1} as const;
+  const part = {
+    candidates: [null, null, 'retained fact'], observationCandidates: [null, 'retained observation'],
+    witnesses: {fact: [null, 'source'], observation: [null, null, 'image']},
+    proofs: [proof, {...proof, kind: 'observation' as const, index: 1, evidence: 2}],
+  };
+  const rows = reviewRows(part);
+  assert.deepEqual(rows.map(row => [row.key, row.witness]), [['fact/2', 'source'], ['observation/1', 'image']]);
+  assert.equal(unverifiedCount(part), 0);
+  assert.equal(unverifiedCount(part, rows.length), 0);
+  assert.deepEqual(unverifiedRows(part), []);
+  const partial = {...part, proofs: [proof]};
+  assert.equal(unverifiedCount(partial), 1);
+  assert.deepEqual(unverifiedRows(partial).map(row => row.ref.index), [1]);
+  assert.equal(unverifiedCount({candidates: [null, 'legacy'], pending: ['legacy'], observations: ['visual']}), 1);
+});
+
 test('source cells retain their exact column after filtering and never bind a different row or text', () => {
   const base = {kind: 'fact', stage: 'verify', index: 0, evidence: 0, decision: 'supported', row: 17} as const;
   const source = {row: 17, text: '板卡乙 —', locator: '原件!B17', placeholder: true};
@@ -300,4 +319,101 @@ test('repeated source rows and records keep their original positions and withhel
   assert.deepEqual(reviewRows({...part, location: 'A', proofs: [{...base, location: 'B'}]}), []);
   assert.deepEqual(reviewRows({...part, proofs: [base, base]}), []);
   assert.deepEqual(reviewRows({...part, proofs: [{...base, row: 4}]}), []);
+});
+
+test('short MP4 and WebM uploads share the 32 MiB file limit', () => {
+  for (const name of ['clip.MP4', '示例.weBm']) {
+    assert.equal(fileIssue(item(name, 32 * 1024 * 1024), t), '');
+    assert.match(fileIssue(item(name, 32 * 1024 * 1024 + 1), t), /32 MiB/);
+  }
+  assert.match(fileIssue(item('clip.mov'), t), /Unsupported/);
+  assert.match(importNotice('动态画面时长超过 5 分钟', t), /5 minutes/);
+  assert.match(importNotice('仅支持 GIF、H.264 编码的 MP4 或 VP9 编码的 WebM', t), /H.264 MP4.*VP9 WebM/);
+});
+
+test('sheet choices require both document and occurrence permission', () => {
+  const sheet = {sheetId: 'one', origin: 'official', title: 'Title', counts: {pending: 1, automatic: 0, restricted: 0}} as const;
+  const candidate: SheetItem = {itemId: 'x', text: 'value', state: 'pending', location: 'P1', original: {},
+    choices: ['accept', 'original', 'guide']};
+  assert.ok(allowed(sheet, candidate, 'accept'));
+  for (const disabled of [{restricted: true}, {conflict: true}]) {
+    for (const choice of candidate.choices) assert.equal(allowed({...sheet, ...disabled}, candidate, choice), false);
+  }
+  assert.equal(allowed(sheet, {...candidate, choices: []}, 'accept'), false);
+  assert.equal(allowed(sheet, {...candidate, state: 'approved'}, 'accept'), false);
+  assert.ok(allowed(sheet, {...candidate, state: 'approved'}, 'original'));
+  assert.ok(allowed(sheet, {...candidate, state: 'automatic'}, 'guide'));
+  assert.equal(allowed(sheet, {...candidate, state: 'restricted'}, 'accept'), false);
+  assert.ok(allowed(sheet, {...candidate, state: 'restricted', choices: ['guide']}, 'guide'));
+  const conflict = {kind: 'fact', index: 1, evidence: -1, stage: 'verify', decision: 'conflict'} as const;
+  assert.equal(allowed(sheet, {...candidate, proof: conflict}, 'accept'), false);
+});
+
+test('guide validation follows the ledger on Unicode categories, whitespace and code point length', () => {
+  const page = {sheetId: 'sheet', version: 9, revision: 'r', epoch: 3, snapshot: 's'} as SheetPage;
+  const chunk = (guide: string) => reviewChunks(page, 'id', [{itemId: 'one', choice: 'guide', guide}]);
+  for (const guide of ['句\n子\t𠮷', '𠮷'.repeat(1000), '🌐'.repeat(999) + '\n']) {
+    assert.ok(validGuide(guide));
+    assert.equal(chunk(guide)[0].items[0].guide, guide.trim());
+  }
+  for (const guide of [' ', ' \t\n', '𠮷'.repeat(1001), ' ' + '𠮷'.repeat(1000), 'a\rb', '\u0000b',
+    'a\u0085b', '\uFEFFb', 'a\u200Bb', 'a\u200Db', 'a\u202Eb', 'a\uD800', '\uDC00b']) {
+    assert.equal(validGuide(guide), false, JSON.stringify(guide.slice(0, 10)));
+    assert.throws(() => chunk(guide));
+  }
+});
+
+test('mixed review chunks strip untrusted fields, omit exclusions and fit exact JSON byte and count limits', () => {
+  const page = {sheetId: 'sheet', version: 9, revision: 'revision', epoch: 3, snapshot: 'snapshot', title: 'private'} as SheetPage;
+  const ordinary = Array.from({length: 101}, (_, i) => ({itemId: 'id-' + i, choice: 'accept' as const, guide: 'unused'}));
+  const full = reviewChunks(page, 'id', ordinary);
+  assert.deepEqual(full.map(chunk => [chunk.seq, chunk.last, chunk.items.length]), [[0,false,50], [1,false,50], [2,true,1]]);
+  const custom = '测🌀"\n'.repeat(250);
+  assert.ok(validGuide(custom));
+  assert.equal(validGuide(custom + '1'), false);
+  assert.equal(validGuide(' \t\n'), false);
+  const choices = Array.from({length: 190}, (_, i) => ({itemId: 'fact-' + i, choice: 'guide' as const, guide: custom}));
+  const chunks = reviewChunks(page, 'id', [...choices, {itemId: 'skip', choice: 'exclude'}, {itemId: 'v', choice: 'original'}, ...ordinary]);
+  assert.ok(chunks.length > 10);
+  chunks.forEach((chunk, i) => {
+    assert.ok(new TextEncoder().encode(JSON.stringify(chunk)).length <= 32768);
+    assert.ok(chunk.items.length > 0 && chunk.items.length <= 50);
+    assert.equal(chunk.seq, i);
+    assert.equal(chunk.last, i === chunks.length - 1);
+    assert.equal('title' in chunk, false);
+  });
+  const sent = chunks.flatMap(chunk => chunk.items);
+  assert.ok(sent.slice(0, choices.length).every(d => d.choice === 'guide' && d.guide === custom.trim()));
+  assert.deepEqual(sent.map(d => d.itemId), [...choices, {itemId: 'v'}, ...ordinary].map(d => d.itemId));
+  assert.deepEqual(sent.slice(choices.length), [{itemId: 'v', choice: 'original'}, ...ordinary.map(({itemId, choice}) => ({itemId, choice}))]);
+  assert.throws(() => reviewChunks(page, 'id', [ordinary[0], ordinary[0]]));
+  assert.throws(() => reviewChunks(page, 'id', [{itemId: 'v', choice: 'exclude'}]));
+  assert.throws(() => reviewChunks(page, 'id', [{itemId: 'v', choice: 'guide', guide: ' '}]));
+  assert.throws(() => reviewChunks(page, 'id', [{itemId: 'x'.repeat(32768), choice: 'accept'}]));
+});
+
+test('an interrupted transfer can resume only from the matching stage, sheet and operation', () => {
+  const page = {sheetId: 'sheet', version: 4, revision: 'r', epoch: 8, snapshot: 'v'} as SheetPage;
+  const chunks = reviewChunks(page, 'id', Array.from({length: 52}, (_, i) => ({itemId: String(i), choice: 'accept'})));
+  const first = {operationId: 'id', sheetId: 'sheet', state: 'staging', seq: 0} as const;
+  const last = {...first, seq: 1, state: 'staged', digest: 'd'} as const;
+  assert.ok(validStage(chunks[0], first));
+  assert.ok(validStage(chunks[1], last));
+  assert.equal(validStage(chunks[1], {...last, digest: ''}), false);
+  assert.ok(validReceipt('id', first, chunks));
+  assert.ok(validReceipt('id', last, chunks));
+  for (const update of [{seq: -1}, {seq: 0}, {seq: 2}, {sheetId: 'two'}, {operationId: 'other'}]) {
+    assert.equal(validReceipt('id', {...last, ...update}, chunks), false);
+  }
+  assert.ok(validReceipt('id', {...first, state: 'done'}, chunks));
+  assert.equal(validReceipt('other', {...first, state: 'done'}, chunks), false);
+});
+
+test('sheet previews use the pinned local route only for a previewable occurrence', () => {
+  const path = adminApiPrefix + '/materials-sync/review-sheets/local';
+  const page = {version: 1, revision: 'r&2', epoch: 3, snapshot: 'a+b'} as SheetPage;
+  const item = {itemId: 'one&two', original: {name: 'https://example.invalid/third-party.jpg', visual: true}} as SheetItem;
+  assert.equal(reviewPreview(path, page, item), '');
+  const preview = reviewPreview(path, page, {...item, original: {...item.original, preview: true}});
+  assert.equal(preview, path + '/preview?version=1&revision=r%262&epoch=3&snapshot=a%2Bb&itemId=one%26two');
 });

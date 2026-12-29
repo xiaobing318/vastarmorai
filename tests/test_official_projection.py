@@ -18,7 +18,6 @@ from tests.test_official_wait import drain, restart
 from vastarmorai_service_manager.materials_sync import (
     adapters, backup, knowledge_files, official_store, official_understanding as official,
 )
-from vastarmorai_service_manager.materials_sync.repository import Repository
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
 
@@ -329,7 +328,9 @@ async def test_recovered_chart_frame_requires_every_original_record_and_separate
         assert not targets and projected["frameBlocked"]
         with pytest.raises(ValueError):
             checked_part(item, index)
-        _publish(repo, _request(repo, "approve", decisions[1]))
+        with pytest.raises(ValueError):
+            _publish(repo, _request(repo, "approve", decisions[1]))
+        assert repo.head().revision == revision
         assert not preview_store.targets(queue, repo.head().revision, model)
         return
 
@@ -439,10 +440,13 @@ async def test_four_field_legacy_copy_does_not_authorize_replay(repo, worker, mo
     assert not official_store.pending(repo, "changed", retry=True)[1]
     assert repo.sources()[_KEY]["understanding"] == legacy
 
-    restored = Repository(tmp_path / "迁入 旧资料.sqlite3")
-    backup.export_database(repo.path, restored.path, version=original if single else None)
-    restored.initialize(tmp_path / "unused")
-    assert restored.sources()[_KEY]["understanding"] == legacy
-    assert not official_store.pending(restored, "changed", retry=True)[1]
-    _edit(restored, {}, assets={_PDF: _asset(restored, _columns(changed=True))})
-    assert official_store.pending(restored, "changed", retry=True)[1] == [_KEY]
+    # Local replay still requires changed evidence. A legacy gap has no
+    # reason, position or attempt count to validate on a receiving machine.
+    target = tmp_path / "迁入 旧资料.sqlite3"
+    before = repo.snapshot()
+    with pytest.raises(ValueError, match="非导出字段"):
+        backup.export_database(repo.path, target, version=original if single else None)
+    assert not target.exists() and repo.snapshot() == before
+    assert not official_store.pending(repo, "changed", retry=True)[1]
+    _edit(repo, {}, assets={_PDF: _asset(repo, _columns(changed=True))})
+    assert official_store.pending(repo, "changed", retry=True)[1] == [_KEY]

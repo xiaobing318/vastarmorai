@@ -25,6 +25,7 @@
     saved = preparing = '';
     try {
       const file = name ? await pickDatabase(name) : undefined;
+      controller.signal.throwIfAborted();
       preparing = name;
       await download(request, controller.signal, selection, file);
       if (file) saved = file.handle.name;
@@ -39,6 +40,8 @@
     }
   }
 </script>
+
+<svelte:window onpagehide={() => transfer?.abort()} />
 
 {#snippet action(all: boolean, title: string)}
   {@const working = pending === (all ? 'all' : 'selected')}
@@ -60,7 +63,7 @@
       {@render action(false, t('导出所选版本', 'Export selected version'))}
       {@render action(true, t('导出完整资料库', 'Export full library'))}
     {/if}
-    {#if preparing}
+    {#if preparing || (sha256 && pending)}
       <button class="text-action" onclick={() => transfer?.abort()}>{t('取消', 'Cancel')}</button>
     {/if}
   </div>

@@ -16,7 +16,7 @@ from vastarmorai_mcp_materials import evidence_projection, knowledge
 from vastarmorai_service_manager.materials_sync import (
     knowledge_decisions, knowledge_files, knowledge_store, knowledge_understand, knowledge_worker,
 )
-from vastarmorai_service_manager.materials_sync.pipeline import projection
+from vastarmorai_service_manager.materials_sync.pipeline import decisions, projection
 
 
 def _read(text, name="notes.md"):
@@ -1467,21 +1467,54 @@ async def _confirm(request):
     return {**knowledge_understand.extract(request.keywords["fragment"]), "summary": "记录说明"}
 
 
-async def _edition(text, legacy=False, previous=None):
+async def _edition(text, legacy=False, previous=None, *, pending=()):
     data = text.encode()
     item = dict(name="notes.md", id="4" * 32, dataset="one", data=data, related={}, digest=sha256(data).hexdigest())
     ids = dict(text="m", visual="v")
+
+    async def confirm(request):
+        if pending and request.purpose == "align":
+            batch = json.loads(request.keywords["prompt"].rsplit("\n", 1)[1])
+            assert batch["候选"] == batch["证据"]
+            # Reply out of order while retaining each original occurrence's own witness.
+            pairs = [(i, i, "uncertain" if index in pending else "supported")
+                     for i, index in enumerate(batch["原序号"])]
+            return response(*reversed(pairs))
+        return supported(request) if legacy else await _confirm(request)
+
     if legacy:
         part = knowledge_understand.extract(_read(text, "plain.txt")[0])
         part.update(safety="allowed", owner=item["id"], summary="旧版")
         draft = knowledge_worker._resume(item, {}, ids, lambda: False, None, ids)
-        async def decide(request):
-            return supported(request)
-        await knowledge_worker._verify(part, _read(text, "plain.txt")[0], "", decide, draft["skipLayout"], None)
+        await knowledge_worker._verify(part, _read(text, "plain.txt")[0], "", confirm, draft["skipLayout"], None)
         result = dict(skipLayout=draft["skipLayout"], fragments=[part], model="m")
     else:
-        result = await knowledge_worker.interpret(item, previous, {}, ids, _confirm, lambda _: None, lambda: False)
+        result = await knowledge_worker.interpret(item, previous, {}, ids, confirm, lambda _: None, lambda: False)
     return {**item, **result, "relatedDigests": []}
+
+
+def _cannot_approve(item, index, *, rejected=False):
+    part, = item["fragments"]
+    proofs = evidence_projection.decisions(part, item["skipLayout"])
+    if rejected:
+        assert part["candidates"][index] in part["rejected"]
+        assert index not in proofs or proofs[index].get("manual") == "rejected"
+    else:
+        assert proofs[index]["withheld"] and proofs[index]["markdownHold"]
+    with pytest.raises(ValueError, match="原件证据缺失" if rejected else "独立复核依据"):
+        knowledge_worker.review(item, dict(action="approve", fragment=0, fact=index, kind="fact"))
+    assert index not in evidence_projection.approved(part, item["skipLayout"])
+
+
+def _approve_row(repo, item, row):
+    part, = item["fragments"]
+    index = part["rows"].index(row)
+    proof = evidence_projection.decisions(part, item["skipLayout"])[index]
+    assert proof["decision"] == "uncertain" and proof["evidence"] == index
+    assert proof["evidenceDigest"] == proof["digest"] and not proof.get("withheld")
+    decisions.single_approval(repo, item, 0, "fact", index)
+    knowledge_worker.review(item, dict(action="approve", fragment=0, fact=index, kind="fact"))
+    return _write_edition(repo, item)
 
 
 @pytest.mark.parametrize("text,index,affected", [(_MIXED, 0, {0, 1}), (_BROKEN, 2, {1, 2})],
@@ -1510,9 +1543,8 @@ async def test_legacy_veto_covers_original_sentences_and_split_rows(text, index,
     assert part["pending"] == [all_facts[i] for i in sorted(affected)]
     assert all(p.get("withheld") for p in part["proofs"] if p["index"] in affected)
     assert not _search({"a": result}, "B802 功耗" if index == 0 else "B601 结论")
-    target = min(affected)
-    knowledge_worker.review(result, dict(action="approve", fragment=0, fact=target, kind="fact"))
-    assert target in evidence_projection.approved(part, result["skipLayout"])
+    for target in affected:
+        _cannot_approve(result, target)
     assert not knowledge_store._remove(result, set())
 
 
@@ -1654,12 +1686,22 @@ async def test_markdown_veto_survives_replacement_archive_and_return(repo, tmp_p
     part, = restored["fragments"]
     blocked = next(i for i, fact in enumerate(part["candidates"]) if "B601" in fact)
     assert part["candidates"][blocked] in part["pending"]
-    knowledge_worker.review(restored, dict(action="approve", fragment=0, fact=blocked, kind="fact"))
-    accepted_again = write(restored)
-    assert blocked in evidence_projection.approved(accepted_again["fragments"][0], accepted_again["skipLayout"])
-    if legacy:
-        reopened = await _edition(_BROKEN, previous=accepted_again)
-        assert blocked in evidence_projection.approved(reopened["fragments"][0], reopened["skipLayout"])
+    _cannot_approve(restored, blocked)
+    migrated = knowledge_store.entry(copy, uid)
+    assert blocked not in evidence_projection.decisions(migrated["fragments"][0], migrated["skipLayout"])
+    with pytest.raises(ValueError):
+        knowledge_worker.review(migrated, dict(action="approve", fragment=0, fact=blocked, kind="fact"))
+    _write_edition(copy, await _edition(_BROKEN))
+    check(copy.snapshot())
+    reread = write(await _edition(_BROKEN, previous=restored, pending=(0, 1)))
+    _cannot_approve(reread, 1, rejected=not legacy)
+    approved = _approve_row(repo, reread, 3)
+    check(repo.snapshot())
+    reopened = write(await _edition(_BROKEN, previous=approved))
+    _cannot_approve(reopened, 1, rejected=not legacy)
+    grants = evidence_projection.approved(reopened["fragments"][0], reopened["skipLayout"])
+    assert grants[0]["manual"] == "approved"
+    check(repo.snapshot())
 
 
 _CR_TEXT = "\r".join(["| 设备 | 结论 |", "|---|---|", "| B601 | 已验证。 |", "| B602 | 已通过了。 |", "说明。\r" * 1100])
@@ -1971,9 +2013,13 @@ async def test_shifted_markdown_position_survives_a_fully_skipped_intermediate_c
         assert any("B601" in fact for fact in restored["fragments"][0]["facts"])
 
 
-async def test_repeated_markdown_row_admin_approval_is_preserved_after_a_legacy_withdrawal(repo):
-    prior = _write_edition(repo, await _edition(_TWIN_TABLES, legacy=True))
-    knowledge_worker.review(prior, dict(action="revoke", fragment=0, kind="fact", fact=1))
+@pytest.mark.parametrize("withdrawn,allowed", [(1, 11), (3, 5)])
+@pytest.mark.parametrize("action", ["revoke", "reject"])
+async def test_repeated_markdown_row_admin_approval_is_preserved_after_a_legacy_withdrawal(
+        repo, withdrawn, allowed, action):
+    pending = (withdrawn,) if action == "reject" else ()
+    prior = _write_edition(repo, await _edition(_TWIN_TABLES, legacy=True, pending=pending))
+    knowledge_worker.review(prior, dict(action=action, fragment=0, kind="fact", fact=withdrawn))
     prior = _write_edition(repo, prior)
     new = _write_edition(repo, await _edition(_TWIN_TABLES, previous=prior))
 
@@ -1981,12 +2027,19 @@ async def test_repeated_markdown_row_admin_approval_is_preserved_after_a_legacy_
         part, = repo.snapshot().knowledge[prior["id"]]["fragments"]
         return [ref["row"] for ref in part["factRefs"] if ref["row"]]
 
-    assert visible() == [11]
-    knowledge_worker.review(new, dict(action="approve", fragment=0, kind="fact", fact=1))
-    accepted_again = _write_edition(repo, new)
-    assert visible() == [5, 11]
-    _write_edition(repo, await _edition(_TWIN_TABLES, previous=accepted_again))
-    assert visible() == [5, 11]
+    assert visible() == [allowed]
+    _cannot_approve(new, withdrawn)
+    reread = _write_edition(repo, await _edition(_TWIN_TABLES, previous=new, pending=(1, 3)))
+    assert visible() == []
+    _cannot_approve(reread, withdrawn)
+    approved = _approve_row(repo, reread, allowed)
+    assert visible() == [allowed]
+    reopened = _write_edition(repo, await _edition(_TWIN_TABLES, previous=approved))
+    _cannot_approve(reopened, withdrawn)
+    part, = reopened["fragments"]
+    grants = evidence_projection.approved(part, reopened["skipLayout"])
+    assert grants[part["rows"].index(allowed)]["manual"] == "approved"
+    assert visible() == [allowed]
 
 
 async def test_missing_legacy_markdown_segment_requires_the_complete_sealed_sequence():

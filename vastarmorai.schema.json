@@ -1,9 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://www.vastarmor.com.cn/schemas/vastarmorai.schema.json",
-  "title": "vastarmorai configuration v5",
+  "title": "vastarmorai configuration v6",
   "$defs": {
     "nativeEffort": {
+      "description": "作用：约束四个阶段的推理档位名称。候选值：auto 或由 1 至 32 个小写英文字母、数字、下划线或连字符组成的模型原生档位，排除 none、off、default、disabled。影响：auto 按阶段自动选择。手选时须同时绑定 reasoningModel，后台只允许当前模型实际支持且未拒绝的档位。",
       "type": "string",
       "pattern": "^[a-z0-9_-]{1,32}(?![\\s\\S])",
       "not": {"enum": ["none", "off", "default", "disabled"]}
@@ -11,7 +12,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "description": "作用：配置启动器管理的主模型和嵌入服务、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V5 对象必须包含 configurationVersion、publicUrl、llamaServer、embeddingServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
+  "description": "作用：配置启动器管理的主模型和嵌入服务、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V6 对象必须包含 configurationVersion、publicUrl、llamaServer、embeddingServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
   "required": [
     "configurationVersion",
     "publicUrl",
@@ -24,8 +25,8 @@
   ],
   "properties": {
     "configurationVersion": {
-      "const": 5,
-      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 5，5.0 与 5 数值相等。影响：启动器只读取 V5 配置，缺失版本、旧版本、字符串 \"5\" 和其他值均会被拒绝，原文件不会被自动改写。"
+      "const": 6,
+      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 6，6.0 与 6 数值相等。影响：启动器只读取 V6 配置，缺失版本、旧版本、字符串 \"6\" 和其他值均会被拒绝，原文件不会被自动改写。"
     },
     "publicUrl": {
       "type": "string",
@@ -155,7 +156,7 @@
           "enabled": {
             "type": "boolean",
             "default": true,
-            "description": "作用：决定整套服务启动时是否拉起此实例。候选值：true 或 false，省略时为 true。影响：true 会尝试启动，false 会跳过该实例并保留其管理入口和设置。通过后台启动或停止实例会保存相应状态，供下次启动使用。"
+            "description": "作用：决定整套服务启动时是否拉起此实例。候选值：true 或 false，省略时为 true。影响：true 会尝试启动，已就绪的实例意外退出后，确认可安全恢复时 10 分钟内最多自动重试 3 次。false 跳过启动和自动恢复，保留管理入口和设置。后台手动启停会保存相应状态。"
           },
           "preferredPort": {
             "type": "integer",
@@ -206,7 +207,7 @@
                 "root": {
                   "type": "string",
                   "minLength": 1,
-                  "description": "作用：选择资料服务检索的本地目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ./src/vastarmorai-materials。影响：首次初始化时将模板中的内置资料路径指向用户数据根目录下的 data/src/vastarmorai-materials。每个实例检索自己目录中的资料，启动该实例或从管理后台保存设置时，指定目录不存在会报错。"
+                  "description": "作用：选择资料服务检索的本地目录。候选值：非空的绝对路径，或相对部署配置文件所在目录的路径，例如 ./src/vastarmorai-materials。影响：初始化时将模板中的内置资料路径指向用户数据根目录下的 data/src/vastarmorai-materials。同一运行配置下的内置实例共享 SQLite 资料库，建库后无需保留此目录的副本。自定义实例只检索指定目录，目录不存在时无法启动或保存该设置。"
                 },
                 "defaultLimit": {
                   "type": "integer",
@@ -301,7 +302,7 @@
     "materialsSync": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：设置内置资料库的官网更新、资料理解、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定下列字段。手选推理档位须同时保存模型身份。影响：新安装模板采用均衡档，省略的采集参数沿用 V5 原有上限。检查差异、立即更新、定时更新和外链补采在每轮开始时读取采集参数，任务结束后可在后台修改。自定义资料目录不受影响。",
+      "description": "作用：设置内置资料库的官网更新、资料理解、版本保留和向量检索。候选值：可省略、填空对象 {}，或指定下列字段。手选推理档位须同时保存模型身份。影响：新安装模板采用均衡档，省略的采集参数逐项使用保守档上限。检查差异、立即更新、定时更新和外链补采在每轮开始时读取采集参数，任务结束后可在后台修改。自定义资料目录不受影响。",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -587,7 +588,7 @@
     },
     "$schema": {
       "type": "string",
-      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V5 Schema 校验。"
+      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V6 Schema 校验。"
     }
   }
 }

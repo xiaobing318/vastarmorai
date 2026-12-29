@@ -15,6 +15,33 @@ from vastarmorai_service_manager.materials_sync import vision_calibration as cal
 KEY = "a" * 64
 
 
+@pytest.mark.parametrize("change", ["none", "inode", "size", "modification", "during-read"])
+def test_private_read_checks_the_same_handle_before_and_after_read(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+
+    path = tmp_path / "width"
+    path.write_bytes(b"3")
+    reads = 0
+
+    def snapshot(fd):
+        nonlocal reads
+        reads += 1
+        info = os.fstat(fd)
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + (change == "inode"),
+                               st_size=info.st_size + (change == "size"),
+                               st_mtime_ns=info.st_mtime_ns + (change == "modification"),
+                               st_ctime_ns=1 + (change == "during-read" and reads > 1))
+
+    # Exercise both clock domains without changing process-wide platform detection.
+    monkeypatch.setattr(calibration, "os", SimpleNamespace(name="nt", fstat=snapshot, open=os.open,
+                                                         fdopen=os.fdopen, O_RDONLY=os.O_RDONLY))
+    if change == "none":
+        assert calibration.read_private_bytes(path, 3) == b"3"
+    else:
+        with pytest.raises(ValueError, match="变化"):
+            calibration.read_private_bytes(path, 3)
+
+
 def tier(width=2):
     return dict(width=width, bindings=[KEY], vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
                 p95=-30.5, release=5000.0, recoveries=19, trials=20, prefill=True, embedding=width, overlap=False)
@@ -39,6 +66,20 @@ def test_cache_round_trip_and_stale_key(config):
     assert calibration.read(config, "b" * 64) == ("invalid", [])
     calibration.write(config, "b" * 64, [tier()])
     assert calibration.read(config, "b" * 64) == ("ready", [tier()])
+
+
+@pytest.mark.parametrize("format_tag", ["vision-calibration-v1", "vision-calibration-v1/0.22.1"])
+def test_old_release_cache_is_inert_until_fresh_local_measurement(config, monkeypatch, format_tag):
+    monkeypatch.setattr(calibration, "__version__", "0.23.0")
+    path = calibration._cache(config)
+    state.write_json(path, dict(cache=format_tag, profile=path.parent.name, key=KEY, tiers=[tier()]))
+    before = path.read_bytes()
+    assert calibration.read(config, KEY) == ("invalid", [])
+    assert path.read_bytes() == before
+    calibration.write(config, KEY, [tier(), tier(3)])
+    assert calibration.read(config, KEY) == ("ready", [tier(), tier(3)])
+    monkeypatch.setattr(calibration, "__version__", "0.23.1")
+    assert calibration.read(config, KEY) == ("invalid", [])
 
 
 @pytest.mark.parametrize("patch", [
@@ -198,23 +239,18 @@ def test_offline_recalibration_requires_matching_tool_before_and_after_measureme
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
-def test_only_an_explicit_upgrade_accepts_an_install_change(offline, monkeypatch):
+def test_offline_handoff_never_crosses_releases_or_accepts_legacy_upgrade_tokens(offline, monkeypatch):
     config, package, _ = offline
-    package["version"] = calibration.UPGRADE_FROM
-    monkeypatch.setattr(calibration, "__version__", calibration.UPGRADE_FROM)
+    package["version"] = "0.22.1"
+    monkeypatch.setattr(calibration, "__version__", package["version"])
     regular = calibration.token(config)
-    ticket = calibration.token(config, upgrade=True)
-    package["version"] = calibration.UPGRADE_TO
-    monkeypatch.setattr(calibration, "__version__", calibration.UPGRADE_TO)
-    with pytest.raises(ValueError):
-        calibration.apply(config, KEY, [tier()], ticket)
-    package["generation"] = "b" * 32
-    with pytest.raises(ValueError):
-        calibration.apply(config, KEY, [tier()], regular)
-    with pytest.raises(ValueError):
-        calibration.apply(config, KEY, [tier()], ticket.rsplit("/", 1)[0] + "/" + regular)
-    with pytest.raises(ValueError):
-        calibration.token(config, upgrade=True)
+    package["version"] = "0.23.0"
+    monkeypatch.setattr(calibration, "__version__", package["version"])
+    ticket = calibration.token(config)
+    for stale in (regular, f"0.22.0/{'b'*32}/{ticket}"):
+        with pytest.raises(ValueError):
+            calibration.apply(config, KEY, [tier()], stale)
+        assert not calibration._cache(config).exists()
     calibration.apply(config, KEY, [tier()], ticket)
     assert calibration.read(config, KEY) == ("ready", [tier()])
 

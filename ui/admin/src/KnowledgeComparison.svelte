@@ -4,7 +4,8 @@
   import { locationLabel, type Fragment } from './knowledge';
 
   let { t, fragment, src, children, decisions }: {
-    t: Localize; fragment: Fragment; src: string; children: Snippet;
+    t: Localize; fragment: Pick<Fragment, 'location' | 'sourceLocation' | 'visual' | 'text' | 'records' | 'proofs'>;
+    src: string; children?: Snippet;
     decisions?: Snippet<[number | undefined]>;
   } = $props();
   let image = $state<HTMLImageElement>(), viewport = $state<HTMLDivElement>();
@@ -35,7 +36,7 @@
   }
 </script>
 
-<div class="compare" class:expanded={zoom > 0}>
+<div class="compare" class:single={!children} class:expanded={zoom > 0}>
   <section>
     <h3>{t('原本', 'Original')} · {locationLabel(fragment, t)}</h3>
     {#if src && !missing}
@@ -89,7 +90,7 @@
       </details>
     {/if}
   </section>
-  {@render children()}
+  {@render children?.()}
 </div>
 {#if current !== undefined && decisions}
   <div class="tools scope">
@@ -112,7 +113,9 @@
   .viewport { overflow: auto; max-height: 52vh; }
   [role="region"]:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
   img { display: block; margin-inline: auto; height: auto; max-width: 100%; max-height: 34vh; }
-  .expanded { grid-template-columns: minmax(0, 1fr); }
+  .expanded, .single { grid-template-columns: minmax(0, 1fr); }
+  .single { margin-top: 0; }
+  .single section { max-height: none; }
   .expanded section, section:has(details[open]) { max-height: none; }
   .expanded img { max-width: none; max-height: none; }
   .transcript, pre { white-space: pre-wrap; }

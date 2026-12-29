@@ -127,6 +127,21 @@ def test_split_and_lengths_are_separate_filters_for_search_and_original_verifica
         record_facts({"records": rows}, query, [0])
 
 
+@pytest.mark.parametrize("load", [
+    "PP2K", "input 2K", "pp 2 k", "输入2K tokens", "PP2Ktokens",
+    "输入512 与 2K", "生成128 上下文8k", "上下文 8192 tokens", "2K 输入", "8K 的上下文",
+])
+def test_qualified_lengths_leave_other_quantities_intact(load):
+    from vastarmorai_mcp_materials import knowledge_table_claims as claims
+
+    for title, unit in [("温度", "K"), ("输入", "A"), ("功率", "kW"), ("总吞吐量", "tokens/s")]:
+        query = f"北风31 {load}，{title} 25 {unit}"
+        value, = claims.lookup(query)
+        assert value.bind(title).names(title)
+        assert value.value == (25, unit)
+        assert query[value.start:value.end] == f"25 {unit}"
+
+
 def test_lengths_are_not_implicit_speed_splits():
     for query in ("上下文8k 生成128", "pp2k tg128", "输入2K 输出128", "生成8k", "context 8k"):
         assert "split" not in conditions("R9700 SPEED-Bench 延迟 " + query).fields
@@ -381,11 +396,12 @@ def test_trailing_comparison_of_two_metrics_keeps_both_subjects(phrase):
     ("input_tokens", "context_length", "上下文"),
 ])
 @pytest.mark.parametrize("markdown", [True, False])
-def test_query_keeps_table_load_and_display_units(inputs, outputs, term, markdown):
+@pytest.mark.parametrize("other", ["128", "64"])
+def test_query_keeps_table_load_and_display_units(inputs, outputs, term, markdown, other):
     from tests.test_knowledge_markdown import _items, _read, knowledge_understand
 
     header = ["设备", inputs, outputs, "总吞吐量(tokens/s)"]
-    rows = [["B601", "2048", "128", "23"], ["B601", "512", "128", "27"]]
+    rows = [["B601", "2048", "128", "23"], ["B601", "512", other, "27"]]
     if markdown:
         raw = "\n".join(" | ".join(line) for line in [header, ["---"] * 4, *rows])
         data = _items([knowledge_understand.extract(_read(raw)[0])])
@@ -394,6 +410,15 @@ def test_query_keeps_table_load_and_display_units(inputs, outputs, term, markdow
     answer = _search(data, "B601 总吞吐量")
     assert all(item in answer for item in (inputs, outputs, "2048", "512", "128", "23", "27"))
     assert not _search(data, "B601 输入8192 总吞吐量")
+    if other != "128":
+        for label, first, second in (("PP", 2048, 512), ("输入", 2048, 512),
+                                     ("TG" if term == "生成" else "CTX", 128, 64), (term, 128, 64)):
+            for count, hit, miss in ((first, "23", "27"), (second, "27", "23")):
+                query = f"B601 {label} {count} tokens 总吞吐量"
+                answer = _search(data, query)
+                assert hit in answer and miss not in answer
+                assert hit in _search(data, query + f"为{hit} tokens/s")
+                assert not _search(data, query + f"为{miss} tokens/s")
     for where in (["2048/128"] if term == "生成" else []) + ["输入2048 " + term + "128"]:
         answer = _search(data, "B601 " + where + " 总吞吐量")
         assert all(item in answer for item in (inputs, outputs, "2048", "128", "23", "tokens/s"))
@@ -580,30 +605,26 @@ def test_coverage_dimensions_do_not_name_competing_equipment(query):
     assert not scope.topic and scope.matches_fact("B771 × 2")
 
 
-def test_recall_questions_reach_the_final_answer_after_filtering(monkeypatch):
-    from tests.knowledge_recall import _CASES
+@pytest.mark.parametrize(("cards", "prompt", "match"), [
+    (2, 512, "54.2 tokens/s"), (2, 2048, "143.1 tokens/s"), (4, 512, ""),
+])
+def test_limit_applies_after_filtering_card_count_and_input_size(cards, prompt, match):
+    records = [_record(2, 143.1), _record(2, 54.2, pp=512)]
+    result = _search({"chart": _entry(records=records)}, f"R9700 × {cards} 输入 {prompt} 批量总吞吐量", limit=1)
+    if match:
+        assert match in result
+    else:
+        assert not result
+
+
+def test_disjoint_semantic_match_still_requires_a_public_entry(monkeypatch):
     from vastarmorai_mcp_materials import knowledge
 
-    data = {
-        "system": _entry(["测试环境\n操作系统 Ubuntu\n处理器 7965WX"]),
-        "coverage": _entry(["模型测试覆盖情况\nR9700 × 1\nR9700 × 2\nQwen4 有实测"]),
-        "chart": _entry(records=[_record(2, 143.1), _record(2, 54.2, pp=512),
-                                 _record(2, 1.23, metric="latency_s", channel="fixed")]),
-    }
-    expected = {
-        "platform": ("Ubuntu", "7965WX"), "matrix": ("有实测", "R9700 × 2"),
-        "bars": ("批量总吞吐量", "tokens/s"), "latency": ("延迟中位数 1.23 秒",),
-        "paraphrase": ("Ubuntu", "7965WX"), "short": ("输入 512", "54.2 tokens/s"),
-        "long": ("输入 2048", "143.1 tokens/s"), "missing": (), "unrelated": (),
-    }
-    for case in _CASES:
-        # Supply only the semantic hit for the disjoint paraphrase. All
-        # other cases must work without a running embedding service.
-        hits = {("system", 0): 0.95} if case.group == "disjoint" else {}
-        monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args, result=hits: result)
-        result = _search(data, case.question, limit=1)
-        terms = expected[case.name]
-        assert bool(result) == bool(terms) and all(term in result for term in terms), (case.name, result)
+    query = "Which operating system is in use?"
+    entry = _entry(["测试环境\n操作系统 Ubuntu"])
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {("system", 0): 0.95})
+    assert "Ubuntu" in _search({"system": entry}, query, limit=1)
+    assert not _search({}, query, limit=1)
 
 
 def _assert_comparison_rows(query, wanted, other):

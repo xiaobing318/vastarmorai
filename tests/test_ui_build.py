@@ -12,6 +12,7 @@ import sys
 import pytest
 
 from scripts import ui_build
+from scripts.chrome import Chrome
 from vastarmorai_service_manager.ui_assets import ui_read_lock, ui_write_lock
 
 
@@ -34,6 +35,8 @@ def checkout(tmp_path, monkeypatch):
     (root / "ui/admin/tests/browser-path.ts").write_bytes(b"browser")
     (root / "scripts").mkdir()
     (root / "scripts/build-chat-ui.py").touch()
+    shutil.copyfile(Path(ui_build.__file__).with_name("chrome.py"), root / "scripts/chrome.py")
+    monkeypatch.setattr(ui_build, "find_chrome", lambda: Chrome(root / "chrome", "Google Chrome 159.0.0.0"))
     for key in ("CI", "GITHUB_ACTIONS", "CHROME_BIN"):
         monkeypatch.delenv(key, raising=False)
     calls = []
@@ -99,6 +102,21 @@ def test_shared_browser_helper_invalidates_both_apps(checkout, skip):
     (root / "ui/admin/test.ts").write_bytes(b"admin only")
     ui_build.build_frontends(root, skip)
     assert calls == ["admin"]
+
+
+def test_browser_version_and_resolver_invalidate_cached_tests(checkout, monkeypatch):
+    root, calls = checkout
+    ui_build.build_frontends(root, False)
+    calls.clear()
+    monkeypatch.setattr(ui_build, "find_chrome", lambda: Chrome(root / "chrome", "Google Chrome 160.0.0.0"))
+    with pytest.raises(ValueError, match="Stale"):
+        ui_build.validate_frontends(root)
+    ui_build.build_frontends(root, False)
+    assert calls == ["admin", "chat"]
+    calls.clear()
+    (root / "scripts/chrome.py").write_text("updated browser validation")
+    ui_build.build_frontends(root, False)
+    assert calls == ["admin", "chat"]
 
 
 @pytest.mark.parametrize("bad_metadata", [b"truncated", b"[]", b'{"batch":false}'])
@@ -277,7 +295,7 @@ def test_dispatch_browser_mode_to_each_ui(tmp_path, monkeypatch, skip):
 
     def simulate_build(command, **kwargs):
         commands.append(command)
-        if env := kwargs.get("env"):
+        if (env := kwargs.get("env")) and "VASTARMORAI_BROWSER_TMPDIR" in env and not skip:
             work = Path(env["VASTARMORAI_BROWSER_TMPDIR"])
             assert work.is_dir() and work == Path(env["TMPDIR"])
             workspaces.append(work)

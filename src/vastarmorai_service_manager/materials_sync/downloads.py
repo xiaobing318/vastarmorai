@@ -1,4 +1,4 @@
-"""Session-bound, one-use exports. Only snapshot preparation touches the live database."""
+"""Session-bound, one-use exports with revision checks before each write."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import StreamingResponse
 from vastarmorai_mcp_runtime.paths import checked_path
 
@@ -29,6 +30,7 @@ DOWNLOAD_PATH = API_PATH + "/materials-sync/download/"
 EXPORT_PREFIX = ".vastarmorai-export-"
 TICKET_SECONDS = 300
 TRANSFER_IDLE_SECONDS = 60
+CHUNK_BYTES = 1024 * 1024
 
 
 class _Workspace:
@@ -116,21 +118,48 @@ class _Ticket:
     token: str = ""
     expiry: asyncio.TimerHandle | None = None
     transferring: asyncio.Task | None = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+    def verify(self) -> None:
+        if self.waiting:
+            self.waiting(check_only=True)
+        catalog.ensure(self.source, version=self.version, revision=self.revision)
 
 
 class _Download(StreamingResponse):
     """Stop reading on disconnect, close the file on Windows before removing it."""
 
-    def __init__(self, path: Path, filename: str, release: Callable[[], None]):
+    def __init__(self, path: Path, filename: str, release: Callable[[], None],
+                 verify: Callable[[], None] | None = None, *, owner: Session | None = None):
         super().__init__(self._chunks(), media_type="application/octet-stream", headers={
             "Accept-Ranges": "none",
             "Content-Disposition": f'attachment; filename="{quote(filename, safe="")}"',
         })
         self.path = path
         self.release = release
+        self.verify = verify
+        self.owner = owner
+
+    def _read(self) -> bytes:
+        chunk = self._source.read(CHUNK_BYTES)
+        if chunk and self.verify:
+            try:
+                # Recheck after the file read, in the same worker. No live
+                # database transaction survives the handoff to a slow client.
+                self.verify()
+            except (OSError, ValueError, sqlite3.Error):
+                # Headers are already committed. Abort the incomplete download
+                # without sending another response or a success terminator.
+                raise ClientDisconnect from None
+        return chunk
 
     async def _chunks(self):
-        while chunk := await run_in_threadpool(self._source.read, 256 * 1024):
+        while True:
+            if self.owner and not self.owner.active:
+                raise ClientDisconnect
+            chunk = await run_in_threadpool(self._read)
+            if not chunk:
+                return
             yield chunk
 
     async def __call__(self, scope, receive, send):
@@ -138,6 +167,12 @@ class _Download(StreamingResponse):
         idle = asyncio.timeout(TRANSFER_IDLE_SECONDS)
 
         async def progress(message):
+            # Revocation can race the disk read or the return from its worker.
+            # Check immediately before handing bytes to ASGI, without a lock.
+            if self.owner and not self.owner.active:
+                if message["type"] == "http.response.start":
+                    raise AdminError(401, "login_required")
+                raise ClientDisconnect
             await send(message)
             idle.reschedule(loop.time() + TRANSFER_IDLE_SECONDS)
 
@@ -181,42 +216,64 @@ class Downloads:
         ticket.task = asyncio.create_task(self._prepare(identifier, ticket, digest))
         return identifier
 
-    def _cancelled(self) -> bool:
+    def _unclaimed(self, owner: Session, identifier: str) -> _Ticket:
+        ticket = self.tickets.get(identifier)
+        if not ticket or ticket.owner is not owner or ticket.transferring or ticket.cancelled.is_set():
+            raise AdminError(404, "materials_not_found")
+        return ticket
+
+    def cancel(self, owner: Session, identifier: str) -> None:
+        ticket = self._unclaimed(owner, identifier)
+        ticket.cancelled.set()
+        # A pending worker still owns its file and admission slot. It must finish
+        # closing SQLite before cleanup. Claimed files belong to the stream instead.
+        if ticket.expiry:
+            self._drop(identifier)
+
+    def _cancelled(self, ticket: _Ticket) -> bool:
         with self.writes.condition:
-            return self.stopping or self.writes.draining
+            return ticket.cancelled.is_set() or self.stopping or self.writes.draining
 
     async def _prepare(self, identifier: str, ticket: _Ticket, digest: str | None):
         try:
             from . import backup
 
+            if self._cancelled(ticket):
+                return
             ticket.folder = await run_in_threadpool(_Workspace.create, self.directory)
+            if self._cancelled(ticket):
+                raise InterruptedError
             target = ticket.folder.path / "snapshot"
             selection = {"version": ticket.version, "revision": ticket.revision}
             if ticket.waiting:
                 ticket.filename = await run_in_threadpool(backup.export_waiting, ticket.waiting, target)
             elif digest is None:
                 ticket.filename = await run_in_threadpool(backup.export_database, ticket.source, target,
-                                                          self._cancelled, **selection)
+                                                          lambda: self._cancelled(ticket), **selection)
             else:
                 ticket.filename = await run_in_threadpool(backup.export_asset, ticket.source, digest, target, **selection)
-            if self._cancelled() or not checked_path(target).is_file():
+            if self._cancelled(ticket) or not checked_path(target).is_file():
                 raise InterruptedError
             ticket.token = secrets.token_hex(32)
         except Exception as exc:
             ticket.stale = isinstance(exc, catalog.StaleRevision)
-            logging.getLogger(__name__).warning("资料导出未完成 (%s)", type(exc).__name__)
+            if not ticket.cancelled.is_set():
+                logging.getLogger(__name__).warning("资料导出未完成 (%s)", type(exc).__name__)
             if ticket.folder:
                 ticket.folder.cleanup()
                 ticket.folder = None
         finally:
             with self.writes.condition:
-                # The prepared file is independent of the live database.
+                # Streaming checks the revision without holding the publication slot.
                 if ticket.database:
                     self.writes.preparing_export = False
                     self.writes.materials_busy = False
                 self.writes.active -= 1
                 self.writes.condition.notify_all()
-            ticket.expiry = asyncio.get_running_loop().call_later(TICKET_SECONDS, self._drop, identifier)
+            if ticket.cancelled.is_set():
+                self._drop(identifier)
+            else:
+                ticket.expiry = asyncio.get_running_loop().call_later(TICKET_SECONDS, self._drop, identifier)
 
     def _drop(self, identifier: str) -> None:
         ticket = self.tickets.pop(identifier, None)
@@ -229,9 +286,7 @@ class Downloads:
     async def _verify(self, identifier: str, ticket: _Ticket) -> None:
         """Do not release a prepared snapshot if its safety revision is obsolete."""
         try:
-            if ticket.waiting:
-                await run_in_threadpool(ticket.waiting, check_only=True)
-            await run_in_threadpool(catalog.ensure, ticket.source, version=ticket.version, revision=ticket.revision)
+            await run_in_threadpool(ticket.verify)
         except catalog.StaleRevision:
             if not ticket.transferring:
                 self._drop(identifier)
@@ -240,11 +295,12 @@ class Downloads:
             raise AdminError(503, "materials_unavailable") from None
         if self.tickets.get(identifier) is not ticket or ticket.transferring:
             raise AdminError(404, "materials_not_found")
+        if not ticket.owner.active:
+            self._drop(identifier)
+            raise AdminError(401, "login_required")
 
     async def status(self, owner: Session, identifier: str) -> dict:
-        ticket = self.tickets.get(identifier)
-        if not ticket or ticket.owner is not owner or ticket.transferring:
-            raise AdminError(404, "materials_not_found")
+        ticket = self._unclaimed(owner, identifier)
         if not ticket.expiry:
             return {"status": "pending"}
         if not ticket.token:
@@ -276,7 +332,7 @@ class Downloads:
                 ticket.expiry.cancel()
                 ticket.transferring = asyncio.current_task()
                 return _Download(ticket.folder.path / "snapshot", ticket.filename,
-                                 lambda: self._drop(identifier))
+                                 lambda: self._drop(identifier), ticket.verify, owner=ticket.owner)
         raise AdminError(404, "materials_not_found")
 
     async def close(self):

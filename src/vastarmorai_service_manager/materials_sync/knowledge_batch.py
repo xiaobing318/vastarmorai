@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS batch_assets(
     PRIMARY KEY(batch,entry,position),
     FOREIGN KEY(batch,entry) REFERENCES batch_items(batch,entry) ON DELETE CASCADE
 ) STRICT;
+CREATE TABLE IF NOT EXISTS batch_frames(
+    batch TEXT, entry TEXT, location TEXT, digest TEXT NOT NULL, data BLOB NOT NULL,
+    PRIMARY KEY(batch,entry,location),
+    FOREIGN KEY(batch,entry) REFERENCES batch_items(batch,entry) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS job_intents(
     receipt TEXT PRIMARY KEY, job TEXT NOT NULL UNIQUE REFERENCES jobs(id)
 ) STRICT;
@@ -131,6 +136,19 @@ def record_outcomes(db, batch: str | None, job: str, writes: dict | None = None)
 def urgent(db) -> bool:
     return bool(db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') "
                            "AND action IN ('withdraw','revoke','reject') LIMIT 1").fetchone())
+
+
+def blocks_review(db, safety_owner=None) -> bool:
+    """Compensation runs before sheets, but must never preempt itself as an urgent job."""
+    if safety_owner is None:
+        return urgent(db) or bool(db.execute("SELECT 1 FROM batches WHERE status='cancelling' LIMIT 1").fetchone())
+    # A manual safety hold incorporates pending refusals on its own sealed pair.
+    # Whole-entry removal still takes priority over rewriting that pair.
+    return bool(safety_owner and db.execute(
+        "SELECT 1 FROM jobs JOIN pieces ON job=id WHERE status IN ('queued','running') "
+        "AND action='withdraw' AND json_extract(item,'$.id')=? "
+        "UNION ALL SELECT 1 FROM batches JOIN batch_manifest ON batch=id "
+        "WHERE status='cancelling' AND entry=? LIMIT 1", (safety_owner, safety_owner)).fetchone())
 
 
 def sweep(db) -> None:
@@ -236,13 +254,22 @@ class BatchQueue:
                 db.execute("UPDATE batch_decisions SET revision=?,action=? WHERE batch=?",
                            (revision, action, batchId))
                 result = {"ok": True, "batch": self._batches(db, batchId)[0], "replayed": False}
-                members = db.execute("SELECT job FROM batch_jobs WHERE batch=?", (batchId,)).fetchall()
+                members = db.execute("SELECT b.job,j.status FROM batch_jobs b LEFT JOIN jobs j ON j.id=b.job "
+                                     "WHERE b.batch=?", (batchId,)).fetchall()
+                # Retiring a rejected batch with no claim or publication changes no live input.
+                # Cancelling a different wave between POST and its first slot sample would
+                # make that wave's ownership unprovable and stop all subsequent background work.
+                failed_only = bool(members) and all(state == "failed" and uid not in self._running
+                                                    for uid, state in members)
                 db.execute("UPDATE jobs SET status='cancelled',args='{}',message='',updated=? "
                            "WHERE id IN (SELECT job FROM batch_jobs WHERE batch=?) AND status<>'completed'",
                            (time.time(), batchId))
-            for uid, in members:
+            for uid, _ in members:
                 self._running.pop(uid, None)
-            self.generation += 1
+            if result["batch"]["status"] == "cancelling":
+                self.urgent_generation += 1
+            if not failed_only or result["batch"]["status"] != "cancelled":
+                self.generation += 1
         self.cleanup_batches()
         return result
 

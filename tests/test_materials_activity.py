@@ -14,14 +14,14 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config
+from tests.test_gateway import MCP_URLS, SERVICE_ID, _root_config, _set_upstream_client
 from tests.test_gateway_model import MODEL, RESUME, clients
 from vastarmorai_mcp_runtime.activity import BusinessActivity
 from vastarmorai_service_manager import gateway, processes
 from vastarmorai_service_manager.admin_listener import AdminListener
 from vastarmorai_service_manager.materials_sync.activity import IdleGate
 from vastarmorai_service_manager.request_gate import HEARTBEAT_TIMEOUT
-from vastarmorai_service_manager.session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER
+from vastarmorai_service_manager.session_live_ipc import ACTIVITY_PATH, LIVE_KEY_HEADER, WAVE_HEADER
 from vastarmorai_service_manager.supervisor import reserve_listener
 
 
@@ -97,6 +97,66 @@ async def test_verified_gateway_activity_excludes_polling_and_expired_webui_leas
         assert done["active"] == 0 and done["sequence"] == 3
         app.state.writes.draining = True
         assert (await client.get(ACTIVITY_PATH, headers=private)).status_code == 503
+
+
+async def test_handoff_only_waits_for_the_current_authenticated_wave(tmp_path):
+    forwarded = []
+    raw = {**_root_config(), "usageDb": str(tmp_path / "usage.sqlite3")}
+    app = gateway.create_gateway_app(raw, "http://127.0.0.1:8283", MCP_URLS, live_key=KEY)
+
+    def serve(request):
+        forwarded.append(request.url.path)
+        return httpx.Response(200, content=b"ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as upstream, \
+            httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=CHAT) as browser:
+        _set_upstream_client(app, upstream)
+        private = {LIVE_KEY_HEADER: KEY, WAVE_HEADER: "120"}
+        for extra in ({LIVE_KEY_HEADER: ""}, {"Origin": CHAT}, {"X-Forwarded-For": "127.0.0.1"}):
+            assert (await browser.post(ACTIVITY_PATH, headers=private | extra)).status_code == 403
+        for invalid in ("", "0", "+2", "1e3", "1" * 20):
+            assert (await browser.post(ACTIVITY_PATH, headers=private | {WAVE_HEADER: invalid})).status_code == 400
+        assert (await browser.post(ACTIVITY_PATH, headers=private, content=b"data")).status_code == 400
+        assert (await browser.post(ACTIVITY_PATH, headers=private)).json()["active"] == 0
+        first = asyncio.create_task(browser.post(MODEL))
+        second = asyncio.create_task(browser.post(MODEL))
+        try:
+            async with asyncio.timeout(2):
+                while app.state.writes.business_snapshot()["active"] != 2:
+                    await asyncio.sleep(0)
+            await browser.post(ACTIVITY_PATH, headers=private | {WAVE_HEADER: "-119"})
+            assert (await browser.get("/v1/models")).status_code == 200
+            assert forwarded == ["/v1/models"]
+            assert (await browser.post(ACTIVITY_PATH, headers=private | {WAVE_HEADER: "-120"})).status_code == 200
+            assert (await second).status_code == (await first).status_code == 200
+            assert forwarded == ["/v1/models", MODEL, MODEL]
+        finally:
+            first.cancel()
+            second.cancel()
+            await asyncio.gather(first, second, return_exceptions=True)
+
+
+async def test_priority_wait_expires_after_a_bounded_interval_or_a_lost_worker(monkeypatch):
+    from vastarmorai_service_manager.gateway_priority import InferenceHandoff
+
+    lease = InferenceHandoff()
+    lease.observe(55)
+    lost = asyncio.create_task(lease.before_generation())
+    await asyncio.sleep(0)
+    lost.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await lost
+    assert not lease._released.is_set()
+    # Cancellation of an individual foreground stream must not release all of its peers.
+    monkeypatch.setattr(lease, "MAX_WAIT", .01)
+    await asyncio.wait_for(lease.before_generation(), 1)
+    lease.observe(-55)
+    lease.observe(55)
+    assert lease._released.is_set()
+    monkeypatch.setattr(lease, "LEASE", 0)
+    lease.observe(56)
+    await asyncio.wait_for(lease.before_generation(), 1)
+    assert not lease._released.is_set()
 
 
 def test_worker_observes_verified_gateway_and_all_mcp_peers(tmp_path):

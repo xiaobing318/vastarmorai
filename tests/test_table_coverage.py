@@ -2,12 +2,11 @@
 
 import json
 import time
-from io import BytesIO
-from zipfile import ZipFile
 
 import pytest
 
 from tests.evidence_fixtures import accepted
+from tests.document_inputs import workbook
 from tests.review_responses import response, supported
 from tests.test_knowledge_search import _search
 from tests.test_knowledge_store import repo
@@ -120,9 +119,12 @@ async def test_unheaded_measurements_remain_reviewable_without_automatic_authori
     assert not evidence_projection.approved(altered, origin)
     row = official_copies.describe(part, "fact", 1, part["candidates"][1], "测试组")
     assert row["row"] == 2 and row["text"] == "第1列：AB-02，第2列：11 W"
-    knowledge_worker.review({"skipLayout": origin, "fragments": [part]},
-                            dict(action="approve", fragment=0, kind="fact", fact=1))
-    assert list(evidence_projection.approved(part, origin)) == [1]
+    review = dict(action="approve", fragment=0, kind="fact", fact=1)
+    with pytest.raises(ValueError):
+        knowledge_worker.review({"skipLayout": origin, "fragments": [part]}, review)
+    assert not evidence_projection.approved(part, origin)
+    knowledge_worker.review({"skipLayout": origin, "fragments": [part]}, dict(review, action="reject"))
+    assert part["proofs"][1]["manual"] == "rejected"
 
 
 def test_multiline_cell_and_oversize_row_do_not_hide_the_next_complete_row():
@@ -196,20 +198,10 @@ def test_sheet_windows_require_retained_boundaries_and_keep_long_range_labels():
 
 
 def test_single_page_sheet_names_can_end_in_a_range():
-    data = BytesIO()
     names = ["测量记录 行 7–8", "测量记录 行 9–10"]
-    with ZipFile(BytesIO(_sheet([[], ["参数", "读数"], [], ["扭矩", "16 Nm"]]))) as original, ZipFile(data, "w") as output:
-        for key in original.namelist():
-            raw = original.read(key)
-            if key == "xl/workbook.xml":
-                raw = raw.decode().replace('<sheet name="记录" r:id="s"/>',
-                                           f'<sheet name="{names[0]}" r:id="s"/><sheet name="{names[1]}" r:id="t"/>').encode()
-            if key == "xl/_rels/workbook.xml.rels":
-                raw = raw.replace(b'</rels>', b'<r Id="t" Target="worksheets/b.xml"/></rels>')
-            if key == "xl/worksheets/a.xml":
-                output.writestr("xl/worksheets/b.xml", raw.replace(b"16 Nm", b"43 Nm"))
-            output.writestr(key, raw)
-    views = list(knowledge_files.iter_fragments("tables.xlsx", data.getvalue()))
+    data = workbook((names[0], [[], ["参数", "读数"], [], ["扭矩", "16 Nm"]]),
+                    (names[1], [[], ["参数", "读数"], [], ["扭矩", "43 Nm"]]))
+    views = list(knowledge_files.iter_fragments("tables.xlsx", data, manual=True))
     assert [view["sheetName"] for view in views] == names
     for view, name, reading in zip(views, names, ["16 Nm", "43 Nm"], strict=True):
         label = "工作表 " + name
@@ -262,7 +254,7 @@ def _start(repo, runner, source, data, name="report.csv"):
     [("青松（ECO）", "慢速"), ("青松（TURBO）", "快速")],
     [("夹克(S)", "蓝色"), ("风衣(M)", "黑色")],
 ], ids=["mixed", "consecutive", "editions", "settings", "sizes"])
-async def test_uncertain_columns_require_the_reviewed_position_and_human_approval(
+async def test_uncertain_columns_keep_the_original_position_but_cannot_be_approved(
         repo, monkeypatch, source, suffix, cells):
     test_service = service.__wrapped__(repo, monkeypatch)
     runner, probe = worker.__wrapped__(test_service) if source == "official" else test_service
@@ -294,25 +286,73 @@ async def test_uncertain_columns_require_the_reviewed_position_and_human_approva
         assert len(rows) == len(cells) and all(r["status"] == "pending" for r in rows)
         selected, = [r for r in rows if cells[1][0] in r["text"]]
         assert selected["text"] == "第1列：" + values[1].replace("\t", "，第2列：")
-        _publish(repo, _request(repo, "approve", selected["id"]))
-        visible = repo.snapshot().official[_MANUAL]
-        document = repo.snapshot().documents[_MANUAL]
-        assert "原始行 2" in document and cells[1][0] in document
-        assert all(name not in document for i, (name, _) in enumerate(cells) if i != 1)
+        head = repo.head()
+        with pytest.raises(ValueError):
+            _publish(repo, _request(repo, "approve", selected["id"]))
+        assert repo.head() == head
+        visible = repo.snapshot().official.get(_MANUAL, {})
+        assert all(name not in repo.snapshot().documents[_MANUAL] for name, _ in cells)
     else:
         item, = knowledge_store.list_entries(repo)
         private, = knowledge_store.entry(repo, item["id"])["fragments"]
         assert item["pending"] == len(cells)
         runner.queue.enqueue([item["id"]], repo.head().revision, "approve", fragment=0, fact=1, kind="fact")
         await drain(runner, probe)
-        assert knowledge_store.list_entries(repo)[0]["pending"] == len(cells) - 1
+        assert knowledge_store.list_entries(repo)[0]["pending"] == len(cells)
+        assert any(job["status"] == "failed" for job in runner.queue.status())
         visible = repo.snapshot().knowledge[item["id"]]
     assert private["unconfirmedRows"] == list(range(len(cells))) and private["rows"] == list(range(1, len(cells) + 1))
     assert all(proof["withheld"] for proof in private["proofs"])
+    assert not any(part.get("facts") or part.get("factRefs") for part in visible.get("fragments", ()))
+
+
+@pytest.mark.parametrize("source", ["knowledge", "official"])
+@pytest.mark.parametrize("suffix", ["csv", "xlsx"])
+async def test_explicit_headings_and_independent_original_allow_only_the_selected_row(
+        repo, monkeypatch, source, suffix):
+    test_service = service.__wrapped__(repo, monkeypatch)
+    runner, probe = worker.__wrapped__(test_service) if source == "official" else test_service
+    rows = [("型号", "状态"), ("青松", "慢速"), ("冷杉", "快速")]
+    data = _sheet(rows) if suffix == "xlsx" else "\n".join(",".join(row) for row in rows).encode()
+
+    async def generate(_probe, operation, _cancelled):
+        if operation.purpose == "validity":
+            return "valid"
+        if operation.purpose == "understand":
+            fragment = operation.keywords["fragment"]
+            return {**knowledge_understand.extract(fragment), "summary": "设备资料", "safety": "allowed"}
+        if operation.purpose == "synthesize":
+            return "设备说明"
+        assert operation.purpose == "align"
+        payload = json.loads(operation.keywords["prompt"].rsplit("\n", 1)[1])
+        assert payload["原行号"] == [2, 3] and payload["候选"] == payload["证据"]
+        return response((0, 0, "uncertain"), (1, 1, "uncertain"))
+
+    monkeypatch.setattr(runner.vision, "generate", generate)
+    _start(repo, runner, source, data, "report." + suffix)
+    await (finish if source == "official" else drain)(runner, probe)
+    if source == "official":
+        private, = repo.sources()[_MANUAL]["understanding"]["fragments"]
+        selected, = [r for r in reviews.listing(repo)["items"] if r["path"] == _MANUAL and r.get("row") == 3]
+        assert not selected.get("error")
+        _publish(repo, _request(repo, "approve", selected["id"]))
+        visible = repo.snapshot().official[_MANUAL]
+        document = repo.snapshot().documents[_MANUAL]
+        assert "原始行 3" in document and "冷杉" in document and "青松" not in document
+    else:
+        item, = knowledge_store.list_entries(repo)
+        private, = knowledge_store.entry(repo, item["id"])["fragments"]
+        assert item["pending"] == 2
+        runner.queue.enqueue([item["id"]], repo.head().revision, "approve", fragment=0, fact=1, kind="fact")
+        await drain(runner, probe)
+        assert knowledge_store.list_entries(repo)[0]["pending"] == 1
+        visible = repo.snapshot().knowledge[item["id"]]
+    assert not private.get("unconfirmedRows") and private["rows"] == [2, 3]
     result, = visible["fragments"]
-    value = values[1]
+    value = private["candidates"][1]
+    assert "型号" in value and "状态" in value and "冷杉" in value and "快速" in value
     assert result["facts"] == [value]
-    assert result["factRefs"] == [dict(index=1, row=2, digest=evidence_projection.digest(value))]
+    assert result["factRefs"] == [dict(index=1, row=3, digest=evidence_projection.digest(value))]
 
 
 @pytest.mark.parametrize("source", ["knowledge", "official"])

@@ -1,11 +1,9 @@
 """Long tables keep measurement names, units and sparse addresses at both split boundaries."""
 
-from io import BytesIO
-from zipfile import ZipFile
-
 import pytest
 
 from tests.evidence_fixtures import accepted
+from tests.document_inputs import workbook
 from tests.pipeline_responses import staged
 
 from tests.test_knowledge_files import _office, _R
@@ -16,19 +14,7 @@ from vastarmorai_service_manager.materials_sync.knowledge_understand import extr
 
 
 def _sheet(rows):
-    buf = BytesIO()
-    with ZipFile(buf, "w") as archive:
-        archive.writestr("[Content_Types].xml", "<Types/>")
-        archive.writestr("xl/workbook.xml", '<workbook xmlns:r="http://schemas.openxmlformats.org/'
-                        'officeDocument/2006/relationships"><sheet name="记录" r:id="s"/></workbook>')
-        archive.writestr("xl/_rels/workbook.xml.rels", '<rels><r Id="s" Target="worksheets/a.xml"/></rels>')
-        xml = []
-        for index, row in enumerate(rows, 1):
-            cells = "".join(f'<c r="{col}{index}" t="inlineStr"><is><t>{value}</t></is></c>'
-                            for col, value in zip("ABCD", row) if value)
-            xml.append(f'<row r="{index}">{cells}</row>')
-        archive.writestr("xl/worksheets/a.xml", "<worksheet>" + "".join(xml) + "</worksheet>")
-    return buf.getvalue()
+    return workbook(("记录", rows))
 
 
 def _fragments(suffix, rows):

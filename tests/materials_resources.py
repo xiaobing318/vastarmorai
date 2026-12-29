@@ -22,7 +22,23 @@ class Peaks:
     samples: int = 0
     skipped: int = 0
     rss: int = 0
+    aggregate_vram: int = 0
     vram: dict[str, int] = field(default_factory=dict)
+    worker_lost: bool = False
+    checks: int = 0
+    max_gap: float = 0.
+    first_check: float = 0.
+    last_check: float = 0.
+
+    def observe_worker(self, worker: dict, now: float) -> None:
+        if self.checks:
+            self.max_gap = max(self.max_gap, now - self.last_check)
+        else:
+            self.first_check = now
+        self.checks += 1
+        self.last_check = now
+        if not processes.is_alive(worker):
+            self.worker_lost = True
 
     def sample(self, owner: dict, devices: Path = Path("/sys/class/kfd/kfd/proc")) -> None:
         if not processes.is_alive(owner):
@@ -47,34 +63,44 @@ class Peaks:
             return
         self.samples += 1
         self.rss = max(self.rss, rss)
+        # Per-device peaks can come from different sampling rounds.
+        self.aggregate_vram = max(self.aggregate_vram, sum(usage.values()))
         for gpu, value in usage.items():
             self.vram[gpu] = max(self.vram.get(gpu, 0), value)
 
 
 @contextmanager
-def monitor(runtime: dict, interval: float = 1.0) -> Iterator[None]:
+def monitor(runtime: dict, interval: float = 1.0, *, worker: dict | None = None) -> Iterator[Peaks]:
     """Run alongside the workload. Neither the shutdown signal nor cleanup waits for a sampling interval."""
     owner = runtime["supervisor"]
     end = threading.Event()
     peaks = Peaks()
     started = time.monotonic()
+    if worker:
+        peaks.observe_worker(worker, started)
 
     def collect():
         while not end.is_set():
+            if worker:
+                peaks.observe_worker(worker, time.monotonic())
             peaks.sample(owner)
             end.wait(interval)
 
     thread = threading.Thread(target=collect, name="materials-resources")
     thread.start()
     try:
-        yield
+        yield peaks
     finally:
         end.set()
         thread.join()
+        if worker:
+            peaks.observe_worker(worker, time.monotonic())
         print(json.dumps({
             "run": runtime["runId"], "secondsObserved": round(time.monotonic() - started, 3),
             "sampleIntervalSeconds": interval, "samples": peaks.samples, "skipped": peaks.skipped,
+            "workerChecks": peaks.checks, "workerLost": peaks.worker_lost, "maxWorkerGapSeconds": peaks.max_gap,
             "peakTreeRssMiB": round(peaks.rss / 2**20, 1) if peaks.samples else None,
+            "peakTreeVramMiB": round(peaks.aggregate_vram / 2**20, 1) if peaks.vram else None,
             "peakTreeVramMiBByGpu": {gpu: round(value / 2**20, 1) for gpu, value in peaks.vram.items()} or None,
         }), flush=True)
 

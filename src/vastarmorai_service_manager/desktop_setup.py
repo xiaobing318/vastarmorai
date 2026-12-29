@@ -89,6 +89,8 @@ class Setup(QWidget):
         header.addWidget(label("vastarmorai", "brand"))
         header.addWidget(label(__version__, "note"))
         header.addStretch()
+        self.import_materials = QPushButton("导入资料库…")
+        header.addWidget(self.import_materials)
         self.logs = QPushButton("打开日志目录")
         self.logs.setEnabled(False)
         header.addWidget(self.logs)
@@ -106,7 +108,7 @@ class Setup(QWidget):
 
         intro = QVBoxLayout()
         intro.addWidget(label("初次使用", "heading"))
-        note = label("新建配置后，请设置 llama.cpp、主模型和资料检索用的嵌入模型。", "note")
+        note = label("新建配置后即可导入资料库，并设置 llama.cpp、主模型和资料检索用的嵌入模型。", "note")
         note.setWordWrap(True)
         intro.addWidget(note)
         actions = QHBoxLayout()
@@ -206,6 +208,7 @@ class Setup(QWidget):
         self.welcome.setEnabled(not active)
         self.form.setEnabled(not active and bool(self.revision))
         self.retry.setEnabled(not active)
+        self.import_materials.setEnabled(not active and bool(self.revision))
         self.start.setEnabled(not active and bool(self.revision))
 
     def first_run(self, active: bool):

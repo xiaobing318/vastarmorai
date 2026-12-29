@@ -85,7 +85,7 @@ def intervals(views):
         start = stop
 
 
-def restrictions(item, target, data, sources, retained=None):
+def restrictions(item, target, data, sources, retained=None, *, mapped=None):
     """A lone CR could shift the physical cuts. Check both seals before mapping a restricted range."""
     from .. import knowledge_retained, review_safety
 
@@ -102,13 +102,15 @@ def restrictions(item, target, data, sources, retained=None):
         old, pages, current = new, current, pages
     denied = review_safety.restrictions(*(p for p in prior if p["skipLayout"] == old),
                                         knowledge_retained.evidence(retained, old, pages))
-    limits = [(left, right, denied[frame_key(p)]) for left, right, p in intervals(pages) if frame_key(p) in denied]
+    limits = [(left, right, key) for left, right, p in intervals(pages) if (key := frame_key(p)) in denied]
     result = {}
     for start, stop, part in intervals(current):
-        for left, right, verdict in limits:
+        for left, right, key in limits:
             if left < stop and start < right:
-                review_safety.restrict(part, verdict)
+                review_safety.restrict(part, denied[key])
                 result[frame_key(part)] = part["safety"]
+                if mapped is not None:
+                    mapped.setdefault(knowledge_retained._frame(old, key), set()).add(frame_key(part))
     return {"_holds": review_safety.pack(result)}
 
 

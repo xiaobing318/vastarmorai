@@ -1,19 +1,12 @@
 """Read-only conflicts shared by manual retrieval and preview proof validation."""
 
-from decimal import Decimal, InvalidOperation
 from unicodedata import normalize
 
 from . import knowledge_metrics as metrics
+from . import knowledge_table_claims
 from .fragment_scope import frame_key, location
 from .knowledge_readings import comparison_parts, terminal_value, unambiguous_metric
-
-
-def _number(value: str) -> Decimal | str:
-    try:
-        return Decimal(value.replace("−", "-"))
-    except InvalidOperation:
-        # An exponent outside Decimal's range must not abort retrieval.
-        return value
+from .knowledge_table_claims import number_key as _number, unit_key
 
 
 def _assignment(line: str) -> tuple[str, str, str, bool] | None:
@@ -43,6 +36,9 @@ def _measurement(line: str) -> tuple[str, str, str, bool] | None:
             return label, unit.rstrip("。.!！").rstrip() or unit, number[0], complete
     if (match := metrics.MEASUREMENT.search(text)) and (label := text[:match.start()].strip()):
         return label, match[2], match[1], True
+    if (match := knowledge_table_claims.TERMINAL.search(text)) and (label := text[:match.start()].strip()):
+        # A table-specific unit needs an independent labelled anchor.
+        return label, match[2], match[1], False
     return None
 
 
@@ -50,13 +46,13 @@ def conflicts(entries: dict) -> set[tuple[str, str]]:
     """Only compare like-for-like statements with one differing terminal measurement."""
     values = {}
     standalone = set()
-    keys = set()
     anchors = {}
     deferred = []
+    durations = set()
 
     def record(dataset, fact, line, measurement):
         label, unit, number, complete = measurement
-        key = dataset, label, unit
+        key = dataset, label, unit_key(unit)
         # A structured line carries its own labels even inside a paragraph.
         # A flat row may still depend on the heading.
         if complete and (line == fact or metrics.is_reading(line)):
@@ -68,7 +64,15 @@ def conflicts(entries: dict) -> set[tuple[str, str]]:
     for entry in entries.values():
         dataset = entry["dataset"]
         for part in entry["fragments"]:
-            for fact in part.get("facts", ()):
+            refs = part.get("factRefs", ())
+            literals = set(part.get("literals", ())) if any(ref.get("row") for ref in refs) else ()
+            for index, fact in enumerate(part.get("facts", ())):
+                if fact in literals and index < len(refs):
+                    if claim := knowledge_table_claims.measurement(fact, refs[index].get("row")):
+                        reading, duration = claim
+                        record(dataset, fact, fact, reading)
+                        if duration:
+                            durations.add((dataset, *reading[:2]))
                 lines = fact.splitlines() if "\n" in fact and "\t" not in fact else ()
                 for line in (fact, *lines):
                     if original := _measurement(line):
@@ -76,8 +80,8 @@ def conflicts(entries: dict) -> set[tuple[str, str]]:
                         if " · " in original[0] and (fields := comparison_parts(line)):
                             # A flat sentence cannot distinguish competing slot boundaries.
                             # Keep the key used by the measurement index for the final lookup.
-                            key = dataset, " ".join(filter(None, fields[:3])), fields[4]
-                            anchor = fields[:3], metrics.veto_key(original[0]), original[1]
+                            key = dataset, " ".join(filter(None, fields[:3])), unit_key(fields[4])
+                            anchor = fields[:3], metrics.veto_key(original[0]), unit_key(original[1])
                             if anchors.setdefault(key, anchor) != anchor:
                                 anchors[key] = None
                     if alias := _assignment(line):
@@ -86,22 +90,13 @@ def conflicts(entries: dict) -> set[tuple[str, str]]:
                         if candidate := terminal_value(line, anchored=True):
                             deferred.append((dataset, fact, line, candidate))
     for dataset, fact, line, (label, unit, number) in deferred:
-        anchor = anchors.get((dataset, label, unit))
+        anchor = anchors.get((dataset, label, unit_key(unit)))
         if anchor and unit and unambiguous_metric(anchor[0]):
             _, indexed_label, indexed_unit = anchor
             record(dataset, fact, line, (indexed_label, indexed_unit, number, False))
-    # Look up legacy counterparts only after indexing all documents.
-    for dataset, label, unit in standalone:
-        choices = values[dataset, label, unit]
-        # Distinct five-field readings cannot exchange words between subject
-        # and condition. Only compare the flattened label with legacy text.
-        alias = metrics.veto_key(label)
-        legacy = values.get((dataset, alias, unit), {}) if alias != label else {}
-        if len(choices) > 1 or legacy and (len(legacy) > 1 or next(iter(legacy)) not in choices):
-            keys.add((dataset, label, unit))
-            if legacy:
-                keys.add((dataset, alias, unit))
-    return {(key[0], fact) for key in keys for texts in values[key].values() for fact in texts}
+    knowledge_table_claims.bind_flat_labels(values, standalone, durations)
+    return {(key[0], fact) for key in standalone if len(values[key]) > 1
+            for texts in values[key].values() for fact in texts}
 
 
 def disputes(entries: dict) -> dict[tuple[str, int], set[str]]:
@@ -127,11 +122,12 @@ def disputes(entries: dict) -> dict[tuple[str, int], set[str]]:
                 if not fields:
                     if fact in automatic and (plain := terminal_value(fact)):
                         label, unit, number = plain
-                        missing.append((index, fact, (frame, label, _number(number), unit)))
+                        missing.append((index, fact, (frame, label, _number(number), unit_key(unit))))
                     continue
                 subject, condition, metric, number, unit = fields
                 if not subject or not metric or not unit:
                     continue
+                unit = unit_key(unit)
                 key = frame, (subject, metric), _number(number), unit
                 if conflict and condition:
                     anchors.add(key)

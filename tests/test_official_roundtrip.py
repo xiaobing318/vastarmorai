@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests.portable_materials import localize
 from tests import test_knowledge_worker as manual, test_official_understanding as site
 from tests.test_knowledge_files import _picture, _record
 from tests.test_knowledge_store import _KEY, repo
@@ -124,6 +125,7 @@ async def test_projected_failures_survive_a_text_pass_and_migration(
     if mode in ("single", "all"):
         restored = Repository(tmp_path / "异地迁入 资料.sqlite3")
         backup.export_database(repo.path, restored.path, version=repo.head().active if mode == "single" else None)
+        localize(restored.path)
         restored.initialize(tmp_path / "unused")
         repo = restored
         engine, probe = site.worker.__wrapped__(manual.service.__wrapped__(repo, monkeypatch))

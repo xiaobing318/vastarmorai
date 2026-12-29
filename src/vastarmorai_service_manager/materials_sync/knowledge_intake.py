@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
+from functools import cache
 import hashlib
 import json
 import os
@@ -15,15 +16,15 @@ import threading
 import time
 import unicodedata
 
-from vastarmorai_mcp_materials import database
-from vastarmorai_mcp_runtime.paths import ordinary_path
+from vastarmorai_mcp_materials import database, manual_frames
+from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
 from ..admin_auth import AdminError
 from . import (
     catalog, knowledge_batch, knowledge_retained, knowledge_store, knowledge_summary, knowledge_transfer, ownership,
-    review_safety,
+    review_safety, vector_cache,
 )
-from .knowledge_files import SUPPORTED_SUFFIXES
+from .knowledge_files import MANUAL_SUFFIXES
 from .knowledge_store import name_key
 from .knowledge_web import MAX_BYTES, local_images
 from .summary_policy import MissingSummary
@@ -34,7 +35,11 @@ _MAX_COUNT = 512
 _EXPIRY = 30 * 60
 _ACTIONS = {"import", "enrich", "reprocess", "withdraw", "approve", "reject", "revoke"}
 _URGENT = {"withdraw", "revoke", "reject"}
-_SCHEMA = """
+_APPLICATION = 0x56414951  # VAIQ
+_FORMAT = 3
+_SCHEMA = f"""
+PRAGMA application_id={_APPLICATION};
+PRAGMA user_version={_FORMAT};
 CREATE TABLE owner(uuid TEXT, device TEXT, inode TEXT) STRICT;
 CREATE TABLE jobs(
     id TEXT PRIMARY KEY, action TEXT NOT NULL, dataset TEXT NOT NULL, baseRevision TEXT NOT NULL,
@@ -44,11 +49,16 @@ CREATE TABLE jobs(
 ) STRICT;
 CREATE TABLE pieces(
     job TEXT REFERENCES jobs(id) ON DELETE CASCADE, name TEXT NOT NULL, item TEXT NOT NULL,
-    data BLOB, checkpoint TEXT, changed INTEGER NOT NULL, PRIMARY KEY(job,name)
+    data BLOB, checkpoint TEXT, changed INTEGER NOT NULL, frame_set TEXT, PRIMARY KEY(job,name)
+) STRICT;
+CREATE TABLE piece_frames(
+    job TEXT, name TEXT, location TEXT, digest TEXT NOT NULL, data BLOB NOT NULL,
+    FOREIGN KEY(job,name) REFERENCES pieces(job,name) ON UPDATE CASCADE ON DELETE CASCADE,
+    PRIMARY KEY(job,name,location)
 ) STRICT;
 CREATE TABLE images(
     job TEXT, name TEXT, source TEXT, data BLOB NOT NULL,
-    FOREIGN KEY(job,name) REFERENCES pieces(job,name) ON DELETE CASCADE,
+    FOREIGN KEY(job,name) REFERENCES pieces(job,name) ON UPDATE CASCADE ON DELETE CASCADE,
     PRIMARY KEY(job,name,source)
 ) STRICT;
 """
@@ -59,6 +69,31 @@ class QueueMismatch(ValueError):
 
     def __init__(self):
         super().__init__("导入队列与当前资料库不匹配，无法确认队列文件身份。请停服核对原库和配套的原队列文件。")
+
+
+def _objects(db):
+    return dict(db.execute("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL"))
+
+
+@cache
+def _required():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(_SCHEMA + knowledge_batch.SCHEMA)
+        knowledge_transfer.initialize(db)
+        return _objects(db)
+
+
+def _version(db):
+    if (db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION
+            or db.execute("PRAGMA user_version").fetchone()[0] != _FORMAT):
+        raise QueueMismatch()
+
+
+def check_format(db):
+    """Never patch a legacy or incomplete queue. Optional preview tables may coexist."""
+    _version(db)
+    if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete" or not _required().items() <= _objects(db).items():
+        raise QueueMismatch()
 
 
 def _queue(database_path: Path, uid: str) -> Path:
@@ -75,6 +110,43 @@ def _owner(path: Path, uid: str) -> tuple[str, str, str]:
     return uid, str(info.st_dev), str(info.st_ino)
 
 
+def _create_queue(path: Path, uid: str) -> tuple[str, str, str] | None:
+    """Publish an empty, committed queue by the very inode recorded in its owner row."""
+    staged = checked_path(path.with_name(f".{path.name}.stage-{secrets.token_hex(16)}"))
+    created = None
+    try:
+        with open(staged, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+            created = os.fstat(stream.fileno())
+            identity = _owner(staged, uid)
+            # No SQLite journal or partially initialized schema can appear at the final path.
+            with closing(sqlite3.connect(":memory:")) as db, db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA auto_vacuum=FULL")
+                db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + knowledge_batch.SCHEMA)
+                db.execute("INSERT INTO owner VALUES(?,?,?)", identity)
+                knowledge_transfer.initialize(db)
+                db.commit()
+                stream.write(db.serialize())
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not os.path.samestat(created, checked_path(staged).lstat()) or _owner(staged, uid) != identity:
+            raise QueueMismatch()
+        path = database.checked_file(path)
+        if path.with_name(path.name + "-journal").exists() and not path.exists():
+            raise QueueMismatch()
+        try:
+            vector_cache._publish(staged, path)
+        except FileExistsError:
+            return None  # Verify the winner on a non-creating connection.
+        vector_cache._sync_parent(path)
+        return identity
+    finally:
+        with suppress(FileNotFoundError):
+            if created and os.path.samestat(created, checked_path(staged).lstat()):
+                staged.unlink()
+
+
 def owned_files(database_path: Path) -> set[Path]:
     """Never purge a replaced database, an unmatched profile or a pending transaction."""
     try:
@@ -83,6 +155,7 @@ def owned_files(database_path: Path) -> set[Path]:
         if path.exists() and not path.with_name(path.name + "-journal").exists():
             with closing(sqlite3.connect(ordinary_path(path).as_uri() + "?mode=ro", uri=True)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
+                check_format(db)
                 if db.execute("SELECT * FROM owner").fetchall() == [_owner(path, uid)]:
                     from . import preview_continuity
                     if preview_continuity.verify(db, path):
@@ -103,7 +176,7 @@ def _label(value: str, *, dataset: bool = False) -> str:
             or any(c == "\\" or c == ":" and not dataset or unicodedata.category(c) in ("Cc", "Cs")
                    for c in name)):
         raise ValueError("资料集名称或文件相对路径无效")
-    if not dataset and PurePosixPath(name).suffix.lower() not in SUPPORTED_SUFFIXES:
+    if not dataset and PurePosixPath(name).suffix.lower() not in MANUAL_SUFFIXES:
         raise ValueError("暂不支持该文件格式")
     return name
 
@@ -139,6 +212,7 @@ class Intake(knowledge_batch.BatchQueue):
         self._publishing = set()
         self._sweep_at = 0.0
         self.generation = 0
+        self.urgent_generation = 0
         self.additions = 0
         self.uid = repository.head().uuid
         self.path = _queue(repository.path, self.uid)
@@ -147,30 +221,30 @@ class Intake(knowledge_batch.BatchQueue):
     def _db(self, *, timeout: float = 5.0):
         with self._lock:
             path = _queue(self.repository.path, self.uid)
-            new = not path.exists()
-            if new:
-                with open(path, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)):
-                    pass
-            identity = _owner(path, self.uid)
-            with closing(sqlite3.connect(path, timeout=timeout)) as db, db:
+            created = None if path.exists() else _create_queue(path, self.uid)
+            identity = _owner(database.checked_file(path), self.uid)
+            if created and created != identity:
+                raise QueueMismatch()
+            uri = ordinary_path(path).as_uri()
+            if not created and (not self._schema_identity or identity != self._schema_identity[0]):
+                # Only inspect the fixed format markers. A normal reader cannot open a hot
+                # rollback journal, and SQLite must not recover an old queue on our behalf.
+                with closing(sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True)) as probe:
+                    _version(probe)
+            with closing(sqlite3.connect(uri + "?mode=rw", uri=True, timeout=timeout)) as db, db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA secure_delete=ON")
-                if new:
-                    db.execute("PRAGMA auto_vacuum=FULL")
-                    db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + knowledge_batch.SCHEMA)
-                    db.execute("INSERT INTO owner VALUES(?,?,?)", identity)
-                    knowledge_transfer.initialize(db)
-                    # A rejected first request must not roll back the queue's schema.
-                    db.commit()
-                if db.execute("SELECT * FROM owner").fetchall() != [identity]:
+                schema = identity, db.execute("PRAGMA schema_version").fetchone()[0]
+                if schema != self._schema_identity:
+                    check_format(db)
+                else:
+                    _version(db)
+                if (not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner'").fetchone()
+                        or db.execute("SELECT * FROM owner").fetchall() != [identity]
+                        or _owner(database.checked_file(path), self.uid) != identity):
                     raise QueueMismatch()
-                if identity != self._schema_identity:
-                    if not new:
-                        db.executescript("BEGIN IMMEDIATE;" + knowledge_batch.SCHEMA)
-                        knowledge_transfer.initialize(db)
-                        db.commit()
-                    self._schema_identity = identity
+                self._schema_identity = schema
                 db.row_factory = sqlite3.Row
                 yield db
 
@@ -328,9 +402,7 @@ class Intake(knowledge_batch.BatchQueue):
                    (child, job["action"], job["dataset"], job["baseRevision"], "failed" if error else "queued",
                     now, args, len(names), error or "等待理解成功后替换原件"))
         db.execute("INSERT INTO batch_jobs SELECT ?,batch FROM batch_jobs WHERE job=?", (child, uid))
-        db.execute("PRAGMA defer_foreign_keys=ON")
         keys = [(child, uid, name_key(name)) for name in names]
-        db.executemany("UPDATE images SET job=? WHERE job=? AND name=?", keys)
         if db.executemany("UPDATE pieces SET job=? WHERE job=? AND name=?", keys).rowcount != len(keys):
             raise ValueError("待处理的资料已变化")
         db.execute("UPDATE jobs SET total=total-?,updated=? WHERE id=?", (len(names), now, uid))
@@ -373,7 +445,11 @@ class Intake(knowledge_batch.BatchQueue):
         if any(uid not in entries or entries[uid]["restriction"] for uid in item_ids):
             raise ValueError("条目不存在或已受限")
         with self._batch_gate:
-            if self.repository.head().revision != revision:
+            if action == "approve":
+                from . import review_ledger
+
+                review_ledger.check_approval(self.repository, revision)
+            elif self.repository.head().revision != revision:
                 raise catalog.StaleRevision
             with self._db() as db:
                 uid = self._enqueue(db, [entries[uid] for uid in item_ids], revision, action, review)
@@ -404,11 +480,43 @@ class Intake(knowledge_batch.BatchQueue):
 
     def _preempt(self, db) -> None:
         # Invalidate running requests. The persistent cursor is resumed after the safety operation.
+        self.urgent_generation += 1
         for row in db.execute("SELECT id FROM jobs WHERE status='running' "
-                              "AND action IN ('enrich','reprocess','import')"):
+                              "AND action IN ('enrich','reprocess','import','approve')"):
             self._running.pop(row[0], None)
         db.execute("UPDATE jobs SET args=json_remove(args,'$.claim') WHERE status='running' "
-                   "AND action IN ('enrich','reprocess','import')")
+                   "AND action IN ('enrich','reprocess','import','approve')")
+
+    def urgent(self, *, decisions_only: bool = False) -> bool:
+        if not self.path.exists():
+            return False
+        with self._db() as db:
+            return knowledge_batch.urgent(db) if decisions_only else knowledge_batch.blocks_review(db)
+
+    @contextmanager
+    def revision_cutover(self):
+        """Order rollback and official approvals against admitted restrictions.
+
+        Close the queue before switching the pointer. Ordinary batches, including
+        compensation, retain their own rollback checks.
+        """
+        with self._batch_gate:
+            if self.urgent(decisions_only=True):
+                raise CancelledError
+            yield
+
+    @contextmanager
+    def review_cutover(self, *, safety_owner=None):
+        """Order a sheet write against urgent admission. Close queue SQLite before switching."""
+        with self._batch_gate:
+            # An imported edition can contain manual entries before its first local job.
+            # Give any durable stamp transfers a queue to reconcile on the next turn,
+            # even when rereading the sheet later fails or the process restarts.
+            with self._db() as db:
+                if knowledge_batch.blocks_review(db, safety_owner):
+                    raise CancelledError
+            self._recover_batches = True
+            yield
 
     def status(self) -> list[dict]:
         if not self.path.exists():
@@ -545,7 +653,7 @@ class Intake(knowledge_batch.BatchQueue):
                 elif db.execute("SELECT 1 FROM jobs WHERE id=? AND json_extract(args,'$.summaryWait') IS NOT NULL",
                                 (uid,)).fetchone():
                     raise catalog.StaleRevision("请明确选择待理解任务后重试")
-                db.execute("UPDATE jobs SET args=json_remove(args,'$.attempt','$.attempts','$.policy','$.retries') "
+                db.execute("UPDATE jobs SET args=json_remove(args,'$.policy','$.retries') "
                            "WHERE id=?", (uid,))
             db.execute("UPDATE jobs SET updated=?,status=?,message='' WHERE id=?", (time.time(), target, uid))
             self._running.pop(uid, None)
@@ -577,12 +685,9 @@ class Intake(knowledge_batch.BatchQueue):
             args = json.loads(row["args"])
             token = self._running.setdefault(uid, secrets.token_hex(16))
             if row["status"] == "queued" or args.get("claim") != token:
-                # Upgrade a serial cursor in place. A restarted supervisor takes a
-                # new lease, preserving all earlier durable work including gaps.
+                # A restarted supervisor takes a new lease, retaining durable work including gaps.
                 args["claim"] = token
                 args.setdefault("ready", [item["id"] for item in items[:row["done"]]])
-                if args.get("attempt"):
-                    args["retries"] = {args.pop("attempt"): [args.pop("policy", ""), args.pop("attempts", 0)]}
                 db.execute("UPDATE jobs SET status='running',updated=?,args=? WHERE id=?",
                            (time.time(), _encode(args), uid))
             return {**{k: row[k] for k in ("id", "action", "dataset", "baseRevision", "done", "batchId")},
@@ -597,7 +702,7 @@ class Intake(knowledge_batch.BatchQueue):
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT args FROM jobs WHERE id=? AND status='running' AND json_extract(args,'$.claim')=?",
                          (job["id"], job["token"])).fetchone()
-        if not row:
+        if not row or (job.get("action") == "approve" and knowledge_batch.blocks_review(db)):
             self._running.pop(job["id"], None)
             return None
         return json.loads(row[0])
@@ -633,6 +738,27 @@ class Intake(knowledge_batch.BatchQueue):
                 raise ValueError("导入暂存关联图缺失或已变化")
         return data, {src: related[src] for src in expected}
 
+    def _published(self, item):
+        row = knowledge_store.entry(self.repository, item["id"])
+        if row["restriction"] or row["stamp"] != item["expectedStamp"] or row["digest"] != item["digest"]:
+            raise catalog.StaleRevision("资料已撤下或变化，请重新选择")
+        return row
+
+    def bound(self, job: dict, i: int) -> dict:
+        """Add the rendering identity to a checkpoint comparison without fetching originals."""
+        from . import knowledge_frame_queue
+
+        item = job["items"][i]
+        if not manual_frames.required(item):
+            return item
+        manifest = knowledge_frame_queue.read(self, job, i)
+        if manifest is None:
+            if job["action"] == "import":
+                return item
+            manifest = self._published(item).get("frameSet")
+            knowledge_frame_queue.bind(self, job, i, manifest)
+        return {**item, "frameSet": manifest}
+
     def load(self, job: dict, i: int) -> dict:
         item = job["items"][i]
         uid = job["id"]
@@ -641,13 +767,22 @@ class Intake(knowledge_batch.BatchQueue):
         if job["action"] == "import":
             data, related = self.staged(uid, item)
         else:
-            row = knowledge_store.entry(self.repository, item["id"])
-            if row["restriction"] or row["stamp"] != item["expectedStamp"]:
-                raise catalog.StaleRevision("资料已撤下或变化，请重新选择")
+            row = self._published(item)
             data, related = knowledge_store.original(self.repository, item["id"], revision=row["revision"])
             if _digest(data) != item["digest"]:
                 raise ValueError("原件已变化，请重新选择")
-        return {**item, "data": data, "related": related}
+        loaded = {**item, "data": data, "related": related}
+        if manual_frames.required(item):
+            from . import knowledge_frame_queue, knowledge_frames
+
+            if job["action"] == "import":
+                reader = knowledge_frames.queued(self, job, i, loaded)
+            else:
+                reader = knowledge_frames.open_reader(self.repository, row)
+                knowledge_frame_queue.bind(self, job, i, reader.manifest)
+            if reader is not None:
+                loaded.update(frameSet=reader.manifest, _frames=reader)
+        return loaded
 
     def window(self, job: dict, width: int) -> list[int]:
         """Always take the oldest hole, then nearby costs. Bound original bytes before decoding."""

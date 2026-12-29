@@ -33,7 +33,7 @@ def _put(path, value):
 
 @pytest.fixture
 def system(tmp_path, monkeypatch):
-    monkeypatch.setattr(resources.sys, "platform", "linux")
+    monkeypatch.setattr(resources, "sys", SimpleNamespace(platform="linux"))
     for key in ("GGML_CUDA_DEVICES", "GGML_BACKEND_PATH", "LLAMA_ARG_N_PARALLEL", "LLAMA_ARG_CTX_SIZE",
                 "LLAMA_ARG_KV_UNIFIED", "LLAMA_ARG_KV_UNIFIED_PER_SLOT", "LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_FIT"):
         monkeypatch.delenv(key, raising=False)
@@ -49,7 +49,13 @@ def system(tmp_path, monkeypatch):
     for index in (1, 2):
         (folder / f"SmartXH-UD-Q6_K_XL-{index:05d}-of-00002.gguf").write_bytes(b"GGUF")
     config = replace(config, executable=tools / "llama-server", preset=preset, models_root=tmp_path)
-    monkeypatch.setattr(resources, "_PCI", tmp_path / "pci")
+
+    class PciTree:
+        def __truediv__(self, bus):
+            # PCI addresses remain unchanged in HIP output and fingerprints.
+            return tmp_path / "pci" / bus.replace(":", "-")
+
+    monkeypatch.setattr(resources, "_PCI", PciTree())
     for index, bus in enumerate(PCI):
         card = resources._PCI / bus
         _put(card / "vendor", "0x1002")
@@ -58,10 +64,11 @@ def system(tmp_path, monkeypatch):
         _put(card / "mem_info_vram_total", 100 * MIB)
         _put(card / "mem_info_vram_used", (70 - index * 30) * MIB)
         _put(card / "amdgpu/module/version", "1.2.3")
-        try:
+        if sys.platform == "win32":
+            import _winapi
+            _winapi.CreateJunction(str(card / "amdgpu"), str(card / "driver"))
+        else:
             (card / "driver").symlink_to("amdgpu", target_is_directory=True)
-        except OSError:
-            pytest.skip("Device tree requires symlink support")
 
     def run(argv, cancelled, *, backend=None):
         if cancelled():

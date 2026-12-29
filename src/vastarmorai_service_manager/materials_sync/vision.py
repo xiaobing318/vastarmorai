@@ -417,6 +417,7 @@ class VisionRuntime:
                         or not await probe.ready(idle)):
                     raise _Pause
                 self._bind(worker, levels, context)
+                model.observe_slots(self, worker, rows)
         except (OSError, httpx.HTTPError, psutil.Error, ValueError, RuntimeError, RecursionError) as exc:
             with self._lock:
                 self._resident = None
@@ -480,8 +481,10 @@ class VisionRuntime:
         from .knowledge_worker import KnowledgeWorker
         from .official_understanding import OfficialWorker
         from .public_review import PublicReviewWorker
+        from .review_worker import Worker as SheetWorker
 
         knowledge = KnowledgeWorker(self) if getattr(self.scheduler, "intake", None) else None
+        sheets = SheetWorker(self) if knowledge and hasattr(self.scheduler, "reviews_ready") else None
         official = OfficialWorker(self) if knowledge else None
         public = PublicReviewWorker(self) if knowledge else None
         public_turn = True
@@ -494,7 +497,15 @@ class VisionRuntime:
                 # Plain imports and urgent safety decisions never wait for model readiness.
                 defer_inference, rotate = rotate, False
                 if knowledge and self.scheduler.available:
+                    if sheets and sheets.urgent():
+                        # Finish the safety decision before a sheet can pause on model readiness.
+                        rotate = defer_inference
+                        if not await knowledge.step(probe, defer_inference=True):
+                            raise _Pause
+                        continue
                     self._check_preference(self.scheduler.settings())
+                    if sheets and await sheets.step(probe):
+                        continue
                     before = self._dispatches
                     if await knowledge.step(probe, defer_inference=defer_inference):
                         # Publishing a finished batch takes no generation turn.

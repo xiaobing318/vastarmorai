@@ -1,7 +1,9 @@
-"""Offline paired SmartXH probes against simulated admin and streaming responses."""
+"""Offline paired chat probes against simulated admin and streaming responses."""
 
 import io
 import json
+import os
+import stat
 from types import SimpleNamespace
 
 import httpx
@@ -54,7 +56,11 @@ def test_paired_console_samples_pin_task_and_exclude_warmups(extra, command, run
     live.console(None, "http://localhost", tmp_path / "data/test/db", "private")
     output = capsys.readouterr().out
     assert "private" not in output
-    idle, passed, crawl, result = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    rows = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    idle, passed, crawl, result = [row for row in rows if row.get("event") != "latencySample"]
+    samples = [row for row in rows if row.get("event") == "latencySample"]
+    assert len(samples) == 40 and all(row["outcome"] == "ok" and row["sawDone"] for row in samples)
+    assert all("prompt" not in row for row in rows) and latency.SHORT_PROMPT not in output
     assert len(requests) == 42 and all(body == requests[0] for body in requests)
     assert requests[0]["model"] == "SmartXH" and requests[0]["messages"][0]["content"] == latency.SHORT_PROMPT
     assert len(idle["firstTokenMs"]) == len(crawl["firstTokenMs"]) == 20 and passed == {"passed": "idle"}
@@ -75,7 +81,7 @@ def test_paired_console_samples_pin_task_and_exclude_warmups(extra, command, run
 def test_crawl_rejects_interrupted_sample(bad, runtime, tmp_path, monkeypatch):
     statuses = iter([busy(0), busy(1), busy(2), busy(3, **bad)])
     monkeypatch.setattr(latency, "status", lambda _: next(statuses))
-    monkeypatch.setattr(latency, "_request", lambda _: ("id", 10))
+    monkeypatch.setattr(latency, "_request", lambda _, model: ("id", 10))
     with pytest.raises(ValueError):
         latency.crawl_latency(None, "http://localhost", "", runtime, tmp_path, "task")
 
@@ -84,8 +90,8 @@ def test_crawl_rejects_interrupted_sample(bad, runtime, tmp_path, monkeypatch):
 def test_no_progress_or_competing_workers_cannot_pass(worker, runtime, tmp_path, monkeypatch):
     statuses = iter(busy(i if worker else 1) for i in range(22))
     monkeypatch.setattr(latency, "status", lambda _: next(statuses))
-    monkeypatch.setattr(latency, "_request", lambda _: ("id", 10))
-    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic_ns=iter([10, 20]).__next__))
+    monkeypatch.setattr(latency, "_request", lambda _, model: ("id", 10))
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic_ns=iter([10] * 21 + [20]).__next__))
     if worker:
         run = tmp_path / "run"
         run.mkdir()
@@ -151,7 +157,8 @@ def test_wait_for_deep_purpose_reports_the_observed_work(monkeypatch):
 
 
 def test_single_lane_probe_rejects_an_active_baseline_or_concurrent_wave(monkeypatch, tmp_path):
-    monkeypatch.setattr(latency, "_request", lambda *_: ("id", 100))
+    calls = iter(range(42))
+    monkeypatch.setattr(latency, "_request", lambda *_: (str(next(calls)), 100))
     monkeypatch.setattr(latency, "status", lambda _: {"hybridStatus": "ready", "visionStatus": "paused"})
     monkeypatch.setattr(latency, "_vision_state", lambda _: {"width": 2})
     run = tmp_path / "run"
@@ -163,8 +170,11 @@ def test_single_lane_probe_rejects_an_active_baseline_or_concurrent_wave(monkeyp
         latency.vision_preemption(None, "http://localhost", "", tmp_path, run_id="new")
 
 
-@pytest.mark.parametrize("total_ms", [5000, 5001])
-def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys, total_ms):
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("", None), ("late", "超过 5 秒"), ("unreleased", "释放失败"), ("stale", "未观察到后台恢复"),
+    ("repeated_base", "基线采样请求标识"), ("repeated_trial", "前台采样请求标识"),
+])
+def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, capsys, fault, reason):
     start = latency.time.monotonic_ns() + 30_000_000_000
     events, entries = [], {}
     requests = []
@@ -175,37 +185,56 @@ def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, ca
         number = len(requests) - latency.TRIALS - 1
         requests.append(number)
         if number < 0:
-            return "warm", 100
+            identifier = "warm" if fault == "repeated_base" else f"warm{number}"
+            i = len(requests)
+            entries[identifier] = (100 * i, 100 * i + 40, 2 * i, 2 * i + 1)
+            return identifier, 100
         stamp = start + 6_000_000_000 * number
         entries[str(number)] = (stamp + 10_000_000, stamp + 140_000_000, 1, 2)
         # Both phases individually fit within five seconds, even in the failing case.
-        events.extend(latency._VisionEvent(stamp + t * 1_000_000, kind, state["purpose"], number + 1, number + 12, 7)
-                      for t, kind in ((0, "dispatch"), (5, "streaming"), (110, "cancel"),
-                                      (10 + total_ms, "released")))
+        release = 5_010_000_000 + int(fault == "late")
+        events.extend(latency._VisionEvent(stamp + t, kind, state["purpose"], number + 1, number + 12, 7)
+                      for t, kind in ((0, "dispatch"), (5_000_000, "streaming"), (110_000_000, "cancel"),
+                                      (release, "released")))
         state["cancelled"] += 1
-        return str(number), 101
+        return ("0" if fault == "repeated_trial" else str(number)), 101
 
     def observe(client, *, purposes):
         state["purpose"] = purposes[0]
         row = dict(request=state["cancelled"] + 12, purpose=purposes[0], slot=7, accepted=True, streaming=True)
-        return dict(**state, width=1, wave=state["cancelled"] + 1, requests=[row], resumed=state["cancelled"])
+        resumed = 0 if fault == "stale" else state["cancelled"]
+        return dict(**state, width=1, wave=state["cancelled"] + 1, requests=[row], resumed=resumed)
 
     def status(_):
         return dict(hybridStatus="ready", visionStatus="paused",
-                    visionProgress=dict(**state, active=0, unreleased=0, resumed=max(0, state["cancelled"] - 1)))
+                    visionProgress=dict(**state, active=0, unreleased=int(fault == "unreleased"),
+                                        resumed=max(0, state["cancelled"] - 1)))
 
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "_vision_state", observe)
     monkeypatch.setattr(latency, "status", status)
     monkeypatch.setattr(latency, "_entries", lambda logs, *, run_id, unique: entries if run_id == "run" else {})
     monkeypatch.setattr(latency, "_vision_events", lambda logs, run_id: events if run_id == "run" else [])
-    if total_ms > 5000:
-        with pytest.raises(AssertionError, match="超过 5 秒"):
+    if reason:
+        with pytest.raises(AssertionError, match=reason):
             latency.vision_preemption(None, "http://localhost", "", tmp_path,
                                       deep=True, model="test-model", run_id="run")
+        observations = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert observations[-1]["outcome"] == "failed" and all("requestId" not in row for row in observations)
+        if fault == "late":
+            assert observations[-1]["entryToReleaseNs"] == 5_000_000_001
+        if fault == "unreleased":
+            assert observations[-1]["after"]["unreleased"] == 1
         return
     latency.vision_preemption(None, "http://localhost", "", tmp_path, deep=True, model="test-model", run_id="run")
-    result = json.loads(capsys.readouterr().out.splitlines()[-1].split("(ms) ")[1])
+    observations = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    result = observations[-1]
+    assert result["event"] == "latencySummary"
+    assert len(observations[20]["traces"]) == 20
+    for phase in ("baseline", "preempting"):
+        samples = [row for row in observations if row.get("phase") == phase]
+        assert [item["trial"] for item in samples] == list(range(1, 21))
+        assert all(item["model"] == "test-model" and item["outcome"] == "ok" for item in samples)
     assert result["purposes"][:2] == ["understand", "verify"]
     assert len(result["baseline"]) == len(result["preempting"]) == len(result["purposes"]) == 20
     assert result["incrementP95"] == 1 and result["resumed"] == 19
@@ -214,14 +243,19 @@ def test_deep_preemption_requires_both_kinds_of_stream(monkeypatch, tmp_path, ca
 
 
 def test_wave_markers_and_isolated_unique_scans(monkeypatch, tmp_path):
-    from tests import knowledge_formats, knowledge_live
+    from tests import knowledge_live
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
+    from vastarmorai_service_manager.materials_sync.vision_calibration import read_private_bytes
 
     width = tmp_path / "calibration-width"
     for n in (1, 7):
         knowledge_live._calibration_width(tmp_path, n)
-        assert width.read_bytes() == str(n).encode("ascii")
-        assert width.stat().st_mode & 0o777 == 0o600
+        assert read_private_bytes(width, 3) == str(n).encode("ascii")
+        if os.name == "nt":
+            # Windows chmod controls the read-only attribute. Mode bits do not describe its ACL.
+            assert not width.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+        else:
+            assert width.stat().st_mode & 0o777 == 0o600
     for n in (-1, 0, 8):
         with pytest.raises(ValueError):
             knowledge_live._calibration_width(tmp_path, n)
@@ -229,8 +263,8 @@ def test_wave_markers_and_isolated_unique_scans(monkeypatch, tmp_path):
     with pytest.raises(FileNotFoundError):
         knowledge_live._wave_import(None, "", tmp_path / "stack/home/data/id/db", 4)
     calls = []
-    monkeypatch.setattr(knowledge_formats, "_isolated", lambda *_: None)
-    monkeypatch.setattr(knowledge_formats, "_upload", lambda *args: calls.append(args[1:]))
+    monkeypatch.setattr(knowledge_live, "_isolated", lambda *_: None)
+    monkeypatch.setattr(knowledge_live, "_upload", lambda *args: calls.append(args[1:]))
     monkeypatch.setattr(knowledge_live, "_status", lambda _: {"revision": "current"})
     ids = iter(("fa32db", "012abc"))
     monkeypatch.setattr(knowledge_live.secrets, "token_hex", lambda n: next(ids))
@@ -373,10 +407,16 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
 
     waiting = [True, False]
 
-    def request(_):
+    def request(_, model):
         nonlocal calls, wave, paused
+        assert model == "Qwen4-35B-A3B"
         calls += 1
         if calls <= initial:
+            with (run / "gateway.log").open("a") as source:
+                record = dict(event="http_request", route="llama_completion", requestId=str(calls), status=200,
+                              outcome="complete", activityStartNs=calls * 100, activityEndNs=calls * 100 + 40,
+                              activityStartSequence=2 * calls, activityEndSequence=2 * calls + 1)
+                source.write(json.dumps(record, separators=(",", ":")) + "\n")
             return str(calls), 100
         wave += 1
         paused = True
@@ -398,7 +438,7 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
 
     def run_probe():
         return latency.wave_preemption(None, "http://localhost", "", runtime, tmp_path, 2, prefill=prefill,
-                                       purpose=purpose)
+                                       purpose=purpose, model="Qwen4-35B-A3B")
 
     if not prefill and extra > 300:
         with pytest.raises(AssertionError, match="抢占验收"):
@@ -418,7 +458,9 @@ def test_fixed_wave_measures_real_log_overlap_and_separate_prefill(runtime, tmp_
     assert result["waves"] == list(range(1, rounds + 1)) and result["lastSlots"] == [6] * rounds
     assert result["preempting"] == [100 + extra] * rounds and result["maxEntryToReleaseMs"] == 131
     assert result["resumed"] == rounds - 1 and result["unreleased"] == 0
-    lines = [json.loads(r) for r in capsys.readouterr().out.splitlines()]
+    output = capsys.readouterr().out
+    assert "requestId" not in output and "a" * 64 not in output
+    lines = [json.loads(r) for r in output.splitlines() if '"lanes"' in r]
     assert len(lines) == rounds and all(len(line["lanes"]) == 2 for line in lines)
     if prefill:
         assert not result["baseline"] and "incrementP95" not in result
@@ -488,7 +530,8 @@ def _early_trials(monkeypatch, tmp_path, deltas, *, total=5_000_000_000, fault="
 
     monkeypatch.setattr(latency, "_request", request)
     monkeypatch.setattr(latency, "status", observe)
-    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0] * 1e9),
+                                                         sleep=lambda _: None))
     latency._early_preemption(None, None, "sample", tmp_path, "trial", 14, dict(cancelled=0, resumed=0))
 
 
@@ -563,3 +606,153 @@ def test_early_probe_requires_recovery_inside_the_original_deadline(monkeypatch,
     first, second = _early_reports(capsys)
     assert first["outcome"] == "missedWindow" and second["outcome"] == "failed"
     assert "firstTokenMs" not in second
+
+
+@pytest.mark.parametrize("tail", ("complete", "after", "duplicate", "missing", "broken"))
+def test_http_tail_is_drained_without_changing_visible_token_time(tail, capsys, monkeypatch):
+    now, reads = [100], []
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic_ns=lambda: now[0] * 1_000_000))
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            now[0] += 15
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"private-thought"}}]}\n\n'
+            now[0] += 40
+            yield (b'data: {"choices":[{"delta":{"content":"private-answer"}}],'
+                   b'"timings":{"prompt_n":9,"predicted_n":17,"draft_n":0,"prompt_ms":"private",'
+                   b'"draft_n_accepted":-1,"cache_n":true,"private":881}}\n\n')
+            now[0] += 20
+            if tail != "missing":
+                yield b"data: [DONE]\n\n"
+            reads.append("tail")
+            now[0] += 100
+            if tail == "broken":
+                raise httpx.ReadError("private-transport")
+            if tail == "duplicate":
+                yield b"data: [DONE]\n\n"
+            elif tail == "after":
+                yield b'data: {"choices":[]}\n\n'
+            else:
+                yield b": keepalive\n\n"
+
+    def respond(request):
+        assert request.headers["Authorization"] == "Bearer private-header"
+        assert json.loads(request.content)["max_tokens"] == latency.ANSWER_BUDGET > 128
+        return httpx.Response(200, stream=Body(), headers={"x-request-id": "private-id"})
+
+    def request(chat):
+        with latency._sample("Qwen3.8-27B", "run", "deep", "baseline", 1) as row:
+            return latency._timed(chat, "Qwen3.8-27B", row, set())
+
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(respond),
+                      headers={"Authorization": "Bearer private-header"}) as chat:
+        if tail == "complete":
+            assert request(chat) == ("private-id", 55)
+        else:
+            with pytest.raises(httpx.ReadError if tail == "broken" else AssertionError):
+                request(chat)
+    assert reads == ["tail"]
+    output = capsys.readouterr().out
+    assert "private" not in output and latency.SHORT_PROMPT not in output and "localhost" not in output
+    record = json.loads(output)
+    assert record["sawReasoning"] and not record["budgetExhausted"]
+    assert record["firstReasoningMs"] == 15 and record["reasoningChars"] == len("private-thought")
+    assert record["timings"] == {"prompt_n": 9, "predicted_n": 17, "draft_n": 0}
+    assert record["answerBudget"] == latency.ANSWER_BUDGET
+    assert record["firstTokenMs"] == 55 and record["firstTokenNs"] - record["startedNs"] == 55_000_000
+    assert record["outcome"] == ("ok" if tail == "complete" else "failed")
+    assert record["sawDone"] == (tail != "missing")
+    if tail == "complete":
+        assert record["drainedNs"] - record["doneNs"] == 100_000_000
+    assert latency._OBSERVATION.get() is None
+
+
+@pytest.mark.parametrize("size, rank", [(20, 19), (21, 20), (39, 38), (40, 38), (100, 95)])
+def test_nearest_rank_requires_full_arms_and_keeps_one_nanosecond(size, rank, monkeypatch):
+    monkeypatch.setattr(latency, "TRIALS", size)
+    baseline = list(range(size, 0, -1))
+    trial = [x + 300.000001 for x in baseline]
+    assert latency._scores(baseline, trial) == dict(
+        baselineP95=rank, preemptingP95=rank + 300.000001, incrementP95=300.000001)
+    with pytest.raises(ValueError, match="全部"):
+        latency._scores(baseline, trial[:-1])
+
+
+def test_shortened_plan_and_invalid_timings_fail_closed(monkeypatch):
+    monkeypatch.setattr(latency, "TRIALS", 19)
+    with pytest.raises(ValueError, match="20"):
+        latency._baseline(None, "demo", "run", "deep", set())
+    for bad in (0, -1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="有效样本"):
+            latency._p95([1] * 19 + [bad])
+
+
+@pytest.mark.parametrize("fault", ("", "missing", "wrong_run", "duplicate", "disconnected", "sequence", "time"))
+def test_baseline_cross_checks_gateway_logs_without_printing_ids(fault, tmp_path, capsys, monkeypatch):
+    folder = tmp_path / "run"
+    folder.mkdir()
+    (tmp_path / "previous").mkdir()
+    clock = iter((0, 5))
+    monkeypatch.setattr(latency, "time", SimpleNamespace(monotonic=clock.__next__, monotonic_ns=lambda: 10))
+    calls = []
+
+    def request(chat, model):
+        i = len(calls) + 1
+        name = f"private-id-{i}"
+        calls.append(name)
+        entry = dict(event="http_request", route="llama_completion", status=200, outcome="complete", requestId=name,
+                     activityStartNs=100 * i, activityEndNs=100 * i + 50, activityStartSequence=2 * i,
+                     activityEndSequence=2 * i + 1)
+        target = folder
+        repeat = 1
+        if i == 15:
+            if fault == "sequence":
+                entry["activityStartSequence"] = 1
+            elif fault == "time":
+                entry["activityEndNs"] = 10
+            elif fault == "wrong_run":
+                target = tmp_path / "previous"
+            elif fault == "disconnected":
+                entry["outcome"] = "client_disconnected"
+            elif fault == "missing":
+                repeat = 0
+            elif fault == "duplicate":
+                repeat = 2
+        with (target / ("gateway.log.1" if i < 10 else "gateway.log")).open("a") as stream:
+            stream.write(("prefix " + json.dumps(entry, separators=(",", ":")) + "\n") * repeat)
+        return name, 10 + i
+
+    monkeypatch.setattr(latency, "_request", request)
+
+    def measure():
+        return latency._baseline(None, "model", "run", "deep", set(), logs=tmp_path)
+
+    if fault:
+        with pytest.raises(AssertionError):
+            measure()
+    else:
+        assert measure() == list(range(11, 31))
+    output = capsys.readouterr().out
+    assert "private" not in output and str(tmp_path) not in output
+    rows = [json.loads(line) for line in output.splitlines()]
+    assert len(rows) == 21 and all(r["outcome"] == "ok" for r in rows[:-1])
+    assert rows[-1]["event"] == "gatewayBaseline"
+    assert rows[-1]["outcome"] == ("failed" if fault else "ok")
+
+
+def test_private_lane_bindings_are_never_written_even_during_failure(capsys):
+    active = _active(1)
+    for row in active["requests"]:
+        row.update(stage=row["purpose"], generation=8, effort="high", input="private-prompt",
+                   execution="private-execution", position="/private/location", calibration="a" * 64)
+    with pytest.raises(RuntimeError):
+        with latency._sample("Muse-Glimmer-1.5-30B", "run", "wave", "preempting", 1) as observation:
+            latency._capture_wave(observation, active)
+            observation.update(latency._measure_wave(active, _trace(active, 0), 10_000_000, 0, prefill=False))
+            raise RuntimeError("private-reason")
+    output = capsys.readouterr().out
+    assert "private" not in output and "a" * 64 not in output
+    row = json.loads(output)
+    assert row["outcome"] == "failed" and row["model"] == "Muse-Glimmer-1.5-30B"
+    assert row["observedLanes"][0]["effort"] == "high"
+    assert row["lanes"][0]["reasoningStage"] == "understand" and row["lanes"][1]["generation"] == 8

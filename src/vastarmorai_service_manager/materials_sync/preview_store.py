@@ -11,7 +11,9 @@ from json.encoder import encode_basestring
 import re
 import sqlite3
 from sys import getsizeof
+from threading import Lock
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from vastarmorai_mcp_materials import database, database_index, knowledge_previews
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, safety_blocks
@@ -34,19 +36,29 @@ def connection(intake, *, veto=False, update=False):
 @contextmanager
 def reader(intake):
     """Never create or migrate a private queue when checking a pixel grant."""
-    from .knowledge_intake import _owner, _queue
+    from .knowledge_intake import _queue
 
     path = _queue(intake.repository.path, intake.uid)
-    identity = _owner(path, intake.uid)
+    with history(path, intake.uid) as db:
+        if path != intake.path or db is None:
+            raise preview_continuity.Unavailable()
+        yield db
+
+
+@contextmanager
+def history(path, uid):
+    """Inspect a verified queue without initializing any private preview state."""
+    from .knowledge_intake import _owner
+
+    identity = _owner(path, uid)
     with closing(sqlite3.connect(ordinary_path(path).as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        if (path != intake.path or db.execute("SELECT * FROM owner").fetchall() != [identity]
-                or not preview_continuity.verify(db, path)):
+        if db.execute("SELECT * FROM owner").fetchall() != [identity]:
             raise preview_continuity.Unavailable()
-        yield db
-        if identity != _owner(path, intake.uid):
+        yield db if preview_continuity.verify(db, path) else None
+        if identity != _owner(path, uid):
             raise preview_continuity.Unavailable()
 
 
@@ -78,9 +90,15 @@ def bind_reasoning(intake, model, level, levels=(), *, managed, execution=""):
         return preview_policy.change(db, model, level, levels, managed=identity)
 
 
-def _disabled(intake) -> frozenset[str]:
+def _disabled(intake, revision) -> frozenset[str]:
+    from . import veto
+
+    with database.reader(intake.repository.path) as db:
+        if database.read_head(db).revision != revision:
+            raise StaleRevision("资料版本已变化")
+        banned, _ = veto.previews(db)
     with connection(intake) as db:
-        return frozenset(row[0] for row in db.execute("SELECT digest FROM preview_disabled"))
+        return frozenset(banned) | frozenset(row[0] for row in db.execute("SELECT digest FROM preview_disabled"))
 
 
 def _official_sources(intake, revision):
@@ -103,31 +121,50 @@ def _official_sources(intake, revision):
 def official_images(intake, revision: str) -> list[dict]:
     """One admin-only example per original, including originals with no textual claims."""
     sources = _official_sources(intake, revision)
-    disabled = _disabled(intake)
+    disabled = _disabled(intake, revision)
     return [dict(row, blocked=digest in disabled) for digest, row in sources.items()]
 
 
 def disable_official(intake, revision: str, key: str) -> None:
     """A veto follows identical bytes across aliases, publication changes and model revisions."""
+    from . import veto
+
     sources = _official_sources(intake, revision)
     digest = next((d for d, row in sources.items() if row["key"] == key), None)
     with intake.preview_lock:
         if not digest or intake.repository.head().revision != revision:
             raise StaleRevision("资料版本已变化")
+        # Advance the revision and persist the transferable denial before the
+        # private queue. A crash at either side of its commit must stay blocked.
+        veto.disable_image(intake.repository, revision, digest)
+        intake.preview_view = None
         with connection(intake, update=True) as db:
             db.execute("INSERT OR IGNORE INTO preview_disabled VALUES(?)", (digest,))
-        intake.preview_view = None
+
+
+_veto_guard = Lock()
+_veto_gates = WeakValueDictionary()
+_VETO_BUSY = "资料导入队列繁忙，未保存拒绝或撤销记录，请稍后重试"
 
 
 @contextmanager
 def _veto_writer(intake):
+    # Independent Intakes can spend the entire SQLite busy budget behind
+    # successive local proof fsyncs. Only serialize veto writers for this file.
+    with _veto_guard:
+        gate = _veto_gates.setdefault(intake.path, Lock())
+    if not gate.acquire(timeout=1.0):
+        raise ValueError(_VETO_BUSY)
     try:
+        # Each writer verifies the last committed proof in its own transaction.
         with connection(intake, veto=True) as db:
             yield db
     except sqlite3.OperationalError as exc:
         if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise ValueError("资料导入队列繁忙，未保存拒绝或撤销记录，请稍后重试") from None
+            raise ValueError(_VETO_BUSY) from None
         raise
+    finally:
+        gate.release()
 
 
 def remember_rejections(intake, selected):
@@ -213,6 +250,8 @@ def _recover(path, revision, missing):
 
 
 def _rejections(intake, revision, *, read_only=False):
+    from . import veto
+
     repo = intake.repository
     current, digests, origins, withdrawals = set(), set(), {}, {}
     legacy = False
@@ -224,6 +263,8 @@ def _rejections(intake, revision, *, read_only=False):
             content = row[0] if row else "{}"
             project = _recent_withdrawals if getsizeof(content) <= 8 << 20 else _withdrawals
             revoked, expected = project(content)
+            banned, portable = veto.previews(db)
+            digests.update(banned)
         except (TypeError, ValueError, RecursionError):
             raise preview_continuity.Unavailable() from None
         try:
@@ -237,7 +278,7 @@ def _rejections(intake, revision, *, read_only=False):
                 current.update(saved["rejected"])
             queue = cache.collect(db, head, slot, repo.vision_model)
             for row in queue.items.values():
-                if row["status"] == "rejected" or row.get("error"):
+                if (row["status"] == "rejected" and row.get("opinionOnly") is not True) or row.get("error"):
                     digests.add(row["sha256"])
                 elif row["status"] == "revoked":
                     withdrawals[fingerprint(["revocation", row["id"], row["sha256"]])] = row["sha256"]
@@ -251,7 +292,7 @@ def _rejections(intake, revision, *, read_only=False):
     # or the original official document is missing.
     with reader(intake) if read_only else connection(intake, update=True) as db:
         policy = preview_policy.read(db)
-        holds = _holds(db)
+        holds = _holds(db) | portable
         known = dict(db.execute("SELECT key,digest FROM preview_rejections"))
         additions = [(key, origins.get(key, "")) for key in current
                      if key not in known or not known[key] and key in origins]
@@ -292,7 +333,7 @@ def _rejections(intake, revision, *, read_only=False):
         if additions := recovered - holds:
             with connection(intake, update=True) as db:
                 db.executemany("INSERT OR IGNORE INTO preview_revocations VALUES(?)", ((key,) for key in additions))
-                holds = _holds(db)
+                holds = _holds(db) | portable
         unknown |= any(_seen(key, owner) not in holds for key, owner in missing)
     digests.update(digest for key, digest in withdrawals.items()
                    if key not in holds or not knowledge_store.preview_blocked(holds, digest, ""))
@@ -308,6 +349,13 @@ def encode(value):
 
 def fingerprint(value):
     return sha256(encode(value).encode()).hexdigest()
+
+
+def _veto_scopes(scope):
+    # The same GIF can be reported as a still by a different reader. Check
+    # both labels on every owner, without letting these aliases share grants.
+    first = ("图片 总览", "图片 第 1 帧 总览")
+    return first if scope in first else (scope,)
 
 
 @dataclass(frozen=True)
@@ -329,7 +377,7 @@ class Frame:
         # owner may have failed its review since the view was assembled.
         for aliases in self.review_assets:
             keys = [knowledge_store.preview_hold(digest, scope) for digest in aliases
-                    for scope in ("", self.scope or None)]
+                    for scope in ("", *_veto_scopes(self.scope or None))]
             if db.execute("SELECT 1 FROM preview_revocations WHERE key IN (SELECT value FROM json_each(?)) LIMIT 1",
                           (encode(keys),)).fetchone():
                 return True
@@ -376,6 +424,10 @@ def _frames(intake, snapshot, model, *, generation="", models=()):
         for owner, item in entries.items():
             source = ([item["binding"]] if official else
                       [item["dataset"], item["name"], item["digest"], item["relatedDigests"]])
+            # Approvals and decoded canvases depend on the actual rendering.
+            # Vetoes below still follow source bytes and physical positions.
+            if not official and "frameSeal" in item:
+                source.append(item["frameSeal"])
             groups = {}
             # A safety hold must reach _blocked_frames even when a sibling is missing.
             # A plain omission alone does not veto an independent copy of those bytes.
@@ -400,7 +452,7 @@ def _frames(intake, snapshot, model, *, generation="", models=()):
                         # Older HTML copies identify the illustration by ordinal only.
                         # When the mapping is ambiguous, protect all its related bytes.
                         assets = tuple(a["digest"] for a in item["relatedDigests"]) or (item["digest"],)
-                        scope = "" if item["relatedDigests"] else label
+                        scope = "" if item["relatedDigests"] else preview_raster.veto_scope(label)
                     # The first veto key uses the stable model. Read the old
                     # effort-specific keys for each individual attachment too.
                     review_assets = tuple(map(aliases, assets))
@@ -430,10 +482,11 @@ def _blocked_frames(intake, revision, frames, exclusions, banned, holds):
                 scopes.setdefault(asset, set()).add(frame.scope)
     return {frame.key for frame in set(frames.values())
             for digest, aliases in zip(frame.assets, frame.review_assets, strict=True)
-            if any(knowledge_store.preview_blocked(holds, alias, frame.scope) for alias in aliases)
-            or digest in restricted or knowledge_store.preview_blocked(holds, digest, frame.scope)
+            for scope in _veto_scopes(frame.scope)
+            if any(knowledge_store.preview_blocked(holds, alias, scope) for alias in aliases)
+            or digest in restricted or knowledge_store.preview_blocked(holds, digest, scope)
             or digest in scopes and (
-                not frame.scope or "" in scopes[digest] or frame.scope in scopes[digest])}
+                not scope or "" in scopes[digest] or scope in scopes[digest])}
 
 
 def view(intake, revision, model, *, read_only=False):

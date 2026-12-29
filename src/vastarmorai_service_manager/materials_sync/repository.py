@@ -16,6 +16,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from time import monotonic
 import tomllib
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from vastarmorai_mcp_materials import database, official_copies
@@ -23,15 +24,20 @@ from vastarmorai_mcp_materials.materials import CATEGORY_DIRECTORIES, MaterialDo
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import state
-from . import catalog, comparison, evidence, knowledge_decisions, knowledge_store, knowledge_transfer, originals, ownership
+from . import catalog, evidence, knowledge_decisions, knowledge_frames, knowledge_store, knowledge_transfer
+from . import originals, ownership
 from .column_inventory import origin_key
 from .evidence import index_evidence as _index_evidence
 from .ownership import is_owned as is_owned
 from .schema import SCHEMA as _SCHEMA, encode as _json, fingerprint as _digest, writer as _writer
 
+if TYPE_CHECKING:
+    from . import review_ledger
+
 
 _MAINTENANCE = ("source-manifest", "source-conflicts", "manual-downloads", "parameter-source-differences")
 RECEIPTS = "localKnowledgeReceipts"
+WEBSITE_RECEIPTS = "localWebsiteReceipts"
 
 
 def _now() -> str:
@@ -44,20 +50,18 @@ def _seed_digest(db: sqlite3.Connection) -> str:
     return _digest(_json(rows.fetchall()).encode())
 
 
-def _version_digest(db: sqlite3.Connection, version: int, *, legacy: bool = False) -> str:
+def _version_digest(db: sqlite3.Connection, version: int) -> str:
     """Hash ordered, unambiguous evidence records independently of SQLite page layout."""
     digest = sha256(str(version).encode())
     queries = (
         "SELECT path,raw,source,restriction FROM documents WHERE version=? ORDER BY path",
         "SELECT url,digest,metadata FROM assets WHERE version=? ORDER BY url",
         "SELECT path,position,url FROM links WHERE version=? ORDER BY path,position",
+        "SELECT created,confirmed FROM versions WHERE id=?",
+        "SELECT path,identity,alias,review FROM identities WHERE version=? ORDER BY path",
+        "SELECT path,digest FROM source_pages WHERE version=? ORDER BY path",
+        "SELECT path,location,digest FROM manual_frames WHERE version=? ORDER BY path,location",
     )
-    if not legacy:
-        queries += (
-            "SELECT created,confirmed FROM versions WHERE id=?",
-            "SELECT path,identity,alias,review FROM identities WHERE version=? ORDER BY path",
-            "SELECT path,digest FROM source_pages WHERE version=? ORDER BY path",
-        )
     for query in queries:
         digest.update(b"\0")
         for row in db.execute(query, (version,)):
@@ -77,6 +81,9 @@ def _check_version(db: sqlite3.Connection, version: int) -> None:
 
 def _check_revocations(db: sqlite3.Connection, version: int) -> None:
     """A historical document may retain an old transcript only under an active restriction."""
+    from . import veto
+
+    veto.check(db, version)
     row = db.execute("SELECT content FROM maintenance WHERE name='revokedReviews'").fetchone()
     if not row:
         return
@@ -134,7 +141,11 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
         raise ValueError("资料候选版本状态不一致")
     if db.execute("SELECT seed_digest FROM publication").fetchone()[0] != _seed_digest(db):
         raise ValueError("人工核验记录摘要不匹配")
+    from . import veto
+
     _receipts(db)
+    website_receipts(db)
+    veto.validate(db)
     for version in versions:
         _check_version(db, version)
         _check_revocations(db, version)
@@ -155,6 +166,7 @@ def _validate(db: sqlite3.Connection, *, full: bool) -> str:
         raise ValueError("资料原始网页引用不一致")
     _validate_content(db, full=full)
     knowledge_store.validate_links(db)
+    knowledge_frames.validate(db, full=full)
     return uid
 
 
@@ -262,8 +274,10 @@ def _create(path: Path, root: Path, local: Path | None) -> None:
         staged.unlink()
 
 
-def _require_parent(db: sqlite3.Connection, parent: int) -> database.Head:
+def _require_parent(db: sqlite3.Connection, parent: int, expected_revision: str | None = None) -> database.Head:
     current = database.read_head(db)
+    if expected_revision is not None and current.revision != expected_revision:
+        raise catalog.StaleRevision("资料已变化，请重新核对原件")
     if current.active != parent:
         raise RuntimeError("资料库版本已变化")
     return current
@@ -276,6 +290,19 @@ def _receipts(db: sqlite3.Connection) -> dict[str, int]:
         not re.fullmatch("[0-9a-f]{32}", key) or type(value) is not int or value < 1 for key, value in saved.items()
     ):
         raise ValueError("录入发布回执不完整")
+    return saved
+
+
+def website_receipts(db: sqlite3.Connection) -> dict[str, int]:
+    """Negative version numbers are staged only. Positive entries committed with the pointer."""
+    row = db.execute("SELECT content FROM maintenance WHERE name=?", (WEBSITE_RECEIPTS,)).fetchone()
+    if not row:
+        return {}
+    saved = json.loads(row[0])
+    if (not isinstance(saved, dict) or any(not re.fullmatch("[0-9a-f]{64}", key)
+                                          or type(value) is not int or not value for key, value in saved.items())
+            or saved and db.execute("SELECT seed_digest FROM publication").fetchone()[0] != _seed_digest(db)):
+        raise ValueError("官网发布回执摘要不匹配")
     return saved
 
 
@@ -414,6 +441,17 @@ def _restrict_versions(db: sqlite3.Connection, reasons: dict[int, dict[str, str]
         db.execute("UPDATE publication SET epoch=epoch+1")
 
 
+def _revoke_reviews(db: sqlite3.Connection, withdrawn: dict[str, str]) -> None:
+    """Restrict dependents in the same transaction as the verified negative decision."""
+    from . import veto
+
+    limits = veto.index(db)
+    limits.revoked.update(withdrawn)
+    restrictions = veto.restrictions(db, limits)
+    _update_observations(db, "revokedReviews", withdrawn)
+    _restrict_versions(db, restrictions, {})
+
+
 def _defer_missing(db: sqlite3.Connection, changes: dict[str, int] | None, candidate: int | None = None) -> None:
     if not changes:
         return
@@ -495,6 +533,8 @@ def _update_sources(db: sqlite3.Connection, version: int, sources: dict[str, dic
             if path not in changed or refresh:
                 raise ValueError("录入资料需随原件发布")
             db.execute("UPDATE documents SET source=? WHERE version=? AND path=?", (_json(source), version, path))
+            db.execute("DELETE FROM manual_frames WHERE version=? AND path=?", (version, path))
+            knowledge_frames.stage(db, version, path, source["knowledge"])
             continue
         if source.get("sourceKind") == "manual":
             raise ValueError("录入资料的路径与来源不符")
@@ -625,19 +665,19 @@ class Repository:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         registration = path.with_suffix(".registration.json")
         marker = ownership.registration(path)
-        journal = path.with_name(path.name + "-journal")
+        from .migration import check_current
+
+        check_current(path)
         created = not path.exists()
         if created:
-            if marker is not None or journal.exists() or path.with_suffix(".migration.json").exists():
+            if marker is not None:
                 raise ValueError("已登记的资料库丢失或仍有恢复日志，请先还原数据库")
             _create(path, state.io_directory(seed_root.absolute()),
                     state.io_directory(local_root.absolute()) if local_root is not None else None)
-        else:
-            from .migration import upgrade
-
-            upgrade(path)
         with database.reader(path) as db:
             uid = _validate(db, full=not created)
+            if db.execute("SELECT 1 FROM transfer_manifest").fetchone():
+                raise ValueError("这是资料库导出文件，请在桌面启动页或通过 --ImportMaterials 停服导入")
             validated_head = database.read_head(db)
             running = db.execute("SELECT id FROM tasks WHERE status='running'").fetchone()
         with _writer(path) as db:
@@ -656,6 +696,9 @@ class Repository:
             registered = marker.get("uuid") == uid and ownership.registered(path, marker)
             slot = _local_slot(db, marker)
             _recover_activation(db)
+            from .review_ledger import recover as recover_reviews
+
+            recover_reviews(db)
             holds = knowledge_store.local_holds(db, marker)
             if holds or (not created and db.execute(
                 f"""SELECT 1 FROM documents WHERE section='Knowledge'
@@ -709,6 +752,26 @@ class Repository:
         if ids:
             with _writer(self.path) as db:
                 _update_observations(db, RECEIPTS, dict.fromkeys(ids, False))
+
+    def reserve_website(self, uid: str, version: int, proofs: set[str]) -> None:
+        with _writer(self.path) as db:
+            head = database.read_head(db)
+            if (head.uuid != uid or head.pending != version or not db.execute(
+                    "SELECT 1 FROM versions WHERE id=? AND confirmed=0", (version,)).fetchone()
+                    or proofs.intersection(website_receipts(db))):
+                raise catalog.StaleRevision("官网候选版本已变化")
+            _update_observations(db, WEBSITE_RECEIPTS, dict.fromkeys(proofs, -version))
+
+    def clear_website(self, uid: str, proofs: dict[str, int]) -> None:
+        if proofs:
+            with _writer(self.path) as db:
+                head = database.read_head(db)
+                if head.uuid != uid:
+                    raise catalog.StaleRevision("官网资料库已变化")
+                saved = website_receipts(db)
+                _update_observations(db, WEBSITE_RECEIPTS, {
+                    key: False for key, value in proofs.items()
+                    if saved.get(key) == value and head.pending != abs(value)})
 
     def clear_reviews(self, moves: dict) -> None:
         with _writer(self.path) as db:
@@ -768,28 +831,15 @@ class Repository:
             head = database.read_head(db)
             if head.revision != revision or head.pending is not None:
                 raise catalog.StaleRevision("资料已变化，请重新核对原件")
-            restrictions = {}
-            for version in catalog.confirmed(db):
-                sources = {path: comparison.with_endpoint(json.loads(source), url)
-                           for path, source, url in db.execute(
-                               "SELECT path,source,url FROM documents WHERE version=?", (version,))}
-                affected = {path for path, source in sources.items()
-                            if any(item["claim"] in withdrawn and item["status"] == "approved"
-                                   for item in source.get("reviewedFacts", ()))}
-                if affected:
-                    restrictions[version] = {
-                        path: "所引用的官网原件核验结果已撤销"
-                        for path in comparison.affected_paths(comparison.dependents(sources), affected)
-                    }
-            _update_observations(db, "revokedReviews", withdrawn)
-            _restrict_versions(db, restrictions, {})
+            _revoke_reviews(db, withdrawn)
             return database.read_head(db).revision
 
     def refresh(self, parent: int, *, sources: dict[str, dict], assets: dict[str, dict],
                 links: dict[str, list[str]] | None = None, missing: dict[str, int] | None = None) -> None:
         """Refresh check timestamps, warnings and missing originals, retaining the previous revision."""
         with _writer(self.path) as db:
-            if _require_parent(db, parent).pending is not None:
+            current = _require_parent(db, parent)
+            if current.pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
             _check_version(db, parent)
             # The same warning count can move from a picture package to a parameter workbook.
@@ -798,7 +848,11 @@ class Repository:
             originals.update_assets(db, parent, assets, links or {}, supplement=True)
             if (_sync_copies(db, parent, sources.keys() | (links or {}).keys(), assets) or reload
                     or parameters != database.parameter_receipts(db, parent)):
+                from .review_ledger import check_publication
+
+                check_publication(db, current.revision)
                 db.execute("UPDATE publication SET epoch=epoch+1")
+            _check_revocations(db, parent)
             _seal(db, parent)
             _backfill_pages(db)
             _defer_missing(db, missing)
@@ -829,14 +883,19 @@ class Repository:
                assets: dict[str, dict] | None, links: dict[str, list[str]] | None, missing: dict[str, int] | None,
                expected_revision: str | None, understandings: dict[str, dict] | None,
                removals: dict[str, str] | None = None, restrictions: dict[str, str] | None = None) -> int:
+        from . import veto
+        from .review_ledger import check_publication
+
         fields = {path: (knowledge_store.fields(path, raw, (sources or {}).get(path, {}))
                          if path.startswith("Knowledge/") else _fields(path, parse_document(path, raw)))
                   for path, raw in changes.items() if raw is not None}
         with _writer(self.path) as db:
-            if expected_revision is not None and database.read_head(db).revision != expected_revision:
-                raise catalog.StaleRevision("资料已变化，请重新核对原件")
-            if _require_parent(db, parent).pending is not None:
+            current = _require_parent(db, parent, expected_revision)
+            if current.pending is not None:
                 raise RuntimeError("已有待发布的资料版本")
+            # Commit checks the inverse condition (no pending candidate) in its
+            # own writer transaction. No process lock is needed during preload.
+            check_publication(db, current.revision)
             _check_version(db, parent)
             if removals is not None:
                 owners = dict(db.execute(
@@ -853,6 +912,8 @@ class Repository:
                        "FROM documents WHERE version=?", (version, parent))
             db.execute("INSERT INTO assets SELECT ?,url,digest,metadata FROM assets WHERE version=?", (version, parent))
             db.execute("INSERT INTO links SELECT ?,path,position,url FROM links WHERE version=?", (version, parent))
+            db.execute("INSERT INTO manual_frames SELECT ?,path,location,digest FROM manual_frames WHERE version=?",
+                       (version, parent))
             for path, raw in changes.items():
                 if raw is None:
                     if path.startswith("Knowledge/") and removals is None:
@@ -871,11 +932,13 @@ class Repository:
             originals.update_assets(db, version, assets or {}, links or {}, supplement=False)
             _sync_copies(db, version, changes.keys() | (sources or {}).keys() | (links or {}).keys(),
                          assets or {}, understandings)
+            veto.website_safety(db, version, parent, candidate=True)
             _check_revocations(db, version)
             if not db.execute("SELECT 1 FROM documents WHERE version=?", (version,)).fetchone():
                 raise ValueError("不能发布空资料库")
             _index_evidence(db, version, parent)
             knowledge_store.validate_links(db, version)
+            knowledge_frames.validate(db, version)
             _seal(db, version)
             _enforce_reviews(db)
             _defer_missing(db, missing, version)
@@ -883,6 +946,8 @@ class Repository:
         return version
 
     def prepare_rollback(self, target: int | None = None) -> int:
+        from .review_ledger import check_publication
+
         with _writer(self.path) as db:
             current = database.read_head(db)
             if target is None:
@@ -890,6 +955,7 @@ class Repository:
             if (type(target) is not int or current.pending is not None or target == current.active
                     or not db.execute("SELECT 1 FROM versions WHERE id=? AND confirmed=1", (target,)).fetchone()):
                 raise RuntimeError("没有可回退的版本或已有待发布的版本")
+            check_publication(db, current.revision)
             _check_version(db, target)
             _check_revocations(db, target)
             db.execute("UPDATE publication SET pending=?,operation=operation+1", (target,))
@@ -898,7 +964,7 @@ class Repository:
     def activate(self, version: int, parent: int, *, generation: int | None = None,
                  expected_epoch: int | None = None, max_versions: int = 3,
                  task: str | None = None, report: dict | None = None,
-                 receipt: str | knowledge_transfer.Review | None = None) -> None:
+                 receipt: str | knowledge_transfer.Review | review_ledger.Cutover | None = None) -> None:
         """Publish once. Pointer, task outcome, retention and observations commit together."""
         started = monotonic()
         if type(max_versions) is not int or not 1 <= max_versions <= 10:
@@ -913,12 +979,23 @@ class Repository:
             fresh = db.execute("UPDATE versions SET confirmed=1,created=? WHERE id=? AND confirmed=0",
                                (_now(), version)).rowcount
             if fresh:
+                _update_observations(db, WEBSITE_RECEIPTS, {
+                    key: version for key, candidate in website_receipts(db).items() if candidate == -version})
                 _seal(db, version)
                 _remember_columns(db, version)
             else:
                 _update_observations(db, "lastRollback", {"epoch": current.epoch + 1})
             previous = None if fresh and max_versions == 1 else parent
             db.execute("UPDATE publication SET active=pending,previous=?,pending=NULL,epoch=epoch+1", (previous,))
+            from . import review_ledger, veto
+
+            cutover = receipt if isinstance(receipt, review_ledger.Cutover) else None
+            if cutover is not None:
+                if not fresh:
+                    raise ValueError("审核单不能用于历史回退")
+                # Compare both sealed originals before retention can remove the parent.
+                review_ledger.finish(db, cutover, current)
+                receipt = None
             if isinstance(receipt, knowledge_transfer.Review):
                 knowledge_transfer.reviewed(db, current, version, receipt)
                 receipt = receipt.key
@@ -928,9 +1005,13 @@ class Repository:
                     raise ValueError("录入发布回执无效或已存在")
                 _update_observations(db, RECEIPTS, {receipt: version})
             editions = catalog.confirmed(db)
+            safety = knowledge_store.propagate_safety(db, version, parent) if fresh else None
+            website = veto.website_safety(db, version, parent, candidate=False) if fresh else None
             removed = _retain(db, editions, max_versions) if fresh else []
-            if fresh and previous is not None:
-                knowledge_store.propagate_safety(db, version, parent)
+            if safety and previous is not None:
+                knowledge_store.seal_retained_safety(db, version, *safety)
+            if website and previous is not None:
+                veto.seal_website_history(db, version, website)
             summary = {**(report or {}), "published": version, "version": version, "versionName": editions[version].name,
                        "prunedVersions": removed, "prunedVersionNames": [editions[v].name for v in removed]}
             if fresh:

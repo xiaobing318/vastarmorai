@@ -19,9 +19,10 @@ if TYPE_CHECKING:
 
     from .knowledge_transfer import Review
     from .repository import Repository
+    from .review_ledger import Cutover
 
 
-type Activation = Callable[[], AbstractContextManager[str | Review | None]]
+type Activation = Callable[[], AbstractContextManager[str | Review | Cutover | None]]
 
 
 @dataclass(frozen=True)

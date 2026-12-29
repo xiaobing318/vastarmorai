@@ -7,7 +7,7 @@ from pathlib import Path, PureWindowsPath
 
 from vastarmorai_mcp_runtime.paths import UserPaths, ordinary_path
 
-CONFIGURATION_VERSION = 5
+CONFIGURATION_VERSION = 6
 LAYOUT_VERSION = 1
 DATA_FORMATS = {
     "configurationVersion": CONFIGURATION_VERSION,
@@ -55,12 +55,12 @@ def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str],
         raise ValueError(f"仅支持 configurationVersion {CONFIGURATION_VERSION}")
     protected: set[Path] = set()
 
-    def resource(section: object, key: str, base: Path = config.parent) -> Path | None:
+    def resource(section: object, key: str) -> Path | None:
         value = section.get(key) if isinstance(section, dict) else None
         try:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"无效的配置路径：{key}")
-            return ordinary_path(resolve_path(value, base))
+            return ordinary_path(resolve_path(value, config.parent))
         except (ValueError, OSError, RuntimeError):
             # 桌面诊断允许修复路径，升级和清理则必须完整核验。
             if strict:
@@ -74,11 +74,9 @@ def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str],
             protected.add(path)
     presets = ordinary_path(user.config) / "configure"
     for section in (llama, raw.get("embeddingServer")):
-        # Reserve external paths from pre-0.18.1 profiles before migration or cleanup.
-        if isinstance(section, dict) and "modelsDirectory" in section and models is not None:
-            previous = resource(section, "modelsDirectory", models)
-            if previous is not None:
-                protected.add(previous)
+        # A renumbered legacy profile is unsafe to enroll or purge.
+        if isinstance(section, dict) and "modelsDirectory" in section:
+            raise ValueError("配置含已停用的 modelsDirectory，已保留原文件")
         preset = resource(section, "modelsPreset")
         if preset is not None and not (
             preset.is_relative_to(presets) and preset.suffix.lower() == ".ini"

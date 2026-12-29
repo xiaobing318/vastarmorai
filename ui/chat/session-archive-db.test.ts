@@ -15,8 +15,7 @@ declare global {
 	}
 }
 
-const executable = testBrowser(chromium.executablePath());
-if (!executable) throw new Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
+const executable = testBrowser();
 
 describe('archive queue in real IndexedDB', () => {
 	let server: Server;
@@ -50,7 +49,7 @@ describe('archive queue in real IndexedDB', () => {
 		const address = server.address();
 		if (!address || typeof address === 'string') throw new Error('Missing TCP listener');
 		base = 'http://127.0.0.1:' + address.port;
-		browser = await chromium.launch({ executablePath: executable, headless: true });
+		browser = await chromium.launch({ executablePath: executable, headless: true, chromiumSandbox: true });
 	}, 30000);
 	afterAll(async () => {
 		try {

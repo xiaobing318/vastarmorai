@@ -6,9 +6,9 @@ import json
 import httpx
 import pytest
 
+from tests.document_inputs import _page, mock_upload
 from tests.pipeline_responses import staged
 from tests.review_responses import supported
-from tests.deep_samples import _page, pictures
 from tests.test_knowledge_store import _ID, _Publisher, _request, repo
 from tests.test_knowledge_understand import _stream
 from tests.test_materials_reviews import ORIGIN, _body, _prepare
@@ -18,10 +18,8 @@ from vastarmorai_service_manager.materials_sync import (
     adapters, knowledge_store, knowledge_understand, knowledge_worker, official_store,
     official_understanding as official, review_safety, reviews, vision_model,
 )
+from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
 from vastarmorai_service_manager.materials_sync.vision import _Pause
-
-
-_READING = dict(subject="BIRCH", condition="ECO", metric="flow", value="26", unit="L/min")
 
 
 def _reply(value):
@@ -41,24 +39,28 @@ def _reply(value):
 ])
 async def test_neither_read_can_override_a_hold_after_checkpoint_resume(repo, source, first, second, status):
     pytest.importorskip("PySide6.QtPdf")
-    image = pictures()["01-label.png"]
+    reading = dict(subject="Column", condition="A", metric="width", value="1", unit="mm")
+    label, = iter_fragments("text.pdf", _page("Column A width: 1 mm"))
+    image = label["image"]
     seen = []
+    held = first.get("blocked") is not False
 
     def answer(req):
         content = json.loads(req.content)["messages"][0]["content"]
         if "validity" in content[0]["text"]:
             return _reply({"validity": "valid"})
         if "decisions" in content[0]["text"]:
+            assert not held and status == "allowed"
             assert len(content) == 1
             return _reply(json.loads(supported(content[0]["text"])))
         prompt, photo = content
         assert "blocked" in prompt["text"] and photo["type"] == "image_url"
         if "noInformation" in prompt["text"]:
             seen.append("first")
-            return _reply({"summary": "记录了工位测量值", "facts": [_READING], **first})
-        assert "BIRCH" not in prompt["text"]
+            return _reply({"summary": "列宽说明", "facts": [reading], **first})
+        assert reading["subject"] not in prompt["text"]
         seen.append("verify")
-        return _reply({"facts": [_READING], **second})
+        return _reply({"facts": [reading], **second})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://unit") as client:
         async def generate(operation):
@@ -87,7 +89,7 @@ async def test_neither_read_can_override_a_hold_after_checkpoint_resume(repo, so
                                    proofs={_MANUAL: {proof}})
             repo.initialize(repo.path.parent / "no-seed")
             part, = repo.sources()[_MANUAL]["understanding"]["fragments"]
-            assert ("BIRCH" in _body(repo, _MANUAL)) == (status == "allowed")
+            assert (reading["subject"] in _body(repo, _MANUAL)) == (status == "allowed")
         else:
             checkpoint = {}
             item = dict(_request(repo, data=image), name="measurement.png", related={})
@@ -103,17 +105,20 @@ async def test_neither_read_can_override_a_hold_after_checkpoint_resume(repo, so
                     lambda current: checkpoint.update(deepcopy(current)), lambda: False,
                 )
 
-            with pytest.raises(_Pause):
-                await read(pause)
-            assert checkpoint["verifying"]["safety"] == knowledge_understand.safety(first)
+            if not held:
+                with pytest.raises(_Pause):
+                    await read(pause)
+                assert checkpoint["verifying"]["safety"] == knowledge_understand.safety(first)
             result = await read(generate)
+            if held:
+                assert "verifying" not in checkpoint
+                assert checkpoint["fragments"][0]["safety"] == knowledge_understand.safety(first)
             knowledge_store.publish(repo, _Publisher(repo), [item | result], lambda: False)
             repo.initialize(repo.path.parent / "no-seed")
             part, = knowledge_store.entry(repo, _ID)["fragments"]
-            assert ("BIRCH" in str(part["facts"])) == (status == "allowed")
-    held = source == "official" and first.get("blocked") is not False
+            assert (reading["subject"] in str(part["facts"])) == (status == "allowed")
     assert seen == (["first"] if held else ["first", "verify"])
-    assert part["summary"] == "记录了工位测量值" and part["safety"] == status
+    assert part["summary"] == "列宽说明" and part["safety"] == status
     assert bool(part.get("automatic")) == (status == "allowed")
     assert bool(part.get("deferred")) == (status != "allowed")
 
@@ -129,7 +134,7 @@ async def test_literal_text_is_private_when_the_first_model_cannot_allow_it(repo
         data = f"site,notice\nunit,{text}".encode()
     else:
         data = text.encode()
-    item = dict(_request(repo, data=data), name=name, related={})
+    item = _request(repo, data=data) | mock_upload(name, data)
     calls = []
 
     def answer(req):
@@ -138,10 +143,12 @@ async def test_literal_text_is_private_when_the_first_model_cannot_allow_it(repo
             return _reply({"validity": "valid"})
         assert "blocked" in prompt
         if "decisions" in prompt:
+            assert status == "allowed"
             assert "MOONLATCH" in prompt
             calls.append("align")
             return _reply(json.loads(supported(prompt)))
         if "noInformation" not in prompt:
+            assert status == "allowed"
             assert "MOONLATCH" not in prompt
             return _reply({"blocked": False, "facts": []})
         assert "MOONLATCH" in prompt
@@ -155,7 +162,7 @@ async def test_literal_text_is_private_when_the_first_model_cannot_allow_it(repo
 
         result = await knowledge_worker.interpret(item, None, {}, {"text": "t", "visual": "v"},
                                                   generate, lambda _: None, lambda: False)
-    assert calls == (["understand"] if status == "blocked" else ["understand", "align"])
+    assert calls == (["understand", "align"] if status == "allowed" else ["understand"])
     knowledge_store.publish(repo, _Publisher(repo), [item | result], lambda: False)
     repo.initialize(repo.path.parent / "no-seed")
     part, = knowledge_store.entry(repo, _ID)["fragments"]

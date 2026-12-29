@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from operator import itemgetter
 import re
 
-from .terms import _normalise
+from .terms import _SKU, _normalise
 
 
 _LABELS = {"source", "model", "gpu", "quantization", "channel", "metric", "category", "mode", "split"}
@@ -227,8 +227,8 @@ _CHANNEL_TERMS = {
     "fixed": r"固定负载|fixed",
 }
 _METRIC_TERMS = {
-    "total_tps": r"总吞吐|total_tps",
-    "prompt_tps": r"提示词处理|预填充|prefill|prompt_tps",
+    "total_tps": r"总吞吐量?|total_tps",
+    "prompt_tps": r"提示词处理|预填充(?:速度)?|prefill|prompt_tps",
     "decode_tps": r"解码|decode|生成速度",
     "latency_s": r"延迟|时延|latency",
     "output_tps": r"输出吞吐|output_tps|输出速度",
@@ -455,7 +455,11 @@ def _benchmark(text: str, fields: dict, named: bool) -> bool:
 
 
 def _parts(pattern: re.Pattern, text: str) -> set[str]:
-    values = pattern.findall(text)
+    if pattern is _GPU:
+        values = [m[0] for m in pattern.finditer(text) if not text[m.start()].isdigit()
+                  or numeric_device(text, *m.span())]
+    else:
+        values = pattern.findall(text)
     if pattern is _MODEL:
         # A caller may append the quantization to a model name or send it
         # separately. Check it as a distinct condition in both cases.
@@ -472,6 +476,47 @@ def model_matches(found: str, wanted: str) -> bool:
     if not found.startswith(wanted):
         return False
     return len(found) == len(wanted) or not (wanted[-1].isdigit() and found[len(wanted)].isdigit())
+
+
+def model_key(name: str) -> tuple[str, ...]:
+    return tuple(_COMPONENT.findall(_QUANT.sub("", _normalise(name))))
+
+
+def named_model(code: str, models: frozenset[tuple[str, ...]]) -> bool:
+    key = model_key(code)
+    return bool(key) and any(name[:len(key)] == key for name in models)
+
+
+_CARD_CODE = re.compile(rf"(?<![\w./-]){GPU_PATTERN}(?![\w./-])")
+
+
+def device_codes(device: str) -> set[str]:
+    """A source label can include a marketing name but not an ambiguous code prefix."""
+    return {re.sub(r"[ -]", "", m[0]) for m in _CARD_CODE.finditer(_normalise(device))}
+
+
+def device_qualifier(value: str, code: str) -> bool:
+    """Separate only a known attribute, card count or second device from a complete identifier."""
+    if value == code or not value.startswith(code) or not (_GPU.fullmatch(code) or _SKU.fullmatch(code)):
+        return False
+    tail = value[len(code):]
+    if join := re.match(_COMPARE, tail):
+        return bool(_GPU.match(tail, join.end()) or _SKU.match(tail, join.end()))
+    return bool(_CARDS.match(tail) or _GPU_COUNT.match(tail) or _HARDWARE_ATTRIBUTE.match(tail)
+                or chart_heading(tail))
+
+
+def matches_identifier(device: str, model: str, codes: set[str]) -> bool:
+    """Use the same whole GPU codes and model-name boundaries as the query filters."""
+    if device:
+        keys = {re.sub(r"[-_ .]", "", code) for code in codes}
+        text = _normalise(device)
+        if keys & device_codes(text) or any(code.isalpha() and text.startswith(code + " ") for code in codes):
+            return True
+    if model:
+        actual = frozenset((model_key(model),))
+        return any(named_model(code, actual) for code in codes if not code.isdecimal())
+    return False
 
 
 def _quant_match(found: str, wanted: str) -> bool:
@@ -575,13 +620,27 @@ _PRESET = re.compile(
     r"(?<![a-z0-9])(?:(模型|model\b)\s*[:为是]?\s*)?((?!model\b)[a-z][a-z0-9]*(?:[._ -]+[a-z0-9]+)*)"
 )
 _FOLLOWING_QUANT = re.compile(rf"[ _-]*{_QUANT.pattern}")
-_COMPONENT = re.compile(r"[a-z]+|\d+[a-z0-9]*|(?<=\d)\.(?=\d)")
+_COMPONENT = re.compile(r"[a-z\u4e00-\u9fff]+|\d+[a-z0-9\u4e00-\u9fff]*|(?<=\d)\.(?=\d)")
 _QUANT_LIMIT = re.compile(rf"(?:[仅只](?:限|查(?:询)?|看|用|要)|限定?){_QUANT_LABEL}\Z")
+
+
+def _separator_text(text: str) -> str:
+    """Find separators outside explicit names, retaining offsets into the original string."""
+    return _LOCAL_MODEL.sub(lambda m: "." * len(m[0]), text)
+
+
+def _split_presets(text: str, pattern: str) -> list[str]:
+    parts = []
+    pos = 0
+    for match in re.finditer(pattern, _separator_text(text)):
+        parts.append(text[pos:match.start()])
+        pos = match.end()
+    return [*parts, text[pos:]]
 
 
 def _preset_groups(text: str):
     """Commas between attributes stay local until a new configuration starts."""
-    for arm in re.split(rf"{_COMPARE}|[、/](?=\s*{_QUANT.pattern})", text):
+    for arm in _split_presets(text, rf"{_COMPARE}|[、/](?=\s*{_QUANT.pattern})"):
         start = 0
         seen = set()
         for item in re.finditer("[^,、]+", arm):
@@ -621,21 +680,78 @@ def _record_quantizations(text: str) -> frozenset[frozenset[str]]:
 
 
 def _record_models(text: str) -> frozenset[tuple[str, ...]]:
+    return frozenset(key for name, _ in _model_labels(text) if (key := model_key(name)))
+
+
+_LOCAL_MODEL = re.compile(
+    r"(?<!\w)(推理模型|软件模型|软件型号|模型型号|模型名称|模型|model)(?:\s*[:=为是]\s*|\s+)([\u4e00-\u9fff][\w.-]*)"
+)
+_NEXT_MODEL = re.compile(rf"(\s+(?:{_COMPARE}|/)\s+|\s*、\s*)([\u4e00-\u9fff][\w.-]*)")
+
+
+def model_heading(value: str, phrase: str) -> bool:
+    """Do not treat a request for model coverage or a test result as a software name."""
+    if value.isascii():
+        return False
+    name = value.removeprefix("的")
+    return bool(MODEL_COVERAGE.match(phrase) or PERFORMANCE_OVERVIEW.fullmatch(name)
+                or attribute_request(name) or name == "量化")
+
+
+def _local_names(text: str, masked: str | None = None):
+    # A connector inside a name is not a field separator. Keep the original
+    # span before masking and inherit an explicit heading across distinct alternatives.
+    for label in _LOCAL_MODEL.finditer(text):
+        if not model_heading(label[2], text[label.start():]):
+            yield label
+            yield from _local_siblings(text, label.end())
+    if masked is None:
+        masked = _PRESET_BOUNDARY.sub(lambda m: "," * len(m[0]), text)
+    for label in _PRESET.finditer(masked):
+        if label[1]:
+            yield from _local_siblings(text, label.end())
+
+
+def _local_siblings(text: str, offset: int):
+    while True:
+        if quant := _FOLLOWING_QUANT.match(text, offset):
+            offset = quant.end()
+        if not (label := _NEXT_MODEL.match(text, offset)):
+            return
+        if model_heading(label[2], "模型 " + label[2]) or _PRESET_BOUNDARY.fullmatch(label[2]):
+            return
+        yield label
+        offset = label.end()
+
+
+def _model_labels(text: str):
     """A versioned software name can span several words, even two known model families."""
-    if not re.search("[a-z]", text):
-        return frozenset()
+    if "模型" not in text and "软件型号" not in text and not re.search("[a-z]", text):
+        return
     # Do not let a GPU, a quantization or an input length extend the software name.
     text = _PAIRED_VERSION.sub(r"\1-\2", text)
     masked = _PRESET_BOUNDARY.sub(lambda m: "," * len(m[0]), text)
-    names = set()
+    # A chart percentile is not a second software version. Leave model
+    # components such as Cedar-P50 and explicit "模型 P50" intact.
+    if "p50" in masked and any(re.search(term, text) for term in _METRIC_TERMS.values()):
+        masked = re.sub(r"(?<![a-z0-9_-])p50(?![a-z0-9_-])",
+                        lambda m: m[0] if re.search(r"(?:模型|model)\s*[:为是]?\s*$", text[:m.start()]) else ",,,",
+                        masked)
+    # A local-language label can contain a version that also looks like a bare
+    # ASCII model. Parse it once, keeping the original offsets for value checks.
+    if "模型" in text or "软件型号" in text or "model" in text:
+        chars = list(masked)
+        for label in _local_names(text, masked):
+            yield label[2], label
+            chars[label.start():label.end()] = "," * len(label[0])
+        masked = "".join(chars)
     for label in _PRESET.finditer(masked):
         # A leading chart heading can precede the preset in a tool query.
         # Keep explicit model names, internal words and hyphenated names intact.
         name = label[2] if label[1] else _CHART_HEADING.sub("", label[2])
         if (label[1] or _MODEL.search(name) or re.search(r"\d", name)
                 or _FOLLOWING_QUANT.match(text, label.end())):
-            names.add(tuple(_COMPONENT.findall(name)))
-    return frozenset(names)
+            yield name, label
 
 
 def model_label(text: str) -> bool:
@@ -701,7 +817,7 @@ class Conditions:
                 if not any(all(_quant_match(value, q) for q in group) for group in options for value in actual):
                     return False
         if self.record_models:
-            name = tuple(_COMPONENT.findall(_QUANT.sub("", _normalise(row["model"]))))
+            name = model_key(row["model"])
             return any(name[:len(wanted)] == wanted for wanted in self.record_models)
         return not self.models or any(model_matches(f, w) for f in _parts(_MODEL, _normalise(row["model"]))
                                       for w in self.models)
@@ -823,6 +939,16 @@ def hardware_statements(line: str, topic: str):
             yield line[start:end].strip(), line[declaration:end].strip()
 
 
+def token_lengths(text: str) -> set[int]:
+    """Return number positions in a workload list or a length with its label after it."""
+    text = text.lower()
+    offsets = {m.start(2) + n.start() for m in _LOAD_LIST.finditer(text)
+               for n in re.finditer(r"\d+", m[2])}
+    offsets.update(m.start() for m in _SPLIT.finditer(text) if m.start() == m.start(1)
+                   and _LENGTH_SUFFIX.match(text, m.end()))
+    return offsets
+
+
 def _parse(text: str) -> Conditions:
     fields = {}
     used = set()
@@ -922,7 +1048,7 @@ def _outer_clauses(text: str, *, commas: bool = True) -> list[str]:
     closing = {"(": ")", "[": "]", "【": "】"}
     stack, parts = [], []
     start = 0
-    for match in _GROUP_BREAK.finditer(text):
+    for match in _GROUP_BREAK.finditer(_separator_text(text)):
         token = match[0]
         if token in closing:
             stack.append(closing[token])
@@ -993,7 +1119,7 @@ def _comparison_plans(text: str, varied: dict[str, set]):
             if commas and not re.search("[,、]", text):
                 continue
             parts = (_outer_clauses(text, commas=commas) if outer
-                     else re.split(_COMPARE + ("|[,、]" if commas else ""), text))
+                     else _split_presets(text, _COMPARE + ("|[,、]" if commas else "")))
             if parts:
                 choices.append(_comparison_groups(parts, varied, bind_workloads=bind_workloads))
         if not choices:
@@ -1024,6 +1150,12 @@ def _comparisons(text: str, scope: Conditions, *, records: bool = False):
     if len(varied) < 2 and not (len(channels) > 1 or channels and re.search(r"原生|native", text)):
         return ()
 
+    if "record_model" in varied:
+        # After splitting, each arm must still know which words name the
+        # software. Expand the shared heading only in the comparison text.
+        positions = {label.start(2) for label in _local_names(text) if label.re is _NEXT_MODEL}
+        for start in sorted(positions, reverse=True):
+            text = text[:start] + "模型 " + text[start:]
     comparisons = []
     for bindings, groups, workloads in _comparison_plans(text, varied):
         if workloads and not records:
@@ -1070,6 +1202,149 @@ def conditions(text: str) -> Conditions:
 
 def identity(row: dict) -> tuple:
     return _IDENTITY(row)
+
+
+_OTHER_STAT = re.compile(
+    r"平均|均值|峰值|最[大小高低]|极[值大小]|分位|"
+    r"(?<![a-z0-9_-])(?:average|avg|mean|min(?:imum)?|max(?:imum)?|peak|percentile|"
+    r"p(?!50(?![.\d]))\d+(?:\.\d+)?)(?![a-z0-9_-])", re.I,
+)
+_CHART_FIELDS = {
+    key: rf"(?:{title}|{key}|{_METRIC_TERMS[key]})"
+         r"(?:\s*(?:的\s*)?(?:中位[数值]|median|p50(?:\s*值)?))?"
+    for key, (title, _) in METRICS.items()
+}
+_CHART_LABELS = {
+    key: re.compile(rf"(?:{_COUNT}卡)?(?:原生)?{label}$") for key, label in _CHART_FIELDS.items()
+}
+# Exact value links are shared with the query-side quantity parser.
+_VALUE_LINK = r"(?:(?:是不是|(?:是否\s*)?(?:等于|[为是]))(?:\s*[:=])?|[:=])"
+VALUE_LINK_END = re.compile(rf"{_VALUE_LINK}\s*$")
+_VALUE_LINK_AFTER = re.compile(rf"\s*{_VALUE_LINK}")
+_CHART_VALUE = re.compile(
+    rf"(?:^|(?:{'|'.join(_CHART_FIELDS.values())}|吞吐量?)\s*"
+    rf"(?:(?P<link>(?:大?约)?{_VALUE_LINK})\s*)?)"
+    rf"(?<![a-z])(?P<number>{READING_NUMBER.pattern})", re.I,
+)
+
+
+def field_request(field: str, phrase: str) -> bool:
+    """A count or an inventory heading requests data without assigning a particular value."""
+    return bool(_QUANTIFIED_AXIS.fullmatch(field) or _INVENTORY_PREFIX.match(phrase))
+
+
+def attribute_request(text: str) -> bool:
+    """An adjacent column name or a coverage question need not identify a device."""
+    return bool(_HARDWARE_ATTRIBUTE.fullmatch(text) or MODEL_COVERAGE.match(text)
+                or re.fullmatch(_AXIS, text) or chart_heading(text))
+
+
+def chart_heading(text: str) -> bool:
+    """A statistic can be part of the field, even if no table carries that heading."""
+    return any(pattern.fullmatch(text) for pattern in _CHART_LABELS.values())
+
+
+def numeric_device(text: str, start: int, end: int) -> bool:
+    """A numeric GPU name ending in S can also spell a reading in seconds."""
+    if not _GPU.fullmatch(text[start:end].casefold()):
+        return False
+    before = text[:start].casefold().strip()
+    if _REQUEST.fullmatch(before):
+        return not _VALUE_LINK_AFTER.match(text, end)
+    # A sign or a fractional part can precede the same digit sequence.
+    before = before.rstrip("+−-").rstrip()
+    if not before or before.endswith(".") or _CHART_LABELS["latency_s"].search(before):
+        return False
+    if link := VALUE_LINK_END.search(before):
+        # A device field assigns an identifier, unlike a latency in seconds.
+        field = before[:link.start()].rstrip()
+        if field.endswith(("型号", "机型", "设备", "显卡", "gpu")):
+            return True
+        return bool(MEASUREMENT.search(field))
+    return True
+
+
+def _non_median(question: str) -> bool:
+    """Keep statistics in multi-word presets and explicitly named models inside their own labels."""
+    if not _OTHER_STAT.search(question):
+        return False
+    text = _normalise(question)
+    masked = list(text)
+    for name, label in _model_labels(text):
+        if label[1] or not _OTHER_STAT.fullmatch(name):
+            end = label.end(2)
+            masked[end - len(name):end] = " " * len(name)
+    return bool(_OTHER_STAT.search("".join(masked)))
+
+
+def _missing_chart_unit(question: str, measured: set[int]) -> bool:
+    """A number assigned to a metric needs a parsed unit, even when other values were recognized."""
+    for match in _CHART_VALUE.finditer(question):
+        start = match.start("number")
+        if start in measured:
+            continue
+        # Bare card counts, splits and loads may follow a field or lead a question.
+        tail = _normalise_conditions(question[start:])
+        if match["link"] or not any(pattern.match(tail) for pattern in (
+                _GPU, _CARDS, _GPU_COUNT, _READING_CARDS, _SPLIT, _TOKEN_PAIR, _POSTFIX_CONCURRENCY)):
+            return True
+    return False
+
+
+def record_filter(query: str, quantities=None, *, full_query: str = "") -> Callable[[dict], bool]:
+    """Every explicit reading must be the reported median of this one record."""
+    from unicodedata import normalize
+    from . import knowledge_subjects as subjects, knowledge_table_claims as claims
+
+    query = normalize("NFKC", query)
+    # Official comparisons can be split into separate target strings. Retain explicit
+    # field constraints even when a product boundary falls inside a field assignment.
+    bindings = subjects.explicit_identifiers(full_query or query)
+    if bindings:
+        text = _normalise(full_query or query)
+        bindings = subjects.unbound_identifiers(bindings, devices=_parts(_GPU, text),
+                                                models=_record_models(text), record=True)
+    if quantities is None:
+        quantities = claims.lookup(query)
+    # Request syntax is not a heading. Keep offsets in the original query for unit and name checks.
+    question = requested_test(query.lstrip()).lstrip()
+    start = len(query) - len(question)
+    if _non_median(question) or _missing_chart_unit(question, {q.start - start for q in quantities}):
+        return lambda row: False
+    if quantities:
+        # Presets in other comparison arms can also carry sizes such as “8B”.
+        names = (name for name, _ in _model_labels(query.casefold()))
+        quantities = claims.excluding_names(query, quantities, names)
+    if not quantities and not bindings:
+        return lambda row: True
+    leading = {key for key, pattern in _METRIC_TERMS.items()
+               if re.search(pattern, question, re.I)} if quantities and quantities[0].start == start else set()
+
+    def matches(row):
+        if not subjects.identifies(bindings, device=row["gpu"], model=row["model"]):
+            return False
+        names = row["gpu"], row["model"]
+        metric = row["metric"]
+        if metric not in _CHART_LABELS:
+            return False
+        for q in claims.excluding_names(query, quantities, names):
+            # A SPEED-Bench split can follow a second token count.
+            if (not q.metric and q.value[1].lower() == "k" and row["split"] == f"throughput_{q.value[0]}k"
+                    and re.search(r"(?:^|\d|throughput|延迟|吞吐量?)\s*$", query[start:q.start], re.I)):
+                continue
+            # A leading number has no heading to its left. Only one explicit
+            # metric in the question can identify what is being checked.
+            if q.start == start:
+                if leading != {metric} or not q.matches(str(row["median"]), METRICS[metric][1]):
+                    return False
+                continue
+            title = _CHART_LABELS[metric].search(q.prefix)
+            if not title or not claims.compatible(
+                    q.bind(title[0]), title[0], str(row["median"]), METRICS[metric][1]):
+                return False
+        return True
+
+    return matches
 
 
 def distinct(entries: dict[str, dict], query: Conditions, *, for_platform: bool = False) -> dict[str, list[dict]]:

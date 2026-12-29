@@ -3,7 +3,6 @@
 import asyncio
 from contextlib import asynccontextmanager
 from functools import partial
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +11,7 @@ import pytest
 from tests.test_materials_reviews import site
 from tests.test_materials_review_windows import gallery
 from tests.test_materials_vision import _runtime
+from tests.vision_telemetry import LiveSample
 from vastarmorai_service_manager.materials_sync import reviews, vision_model as model, vision_wave as wave
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 from vastarmorai_service_manager.materials_sync.vision import _Pause, _Unreleased
@@ -29,8 +29,7 @@ async def dispatch(monkeypatch):
     capacity.task = asyncio.get_running_loop().create_future()
     capacity.profile = SimpleNamespace(parallel=5, kv_unified=False)
     capacity.limit = capacity.target = 4
-    capacity.latest = SimpleNamespace(sampled_ns=time.monotonic_ns(), cpu_free=12,
-                                      vram_free=(8 << 30,), ram_free=32 << 30)
+    capacity.latest = LiveSample()
     capacity.tiers = {i: dict(vram=[0], foreground=[0], ram=0, cpu=1, tokens=1024) for i in (2, 3, 4)}
     state = SimpleNamespace(vision=vision, probe=probe, rows=rows, waves=[], during=None, on_close=None)
 

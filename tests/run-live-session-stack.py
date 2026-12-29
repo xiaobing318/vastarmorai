@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.chrome import chrome_workspace
 from scripts.temporary_workspace import temporary_workspace
 from tests.frozen_smoke import (
     PROJECT, build_fake_llama, cleanup_stack, deployment_ports, isolated_launcher, profile_environment,
@@ -113,7 +114,12 @@ def run(root: Path, browser: list[str], ready: Path | None, until: Path | None, 
                 ready_stat = os.fstat(stream.fileno())
                 json.dump({**urls, "runId": current["runId"]}, stream)
         if browser:
-            return run_driver(browser, {**environment, **urls}, timeout)
+            # The deployment tree can exceed Chrome's socket path limit. Keep the private
+            # HOME and let the parent reap the driver before releasing its short directory.
+            with chrome_workspace() as work:
+                for name in ("TMPDIR", "TEMP", "TMP", "VASTARMORAI_BROWSER_TMPDIR"):
+                    environment[name] = work[name]
+                return run_driver(browser, {**environment, **urls}, timeout)
         assert until is not None
         deadline = time.monotonic() + timeout
         while not until.is_file():

@@ -12,6 +12,18 @@ from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.processes import identity
 
 
+def test_recent_summary_requires_status_for_complete_responses_or_sent_bytes():
+    row = {"route": "mcp", "status": None, "outcome": "cancelled", "at": 1, "durationMs": 1,
+           "requestBytes": 1, "responseBytes": 0}
+    for outcome in ("cancelled", "client_disconnected", "incomplete", "error"):
+        assert ipc._valid_summary({**row, "outcome": outcome})
+    assert not ipc._valid_summary({**row, "outcome": "complete"})
+    assert not ipc._valid_summary({**row, "responseBytes": 1})
+    for status in (0, 99, 600, False, "200", 200.0):
+        assert not ipc._valid_summary({**row, "status": status})
+    assert ipc._valid_summary({**row, "status": 500, "outcome": "complete", "responseBytes": 3})
+
+
 @asynccontextmanager
 async def local_gateway(respond, address="127.0.0.1"):
     connections = []
@@ -25,8 +37,8 @@ async def local_gateway(respond, address="127.0.0.1"):
                 while (line := await reader.readline()) not in {b"\r\n", b""}:
                     name, value = line.decode("ascii").split(":", 1)
                     headers[name.lower()] = value.strip()
-                body = await reader.readexactly(int(headers["content-length"]))
-                requests.append((data.decode("ascii").strip(), headers, json.loads(body)))
+                body = await reader.readexactly(int(headers.get("content-length", 0)))
+                requests.append((data.decode("ascii").strip(), headers, json.loads(body) if body else None))
                 status, extra, payload = respond()
                 writer.write(f"HTTP/1.1 {status} response\r\nContent-length: {len(payload)}\r\n".encode()
                              + extra + b"\r\n" + payload)
@@ -90,9 +102,63 @@ async def test_reused_pid_or_foreign_listener_receives_no_request_bytes():
             with pytest.raises(AdminError) as error:
                 await peer.read({})
             assert (error.value.status, error.value.code) == (503, "live_unavailable")
+            assert await peer.recent_requests() is None
             assert connections and not requests
         finally:
             await peer.close()
+
+
+async def test_recent_requests_withholds_key_from_non_gateway_and_rejects_bad_replies():
+    row = {"at": 123.5, "route": "mcp", "status": 200, "outcome": "complete",
+           "durationMs": 0.25, "requestBytes": 0, "responseBytes": 12}
+    payload = json.dumps({"requests": [row]}).encode()
+    async with local_gateway(lambda: (200, b"Set-Cookie: private=value\r\n", payload)) as (port, connections, requests):
+        owner = identity(os.getpid())
+        other = ipc.LivePeer("127.0.0.1", port, owner, "")
+        peer = ipc.LivePeer("127.0.0.1", port, owner, "run-key")
+        try:
+            assert await other.recent_requests() is None
+            assert not connections
+            assert await peer.recent_requests() == [row]
+            for bad in [
+                {"route": "private-path"}, {"route": {}}, {"outcome": "private-error"},
+                {"status": True}, {"status": 700}, {"requestBytes": -1}, {"responseBytes": 2**53},
+                {"durationMs": float("nan")}, {"at": float("inf")}, {"body": "private"},
+            ]:
+                payload = json.dumps({"requests": [row, {**row, **bad}]}).encode()
+                assert await peer.recent_requests() is None
+            for payload in [b"{}", b'{"requests":[], "body":"private"}', b'{"requests":[{}]}',
+                            json.dumps({"requests": [row] * 21}).encode(),
+                            b'{"requests":[]}' + b" " * 65536]:
+                assert await peer.recent_requests() is None
+            for line, headers, body in requests:
+                assert line == f"GET {ipc.RECENT_REQUESTS_PATH} HTTP/1.1"
+                assert body is None and headers[ipc.LIVE_KEY_HEADER.lower()] == "run-key"
+                assert "cookie" not in headers and "authorization" not in headers
+        finally:
+            await other.close()
+            await peer.close()
+
+
+async def test_recent_requests_bounds_wait_and_propagates_cancellation(monkeypatch):
+    entered = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ipc, "read_health", stalled)
+    peer = ipc.LivePeer("127.0.0.1", 1, identity(os.getpid()), "run-key")
+    try:
+        assert await asyncio.wait_for(peer.recent_requests(), timeout=4) is None
+        entered.clear()
+        task = asyncio.create_task(peer.recent_requests())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await peer.close()
 
 
 @pytest.mark.asyncio

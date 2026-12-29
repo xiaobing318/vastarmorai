@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from tests.test_vision_wave import server
+from tests.vision_telemetry import LiveSample
 from vastarmorai_service_manager import admin_settings
 from vastarmorai_service_manager.materials_sync import (
     backup, downloads, preview_store, vision_model as model, vision_wave as wave,
@@ -583,8 +584,7 @@ def _enable_parallel(server):
     capacity.testing = True
     capacity.profile = SimpleNamespace(parallel=5, kv_unified=False)
     capacity.limit = capacity.target = 4
-    capacity.latest = SimpleNamespace(sampled_ns=time.monotonic_ns(), cpu_free=12,
-                                      vram_free=(8 << 30,), ram_free=32 << 30)
+    capacity.latest = LiveSample()
     capacity.tiers = {i: dict(vram=[0], foreground=[0], ram=0, cpu=1, tokens=1024) for i in (2, 3, 4)}
     return capacity
 

@@ -1,12 +1,18 @@
-"""Keep release staging and final package inspection on the same privacy rules."""
+"""Shared document allowlist and private file exclusions for installer staging and verification."""
 
 import re
 
+
+PUBLIC_MANUALS = (
+    "README.md", "docs/environment.md", "docs/development.md", "configure/README.md",
+    "docs/materials-sync.md", "docs/materials-retrieval.md", "docs/conversion.md",
+)
 
 PRIVATE_DIRECTORIES = {".runtime", ".run", ".build-tools", ".venv", "logs", ".settings"}
 PRIVATE_FILENAMES = {
     "admin-auth.json", "vastarmorai-secrets.json", "vastarmorai.local.json",
     "materials.registration.json", "materials.activation.json", "materials.migration.json",
+    "materials.import.json", "materials-import-stop.json",
     "materials-vectors.registration.json", "materials-embedding.json",
     "vastarmorai.conf", "vastarmorai.conf.bak",
     ".home.lock", "launcher.lock", "layout.json", "managed-configs.json", "runtime.json", "last-run.json",

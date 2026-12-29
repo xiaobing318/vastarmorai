@@ -242,10 +242,18 @@ def located(field: dict, part: dict) -> dict | None:
 
 def _product_columns(data: bytes, skus: list[str] | None):
     """The page can select columns. A local upload must identify every column on its own."""
-    try:
-        columns = _columns(data)
-    except (BadZipFile, ZlibError, EOFError, etree.XMLSyntaxError, NotImplementedError) as exc:
-        raise ValueError("参数表压缩包或 XML 损坏") from exc
+    if skus is None:
+        from .knowledge_office import local_cells
+
+        columns = defaultdict(dict)
+        for sheet, address, value in local_cells(data):
+            col, row = _CELL.fullmatch(address).groups()
+            columns[sheet, col][int(row)] = value
+    else:
+        try:
+            columns = _columns(data)
+        except (BadZipFile, ZlibError, EOFError, etree.XMLSyntaxError, NotImplementedError) as exc:
+            raise ValueError("参数表压缩包或 XML 损坏") from exc
     found = set()
     for (sheet, col), values in columns.items():
         rows = sorted((row, value) for row, value in values.items() if value)

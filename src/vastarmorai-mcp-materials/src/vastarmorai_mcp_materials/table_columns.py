@@ -18,7 +18,7 @@ _SYMBOL = (
     r"°[CF]?|K|%|‰|dB|rpm|fps|tokens?|min|h|"
     r"摄氏度|华氏度|毫秒|秒|分钟|小时|毫米|厘米|米|千米|毫升|升|克|千克|瓦|千瓦|伏|安|次|个)(?:\^?[23])?"
 )
-_UNIT = re.compile(rf"{_SYMBOL}(?:\s*[/·*]\s*{_SYMBOL})*", re.I)
+UNIT = re.compile(rf"{_SYMBOL}(?:\s*[/·*]\s*{_SYMBOL})*", re.I)
 _ORDINAL = re.compile(r"第\s*\d+\s*(?=[^\W\d_])|(?<![a-z0-9])P\d{1,2}(?:\.\d+)?(?!\d)", re.I)
 
 
@@ -26,6 +26,14 @@ def _parts(name: str) -> tuple[str, str]:
     if note := _NOTE.search(name):
         return name[:note.start()].strip(), (note[1] or note[2]).strip()
     return name, ""
+
+
+def measurement_title(name: str) -> tuple[str, str]:
+    """A duration count can carry its unit in the title even when cells are just numbers."""
+    title, unit = _parts(name)
+    if not unit and (count := re.fullmatch(r"(.+?)(年|月|天)数", title)):
+        return count[1].strip(), "个月" if count[2] == "月" else count[2]
+    return title, unit
 
 
 _TOKEN_COUNT = re.compile(r"(?:[km]\s*)?(?:tokens?|词元|令牌)", re.I)
@@ -48,6 +56,14 @@ def load_key(label: str, unit: str) -> str:
     if re.match(r"tg|n[ _-]gen|生成|输出|generation|output", label, re.I):
         return "tg"
     return "ctx"
+
+
+_LOAD_SUFFIX = re.compile(rf"(?<![a-z])(?:{_LOAD_LENGTH.pattern}|{_LOAD_ROLE.pattern})$", re.I)
+
+
+def is_load(prefix: str, unit: str) -> bool:
+    label = _LOAD_SUFFIX.search(prefix)
+    return bool(label and load_key(label[0], "tokens" if unit.casefold() == "k" else unit))
 
 
 def load_term(title: str, value: str, common: str) -> str | None:
@@ -82,7 +98,7 @@ def heading(labels: list[str], sample: list[str] | None = None) -> bool:
     named = False
     for i, name in enumerate(labels):
         stem, note = _parts(name)
-        unit = bool(_UNIT.fullmatch(note))
+        unit = bool(UNIT.fullmatch(note))
         if note and sample and i < len(sample):
             other, suffix = _parts(normalize("NFKC", sample[i]).strip())
             if suffix and stem.casefold() == other.casefold():

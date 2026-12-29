@@ -264,6 +264,136 @@ def test_ci_runner_fails_on_partial_collection_or_unexpected_skips() -> None:
     assert session.exitstatus == 1
 
 
+@pytest.mark.parametrize("mode", ["local", "ci", "damaged-cache"])
+def test_test_runner_stages_verified_converters_only_in_ci(tmp_path, monkeypatch, mode):
+    import runpy
+    from unittest.mock import Mock
+
+    from scripts import converter_bundle
+    from vastarmorai_service_manager import processes
+
+    parent = tmp_path / "work"
+    parent.mkdir()
+    external = tmp_path / "existing"
+    external.mkdir()
+    monkeypatch.setenv("VASTARMORAI_TEST_ROOT", str(parent))
+    monkeypatch.setenv("VASTARMORAI_TEST_CONVERTERS", str(external))
+    monkeypatch.setenv("GITHUB_ACTIONS", "false" if mode == "local" else "true")
+    staged = []
+
+    def stage(destination, *, offline):
+        assert offline and destination.parent.parent == parent
+        assert (destination.parent / ".vastarmorai-test").is_file()
+        destination.mkdir()
+        staged.append(destination)
+        if mode == "damaged-cache":
+            raise ValueError("cache mismatch")
+        return destination
+
+    monkeypatch.setattr(converter_bundle, "stage_converters", stage)
+    monkeypatch.setattr(processes, "WindowsJob", Mock())
+    monkeypatch.setattr(processes, "terminate_owned", Mock(return_value=True))
+    worker = Mock()
+    worker.process.wait.return_value = 0
+    launch = Mock(return_value=worker)
+    monkeypatch.setattr(processes, "spawn_owned", launch)
+    run = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["main"]
+    if mode == "damaged-cache":
+        with pytest.raises(ValueError, match="cache mismatch"):
+            run(["-q"])
+        launch.assert_not_called()
+    else:
+        assert run(["-q"]) == 0
+        env = launch.call_args.kwargs["env"]
+        expected = external if mode == "local" else Path(env["TMPDIR"]) / "converters"
+        assert Path(env["VASTARMORAI_TEST_CONVERTERS"]) == expected
+        assert staged == ([] if mode == "local" else [expected])
+    assert external.is_dir() and not list(parent.iterdir())
+
+
+def test_ci_guard_requires_native_converters_and_rejects_skipped_probes():
+    import runpy
+    from types import SimpleNamespace
+
+    guard = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["RequiredTests"]()
+    native = {node.split("::")[1] for node in guard.required if node.startswith("tests/test_conversion_sandbox.py::")}
+    assert native == {
+        "test_real_process_can_only_read_staged_data_and_cannot_connect[False]",
+        "test_real_startup_refuses_an_incomplete_sandbox",
+        "test_real_limits_cancellation_and_cleanup",
+        "test_packaged_ffprobe_and_ffmpeg",
+        "test_packaged_impress_renders_bilingual_pptx_and_picture",
+        "test_packaged_impress_omits_hidden_slides_and_notes",
+        "test_packaged_media_inputs_match_their_visible_sources",
+        *(["test_real_process_can_only_read_staged_data_and_cannot_connect[True]"] if WINDOWS else []),
+    }
+    guard.suites.clear()
+    for node in guard.required.copy():
+        if node.endswith("test_packaged_ffprobe_and_ffmpeg"):
+            guard.pytest_runtest_logreport(SimpleNamespace(
+                nodeid=node, when="setup", skipped=True, longrepr=("example", 0, "Skipped: requires packaged converters"),
+            ))
+        else:
+            guard.pytest_runtest_logreport(SimpleNamespace(nodeid=node, when="call", passed=True, skipped=False))
+    session = SimpleNamespace(exitstatus=0)
+    guard.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1 and len(guard.required) == len(guard.skipped) == 1
+
+
+@pytest.mark.parametrize("character", ["X", "🧪"])
+def test_ci_rejects_long_ids_before_setup_and_never_prints_the_payload(character):
+    import runpy
+    from types import SimpleNamespace
+
+    guard = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["RequiredTests"]()
+    guard.required.clear()
+    guard.suites.clear()
+    units = len(character.encode("utf-16-le")) // 2
+    name = "tests/test_example.py::test_payload"
+    small = f"{name}[{character * (32000 // units)}]"
+    large = f"{name}[{character * (32760 // units)}]"
+    guard.pytest_collection_finish(SimpleNamespace(items=[SimpleNamespace(nodeid=small)]))
+    with pytest.raises(pytest.UsageError, match="short pytest id") as caught:
+        guard.pytest_collection_finish(SimpleNamespace(items=[SimpleNamespace(nodeid=large)]))
+    assert name in str(caught.value) and character * 8 not in str(caught.value)
+
+
+def test_ci_procfs_skip_requires_the_exact_linux_test_and_reason():
+    import runpy
+
+    expected = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["expected_skip"]
+    node = ("tests/test_analytics_sampler.py::"
+            "test_owned_root_socket_checks_both_endpoints_without_walking_other_processes")
+    reason = "Linux procfs per-process connections"
+    assert expected(node, reason, windows=True)
+    assert not expected(node, reason, windows=False)
+    assert not expected(node + "_other", reason, windows=True)
+    assert not expected(node, "Linux procfs unavailable", windows=True)
+
+
+def test_ci_platform_exceptions_cannot_mask_missing_tools_or_unrelated_skips():
+    import runpy
+
+    expected = runpy.run_path(str(ROOT / "scripts/run-python-tests.py"))["expected_skip"]
+    for file, reason in (
+        ("test_materials_rebuild.py", "Linux DEB acceptance"),
+        ("test_materials_installed_isolation.py", "Requires SIGKILL"),
+        ("test_vision_calibration.py", "Linux-only DEB calibration"),
+        ("test_vision_resources.py", "The isolated HIP probe is Linux only"),
+    ):
+        node = f"tests/{file}::test_case"
+        assert expected(node, reason, windows=True)
+        assert not expected(node, reason, windows=False)
+        assert not expected("tests/test_other.py::test_case", reason, windows=True)
+    assert not expected("tests/test_vision_resources.py::test_case", "Device tree requires symlink support",
+                        windows=True)
+    assert expected("tests/test_windows_package.py::test_case", "Tests Windows x64 WiX tooling", windows=False)
+    assert not expected("tests/test_windows_package.py::test_case", "Tests Windows x64 WiX tooling", windows=True)
+    for windows in (True, False):
+        for reason in ("requires packaged converters", "requires a native C compiler", "Node.js is unavailable"):
+            assert not expected("tests/test_conversion_sandbox.py::test_case", reason, windows=windows)
+
+
 @contextmanager
 def _active_home(folder: Path):
     with subprocess.Popen([sys.executable, "-IB", "-c", "import sys\nsys.stdin.read()"],
@@ -276,6 +406,35 @@ def _active_home(folder: Path):
                 service.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 service.kill()
+
+
+def test_pytest_prepares_known_folders_only_for_isolated_windows_profiles(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts import temporary_workspace
+
+    home = tmp_path / "临时用户"
+    env = temporary_workspace.profile_environment(home)
+    assert not home.exists()
+    if not WINDOWS:
+        assert temporary_workspace.prepare_test_profile(home) == env
+        assert not home.exists()
+        monkeypatch.setattr(temporary_workspace, "os", SimpleNamespace(name="nt"))
+    assert temporary_workspace.prepare_test_profile(home) == env
+    profile = home / "profile"
+    assert Path(env["USERPROFILE"]) == profile
+    for key, name in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
+        assert Path(env[key]) == profile / "AppData" / name
+        assert Path(env[key]).is_dir()
+    assert not (home / "config").exists()
+    if WINDOWS:
+        # A fresh interpreter cannot reuse a successful lookup cached by a previous test.
+        subprocess.run(
+            [sys.executable, "-IB", "-c",
+             "from vastarmorai_service_manager.lifecycle_gate import local_app_data\n"
+             "assert local_app_data().is_dir()"],
+            cwd=home, env=dict(os.environ, **env), check=True, timeout=30,
+        )
 
 
 def test_recover_only_claimed_dead_workspaces(tmp_path: Path) -> None:
@@ -319,6 +478,7 @@ def test_direct_pytest_outside_checkout_recovers_only_its_own_runs(cold: Path, m
         shutil.copyfile(ROOT / name, cold / name)
     probe = cold / "test_profile.py"
     probe.write_text("""
+import multiprocessing
 import os
 from pathlib import Path
 import signal
@@ -332,6 +492,8 @@ assert Path(os.environ["VASTARMORAI_HOME"]).is_relative_to(work)
 assert "_VASTARMORAI_HOME_HANDOFF" not in os.environ
 assert all(Path(os.environ[k]).is_relative_to(work) for k in
            ("HOME", "APPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "PYINSTALLER_CONFIG_DIR", "UV_CACHE_DIR"))
+if os.name == "nt":
+    assert all(Path(os.environ[k]).is_dir() for k in ("USERPROFILE", "LOCALAPPDATA", "APPDATA"))
 if os.environ["EXIT_CASE"] == "collection":
     Path(os.environ["VASTARMORAI_HOME"]).mkdir(exist_ok=True)
     Path(os.environ["VASTARMORAI_HOME"], "test").touch()
@@ -346,6 +508,12 @@ def test_isolated(tmp_path):
     home = Path(os.environ["VASTARMORAI_HOME"])
     assert home.is_relative_to(work)
     assert all(os.environ[k] == v for k, v in profile_environment(home).items())
+    if os.name == "nt":
+        assert all(Path(os.environ[k]).is_dir() for k in ("USERPROFILE", "LOCALAPPDATA", "APPDATA"))
+    # Spawn primitives start an interpreter-wide resource tracker on POSIX.
+    event = multiprocessing.get_context("spawn").Event()
+    event.set()
+    assert event.is_set()
     # Deliberately leave a file for the session owner to reclaim.
     Path(tempfile.mkdtemp(), "output").write_bytes(b"temporary")
     match os.environ["EXIT_CASE"]:

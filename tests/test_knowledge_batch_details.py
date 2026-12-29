@@ -16,7 +16,7 @@ from tests.test_knowledge_summary_queue import _answers, _waiting
 from tests.test_knowledge_worker import service as worker_service, submit, drain
 from vastarmorai_service_manager.admin_auth import AdminError
 from vastarmorai_service_manager.materials_sync import knowledge_removal, knowledge_store, knowledge_undo
-from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
+from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake, QueueMismatch
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
 
@@ -273,10 +273,11 @@ async def test_first_release_then_skip_retry_and_job_rotation(repo, worker_servi
     with queue._db() as db:
         assert not db.execute("SELECT 1 FROM batch_jobs WHERE batch=?", (uid,)).fetchone()
     assert _outcomes(queue, uid, expected, done=2, published=2) == detail
-    # Older queues have publication stamps but no member outcomes.
+    # Do not silently invent missing publication outcomes.
     with queue._db() as db:
         db.execute("DROP TABLE batch_outcomes")
-    _outcomes(Intake(repo), uid, dict.fromkeys(expected, ""), done=2, published=2)
+    with pytest.raises(QueueMismatch):
+        Intake(repo).batch_status(uid)
 
 
 async def test_undo_freezes_settled_replacements_and_only_restores_the_written_member(repo, worker_service, monkeypatch):

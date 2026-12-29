@@ -5,8 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from tests.evidence_fixtures import reviewed
-from tests.review_responses import supported
+from tests.evidence_fixtures import pending_reading, reviewed
+from tests.review_responses import response, supported
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_readings import _reading, _proposal, _blind
 from tests.test_knowledge_search import CONFIG
@@ -56,18 +56,24 @@ async def _website(repo, model, data):
     return repo.sources()[_MANUAL]["understanding"]["fragments"][0]
 
 
-async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initial=False):
+async def _scan(repo, source, monkeypatch, model, candidate, *, data=None, initial=False, witnessed=False):
     async def read(client, slot, prompt, *args, **kwargs):
         if "候选" in prompt.splitlines()[-1]:
+            if source == "official" and witnessed:
+                data = json.loads(prompt.splitlines()[-1])
+                assert data["候选"] == data["证据"]
+                return response((0, 0, "uncertain"))
             return supported(prompt)
         if "noInformation" in prompt:
             return _proposal(candidate)
         assert "ORIOLE" not in prompt
-        return _blind() if initial else _blind(candidate)
+        return _blind() if initial and not witnessed else _blind(candidate)
 
     repo.vision_model = model
     if source == "manual":
         worker, probe = service.__wrapped__(repo, monkeypatch)
+        if witnessed:
+            pending_reading(worker.vision, lambda: True)
         monkeypatch.setattr(knowledge_understand, "understand", understand)
         worker.vision.identities["visual"] = model
     monkeypatch.setattr(vision_model, "deep_complete", read)
@@ -105,6 +111,19 @@ async def _visible(repo, source, fact):
     if source == "official":
         assert found == (fact in _body(repo, _MANUAL))
     return found
+
+
+async def test_rejecting_a_qualified_reading_also_protects_automatic_rollback(repo, monkeypatch, tmp_path):
+    part = await _scan(repo, "official", monkeypatch, "first", _SHORT, data=_picture())
+    assert visual_fact(_SHORT) in part["automatic"]
+    approved = repo.head().active
+    await _scan(repo, "official", monkeypatch, "second", _FULL, initial=True)
+    await _decision(repo, "official", monkeypatch, "reject", visual_fact(_FULL))
+    repo.rollback(approved)
+    assert not await _visible(repo, "official", visual_fact(_SHORT))
+    migrated = _migrate(repo, tmp_path / "transfer", version=approved)
+    assert visual_fact(_SHORT).encode() not in migrated.path.read_bytes()
+    assert not await _visible(migrated, "official", visual_fact(_SHORT))
 
 
 @pytest.mark.parametrize("candidate,held", [
@@ -229,7 +248,7 @@ async def test_publication_holds_a_rephrased_comparison_at_the_same_pdf_location
     pdf = _pdf([b"q 60 0 0 60 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \0 EI Q"])
     subject = {"full": "ORIOLE 单卡", "omitted": "单卡下，ORIOLE", "joined": "ORIOLE AI PRO X17 单卡"}[form]
     original = f"{subject} 解码速度{relation} 42 tokens/s"
-    before = await _scan(repo, source, monkeypatch, "first", original, data=pdf, initial=True)
+    before = await _scan(repo, source, monkeypatch, "first", original, data=pdf, initial=True, witnessed=action == "revoke")
     assert original in before["pending"]
     if action == "revoke":
         await _decision(repo, source, monkeypatch, "approve", original)
@@ -257,7 +276,7 @@ async def test_publication_holds_a_rephrased_comparison_at_the_same_pdf_location
 async def test_alias_cannot_reissue_a_traceable_human_veto(repo, monkeypatch, tmp_path, source, action, mode):
     rate = dict(_RATE, subject=_FULL["subject"])
     original = visual_fact(rate)
-    await _scan(repo, source, monkeypatch, "first", rate, data=_picture(), initial=True)
+    await _scan(repo, source, monkeypatch, "first", rate, data=_picture(), initial=True, witnessed=action == "revoke")
     if action == "revoke":
         await _decision(repo, source, monkeypatch, "approve", original)
         assert await _visible(repo, source, original)
@@ -269,17 +288,14 @@ async def test_alias_cannot_reissue_a_traceable_human_veto(repo, monkeypatch, tm
         repo.initialize(tmp_path / "unused")
     else:
         repo = _migrate(repo, tmp_path / "transfer", version=repo.head().active if mode == "single" else None)
-    # An unpublished website rejection is local to this review database.
-    held = mode == "restart" or source != "official" or action != "reject"
     for index, condition in enumerate(("", "一卡")):
         alias = dict(rate, condition=condition, metric="生成速度")
         text = visual_fact(alias)
         part = await _scan(repo, source, monkeypatch, f"next-{index}", alias)
-        assert (text in part.get("automatic", ())) != held
-        assert await _visible(repo, source, text) != held
-        if held:
-            assert part["deferred"][text] == review_overlap.REASON
-            assert text in part["pending"] and text not in part.get("rejected", ())
+        assert text not in part.get("automatic", ())
+        assert not await _visible(repo, source, text)
+        assert part["deferred"][text] == review_overlap.REASON
+        assert text in part["pending"] and text not in part.get("rejected", ())
     independent = dict(alias, condition="双卡")
     other = await _scan(repo, source, monkeypatch, "other", independent)
     assert visual_fact(independent) in other["automatic"]
@@ -290,7 +306,8 @@ async def test_alias_cannot_reissue_a_traceable_human_veto(repo, monkeypatch, tm
 @pytest.mark.parametrize("action", ["reject", "revoke"])
 @pytest.mark.parametrize("mode", ["restart", "single", "all", "rollback", "replace"])
 async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypatch, tmp_path, source, action, mode):
-    before = await _scan(repo, source, monkeypatch, "first", _FULL, data=_picture(), initial=True)
+    before = await _scan(repo, source, monkeypatch, "first", _FULL, data=_picture(),
+                         initial=True, witnessed=action == "revoke")
     text = visual_fact(_FULL)
     assert before["pending"] == [text]
     if action == "revoke":
@@ -309,8 +326,7 @@ async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypat
         repo.rollback(version)
     else:
         repo.initialize(tmp_path / "unused")
-    portable = source != "official" or action != "reject"
-    held = mode != "replace" and (portable or mode not in ("single", "all"))
+    held = mode != "replace"
     for index, candidate in enumerate((_SHORT, _UNITLESS, _FULL)):
         item = visual_fact(candidate)
         changed = _picture(width=44) if mode == "replace" and not index else None
@@ -326,7 +342,7 @@ async def test_human_veto_cannot_be_reissued_with_missing_labels(repo, monkeypat
             part = await _scan(repo, source, monkeypatch, f"other-{index}", row)
             assert visual_fact(row) in part["automatic"]
             assert await _visible(repo, source, visual_fact(row))
-        await _scan(repo, source, monkeypatch, "inspect", _SHORT)
+        await _scan(repo, source, monkeypatch, "inspect", _SHORT, witnessed=True)
         await _decision(repo, source, monkeypatch, "approve", visual_fact(_SHORT))
         part = await _scan(repo, source, monkeypatch, "inspect-again", _SHORT)
         assert visual_fact(_SHORT) not in part.get("automatic", [])
@@ -391,7 +407,7 @@ def test_legacy_rejection_recovered_only_for_exact_member_at_same_location(repo)
 
 
 async def test_archived_revocation_can_prove_a_location_after_a_full_migration(repo, monkeypatch, tmp_path):
-    await _scan(repo, "official", monkeypatch, "first", _FULL, data=_picture(), initial=True)
+    await _scan(repo, "official", monkeypatch, "first", _FULL, data=_picture(), initial=True, witnessed=True)
     for action in ("approve", "revoke"):
         await _decision(repo, "official", monkeypatch, action, visual_fact(_FULL))
     await _scan(repo, "official", monkeypatch, "other", _reading(subject="SPARROW"))

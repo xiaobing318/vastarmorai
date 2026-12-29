@@ -12,14 +12,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from scripts.private_files import PUBLIC_MANUALS as MANUALS
+
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = ROOT / "packaging/linux"
 WEB_ENGINE = "_internal/PySide6/Qt/libexec/QtWebEngineProcess"
 PROGRAMS = ("vastarmorai-cli", "vastarmorai-gui", "vastarmorai-maintenance", "tools/zstd", WEB_ENGINE)
-MANUALS = (
-    "README.md", "docs/environment.md", "docs/development.md", "configure/README.md",
-    "docs/materials-sync.md", "docs/materials-retrieval.md",
-)
 
 
 def stage_test_launchers(bundle: Path, version: str) -> Path:

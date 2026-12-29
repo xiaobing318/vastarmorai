@@ -10,7 +10,7 @@ from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import (
     __version__, lifecycle_gate, maintenance, maintenance_data, maintenance_runtime, maintenance_system as system, state,
 )
-from vastarmorai_service_manager.deployment_paths import DATA_FORMATS
+from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION, DATA_FORMATS
 from vastarmorai_service_manager.update_package import Package
 
 
@@ -43,7 +43,7 @@ def isolated(tmp_path, monkeypatch):
         "importedFrom": {"directory": str(root.parent / "legacy")},
     })
     state.write_json(paths.config / "vastarmorai.json", {
-        "configurationVersion": 5,
+        "configurationVersion": CONFIGURATION_VERSION,
         "llamaServer": {"modelsRoot": "../../models", "installDirectory": "../../llama.cpp",
                         "modelsPreset": "../../chat.ini"},
         "embeddingServer": {"modelsPreset": "../../embedding.ini"},
@@ -536,6 +536,10 @@ def test_unclaimed_update_and_webengine_cache_sentinels_survive(isolated):
     name = "vastarmorai-0.12.0-linux-x86_64.deb"
     state.write_json(updates / "managed-packages.json", {"version": 1, "files": [name]})
     (updates / name).touch()
+    layout = isolated.config / "layout.json"
+    contents = state.read_json(layout)
+    contents["managedFiles"].append(f"cache/updates/{name}")
+    state.write_json(layout, contents)
     (updates / "vastarmorai-0.13.0-linux-x86_64.deb").touch()
     app = isolated.cache / "webengine" / ("a" * 32)
     state.write_json(app / ".vastarmorai-webengine.json", {"version": 1, "key": app.name})
@@ -543,8 +547,9 @@ def test_unclaimed_update_and_webengine_cache_sentinels_survive(isolated):
     (app / "storage/Cookies").touch()
     (app / "storage/personal").touch()
     with home_lease(exclusive=True):
-        maintenance_data.purge()
-    assert not (updates / name).exists() and not (app / "storage/Cookies").exists()
+        assert updates in maintenance_data.purge()
+    # An older name-only inventory cannot establish who owns the current file.
+    assert (updates / name).exists() and not (app / "storage/Cookies").exists()
     assert (updates / "vastarmorai-0.13.0-linux-x86_64.deb").exists()
     assert (app / "storage/personal").exists()
 

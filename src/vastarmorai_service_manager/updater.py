@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,11 +24,14 @@ import httpx
 import jsonschema
 import psutil
 
+from vastarmorai_mcp_runtime.paths import home_lease
+
 from . import __version__, installation, state
 from .update_delta import LIMIT, NO_WINDOW, fits, has_space, zstd
 from .update_package import (
     CHUNK, FIRST_NATIVE, MAX_SIZE, STABLE, SUFFIX, Package, UpdateCancelled, UpdateError,
-    check_cancelled, digest, filename, inspect_package, native_platform, pending_package, version_key,
+    cache_records, cached_record, check_cancelled, digest, filename, inspect_package, native_platform,
+    staged_record, version_key,
 )
 
 
@@ -38,6 +42,7 @@ CDN = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 TAG = "vastarmorai-v"
 HEX = re.compile("[a-f0-9]{64}")
 Progress = Callable[[int, int], None]
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -258,6 +263,8 @@ def check_for_updates(*, cancel: Event | None = None) -> Update | None:
             return update
         name = filename(version, native_platform(), base=__version__)
         delta = Delta(patch["size"], patch["sha256"], patch["baseSize"], patch["baseSha256"])
+        if not fits(delta.base_size, update.size, delta.size):
+            return update
         try:
             if (name == patch["filename"] and sums.get(name) == delta.sha256
                     and _asset(assets, name, LIMIT) == (delta.size, delta.sha256)
@@ -273,9 +280,10 @@ def check_for_updates(*, cancel: Event | None = None) -> Update | None:
 @contextmanager
 def _staging(cancel: Event | None) -> Iterator[Path]:
     check_cancelled(cancel)
-    cache = _cache()
-    with state.LauncherLock(cache, timeout=0), tempfile.TemporaryDirectory(dir=cache) as tmp:
-        yield Path(tmp)
+    with home_lease():
+        cache = _cache()
+        with state.LauncherLock(cache, timeout=0), tempfile.TemporaryDirectory(dir=cache) as tmp:
+            yield Path(tmp)
 
 
 def _commit(package: Package, cancel: Event | None) -> Package:
@@ -284,44 +292,44 @@ def _commit(package: Package, cancel: Event | None) -> Package:
     inventory = directory / "managed-packages.json"
     installation.check_link(inventory)
     managed = state.read_json(inventory)
-    names = set()
-    if managed is not None:
-        if managed.get("version") != 1 or not isinstance(managed.get("files"), list):
-            raise UpdateError("安装包缓存清单格式错误")
-        for name in managed["files"]:
-            if not isinstance(name, str) or not name.startswith("vastarmorai-"):
-                raise UpdateError("安装包缓存清单包含无效文件名")
-            version = name.split("-")[1]
-            if name != filename(version, native_platform()):
-                raise UpdateError("安装包缓存清单中的文件名与平台或版本不符")
-            names.add(name)
-        if "pending" in managed:
-            recovered = pending_package(directory, managed["pending"], cancel)
-            if recovered:
-                names.add(recovered.name)
+    records = {}
+    for name, candidates in cache_records(managed).items():
+        path = directory / name
+        # Revalidate an interrupted publish before enrolling it. Other entries
+        # need a full read only when we are about to overwrite or remove them.
+        pending = managed.get("pending") in candidates
+        record = cached_record(path, candidates, cancel, verify=pending)
+        if record:
+            records[name] = record
+        elif os.path.lexists(path):
+            _LOG.warning("更新缓存无法核验，已保留：%s", path)
     installation.check_link(target)
-    if target.exists() and target.name not in names:
-        raise UpdateError("缓存目录中存在未经登记的同名安装包，未改写该文件")
+    if os.path.lexists(target) and target.name not in records:
+        raise UpdateError("缓存目录中存在未经登记或无法核验的同名安装包，已保留该文件")
     check_cancelled(cancel)
-    if target.name not in names:
-        info = package.path.stat()
-        state.write_json(inventory, {
-            "version": 1, "files": sorted(names),
-            "pending": {"version": package.version, "size": package.size, "sha256": package.sha256,
-                        "device": info.st_dev, "inode": info.st_ino},
-        })
+    new = staged_record(package)
+    state.write_json(inventory, {"version": 2, "files": list(records.values()), "pending": new})
+    if os.path.lexists(target) and (target.name not in records
+                                   or not cached_record(target, [records[target.name]], cancel)):
+        raise UpdateError("同名缓存安装包已变化，无法核验，已保留该文件")
+    check_cancelled(cancel)
+    staged_record(package)
     package.path.replace(target)
-    names.add(target.name)
+    records[target.name] = new
     # Only remove files previously enrolled by a successful, verified import.
-    for name in names.copy():
+    for name, record in records.copy().items():
+        if version_key(record["version"]) >= version_key(__version__):
+            continue
         path = directory / name
         try:
-            if version_key(name.split("-")[1]) < version_key(__version__) and not path.is_symlink():
+            if cached_record(path, [record], cancel):
                 path.unlink(missing_ok=True)
-                names.remove(name)
+            elif os.path.lexists(path):
+                _LOG.warning("旧版安装包无法核验，已保留：%s", path)
+            del records[name]
         except OSError:
-            continue
-    state.write_json(inventory, {"version": 1, "files": sorted(names)})
+            _LOG.warning("无法清理旧版安装包，已保留：%s", path)
+    state.write_json(inventory, {"version": 2, "files": list(records.values())})
     return replace(package, path=target)
 
 
@@ -433,7 +441,7 @@ def _verify(target: Path, update: Update, cancel: Event | None) -> Package:
 def _try_delta(client: httpx.Client, update: Update, target: Path,
                progress: Progress | None, cancel: Event | None) -> Package | None:
     delta = update.delta
-    if delta is None:
+    if delta is None or not fits(delta.base_size, update.size, delta.size):
         return None
     base = _base(target.parent.parent, delta, update.size, cancel)
     if base is None:

@@ -10,11 +10,11 @@ from os.path import commonprefix
 import sqlite3
 from typing import TYPE_CHECKING
 
-from vastarmorai_mcp_materials import database, official_copies
+from vastarmorai_mcp_materials import database, evidence_projection, official_copies
 from vastarmorai_mcp_materials.documents import _evidence_status
 from vastarmorai_mcp_materials.fragment_scope import blocked_frames, frame_key, optional_charts
 
-from . import catalog, official_wait, originals, review_safety, reviews, reviews_cache
+from . import catalog, official_wait, originals, review_safety, reviews, reviews_cache, veto
 from .pipeline.official_evidence import supplement
 from .schema import fingerprint
 
@@ -29,7 +29,8 @@ _STALE = "官网资料或可用原件已变化，请刷新后重试"
 def pending(repository: Repository, processor: str, *, retry: bool = False,
             execution: str = "", compatible: frozenset[str] = frozenset(),
             stamps: dict[str, str] | None = None, trials: dict | None = None,
-            targeted_only: bool = False, parked: dict[str, tuple[str, str]] | None = None) -> tuple[str, list[str]]:
+            targeted_only: bool = False, parked: dict[str, tuple[str, str]] | None = None,
+            selected: dict[str, tuple[str, str]] | None = None) -> tuple[str, list[str]]:
     """Select one pass. Incomplete results need a new input, processor or an explicit retry."""
     execution = execution or processor
     rollback = repository.maintenance("lastRollback").get("epoch", 0)
@@ -49,11 +50,16 @@ def pending(repository: Repository, processor: str, *, retry: bool = False,
         source = json.loads(encoded)
         if not official_copies.eligible(url, source):
             continue
-        binding = official_wait.origin(path, raw, source, links)
+        binding, copy_binding = official_wait.identities(path, raw, source, links)
         marker = official_wait.disposition(source, binding)
         trial = (trials or {}).get(binding)
         authorized = official_wait.authorized(trial, marker, rollback)
         if (marker or targeted_only) and not authorized:
+            # Rollback can restore a waiting edition while a later reader's hold is still private.
+            # A targeted worker can recover an interrupted cutover only for its published round.
+            if marker and parked is not None and (not targeted_only or trial and trial["base"]
+                    and all(marker.get(k) == v for k, v in official_wait.outcome(trial).items())):
+                parked[path] = (binding, copy_binding)
             continue
         copy = official_copies.current(path, raw, source, links, private=True)
         same_layout = "skipOrigin" not in copy or copy["skipOrigin"] == official_wait.layout_key(binding)
@@ -78,43 +84,62 @@ def pending(repository: Repository, processor: str, *, retry: bool = False,
         if stamps is not None:
             # Register a retry identity even when reading a document's private
             # decisions or checkpoint will subsequently fail.
-            stamps[path] = reviews_cache.key(execution, binding, trial["base"] if authorized else "",
-                                             source.get("reviewedFacts", []), source.get("conflicts", []))
+            stamps[path] = official_wait.failure_stamp(execution, binding, trial["base"] if authorized else "", source)
+        if selected is not None:
+            selected[path] = (binding, copy_binding)
         ordered.append((meta.get("page_type") != "product_detail", not available, path))
     return head.revision, [path for _, _, path in sorted(ordered)]
 
 
-def _previous(db: sqlite3.Connection, head: database.Head, path: str, url: str, source: dict, body: str) -> dict:
-    """Skip unrelated publications but never cross a restriction, different source or completed copy."""
-    if not body or source.get("understanding") or head.previous is None or head.previous > head.active:
+def _previous(db: sqlite3.Connection, head: database.Head, path: str, url: str, source: dict, body: str,
+              origin: str, limits: veto.Index | None) -> dict | None:
+    """Return None only on exhausting retained history. An empty result also bars cached text."""
+    if (not body or source.get("understanding") or source.get("reviewBase")
+            or head.previous is not None and head.previous > head.active):
         return {}
+    limits = limits or veto.index(db)
+    # A diff has no per-paragraph redaction. Any hold on this exact ordered
+    # original bars the window, including where a changed reader cannot map the old position.
+    if origin in limits.articles:
+        return {}
+    if head.previous is None:
+        return None
     rows = db.execute(
-        "SELECT d.version,d.raw,d.source,d.restriction,d.url FROM identities here JOIN identities prior USING(identity) "
+        "SELECT d.version,d.path,d.raw,d.source,d.restriction,d.url "
+        "FROM identities here JOIN identities prior USING(identity) "
         "JOIN documents d ON d.version=prior.version AND d.path=prior.path "
         "JOIN versions v ON v.id=d.version AND v.confirmed=1 "
         "WHERE here.version=? AND here.path=? AND d.version<=? ORDER BY d.version DESC",
         (head.active, path, head.previous),
     )
-    for older, raw, encoded, restriction, origin in rows:
+    for older, prior_path, raw, encoded, restriction, prior_url in rows:
         previous = json.loads(encoded)
         meta, text = official_copies.page(raw)
-        if (restriction or url != origin or not text or not official_copies.eligible(origin, previous)
+        if (restriction or url != prior_url or not text or not official_copies.eligible(prior_url, previous)
                 or previous.get("identityKey") != source.get("identityKey")
-                or _evidence_status(meta) != "verified"):
-            break
+                or previous.get("reviewBase") or _evidence_status(meta) != "verified"):
+            return {}
         # A comparison cannot quote unresolved or excluded passages from a former edition.
         copy = previous.get("understanding", {})
-        if (previous.get("summaryDisposition") or copy.get("skipped")
-                or any(p.get("name") == "正文.md" and review_safety.held(p) for p in copy.get("fragments", ()))):
-            break
+        if (previous.get("summaryDisposition") or text == body and copy
+                or any(p.get("url") == prior_url and p.get("name") == "正文.md" for p in copy.get("skipped", ()))
+                or any(p.get("url") == prior_url and p.get("name") == "正文.md" and review_safety.held(p)
+                       for p in copy.get("fragments", ()))):
+            return {}
+        if text == body and not limits.articles:
+            continue
+        # An older unprocessed edition may predate a verdict on the same ordered original.
+        links = database.link_digests(db, older, prior_path)
+        prior_origin, prior_binding = official_wait.identities(prior_path, raw, previous, links)
+        if prior_origin in limits.articles:
+            return {}
         if text != body:
             # When the opening is identical, keep enough context on both sides of the first change.
             offset = 0 if max(len(body), len(text)) <= 4000 else max(0, len(commonprefix((text, body))) - 1000)
             return {"version": older, "digest": fingerprint(text.encode()), "offset": offset,
-                    "excerpt": text[offset:offset + 4000]}
-        if previous.get("understanding"):
-            break
-    return {}
+                    "excerpt": text[offset:offset + 4000], "url": url, "previousPath": prior_path,
+                    "previousOrigin": prior_origin, "previousBinding": prior_binding}
+    return None
 
 
 def comparisons(repository: Repository, revision: str, paths: list[str], saved: dict) -> dict:
@@ -124,7 +149,10 @@ def comparisons(repository: Repository, revision: str, paths: list[str], saved: 
         return {}
     rollback = repository.maintenance("lastRollback").get("epoch", 0)
     with catalog._view(repository.path, revision=revision) as (db, head, version, eligibility):
+        if head.previous is None and not saved:
+            return {}
         retained = catalog.confirmed(db)
+        limits = veto.index(db)
         rows = db.execute(
             "SELECT path,identity,raw,source,url FROM documents JOIN identities USING(version,path) "
             "WHERE version=? AND restriction='' AND section<>'Knowledge' AND json_type(source,'$.understanding') IS NULL",
@@ -135,20 +163,21 @@ def comparisons(repository: Repository, revision: str, paths: list[str], saved: 
                 continue
             source = json.loads(encoded)
             _, body = official_copies.page(raw)
-            history = _previous(db, head, path, url, source, body)
+            origin, stamp = official_wait.identities(path, raw, source, database.link_digests(db, version, path))
             old = saved.get(path)
-            if not history and not old:
-                continue
-            stamp = official_copies.binding(path, raw, source, database.link_digests(db, version, path))
-            if (old and old["epoch"] >= rollback and old["version"] not in retained and old["identity"] == identity
-                    and old["binding"] == stamp and fingerprint(old["excerpt"].encode()) == old["checksum"]
-                    and version > old["active"] and head.epoch - old["epoch"] == version - old["active"]):
-                # A restriction, rollback or other safety observation breaks this contiguous series.
-                result[path] = old
-            elif history:
-                result[path] = {**history, "identity": identity, "binding": stamp,
+            history = _previous(db, head, path, url, source, body, origin, limits)
+            if history:
+                result[path] = {**history, "identity": identity, "binding": stamp, "origin": origin,
                                 "checksum": fingerprint(history["excerpt"].encode()),
                                 "active": version, "epoch": head.epoch}
+            elif (history is None and old and old["epoch"] >= rollback and old["version"] not in retained
+                  and old["identity"] == identity and old["binding"] == stamp and old.get("origin") == origin
+                  and old.get("url") == url and old.get("previousOrigin")
+                  and old["previousOrigin"] not in limits.articles
+                  and fingerprint(old["excerpt"].encode()) == old["checksum"]
+                  and version > old["active"] and head.epoch - old["epoch"] == version - old["active"]):
+                # Only a continuous series may reuse a pruned window. An excerpt cannot disprove a later hold.
+                result[path] = old
     return result
 
 
@@ -170,7 +199,7 @@ def read(repository: Repository, path: str, revision: str, *, review: bool = Fal
         originals_in_order = database.link_digests(db, version, path)
         links = official_copies.available(source, originals_in_order)
         meta, body = official_copies.page(raw)
-        stamp = official_copies.binding(path, raw, source, links)
+        origin, stamp = official_wait.identities(path, raw, source, originals_in_order)
         if eligibility.get(path) != "verified":
             if not (links := official_copies.reviewable(meta, source, links)):
                 raise catalog.StaleRevision(_STALE)
@@ -178,7 +207,6 @@ def read(repository: Repository, path: str, revision: str, *, review: bool = Fal
         elif source.get("reviewBase"):
             # An approved excerpt did not verify the page's former placeholder body.
             body = ""
-        previous = _previous(db, head, path, url, source, body)
         context = {}
         tables = []
         if review:
@@ -188,6 +216,9 @@ def read(repository: Repository, path: str, revision: str, *, review: bool = Fal
                     "SELECT url,metadata FROM assets JOIN links USING(version,url) WHERE version=? AND path=?",
                     (version, path)) if url in links}
                 tables = [r for r in reviews_cache.inputs(path, title, source, assets) if r["method"] == "xlsx"]
+        previous = {}
+        if head.previous is not None:
+            previous = _previous(db, head, path, url, source, body, origin, context.get("denials")) or {}
     # Recover a missing private table cache after migration without holding a reader over XML parsing.
     if tables and reviews_cache.prepare_tables(repository.path, tables, source.get("facts", {})):
         with catalog._view(repository.path, revision=revision) as (db, head, _, _):
@@ -195,11 +226,30 @@ def read(repository: Repository, path: str, revision: str, *, review: bool = Fal
     # Permit only source-bound exclusions to outlive an execution. Neither old summaries
     # nor their approvals are a checkpoint for the replacement processor.
     previous_copy = official_copies.current(path, raw, source, originals_in_order, private=True) if review else {}
-    origin = official_wait.origin(path, raw, source, originals_in_order)
     layout = official_wait.layout_key(origin)
     marker = official_wait.disposition(source, origin) or {}
     restrictions = review_safety.restrictions(*(value for value in (previous_copy, marker)
                                                if value.get("skipOrigin", layout) == layout))
+    if review:
+        # A rollback can restore the exact same binding and old private checkpoint,
+        # while a later edition has already restricted one of its attachments.
+        limits = context["denials"]
+        if limits.unsafe and body and meta.get("source_url") == url and url not in links:
+            limits.inline = (url, "正文.md", fingerprint(body.encode()))
+        if article := limits.article_holds(origin, url, body):
+            context["stamp"] = reviews_cache.key(context["stamp"], sorted(article.items()))
+            for position, verdict in article.items():
+                if restrictions.get(position) != "blocked":
+                    restrictions[position] = verdict
+        scoped = [(digest, sorted(limits.unsafe[digest]), sorted(limits.unsafe_blocked.get(digest, ())))
+                  for digest in sorted(set(links.values())) if digest in limits.unsafe]
+        if scoped:
+            context["stamp"] = reviews_cache.key(context["stamp"], scoped)
+            for part in (*previous_copy.get("fragments", ()), *previous_copy.get("skipped", ())):
+                if part.get("sha256") in limits.unsafe and (part["url"], part["name"]) != (url, "正文.md"):
+                    verdict = limits.unsafe_judgment(part)
+                    if verdict and restrictions.get(frame_key(part)) != "blocked":
+                        restrictions[frame_key(part)] = verdict
     source.pop("reviewedFacts", None)
     source.pop("understanding", None)
     return {**context, "path": path, "raw": raw, "body": body, "previousBody": previous.get("excerpt", ""),
@@ -230,9 +280,16 @@ def isolate(parts: list[dict], skipped: list[dict]) -> list[dict]:
             # or an attachment supplement from the same incomplete frame into that prefix.
             count = part.get("literalCount", 0)
             literals = part.get("candidates", [])[:count]
-            if len(literals) != count or part.get("pending", [])[:count] != literals:
+            pending = part.get("pending", [])
+            if None in literals:
+                # A sparse edition must contain exactly its remaining literal
+                # occurrences. A supplement cannot fill any omitted slot.
+                if (not evidence_projection.valid_inputs(part) or len(part["candidates"]) != count
+                        or pending != [value for value in literals if value is not None]):
+                    raise ValueError("同帧原文与候选位置不匹配")
+            elif len(literals) != count or pending[:count] != literals:
                 raise ValueError("同帧原文与候选位置不匹配")
-            part["pending"] = literals
+            part["pending"] = pending if None in literals else literals
             if "candidates" in part:
                 part["candidates"] = literals.copy()
             if "rows" in part:
@@ -276,7 +333,8 @@ def counterchecks(repository, revision, copies, proofs, cancelled):
 
 def publish(repository: Repository, publisher: Publisher, revision: str, copies: dict[str, dict],
             cancelled: Callable[[], bool], *, proofs: dict[str, set[str]] | None = None,
-            dispositions: dict | None = None, origins: dict | None = None, vetted: dict | None = None) -> dict:
+            dispositions: dict | None = None, origins: dict | None = None, vetted: dict | None = None,
+            receipt: Callable[[int, bool], None] | None = None) -> dict:
     if cancelled():
         raise CancelledError
     if not copies and not dispositions:
@@ -297,8 +355,7 @@ def publish(repository: Repository, publisher: Publisher, revision: str, copies:
     for path, copy in copies.items():
         if cancelled():
             raise CancelledError
-        # Rejections don't change the revision. Re-read them while publication
-        # excludes other review writers, before replacing any paired Markdown.
+        # Recheck the safety epoch and decisions under the publication gate.
         record = read(repository, path, revision, review=True)
         if (record["binding"] != copy.get("binding")
                 or origins is not None and record["origin"] != origins.get(path)):
@@ -330,7 +387,11 @@ def publish(repository: Repository, publisher: Publisher, revision: str, copies:
     try:
         if cancelled():
             raise CancelledError
+        if receipt:
+            receipt(version, False)
         publisher.publish(targets, parent, version, cancelled, task=None, report=report)
+        if receipt:
+            receipt(version, True)
     except BaseException:
         repository.discard(version)
         raise

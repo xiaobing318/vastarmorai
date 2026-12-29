@@ -145,13 +145,10 @@ def verify_bundle_resources(bundle: Path) -> dict:
         preset = resolve_path(raw[name]["modelsPreset"], config_path.parent)
         if not preset.is_relative_to((bundle / "configure").resolve()) or not preset.is_file():
             raise RuntimeError(f"Bundled {name} does not locate its model preset: {preset}")
+    from scripts.private_files import PUBLIC_MANUALS
+
     docs = [f"src/{name}/{name}.md" for name in packages]
-    if (bundle / "configure/README.md").is_file():
-        docs.append("configure/README.md")
-    for relative in [
-        "README.md", "docs/development.md", "docs/environment.md",
-        "docs/materials-sync.md", "docs/materials-retrieval.md", *docs,
-    ]:
+    for relative in (*PUBLIC_MANUALS, *docs):
         document = bundle / relative
         text = document.read_text(encoding="utf-8")
         for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", text):
@@ -431,32 +428,22 @@ def verify_session_reader(client: httpx.Client, gateway: str, admin: str, csrf: 
     return str(exported.url), answer["_archiveSHA256"]
 
 
-def verify_webengine(runtime: dict, port: int, bundle: Path, password: str,
-                     *, export: tuple[str, str] | None = None) -> None:
-    """Use a fresh Qt profile per run, including after service restart."""
-    from scripts.temporary_workspace import temporary_workspace
+def verify_chrome(runtime: dict, port: int, password: str, *, export: tuple[str, str] | None = None) -> None:
+    """Use a clean Chrome profile for first setup and on each subsequent login."""
+    from scripts.chrome import chrome_workspace, find_chrome
 
-    with temporary_workspace(bundle, "qt-smoke-") as temporary:
-        root = Path(temporary)
-        env = dict(isolated_environment(root), QT_QPA_PLATFORM="offscreen",
-                   TMPDIR=str(root), TEMP=str(root), TMP=str(root), XDG_RUNTIME_DIR=str(root))
-        for name in ("QTWEBENGINE_DISABLE_SANDBOX", "QTWEBENGINE_CHROMIUM_FLAGS", "QTWEBENGINE_REMOTE_DEBUGGING",
-                     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"):
-            env.pop(name, None)
-        case = {
-            "runId": runtime["runId"], "port": port, "password": password,
-            "supervisor": {key: runtime["supervisor"][key] for key in ("pid", "createTime", "executablePath")},
-        }
+    chrome = find_chrome()
+    with chrome_workspace() as work:
+        root = Path(work["TMPDIR"])
+        env = dict(isolated_environment(root / "user"), CHROME_BIN=str(chrome.path),
+                   TMPDIR=str(root), TEMP=str(root), TMP=str(root))
+        case = {"port": port, "password": password}
         if export is None:
             case["setupPath"] = runtime["adminSetupCodePath"]
         else:
             case["url"], case["sha256"] = export
-        subprocess.run([sys.executable, "-I", "-B", PROJECT / "tests/qt_webengine_smoke.py"],
-                       input=json.dumps(case).encode(), env=env, cwd=root, check=True, timeout=75)
-    if export is None:
-        print("Qt WebEngine first-time setup and login passed", flush=True)
-    else:
-        print("Qt WebEngine login, download cancellation and export digest passed", flush=True)
+        subprocess.run([sys.executable, "-IB", PROJECT / "tests/chrome_smoke.py"],
+                       input=json.dumps(case).encode(), env=env, cwd=root, check=True, timeout=120)
 
 
 def verify_log_reader(client: httpx.Client, api: str, runtime: dict, raw: dict) -> None:
@@ -519,7 +506,7 @@ def verify_endpoints(runtime: dict, raw: dict, packaged_materials: bool, bundle:
             if client.get(api + "/services").status_code != 401:
                 raise RuntimeError("Frozen admin allowed management before first-time setup")
             if packaged_materials:
-                verify_webengine(runtime, raw["admin"]["port"], bundle, password)
+                verify_chrome(runtime, raw["admin"]["port"], password)
             else:
                 client.post(api + "/setup", headers={"Origin": admin}, json={
                     "code": code_path.read_text().strip(), "password": password,
@@ -536,7 +523,7 @@ def verify_endpoints(runtime: dict, raw: dict, packaged_materials: bool, bundle:
         verify_log_reader(client, api, runtime, raw)
         export, digest = verify_session_reader(client, gateway, admin, login.json()["csrfToken"])
         if packaged_materials:
-            verify_webengine(runtime, raw["admin"]["port"], bundle, password, export=(export, digest))
+            verify_chrome(runtime, raw["admin"]["port"], password, export=(export, digest))
         listed = client.get(api + "/services")
         listed.raise_for_status()
         if {service["id"] for service in listed.json()["services"]} != {service["id"] for service in raw["mcpServers"]}:

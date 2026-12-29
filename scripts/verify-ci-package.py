@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tomllib
 
+from vastarmorai_service_manager.update_package import MAX_SIZE
+
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 
@@ -26,29 +28,33 @@ def main() -> None:
         raise SystemExit("Missing or invalid package digest from the build step")
     if package.is_symlink() or not package.is_file():
         raise SystemExit("Expected the native package produced by the build step")
+    size = package.stat().st_size
+    if not 0 < size <= MAX_SIZE:
+        raise SystemExit("Invalid release package size")
     with package.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
             raise SystemExit("Package changed between build and verification")
+    print(f"Native package {package.name} {size} bytes SHA-256 {digest}", flush=True)
     command = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./vastarmorai-dev.ps1"]
                if WINDOWS else ["bash", "./vastarmorai-dev.sh"])
     subprocess.run([*command, "--VerifyPackage", "--Package", str(package), "--Sha256", digest,
                     *(["--Tag", tag] if tag else [])], cwd=ROOT, check=True)
-    if not tag:
-        return
-
-    # Isolate the live browser driver from the project's dependency groups.
+    # The packaged CLI and both UIs must also work on an untagged pull request.
     sys.path.insert(0, str(ROOT))
     from scripts.package_validation import verified_bundle
-    from scripts.toolchain import UV_VERSION
 
-    uv = ROOT / ".build-tools/uv" / UV_VERSION / ("uv.exe" if WINDOWS else "uv")
-    with verified_bundle(package, digest, tag) as bundle:
+    with verified_bundle(package, digest, tag or None) as bundle:
         launcher = bundle / ("vastarmorai-cli.exe" if WINDOWS else "vastarmorai-cli")
         subprocess.run([
-            sys.executable, "-B", "tests/run-live-session-stack.py", "--launcher", str(launcher),
-            "--", str(uv), "run", "--no-project", "--no-cache", "--python", sys.executable,
+            sys.executable, "-I", "-B", "-m", "pytest", "-q", "tests/test_conversion_sandbox.py",
+        ], cwd=ROOT, check=True, env={**os.environ, "VASTARMORAI_TEST_CONVERTERS": str(bundle / "converters")})
+        subprocess.run([
+            sys.executable, "-I", "-B", "tests/run-live-session-stack.py", "--launcher", str(launcher),
+            "--", sys.executable, "-I", "-B",
             "tests/check-live-session-browser.py",
         ], cwd=ROOT, check=True)
+    if not tag:
+        return
     subprocess.run([sys.executable, "-I", "-B", "scripts/release-packages.py", "record",
                     str(package), tag, commit, digest], cwd=ROOT, check=True)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:

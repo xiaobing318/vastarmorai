@@ -226,8 +226,8 @@
       <button onclick={() => folder?.click()}>{t('选择目录', 'Choose folder')}</button>
       {#if count}<button class="text-action" onclick={clear}>{t('清空选择', 'Clear selection')}</button>{/if}
     </div>
-    <p class="quiet">{t('文本、图片、PDF、Word、PPT、Excel 和 HTML。可以多次添加文件和目录，每件最多 32 MiB，每批最多 512 件、512 MiB。',
-      'Text, images, PDFs, Word, PowerPoint, Excel and HTML. Add files and folders together. Maximum 32 MiB per file, 512 items and 512 MiB per batch.')}</p>
+    <p class="quiet">{t('支持文本、图片、PDF、Word、PPT、Excel 和 HTML。动图和视频最长 5 分钟，视频支持 MP4（H.264）和 WebM（VP9）。只分析抽取的画面，不分析音频。可多次添加文件和目录，每件最多 32 MiB，每批最多 512 件、512 MiB。',
+      'Text, images, PDFs, Word, PowerPoint, Excel and HTML. Animated GIFs, MP4 (H.264) and WebM (VP9) can be up to 5 minutes long. Analysis covers sampled frames only and skips audio. Add files and folders together. Maximum 32 MiB per file, 512 items and 512 MiB per batch.')}</p>
     {#if targets.length}
       <label class="field">{t('导入目标', 'Import target')}
         <select bind:value={replacement}>

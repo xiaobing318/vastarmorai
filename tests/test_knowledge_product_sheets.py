@@ -2,19 +2,16 @@
 
 from copy import deepcopy
 from hashlib import sha256
-from io import BytesIO
 import json
 import time
-from zipfile import ZipFile
 
-from lxml import etree
 import pytest
 
+from tests.document_inputs import workbook
 from tests.review_responses import response, supported
 from tests.test_knowledge_search import _entry, _search
 from tests.test_knowledge_store import repo
 from tests.test_knowledge_worker import drain, service, submit
-from tests.test_materials_xlsx import MAIN, workbook
 from vastarmorai_mcp_materials import database, evidence_projection
 from vastarmorai_service_manager.materials_sync import (
     knowledge_files, knowledge_store, knowledge_understand, knowledge_verify, knowledge_worker, xlsx,
@@ -24,21 +21,7 @@ from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 def _columns(*columns):
     """Each tuple holds a title, a model header and alternating names and values."""
-    target = BytesIO()
-    with ZipFile(BytesIO(workbook())) as src, ZipFile(target, "w") as dest:
-        for name in src.namelist():
-            if name != "xl/worksheets/sheet1.xml":
-                dest.writestr(name, src.read(name))
-        root = etree.Element(f"{{{MAIN}}}worksheet", nsmap={None: MAIN})
-        sheet = etree.SubElement(root, "sheetData")
-        for number, line in enumerate(zip(*columns, strict=True), 1):
-            row = etree.SubElement(sheet, "row", r=str(number))
-            for index, text in enumerate(line):
-                if text:
-                    cell = etree.SubElement(row, "c", r=f"{chr(65 + index)}{number}", t="inlineStr")
-                    etree.SubElement(etree.SubElement(cell, "is"), "t").text = text
-        dest.writestr("xl/worksheets/sheet1.xml", etree.tostring(root))
-    return target.getvalue()
+    return workbook(("参数1", zip(*columns, strict=True)))
 
 
 def _book():
@@ -271,6 +254,183 @@ def _specimens():
     )
 
 
+async def test_product_claim_cannot_drop_an_identifier(monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge
+
+    entries = _library(await _read(_specimens()))
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *a, **k: pytest.fail("wrong identifier"))
+    for field in ("型号 X135", "设备 135 R9700", "订单编号 135 R9700", "型号 AH-810P"):
+        for prefix in ("", "请核读原件，"):
+            answer, refs = preview(entries, prefix + field + " TBP 为300 W")
+            assert not answer["results"] and not refs, field
+    for field in ("型号 R9700", "型号 AH-321R", "产品编号 AH-321R"):
+        answer, refs = preview(entries, field + " TBP 为300 W")
+        assert len(answer["results"]) == len(refs) == 1, field
+
+
+@pytest.mark.parametrize("field", ["产品编号", "型号", "SKU"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_shared_product_identifier_preserves_each_binding(field, reverse, monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+
+    from vastarmorai_mcp_materials import knowledge, knowledge_previews
+
+    book = await _read(_specimens())
+    entries = _library(book)
+    checked = []
+
+    def verify(settings, revision, entry, index, query, *, facts):
+        checked.extend(entry["fragments"][index]["facts"][n] for n in facts)
+        return checked
+
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
+    codes = ["AH-810P", "AH-730P"]
+    sizes = ["225 mm", "316 mm"]
+    if reverse:
+        codes.reverse()
+        sizes.reverse()
+    for prefix in ("", field + " "):
+        pair = f"{field} {codes[0]} 和 {prefix}{codes[1]} 的显卡尺寸分别为 "
+        query = pair + " 和 ".join(sizes)
+        rows = _search({"book": book}, query).splitlines()
+        assert len(rows) == 2
+        assert all(any(code in row and size in row for row in rows) for code, size in zip(codes, sizes))
+        checked.clear()
+        reply, previews = preview(entries, "请核读原件，" + query)
+        assert reply["results"] and len(checked) == len(previews) == 2
+        rows = [knowledge_previews.resolve(entries, p)["rows"][0] for p in previews]
+        assert {(row[0], row[-1]) for row in rows} == set(zip(codes, sizes))
+        assert not _search({"book": book}, pair + " 和 ".join(reversed(sizes)))
+
+
+@pytest.mark.parametrize("pair", [
+    "型号 RX 6900 XT 和 RX 7600 的显卡尺寸",
+    "产品编号 AH-810P 16G 和 AH-730P 8G 的显卡尺寸",
+    "产品编号 AH-810P 的显卡尺寸 225 mm 和 AH-730P 的显卡尺寸 316 mm",
+])
+async def test_shared_product_identifier_keeps_separate_conditions(pair):
+    rows = _search({"book": await _read(_specimens())}, pair).splitlines()
+    assert len(rows) == 2
+    assert {row.split()[1] for row in rows} == {"AH-810P", "AH-730P"}
+
+
+@pytest.mark.parametrize("pair", ["AH-810P", "AH-810P和AH-730P", "AH-730P、AH-810P"])
+async def test_product_number_stops_at_the_requested_property(pair):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge_previews
+
+    entries = _library(await _read(_specimens()))
+    ids = {code for code in ("AH-810P", "AH-730P") if code in pair}
+    for prefix in ("产品编号 ", "产品编号为", "SKU: "):
+        reply, refs = preview(entries, prefix + pair + "的显卡尺寸")
+        assert reply["results"]
+        assert {knowledge_previews.resolve(entries, ref)["rows"][0][0] for ref in refs} == ids
+
+
+async def test_each_product_question_keeps_its_own_measurement():
+    entries = {"book": await _read(_specimens())}
+    for query in ("显卡尺寸为 225.0mm", "显卡尺寸，225 mm", "225 mm 是 AH-810P 的尺寸吗",
+                  "AH-810P 16G 和 AH-730P 8GB 的尺寸是 225 mm"):
+        line, = _search(entries, query).splitlines()
+        assert "AH-810P" in line and "225 mm" in line
+    for query in ("显卡尺寸 225 cm", "显卡尺寸 225 ft", "RX 7600 显卡尺寸是 225 mm",
+                  "AH-730P 显卡尺寸为 8 GB", "R9700 最大显存带宽 640 Gb/s", "R9700 TBP 250 W"):
+        assert not _search(entries, query)
+    result = _search(entries, "AH-321R 的 TBP 为 300 瓦和显卡尺寸 225 mm，以及 AH-810P 的最大显存带宽")
+    assert len(result.splitlines()) == 2 and "300 W" in result and "512 GB/s" in result
+    result = _search(entries, "AH-810P 的显卡尺寸 316 mm 和 AH-730P 的显卡尺寸 316 mm")
+    assert "AH-730P" in result and "AH-810P" not in result
+    pair = "AH-810P 和 AH-730P 的显卡尺寸分别为 "
+    assert len(_search(entries, pair + "225 mm 和 316 mm").splitlines()) == 2
+    assert not _search(entries, pair + "316 mm 和 225 mm")
+
+
+async def test_declared_capacity_is_ordered_and_cannot_change_a_product_variant(monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge, knowledge_previews
+
+    entries = _library(await _read(_specimens()))
+    owner, = entries
+    checked = []
+
+    def verify(settings, revision, entry, index, query, *, facts):
+        checked.extend(entry["fragments"][index]["facts"][n] for n in facts)
+        return checked
+
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *_: {(owner, 0): 1.0})
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
+    for pair in ("AH-810P 和 AH-730P", "RX 6900 XT 和 RX 7600", "RX 6900 XT 16GB 和 RX 7600 8GB"):
+        prefix = "请核读原件，" + pair + " 的显存大小分别为 "
+        answer, refs = preview(entries, prefix + "8 GB 和 16 GB")
+        assert answer["status"] == "no_results" and not refs and not checked
+        answer, refs = preview(entries, prefix + "16 G 和 8 GB")
+        assert answer["status"] == "ok" and len(checked) == len(refs) == 2
+        rows = [knowledge_previews.resolve(entries, ref)["rows"][0] for ref in refs]
+        assert {(row[0], row[-1]) for row in rows} == {("AH-810P", "16 GB"), ("AH-730P", "8 GB")}
+        checked.clear()
+        line, = _search(entries, pair + " 的显存容量分别为 16 GiB 和 8 GB").splitlines()
+        assert "AH-730P" in line
+    assert not _search(entries, "AH-810P 8GB 版的显存大小是 16 GB")
+    line, = _search(entries, "AH-810P 16GB 版的显存大小是 8 GB 和显卡尺寸").splitlines()
+    assert "225 mm" in line
+
+
+@pytest.mark.parametrize("reading", ["225 ft", "225"])
+async def test_unusable_separated_reading_blocks_its_own_field_in_either_order(reading):
+    entries = {"book": await _read(_book())}
+    for question in ("显卡尺寸，" + reading, reading + "，显卡尺寸"):
+        assert not _search(entries, question)
+        for query in ("AH-51XT " + question + " 和游戏频率", "AH-51XT 游戏频率和 " + question,
+                      "AH-51XT2 " + question + " 和 AH-51XT 游戏频率"):
+            line, = _search(entries, query).splitlines()
+            assert line.startswith("产品编号 AH-51XT\t") and "2500 MHz" in line
+        line, = _search(entries, question.replace(reading, "225 mm")).splitlines()
+        assert "225 mm" in line
+
+
+async def test_product_reading_requires_a_complete_value_and_consistent_unit():
+    data = _columns(("板卡", "型号：\nAH-301 长背板\nAH-302 短背板", "TBP(W)", "75",
+                     "基础频率(MHz)", "18 GHz", "游戏频率", "约 20 MHz", "显卡尺寸", "90",
+                     "风扇直径", "80 mm", "缓存容量", "64 MB"))
+    entries = {"book": await _read(data)}
+    line, = _search(entries, "短背板的 TBP 是 75 W").splitlines()
+    assert "AH-302" in line and "短背板" in line
+    assert len(_search(entries, "板卡 TBP 75 W").splitlines()) == 2
+    for subject in ("短背板工位", "另一设备", "其他板卡"):
+        assert not _search(entries, subject + " TBP 75 W")
+    for spec in ("长背板 TBP 75 W", "TBP 75 mW", "基础频率 18 MHz", "基础频率 18 GHz",
+                 "游戏频率 20 MHz", "显卡尺寸 90 mm", "90 mm 风扇", "缓存容量 64 Mb"):
+        assert not _search(entries, "AH-302 " + spec)
+    assert "90" in _search(entries, "AH-302 的显卡尺寸")
+    assert "80 mm" in _search(entries, "AH-302 的 80 mm 风扇")
+    assert "64 MB" in _search(entries, "AH-302 的缓存容量 64 MB")
+
+
+async def test_product_value_filters_semantic_hits_before_reread_and_preview(monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge, knowledge_previews
+
+    entries = _library(await _read(_specimens()))
+    owner, = entries
+    checked = []
+
+    def verify(settings, revision, entry, index, query, *, facts):
+        checked.extend(entry["fragments"][index]["facts"][n] for n in facts)
+        return checked
+
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *_: {(owner, 0): 1.0})
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", verify)
+    prefix = "请核读原件，AH-810P 16GB 和 AH-730P 8GB 的显卡尺寸是不是 "
+    answer, refs = preview(entries, prefix + "301 mm")
+    assert answer["status"] == "no_results" and not refs and not checked
+    answer, refs = preview(entries, prefix + "225 mm")
+    assert answer["status"] == "ok" and len(checked) == len(refs) == 1
+    assert "AH-810P" in checked[0] and "225 mm" in checked[0]
+    row, = knowledge_previews.resolve(entries, refs[0])["rows"]
+    assert row[0] == "AH-810P" and row[-1] == "225 mm"
+
+
 @pytest.mark.parametrize(("first", "second", "join"), [
     ("AH-810P 16GB", "AH-730P", "和"),
     ("AH-810P", "AH-730P 8GB", "以及"),
@@ -473,3 +633,62 @@ async def test_legacy_veto_keeps_its_layout_and_stale_checkpoint_cannot_change_i
     assert not knowledge_worker._column_reader(item, stale, prior, None)
     assert not knowledge_worker._column_reader(item, None, None, prior)
     assert knowledge_worker._column_reader(item, {}, dict(prior, digest="f" * 64), None)
+
+
+@pytest.mark.parametrize(("label", "value", "unit", "wrong"), [
+    ("显存大小（GB）", "16", "G", "GiB"), ("显存容量[GiB]", "16", "GiB", "GB"),
+    ("显存大小(G)", "16 GB", "GB", "Gb"), ("显存大小", "16 Gb", "Gb", "GB"),
+    ("显存大小", "16 GB", "GB", "Gb"),
+])
+async def test_capacity_reading_uses_its_own_heading_and_unit(label, value, unit, wrong):
+    data = _columns(("板卡", "型号：\nAH-312", label, value, "TBP", "60 W"))
+    entries = {"item": await _read(data)}
+    assert label in _search(entries, "AH-312 显存大小为 16 " + unit)
+    assert "60 W" in _search(entries, f"AH-312 16 {unit} 版 TBP")
+    assert not _search(entries, "AH-312 显存大小为 16 " + wrong)
+    assert not _search(entries, f"AH-312 16 {wrong} 版 TBP")
+
+
+@pytest.mark.parametrize(("heading", "value"), [
+    ("显存大小(GiB)", "16 GB"), ("显存大小(GB)", "16 GiB"), ("显存大小(GB)", "8"),
+    ("显存大小(GB)", "16 W"), ("显存大小(Gb)", "16 GB"),
+    ("显存大小", "8 W"), ("显存大小", "8"), ("显存大小", "16"), ("显存大小", "8、16"),
+])
+async def test_capacity_disagreement_within_one_column_does_not_affect_its_neighbor(heading, value):
+    data = _columns(
+        ("板卡 16 GB", "型号：\nAH-313 长背板", heading, value, "TBP", "65 W"),
+        ("板卡 16 GB", "型号：\nAH-314 短背板", "显存大小(GB)", "16.0 G", "TBP", "70 W"),
+    )
+    entries = {"item": await _read(data)}
+    for query in ("16G TBP", "16 GiB TBP", "8GB TBP", "显存大小", "显存大小 16 GB", "显存大小 16 GiB"):
+        assert not _search(entries, "AH-313 " + query)
+    assert "65 W" in _search(entries, "AH-313 TBP")
+    line, = _search(entries, "AH-313 和 AH-314 的 16GB 版 TBP").splitlines()
+    assert "70 W" in line and "短背板" in line
+    assert "16.0 G" in _search(entries, "AH-314 显存大小 16 GB")
+
+
+@pytest.mark.parametrize("value", ["-", "未知"])
+async def test_missing_capacity_reading_needs_independent_variant_evidence(value):
+    data = _columns(
+        ("板卡 16 GB", "型号：\nAH-313", "显存大小", value, "TBP", "65 W"),
+        ("板卡", "型号：\nAH-314", "显存大小", value, "TBP", "70 W"),
+    )
+    entries = {"item": await _read(data)}
+    assert not _search(entries, "AH-313 显存大小 16 GB")
+    line, = _search(entries, "AH-313 和 AH-314 的 16G 版 TBP").splitlines()
+    assert "65 W" in line
+    assert "70 W" in _search(entries, "AH-314 TBP")
+
+
+async def test_capacity_condition_stays_with_its_own_sku_and_never_consumes_a_reading():
+    data = _columns(
+        ("板卡", "型号：\nAH-315 16 GB\nAH-316 16 GiB", "显存大小(GB)", "16", "缓存容量", "8 GB"),
+        ("板卡", "型号：\nAH-317", "显存大小", "16 GB", "缓存容量", "8 GB"),
+    )
+    entries = {"item": await _read(data)}
+    assert "16 GB" in _search(entries, "AH-317 显存大小为 16 GB")
+    assert "8 GB" in _search(entries, "AH-315 16 GB 版缓存容量")
+    assert not _search(entries, "AH-316 16 GiB 版缓存容量")
+    assert not _search(entries, "AH-317 8GB 版缓存容量")
+    assert "8 GB" in _search(entries, "AH-316 缓存容量")

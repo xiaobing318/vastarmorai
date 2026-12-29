@@ -67,7 +67,8 @@ def test_field_boundaries_compound_word_and_heading_are_significant():
 
 def test_eligible_filter_cannot_hide_a_counterexample(monkeypatch):
     entries = _library(_image(_FULL), _image(_OTHER_VALUE))
-    monkeypatch.setattr(knowledge._Selection, "eligible", lambda self, item: item["id"] == next(iter(entries)))
+    monkeypatch.setattr(knowledge._Selection, "eligible",
+                        lambda self, item, accepts_record: item["id"] == next(iter(entries)))
     assert _search(dict(list(entries.items())[:1]), _QUERY)[0]["results"]
     assert not _search(entries, _QUERY)[0]["results"]
 

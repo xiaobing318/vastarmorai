@@ -6,14 +6,17 @@ import threading
 
 import pytest
 
+from tests.document_inputs import _page
 from tests.pipeline_responses import staged
-
 from tests.test_knowledge_store import _KEY, repo
 from tests.test_knowledge_worker import service
 from tests.test_materials_reviews import site
 from vastarmorai_service_manager.materials_sync import knowledge_understand, official_understanding as official
 from vastarmorai_service_manager.materials_sync.catalog import StaleRevision
 from vastarmorai_service_manager.materials_sync.vision import _Pause
+
+
+_PDF_TEXT = "Page label"
 
 
 class Publisher:
@@ -199,7 +202,6 @@ async def test_pdf_checkpoint_skips_rendered_pages_and_rejects_changed_sources(r
 
 
 async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
-    from tests.knowledge_samples import samples
     from tests.test_materials_reviews import _body, _image, _prepare, _publish, _request, ORIGIN
     from vastarmorai_service_manager.materials_sync import adapters, reviews
 
@@ -210,7 +212,7 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
     record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
                              "# 使用说明", "user_manual:graphics_cards", ".manual",
                              facts={"applies_to": "graphics_cards"}, asset_urls=(url,), source_only=True)
-    _prepare(repo, [record], samples()["manual.pdf"])
+    _prepare(repo, [record], _page(_PDF_TEXT))
     revision, paths = official.official_store.pending(repo, "p1")
     assert path in paths and not _body(repo, path)
     record = official.official_store.read(repo, path, revision, review=True)
@@ -228,17 +230,17 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
 
         if operation.purpose == "verify":
             return '{"blocked":false,"facts":[]}'
-        return response((0, -1, "uncertain"))
+        return response((0, 0, "uncertain"))
 
     await official._review(repo, record, "v1", undecided, copy, lambda: None)
     private = {key: value for key, value in copy.items() if not key.startswith("_")}
     official.official_store.publish(repo, Publisher(repo), revision, {path: private}, lambda: False)
     assert not _body(repo, path)
-    fact = next(f for f in reviews.listing(repo)["items"] if f["path"] == path and "ECO" in f["text"])
+    fact = next(f for f in reviews.listing(repo)["items"] if f["path"] == path and _PDF_TEXT in f["text"])
     assert fact["method"] == "understanding" and fact["status"] == "pending"
     assert fact["proof"]["decision"] == "uncertain"
     _publish(repo, _request(repo, "approve", fact["id"]))
-    assert "BIRCH" in _body(repo, path)
+    assert _PDF_TEXT in _body(repo, path)
     _publish(repo, _request(repo, "revoke", fact["id"]))
     assert not _body(repo, path)
 
@@ -247,7 +249,6 @@ async def test_manual_with_only_pdf_is_understood_privately_until_review(site):
 def manual(worker, repo, monkeypatch):
     """A page with an archived manual but no verified page text or OCR record."""
     import json
-    from tests.knowledge_samples import samples
     from tests.test_materials_reviews import _prepare, ORIGIN
     from vastarmorai_service_manager.materials_sync import adapters
 
@@ -257,7 +258,7 @@ def manual(worker, repo, monkeypatch):
     record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
                              "# 使用说明", "user_manual:graphics_cards", ".manual",
                              facts={"applies_to": "graphics_cards"}, asset_urls=(url,), source_only=True)
-    _prepare(repo, [record], samples()["manual.pdf"])
+    _prepare(repo, [record], _page(_PDF_TEXT))
     engine, probe = worker
     official.request(engine.scheduler, repo.head().revision)
     calls = []
@@ -295,11 +296,11 @@ async def test_verified_manual_publication_is_atomic_current_and_revocable(manua
     assert await engine.step(probe) and await engine.step(probe)
     assert calls == ["blind", "text"]
     assert repo.head().active == original.active + 1
-    assert "BIRCH" in _body(repo, path) and "待核对" not in _body(repo, path)
+    assert _PDF_TEXT in _body(repo, path) and "待核对" not in _body(repo, path)
     copy = repo.sources()[path]["understanding"]
     assert all(not name.startswith("_") for name in copy)
     fragment, = copy["fragments"]
-    assert "BIRCH" in fragment["automatic"][0] and fragment["deferred"]["待核对的附加说明"]
+    assert _PDF_TEXT in fragment["automatic"][0] and fragment["deferred"]["待核对的附加说明"]
     approved, pending = reviews.listing(repo)["items"]
     assert approved["automatic"] and approved["status"] == "approved"
     assert pending["status"] == "pending" and pending["deferred"]
@@ -366,7 +367,7 @@ async def test_review_retry_is_durable_and_preserves_current_edition(manual, rep
         assert await engine.step(probe)
     assert calls == ["bad"] * 3
     assert not await engine.step(probe)
-    assert "BIRCH" in _body(repo, path) and repo.head() == original
+    assert _PDF_TEXT in _body(repo, path) and repo.head() == original
     official.request(engine.scheduler, original.revision)
     assert await engine.step(probe)
     assert calls == ["bad"] * 4
@@ -383,26 +384,40 @@ async def test_rejection_while_verified_draft_waits_for_publication(manual, repo
 
         context.setattr(official.vision_model, "deep_complete", defer)
         assert await engine.step(probe) and await engine.step(probe)
-    old = next(row for row in reviews.listing(repo)["items"] if "ECO" in row["text"])
+    old = next(row for row in reviews.listing(repo)["items"] if _PDF_TEXT in row["text"])
     engine.vision.identities["text"] += "-2"
     assert await engine.step(probe)
-    rev = repo.head().revision
+    before = repo.head()
     _publish(repo, _request(repo, "reject", old["id"]))
-    assert repo.head().revision == rev
+    assert repo.head().epoch == before.epoch + 1 and repo.head().active == before.active
+    # The previous draft cannot cross the changed safety epoch.
+    assert await engine.step(probe) and repo.head().active == before.active
     assert await engine.step(probe)
     assert not _body(repo, path)
-    new = next(row for row in reviews.listing(repo)["items"] if "ECO" in row["text"])
+    new = next(row for row in reviews.listing(repo)["items"] if _PDF_TEXT in row["text"])
     assert new["status"] == "rejected" and new["id"] != old["id"]
     assert new["deferred"] and not new.get("automatic")
 
 
-async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_evidence(manual, repo, monkeypatch):
+@pytest.fixture
+def witnessed_manual(manual, monkeypatch):
+    async def blind(client, slot, *, prompt, image=None, json_object=False):
+        assert image and json_object and "待核对的附加说明" not in prompt
+        return '{"blocked":false,"facts":["待核对的附加说明"]}'
+
+    monkeypatch.setattr(official.vision_model, "deep_complete", blind)
+    return manual
+
+
+async def test_omitted_manual_and_pending_proposals_survive_only_on_identical_evidence(
+        witnessed_manual, repo, monkeypatch):
     from tests.test_materials_reviews import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews
 
-    engine, probe, path, _ = manual
+    engine, probe, path, _ = witnessed_manual
     assert await engine.step(probe) and await engine.step(probe)
     new = next(row for row in reviews.listing(repo)["items"] if row["status"] == "pending")
+    assert not new.get("error") and new["proof"]["evidence"] >= 0
     _publish(repo, _request(repo, "approve", new["id"]))
     engine.vision.identities["text"] += "-2"
 
@@ -507,11 +522,11 @@ async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
     assert await engine.step(probe)
     copy = {k: v for k, v in engine.batch[path].items() if not k.startswith("_")}
     part, = copy["fragments"]
-    safe = next(t for t in part["pending"] if "ECO" in t)
-    first = "型号\t双卡\t三卡\nBIRCH\t\t10"
-    second = "型号\t双卡\t三卡\nBIRCH\t10\t"
-    collapsed = "型号 双卡 三卡 BIRCH 10"
-    part["pending"] = [first, second, collapsed, safe, "\tBIRCH\t10", "BIRCH\t10"]
+    safe = next(t for t in part["pending"] if _PDF_TEXT in t)
+    first = "字段\t甲\t乙\nPage\t\t10"
+    second = "字段\t甲\t乙\nPage\t10\t"
+    collapsed = "字段 甲 乙 Page 10"
+    part["pending"] = [first, second, collapsed, safe, "\tPage\t10", "Page\t10"]
     revision = repo.head().revision
     record = official.official_store.read(repo, path, revision, review=True)
     rows = [row for _, _, row, _, _ in reviews.proposals(record, copy)]
@@ -527,11 +542,11 @@ async def test_review_proofs_cannot_slide_across_empty_columns(manual, repo):
 
 
 @pytest.mark.parametrize("when", ["selection", "publication"])
-async def test_broken_decision_cache_never_replaces_an_approved_copy(manual, repo, when):
+async def test_broken_decision_cache_never_replaces_an_approved_copy(witnessed_manual, repo, when):
     from tests.test_materials_reviews import _body, _publish, _request
     from vastarmorai_service_manager.materials_sync import reviews, reviews_cache
 
-    engine, probe, path, _ = manual
+    engine, probe, path, _ = witnessed_manual
     assert await engine.step(probe) and await engine.step(probe)
     pending = next(row for row in reviews.listing(repo)["items"] if row["status"] == "pending")
     _publish(repo, _request(repo, "approve", pending["id"]))

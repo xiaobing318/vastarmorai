@@ -6,6 +6,8 @@ from hashlib import sha256
 
 import pytest
 
+from tests.evidence_fixtures import pending_reading
+from tests.document_inputs import mock_upload
 from tests.test_knowledge_decisions import _FULL, _LABEL, _search
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_projection import _PAGE, _EXTRA
@@ -33,15 +35,21 @@ _SHORT = visual_fact(_reading(condition=""))
 _FAST = visual_fact(_reading(condition="FAST"))
 
 
-def _check(item, target):
+def _check(item, target, *, portable=False):
     part, = item["fragments"]
-    assert part["rejected"] == [_LABEL]
+    if portable:
+        assert _LABEL not in str(part) and not part.get("pending") and not part.get("deferred")
+        assert part["frameBlocked"]
+    else:
+        assert part["rejected"] == [_LABEL]
     if target == _FAST:
         assert part["automatic"] == [target]
     else:
         assert not any(part.get(field) for field in ("facts", "approved", "automatic"))
         assert target not in database.pair_raw(item)
-        if target != _LABEL:
+        if portable:
+            assert target not in str(part)
+        elif target != _LABEL:
             assert part["pending"] == [target]
             assert part["deferred"] == {target: review_overlap.REASON}
 
@@ -99,11 +107,12 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
         if "noInformation" in prompt:
             return _proposal(reading)
         assert "ORIOLE" not in prompt
-        return _blind(reading) if confirm else _blind()
+        return _blind(reading) if confirm or action == "revoke" else _blind()
 
     monkeypatch.setattr(knowledge_understand, "understand", understand)
     monkeypatch.setattr(vision_model, "deep_complete", generate)
     confirm = False
+    pending_reading(runner.vision, lambda: not confirm and action == "revoke")
     submit(runner.queue, data, _NAME)
     await drain(runner, probe)
     row, = store.list_entries(repo)
@@ -141,7 +150,7 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
     whole = _migrate(repo, tmp_path / "all")
     for current in (repo, single, whole):
         item = store.entry(current, uid)
-        _check(item, target)
+        _check(item, target, portable=current is not repo)
         assert await _visible(current, "manual", target) == (target == _FAST)
         assert store.original(current, uid) == (data, {})
         revision = current.head().revision
@@ -159,15 +168,18 @@ async def test_nonadjacent_return_before_restart_and_exports(repo, service, tmp_
     stable = repo.head().revision
     repo.initialize(tmp_path / "unused")
     assert repo.head().revision == stable
-    _check(store.entry(_migrate(repo, tmp_path / "again", version=active), uid), target)
+    _check(store.entry(_migrate(repo, tmp_path / "again", version=active), uid), target, portable=True)
     repo.rollback(prior["version"])
     assert store.entry(repo, uid)["fragments"][0]["rejected"] == [_LABEL]
 
 
 def _copy(repo, data, related, *, name="https://example.invalid/doc", owner=_ID, prior=False):
     item = _request(repo, identifier=owner, dataset=owner, data=data)
+    item.update(mock_upload(name, data))
+    frames = item.get("_frames")
     links = [{"name": key, "digest": sha256(blob).hexdigest()} for key, blob in related.items()]
-    layout = list(knowledge_files.iter_fragments(name, data, related, outline=True, outline_text=True))
+    layout = list(knowledge_files.iter_fragments(name, data, related, outline=True, outline_text=True,
+                                                 manual=True, frames=frames))
     parts = [dict(location=row["location"], visual=row["visual"], text=row["text"], facts=[],
                   pending=[], summary="测量记录", safety="allowed") for row in layout]
     if prior:
@@ -175,7 +187,7 @@ def _copy(repo, data, related, *, name="https://example.invalid/doc", owner=_ID,
     else:
         parts[0].update(automatic=[_SHORT], approved=[_SHORT], facts=[_SHORT])
     item.update(name=name, related=related, fragments=parts, hasVisual=True,
-                skipLayout=knowledge_projection.layout_id(item["digest"], links, layout))
+                skipLayout=knowledge_projection.layout_id(item["digest"], links, layout, frames))
     return item
 
 
@@ -255,7 +267,7 @@ def test_omitted_pdf_page_keeps_its_veto_on_return_and_checks_actual_supplement_
     assert restored["fragments"][0]["rejected"] == [_LABEL]
 
 
-def test_limit_one_does_not_guess_a_discarded_witness_from_a_hash(repo, monkeypatch):
+def test_limit_one_preserves_scoped_denial_without_the_discarded_witness(repo, monkeypatch):
     activate = repo.activate
     monkeypatch.setattr(repo, "activate", lambda *a, **kw: activate(*a, **{**kw, "max_versions": 1}))
     data = _picture()
@@ -266,7 +278,9 @@ def test_limit_one_does_not_guess_a_discarded_witness_from_a_hash(repo, monkeypa
         assert not list(decisions.confirmed(db, [_ID], denials=True))
     _publish(repo, _copy(repo, data, {}, name=_NAME))
     part, = store.entry(repo, _ID)["fragments"]
-    assert not part.get("rejected") and part["automatic"] == [_SHORT]
+    assert not part.get("rejected") and not part["automatic"]
+    assert part["pending"] == [_SHORT] and part["deferred"] == {_SHORT: review_overlap.REASON}
+    assert _LABEL not in str(part)
     exact = _copy(repo, data, {}, name=_NAME)
     exact["fragments"][0].update(automatic=[_LABEL], approved=[_LABEL], facts=[_LABEL])
     _publish(repo, exact)

@@ -15,6 +15,7 @@ from threading import Thread
 
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.materials_sync import backup, catalog
 from vastarmorai_service_manager.materials_sync.repository import Repository, is_owned
@@ -169,7 +170,13 @@ def test_portable_backup_and_restore_without_original_root(store, root):
     name = store.overview()["latestVersionName"]
     assert backup.export_database(store.path, copy.path) == f"materials-all-{name}.sqlite3"
     assert list(destination.iterdir()) == [copy.path]
+    sealed = copy.path.read_bytes()
+    with pytest.raises(ValueError, match="导出文件"):
+        copy.initialize(Path("missing"))
+    assert copy.path.read_bytes() == sealed and list(destination.iterdir()) == [copy.path]
+    uid = localize(copy.path)
     copy.initialize(Path("missing"))
+    assert copy.head().uuid == uid != store.head().uuid
     assert not is_owned(copy.path)
     assert copy.head().active == candidate and copy.head().pending is None
     assert copy.report("abc") is None
@@ -289,7 +296,8 @@ def test_short_lived_readers_never_mix_versions(store):
 
 def test_derived_vectors_are_absent_from_portable_store(store):
     with database.reader(store.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert database.FORMAT == 3
+        assert db.execute("PRAGMA user_version").fetchone() == (database.FORMAT,)
         assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='vectors'").fetchone()
 
 
@@ -444,10 +452,14 @@ def test_daily_slot_belongs_to_destination_profile(store, root, online):
     transfer = backup.export_database if online else shutil.copyfile
     transfer(store.path, copy.path)
     assert source_slot.encode() not in copy.path.read_bytes()
+    if online:
+        localize(copy.path)
     copy.initialize(Path("absent"))
     assert copy.last_slot() is None
     copy.advance_slot(local_slot)
     transfer(store.path, root / "transfer")
+    if online:
+        localize(root / "transfer", target=copy.path)
     (root / "transfer").replace(copy.path)
     copy.initialize(Path("absent"))
     assert copy.last_slot() == local_slot and store.last_slot() == source_slot
@@ -507,6 +519,7 @@ def test_metadata_refresh_failure_never_counts_as_verified_absence(store, root, 
     store.initialize(SEED)
     transferred = Repository(root / "transfer.sqlite3")
     backup.export_database(store.path, transferred.path)
+    localize(transferred.path)
     transferred.initialize(Path("absent"))
     assert transferred.missing() == store.missing() == ({KEY: 1} if status == "success" else {})
     assert not store.maintenance("missingDraft")
@@ -547,10 +560,12 @@ def test_one_observation_updates_both_revisions_and_durable_original_status(stor
         assert store.snapshot(version).restrictions == expected
     migrated = Repository(root / "export.sqlite3")
     backup.export_database(store.path, migrated.path)
+    localize(migrated.path)
     migrated.initialize(Path("absent"))
     assert migrated.withdrawn() == {url}
-    migrated.restrict_versions({1: {}}, withdrawn={url: False})
     assert migrated.head().epoch == before + 3
+    migrated.restrict_versions({1: {}}, withdrawn={url: False})
+    assert migrated.head().epoch == before + 4
     migrated.rollback()
     migrated.initialize(Path("absent"))
     assert not migrated.withdrawn()
@@ -652,6 +667,36 @@ def test_same_second_versions_keep_exact_order_and_separate_identity(store, root
     assert database.snapshot(destination).version == 3
 
 
+@pytest.mark.parametrize("single", [False, True])
+def test_export_never_writes_private_task_or_maintenance_bytes(store, root, single):
+    from vastarmorai_service_manager.materials_sync import repository
+
+    secret = "TEST_PRIVATE_UNRELATED_CONTENT"
+    store.start(secret, "update")
+    store.progress(secret, {"done": 3, "title": secret})
+    store.finish(secret, "failed", {
+        "complete": False, "counts": {"pages": 9, "assets": True, "bytes": secret, secret: 7},
+        "external": {"complete": True, "pending": 4, "blocked": secret, "error": secret},
+        "errors": [secret], "changes": [{"path": secret}], "versionName": secret,
+    })
+    with repository._writer(store.path) as db:
+        repository._update_observations(db, "unrelatedFutureMetadata", {"data": secret})
+    destination = root / "portable.sqlite3"
+    backup.export_database(store.path, destination, version=1 if single else None)
+    assert secret.encode() not in destination.read_bytes()
+    with database.reader(destination) as db:
+        assert not db.execute("SELECT 1 FROM maintenance WHERE name='unrelatedFutureMetadata'").fetchone()
+        tasks = db.execute("SELECT id,kind,status,progress,report FROM tasks").fetchall()
+    if single:
+        assert tasks == []
+    else:
+        (ident, kind, status, progress, report), = tasks
+        assert len(ident) == 32 and (kind, status, json.loads(progress)) == ("update", "failed", {})
+        assert json.loads(report) == {"complete": False, "counts": {"pages": 9},
+                                     "external": {"complete": True, "pending": 4}}
+    assert store.report(secret)["report"]["errors"] == [secret]
+
+
 def test_reports_preserve_version_names_across_pruning_and_export(store, root, monkeypatch):
     from vastarmorai_service_manager.materials_sync import repository
 
@@ -669,12 +714,14 @@ def test_reports_preserve_version_names_across_pruning_and_export(store, root, m
     copy = Repository(root / "export")
     for repo in (store, copy):
         assert repo.confirmed_versions() == (3,)
-        assert repo.report("legacy")["report"]["versionName"] == seed
-        history = {row["id"]: row["report"] for row in repo.history()["items"]}
-        assert history["update"] == repo.report("update")["report"]
-        assert history["update"]["versionName"] == "2099-01-01-00-01-02"
-        assert history["update"]["prunedVersionNames"] == [seed]
-        assert history["next"]["prunedVersionNames"] == ["2099-01-01-00-01-02"]
+        latest, update, first = repo.history()["items"]
+        if repo is copy:
+            assert {latest["id"], update["id"], first["id"]}.isdisjoint({"next", "update", "legacy"})
+        assert first["report"]["versionName"] == seed
+        assert update["report"] == repo.report(update["id"])["report"]
+        assert update["report"]["versionName"] == "2099-01-01-00-01-02"
+        assert update["report"]["prunedVersionNames"] == [seed]
+        assert latest["report"]["prunedVersionNames"] == ["2099-01-01-00-01-02"]
 
 
 def test_lower_limit_waits_for_fresh_publication(store):
@@ -773,6 +820,7 @@ def test_archive_backfills_only_identical_pages_and_survives_export(store, root)
         assert db.execute("SELECT count(*),count(DISTINCT digest) FROM source_pages").fetchone() == (3, 1)
     archive = Repository(root / "archive.sqlite3")
     backup.export_database(store.path, archive.path, version=2, revision=store.head().revision)
+    localize(archive.path)
     archive.initialize(SEED)
     assert archive.has_blob(digest) and archive.document(KEY)["htmlArchive"] == "stored"
     with database.reader(archive.path) as db:
@@ -873,6 +921,7 @@ def test_retained_identity_conflict_survives_a_branch_export_and_restart(store, 
     store.initialize(SEED)
     exported = Repository(root / "selected.sqlite3")
     backup.export_database(store.path, exported.path, version=branch, revision=store.head().revision)
+    localize(exported.path)
     exported.initialize(Path("absent"))
     assert exported.snapshot().restrictions == store.snapshot().restrictions
     assert exported.document(KEY)["identityReview"]

@@ -24,7 +24,7 @@ _READING = dict(subject="KESTREL", metric="流量", value="37", unit="L/min")
 
 
 @pytest.mark.parametrize("fixture", ["service", "worker"], ids=["manual", "official"])
-@pytest.mark.parametrize("response,safety,blind", [
+@pytest.mark.parametrize("response,safety,reading", [
     pytest.param({"blocked": False}, "allowed", False, id="no-facts"),
     pytest.param({"blocked": False, "facts": [{}]}, "allowed", False, id="empty-reading"),
     pytest.param({"blocked": False, "facts": [dict(_READING, value=[])]}, "allowed", False, id="bad-value"),
@@ -34,7 +34,7 @@ _READING = dict(subject="KESTREL", metric="流量", value="37", unit="L/min")
     pytest.param({"blocked": "false", "facts": [_READING]}, "unknown", True, id="invalid-permission"),
     pytest.param({"blocked": True, "facts": [_READING]}, "blocked", True, id="denied"),
 ])
-async def test_optional_measurements_and_private_summary(request, repo, monkeypatch, fixture, response, safety, blind):
+async def test_optional_measurements_and_private_summary(request, repo, monkeypatch, fixture, response, safety, reading):
     engine, probe = request.getfixturevalue(fixture)
     official = fixture == "worker"
     name, data = "chart.png", _picture()
@@ -69,8 +69,8 @@ async def test_optional_measurements_and_private_summary(request, repo, monkeypa
             break
     else:
         pytest.fail("受控资料处理未完成")
-    # A held official attachment never reaches the approval queue, even as an optional reading.
-    requested = blind and (not official or safety == "allowed")
+    # Both ingestion paths retain the private proposal without dispatching a held frame again.
+    requested = reading and safety == "allowed"
     assert calls["read"] == 1 and calls["blind"] == int(requested)
     assert repo.head().pending is None
     reopened = Repository(repo.path)
@@ -98,7 +98,9 @@ async def test_optional_measurements_and_private_summary(request, repo, monkeypa
     assert pair["state"] == "ready" and not pair.get("skipped")
     part, = pair["fragments"]
     assert part["summary"] == _SUMMARY and part["safety"] == safety
-    assert bool(part.get("pending")) == blind and not part.get("automatic")
+    assert bool(part.get("pending")) == reading and not part.get("automatic")
+    if safety != "allowed":
+        assert not part.get("proofs") and not part.get("witnesses")
     projected, = projection["fragments"]
     assert projected["safety"] == safety and projected["location"] == part["location"]
     assert not projected.get("facts") and not projected.get("approved")

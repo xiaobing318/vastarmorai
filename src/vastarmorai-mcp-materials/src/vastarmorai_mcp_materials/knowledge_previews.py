@@ -8,8 +8,8 @@ from operator import itemgetter
 import re
 
 from .evidence_projection import digest
-from .fragment_scope import unavailable_frames, frame_key, searchable, serving_copy
-from . import database, knowledge, knowledge_metrics as metrics, knowledge_verify, preview_candidates
+from .fragment_scope import unavailable_frames, frame_key, searchable, serving_copy, veto_scope
+from . import database, knowledge, knowledge_metrics as metrics, knowledge_products, knowledge_verify, preview_candidates
 from .preview_candidates import CANDIDATE_LIMIT as _LIMIT
 from .terms import _normalise
 
@@ -25,13 +25,21 @@ def blocked(entries: dict, *, conflicts: dict | None = None) -> set[tuple[str, i
     """
     entries = {key: serving_copy(value) for key, value in entries.items()}
     disputes = knowledge.disputes(entries) if conflicts is None else conflicts
-    readings, labels = {}, {}
+    readings, labels, slides = {}, {}, {}
     disallowed = set()
     for owner, entry in entries.items():
         dataset = entry["dataset"]
         omitted = unavailable_frames(entry)
+        blocked_slides = {veto_scope(key[-1]) for key in omitted if key[-1].startswith("幻灯片 ")}
         for index, part in enumerate(entry["fragments"]):
             position = (owner, index)
+            # A native illustration and its rendered slide are distinct
+            # positive grants but can expose the same rejected content.
+            if "frameSeal" in entry and part.get("location", "").startswith("幻灯片 "):
+                scope = veto_scope(part["location"])
+                slides.setdefault((entry["digest"], scope), set()).add(position)
+                if scope in blocked_slides:
+                    disallowed.add(position)
             facts = part.get("facts", ())
             if (not searchable(entry) or omitted and frame_key(part) in omitted
                     or part.get("frameBlocked") and not (facts or part.get("records"))
@@ -62,6 +70,9 @@ def blocked(entries: dict, *, conflicts: dict | None = None) -> set[tuple[str, i
                         disallowed.update(positions)
                         disallowed.add(position)
                         readings[key] = None, []
+    for positions in slides.values():
+        if not positions.isdisjoint(disallowed):
+            disallowed.update(positions)
     return disallowed
 
 
@@ -225,7 +236,7 @@ def _fact_candidate(entry, block, fact, selection):
     kind = _fact_kind(part, fact, markdown)
     if not kind:
         return None
-    projection = selection.focus(fact, markdown)
+    projection = selection.focus(fact, markdown, entry.get("stamp", ""))
     if not (block.verified or block.related or selection.query in _normalise(projection)
             or knowledge._terms(selection.query).intersection(knowledge._terms(_normalise(projection)))):
         return None
@@ -234,6 +245,13 @@ def _fact_candidate(entry, block, fact, selection):
         proof = _picture_proof(part, fact, projection)
     elif kind == "table":
         lines = fact.splitlines()
+        if not markdown and knowledge_products.Field.read(fact):
+            # The product, its condition and the selected specification
+            # already form one verified row. Do not infer a second layout.
+            if not projection:
+                return None
+            columns = list(range(len(knowledge._cells(lines[0]))))
+            return _candidate(entry, block.index, kind, fact=position, rows=[1], columns=columns)
         wanted = iter(projection.splitlines())
         expected = next(wanted, None)
         rows, omitted = [], set()

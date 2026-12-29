@@ -359,7 +359,7 @@ async def _facts(reviewer, fragment, active, readings, disputed):
         aligned = await reviewer.align("fact", eligible, proposed, evidence[offset:], context=context)
         for i, vote in aligned.items():
             votes[i] = replace(vote, evidence=vote.evidence + offset) if vote.evidence >= 0 else vote
-    counter = [fragment["text"], *proposed, *readings, *part.get("_counter", ())]
+    counter = [fragment["text"], *(v for v in proposed if v is not None), *readings, *part.get("_counter", ())]
     blocked = conflicts(counter, (proposed[i] for i in active), grouped=False)
     for i, vote in votes.items():
         if vote.decision != "supported":
@@ -487,6 +487,7 @@ async def _run(part, fragment, candidates, generate, model, origin, checkpoint, 
     reviewer = Reviewer(part, fragment, generate, origin, checkpoint, model, FINGERPRINT)
     if _FORGED.search(fragment["text"]):
         review_safety.restrict(part, "blocked")
+    if review_safety.held(part):
         return _finish(reviewer, active, {}, {}, {}, model, prior)
     facts, records, agreed = {}, {}, {}
     readings, second, disputed = [], [], []
@@ -499,16 +500,17 @@ async def _run(part, fragment, candidates, generate, model, origin, checkpoint, 
                 part.setdefault("witnesses", {})["pixels"] = readings
             if observations is not None:
                 observations.extend(second)
-        if part.get("safety") != "blocked":
+        if not review_safety.held(part):
             disputed.extend(part.get("_disputed", ()))
             if pending:
                 facts = await _facts(reviewer, fragment, pending, readings, disputed)
-            if fragment.get("records") and not incremental:
+            if fragment.get("records") and not incremental and not review_safety.held(part):
                 records = await _records(reviewer, fragment, readings, prior, disputed)
-            if observe and second:
-                agreed = await _agreed(first, second, reviewer, image)
-            elif observe and reviewer.blind:
-                agreed = await reviewer.align("observation", range(len(first)), part["observationCandidates"], [])
+            if observe and not review_safety.held(part):
+                if second:
+                    agreed = await _agreed(first, second, reviewer, image)
+                elif reviewer.blind:
+                    agreed = await reviewer.align("observation", range(len(first)), part["observationCandidates"], [])
     except (InvalidReview, vision_model.EmptyResponse, MissingSummary):
         if strict:
             raise
@@ -738,6 +740,7 @@ async def _agreed(first, second, reviewer, image):
     for i, vote in votes.items():
         if vote.decision == "supported" and first[i] not in confirmed:
             votes[i] = vote.veto()
-    if not disputed and (pairs := _missing_positions(confirmed, first, second, aliases)):
+    if (not review_safety.held(part) and not disputed
+            and (pairs := _missing_positions(confirmed, first, second, aliases))):
         votes.update(await _layout(reviewer, image, pairs, first + second, identity))
     return votes

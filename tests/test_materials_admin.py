@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync import downloads
 
@@ -377,8 +378,16 @@ async def test_admin_can_only_disable_current_official_previews_even_without_cla
         renderer = preview_refs.Renderer()
         assert renderer.read(queue, "reader", "viewer", item["ref"], "info", 0, 0)["width"] == 30
         assert (await client.post(path, json=body)).raise_for_status().json() == {"blocked": True}
-        assert (await client.get(path, params=params)).json()["items"] == [original | {"blocked": True}]
-        assert not preview_refs.register(queue, "reader", "viewer", revision, items)
+        assert (await client.get(path, params=params)).status_code == 409
+        assert (await client.post(path, json=body)).status_code == 409
+        latest = repo.head().revision
+        assert latest != revision
+        listed = (await client.get(path, params={"revision": latest})).raise_for_status().json()
+        current, = listed["items"]
+        assert current["key"] != original["key"]
+        assert current == original | {"blocked": True, "key": current["key"]}
+        assert (await client.post(path, json=body | {"revision": latest})).status_code == 409
+        assert not preview_refs.register(queue, "reader", "viewer", latest, items)
         with pytest.raises(catalog.StaleRevision):
             renderer.read(Intake(repo), "reader", "viewer", item["ref"], "info", 0, 0)
 
@@ -403,7 +412,8 @@ async def test_legacy_requests_bind_revision_and_reject_withdrawal(export_server
         assert not list(repo.path.parent.glob(downloads.EXPORT_PREFIX + "*"))
 
 
-async def test_legacy_ticket_poll_and_claim_racing_with_withdrawal(export_server, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_ticket_poll_and_claim_racing_with_withdrawal_or_cancellation(export_server, monkeypatch, cancel):
     from vastarmorai_service_manager.materials_sync import catalog
 
     scheduler, app = export_server
@@ -423,11 +433,17 @@ async def test_legacy_ticket_poll_and_claim_racing_with_withdrawal(export_server
         concurrent = asyncio.gather(client.get(ticket), client.get(ready["url"]))
         try:
             await asyncio.to_thread(waiting.wait, 5)
-            repo.restrict({_DOC_PATH: "核验失效"})
+            if cancel:
+                assert (await client.request("DELETE", ticket, json={})).status_code == 204
+            else:
+                repo.restrict({_DOC_PATH: "核验失效"})
         finally:
             release.set()
         for response in await concurrent:
-            assert response.status_code == 409 and response.json()["error"] == "stale_revision"
+            if cancel:
+                assert response.status_code == 404 and response.json()["error"] == "materials_not_found"
+            else:
+                assert response.status_code == 409 and response.json()["error"] == "stale_revision"
         assert not list(repo.path.parent.glob(downloads.EXPORT_PREFIX + "*"))
 
 
@@ -573,21 +589,26 @@ async def test_portable_export_rebuilds_only_requested_history_and_reachable_blo
     assert response.status_code == 200 and ticket["filename"] in response.headers["content-disposition"]
     assert ticket["filename"] == ("materials-2026-12-18-00-00-00.sqlite3" if single
                                   else "materials-all-2026-12-18-00-00-01.sqlite3")
-    for marker in (b"candidate-only", b"live-only", b"machine-only.txt", repo.head().uuid.encode()):
+    for marker in (b"candidate-only", b"live-only", b"report-only", b"machine-only.txt", repo.head().uuid.encode()):
         assert marker not in response.content
-    for marker in (b"body-only-3", b"page-only-3", b"image-only-3", b"report-only"):
+    for marker in (b"body-only-3", b"page-only-3", b"image-only-3"):
         assert (marker in response.content) == (not single)
     db = Repository(repo.path.parent / "target" / "materials.sqlite3")
     db.path.parent.mkdir()
     db.path.write_bytes(response.content)
+    assert db.head().epoch == repo.head().epoch
+    localize(db.path)
     db.initialize(db.path.parent / "missing-seed")
     head = db.head()
-    assert head.pending is None and head.uuid != repo.head().uuid and head.epoch == repo.head().epoch
+    assert head.pending is None and head.uuid != repo.head().uuid and head.epoch == repo.head().epoch + 1
     assert (head.active, head.previous) == ((2, None) if single else (1, 3))
     assert db.confirmed_versions() == ((2,) if single else (3, 2, 1))
     assert db.snapshot(2).restrictions == {_DOC_PATH: "核验已撤回"} and db.withdrawn() == {"image"}
     assert not db.maintenance("localChanges") and not db.report("live-only")
-    assert bool(db.report("report-only")) == (not single)
+    assert not db.report("report-only")
+    with database.reader(db.path) as restored:
+        history = restored.execute("SELECT kind,status,progress,report FROM tasks").fetchall()
+        assert history == ([] if single else [("check", "success", "{}", '{"complete":true}')])
     for version in db.confirmed_versions():
         assert db.snapshot(version).documents == repo.snapshot(version).documents
         assert db.identities(version) == repo.identities(version)
@@ -626,6 +647,7 @@ async def test_single_export_omits_deleted_seed_and_unrelated_observations(serve
             db = Repository(repo.path.parent / str(single) / "materials.sqlite3")
             db.path.parent.mkdir()
             db.path.write_bytes(data)
+            localize(db.path)
             db.initialize(db.path.parent / "missing-seed")
             assert db.maintenance("reviewed") == ({_DOC_PATH: _DOC} if single else repo.maintenance("reviewed"))
             expected = {identities[_DOC_PATH]: 1} if single else repo.maintenance("missing")
@@ -659,6 +681,7 @@ async def test_selected_export_scopes_the_shipped_audit_manifests(server):
     target = Repository(repo.path.parent / "excerpt" / "materials.sqlite3")
     target.path.parent.mkdir()
     target.path.write_bytes(data)
+    localize(target.path)
     target.initialize(target.path.parent / "absent")
     assert target.snapshot().documents.keys() == paths
     manifest = target.maintenance("source-manifest")
@@ -723,6 +746,72 @@ async def test_single_use_session_bound_download_and_cleanup(export_server, monk
         assert first.headers["cache-control"] == "no-store"
         assert second.status_code == 404 and (await alice.get(ticket)).status_code == 404
         assert not paths[0].exists()
+
+
+async def test_cancel_ready_ticket_requires_its_own_session_and_frees_export_slot(export_server):
+    scheduler, app = export_server
+    async with _browser(app) as alice, _browser(app) as bob:
+        await _login(alice)
+        ticket, ready = await _export(alice)
+        assert (await bob.request("DELETE", ticket, json={})).status_code == 401
+        await _login(bob)
+        assert (await bob.request("DELETE", ticket, json={})).status_code == 404
+        for headers in ({"X-CSRF-Token": "wrong"}, {"Origin": "https://example.org"}):
+            assert (await alice.request("DELETE", ticket, headers=headers, json={})).status_code == 403
+        assert (await alice.request("DELETE", ticket, json={"filename": "snapshot"})).status_code == 400
+        assert (await alice.get(ticket)).json() == ready
+        scheduler.available = False  # Cleanup must survive a disabled scheduler.
+        assert (await alice.request("DELETE", ticket, json={})).status_code == 204
+        assert (await alice.get(ready["url"])).status_code == 404
+        assert (await alice.get(ticket)).status_code == 404
+        assert (await alice.request("DELETE", ticket, json={})).status_code == 404
+        assert not list(scheduler.repository.path.parent.glob(downloads.EXPORT_PREFIX + "*"))
+        scheduler.available = True
+        _, replacement = await _export(alice)
+        assert replacement["url"] != ready["url"] and (await alice.get(replacement["url"])).status_code == 200
+
+
+async def test_cancel_pending_ticket_waits_for_worker_before_cleanup_and_unlock(export_server, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import backup
+
+    scheduler, app = export_server
+    started, stopped, release = threading.Event(), threading.Event(), threading.Event()
+    writes = app.state.writes
+    paths = []
+
+    def prepare(db, target, cancelled, **selection):
+        paths.append(target.parent)
+        target.write_bytes(b"partial")
+        started.set()
+        while not release.wait(.005):
+            if cancelled():
+                stopped.set()
+                assert release.wait(5)
+                raise InterruptedError
+        return "materials.sqlite3"
+
+    monkeypatch.setattr(backup, "export_database", prepare)
+    async with _browser(app) as alice, _browser(app) as bob:
+        await _login(alice)
+        await _login(bob)
+        result = await alice.post(BASE + "/export", json={})
+        ticket = BASE + "/tickets/" + result.json()["taskId"]
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert (await bob.request("DELETE", ticket, json={})).status_code == 404
+            assert (await alice.get(ticket)).json() == {"status": "pending"}
+            assert (await alice.request("DELETE", ticket, json={})).status_code == 204
+            assert await asyncio.to_thread(stopped.wait, 5)
+            assert (await alice.get(ticket)).status_code == 404
+            assert writes.preparing_export and writes.materials_busy and writes.active == 1
+            assert paths[0].is_dir() and (await alice.post(BASE + "/export", json={})).status_code == 409
+        finally:
+            release.set()
+        async with asyncio.timeout(5):
+            while writes.active:
+                await asyncio.sleep(.005)
+        assert not paths[0].exists() and not writes.materials_busy and not writes.preparing_export
+        assert (await alice.post(BASE + "/export", json={})).status_code == 202
 
 
 async def test_expiry_failure_and_drain_remove_temporary_exports(export_server, monkeypatch):
@@ -945,6 +1034,9 @@ async def test_shutdown_removes_file_during_download(export_server, monkeypatch)
     stream = asyncio.create_task(transfer())
     async with asyncio.timeout(2):
         await started.wait()
+        with pytest.raises(admin_auth.AdminError, match="materials_not_found"):
+            manager.cancel(owner, task)
+        assert (path / "snapshot").read_bytes() == b"snapshot"
         await manager.close()
     assert stream.cancelled() and not manager.tickets and not path.exists()
 

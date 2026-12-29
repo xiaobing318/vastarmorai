@@ -75,13 +75,13 @@ def _mark(db: sqlite3.Connection, day: str, *, sampled: bool = False, gap: bool 
 
 class UsageStore:
     def __init__(self, path: Path, timezone: str = "Asia/Singapore"):
+        from .migration import begin_analytics
+
         self.path = checked_database(Path(path))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connection()) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(_SCHEMA)
             with db:
-                db.execute("BEGIN IMMEDIATE")
+                begin_analytics(db, _SCHEMA)
                 if "read_from" not in {row["name"] for row in db.execute("PRAGMA table_info(usage_cursor)")}:
                     db.execute("ALTER TABLE usage_cursor ADD COLUMN read_from REAL")
                 if "observed" not in {row["name"] for row in db.execute("PRAGMA table_info(usage_model_day)")}:
@@ -95,6 +95,18 @@ class UsageStore:
                     """)
                 db.execute("INSERT OR IGNORE INTO usage_config(id,timezone) VALUES (1,?)",
                            (timezone,))
+            # Changing journal mode rewrites the header. Do it only after validation
+            # and commit, while holding no transaction that could block a concurrent opener.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
             self.zone = ZoneInfo(db.execute("SELECT timezone FROM usage_config").fetchone()[0])
 
     def _connection(self) -> sqlite3.Connection:

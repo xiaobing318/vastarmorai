@@ -1,4 +1,4 @@
-"""A deterministic OpenAI peer for the customer stack. It never reads the corpus."""
+"""Loopback protocol peer. Forward queries and echo MCP replies without interpreting their contents."""
 from __future__ import annotations
 
 import argparse
@@ -8,43 +8,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def response(payload: dict) -> dict:
     messages = payload["messages"]
-    last = messages[-1]
-    if last["role"] == "user":
-        query = last["content"]
-        if len(query) > 4096:
-            query = query.splitlines()[-1]
-        if query == "这张卡要多大电源？":
-            query = messages[-2]["content"].splitlines()[0] + " 电源"
-        tool = "get_service_support_info"
-        if any(term in query for term in ("规格", "电源", "对比")):
-            tool = "get_products_info"
-        if "最新发布" in query:
-            tool = "get_social_media_info"
-        available = {item["function"]["name"]: item["function"] for item in payload["tools"]}
-        if not available[tool]["description"] or "query" not in available[tool]["parameters"]["properties"]:
-            raise ValueError("Incomplete forwarded tool description")
-        return {"role": "assistant", "content": None, "tool_calls": [{
-            "type": "function", "id": f"turn-{len(messages)}",
-            "function": {"name": tool, "arguments": json.dumps({"query": query, "limit": 2})},
-        }]}
+    if messages[-1]["role"] == "user":
+        # The test chooses which tools to offer. Keep input from every turn
+        # and normalize spaces so the MCP query fits the server's length limit.
+        query = " ".join(word for m in messages if m["role"] == "user" for word in m["content"].split())
+        calls = []
+        for item in payload["tools"]:
+            tool = item["function"]
+            if not tool["description"] or "query" not in tool["parameters"]["properties"]:
+                raise ValueError("Incomplete forwarded tool description")
+            calls.append({
+                "type": "function", "id": f"turn-{len(messages)}-{len(calls)}",
+                "function": {"name": tool["name"], "arguments": json.dumps({"query": query})},
+            })
+        return {"role": "assistant", "content": None, "tool_calls": calls}
 
-    if last["role"] != "tool" or last["tool_call_id"] != messages[-2]["tool_calls"][0]["id"]:
-        raise ValueError("Tool response did not match the model call")
-    text = last["content"]
-    if text.startswith("RESPONSE CONTRACT: source_unverified"):
-        answer = text.split("SAFE_ANSWER:\n", 1)[1]
-    elif text.startswith("RESPONSE CONTRACT: partial_evidence"):
-        scopes = json.loads(text.split("\n\n", 1)[1])["evidenceScopes"]
-        answer = "\n".join(f"{item['query']} {item['status']} {item.get('sourceUrl', '')}" for item in scopes)
-    else:
-        # Echo only the actual evidence the client sent back to the model.
-        output = json.loads(text)
-        if output["results"]:
-            result = output["results"][0]
-            answer = result["title"] + "\n" + result["content"] + "\n" + result["sourceUrl"]
-        else:
-            answer = output["message"] + "\n" + output["nextStep"]
-    return {"role": "assistant", "content": answer}
+    # Only the responses to this turn's requests belong in the reply.
+    start = len(messages)
+    while start and messages[start - 1]["role"] == "tool":
+        start -= 1
+    results = messages[start:]
+    if not results or not start or messages[start - 1]["role"] != "assistant":
+        raise ValueError("Missing assistant call or tool responses")
+    ids = [call["id"] for call in messages[start - 1]["tool_calls"]]
+    if [result["tool_call_id"] for result in results] != ids:
+        raise ValueError("Tool responses did not match the model calls")
+    return {"role": "assistant", "content": "\n".join(result["content"] for result in results)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.send(b'{"status":"ok"}')
         else:
-            self.send(b"<!doctype html><html><body>Customer test</body></html>", "text/html")
+            self.send(b"<!doctype html><html><body>Tool loop</body></html>", "text/html")
 
     def do_POST(self) -> None:
         if self.path != "/v1/chat/completions":

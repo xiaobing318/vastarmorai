@@ -437,13 +437,15 @@ def _expire_live(db, now):
 
 
 def expire_live_reservations(path: Path) -> int:
-    """Collect only unclaimed first-generation reservations without an in-progress upload."""
+    """Retire abandoned transfers even when there are no new uploads."""
     archive = existing_archive_path(path)
     if archive is None:
         return 0
     with _connect_archive(archive) as db:
         with _write(db):
-            return _expire_live(db, _now())
+            now = _now()
+            _expire(db, now, limit=16)
+            return _expire_live(db, now)
 
 
 def _check_epoch(row, epoch):
@@ -589,9 +591,9 @@ def delete_archives(db, ids: list[str]) -> int:
     return count
 
 
-def _expire(db, now):
+def _expire(db, now, *, limit=-1):
     old = db.execute(
-        "SELECT DISTINCT archive_id FROM archive_batches WHERE touched<?", (now - STAGE_TTL,)
+        "SELECT DISTINCT archive_id FROM archive_batches WHERE touched<? LIMIT ?", (now - STAGE_TTL, limit)
     ).fetchall()
     for row in old:
         db.execute("DELETE FROM archive_batches WHERE archive_id=? AND touched<?", (row[0], now - STAGE_TTL))

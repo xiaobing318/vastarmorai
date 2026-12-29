@@ -2,11 +2,11 @@
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
+import { testBrowser } from '../ui/admin/tests/browser-path.ts'
 
 const ui = resolve(process.argv[2])
 const { chromium } = createRequire(resolve(ui, 'package.json'))('playwright')
-if (!process.env.CHROME_BIN) throw new Error('Set CHROME_BIN for diagram validation')
-const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
+const browser = await chromium.launch({ executablePath: testBrowser(), chromiumSandbox: true })
 try {
   const page = await browser.newPage({ offline: true, serviceWorkers: 'block' })
   await page.addScriptTag({ path: resolve(ui, 'node_modules/mermaid/dist/mermaid.min.js') })

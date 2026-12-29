@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, manual_frames
 from vastarmorai_mcp_runtime.paths import ordinary_path
 
 from . import knowledge_retained
@@ -17,59 +17,15 @@ from .schema import encode
 
 RECORD = "manualSummaryDisposition"
 REVIEWS = "localKnowledgeReviewTransfers"
-_LEGACY_WAITS = """
-    SELECT json_extract(item,'$.id'),json_extract(item,'$.expectedStamp'),'waiting'
-    FROM jobs JOIN pieces ON job=id WHERE status='failed' AND action IN ('enrich','reprocess')
-    AND changed=1 AND json_extract(item,'$.id')=json_extract(args,'$.summaryWait.entryId')
-"""
-
-
-def _initialize_positions(db):
-    """Capture pre-upgrade gaps before review settlement or cleanup can retire their drafts."""
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='deferred_positions'").fetchone():
-        return
-    db.execute("CREATE TABLE deferred_positions(entry TEXT, stamp TEXT, gaps TEXT NOT NULL,"
-               "PRIMARY KEY(entry,stamp)) STRICT")
-    from . import knowledge_projection
-
-    # Piece order survives retries and splits. Job timestamps also change on pause or resume.
-    rows = db.execute("""
-        SELECT item,checkpoint FROM pieces JOIN jobs ON job=id
-        WHERE changed=1 AND checkpoint IS NOT NULL AND action='enrich'
-        AND status IN ('queued','running','paused','failed')
-        AND job NOT IN (SELECT job FROM batch_jobs)
-        AND NOT coalesce(json_extract(args,'$.retryReading'),0)
-        AND NOT coalesce(json_extract(args,'$.replacement'),0)
-        ORDER BY pieces.rowid
-    """)
-    pending = {}
-    for raw, saved in rows:
-        item, draft = json.loads(raw), json.loads(saved)
-        # The pair stamp binds the ordered assets. Restoration rechecks the extracted layout.
-        if (not item.get("expectedStamp") or not item.get("digest") or item.get("expected") != item["digest"]
-                or draft.get("binding") != knowledge_projection.binding(item)
-                or not re.fullmatch("[0-9a-f]{64}", draft.get("skipLayout") or "")):
-            continue
-        key = item["id"], item["expectedStamp"]
-        if positions := knowledge_projection.merge_positions(pending.get(key), draft):
-            pending[key] = positions
-        else:
-            pending.pop(key, None)
-    db.executemany("INSERT INTO deferred_positions VALUES(?,?,?)",
-                   ((*key, encode(gaps)) for key, gaps in pending.items()))
 
 
 def initialize(db):
-    """Upgrade older queues once. Unfinished readings and private replacements have no disposition."""
+    """Only called while building a fresh private queue."""
     db.execute(knowledge_retained.SCHEMA)
-    _initialize_positions(db)
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='summary_outcomes'").fetchone():
-        return
+    db.execute("CREATE TABLE deferred_positions(entry TEXT, stamp TEXT, gaps TEXT NOT NULL,"
+               "PRIMARY KEY(entry,stamp)) STRICT")
     db.execute("CREATE TABLE summary_outcomes(entry TEXT,stamp TEXT,result TEXT NOT NULL,"
                "PRIMARY KEY(entry,stamp)) STRICT")
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retained_summaries'").fetchone():
-        db.execute("INSERT INTO summary_outcomes SELECT entry,stamp,'retained' FROM retained_summaries")
-    db.execute("INSERT OR REPLACE INTO summary_outcomes " + _LEGACY_WAITS)
 
 
 def _checked(records):
@@ -88,19 +44,36 @@ class Review:
     stamps: dict[str, str]
 
 
-def reviewed(db, current, version, review: Review):
-    if current.revision != review.revision:
-        raise ValueError("审核资料版本已变化")
+@dataclass(frozen=True, slots=True)
+class Transition:
+    """One sheet changes the interpretation, never the underlying original."""
+    entry: str
+    before: str
+    after: str
+
+
+def reviewed(db, current, version, review: Review | Transition):
+    if isinstance(review, Transition):
+        from .knowledge_store import _path
+
+        stamps = {_path(review.entry): review.after}
+    else:
+        if current.revision != review.revision:
+            raise ValueError("审核资料版本已变化")
+        stamps = review.stamps
     moves = {}
-    for path, stamp in review.stamps.items():
+    for path, stamp in stamps.items():
         rows = db.execute(
             "SELECT source FROM documents WHERE version IN (?,?) AND path=? AND section='Knowledge' "
             "ORDER BY version", (current.active, version, path)).fetchall()
         if len(rows) != 2:
             raise ValueError("审核原件缺失")
         previous, staged = (json.loads(source)["knowledge"] for source, in rows)
+        if isinstance(review, Transition) and (previous["id"], previous["stamp"]) != (review.entry, review.before):
+            raise ValueError("审核原件印记已变化")
         fields = ("id", "dataset", "name", "digest", "relatedDigests")
-        if staged["stamp"] != stamp or any(previous[k] != staged[k] for k in fields):
+        if (staged["stamp"] != stamp or any(previous[k] != staged[k] for k in fields)
+                or manual_frames.seal(previous) != manual_frames.seal(staged)):
             raise ValueError("审核资料原件或附件已变化")
         moves[previous["stamp"]] = (previous["id"], stamp)
     remember(db, moves, current.epoch + 1)
@@ -123,15 +96,15 @@ def _read(db, key):
     return json.loads(row[0]) if row else {}
 
 
-def _project(path, uid, moves, scope, retained=None):
+def _project(path, uid, moves, scope, retained=None, *, all_originals=False):
     # An export can straddle both commits. Old outcomes are never removed by settlement.
     pending = {}
-    local = {(entry, stamp): result for entry, stamp, result in _local(path, uid, retained, pending)
-             if stamp in moves or scope.get(stamp) == entry}
+    rows = _local(path, uid, retained, pending, all_originals=all_originals)
+    local = {(entry, stamp): result for entry, stamp, result in rows if stamp in moves or scope.get(stamp) == entry}
     # The queue snapshot has closed before any historical originals are read.
     for original, key, verdict in knowledge_retained.recover(path, pending):
-        if original in retained:
-            knowledge_retained._merge(retained[original], key, verdict)
+        if all_originals or original in retained:
+            knowledge_retained._merge(retained.setdefault(original, {}), key, verdict)
     for before, (entry, after, _) in moves.items():
         if (entry, before) in local:
             local.setdefault((entry, after), local[entry, before])
@@ -150,8 +123,8 @@ def imported(repository):
     return records
 
 
-def _local(path, uid, retained, pending):
-    from .knowledge_intake import QueueMismatch, _owner, _queue
+def _local(path, uid, retained, pending, *, all_originals=False):
+    from .knowledge_intake import QueueMismatch, _owner, _queue, check_format
 
     queue = _queue(path, uid)
     if not queue.exists():
@@ -161,24 +134,23 @@ def _local(path, uid, retained, pending):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
+        check_format(db)
         if db.execute("SELECT * FROM owner").fetchall() != [identity] or _owner(queue, uid) != identity:
             raise QueueMismatch()
         if retained is not None:
-            knowledge_retained.collect(db, retained)
+            knowledge_retained.collect(db, retained, all_originals=all_originals)
             pending.update(knowledge_retained.drafts(db))
-        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='summary_outcomes'").fetchone():
-            yield from db.execute("SELECT entry,stamp,result FROM summary_outcomes")
-        else:
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retained_summaries'").fetchone():
-                yield from db.execute("SELECT entry,stamp,'retained' FROM retained_summaries")
-            yield from db.execute(_LEGACY_WAITS)
+        yield from db.execute("SELECT entry,stamp,result FROM summary_outcomes")
 
 
-def transfer(copy, path, uid, inherited, moves, safety="{}"):
-    """Filter before writing bytes. The pair stamp binds ID, original, ordered links and edition."""
-    scope = dict(copy.execute(
-        "SELECT json_extract(source,'$.knowledge.stamp'),json_extract(source,'$.knowledge.id') "
+def transfer(copy, path, uid, inherited, moves, safety="{}", *, stamps: dict[str, tuple[str, str]]):
+    """Settle against original stamps first, then bind outcomes to the projected editions."""
+    target = set(copy.execute(
+        "SELECT json_extract(source,'$.knowledge.id'),json_extract(source,'$.knowledge.stamp') "
         "FROM documents WHERE section='Knowledge'"))
+    if set(stamps.values()) != target:
+        raise ValueError("迁出原件与审核状态不匹配")
+    scope = {before: entry for before, (entry, _) in stamps.items()}
     if not scope:
         return
     records = {stamp: value for stamp, value in _checked(json.loads(inherited)).items() if stamp in scope}
@@ -188,4 +160,33 @@ def transfer(copy, path, uid, inherited, moves, safety="{}"):
     if limited:
         copy.execute("INSERT INTO maintenance VALUES(?,?)", (knowledge_retained.RECORD, encode(limited)))
     if records:
-        copy.execute("INSERT INTO maintenance VALUES(?,?)", (RECORD, encode(_checked(records))))
+        projected = {}
+        for before, value in _checked(records).items():
+            _, stamp = stamps[before]
+            # Two editions may differ only in private fields. A waiting
+            # original must stay suspended even when both project identically.
+            if projected.get(stamp) != "waiting":
+                projected[stamp] = value
+        copy.execute("INSERT INTO maintenance VALUES(?,?)", (RECORD, encode(_checked(projected))))
+
+
+def validate(db: sqlite3.Connection) -> None:
+    """Accept only non-authorizing dispositions tied to pairs in these exported editions."""
+    for name, raw in db.execute("SELECT name,content FROM maintenance WHERE name IN (?,?,?)",
+                                (RECORD, REVIEWS, knowledge_retained.RECORD)):
+        if name == REVIEWS:
+            raise ValueError("迁入包中含有本机审核过渡记录")
+        rows = json.loads(raw)
+        if not rows or encode(rows) != raw:
+            raise ValueError("迁入资料的审核状态不规范")
+        if name == RECORD:
+            pending = set(_checked(rows))
+            for stamp, in db.execute("SELECT json_extract(source,'$.knowledge.stamp') FROM documents "
+                                     "WHERE section='Knowledge'"):
+                pending.discard(stamp)
+            if pending:
+                raise ValueError("迁入资料的理解状态未绑定到已发布原件")
+        else:
+            scope = knowledge_retained.scope(db, raw)
+            if rows != {owner: limits for owner, limits in scope.items() if limits}:
+                raise ValueError("迁入资料的安全记录未绑定到已发布原件")

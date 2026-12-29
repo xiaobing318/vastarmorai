@@ -90,6 +90,7 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     assert (bundle / "docs/environment.md").is_file()
     assert (bundle / "docs/materials-sync.md").is_file()
     assert (bundle / "docs/materials-retrieval.md").is_file()
+    assert (bundle / "docs/conversion.md").is_file()
     assert (bundle / "configure/README.md").is_file()
     assert config["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
     assert config["embeddingServer"]["modelsPreset"] == "./configure/embeddinggemma-2.ini"
@@ -310,6 +311,7 @@ def deployment_source(tmp_path: Path) -> Path:
     (source / "docs/development.md").write_text("开发环境引导说明\n", encoding="utf-8")
     (source / "docs/materials-sync.md").write_text("资料库管理说明\n", encoding="utf-8")
     (source / "docs/materials-retrieval.md").write_text("资料库检索说明\n", encoding="utf-8")
+    (source / "docs/conversion.md").write_text("离线转换工具\n", encoding="utf-8")
     (source / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.md").write_text(
         "[主说明](../../README.md)\n", encoding="utf-8"
     )

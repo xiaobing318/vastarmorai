@@ -70,8 +70,11 @@ def _read(db: sqlite3.Connection, head: database.Head) -> dict:
 
 
 def reviewed(row: dict) -> bool:
-    """Only a bound, independently assessed occurrence may enter manual approval."""
-    return row["method"] == "understanding" and (row.get("proof") or {}).get("stage") == "verify"
+    """Count only located assessments. Acceptance still checks the original and its witness."""
+    proof = row.get("proof") or {}
+    return (row["method"] == "understanding" and proof.get("stage") == "verify"
+            and type(proof.get("evidence")) is int and proof["evidence"] >= 0
+            and bool(proof.get("evidenceDigest")) and not proof.get("withheld"))
 
 
 @dataclass
@@ -85,6 +88,8 @@ class Queue:
     cursor: int = 0
     attachments: dict[str, list[dict]] = field(default_factory=dict)
     linked: set[tuple] = field(default_factory=set)
+    by_path: dict[str, list[str]] = field(default_factory=dict)
+    banned: set[str] = field(default_factory=set)
 
     def peek(self) -> dict | None:
         return self.images[self.cursor] if self.cursor < len(self.images) else None
@@ -100,6 +105,9 @@ class Queue:
                 if position in self.linked:
                     return
             self.items[row["id"]] = row
+            self.by_path.setdefault(row["path"], []).append(row["id"])
+            if row.get("error") or row["status"] == "rejected" and not row.get("opinionOnly"):
+                self.banned.add(row["sha256"])
             self.counts[row["status"]] += 1
             if row["status"] == "pending" and not reviewed(row):
                 self.counts["unverified"] += 1
@@ -138,10 +146,12 @@ class Local:
     dirty: int = 0
     queue: Queue | None = None
     window: ImageWindow | None = None
+    generation: object = field(default_factory=object)
 
     def save(self, *, flush: bool = False) -> None:
         if self.data.get("error"):
             raise ValueError(self.data["error"])
+        self.generation = object()
         self.dirty += 1
         if flush or self.dirty >= 20:
             self.flush()
@@ -443,14 +453,25 @@ def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, st
                 or not isinstance(part.get("pending"), list)):
             continue
         literal = 0
-        if (limited and evidence_projection.valid_inputs(part) and part["pending"] == part.get("candidates")
-                and len(part["pending"]) == part.get("literalCount")):
-            literal = len(part["pending"])
+        issued = set()
+        if limited and evidence_projection.valid_inputs(part):
+            values = part.get("candidates", [])
+            if part["pending"] == values and len(values) == part.get("literalCount"):
+                literal = len(values)
+            elif (None in values and len(values) == part.get("literalCount")
+                  and part["pending"] == [text for text in values if text is not None]):
+                # A portable edition can have omitted earlier occurrences.
+                # Only an already issued proof can reopen its revocation action.
+                approved = evidence_projection.approved(part, copy["binding"])
+                issued = {row["index"] for row in source.get("reviewedFacts", ())
+                          if row.get("kind") == "fact" and row.get("status") == "approved"
+                          and type(row.get("index")) is int and row.get("proof")
+                          and approved.get(row["index"]) == row["proof"]}
         proofs = {}
         for other in (False, True) if native is None else (native,):
             for kind, index, text in official_evidence.candidates(part, native=other):
                 if limited and not (kind == "record" and frame_key(part) in optional
-                                    or kind == "fact" and 0 <= index < literal):
+                                    or kind == "fact" and (0 <= index < literal or index in issued)):
                     continue
                 if (not text.strip() or len(text) > 4096 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text)):
                     continue
@@ -478,6 +499,14 @@ def proposals(path: str, title: str, raw: str, source: dict, links: dict[str, st
                     basis = f"压缩包内的 {part['name']}。{basis}"
                 row.update(error=error, basis="请对照原件及上下文核对理解副本的候选。 " + basis)
                 result = candidate(item, row, copy["processor"])
+                if ("proof" not in row and evidence_projection.is_inference(part, kind, index)
+                        and isinstance(part.get("proofs"), list) and evidence_projection.valid_inputs(part)
+                        and all(isinstance(p, dict) and (p.get("kind"), p.get("index")) != (kind, index)
+                                for p in part["proofs"])):
+                    # A missing verdict cannot authorize a fact. Retain the real numbered
+                    # occurrence for a refusal or a new reading without fabricating a review.
+                    result["_viewpoint"] = dict(evidence_projection.reference(part, kind, index), kind=kind,
+                                                origin=evidence_projection.origin(part, copy["binding"]))
                 reasons = part.get("deferred", {})
                 if isinstance(reasons, dict) and isinstance(reasons.get(text), str):
                     result["deferred"] = reasons[text]
@@ -552,12 +581,14 @@ def revocation_origins(db: sqlite3.Connection, withdrawn: dict[str, str]) -> lis
     return list(origins.values())
 
 
-def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict) -> None:
+def _propose(queue: Queue, cache: dict, withdrawn: dict, row: dict, part=None) -> None:
     claims = prior_claims(row)
     if any(k in withdrawn for k in claims):
         row["status"] = "revoked"
     elif row["id"] in cache["rejected"] or any(k in cache["rejected"] for k in claims):
         row["status"] = "rejected"
+    elif cache.get("denials") and cache["denials"].opinion(row, part):
+        row.update(status="rejected", opinionOnly=True)
     queue.add(row)
 
 
@@ -591,6 +622,8 @@ def _image(queue: Queue, cache: dict, withdrawn: dict, item: dict, source: dict,
 
 def complete(db: sqlite3.Connection, slot: Local, queue: Queue, item: dict, text: str, error: str) -> None:
     """Recheck the processed image's live attachment without reading unrelated documents."""
+    from . import veto
+
     current = db.execute(
         "SELECT title,source,metadata FROM documents JOIN links USING(version,path) "
         "JOIN assets ON assets.version=links.version AND assets.url=links.url "
@@ -606,17 +639,21 @@ def complete(db: sqlite3.Connection, slot: Local, queue: Queue, item: dict, text
     image = {"text": "" if error else text.strip(), "error": error}
     slot.data["images"][item["id"]] = image
     slot.data["model"] = queue.model
-    _image(queue, slot.data, revoked(db), verified, source, image)
+    denied = {"rejected": slot.data["rejected"].keys() | veto.rejected(db)}
+    _image(queue, denied, revoked(db), verified, source, image)
     queue.cursor += 1
     slot.save(flush=not queue.peek())
 
 
 def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str, *, fresh: bool = False) -> Queue:
     """Reattach proposals to the exact active revision once, never carry a queue across a switch."""
+    from . import veto
+
     model = model or slot.data.get("model", "")
     if not fresh and slot.queue and (slot.queue.revision, slot.queue.model) == (head.revision, model):
         return slot.queue
-    cache = slot.data
+    denials = veto.index(db)
+    cache = {**slot.data, "rejected": slot.data["rejected"].keys() | denials.rejected, "denials": denials}
     queue = Queue(head.revision, model, {}, (), 0, Counter())
     images = []
     withdrawn = revoked(db)
@@ -650,12 +687,12 @@ def collect(db: sqlite3.Connection, head: database.Head, slot: Local, model: str
             by_input.setdefault(fact["input"], []).append(fact)
         if source.get("understanding"):
             digests = {url: info["sha256"] for url, info in links[path].items()}
-            for row in understanding_rows(path, title, raw, source, digests):
+            for part, _, row in proposals(path, title, raw, source, digests):
                 for fact in by_input.get(row["input"], ()):
                     if any(k in withdrawn for k in veto_claims(fact)):
                         fact["status"] = "revoked"
                     queue.add(fact)
-                _propose(queue, cache, withdrawn, row)
+                _propose(queue, cache, withdrawn, row, part)
         for item in inputs(path, title, source, links[path]):
             token = item["input"]
             confirmed = by_input.get(token, ())

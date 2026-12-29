@@ -183,6 +183,19 @@ def write_state(root: Path, value: dict[str, Any]) -> None:
     write_json(root / "runtime.json", value)
 
 
+def matches_state(root: Path, value: dict[str, Any]) -> bool:
+    """Skip only an unchanged runtime file. Missing or damaged records need a fresh atomic write."""
+    expected = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")
+    try:
+        path = checked_path(root / "runtime.json")
+        with path.open("rb") as stream:
+            if stream.read(len(expected) + 1) != expected:
+                return False
+            return os.path.samestat(os.fstat(stream.fileno()), checked_path(path).lstat())
+    except (FileNotFoundError, PermissionError):
+        return False
+
+
 class LauncherLock:
     """Keep the lock inode stable so waiting clients cannot lock a deleted file."""
 

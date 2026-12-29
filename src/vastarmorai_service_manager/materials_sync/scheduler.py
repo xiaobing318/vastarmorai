@@ -89,6 +89,9 @@ class Scheduler:
         self.vision: VisionRuntime | None = None
         self.intake: Intake | None = None
         self._stop = threading.Event()
+        self.reviews_ready = threading.Event()
+        self.reviews_ready.set()
+        self.interrupted_review: str | None = None
         self._lock = threading.Lock()
         self._timer = threading.Thread(target=self._loop, name="materials-schedule", daemon=True)
         self._worker: threading.Thread | None = None
@@ -326,13 +329,18 @@ class Scheduler:
         try:
             from . import engine
 
-            targets = self.publisher.capture()
+            # A missing reader must not prevent a verified denial from becoming effective.
+            # A rejection with no replacement version needs no reader reservation.
+            negative = action == "review" and review is not None and review["action"] in ("reject", "revoke")
+            targets = None if negative else self.publisher.capture()
             head = self.repository.head()
-            if not targets.readers or self._cancelled():
+            if (not negative and not targets.readers) or self._cancelled():
                 raise CancelledError
             if action == "rollback":
                 if target is None or revision != head.revision:
                     raise RuntimeError("资料版本已变化")
+                if self.intake and self.intake.urgent(decisions_only=True):
+                    raise CancelledError
                 report = {"candidate": self.repository.prepare_rollback(target), "complete": True}
             elif action == "review" and review is not None:
                 from . import reviews
@@ -362,7 +370,26 @@ class Scheduler:
             if version is not None:
                 if action == "check":
                     raise RuntimeError("仅检查任务不得发布候选资料")
-                self.publisher.publish(targets, head.active, version, self._cancelled, task=task, report=report)
+                if negative:
+                    targets = self.publisher.capture()
+                    if not targets.readers or self._cancelled():
+                        raise CancelledError
+                guard = {}
+                if action == "rollback" and self.intake:
+                    guard["activation"] = self.intake.revision_cutover
+                elif review is not None and review["action"] == "approve" and self.intake:
+                    from . import review_ledger
+
+                    @contextmanager
+                    def approval():
+                        # Serialize the final pointer change with a sheet refusal,
+                        # leaving both preload rounds free of the intake lock.
+                        with self.intake.revision_cutover():
+                            review_ledger.check_approval(self.repository, review["revision"])
+                            yield
+
+                    guard["activation"] = approval
+                self.publisher.publish(targets, head.active, version, self._cancelled, task=task, report=report, **guard)
             if version is not None or report.get("complete"):
                 result = "success"
             if not report.get("complete"):

@@ -21,9 +21,9 @@ type _Snapshot = tuple[int, tuple[_Target, ...]]
 
 
 async def read_health(client: httpx.AsyncClient, url: httpx.URL, trace: Callable | None, *,
-                      headers: dict[str, str] | None = None) -> dict:
+                      headers: dict[str, str] | None = None, method: str = "GET") -> dict:
     request = httpx.Request(
-        "GET", url, headers={"Accept-Encoding": "identity", **(headers or {})},
+        method, url, headers={"Accept-Encoding": "identity", **(headers or {})},
         extensions={"trace": trace} if trace else {},
     )
     response = await client.send(request, stream=True)

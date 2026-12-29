@@ -37,6 +37,7 @@ from vastarmorai_mcp_runtime.paths import home_lease
 from vastarmorai_service_manager import state, update_package, updater
 from vastarmorai_service_manager.admin_auth import API_PATH
 from vastarmorai_service_manager.config import validate_configuration_data
+from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
 from vastarmorai_service_manager.materials_sync import knowledge_intake, knowledge_store, knowledge_worker, ownership
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
@@ -331,7 +332,7 @@ def _round_trip(root: Path, previous: Path, current: Path, base: str, version: s
         stage_test_launchers(bundle, expected)
         assert smoke.command(cli, ["--Version"], root, env).strip() == "vastarmorai-cli " + expected
         template = validate_configuration_data(json.loads((bundle / "defaults/vastarmorai.json").read_bytes()))
-        assert template["configurationVersion"] == 5
+        assert template["configurationVersion"] == CONFIGURATION_VERSION
     profile()
     raw = prepare(root, old, env, current=True)
     profile()

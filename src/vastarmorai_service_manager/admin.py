@@ -13,14 +13,14 @@ from typing import Any, Protocol
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vastarmorai_mcp_websearch import engines
 
-from .admin_auth import API_PATH, COOKIE_NAME, SESSION_SECONDS, AdminAuth, AdminError
+from .admin_auth import API_PATH, COOKIE_NAME, SESSION_SECONDS, AdminAuth, AdminError, Session
 from .admin_logs import RunLogs, log_routes
 from .providers import is_service_id
 from .request_gate import WriteGate, Writes
@@ -31,6 +31,7 @@ KNOWLEDGE_UPLOAD = API_PATH + "/materials-sync/knowledge/upload"
 
 class Controller(Protocol):
     def admin_snapshot(self) -> dict[str, dict[str, Any]]: ...
+    def resource_snapshot(self) -> dict: ...
     def admin_command(self, action: str, service_id: str, payload: dict) -> None: ...
 
 
@@ -56,7 +57,7 @@ class LocalAccess:
         suffix = "" if self.default_port else f":{port}"
         self.hosts = {"127.0.0.1" + suffix, "localhost" + suffix}
 
-    def guard(self, request: Request) -> None:
+    def guard(self, request: Request) -> Session | None:
         host = _single_header(request, "host").lower()
         if self.default_port:
             host = host.removesuffix(":80")
@@ -88,14 +89,22 @@ class LocalAccess:
             csrf = _single_header(request, "x-csrf-token")
             if not csrf.isascii() or not hmac.compare_digest(csrf, session.csrf):
                 raise AdminError(403, "invalid_csrf")
+        return session
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         request = Request(scope)
+        owner = None
 
         async def send_safe(message: Message) -> None:
+            # A worker may have finished after logout or a password change.
+            # Check the original session again when handing off headers and body.
+            if owner is not None and not owner.active:
+                if message["type"] == "http.response.start":
+                    raise AdminError(401, "login_required")
+                raise ClientDisconnect
             if message["type"] == "http.response.start":
                 message.setdefault("headers", []).extend([
                     (b"cache-control", b"no-store"),
@@ -106,9 +115,14 @@ class LocalAccess:
             await send(message)
 
         try:
-            self.guard(request)
+            session = self.guard(request)
+            if request.method in {"GET", "HEAD"} and request.url.path.startswith(API_PATH + "/materials-sync/"):
+                owner = session
             await self.app(scope, receive, send_safe)
         except AdminError as exc:
+            if owner is not None and not owner.active:
+                exc = AdminError(401, "login_required")
+            owner = None
             await _error(exc)(scope, receive, send_safe)
 
 
@@ -269,6 +283,15 @@ class AdminAPI:
             "defaultAutoEngineOrder": list(engines.DEFAULT_AUTO_ORDER),
         })
 
+    async def resources(self, request: Request) -> Response:
+        # Never turn a browser refresh into a probe of the model or gateway.
+        if request.query_params:
+            raise AdminError(400, "invalid_fields")
+        try:
+            return await run_in_threadpool(lambda: JSONResponse(self.controller.resource_snapshot()))
+        except (RuntimeError, ValueError, OSError):
+            raise AdminError(503, "resources_unavailable") from None
+
     async def analytics(self, request: Request) -> Response:
         text = request.query_params.get("year")
         if text is not None and (not text.isascii() or not text.isdigit() or len(text) > 4 or int(text) < 1):
@@ -337,6 +360,7 @@ def create_admin_app(controller: Controller, config_path: Path, state_directory:
         Route(API_PATH + "/password", api.password, methods=["POST"]),
         Route(API_PATH + "/gateway-settings", api.gateway_settings, methods=["GET", "PUT"]),
         Route(API_PATH + "/services", api.services),
+        Route(API_PATH + "/resources", api.resources),
         Route(API_PATH + "/analytics", api.analytics),
         *materials.routes(),
         verification_route(controller),

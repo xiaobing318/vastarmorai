@@ -7,13 +7,12 @@ import json
 import httpx
 import pytest
 
+from tests.document_inputs import document, mock_upload, scan_pdf
 from tests.pipeline_responses import staged
-
-from tests import knowledge_samples
 from tests.test_knowledge_files import _mixed_pdf, _picture, _record
 from tests.test_knowledge_understand import _stream
 from vastarmorai_service_manager.materials_sync import knowledge_worker as worker
-from vastarmorai_service_manager.materials_sync.knowledge_files import _MAX_TEXT
+from vastarmorai_service_manager.materials_sync.knowledge_files import SUPPORTED_SUFFIXES, _MAX_TEXT
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 
@@ -56,11 +55,17 @@ def _text():
     return {"name": "测试.txt", "data": data, "related": {}}
 
 
-async def test_all_formats_use_one_model_decision_even_when_the_source_contains_text():
+@pytest.mark.parametrize("suffix", [*sorted(SUPPORTED_SUFFIXES), "scan", "url"])
+async def test_all_formats_use_one_model_decision_even_when_the_source_contains_text(suffix):
     pytest.importorskip("PySide6.QtPdf")
-    sources = knowledge_samples.samples()
-    sources.update({"文档.markdown": b"   ", "入口.htm": b"<p>sample</p>", "照片.jpeg": _picture("JPEG"),
-                    "https://example.invalid/article": b"<p>online</p>"})
+    if suffix == "url":
+        name, data = "https://example.invalid/article", b"<p>text</p>"
+    elif suffix == "scan":
+        name, data = "scan.pdf", scan_pdf()
+    else:
+        name = "输入" + suffix
+        data = b"   " if suffix == ".markdown" else document(suffix, "Text")
+    item = mock_upload(name, data)
     sent = []
 
     def respond(request):
@@ -78,15 +83,16 @@ async def test_all_formats_use_one_model_decision_even_when_the_source_contains_
             return await request(client, 0)
 
         with worker.understand.vision_model.reasoning("low"):
-            for name, data in sources.items():
-                item = {"name": name, "data": data, "related": {}}
-                pending = worker.initial(item, lambda: False)
-                assert not pending["fragments"]
-                with pytest.raises(EmptyMaterial) as empty:
-                    await worker.interpret(item, pending, {}, {"text": "t", "visual": "v"},
-                                           generate, lambda _: None, lambda: False)
-                assert len(empty.value.skipped) == 1 and sent.pop() == pending["hasVisual"]
-                assert not sent
+            pending = worker.initial(item, lambda: False)
+            assert not pending["fragments"]
+            with pytest.raises(EmptyMaterial) as empty:
+                await worker.interpret(item, pending, {}, {"text": "t", "visual": "v"},
+                                       generate, lambda _: None, lambda: False)
+    if suffix == ".pptx":
+        assert empty.value.skipped == ["幻灯片 1", "幻灯片 1 整页"]
+        assert sent == [False, True] and pending["hasVisual"]
+    else:
+        assert len(empty.value.skipped) == 1 and sent == [pending["hasVisual"]]
 
 
 @pytest.mark.parametrize("recover", [True, False])

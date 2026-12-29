@@ -342,6 +342,8 @@ async def test_native_records_use_original_occurrences_and_never_the_preview_sam
     await query(live, 2, device="H100", match=False)
     await query(tools(_export(repo, tmp_path)), 2, match=True)
     _publish(repo, _request(repo, "reject", items[0]["id"]))
+    latest = next(row for row in reviews.listing(repo)["items"] if row["id"] == items[2]["id"])
+    assert not latest.get("error") and latest["proof"]["evidence"] == 2
     _publish(repo, _request(repo, "approve", items[2]["id"]))
     _publish(repo, _request(repo, "revoke", items[1]["id"]))
     part, = repo.snapshot().official[KEY]["fragments"]
@@ -365,6 +367,9 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
 
     records = [measurement(concurrency=i, median=n) for i, n in ((7, 151), (7, 152), (8, 153), (8, 153), (9, 154))]
     records.append(measurement(gpu="RX 9070 XT", concurrency=8, median=155))
+    records.append(measurement(gpu="8060S", median=156))
+    records.extend([measurement(gpu="8060S", metric="latency_s", median=8060),
+                    measurement(metric="latency_s", median=8060)])
     repo = await _native_chart(site, records)
 
     async def answer(operation):
@@ -381,6 +386,39 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
     first, last = result["content"].splitlines()
     assert "原生记录 3" in first and "153 tokens/s" in first
     assert "原生记录 5" in last and "154 tokens/s" in last
+    for lookup, expected in [
+        (query + "为153 tokens/s", {153}), (query + "为154 tokens/s", {154}),
+        (query + "是不是23 tps", set()), (query + "是不是23", set()),
+        (query + "等于153 tokens/s", {153}), ("153 tokens/s 是不是 R9700 的总吞吐量", {153}),
+        ("8060S 双卡批量总吞吐量", {156}), ("8060S 双卡批量总吞吐量为153 tokens/s", set()),
+        ("型号为8060S 双卡批量总吞吐量", {156}), ("设备是8060S 双卡批量总吞吐量", {156}),
+        ("设备 135，" + query + "为153 tokens/s", set()), ("订单编号 135 " + query, set()),
+        ("显卡型号 R9700 和 RX 9070 XT 双卡批量总吞吐量为155 tokens/s", {155}),
+        ("R9700 和 RX 9070 XT 模型 Cedar-V5 双卡批量总吞吐量为153 tokens/s", set()),
+        ("RX 9070 XT 和 R9700 双卡 模型 Cedar3 批量总吞吐量为155 tokens/s", set()),
+        ("R9700 和 RX 9070 XT 双卡 模型 Qwen4 批量总吞吐量为153 tokens/s", {153}),
+        ("R9700 和 RX 9070 XT 双卡 不含 Q6_K 的批量总吞吐量为153 tokens/s", set()),
+        ("模型 晨光，" + query + "为153 tokens/s", set()),
+        ("设备 R9700甲，双卡批量总吞吐量为153 tokens/s", set()),
+        ("显卡型号 RX 9070 XT乙，双卡批量总吞吐量为155 tokens/s", set()),
+        ("GPU 型号 Qwen4，" + query, set()),
+        ("工位 135，" + query, set()), ("订单编号 2026-001 " + query, set()),
+        ("R9700，工位 甲泵，双卡批量总吞吐量", set()), ("R9700，工位：甲泵，双卡批量总吞吐量", set()),
+        ("显卡型号 Qwen4，" + query, set()), ("模型 R9700，" + query, set()),
+        ("模型 Qwen4，显卡型号 " + query + "为153 tokens/s", {153}),
+        ("请核读原件，156 tokens/s 是 8060S 的总吞吐量吗", {156}),
+        (query + "的最高值是多少", set()), (query + "为153 tps", set()),
+        (query + "为153 W", set()), (query + "为23 tokens/s", set()),
+        ("R9700 和 RX 9070 XT 双卡批量总吞吐量为155 tokens/s", {155}),
+        ("R9700 和 RX 9070 XT 双卡批量总吞吐量为153 tokens/s", {153}),
+        ("R9700 双卡批量总吞吐量为153 tokens/s 和 RX 9070 XT 双卡批量总吞吐量为155 tokens/s", {153, 155}),
+    ]:
+        for reader in (index, DatabaseIndex(settings)):
+            found = reader.search(category, lookup)
+            assert {n for n in range(151, 157) if f"{n} tokens/s" in str(found["results"])} == expected, lookup
+    for device in ("8060S", "R9700"):
+        row, = index.search(category, f"{device} 双卡延迟为8060s")["results"]
+        assert f"{device} × 2" in row["content"] and row["content"].count("8060 秒") == 1
     for other in ("R9700 质保", "R9700 并发7 批量总吞吐量", "R9700 三卡批量总吞吐量"):
         assert "tokens/s" not in str(index.search(category, other))
     short = DatabaseIndex(replace(settings, per_result_character_limit=len(first) + 5))
@@ -414,6 +452,8 @@ async def test_original_record_must_match_the_occurrence_before_manual_approval(
     part, = draft["fragments"]
     part["records"][0]["concurrency"] = 47
     part["proofs"][0]["digest"] = evidence_projection.digest(part["records"][0])
+    # A matching digest on the altered copy still cannot replace the archived native record.
+    part["proofs"][0]["evidenceDigest"] = part["proofs"][0]["digest"]
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={KEY: draft}), parent)
     row, = reviews.listing(repo)["items"]
@@ -432,8 +472,10 @@ async def test_manual_observation_decision_rebuilds_only_the_verified_visual_des
     _copy(repo, location="图片 总览", name="poster.png", _observations=[scene])
 
     async def answer(operation):
-        assert operation.purpose == "verify"
-        return json.dumps({"blocked": False, "facts": [], "observations": []})
+        if operation.purpose == "verify":
+            return json.dumps({"blocked": False, "facts": [], "observations": [scene]})
+        assert operation.purpose == "align"
+        return response((0, 0, "uncertain"))
 
     await _approve_copy(repo, KEY, answer)
     item, = reviews.listing(repo)["items"]

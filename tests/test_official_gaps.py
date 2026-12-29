@@ -6,6 +6,7 @@ import pytest
 
 from tests.pipeline_responses import staged
 
+from tests.portable_materials import localize
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _KEY, repo
 from tests.test_knowledge_worker import service
@@ -46,6 +47,30 @@ def _answers(monkeypatch, issues):
     monkeypatch.setattr(official.understand, "understand", read)
     monkeypatch.setattr(official.understand, "synthesize", overview)
     return calls
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_switch_attachments_before_publication_keeps_each_reading_budget(repo, worker, monkeypatch, blocked):
+    pytest.importorskip("PySide6.QtPdf")
+    engine, probe = worker
+    _attach(repo, _PDF, _pdf())
+    previous = repo.head().active
+    _select(engine.vision, "low")
+    calls = _answers(monkeypatch, {_ONE: EmptyMaterial, _TWO: MissingSummary(_TWO, blocked=blocked)})
+    official.request(engine.scheduler, repo.head().revision)
+    for _ in range(2):
+        assert await engine.step(probe)
+    assert calls[_ONE] == 1 and calls[_TWO] == 2 and repo.head().active == previous
+    _attach(repo, _IMAGE, _picture(width=90))
+    await drain(restart(engine), probe)
+    assert repo.sources()[_KEY]["understanding"]["state"] == "ready"
+    repo.rollback(previous)
+    official.request(engine.scheduler, repo.head().revision)
+    await drain(restart(engine), probe)
+    assert (calls[_ONE], calls[_TWO]) == (1, 3)
+    skipped = repo.sources()[_KEY]["understanding"]["skipped"]
+    assert [(g["reason"], g["attempts"]) for g in skipped] == [("empty", 1), ("missing", 3)]
+    assert (skipped[-1].get("safety") == "blocked") == blocked
 
 
 @pytest.mark.parametrize("single", [True, False])
@@ -94,6 +119,7 @@ async def test_switch_before_and_after_cutover_then_export_and_rollback(repo, wo
 
     restored = Repository(tmp_path / "迁入 样本.sqlite3")
     backup.export_database(repo.path, restored.path, version=repo.head().active if single else None)
+    localize(restored.path)
     restored.initialize(tmp_path / "unused")
     migrated, ready = worker_factory(restored, monkeypatch)
     migrated.vision.identities["text"] = "import"

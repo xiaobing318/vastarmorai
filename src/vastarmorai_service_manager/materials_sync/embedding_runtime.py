@@ -111,12 +111,13 @@ class _HealthMonitor:
 
     def __init__(self, child: processes.ManagedProcess, settings: EmbeddingSettings,
                  worker: tuple[int, int, float], gate: IdleGate,
-                 background: Callable[[], None] | None = None):
+                 background: Callable[[], None] | None = None, *, verified: Callable[[], None] | None = None):
         self.child = child
         self.settings = settings
         self.worker = worker
         self.gate = gate
         self.background = background
+        self.verified = verified
         self._next = time.monotonic() + 5
         self._failures = 0
 
@@ -131,6 +132,8 @@ class _HealthMonitor:
             if _resident(self.child, self.settings) != self.worker:
                 raise RuntimeError("嵌入模型进程已更改")
             self._failures = 0
+            if self.verified is not None:
+                self.verified()
         except (OSError, http.client.HTTPException) as exc:
             # Saturated foreground traffic may delay a probe.
             self._failures = self._failures + 1 if self.gate.ready(1) else 0
@@ -160,14 +163,28 @@ class EmbeddingRuntime:
         self._knowledge_waiting = 0.0
         self._indexed_revision = None
         self._image_retry = 0.0
+        self._resource_limits: dict[str, int] = {}
+        self._resource_generation = 0
         self._placement("", "", 0, "")
         self._report("waiting" if enabled else "disabled", 0, 0, "等待资料服务启动" if enabled else "")
 
-    def _placement(self, model: str, device: str, dimensions: int, reason: str, digest: str = "") -> None:
+    def _placement(self, model: str, device: str, dimensions: int, reason: str, digest: str = "",
+                   *, limits: dict[str, int] | None = None) -> None:
         with self._lock:
+            if not digest:
+                self._resource_limits = limits or {}
+                if limits is not None:
+                    self._resource_generation += 1
+            self._resource_at, self._resource_stamp = time.time(), time.monotonic()
             self._details = {"embeddingModel": model, "embeddingDevice": device,
                              "embeddingDimensions": dimensions, "embeddingReason": reason}
             self._digest = digest
+
+    def _verified(self) -> None:
+        # A long indexing batch or a deferred health check must not renew the observation.
+        with self._lock:
+            if self._digest and not self._retiring:
+                self._resource_at, self._resource_stamp = time.time(), time.monotonic()
 
     def capacity_identity(self) -> list[str | int]:
         """Bind calibration to the probed worker, including projector and preset options."""
@@ -187,6 +204,23 @@ class EmbeddingRuntime:
         with self._lock:
             return {"hybridStatus": self.status, "indexProgress": dict(self.progress),
                     "knowledgeIndex": dict(self._knowledge) or None, **self._details}
+
+    def resource_model(self) -> dict | None:
+        """Use the embedding worker's verified placement, without scraping its private router."""
+        with self._lock:
+            if not self.enabled or self._stop.is_set():
+                return None
+            name = self._details["embeddingModel"] or "Embedding"
+            if self._retiring or time.monotonic() - self._resource_stamp > 15:
+                status = "unavailable"
+            elif self._digest:
+                status = "loaded"
+            elif self.status == "starting":
+                status = "loading"
+            else:
+                status = "unavailable"
+            return {"name": name, "at": self._resource_at, "status": status,
+                    "generation": f"embedding-{self._resource_generation}", **self._resource_limits}
 
     def _knowledge_progress(self, value: dict) -> None:
         with self._lock:
@@ -441,7 +475,9 @@ class EmbeddingRuntime:
         config = manager.config
         options = config.raw["embeddingServer"]
         full, text = (digest, None) if isinstance(digest, str) else digest
-        self._placement(preset.name, device or "CPU", 0, reason)
+        limits = {field: int(preset.options[key]) for field, key in
+                  (("slots", "parallel"), ("context", "ctx-size")) if key in preset.options}
+        self._placement(preset.name, device or "CPU", 0, reason, limits=limits)
         self._report("starting", 0, 0, "正在加载嵌入模型")
         if not self._await_vision_release():
             return
@@ -482,7 +518,8 @@ class EmbeddingRuntime:
                                            self._knowledge_progress, image_retry=self._image_retry,
                                            permits=lambda revision: pixel_access.current(self._scheduler, revision),
                                            parallelism=parallelism, log=self.log)
-                monitor = _HealthMonitor(child, settings, worker, gate, lambda: self._advance_knowledge(knowledge, gate))
+                monitor = _HealthMonitor(child, settings, worker, gate, lambda: self._advance_knowledge(knowledge, gate),
+                                         verified=self._verified)
                 run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
                           self._report, lambda: self._idle(gate), log=self.log,
                           monitor=monitor, parallelism=parallelism, indexed_revision=self._indexed)
@@ -505,6 +542,7 @@ class EmbeddingRuntime:
                     self._retire(child)
                     with self._lock:
                         self._digest = ""
+                        self._resource_limits = {}
                         self._retiring = False
 
     def _retire(self, child: processes.ManagedProcess | None) -> None:

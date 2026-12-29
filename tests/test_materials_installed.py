@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -17,8 +19,130 @@ from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
+@pytest.mark.parametrize("single", [False, True])
+def test_fresh_profile_uses_real_import_cli_before_any_model_or_server(tmp_path, monkeypatch, single):
+    from tests import materials_capture as capture, materials_exchange as exchange
+    from vastarmorai_service_manager.materials_sync import backup, ownership, portable
+
+    commands = []
+
+    def command(cli, arguments, root, env, **kwargs):
+        if arguments[0] == "--Start":
+            raise InterruptedError("stop before starting")
+        assert arguments[0] in {"--Version", "--Initialize", "--ImportMaterials"}
+        commands.append(arguments)
+        return subprocess.run([cli, "-IB", "-m", "vastarmorai_service_manager", *arguments],
+                              cwd=root, env=env, timeout=30, capture_output=True, text=True,
+                              encoding="utf-8", check=True).stdout
+
+    monkeypatch.setattr(installed.smoke, "command", command)
+    monkeypatch.setattr(installed.smoke, "deployment_ports", lambda n: range(12341, 12341 + n))
+    monkeypatch.setattr(installed, "_loopback_ports", lambda ports: None)
+    monkeypatch.setattr(installed.model_presets, "expected", lambda *args: {})
+    with installed.workspace(tmp_path, "materials-dry-") as work:
+        original = exchange.initialize(work / "原件")
+        source = work / "资料库.sqlite3"
+        backup.export_database(original.path, source, version=original.head().active if single else None)
+        transfer = portable.inspect_file(source)
+        assert transfer.complete is not single
+        root = work / "隔离 服务"
+        args = SimpleNamespace(live=True, installed=False, materials_only=True, capture_originals=not single,
+                               frozen_sha256=transfer.sha256, frozen_complete=not single, full_update=False,
+                               hybrid=False, latency=False, models_root=work, llama_install=work,
+                               model=installed.model_presets.DEFAULT)
+        with pytest.raises(InterruptedError, match="stop before starting"):
+            with installed.deployment(Path(sys.executable), root, args, source):
+                pytest.fail("Unexpected deployment")
+        assert commands == [["--Version"], ["--Initialize"], ["--ImportMaterials", str(source)]]
+        config = root / "home/config/vastarmorai.json"
+        target = state.data_dir(config, base=root / "home/data") / "materials.sqlite3"
+        head = versions.imported_snapshot(source, target).head
+        assert head.uuid != transfer.uuid and head.epoch == installed.database.head(source).epoch + 1
+        assert capture.inventory(source) == capture.inventory(target)
+        assert portable.inspect_file(source) == transfer
+        assert ownership.registered(target, ownership.registration(target))
+        assert not ownership.is_owned(target)
+        assert not state.read_state(state.state_dir(config, base=root / "home/state"))
+        with pytest.raises(ValueError, match="重启"):
+            with installed.deployment(Path(sys.executable), root, args, source, restart=("private", None)):
+                pytest.fail("Frozen inputs may only be imported once")
+        assert len(commands) == 3
+    assert not work.exists()
+
+
+def test_both_export_scopes_include_sealed_frames_and_exclude_private_drafts(tmp_path):
+    from tests import materials_exchange_fixture as fixture
+    from tests.portable_materials import localize
+    from vastarmorai_service_manager.materials_sync import backup
+
+    seed = tmp_path / "seed"
+    (seed / _KEY).parent.mkdir(parents=True)
+    (seed / _KEY).write_text(_DOCUMENT, encoding="utf-8", newline="")
+    (seed / "Products/图.png").write_bytes(_IMAGE)
+    repo = Repository(tmp_path / "materials.sqlite3")
+    repo.initialize(seed)
+    fixture.publish(repo)
+    for selected in (None, repo.head().active):
+        target = tmp_path / f"export-{selected}.sqlite3"
+        backup.export_database(repo.path, target, version=selected)
+        versions.validate_export(repo.path, target, selected)
+        fixture.verify_copy(Repository(target))
+        localize(target)
+        fixture.verify_reread(Repository(target))
+
+
+@pytest.mark.parametrize("fault", ["", "owner", "login", "write"])
+def test_long_session_renews_before_sending_and_never_repeats_writes(monkeypatch, capsys, fault):
+    now, checks, logins, writes = [0], [], [], []
+    monkeypatch.setattr(installed, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def verify():
+        checks.append(now[0])
+        if fault == "owner" and len(checks) > 1:
+            raise ValueError("instance changed")
+
+    def request(message):
+        if message.url.path == admin_auth.API_PATH + "/login":
+            assert json.loads(message.content) == {"password": "private-password"}
+            logins.append(now[0])
+            if fault == "login" and len(logins) > 1:
+                return httpx.Response(401)
+            cookie = f"session=private-cookie-{len(logins)}; Path=/; HttpOnly"
+            return httpx.Response(200, headers={"Set-Cookie": cookie},
+                                  json={"authenticated": True, "csrfToken": f"private-csrf-{len(logins)}"})
+        assert message.headers["Cookie"] == f"session=private-cookie-{len(logins)}"
+        if message.url.path == installed.API + "/export":
+            assert "X-CSRF-Token" not in message.headers
+            return httpx.Response(403)
+        assert message.headers["X-CSRF-Token"] == f"private-csrf-{len(logins)}"
+        if message.method == "POST":
+            writes.append(message.content)
+            return httpx.Response(401 if fault == "write" else 202)
+        return httpx.Response(200)
+
+    with installed.AdminClient("http://127.0.0.1:8010", verify, transport=httpx.MockTransport(request)) as client:
+        client.login("private-password")
+        now[0] = 6 * 3600 - 1
+        client.get(installed.API + "/status").raise_for_status()
+        assert logins == [0]
+        now[0] += 1
+        if fault in {"owner", "login"}:
+            with pytest.raises(ValueError if fault == "owner" else httpx.HTTPStatusError):
+                client.post(installed.API + "/update", json={})
+            assert not writes and len(logins) == (1 if fault == "owner" else 2)
+        else:
+            result = client.post(installed.API + "/update", json={})
+            assert result.status_code == (401 if fault == "write" else 202)
+            assert writes == [b"{}"] and logins == [0, 6 * 3600]
+            for hour in (8, 18, 24):
+                now[0] = hour * 3600
+                client.get(installed.API + "/status").raise_for_status()
+            assert logins == checks == [0, 6 * 3600, 18 * 3600, 24 * 3600]
+    assert "private-" not in "".join(capsys.readouterr())
+
+
 @pytest.mark.parametrize("materials_only", [True, False])
-def test_materials_only_starts_with_local_runtime_settings(monkeypatch, tmp_path, materials_only):
+def test_isolated_profiles_start_with_local_runtime_settings(monkeypatch, tmp_path, materials_only):
     private = ("AWS_SECRET_ACCESS_KEY", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
                "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DBUS_SESSION_BUS_ADDRESS", "HF_TOKEN", "CUSTOM_CREDENTIAL",
                "HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy")
@@ -31,7 +155,7 @@ def test_materials_only_starts_with_local_runtime_settings(monkeypatch, tmp_path
     def inspect(cli, command, root, env):
         assert command == ["--Initialize"]
         names = {name.upper() for name in env}
-        assert all((name.upper() in names) != materials_only for name in private)
+        assert not {name.upper() for name in private}.intersection(names)
         assert all(env[name] == value for name, value in runtime.items())
         assert env["LLAMA_API_KEY"] == "temporary"
         assert "LLAMA_ARG_N_PREDICT" not in env and "LLAMA_API_KEY_FILE" not in env
@@ -70,6 +194,25 @@ async def test_installed_full_update_uses_the_running_budget(monkeypatch, settin
     with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(request)) as client:
         with pytest.raises(TimeoutError, match=f"{minutes} minute"):
             await installed.full_update(client, "http://localhost", tmp_path, manual=False)
+
+
+def test_reader_requires_a_verified_source_in_the_current_publication(tmp_path):
+    seed = tmp_path / "seed"
+    (seed / _KEY).parent.mkdir(parents=True)
+    (seed / _KEY).write_text(_DOCUMENT, encoding="utf-8")
+    (seed / "Products/图.png").write_bytes(_IMAGE)
+    repo = Repository(tmp_path / "materials.sqlite3")
+    repo.initialize(seed)
+    original = repo.head()
+    document = installed._reader_document(repo.path, original)
+    assert document.relative_path == _KEY and document.title == "AH-CI 测试卡"
+    with pytest.raises(ValueError, match="No verified document"):
+        installed._reader_document(repo.path, original, official=True)
+    repo.restrict({_KEY: "待核验"})
+    with pytest.raises(ValueError, match="Publication changed"):
+        installed._reader_document(repo.path, original)
+    with pytest.raises(ValueError, match="No verified document"):
+        installed._reader_document(repo.path, repo.head())
 
 
 @pytest.mark.parametrize("mixed", [False, True])

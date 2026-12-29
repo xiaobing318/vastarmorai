@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_store import _DOC, _KEY, _PATH, _publish, _request, repo
 from tests.test_knowledge_worker import service
 from vastarmorai_mcp_materials import official_copies
@@ -90,8 +91,11 @@ def test_copy_is_derived_evidence_without_editing_or_recursively_reading_origina
         _read(repo, _PATH)
     dest = Repository(tmp_path / "export.sqlite3")
     backup.export_database(repo.path, dest.path)
+    localize(dest.path)
     dest.initialize(Path("missing"))
-    _assert_copy(dest, copy)
+    assert dest.snapshot().official == repo.snapshot().official
+    assert dest.sources()[_KEY]["understanding"]["overview"] == ""
+    assert all(value.encode() not in dest.path.read_bytes() for value in ("仅用于检索", "理解正文"))
     assert dest.snapshot().knowledge == private
     dest.rollback()
     assert not dest.snapshot().official
@@ -188,6 +192,8 @@ def test_late_cancel_stale_revision_and_mismatched_body_preserve_current(repo):
 
 
 def test_comparisons_skip_unrelated_editions_and_survive_batch_retention(repo):
+    from vastarmorai_service_manager.materials_sync import official_understanding as official
+
     source = {"identityKey": "product_detail:sample", "fingerprint": "old"}
     _edit(repo, {_KEY: _DOC}, sources={_KEY: source})
     before = _read(repo)
@@ -202,6 +208,11 @@ def test_comparisons_skip_unrelated_editions_and_survive_batch_retention(repo):
         comparisons = official_store.comparisons(repo, repo.head().revision, [_KEY], comparisons)
         assert comparisons[_KEY]["excerpt"] == before["body"]
     assert comparisons[_KEY]["version"] not in repo.confirmed_versions()
+    assert official._valid_comparison(comparisons[_KEY])
+    for missing in ("origin", "previousOrigin", "previousBinding", "previousPath", "url"):
+        partial = dict(comparisons[_KEY])
+        partial.pop(missing)
+        assert not official._valid_comparison(partial)
     assert not _read(repo)["previousBody"]
     _install(repo, _copy(repo))
     assert not official_store.comparisons(repo, repo.head().revision, [_KEY], comparisons)
@@ -218,6 +229,22 @@ def test_comparisons_stop_on_withdrawn_or_reassigned_original(repo):
     assert not official_store.comparisons(repo, repo.head().revision, [_KEY], saved)
     assert not _read(repo)["previousBody"]
     _edit(repo, {_KEY: _DOC}, sources={_KEY: {"identityKey": "product_detail:replacement"}})
+    assert not official_store.comparisons(repo, repo.head().revision, [_KEY], saved)
+
+
+def test_a_pruned_comparison_requires_the_same_ordered_attachments(repo):
+    source = {_KEY: {"identityKey": "product_detail:sample"}}
+    links = [_IMAGE, _URL + "a.png"]
+    _edit(repo, {_KEY: _DOC}, sources=source)
+    _edit(repo, {_KEY: _DOC.replace("AH-TEST", "NEW")}, sources=source,
+          links={_KEY: links}, assets={url: _asset(repo, url.encode()) for url in links})
+    before = _read(repo)
+    saved = official_store.comparisons(repo, repo.head().revision, [_KEY], {})
+    assert "AH-TEST" in saved[_KEY]["excerpt"]
+    parent = repo.head().active
+    repo.activate(repo.stage(parent, {}, links={_KEY: links[::-1]}), parent, max_versions=1)
+    after = _read(repo)
+    assert after["binding"] == before["binding"] and after["origin"] != before["origin"]
     assert not official_store.comparisons(repo, repo.head().revision, [_KEY], saved)
 
 

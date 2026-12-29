@@ -9,13 +9,80 @@ _HASH = re.compile(r"[a-f0-9]{64}")
 MAX_ATTEMPTS = 3
 
 
+def opinion_only(proof: dict) -> bool:
+    """A refusal of an inference is neither a fact approval nor a pixel decision."""
+    return (isinstance(proof, dict) and proof.get("opinionOnly") is True and proof.get("withheld") is True
+            and "manual" not in proof and proof.get("kind") in ("fact", "observation"))
+
+
+def is_inference(part: dict, kind: str, index: int) -> bool:
+    if type(index) is not int or index < 0 or kind not in ("fact", "observation"):
+        return False
+    supplied = values(part, kind)
+    if not isinstance(supplied, list) or index >= len(supplied):
+        return False
+    if kind == "observation":
+        return True
+    count = part.get("literalCount")
+    rows = part.get("rows")
+    cells = part.get("worksheet", [])
+    return (type(count) is int and 0 <= count <= index
+            and (rows is None or isinstance(rows, list) and index < len(rows)
+                 and type(rows[index]) is int and rows[index] == 0)
+            and isinstance(cells, list) and (index >= len(cells) or cells[index] is None))
+
+
+def _omitted(part, kind):
+    """The supervisor also checks each omitted digest against the library denial ledger."""
+    saved = part.get("opinionVetoes", {})
+    if not isinstance(saved, dict) or not saved.keys() <= {"fact", "observation"}:
+        return None
+    slots = saved.get(kind, {})
+    if not isinstance(slots, dict) or kind in saved and not slots:
+        return None
+    omitted = set()
+    for key, value in slots.items():
+        if not (isinstance(key, str) and re.fullmatch("0|[1-9][0-9]{0,17}", key)
+                and isinstance(value, str) and _HASH.fullmatch(value)):
+            return None
+        index = int(key)
+        if not is_inference(part, kind, index) or values(part, kind)[index] is not None:
+            return None
+        omitted.add(index)
+    return omitted
+
+
+def _slots(part, kind):
+    proposals = values(part, kind)
+    if (not isinstance(proposals, list)
+            or not all(s is None or isinstance(s, str) and s for s in proposals)):
+        return False
+    if None not in proposals:
+        return True
+    # Portable copies can omit a private occurrence before a later approval.
+    # A trailing slot may only bind an explicit denial in the library ledger.
+    proofs = part.get("proofs")
+    omitted = _omitted(part, kind)
+    if (not isinstance(proofs, list) or omitted is None
+            or proposals[-1] is None and len(proposals) - 1 not in omitted
+            or part.get("frameBlocked") is not True and proposals.count(None) != len(omitted)):
+        return False
+    issued = [p.get("index") for p in proofs if isinstance(p, dict) and p.get("kind") == kind]
+    positions = [i for i, value in enumerate(proposals) if value is not None]
+    return all(type(i) is int for i in issued) and sorted(issued) == positions
+
+
 def valid_inputs(part: dict) -> bool:
     """Check the submitted channels and disjoint ranges of the original that could not be reviewed."""
+    if "opinionVetoes" in part and (not part["opinionVetoes"] or _omitted(part, "fact") is None
+                                    or _omitted(part, "observation") is None):
+        return False
+    if "observationCandidates" in part and not _slots(part, "observation"):
+        return False
     if "candidates" in part or "unconfirmedRows" in part:
         candidates = part.get("candidates")
         count = part.get("literalCount", 0)
-        if (not isinstance(candidates, list) or not all(isinstance(s, str) and s for s in candidates)
-                or type(count) is not int or not 0 <= count <= len(candidates)):
+        if not _slots(part, "fact") or type(count) is not int or not 0 <= count <= len(candidates):
             return False
         if "rows" in part:
             rows = part["rows"]
@@ -130,6 +197,8 @@ def reference(part: dict, kind: str, index: int) -> dict:
     if type(index) is not int or index < 0:
         raise ValueError("原件证据编号无效")
     value = values(part, kind)[index]
+    if value is None:
+        raise ValueError("原件证据位置为空")
     result = {"index": index, "digest": digest(value)}
     if kind == "fact":
         row = part["rows"][index] if "rows" in part else 0
@@ -146,6 +215,8 @@ def manual(part: dict, original: str, kind: str, index: int, decision: str) -> d
     ref = reference(part, kind, index)
     scope = origin(part, original)
     prior = decisions(part, original, kind).get(index)
+    if opinion_only(prior):
+        raise ValueError("已拒绝的模型观点不能再次核准")
     if prior is None:
         prior = dict(ref, kind=kind, location=part["location"], origin=scope, stage="manual",
                      input=digest([scope, kind, ref]), effort="", evidence=-1, decision="uncertain")
@@ -174,6 +245,9 @@ def needs_heading(part: dict, index: int) -> bool:
 def _valid(part, proof, scope, kind, index) -> bool:
     try:
         ref = reference(part, kind, index)
+        opinion = opinion_only(proof)
+        if "opinionOnly" in proof and not (opinion and is_inference(part, kind, index)):
+            return False
         return (proof.get("digest") == ref["digest"] and proof.get("origin") == scope
                 and type(proof.get("row", 0)) is int and proof.get("row", 0) == ref.get("row", 0)
                 and proof.get("location") == part["location"]
@@ -186,7 +260,9 @@ def _valid(part, proof, scope, kind, index) -> bool:
                 and proof.get("decision") in ("supported", "conflict", "uncertain")
                 and _witness(part, proof, kind, index)
                 and (proof.get("stage") == "verify"
-                     or proof.get("stage") == "manual" and proof.get("manual") in ("approved", "rejected")
+                     or proof.get("stage") == "manual"
+                     and (proof.get("manual") in ("approved", "rejected")
+                          or opinion and proof["decision"] == "uncertain" and proof["evidence"] == -1)
                      and proof["input"] == digest([scope, kind, ref]))
                 and ("manual" not in proof or proof["manual"] in ("approved", "rejected")))
     except (IndexError, KeyError, TypeError, ValueError):
@@ -214,6 +290,8 @@ def decisions(part: dict, original: str, kind: str = "fact") -> dict[int, dict]:
 
 
 def supported(proof: dict) -> bool:
+    if "opinionOnly" in proof:
+        return False
     if "manual" in proof:
         return proof["manual"] == "approved"
     return (not proof.get("withheld") and proof["stage"] == "verify"
@@ -234,6 +312,16 @@ def _rows(part, original, kind):
     approvals = approved(part, original, kind)
     for i in sorted(approvals):
         yield i, values(part, kind)[i], approvals[i]
+
+
+def _opinion_positions(part, original, kind):
+    positions = _omitted(part, kind)
+    if positions is None:
+        return set()
+    proofs = part.get("proofs")
+    if isinstance(proofs, list) and any(map(opinion_only, proofs)):
+        positions.update(i for i, proof in decisions(part, original, kind).items() if opinion_only(proof))
+    return positions
 
 
 def project(part: dict, original: str, *, official: bool, denied: bool) -> dict:
@@ -286,12 +374,15 @@ def project(part: dict, original: str, *, official: bool, denied: bool) -> dict:
         confirmed = []
     if confirmed:
         result.update(observations=confirmed, observationModel=part["observationModel"])
+    omitted = _opinion_positions(part, original, "fact")
+    observations_omitted = _opinion_positions(part, original, "observation")
+    withheld = {part["candidates"][i] for i in omitted}
     if (not (facts or records or confirmed) and (part.get("text") or part.get("safety") != "allowed")
-            or len(facts) != len(part.get("candidates", part.get("facts", ())))
+            or len(facts) + len(omitted) != len(part.get("candidates", part.get("facts", ())))
             or len(records) != len(part.get("records", ()))
-            or len(confirmed) != len(values(part, "observation"))
+            or len(confirmed) + len(observations_omitted) != len(values(part, "observation"))
             or part.get("unconfirmedObservations") or part.get("deferred") or part.get("rejected")
-            or set(part.get("pending", ())) - set(facts)
+            or set(part.get("pending", ())) - set(facts) - withheld
             or (approved_texts | links) - set(facts) or part.get("imageAttempts")):
         result["frameBlocked"] = True
     return result

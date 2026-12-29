@@ -20,8 +20,7 @@ declare global {
 	}
 }
 
-const executable = testBrowser(chromium.executablePath());
-if (!executable) throw new Error('Chromium is required. Set CHROME_BIN or use --SkipBrowser for local builds.');
+const executable = testBrowser();
 const origin = 'http://archive-fixture.test';
 const conv = 'session-from-v1';
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
@@ -275,7 +274,7 @@ describe('WebUI archive replication', () => {
 			platform: 'browser'
 		});
 		script = bundle.outputFiles[0].text;
-		browser = await chromium.launch({ executablePath: executable, headless: true });
+		browser = await chromium.launch({ executablePath: executable, headless: true, chromiumSandbox: true });
 	}, 30000);
 	afterAll(async () => {
 		await browser?.close();

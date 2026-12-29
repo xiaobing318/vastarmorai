@@ -1,11 +1,7 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["playwright==1.57.0"]
-# ///
 """Live-reader acceptance against both built UIs and an actual delayed SSE response.
 
-Run with an installed Chromium (or set CHROME_BIN) after building both UIs:
-  python -B tests/run-live-session-stack.py -- uv run --no-project --no-cache tests/check-live-session-browser.py
+Use the project Python and Google Chrome after building both UIs:
+  .venv/bin/python -IB tests/run-live-session-stack.py -- .venv/bin/python -IB tests/check-live-session-browser.py
 
 Only this browser intercepts archive commits. Product code, clocks, live requests,
 and all other archive traffic run normally.
@@ -20,12 +16,16 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
+import sys
 import time
 from urllib.parse import quote, urlsplit
 
 from playwright.async_api import async_playwright, expect
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.chrome import find_chrome
+from tests.resource_browser import check_resources
 
 
 SAMPLES = 36
@@ -125,20 +125,6 @@ RENDER_CLOCK = """
   addEventListener('scroll', sample, true);
 })()
 """
-
-
-def chromium_executable():
-    candidates = [
-        os.environ.get("CHROME_BIN"),
-        shutil.which("chromium"), shutil.which("google-chrome"), shutil.which("chromium-browser"),
-        Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
-        Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(candidate)
-    raise RuntimeError("An installed Chromium is required. Set CHROME_BIN to its executable.")
 
 
 def read_archive(db: Path):
@@ -276,6 +262,7 @@ async def exercise(chat, admin, model):
     await asyncio.gather(chat.goto(os.environ["QA_CHAT_URL"]), admin.goto(os.environ["QA_ADMIN_URL"]))
     assert await chat.evaluate("document.visibilityState") == await admin.evaluate("document.visibilityState") == "visible"
     await sign_in(admin)
+    await check_resources(admin)
     await admin.get_by_role("tab", name=re.compile("Session Data|会话数据")).click()
     composer = chat.locator('textarea:visible, [contenteditable=true]:visible').last
     await composer.fill(PROMPT)
@@ -415,9 +402,12 @@ async def exercise(chat, admin, model):
 
 
 async def main():
+    chrome = find_chrome()
+    print(chrome.describe(), flush=True)
     async with async_playwright() as api:
-        options = {"executable_path": chromium_executable(), "args": ["--disable-gpu", "--disable-extensions"]}
-        # Separate Chromium windows keep RAF and document visibility meaningful in both UIs.
+        options = {"executable_path": chrome.path, "chromium_sandbox": True,
+                   "args": ["--disable-gpu", "--disable-extensions"]}
+        # Separate Chrome windows keep RAF and document visibility meaningful in both UIs.
         async with await api.chromium.launch(**options) as first, await api.chromium.launch(**options) as second:
             size = {"width": 1440, "height": 1100}
             chat = await first.new_page(viewport=size, service_workers="block")

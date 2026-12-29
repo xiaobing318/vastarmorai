@@ -3,7 +3,7 @@
   import { ApiError, type api, type Localize } from './api';
   import { bytes, editionHint, label, libraryError, linkedIncomplete, linkedSummary, readMaterial, readReport, root, writeMaterial, taskStatus, timestamp,
     type Edition, type Filters, type Library, type Overview, type ReviewDecision, type Task } from './materials';
-  import { reviewScopes, reviewTotals, type ReviewFilter, type ReviewScope } from './material-reviews';
+  import { reviewScopes, reviewTotals, type ReviewScope } from './material-reviews';
   import MaterialSchedule from './MaterialSchedule.svelte';
   import MaterialBrowser from './MaterialBrowser.svelte';
   import MaterialHistory from './MaterialHistory.svelte';
@@ -25,7 +25,7 @@
   let readError = $state<unknown>(null), commandError = $state<unknown>(null);
   let submitting = $state(false);
   let view = $state<View>('workbench');
-  let reviewFilter = $state<ReviewFilter>('pending');
+  let reviewFilter = $state<ReviewScope>('pending');
   let importScope = $state<ReviewScope>();
   const main = $derived(primaryView(view));
   const official = $derived(main === 'browse');
@@ -371,11 +371,8 @@
       <MaterialCoverage {t} overview={data} crawl={data.lastCoverage} discovery={data.discovery}
         pending={data.pendingReviewCount} external={data.external} onreviews={scope => navigate('reviews', '', scope)} />
     {:else if view === 'reviews' && active}
-      {#key active.version + '/' + library.revision + '/' + revision}
-        <MaterialReviews {t} {request} {active} {busy} counts={data.reviewCounts} revision={library.revision}
-          bind:decisionStatus={reviewFilter}
-          onreview={decision => run('review', decision)} />
-      {/key}
+      <MaterialReviews {t} {request} {active} {busy} revision={library.revision} initial={reviewFilter}
+        refreshToken={revision} onrefresh={poll} onreview={decision => run('review', decision)} />
     {:else if view === 'versions'}
       {#if archive && selected}
         {#key selected.version + '/' + library.revision}

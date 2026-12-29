@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.evidence_fixtures import assert_private_witness
+from tests.document_inputs import mock_upload
 from tests.review_responses import paired, response
 from tests.test_filtered_evidence import _publisher
 from tests.test_knowledge_files import _pdf, _picture
@@ -297,7 +298,7 @@ async def test_private_counterevidence_survives_restart_and_cannot_supply_mcp_an
         proofs = {_MANUAL: set(draft.get("_proofs", ()))}
         official_store.publish(repo, _publisher(repo), revision, {_MANUAL: copy}, no, proofs=proofs)
     else:
-        item = dict(_request(repo, data=data), name=name, related={})
+        item = _request(repo, data=data) | mock_upload(name, data)
         initial, models = manual.initial(item, no), {"text": "t", "visual": "v"}
         saved = {}
 

@@ -54,6 +54,7 @@ class RouteRegistry:
         self.active: dict[str, set[asyncio.Task]] = {}
         self.owners: dict[str, tuple[int, float]] = {}
         self.expected_materials: tuple[str, ...] | None = None
+        self.database_readers: frozenset[str] = frozenset()
         # Topology is fixed at launch. Enabled flags can change on every publication.
         self.material_ids = None
         if managed and all("type" in item for item in managed):
@@ -91,6 +92,13 @@ class RouteRegistry:
             "expectedMaterials" not in snapshot or not self.material_ids.issuperset(expected)
         ):
             raise ValueError("Missing or unknown expected Materials service IDs")
+        readers = snapshot.get("databaseReaders", [])
+        if not isinstance(readers, list) or not all(map(is_service_id, readers)):
+            raise ValueError("Invalid Materials database readers")
+        next_readers = frozenset(readers)
+        if (len(next_readers) != len(readers) or (next_readers and self.material_ids is None)
+                or not next_readers <= set(expected).intersection(snapshot["mcpUrls"])):
+            raise ValueError("Invalid Materials database readers")
         owners = snapshot.get("mcpOwners")
         if not isinstance(owners, dict) or set(owners) != set(snapshot["mcpUrls"]):
             raise ValueError("Missing MCP listener identities")
@@ -102,8 +110,10 @@ class RouteRegistry:
                 raise ValueError("Invalid MCP listener identity")
             next_owners[f"/{service_id}/mcp"] = (owner["pid"], owner["createTime"])
         previous_routes = self.upstreams.copy()
+        changed = {f"/{name}/mcp" for name in self.database_readers ^ next_readers}
         withdrawing = [route for route, url in self.upstreams.items()
-                       if next_routes.get(route) != url or self.owners.get(route) != next_owners.get(route)]
+                       if route in changed or next_routes.get(route) != url
+                       or self.owners.get(route) != next_owners.get(route)]
         draining: list[asyncio.Task] = []
         for route in withdrawing:
             del self.upstreams[route]
@@ -123,6 +133,7 @@ class RouteRegistry:
         # its verified owner together without yielding to another request.
         self.upstreams.update(next_routes)
         self.owners = next_owners
+        self.database_readers = next_readers
         self.expected_materials = tuple(expected) if "expectedMaterials" in snapshot else None
         self.generation = generation
 

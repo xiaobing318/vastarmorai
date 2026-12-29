@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError
 import pytest
 
 from tests.evidence_fixtures import reviewed
+from tests.portable_materials import localize
 from tests.test_knowledge_search import _record
 from tests.test_knowledge_store import _ID, _publish, _request, repo
 from vastarmorai_mcp_materials import database
@@ -54,6 +55,7 @@ def test_revoke_only_the_first_duplicate(repo, tmp_path, kind, fail):
     for version in (first, None):
         copied = Repository(tmp_path / f"导出 副本 {version}.sqlite3")
         backup.export_database(repo.path, copied.path, version=version)
+        localize(copied.path)
         copied.initialize(tmp_path / "no seed available")
         _assert_filtered(copied, kind)
         _publish(copied, _pair(copied, kind))

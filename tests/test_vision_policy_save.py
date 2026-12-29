@@ -165,6 +165,35 @@ async def test_other_stages_and_equivalent_edits_leave_an_active_public_review_r
             await runtime.dispatch.runner
 
 
+async def test_retiring_a_failed_unpublished_batch_does_not_cancel_an_unrelated_review(server, bound, repo):
+    queue = bound.scheduler.intake
+    batch = queue.create("owner", "group", repo.head().revision)
+    queue.upload(batch, "owner", "input.txt", b"x")
+    queue.commit(batch, "owner")
+    queue.finish(queue.next_job(), "read failed")
+    generation = queue.generation
+    request = partial(vision_model.deep_complete, prompt="fixture")
+    request.purpose = "public_review"
+    task = asyncio.create_task(bound.generate(server, request, lambda: generation != queue.generation))
+    try:
+        # POST is in flight. No progress has established slot ownership yet.
+        await server.wait(lambda: server.issued or task.done())
+        assert server.issued == [3] and not task.done()
+        result = queue.cancel_batch(batch, queue.batch_status(batch)[0]["revision"])
+        assert result["batch"]["status"] == "cancelled"
+        assert queue.generation == generation
+        server.streaming[3].set()
+        server.finish[3].set()
+        assert await asyncio.wait_for(task, 3) == "3"
+        assert not bound.unreleased and not server.rows[3]["is_processing"]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if bound.dispatch.runner:
+            await bound.dispatch.runner
+
+
 def test_return_to_auto_during_an_unrelated_drain_preserves_equivalent_public_review(settings, bound):
     queue = bound.scheduler.intake
     before = _preview(queue)

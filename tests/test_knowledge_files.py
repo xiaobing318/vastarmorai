@@ -33,15 +33,24 @@ def test_blank_text_units_are_still_model_inputs(name, payload):
     assert part["location"] and part["text"] == "" and part["image"] is None
 
 
+def test_text_fragment_limit_is_inclusive_and_retains_the_last_character():
+    source = b"A" * (4096 * 512 - 1) + b"B"
+    views = list(iter_fragments("input.txt", source, manual=True))
+    assert len(views) == len({row["location"] for row in views}) == 512
+    assert "".join(row["text"] for row in views).encode() == source
+
+
 def test_csv_preserves_quoted_cells():
     part, = iter_fragments("values.CSV", b'GPU,score,condition\r\nA,42,"x,y"\r\n')
     assert part["text"] == "GPU\tscore\tcondition\nA\t42\tx,y"
 
 
 @pytest.mark.parametrize("ext,payload", [
-    ("txt", b"\x00raw"), ("md", b""), ("txt", b"Z" * (4096 * 512 + 1)),
+    ("txt", b"\x00raw"), ("md", b""),
+    pytest.param("txt", b"Z" * (4096 * 512 + 1), id="text-over-fragment-limit"),
     ("csv", b'a,b\nk,"unclosed'), ("html", b"<script>abc</script>"),
-    ("html", b"<html hidden>abc</html>"), ("html", b"x" * ((5 << 20) + 1)), ("xlsx", b"test"),
+    ("html", b"<html hidden>abc</html>"),
+    pytest.param("html", b"x" * ((5 << 20) + 1), id="html-over-size-limit"), ("xlsx", b"test"),
     ("ppt", b"unsupported"), ("doc", b"unsupported"), ("xls", b"unsupported"), ("zip", b"PK"),
     ("pdf", b"%PDF-1.7\n"), ("png", b"\x89PNG\r\n\x1a\n"), ("webp", b"RIFF"), ("gif", b"GIF89a"),
     ("jpeg", b"not jpeg"), ("bmp", b"BM"),

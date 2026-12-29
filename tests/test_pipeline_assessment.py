@@ -226,7 +226,8 @@ async def test_manual_decisions_on_duplicate_rows_survive_rereading_at_their_own
         payload = json.loads(operation.keywords["prompt"].rsplit("\n", 1)[1])
         indices = payload["原序号"]
         windows.append(indices)
-        return response(*((i, -1, "uncertain") for i in range(len(indices))))
+        assert payload["候选"] == payload["证据"]
+        return response(*((i, -1 if index == 0 else i, "uncertain") for i, index in enumerate(indices)))
 
     async def process(previous):
         return await knowledge_worker.interpret(item, previous, {}, dict(text="m", visual="v"), generate,
@@ -235,6 +236,15 @@ async def test_manual_decisions_on_duplicate_rows_survive_rereading_at_their_own
     result = await process({})
     part, = result["fragments"]
     assert part["rows"] == [2, 3, 4] and len(part["pending"]) == 3
+    assert part["candidates"][0] == part["candidates"][1]
+    assert part["proofs"][1]["evidence"] == 1 and part["proofs"][1]["row"] == 3
+    with pytest.raises(ValueError):
+        knowledge_worker.review(result, dict(fragment=0, fact=0, kind="fact", action="approve"))
+    misplaced = deepcopy(result)
+    misplaced["fragments"][0]["proofs"][1]["evidence"] = 0
+    with pytest.raises(ValueError):
+        knowledge_worker.review(misplaced, dict(fragment=0, fact=1, kind="fact", action="approve"))
+    assert not evidence_projection.approved(part, result["skipLayout"])
     for action, index in [("approve", 1), ("reject", 0)]:
         knowledge_worker.review(result, dict(fragment=0, fact=index, kind="fact", action=action))
     repeated = await process(result)

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -103,7 +104,17 @@ def test_inflight_peak_reserved_once(tmp_path):
     assert not control.guard(rows, [16384]*3)
 
 
-def test_calibration_binding_and_aggregates(tmp_path):
+def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
+    # This test explicitly enables the Linux-only measurement stream.
+    if not hasattr(capacity.os, "O_NOFOLLOW"):
+        nofollow = 1 << 40
+
+        def linux_open(path, flags, mode):
+            assert flags & nofollow and mode == 0o600
+            return os.open(path, flags & ~nofollow, mode)
+
+        monkeypatch.setattr(capacity, "os", SimpleNamespace(O_NOFOLLOW=nofollow, open=linux_open))
+
     control = runtime(tmp_path)
     control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
     control.root = tmp_path
@@ -124,7 +135,9 @@ def test_calibration_binding_and_aggregates(tmp_path):
     assert result["peak"] == result["width"] == 2
     assert result["vram"] == [128*M, 100*M] and result["success"]
     assert result["purposes"] == ["verify"]
-    assert not path.stat().st_mode & 0o077
+    assert path.stat().st_nlink == 1
+    if os.name != "nt":
+        assert not path.stat().st_mode & 0o077
 
 
 async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_label(tmp_path, monkeypatch):
@@ -232,7 +245,7 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
         raw["llamaServer"]["arguments"].append("--no-mmap")
     if change == "device":
         raw["embeddingServer"]["device"] = "cpu"
-    (tmp_path / "models.ini").write_text(rendered, encoding="utf-8")
+    (tmp_path / "models.ini").write_text(rendered, encoding="utf-8", newline="\n")
     vision.levels = ("brief", "full")
     vision.level = "brief" if change == "manual" else "full"
     vision.identities = vision.execution = {"visual": "visual", "text": "text"}
@@ -248,6 +261,7 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
         command = state["recalibrate"]
         if change == "default" or change == "device" and not hybrid:
             assert command and (" --hybrid" in command) == hybrid
+            assert "--samples" not in command and "--calibrate 1" in command
         else:
             assert not command
     monkeypatch.setattr(vision, "current", lambda: False)

@@ -167,11 +167,14 @@ async def test_real_mcp_session_can_list_call_and_delete_while_get_sse_is_open(t
                     "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {},
                 })
                 assert after_delete.status_code == 404
+                # The client may receive the final body before ASGI releases the POST slot.
+                proxy = gateway.state.proxy
                 async with asyncio.timeout(2):
-                    while gateway.state.proxy._mcp_stream_slots.locked():
+                    while (proxy._mcp_stream_slots.locked() or proxy._mcp_slots.locked()
+                           or proxy._mcp_delete_slots._value != 4):
                         await asyncio.sleep(0.01)
-                assert gateway.state.proxy._mcp_slots._value == 1
-                assert gateway.state.proxy._mcp_delete_slots._value == 4
+                assert proxy._mcp_stream_slots._value == proxy._mcp_slots._value == 1
+                assert proxy._mcp_delete_slots._value == 4
 
 
 @pytest.mark.asyncio

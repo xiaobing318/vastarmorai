@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.pipeline_responses import staged
+from tests.review_responses import response
 
 from tests.test_knowledge_store import repo, _Publisher
 from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
@@ -42,6 +43,14 @@ def service(repo, monkeypatch):
         assert not scheduler._writes.materials_busy
         return await operation(None, 0)
 
+    async def generate_with_witness(probe, operation, cancelled):
+        if getattr(operation, "purpose", "") == "align":
+            data = json.loads(operation.keywords["prompt"].rsplit("\n", 1)[1])
+            if data["候选"] == {"0": "待核对的附加说明"} and data["证据"]:
+                # The synthetic reviewer located the reopened passage but deferred its interpretation.
+                return response((0, 0, "uncertain"))
+        return await generate(probe, operation, cancelled)
+
     async def prepare(probe):
         return vision.identities
 
@@ -56,7 +65,7 @@ def service(repo, monkeypatch):
     monkeypatch.setattr(worker.evidence_review.vision_model, "deep_complete", defer)
     monkeypatch.setattr(vision, "prepare", prepare)
     monkeypatch.setattr(vision, "current", lambda *_: True)
-    monkeypatch.setattr(vision, "generate", generate)
+    monkeypatch.setattr(vision, "generate", generate_with_witness)
     scheduler.vision = vision
     return worker.KnowledgeWorker(vision), SimpleNamespace(ready=ready)
 
@@ -350,7 +359,8 @@ async def test_replacement_pdf_resumes_after_restart_at_the_unfinished_page(serv
     current, = store.list_entries(repo)
     submit(runner.queue, data.replace(b"Hello", b"World"), "sample.pdf")
     rendered = []
-    monkeypatch.setattr(knowledge_files, "_render", lambda doc, page: rendered.append(page) or b"scan")
+    render = knowledge_files._render
+    monkeypatch.setattr(knowledge_files, "_render", lambda doc, page: rendered.append(page) or render(doc, page))
     original = worker.understand.understand
 
     async def pause_on_second(client, slot, fragment, context):
@@ -362,12 +372,12 @@ async def test_replacement_pdf_resumes_after_restart_at_the_unfinished_page(serv
         patch.setattr(worker.understand, "understand", pause_on_second)
         with pytest.raises(_Pause):
             await runner.step(probe)
-    # The proposal on the first page was independently reopened.
-    assert rendered == [0, 0, 1]
+    # Independent verification reopens the sealed bytes, without a second renderer.
+    assert rendered == [0, 1]
     assert store.original(repo, current["id"])[0] == data
     runner.scheduler.intake = Intake(repo)
     await drain(worker.KnowledgeWorker(runner.vision), probe)
-    assert rendered == [0, 0, 1, 1, 1]
+    assert rendered == [0, 1]
     updated = store.entry(repo, current["id"])
     assert [p["text"] for p in updated["fragments"]] == ["World", ""]
     assert "layout" not in updated
@@ -457,12 +467,23 @@ async def test_withdrawal_interrupts_running_replacement_before_publication(serv
 
 
 async def test_visual_verification_resumes_without_repeating_understanding_and_reopens_source(service, repo, monkeypatch):
+    from tests.pipeline_responses import matching
     from tests.test_knowledge_files import _picture
     from vastarmorai_service_manager.materials_sync import knowledge_images
 
     runner, probe = service
     submit(runner.queue, _picture(), "sample.png")
     calls = []
+    generate = runner.vision.generate
+
+    async def verify_match(probe, operation, cancelled):
+        if getattr(operation, "purpose", "") == "align":
+            # This case verifies automatic acceptance after a matching second reading.
+            assert not cancelled() and len(calls) == 2
+            return matching(operation)
+        return await generate(probe, operation, cancelled)
+
+    monkeypatch.setattr(runner.vision, "generate", verify_match)
 
     async def blind(client, slot, *, prompt, image, json_object):
         assert image and json_object and not knowledge_images._RASTER.locked()
@@ -653,20 +674,15 @@ async def test_three_verification_failures_survive_restarts_until_policy_change(
 
 @pytest.mark.parametrize("kind", ["html", "docx"])
 async def test_multiple_embedded_charts_resume_in_pairs_and_synthesize(kind):
-    from tests.test_knowledge_files import _office, _picture, _record, _R
+    from tests.document_inputs import illustrated_word
+    from tests.test_knowledge_files import _picture, _record
 
     png = _record(_picture(width=2600, height=300))
     if kind == "html":
         data = b'<p>chart context</p><img src="a.png"><img src="b.png">'
         related = {"a.png": png, "b.png": png}
     else:
-        data = _office({
-            "word/document.xml": f'<document {_R}><p><t>chart context</t></p><p><blip r:embed="a"/>'
-                                 '<blip r:embed="b"/></p></document>',
-            "word/_rels/document.xml.rels": '<rl><Relationship Id="a" Target="media/a.png"/>'
-                                            '<Relationship Id="b" Target="media/b.png"/></rl>',
-            "word/media/a.png": png, "word/media/b.png": png,
-        })
+        data = illustrated_word("chart context", png, png)
         related = {}
     item = {"name": "report." + kind, "data": data, "related": related}
     previous = worker.initial(item, lambda: False)

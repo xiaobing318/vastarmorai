@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, manual_frames
 
 from .knowledge_files import iter_fragments
 from .schema import encode
@@ -18,11 +18,17 @@ def binding(item):
     # Existing entries bind the ordered attachment manifest through the pair stamp.
     if related is None and not item.get("expectedStamp") and item.get("related"):
         related = [{"name": key, "digest": sha256(value).hexdigest()} for key, value in item["related"].items()]
-    return ["summary-v1", item.get("id") or item.get("name"), digest, item.get("expectedStamp"), related]
+    values = ["summary-v1", item.get("id") or item.get("name"), digest, item.get("expectedStamp"), related]
+    if "frameSet" in item:
+        values.append(manual_frames.seal(item))
+    return values
 
 
-def layout_id(digest, assets, layout):
-    return sha256(encode([digest, assets, layout]).encode()).hexdigest()
+def layout_id(digest, assets, layout, frames=None):
+    fields = [digest, assets, layout]
+    if frames is not None:
+        fields.append(frames.manifest)
+    return sha256(encode(fields).encode()).hexdigest()
 
 
 def _count(value):
@@ -59,75 +65,6 @@ def read_locations(draft):
         visited.add(part["location"])
     visited.update(p["location"] for p in draft.get("_paired", ()))
     return visited
-
-
-def _combine_attempts(previous, current):
-    # Distinct old pieces were read independently. Reclaims of a single
-    # piece do not create another row. Never charge text requests to pixels.
-    earlier = {d["location"]: d for d in previous["skipDetails"]}
-    for label, count in current.get("textOnly", {}).items():
-        old = earlier.get(label)
-        if old and old["reason"] == "missing" and previous["imageAttempts"].get(label) == 0:
-            current["textOnly"][label] = min(MAX_ATTEMPTS, old["attempts"] + count)
-    for detail in current.get("skipDetails", ()):
-        label = detail["location"]
-        if detail["reason"] == "unsupported" and label in current["textOnly"]:
-            detail["attempts"] = current["textOnly"][label]
-        old = earlier.get(label)
-        if not old or detail["reason"] not in ("missing", "empty"):
-            continue
-        if old["reason"] == "empty":
-            detail.update(old)
-            current["imageAttempts"].pop(label, None)
-        elif (old["reason"] == "missing"
-              and (label in current["textOnly"]) == (label in previous["textOnly"])
-              and (current["imageAttempts"].get(label) == 0) == (previous["imageAttempts"].get(label) == 0)):
-            count = min(MAX_ATTEMPTS, old["attempts"] + detail["attempts"])
-            detail["attempts"] = count
-            if current["imageAttempts"].get(label):
-                if count == MAX_ATTEMPTS:
-                    del current["imageAttempts"][label]
-                else:
-                    current["imageAttempts"][label] = count
-
-
-def merge_positions(previous, draft):
-    """An in-flight draft only supersedes positions it actually reached."""
-    current = deferred_positions(draft)
-    if not previous or previous["skipLayout"] != draft.get("skipLayout"):
-        return current
-    # A projectionless task may have finished all its text. It cannot reset
-    # an earlier decision or an actual send for the corresponding pixels.
-    unread = set(draft.get("unavailable", ()))
-    unread.update(d["location"] for d in current.get("skipDetails", ()) if d["reason"] == "unsupported")
-    if draft.get("projector") is False or (draft.get("state") == "partial" and not draft.get("model")):
-        # A terminal text miss can omit the page from both fragments and
-        # unsupported. Its absence is not a third send of an earlier picture.
-        unread.update(k for k, count in previous["imageAttempts"].items() if count)
-        visual = (p["location"] for p in draft.get("layout") or draft.get("fragments", ()) if p.get("visual"))
-        unread.update(k for k in visual if previous["imageAttempts"].get(k) != 0)
-    keep = unread & (set(previous["skipped"]) | previous["imageAttempts"].keys())
-    # Zero identifies a text-only miss. The later text verdict closes that
-    # input while the image still has its entire independent budget.
-    keep.difference_update(k for k in current.get("textOnly", ()) if previous["imageAttempts"].get(k) == 0)
-    if keep and current:
-        current["skipped"] = [k for k in current["skipped"] if k not in keep]
-        current["skipDetails"] = [d for d in current["skipDetails"] if d["location"] not in keep]
-        current["imageAttempts"] = {k: v for k, v in current["imageAttempts"].items() if k not in keep}
-    _combine_attempts(previous, current)
-    visited = read_locations(draft)
-    for field in ("skipped", "textOnly", "imageAttempts"):
-        visited.update(current.get(field, ()))
-    visited.difference_update(keep)
-    skipped = [label for label in previous["skipped"] if label not in visited]
-    details = [d for d in previous["skipDetails"] if d["location"] not in visited]
-    result = {"skipLayout": previous["skipLayout"], "skipped": [*current.get("skipped", ()), *skipped],
-              "skipDetails": [*current.get("skipDetails", ()), *details]}
-    for field in ("textOnly", "imageAttempts"):
-        result[field] = {**current.get(field, {}), **{k: v for k, v in previous[field].items() if k not in visited}}
-    if result["skipped"] or result["textOnly"] or result["imageAttempts"]:
-        return result
-    return {}
 
 
 def reconcile_completed(draft, gaps):
@@ -213,7 +150,7 @@ def pixels(fragment):
     return {**fragment, "text": ""}
 
 
-def verified_pixels(item, part, fragment, data, related):
+def verified_pixels(item, part, fragment, data, related, *, frames=None):
     """Reconstruct the same view only after verifying the pair, layout and actual image."""
     label = part["location"]
     entry = {k: v for k, v in item.items() if k not in ("revision", "version", "restriction")}
@@ -225,10 +162,11 @@ def verified_pixels(item, part, fragment, data, related):
             or not fragment["text"].strip() or fragment["records"]
             or not fragment["image"] or part.get("pixelDigest") != sha256(fragment["image"]).hexdigest()):
         raise ValueError("待核读的画面与副本不一致")
-    layout = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True))
+    layout = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True,
+                                 manual=True, frames=frames))
     skipped = set(entry.get("skipped", ()))
     positions = [p["location"] for p in layout if p["location"] not in skipped]
-    if (layout_id(digest, assets, layout) != entry.get("skipLayout")
+    if (layout_id(digest, assets, layout, frames) != entry.get("skipLayout")
             or positions != [p["location"] for p in entry["fragments"]]
             or not any(p["location"] == label and p["visual"] and not p["records"]
                        and p["text"] == fragment["text"] for p in layout)):

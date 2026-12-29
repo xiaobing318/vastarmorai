@@ -1,86 +1,41 @@
-"""Resume the existing 0.22.0 intake schema, including overlapping failed and unfinished automatic jobs."""
+"""Refuse incompatible queues and resume overlapping work only within the current format."""
 
 from collections import Counter
 
 import pytest
 
 from tests.test_knowledge_batch import restart
-from tests.test_knowledge_late_gaps import _advance, _old_schema, reads
+from tests.test_knowledge_late_gaps import _advance, reads
 from tests.test_knowledge_store import repo
 from tests.test_knowledge_worker import service, submit, drain
 from tests.test_understanding_policy import _select
-from vastarmorai_service_manager.materials_sync import knowledge_projection, knowledge_worker as worker
+from vastarmorai_service_manager.materials_sync import knowledge_worker as worker
+from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake, QueueMismatch
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
 
-@pytest.mark.parametrize("condition", [
-    "interrupted", "binding", "digest", "attachments", "layout", "inactive", "unchanged",
-    "reprocess", "retryReading", "replacement", "batch",
+@pytest.mark.parametrize("change", [
+    "PRAGMA user_version=0", "PRAGMA application_id=0", "DROP TABLE deferred_positions",
+    "DROP TABLE summary_outcomes", "DROP TABLE retained_safety", "DROP TABLE piece_frames",
+    "DROP TABLE batch_frames", "ALTER TABLE pieces DROP COLUMN frame_set",
 ])
-async def test_old_positions_are_imported_once_only_for_matching_automatic_work(
-        repo, service, reads, monkeypatch, condition):
-    import sqlite3
-
-    runner, probe = service
-    _, outcomes = reads
-    outcomes.clear()
-    submit(runner.queue, b"blank\nearly\nvalid")
-    await drain(runner, probe)
-    outcomes.update(blank=EmptyMaterial, early=MissingSummary)
-    runner.vision.identities["text"] = "second"
-    _select(runner.vision, "low")
-    assert not await runner.step(probe)
-    await _advance(service, 3)
-    queue = runner.queue
-    job = queue.next_job()
-    item = job["items"][0]
-    expected = queue.positions(item)
-    assert job["done"] == 1 and [d["attempts"] for d in expected["skipDetails"]] == [1, 3]
-    _old_schema(queue)
-    uid = job["id"]
-    updates = {
-        "binding": "UPDATE pieces SET checkpoint=json_remove(checkpoint,'$.binding') WHERE job=?",
-        "digest": "UPDATE pieces SET item=json_set(item,'$.expected','changed') WHERE job=?",
-        "attachments": "UPDATE pieces SET item=json_set(item,'$.relatedDigests',json_array('new')) WHERE job=?",
-        "layout": "UPDATE pieces SET checkpoint=json_remove(checkpoint,'$.skipLayout') WHERE job=?",
-        "inactive": "UPDATE jobs SET status='cancelled' WHERE id=?",
-        "unchanged": "UPDATE pieces SET changed=0 WHERE job=?",
-        "reprocess": "UPDATE jobs SET action='reprocess' WHERE id=?",
-        "retryReading": "UPDATE jobs SET args=json_set(args,'$.retryReading',1) WHERE id=?",
-        "replacement": "UPDATE jobs SET args=json_set(args,'$.replacement',1) WHERE id=?",
-    }
+def test_incompatible_queue_refused_without_rewriting_or_reconstructing_work(repo, change):
+    queue = Intake(repo)
+    job = queue.create("owner", "one", repo.head().revision)
+    queue.upload(job, "owner", "sample.txt", b"private")
+    queue.commit(job, "owner")
     with queue._db() as db:
-        if condition == "batch":
-            db.execute("INSERT INTO batches VALUES('b','owner','one','open','revision',1,0,'')")
-            db.execute("INSERT INTO batch_jobs VALUES(?,'b')", (uid,))
-        elif condition in updates:
-            db.execute(updates[condition], (uid,))
-        else:
-            db.execute("UPDATE jobs SET status='paused' WHERE id=?", (uid,))
-    new = restart(runner).queue
-    if condition != "interrupted":
-        with new._db() as db:
-            assert not db.execute("SELECT 1 FROM deferred_positions").fetchone()
-        return
-
-    def interrupt(_):
-        raise sqlite3.OperationalError("interrupted")
-
-    with monkeypatch.context() as fault:
-        fault.setattr(worker.knowledge_projection, "deferred_positions", interrupt)
-        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
-            new.status()
-    with queue._db() as db:
-        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='deferred_positions'").fetchone()
-    assert new.positions(item) == expected
-    with new._db() as db:
-        db.execute("DELETE FROM deferred_positions")
-    assert restart(runner).queue.positions(item) is None
+        db.execute(change)
+    before = queue.path.read_bytes()
+    for current in (queue, Intake(repo)):
+        with pytest.raises(QueueMismatch):
+            current.status()
+    assert queue.path.read_bytes() == before
 
 
-@pytest.mark.parametrize("rounds", [0, 2, 3])
+@pytest.mark.parametrize("rounds", [0, 1, 2])
 @pytest.mark.parametrize("review", [False, True])
-async def test_upgrade_uses_latest_checkpoint_even_when_it_resolved_older_gaps(repo, service, reads, rounds, review):
+async def test_restart_uses_latest_checkpoint_even_when_it_resolved_older_gaps(repo, service, reads, rounds, review):
     runner, probe = service
     counts, outcomes = reads
     outcomes.clear()
@@ -95,9 +50,6 @@ async def test_upgrade_uses_latest_checkpoint_even_when_it_resolved_older_gaps(r
     outcomes["early"] = RuntimeError
     await _advance(service, 3)
     assert not runner.queue.next_job()
-    # The old worker could start a new automatic task after an unrelated model error.
-    with runner.queue._db() as db:
-        db.execute("DELETE FROM deferred_positions")
     runner.vision.identities["text"] = "third"
     _select(runner.vision, "low")
     assert not await runner.step(probe)
@@ -107,7 +59,6 @@ async def test_upgrade_uses_latest_checkpoint_even_when_it_resolved_older_gaps(r
     await _advance(service, rounds or 1)
     if review:
         runner.queue.enqueue([original["id"]], repo.head().revision, "reject", fragment=2, kind="fact", fact=1)
-    _old_schema(runner.queue)
     with runner.queue._db() as db:
         # A timestamp tie must not let the earlier job win.
         if review:
@@ -129,7 +80,7 @@ async def test_upgrade_uses_latest_checkpoint_even_when_it_resolved_older_gaps(r
     await drain(runner, probe)
     if rounds:
         # Both old jobs made real requests. The three-attempt cap applies across them.
-        assert counts == Counter(valid=1)
+        assert counts == Counter(valid=1, early=2 - rounds)
     else:
         assert counts == {"blank": 1, "early": 2, "valid": 1}
 
@@ -153,25 +104,23 @@ async def test_unread_gaps_and_retried_older_jobs_never_erase_progress(repo, ser
     outcomes["early"] = RuntimeError
     await _advance(service, 3)
     old, = [j["id"] for j in runner.queue.status() if j["status"] == "failed"]
-    with runner.queue._db() as db:
-        db.execute("DELETE FROM deferred_positions")
     runner.vision.identities["text"] = "third"
     _select(runner.vision, "low")
     assert not await runner.step(probe)
     outcomes.update(blank=EmptyMaterial, early=MissingSummary)
     if partial:
-        outcomes["blank"] = worker._Pause
+        # The blank position was already resolved. Interrupt the next unread attempt instead.
+        outcomes["early"] = worker._Pause
         runner.retry_at = 0
         with pytest.raises(worker._Pause):
             await runner.step(probe)
-        outcomes["blank"] = EmptyMaterial
+        outcomes["early"] = MissingSummary
     else:
-        await _advance(service, 3)
+        await _advance(service, 2)
     if when == "before":
         runner.queue.control(old, "", "retry")
     if when == "approve":
         runner.queue.enqueue([original["id"]], repo.head().revision, "approve", fragment=0, kind="fact", fact=1)
-    _old_schema(runner.queue)
     runner = restart(runner)
     if when == "after":
         runner.queue.control(old, "", "retry")
@@ -194,7 +143,7 @@ async def test_unread_gaps_and_retried_older_jobs_never_erase_progress(repo, ser
 
 @pytest.mark.parametrize("first", [1, 2])
 @pytest.mark.parametrize("resume", [False, True])
-async def test_upgrade_counts_independent_sent_requests_only_once(repo, service, reads, first, resume):
+async def test_restart_counts_independent_sent_requests_only_once(repo, service, reads, first, resume):
     runner, probe = service
     counts, outcomes = reads
     outcomes.clear()
@@ -211,10 +160,7 @@ async def test_upgrade_counts_independent_sent_requests_only_once(repo, service,
             job = runner.queue.next_job()
             for _ in range(3):
                 runner.queue.failure(job, "ordinary failure", "failed-policy")
-            with runner.queue._db() as db:
-                db.execute("DELETE FROM deferred_positions")
-    assert counts == {"valid": 2, "blank": 2, "early": first + 1}
-    _old_schema(runner.queue)
+    assert counts == {"valid": 2, "blank": 1, "early": first + 1}
     if not resume:
         runner.vision.identities["text"] = "text-v1"
         _select(runner.vision, "low")
@@ -225,20 +171,8 @@ async def test_upgrade_counts_independent_sent_requests_only_once(repo, service,
         assert not await runner.step(probe)
     runner = restart(runner)
     await drain(runner, probe)
-    assert counts == {"valid": 2 if resume else 3, "blank": 2, "early": 3}
+    assert counts == {"valid": 2 if resume else 3, "blank": 1, "early": 3}
     assert [d["attempts"] for d in next(iter(repo.snapshot().knowledge.values()))["skipDetails"]] == [1, 3]
-
-
-@pytest.mark.parametrize("old,new,expected", [(0, 1, 1), (2, 0, 1), (1, 1, 2), (2, 1, 3)])
-def test_old_picture_attempts_only_count_the_same_input(old, new, expected):
-    def draft(attempts):
-        return {"layout": [{"location": "page"}], "skipLayout": "a" * 64,
-                "attempts": {"page": attempts or 1}, "imageAttempts": {"page": attempts}, "fragments": []}
-
-    prior = knowledge_projection.deferred_positions(draft(old))
-    current = knowledge_projection.merge_positions(prior, draft(new))
-    assert current["skipDetails"] == [{"location": "page", "reason": "missing", "attempts": expected}]
-    assert current["imageAttempts"] == ({} if expected == 3 else {"page": expected if new else 0})
 
 
 @pytest.mark.parametrize("kind,prior", [
@@ -247,7 +181,7 @@ def test_old_picture_attempts_only_count_the_same_input(old, new, expected):
     *[(kind, n) for kind in ("confirm", "succeed", "missing") for n in (1, 2)],
 ])
 @pytest.mark.parametrize("path", ["direct", "return", "pause", "publish"])
-async def test_upgrade_accounts_for_only_actual_image_requests(repo, service, monkeypatch, path, kind, prior):
+async def test_restart_accounts_for_only_actual_image_requests(repo, service, monkeypatch, path, kind, prior):
     from tests.test_knowledge_files import _pdf, _picture
     from tests.test_knowledge_projection import _EXTRA, _PAGE
 
@@ -257,7 +191,7 @@ async def test_upgrade_accounts_for_only_actual_image_requests(repo, service, mo
     page = _PAGE.split(b" BT ")[0] if kind == "pdf" else _PAGE
     data = _picture() if kind == "png" else _pdf([_EXTRA, page])
     name = "样本.png" if kind == "png" else "位置.pdf"
-    sent, confirmations, first = [], [], []
+    sent, confirmations, first, text_requests = [], [], [], []
 
     async def reply(client, slot, fragment, context):
         model = runner.vision.identities["visual"]
@@ -268,6 +202,7 @@ async def test_upgrade_accounts_for_only_actual_image_requests(repo, service, mo
                 confirmations.append(model)
                 raise EmptyMaterial
             if not fragment["image"] and kind in ("succeed", "missing"):
+                text_requests.append(model)
                 raise MissingSummary(fragment["location"])
             if not fragment["image"] and kind != "caption":
                 raise EmptyMaterial
@@ -295,17 +230,16 @@ async def test_upgrade_accounts_for_only_actual_image_requests(repo, service, mo
     job = runner.queue.next_job()
     for _ in range(3):
         runner.queue.failure(job, "ordinary failure", "failed-policy")
-    with runner.queue._db() as db:
-        db.execute("DELETE FROM deferred_positions")
     runner.vision.identities["visual"] = "confirm" if kind == "confirm" else ""
     _select(runner.vision, "low")
     assert not await runner.step(ready)
-    await _advance((runner, ready), 3 if kind in ("succeed", "missing") else 1)
+    # A pending image retry remains pending when only the text model is available.
+    await _advance((runner, ready), 1)
+    assert not text_requests
     if path == "pause":
         runner.queue.control(runner.queue.next_job()["id"], "", "pause")
     assert sent == ["second"] * rounds
     first.clear()
-    _old_schema(runner.queue)
     runner = restart(runner)
     if path == "pause":
         paused, = [j for j in runner.queue.status() if j["status"] == "paused"]
@@ -339,7 +273,7 @@ async def test_upgrade_accounts_for_only_actual_image_requests(repo, service, mo
 
 @pytest.mark.parametrize("rounds", [1, 2])
 @pytest.mark.parametrize("path", ["direct", "return", "pause", "publish"])
-async def test_upgrade_accounts_for_text_confirmed_empty_without_charging_the_image(
+async def test_restart_accounts_for_text_confirmed_empty_without_charging_the_image(
         repo, service, monkeypatch, rounds, path):
     from tests.test_knowledge_files import _pdf
     from tests.test_knowledge_projection import _EXTRA, _PAGE
@@ -375,15 +309,12 @@ async def test_upgrade_accounts_for_text_confirmed_empty_without_charging_the_im
     job = runner.queue.next_job()
     for _ in range(3):
         runner.queue.failure(job, "ordinary failure", "failed-policy")
-    with runner.queue._db() as db:
-        db.execute("DELETE FROM deferred_positions")
     runner.vision.identities["text"] = "third"
     _select(runner.vision, "low")
     assert not await runner.step(ready)
     await _advance(service, 1)
     if path == "pause":
         runner.queue.control(runner.queue.next_job()["id"], "", "pause")
-    _old_schema(runner.queue)
     runner = restart(runner)
     first.clear()
     if path == "pause":

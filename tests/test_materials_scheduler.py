@@ -399,6 +399,33 @@ def test_failed_retime_does_not_consume_deferred_old_slot(scheduler, monkeypatch
     assert engine.run.call_count == 1
 
 
+@pytest.mark.parametrize("decision", ["reject", "revoke", "approve"])
+def test_review_does_not_require_live_readers_to_commit_a_deny(scheduler, monkeypatch, decision):
+    from vastarmorai_service_manager.materials_sync import reviews
+
+    service, _, _ = scheduler
+    events = []
+
+    def capture():
+        events.append("capture")
+        raise RuntimeError("reader unavailable")
+
+    def apply(*args, **kwargs):
+        events.append("apply")
+        return {"complete": True, "candidate": None if decision == "reject" else 2}
+
+    monkeypatch.setattr(reviews, "validate", Mock())
+    monkeypatch.setattr(reviews, "apply", apply)
+    service.publisher.capture.side_effect = capture
+    task = service.submit("review", review={"version": 1, "revision": "current", "ids": ["entry"],
+                                            "action": decision})
+    service._worker.join(5)
+    expected = {"reject": ["apply"], "revoke": ["apply", "capture"], "approve": ["capture"]}
+    assert events == expected[decision]
+    assert service.repository.finish.call_args.args[:2] == (task, "success" if decision == "reject" else "failed")
+    service.publisher.publish.assert_not_called()
+
+
 def test_review_uses_the_same_single_flight_publication(scheduler, monkeypatch):
     from vastarmorai_service_manager.materials_sync import reviews
 

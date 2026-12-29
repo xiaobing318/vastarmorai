@@ -63,7 +63,10 @@ async def test_workbook_restriction_is_atomic_and_portable(repo, tmp_path, singl
     migrated = _migrate(repo, tmp_path / "异地 复核", version=before.active if single else None)
     if not single:
         migrated.rollback(before.active)
-    assert store.entry(migrated, _ID)["stamp"] == edited["stamp"]
+    projected = _pair(migrated, before.active)
+    assert projected["stamp"] == database.pair_stamp(projected)
+    assert database.serving_pair(projected) == database.serving_pair(edited)
+    assert all(p["safety"] == "unknown" for p in projected["fragments"])
     assert not any(p.get("facts") for p in migrated.snapshot().knowledge[_ID]["fragments"])
     assert store.original(migrated, _ID)[0] == data
     with database.reader(migrated.path) as db:

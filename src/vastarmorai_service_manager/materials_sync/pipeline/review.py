@@ -160,6 +160,8 @@ class Reviewer:
         paired = kind in ("row", "record", "passage")
 
         async def window(ids):
+            if review_safety.held(self.part):
+                return
             sources = ids if paired else range(len(evidence))
             payload = {
                 "候选": dict(enumerate(candidates[i] for i in ids)),
