@@ -478,6 +478,15 @@ def model_matches(found: str, wanted: str) -> bool:
     return len(found) == len(wanted) or not (wanted[-1].isdigit() and found[len(wanted)].isdigit())
 
 
+def matches_identifier(device: str, model: str, codes: set[str]) -> bool:
+    """Use the same whole GPU codes and model-name boundaries as the query filters."""
+    keys = {re.sub(r"[-_ .]", "", code) for code in codes}
+    if keys & _parts(_GPU, _normalise(device)):
+        return True
+    return any(model_matches(found, wanted) for found in _parts(_MODEL, _normalise(model))
+               for wanted in keys if wanted and not wanted.isdecimal())
+
+
 def _quant_match(found: str, wanted: str) -> bool:
     return found == wanted or (wanted.endswith("k") and found[:-1] == wanted and found[-1] in "sml")
 
@@ -1118,6 +1127,11 @@ _CHART_VALUE = re.compile(
 )
 
 
+def chart_heading(text: str) -> bool:
+    """A statistic can be part of the field, even if no table carries that heading."""
+    return any(pattern.fullmatch(text) for pattern in _CHART_LABELS.values())
+
+
 def numeric_device(text: str, start: int, end: int) -> bool:
     """A numeric GPU name ending in S can also spell a reading in seconds."""
     if not _GPU.fullmatch(text[start:end].casefold()):
@@ -1130,8 +1144,11 @@ def numeric_device(text: str, start: int, end: int) -> bool:
     if not before or before.endswith(".") or _CHART_LABELS["latency_s"].search(before):
         return False
     if link := VALUE_LINK_END.search(before):
-        # In a reverse lookup the reading is on the other side of the link.
-        return bool(MEASUREMENT.search(before[:link.start()]))
+        # A device field assigns an identifier, unlike a latency in seconds.
+        field = before[:link.start()].rstrip()
+        if field.endswith(("型号", "机型", "设备", "显卡", "gpu")):
+            return True
+        return bool(MEASUREMENT.search(field))
     return True
 
 
@@ -1165,9 +1182,10 @@ def _missing_chart_unit(question: str, measured: set[int]) -> bool:
 def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
     """Every explicit reading must be the reported median of this one record."""
     from unicodedata import normalize
-    from . import knowledge_table_claims as claims
+    from . import knowledge_subjects as subjects, knowledge_table_claims as claims
 
     query = normalize("NFKC", query)
+    bindings = subjects.explicit_identifiers(query)
     if quantities is None:
         quantities = claims.lookup(query)
     # Request syntax is not a heading. Keep offsets in the original query for unit and name checks.
@@ -1179,12 +1197,14 @@ def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
         # Presets in other comparison arms can also carry sizes such as “8B”.
         names = (name for name, _ in _model_labels(query.casefold()))
         quantities = claims.excluding_names(query, quantities, names)
-    if not quantities:
+    if not quantities and not bindings:
         return lambda row: True
     leading = {key for key, pattern in _METRIC_TERMS.items()
-               if re.search(pattern, question, re.I)} if quantities[0].start == start else set()
+               if re.search(pattern, question, re.I)} if quantities and quantities[0].start == start else set()
 
     def matches(row):
+        if not subjects.identifies(bindings, device=row["gpu"], model=row["model"]):
+            return False
         names = row["gpu"], row["model"]
         metric = row["metric"]
         if metric not in _CHART_LABELS:

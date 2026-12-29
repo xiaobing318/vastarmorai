@@ -168,6 +168,33 @@ def test_device_suffix_and_seconds_bind_to_separate_fields(verified, query, inde
     assert verified == [[index]]
 
 
+@pytest.mark.parametrize("field", ["设备 135，", "订单编号 135 ", "设备 X135 ", "工位编号 135 "])
+def test_chart_cannot_attest_an_unreported_identifier(verified, field):
+    row = _record()
+    entries = _library(_entry(records=[row]))
+    for prefix in ("", "请核读原件，"):
+        for who in (field + "R9700", "R9700 " + field):
+            query = prefix + who + " 双卡总吞吐量为143.1 tokens/s"
+            with pytest.raises(ValueError, match="条件"):
+                knowledge_verify.record_facts({"records": [row]}, query, [0])
+            answer, refs = _search(entries, query)
+            assert not answer["results"] and not refs
+    assert not verified
+
+
+@pytest.mark.parametrize("phrase", ["总吞吐量的中位数", "总吞吐量 中位数", "总吞吐量的 P50",
+                                     "型号为8060S 总吞吐量", "设备是8060S 总吞吐量"])
+def test_statistic_and_device_are_not_new_owners(verified, phrase):
+    row = _record(gpu="8060S")
+    entries = _library(_entry(records=[row]))
+    for prefix in ("", "请核读原件，"):
+        query = prefix + phrase + "为143.1 tokens/s"
+        assert knowledge_verify.record_facts({"records": [row]}, query, [0])
+        answer, refs = _search(entries, query)
+        assert len(answer["results"]) == len(refs) == 1
+    assert verified == [[0]]
+
+
 def test_device_name_in_a_single_text_reading_is_not_a_second_quantity():
     entries = _library(_entry(["8060S 总吞吐量为143.1 tokens/s"]))
     assert _search(entries, "8060S 总吞吐量等于143.1 tokens/s")[0]["results"]

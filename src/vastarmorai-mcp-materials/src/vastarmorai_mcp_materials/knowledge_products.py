@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from decimal import Decimal
 import re
 from typing import NamedTuple
 from unicodedata import normalize
@@ -41,21 +42,29 @@ _DEVICE = re.compile(
     r"(?:\s+(?:plus|super)(?![a-z0-9]))?"
 )
 _MEMORY = re.compile(r"(?<![a-z0-9.])(\d{1,6}(?:\.\d+)?)\s*(gib|mib|tib|mb|tb|gb|g)"
-                     r"(?![a-z0-9]|\s*/\s*[a-z])(?:\s*(?:显存)?版本?)?")
-_SHARED = re.compile(r"(?:的|均为|都是|同为|共同的)\s*(?=\d+\s*[gmt]|[长短]背板|[白黑红蓝绿银金粉紫]色|超?合金|星空|探索)")
+                     r"(?![a-z0-9]|\s*/\s*[a-z])(?:\s*(?:显存)?版本?)?", re.I)
+_SHARED = re.compile(r"(?:的|均为|都是|同为|共同的)\s*(?=\d+\s*[gmt]|[长短]背板|[白黑红蓝绿银金粉紫]色|超?合金|星空|探索)", re.I)
+_Capacity = tuple[Decimal | str, str]
 
 
 def _devices(text: str) -> frozenset[str]:
     return frozenset(re.sub(r"[ -]", "", m[0]) for m in _DEVICE.finditer(text))
 
 
+def _bits(unit: str) -> bool:
+    # Keep explicit bit symbols distinct from the accepted lowercase version spelling.
+    return unit.endswith("b") and not unit.islower()
+
+
 def _capacity_unit(unit: str) -> str:
+    if _bits(unit):
+        return unit
     unit = unit.casefold()
     return "gb" if unit == "g" else unit
 
 
-def _sizes(text: str) -> set[str]:
-    return {size + _capacity_unit(unit) for size, unit in _MEMORY.findall(text)}
+def _sizes(text: str) -> set[_Capacity]:
+    return {(claims.number_key(size), _capacity_unit(unit)) for size, unit in _MEMORY.findall(normalize("NFKC", text))}
 
 
 def _product_text(query: str, reviews: tuple[ReviewedField, ...]) -> str:
@@ -66,7 +75,7 @@ def _product_text(query: str, reviews: tuple[ReviewedField, ...]) -> str:
         raw = text[value.start:value.end]
         if _DEVICE.fullmatch(raw.casefold()):
             continue
-        if _MEMORY.fullmatch(raw.casefold()):
+        if (memory := _MEMORY.fullmatch(raw)) and not _bits(memory[2]):
             # Only variants belong to the product identity. Keep an assigned size
             # out of the lowercase variant grammar until its question is bound.
             if re.match(r"\s*(?:显存)?版", text[value.end:]):
@@ -98,11 +107,20 @@ class Field(NamedTuple):
     label: str
     value: str
 
-    def capacities(self) -> set[str]:
-        text = self.model + " " + self.condition
-        if _normalise(self.label) in _CAPACITY_FIELD_LABELS:
-            text += " " + self.value
-        return _sizes(_normalise(text))
+    def cell_capacities(self) -> set[_Capacity | None]:
+        """Keep both units on disagreement so the model cannot resolve the conflict."""
+        if _label(self.label) not in _CAPACITY_FIELD_LABELS:
+            return set()
+        _, header = table_columns.measurement_title(normalize("NFKC", self.label).strip())
+        value = normalize("NFKC", self.value).strip()
+        match = _MEMORY.fullmatch(value) or _MEMORY.fullmatch(f"{value} {header}")
+        if not match:
+            # An incompatible cell must also disqualify a size from the model.
+            return {None} if header or _MEMORY.search(value) else set()
+        return {(claims.number_key(match[1]), _capacity_unit(unit)) for unit in (header, match[2]) if unit}
+
+    def capacities(self) -> set[_Capacity | None]:
+        return _sizes(self.model) | _sizes(self.condition) | self.cell_capacities()
 
     def statement(self) -> str:
         return f"{_PREFIX}{self.label}\n{self.sku}\t{self.model}\t{self.condition}\t{self.value}"
@@ -129,7 +147,7 @@ class _Question(NamedTuple):
             return _Question(self.labels, (self.values[index],))
         return self
 
-    def matches(self, field: Field, capacity: tuple | None) -> bool:
+    def matches(self, field: Field, capacity: _Capacity | None) -> bool:
         label = _label(field.label)
         if label not in self.labels:
             return False
@@ -147,7 +165,7 @@ class _Target:
     options: frozenset[str]
     conditions: frozenset[str]
     questions: tuple[_Question, ...]
-    capacities: frozenset[str]
+    capacities: frozenset[_Capacity]
     general: bool
     bare: bool
     shared: bool
@@ -161,7 +179,7 @@ class _Target:
                        conditions=self.conditions or (question.conditions if question.shared else frozenset()),
                        options=self.options or (question.options if question.shared else frozenset()))
 
-    def matches(self, field: Field, capacity: tuple | None) -> bool:
+    def matches(self, field: Field, capacity: _Capacity | None) -> bool:
         if (self.skus and _normalise(field.sku) not in self.skus
                 or self.conditions and _normalise(field.condition) not in self.conditions
                 or not self.general and not any(q.matches(field, capacity) for q in self.questions)):
@@ -190,7 +208,7 @@ def _bind_questions(requests: list[_Target]):
 
 def _questions(
     text: str, reviews: tuple[ReviewedField, ...], labels: set[str],
-) -> tuple[tuple[_Question, ...], frozenset[str], bool]:
+) -> tuple[tuple[_Question, ...], frozenset[_Capacity], bool]:
     """Bind each specification independently. Unsupported measures never widen a sibling."""
     text = _INSTRUCTION.sub(" ", _DEVICE.sub(" ", text))
     text = re.sub(r"(?:^|\s)(?:中|中所)(?=\s|的|$)", " ", text)
@@ -265,7 +283,7 @@ class Selection:
     targets: tuple[_Target, ...] = ()
     topics: tuple[re.Pattern, ...] = ()
     malformed: bool = False
-    sizes: frozenset[tuple[str, str, str, str, str]] = frozenset()
+    sizes: frozenset[tuple[str, str, str, str, _Capacity]] = frozenset()
 
     @classmethod
     def parse(cls, query: str, fields: set[tuple[str, str, str]], capacities=None) -> Selection:
@@ -282,7 +300,9 @@ class Selection:
             return cls(skus, topics=topics)
         families = {sku.partition("-")[0] for sku in codes if "-" in sku}
         labels = {_label(name) for _, _, name in fields}
-        conditions = {c for _, c, _ in fields if c}
+        # A capacity-only condition is already checked by the sealed size key.
+        # Removing its spelling globally would also erase another SKU's reading.
+        conditions = {c for _, c, _ in fields if c and not _MEMORY.fullmatch(c)}
         reviews = tuple(ReviewedField(frozenset(), name) for name in labels)
         targets = []
         for target in _product_targets(_product_text(original, reviews), device_pattern=_DEVICE):
@@ -303,7 +323,7 @@ class Selection:
                                    wanted, requested_sizes, general, bare, shared))
         # Never join two uploads by SKU alone. The same sealed copy and column must attest to one size.
         sizes = frozenset((*key, next(iter(values))) for key, values in (capacities or {}).items()
-                          if len(values) == 1)
+                          if len(values) == 1 and None not in values)
         return cls(skus, tuple(_bind_questions(targets)), topics, sizes=sizes)
 
     def allows(self, text: str) -> bool:
@@ -325,10 +345,12 @@ class Selection:
         key = stamp, field.sku, field.model, field.condition
         # A capacity reading needs both this cell and unique evidence for this copy.
         capacity = None
-        if _label(field.label) in _CAPACITY_FIELD_LABELS and (match := _MEMORY.fullmatch(_normalise(field.value))):
-            unit = _capacity_unit(match[2])
-            if (*key, match[1] + unit) in self.sizes:
-                capacity = claims.number_key(match[1]), unit
+        if values := field.cell_capacities():
+            if len(values) != 1 or None in values:
+                return ""
+            capacity, = values
+            if (*key, capacity) not in self.sizes:
+                return ""
         if not any(target.matches(field, capacity) and (not target.capacities
                    or any((*key, size) in self.sizes for size in target.capacities)) for target in self.targets):
             return ""

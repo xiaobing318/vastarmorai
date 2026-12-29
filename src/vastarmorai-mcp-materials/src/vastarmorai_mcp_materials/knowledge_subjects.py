@@ -73,6 +73,8 @@ def _value_subject(quantities, labels) -> tuple[str, str]:
         return "", ""
     first = quantities[0]
     phrase = _REQUEST.sub("", first.prefix)
+    if metrics.chart_heading(phrase):
+        return "", ""
     # Do not make the last word of the metric a separate query.
     if first.metric and phrase.endswith(first.metric):
         leading = phrase[:-len(first.metric)]
@@ -93,9 +95,12 @@ def _value_subject(quantities, labels) -> tuple[str, str]:
             or not metrics.reading_identity(name)):
         return "", ""
     qualifier = qualifier.rstrip().removesuffix("的")
-    if marked := _MODE_END.fullmatch(qualifier):
+    # A printed operating point can run into the metric even in a document
+    # with no other example of the field or its possible values.
+    tail = phrase[len(name):].lstrip().removeprefix("的")
+    if marked := _MODE_END.match(tail):
         return name, marked[1]
-    if qualifier and qualifier not in labels.get("mode", ()):
+    if qualifier and not re.fullmatch(r"[\w-]{1,40}", qualifier):
         return "", ""
     return name, qualifier
 
@@ -220,11 +225,13 @@ def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
         start = end - len(code)
         prefix = query[:start].rstrip().rstrip("为是:=").rstrip()
         title = max((name for name in titles if prefix.endswith(name)), key=len, default="")
-        if not title and (_IDENTIFIER.fullmatch(prefix) or prefix in _NAMED_FIELDS):
-            # The requested column may be missing from every current table.
-            title = prefix
+        if not title:
+            # Strip request words and preceding conditions, not the field itself.
+            field = re.split(r"[\s,、。;:()]+", _REQUEST.sub("", prefix))[-1]
+            if _IDENTIFIER.fullmatch(field) or field in _NAMED_FIELDS:
+                title = field
         if not title and end in named:
-            if previous and query[last:start].strip() in (",", "、", "和", "与", "或", "及"):
+            if previous and last in named and query[last:start].strip() in (",", "、", "和", "与", "或", "及"):
                 title = previous
             else:
                 title = next((s for s in STATIONS if query[end:].lstrip().startswith(s)), "")
@@ -298,10 +305,40 @@ def named_mode(selection, headings, labels):
     return True
 
 
+def explicit_identifiers(query: str) -> dict[str, set[str]]:
+    """Recognize an explicit field even if a chart has no neighbouring tables."""
+    question = _normalise(query)
+    codes, _ = _query_codes(question, set(), set())
+    return _bindings(question, set(), codes, {})
+
+
+_MODELS = _NAMED_FIELDS | {"型号", "产品型号", "显卡型号", "设备型号", "gpu型号"}
+
+
+def identifies(bindings, *, device: str, model: str = "", sku: str = "") -> bool:
+    """Require every requested field to have its own identifier on the same source."""
+    if not bindings:
+        return True
+    names = {_normalise(s) for s in (device, model, sku) if s}
+    for field, codes in bindings.items():
+        if field in ("sku", "产品号", "产品编号"):
+            if not sku or _normalise(sku) not in codes:
+                return False
+        elif field in _MODELS:
+            if not (codes & names or metrics.matches_identifier(device, model, codes)):
+                return False
+        else:
+            # E.g. an order or station number is not a GPU identifier.
+            return False
+    return True
+
+
 def leading_identifier(bindings, clause: str) -> bool:
     """The value at the end of a sentence is not its owner."""
     text = _normalise(clause)
     for field, names in bindings.items():
+        if field not in _MODELS and not text.startswith(field):
+            return False
         head = text.removeprefix(field).lstrip(" :=为是")
         if not any(head.startswith(name) and subject_label(head, name) for name in names):
             return False
@@ -311,13 +348,11 @@ def leading_identifier(bindings, clause: str) -> bool:
 def reading_matches(selection, reading):
     """Apply identifier and operating-point constraints before ranking or producing previews."""
     device, mode, metric = map(_normalise, reading[:3])
+    if selection.bindings and not identifies(selection.bindings, device=device):
+        return False
     if selection.named:
-        if selection.bindings.keys() - _NAMED_FIELDS - {"型号", "产品型号", "设备型号"}:
-            return False
         return device in selection.named.values() and named_mode(
             selection, [metric], {"mode": {mode} if mode else set()})
-    if selection.bindings and device not in selection.codes.values():
-        return False
     if not (CODE.fullmatch(device) or NAMED_CODE.fullmatch(device)):
         return True
     # An unknown full name or an explicit bare number cannot select a near neighbour.

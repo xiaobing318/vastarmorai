@@ -692,6 +692,8 @@ class _Selection:
                 return ""
             if mode or residual or scope.models or scope.quant or self.query and scope.benchmark:
                 return ""
+            if not subjects.identifies(self.bindings, device=product.model, sku=product.sku):
+                return ""
             return self.products.select(product, stamp)
         if not self.products.allows(text):
             return ""
@@ -747,7 +749,7 @@ class _Selection:
             ):
                 clauses = [line]
             for i, clause in enumerate(clauses):
-                if self.bindings and self.codes and not (subject or reading or identifiers or table):
+                if self.bindings and self.codes and not (subject or reading or table):
                     if not subjects.leading_identifier(self.bindings, clause):
                         continue
                 if plain_lookup and not table:
@@ -793,10 +795,8 @@ class _Selection:
 
     @property
     def permits_records(self) -> bool:
-        """Only a chart's device or model can establish a requested identifier."""
-        if self.subject or self.mode or self.products.skus or self.products.malformed:
-            return False
-        return not self.bindings or bool(self.scope.devices or self.scope.models or self.scope.record_models)
+        """The shared record filter checks identifiers against each actual GPU and model."""
+        return not (self.subject or self.mode or self.products.skus or self.products.malformed)
 
     def eligible(self, entry: dict, accepts_record=None) -> bool:
         if accepts_record is None:

@@ -168,6 +168,20 @@ def test_identifier_requires_positive_evidence_before_scoring(monkeypatch, model
     assert len(answer["results"]) == len(refs) == 1
 
 
+@pytest.mark.parametrize("kind", ["text", "reading", "table"])
+def test_a_known_gpu_cannot_supply_a_different_requested_identifier(monkeypatch, kind):
+    sample = {"text": _entry(["R9700 静音 功率为135 W"], visual=False),
+              "reading": _reading("R9700", "静音", 135), "table": _table("R9700", 135, mode="静音")}[kind]
+    rows = _library(sample)
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in rows})
+    for request in ("订单编号 135 R9700", "设备 135，R9700", "R9700 设备 135", "订单编号 R9700"):
+        query = request + " 功率为135 W"
+        answer, refs = _search(rows, query)
+        assert not answer["results"] and not refs, query
+    answer, refs = _search(rows, "型号 R9700 功率为135 W")
+    assert len(answer["results"]) == len(refs) == 1
+
+
 def test_plain_value_is_neither_a_model_identifier_nor_another_subject(monkeypatch):
     data = _library(_entry(["风38 增强 功率: 135 W"], visual=False),
                     _entry(["甲泵 功率为 9 W\n乙泵 功率为 9 W"], visual=False))
@@ -189,6 +203,32 @@ def test_explicit_station_keeps_standalone_readings_but_excludes_another_named_c
     answer, refs = _search(rows, query)
     assert sorted(int(p["owner"]) for p in refs) == [1, 3, 5]
     assert len(answer["results"]) == 3
+
+
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("spec", ["静音档功率", "静音 功率", "静音模式下功率"])
+def test_name_and_mode_do_not_depend_on_another_table(monkeypatch, structured, spec):
+    def source(name, mode):
+        if structured:
+            return _reading(name, mode, 9)
+        return _entry([f"{name} {mode} 功率为9 W"], visual=False)
+
+    items = [source("甲泵", "静音"), source("乙泵", "静音"), source("甲泵", "增强")]
+    for rows in (items, [*items, _table("丙泵", 9, mode="增强")]):
+        entries = _library(*rows)
+        monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+        for mode, owners in (("静音", [1]), ("增强", [3]), ("未知", [])):
+            answer, refs = _search(entries, "甲泵 " + spec.replace("静音", mode) + "为9 W")
+            assert [int(p["owner"]) for p in refs] == owners
+            assert len(answer["results"]) == len(owners)
+
+
+@pytest.mark.parametrize("prefix", ["请核读原件，", "请问"])
+def test_request_instructions_do_not_hide_an_explicit_identifier(monkeypatch, prefix):
+    entries = _library(_reading("甲泵", "静音", 135))
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *a, **k: pytest.fail("wrong identifier"))
+    answer, refs = _search(entries, prefix + "设备 135 功率为135 W")
+    assert not answer["results"] and not refs
 
 
 @pytest.mark.parametrize("query", ["甲泵 静音档功率为9 W", "甲泵 静音 功率为9 W", "甲泵 静音模式下功率为9 W"])

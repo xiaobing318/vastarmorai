@@ -391,6 +391,8 @@ async def test_official_measurements_keep_their_citation_under_condition_and_bud
         (query + "是不是23 tps", set()), (query + "是不是23", set()),
         (query + "等于153 tokens/s", {153}), ("153 tokens/s 是不是 R9700 的总吞吐量", {153}),
         ("8060S 双卡批量总吞吐量", {156}), ("8060S 双卡批量总吞吐量为153 tokens/s", set()),
+        ("型号为8060S 双卡批量总吞吐量", {156}), ("设备是8060S 双卡批量总吞吐量", {156}),
+        ("设备 135，" + query + "为153 tokens/s", set()), ("订单编号 135 " + query, set()),
         ("请核读原件，156 tokens/s 是 8060S 的总吞吐量吗", {156}),
         (query + "的最高值是多少", set()), (query + "为153 tps", set()),
         (query + "为153 W", set()), (query + "为23 tokens/s", set()),

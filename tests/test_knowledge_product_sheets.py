@@ -254,6 +254,21 @@ def _specimens():
     )
 
 
+async def test_product_claim_cannot_drop_an_identifier(monkeypatch):
+    from tests.test_knowledge_previews import _library, _search as preview
+    from vastarmorai_mcp_materials import knowledge
+
+    entries = _library(await _read(_specimens()))
+    monkeypatch.setattr(knowledge.knowledge_verify, "verify", lambda *a, **k: pytest.fail("wrong identifier"))
+    for field in ("型号 X135", "设备 135 R9700", "订单编号 135 R9700", "型号 AH-810P"):
+        for prefix in ("", "请核读原件，"):
+            answer, refs = preview(entries, prefix + field + " TBP 为300 W")
+            assert not answer["results"] and not refs, field
+    for field in ("型号 R9700", "型号 AH-321R", "产品编号 AH-321R"):
+        answer, refs = preview(entries, field + " TBP 为300 W")
+        assert len(answer["results"]) == len(refs) == 1, field
+
+
 async def test_each_product_question_keeps_its_own_measurement():
     entries = {"book": await _read(_specimens())}
     for query in ("显卡尺寸为 225.0mm", "显卡尺寸，225 mm", "225 mm 是 AH-810P 的尺寸吗",
@@ -559,3 +574,48 @@ async def test_legacy_veto_keeps_its_layout_and_stale_checkpoint_cannot_change_i
     assert not knowledge_worker._column_reader(item, stale, prior, None)
     assert not knowledge_worker._column_reader(item, None, None, prior)
     assert knowledge_worker._column_reader(item, {}, dict(prior, digest="f" * 64), None)
+
+
+@pytest.mark.parametrize(("label", "value", "unit", "wrong"), [
+    ("显存大小（GB）", "16", "G", "GiB"), ("显存容量[GiB]", "16", "GiB", "GB"),
+    ("显存大小(G)", "16 GB", "GB", "Gb"), ("显存大小", "16 Gb", "Gb", "GB"),
+    ("显存大小", "16 GB", "GB", "Gb"),
+])
+async def test_capacity_reading_uses_its_own_heading_and_unit(label, value, unit, wrong):
+    data = _columns(("板卡", "型号：\nAH-312", label, value, "TBP", "60 W"))
+    entries = {"item": await _read(data)}
+    assert label in _search(entries, "AH-312 显存大小为 16 " + unit)
+    assert "60 W" in _search(entries, f"AH-312 16 {unit} 版 TBP")
+    assert not _search(entries, "AH-312 显存大小为 16 " + wrong)
+    assert not _search(entries, f"AH-312 16 {wrong} 版 TBP")
+
+
+@pytest.mark.parametrize(("heading", "value"), [
+    ("显存大小(GiB)", "16 GB"), ("显存大小(GB)", "16 GiB"), ("显存大小(GB)", "8"),
+    ("显存大小(GB)", "16 W"), ("显存大小(Gb)", "16 GB"),
+])
+async def test_capacity_disagreement_within_one_column_does_not_affect_its_neighbor(heading, value):
+    data = _columns(
+        ("板卡 16 GB", "型号：\nAH-313 长背板", heading, value, "TBP", "65 W"),
+        ("板卡 16 GB", "型号：\nAH-314 短背板", "显存大小(GB)", "16.0 G", "TBP", "70 W"),
+    )
+    entries = {"item": await _read(data)}
+    for query in ("显存大小", "显存大小 16 GB", "显存大小 16 GiB", "16G TBP", "16 GiB TBP", "8GB TBP"):
+        assert not _search(entries, "AH-313 " + query)
+    assert "65 W" in _search(entries, "AH-313 TBP")
+    line, = _search(entries, "AH-313 和 AH-314 的 16GB 版 TBP").splitlines()
+    assert "70 W" in line and "短背板" in line
+    assert "16.0 G" in _search(entries, "AH-314 显存大小 16 GB")
+
+
+async def test_capacity_condition_stays_with_its_own_sku_and_never_consumes_a_reading():
+    data = _columns(
+        ("板卡", "型号：\nAH-315 16 GB\nAH-316 16 GiB", "显存大小(GB)", "16", "缓存容量", "8 GB"),
+        ("板卡", "型号：\nAH-317", "显存大小", "16 GB", "缓存容量", "8 GB"),
+    )
+    entries = {"item": await _read(data)}
+    assert "16 GB" in _search(entries, "AH-317 显存大小为 16 GB")
+    assert "8 GB" in _search(entries, "AH-315 16 GB 版缓存容量")
+    assert not _search(entries, "AH-316 16 GiB 版缓存容量")
+    assert not _search(entries, "AH-317 8GB 版缓存容量")
+    assert "8 GB" in _search(entries, "AH-316 缓存容量")
