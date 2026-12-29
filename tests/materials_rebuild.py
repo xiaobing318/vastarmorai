@@ -16,6 +16,7 @@ from scripts.temporary_workspace import _directory_id, _local
 from vastarmorai_mcp_materials import database, knowledge_vectors, vector_store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
+from vastarmorai_mcp_runtime.paths import ordinary_path
 from vastarmorai_service_manager import processes, state
 from vastarmorai_service_manager.materials_sync import (
     knowledge_intake, knowledge_store, ownership, preview_continuity, repository,
@@ -45,7 +46,7 @@ def _stamp(cache: Path) -> tuple:
 
 def _catalog(cache: Path, target: vector_store.Manifest) -> tuple[str, tuple]:
     stamp = _stamp(cache)
-    with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(ordinary_path(cache).as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("BEGIN")
         vector_store.check_format(conn)
@@ -63,7 +64,7 @@ def _vetoes(path: Path, head: database.Head):
         _check(not preview_continuity.path(queue).exists(), "missing private review history")
         return None
     _file(queue)
-    with closing(sqlite3.connect(queue.as_uri() + "?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(ordinary_path(queue).as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("BEGIN")
         _check(conn.execute("SELECT * FROM owner").fetchall() == [knowledge_intake._owner(queue, head.uuid)],
@@ -117,10 +118,11 @@ class Rebuild:
 
     def _runtime(self) -> tuple:
         identity = self.profile()
-        home = self.db.parents[2]
+        home = ordinary_path(self.db.parents[2])
         config = home / "config/vastarmorai.json"
         _check(self.db == state.data_dir(config, base=home / "data") / "materials.sqlite3"
-               and self.cache == home / "cache" / self.db.parent.name / vector_store.FILENAME, "profile mismatch")
+               and self.cache == self.db.parents[2] / "cache" / self.db.parent.name / vector_store.FILENAME,
+               "profile mismatch")
         db = _file(self.db)
         folder = state.state_dir(config, base=home / "state")
         rt = state.read_state(folder)

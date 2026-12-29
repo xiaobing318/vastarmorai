@@ -4,6 +4,7 @@ from collections import Counter
 
 import pytest
 
+from tests.portable_materials import localize
 from tests.test_knowledge_batch import restart
 from tests.test_knowledge_store import repo
 from tests.test_knowledge_summary_queue import _answers
@@ -75,6 +76,7 @@ async def test_import_and_rollback_keep_the_same_automatic_exclusions(tmp_path, 
     replies.clear()
     restored = Repository(tmp_path / "异机 恢复.sqlite3")
     backup.export_database(repo.path, restored.path, version=repo.head().active if single else None)
+    localize(restored.path)
     restored.initialize(tmp_path / "unused")
     initial = restored.head().active
     runner, probe = service.__wrapped__(restored, monkeypatch)

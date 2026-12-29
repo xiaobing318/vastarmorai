@@ -41,6 +41,20 @@ def test_cache_round_trip_and_stale_key(config):
     assert calibration.read(config, "b" * 64) == ("ready", [tier()])
 
 
+@pytest.mark.parametrize("format_tag", ["vision-calibration-v1", "vision-calibration-v1/0.22.1"])
+def test_old_release_cache_is_inert_until_fresh_local_measurement(config, monkeypatch, format_tag):
+    monkeypatch.setattr(calibration, "__version__", "0.23.0")
+    path = calibration._cache(config)
+    state.write_json(path, dict(cache=format_tag, profile=path.parent.name, key=KEY, tiers=[tier()]))
+    before = path.read_bytes()
+    assert calibration.read(config, KEY) == ("invalid", [])
+    assert path.read_bytes() == before
+    calibration.write(config, KEY, [tier(), tier(3)])
+    assert calibration.read(config, KEY) == ("ready", [tier(), tier(3)])
+    monkeypatch.setattr(calibration, "__version__", "0.23.1")
+    assert calibration.read(config, KEY) == ("invalid", [])
+
+
 @pytest.mark.parametrize("patch", [
     {"width": 3}, {"width": True}, {"width": 2.0}, {"vram": []}, {"vram": [-1, 0]},
     {"vram": [0, True]}, {"foreground": [0]}, {"foreground": [0.0, 2]},
@@ -198,23 +212,18 @@ def test_offline_recalibration_requires_matching_tool_before_and_after_measureme
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
-def test_only_an_explicit_upgrade_accepts_an_install_change(offline, monkeypatch):
+def test_offline_handoff_never_crosses_releases_or_accepts_legacy_upgrade_tokens(offline, monkeypatch):
     config, package, _ = offline
-    package["version"] = calibration.UPGRADE_FROM
-    monkeypatch.setattr(calibration, "__version__", calibration.UPGRADE_FROM)
+    package["version"] = "0.22.1"
+    monkeypatch.setattr(calibration, "__version__", package["version"])
     regular = calibration.token(config)
-    ticket = calibration.token(config, upgrade=True)
-    package["version"] = calibration.UPGRADE_TO
-    monkeypatch.setattr(calibration, "__version__", calibration.UPGRADE_TO)
-    with pytest.raises(ValueError):
-        calibration.apply(config, KEY, [tier()], ticket)
-    package["generation"] = "b" * 32
-    with pytest.raises(ValueError):
-        calibration.apply(config, KEY, [tier()], regular)
-    with pytest.raises(ValueError):
-        calibration.apply(config, KEY, [tier()], ticket.rsplit("/", 1)[0] + "/" + regular)
-    with pytest.raises(ValueError):
-        calibration.token(config, upgrade=True)
+    package["version"] = "0.23.0"
+    monkeypatch.setattr(calibration, "__version__", package["version"])
+    ticket = calibration.token(config)
+    for stale in (regular, f"0.22.0/{'b'*32}/{ticket}"):
+        with pytest.raises(ValueError):
+            calibration.apply(config, KEY, [tier()], stale)
+        assert not calibration._cache(config).exists()
     calibration.apply(config, KEY, [tier()], ticket)
     assert calibration.read(config, KEY) == ("ready", [tier()])
 

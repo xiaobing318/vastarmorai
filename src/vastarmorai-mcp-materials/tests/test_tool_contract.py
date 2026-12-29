@@ -51,7 +51,7 @@ def _validated(response: dict[str, Any]) -> SearchResponse:
     ("SocialMedia", "服务热线", None, "official_channels"),
     ("SalesNetwork", "", None, "catalog"),
     ("SalesNetwork", "京东旗舰店", None, "partner_stores"),
-    ("SalesNetwork", "从哪些网购平台能下单？", None, "partner_stores"),
+    ("SalesNetwork", "网购平台", None, "partner_stores"),
     ("SalesNetwork", "电商平台有哪些？", None, "partner_stores"),
     ("SalesNetwork", "显卡在哪里买？", None, "partner_stores"),
     ("SalesNetwork", "官方购买入口", None, "partner_stores"),

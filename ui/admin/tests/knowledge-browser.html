@@ -61,7 +61,7 @@
         knowledgeIndex: {revision: 'r1', textDone: 3, textTotal: 6, imageDone: 4, imageTotal: 8}};
       const batch = {id: 'batch', dataset: 'Batch', status: 'open', revision: 'v1', total: 3, done: 1};
       let draft, createWaiting, failedCancel = false, lostCommit = false, statusQuery, delayedStatus, detailReads = 0;
-      let published = 0, delayedPage, heldTicket, cancelReply;
+      let published = 0, delayedPage, heldTicket, cancelReply, cancelledTickets = 0;
       const images = [{position: 3, attachment: 'e'.repeat(32)}, {position: 1, attachment: '1'.repeat(32)}];
       const longName = '长文件名'.repeat(45) + '.txt';
       const apiResponse = item => ({ok: true, status: 200, json: async () => structuredClone(item)});
@@ -74,7 +74,12 @@
         HTMLAnchorElement.prototype.click = function () { downloads.push(this.getAttribute('href')); };
         window.fetch = async (url, options) => {
           const {pathname, searchParams} = new URL(url, location.href);
-          if (pathname === adminApiPrefix + '/materials-sync/tickets/check' && options.method === 'GET') {
+          if (pathname === adminApiPrefix + '/materials-sync/tickets/check') {
+            if (options.method === 'DELETE') {
+              cancelledTickets++;
+              return {ok: true, status: 204};
+            }
+            expect(options.method === 'GET', 'Wrong ticket method');
             if (heldTicket) await heldTicket.promise;
             return apiResponse({status: 'ready', url: ticket});
           }
@@ -489,6 +494,7 @@
           calls.at(-1).id === record.id && calls.at(-1).revision === 'r1', 'Wrong deletion target');
         const choose = async (selector, value) => {
           const select = $(selector);
+          expect(select, `Missing selection control ${selector} for ${value}`);
           select.value = value;
           select.dispatchEvent(new Event('change', {bubbles: true}));
           await settle();
@@ -573,7 +579,7 @@
         await refresh();
         heldTicket.resolve();
         await settle();
-        expect(downloads.length === 2 && !$('.analysis-check .text-action') && $('.analysis-check .primary').disabled,
+        expect(downloads.length === 2 && cancelledTickets === 1 && !$('.analysis-check .text-action') && $('.analysis-check .primary').disabled,
           'Late image ticket survived a new review');
         await click('dialog[open] button', '返回');
         await click('button', '核查并重试');
@@ -584,7 +590,7 @@
         await refresh();
         heldTicket.resolve();
         await settle();
-        expect(downloads.length === 2 && $('.analysis-check .primary').disabled &&
+        expect(downloads.length === 2 && cancelledTickets === 2 && $('.analysis-check .primary').disabled &&
           calls.filter(call => call.op === 'waiting-attachments').length === 2, 'Late ticket survived batch cancellation');
         await click('dialog[open] button', '返回');
         data.jobs.pop();
@@ -603,11 +609,9 @@
         await part(1);
         expect($('.frame-hold').textContent.includes('未通过安全审核') && $('.frame-hold').textContent.includes('当前仍不公开')
           && !$('.pair').textContent.includes('确认并发布'), 'Same-frame restriction did not override local permission');
-        await click('.pair button', '记录核准');
-        expect($('dialog[open]:not(.pair)').textContent.includes('核准不能解除'), 'Missing hold on confirmation');
-        await decide('记录核准');
-        expect(calls.at(-1).action === 'approve' && calls.at(-1).fragment === 1 && calls.at(-1).fact === 0 &&
-          !$('#app').textContent.includes('确认并发布'), 'Held approval changed the target or promised publication');
+        expect(!$('.pair .decision button') && $('.pair').textContent.includes('录入审核'),
+          'Maintenance bypassed per-document review');
+        await closeEntry();
         held.approved = held.pending;
         held.pending = [];
         await click('.records button', '查看');
@@ -624,14 +628,14 @@
         expect(!$('.pair .decision') && $('.frame-hold').textContent.includes('failed safety review'),
           'Revoked segment without candidates lost its warning');
         await part(2);
-        await click('.pair button', 'Record approval');
-        expect($('dialog[open]:not(.pair)').textContent.includes('Approval cannot lift'), 'English hold not confirmed');
-        await click('dialog:not(.pair) button', 'Cancel');
+        expect($('.frame-hold').textContent.includes('Fact review cannot lift') && !$('.pair .decision button'),
+          'English hold did not explain image restrictions');
         await part(3);
         expect($('.frame-hold').textContent.includes('Safety is unconfirmed') && $('.pair').scrollWidth <= $('.pair').clientWidth,
           'Unknown safety state missing or overflowing');
         await part(4);
-        expect(!$('.frame-hold') && $('.pair .decision').textContent.includes('Approve and publish'), 'Independent page held');
+        expect(!$('.frame-hold') && $('.pair .decision').textContent.includes('独立页') && !$('.pair .decision button'),
+          'Independent page lost its source or offered a single-item approval');
         const closedPair = new Promise(resolve => $('.pair').addEventListener('close', resolve, {once: true}));
         await click('.pair button', 'Close');
         await closedPair;
@@ -654,31 +658,18 @@
         await settle();
         expect($('dialog[open]:not(.pair)').textContent.includes('实测参数'), 'Wrong revocation target');
         await click('dialog[open]:not(.pair) button', '取消');
-        await click('.pair button', '确认并发布');
-        await decide('确认并发布');
-        const decision = calls.at(-1);
-        expect(decision.op === 'action' && decision.id === record.id && decision.action === 'approve'
-          && decision.fragment === 0 && decision.fact === 0 && decision.revision === 'r1', 'Wrong review target');
-        await settle();
-        await click('.records button', '查看');
+        expect(!decisions[0].querySelector('button'), 'Legacy pending review bypassed the sheet');
         await part(5);
         expect($('.pair').textContent.includes('原表行号 8') && $('.pair').textContent.includes('判空复查 · high')
           && !$('.pair').textContent.includes('错误下标'), 'Filtered indices used instead of source occurrences');
-        await click('.pair button', '确认并发布');
-        await decide('确认并发布');
-        expect(calls.at(-1).kind === 'fact' && calls.at(-1).fact === 2 && calls.at(-1).fragment === 5,
-          'Manual approval lost the source row number');
-        await click('.records button', '查看');
+        expect(![...document.querySelectorAll('.pair button')].some(button => ['确认并发布', '拒绝'].includes(button.textContent.trim())),
+          'Proof-backed candidates bypassed per-document decisions');
         await part(6);
         await click('.unverified summary');
         expect($('.pair').textContent.includes('混合') && $('.pair').textContent.includes('第 4–5 个字符') &&
           $('.unverified').textContent.includes('原表行号 42') && !$('.unverified').textContent.includes('确认并发布'),
           'Missing mixed levels or review coverage');
-        await click('.unverified button', '拒绝');
-        await decide('拒绝');
-        expect(calls.at(-1).kind === 'fact' && calls.at(-1).fact === 1 && calls.at(-1).fragment === 6 &&
-          calls.at(-1).action === 'reject', 'Unverified occurrence rejection used the wrong position');
-        await click('.records button', '查看');
+        expect(!$('.unverified button'), 'Unverified candidates cannot be acted on here');
         await part(7);
         await click('.compare summary');
         const byNumber = '.compare select[aria-label="按原始编号查看记录"]';
@@ -687,8 +678,9 @@
         expect(!$(decisionsFilter) && !$('.unverified') && $('.pair article article strong').textContent === '原生记录 23',
           'The decision did not follow the native record by its source number');
         await choose(byNumber, '20');
-        expect($('.unverified')?.textContent.includes('原生记录 21') && !$('.pair').textContent.includes('撤销核准')
-          && !$('.pair').textContent.includes('确认并发布'), 'An unverified reading borrowed an actionable decision');
+        expect($('.unverified')?.textContent.includes('原生记录 21') &&
+          ![...document.querySelectorAll('.pair button')].some(button => ['撤销核准', '确认并发布'].includes(button.textContent.trim())),
+          'An unverified reading borrowed an actionable decision');
         await choose(byNumber, '-1');
         expect($('.compare pre') && $(decisionsFilter).value === 'pending', 'Full JSON did not restore decision filters');
         await choose(byNumber, '22');

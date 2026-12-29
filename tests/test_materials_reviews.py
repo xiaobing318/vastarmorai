@@ -6,6 +6,7 @@ import shutil
 
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_mcp_materials import database, vector_store
 from vastarmorai_mcp_materials.database_index import build_snapshot
 from vastarmorai_service_manager.materials_sync import adapters, backup, catalog, engine, reviews, verification
@@ -93,7 +94,14 @@ def _legacy_publish(repo, request):
     """Recreate a pre-pipeline manual decision for rollback, retention and veto tests only."""
     from unittest.mock import patch
     assert request["action"] == "approve"
-    with patch.object(reviews, "_reviewed", lambda row: row["method"] in ("xlsx", "vision", "understanding")):
+    check = reviews._approval_errors
+
+    def legacy(db, head, eligibility, items, selected, failure):
+        # Historical OCR and spreadsheet rows did not have modern review sheets.
+        pending = [row for row in selected if row["method"] not in ("vision", "xlsx") or row.get("error")]
+        return check(db, head, eligibility, items, pending, failure)
+
+    with patch.object(reviews, "_approval_errors", legacy):
         return _publish(repo, request)
 
 
@@ -102,6 +110,7 @@ def _export(repo, tmp_path, version=None):
     dest.mkdir()
     copied = Repository(dest / "materials.sqlite3")
     backup.export_database(repo.path, copied.path, version=version)
+    localize(copied.path)
     copied.initialize(Path("no-seed"))
     assert copied.head().uuid != repo.head().uuid
     return copied
@@ -151,13 +160,18 @@ def test_refresh_reopen_export_and_revoke_without_resurrection(site, tmp_path):
     assert TRANSCRIPT not in _body(moved)
 
 
-def test_rejected_candidate_survives_rechecks_but_is_not_portable(site, tmp_path):
+def test_rejected_candidate_remains_private_but_its_hold_survives_transfer(site, tmp_path):
     repo, _ = site
     _image(repo)
     item, = reviews.listing(repo)["items"]
     request = _request(repo, "reject", item["id"])
+    before = repo.head()
     assert _publish(repo, request) is None
-    assert _publish(repo, request) is None
+    assert repo.head().active == before.active and repo.head().epoch == before.epoch + 1
+    with pytest.raises(catalog.StaleRevision):
+        _publish(repo, request)
+    assert _publish(repo, _request(repo, "reject", item["id"])) is None
+    assert repo.head().epoch == before.epoch + 1
     assert reviews.listing(repo)["items"][0]["status"] == "rejected"
     assert _run(repo)["candidate"] is None
     assert not reviews.next_image(repo, MODEL)
@@ -166,6 +180,9 @@ def test_rejected_candidate_survives_rechecks_but_is_not_portable(site, tmp_path
     moved = _export(repo, tmp_path)
     assert not reviews.listing(moved)["items"]
     assert TRANSCRIPT.encode() not in moved.path.read_bytes()
+    moved.vision_model = "other-weights"
+    _image(moved)
+    assert reviews.listing(moved)["items"][0]["status"] == "rejected"
     repo.vision_model = "new-weights"
     assert reviews.next_image(repo, repo.vision_model)
 
@@ -622,7 +639,21 @@ def test_dynamic_column_images_require_separate_review_per_owner(kind):
     assert not list(inputs(KEY, "服务说明", source, assets))
 
 
-def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", **fragment):
+def _witnesses(part):
+    """Give each uncertain proposal an independently addressable synthetic observation."""
+    from vastarmorai_mcp_materials.evidence_projection import digest
+
+    for proof in part["proofs"]:
+        if proof["kind"] == "fact" and proof["stage"] == "verify" and proof["evidence"] == -1:
+            value = part["candidates"][proof["index"]]
+            lines = part.setdefault("witnesses", {}).setdefault("fact", [])
+            proof.update(evidence=len(lines), evidenceDigest=digest(value))
+            if part.get("visual"):
+                proof["blindInput"] = digest(["blind", part["location"]])
+            lines.append(value)
+
+
+def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", witnessed=True, **fragment):
     from vastarmorai_mcp_materials import official_copies
 
     source = repo.sources()[path]
@@ -638,13 +669,15 @@ def _copy(repo, *claims, path=KEY, url=IMAGE, processor="test-reader", **fragmen
     if claims and "proofs" not in fragment:
         from tests.evidence_fixtures import reviewed
         reviewed(source["understanding"], official=True)
+        if witnessed:
+            _witnesses(source["understanding"]["fragments"][0])
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={path: source["understanding"]}), parent)
 
 
 @pytest.mark.parametrize("change", ["bytes", "withdraw", "revoke"])
 def test_pdf_only_manual_keeps_review_on_identical_recrawl_only(site, monkeypatch, change):
-    from tests.knowledge_samples import _pdf
+    from tests.document_inputs import _pdf
 
     repo, pages = site
     page = ORIGIN + "/Manual/"

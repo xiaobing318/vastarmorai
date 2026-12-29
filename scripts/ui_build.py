@@ -15,6 +15,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from scripts.chrome import chrome_workspace, find_chrome
 from scripts.process_lock import stop_build_group, writer_options
 from vastarmorai_service_manager.ui_assets import directory_digest, ui_read_lock, ui_write_lock
 
@@ -59,14 +60,8 @@ def _run_ui(command: list[str], *, cwd: Path | None = None, capture: bool = Fals
 
 def _run_with_browser(command: list[str], *, cwd: Path | None = None) -> None:
     # Node's test teardown may not run on interruption. Reap the group before releasing its profiles.
-    parent = os.environ.get("VASTARMORAI_BROWSER_TMPDIR")
-    if not parent and sys.platform == "linux":
-        # The private directory adds 11 bytes to Chromium's 44-byte temporary root budget.
-        roots = (tempfile.gettempdir(), os.environ.get("XDG_RUNTIME_DIR"), "/tmp")
-        parent = next((p for p in roots if p and len(os.fsencode(os.path.abspath(p))) <= 33
-                       and os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)), None)
-    with tempfile.TemporaryDirectory(prefix="v-", dir=parent or None) as work:
-        env = dict(os.environ, VASTARMORAI_BROWSER_TMPDIR=work, TMPDIR=work, TMP=work, TEMP=work)
+    with chrome_workspace() as env:
+        env["VASTARMORAI_BROWSER_PROJECT"] = str(Path(__file__).resolve().parents[1])
         _run_ui(command, cwd=cwd, env=env)
 
 
@@ -75,6 +70,10 @@ def _inputs(root: Path, skip_browser: bool) -> dict[str, str]:
     if skip_browser and (ci or os.environ.get("CI", "").lower() in {"1", "true"}):
         raise ValueError("CI must run the browser tests.")
     shared = hashlib.sha256(Path(__file__).read_bytes())
+    shared.update(_plain(root / "scripts/chrome.py").read_bytes())
+    if not skip_browser:
+        # A different browser or product version must invalidate both cached test runs.
+        shared.update(find_chrome().describe().encode())
     shared.update(f"{sys.platform}/{platform.machine()}/{skip_browser}".encode())
     for name in ("node", "npm.cmd" if os.name == "nt" else "npm"):
         program = shutil.which(name)
@@ -127,7 +126,8 @@ def _compile(root: Path, stage: Path, name: str, inputs: str, skip_browser: bool
         _run_ui([npm, "ci", "--prefer-offline", "--no-audit", "--no-fund"], cwd=checkout)
         _run_ui([npm, "run", "check"], cwd=checkout)
         if skip_browser:
-            _run_ui([npm, "run", "test:unit"], cwd=checkout)
+            _run_ui([npm, "run", "test:unit"], cwd=checkout,
+                    env=dict(os.environ, VASTARMORAI_BROWSER_PROJECT=str(root)))
         else:
             _run_with_browser([npm, "run", "test"], cwd=checkout)
         _run_ui([npm, "run", "build"], cwd=checkout)

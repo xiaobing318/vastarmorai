@@ -13,7 +13,7 @@
     "$schema": {
       "type": "string",
       "enum": ["./build-config.schema.json", "./buildConfig.schema.json", "./buildconfig.schema.json"],
-      "description": "作用：指定编辑器使用的 Schema。候选值：省略、./build-config.schema.json、./buildConfig.schema.json 或 ./buildconfig.schema.json。影响：新配置使用 ./build-config.schema.json，可在同目录定位校验文件。后两种拼写仅兼容旧配置输入，编辑器可能无法定位文件。省略时仍执行脚本校验。"
+      "description": "作用：指定编辑器使用的 Schema。候选值：省略、./build-config.schema.json、./buildConfig.schema.json 或 ./buildconfig.schema.json。影响：项目默认文件 scripts/build-config.json 只接受省略或 ./build-config.schema.json。后两种拼写仅可用于另行指定的引导配置，编辑器可能无法定位文件。省略时仍执行脚本校验。"
     },
     "configurationVersion": {
       "type": "integer",
@@ -70,7 +70,7 @@
           "dev",
           "build"
         ],
-        "description": "作用：选择一个额外依赖组。候选值：dev 或 build。影响：dev 安装 pytest 等测试工具，build 安装 PyInstaller 和 PySide6，以支持程序冻结与桌面界面，具体版本由 uv.lock 固定。"
+        "description": "作用：选择一个额外依赖组。候选值：dev 或 build。影响：dev 安装 pytest 等测试工具，build 安装 PyInstaller、PySide6 和 Playwright，以支持程序冻结、桌面界面和浏览器验包，具体版本由 uv.lock 固定。"
       }
     }
   }

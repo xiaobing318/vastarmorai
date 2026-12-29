@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from scripts.temporary_workspace import profile_environment, temporary_workspace
+from scripts.temporary_workspace import prepare_test_profile, temporary_workspace
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -29,6 +29,13 @@ def pytest_configure(config: pytest.Config) -> None:
             # Never consider a caller's verification-* directory for recovery.
             if "verification-" in base.relative_to(root.resolve()).parts[0]:
                 prefix = "collection-"
+    if os.name == "posix":
+        # The spawn resource tracker lives until interpreter exit, after pytest
+        # cleanup. Start it before installing this session's temporary paths so
+        # real test descendants remain the only users of that workspace.
+        from multiprocessing.resource_tracker import ensure_running
+
+        ensure_running()
     stack = ExitStack()
     config.add_cleanup(stack.close)
     workspace = stack.enter_context(temporary_workspace(root, prefix))
@@ -39,7 +46,7 @@ def pytest_configure(config: pytest.Config) -> None:
     patch.setattr(tempfile, "tempdir", workspace)
     for name in ("TEMP", "TMP", "TMPDIR"):
         patch.setenv(name, workspace)
-    for name, value in profile_environment(Path(workspace) / "user").items():
+    for name, value in prepare_test_profile(Path(workspace) / "user").items():
         patch.setenv(name, value)
     patch.setenv("UV_CACHE_DIR", str(Path(workspace) / "uv-cache"))
     patch.setenv("PYINSTALLER_CONFIG_DIR", str(Path(workspace) / "pyinstaller-cache"))
@@ -52,7 +59,7 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.fixture(autouse=True)
 def isolated_application_home():
     with tempfile.TemporaryDirectory(prefix="vai-") as root, pytest.MonkeyPatch.context() as monkeypatch:
-        for name, value in profile_environment(Path(root)).items():
+        for name, value in prepare_test_profile(Path(root)).items():
             monkeypatch.setenv(name, value)
         monkeypatch.delenv("_VASTARMORAI_HOME_HANDOFF", raising=False)
         yield

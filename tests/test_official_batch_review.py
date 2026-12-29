@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from tests.deep_samples import _page
+from tests.document_inputs import _page
 from tests.evidence_fixtures import reviewed
-from tests.review_responses import response, supported
+from tests.review_responses import supported
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import repo
 from tests.test_materials_reviews import ORIGIN, _body, _copy, _prepare, _publish, _request, site
@@ -19,7 +19,7 @@ from vastarmorai_service_manager.materials_sync.knowledge_files import iter_frag
 
 
 _MANUAL = "ServiceSupport/UserManual/index.md"
-_PRODUCT = "Products/AH-01.md"
+_PRODUCT = "Products/SKU-A.md"
 
 
 def _manual(repo, name, data, claims):
@@ -46,19 +46,20 @@ async def _review(repo, head, generate):
     return {k: v for k, v in draft.items() if not k.startswith("_")}, set(draft.get("_proofs", ()))
 
 
-@pytest.mark.parametrize(("count", "data", "error"), [
-    pytest.param(50, b"broken", "压缩包或 XML 损坏", id="50-plus-corrupt-workbook"),
-    pytest.param(51, workbook(code="AH-02"), "未匹配官网完整产品编号", id="51-plus-wrong-sku"),
+@pytest.mark.parametrize(("count", "code", "error"), [
+    pytest.param(50, None, "压缩包或 XML 损坏", id="50-plus-corrupt-workbook"),
+    pytest.param(51, "SKU-B", "未匹配官网完整产品编号", id="51-plus-wrong-sku"),
 ])
-async def test_one_invalid_sheet_does_not_abort_other_candidates(repo, count, data, error):
-    claims = [f"第 {i:02d} 号设备的测试结果已归档。" for i in range(count)]
+async def test_one_invalid_sheet_does_not_abort_other_candidates(repo, count, code, error):
+    data = workbook(code=code, label="字段", value="文本") if code else b"broken"
+    claims = [f"第 {i:02d} 条记录。" for i in range(count)]
     _manual(repo, "devices.csv", "\n".join(claims).encode(), claims)
     url = ORIGIN + "/static/upload/board.xlsx"
     product = adapters.Record(_PRODUCT, ORIGIN + "/Alloy/01.html", "产品", "product_detail",
-                              "# 产品\n\n- 产品编号：AH-01", "product_detail:01", ".product",
-                              facts={"skus": ["AH-01"], "downloads": [["产品参数", url]]}, asset_urls=(url,))
+                              "# 产品\n\n- 产品编号：SKU-A", "product_detail:01", ".product",
+                              facts={"skus": ["SKU-A"], "downloads": [["产品参数", url]]}, asset_urls=(url,))
     _prepare(repo, [product], data)
-    invalid = "散热：涡轮散热"
+    invalid = "字段：文本"
     _copy(repo, invalid, path=_PRODUCT, url=url, name="board.xlsx")
     head = repo.head()
     batches = []
@@ -106,10 +107,10 @@ async def test_one_invalid_sheet_does_not_abort_other_candidates(repo, count, da
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_conflicting_blind_readings_cannot_be_published(repo, mixed):
     if mixed:
-        claims = ["Rated power: 30 W"]
-        _manual(repo, "labels.pdf", _page("Rated power: 20 W"), claims)
+        claims = ["Width: 2 mm"]
+        _manual(repo, "labels.pdf", _page("Width: 1 mm"), claims)
     else:
-        claims = ["额定功耗：20 W", "额定功耗：30 W"]
+        claims = ["宽度：1 mm", "宽度：2 mm"]
         _manual(repo, "labels.png", _picture(), claims)
     head = repo.head()
     calls = []
@@ -143,7 +144,7 @@ async def test_conflicts_across_pages_of_one_original_do_not_reach_the_publicati
                              asset_urls=(url,), source_only=True)
     _prepare(repo, [record], data)
     first, second = iter_fragments("labels.pdf", data)
-    a, b, c = "BIRCH ECO flow: 26 L/min", "BIRCH ECO flow = 76 L/min", "BIRCH BOOST flow: 76 L/min"
+    a, b, c = "Column A width: 1 mm", "Column A width = 2 mm", "Column B width: 2 mm"
     _copy(repo, a, path=_MANUAL, url=url, name="labels.pdf", location=first["location"], text=first["text"])
     draft = repo.sources()[_MANUAL]["understanding"]
     part, = draft["fragments"]
@@ -179,7 +180,7 @@ def test_existing_ocr_approval_takes_precedence_over_conflicting_reading(site):
     from tests.test_materials_reviews import KEY, _image
 
     repo, _ = site
-    old, new, other = "BIRCH ECO flow: 26 L/min", "BIRCH ECO flow: 76 L/min", "BIRCH BOOST flow: 76 L/min"
+    old, new, other = "Column A width: 1 mm", "Column A width: 2 mm", "Column B width: 2 mm"
     _image(repo, text=old)
     pending, = reviews.listing(repo)["items"]
     from tests.test_materials_reviews import _legacy_publish
@@ -203,13 +204,13 @@ def test_existing_ocr_approval_takes_precedence_over_conflicting_reading(site):
 @pytest.mark.parametrize("method", ["vision", "xlsx"])
 @pytest.mark.parametrize("field", ["scope", "condition", "sha256", "owner"])
 def test_adding_an_unrelated_candidate_cannot_change_another_attachments_approval(method, field):
-    original = {"owner": "manual", "sha256": "a", "scope": "device", "condition": "ECO"}
-    prior = [{**original, "method": method, "text": "Rated power: 20 W", "status": "approved"}]
-    fact = "Rated power: 30 W"
+    original = {"owner": "manual", "sha256": "a", "scope": "device", "condition": "A"}
+    prior = [{**original, "method": method, "text": "Width: 1 mm", "status": "approved"}]
+    fact = "Width: 2 mm"
     same = ({}, fact, {**original, "id": "same"}, "", None)
     other = ({}, fact, {**original, field: "b", "id": "other"}, "", None)
-    unrelated = ({}, "ECC tested", {**original, "id": "ecc"}, "", None)
-    verified = {"same", "other", "ecc"}
+    unrelated = ({}, "Another label", {**original, "id": "label"}, "", None)
+    verified = {"same", "other", "label"}
     for batch in ([other], [other, unrelated]):
         assert not reviews._conflicting({"fragments": []}, batch, verified, prior)
         assert reviews._conflicting({"fragments": []}, [same, *batch], verified, prior) == {"same"}

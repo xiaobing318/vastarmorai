@@ -1,7 +1,10 @@
 """Exercise installed-profile selection without a package, server, model or operator profile."""
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 
@@ -44,7 +47,38 @@ def test_standalone_profiles_end_with_strict_recovery_and_no_authority(tmp_path,
                 raise TimeoutError
         assert not folder.exists() and not list(tmp_path.iterdir())
         assert set(registrations) == {tmp_path / "other"}
-    assert observed == ["materials-installed-", "knowledge-live-"]
+    assert observed == ["materials-installed-p3_", "knowledge-live-p3_"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires SIGKILL")
+def test_killed_run_is_recovered_without_claiming_previous_experiments(tmp_path):
+    script = """
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.temporary_workspace import temporary_workspace
+with temporary_workspace(Path(sys.argv[2]), sys.argv[3], strict=True) as folder:
+    (Path(folder) / "sentinel").write_bytes(b"test")
+    print(folder, flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+    def interrupt(prefix):
+        result = subprocess.run([sys.executable, "-IB", "-c", script, installed.smoke.PROJECT, tmp_path, prefix],
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == -signal.SIGKILL, result.stderr
+        folder = Path(result.stdout.strip())
+        assert folder.parent == tmp_path and (folder / "sentinel").read_bytes() == b"test"
+        return folder
+
+    legacy = interrupt("materials-live-")
+    untouched = _tree(legacy)
+    abandoned = interrupt("materials-live-p3_")
+    with installed.workspace(tmp_path, "materials-live-") as active:
+        assert not abandoned.exists()
+        with installed.workspace(tmp_path, "materials-live-") as another:
+            assert active != another and active.is_dir()
+    assert list(tmp_path.iterdir()) == [legacy] and _tree(legacy) == untouched
 
 
 @pytest.fixture
@@ -70,6 +104,65 @@ def _enter(root, *, restart=False, live=False):
     args = SimpleNamespace(live=live, installed=True)
     with installed.deployment(root / "fake", root, args, None, restart=("fake", None) if restart else None):
         pytest.fail("No real launch permitted")
+
+
+def test_windows_database_uses_registered_paths_and_rechecks_ownership(monkeypatch):
+    import ntpath
+    from pathlib import PureWindowsPath
+
+    from tests import materials_live
+
+    windows = SimpleNamespace(name="nt", path=ntpath)
+    for module in (installed.state, installed.runtime_paths):
+        monkeypatch.setattr(module, "os", windows)
+        monkeypatch.setattr(module, "Path", PureWindowsPath)
+    root = PureWindowsPath("C:/isolated/stack")
+    home = root / "home"
+    db = installed.state.io_directory(home / "data/profile") / "materials.sqlite3"
+    assert db.parents[3] != root
+
+    def stale(stack):
+        assert stack == root
+        raise ValueError("stale registration")
+
+    monkeypatch.setitem(installed._INITIALIZED, root, ())
+    monkeypatch.setattr(installed, "_identity", stale)
+    with pytest.raises(ValueError, match="stale registration"):
+        installed.rebuild_target(None, "", db)
+
+    monkeypatch.setattr(installed.state, "state_dir", lambda config, *, base: (config, base))
+    monkeypatch.setattr(installed.state, "read_state", lambda _: {"endpoints": {"gateway": "test"}})
+    inputs, _ = materials_live._runtime(db, "test")
+    assert inputs == (home / "config/vastarmorai.json", home / "state")
+
+
+def test_import_preflight_rejects_unsealed_mismatched_or_processed_fixtures(workspace):
+    from tests import materials_exchange as exchange
+    from tests.validation_report import digest_file
+
+    root, _ = workspace
+    identity = installed._prepare_profile(root, False)
+    env = installed.model_presets.environment(root / "profile")
+    env.update(VASTARMORAI_HOME=str(root / "home"), TMPDIR=str(root), TMP=str(root), TEMP=str(root))
+    config = installed._check_profile(root, env, identity)
+    target = installed.state.data_dir(config, base=root / "home/data") / "materials.sqlite3"
+    working = exchange.initialize(root.parent / "source").path
+    frozen = working.parent / "frozen.sqlite3"
+    exchange.export_database(working, frozen)
+    exports = root.parent / "exchange"
+    exchange.create(exports, "f" * 40)
+    processed = exports / "materials.sqlite3"
+    for source, digest, complete, reason in (
+        (working, digest_file(working), True, "导出"),
+        (frozen, "0" * 64, True, "摘要"),
+        (frozen, digest_file(frozen), False, "范围"),
+        (processed, digest_file(processed), True, "已含"),
+    ):
+        before = digest_file(source)
+        with pytest.raises(ValueError, match=reason):
+            installed._import_snapshot(root / "fake", root, env, identity, source, target,
+                                       frozen_sha256=digest, complete=complete)
+        assert not target.exists() and digest_file(source) == before
 
 
 def test_untrusted_or_existing_directory_is_never_adopted(workspace):

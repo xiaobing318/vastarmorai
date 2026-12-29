@@ -57,6 +57,17 @@ def profile_environment(home: Path) -> dict[str, str]:
     }
 
 
+def prepare_test_profile(home: Path) -> dict[str, str]:
+    """Initialize only the temporary profile owned by this pytest invocation."""
+    env = profile_environment(home)
+    if os.name == "nt":
+        # Before the first native lookup, Windows expects these known folders
+        # below USERPROFILE even when VASTARMORAI_HOME points elsewhere.
+        for key in ("LOCALAPPDATA", "APPDATA"):
+            Path(env[key]).mkdir(parents=True, exist_ok=True)
+    return env
+
+
 def _in_use(folder: Path, created: float, *, creator_pid: int | None = None) -> bool:
     # Detached smoke stacks can outlive both test runners. Never signal a PID from disk.
     key = os.path.normcase(str(folder.resolve()))

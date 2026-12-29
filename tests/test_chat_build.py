@@ -103,7 +103,8 @@ def test_chat_browser_flag_selects_exact_suites_even_with_chrome(skip, tmp_path,
     assert ran == {target for name, target in chat_build.UNIT_TESTS.items() if not skip or name not in browsers}
     for name in browsers:
         code = (chat_build.WEBUI / name).read_text(encoding="utf-8")
-        assert "if (!executable) throw" in code and "skipIf(!executable)" not in code
+        assert "const executable = testBrowser();" in code
+        assert "executablePath: executable" in code and "chromium.executablePath()" not in code
 
 
 def test_chat_worker_rejects_browser_skip_in_ci(tmp_path, monkeypatch):

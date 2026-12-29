@@ -1,4 +1,4 @@
-"""Rehearse V5 rejection, clean installation and 0.13.0 rollback in private directories."""
+"""Rehearse old format rejection, clean installation and 0.13.0 rollback in private directories."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +21,7 @@ from scripts.temporary_workspace import temporary_workspace
 from tests import frozen_smoke as smoke
 from vastarmorai_service_manager import update_package
 from vastarmorai_service_manager.admin_auth import API_PATH, _LEGACY_PASSWORD
+from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
 
 # Published GitHub release asset digest for vastarmorai-v0.13.0, linux-x86_64.
 ORIGINAL = "4cdd5380913748e706d0e42fbb3c39dbb41e3189062b15c768958f8e9d1ab612"
@@ -31,10 +32,10 @@ def prepare(root: Path, cli: Path, env: dict[str, str], *, current: bool) -> dic
     config = smoke.profile_config(env)
     raw = json.loads(config.read_bytes())
     if current:
-        assert raw["configurationVersion"] == 5
+        assert raw["configurationVersion"] == CONFIGURATION_VERSION
         smoke.verify_default_models(config.parent, raw)
     else:
-        assert raw["configurationVersion"] < 5
+        assert raw["configurationVersion"] == 4
     smoke.build_fake_llama(root)
     (root / "models").mkdir()
     if not current:
@@ -78,14 +79,14 @@ def verify_rejection(root: Path, cli: Path, env: dict[str, str], original: dict[
             if result.returncode != 1 or not any(
                 reason in result.stderr for reason in ("版本不兼容", "configurationVersion")
             ):
-                raise RuntimeError(f"Expected V5 to reject {args}: {result.stdout}{result.stderr}")
+                raise RuntimeError(f"Expected current release to reject {args}: {result.stdout}{result.stderr}")
         finally:
             if "--Start" in args:
                 smoke.cleanup_stack(config, {}, lambda run: smoke.command(
                     cli, ["--Stop", "--RunId", run], root, env, timeout=60,
                 ))
         if inventory(config.parent.parent) != original:
-            raise RuntimeError(f"V5 modified the 0.13.0 data while rejecting {args}")
+            raise RuntimeError(f"Current release modified the 0.13.0 data while rejecting {args}")
 
 
 async def verify_websearch(gateway: str, current: bool) -> None:
@@ -202,7 +203,7 @@ def main() -> None:
         print("0.13.0 stopped and backed up", flush=True)
         baseline = inventory(root / "snapshot")
         verify_rejection(root, new, env, baseline)
-        print("V5 rejected the old profile and preserved every file", flush=True)
+        print("Current release rejected the old profile and preserved every file", flush=True)
 
         fresh = root / "fresh"
         current_env = dict(env, VASTARMORAI_HOME=str(fresh / "home"))
@@ -211,7 +212,7 @@ def main() -> None:
         exercise(fresh, new, current_env, current, current=True, expected=None)
         assert json.loads(smoke.profile_config(current_env).read_bytes()) == current
         assert inventory(home) == baseline
-        print("A separate V5 home initialized both presets and passed the service checks", flush=True)
+        print("A separate clean home initialized both presets and passed the service checks", flush=True)
 
         home.rename(root / "preserved")
         (root / "snapshot").rename(home)

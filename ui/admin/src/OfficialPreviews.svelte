@@ -1,6 +1,6 @@
 <script lang="ts">
   import { showMore } from './material-pages';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { type api, type Localize } from './api';
   import { readMaterial, writeMaterial, libraryError, root } from './materials';
 
@@ -10,6 +10,7 @@
   } = $props();
   const path = root + '/official-previews';
   let dialog: HTMLDialogElement, controller: AbortController | undefined;
+  let openedAt = $state('');
   let items = $state.raw<Original[]>(), target = $state.raw<Original>();
   let failure = $state<unknown>(null), saving = $state(false), saved = $state(false);
   let search = $state(''), limit = $state(20);
@@ -17,6 +18,9 @@
     .some(text => text.toLowerCase().includes(search.trim().toLowerCase()))) ?? []);
 
   onDestroy(() => controller?.abort());
+  $effect(() => {
+    if (openedAt && openedAt !== revision && !saving) dialog?.close();
+  });
 
   async function load() {
     controller?.abort();
@@ -33,6 +37,7 @@
   }
 
   function open() {
+    openedAt = revision;
     search = '';
     limit = 20;
     saved = false;
@@ -42,12 +47,16 @@
   }
 
   async function disable() {
-    if (!target || target.blocked || disabled || saving || !controller) return;
+    if (!target || target.blocked || disabled || saving || openedAt !== revision || !controller) return;
     const { signal } = controller;
     saving = true;
     try {
       await writeMaterial(request, path, { revision, key: target.key }, signal);
+      // A successful opt-out advances the safety epoch and invalidates every list key.
+      await onrefresh();
+      await tick();
       if (!signal.aborted) {
+        openedAt = revision;
         saved = true;
         void load();
       }
@@ -55,11 +64,11 @@
       if (!signal.aborted) {
         items = undefined;
         failure = error;
+        void onrefresh();
       }
     } finally {
       target = undefined;
       saving = false;
-      if (dialog?.open) void onrefresh();
     }
   }
 </script>
@@ -74,7 +83,8 @@
 
 <button class="manage" {disabled} onclick={open}>{t('管理官网原件预览', 'Manage official file previews')}</button>
 <dialog class="account-dialog official-previews" bind:this={dialog} aria-labelledby="official-previews-title"
-  oncancel={event => { if (saving) event.preventDefault(); }} onclose={() => controller?.abort()}>
+  oncancel={event => { if (saving) event.preventDefault(); }}
+  onclose={event => { if (!event.currentTarget.open) controller?.abort(); }}>
   <h2 id="official-previews-title">{target ? t('停用此原件的所有预览？', 'Disable every preview of this file?')
     : t('官网原件预览', 'Official file previews')}</h2>
   {#if target}

@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from vastarmorai_mcp_runtime.paths import checked_path
@@ -98,6 +98,12 @@ class Credential:
 class Session:
     csrf: str
     expires: float
+    _revoked: threading.Event = field(default_factory=threading.Event, init=False, repr=False, compare=False)
+
+    @property
+    def active(self) -> bool:
+        """Recheck this exact session without extending it or waiting for credential I/O."""
+        return self.expires > time.monotonic() and not self._revoked.is_set()
 
 
 class AdminAuth:
@@ -202,16 +208,27 @@ class AdminAuth:
             self._initial = None
             with self._lock:
                 self._credential = updated
-                self._sessions.clear()
+                self._revoke_all()
                 self._attempts.clear()
+
+    def _revoke(self, token: str) -> None:
+        # Called under _lock. In-flight responses hold the session, never its cookie.
+        if session := self._sessions.get(token):
+            session._revoked.set()
+            del self._sessions[token]
+
+    def _revoke_all(self) -> None:
+        for session in self._sessions.values():
+            session._revoked.set()
+        self._sessions.clear()
 
     def session(self, token: str | None) -> Session | None:
         if not token:
             return None
         with self._lock:
             session = self._sessions.get(token)
-            if session and session.expires <= time.monotonic():
-                self._sessions.pop(token, None)
+            if session and not session.active:
+                self._revoke(token)
                 return None
             return session
 
@@ -235,10 +252,13 @@ class AdminAuth:
         with self._lock:
             if credential is not self._credential:
                 raise AdminError(401, "invalid_credentials")
-            self._sessions = {k: s for k, s in self._sessions.items() if s.expires > now}
+            for key, session in tuple(self._sessions.items()):
+                if session.expires <= now:
+                    self._revoke(key)
             if len(self._sessions) >= 128:
-                del self._sessions[next(iter(self._sessions))]
+                self._revoke(next(iter(self._sessions)))
             token = secrets.token_urlsafe(32)
+            self._revoke(token)
             session = Session(secrets.token_urlsafe(32), now + SESSION_SECONDS)
             self._sessions[token] = session
             return token, session
@@ -246,7 +266,7 @@ class AdminAuth:
     def logout(self, token: str | None) -> None:
         if token:
             with self._lock:
-                self._sessions.pop(token, None)
+                self._revoke(token)
 
     def change_password(self, token: str, current: object, new: object) -> None:
         raw = _new_password(new)
@@ -254,8 +274,8 @@ class AdminAuth:
         updated = Credential.create(raw)
         with self._lock:
             session = self._sessions.get(token)
-            if verified is not self._credential or not session or session.expires <= time.monotonic():
+            if verified is not self._credential or not session or not session.active:
                 raise AdminError(401, "login_required")
             state.write_json(checked_path(self.path), updated.serialize())
             self._credential = updated
-            self._sessions.clear()
+            self._revoke_all()

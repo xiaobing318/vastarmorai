@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import time
 
-from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials import database, manual_frames
 
 from . import catalog, knowledge_batch as batches, knowledge_receipt, knowledge_store as store
 from .schema import encode, fingerprint
@@ -100,10 +100,20 @@ class Originals(Mapping):
     def __iter__(self):
         return iter(self.expected)
 
+    def _png(self, identifier, location, digest):
+        with self.intake._db() as db:
+            row = db.execute("SELECT data FROM batch_frames WHERE batch=? AND entry=? AND location=? "
+                             "AND digest=? AND length(data) BETWEEN 1 AND 16777216",
+                             (self.batch, identifier, location, digest)).fetchone()
+        if not row or fingerprint(row[0]) != digest:
+            raise Incomplete
+        return row[0]
+
     def __getitem__(self, identifier):
         if identifier not in self.expected:
             raise KeyError(identifier)
         with self.intake._db() as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT i.snapshot,m.old_stamp,m.snapshot_hash,m.name,b.dataset FROM batch_manifest m "
                 "JOIN batch_items i USING(batch,entry) JOIN batches b ON b.id=m.batch WHERE batch=? AND entry=?",
@@ -112,9 +122,17 @@ class Originals(Mapping):
                 raise Incomplete
             assets = db.execute("SELECT position,data FROM batch_assets WHERE batch=? AND entry=? "
                                 "ORDER BY position", (self.batch, identifier)).fetchall()
+            frames = {}
+            for location, sha, data in db.execute(
+                "SELECT location,digest,CASE WHEN length(data) BETWEEN 1 AND 16777216 THEN data END "
+                "FROM batch_frames WHERE batch=? AND entry=?", (self.batch, identifier),
+            ):
+                if not data or fingerprint(data) != sha:
+                    raise Incomplete
+                frames[location] = sha
         snapshot, old_stamp, digest, name, dataset = row
         if not old_stamp:
-            if snapshot != "null" or assets or digest is not None:
+            if snapshot != "null" or assets or frames or digest is not None:
                 raise Incomplete
             return None
         if fingerprint(snapshot.encode()) != digest:
@@ -125,17 +143,21 @@ class Originals(Mapping):
             attachments = item["relatedDigests"]
             if (item["id"] != identifier or item["dataset"] != dataset or item["name"] != name
                     or not isinstance(item["restriction"], str) or item["stamp"] != old_stamp
-                    or database.pair_stamp(source) != old_stamp
+                    or database.pair_stamp(source) != old_stamp or dict(manual_frames.references(item)) != frames
                     or [(i, fingerprint(blob)) for i, blob in assets]
                         != list(enumerate([item["digest"], *(a["digest"] for a in attachments)]))):
                 raise Incomplete
+            if frames:
+                from .knowledge_frames import Reader
+
+                item["_frames"] = Reader(item["frameSet"], partial(self._png, identifier))
             return {**item, "data": assets[0][1],
                     "related": {a["name"]: blob for a, (_, blob) in zip(attachments, assets[1:])}}
         except (KeyError, TypeError, AttributeError, ValueError, RecursionError) as exc:
             raise Incomplete from exc
 
 
-def _save_once(intake, job, item, revision):
+def _save_once(intake, job, item, revision, cancelled=None):
     batch = job["batchId"]
     identifier = item["id"]
     with intake._db() as db:
@@ -146,18 +168,46 @@ def _save_once(intake, job, item, revision):
     if old["stamp"] != item["expectedStamp"]:
         raise catalog.StaleRevision("资料已变化，请重新确认替换目标")
     data, related = store.original(intake.repository, identifier, revision=revision, allow_restricted=True)
-    size = len(data) + sum(map(len, related.values()))
-    if shutil.disk_usage(intake.path.parent).free < size:
-        raise OSError("没有足够空间保存撤销快照")
-    with intake._db() as db:
-        if intake._claim(db, job) is None:
-            raise CancelledError
-        if db.execute("UPDATE batch_items SET snapshot=? WHERE batch=? AND entry=? AND snapshot IS NULL",
-                      (encode(old), batch, identifier)).rowcount:
+    path = store._path(identifier)
+    refs = manual_frames.references(old)
+    # Take the source snapshot before the queue lock. The complete undo set must commit
+    # together, even when the publication immediately retires its only old edition.
+    with database.reader(intake.repository.path) as source:
+        _, version = catalog.selection(source, None, revision)
+        manual_frames.check(source, version, path, old)
+        size = len(data) + sum(map(len, related.values()))
+        if refs:
+            from . import knowledge_frames
+
+            def load(location, digest):
+                row = source.execute("SELECT data FROM blobs WHERE sha256=? AND length(data) BETWEEN 1 AND 16777216",
+                                     (digest,)).fetchone()
+                if not row:
+                    raise Incomplete
+                return row[0]
+
+            reader = knowledge_frames.Reader(old["frameSet"], load)
+            size += source.execute(
+                "SELECT sum(length(data)) FROM manual_frames JOIN blobs ON sha256=digest "
+                "WHERE version=? AND path=?", (version, path)).fetchone()[0]
+        if shutil.disk_usage(intake.path.parent).free < size:
+            raise OSError("没有足够空间保存撤销快照")
+        snapshot = encode(old)
+        with intake._db() as db:
+            if intake._claim(db, job) is None:
+                raise CancelledError
+            if not db.execute("UPDATE batch_items SET snapshot=? WHERE batch=? AND entry=? AND snapshot IS NULL",
+                              (snapshot, batch, identifier)).rowcount:
+                return
             db.execute("UPDATE batch_manifest SET snapshot_hash=? WHERE batch=? AND entry=?",
-                       (fingerprint(encode(old).encode()), batch, identifier))
+                       (fingerprint(snapshot.encode()), batch, identifier))
             db.executemany("INSERT INTO batch_assets VALUES(?,?,?,?)",
                            ((batch, identifier, i, blob) for i, blob in enumerate([data, *related.values()])))
+            for location, digest in refs:
+                if cancelled and cancelled():
+                    raise CancelledError
+                db.execute("INSERT INTO batch_frames VALUES(?,?,?,?,?)",
+                           (batch, identifier, location, digest, reader.png(location)))
 
 
 def _pause(intake, job, exc):
@@ -209,7 +259,7 @@ def _prepare(intake, job, sources, revision, cancelled):
         item = source["knowledge"]
         uid = item["id"]
         if job["action"] == "import" and targets[uid]["expected"]:
-            _save_once(intake, job, targets[uid], revision)
+            _save_once(intake, job, targets[uid], revision, cancelled)
         if job["action"] == "import":
             old = Originals(intake, batch, targets)[uid]
             if bool(old) != bool(targets[uid]["expected"]) or old and old["stamp"] != targets[uid]["expectedStamp"]:

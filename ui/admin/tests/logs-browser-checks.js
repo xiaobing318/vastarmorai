@@ -216,9 +216,9 @@ async function checkLongLineAnchor() {
 async function readWorkspace() {
   localStorage.setItem('vastarmorai.admin.language', 'zh');
   mount(App, { target: document.querySelector('#app') });
-  await until(() => document.querySelectorAll('nav [role=tab]').length === 7, 'Missing management tabs');
-  const tabs = document.querySelectorAll('nav [role=tab]');
-  const logs = tabs[5], gatewayTab = tabs[6];
+  await until(() => document.querySelector('nav [data-page=logs]'), 'Missing management tabs');
+  const logs = document.querySelector('nav [data-page=logs]');
+  const gatewayTab = document.querySelector('nav [data-page=gateway]');
   expect(logs.textContent.trim() === '日志', 'Logs tab must start in Chinese');
   gatewayTab.focus();
   gatewayTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
@@ -264,7 +264,7 @@ async function readWorkspace() {
     delete document.visibilityState;
     document.dispatchEvent(new Event('visibilitychange'));
     await until(() => reads.length > beforeHidden, 'Returning to the visible page did not restart updates');
-    tabs[0].click();
+    document.querySelector('nav [data-page=services]').click();
     await until(() => !document.querySelector('.log-viewport'), 'Leaving the logs tab did not unmount the reader');
     const beforeLeave = reads.length;
     await sleep(1300);

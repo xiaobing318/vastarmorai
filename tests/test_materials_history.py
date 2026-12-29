@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_service_manager.materials_sync import adapters, backup, engine
 from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.fetcher import Fetcher, Response
@@ -113,6 +114,7 @@ def test_declared_url_cannot_vouch_for_a_later_archive_after_rollback_and_export
     assert KEY in store.snapshot().restrictions
     exported = Repository(store.path.parent / "export.sqlite3")
     backup.export_database(store.path, exported.path, version=3, revision=store.head().revision)
+    localize(exported.path)
     exported.initialize(Path("absent"))
     assert exported.confirmed_versions() == (3,)
     assert exported.snapshot().restrictions[KEY] == UNCHECKED

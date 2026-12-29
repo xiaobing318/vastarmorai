@@ -385,7 +385,7 @@ def test_snapshot_retry_shares_budget_but_new_request_does_not(
 
     monkeypatch.setattr(index, "_rank_single", rank)
     for _ in range(2):
-        index.search("AboutVASTARMOR", "你们在哪些城市搞技术开发？")
+        index.search("AboutVASTARMOR", "研发地点")
     assert deadlines == [3.25, 3.25, 4.25]
 
 

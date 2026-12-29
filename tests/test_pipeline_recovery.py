@@ -16,6 +16,7 @@ async def test_migrated_manual_approval_does_not_hide_an_identical_pending_row(r
     from tests.review_responses import response
     from tests.test_knowledge_transfer import _migrate
     from tests.test_knowledge_worker import service, submit, drain
+    from vastarmorai_mcp_materials import evidence_projection
     from vastarmorai_service_manager.materials_sync import knowledge_store as store
 
     windows = []
@@ -33,32 +34,49 @@ async def test_migrated_manual_approval_does_not_hide_an_identical_pending_row(r
             payload = json.loads(operation.keywords["prompt"].rsplit("\n", 1)[1])
             indices = payload["原序号"]
             windows.append(indices)
-            return response(*((i, -1, "uncertain") for i in range(len(indices))))
+            assert payload["原行号"] == [index + 2 for index in indices]
+            assert payload["候选"] == payload["证据"]
+            # Each row has its own reopened witness, even when its text is identical.
+            return response(*((i, i, "uncertain") for i in range(len(indices))))
 
         monkeypatch.setattr(runner.vision, "generate", generate)
         return runner, probe
 
+    async def complete(worker, probe, action, **review):
+        revision = worker.repository.head().revision
+        job = worker.queue.enqueue([uid], revision, action, **review)
+        await drain(worker, probe)
+        result, = [row for row in worker.queue.status() if row["id"] == job]
+        assert result["status"] == "completed", result["message"]
+        assert worker.repository.head().revision != revision
+
+    def published(repository):
+        refs = repository.snapshot().knowledge[uid]["fragments"][0]["factRefs"]
+        item = store.entry(repository, uid)
+        approvals = evidence_projection.approved(item["fragments"][0], item["skipLayout"])
+        assert set(approvals) == {ref["index"] for ref in refs}
+        assert all(proof.get("manual") == "approved" for proof in approvals.values())
+        return [(ref["index"], ref["row"]) for ref in refs]
+
     runner, probe = start(repo)
-    submit(runner.queue, "工位,压力(Pa)\n甲,10\n甲,10".encode(), "压力.csv")
+    batch = submit(runner.queue, "工位,压力(Pa)\n甲,10\n甲,10".encode(), "压力.csv")
     await drain(runner, probe)
+    assert runner.queue.batch_status(batch)[0]["status"] == "completed"
     row, = store.list_entries(repo)
     uid = row["id"]
-    runner.queue.enqueue([uid], repo.head().revision, "approve", fragment=0, fact=0, kind="fact")
-    await drain(runner, probe)
+    await complete(runner, probe, "approve", fragment=0, fact=0, kind="fact")
+    assert published(repo) == [(0, 2)]
     copied = _migrate(repo, tmp_path / "新库", version=repo.head().active if single else None)
+    assert published(copied) == [(0, 2)]
     runner, probe = start(copied)
-    runner.queue.enqueue([uid], copied.head().revision, "reprocess")
-    await drain(runner, probe)
+    await complete(runner, probe, "reprocess")
     assert windows == [[0, 1], [1]]
     part, = store.entry(copied, uid)["fragments"]
     first, second = part["candidates"]
     assert first == second and part["facts"] == [first] and part["pending"] == [second]
-    refs = copied.snapshot().knowledge[uid]["fragments"][0]["factRefs"]
-    assert [(ref["index"], ref["row"]) for ref in refs] == [(0, 2)]
-    runner.queue.enqueue([uid], copied.head().revision, "approve", fragment=0, fact=1, kind="fact")
-    await drain(runner, probe)
-    refs = copied.snapshot().knowledge[uid]["fragments"][0]["factRefs"]
-    assert [(ref["index"], ref["row"]) for ref in refs] == [(0, 2), (1, 3)]
+    assert published(copied) == [(0, 2)]
+    await complete(runner, probe, "approve", fragment=0, fact=1, kind="fact")
+    assert published(copied) == [(0, 2), (1, 3)]
 
 
 def _manual(repo, data):
@@ -267,7 +285,10 @@ async def test_skipped_frame_automatic_claim_cannot_reappear_after_another_decis
     await drain(runner, probe)
     assert manual in check(repo)["rejected"]
     copied = _migrate(repo, tmp_path / "迁入", version=repo.head().active)
-    check(copied)
+    sealed, = store.entry(copied, uid)["fragments"]
+    assert sealed["facts"] == [first["text"].strip()] and sealed["frameBlocked"]
+    assert manual not in str(sealed) and excluded not in sealed["candidates"]
+    assert copied.snapshot().knowledge == repo.snapshot().knowledge
     runner, probe = start(copied)
     runner.queue.enqueue([uid], copied.head().revision, "reprocess")
     await drain(runner, probe)

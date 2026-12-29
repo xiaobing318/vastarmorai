@@ -153,21 +153,10 @@ class LauncherConfig:
         return render_preset(self.preset, self.models_root, validate_files=validate_files)
 
 
-def preset_config(document: dict) -> dict:
-    """Drop only the retired V5 scan paths, without changing other user settings."""
-    result = document
-    if document.get("configurationVersion") == CONFIGURATION_VERSION:
-        for name in ("llamaServer", "embeddingServer"):
-            section = document.get(name)
-            if isinstance(section, dict) and "modelsDirectory" in section:
-                result = {**result, name: {k: v for k, v in section.items() if k != "modelsDirectory"}}
-    return result
-
-
 def validate_configuration(path: str | Path) -> dict[str, Any]:
     """Validate configuration syntax without resolving deployment paths."""
     config_path = Path(path).expanduser().resolve()
-    return validate_configuration_data(preset_config(read_json(config_path)))
+    return validate_configuration_data(read_json(config_path))
 
 
 def normalize_origin(value: str) -> str:

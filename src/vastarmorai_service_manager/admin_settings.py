@@ -17,7 +17,7 @@ from vastarmorai_mcp_websearch.references import load_reference_template
 from . import state
 from .config import (
     GATEWAY_CAPACITY_FIELDS, gateway_capacity, gateway_ranges,
-    child_settings, preset_config, read_json, validate_configuration_data,
+    child_settings, read_json, validate_configuration_data,
 )
 from .materials_sync import reasoning_policy
 from .materials_sync.limits import CrawlLimits
@@ -52,7 +52,7 @@ def _revision(config: dict, secrets_file: dict) -> str:
 
 
 def _instance_edit(document: dict) -> dict:
-    """Keep implicit V5 crawl settings out of unrelated MCP edits and their recovery journal."""
+    """Keep implicit crawl settings out of unrelated MCP edits and their recovery journal."""
     config = validate_configuration_data(document)
     if "materialsSync" in document:
         config["materialsSync"] = document["materialsSync"]
@@ -138,10 +138,13 @@ class AdminSettings:
         if not isinstance(pending.get("configPath"), str) or not isinstance(pending.get("after"), dict):
             raise ValueError("设置恢复记录损坏")
         destination = state.require_managed_config(Path(pending["configPath"]))
+        # Never apply or discard an edit across configuration formats.
+        document = read_json(destination)
+        validate_configuration_data(document)
+        validate_configuration_data(pending["after"])
         if _digest(self._secrets()) == pending.get("keysDigest"):
-            current = _digest(read_json(destination))
+            current = _digest(document)
             if current == pending["before"]:
-                validate_configuration_data(preset_config(pending["after"]))
                 state.write_json(destination, pending["after"])
             elif current != _digest(pending["after"]):
                 # Never overwrite an operator's intervening edit.
@@ -186,7 +189,7 @@ class AdminSettings:
                 if not isinstance(schedule, dict):
                     raise ValueError("Invalid materialsSync configuration")
                 schedule["hybrid"] = hybrid
-            validate_configuration_data(preset_config(document))
+            validate_configuration_data(document)
             if _revision(document, keys) != revision:
                 state.write_json(self.path, document)
 

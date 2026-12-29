@@ -1,4 +1,4 @@
-"""旧运行配置不可导入或覆盖，V5 更新继续校验原有数据。"""
+"""旧运行配置不可导入或覆盖，同版更新继续校验原有数据。"""
 
 from __future__ import annotations
 
@@ -41,17 +41,18 @@ def test_old_configuration_is_never_rewritten(installed, kind, reason, monkeypat
     marker = installed.config / "layout.json"
     if kind == "layout":
         raw = read_json(marker)
-        raw["formats"]["configurationVersion"] = 4
+        raw["formats"]["configurationVersion"] = 5
         state.write_json(marker, raw)
     elif kind in {"runtime", "renumbered"}:
         raw = read_json(config)
         if kind == "runtime":
-            raw["configurationVersion"] = 4
-        raw.pop("embeddingServer")
+            raw["configurationVersion"] = 5
+        else:
+            raw.pop("embeddingServer")
         raw["materialsSync"]["hybrid"] = False
         state.write_json(config, raw)
     else:
-        state.write_json(installed.config / "layout-pending.json", {"profile": "", "ready": True})
+        state.write_json(installed.config / "layout-pending.json", {"configurationVersion": 5, "ready": True})
     original = snapshot(home)
     for command in ("--Initialize", "--Start", "--Restart"):
         assert cli.main([command]) == 1
@@ -65,10 +66,10 @@ def test_old_configuration_is_never_rewritten(installed, kind, reason, monkeypat
     assert snapshot(home) == original
 
 
-def test_v5_gui_repair_defers_refresh_and_registration(installed, monkeypatch):
+def test_current_gui_repair_defers_refresh_and_registration(installed, monkeypatch):
     config = installed.config / "vastarmorai.json"
     raw = read_json(config)
-    raw["embeddingServer"].update(device="unknown", modelsDirectory="../external")
+    raw["embeddingServer"]["device"] = "unknown"
     state.write_json(config, raw)
     monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
     original = snapshot(installed.home)

@@ -1,4 +1,4 @@
-"""Probe actual first-read HTTP bodies from both pipelines, using only synthetic files and a mock transport."""
+"""Check first-read HTTP bodies from both pipelines using an in-memory transport."""
 from __future__ import annotations
 
 from base64 import b64decode
@@ -9,45 +9,44 @@ from pathlib import PurePosixPath
 import httpx
 import pytest
 
-from tests import knowledge_samples as samples, test_knowledge_files as fixtures
+from tests import document_inputs as inputs, test_knowledge_files as fixtures
 from tests.review_responses import supported
 from tests.test_knowledge_store import repo
 from tests.test_materials_vision import _stream
 from tests.test_product_images import package
 from vastarmorai_service_manager.materials_sync import knowledge_files, knowledge_understand, knowledge_worker
 from vastarmorai_service_manager.materials_sync import official_understanding, vision_model
+from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
 from vastarmorai_service_manager.materials_sync.pipeline import assessment
 from vastarmorai_service_manager.materials_sync.summary_policy import EmptyMaterial, MissingSummary
 
 
-@pytest.fixture(scope="module")
-def documents():
+_MEMBERS = ("nested/a.png", "b.jpg")
+
+
+def _inputs(official):
     pytest.importorskip("PySide6.QtPdf")
-    from PySide6.QtGui import QImage
-
-    files = samples.samples()
-    files.update({"copy.markdown": files["spec.md"], "page.htm": files["page.html"],
-                  "copy.jpeg": files["rotated.jpg"], "pages.pdf": fixtures._pdf(),
-                  "blank.pdf": samples._pdf("1 g 0 0 360 180 re f")})
-    assert {PurePosixPath(name).suffix for name in files} == knowledge_files.SUPPORTED_SUFFIXES
-    files["image.docx"] = fixtures._office({
-        "word/document.xml": f'<document {fixtures._R}><p><t>正文</t></p><p><blip r:embed="r1"/></p></document>',
-        "word/_rels/document.xml.rels": '<rl><Relationship Id="r1" Target="media/pic.png"/></rl>',
-        "word/media/pic.png": files["chart.png"],
-    })
-    large = QImage.fromData(files["chart.png"]).scaled(3400, 900)
-    files["pair.png"] = fixtures._record(samples._encode(large, "PNG"))
-    return files
-
-
-async def _read(repo, official, name, data, generate, safety):
+    suffixes = ".txt .md .markdown .csv .html .htm .docx .pptx .xlsx .pdf .png .jpg .jpeg .gif .webp .bmp".split()
+    assert set(suffixes) == knowledge_files.SUPPORTED_SUFFIXES
+    for suffix in suffixes:
+        yield "input" + suffix, inputs.document(suffix, "Text")
+    yield "scan.pdf", inputs.scan_pdf()
+    yield "pages.pdf", fixtures._pdf()
+    yield "blank.pdf", inputs._pdf("1 g 0 0 360 180 re f")
+    yield "image.docx", inputs.illustrated_word("正文", inputs.raster(".png"))
+    yield "pair.png", fixtures._record(inputs.raster(".png", width=2049))
     if official:
-        url = "https://www.vastarmor.com.cn/static/upload/" + name
-        record = dict(title="合成样本", url=url, body="", links={url: repo.put_blob(data)}, source={})
+        yield "pictures.zip", package((_MEMBERS[0], inputs.raster(".png")), (_MEMBERS[1], inputs.raster(".jpg")))
+
+
+async def _read(repo, official, item, generate, safety):
+    name, data = item["name"], item["data"]
+    if official:
+        url = ORIGIN + "/static/upload/" + name
+        record = dict(title="附件", url=url, body="", links={url: repo.put_blob(data)}, source={})
         result = await official_understanding.interpret(repo, record, True, generate, {"fragments": []}, lambda: None)
         assert all(p["url"] == url and p["sha256"] == sha256(data).hexdigest() for p in result["fragments"])
     else:
-        item = {"name": name, "data": data, "related": {}}
         result = await knowledge_worker.interpret(item, None, None, {"text": "t", "visual": "v"}, generate,
                                                   lambda _: None, lambda: False)
     assert result["state"] == "ready" and not result.get("skipped")
@@ -64,13 +63,9 @@ async def _read(repo, official, name, data, generate, safety):
     ({"blocked": "false"}, "unknown"),
 ])
 async def test_both_sources_send_each_format_as_json_with_the_bound_text_images_and_effort(
-        repo, documents, official, level, verdict, safety):
-    files = dict(documents)
-    members = ("nested/chart.png", "rotated.jpg")
-    if official:
-        files["pictures.zip"] = package((members[0], files["chart.png"]), (members[1], files["rotated.jpg"]))
-
-    for name, data in files.items():
+        repo, official, level, verdict, safety):
+    for name, data in _inputs(official):
+        item = dict(name=name, data=data) if official else inputs.mock_upload(name, data)
         blank = name == "blank.pdf"
         calls = []
         screens = []
@@ -91,7 +86,7 @@ async def test_both_sources_send_each_format_as_json_with_the_bound_text_images_
                 return httpx.Response(200, text=_stream('{"validity":"valid"}'))
             assert "noInformation" in prompt["text"] and "summary" in prompt["text"]
             calls.append((source, images))
-            reply = {"noInformation": blank, "summary": "" if blank else "流量图示和设备适用条件", **verdict}
+            reply = {"noInformation": blank, "summary": "" if blank else "当前片段说明", **verdict}
             if len(images) == 2:
                 reply["detail"] = "可辨认横坐标与标记"
             return httpx.Response(200, text=_stream(json.dumps(reply)))
@@ -141,20 +136,31 @@ async def test_both_sources_send_each_format_as_json_with_the_bound_text_images_
                 if blank:
                     # A safety veto or malformed verdict conflicts with a definitive empty-page decision.
                     with pytest.raises(EmptyMaterial if verdict.get("blocked", False) is False else MissingSummary):
-                        await _read(repo, official, name, data, generate, safety)
+                        await _read(repo, official, item, generate, safety)
                     assert positions == ["PDF 第 1 页"] and len(calls[0][1]) == 1
                     continue
-                result = await _read(repo, official, name, data, generate, safety)
+                result = await _read(repo, official, item, generate, safety)
         assert positions == [part["location"] for part in result] and all(p["summary"] for p in result)
         if name == "pictures.zip":
-            assert [part["name"] for part in result] == list(members) and len(calls) == 2
+            assert [part["name"] for part in result] == list(_MEMBERS) and len(calls) == 2
         elif name == "pages.pdf":
             assert positions == ["PDF 第 1 页", "PDF 第 2 页"] and all(len(images) == 1 for _, images in calls)
         elif name == "image.docx":
             assert len(calls) == 2 and not calls[0][1] and calls[1][1]
+        elif name.endswith(".pptx"):
+            expected, = knowledge_files.iter_fragments(name, data)
+            assert calls[0][0]["原文"] == expected["text"] and not calls[0][1]
+            if official:
+                assert positions == ["幻灯片 1"]
+            else:
+                assert positions == ["幻灯片 1", "幻灯片 1 整页"]
+                assert calls[1][0]["原文"] == ""
+                assert calls[1][1] == [item["_frames"].read(page=1)]
         elif name == "pair.png":
             assert len(calls) == 1 and len(calls[0][1]) == 2 and len(positions) == 2
         else:
             assert len(calls) == 1
             visual = PurePosixPath(name).suffix in knowledge_files.IMAGE_TYPES or name.endswith(".pdf")
             assert bool(calls[0][1]) == visual
+            if name.endswith(".xlsx"):
+                assert calls[0][0]["原文"] == "A1=Text\tB1=1"  # Omit the formula and its cached value.

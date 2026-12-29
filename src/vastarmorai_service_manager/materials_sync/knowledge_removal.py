@@ -118,7 +118,7 @@ def restore(repository: Repository, publisher: Publisher, before: Mapping[str, d
 def _recover(repository, saved, uid, dataset, holds, assets, links, sources, restrictions, cancelled, evidence) -> str:
     """Recover one pair at a time. Preserve its publication time and apply current safety decisions."""
     item = {key: value for key, value in saved.items()
-            if key not in ("revision", "version", "restriction", "data", "related")}
+            if key not in ("revision", "version", "restriction", "data", "related", "_frames")}
     if item["id"] != uid or item["dataset"] != dataset or database.pair_stamp(item) != item["stamp"]:
         raise ValueError("撤销快照与资料归属或摘要不匹配")
     path = store._path(uid)
@@ -128,6 +128,10 @@ def _recover(repository, saved, uid, dataset, holds, assets, links, sources, res
     if item["relatedDigests"] != digests:
         raise ValueError("撤销快照与关联原件不匹配")
     originals.put_blobs(repository.path, blobs.values(), cancelled)
+    if "frameSet" in item:
+        from . import knowledge_frames
+
+        knowledge_frames.put(repository.path, saved, cancelled)
     reason = saved["restriction"]
     if holds.get(store._hash(uid), 0) >= item["publishedAt"]:
         reason = reason or store._RESTRICTED

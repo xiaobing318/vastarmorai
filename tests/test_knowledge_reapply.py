@@ -1,10 +1,11 @@
 """Reapply manual vetoes to sealed editions without asking the model for another reading."""
 
-import shutil
 import sqlite3
 
 import pytest
 
+from tests.evidence_fixtures import witnessed
+from tests.portable_materials import localize
 from tests.test_knowledge_batch import cancel, restart
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_readings import _reading
@@ -40,7 +41,7 @@ def _pair(repo, action="revoke", *, reverse=False, human=False):
     request.update(name="同帧.png", related={}, fragments=[part], hasVisual=True)
     if request["expected"]:
         del request["data"], request["related"]
-    _publish(repo, request)
+    _publish(repo, witnessed(request) if human else request)
     return store.entry(repo, _ID)
 
 
@@ -54,13 +55,17 @@ def _review(repo, action, fact):
     return dict(item, expected=item["digest"], expectedStamp=item["stamp"], baseRevision=repo.head().revision)
 
 
-async def _assert_veto(repo, *, human=False):
+async def _assert_veto(repo, *, human=False, portable=False):
     part, = store.entry(repo, _ID)["fragments"]
-    assert part["rejected"] == [FULL]
+    if portable:
+        assert FULL not in str(part) and part["frameBlocked"]
+        assert human or SHORT not in str(part)
+    else:
+        assert part["rejected"] == [FULL]
     assert set(part["automatic"]) == {FAST, UNIT}
     assert set(part["facts"]) == set(part["approved"]) == ({FAST, UNIT, SHORT} if human else {FAST, UNIT})
-    assert part["pending"] == ([] if human else [SHORT])
-    assert part.get("deferred", {}) == ({} if human else {SHORT: review_overlap.REASON})
+    assert part["pending"] == ([] if human or portable else [SHORT])
+    assert part.get("deferred", {}) == ({} if human or portable else {SHORT: review_overlap.REASON})
     assert not await _visible(repo, "manual", FULL)
     assert await _visible(repo, "manual", SHORT) == human
     assert await _visible(repo, "manual", FAST)
@@ -114,7 +119,7 @@ async def test_review_updates_retained_pairs_before_both_preloads(repo, tmp_path
     await _assert_veto(repo, human=human)
     for version in (old.active, None):
         migrated = _migrate(repo, tmp_path / str(version), version=version)
-        await _assert_veto(migrated, human=human)
+        await _assert_veto(migrated, human=human, portable=True)
 
 
 async def test_local_veto_and_restored_earlier_reading_apply_in_the_same_startup(repo, tmp_path):
@@ -124,11 +129,12 @@ async def test_local_veto_and_restored_earlier_reading_apply_in_the_same_startup
     backup.export_database(repo.path, prior)
     _pair(repo)
     _publish(repo, _review(repo, "revoke", FULL))
-    # The local registration knows a claim key only. The old backup lacks both the
-    # decision and its full reading on the active pair, but preserves an exact witness.
-    shutil.copyfile(prior, repo.path)
+    # The target supplies the veto. The old backup lacks both the decision
+    # and its full reading on the active pair, but preserves an exact witness.
+    localize(prior, target=repo.path)
+    prior.replace(repo.path)
     repo.initialize(tmp_path / "unused")
-    await _assert_veto(repo)
+    await _assert_veto(repo, portable=True)
     stable = repo.head().revision
     repo.initialize(tmp_path / "unused")
     assert repo.head().revision == stable
@@ -218,9 +224,14 @@ async def test_batch_rechecks_old_pair_on_retry_and_settles_the_corrected_stamp(
     await _assert_veto(repo)
 
 
-async def test_batch_cannot_undo_a_later_human_decision(service, repo):
+async def test_batch_cannot_undo_a_later_human_decision(service, repo, monkeypatch):
     runner, probe = service
     _pair(repo)
+
+    async def blind(*args, **kwargs):
+        return '{"blocked": false, "facts": ["待核对的附加说明"]}'
+
+    monkeypatch.setattr(knowledge_worker.evidence_review.vision_model, "deep_complete", blind)
     uid = await _replace(repo, service)
     item = store.entry(repo, _ID)
     _publish(repo, _review(repo, "approve", item["fragments"][0]["pending"][0]))

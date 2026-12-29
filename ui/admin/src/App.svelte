@@ -6,6 +6,7 @@
   import ServiceTable from './ServiceTable.svelte';
   import McpServers from './McpServers.svelte';
   import Materials from './Materials.svelte';
+  import Resources from './Resources.svelte';
   import Usage from './Usage.svelte';
   import SessionData from './SessionData.svelte';
   import Logs from './Logs.svelte';
@@ -52,6 +53,7 @@
   let loadingServices = false;
   const pages = $derived([
     { id: 'services', label: t('服务管理', 'Services') },
+    { id: 'resources', label: t('资源监控', 'Resources') },
     { id: 'usage', label: t('用量统计', 'Usage') },
     { id: 'mcp', label: 'MCP Servers' },
     { id: 'materials', label: t('资料库', 'Materials') },
@@ -321,6 +323,7 @@
       {#each pages as p, i (p.id)}
         <button
           id={'tab-' + i}
+          data-page={p.id}
           role="tab"
           aria-selected={p.id === page}
           aria-controls="active-panel"
@@ -346,6 +349,8 @@
           onaction={action}
           onsettings={openSettings}
         />
+      {:else if page === 'resources'}
+        <Resources {t} request={protectedApi} />
       {:else if page === 'usage' && usage}
         <Usage
           data={usage}

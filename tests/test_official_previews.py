@@ -9,7 +9,7 @@ from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _DOC, _KEY, repo
 from tests.test_knowledge_vectors import _worker
 from tests.test_materials_reviews import (
-    BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _publish, _request,
+    BRAND, IMAGE, KEY, MODEL, ORIGIN, _copy, _legacy_publish, _prepare, _publish, _request, _witnesses,
 )
 from tests.test_materials_xlsx import workbook
 from tests.test_product_images import package
@@ -31,8 +31,9 @@ def _site(repo, claim="北部站点流量测试为 47 L/min", url=IMAGE, name="p
 
 def _piece(copy, source, *claims, **fields):
     """Bind a pending assessment to the exact page, crop or archive member."""
-    part = dict(source, pending=list(claims), candidates=list(claims), proofs=[], **fields)
+    part = dict(source, pending=list(claims), candidates=list(claims), proofs=[], witnesses={}, **fields)
     reviewed({"binding": copy["binding"], "fragments": [part]}, official=True)
+    _witnesses(part)
     return part
 
 
@@ -51,7 +52,7 @@ def _search(repo, query="北部站点流量测试", category="AboutVASTARMOR", l
     return items, result
 
 
-def test_private_refusal_and_same_revision_rejection_recheck_issued_reference(repo):
+def test_rejection_invalidates_issued_reference_without_a_new_edition(repo):
     _site(repo)
     assert not _search(repo)[0]
     row, = _approve(repo)
@@ -91,7 +92,10 @@ def test_private_refusal_and_same_revision_rejection_recheck_issued_reference(re
     reviews.submit_image(repo, original, MODEL, "未核准的另一条记录")
     pending, = [r for r in reviews.listing(repo)["items"] if r["status"] == "pending"]
     _publish(repo, _request(repo, "reject", pending["id"]))
-    assert repo.head().revision == revision
+    assert repo.head().revision != revision
+    with pytest.raises(catalog.StaleRevision):
+        register("model-2")
+    revision = repo.head().revision
     assert not register("model-2")
     with pytest.raises(catalog.StaleRevision):
         read()

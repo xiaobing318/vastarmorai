@@ -111,6 +111,38 @@ async def test_public_shell_session_and_mutating_routes(server):
         assert (await client.get(API_PATH + "/services")).status_code == 401
 
 
+async def test_resources_read_only_local_authenticated_snapshot(server, tmp_path):
+    controller, app = server
+    from vastarmorai_service_manager.resource_monitor import ResourceMonitor
+
+    samples = []
+    monitor = ResourceMonitor(tmp_path, tmp_path, models=lambda: samples.append("models") or [],
+                              requests=lambda: samples.append("gateway") or [], services=lambda: [])
+    controller.resource_snapshot = monitor.snapshot
+    path = API_PATH + "/resources"
+    async with browser(app) as client:
+        assert (await client.get(path)).status_code == 401
+        await sign_in(client)
+        monitor._sample()
+        monitor._read_requests()
+        async with browser(app, cookies=client.cookies) as second:
+            replies = await asyncio.gather(client.get(path), second.get(path))
+        for reply in replies:
+            assert reply.status_code == 200 and reply.headers["cache-control"] == "no-store"
+            assert len(reply.json()["samples"]) == 1 and tmp_path.name not in reply.text
+        assert samples == ["models", "gateway"]
+        assert (await client.get(path + "?model=unknown")).status_code == 400
+        assert (await client.post(path, json={})).status_code == 405
+        async with browser(app, peer="192.0.2.1", cookies=client.cookies) as remote:
+            assert (await remote.get(path)).status_code == 403
+        assert (await client.get(path, headers={"Host": "example.com"})).status_code == 403
+        controller.resource_snapshot = lambda: (_ for _ in ()).throw(OSError("private information"))
+        failed = await client.get(path)
+        assert failed.status_code == 503 and "private" not in failed.text
+        await client.post(API_PATH + "/logout", json={})
+        assert (await client.get(path)).status_code == 401
+
+
 async def test_change_persists_hash_and_revokes_every_session(server, tmp_path):
     _, app = server
     async with browser(app) as first, browser(app) as second:

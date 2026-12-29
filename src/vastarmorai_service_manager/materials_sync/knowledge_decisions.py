@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 
 from vastarmorai_mcp_materials import database, evidence_projection as proof
 from vastarmorai_mcp_materials.knowledge_metrics import veto_key
@@ -12,6 +13,9 @@ from vastarmorai_mcp_materials.knowledge_metrics import veto_key
 from . import review_safety
 from .pipeline import markdown, markdown_history
 from .reading_conflicts import same_reading_overlap
+
+if TYPE_CHECKING:
+    from .veto import Index
 
 
 def _binding(item):
@@ -185,7 +189,7 @@ def revoke_keys(item, row):
         text = candidates[row["index"]]
         # A legacy Markdown fragment omits the file's leading blank lines. Its row offsets may
         # differ, but the complete heading and body still identify a unique occurrence.
-        if sum(veto_key(value) == veto_key(text) for value in candidates) == 1:
+        if sum(veto_key(value) == veto_key(text) for value in candidates if value is not None) == 1:
             keys.update(_claims(item, row["location"], text))
     return keys
 
@@ -212,6 +216,8 @@ def apply_positions(item, holds, evidence):
                 if key in holds:
                     positions.setdefault(label, set()).add(key)
                 if key in positions.get(label, ()) and decision.get("manual") != "rejected":
+                    # An explicit withdrawal from another edition also vetoes the original frame.
+                    decision.pop("opinionOnly", None)
                     decision["manual"] = "rejected"
                     changed = modified = True
             if modified and kind == "fact":
@@ -233,25 +239,122 @@ def apply_positions(item, holds, evidence):
     return changed or previous != item.get("reviewPositions", {})
 
 
+class SafetyVeto(dict):
+    """An explicit safety refusal for the confirmed original rechecked by review_manual."""
+
+
+_SLIDE_TEXT = re.compile(
+    r"幻灯片 [1-9][0-9]*(?: 表 [1-9][0-9]*(?: 后| 行 [1-9][0-9]*–[1-9][0-9]*)?| 图表 [1-9][0-9]*)?"
+    r"(?: 第 [1-9][0-9]* 段)?"
+)
+
+
+def _slide_gaps(item, load_original):
+    """Recover only hashes for missing slide text. A gap itself carries no text or role."""
+    from .knowledge_retained import _outline
+
+    needed = {p["location"] for p in item.get("skipDetails", ()) if _SLIDE_TEXT.fullmatch(p["location"])}
+    if not needed:
+        return {}
+    if load_original is None or not needed.issubset(item.get("skipped", ())):
+        raise ValueError("无法核验演示文稿的缺失位置")
+    seal, layout = _outline(item, load_original)
+    if seal != item["skipLayout"]:
+        raise ValueError("演示文稿缺失位置的原件布局已变化")
+    recovered = {}
+    for part in layout:
+        label = part["location"]
+        if label in needed:
+            if label in recovered or part["visual"] or part["records"]:
+                raise ValueError("演示文稿缺失位置的原件角色不符")
+            recovered[label] = proof.digest(part["text"])
+    if recovered.keys() != needed:
+        raise ValueError("演示文稿缺失位置与原件不符")
+    return recovered
+
+
+def _sealed_positions(item, *, load_original=None):
+    """Match physical pages, timed frames and slide XML occurrences across renderings."""
+    from vastarmorai_mcp_materials import manual_frames
+    from vastarmorai_mcp_materials.fragment_scope import frame_key, location, veto_scope
+
+    if "frameSet" not in item:
+        return
+    manual_frames.references(item)
+    manifest = item["frameSet"]
+    pages = {}
+    for frame in manifest["frames"]:
+        position = (manifest["policy"], frame.get("page"), frame.get("frame"), frame.get("atUs"))
+        pages[frame["location"]] = position
+        yield frame_key(frame), position
+    if manual_frames.suffix(item["name"]) != ".pptx":
+        return
+    gaps = _slide_gaps(item, load_original)
+    # The sealed page locates the parent. XML occurrences distinguish repeated
+    # pictures and chart caches even when their contents match.
+    for part in (*item.get("fragments", ()), *item.get("skipDetails", ())):
+        key = frame_key(part)
+        if key[:3] != (None, None, None) or part.get("owner", item.get("id")) != item.get("id"):
+            continue
+        label = key[-1]
+        parent = veto_scope(label)
+        if parent == label or parent not in pages:
+            continue
+        if location(label):
+            yield key, (*pages[parent], label)
+        elif label in gaps:
+            yield key, (*pages[parent], label, gaps[label])
+        elif (part.get("visual") is False and _SLIDE_TEXT.fullmatch(label)
+              and isinstance(text := part.get("text"), str) and text):
+            yield key, (*pages[parent], label, proof.digest(text))
+
+
 class PublishedSafety:
     """Only confirmed manual pairs may supply a cross-version restriction."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, db=None):
         self.path = path
+        self.db = db
         self._denied = {}
+        self._positions = {}
+
+    def load_original(self, digest):
+        from .reviews_cache import original
+
+        if self.db is not None:
+            return original(self.db, digest)
+        if self.path is None:
+            raise ValueError("无法核验录入原件")
+        with database.reader(self.path) as db:
+            return original(db, digest)
+
+    def loader(self, item, data):
+        if data is None:
+            return self.load_original
+        return lambda digest: data if digest == item["digest"] else self.load_original(digest)
 
     def __bool__(self):
         return bool(self._denied)
 
-    def add(self, item):
+    def add(self, item, *, records=None):
         # A title or the same fragment number alone does not prove the physical location.
         if not item.get("skipLayout") or not (denied := review_safety.restrictions(item)):
             return False
+        sealed = tuple(_sealed_positions(item, load_original=self.load_original))
+        if records is not None:
+            from . import veto
+
+            veto.collect_safety(records, item, denied, sealed)
         key = _binding(item)
         limits = self._denied.setdefault(key[:-1], {}).setdefault(key[-1], {})
         for frame, verdict in denied.items():
             if limits.get(frame) != "blocked":
                 limits[frame] = verdict
+        for frame, position in sealed:
+            if frame in denied:
+                positions = self._positions.setdefault(key[:-1], {})
+                if positions.get(position) != "blocked":
+                    positions[position] = denied[frame]
         return True
 
     def missing(self, item, data=None):
@@ -265,11 +368,17 @@ class PublishedSafety:
         if not layout or not (layouts := self._denied.get(key[:-1])):
             return {}
         denied = dict(layouts.get(layout, {}))
+        # Only a restriction can outlive the rendering of this exact original.
+        # Neither another page's identical pixels nor an old approval may follow it.
+        if positions := self._positions.get(key[:-1]):
+            for frame, position in _sealed_positions(item, load_original=self.loader(item, data)):
+                if position in positions and denied.get(frame) != "blocked":
+                    denied[frame] = positions[position]
         if markdown_history.applicable(item) and layouts.keys() - {layout}:
             sources = [{"skipLayout": seal, "_holds": review_safety.pack(rows)}
                        for seal, rows in layouts.items() if seal != layout]
             if data is None:
-                data = markdown_history.read(item, self.path)
+                data = self.load_original(item["digest"])
             mapped = markdown_history.restrictions(item, layout, data, sources)
             denied = review_safety.frames(mapped.get("_holds", ()), denied)
         if not denied:
@@ -298,13 +407,17 @@ class _Evidence:
     safety: PublishedSafety = field(init=False)
     owners: dict = field(default_factory=dict)
     positions: dict = field(default_factory=dict)
+    denials: "Index | None" = None
 
     def __post_init__(self):
         self.safety = PublishedSafety(self.path)
 
     def add(self, item, fresh=()):
+        from .knowledge_retained import _original
         from .knowledge_store import _claims
 
+        if fresh and self.denials and self.denials.manual:
+            fresh = self.denials.scoped(_original(item), fresh, fresh=True)
         key = _binding(item)
         document = markdown_history.applicable(item)
         for label, keys in item.get("reviewPositions", {}).items():
@@ -351,9 +464,11 @@ def confirmed(db, owners=None, *, denials=False):
 
 def history(db, decisions=(), *, holds=None, owners=None):
     """Collect confirmed evidence and any new veto about to be committed before preload."""
+    from . import veto
     from .knowledge_store import _saved_holds
 
-    evidence = _Evidence(Path(db.execute("PRAGMA database_list").fetchone()[2]))
+    evidence = _Evidence(Path(db.execute("PRAGMA database_list").fetchone()[2]), denials=veto.index(db))
+    evidence.safety.db = db
     # When restoring an older database, a newer registration may match a literal fact
     # in just one edition. Resolve that fact before any sibling edition is reissued.
     fresh = set()
@@ -364,24 +479,31 @@ def history(db, decisions=(), *, holds=None, owners=None):
         evidence.safety.add(item)
         evidence.add(item, fresh)
     for item in decisions:
+        if isinstance(item, SafetyVeto):
+            evidence.safety.add(item)
         evidence.add(item)
+    # Publication and undo use the collected evidence after their reader has closed.
+    if db.execute("PRAGMA query_only").fetchone()[0]:
+        evidence.safety.db = None
     return evidence
 
 
 def _pixels(path, item, needed):
     """The same layout may switch between a text-and-image and a supplemental image-only read."""
-    from . import knowledge_projection
+    from . import knowledge_frames, knowledge_projection
     from .knowledge_files import iter_fragments
     from .reviews_cache import original
 
     with database.reader(path) as db:
         data = original(db, item["digest"])
         related = {a["name"]: original(db, a["digest"]) for a in item["relatedDigests"]}
-    layout = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True))
-    if knowledge_projection.layout_id(item["digest"], item["relatedDigests"], layout) != item["skipLayout"]:
+        frames = knowledge_frames.for_pair(db, item)
+    layout = list(iter_fragments(item["name"], data, related, outline=True, outline_text=True,
+                                 manual=True, frames=frames))
+    if knowledge_projection.layout_id(item["digest"], item["relatedDigests"], layout, frames) != item["skipLayout"]:
         raise ValueError("人工审核画面的原件布局已变化")
     skip = {p["location"] for p in layout} - needed.keys()
-    for page in iter_fragments(item["name"], data, related, skip=skip):
+    for page in iter_fragments(item["name"], data, related, skip=skip, manual=True, frames=frames):
         digest = needed.pop(page["location"])
         if (not page["image"] or page["records"] or not page["text"].strip()
                 or sha256(page["image"]).hexdigest() != digest):

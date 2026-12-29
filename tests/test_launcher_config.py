@@ -19,6 +19,7 @@ from vastarmorai_service_manager import cli, installation, providers, state
 from vastarmorai_service_manager.config import (
     gateway_capacity, gateway_configuration, has_legacy_proxy_flags, load_config, validate_configuration_data,
 )
+from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
 from vastarmorai_service_manager.materials_sync.limits import CrawlLimits, crawl_options
 from vastarmorai_service_manager.preset import portable_preset
 
@@ -269,7 +270,7 @@ def test_custom_logging_directory_is_rejected(tmp_path):
     assert not (tmp_path / "external").exists()
 
 
-def test_v5_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path) -> None:
+def test_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path) -> None:
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw.pop("admin")
     raw["gateway"]["port"] = 8282
@@ -301,7 +302,8 @@ def test_v5_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path
 
 @pytest.mark.parametrize("version_fields", [
     pytest.param({}, id="missing"),
-    *[pytest.param({"configurationVersion": value}, id=repr(value)) for value in (1, 2, 3, 4, 6, 5.5, "5", None, True)],
+    *[pytest.param({"configurationVersion": value}, id=repr(value)) for value in
+      (1, 2, 3, 4, 5, CONFIGURATION_VERSION + 1, 6.5, str(CONFIGURATION_VERSION), None, True)],
 ])
 def test_schema_and_loader_reject_unsupported_versions_without_writing(tmp_path, version_fields):
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
@@ -312,7 +314,7 @@ def test_schema_and_loader_reject_unsupported_versions_without_writing(tmp_path,
     path = tmp_path / "unsupported.json"
     original = json.dumps(raw).encode()
     path.write_bytes(original)
-    with pytest.raises(ValueError, match=r"Unsupported configurationVersion \(expected 5\)"):
+    with pytest.raises(ValueError, match=rf"Unsupported configurationVersion \(expected {CONFIGURATION_VERSION}\)"):
         load_config(path, validate_files=False)
     assert path.read_bytes() == original
 
@@ -367,7 +369,7 @@ def test_combined_tools_and_proxy_flags_conflict_with_gateway_setting(tmp_path, 
         validate_configuration_data(raw)
 
 
-def test_v5_requires_embedding_settings_even_when_hybrid_is_off():
+def test_requires_embedding_settings_even_when_hybrid_is_off():
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw["materialsSync"]["hybrid"] = False
     embedding = raw.pop("embeddingServer")
@@ -389,7 +391,7 @@ def test_v5_requires_embedding_settings_even_when_hybrid_is_off():
     *({"inputBytes": value} for value in (True, 127, 8193, 500.1, "2000")),
     {"port": 31815},
 ])
-def test_v5_rejects_invalid_embedding_options(settings):
+def test_rejects_invalid_embedding_options(settings):
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw["embeddingServer"].update(settings)
     with pytest.raises(ValueError, match="embeddingServer"):
@@ -415,7 +417,7 @@ def test_embedding_paths_and_options_do_not_require_model_files(tmp_path, monkey
         assert config.raw["embeddingServer"] == raw["embeddingServer"]
 
 
-def test_v5_materials_sync_defaults_and_overrides(tmp_path):
+def test_materials_sync_defaults_and_overrides(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     schedule = {"enabled": False, "dailyAt": "03:00", "maxVersions": 3, "hybrid": True, "idleSeconds": 30,
@@ -504,7 +506,7 @@ def test_materials_sync_rejects_invalid_fields_and_noncanonical_times(settings):
         validate_configuration_data({**raw, "materialsSync": settings})
 
 
-def test_gateway_capacity_defaults_apply_to_v5_template_and_partial_settings(tmp_path):
+def test_gateway_capacity_defaults_apply_to_template_and_partial_settings(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     defaults = {
@@ -928,7 +930,7 @@ def test_registered_type_controls_validation_child_settings_tools_and_dispatch(t
 def test_schema_integer_values_are_normalized_before_use(tmp_path):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["configurationVersion"] = 5.0
+    raw["configurationVersion"] = float(CONFIGURATION_VERSION)
     service = raw["mcpServers"][0]
     service["portSearchLimit"] = 2.0
     service["settings"]["maxLimit"] = 7.0

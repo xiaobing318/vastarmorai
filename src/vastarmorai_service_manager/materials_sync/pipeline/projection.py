@@ -33,7 +33,7 @@ def select(item: dict, payload: dict, permits=pixel_access.NONE):
     return facts, pixels
 
 
-def source(item, part, data, related, fragment, payload, facts, pixels):
+def source(item, part, data, related, fragment, payload, facts, pixels, *, frames=None):
     """Only approved source positions may be shown. Never pass a raw paragraph to the model."""
     from .. import knowledge_projection, knowledge_understand
 
@@ -41,7 +41,7 @@ def source(item, part, data, related, fragment, payload, facts, pixels):
     if sha256(data).hexdigest() != item["digest"] or assets != item["relatedDigests"]:
         raise ValueError("原件或有序附件与副本不一致")
     if "pixelDigest" in part or part["location"] in item.get("textOnly", {}):
-        fragment = knowledge_projection.verified_pixels(item, part, fragment, data, related)
+        fragment = knowledge_projection.verified_pixels(item, part, fragment, data, related, frames=frames)
     fragment = markdown_history.reopen(item, part, data, fragment)
     if (fragment["location"] != part["location"] or fragment["text"] != part["text"]
             or bool(fragment["image"]) != part["visual"]

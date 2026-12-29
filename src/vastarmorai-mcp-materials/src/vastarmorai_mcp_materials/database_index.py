@@ -177,7 +177,7 @@ class DatabaseIndex(MaterialIndex):
         if settings.database is None:
             raise ValueError("缺少资料数据库路径")
         self.path = settings.database
-        self._uuid = database.head(self.path).uuid
+        self._uuid = self._serving_head().uuid
         self._prepared: _MaterialSnapshot | None = None
         self._rebuild = Lock()
         self._prepared_operation: int | None = None
@@ -277,8 +277,14 @@ class DatabaseIndex(MaterialIndex):
         preview_candidates.scores().clear()
         return lexical
 
+    def _serving_head(self) -> database.Head:
+        with database.reader(self.path, timeout=0.18) as db:
+            if db.execute("SELECT 1 FROM transfer_manifest LIMIT 1").fetchone():
+                raise ValueError("请先在目标机器导入资料数据库，不能直接使用导出文件")
+            return database.read_head(db)
+
     def _head(self, head: database.Head | None = None) -> database.Head:
-        head = head or database.head(self.path)
+        head = head or self._serving_head()
         if head.uuid != self._uuid:
             raise RuntimeError("运行中的资料库已被替换，请停服后检查迁入文件")
         return head

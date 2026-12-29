@@ -73,6 +73,110 @@ async def test_measurements_survive_checkpoint_and_chinese_question_without_shar
     assert candidate["kind"] == "image"
 
 
+@pytest.mark.parametrize("location,title,rows", [
+    ("图片 总览", "LARCH-17 / mL/s", [
+        dict(subject="LARCH-17", condition="RINSE", value="+3.020", unit="mL/s"),
+        dict(subject="LARCH-17", condition="DRAIN", value="14.5", unit="mL/s"),
+    ]),
+    ("视频 第 19 帧 总览", "KESTREL / COAST", [
+        dict(subject="KESTREL", condition="COAST", value="−7.00", unit="°C"),
+    ]),
+])
+async def test_each_reading_needs_one_complete_witness_even_with_a_shared_title(location, title, rows):
+    source = _source(location=location)
+    guide = "私有定位参考"
+    prompt, _ = understand._reading(source, "", "前一帧的说明", guide=guide if len(rows) == 1 else "")
+    assert understand._CANDIDATES in prompt
+    assert all(word in understand._CANDIDATES for word in ("唯一", "分隔符", "跨行"))
+    part = understand.extract(source)
+    understand._interpret(part, _proposal(title, *rows))
+    claims = list(map(understand.visual_fact, rows))
+    assert part["candidates"] == claims and not part["facts"]
+    # The title occupies its own witness slot. The reviewer selects the full readings in reverse order.
+    pairs = [(i, len(rows) - i) for i in range(len(rows))]
+    generate = paired(_blind(title, *reversed(rows)), *pairs)
+    decisions = await review.verify_part(part, source, "vision", claims, generate)
+    blind, align = (call.args[0] for call in generate.await_args_list)
+    assert blind.purpose == "verify" and blind.keywords["image"] == source["image"]
+    body = blind.keywords["prompt"]
+    assert understand._CANDIDATES in body and json.loads(body.rsplit("\n", 1)[1]) == {}
+    assert all(value not in body for value in (guide, "前一帧的说明", part["summary"], title, *rows[0].values()))
+    assert align.purpose == "align" and not align.keywords["image"]
+    assert decisions == dict.fromkeys(claims, "")
+    assert [(p["index"], p["evidence"]) for p in part["proofs"]] == pairs
+    for proof in part["proofs"]:
+        assert proof["decision"] == "supported" and proof["blindInput"]
+        assert part["witnesses"]["fact"][proof["evidence"]] == claims[proof["index"]]
+
+
+@pytest.mark.parametrize("change", [
+    "DRIFT 9.80 kPa", {"subject": ""}, {"subject": "FINCH-87"}, {"subject": "FINCH-81 / kPa"},
+    {"condition": "HOLD"}, {"value": "9.8"}, {"unit": "Pa"},
+])
+async def test_blind_reading_cannot_borrow_a_title_or_another_row_even_with_a_positive_vote(change):
+    source = _source()
+    title = "FINCH-81 / kPa"
+    row = dict(subject="FINCH-81", condition="DRIFT", value="9.80", unit="kPa")
+    part = understand.extract(source)
+    understand._interpret(part, _proposal(title, row))
+    claim, = part["candidates"]
+    witness = change if isinstance(change, str) else {**row, **change}
+    generate = paired(_blind(title, witness, dict(row, condition="HOLD")), (0, 1))
+    decisions = await review.verify_part(part, source, "vision", [claim], generate)
+    proof, = part["proofs"]
+    assert decisions[claim] and proof["decision"] == "conflict" and proof["evidence"] == 1
+    assert not part["facts"]
+
+
+async def test_new_reading_contract_keeps_completed_identity_but_discards_an_old_blind_reply(monkeypatch):
+    source = _source()
+    item = dict(name="detector.png", data=source["image"], related={})
+    row = _reading()
+    part = understand.extract(source)
+    understand._interpret(part, _proposal(row))
+    saved = {}
+
+    async def pause(draft):
+        saved.update(json.loads(json.dumps(draft)))
+        raise _Pause
+
+    def outline(*args, **options):
+        assert options["manual"] and options["outline"] and options["outline_text"]
+        yield dict(location=source["location"], text="", visual=True, records=False)
+
+    def resume(identities, draft):
+        execution = {key: identities[key + "Execution"] for key in ("visual", "text")}
+        return worker._resume(item, draft, execution, lambda: False, None, identities)
+
+    monkeypatch.setattr(worker, "iter_fragments", outline)
+    monkeypatch.setattr(understand.vision_model, "identities",
+                        lambda *_: dict(text="text", visual="visual", transcription="transcription"))
+    with monkeypatch.context() as patch:
+        previous = "早期读图协议"
+        patch.setattr(understand, "_READ", understand._READ.replace(understand._CANDIDATES, previous))
+        patch.setattr(understand, "_CANDIDATES", previous)
+        old = understand.fingerprints(None, lambda: False)
+        draft = resume(old, {})
+        first = paired(_blind(row))
+        first.execution_for = lambda _: {"visual": old["visualExecution"]}
+        with pytest.raises(_Pause):
+            await review.verify_part(part, source, "vision", part["pending"], first, checkpoint=pause)
+    reply, = saved["_review"]["replies"].values()
+    current = understand.fingerprints(None, lambda: False)
+    assert {key for key in current if current[key] != old[key]} == {"textExecution", "visualExecution"}
+    assert "verifying" not in resume(current, dict(draft, verifying=part))
+    # A review already in progress can retain a private proposal, never its earlier blind vote.
+    restored = resume(current, dict(draft, verifying=saved))["verifying"]
+    assert restored["pending"] == [understand.visual_fact(row)] and not restored["facts"]
+    retry = paired(_blind(dict(row, unit="L/h")))
+    retry.execution_for = lambda _: {"visual": current["visualExecution"]}
+    decisions = await review.verify_part(restored, source, "vision", restored["pending"], retry)
+    assert [call.args[0].purpose for call in retry.await_args_list] == ["verify", "align"]
+    proof, = restored["proofs"]
+    assert proof["blindInput"] != reply["input"] and proof["decision"] == "conflict"
+    assert decisions[understand.visual_fact(row)]
+
+
 @pytest.mark.parametrize("different", [
     {"subject": "ORIOLES"}, {"condition": "FAST"}, {"metric": "进量"}, {"value": "-18.60"},
     {"value": "+18.6"}, {"unit": "l/min"}, {"unit": "L/h"},

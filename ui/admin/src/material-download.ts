@@ -1,4 +1,4 @@
-import { adminApiPrefix, ApiError, knowledgeRoot, type api } from './api';
+import { adminApiPrefix, ApiError, knowledgeRoot, whileActive, type api } from './api';
 import { readMaterial, writeMaterial, root, type Edition } from './materials';
 
 interface Ticket {
@@ -59,11 +59,11 @@ export async function pickDatabase(name: string) {
 
 async function writeDatabase(url: string, file: Destination, signal: AbortSignal) {
   // A file selected before preparing the export may have been written by another application.
-  await ensureUnchanged(file);
+  await whileActive(signal, () => ensureUnchanged(file));
   signal.throwIfAborted();
-  const response = await fetch(url, {
+  const response = await whileActive(signal, () => fetch(url, {
     credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
-  });
+  }));
   const length = Number(response.headers.get('Content-Length'));
   if (response.status !== 200 || !response.body || !Number.isSafeInteger(length) || length < 1
       || response.headers.get('Content-Type') !== 'application/octet-stream') {
@@ -103,29 +103,52 @@ export async function download(
   file?: Destination,
 ) {
   signal.throwIfAborted();
-  const { taskId } = await writeMaterial<{ taskId: string }>(request,
-    'waitId' in selection ? knowledgeRoot + '/waiting-original' : root + (selection.sha256 ? '/asset' : '/export'),
-    selection, signal,
-  );
-  if (typeof taskId !== 'string' || !taskId.trim()) throw new ApiError(0, 'materials_write_unknown', '');
-  const path = root + '/tickets/' + encodeURIComponent(taskId);
-  const prefix = adminApiPrefix + root + '/download/';
-  const limit = Date.now() + 300_000;
-  while (!signal.aborted && Date.now() < limit) {
-    const ticket = await readMaterial<Ticket>(request, path, signal);
+  // The server may already have started work when the view closes. Let the
+  // bounded POST return its ticket so even a late reply can be cancelled.
+  const action = 'waitId' in selection ? knowledgeRoot + '/waiting-original' : root + (selection.sha256 ? '/asset' : '/export');
+  const issued = writeMaterial<{ taskId: string }>(request, action, selection, new AbortController().signal)
+    .then(({ taskId }) => {
+      if (typeof taskId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(taskId)) throw new ApiError(0, 'materials_write_unknown', '');
+      return root + '/tickets/' + taskId;
+    });
+  try {
+    const path = await whileActive(signal, () => issued);
+    const url = await waitForTicket(request, path, signal);
     signal.throwIfAborted();
-    if (ticket.status === 'ready' && ticket.url?.startsWith(prefix)
-        && /^[0-9a-f]{64}$/.test(ticket.url.slice(prefix.length))) {
-      if (file) return writeDatabase(ticket.url, file, signal);
-      const link = document.createElement('a');
-      link.href = ticket.url;
-      link.download = '';
-      link.click();
-      return;
-    }
-    if (ticket.status !== 'pending') break;
-    await new Promise(resolve => window.setTimeout(resolve, 750));
+    if (file) return await writeDatabase(url, file, signal);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = '';
+    link.click();
+  } catch (error) {
+    // Do not reuse an aborted signal. A claimed ticket belongs to the stream,
+    // and a lost cancellation is covered by the server's ticket expiry.
+    void issued.then(path => writeMaterial(request, path, {}, new AbortController().signal, 'DELETE'))
+      .catch(() => {});
+    throw error;
   }
-  signal.throwIfAborted();
-  throw new ApiError(503, 'materials_download_failed', '');
+}
+
+async function waitForTicket(request: typeof api, path: string, signal: AbortSignal) {
+  const prefix = adminApiPrefix + root + '/download/';
+  const deadline = new AbortController();
+  const preparing = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(new ApiError(503, 'materials_download_failed', '')), 300_000);
+  try {
+    for (;;) {
+      const ticket = await readMaterial<Ticket>(request, path, preparing);
+      preparing.throwIfAborted();
+      if (ticket.status === 'ready' && ticket.url?.startsWith(prefix)
+          && /^[0-9a-f]{64}$/.test(ticket.url.slice(prefix.length))) return ticket.url;
+      if (ticket.status !== 'pending') throw new ApiError(503, 'materials_download_failed', '');
+      let pause: ReturnType<typeof setTimeout>;
+      try {
+        await whileActive(preparing, () => new Promise<void>(resolve => { pause = setTimeout(resolve, 750); }));
+      } finally {
+        clearTimeout(pause!);
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }

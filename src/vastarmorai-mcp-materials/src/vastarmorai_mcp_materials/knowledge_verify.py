@@ -129,7 +129,8 @@ def record_facts(part: dict, query: str, indices: list[int]) -> list[str]:
             or len(set(indices)) != len(indices)):
         raise ValueError("图表核读候选编号无效")
     scope = metrics.conditions(_normalise(query))
-    if not all(scope.matches(rows[i]) for i in indices):
+    selected = metrics.record_filter(query)
+    if not all(scope.matches(rows[i]) and selected(rows[i]) for i in indices):
         raise ValueError("图表核读条件与记录不一致")
     return [metrics.describe(rows[i]) for i in indices]
 

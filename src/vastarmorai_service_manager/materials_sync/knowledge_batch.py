@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS batch_assets(
     PRIMARY KEY(batch,entry,position),
     FOREIGN KEY(batch,entry) REFERENCES batch_items(batch,entry) ON DELETE CASCADE
 ) STRICT;
+CREATE TABLE IF NOT EXISTS batch_frames(
+    batch TEXT, entry TEXT, location TEXT, digest TEXT NOT NULL, data BLOB NOT NULL,
+    PRIMARY KEY(batch,entry,location),
+    FOREIGN KEY(batch,entry) REFERENCES batch_items(batch,entry) ON DELETE CASCADE
+) STRICT;
 CREATE TABLE IF NOT EXISTS job_intents(
     receipt TEXT PRIMARY KEY, job TEXT NOT NULL UNIQUE REFERENCES jobs(id)
 ) STRICT;
@@ -131,6 +136,19 @@ def record_outcomes(db, batch: str | None, job: str, writes: dict | None = None)
 def urgent(db) -> bool:
     return bool(db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') "
                            "AND action IN ('withdraw','revoke','reject') LIMIT 1").fetchone())
+
+
+def blocks_review(db, safety_owner=None) -> bool:
+    """Compensation runs before sheets, but must never preempt itself as an urgent job."""
+    if safety_owner is None:
+        return urgent(db) or bool(db.execute("SELECT 1 FROM batches WHERE status='cancelling' LIMIT 1").fetchone())
+    # A manual safety hold incorporates pending refusals on its own sealed pair.
+    # Whole-entry removal still takes priority over rewriting that pair.
+    return bool(safety_owner and db.execute(
+        "SELECT 1 FROM jobs JOIN pieces ON job=id WHERE status IN ('queued','running') "
+        "AND action='withdraw' AND json_extract(item,'$.id')=? "
+        "UNION ALL SELECT 1 FROM batches JOIN batch_manifest ON batch=id "
+        "WHERE status='cancelling' AND entry=? LIMIT 1", (safety_owner, safety_owner)).fetchone())
 
 
 def sweep(db) -> None:
@@ -242,6 +260,8 @@ class BatchQueue:
                            (time.time(), batchId))
             for uid, in members:
                 self._running.pop(uid, None)
+            if result["batch"]["status"] == "cancelling":
+                self.urgent_generation += 1
             self.generation += 1
         self.cleanup_batches()
         return result

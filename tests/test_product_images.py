@@ -10,7 +10,7 @@ from zlib import crc32
 
 import pytest
 
-from tests.knowledge_samples import samples
+from tests.document_inputs import _page, raster, scan_pdf
 from tests.test_material_adapters import CARD, PRODUCT, document, parse
 from tests.test_materials_engine import BODY, site, update
 from vastarmorai_service_manager.materials_sync import adapters, assets, fetcher, product_images
@@ -23,10 +23,10 @@ _ZIP = _BASE + "a.zip"
 _PDF = _BASE + "manual.pdf"
 
 
-@pytest.fixture(scope="module")
-def originals():
-    pytest.importorskip("PySide6.QtPdf")
-    return samples()
+@pytest.fixture
+def png():
+    pytest.importorskip("PySide6.QtGui")
+    return raster(".png")
 
 
 def package(*entries):
@@ -56,7 +56,7 @@ def legacy_archive(image, name, *, alias=None, additional=()):
     return data.replace(placeholder, original)
 
 
-def test_archive_shares_the_raster_guard_from_header_probe_to_decode(originals, monkeypatch):
+def test_archive_shares_the_raster_guard_from_header_probe_to_decode(png, monkeypatch):
     from vastarmorai_service_manager.materials_sync import knowledge_images
 
     gui = pytest.importorskip("PySide6.QtGui")
@@ -74,20 +74,19 @@ def test_archive_shares_the_raster_guard_from_header_probe_to_decode(originals, 
             return super().read()
 
     monkeypatch.setattr(gui, "QImageReader", Reader)
-    name, png = "member.png", originals["chart.png"]
+    name = "member.png"
     with closing(iter_product_images(package((name, png)))) as members:
         assert next(members) == (name, png)
         assert not knowledge_images._RASTER.locked()
     assert calls == ["size", "read"]
 
 
-def test_unicode_extra_reopens_the_original_member_by_its_verified_name(originals):
-    image = originals["chart.png"]
+def test_unicode_extra_reopens_the_original_member_by_its_verified_name(png):
     name = "测试系列/正面.PNG"
-    data = legacy_archive(image, name)
-    assert list(iter_product_images(data)) == [(name, image)]
-    assert product_image_at(data, name) == image
-    assert list(iter_product_images(legacy_archive(b"", "测试系列/", additional=[(name, image)]))) == [(name, image)]
+    data = legacy_archive(png, name)
+    assert list(iter_product_images(data)) == [(name, png)]
+    assert product_image_at(data, name) == png
+    assert list(iter_product_images(legacy_archive(b"", "测试系列/", additional=[(name, png)]))) == [(name, png)]
     with pytest.raises(assets.InvalidOriginal):
         product_image_at(data, name.encode("gbk").decode("cp437"))
 
@@ -96,17 +95,16 @@ def test_unicode_extra_reopens_the_original_member_by_its_verified_name(original
     ("测试/左.png", "测试/右.png"), ("../测试.png", "测试.png"), ("测试.png", "../测试.png"),
     ("测试.png", "测试.png\x00other"), ("测试/../正面.png", None), ("测试\\正面.png", None),
 ])
-def test_legacy_and_unicode_paths_must_agree_and_both_be_safe(originals, name, alias):
+def test_legacy_and_unicode_paths_must_agree_and_both_be_safe(png, name, alias):
     with pytest.raises(assets.InvalidOriginal):
-        next(iter_product_images(legacy_archive(originals["chart.png"], name, alias=alias)))
+        next(iter_product_images(legacy_archive(png, name, alias=alias)))
 
 
-def test_unicode_extra_cannot_hide_a_duplicate_in_either_encoding(originals):
+def test_unicode_extra_cannot_hide_a_duplicate_in_either_encoding(png):
     name = "测试/正面.PNG"
-    image = originals["chart.png"]
     for duplicate in (name.lower(), name.encode("gbk").decode("cp437")):
         with pytest.raises(assets.InvalidOriginal):
-            next(iter_product_images(legacy_archive(image, name, additional=[(duplicate, image)])))
+            next(iter_product_images(legacy_archive(png, name, additional=[(duplicate, png)])))
 
 
 def test_business_roles_remain_separate():
@@ -156,15 +154,16 @@ async def test_a_regular_asset_may_not_redirect_into_an_archive(monkeypatch):
     assert calls == [_PDF]
 
 
-def test_members_byte_exact_and_accessible_only_by_name(originals):
-    entries = [("产品/front.png", originals["chart.png"]), ("产品/right.JPG", originals["rotated.jpg"])]
+def test_members_byte_exact_and_accessible_only_by_name(png):
+    pytest.importorskip("PySide6.QtPdf")
+    entries = [("产品/front.png", png), ("产品/right.JPG", raster(".jpg"))]
     data = package(("产品/", b""), *entries)
     assert assets._mime(_ZIP, data) == "application/zip"
     assert list(iter_product_images(data)) == entries
     assert product_image_at(data, entries[1][0]) == entries[1][1]
     with pytest.raises(assets.InvalidOriginal):
         product_image_at(data, "right.JPG")
-    assert assets._mime(_PDF, originals["scan.pdf"]) == "application/pdf"
+    assert assets._mime(_PDF, scan_pdf()) == "application/pdf"
     for invalid in (b"%PDF-1.7\n", b"%PDF-1.7\nnot a document\n%%EOF", data):
         with pytest.raises(assets.InvalidOriginal):
             assets._mime(_PDF, invalid)
@@ -172,28 +171,32 @@ def test_members_byte_exact_and_accessible_only_by_name(originals):
 
 @pytest.mark.parametrize("name", ["../escape.jpg", "/absolute.jpg", "a//b.jpg", "./pic.jpg", "C:pic.jpg",
                                   "a\\pic.jpg", "FRONT.PNG", "nested.zip", "other.svg", "hidden.txt"])
-def test_no_partial_results_for_bad_zip_member(name, originals):
-    data = package(("front.png", originals["chart.png"]), (name, originals["rotated.jpg"]))
+def test_no_partial_results_for_bad_zip_member(name, png):
+    # Keep the exact ZIP name even when the writer uses Windows separators.
+    member = ZipInfo(name)
+    member.filename = name
+    data = package(("front.png", png), (member, raster(".jpg")))
+    with ZipFile(BytesIO(data)) as archive:
+        assert archive.infolist()[1].orig_filename == name
     with pytest.raises(assets.InvalidOriginal):
         next(iter_product_images(data))
 
 
-def test_disallow_nested_animation_links_corruption_and_budget_overruns(originals, monkeypatch):
-    image = originals["chart.png"]
+def test_disallow_nested_animation_links_corruption_and_budget_overruns(png, monkeypatch):
     symlink = ZipInfo("sym.png")
     symlink.external_attr = (stat.S_IFLNK | 0o777) << 16
-    gif = originals["panel.gif"]
+    gif = raster(".gif")
     animated = gif[:-1] + gif[19:]
     for invalid in (
-        package(("dir/", b"")), package((symlink, image)), package(("nested.png", package(("a.png", image)))),
-        package(("a.png", image), ("b.gif", animated)), package(("a.png", image), ("b.png", image[:-100])),
-        package(("a.png", image), ("b.jpg", image)), package(*[(f"{i}.png", image) for i in range(129)]),
-        package(("a.png", image)).replace(image, image[:-1] + b"!"),
+        package(("dir/", b"")), package((symlink, png)), package(("nested.png", package(("a.png", png)))),
+        package(("a.png", png), ("b.gif", animated)), package(("a.png", png), ("b.png", png[:-12])),
+        package(("a.png", png), ("b.jpg", png)), package(*[(f"{i}.png", png) for i in range(129)]),
+        package(("a.png", png)).replace(png, png[:-1] + b"!"),
     ):
         with pytest.raises(assets.InvalidOriginal):
             next(iter_product_images(invalid))
-    data = package(("a.png", image), ("b.png", image))
-    monkeypatch.setattr(product_images, "_MAX_EXPANDED", 2 * len(image) - 1)
+    data = package(("a.png", png), ("b.png", png))
+    monkeypatch.setattr(product_images, "_MAX_EXPANDED", 2 * len(png) - 1)
     with pytest.raises(assets.InvalidOriginal, match="64 MiB"):
         next(iter_product_images(data))
     monkeypatch.setattr(product_images, "_MAX_ARCHIVE", len(data) - 1)
@@ -201,7 +204,8 @@ def test_disallow_nested_animation_links_corruption_and_budget_overruns(original
         next(iter_product_images(data))
 
 
-def test_real_adapters_publish_only_verified_attachment_bytes(site, monkeypatch, originals):
+def test_real_adapters_publish_only_verified_attachment_bytes(site, monkeypatch, png):
+    pytest.importorskip("PySide6.QtPdf")
     repo, pages = site
     original_get = fetcher.Fetcher.get
 
@@ -215,8 +219,8 @@ def test_real_adapters_publish_only_verified_attachment_bytes(site, monkeypatch,
     pages[ORIGIN + PRODUCT] = document(CARD.replace('a.xlsx', 'manual.pdf').replace('产品参数', '使用说明'))
     for name in ("a.jpg", "b.jpg", "c.webp", "d.webp"):
         pages[_BASE + name] = BODY
-    pages[_ZIP] = package(("x.png", originals["chart.png"]))
-    pages[_PDF] = originals["manual.pdf"]
+    pages[_ZIP] = package(("x.png", png))
+    pages[_PDF] = _page("Text")
     assert update(repo, check=True)["candidate"] is None
     assert not repo.assets()
     assert update(repo)["candidate"]
@@ -225,7 +229,7 @@ def test_real_adapters_publish_only_verified_attachment_bytes(site, monkeypatch,
         digest = sha256(pages[key]).hexdigest()
         assert key in repo.links()[path] and repo.has_blob(digest)
         assert repo.assets()[key]["mime"] == mime and repo.assets()[key]["sha256"] == digest
-    pages[_ZIP] = package(("x.png", originals["chart.png"]), ("a.txt", b"wrong"))
+    pages[_ZIP] = package(("x.png", png), ("a.txt", b"wrong"))
     report = update(repo)
     assert _ZIP in {row["url"] for row in report["missingAssets"]}
     assert not repo.has_blob(sha256(pages[_ZIP]).hexdigest())

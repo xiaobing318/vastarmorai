@@ -21,6 +21,7 @@ from vastarmorai_mcp_runtime.paths import bind_home, home_environment, home_leas
 from vastarmorai_service_manager import cli, installation, processes, state
 from vastarmorai_service_manager.cli import build_parser
 from vastarmorai_service_manager.config import startup_timeout
+from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
 from vastarmorai_service_manager.supervisor import port_available, stop_orphaned
 from tests.frozen_smoke import deployment_ports, fake_process_kinds, install_posix_fake_llama, rpc_payload
 
@@ -412,7 +413,7 @@ def test_invalid_restart_preserves_the_running_instance_and_cleanup_commands(dep
     invalid_logging = {**raw["logging"], "directory": "./logs"}
     drive_relative = {**materials, "settings": {**materials["settings"], "root": "C:materials"}}
     invalid_configs = [
-        (json.dumps({**raw, "configurationVersion": 4}), "Unsupported configurationVersion (expected 5)"),
+        (json.dumps({**raw, "configurationVersion": 5}), f"Unsupported configurationVersion (expected {CONFIGURATION_VERSION})"),
         (json.dumps({**raw, "llamaServer": missing_preset}), "Missing models preset"),
         (json.dumps({**raw, "mcpServers": [materials, {**offline, "enabled": True}]}), "Missing materials.root"),
         (json.dumps({**raw, "mcpServers": [drive_relative]}), "Drive-relative paths"),
@@ -515,17 +516,23 @@ def test_second_mcp_exit_isolated_from_whole_stack(deployment: Deployment):
     runtime = deployment.runtime()
     record = runtime["processes"][services[1]]
     assert processes.terminate_owned(record)
-    deadline = time.monotonic() + 20
-    while (deployment.runtime()["services"][services[1]]["status"] != "failed"
-           and time.monotonic() < deadline):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        current = deployment.runtime()
+        result = current["services"][services[1]]
+        if result["status"] == "running" and result["restarts"]:
+            break
         time.sleep(0.1)
-    current = deployment.runtime()
-    assert current["services"][services[1]]["status"] == "failed"
-    assert services[1] not in current["endpoints"]
+    assert result["status"] == "running" and result["restarts"] == 1
+    assert not processes.is_alive(record)
+    assert services[1] in current["endpoints"]
+    assert processes.is_alive(current["processes"][services[1]])
     assert current["status"] == "running"
-    assert processes.is_alive(current["processes"][services[0]])
-    assert httpx.get(current["endpoints"]["gateway"] + "/" + services[1] + "/mcp",
-                     trust_env=False).status_code == 503
+    for role in ("llama", "gateway", services[0]):
+        assert processes.is_alive(runtime["processes"][role])
+    gateway = current["endpoints"]["gateway"]
+    health = httpx.get(gateway + "/vastarmorai/health", trust_env=False)
+    assert health.raise_for_status().json()["materialsStatus"] == "ok"
 
 
 def test_admin_stops_only_one_and_remembers_it(deployment: Deployment):

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
+import multiprocessing
 import sqlite3
 from threading import Barrier
 import time
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import test_materials_reviews as official
+from tests.document_inputs import mock_upload
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _ID, _OTHER, _publish, _request, repo
 from tests.test_materials_reviews import site
@@ -19,7 +21,7 @@ from tests.test_official_previews import _approve, _piece, _search, _site
 from vastarmorai_mcp_materials import official_previews
 from vastarmorai_service_manager.materials_sync import (
     catalog, knowledge_intake, knowledge_store, preview_continuity, preview_refs as refs, preview_store as store,
-    reviews, reviews_cache as cache,
+    reviews, reviews_cache as cache, veto,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.repository import Repository
@@ -89,6 +91,12 @@ def test_reject_survives_cache_loss_without_official_copy_and_after_restart(copi
         with copies.queue._lock, copies.queue.preview_lock:
             assert pool.submit(official._publish, copies.repo, request).result(timeout=3) is None
     good = copies.path.read_bytes()
+    with pytest.raises(catalog.StaleRevision):
+        store.view(copies.queue, copies.revision, "model")
+    with pytest.raises(catalog.StaleRevision):
+        copies.reader.read(copies.queue, "A", "model", copies.other["ref"], "info", 0, 0)
+    copies.revision = copies.repo.head().revision
+    copies.other, = refs.register(copies.queue, "A", "model", copies.revision, copies.candidates)
     assert copies.row["sha256"] in store.view(copies.queue, copies.revision, "model").rejected
     if damage == "deleted":
         copies.path.unlink()
@@ -185,6 +193,7 @@ def test_regenerated_cache_cannot_certify_lost_history(legacy, writer):
         if writer == "reject":
             pending, = reviews.listing(repo)["items"]
             official._publish(repo, official._request(repo, "reject", pending["id"]))
+            rev = repo.head().revision
     assert legacy.path.exists()
     with cache.lock:
         cache._profiles.pop(legacy.path, None)
@@ -268,6 +277,9 @@ def test_restoring_older_private_database_cannot_undo_admin_opt_out(repo):
     prior = queue.path.read_bytes()
     item, = store.official_images(queue, revision)
     store.disable_official(queue, revision, item["key"])
+    with pytest.raises(catalog.StaleRevision):
+        store.official_images(queue, revision)
+    revision = repo.head().revision
     assert store.official_images(queue, revision)[0]["blocked"]
     current = queue.path.read_bytes()
     queue.path.write_bytes(prior)
@@ -277,7 +289,20 @@ def test_restoring_older_private_database_cannot_undo_admin_opt_out(repo):
     assert store.official_images(Intake(repo), revision)[0]["blocked"]
 
 
-def test_independent_intakes_serialize_vetoes_and_initial_proof(legacy):
+@pytest.mark.parametrize("slow", [False, True])
+def test_independent_intakes_serialize_vetoes_and_initial_proof(legacy, monkeypatch, slow):
+    if slow:
+        # Each proof is durable in under the busy budget, but two in succession
+        # take longer than the time allowed for one external SQLite writer.
+        write_json = preview_continuity.state.write_json
+        marker = preview_continuity.path(legacy.queue.path)
+
+        def delayed(path, value):
+            if path == marker:
+                time.sleep(.09)
+            write_json(path, value)
+
+        monkeypatch.setattr(preview_continuity.state, "write_json", delayed)
     start = Barrier(3, timeout=3)
 
     def write(index):
@@ -293,6 +318,85 @@ def test_independent_intakes_serialize_vetoes_and_initial_proof(legacy):
     assert not state.unknown and all(knowledge_store.preview_blocked(state.holds, d, "") for d in digests)
     assert knowledge_intake.owned_files(legacy.repo.path) == {
         legacy.queue.path, preview_continuity.path(legacy.queue.path)}
+
+
+def test_local_wait_is_bounded_and_does_not_block_another_queue(legacy, repo, monkeypatch):
+    waiting = Intake(legacy.repo)
+    others = [Intake(repo) for _ in range(3)]
+    assert not others[0].path.exists()
+    start = Barrier(3, timeout=3)
+
+    def reject(intake):
+        start.wait()
+        store.remember_rejections(intake, [legacy.row])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        with store._veto_writer(legacy.queue), monkeypatch.context() as patch:
+            patch.setattr(waiting, "_db", lambda **_: pytest.fail("already held by a local veto writer"))
+            blocked = pool.submit(store.remember_rejections, waiting, [legacy.row])
+            # Three first writes of the same denial in an unrelated, new file.
+            list(pool.map(reject, others, timeout=4))
+            with pytest.raises(ValueError, match="导入队列繁忙"):
+                blocked.result(timeout=3)
+    store.remember_rejections(waiting, [legacy.row])
+    expected = {key: legacy.row["sha256"] for key in {legacy.row["id"], *cache.veto_claims(legacy.row)}}
+    for library in (repo, legacy.repo):
+        with store.reader(Intake(library)) as db:
+            assert dict(db.execute("SELECT key,digest FROM preview_rejections")) == expected
+
+
+def _hold_first_veto(path, row, ready, release):
+    intake = Intake(Repository(path))
+    with store._veto_writer(intake):
+        ready.set()
+        assert release.wait(20)
+    store.remember_revocations(intake, [row])
+
+
+def test_separate_process_retains_short_busy_budget_and_committed_proof(legacy, monkeypatch):
+    context = multiprocessing.get_context("spawn")
+    ready, release = context.Event(), context.Event()
+    child = context.Process(target=_hold_first_veto, args=(legacy.repo.path, legacy.row, ready, release))
+    connect, timeouts = legacy.queue._db, []
+
+    def measured(*, timeout):
+        timeouts.append(timeout)
+        return connect(timeout=timeout)
+
+    monkeypatch.setattr(legacy.queue, "_db", measured)
+    child.start()
+    try:
+        assert ready.wait(20)
+        before = time.monotonic()
+        with pytest.raises(ValueError, match="导入队列繁忙"):
+            store.remember_rejections(legacy.queue, [legacy.row])
+        assert time.monotonic() - before < 1.5
+        assert timeouts == [.15]
+    finally:
+        release.set()
+        child.join(10)
+        if child.is_alive():
+            child.terminate()
+            child.join(5)
+    assert child.exitcode == 0
+    with store.reader(Intake(legacy.repo)) as db:
+        assert not db.execute("SELECT 1 FROM preview_rejections").fetchone()
+    store.remember_rejections(legacy.queue, [legacy.row])
+    with store.reader(Intake(legacy.repo)) as db:
+        assert store._holds(db) == store._revocation_keys([legacy.row])
+        assert dict(db.execute("SELECT key,digest FROM preview_rejections"))[legacy.row["id"]] == legacy.row["sha256"]
+
+
+def test_first_veto_database_error_propagates_and_releases_writer(legacy, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_initialize", lambda db: db.execute("SELECT * FROM missing_table"))
+        with pytest.raises(sqlite3.OperationalError) as error:
+            store.remember_rejections(legacy.queue, [legacy.row])
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_ERROR
+    _pre_upgrade(legacy.queue)
+    store.remember_rejections(Intake(legacy.repo), [legacy.row])
+    with store.reader(legacy.queue) as db:
+        assert dict(db.execute("SELECT key,digest FROM preview_rejections"))[legacy.row["id"]] == legacy.row["sha256"]
 
 
 def test_proof_failure_does_not_publish_a_rejection_or_overwrite_an_unrelated_file(copies, monkeypatch):
@@ -518,6 +622,9 @@ def test_new_withdrawal_tracks_flattened_compatibility_claim_even_after_pruning(
 def _legacy_pdf_revoke(repo, row, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(store, "remember_revocations", lambda *_: None)
+        # The legacy library had no scoped portable revocation records either.
+        patch.setattr(veto, "record_official", lambda repo, rev, rows, **kw: repo.revoke_reviews(
+            rev, {key: r["owner"] for r in rows for key in cache.veto_claims(r)}))
         report = reviews.apply(repo, **official._request(repo, "revoke", row["id"]))
     repo.activate(report["candidate"], repo.head().active, max_versions=5)
     assert any(r["id"] == row["id"] and r["status"] == "revoked"
@@ -583,9 +690,12 @@ def test_legacy_partial_prune_cannot_substitute_an_approval_on_another_page(repo
     copies = []
     for owner, content in ((_ID, data), (_OTHER, data.replace(b"Hello", b"Other"))):
         item = _request(repo, identifier=owner, data=content)
-        item.update(name=owner + ".pdf", related={})
+        item.update(mock_upload(owner + ".pdf", content))
         item["fragments"][0].update(location="PDF 第 2 页", visual=True, pending=[])
         copies.append(item)
+    # Identical page-two pixels belong to two different original files.
+    assert copies[0]["digest"] != copies[1]["digest"]
+    assert copies[0]["frameSet"]["frames"][1] == copies[1]["frameSet"]["frames"][1]
     _publish(repo, *copies)
     first, = _approve(repo)
     first_version = repo.head().active

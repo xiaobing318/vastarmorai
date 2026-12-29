@@ -227,8 +227,8 @@ _CHANNEL_TERMS = {
     "fixed": r"固定负载|fixed",
 }
 _METRIC_TERMS = {
-    "total_tps": r"总吞吐|total_tps",
-    "prompt_tps": r"提示词处理|预填充|prefill|prompt_tps",
+    "total_tps": r"总吞吐量?|total_tps",
+    "prompt_tps": r"提示词处理|预填充(?:速度)?|prefill|prompt_tps",
     "decode_tps": r"解码|decode|生成速度",
     "latency_s": r"延迟|时延|latency",
     "output_tps": r"输出吞吐|output_tps|输出速度",
@@ -621,21 +621,23 @@ def _record_quantizations(text: str) -> frozenset[frozenset[str]]:
 
 
 def _record_models(text: str) -> frozenset[tuple[str, ...]]:
+    return frozenset(tuple(_COMPONENT.findall(name)) for name in _model_labels(text))
+
+
+def _model_labels(text: str):
     """A versioned software name can span several words, even two known model families."""
     if not re.search("[a-z]", text):
-        return frozenset()
+        return
     # Do not let a GPU, a quantization or an input length extend the software name.
     text = _PAIRED_VERSION.sub(r"\1-\2", text)
     masked = _PRESET_BOUNDARY.sub(lambda m: "," * len(m[0]), text)
-    names = set()
     for label in _PRESET.finditer(masked):
         # A leading chart heading can precede the preset in a tool query.
         # Keep explicit model names, internal words and hyphenated names intact.
         name = label[2] if label[1] else _CHART_HEADING.sub("", label[2])
         if (label[1] or _MODEL.search(name) or re.search(r"\d", name)
                 or _FOLLOWING_QUANT.match(text, label.end())):
-            names.add(tuple(_COMPONENT.findall(name)))
-    return frozenset(names)
+            yield name
 
 
 def model_label(text: str) -> bool:
@@ -821,6 +823,16 @@ def hardware_statements(line: str, topic: str):
         if owner == topic:
             end = owners[index + 1][1] - 1 if index + 1 < len(owners) else len(line)
             yield line[start:end].strip(), line[declaration:end].strip()
+
+
+def token_lengths(text: str) -> set[int]:
+    """Return number positions in a workload list or a length with its label after it."""
+    text = text.lower()
+    offsets = {m.start(2) + n.start() for m in _LOAD_LIST.finditer(text)
+               for n in re.finditer(r"\d+", m[2])}
+    offsets.update(m.start() for m in _SPLIT.finditer(text) if m.start() == m.start(1)
+                   and _LENGTH_SUFFIX.match(text, m.end()))
+    return offsets
 
 
 def _parse(text: str) -> Conditions:
@@ -1070,6 +1082,50 @@ def conditions(text: str) -> Conditions:
 
 def identity(row: dict) -> tuple:
     return _IDENTITY(row)
+
+
+_OTHER_STAT = re.compile(
+    r"平均|均值|峰值|最大值|最小值|极值|百分位|\b(?:average|avg|mean|min|max|p(?!50)\d+)\b", re.I,
+)
+_CHART_LABELS = {
+    key: re.compile(rf"(?:{_COUNT}卡)?(?:原生)?(?:{title}|{_METRIC_TERMS[key]})"
+                    r"(?:\s*(?:的\s*)?(?:中位数|中位值|median|p50))?$")
+    for key, (title, _) in METRICS.items()
+}
+
+
+def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
+    """Every explicit reading must be the reported median of this one record."""
+    from unicodedata import normalize
+    from . import knowledge_table_claims as claims
+
+    query = normalize("NFKC", query)
+    if quantities is None:
+        quantities = claims.lookup(query)
+    if quantities:
+        # Presets in other comparison arms can also carry sizes such as “8B”.
+        quantities = claims.excluding_names(query, quantities, _model_labels(query.casefold()))
+    if not quantities:
+        return lambda row: True
+    non_median = _OTHER_STAT.search(query)
+
+    def matches(row):
+        names = row["gpu"], row["model"]
+        metric = row["metric"]
+        if metric not in _CHART_LABELS:
+            return False
+        for q in claims.excluding_names(query, quantities, names):
+            # A SPEED-Bench split can follow a second token count.
+            if (not q.metric and q.value[1].lower() == "k" and row["split"] == f"throughput_{q.value[0]}k"
+                    and re.search(r"(?:^|\d|throughput|延迟|吞吐量?)\s*$", query[:q.start], re.I)):
+                continue
+            title = _CHART_LABELS[metric].search(q.prefix)
+            if non_median or not title or not claims.compatible(
+                    q.bind(title[0]), title[0], str(row["median"]), METRICS[metric][1]):
+                return False
+        return True
+
+    return matches
 
 
 def distinct(entries: dict[str, dict], query: Conditions, *, for_platform: bool = False) -> dict[str, list[dict]]:

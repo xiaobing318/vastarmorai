@@ -17,6 +17,7 @@ import httpx
 
 from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager.admin_auth import API_PATH
+from vastarmorai_service_manager.materials_sync import ownership, portable, repository
 
 API = API_PATH + "/materials-sync"
 
@@ -271,10 +272,12 @@ def _verify_audit_subset(notes: dict, copied: dict, paths: set[str]) -> None:
 
 def validate_export(source: Path, target: Path, selected: int | None = None) -> None:
     """Read every original and match links, evidence, tasks and all selected revisions."""
-    from vastarmorai_service_manager.materials_sync import knowledge_retained, knowledge_transfer
-    from vastarmorai_service_manager.materials_sync.knowledge_store import HOLD_RECORD
-    from vastarmorai_service_manager.materials_sync.repository import RECEIPTS
+    from vastarmorai_service_manager.materials_sync import (
+        export_history, export_projection, knowledge_retained, knowledge_transfer, veto,
+    )
 
+    transfer = portable.inspect_file(target)
+    assert transfer.complete == (selected is None)
     with database.reader(source) as src, database.reader(target) as dst:
         live, copy = database.read_head(src), database.read_head(dst)
         assert copy.uuid and live.uuid != copy.uuid and copy.epoch == live.epoch
@@ -286,26 +289,52 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
         assert not dst.execute("SELECT 1 FROM sqlite_schema WHERE name='vectors'").fetchone()
         ids = [row[0] for row in src.execute("SELECT id FROM versions WHERE confirmed=1 ORDER BY id")]
         expected = ids if selected is None else [selected]
+        assert transfer.versions == tuple(expected) and transfer.active == copy.active
         assert [row[0] for row in dst.execute("SELECT id FROM versions ORDER BY id")] == expected
+        stamps = {}
         for version in expected:
             original = database.snapshot(source, version)
-            assert replace(original, head=copy) == database.snapshot(target, version)
-            for table in ("versions", "documents", "assets", "links", "identities", "source_pages"):
-                key = "id" if table == "versions" else "version"
-                query = f"SELECT * FROM {table} WHERE {key}=?"
+            restored = database.snapshot(target, version)
+            assert restored.head == copy and restored.version == version
+            assert original.restrictions == restored.restrictions
+            assert original.documents.keys() == restored.documents.keys()
+            for path in original.documents.keys() - original.restrictions.keys():
+                assert restored.documents[path] == original.documents[path]
+            assert (original.checked_at, original.attempted_at, original.warnings) == (
+                restored.checked_at, restored.attempted_at, restored.warnings)
+            assert original.knowledge.keys() == restored.knowledge.keys()
+            for left, right in ((original.knowledge, restored.knowledge), (original.official, restored.official)):
+                for key in left.keys() | right.keys():
+                    export_projection._check(left.get(key, {}), right.get(key, {}))
+            for connection in (src, dst):
+                repository._check_version(connection, version)
+            editions = "SELECT id,created,confirmed FROM versions WHERE id=?"
+            assert src.execute(editions, (version,)).fetchone() == dst.execute(editions, (version,)).fetchone()
+            documents = "SELECT * FROM documents WHERE version=? ORDER BY path"
+            for row, projected in zip(src.execute(documents, (version,)), dst.execute(documents, (version,)), strict=True):
+                assert projected == export_projection.document(src, row, stamps)
+            for table in ("assets", "links", "identities", "source_pages", "manual_frames"):
+                query = f"SELECT * FROM {table} WHERE version=?"
                 assert sorted(src.execute(query, (version,))) == sorted(dst.execute(query, (version,))), table
-        # The rollback fence belongs to the source UUID and its local, unpublished jobs.
-        excluded = {"localChanges", "unconfirmed", "missingDraft", "lastRollback", RECEIPTS, HOLD_RECORD,
-                    knowledge_transfer.REVIEWS}
-        notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k not in excluded}
+        # Check a positive export contract independently of the production allowlist.
+        transferable = {"source-manifest", "source-conflicts", "manual-downloads", "parameter-source-differences",
+                        "reviewed", "missing", "columnOrigins", "withdrawn", knowledge_transfer.RECORD,
+                        knowledge_retained.RECORD}
+        notes = {k: json.loads(v) for k, v in src.execute("SELECT name,content FROM maintenance") if k in transferable}
         extracted = {k: json.loads(v) for k, v in dst.execute("SELECT name,content FROM maintenance")}
-        assert not excluded.intersection(extracted)
-        stamps = {r[0] for r in dst.execute(
+        assert extracted.keys() <= transferable | {veto.RECORD, "revokedReviews"}
+        expected_denials = veto.project(src, selected)
+        veto.validate(dst, portable=True)
+        assert extracted.pop(veto.RECORD, {}) == expected_denials
+        revoked = {value for kind, _, value in expected_denials.values() if kind == "revoke"}
+        assert extracted.pop("revokedReviews", {}).keys() == revoked
+        issued_stamps = {r[0] for r in dst.execute(
             "SELECT json_extract(source,'$.knowledge.stamp') FROM documents WHERE section='Knowledge'")}
         inherited = notes.pop(knowledge_transfer.RECORD, {})
         dispositions = extracted.pop(knowledge_transfer.RECORD, {})
-        assert dispositions.keys() <= stamps and set(dispositions.values()) <= {"waiting", "retained"}
-        assert {k: v for k, v in inherited.items() if k in stamps}.items() <= dispositions.items()
+        assert dispositions.keys() <= issued_stamps and set(dispositions.values()) <= {"waiting", "retained"}
+        for k in inherited.keys() & stamps.keys():
+            assert dispositions[stamps[k][1]] in (inherited[k], "waiting")
         safety = extracted.pop(knowledge_retained.RECORD, {})
         known = knowledge_retained.scope(dst, json.dumps(notes.pop(knowledge_retained.RECORD, {})))
         assert safety.keys() <= known.keys()
@@ -314,29 +343,74 @@ def validate_export(source: Path, target: Path, selected: int | None = None) -> 
         assert notes.keys() == extracted.keys()
         if selected is not None:
             ids = dict(src.execute("SELECT path,identity FROM identities WHERE version=?", (selected,)))
-            if "revokedReviews" in notes:
-                aliases = {owner for owner, in src.execute(
-                    "SELECT alias FROM identities WHERE version=? "
-                    "UNION SELECT json_extract(source,'$.identityKey') FROM documents WHERE version=?",
-                    (selected, selected)) if owner}
-                notes["revokedReviews"] = {claim: owner for claim, owner in notes["revokedReviews"].items()
-                                            if owner in aliases}
             for name, reachable in (("reviewed", ids.keys()), ("missing", set(ids.values()))):
                 if name in notes:
                     notes[name] = {k: v for k, v in notes[name].items() if k in reachable}
             if "source-manifest" in notes:
                 _verify_audit_subset(notes, extracted, set(ids))
         assert extracted == notes
+        export_history.validate(dst)
         tasks = src.execute(
-            "SELECT * FROM tasks WHERE finished IS NOT NULL AND status!='running' ORDER BY id"
-        ).fetchall()
-        assert dst.execute("SELECT * FROM tasks ORDER BY id").fetchall() == (tasks if selected is None else [])
-        referenced = {row[0] for row in dst.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages")}
+            "SELECT * FROM tasks WHERE finished IS NOT NULL AND status!='running' ORDER BY rowid"
+        ).fetchall() if selected is None else []
+        exported = dst.execute("SELECT * FROM tasks ORDER BY rowid").fetchall()
+        assert {t[0] for t in tasks}.isdisjoint(t[0] for t in exported)
+        for original_task, copied_task in zip(tasks, exported, strict=True):
+            assert original_task[1:5] == copied_task[1:5]
+            assert copied_task[5] == "{}"
+            assert export_history.summary(json.loads(original_task[6])) == json.loads(copied_task[6])
+        referenced = {row[0] for row in dst.execute(
+            "SELECT digest FROM assets UNION SELECT digest FROM source_pages UNION SELECT digest FROM manual_frames")}
         for digest, data in dst.execute("SELECT sha256,data FROM blobs"):
             assert hashlib.sha256(data).hexdigest() == digest
             referenced.remove(digest)
         assert not referenced
     print(f"已验证导出文件，含 {len(expected)} 个版本，共 {target.stat().st_size} 字节", flush=True)
+
+
+def _imported_head(before: database.Head, after: database.Head) -> None:
+    if (before.uuid == after.uuid or before.revision == after.revision
+            or after != replace(before, uuid=after.uuid, epoch=before.epoch + 1)):
+        raise ValueError("迁入后资料库标识、修订号或生效版本不符")
+
+
+def imported_snapshot(source: Path, target: Path) -> database.Snapshot:
+    """Only the destination's revision can be used for subsequent MCP and admin operations."""
+    original = database.snapshot(source)
+    current = database.snapshot(target)
+    _imported_head(original.head, current.head)
+    if current != replace(original, head=current.head):
+        raise ValueError("迁入后生效版本的资料与原件不符")
+    return current
+
+
+def validate_import(source: Path, target: Path, transfer: portable.Transfer) -> None:
+    """Verify the entire localized database before the first reader or background job starts."""
+    from tests.validation_report import digest_file
+
+    marker = ownership.registration(target) or {}
+    if (target.samefile(source) or not ownership.registered(target, marker)
+            or marker.get("owned") is not False or digest_file(source) != transfer.sha256):
+        raise ValueError("迁入后原件或新资料库登记不符")
+    with database.reader(source) as src, database.reader(target) as dst:
+        original, local = database.read_head(src), database.read_head(dst)
+        _imported_head(original, local)
+        if (original.uuid != transfer.uuid or marker.get("uuid") != local.uuid
+                or dst.execute("SELECT 1 FROM transfer_manifest").fetchone()
+                or dst.execute("SELECT 1 FROM review_operations").fetchone()):
+            raise ValueError("迁入后的资料库身份或本机操作记录不符")
+        # Full validation recomputes each edition seal, including all ordered links, source
+        # pages and manual frames. It also hashes original bytes one blob at a time.
+        repository._validate(dst, full=True)
+        for query in (
+            "SELECT * FROM versions ORDER BY id",
+            "SELECT * FROM sqlite_sequence ORDER BY name",
+            "SELECT * FROM tasks ORDER BY id",
+            "SELECT * FROM maintenance ORDER BY name",
+            "SELECT sha256 FROM blobs ORDER BY sha256",
+        ):
+            if src.execute(query).fetchall() != dst.execute(query).fetchall():
+                raise ValueError("迁入后历史版本、审核限制、任务或原件不一致")
 
 
 def save_snapshot(client: httpx.Client, source: Path, target: Path, *, selected: int | None = None) -> None:

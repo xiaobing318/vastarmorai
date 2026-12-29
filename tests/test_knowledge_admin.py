@@ -8,6 +8,7 @@ import uuid
 import pytest
 
 from tests.test_filtered_evidence import _page
+from tests.test_knowledge_files import _pdf
 from tests.test_knowledge_intake import _BINARY, _PASSWORD, _ROOT, _client
 from tests.test_knowledge_removal import service
 from tests.test_knowledge_store import repo, _ID, _KEY, _OTHER, _PATH, _publish, _request
@@ -77,13 +78,15 @@ async def test_manual_origin_and_revision_polling(app, repo, monkeypatch):
 @pytest.mark.parametrize("safety", ["blocked", "unknown"])
 async def test_private_review_reports_frame_hold_across_approval_and_revocation(app, repo, safety, monkeypatch):
     candidate = "同一页待审温度"
-    item = _page(repo, page=1)
+    # Keep the legacy entry independent and give it its own sealed physical page.
+    data = _pdf([b"BT /F1 14 Tf 10 40 Td (" + label + b") Tj ET" for label in (b"Hello", b"Independent", b"Legacy")])
+    item = _page(repo, page=1, data=data)
     page, = item["fragments"]
     page.update(safety="allowed", pending=[candidate])
     item["fragments"].extend([
         dict(location="PDF 第 1 页 第 2 段", safety=safety, text="同帧"),
         dict(location="PDF 第 2 页", safety="allowed", text="独立页", facts=["独立页"]),
-        dict(location="旧版资料", text="旧版", facts=["旧版"]),
+        dict(location="PDF 第 3 页", text="旧版", facts=["旧版"]),
     ])
     _publish(repo, item)
 
@@ -95,6 +98,7 @@ async def test_private_review_reports_frame_hold_across_approval_and_revocation(
             assert [part.get("frameSafety") for part in parts] == [safety, safety, None, None]
             raw = knowledge_store.entry(repo, _ID)
             assert raw["stamp"] == result["entry"]["stamp"]
+            assert raw["frameSet"] == item["frameSet"]
             assert all("frameSafety" not in part for part in raw["fragments"])
             served = str(repo.snapshot().knowledge[_ID])
             assert candidate not in served and "独立页" in served and "旧版" in served
@@ -117,13 +121,21 @@ async def test_private_review_reports_frame_hold_across_approval_and_revocation(
             assert parts[0]["safety"] == "allowed" and parts[0]["frameSafety"] == safety
             assert "frameSafety" not in parts[2]
         for action in ("approve", "revoke"):
-            request = _page(repo, page=1)
+            request = _page(repo, page=1, data=data)
             sealed = knowledge_store.entry(repo, _ID)
             request.update(fragments=sealed["fragments"], skipLayout=sealed["skipLayout"])
             part = request["fragments"][0]
             assert candidate in part["pending" if action == "approve" else "approved"]
             command = dict(action=action, fragment=0, kind="fact", fact=part["candidates"].index(candidate))
-            knowledge_worker.review(request, command)
+            if action == "approve":
+                with pytest.raises(ValueError):
+                    knowledge_worker.review(request, command)
+                # Recreate an old private approval to verify it cannot override a sibling hold.
+                prior, = [p for p in part["proofs"] if p["kind"] == "fact" and p["index"] == command["fact"]]
+                prior["manual"] = "approved"
+                knowledge_worker.project_facts(part, request["skipLayout"], {})
+            else:
+                knowledge_worker.review(request, command)
             _publish(repo, request)
             outcome = await inspect()
             assert (candidate in outcome["approved"]) == (action == "approve")

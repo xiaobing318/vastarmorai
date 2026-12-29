@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests.portable_materials import localize
 from vastarmorai_mcp_materials.config import MaterialSettings
 from vastarmorai_mcp_materials.database_index import DatabaseIndex, build_snapshot
 from vastarmorai_mcp_materials.materials import parse_document
@@ -315,6 +316,7 @@ def test_archived_manual_does_not_confirm_current_footer_after_withdrawal(tmp_pa
     repo.restrict_versions({v: {channels: "官网页脚二维码已变更"} for v in (1, 2)})
     archive = Repository(tmp_path / "archive.sqlite3")
     backup.export_database(repo.path, archive.path, version=1, revision=repo.head().revision)
+    localize(archive.path)
     assert repo.rollback(1) == 1
     for db in (repo, archive):
         view = db.snapshot()

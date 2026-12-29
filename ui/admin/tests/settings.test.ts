@@ -1,9 +1,129 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { adminServer } from './vite-unit.ts';
-import { canEditSettings, canRunAction, copySettings, passwordError, sameSettings, type Service } from '../src/api.ts';
+import { adminReadTimeoutMs, api, canEditSettings, canRunAction, copySettings, passwordError, sameSettings, type Service } from '../src/api.ts';
 import { canDecide, filterReviews, groupReviews, reviewTotals } from '../src/material-reviews.ts';
 import type { Reviews } from '../src/materials.ts';
+
+test('admin GET and HEAD deadlines cover stalled headers and both JSON bodies', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const held = Promise.withResolvers<Response>();
+  const reads: AbortSignal[] = [];
+  let phase = 'headers';
+  let bodies = 0;
+  context.mock.method(globalThis, 'fetch', async (_: string, options: RequestInit) => {
+    reads.push(options.signal!);
+    if (phase === 'headers') return held.promise;
+    return { ok: phase === 'success', status: phase === 'success' ? 200 : 401,
+      json() { bodies++; return held.promise; } };
+  });
+  for (const [method, stage] of [['GET', 'headers'], ['HEAD', 'headers'], ['GET', 'success'], ['GET', 'error']]) {
+    phase = stage;
+    const result = api('/services', method);
+    await Promise.resolve();
+    context.mock.timers.tick(adminReadTimeoutMs - 1);
+    assert.equal(reads.at(-1)?.aborted, false);
+    context.mock.timers.tick(1);
+    await assert.rejects(result, {status: 408, code: 'read_timeout'});
+    assert.equal(reads.at(-1)?.aborted, true);
+  }
+  assert.equal(bodies, 2);
+  assert.equal(reads.length, 4);
+  held.resolve(Response.json({}));
+});
+
+test('scope cancellation wins, completed reads release timers, and a write is never replayed', async context => {
+  const view = new AbortController();
+  const held = Promise.withResolvers<Response>();
+  const calls: RequestInit[] = [];
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  context.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    calls.push(options);
+    if (path.endsWith('/services')) return Response.json({services: []});
+    if (path.endsWith('/session')) return Response.json({error: 'expired'}, {status: 401});
+    return held.promise;
+  });
+  const read = api('/sessions/live', 'GET', undefined, view.signal);
+  view.abort();
+  await assert.rejects(read, {name: 'AbortError'});
+  await assert.rejects(api('/services', 'GET', undefined, view.signal), {name: 'AbortError'});
+  assert.equal(calls[0].signal?.aborted, true);
+  assert.deepEqual(await api('/services'), {services: []});
+  await assert.rejects(api('/session'), {status: 401, code: 'expired'});
+  const write = api('/password', 'POST', {});
+  context.mock.timers.tick(adminReadTimeoutMs * 2);
+  assert.deepEqual(calls.map(call => call.method), ['GET', 'GET', 'GET', 'POST']);
+  assert.deepEqual(calls.slice(1).map(call => call.signal?.aborted), [false, false, undefined]);
+  held.resolve(new Response(null, {status: 204}));
+  await write;
+});
+
+test('a cancelled export releases a late ticket without polling or repeating the POST', async context => {
+  const vite = await adminServer(context);
+  const { download } = await vite.ssrLoadModule('/src/material-download.ts');
+  const issued = Promise.withResolvers<{taskId: string}>();
+  const view = new AbortController();
+  const calls: string[] = [];
+  const request = async (path: string, method: string, _body: unknown, signal: AbortSignal) => {
+    calls.push(method + ' ' + path);
+    if (method === 'POST') return issued.promise;
+    if (signal.aborted) calls.push('reused aborted signal');
+  };
+  const operation = download(request, view.signal, {revision: 'current'});
+  view.abort();
+  await assert.rejects(operation, {name: 'AbortError'});
+  issued.resolve({taskId: 'late'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['POST /materials-sync/export', 'DELETE /materials-sync/tickets/late']);
+});
+
+test('export cancellation interrupts the polling pause and tolerates failed cleanup', async context => {
+  const vite = await adminServer(context);
+  const { download } = await vite.ssrLoadModule('/src/material-download.ts');
+  const view = new AbortController();
+  const calls: string[] = [];
+  const request = async (_path: string, method: string) => {
+    calls.push(method);
+    if (method === 'POST') return {taskId: 'work'};
+    if (method === 'GET') return {status: 'pending'};
+    throw Error('offline');
+  };
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const operation = download(request, view.signal, {revision: 'current'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['POST', 'GET']);
+  view.abort();
+  await assert.rejects(operation, {name: 'AbortError'});
+  context.mock.timers.tick(300_000);
+  assert.deepEqual(calls, ['POST', 'GET', 'DELETE']);
+  calls.length = 0;
+  const expired = download(request, new AbortController().signal, {revision: 'current'});
+  await new Promise(resolve => setImmediate(resolve));
+  context.mock.timers.tick(300_000);
+  await assert.rejects(expired, {code: 'materials_download_failed'});
+  assert.deepEqual(calls, ['POST', 'GET', 'DELETE']);
+});
+
+test('closing a view cancels a ready export even while the local file check is blocked', async context => {
+  const vite = await adminServer(context);
+  const { download } = await vite.ssrLoadModule('/src/material-download.ts');
+  const view = new AbortController();
+  const held = Promise.withResolvers<unknown>();
+  const calls: string[] = [];
+  const request = async (_path: string, method: string) => {
+    calls.push(method);
+    if (method === 'POST') return {taskId: 'prepared'};
+    if (method === 'GET') return {status: 'ready', url: '/vastarmorai/admin/api/materials-sync/download/' + 'a'.repeat(64)};
+  };
+  const file = {handle: {getFile() { calls.push('check'); return held.promise; }}, lastModified: 1};
+  const operation = download(request, view.signal, {revision: 'current'}, file);
+  await new Promise(resolve => setImmediate(resolve));
+  view.abort();
+  await assert.rejects(operation, {name: 'AbortError'});
+  held.resolve({size: 0, lastModified: 1});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['POST', 'GET', 'check', 'DELETE']);
+});
 
 test('new passwords count Unicode code points and enforce the UTF-8 byte limit', () => {
   const en = (_zh: string, english: string) => english;
@@ -393,27 +513,27 @@ test('the workbench distinguishes active and latest and never invents counts dur
   const html = render(MaterialWorkbench, { props: { t, active, latest, library: {items: [latest, active]},
     data: {reviewCounts: {pending: 22}}, revision: 0 } }).body;
   assert.match(html, /Active version.*2026-12-25.*Newest version.*2026-12-26/s);
-  assert.match(html, /Website facts to review.*22.*Imported facts to review.*—.*Recent tasks/s);
+  assert.match(html, /Website review · Pending facts.*22.*Import review · Pending facts.*—.*Recent tasks/s);
   const queue = render(MaterialWorkbench, {props: {t, active, latest, library: {items: [latest, active]},
     data: {reviewCounts: {pending: 30, unverifiedCount: 30}}, revision: 0}}).body;
-  assert.match(queue, /data-review="pending".*Website facts to review.*>0<.*data-review="unverified".*Website verification missing.*>30</s);
+  assert.match(queue, /data-review="pending".*Website review · Pending facts.*>0<.*data-review="unverified".*Website verification missing.*>30</s);
   const item = {kind: 'fact', index: 1, row: 7, decision: 'supported', stage: 'verify', evidence: 0, withheld: true};
-  const evidence = render(MaterialEvidence, { props: { t, onreview: () => {}, part: {proofs: [item],
+  const evidence = render(MaterialEvidence, { props: { t, onrevoke: () => {}, part: {proofs: [item],
     candidates: ['other', '<img>'], rows: [6, 7], actualByStage: {confirm: 'high'}, confirmReason: '初筛不确定'} } }).body;
-  assert.match(evidence, /Empty result check.*high.*inconclusive.*Source row 7.*&lt;img.*Approval deferred.*Approve and publish/s);
-  assert.match(evidence, /View candidates awaiting verification.*other.*Reject/s);
-  assert.doesNotMatch(evidence, /<img>|Revoke approval/);
+  assert.match(evidence, /Empty result check.*high.*inconclusive.*Source row 7.*&lt;img.*Approval deferred/s);
+  assert.match(evidence, /View candidates awaiting verification.*other/s);
+  assert.doesNotMatch(evidence, /<img>|<button|Revoke approval|Approve and publish/);
   const { default: MaterialProcessing } = await vite.ssrLoadModule('/src/MaterialProcessing.svelte');
   const missing = {candidates: ['unsubmitted'], proofs: [], unreviewedText: [[1, 3]],
     text: '好<>', actualByStage: {understand: 'low'}};
   const processing = render(MaterialProcessing, {props: {t, item: {reasoningEffort: 'medium',
     fragments: [missing, {actualByStage: {understand: 'high'}}]}}}).body;
   assert.match(processing, /Unreviewed text.*Awaiting verification.*setting at publication.*medium.*Mixed.*low \/ high/s);
-  for (const onreview of [undefined, () => {}]) {
-    const gap = render(MaterialEvidence, {props: {t, onreview, part: missing}}).body;
+  for (const onrevoke of [undefined, () => {}]) {
+    const gap = render(MaterialEvidence, {props: {t, onrevoke, part: missing}}).body;
     assert.match(gap, /cannot be approved directly.*Characters 2–3.*&lt;.*Awaiting verification.*1/s);
-    assert.match(gap, onreview ? /Reanalyze/ : /Update now/);
-    assert.equal(gap.includes('Reject'), !!onreview);
+    assert.match(gap, onrevoke ? /Reanalyze/ : /Update now/);
+    assert.doesNotMatch(gap, /Reject|<button/);
     assert.doesNotMatch(gap, /Approve and publish|Revoke approval|Fact verification/);
   }
 });

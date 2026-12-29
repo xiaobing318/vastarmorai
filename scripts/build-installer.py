@@ -30,7 +30,7 @@ if __name__ == "__main__":
     # Isolated mode excludes the script directory and the caller's working tree.
     sys.path.insert(0, str(ROOT))
 
-from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX
+from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX, PUBLIC_MANUALS
 
 PRODUCT = "vastarmorai"
 MODEL_SERVERS = ("llamaServer", "embeddingServer")
@@ -578,10 +578,7 @@ def stage_deployment(
     for name in MCP_PACKAGES:
         for suffix in (".schema.json", ".md"):
             copy_resource(Path("src") / name / (name + suffix))
-    for relative in (
-        "README.md", "docs/development.md", "docs/environment.md", "configure/README.md",
-        "docs/materials-sync.md", "docs/materials-retrieval.md",
-    ):
+    for relative in PUBLIC_MANUALS:
         copy_resource(Path(relative))
     validate_configuration(bundle / "vastarmorai.json")
 
@@ -839,6 +836,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
             validate_frozen_resources(ROOT, sources)
             freeze("vastarmorai-cli.spec")
         freeze("maintenance.spec")
+        from scripts.converter_bundle import stage_converters
         from scripts.installer_tools import stage_tools
         from scripts.package_validation import verify_materials_seed
         from vastarmorai_service_manager.update_package import inspect_package
@@ -851,6 +849,7 @@ def prepared_build(args: argparse.Namespace, platform_name: str, version: str) -
         helper = "vastarmorai-maintenance" + (".exe" if platform_name == "windows" else "")
         (bundle.parent / helper).rename(bundle / helper)
         stage_tools(ROOT, bundle, platform_name)
+        stage_converters(bundle / "converters", platform=platform_name)
         stage_deployment(ROOT, bundle / "defaults", platform_name, None, sources=sources)
         if ROOT / "src/vastarmorai-materials" in sources.materials.values():
             verify_materials_seed(bundle / "defaults")

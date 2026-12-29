@@ -25,10 +25,12 @@ def _owned(runtime: dict, config: Path, created: float) -> bool:
             or not processes.is_alive(supervisor)):
         return False
     process = psutil.Process(supervisor["pid"])
-    command = process.cmdline()
+    command = process.cmdline()[1:]
+    if command[:2] == ["-m", "vastarmorai_service_manager"]:
+        command = command[2:]
     expected = ["_supervisor", "--config", str(config), "--run-id", run]
-    return (process.create_time() >= created - 1 and process.uids().effective == os.geteuid()
-            and command[1:6] == expected and process.environ().get("HOME") == str(config.parents[2] / "profile")
+    return (process.create_time() >= created - 1 and (os.name != "posix" or process.uids().effective == os.geteuid())
+            and command[:5] == expected and process.environ().get("HOME") == str(config.parents[2] / "profile")
             and processes.is_alive(supervisor))
 
 

@@ -5,7 +5,7 @@
     <img src="./layout-complete" alt="" hidden>
     <output id="result">pending</output>
     <script>
-      // Desktop Chromium enforces a platform-dependent minimum window size.
+      // Desktop Chrome enforces a platform-dependent minimum window size.
       // Give the application a real, independently sized layout viewport.
       const compact = new URLSearchParams(location.search).has('compact');
       const frame = document.createElement('iframe');

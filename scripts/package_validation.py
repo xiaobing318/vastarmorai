@@ -18,7 +18,7 @@ from importlib.metadata import PackageNotFoundError, version as installed_versio
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
-from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX
+from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVATE_SUFFIX, PUBLIC_MANUALS
 from scripts.temporary_workspace import temporary_workspace
 from vastarmorai_service_manager import update_package
 from vastarmorai_service_manager.state import io_directory
@@ -100,12 +100,13 @@ def verify_materials_seed(bundle: Path) -> None:
 
 
 def _verify_bundle(bundle: Path, system: str, version: str) -> None:
+    from scripts.converter_bundle import verify_converters
     from tests.frozen_smoke import verify_bundle_resources, verify_default_models, verify_default_references
     from vastarmorai_service_manager.preset import portable_preset
 
     suffix = ".exe" if system == "windows" else ""
     launchers = [f"vastarmorai-{name}{suffix}" for name in ("cli", "gui", "maintenance")]
-    allowed = {*launchers, "_internal", "defaults", "tools", "VERSION.txt", "manifest.json"}
+    allowed = {*launchers, "_internal", "defaults", "tools", "converters", "VERSION.txt", "manifest.json"}
     if {item.name for item in bundle.iterdir()} != allowed:
         raise ValueError("Unexpected top-level files or missing components in the release")
     defaults = bundle / "defaults"
@@ -131,15 +132,14 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
 
         if update_package.digest(bundle / "tools/zstd") not in LINUX_SHA256:
             raise ValueError("Packaged Zstandard differs from the approved Linux binaries")
+    verify_converters(bundle / "converters", system)
     icon = PROJECT / "assets/vastarmorai.ico"
     source_files = [
         (icon, bundle / "_internal/assets/vastarmorai.ico"),
         (PROJECT / "scripts/update.schema.json", bundle / "_internal/update.schema.json"),
         (PROJECT / "vastarmorai.schema.json", bundle / "_internal/vastarmorai.schema.json"),
         (PROJECT / "vastarmorai.schema.json", defaults / "vastarmorai.schema.json"),
-        (PROJECT / "docs/environment.md", defaults / "docs/environment.md"),
-        (PROJECT / "docs/materials-sync.md", defaults / "docs/materials-sync.md"),
-        (PROJECT / "docs/materials-retrieval.md", defaults / "docs/materials-retrieval.md"),
+        *((PROJECT / name, defaults / name) for name in PUBLIC_MANUALS),
     ]
     for license_file in (PROJECT / "packaging/licenses").glob("*.txt"):
         source_files.append((license_file, bundle / "tools/licenses" / license_file.name))
@@ -315,7 +315,7 @@ def _deb_payload(snapshot: Path, stage: Path, version: str) -> Path:
         if path.read_bytes() != expected.encode("utf-8") or os.access(path, os.X_OK) != executable:
             raise ValueError(f"Invalid DEB launcher or integration file: {target}")
     manuals = root / "usr/share/doc/vastarmorai"
-    for name in ("README.md", "docs/environment.md", "docs/development.md", "configure/README.md"):
+    for name in PUBLIC_MANUALS:
         if not (manuals / name).is_file():
             raise ValueError(f"Missing DEB manual: {name}")
     for path in manuals.rglob("*"):
@@ -510,7 +510,7 @@ def _release(package: Path, sha256: str, tag: str | None) -> tuple[str, str]:
     if not re.fullmatch("[0-9a-fA-F]{64}", sha256):
         raise ValueError("Expected a trusted SHA-256 digest of 64 hexadecimal digits")
     try:
-        for dependency in ("pyinstaller", "PySide6", *(["pefile"] if system == "windows" else [])):
+        for dependency in ("pyinstaller", "PySide6", "playwright", *(["pefile"] if system == "windows" else [])):
             installed_version(dependency)
     except PackageNotFoundError as error:
         raise ValueError("Prepare the build dependency group with --Setup before verifying") from error
@@ -518,11 +518,12 @@ def _release(package: Path, sha256: str, tag: str | None) -> tuple[str, str]:
 
 
 @contextmanager
-def verified_bundle(package: Path, sha256: str, tag: str | None = None) -> Iterator[Path]:
+def verified_bundle(package: Path, sha256: str, tag: str | None = None, *,
+                    work_root: Path | None = None) -> Iterator[Path]:
     """Authenticate a private snapshot before inspecting metadata, extracting or starting the CLI."""
     system, version = _release(package, sha256, tag)
-    build_root = PROJECT / "build"
-    with temporary_workspace(io_directory(build_root), "package-check-") as directory:
+    build_root = PROJECT / "build" if work_root is None else work_root
+    with temporary_workspace(io_directory(build_root), "package-check-", strict=work_root is not None) as directory:
         stage = build_root / Path(directory).name
         snapshot = stage / package.name
         shutil.copyfile(package, snapshot)

@@ -54,7 +54,7 @@ def source_location(part: dict) -> str:
         # A heading copied from the first page does not belong to the current range.
         # Published copies retain the heading in each literal candidate instead.
         candidates = part.get("candidates")
-        if lines[0] == part.get("tableHeader") or candidates and candidates[0].startswith(lines[0] + "\n"):
+        if lines[0] == part.get("tableHeader") or candidates and (candidates[0] or "").startswith(lines[0] + "\n"):
             lines = lines[1:]
     if not lines or len(lines) != count:
         return fallback

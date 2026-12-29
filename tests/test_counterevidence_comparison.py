@@ -88,7 +88,8 @@ def test_comparison_preserves_units_and_approval_spelling(unit):
 @pytest.mark.parametrize("variant", [_VARIANTS[0], _FLAT + "。"])
 async def test_overlap_survives_reopen_and_transfer_of_existing_decisions(
         repo, monkeypatch, tmp_path, source, action, mode, variant):
-    before = await _scan(repo, source, monkeypatch, "first", _FLOW, data=_picture(), initial=True)
+    before = await _scan(repo, source, monkeypatch, "first", _FLOW, data=_picture(), initial=True,
+                         witnessed=action == "revoke")
     full = u.visual_fact(_FLOW)
     if action == "revoke":
         await _decision(repo, source, monkeypatch, "approve", full)
@@ -103,14 +104,12 @@ async def test_overlap_survives_reopen_and_transfer_of_existing_decisions(
         repo = _migrate(repo, tmp_path / "迁入", version=repo.head().active if mode == "single" else None)
     part = await _scan(repo, source, monkeypatch, "second", variant)
     assert before["summary"] == part["summary"] and part["location"] == before["location"]
-    # Unpublished website rejections live only in the originating profile.
-    available = mode == "restart" or source == "manual" or action == "revoke"
-    assert (variant in part.get("automatic", ())) != available
-    assert await _visible(repo, source, variant) != available
-    if available:
-        assert part["deferred"][variant] == review_overlap.REASON and variant not in part.get("rejected", ())
-        await _decision(repo, source, monkeypatch, "approve", variant)
-        assert await _visible(repo, source, variant)
+    assert variant not in part.get("automatic", ())
+    assert not await _visible(repo, source, variant)
+    assert part["deferred"][variant] == review_overlap.REASON and variant not in part.get("rejected", ())
+    await _scan(repo, source, monkeypatch, "inspect", variant, witnessed=True)
+    await _decision(repo, source, monkeypatch, "approve", variant)
+    assert await _visible(repo, source, variant)
 
 
 @pytest.mark.parametrize("first", [True, False])

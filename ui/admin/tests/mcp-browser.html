@@ -61,7 +61,7 @@
         localStorage.setItem('vastarmorai.admin.language', 'en');
         mount(App, { target: document.querySelector('#app') });
         await settle();
-        document.querySelectorAll('nav [role=tab]')[2].click();
+        document.querySelector('nav [data-page=mcp]').click();
         await settle();
         expect(detail() === 'first', 'Initial selection');
         setInput(key(), 'test-only');

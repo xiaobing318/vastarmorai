@@ -23,7 +23,8 @@ from .supervisor import live_records, role_command, run_supervisor, stop_orphane
 
 
 _MODIFIERS = {
-    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs"},
+    "--RuntimeConfig": {"start", "restart", "stop", "status", "doctor", "logs", "importmaterials"},
+    "--Replace": {"importmaterials"},
     "--Package": {"verifypackage"},
     "--Sha256": {"verifypackage"},
     "--Tag": {"verifypackage"},
@@ -70,9 +71,12 @@ class CommandParser(argparse.ArgumentParser):
                     self.error(f"{token} 不可重复")
                 switches.add(token)
         result = super().parse_args(arguments or ["--Start"], namespace)
+        if result.source is not None:
+            result.command = "importmaterials"
         for option, commands in _MODIFIERS.items():
             if option in switches and result.command not in commands:
-                self.error(f"{option} 不能与 --{result.command.title()} 一起使用")
+                command = next(name for name in switches if name[2:].lower() == result.command)
+                self.error(f"{option} 不能与 {command} 一起使用")
         if result.command == "verifypackage":
             if not result.package or not re.fullmatch(r"[a-fA-F0-9]{64}", result.sha256 or ""):
                 self.error("--VerifyPackage 需要 --Package FILE 和 64 位十六进制 --Sha256 HASH")
@@ -108,6 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
         ("Logs", "显示本次或最近一次运行的日志"),
     ):
         commands.add_argument("--" + name, action="store_const", const=name.lower(), dest="command", help=help_text)
+    commands.add_argument("--ImportMaterials", dest="source", type=Path, metavar="FILE",
+                          help="导入单版或整库资料，等待当前任务完成后停服，导入后需手动启动")
+    parser.add_argument("--Replace", action="store_true", dest="replace",
+                        help="仅用于 --ImportMaterials，明确同意先备份再替换已有资料库")
     parser.add_argument("--Package", dest="package", type=Path, metavar="FILE", help="本机 MSI 或 DEB 文件")
     parser.add_argument("--Sha256", dest="sha256", metavar="HASH", help="预期安装包 SHA-256")
     parser.add_argument("--Tag", dest="tag", metavar="TAG", help="预期发行标签 vastarmorai-vX.Y.Z")
@@ -211,6 +219,7 @@ def start(config_path: Path, *, detach: bool = False, restart: bool = False) -> 
 
 def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int:
     from .lifecycle_gate import recover_retirement
+    from .materials_sync.import_materials import recover_import_locked
     from .config import load_config, startup_timeout
     from .logging_utils import check_log_directory, close_logger, create_role_logger, log_opener
 
@@ -226,6 +235,7 @@ def _start_with_assets(config_path: Path, *, detach: bool, restart: bool) -> int
         return run_supervisor(config.path)
     run_id = uuid.uuid4().hex
     with state.LauncherLock(root):
+        recover_import_locked(config.path)
         old = state.read_state(root)
         if old and live_records(old):
             raise RuntimeError("vastarmorai 已经运行，请使用 --Status 或 --Restart")
@@ -622,6 +632,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(initialize())
                     return 0
                 config_path = _managed_config(args.config)
+                if command == "importmaterials":
+                    from .materials_import_ui import import_from_cli
+
+                    return import_from_cli(config_path, args.source, replace=args.replace)
                 if command in {"start", "restart"}:
                     result = start(config_path, detach=args.detach, restart=command == "restart")
                     if result == 1:

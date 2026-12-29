@@ -8,6 +8,7 @@ Homepage: https://github.com/xiaobing318/vastarmorai
 Installed-Size: @size@
 Pre-Depends: python3, util-linux
 Depends: apt, pkexec, libnotify-bin, ca-certificates, hicolor-icon-theme, apparmor (>= 4.0),
+ bubblewrap, libseccomp2, libcairo2, libharfbuzz0b,
  libc6 (>= 2.43), libatomic1, libstdc++6, libgcc-s1, libzstd1, libxxhash0, liblzma5, liblz4-1, zlib1g,
  libasound2t64, libatspi2.0-0t64, libcups2t64, libdbus-1-3, libdrm2,
  libegl1, libfontconfig1, libfreetype6, libgbm1, libgl1, libglib2.0-0t64,

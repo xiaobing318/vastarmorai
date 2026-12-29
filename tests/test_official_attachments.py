@@ -342,6 +342,8 @@ async def test_native_records_use_original_occurrences_and_never_the_preview_sam
     await query(live, 2, device="H100", match=False)
     await query(tools(_export(repo, tmp_path)), 2, match=True)
     _publish(repo, _request(repo, "reject", items[0]["id"]))
+    latest = next(row for row in reviews.listing(repo)["items"] if row["id"] == items[2]["id"])
+    assert not latest.get("error") and latest["proof"]["evidence"] == 2
     _publish(repo, _request(repo, "approve", items[2]["id"]))
     _publish(repo, _request(repo, "revoke", items[1]["id"]))
     part, = repo.snapshot().official[KEY]["fragments"]
@@ -414,6 +416,8 @@ async def test_original_record_must_match_the_occurrence_before_manual_approval(
     part, = draft["fragments"]
     part["records"][0]["concurrency"] = 47
     part["proofs"][0]["digest"] = evidence_projection.digest(part["records"][0])
+    # A matching digest on the altered copy still cannot replace the archived native record.
+    part["proofs"][0]["evidenceDigest"] = part["proofs"][0]["digest"]
     parent = repo.head().active
     repo.activate(repo.stage(parent, {}, understandings={KEY: draft}), parent)
     row, = reviews.listing(repo)["items"]
@@ -432,8 +436,10 @@ async def test_manual_observation_decision_rebuilds_only_the_verified_visual_des
     _copy(repo, location="图片 总览", name="poster.png", _observations=[scene])
 
     async def answer(operation):
-        assert operation.purpose == "verify"
-        return json.dumps({"blocked": False, "facts": [], "observations": []})
+        if operation.purpose == "verify":
+            return json.dumps({"blocked": False, "facts": [], "observations": [scene]})
+        assert operation.purpose == "align"
+        return response((0, 0, "uncertain"))
 
     await _approve_copy(repo, KEY, answer)
     item, = reviews.listing(repo)["items"]

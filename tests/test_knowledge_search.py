@@ -277,10 +277,10 @@ def managed():
         publisher = SimpleNamespace(capture=repo.head, publish=lambda _, parent, version, *args, **kwargs:
                                     repo.activate(version, parent))
         owner = "f" * 32
-        private = ["private.pdf", "/tmp/私有", "D:\\报告", "https://test.test", owner, "a" * 64]
+        private = ["private.pdf", "private.txt", "/tmp/私有", "D:\\报告", "https://test.test", owner, "a" * 64]
         item = _entry(["海马计划由技术团队发起", *private], summary="仅供检索，不可公开", pending=["推测的补充"])
         payload = b"fixture"
-        item.update(id=owner, digest=sha256(payload).hexdigest(), expected="", data=payload, model="test",
+        item.update(id=owner, name="private.txt", digest=sha256(payload).hexdigest(), expected="", data=payload, model="test",
                     baseRevision=repo.head().revision)
         knowledge_store.publish(repo, publisher, [item], lambda: False)
         yield repo, publisher, private
@@ -549,38 +549,61 @@ def test_picture_followup_keeps_unmarked_chart_or_pdf_alongside_ordinary_photo(r
     assert all("重新查询" in m["content"] for m in lookup["messages"] if m["role"] == "tool")
 
 
-def test_all_formats_respect_subject_and_mode_before_and_after_approval(monkeypatch):
-    pytest.importorskip("PySide6.QtPdf")
-    from tests.knowledge_samples import QUESTIONS, _CASES, samples
+@pytest.mark.parametrize("ext", ["txt", "md", "csv", "png", "jpg"])
+def test_neighbor_hit_cannot_bypass_approval_subject_or_mode(monkeypatch, ext):
+    from tests.test_knowledge_files import _picture
     from vastarmorai_service_manager.materials_sync.knowledge_files import iter_fragments
     from vastarmorai_service_manager.materials_sync.knowledge_understand import extract
 
-    entries, images = {}, {}
-    for name, data in samples().items():
+    entries = {}
+    for index, label in enumerate(("甲泵", "乙泵")):
+        lines = [f"{label} ECO 流量 {11 + index} L/min", f"{label} BOOST 流量 {41 + index} L/min"]
+        if ext in ("png", "jpg"):
+            data = _picture(ext.upper(), width=30 + index)
+        elif ext == "csv":
+            data = ("工位,档位,流量\n" + "\n".join(row.replace(" 流量 ", ",").replace(" ", ",", 1)
+                                               for row in lines)).encode()
+        else:
+            data = "\n".join(lines).encode()
+        name = f"{index}.{ext}"
         raw, = iter_fragments(name, data)
         part = extract(raw)
-        entries[name] = {"dataset": "计量", "digest": sha256(data).hexdigest(), "fragments": [part]}
         assert not part["facts"]
-        if not part["candidates"]:
-            rig, _, _ = _CASES[name]
-            _, correct, wrong = QUESTIONS[name]
-            part["pending"] = part["candidates"] = [f"{rig} ECO {correct}", f"{rig} BOOST {wrong}"]
-            part["rows"] = [0, 0]
-            part["summary"] = "，".join(part["pending"])
-            images[name] = part
+        if ext in ("png", "jpg"):
+            assert not part["candidates"]
+            part.update(pending=lines.copy(), candidates=lines, rows=[0, 0], summary="，".join(lines))
+        entries[name] = {"dataset": "测试", "digest": sha256(data).hexdigest(), "fragments": [part]}
 
-    # A near neighbour on every channel must not substitute another rig.
-    monkeypatch.setattr(knowledge.knowledge_vectors, "score",
-                        lambda *args: {(name, 0): 0.99 for name in entries})
-    assert len(images) == 6
-    for name, item in entries.items():
-        assert not _search(entries, QUESTIONS[name][0])
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 0.99 for k in entries})
+    query = "甲泵在 ECO 档的流量是多少？"
+    assert not _search(entries, query)
+    for item in entries.values():
         accepted(item)
-    for name, (question, correct, wrong) in QUESTIONS.items():
-        result = _search(entries, question)
-        assert correct in result and wrong not in result, (name, result)
-        assert all(other == name or value not in result for other, (_, value, _) in QUESTIONS.items())
-    assert not _search(entries, "未登记工位在 ECO 档的流量是多少？")
+    result = _search(entries, query)
+    assert "11 L/min" in result and "12 L/min" not in result and "41 L/min" not in result
+    assert not _search(entries, "丙泵在 ECO 档的流量是多少？")
+
+
+@pytest.mark.parametrize("name", ["甲泵", "板卡A", "Unit-12", "Rotor"])
+@pytest.mark.parametrize("prefix", ["", "请问", "查询 "])
+def test_explicit_subject_before_mode_selects_only_that_subject(monkeypatch, name, prefix):
+    facts = [f"{name} QUIET 功耗 7 W", f"备用{name} QUIET 功耗 13 W",
+             f"{name}二号 QUIET 功耗 15 W", "另一台 QUIET 功耗 19 W"]
+    entries = {"a": _entry(facts)}
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {("a", 0): 0.99})
+    assert _search(entries, f"{prefix}{name}在 QUIET 模式下功耗是多少？") == facts[0]
+    assert not _search(entries, f"{prefix}未登记在 QUIET 模式下功耗是多少？")
+    assert "19 W" in _search(entries, "请问在 QUIET 模式下功耗是多少？")
+
+
+@pytest.mark.parametrize("price", ["3820 元/台", "47.5元／件", "单价,492,元/张", "包装（元 / 箱）"])
+def test_retrieval_keeps_price_units_but_still_withholds_private_locations(price):
+    approved = "星桥渠道含税价 " + price
+    assert knowledge._public(approved)
+    assert approved in _search({"entry": _entry([approved])}, "星桥渠道")
+    for path in ("报价元/张", "元/台账", "元/件.pdf", "预案/元/箱", "元/箱/报价", "元/件-库存",
+                 "万元/月份", "file:元/台", "元/张\\草稿", "元/台 资料/报价"):
+        assert not knowledge._public(approved + " " + path)
 
 
 def test_public_units_and_snapshot_verification(managed):

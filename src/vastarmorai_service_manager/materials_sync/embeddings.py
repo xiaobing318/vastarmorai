@@ -21,6 +21,7 @@ from . import vector_cache
 from .repository import Repository
 
 _LOG = logging.getLogger(__name__)
+_BUSY_DELAYS = (1, 2, 4)  # Quarter-second cancellation checks before the normal five-second retry.
 
 type Reporter = Callable[[str, int, int, str], None]
 type Cancelled = Callable[[], bool]
@@ -123,6 +124,7 @@ def run_index(path: Path, settings: EmbeddingSettings, cancelled: Cancelled, wri
     repository = Repository(path)
     cache = store.cache_path(path)
     indexed = None
+    contention = 0
     status, done, total = "waiting", 0, 0
 
     def progress(phase: str, count: int, size: int, reason: str) -> None:
@@ -131,6 +133,7 @@ def run_index(path: Path, settings: EmbeddingSettings, cancelled: Cancelled, wri
         report(phase, count, size, reason)
 
     while not cancelled():
+        ticks = 2
         if monitor is not None and status != "waiting":
             monitor()
         try:
@@ -152,16 +155,34 @@ def run_index(path: Path, settings: EmbeddingSettings, cancelled: Cancelled, wri
                 if indexed_revision is not None:
                     indexed_revision(indexed[0])
                 progress("ready", total, total, "")
+            contention = 0
         except _Pause:
+            contention = 0
             if status != "paused" and not cancelled():
                 log.debug("materials-index suspended monotonic_ns=%d", time.monotonic_ns())
                 progress("paused", done, total, "等待业务空闲或资料更新完成")
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:
-            if status != "unavailable":
-                log.warning("资料向量缓存不可用 (%s)", type(exc).__name__)
             indexed = None
-            progress("unavailable", done, total, f"请检查缓存文件归属、权限及磁盘空间 ({type(exc).__name__})")
-        for _ in range(20 if status == "unavailable" else 2):
+            code = getattr(exc, "sqlite_errorcode", None)
+            detail = getattr(exc, "sqlite_errorname", type(exc).__name__)
+            # Either the publication or the separate vector file can be busy.
+            # SQLite keeps the primary result in the low byte of extended codes.
+            if (isinstance(exc, sqlite3.Error) and type(code) is int
+                    and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                contention += 1
+                if contention <= len(_BUSY_DELAYS):
+                    ticks = _BUSY_DELAYS[contention - 1]
+                    progress("waiting", 0, 0, "资料库或向量缓存暂时被占用，正在重试")
+                else:
+                    if contention == len(_BUSY_DELAYS) + 1:
+                        log.warning("资料库或向量缓存持续被占用 (%s)", detail)
+                    progress("unavailable", 0, 0, f"资料库或向量缓存持续被占用，稍后重试 ({detail})")
+            else:
+                if contention or status != "unavailable":
+                    log.warning("资料向量缓存不可用 (%s)", detail)
+                contention = 0
+                progress("unavailable", done, total, f"请检查缓存文件归属、权限及磁盘空间 ({detail})")
+        for _ in range(20 if status == "unavailable" else ticks):
             if cancelled():
                 return
             time.sleep(0.25)

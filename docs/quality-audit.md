@@ -1,11 +1,37 @@
-# 0.22.1 质量审计与回归入口
+# 0.23.0 质量审计与回归入口
 
-本次实测基线为 `33d25970`。保留 0.22.0 和更早的历史问题与样本。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
+本轮比较基准是 `da8a99bd`。在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查。运行记录按实际测量生成，脚本说明本身不能作为通过证据。
+
+```bash
+umask 077
+mkdir -p build/validation
+.venv/bin/python -IB tests/repository_inventory.py --base da8a99bd \
+  --revision "$(git rev-parse HEAD)" --out build/validation/tracked.jsonl
+.venv/bin/python -IB tests/validation_report.py --reports build/validation --summary
+```
+
+| 本轮核查对象 | 检查重点 | 回归入口 |
+| --- | --- | --- |
+| 监管器与资源监控 | 单一采样源、缺测与真实零值、休眠、请求摘要及 MCP 恢复预算 | `test_resource_monitor.py`、`test_resource_models.py`、`test_mcp_recovery.py` |
+| 后台录入 | 隔离转换、位置绑定、隐藏内容及跨机封存 | `test_conversion_sandbox.py`、`test_knowledge_motion.py`、`test_manual_office.py` |
+| 审核与权限 | 负向限制优先、完整回执、在途撤销、迁入后保留待核状态 | `test_review_priority.py`、`test_review_ledger.py`、`test_download_safety.py`、`test_knowledge_review_transfer.py` |
+| 跨机迁入 | 版本、停服互斥、备份和回滚、同一原件跨版拒绝及独立证据 | `test_import_materials.py`、`test_veto_layout.py` |
+| 环境与校准 | 配置、实际工作进程、归属、回收与发布条件 | `test_model_presets.py`、`test_knowledge_live.py`、`test_materials_installed_isolation.py` |
+
+1. 按[开发指南](development.md#1-从检出到测试)准备项目、指定 Google Chrome 并运行 `--BuildUi`、`--Test`、`--Build` 和 `--VerifyPackage`。分别记录外部 Chrome、非浏览器桌面逻辑、解包后的冻结程序和原生安装验证。跳过项不得算作通过。
+2. 仓库测试使用即时准备的最小输入，验证解析、取证、审核、索引和发布规则。隔离应用上的真实资料验证单独记录，见[同一批原件的模型对照](development.md#同一批原件的模型对照)。处理成功、证据可用和回答正确分别判断。
+3. 在同一提交上完成两端构建和单版、整库双向迁入。只向对端传送在作业中创建的最小测试库及摘要，保留真实官网、模型和运行记录在隔离测试机上。确认原件、画面、已核准观点和限制，再核对源目录移除后的 MCP 引用。
+
+## 历史记录与旧样本
+
+下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.23.0 入口执行。
+
+0.22.1 实测基线为 `33d25970`。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
 
 ## 用真实资料定位问题
 
 1. 在隔离配置里记录官网更新的发现、成功、变更待核和未完成数。抽查产品详情、参数表、驱动和新闻原文，确认实际引用的来源。网络未完成项单列。
-2. 按[性能资料专项](materials-sync.md#复测录入资料)校验原件、原始行号和图内记录，分开统计两个视角的重复记录及每个视角的核准范围。只用实际可引用部分核对工具输出。
+2. 按[复测录入资料](materials-sync.md#复测录入资料)核对原始行号、图内记录和证据位置。以获准公开的内容检查实际工具输出。
 3. 分别保存初筛、理解、独立复核、发布、MCP 查询和最终回答的结果。若已核准事实在查询时丢失，先用同一份已发布数据复现。模型未确认或误读时，核查输入是否完整、原件位置是否正确、输出约定是否清晰。证据充足但生成回答有误时，在模型表现中单列。
 4. 用 `test_knowledge_markdown.py`、`test_knowledge_conditions.py`、`test_knowledge_live.py`、`test_product_content_view.py` 和 `test_search_regressions.py` 复查相同类别的正例与反例。隔离夹具只验证处理逻辑，不能替代实机核准率或回答正确率。
 
@@ -19,10 +45,10 @@
 | 初筛与判空 | 区分正常结束但正文格式无效的 SSE 响应和传输中断。另测低档误判、浅色扫描、无投影、单档、第三轮附加确认和确认前重启。有效位置误跳、重复计次均须为零，核对真正发送的图文。 | `test_pipeline_assessment.py`、`test_summary_policy.py`、`test_official_attempts.py` |
 | 新事实独立复核 | 在原件足以支持时允许同义异文。相同文字误配对象或条件、读数冲突、漏答、无肯定结论均不得自动批准。含制表符的表格按条件跨批查反证。单独验证人工否决和安全限制。 | `test_pipeline_review.py`、`test_pipeline_decisions.py`、`test_review_safety.py`、`test_review_overlap.py` |
 | 官网转录与图表 | 仅有 OCR 或 XLSX 原始候选时可拒绝、不可批准。查同一位置的 `verify` 复核记录及安全限制。用所属官网工具按条件查询获准记录，核对页面出处和原序号，确认录入工具未混入该记录。 | `test_materials_reviews.py`、`test_official_attachments.py`、`test_official_batch_review.py` |
-| 部分核准与撤销 | 同图不同记录、像素与记录冲突、同文异行、首行拒绝、中间核准、末行待核及跨批续审。按原始编号及摘要对照排序、向量、即时核读、预览和实际问答。撤销、重读、迁入后复测。另查超过 32 条文字时是否能核读末行。 | `test_pipeline_recovery.py`、`test_evidence_projection.py`、`test_knowledge_projection_verify.py`、`test_knowledge_vectors.py`、`test_materials_visuals.py` |
+| 部分核准与撤销 | 同图不同记录、像素与记录冲突、同文异行、首行拒绝、中间核准、末行待核及跨批续审。按原始编号及摘要对照排序、向量、即时核读、预览和实际问答。撤销、重读、迁入后复测。另查超过 32 条文字时是否能核读末行。 | `test_pipeline_recovery.py`、`test_evidence_projection.py`、`test_knowledge_projection_verify.py`、`test_knowledge_vectors.py`、`test_knowledge_previews.py` |
 | 画面使用范围 | 即使已提取事实全部获准，缺投影、长句或表格行未覆盖、独立审图待定或被拒、许可失效时，原图核读和图像嵌入均不得发出，旧图向量不得参与排序。另验单独核准的安全文字和记录仍可查。 | `test_pixel_access.py`、`test_pipeline_recovery.py`、`test_knowledge_verify.py` |
 | 四项推理设置 | 分阶段核对可选、保存、生效和实际出站值。逐项切档、改回、换模、仅改上下文、同效和保存失败都要区分在途请求与已完成副本。在第二批复核时只改理解档，检查第一批决定及请求次数。仅改变前三项不得触发公开重审。 | `test_reasoning_policy.py`、`test_vision_policy_save.py`、`test_vision_policy_wave.py`、`test_preview_policy.py` |
-| 工作台与并发 | 中英文、键盘、输入法、宽窄屏。测试超时、迟到、失联和双管理员写入。核对任务号、批次凭据、草稿、冲突提示与历史只读边界。 | `ui/admin/tests/`、`test_knowledge_batch_details.py`、`test_materials_admin.py`、`tests/qt_webengine_smoke.py` |
+| 工作台与并发 | 中英文、键盘、输入法、宽窄屏。测试超时、迟到、失联和双管理员写入。核对任务号、批次凭据、草稿、冲突提示与历史只读边界。 | `ui/admin/tests/`、`test_knowledge_batch_details.py`、`test_materials_admin.py`、`tests/chrome_smoke.py` |
 | 发布与恢复 | 两个内置实例、两轮预载、提交前后故障、回执核销、短锁、磁盘不足和掉线。测试只留一版、A → B → A、整批补偿及两种迁入。检查完整性和外键，禁止重复提交、过期写和越权。 | `test_materials_repository.py`、`test_materials_scheduler.py`、`test_knowledge_receipt.py`、`test_knowledge_transfer.py` |
 | 运行归属与完全退出 | 区分关窗保活、普通退出和维护等待。覆盖持续心跳、工具待确认、旧任务重放与迟到完成。核实时限、旧进程死亡、重启运行号、未完成标记、已完成归档和断点。 | `test_ordinary_stop.py`、`test_lifecycle.py`、[启停与故障恢复](development.md#资料库启停与故障恢复) |
 | 候选安装与升级 | 核对版本、依赖、相对链接、隔离路径、同版维修、卸载保留、重装恢复和专属数据根清理。另演练临时高版本全量与差异更新、损坏回退一次、取消不重试及失败恢复。 | `test_environment_docs.py`、`test_build_contract.py`、`test_preview_upgrade.py`、`test_upgrade_download.py`、[隔离验包](development.md#隔离验包) |
@@ -33,9 +59,9 @@
 1. **构建**　先核对项目 Node.js 24、锁定聊天源码、Python 3.14 和 `dev`、`build` 两组依赖。按[开发入口](development.md#1-从检出到测试)运行 `--Setup`、`--Check`、`--BuildUi --SkipBrowser`、`RUN_LARGE_ARCHIVE_TEST=1 ./vastarmorai-dev.sh --Test`、`--Build --SkipBrowser`，最后带包路径和可信摘要运行 `--VerifyPackage`。主项目与两个 MCP、两套前端、冻结 Qt 分项列出。跳过的外部浏览器、未执行的 Windows 及双平台发行流程单独列为未验。
 2. **隔离**　复用 `temporary_workspace`、`isolated_settings` 和 `materials_installed`。独立 HOME、XDG、固定配置路径、`VASTARMORAI_HOME`、临时凭据和动态回环地址。初始化前在子进程核对实际路径、目录身份和归属。核实 MCP 清单、`publicUrl`、网关与管理端口，关闭定时外采和跨域代理。同源重启遇端口占用即停止该轮。回环直连，不修改系统代理。
 3. **界面与官网**　官网场景用本地回放，外部工具用受控响应。0.22.0 这一轮的浏览器操作仅限 Codex 内置浏览器查看公开 R9700 产品页、附件入口和隔离 WebUI。不登录官网后台，不向公开问答发送请求。另测应用内 Qt，区分模拟输入事件和系统输入法实测。
-4. **模型与时延**　在同一安装候选上分时运行 SmartXH 与 Ornith 35B，固定 ROCm 构建、模型目录、预设、上下文和嵌入条件。按[实机脚本说明](materials-sync.md#复测录入资料)将 `--hybrid`、`--transitions`、`--latency` 与 `--soak` 分轮记录。官网与录入原题分别核对直接 MCP、每次聊天工具调用、终答、官网链接和实际打开的预览。`--hybrid --migrate` 另验两种迁入、撤销和整件撤下。核实向量对召回与排序的实际贡献。
-5. **在途切档**　多档模型的 `--transitions` 必须捕获初筛刚提交和其余三阶段流中切档。按阶段对照旧请求、丢弃和释放记录、同位置新请求及最终决定。模型响应太快而漏掉切换时机时保留失败。附加时机与[抢占测量](development.md#后台推理校准与验收)另计。记录分阶段耗时、请求量、吞吐、主存和显存。
-6. **停止与清理**　`--soak 30` 在问答、后台推理和切版期间分别完全退出，按同一地址重启，核对四个不同运行号。恢复检查完成后再持续带载至少 30 分钟。区分系统安装版与经核验的冻结包结果。每轮退出后核对进程树、进程创建时间、路径、端口、锁、库、导出、凭据和临时文件。另测异常、超时、信号和强制终止，不把普通停服计作强制终止。
+4. **模型与时延**　在同一安装候选上分时运行各模型。分别记录实际预设、运行时、上下文和嵌入配置。每次只启动一个隔离实例。
+5. **在途切档**　记录触发时的处理阶段。核对旧请求的丢弃和释放、同位置新请求及最终决定。没有覆盖到的时机单列。另见[抢占测量](development.md#后台推理校准与验收)。
+6. **停止与清理**　在问答、后台推理和切版期间分别正常停服，再启动并确认运行号已变化。核对进程树、端口、锁、临时库、导出与凭据的回收。分别验证异常、超时和中断路径。
 
 ## 可以复现的测试问题
 
@@ -53,13 +79,13 @@
 | 范围 | 关键实现及需要维持的约束 | 回归入口 |
 |---|---|---|
 | 启动与停止 | `supervisor.py` 的 `start_services` 先预留网关和管理端口，`wait_health` 在请求前后核对监听进程。清理由 `processes.py` 按进程身份和归属执行 | `test_lifecycle.py` 的端口冲突、启动超时和孤儿清理用例 |
-| 配置和迁移 | `installation.py` 保留用户已写入的配置，`config.py` 补齐旧配置缺省值。新增推理选项需要同步检查默认模板、Schema 和验包约束 | `test_installation.py`、`test_launcher_config.py`、`test_admin_settings.py` |
+| 配置和迁移 | `installation.py` 拒绝旧版配置，`config.py` 仅在读取 V6 时补齐可省略的设置。新增推理选项需要同步检查默认模板、Schema 和验包约束 | `test_installation.py`、`test_launcher_config.py`、`test_admin_settings.py` |
 | 桌面和管理入口 | `desktop_startup.py` 核对本机实例，`desktop_web.py` 限定导航和下载。`admin.py` 的 `guard` 在业务路由前验证来源、会话及写入请求的 CSRF 凭据 | `test_desktop.py`、`test_admin.py`，另做浏览器和 Qt 中文组合输入检查 |
 | 聊天和归档 | `gateway.py` 中 `_ModelExchange` 在请求体读取完成后同时监听断开和上游响应，退出时取消并等待任务。`session_archive.py` 的 `_commit` 核对代次、修订和清单 | `test_gateway_model.py`、`test_gateway.py`、`test_session_archive.py` |
 | 资料管理 | 基线 `admin.py` 的分类白名单与 `catalog.py` 对录入来源的处理不一致。来源约束需在分页和计数前生效。录入轮询要保留编辑中的名称和选中的资料集 | `test_materials_admin.py`、`test_materials_coverage.py` 和 `ui/admin/tests/` |
 | 官网同步与录入 | `scheduler.py` 的 `knowledge_work` 将处理期间的停服等待与最终发布时的写入互斥分开。保留原件提前发布，撤销需覆盖后续理解及拆分任务 | `test_materials_scheduler.py`、`test_materials_engine.py`、`test_knowledge_worker.py` |
 | SQLite 与资料 MCP | `repository.py` 核对候选父版本，`publisher.py` 两次检查读者状态。资料 MCP 的 `database_index.py` 按版本、代次和操作标识区分预载与已发布内容。删除或回退沿用此路径 | `test_materials_repository.py`、资料 MCP 的 `test_database_index.py` |
-| 多模态和公开预览 | 基线 `vision.py` 的 `prepare` 对同一驻留进程复用上次结果。调档时需区分已完成副本、未完成检查点和公开预览审核。旧否决和人工限制仍须生效 | `test_materials_vision.py`、`test_official_understanding.py`、`test_vision_calibration.py`、`test_preview_latency.py` |
+| 多模态和公开预览 | 基线 `vision.py` 的 `prepare` 对同一驻留进程复用上次结果。调档时需区分已完成副本、未完成检查点和公开预览审核。旧否决和人工限制仍须生效 | `test_materials_vision.py`、`test_official_understanding.py`、`test_vision_calibration.py`、`test_materials_reader_consistency.py` |
 | WebSearch MCP | `network.py` 的 `fetch` 使用独立连接池、总时限和分阶段时限，逐跳检查重定向。测试用受控响应验证超时和回退，避免依赖外网和本机代理 | WebSearch MCP 的 `test_network.py`、`test_service.py`、`test_paid_fallback.py` |
 | 构建、安装和 CI | `scripts/ui_build.py` 以同一批次记录发布两套界面，`ui_assets.py` 核对摘要并持有读取锁。`scripts/package_validation.py` 检查私有快照，`scripts/run-python-tests.py` 在 CI 核对必跑项和跳过原因 | `test_ui_build.py`、`test_package_validation.py`、`test_build_contract.py`、`test_dev_commands.py` |
 
@@ -77,7 +103,7 @@
 | 先发原件后跳过，或替换失败保留原件，已结数不能代表成功数 | 核对逐件结果、分项计数、真实写入范围与撤销冻结。测试超过 100 个历史任务、超过 50 个跳过位置、旧记录未知和中英文显示，列表轮询不附带详情 |
 | 网页附件行序变化导致插图编号错位，待核替换件的插图无法查看 | 测正文相同但替换图片、异名同内容及装饰图。用原网页编号核对下载内容。跨会话、重启、并发撤销和重试时应拒绝失效凭据 |
 | 能力复核期间，下拉框显示自动，旁边却提示手选待核验 | 区分已保存和未保存的选择。核验中禁用选择并保留手选值，不自动提交。按[启停与故障恢复](development.md#资料库启停与故障恢复)核验有效档、实际请求及数据状态。单凭显示不能认定设置被改写 |
-| 仅凭词语或数字命中会误收错误档位、否定回答、元数据及跨行拼接。普通失败计数也可能被误用作缺摘要次数 | 用[实机验收](materials-sync.md#复测录入资料)中的原始正常样本和反例分别验证。保留双档与等值单位，排除复合单位误配。逐件核对官网及后台负例的原位置、原因、次数和可见性。直接工具、聊天工具、回答独立记录 |
+| 仅凭词语或数字命中会误收错误档位、否定回答、元数据及跨行拼接。普通失败计数也可能被误用作缺摘要次数 | 按[录入流程](materials-sync.md#复测录入资料)分别核对正常输入和预期无法处理的文件。保留双档与等值单位，排除复合单位误配。逐件核对官网及后台负例的原位置、原因、次数和可见性。直接工具、聊天工具、回答独立记录 |
 
 ## 模型判断与实际使用
 
@@ -101,7 +127,7 @@
 | 调度提示没有随语言切换，或撤销已结束却仍显示早先的查询结果 | 核实最终调度原因的两种语言及未知码原文。分别模拟提前完成、重复、丢包、迟到、冲突、批次移出列表和终态。按批次及修订核实受理，不能由终态反推操作成功，也不能自动重发 |
 | 受控延迟读取状态、版本、录入列表、任务报告或设置，页面长时间不提示错误 | 测首屏和已有数据、响应头与正文、迟到响应、卸载、手动重试及轮询是否重叠。官网与共用设置的草稿分别保留，不得重发写入 |
 | 取消后才看见忙槽，可能是原请求迟退，也可能已被其他请求复用 | 分开记录取消前归属和事后活动，核对采样被阻、同槽复用、异槽前台、多路同批、换主、索引或补建并发、停服重启。不得用事后空闲证明取消前归属 |
-| 答案中的“根据文档”、定位号和链接可能干扰判定，错工位、否认和上限值也可能误收 | 两种模型分别核两种来源。保留全文中的冲突断言，区分明确的引用定位与测量。逐条核对表头、行列、短横线列表、来源前缀、同题跨结果冲突和否定，按[合成题验收条件](materials-sync.md#复测录入资料)核实工具与答案。来源、日期及读数归属只在内存中核对，诊断仅记判断标记和计数。相同计数可能来自意思相反的答复，不得据此改判原题 |
+| 答案中的“根据文档”、定位号和链接可能干扰判定，错工位、否认和上限值也可能误收 | 三款推理模型分别核对两种资料来源。保留全文中的冲突断言，区分明确的引用定位与测量。逐条核对表头、行列、短横线列表、来源前缀、同题跨结果冲突和否定，按[合成题验收条件](materials-sync.md#复测录入资料)核实工具与答案。来源、日期及读数归属只在内存中核对，诊断仅记判断标记和计数。相同计数可能来自意思相反的答复，不得据此改判原题 |
 
 分别记录全部受限的私有图片、事实可答但独立审图拒绝的图片、重审后可重新签发的图片。核对每件原件、档位、私有摘要、内嵌记录、索引、实际预览结果及旧引用。不能凭事实数为零推断没有测量记录，也不能用总拒绝数证明具体图片受限。
 
@@ -117,7 +143,7 @@
     "$project/tests/test_dev_commands.py" \
     "$project/tests/test_materials_latency.py" \
     "$project/tests/test_materials_live.py" \
-    "$project/tests/test_preview_latency.py"
+    "$project/tests/test_materials_reader_consistency.py"
 )
 ```
 
@@ -127,6 +153,6 @@
 
 首次退出时，脚本用创建时保留的标记核对当前目录的身份和进程，检查是否仍有服务在使用，再在目录外持久保存认领记录。目录被替换或标记丢失时，保留现场，不按原路径强制删除。若改名后中断或删除部分内容时遇到文件占用，下次运行会核对原路径、目录身份、进程及后代，再继续清理。遇到链接、归属不明或删除失败时保留现场并报告。
 
-`tests.materials_acceptance` 启用严格回收。验收进程被强制终止后，检查独立监视进程是否仅对原运行号请求正常停止。下次在同一 `--work-root` 创建隔离工作区时，核实创建者已退出、遗留服务归属及回环端口。若已核实的服务无法停止、工作区仍被占用，或 `.reclaim-materials-live-*` 下可归属的目录或凭据未清，本轮不能报告清理通过。其他活动实例与不明对象保留并单列。详见[实机验收的严格回收](development.md#实机验收的严格回收)。
+`tests.materials_installed` 启用严格回收。验收进程被强制终止后，检查独立监视进程是否仅对原运行号请求正常停止。下次在同一 `--work-root` 创建隔离工作区时，核实创建者已退出、遗留服务归属及回环端口。若已核实的服务无法停止、工作区仍被占用，或 `.reclaim-materials-live-*` 下可归属的目录或凭据未清，本轮不能报告清理通过。其他活动实例与不明对象保留并单列。详见[实机验收的严格回收](development.md#实机验收的严格回收)。
 
 完整回归、冻结程序和真实模型的操作方法见[开发指南](development.md)与[复测录入资料](materials-sync.md#复测录入资料)。

@@ -197,6 +197,7 @@ class Dispatcher:
         try:
             async with model.connection(target) as client:
                 rows = await model.slot_snapshot(client)
+                model.observe_slots(vision, worker, rows)
                 if any(row["is_processing"] for row in rows.values()) or not await probe.ready(0):
                     raise _Pause
                 width = capacity.begin(rows, costs, purpose=execution.purpose)

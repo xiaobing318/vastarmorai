@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import CancelledError
-from contextlib import asynccontextmanager
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing
 import hashlib
+import os
+import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -14,6 +16,7 @@ import httpcore
 import httpx
 import pytest
 
+from tests.evidence_fixtures import witnessed
 from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync import knowledge_intake as intake, knowledge_store, knowledge_web
 from vastarmorai_service_manager.materials_sync.repository import Repository
@@ -50,6 +53,137 @@ def queue(tmp_path):
 
 def _draft(queue):
     return queue.create("owner", "资料集", queue.repository.head().revision)
+
+
+def test_byte_limit_includes_exact_size_and_rejected_replacement_cannot_change_checkpoint(queue, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_worker
+
+    assert intake.MAX_BYTES == 32 * 1024 * 1024
+    payload = b"A" * 4096 + b"B"
+    monkeypatch.setattr(intake, "MAX_BYTES", len(payload))
+    uid = _draft(queue)
+    queue.upload(uid, "owner", "input.txt", payload)
+    with pytest.raises(ValueError, match="32 MiB"):
+        queue.upload(uid, "owner", "input.txt", payload + b"C")
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    assert len(job["items"]) == 1
+    original = queue.load(job, 0)
+    assert original["data"] == payload
+    identity = {"visual": "unused", "text": "offline"}
+    checkpoint = knowledge_worker._resume(original, None, identity, lambda: False, None, identity)
+    positions = [row["location"] for row in checkpoint["layout"]]
+    assert len(set(positions)) == 2
+    reloaded = queue.load(job, 0)
+    assert reloaded["digest"] == original["digest"]
+    resumed = knowledge_worker._resume(reloaded, checkpoint, identity, lambda: False, None, identity)
+    assert [row["location"] for row in resumed["layout"]] == positions
+
+
+@pytest.mark.parametrize(("operation", "object_name"), [
+    (sqlite3.SQLITE_CREATE_TABLE, "jobs"),
+    (sqlite3.SQLITE_INSERT, "owner"),
+    (sqlite3.SQLITE_TRANSACTION, "COMMIT"),
+])
+def test_interrupted_first_queue_write_does_not_claim_the_final_name(queue, monkeypatch, operation, object_name):
+    original = sqlite3.connect
+    before = set(queue.path.parent.iterdir())
+
+    def fail_once(*args, **kwargs):
+        db = original(*args, **kwargs)
+        db.set_authorizer(lambda op, name, *_: sqlite3.SQLITE_DENY if (op, name) == (operation, object_name)
+                          else sqlite3.SQLITE_OK)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", fail_once)
+        with pytest.raises(sqlite3.DatabaseError), queue._db():
+            pytest.fail("an uncommitted queue was opened")
+    assert set(queue.path.parent.iterdir()) == before
+    reopened = intake.Intake(queue.repository)
+    uid = _draft(reopened)
+    queue.check(uid, "owner")
+    assert intake.owned_files(queue.repository.path) == {queue.path}
+    with queue._db() as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 1
+    if os.name != "nt":
+        assert not queue.path.stat().st_mode & 0o077
+
+
+def test_competing_initializers_keep_the_winning_queue_and_its_jobs(queue, monkeypatch):
+    paused, release = threading.Event(), threading.Event()
+    initialize = intake.knowledge_transfer.initialize
+
+    def pause_first(db):
+        initialize(db)
+        if not paused.is_set():
+            paused.set()
+            assert release.wait(10)
+
+    def initialize_first():
+        with queue._db() as db:
+            return db.execute("SELECT id FROM jobs").fetchone()[0]
+
+    monkeypatch.setattr(intake.knowledge_transfer, "initialize", pause_first)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(initialize_first)
+        try:
+            assert paused.wait(10)
+            assert not queue.path.exists()
+            uid = _draft(intake.Intake(queue.repository))
+            winner = queue.path.stat()
+        finally:
+            release.set()
+        assert first.result(timeout=10) == uid
+    assert os.path.samestat(queue.path.stat(), winner)
+    assert list(queue.path.parent.glob(f".{queue.path.name}*")) == []
+
+
+@pytest.mark.parametrize("kind", ["foreign", "journal", "race"])
+def test_initial_queue_publication_preserves_unidentified_files(queue, monkeypatch, kind):
+    path = queue.path if kind != "journal" else queue.path.with_name(queue.path.name + "-journal")
+
+    def place_foreign():
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE unrelated(data)")
+        path.chmod(0o600)
+        return path.read_bytes()
+
+    if kind == "race":
+        initialize = intake.knowledge_transfer.initialize
+
+        def replace_before_publication(db):
+            nonlocal expected
+            initialize(db)
+            assert not path.exists()
+            expected = place_foreign()
+
+        monkeypatch.setattr(intake.knowledge_transfer, "initialize", replace_before_publication)
+    else:
+        expected = place_foreign()
+    with pytest.raises((ValueError, sqlite3.DatabaseError)), queue._db():
+        pytest.fail("an unrelated database was accepted")
+    assert path.read_bytes() == expected
+    if kind == "journal":
+        assert not queue.path.exists()
+
+
+def test_queue_does_not_publish_or_unlink_a_replaced_stage(queue, monkeypatch):
+    check = intake.checked_path
+    replaced = []
+
+    def substitute(path):
+        if not replaced and path.name.startswith(f".{queue.path.name}.stage-") and path.exists():
+            path.rename(path.with_suffix(".saved"))
+            path.write_bytes(b"unrelated")
+            replaced.append(path)
+        return check(path)
+
+    monkeypatch.setattr(intake, "checked_path", substitute)
+    with pytest.raises(intake.QueueMismatch), queue._db():
+        pytest.fail("a replaced temporary queue was accepted")
+    assert not queue.path.exists()
+    assert replaced[0].read_bytes() == b"unrelated"
 
 
 def test_job_restart_controls_and_cleanup(queue):
@@ -190,7 +324,7 @@ async def test_local_html_upload_reports_reference_then_accepts_corrected_copy(q
         assert (await client.post(_ROOT + "control", json={"id": uid, "action": "cancel"})).status_code == 200
 
 
-def _publish(queue, data, name="first.txt"):
+def _publish(queue, data, name="first.txt", *, eligible=False):
     class Publisher:
         def capture(self):
             return repo.head()
@@ -202,6 +336,9 @@ def _publish(queue, data, name="first.txt"):
     item = {"name": name, "dataset": "资料集", "digest": hashlib.sha256(data).hexdigest(), "data": data,
             "id": "1" * 32, "model": "example", "baseRevision": repo.head().revision, "expected": "",
             "fragments": [{"location": "正文", "facts": ["甲"], "pending": ["乙"], "approved": ["甲"]}]}
+    if eligible:
+        item["state"] = "ready"
+        witnessed(item)
     knowledge_store.publish(repo, Publisher(), [item], lambda: False)
     return item["id"]
 
@@ -535,7 +672,7 @@ async def test_binary_upload_requires_correct_api_session_and_csrf(queue, server
 
 
 async def test_entry_evidence_and_review_endpoints(queue, server):
-    uid = _publish(queue, b"<p>html</p>", "a.html")
+    uid = _publish(queue, b"<p>html</p>", "a.html", eligible=True)
     async with _client(server) as client:
         detail = (await client.get(_ROOT + "entry", params={"id": uid})).raise_for_status().json()
         url = _ROOT + "text-gaps"
@@ -549,11 +686,13 @@ async def test_entry_evidence_and_review_endpoints(queue, server):
         original = await client.get(_ROOT + "original", params={**payload, "inline": 1})
         assert original.status_code == 415 and b"<p>html</p>" not in original.content
         review = {**payload, "action": "approve", "fragment": 0, "fact": 0}
+        assert (await client.post(_ROOT + "action", json=review)).status_code == 400
+        review.update(kind="fact", fact=1)
         assert (await client.post(_ROOT + "action", json={**review, "fact": -1})).status_code == 400
         assert (await client.post(_ROOT + "action", json={**review, "revision": "old"})).status_code == 409
         assert (await client.post(_ROOT + "action", json=review)).status_code == 200
         job = queue.next_job()
-        assert job["action"] == "approve" and job["fragment"] == job["fact"] == 0
+        assert job["action"] == "approve" and job["fragment"] == 0 and job["fact"] == 1
         assert (await client.post(_ROOT + "control", json={"id": job["id"], "action": "pause"})).status_code == 200
         assert queue.cancelled(job)
 
@@ -649,18 +788,19 @@ def test_out_of_order_prefix_is_transactional_and_old_claims_cannot_write(queue,
         assert db.execute("SELECT args FROM jobs WHERE id=?", (uid,)).fetchone()[0] == '{}'
 
 
-def test_serial_cursor_and_retry_upgrade_preserves_remaining_checkpoint(queue):
+def test_restart_after_two_failures_preserves_cursor_retries_and_remaining_checkpoint(queue):
     uid = _draft(queue)
     for name in ("a", "b", "c"):
         queue.upload(uid, "owner", name + ".txt", name.encode())
     queue.commit(uid, "owner")
     old = queue.next_job()
-    queue.save(old, 0, {"state": "pending"})
+    queue.save(old, 0, {"state": "pending"}, complete="第一项")
     queue.save(old, 1, {"verifying": {"location": "正文"}})
     second = old["items"][1]["id"]
-    with queue._db() as db:
-        db.execute("UPDATE jobs SET done=1,args=json_object('attempt',?,'attempts',2,'policy','v1') WHERE id=?",
-                   (second, uid))
+    for attempt in (1, 2):
+        current = queue.next_job()
+        assert current["done"] == 1
+        assert queue.failure(current, "暂时失败", "v1") == 2 ** attempt
     restarted = intake.Intake(queue.repository)
     job = restarted.next_job()
     assert restarted.window(job, 3) == [1, 2]

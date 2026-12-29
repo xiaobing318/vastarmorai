@@ -159,6 +159,15 @@ def test_verification_uses_private_snapshot_and_cleans_up(sample):
     assert not bundle.parent.exists()
 
 
+def test_verification_uses_requested_workspace_without_touching_checkout(sample, tmp_path):
+    package, digest = sample
+    isolated = tmp_path / "scratch"
+    isolated.mkdir()
+    with release.verified_bundle(package, digest, work_root=isolated) as bundle:
+        assert bundle.is_relative_to(isolated)
+    assert not list(isolated.iterdir()) and not (release.PROJECT / "build").exists()
+
+
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt, SystemExit])
 def test_failed_or_interrupted_smoke_is_cleaned_up(sample, monkeypatch, error):
     package, digest = sample
@@ -219,7 +228,7 @@ def test_build_group_and_stable_version_required(sample, monkeypatch):
 
 
 def test_static_release_checks_reject_local_packages_and_private_data(tmp_path):
-    for folder in ("_internal", "defaults", "tools"):
+    for folder in ("_internal", "defaults", "tools", "converters"):
         (tmp_path / folder).mkdir()
     for role in ("gui", "cli", "maintenance"):
         (tmp_path / f"vastarmorai-{role}").touch()

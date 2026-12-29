@@ -15,10 +15,9 @@ from uuid import uuid4
 from vastarmorai_mcp_materials import database
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 
-from . import knowledge_retained, knowledge_transfer
+from . import export_history, export_projection, knowledge_retained, knowledge_transfer, portable, veto
 from .catalog import confirmed, ensure, selection
-from .knowledge_store import HOLD_RECORD
-from .repository import RECEIPTS, _seed_digest, _validate
+from .repository import _MAINTENANCE, _seal, _seed_digest, _validate
 from .export_evidence import scoped_records
 from .schema import SCHEMA
 
@@ -50,9 +49,10 @@ def _new_file(target: Path) -> Iterator[None]:
 
 
 def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single: bool) -> tuple[str, str, str]:
+    allowed = (*_MAINTENANCE, "reviewed", "missing", "columnOrigins", "withdrawn",
+               knowledge_transfer.RECORD, knowledge_transfer.REVIEWS, knowledge_retained.RECORD)
     rows = dict(source.execute(
-        "SELECT name,content FROM maintenance "
-        "WHERE name NOT IN ('localChanges','unconfirmed','missingDraft','lastRollback',?,?)", (HOLD_RECORD, RECEIPTS),
+        "SELECT name,content FROM maintenance WHERE name IN (" + ",".join("?" for _ in allowed) + ")", allowed,
     ))
     inherited = (rows.pop(knowledge_transfer.RECORD, "{}"), rows.pop(knowledge_transfer.REVIEWS, "{}"),
                  rows.pop(knowledge_retained.RECORD, "{}"))
@@ -62,10 +62,11 @@ def _maintenance(source: sqlite3.Connection, copy: sqlite3.Connection, *, single
     return inherited
 
 
-def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: database.Head,
-              version: int | None) -> tuple[str, str, str]:
-    """Copy references first. Keep the original evidence seals for independent verification."""
+def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, version: int | None,
+              stamps: dict[str, tuple[str, str]]) -> tuple[str, str, str]:
+    """Verify the live seals before projecting only the exported evidence and published decisions."""
     _validate(source, full=False)
+    denials = veto.project(source, version)
 
     def transfer(table: str, clause: str, params: tuple = ()) -> None:
         rows = source.execute(f"SELECT * FROM {table} WHERE {clause}", params)
@@ -75,11 +76,18 @@ def _metadata(source: sqlite3.Connection, copy: sqlite3.Connection, head: databa
     where = "confirmed=1 AND (? IS NULL OR id=?)"
     bounds = (version, version)
     transfer("versions", where, bounds)
-    for name in ("documents", "identities", "assets", "links", "source_pages"):
+    documents = source.execute(f"SELECT * FROM documents WHERE version IN (SELECT id FROM versions WHERE {where})",
+                               bounds)
+    copy.executemany("INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (export_projection.document(source, row, stamps) for row in documents))
+    for name in ("identities", "assets", "links", "source_pages", "manual_frames"):
         transfer(name, f"version IN (SELECT id FROM versions WHERE {where})", bounds)
     inherited = _maintenance(source, copy, single=version is not None)
+    veto.write(copy, denials)
+    for (edition,) in copy.execute("SELECT id FROM versions").fetchall():
+        _seal(copy, edition)
     if version is None:
-        transfer("tasks", "finished IS NOT NULL AND status<>'running' ORDER BY rowid")
+        export_history.transfer(source, copy)
     # Never reuse a number already issued by the source, even after rolling back.
     high_water = source.execute("SELECT seq FROM sqlite_sequence WHERE name='versions'").fetchone()
     if high_water:
@@ -127,17 +135,20 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
             with database.reader(db) as source:
                 head, _ = selection(source, version, revision)
                 progress()
-                inherited = _metadata(source, copy, head, version)
+                stamps = {}
+                inherited = _metadata(source, copy, version, stamps)
             # No source transaction while reading the private queue. Only published
             # dispositions bound to the exported editions participate in the new seal.
-            knowledge_transfer.transfer(copy, db, head.uuid, *inherited)
+            knowledge_transfer.transfer(copy, db, head.uuid, *inherited, stamps=stamps)
             _publication(copy, head, version)
+            portable.seal(copy, complete=version is None)
             # Originals and HTML have immutable content addresses. Copy only
             # referenced bytes, one bounded read at a time, then check all hashes.
             uri = ordinary_path(database.checked_file(db)).as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, autocommit=True)) as blobs:
                 blobs.execute("PRAGMA trusted_schema=OFF")
-                for digest, in copy.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages"):
+                for digest, in copy.execute("SELECT digest FROM assets UNION SELECT digest FROM source_pages "
+                                            "UNION SELECT digest FROM manual_frames"):
                     progress()
                     row = blobs.execute("SELECT data FROM blobs WHERE sha256=? AND length(data)<=33554432",
                                         (digest,)).fetchone()
@@ -147,7 +158,7 @@ def export_database(db: Path, target: Path, cancelled: Callable[[], bool] | None
         database.check_format(copy)
         copy.set_progress_handler(lambda: int(bool(cancelled and cancelled()) or time.monotonic() >= deadline), 5000)
         try:
-            _validate(copy, full=True)
+            portable.validate_export(copy)
         except sqlite3.OperationalError as error:
             if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
                 raise InterruptedError("资料导出已取消或超时") from error

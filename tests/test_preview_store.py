@@ -9,6 +9,7 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
+from tests.document_inputs import mock_upload
 from tests.test_knowledge_files import _picture
 from tests.test_knowledge_store import _ID, _publish, _request, _withdraw, repo
 from tests import test_materials_reviews as reviews
@@ -168,7 +169,9 @@ def test_loss_or_partial_write_of_rejection_blocks_official_previews(site, monke
         with pytest.raises(ValueError, match="拒绝记录"):
             reviews._publish(repository, request)
     assert store.stats(queue, "model")["unavailable"]
-    reviews._publish(repository, request)
+    assert repository.head().revision != request["revision"]
+    assert reviews.reviews.listing(repository)["items"][0]["status"] == "rejected"
+    reviews._publish(repository, reviews._request(repository, "reject", rejection["id"]))
     revision = repository.head().revision
     assert rejection["sha256"] in store.view(queue, revision, "model").rejected
     with reviews_cache.reading(repository.path) as (db, head):
@@ -310,7 +313,7 @@ def test_denial_before_other_owner_approval_blocks_only_same_page(repo):
     items = []
     for owner in [_ID, _OTHER]:
         item = _request(repo, identifier=owner, data=_pdf())
-        item.update(name=owner + ".pdf", related={})
+        item.update(mock_upload(owner + ".pdf", item["data"]))
         item["fragments"] = [dict(item["fragments"][0], location=f"PDF 第 {n} 页", visual=True, pending=[])
                              for n in (1, 2)]
         items.append(item)

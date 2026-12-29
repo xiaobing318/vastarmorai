@@ -369,7 +369,7 @@ async def test_confirming_same_bytes_does_not_restore_a_denied_manual_claim(
     assert not await _visible(repo, "manual", visual_fact(_reading(condition="")))
 
 
-async def test_upgrade_of_retained_private_result_before_cleanup(service, repo, monkeypatch):
+async def test_restart_with_retained_private_result_before_cleanup(service, repo, monkeypatch):
     worker, probe = service
     _controlled(monkeypatch, deque(["allowed", "veto", "empty", "allowed"]))
     submit(worker.queue, _picture(), _NAME)
@@ -382,8 +382,6 @@ async def test_upgrade_of_retained_private_result_before_cleanup(service, repo, 
         assert await worker.step(probe)
     job = worker.queue.next_job()
     assert worker.queue.read(job, 0)["state"] == "retained"
-    with worker.queue._db() as db:
-        db.execute("DROP TABLE retained_safety")
     worker = restart(worker)
     await drain(worker, probe)
     assert retained.read(worker.queue, store.entry(repo, owner))

@@ -19,6 +19,9 @@ from vastarmorai_service_manager import __version__, cli, installation, state, u
     ["--VerifyPackage", "--Package", "test", "--Sha256", "1" * 64, "--Tag", "bad"],
     ["--Status", "--Tag", "vastarmorai-v0.12.0"], ["--VerifyPackage", "--Package", "test"],
     ["--ImportLegacy"], ["--ImportLegacy", "old"], ["--Initialize", "--RuntimeConfig", "bad"], ["--ImportLegacy", "a", "--Start"],
+    ["--ImportMaterials"], ["--ImportMaterials", ""], ["--ImportMaterials", "a", "--Start"],
+    ["--ImportMaterials", "a", "--ImportMaterials", "b"], ["--ImportMaterials", "a", "--Json"],
+    ["--Replace"], ["--Stop", "--Replace"], ["--ImportMaterials", "a", "--Replace", "--Replace"],
     ["--LegacyStateDir", "x", "--Status"], ["--ImportLegacy", "a", "--Detach"],
     ["start"], ["status", "--json"], ["--start"], ["--Star"], ["--Action", "Start"],
     ["--version"], ["--config", "x"], ["--Help", "--Start"], ["--Help", "--Help"],
@@ -49,7 +52,7 @@ def test_help_and_version_are_standalone(capsys, monkeypatch):
     assert cli.main(["--Help"]) == 0
     help_text = capsys.readouterr().out
     for flag in ("Help", "Version", "VerifyPackage", "Package", "Sha256", "Tag", "Initialize", "Start", "Stop", "Restart", "Status", "Doctor", "Logs",
-                 "RuntimeConfig", "Detach", "RunId", "Json", "Role", "Lines", "Follow"):
+                 "RuntimeConfig", "Detach", "RunId", "Json", "Role", "Lines", "Follow", "ImportMaterials", "Replace"):
         assert "--" + flag in help_text
     assert "--ImportLegacy" not in help_text and "--LegacyStateDir" not in help_text
     assert "--Action" not in help_text and "--config" not in help_text

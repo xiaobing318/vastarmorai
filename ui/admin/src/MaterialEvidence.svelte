@@ -7,10 +7,10 @@
   import { displayEffort, stageLabel } from './material-settings';
   import { label, stages } from './materials';
 
-  let { t, part, disabled = false, held = false, onreview, sourceRecord }: {
-    t: Localize; part: Evidence; disabled?: boolean; held?: boolean;
+  let { t, part, disabled = false, onrevoke, sourceRecord }: {
+    t: Localize; part: Evidence; disabled?: boolean;
     sourceRecord?: number;
-    onreview?: (action: 'approve' | 'reject' | 'revoke', ref: Occurrence, text: string) => void;
+    onrevoke?: (ref: Occurrence, text: string) => void;
   } = $props();
   const levels = [...stages, 'confirm'] as const;
   const rows = $derived(reviewRows(part));
@@ -44,7 +44,7 @@
   <section class="feedback warning uncovered" aria-label={t('待补原文', 'Unreviewed text')}>
     <strong>{t('待补原文', 'Unreviewed text')} · {gaps.length}</strong>
     <p>{gapReason(t)}</p>
-    <p>{gapAction(onreview ? 'manual' : 'official', t)}</p>
+    <p>{gapAction(onrevoke ? 'manual' : 'official', t)}</p>
     {#each gaps as gap}
       <details>
         <summary>{rangeLabel(gap.start, gap.end, t)}</summary>
@@ -68,9 +68,6 @@
             <strong data-page-start tabindex="-1">{proofLabel(row.ref, t)}</strong>
             <p>{row.text}</p>
           </div>
-          {#if onreview}
-            <button {disabled} onclick={() => onreview?.('reject', row.ref, row.text)}>{caption('reject', t)}</button>
-          {/if}
         </article>
       {/each}
       {#if unsent.length > unsentLimit}
@@ -94,7 +91,7 @@
       </select>
     {/if}
   </div>
-  {#if !onreview}
+  {#if !onrevoke}
     <p class="quiet">{t('此处仅展示当前副本记录。请在「任务与审核」中核对使用中版本的决定。',
       'This copy shows its recorded decisions. See Tasks & review for decisions in the active edition.')}</p>
   {/if}
@@ -132,18 +129,8 @@
           </details>
         {/if}
       </div>
-      {#if onreview}
-        <div class="actions">
-          {#if state === 'pending'}
-            <button {disabled} onclick={() => onreview?.('reject', proof, text)}>{caption('reject', t)}</button>
-            {#if !row.source?.placeholder}
-              <button {disabled} onclick={() => onreview?.('approve', proof, text)}>{held
-                ? t('记录核准', 'Record approval') : t('确认并发布', 'Approve and publish')}</button>
-            {/if}
-          {:else if state === 'approved'}
-            <button {disabled} onclick={() => onreview?.('revoke', proof, text)}>{caption('revoke', t)}</button>
-          {/if}
-        </div>
+      {#if onrevoke && state === 'approved'}
+        <button {disabled} onclick={() => onrevoke?.(proof, text)}>{caption('revoke', t)}</button>
       {/if}
     </article>
   {/each}
@@ -158,7 +145,6 @@
   .heading, article { justify-content: space-between; }
   article { border-top: 1px solid var(--line); padding-top: 12px; }
   article > div:first-child { flex: 1 1 18rem; min-width: 0; }
-  article .actions { margin: 0; }
   select { max-width: 100%; }
   p { white-space: pre-wrap; }
   small { display: block; color: var(--muted); }

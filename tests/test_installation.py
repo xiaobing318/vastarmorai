@@ -14,6 +14,7 @@ from vastarmorai_mcp_websearch.config import installation_key_file
 from vastarmorai_service_manager import installation, state
 from vastarmorai_service_manager.admin_settings import AdminSettings, RevisionConflict
 from vastarmorai_service_manager.config import load_config, read_json
+from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
 
 PROJECT = Path(__file__).resolve().parents[1]
 _version_prefix, _patch = installation.__version__.rsplit(".", 1)
@@ -73,45 +74,55 @@ def _assert_layout(user, home):
         assert getattr(user, name) == home / name
 
 
-def test_v5_upgrade_removes_only_scan_paths_when_each_profile_is_opened(user, monkeypatch):
+@pytest.mark.parametrize("name", ["llamaServer", "embeddingServer"])
+def test_retired_scan_paths_are_rejected_without_rewriting_any_profile(user, monkeypatch, name):
+    from vastarmorai_service_manager import maintenance_data
+
     path = installation.initialize()
-    desired = read_json(path)
-    desired["llamaServer"]["arguments"] = ["--models-max", "2"]
-    desired["embeddingServer"]["device"] = "cpu"
-    desired["materialsSync"]["hybrid"] = False
-    old = {**desired, "llamaServer": {**desired["llamaServer"], "modelsDirectory": "SmartXH"},
-           "embeddingServer": {**desired["embeddingServer"], "modelsDirectory": "old-encoder"}}
+    old = read_json(path)
+    old[name]["modelsDirectory"] = str(user.data / "src/vastarmorai-materials")
     state.write_json(path, old)
     second = _registered_profile(user, path)
+    before = {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()}
     monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
-    assert load_config(path, validate_files=False).raw == desired
-    assert read_json(path) == old
-    installation.initialize()
-    assert read_json(path) == desired and read_json(second) == old
-    installation.prepare_config(second)
-    assert read_json(second) == desired
-    mtime = path.stat().st_mtime_ns
-    installation.initialize()
-    assert path.stat().st_mtime_ns == mtime
+    with pytest.raises(ValueError, match="additionalProperties"):
+        load_config(path, validate_files=False)
+    with pytest.raises(ValueError, match="additionalProperties"):
+        installation.initialize()
+    with pytest.raises(ValueError, match="additionalProperties"):
+        installation.prepare_config(second)
+    with home_lease(exclusive=True), pytest.raises(RuntimeError):
+        maintenance_data.purge()
+    assert {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()} == before
 
 
-def test_v5_preset_upgrade_resumes_pending_edit_without_overwriting_it(user, monkeypatch):
+@pytest.mark.parametrize("legacy", [None, "before", "after"])
+def test_interrupted_edit_only_resumes_with_matching_configuration_versions(user, monkeypatch, legacy):
     from vastarmorai_service_manager.admin_settings import _digest
 
     path = installation.initialize()
     before = read_json(path)
-    before["llamaServer"]["modelsDirectory"] = "SmartXH"
-    state.write_json(path, before)
     after = {**before, "publicUrl": "https://new.example.org/"}
+    if legacy == "before":
+        before["configurationVersion"] = 5
+        state.write_json(path, before)
+    elif legacy == "after":
+        after["configurationVersion"] = 5
     store = AdminSettings(path)
     state.write_json(store.pending, {
         "configPath": str(path), "before": _digest(before), "after": after,
         "keysDigest": _digest(store._secrets()),
     })
     monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
+    if legacy:
+        original = {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()}
+        for operation in (installation.initialize, store.recover_pending):
+            with pytest.raises(ValueError, match="configurationVersion"):
+                operation()
+            assert {file: file.read_bytes() for file in user.home.rglob("*") if file.is_file()} == original
+        return
     installation.initialize()
     assert not store.pending.exists()
-    del after["llamaServer"]["modelsDirectory"]
     assert read_json(path) == after
 
 
@@ -132,9 +143,9 @@ def test_new_install_and_concurrent_initialization(user, tmp_path, monkeypatch):
     assert "directory" not in read_json(path)["logging"]
     assert load_config(path, validate_files=False).log_dir == user.state / "logs"
     assert Path(read_json(path)["mcpServers"][0]["settings"]["root"]) == user.data / "src/vastarmorai-materials"
-    assert read_json(path)["configurationVersion"] == 5
+    assert read_json(path)["configurationVersion"] == CONFIGURATION_VERSION
     layout = read_json(user.config / "layout.json")
-    assert layout["formats"]["configurationVersion"] == 5
+    assert layout["formats"]["configurationVersion"] == CONFIGURATION_VERSION
     for section in ("llamaServer", "embeddingServer"):
         preset = Path(read_json(path)[section]["modelsPreset"])
         assert (user.config / preset).read_bytes() == (installation.default_root() / preset).read_bytes()
@@ -384,8 +395,7 @@ def test_nested_distribution_presets_are_updated_and_removed_only_when_owned(use
 
 
 @pytest.mark.parametrize("historical", [True, False])
-@pytest.mark.parametrize("legacy", [None, "llamaServer", "embeddingServer"])
-def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(user, monkeypatch, historical, legacy):
+def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(user, monkeypatch, historical):
     from vastarmorai_service_manager import maintenance_data
 
     defaults = installation.default_root()
@@ -397,10 +407,7 @@ def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(use
     original = read_json(config)
     raw = read_json(config)
     raw["materialsSync"]["hybrid"] = False
-    if legacy:
-        raw[legacy]["modelsDirectory"] = str(models)
-    else:
-        raw["llamaServer"]["modelsRoot"] = str(models)
+    raw["llamaServer"]["modelsRoot"] = str(models)
     raw["embeddingServer"]["modelsPreset"] = "../data/src/data/custom.ini"
     state.write_json(config, raw)
     if historical:
@@ -415,10 +422,6 @@ def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(use
     monkeypatch.setattr(maintenance_data, "__version__", NEXT_VERSION)
     installation.initialize()
     assert not (models / "new.md").exists()
-    if legacy:
-        assert "modelsDirectory" not in read_json(config)[legacy]
-        record, = read_json(user.config / "managed-configs.json")["profiles"]
-        assert str(models) in record["protectedPaths"]
     with home_lease(exclusive=True):
         maintenance_data.purge()
     assert not config.exists()
@@ -448,7 +451,7 @@ def test_interrupted_upgrade_rechecks_configuration_before_replay(user, monkeypa
     assert read_json(journal)["ready"]
     raw = read_json(config)
     if change == "legacy":
-        raw["configurationVersion"] = 4
+        raw["configurationVersion"] = 5
     else:
         raw["llamaServer"]["modelsRoot"] = str(preset.parent)
     state.write_json(config, raw)

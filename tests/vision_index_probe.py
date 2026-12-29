@@ -3,21 +3,45 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import http.client
+from pathlib import Path
 import re
 from threading import Event, Thread
 from time import monotonic_ns
 
 from vastarmorai_mcp_materials import embedding_client
-from tests.knowledge_recall import _instance
+from vastarmorai_mcp_materials.config import EmbeddingSettings, MaterialSettings, current_embedding
+from vastarmorai_mcp_runtime.paths import ordinary_path
+from vastarmorai_service_manager import processes, state
 
 _EVENT = re.compile(rb"materials-embedding (\w+) monotonic_ns=(\d+) pid=(\d+) wave=(\d+) request=(\d+) count=(\d+)")
 _ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, http.client.HTTPException)
 
 
+def _instance(db: Path, gateway: str) -> tuple[str, EmbeddingSettings]:
+    home = ordinary_path(db.parents[2])
+    config = home / "config/vastarmorai.json"
+    if (not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", gateway)
+            or ordinary_path(db) != ordinary_path(state.data_dir(config, base=home / "data")) / "materials.sqlite3"):
+        raise ValueError("资料库与本机隔离实例路径不一致")
+    directory = state.state_dir(config, base=home / "state")
+    current = state.read_state(directory)
+    if (not current or ordinary_path(Path(current["configPath"])) != config
+            or current["endpoints"]["gateway"] != gateway
+            or not re.fullmatch(r"[a-f0-9]{32}", current["runId"]) or not processes.is_alive(current["supervisor"])):
+        raise RuntimeError("本机实例已切换或退出")
+    service = current["processes"].get("embedding")
+    descriptor = directory / current["runId"] / "materials-embedding.json"
+    settings = current_embedding(MaterialSettings(home, 3, 10, 6000, 24000, db, embedding_state=descriptor))
+    if (not service or not settings or settings.pid != service["pid"] or settings.port != service["port"]
+            or abs(settings.started - service["createTime"]) >= 0.001 or not processes.is_alive(service)):
+        raise RuntimeError("本次运行没有可核验的嵌入服务")
+    return current["runId"], settings
+
+
 @contextmanager
 def observe(db, gateway):
     """Poll only while all lanes have sent their bodies in this isolated run."""
-    if len(db.parents) < 5 or db.parents[2] != db.parents[4] / "stack/home":
+    if len(db.parents) < 5 or ordinary_path(db.parents[2]) != ordinary_path(db.parents[4]) / "stack/home":
         raise ValueError("嵌入观测仅适用于隔离测试实例")
     stop = Event()
     data = {"start": monotonic_ns(), "samples": []}

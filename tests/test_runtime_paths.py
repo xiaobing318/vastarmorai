@@ -85,6 +85,39 @@ def running(tmp_path, monkeypatch):
     return manager, outside, redirect
 
 
+def test_unchanged_runtime_skips_writes_but_still_repairs_missing_or_changed_records(running, monkeypatch):
+    manager, _, redirect = running
+    writes = []
+    original = state.write_state
+
+    def count(root, data):
+        original(root, data)
+        writes.append(data["runId"])
+
+    def checkpoint():
+        manager.last_persist = 0
+        manager.persist()
+
+    monkeypatch.setattr(state, "write_state", count)
+    manager.persist(force=True)
+    checkpoint()
+    checkpoint()
+    assert len(writes) == 1
+    manager.runtime["endpoints"]["gateway"] = "http://127.0.0.1:1"
+    checkpoint()
+    path = manager.root / "runtime.json"
+    path.write_bytes(path.read_bytes() + b"corrupt")
+    checkpoint()
+    assert state.read_state(manager.root)["endpoints"] == manager.runtime["endpoints"]
+    path.unlink()
+    checkpoint()
+    manager.persist(force=True)
+    assert len(writes) == 5
+    redirect()
+    with pytest.raises(ValueError):
+        checkpoint()
+
+
 def test_runtime_cleanup_cannot_delete_files_across_redirect(running):
     manager, outside, redirect = running
     names = ("models.ini", "gateway.json", "gateway.stop", "mcp-routes.json",

@@ -8,7 +8,7 @@ import re
 from unicodedata import normalize
 
 from . import knowledge_metrics as metrics, knowledge_vectors, knowledge_verify, markdown_tables, table_columns
-from . import knowledge_products, knowledge_readings
+from . import knowledge_products, knowledge_readings, knowledge_table_claims
 from .config import MaterialSettings
 from .database import Head, serving_pair
 from .fragment_scope import searchable
@@ -35,10 +35,15 @@ _PRIVATE = re.compile(
 )
 _UNIT = re.compile(
     r"(?<![a-z])(?:tokens?|t|[gtmk]?i?b|[kmμu]?l|[kmμu]?g|[kmμu]?m[23]?|[km]?w)"
-    r"\s*/\s*(?:ms|s|min|h|kg|[km]?m[23]?)(?![a-z0-9_.-])", re.I,
+    r"\s*/\s*(?:ms|s|min|h|kg|[km]?m[23]?)(?![a-z0-9_.-])"
+    r"|(?<![^\d\s,=:|(])元[ \t]*/[ \t]*(?:台|个|件|套|张|片|只|盒|箱|批|千克|吨|小时|天|月|年)"
+    r"(?=$|[\s,|)。、])", re.I,
 )
-_SUBJECT = re.compile(r"(?:^|[\s,。:、])([a-z0-9_.-]{2,40}|[\u4e00-\u9fff]{2,12})\s*(?:工位|测点|站点|机组|机台|产线|机架)")
-_MODE = re.compile(r"(?<![a-z0-9])([a-z][a-z0-9_-]{1,31})\s*(?:档|挡|模式)")
+_STATIONS = {"工位", "测点", "站点", "机组", "机台", "产线", "机架"}
+_STATION_TITLE = "(?:" + "|".join(sorted(_STATIONS)) + ")"
+_SUBJECT = re.compile(r"(?:^|[\s,。:、])([a-z0-9_.-]{2,40}|[\u4e00-\u9fff]{2,12})\s*" + _STATION_TITLE)
+_MODE = re.compile(rf"(?<![a-z0-9])([a-z][a-z0-9_-]{{0,31}}){knowledge_table_claims.MODE_POSTFIX.pattern}")
+_MODE_FIELD = re.compile(r"(?<!量化)(?:档位|挡位|模式|工况)\s*[:=为是]\s*([\w-]{1,40})")
 _CELL = re.compile(r"(?<!\S)([A-Z]{1,3})\d{1,7}=")
 _NUMBER = re.compile(r"(?<![a-z0-9.])[+-]?\d+(?:\.\d+)?(?![a-z0-9.])", re.I)
 _VERIFY = re.compile(r"核对|复核|核读|原件|原图|图中|看图|原文")
@@ -85,6 +90,24 @@ def _label(text: str, name: str) -> bool:
     return bool(re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])", _normalise(text)))
 
 
+def _subject_label(text: str, name: str) -> bool:
+    # A longer name can end in the requested one, including across scripts.
+    end = r"(?=$|[^\w-]|在|的|处于|" + _STATION_TITLE + ")"
+    return bool(re.search(r"(?<![\w-])" + re.escape(name) + end, _normalise(text)))
+
+
+def _mode_subject(query: str, mode: str) -> str:
+    """Bind the subject of 'X 在 Y 模式' even if X has no matching row."""
+    question = re.sub(r"^(?:请问|请?查询?|帮我查(?:询)?)\s*[,、]?\s*", "", query)
+    match = _MODE.search(question)
+    if not match or match[1] != mode:
+        return ""
+    name = re.fullmatch(r"(\w[\w.-]{0,39})\s*在\s*", question[:match.start()])
+    if not name or name[1] in _FILLER or name[1] in _STATIONS:
+        return ""
+    return name[1]
+
+
 def _table_heading(header: str) -> bool:
     return "\t" in header and (not _NUMBER.search(header) or table_columns.heading(header.split("\t")))
 
@@ -100,19 +123,33 @@ def _cells(line: str) -> dict[str | int, str]:
     return result
 
 
-_STATIONS = {"工位", "测点", "站点", "机组", "机台", "产线", "机架"}
-_MODES = {"模式", "档位", "挡位"}
 # Recognise the full device span but retain punctuation in order and station IDs.
+_MODEL_SUFFIX = r"[-_]?[a-z][a-z0-9_-]{0,31}"
 _CODE = re.compile(
-    rf"(?<![a-z0-9_.-])(?:{metrics.GPU_PATTERN}|(?:[a-z]{{1,12}}[-_]?)?\d{{1,18}})(?![a-z0-9_.-])"
+    rf"(?<![a-z0-9_.-])(?:{metrics.GPU_PATTERN}|[a-z]{{1,12}}[-_]?\d{{1,18}}(?:{_MODEL_SUFFIX})?|\d{{1,18}})"
+    r"(?![a-z0-9_.-])"
 )
 _IDENTIFIER = re.compile(r".*(?:型号|编号|编码|单号|产品号|设备号)|id")
+_NAMED_CODE = re.compile(rf"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]+)\d{{1,18}}({_MODEL_SUFFIX})?(?![a-z0-9_.-])")
+_NAMED_FIELDS = {"设备", "设备名称", "机型", "产品", "对象", "model", "device", "sku"}
+_NAME_PREFIX = re.compile(r"(?:请问|查(?:询|找|一下|看)?|告诉我|给我|给出|提供|了解|关于|比较|对比|分别|以及|[与和或的在第]|"
+                          r"(?:型号|编号|编码|单号|产品号|设备号|设备|机型|工位)(?:为|是)?)$")
+_MEASURED_UNIT = re.compile(rf"(?:{table_columns.UNIT.pattern}|{metrics.MEASUREMENT_UNIT.pattern})"
+                            rf"(?![a-z0-9]|{knowledge_table_claims.MODE_POSTFIX.pattern})", re.I)
+_QUANTITY = re.compile(r"\s*(?:个|台|件|组|张|卡|次|条|份|页|年|月|天|小时|分钟|秒|核|路|位|倍|瓦|千瓦|"
+                       rf"(?:{_MEASURED_UNIT.pattern})(?![a-z]))", re.I)
+_LEADING_MODE = re.compile(r"(?:^|\s)(?:请问|在)?([\w-]{1,40}?)(?:档位?|挡位?|模式)(?:下|时)?的?$")
+_MODE_END = re.compile(r"(?:在|的|处于|使用)?\s*([\w-]{1,40}?)\s*(?:档位?|挡位?|模式|工况)(?:下|时)?")
+
+
+def _identifier(title, named):
+    return bool(title in _STATIONS or _IDENTIFIER.fullmatch(title) or named and title in _NAMED_FIELDS)
 
 
 def _roles(columns: dict) -> dict:
     return {key: "station" if name in _STATIONS else "mode"
             for key, title in columns.items()
-            if (name := _normalise(title)) in _STATIONS | _MODES}
+            if (name := _normalise(title)) in _STATIONS | knowledge_table_claims.MODE_TITLES}
 
 
 def _markdown_row(part: dict, index: int):
@@ -159,7 +196,8 @@ def _platform_note(part: dict, matches: list[int], excluded) -> int | None:
     return None
 
 
-def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dict, resources: frozenset[str]):
+def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dict,
+                resources: frozenset[str], quantities):
     """Infer abbreviated conditions only from actual label columns of the active tables."""
     labels = {}
     if subject:
@@ -167,11 +205,26 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
     if mode:
         labels["mode"] = {mode}
     titles, products, capacities = set(), set(), {}
-    reading_labels = set()
+    reading_labels, names = set(), set()
+    # Only an exact original subject can turn a loose code into a named
+    # operating point. Counts, row numbers and hardware filters stay separate.
+    simple = {m[0] for m in _CODE.finditer(query) if not _QUANTITY.match(query, m.end())}
+    named = bool(simple or _NAMED_CODE.search(query))
+    label_query = _CODE.sub(r"\g<0> ", _NAMED_CODE.sub(r"\g<0> ", query)) if named else query
     for owner, entry in entries.items():
         for index, part in enumerate(entry["fragments"]):
             excluded = blocked.get((owner, index), ())
             for fact, markdown in _approved_rows(part):
+                row = (metrics.reading_parts(fact) if (named or quantities) and not markdown
+                       and fact not in excluded else None)
+                if row and quantities and _public(fact):
+                    quantities = tuple(q.bind(row[2]) for q in quantities)
+                if (named and row and (name := _normalise(row[0])) in query and (name in simple or _NAMED_CODE.fullmatch(name))
+                        and _public(fact)):
+                    names.add(name)
+                    condition = _normalise(row[1])
+                    if condition and not mode and condition in query and _label(label_query, condition):
+                        labels.setdefault("mode", set()).add(condition)
                 if (resources and not markdown and fact not in excluded
                         and (parts := knowledge_readings.resource_parts(fact))
                         and _resource_terms(_normalise(parts[2])) == resources and _public(fact)):
@@ -188,38 +241,162 @@ def _row_labels(query: str, entries: dict, subject: str, mode: str, blocked: dic
                     continue
                 header, _, body = fact.partition("\n")
                 columns = dict(enumerate(markdown[0])) if markdown else _cells(header)
-                for title in columns.values():
+                if quantities and fact not in excluded and _public(fact):
+                    for title in columns.values():
+                        quantities = tuple(q.bind(title) for q in quantities)
+                identifiers = []
+                for key, title in columns.items():
                     name = _normalise(title)
-                    if name in query and (_IDENTIFIER.fullmatch(name) or name in _STATIONS):
+                    if not _identifier(name, named):
+                        continue
+                    if name in query:
                         titles.add(name)
-                if (subject and mode) or not (roles := _roles(columns)):
+                    if named and fact not in excluded:
+                        identifiers.append(key)
+                roles = {} if subject and mode else _roles(columns)
+                if not roles and not identifiers:
                     continue
                 rows = [dict(enumerate(markdown[1]))] if markdown else map(_cells, body.splitlines())
                 for cells in rows:
+                    for key in identifiers:
+                        value = _normalise(cells.get(key, ""))
+                        if (value in query and (value in simple or _NAMED_CODE.fullmatch(value))
+                                and _public(fact)):
+                            names.add(value)
                     for key, role in roles.items():
                         if (role == "station" and subject) or (role == "mode" and mode):
                             continue
                         value = _normalise(cells.get(key, ""))
-                        if 1 < len(value) <= 40 and value in query and _label(query, value):
+                        bounded = (role == "mode" and len(value) == 1 and value in query
+                                   and re.search(r"(?<!\w)" + re.escape(value) + r"(?=$|\W|档|挡|模式|工况)", label_query))
+                        if bounded or 1 < len(value) <= 40 and value in query and _label(label_query, value):
                             labels.setdefault(role, set()).add(value)
     # Review instructions request a fresh read. They are not a field name or a transfer direction.
     selection = knowledge_products.Selection.parse(_VERIFY.sub(" ", query).strip(), products, capacities)
     candidates = tuple(sorted((v for v in reading_labels if v in query), key=len, reverse=True))
-    return labels, titles, selection, candidates
+    return labels, titles, selection, candidates, names, quantities
 
 
-def _bindings(query: str, titles: set[str]) -> dict[str, set[str]]:
+def _query_codes(query, names, titles):
+    """Replace embedded numeric suffixes in place. Keep only approved names for positive scoping."""
+    codes = {match.end(): match[0] for match in _CODE.finditer(query)
+             if not (match[0].isdecimal() and _MEASURED_UNIT.match(query[match.end():].lstrip()))}
+    named = {}
+    ordered = sorted(names, key=len, reverse=True)
+    for match in _NAMED_CODE.finditer(query):
+        before, end = match.start(), match.end()
+        for name in ordered:
+            if not query.endswith(name, before, end):
+                continue
+            prefix = query[before:end - len(name)]
+            if not prefix or _NAME_PREFIX.search(prefix) or _LEADING_MODE.search(prefix) or prefix in titles:
+                codes[end] = named[end] = name
+                break
+        else:
+            # An unknown name cannot be shortened to a different, numeric-only device.
+            if (not _NAME_PREFIX.search(match[1]) and match[1] not in titles and not _QUANTITY.match(query, end)
+                    and not _MEASURED_UNIT.fullmatch(match[2] or "")):
+                codes[end] = match[0]
+    named.update((end, code) for end, code in codes.items() if code in names)
+    return codes, named
+
+
+def _bindings(query, titles, codes, named) -> dict[str, set[str]]:
     """An explicitly named identifier must refer to the same field across tables."""
     filters = {}
-    for code in _CODE.finditer(query):
-        prefix = query[:code.start()].rstrip().rstrip("为是:=").rstrip()
+    last, previous = 0, ""
+    for end, code in sorted(codes.items()):
+        start = end - len(code)
+        prefix = query[:start].rstrip().rstrip("为是:=").rstrip()
         title = max((name for name in titles if prefix.endswith(name)), key=len, default="")
         if not title and _IDENTIFIER.fullmatch(prefix):
             # The requested column may be missing from every current table.
             title = prefix
+        if not title and end in named:
+            if previous and query[last:start].strip() in (",", "、", "和", "与", "或", "及"):
+                title = previous
+            else:
+                title = next((s for s in _STATIONS if query[end:].lstrip().startswith(s)), "")
         if title:
-            filters.setdefault(title, set()).add(code[0])
+            filters.setdefault(title, set()).add(code)
+        last, previous = end, title
     return filters
+
+
+def _named_mode(selection, headings, labels):
+    """Bind every explicit operating point before ranking either a reading or a row."""
+    supplied = labels.get("mode", set())
+    requested = selection.labels.get("mode", set())
+    if requested and not supplied.intersection(requested):
+        return False
+    start = min(end - len(name) for end, name in selection.named.items())
+    last = max(selection.named)
+    prefix = selection.query[:start].rstrip()
+    tail = selection.query[last:]
+    if len(selection.named) > 1:
+        # Independent arms cannot be flattened into a Cartesian product of
+        # all devices and conditions. Keep only shared, unambiguous qualifiers.
+        between = selection.query[min(selection.named):last]
+        if any(mode in between for mode in requested) or _MODE_END.search(between):
+            return False
+    headings = tuple(filter(None, headings))
+    first, _, title = min(((tail.index(t), -len(t), t) for t in headings if t in tail),
+                          default=(len(tail), 0, ""))
+    leading = _LEADING_MODE.search(prefix)
+    if leading:
+        supplied = {m for m in supplied if m in (leading[1], leading[0].strip())}
+        if not supplied:
+            return False
+        labels["mode"] = supplied
+    elif (prefix and not requested and not selection.bindings and not _NAME_PREFIX.search(prefix)
+          and re.fullmatch(r"[\w-]{1,40}", prefix) and selection.query[start - 1].isspace()):
+        return False
+    if title:
+        # Match explicit postfixes with or without parentheses, including
+        # modes not found anywhere in this edition.
+        suffix = tail[first + len(title):].lstrip(" ,、:([")
+        if marked := _MODE_END.match(suffix):
+            supplied = {m for m in supplied if m in (marked[1], marked[0].strip())}
+            if not supplied:
+                return False
+            labels["mode"] = supplied
+    gap = tail[:first].strip(" ?.。")
+    if selection.named[last].isdecimal() and (gap in ("号", "号的") or gap.startswith("号 ")):
+        gap = gap.removeprefix("号").lstrip()
+    if gap and selection.scope.fields.keys() & {"pp", "tg", "ctx", "concurrency"}:
+        # The load filter checks these against the full original row. Only
+        # the residual words can specify a separate operating point.
+        gap = metrics.reading_identity(gap)
+    if not headings and gap:
+        # A reading may have a unit but no printed metric. Match only a separately
+        # delimited mode and preserve the original empty metric slot.
+        marked = re.match(r".{1,40}?(?:档位?|挡位?|模式)(?:下|时)?的?", gap)
+        gap = marked[0] if marked else gap.rsplit(" ", 1)[0]
+    if station := next((s for s in _STATIONS if gap.startswith(s)), ""):
+        gap = gap[len(station):].strip()
+    if not gap or gap in ("的", "设备", "各档", "各档位"):
+        return True
+
+    matches = {mode for mode in labels.get("mode", ()) if re.fullmatch(
+        r"(?:在|的|处于|使用)?\s*" + re.escape(mode) + r"\s*(?:档位?|挡位?|模式|工况)?(?:下|时)?的?", gap)}
+    if not matches:
+        return False
+    labels["mode"] = matches
+    return True
+
+
+def _reading_matches(selection, reading):
+    """Apply identifier and operating-point constraints before ranking or producing previews."""
+    device, mode, metric = map(_normalise, reading[:3])
+    if selection.named:
+        if selection.bindings.keys() - _NAMED_FIELDS - {"型号", "产品型号", "设备型号"}:
+            return False
+        return device in selection.named.values() and _named_mode(
+            selection, [metric], {"mode": {mode} if mode else set()})
+    if not (_CODE.fullmatch(device) or _NAMED_CODE.fullmatch(device)):
+        return True
+    # An unknown full name or an explicit bare number cannot select a near neighbour.
+    return device in selection.codes.values() or all(_QUANTITY.match(selection.query, end) for end in selection.codes)
 
 
 def _id_matches(title: str, value: str, codes: set[str], scope: metrics.Conditions) -> bool:
@@ -415,11 +592,12 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
     roles = _roles(columns)
     # Resolve a bare code against this table's identifier column only. A code
     # such as B100 may identify a station in one table and a GPU in another.
-    codes = set(_CODE.findall(query))
+    codes = set(selection.codes.values() if selection.codes is not None else _CODE.findall(query))
     codes.difference_update(_CODE.findall(_normalise(_CELL.sub("", lines[0]))))
     codes.difference_update(selection.labels.get("mode", ()))
-    identifiers = [key for key, name in columns.items()
-                   if roles.get(key) == "station" or _IDENTIFIER.fullmatch(_normalise(name))]
+    identifiers = [key for key, name in columns.items() if _identifier(_normalise(name), selection.named)]
+    if selection.named and not identifiers:
+        return
     filters = selection.bindings
     if filters:
         if not filters.keys() <= {_normalise(columns[key]) for key in identifiers}:
@@ -454,8 +632,25 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
         elif selection.resources:
             if _resource_column(columns[key], selection):
                 requested.add(key)
-        elif name and (_label(query, name) or (name.endswith("吞吐量") and name[:-1] in query)):
+        elif name and (_label(query, name) or any(query.startswith(name, end) for end in selection.named)
+                       or name.endswith("吞吐量") and name[:-1] in query):
             requested.add(key)
+    shadowed, measurements = set(), []
+    for quantity in selection.quantities:
+        matches = {k for k, title in columns.items() if k not in dimensions and quantity.names(title)}
+        if not matches:
+            return
+        # Names may repeat with different units. Bind a particular column
+        # only after checking this row's cell, heading and common unit.
+        measurements.append((quantity, matches))
+        rest = query.replace(quantity.metric, " ")
+        shadowed.update(k for k, name in names.items()
+                        if name and k not in matches and k not in dimensions
+                        and name in quantity.metric and not _label(rest, name))
+        requested.update(matches)
+    alternatives = {k for _, group in measurements for k in group}
+    shadowed -= alternatives
+    requested -= shadowed
     if selection.capacity:
         # Keep explicit per-device qualifiers and any unit in the original heading.
         capacities = [k for k, title in columns.items()
@@ -464,6 +659,9 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
         if len(capacities) == 1:
             requested.add(capacities[0])
     if selection.resources and not requested:
+        return
+    if selection.named and ("mode" in roles.values() or requested) and not _named_mode(
+            selection, (names[k] for k in requested), labels):
         return
     scope = selection.scope
     gpu_columns = [key for key, name in names.items() if _GPU_COLUMN.fullmatch(name)]
@@ -512,19 +710,26 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
         if any(not any(column == role and _normalise(cells.get(key, "")) in values
                        for key, column in roles.items()) for role, values in labels.items()):
             continue
+        common = next((cells.get(k, "") for k, name in names.items() if name in {"单位", "unit", "units"}), "")
+        omitted = set(shadowed)
+        if measurements:
+            matching = [{k for k in group & requested
+                         if knowledge_table_claims.compatible(q, columns[k], cells.get(k, ""), common)}
+                        for q, group in measurements]
+            if not all(matching):
+                continue
+            omitted.update(alternatives.difference(*matching))
         required = any if selection.resources else all
-        if requested and not required(cells.get(key) for key in requested):
+        if requested and not required(cells.get(key) for key in requested - omitted):
             continue
         fields, terms = [], []
-        common = next((cells.get(k, "") for k, name in names.items() if name in {"单位", "unit", "units"}), "")
-        omitted = set()
         for key, title in columns.items():
             value = cells.get(key, "")
             if not value:
                 continue
             load = table_columns.load_term(title, value, common)
-            if (requested and key not in requested and key not in dimensions and not load
-                    and (_NUMBER.search(value) or restrict and names[key] not in {"单位", "unit", "units"})):
+            if key in omitted or (requested and key not in requested and key not in dimensions and not load
+                                   and (_NUMBER.search(value) or restrict and names[key] not in {"单位", "unit", "units"})):
                 omitted.add(key)
                 continue
             unit = re.search(r"[（(]([^()（）]+)[）)]", title)
@@ -562,21 +767,42 @@ class _Selection:
     reading_groups: knowledge_readings.ReadingGroups = ()
     reading_scope: metrics.Conditions | None = None
     reading_limits: tuple[frozenset[str], ...] = ()
+    named: dict[int, str] = field(default_factory=dict)
+    codes: dict[int, str] | None = None
+    quantities: tuple[knowledge_table_claims.Quantity, ...] = ()
     _cache: dict[tuple[str, bool, str], str] = field(default_factory=dict, compare=False)
 
     @classmethod
     def parse(cls, query: str, entries: dict | None = None, blocked: dict | None = None) -> _Selection:
         original = normalize("NFKC", query)
         query = metrics.HARDWARE_BOUNDARY.sub(r"\g<0> ", _normalise(query))
-        subjects, modes = _SUBJECT.findall(query), _MODE.findall(metrics.MTP_PATTERN.sub(" ", query))
+        quantities = knowledge_table_claims.lookup(original)
+        subjects = _SUBJECT.findall(query)
+        modes = set(_MODE.findall(metrics.MTP_PATTERN.sub(" ", query)))
+        modes.update(_MODE_FIELD.findall(query))
         subject = subjects[0] if len(subjects) == 1 else ""
-        mode = modes[0] if len(modes) == 1 else ""
+        mode = next(iter(modes)) if len(modes) == 1 else ""
         # Trailing digits in a product code are not the count in “2 显卡”.
         scope = metrics.conditions(_SKU.sub(" 产品编号 ", query))
         resources = _resource_terms(query, gpu=bool(scope.devices or scope.fields.get("cards")))
-        labels, titles, products, reading_labels = _row_labels(
-            query, entries or {}, subject, mode, blocked or {}, resources,
+        labels, titles, products, reading_labels, names, quantities = _row_labels(
+            query, entries or {}, subject, mode, blocked or {}, resources, quantities,
         )
+        codes, named = _query_codes(query, names, titles)
+        # An explicit identifier already binds the row. Requiring a separate
+        # station column would discard a valid model-and-mode match.
+        if mode and not subjects and not (named or scope.devices or scope.models or scope.quant or scope.fields):
+            subject = _mode_subject(query, mode)
+            if subject:
+                labels["station"] = {subject}
+        quantities = knowledge_table_claims.excluding_names(original, quantities, names.union(reading_labels))
+        if quantities and not modes:
+            before = re.sub(r"^(?:请问|请查(?:询)?|查(?:询)?)\s*", "", query[max(named, default=0):].lstrip())
+            after = _normalise(original[quantities[-1].end:]).lstrip(" ,、:([")
+            after = re.sub(r"^(?:的)?(?:型号|机型|产品|设备)\s*[(\[]?", "", after)
+            if marked := _MODE_END.match(before) or _MODE_END.match(after):
+                mode = marked[1]
+                labels["mode"] = {mode}
         # A named station before a known mode or after "at" must constrain
         # all sources, even if its reading is on a page outside the tables.
         if (not subject and "station" not in labels and len(labels.get("mode", ())) == 1
@@ -600,7 +826,8 @@ class _Selection:
         if resources:
             question, limits = metrics.reading_quantizations(query, knowledge_readings.resource_question, reading_labels)
             reading, groups = knowledge_readings.resource_query(question, scope, reading_labels, bool(limits))
-        return cls(query, scope, subject, mode, labels, _bindings(query, titles), resources, products,
+        return cls(query, scope, subject, mode, labels, _bindings(query, titles, codes, named), resources, products,
+                   named=named, codes=codes, quantities=quantities,
                    device_fields=fields, capacity=capacity, reading_labels=reading_labels,
                    reading_query=reading, reading_groups=groups, reading_limits=limits,
                    reading_scope=scope.reading_conditions() if resources else None)
@@ -636,6 +863,14 @@ class _Selection:
 
     def _project(self, text: str, markdown=None, stamp: str = "") -> str:
         subject, mode, scope = self.subject, self.mode, self.scope
+        if (self.codes or self.quantities) and (reading := metrics.reading_parts(text)):
+            if self.codes and not _reading_matches(self, reading):
+                return ""
+            if self.quantities:
+                if mode and _normalise(reading[1]) != mode:
+                    return ""
+                if not all(knowledge_table_claims.compatible(q, *reading[2:]) for q in self.quantities):
+                    return ""
         if self.resources and not (markdown or subject or mode or self.labels):
             if parts := knowledge_readings.resource_parts(text):
                 if (_resource_terms(_normalise(parts[2])) != self.resources or not self.products.allows(text)
@@ -677,7 +912,7 @@ class _Selection:
         table = markdown or len(lines) > 1 and _table_heading(header)
         heading = (not table and len(lines) > 1 and bool(subject or mode) and not _NUMBER.search(header)
                    and (len(units) == 1 or _SUBJECT.fullmatch(_normalise(header)) is not None))
-        inherited = heading and subject and _label(header, subject)
+        inherited = heading and subject and _subject_label(header, subject)
         if table:
             # Conditions such as “卡数 2” only exist after binding each cell to
             # its column. Never reject the flattened header and body up front.
@@ -721,9 +956,9 @@ class _Selection:
                     continue
                 if subject and any(name != subject for name in _SUBJECT.findall(_normalise(clause))):
                     continue
-                if subject and not _label(clause, subject):
+                if subject and not _subject_label(clause, subject):
                     if (i and mode and re.match(r"在\s*" + re.escape(mode), _normalise(clause))
-                            and _label(clauses[i - 1], subject)):
+                            and _subject_label(clauses[i - 1], subject)):
                         clause = f"{subject} {clause}"
                     elif not (inherited and mode and re.match(re.escape(mode) + r"(?![a-z0-9])", _normalise(clause))):
                         continue
@@ -739,10 +974,12 @@ class _Selection:
             matches[:0] = [header] if heading else context
         return "\n".join(matches)
 
-    def eligible(self, entry: dict) -> bool:
+    def eligible(self, entry: dict, accepts_record=None) -> bool:
+        if accepts_record is None:
+            accepts_record = metrics.record_filter(self.query, self.quantities)
         for part in entry["fragments"]:
             if (not (self.subject or self.mode or self.products.skus or self.products.malformed)
-                    and any(self.scope.matches(row) for row in part.get("records", []))):
+                    and any(self.scope.matches(row) and accepts_record(row) for row in part.get("records", []))):
                 return True
             if any(self.focus(fact, markdown, entry.get("stamp", "")) for fact, markdown in _approved_rows(part)):
                 return True
@@ -1016,7 +1253,8 @@ def search(settings: MaterialSettings, head: Head, entries: dict[str, dict], que
     selection = _Selection.parse(query, entries, blocked)
     text = selection.query
     scope = selection.scope
-    eligible = {key: entry for key, entry in entries.items() if selection.eligible(entry)}
+    accepts_record = metrics.record_filter(query, selection.quantities)
+    eligible = {key: entry for key, entry in entries.items() if selection.eligible(entry, accepts_record)}
     visual = {}
     if text and not selection.products.malformed and preview_candidates.enabled():
         visual = {key: entry for key, entry in entries.items()
@@ -1028,15 +1266,18 @@ def search(settings: MaterialSettings, head: Head, entries: dict[str, dict], que
     # Never report or re-read measurements for such a platform-only request.
     measurements = not (selection.resources or selection.platform_request) or bool(_MEASURED_VALUES.search(text))
     platform_query = not measurements and _platform_query(selection)
-    records = {} if selection.subject or selection.mode or selection.products.skus else metrics.distinct(
-        eligible, scope, for_platform=platform_query,
-    )
+    # An otherwise matching row can be contradicted by the very value we would filter out.
+    records = {}
+    if not (selection.subject or selection.mode or selection.products.skus or selection.products.malformed):
+        records = metrics.distinct(entries if selection.quantities else eligible, scope, for_platform=platform_query)
+        if selection.quantities:
+            records = {name: [row for row in rows if accepts_record(row)] for name, rows in records.items()}
     # Rank collections by their strongest matching chart, keeping all rows
     # within each collection for deduplication and coverage calculations.
     scores = {}
     for score, owner, index in ranked:
         entry = eligible[owner]
-        if any(scope.matches(row) for row in entry["fragments"][index].get("records", ())):
+        if any(scope.matches(row) and accepts_record(row) for row in entry["fragments"][index].get("records", ())):
             scores.setdefault(entry["dataset"], score)
     records = dict(sorted(records.items(), key=lambda pair: -scores.get(pair[0], 0)))
     groups = {name for name, rows in records.items() if rows}

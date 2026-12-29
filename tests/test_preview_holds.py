@@ -4,6 +4,8 @@ from time import time_ns
 
 import pytest
 
+from tests.document_inputs import mock_upload
+from tests.portable_materials import localize
 from tests.preview_upgrade import _legacy_rollback, _sample_image as _image
 from tests.test_knowledge_files import _pdf, _picture
 from tests.test_knowledge_store import _ID, _OTHER, _PATH, _publish, _request, _withdraw, repo
@@ -11,7 +13,7 @@ from vastarmorai_mcp_materials import database
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.materials_sync import (
     backup, catalog, knowledge_store as store, knowledge_worker, ownership, preview_refs as refs, preview_store as previews,
-    repository, schema,
+    repository, schema, veto,
 )
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
@@ -78,12 +80,14 @@ def test_later_veto_blocks_earlier_reference_and_alias_but_preserves_text(repo, 
 
 def test_later_pdf_segment_only_vetoes_the_same_page(repo):
     item = dict(_request(repo, data=_pdf()), name="report.pdf", related={})
+    item.update(mock_upload(item["name"], item["data"]))
     item["fragments"] = [
         {"location": f"PDF 第 {n} 页", "text": "测试", "facts": ["事实甲"], "visual": True} for n in (1, 2)
     ]
     _publish(repo, item)
     original = repo.head()
     later = dict(_request(repo, data=_pdf()), name="report.pdf", related={})
+    later.update(mock_upload(later["name"], later["data"]))
     later["fragments"] = [*item["fragments"], {"location": "PDF 第 2 页 第 3 段", "text": "补充",
                                                "facts": ["事实乙"], "approved": ["事实乙"]}]
     _publish(repo, later)
@@ -97,7 +101,9 @@ def test_later_pdf_segment_only_vetoes_the_same_page(repo):
     assert not store.preview_blocked(holds, "0" * 64, "PDF 第 2 页")
 
 
-def test_withdrawal_covers_older_alias_of_html_attachment(repo):
+def test_withdrawal_covers_older_alias_of_html_attachment(repo, tmp_path):
+    from tests.test_materials_reviews import _export
+
     data = _picture()
     _publish(repo, _image(repo, data, _OTHER))
     original = repo.head()
@@ -108,6 +114,9 @@ def test_withdrawal_covers_older_alias_of_html_attachment(repo):
     repo.rollback(original.active)
     assert list(repo.snapshot().knowledge) == [_OTHER]
     assert previews.stats(Intake(repo), "model")["denied"] == 1
+    moved = _export(repo, tmp_path, version=original.active)
+    assert list(moved.snapshot().knowledge) == [_OTHER]
+    assert previews.stats(Intake(moved), "model")["denied"] == 1
 
 
 def test_veto_precedes_cutover_and_invalidates_cached_view(repo):
@@ -343,6 +352,7 @@ def test_retained_withdrawal_applies_to_related_image_without_local_fact_keys(re
     restored = repository.Repository(repo.path.parent / "portable.sqlite3")
     backup.export_database(repo.path, restored.path)
     assert not restored.maintenance(store.HOLD_RECORD) and not ownership.registration(restored.path)
+    localize(restored.path)
     restored.initialize(repo.path.parent / "absent")
     assert previews.stats(Intake(restored), "model")["denied"] == 1
 
@@ -381,7 +391,7 @@ def test_old_valid_marker_does_not_undo_an_intervening_veto(repo):
 
 
 @pytest.mark.parametrize("single", [True, False])
-def test_local_hold_record_never_enters_portable_exports(repo, single, tmp_path):
+def test_only_the_bound_denial_leaves_the_local_hold_record(repo, single, tmp_path):
     legacy, _ = _legacy_rollback(repo)
     repo.initialize(repo.path.parent / "absent")
     assert legacy in repo.maintenance(store.HOLD_RECORD)
@@ -389,7 +399,9 @@ def test_local_hold_record_never_enters_portable_exports(repo, single, tmp_path)
     backup.export_database(repo.path, output, version=repo.head().active if single else None)
     with database.reader(output) as db:
         assert not db.execute("SELECT content FROM maintenance WHERE name=?", (store.HOLD_RECORD,)).fetchone()
-    assert legacy.encode() not in output.read_bytes()
+        veto.validate(db, portable=True)
+        assert any(legacy in keys for keys in veto.index(db).manual.values())
+    assert "事实乙".encode() not in output.read_bytes()
 
 
 def test_partial_local_record_cannot_restore_a_preview(repo):

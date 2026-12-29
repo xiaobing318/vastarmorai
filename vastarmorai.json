@@ -1,6 +1,6 @@
 {
   "$schema": "./vastarmorai.schema.json",
-  "configurationVersion": 5,
+  "configurationVersion": 6,
   "publicUrl": "https://chat.vastarmorai.com/",
   "llamaServer": {
     "installDirectory": "../llama.cpp-bin",

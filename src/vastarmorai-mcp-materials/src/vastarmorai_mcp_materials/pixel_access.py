@@ -12,7 +12,7 @@ import anyio
 import httpx
 
 from . import knowledge_verify
-from .fragment_scope import frame_key
+from .fragment_scope import frame_key, serving_copy
 
 _PATH = "/vastarmorai/internal/knowledge/previews/pixels"
 _LIMIT = 32_768
@@ -24,12 +24,16 @@ def _digest(value) -> str:
 
 def source(owner, item, index) -> str:
     """The owner, original, member and physical frame must all match the active projection."""
+    if "frameSet" in item:
+        item = serving_copy(item)
     part = item["fragments"][index]
     if "binding" in item:
         original = ["official", item["binding"]]
     else:
         assets = [[a["name"], a["digest"]] for a in item.get("relatedDigests", ())]
         original = ["knowledge", item.get("id"), item.get("dataset"), item["name"], item["digest"], assets]
+        if "frameSeal" in item:
+            original.append(item["frameSeal"])
     return _digest([owner, original, index, frame_key(part), part["location"], part.get("pixelDigest")])
 
 
