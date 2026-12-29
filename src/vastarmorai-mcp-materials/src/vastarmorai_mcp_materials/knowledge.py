@@ -96,16 +96,23 @@ def _subject_label(text: str, name: str) -> bool:
     return bool(re.search(r"(?<![\w-])" + re.escape(name) + end, _normalise(text)))
 
 
-def _mode_subject(query: str, mode: str) -> str:
-    """Bind the subject of 'X 在 Y 模式' even if X has no matching row."""
+_SUBJECT_MODE = re.compile(
+    r"(?:(\w[\w.-]{0,39}?)\s*)?在\s*([\w-]{1,40}?)" + knowledge_table_claims.MODE_POSTFIX.pattern
+)
+
+
+def _mode_context(query: str) -> tuple[str, str]:
+    """Bind X and Y in 'X 在 Y 模式' independently of the available originals."""
     question = re.sub(r"^(?:请问|请?查询?|帮我查(?:询)?)\s*[,、]?\s*", "", query)
-    match = _MODE.search(question)
-    if not match or match[1] != mode:
-        return ""
-    name = re.fullmatch(r"(\w[\w.-]{0,39})\s*在\s*", question[:match.start()])
-    if not name or name[1] in _FILLER or name[1] in _STATIONS:
-        return ""
-    return name[1]
+    if not (match := _SUBJECT_MODE.match(question)):
+        return "", ""
+    name = match[1] or ""
+    return "" if name in _FILLER or name in _STATIONS else name, match[2]
+
+
+def _mode_label(text: str, mode: str) -> bool:
+    return bool(re.search(r"(?:^|[^\w-]|在|使用|处于)" + re.escape(mode)
+                          + r"(?=$|[^\w-]|档|挡|模式|工况|下|时|的)", _normalise(text)))
 
 
 def _table_heading(header: str) -> bool:
@@ -376,6 +383,8 @@ def _named_mode(selection, headings, labels):
         gap = gap[len(station):].strip()
     if not gap or gap in ("的", "设备", "各档", "各档位"):
         return True
+    if tagged := _MODE_FIELD.fullmatch(gap):
+        return tagged[1] in supplied
 
     matches = {mode for mode in labels.get("mode", ()) if re.fullmatch(
         r"(?:在|的|处于|使用)?\s*" + re.escape(mode) + r"\s*(?:档位?|挡位?|模式|工况)?(?:下|时)?的?", gap)}
@@ -590,6 +599,13 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
     if not columns:
         return
     roles = _roles(columns)
+    if "subject" in selection.labels:
+        # An unqualified subject may be a station or a named product. A
+        # remark, order number or value in another column cannot prove it.
+        for key, heading in columns.items():
+            name = _normalise(heading)
+            if name in _STATIONS or knowledge_table_claims.SUBJECT.fullmatch(name):
+                roles[key] = "subject"
     # Resolve a bare code against this table's identifier column only. A code
     # such as B100 may identify a station in one table and a GPU in another.
     codes = set(selection.codes.values() if selection.codes is not None else _CODE.findall(query))
@@ -610,7 +626,7 @@ def _table(lines: list[str], selection: _Selection, markdown=None) -> Iterable[t
         if bare := codes - parameters:
             filters = {None: bare}
     labels = {role: values for role, values in selection.labels.items() if role in roles.values()}
-    if selection.subject and "station" not in labels:
+    if selection.subject and not labels.keys() & {"station", "subject"}:
         return
     if selection.mode and "mode" not in labels:
         return
@@ -780,6 +796,9 @@ class _Selection:
         subjects = _SUBJECT.findall(query)
         modes = set(_MODE.findall(metrics.MTP_PATTERN.sub(" ", query)))
         modes.update(_MODE_FIELD.findall(query))
+        context, operating = _mode_context(query)
+        if operating:
+            modes.add(operating)
         subject = subjects[0] if len(subjects) == 1 else ""
         mode = next(iter(modes)) if len(modes) == 1 else ""
         # Trailing digits in a product code are not the count in “2 显卡”.
@@ -792,12 +811,13 @@ class _Selection:
         # An explicit identifier already binds the row. Requiring a separate
         # station column would discard a valid model-and-mode match.
         if mode and not subjects and not (named or scope.devices or scope.models or scope.quant or scope.fields):
-            subject = _mode_subject(query, mode)
-            if subject:
-                labels["station"] = {subject}
+            if context and operating == mode:
+                subject = context
+                labels.pop("station", None)
+                labels["subject"] = {subject}
         quantities = knowledge_table_claims.excluding_names(original, quantities, names.union(reading_labels))
         if quantities and not modes:
-            before = re.sub(r"^(?:请问|请查(?:询)?|查(?:询)?)\s*", "", query[max(named, default=0):].lstrip())
+            before = re.sub(r"^(?:请问|请查(?:询)?|查(?:询)?)\s*", "", query[max(named or codes, default=0):].lstrip())
             after = _normalise(original[quantities[-1].end:]).lstrip(" ,、:([")
             after = re.sub(r"^(?:的)?(?:型号|机型|产品|设备)\s*[(\[]?", "", after)
             if marked := _MODE_END.match(before) or _MODE_END.match(after):
@@ -863,7 +883,8 @@ class _Selection:
 
     def _project(self, text: str, markdown=None, stamp: str = "") -> str:
         subject, mode, scope = self.subject, self.mode, self.scope
-        if (self.codes or self.quantities) and (reading := metrics.reading_parts(text)):
+        reading = metrics.reading_parts(text) if self.codes or self.quantities else None
+        if reading:
             if self.codes and not _reading_matches(self, reading):
                 return ""
             if self.quantities:
@@ -901,7 +922,8 @@ class _Selection:
             source = metrics.conditions(text)
             if source.devices or source.models or "显卡" in text:
                 return ""
-        if not (subject or mode or identifiers or self.labels or scope.fields or scope.topic
+        plain_lookup = self.quantities and not reading
+        if not (subject or mode or identifiers or self.labels or scope.fields or scope.topic or plain_lookup
                 or self.resources or markdown or "\t" in text):
             return text
         lines = text.splitlines()
@@ -946,13 +968,19 @@ class _Selection:
             ):
                 clauses = [line]
             for i, clause in enumerate(clauses):
+                if plain_lookup and not table:
+                    if not knowledge_table_claims.matches_text(self.quantities, clause):
+                        continue
+                    if self.codes and not (identifiers or scope.fields) and not any(
+                            _subject_label(clause, code) for code in self.codes.values()):
+                        continue
                 if not table and self.resources and not scope.hardware_topic and not _resource_statement(clause, self):
                     continue
                 if not table and any(not any(_label(clause, label) for label in group)
                                      for role, group in self.labels.items()
                                      if not (subject if role == "station" else mode)):
                     continue
-                if mode and not _label(clause, mode):
+                if mode and not _mode_label(clause, mode):
                     continue
                 if subject and any(name != subject for name in _SUBJECT.findall(_normalise(clause))):
                     continue

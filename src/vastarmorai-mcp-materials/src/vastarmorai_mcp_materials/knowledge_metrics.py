@@ -631,6 +631,12 @@ def _model_labels(text: str):
     # Do not let a GPU, a quantization or an input length extend the software name.
     text = _PAIRED_VERSION.sub(r"\1-\2", text)
     masked = _PRESET_BOUNDARY.sub(lambda m: "," * len(m[0]), text)
+    # A chart percentile is not a second software version. Leave model
+    # components such as Cedar-P50 and explicit "模型 P50" intact.
+    if "p50" in masked and any(re.search(term, text) for term in _METRIC_TERMS.values()):
+        masked = re.sub(r"(?<![a-z0-9_-])p50(?![a-z0-9_-])",
+                        lambda m: m[0] if re.search(r"(?:模型|model)\s*[:为是]?\s*$", text[:m.start()]) else ",,,",
+                        masked)
     for label in _PRESET.finditer(masked):
         # A leading chart heading can precede the preset in a tool query.
         # Keep explicit model names, internal words and hyphenated names intact.
@@ -1085,7 +1091,9 @@ def identity(row: dict) -> tuple:
 
 
 _OTHER_STAT = re.compile(
-    r"平均|均值|峰值|最大值|最小值|极值|百分位|\b(?:average|avg|mean|min|max|p(?!50)\d+)\b", re.I,
+    r"平均|均值|峰值|最[大小高低]|极[值大小]|分位|"
+    r"(?<![a-z0-9_-])(?:average|avg|mean|min(?:imum)?|max(?:imum)?|peak|percentile|"
+    r"p(?!50(?![.\d]))\d+(?:\.\d+)?)(?![a-z0-9_-])", re.I,
 )
 _CHART_LABELS = {
     key: re.compile(rf"(?:{_COUNT}卡)?(?:原生)?(?:{title}|{_METRIC_TERMS[key]})"
@@ -1108,6 +1116,8 @@ def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
     if not quantities:
         return lambda row: True
     non_median = _OTHER_STAT.search(query)
+    leading = {key for key, pattern in _METRIC_TERMS.items()
+               if re.search(pattern, query, re.I)} if not quantities[0].prefix else set()
 
     def matches(row):
         names = row["gpu"], row["model"]
@@ -1119,8 +1129,16 @@ def record_filter(query: str, quantities=None) -> Callable[[dict], bool]:
             if (not q.metric and q.value[1].lower() == "k" and row["split"] == f"throughput_{q.value[0]}k"
                     and re.search(r"(?:^|\d|throughput|延迟|吞吐量?)\s*$", query[:q.start], re.I)):
                 continue
+            if non_median:
+                return False
+            # A leading number has no heading to its left. Only one explicit
+            # metric in the question can identify what is being checked.
+            if not q.prefix:
+                if leading != {metric} or not q.matches(str(row["median"]), METRICS[metric][1]):
+                    return False
+                continue
             title = _CHART_LABELS[metric].search(q.prefix)
-            if non_median or not title or not claims.compatible(
+            if not title or not claims.compatible(
                     q.bind(title[0]), title[0], str(row["median"]), METRICS[metric][1]):
                 return False
         return True

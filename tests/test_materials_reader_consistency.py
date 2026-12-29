@@ -14,18 +14,37 @@ from vastarmorai_service_manager.materials_sync import (
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 
 
+def _original(repo, owner, name, text):
+    item = _request(repo, identifier=owner, data=text.encode())
+    views = knowledge_files.iter_fragments(name, item["data"], manual=True)
+    item.update(name=name, related={}, fragments=[knowledge_understand.extract(view) for view in views])
+    return accepted(item)
+
+
+def test_two_readers_return_only_the_original_with_the_requested_measurement(repo):
+    text = "甲泵 静音 功率为 9 W"
+    _publish(repo, _original(repo, _ID, "a.txt", text),
+             _original(repo, _OTHER, "b.csv", "型号,工况,功率(W)\n乙泵,静音,12"))
+    settings = MaterialSettings(repo.path.parent, 5, 10, 6000, 24000, database=repo.path)
+    readers = (DatabaseIndex(settings), DatabaseIndex(settings))
+    for query, owner in (("功率为9瓦的型号", _ID), ("功率为12 W 的型号", _OTHER),
+                         ("甲泵在静音模式下功率是多少", _ID), ("乙泵在静音模式下功率是多少", _OTHER),
+                         ("功率为11 W 的型号", None), ("丙泵在静音模式下功率是多少", None)):
+        for index in readers:
+            with preview_candidates.capture() as candidates:
+                result = index.search_knowledge(query)
+            assert [ref["owner"] for ref in candidates] == ([owner] if owner else [])
+            assert len(result["results"]) == len(candidates)
+            if owner == _ID:
+                assert result["results"][0]["content"] == text
+
+
 def test_both_readers_retire_duplicate_previews_when_a_conflict_returns(repo):
     reading = "A1 · 低速 · 流量: 3 mL/s"
     disputed = "对象,档位,流量(mL/s)\nA1,低速,6"
 
-    def original(owner, name, text):
-        item = _request(repo, identifier=owner, data=text.encode())
-        views = knowledge_files.iter_fragments(name, item["data"], manual=True)
-        item.update(name=name, related={}, fragments=[knowledge_understand.extract(view) for view in views])
-        return accepted(item)
-
     duplicate = "3" * 32
-    _publish(repo, original(_OTHER, "a.txt", reading), original(duplicate, "b.md", "\n" + reading))
+    _publish(repo, _original(repo, _OTHER, "a.txt", reading), _original(repo, duplicate, "b.md", "\n" + reading))
     settings = MaterialSettings(repo.path.parent, 5, 10, 6000, 24000, database=repo.path)
     readers = {key: DatabaseIndex(settings) for key in ("left", "right")}
     intake = Intake(repo)
@@ -56,11 +75,11 @@ def test_both_readers_retire_duplicate_previews_when_a_conflict_returns(repo):
                 issued.append((key, item["ref"]))
 
     check(conflict=False)
-    _publish(repo, original(_ID, "c.csv", disputed))
+    _publish(repo, _original(repo, _ID, "c.csv", disputed))
     check(conflict=True)
     _withdraw(repo)
     check(conflict=False)
-    _publish(repo, original(_ID, "c.csv", disputed))
+    _publish(repo, _original(repo, _ID, "c.csv", disputed))
     check(conflict=True)
 
 

@@ -5,11 +5,11 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from unicodedata import normalize
 
-from . import knowledge_metrics as metrics, markdown_tables, table_columns
+from . import knowledge_metrics as metrics, knowledge_readings, markdown_tables, table_columns
 from .terms import _normalise
 
 
-_SUBJECT = re.compile(r"(?:产品|设备)?型号|机型|产品|设备|对象|sku|model|device", re.I)
+SUBJECT = re.compile(r"(?:产品|设备)?型号|机型|产品|设备|对象|sku|model|device", re.I)
 MODE_TITLES = frozenset({"模式", "档位", "挡位", "工况", "条件", "mode", "condition"})
 _START = {"起算点", "起算日", "起算时间"}
 _ADDRESS = re.compile(r"([A-Z]{1,3})([1-9]\d{0,6})=")
@@ -73,6 +73,9 @@ class Quantity:
             return replace(self, metric=key)
         return self
 
+    def matches(self, number: str, unit: str) -> bool:
+        return self.value == _quantity(number, unit)
+
     def names(self, title: str) -> bool:
         metric, _ = table_columns.measurement_title(normalize("NFKC", title))
         return bool(self.metric and self.metric == metric.casefold())
@@ -93,7 +96,7 @@ def lookup(query: str) -> tuple[Quantity, ...]:
             if match.start() in lengths:
                 continue
         before = query[:match.start()].casefold().rstrip(" :=为是")
-        if before and not table_columns.is_load(before, unit):
+        if not table_columns.is_load(before, unit):
             selected.append(Quantity(before, _quantity(match[1], unit), *match.span()))
     return tuple(selected)
 
@@ -130,7 +133,33 @@ def compatible(lookup: Quantity, title: str, value: str, unit: str = "") -> bool
     if not match:
         return False
     units = {symbol for symbol in (match[2], header, unit) if symbol}
-    return bool(units) and all(_quantity(match[1], symbol) == lookup.value for symbol in units)
+    return bool(units) and all(lookup.matches(match[1], symbol) for symbol in units)
+
+
+def matches_text(quantities: tuple[Quantity, ...], source: str) -> bool:
+    """A flat line can prove one terminal reading, never a join across subjects."""
+    text = knowledge_readings.comparison_sentence(normalize("NFKC", source))
+    if not text or "," in text:
+        return False
+    if assignment := knowledge_readings.terminal_value(text):
+        label, unit, value = assignment
+    elif (match := metrics.MEASUREMENT.search(text) or TERMINAL.search(text)):
+        label = text[:match.start()].rstrip()
+        if not label or label[-1] in ":=<>!≤≥≠≈~±":
+            return False
+        value, unit = match.groups()
+    else:
+        return False
+    label = _normalise(label)
+    for q in quantities:
+        if not q.matches(value, unit):
+            return False
+        # A longer label such as rated power must not satisfy a shorter
+        # field merely because both end with the same word.
+        metric = q.metric or q.bind(label).bind(label.rsplit(" ", 1)[-1]).metric
+        if not metric or not label.endswith(metric) or not _METRIC_START.search(label[:-len(metric)]):
+            return False
+    return True
 
 
 def _cells(fact: str, row: int):
@@ -169,7 +198,7 @@ def measurement(fact: str, row: int):
     subject = condition = title = field = ""
     temporal = False
     for label, value in zip(labels, values, strict=True):
-        if _SUBJECT.fullmatch(label):
+        if SUBJECT.fullmatch(label):
             if subject:
                 return
             subject = value

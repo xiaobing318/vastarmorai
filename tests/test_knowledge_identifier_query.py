@@ -79,6 +79,19 @@ def test_device_and_station_names_are_bound_to_their_own_cells(field):
     assert _results(items, f"{field} 青藤82 增强 功率") == {f"{field} 青藤82\t档位 增强\t功率(W) 398 W"}
 
 
+@pytest.mark.parametrize("field", ["型号", "工位", "设备"])
+@pytest.mark.parametrize("mode", ["ECO", "节能"])
+def test_subject_can_bind_to_the_identifying_column_only(monkeypatch, field, mode):
+    entries = _library(_table("甲泵", 7, field=field, mode=mode),
+                       _table("备用甲泵", 12, field=field, mode=mode, note="甲泵"),
+                       _table("甲泵", 18, field=field, mode="标准"))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+    for subject, owners in [("甲泵", [1]), ("丙泵", []), ("甲泵工位", [1] if field == "工位" else [])]:
+        answer, refs = _search(entries, f"{subject}在{mode}档的功率是多少？")
+        assert [int(p["owner"]) for p in refs] == owners
+        assert len(answer["results"]) == len(owners)
+
+
 def test_trailing_station_and_ambiguous_mode_comparison_do_not_relax_row_filters():
     items = _library(_table("青藤82", 398, field="工位"), _table("82", 177, field="工位"),
                      _table("青藤82", 279), _table("寒松94", 82, mode="节能"))
@@ -204,6 +217,7 @@ def test_measured_values_and_counts_do_not_replace_the_subject(query):
 @pytest.mark.parametrize("semantic", [False, True])
 @pytest.mark.parametrize("form", [
     "{name} 功率（工况：{mode}）", "{name} 功率 档位={mode}",
+    "{name} 工况：{mode} 功率", "{name} 模式={mode} 功率",
     "{name} 功率 {mode}档", "{name} 功率（{mode}档）", "{name} 功率，在{mode}模式下？", "{mode} {name} 功率",
     "请问{name}的功率（{mode}档）", "{mode}档 {name} 的功率", "{name} {mode} 功率",
 ])
@@ -322,6 +336,43 @@ def test_reverse_lookup_requires_the_requested_metric_and_mode(monkeypatch, fmt,
     readings = [_reading("风37", "增强", 135), _reading("风38", "节能", 135), _reading("风39", "—", 135),
                 _entry([volts], approved=[volts]), _reading("风40", "增强", 145)]
     results(table if kinds == "table" else readings if kinds == "reading" else table + readings)
+
+
+@pytest.mark.parametrize("text", ["甲泵 功率为 90 W", "甲泵 功率: 90 W", "甲泵 功率 90 瓦", "甲泵 功率=90 W"])
+@pytest.mark.parametrize("semantic", [False, True])
+def test_plain_readings_share_the_table_and_chart_value_constraints(monkeypatch, text, semantic):
+    entries = _library(_entry([text], visual=False), _entry(["乙泵 功率: 135 W"], visual=False),
+                       _entry(["丙泵 电压: 90 V"], visual=False),
+                       _reading("泵1", "—", 90), _table("泵2", 135),
+                       _entry(["丁泵 额定功率: 90 W"], visual=False))
+    if semantic:
+        monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+    for value, expected in [("90 W", [1, 4]), ("135 W", [2, 5]), ("99 W", []), ("90 V", [])]:
+        reply, previews = _search(entries, f"功率为 {value} 的型号", limit=10)
+        assert sorted(int(p["owner"]) for p in previews) == expected
+        assert len(reply["results"]) == len(expected)
+
+
+@pytest.mark.parametrize("suffix", ["，乙泵 电压为 15 V", "\n乙泵 电压为 15 V", "。乙泵 电压为 15 V"])
+def test_plain_text_never_joins_separate_measurements(monkeypatch, suffix):
+    entries = _library(_entry(["甲泵 功率为 90 W" + suffix], visual=False))
+    monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+    reply, refs = _search(entries, "功率为90 W，电压为15 V 的型号")
+    assert not reply["results"] and not refs
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_plain_text_selects_the_named_value_on_one_line(monkeypatch, semantic):
+    entries = _library(_entry(["风37 增强 功率: 135 W\n风46 增强 功率: 159 W"], visual=False),
+                       _entry(["风38 增强 功率: 135 W"], visual=False))
+    if semantic:
+        monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {(k, 0): 1 for k in entries})
+    for name, expected in (("风37", [1]), ("风38", [2]), ("风46", []), ("风49", [])):
+        reply, refs = _search(entries, f"{name} 增强档功率为135 W")
+        assert [int(p["owner"]) for p in refs] == expected
+        assert len(reply["results"]) == len(expected)
+        if expected:
+            assert reply["results"][0]["content"] == f"{name} 增强 功率: 135 W"
 
 
 @pytest.mark.parametrize("name", ["ZX9", "青藤82", "37"])

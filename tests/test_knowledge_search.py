@@ -586,14 +586,15 @@ def test_neighbor_hit_cannot_bypass_approval_subject_or_mode(monkeypatch, ext):
 
 @pytest.mark.parametrize("name", ["甲泵", "板卡A", "Unit-12", "Rotor"])
 @pytest.mark.parametrize("prefix", ["", "请问", "查询 "])
-def test_explicit_subject_before_mode_selects_only_that_subject(monkeypatch, name, prefix):
-    facts = [f"{name} QUIET 功耗 7 W", f"备用{name} QUIET 功耗 13 W",
-             f"{name}二号 QUIET 功耗 15 W", "另一台 QUIET 功耗 19 W"]
+@pytest.mark.parametrize("mode", ["QUIET", "静音"])
+def test_explicit_subject_before_mode_selects_only_that_subject(monkeypatch, name, prefix, mode):
+    facts = [f"{name} {mode} 功耗 7 W", f"备用{name} {mode} 功耗 13 W",
+             f"{name}二号 {mode} 功耗 15 W", f"另一台 {mode} 功耗 19 W", f"{name} 超静音 功耗 16 W"]
     entries = {"a": _entry(facts)}
     monkeypatch.setattr(knowledge.knowledge_vectors, "score", lambda *args: {("a", 0): 0.99})
-    assert _search(entries, f"{prefix}{name}在 QUIET 模式下功耗是多少？") == facts[0]
-    assert not _search(entries, f"{prefix}未登记在 QUIET 模式下功耗是多少？")
-    assert "19 W" in _search(entries, "请问在 QUIET 模式下功耗是多少？")
+    assert _search(entries, f"{prefix}{name}在 {mode} 模式下功耗是多少？") == facts[0]
+    assert not _search(entries, f"{prefix}未登记在 {mode} 模式下功耗是多少？")
+    assert "19 W" in _search(entries, f"请问在 {mode} 模式下功耗是多少？")
 
 
 @pytest.mark.parametrize("price", ["3820 元/台", "47.5元／件", "单价,492,元/张", "包装（元 / 箱）"])
