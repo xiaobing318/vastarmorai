@@ -80,7 +80,7 @@ H/
 ```powershell
 $env:VASTARMORAI_HOME = "D:\AI\vastarmorai"
 $env:VASTARMORAI_HOME
-& "$env:LOCALAPPDATA\Programs\vastarmorai\0.24.0\vastarmorai-gui.exe"
+& "$env:LOCALAPPDATA\Programs\vastarmorai\0.24.1\vastarmorai-gui.exe"
 Remove-Item Env:VASTARMORAI_HOME -ErrorAction SilentlyContinue
 ```
 
@@ -172,7 +172,7 @@ mv "$HOME/.config/vastarmorai/vastarmorai.conf" \
 
 修改设置只影响之后独立启动的进程。已运行的窗口、监管器及其后续启动的受管服务继续使用原目录。维护助手按各实例登记的目录恢复。
 
-**V6 目录**　[0.24.0](../README.md#选择用户配置) 使用 V6 配置和格式 3 资料库。新部署从空目录初始化。同版恢复前先停服备份，再核对实际配置路径、程序和资料版本。
+**V6 目录**　[0.24.1](../README.md#选择用户配置) 使用 V6 配置和格式 3 资料库。新部署从空目录初始化。同版恢复前先停服备份，再核对实际配置路径、程序和资料版本。
 
 **从旧版切换到 V6**　程序拒绝 V5 及更早配置和旧版目录布局。请先用旧版停服备份，再指定空目录初始化 V6。需要清理旧数据时，先在旧版卸载工具中核对路径及保留范围。详见[选择用户配置](../README.md#选择用户配置)。
 

@@ -297,3 +297,123 @@ async def test_broken_optional_telemetry_never_aborts_usage_or_admission(router,
     router.reader.observe_slots("owner/model", (9001, 202, 2.0), {0: {"is_processing": False}})
     assert router.samples[-1].workers["owner/model"].counts == (10, 75, 20)
     assert not router.reader.reopen
+
+
+async def test_inflight_tokens_are_visible_before_metrics_settle(router, monkeypatch):
+    """A busy slot reports a live buffer alongside seven unused slots with no task fields."""
+    reader = router.reader
+    router.models[0]["status"]["args"].extend(["--sleep-idle-seconds", "-1"])
+    router.models[0]["status"]["args"][6] = "8"
+    reader.live.configure(500)
+    reader._allow_live = True
+    reader._streaming = True
+    monkeypatch.setattr(reader, "_restriction", lambda *_: None)
+    monkeypatch.setattr(reader.live, "alive", lambda *_: True)
+    await router.sample()
+    rows = [{"id": number, "is_processing": False} for number in range(8)]
+    rows[4].update(is_processing=True, id_task=2156, n_prompt_tokens_processed=1653,
+                   n_prompt_tokens_cache=42, params={"generation_prompt": "private"})
+    stream = reader.live._streams["owner/model"]
+    for value in (644, 659):
+        rows[4].update(n_prompt_tokens=1695 + value, next_token=[{"n_decoded": value}])
+        router.clock += .5
+        router.epoch += .5
+        reader.live._publish(stream, rows, router.epoch, router.clock, router.clock + 1)
+    with reader.live.publication(reader.resource_models()) as models:
+        current, = models
+        assert current["liveUsed"] == 2354 and current["liveActive"] == 1
+        assert current["liveGenerationTps"] == 30 and current["livePromptTps"] == 0
+        assert current["generationTps"] is None and current["used"] is None
+        assert "private" not in str(current) and "id_task" not in current
+    assert len(router.samples) == 1
+    assert router.samples[0].workers["owner/model"].counts == (10, 75, 20)
+
+
+@pytest.mark.parametrize("parallel", [[], ["-np", "-1"], ["--parallel=2", "-np", "4"]])
+async def test_passive_slot_count_cannot_authorize_polling(router, monkeypatch, parallel):
+    reader = router.reader
+    reader.live.configure(500)
+    reader._allow_live = reader._streaming = True
+    args = router.models[0]["status"]["args"]
+    index = args.index("--parallel")
+    args[index:index + 2] = parallel
+    args.extend(["--sleep-idle-seconds", "-1"])
+    monkeypatch.setattr(reader, "_restriction", lambda *_: None)
+    await router.sample()
+    reader.observe_slots("owner/model", (9001, 202, 2.0), {
+        i: {"is_processing": False, "n_prompt_tokens": 12} for i in range(2)
+    })
+    rows = await router.sample()
+    with reader.live.publication(rows):
+        assert rows[0]["slots"] == 2 and rows[0]["used"] == 24
+        assert not reader.live._streams and rows[0]["liveStatus"] == "unverified"
+
+
+async def test_live_worker_restriction_survives_reconciliation_and_reconnect(router, monkeypatch):
+    reader = router.reader
+    reader.live.configure(500)
+    reader._allow_live = reader._streaming = True
+    router.models[0]["status"]["args"].extend(["--sleep-idle-seconds", "-1"])
+    seen = []
+
+    def inspect(worker):
+        seen.append(worker)
+        # A config file found on the first check is later removed.
+        return "unverified" if len(seen) == 1 else None
+
+    monkeypatch.setattr(reader, "_restriction", inspect)
+    for _ in range(2):
+        rows = await router.sample()
+        with reader.live.publication(rows):
+            assert rows[0]["liveStatus"] == "unverified" and not reader.live._streams
+        reader.live.revoke()
+    assert len(seen) == 1
+    router.listeners[9001] = (202, 3.0)
+    rows = await router.sample()
+    with reader.live.publication(rows):
+        assert len(seen) == 2 and rows[0]["liveStatus"] == "waiting"
+    assert len(reader.live._streams) == 1
+
+
+async def test_launch_denial_cannot_be_reversed_by_deleting_implicit_config(router, monkeypatch):
+    from vastarmorai_service_manager import resource_capability
+
+    monkeypatch.setattr(resource_capability, "external_config", lambda _: True)
+    reader = router.reader
+    reader._allow_live = resource_capability.allow_at_launch({})
+    reader.live.configure(500)
+    reader._streaming = True
+    router.models[0]["status"]["args"].extend(["--sleep-idle-seconds", "-1"])
+    monkeypatch.setattr(resource_capability, "external_config", lambda _: False)
+    monkeypatch.setattr(reader, "_restriction", lambda *_: None)
+    for _ in range(2):
+        await router.sample()
+        assert not reader.live._streams
+    assert len(router.samples) == 2 and not reader.reopen
+
+
+async def test_stalled_check_does_not_exhaust_accounting_executor(router, monkeypatch):
+    import threading
+
+    reader = router.reader
+    reader.live.configure(500)
+    reader._allow_live = reader._streaming = True
+    router.models[0]["status"]["args"].extend(["--sleep-idle-seconds", "-1"])
+    release, done = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(worker):
+        calls.append(threading.current_thread().name)
+        release.wait(5)
+        done.set()
+        return None
+
+    monkeypatch.setattr(reader, "_restriction", slow)
+    try:
+        for _ in range(3):
+            await router.sample()
+        assert calls == ["resource-capability"] and not reader.live._streams
+        assert len(router.samples) == 3 and not reader.reopen
+    finally:
+        release.set()
+        assert done.wait(2)

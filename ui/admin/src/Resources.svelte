@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { readableError, statusLabel, type Localize } from './api';
+  import ResourceModel from './ResourceModel.svelte';
   import ResourceSettings from './ResourceSettings.svelte';
   import ResourceTrend from './ResourceTrend.svelte';
   import {
-    bytes, currentModel, known, measure, mergeResources, modelKey, modelsWithRates, percent, resourcePolling, resourceReader,
+    bytes, known, liveUntil, measure, mergeResources, modelKey, modelsWithRates, percent, resourcePolling, resourceReader,
     stale, timeOf, trendStart, type Metric, type Model, type Reading, type ResourceReport,
     type MonitorSettings, type MonitorValues,
   } from './resources';
@@ -26,10 +27,24 @@
   const latest = $derived(samples.at(-1));
   const interval = $derived(report?.intervalSeconds ?? 0.5);
   const start = $derived(trendStart(samples, minutes * 60));
-  const withRates = $derived(modelsWithRates(samples, minutes * 60));
+  const liveRates = $derived(modelsWithRates(samples, minutes * 60, 'live'));
+  const nativeRates = $derived(modelsWithRates(samples, minutes * 60, 'native'));
   const hostOld = $derived(!!error || !!report?.stale || stale(latest?.at, now));
   const servicesOld = $derived(!!error || !!report?.servicesStale || stale(report?.servicesAt, now));
   const requestsOld = $derived(!!error || !!report?.requestsStale || stale(report?.requestsAt, now));
+
+  // A settings write or a backed-off poll can outlast a live reading.
+  // Expire it without issuing an extra request or waiting for the next poll.
+  $effect(() => {
+    if (hostOld) return;
+    let until = Infinity;
+    for (const model of latest?.models ?? []) {
+      until = Math.min(until, liveUntil(model, now) ?? Infinity);
+    }
+    if (!Number.isFinite(until)) return;
+    const timer = setTimeout(() => now = Date.now() / 1000, Math.ceil((until - now) * 1000) + 1);
+    return () => clearTimeout(timer);
+  });
 
   let cursor: string | undefined;
   let active = false;
@@ -121,7 +136,6 @@
   });
 
   const load = (n: Reading) => measure(n, '%');
-  const speed = (n: Reading) => measure(n, ' tok/s');
   const traffic = (n: Reading) => bytes(n, true);
   const temperature = (n: Reading) => measure(n, ' °C');
   const watts = (n: Reading) => measure(n, ' W');
@@ -189,27 +203,6 @@
   <div class="res-track" aria-hidden="true" class:unknown={!known(value)}>
     {#if known(value)}<span style:width={Math.max(0, Math.min(value, 100)) + '%'}></span>{/if}
   </div>
-{/snippet}
-
-{#snippet stat(label: string, value: Reading, unit: string)}
-  {#if known(value)}<span>{label} <b>{measure(value, unit)}</b></span>{/if}
-{/snippet}
-
-{#snippet throughput(model: Model, name: string, values: Model | undefined)}
-  {#each ['promptTps', 'generationTps'] as field}
-    {@const prefill = field === 'promptTps'}
-    {@const label = prefill ? t('预填吞吐', 'Prefill throughput') : t('生成吞吐', 'Generation throughput')}
-    <div class="res-cell" class:blue={prefill}>
-      <h4>{label}</h4>
-      {#if values}<strong>{speed(prefill ? values.promptTps : values.generationTps)}</strong>{/if}
-      <ResourceTrend samples={withRates.get(modelKey(model)!) ?? []} timeline={samples}
-        metric={point => prefill ? point.promptTps : point.generationTps}
-        label={name + ' ' + label} format={speed} interval={5} seconds={minutes * 60} />
-      {#if values}
-        <p>{t('原生均值', 'Native average')} {speed(prefill ? values.nativePromptTps : values.nativeGenerationTps)}</p>
-      {/if}
-    </div>
-  {/each}
 {/snippet}
 
 <section class="resource-page">
@@ -365,65 +358,16 @@
 
     <h2 class="res-section">{t('模型与吞吐', 'Models and throughput')}</h2>
     {#each latest.models ?? [] as model (modelKey(model) ?? model)}
-      {@const old = hostOld || stale(model.at, now)}
-      {@const slotOld = hostOld || stale(model.slotsAt, now)}
-      {@const values = currentModel(latest, model) ? model : undefined}
-      {@const used = !slotOld && model.status === 'loaded' ? model.used : null}
-      {@const name = modelTitle(model)}
-      {@const key = modelKey(model)}
-      {@const history = key && withRates.has(key)}
-      {@const compact = !values || !history}
-      <section class="panel res-model" class:compact>
-        <header class="res-row">
-          <h3>{name}</h3>
-          <span class="res-state" class:live={!hostOld && !stale(model.statusAt, now) && model.status === 'loaded'}>{status(model.status)}</span>
-          {#if compact}
-            {@render stat(t('配置总池', 'Configured pool'), model.context, ' tokens')}
-            {@render stat(t('槽位', 'Slots'), model.slots, '')}
-            {@render stat(t('逻辑占用估算', 'Estimated logical use'), used, ' tokens')}
-            {@render stat(t('序列历史高水位', 'Sequence high-water mark'), model.highWater, ' tokens')}
-            {@render stat(t('处理中', 'Active'), values?.active, '')}
-            {@render stat(t('排队', 'Queued'), values?.queued, '')}
-            {@render stat(t('原生预填均值', 'Native prefill average'), values?.nativePromptTps, ' tok/s')}
-            {@render stat(t('原生生成均值', 'Native generation average'), values?.nativeGenerationTps, ' tok/s')}
-          {/if}
-          {@render stamp(model.statusAt, hostOld || stale(model.statusAt, now))}
-          {#if history}
-            <span>{t('吞吐', 'Throughput')} {@render stamp(model.at, old)}</span>
-          {/if}
-          {#if known(model.slotsAt)}
-            <span>{t('占用', 'Usage')} {@render stamp(model.slotsAt, slotOld)}</span>
-          {/if}
-        </header>
-        {#if !compact}
-          <div class="res-model-grid">
-            {@render throughput(model, name, values)}
-            <div class="res-cell">
-              <h4>{t('上下文逻辑占用估算 / 配置总池', 'Estimated logical context use / configured pool')}</h4>
-              <strong>{measure(used)} <small>/ {measure(model.context)}</small></strong>
-              {@render meter(percent(used, model.context))}
-              <p>{t('序列历史高水位', 'Sequence high-water mark')} {measure(model.highWater, ' tokens')}</p>
-              <dl class="res-queue">
-                <div><dt>{t('处理中', 'Active')}</dt><dd>{measure(values?.active)}</dd></div>
-                <div><dt>{t('排队', 'Queued')}</dt><dd>{measure(values?.queued)}</dd></div>
-                <div><dt>{t('槽位', 'Slots')}</dt><dd>{measure(model.slots)}</dd></div>
-              </dl>
-            </div>
-          </div>
-        {:else if history}
-          <details>
-            <summary>{t('查看此前的吞吐趋势', 'Show earlier throughput')}</summary>
-            <div class="res-history">{@render throughput(model, name, undefined)}</div>
-          </details>
-        {/if}
-      </section>
+      {@const key = modelKey(model) ?? ''}
+      <ResourceModel {t} {samples} {now} {hostOld} {model} name={modelTitle(model)} status={status(model.status)}
+        seconds={minutes * 60} liveRates={liveRates.get(key)} nativeRates={nativeRates.get(key)} />
     {:else}
       <p class="panel res-empty">{t('暂无模型采样。', 'No model samples yet.')}</p>
     {/each}
-    {#if withRates.size}
+    {#if latest.models?.some(model => model.role === 'main')}
       <p class="res-note">
-        {t('吞吐按相邻采样的累计 Token 差计算，长请求可能在槽位释放后才计入。原生均值来自模型服务最近一次读数。',
-           'Throughput uses token changes between samples. Long requests may count only after slot release. Native averages come from the last model reading.')}
+        {t('实时速率使用近 3 秒的有效读数，慢采样时使用相邻读数。限频时实时采样周期可能长于页面刷新周期。原生结算可能要到请求结束后才更新。',
+           'Live rates use readings from the last 3 seconds, or adjacent readings at slower intervals. Rate limits can make sampling slower than page refreshes. Native counters may settle only when a request ends.')}
       </p>
     {/if}
   {/if}

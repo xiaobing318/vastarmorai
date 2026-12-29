@@ -62,7 +62,7 @@
   border-bottom: 1px solid var(--line);
   justify-content: flex-start;
 }
-.res-model header .res-stamp { margin-inline-start: auto; }
+.res-model header .res-stamp { font-size: 12px; }
 .res-model header .res-stamp:not(.old)::before { display: none; }
 .res-model header h3 { font-size: 17px; }
 .res-model.compact header { border: 0; }
@@ -170,7 +170,6 @@
   .res-services h3 { grid-column: 1 / -1; }
 }
 @media (max-width: 480px) {
-  .res-model header .res-stamp { margin-inline-start: 0; }
   .res-gpu-mode span { padding-inline: 9px; }
   .res-cell p { font-size: 12px; }
   .res-cell strong { font-size: 19px; }

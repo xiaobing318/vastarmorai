@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 
-from . import processes, resource_models
+from . import processes, resource_capability, resource_models
+from .resource_live import LiveObserver, Target
 from .supervisor_shutdown import remaining
 
 if TYPE_CHECKING:
@@ -79,7 +80,7 @@ def _native_key(sources: list[tuple[str, str]], cwd: Path) -> bytes | None:
     return None
 
 
-def _owned_connection(router: dict, local: tuple, peer: tuple) -> bool:
+def _owned_connection(router: dict, local: tuple, peer: tuple, router_only: bool = False) -> bool:
     # Verify the established TCP four-tuple, rather than trusting a previously
     # probed listening port that another process could acquire before connect.
     if not processes.is_alive(router):
@@ -92,7 +93,11 @@ def _owned_connection(router: dict, local: tuple, peer: tuple) -> bool:
         for conn in root.net_connections(kind=kind):
             if conn.status == psutil.CONN_ESTABLISHED and conn.laddr == peer and conn.raddr == local:
                 return root.is_running() and processes.is_alive(router)
-    peers = {proc.pid: proc for proc in [root, *root.children(recursive=True)]}
+        if router_only:
+            return False
+    peers = {root.pid: root}
+    if not router_only:
+        peers.update((proc.pid, proc) for proc in root.children(recursive=True))
     for conn in psutil.net_connections(kind=kind):
         if (conn.status == psutil.CONN_ESTABLISHED and conn.laddr == peer
                 and conn.raddr == local and conn.pid in peers):
@@ -222,6 +227,10 @@ class UsageSampler:
         self.gaps: set[str] = set()
         self.previous: dict[str, str] = {}
         self._resources = resource_models.ResourceModels()
+        self.live = LiveObserver(self.router)
+        self._allow_live = False
+        self._checked: dict[str, tuple[resource_models.Worker, str | None]] = {}
+        self._streaming = False
         self._resource_changes: set[str] = set()
         self.reopen = False
         self._auth_sources: list[tuple[str, str]] = []
@@ -231,9 +240,11 @@ class UsageSampler:
 
     @classmethod
     def for_path(cls, path: Path, llama_url: str, llama_process_record: dict, run_id: str, *,
-                 llama_args: list[str] | tuple[str, ...] = (), llama_cwd: Path | None = None) -> UsageSampler:
+                 llama_args: list[str] | tuple[str, ...] = (), llama_cwd: Path | None = None,
+                 allow_live: bool = False) -> UsageSampler:
         """Defer all database I/O until the supervisor has started this thread."""
         sampler = cls(Path(path), llama_url, llama_process_record, run_id)
+        sampler._allow_live = allow_live
         if llama_cwd is not None:
             sampler._llama_cwd = llama_cwd
             sampler._auth_sources = _auth_sources(llama_args)
@@ -254,6 +265,7 @@ class UsageSampler:
 
     def stop(self, deadline: float | None = None) -> None:
         self.stopping.set()
+        self.live.configure(None)
         if self.loop is not None and self.wakeup is not None:
             try:
                 self.loop.call_soon_threadsafe(self.wakeup.set)
@@ -300,6 +312,7 @@ class UsageSampler:
         async with httpx.AsyncClient(base_url=self.url, timeout=2.0, trust_env=False, follow_redirects=False,
                                      event_hooks={"request": [self._authorize]} if self._bearer else {}) as client:
             events = asyncio.create_task(self._events(client))
+            observer = asyncio.create_task(self._observe_live())
             try:
                 while not self.stopping.is_set():
                     self.wakeup.clear()
@@ -318,10 +331,37 @@ class UsageSampler:
                     except TimeoutError:
                         pass
             finally:
+                self.live.revoke()
+                observer.cancel()
                 events.cancel()
-                await asyncio.gather(events, return_exceptions=True)
+                await asyncio.gather(events, observer, return_exceptions=True)
                 if not self.reopen:
                     await self._sample(client, final=True)
+
+    async def _observe_live(self) -> None:
+        # A separate connection pool prevents a slow slot response from starving accounting.
+        async with httpx.AsyncClient(base_url=self.url, trust_env=False, follow_redirects=False,
+                                     limits=httpx.Limits(max_connections=2),
+                                     event_hooks={"request": [self._authorize_slots]}) as client:
+            await self.live.run(client)
+
+    async def _authorize_slots(self, request: httpx.Request) -> None:
+        url = request.url
+        valid = request.extensions.get("live_valid")
+        if (url.scheme != "http" or url.host != "127.0.0.1" or (url.port or 80) != self.router_port
+                or url.userinfo or url.path != "/slots" or request.method != "GET"
+                or len(url.params.multi_items()) != 2 or url.params.get("autoload") != "false"
+                or not url.params.get("model") or not valid or not valid()):
+            raise ValueError("Unexpected slot request")
+
+        async def verify(event, info):
+            await self._verify_peer(event, info, router_only=True)
+            if event == "http11.send_request_headers.started" and not valid():
+                raise ValueError("Slot observation expired")
+
+        request.extensions["trace"] = verify
+        if self._bearer:
+            request.headers.update([(b"Authorization", b"Bearer " + self._bearer)])
 
     async def _authorize(self, request: httpx.Request) -> None:
         url = request.url
@@ -334,7 +374,7 @@ class UsageSampler:
         if self._bearer:
             request.headers.update([(b"Authorization", b"Bearer " + self._bearer)])
 
-    async def _verify_peer(self, event: str, info: dict) -> None:
+    async def _verify_peer(self, event: str, info: dict, router_only: bool = False) -> None:
         # httpcore calls this after TCP connect and before writing any HTTP
         # headers. A keep-alive connection retains the already verified peer.
         if event != "connection.connect_tcp.complete":
@@ -346,7 +386,7 @@ class UsageSampler:
             if not peer or peer != ("127.0.0.1", self.router_port) or not local:
                 raise ValueError("Unexpected managed metrics peer")
             for _ in range(3):
-                if await asyncio.to_thread(_owned_connection, self.router, local, peer):
+                if await asyncio.to_thread(_owned_connection, self.router, local, peer, router_only):
                     return
                 await asyncio.sleep(0.01)  # allow the native listener to accept
             raise ValueError("Managed metrics peer ownership not confirmed")
@@ -361,12 +401,16 @@ class UsageSampler:
                     response.raise_for_status()
                     if "text/event-stream" not in response.headers.get("content-type", ""):
                         raise ValueError("unsupported llama model events")
+                    self._streaming = True
                     self.wakeup.set()  # reconcile on connection and reconnection
                     async for line in response.aiter_lines():
                         if line.startswith("data:"):
                             self._model_event(json.loads(line[5:]))
             except (httpx.HTTPError, ValueError, psutil.Error, OSError):
                 pass
+            finally:
+                self._streaming = False
+                self.live.revoke()
             self.gaps.add("")
             self.wakeup.set()
             await asyncio.sleep(_INTERVAL)
@@ -386,10 +430,62 @@ class UsageSampler:
         # two model listings. Its counters still count, but its gauges may be cached.
         if kind == "models_reload":
             self._resource_changes.add("")
+            self.live.revoke()
         elif kind == "model_remove" or status in ("loading", "sleeping", "unloaded"):
             self._resource_changes.add(model)
+            self.live.revoke(model)
         if not isinstance(data, dict) or "progress" not in data:
             self.wakeup.set()
+
+    def _restriction(self, worker: resource_models.Worker) -> str | None:
+        # Native workers may override their environment. Retain only the decision.
+        try:
+            root = psutil.Process(self.router["pid"])
+            child = psutil.Process(worker[1])
+            if not self.live.alive(worker):
+                return "unverified"
+            router_env, worker_env = root.environ(), child.environ()
+            if resource_capability.external_config(router_env) or resource_capability.external_config(worker_env):
+                return "unverified"
+            return resource_capability.restriction(root.cmdline(), child.cmdline(), router_env, worker_env)
+        except (psutil.Error, OSError, ValueError):
+            return "unverified"
+
+    async def _eligibility(self, name: str, worker: resource_models.Worker, args: object) -> str | None:
+        if not self._allow_live:
+            return "unverified"
+        prior = self._checked.get(name)
+        if not prior or prior[0] != worker:
+            # The child reads config.ini once at startup. Never grant an old process
+            # permission merely because a later check no longer finds that file.
+            check = resource_capability.background_check(lambda: self._restriction(worker))
+            reason = await asyncio.wrap_future(check)
+            self._checked[name] = worker, reason
+        else:
+            reason = prior[1]
+        return reason or resource_capability.restriction((), args, {}, {})
+
+    async def _reconcile_live(self, stamp, initial, confirmed, observations) -> None:
+        targets = {}
+        if self._streaming:
+            for row in self._resources.snapshot():
+                name = row["name"]
+                if row["status"] != "loaded":
+                    continue
+                worker = observations[name][0]
+                args = confirmed[name].get("args")
+                # A passive reading can supply a display count even for automatic parallelism.
+                slots = resource_capability.option(args, ("--parallel", "-np"))
+                if not slots or slots != row["slots"] or args != initial[name].get("args"):
+                    continue
+                reason = await self._eligibility(name, worker, args)
+                targets[name] = Target(worker, row["generation"], slots, reason)
+        # Events may arrive during listener or environment verification.
+        if not self._streaming or "" in self._resource_changes:
+            targets.clear()
+        for name in self._resource_changes:
+            targets.pop(name, None)
+        self.live.reconcile(targets, stamp)
 
     async def loaded_models(self) -> dict[str, tuple[int, int, float]] | None:
         """Read fresh residency for placement. None means preloading is still in progress."""
@@ -486,3 +582,11 @@ class UsageSampler:
             self._resources.update(sample, stamp, statuses, confirmed, observations, changes)
         except Exception:
             self._resources.clear()
+        if not final and not self.reopen and not self.stopping.is_set():
+            try:
+                async with asyncio.timeout(1):
+                    await self._reconcile_live(stamp, statuses, confirmed, observations)
+            except Exception:
+                # In particular, never launch more probes behind a stalled filesystem check.
+                self._allow_live = False
+                self.live.revoke()

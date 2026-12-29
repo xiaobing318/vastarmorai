@@ -19,6 +19,7 @@ import psutil
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from ..preset import PRESET_LINE
+from ..resource_slots import index_slots, slot_counters
 from . import reasoning_policy
 from .vision_execution import Execution, digest
 from .embedding_model import _file_digest, _weights
@@ -292,15 +293,7 @@ async def _slot_rows(client: httpx.AsyncClient) -> dict[int, dict]:
     else:
         reply = await client.get("/slots", params={"autoload": "false"}, timeout=2)
         items = reply.raise_for_status().json()
-    if not isinstance(items, list) or not items:
-        raise ValueError("缺少模型槽位信息")
-    states = {}
-    for item in items:
-        if (not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] < 0
-                or item["id"] in states or type(item.get("is_processing")) is not bool):
-            raise ValueError("模型槽位信息无效")
-        states[item["id"]] = item
-    return states
+    return index_slots(items)
 
 
 async def slots(client: httpx.AsyncClient) -> dict[int, bool]:
@@ -309,32 +302,7 @@ async def slots(client: httpx.AsyncClient) -> dict[int, bool]:
 
 async def slot_snapshot(client: httpx.AsyncClient) -> dict[int, dict]:
     """Only forward scheduling counters. Slot text and generation settings stay private."""
-    rows = await _slot_rows(client)
-    # llama.cpp wraps the requested slot modulo the slot count.
-    if rows.keys() != set(range(len(rows))):
-        raise ValueError("模型槽位编号不连续")
-    result = {}
-    busy = set()
-    keys = ("id_task", "n_ctx", "n_prompt_tokens", "n_prompt_tokens_processed", "n_prompt_tokens_cache")
-    for i, row in rows.items():
-        entry = {"id": i, "is_processing": row["is_processing"]}
-        for key in keys:
-            if key in row:
-                if type(row[key]) is not int or row[key] < 0:
-                    raise ValueError("模型槽位计数无效")
-                entry[key] = row[key]
-        if entry["is_processing"]:
-            if "id_task" not in entry or entry["id_task"] in busy:
-                raise ValueError("模型忙槽身份无效")
-            busy.add(entry["id_task"])
-        if "next_token" in row:
-            data = row["next_token"]
-            if (not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict)
-                    or type(data[0].get("n_decoded")) is not int or data[0]["n_decoded"] < 0):
-                raise ValueError("模型解码计数无效")
-            entry["next_token"] = [{"n_decoded": data[0]["n_decoded"]}]
-        result[i] = entry
-    return result
+    return slot_counters(await _slot_rows(client))
 
 
 def observe_slots(vision, worker, rows) -> None:

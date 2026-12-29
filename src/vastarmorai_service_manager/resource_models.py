@@ -9,6 +9,8 @@ import threading
 from time import monotonic, time
 from typing import TYPE_CHECKING
 
+from .resource_capability import option
+
 if TYPE_CHECKING:
     from .analytics import SampleBatch, WorkerReading
 
@@ -25,6 +27,39 @@ _GAUGES = {
 }
 _METRICS = ("promptTps", "generationTps", *_GAUGES.values())
 _FIELDS = ("generation", "slots", "slotsAt", "context", "used", *_METRICS)
+LIVE_METRICS = ("livePromptTps", "liveGenerationTps", "liveActive", "liveUsed", "idleCached", "idleReportedSlots",
+                "livePromptWindowMs", "liveGenerationWindowMs")
+LIVE_FIELDS = frozenset((*LIVE_METRICS, "liveStatus", "liveAt", "liveIntervalMs"))
+LIVE_STATUSES = ("waiting", "live", "partial", "stale", "error", "sleep", "disabled", "unsafe", "unverified")
+
+
+def live_max_age(interval_ms: int) -> float:
+    """Expire live metrics after three target periods, bounded in seconds."""
+    return min(15.0, max(1.5, 3 * interval_ms / 1000))
+
+
+def _live_observed_by(row: dict, at: float) -> dict:
+    if LIVE_FIELDS.isdisjoint(row):
+        return row
+    status = row.get("liveStatus")
+    if row.get("role") != "main" or status not in LIVE_STATUSES:
+        return {key: value for key, value in row.items() if key not in LIVE_FIELDS}
+    stamp, interval = row.get("liveAt"), row.get("liveIntervalMs")
+    observed = type(stamp) in (int, float) and 0 <= stamp <= at
+    active = status in ("live", "partial")
+    if (active and row.get("status") == "loaded" and observed
+            and type(interval) is int and 100 <= interval < 2**53
+            and at <= stamp + live_max_age(interval)):
+        return row
+    if not active and (stamp is None or observed) and all(row.get(key) is None for key in LIVE_METRICS):
+        return row
+    # Keep the real observation time for stale readings, except after a clock rollback.
+    result = {**row, **dict.fromkeys(row.keys() & LIVE_METRICS)}
+    if active:
+        result["liveStatus"] = "stale"
+    if stamp is not None and not observed:
+        result["liveAt"] = None
+    return result
 
 
 def observed_by(rows: list[dict], at: float) -> list[dict]:
@@ -37,7 +72,7 @@ def observed_by(rows: list[dict], at: float) -> list[dict]:
             row = {**row, "at": None, **dict.fromkeys(_METRICS)}
         if (row.get("slotsAt") or 0) > at:
             row = {**row, "slotsAt": None, "slots": None, "used": None}
-        result.append(row)
+        result.append(_live_observed_by(row, at))
     return result
 
 
@@ -46,16 +81,6 @@ def slot_usage(row: dict) -> int:
     decoded = row.get("next_token", [{}])[0].get("n_decoded", 0)
     return max(row.get("n_prompt_tokens", 0),
                row.get("n_prompt_tokens_processed", 0) + row.get("n_prompt_tokens_cache", 0) + decoded)
-
-
-def _option(args: object, flags: tuple[str, str]) -> int | None:
-    if isinstance(args, list):
-        for flag, value in zip(args, args[1:]):
-            if flag in flags and isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
-                number = int(value)
-                if 0 < number < 2**31:
-                    return number
-    return None
 
 
 def _gauges(text: str) -> dict:
@@ -153,8 +178,8 @@ class ResourceModels:
             points[name] = _Point(row, stamp, stamp)
             args = status.get("args")
             # context_length is trained or per-request context depending on the native build.
-            row["context"] = _option(args, ("--ctx-size", "-c"))
-            row["slots"] = _option(args, ("--parallel", "-np"))
+            row["context"] = option(args, ("--ctx-size", "-c"))
+            row["slots"] = option(args, ("--parallel", "-np"))
             if state != "loaded":
                 continue
             if name not in observations or initial.get(name, {}).get("value") != "loaded":

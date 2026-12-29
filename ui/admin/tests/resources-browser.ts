@@ -27,23 +27,35 @@ const config: MonitorSettings = {
 };
 let revision = 1;
 let settingsDown = false;
+let pendingSave: Promise<void> | undefined;
 let checks = 0;
 let tick = 0;
-const epoch = Date.now() / 1000;
+let epoch = 0;
 function snapshot(delta = false): ResourceReport {
   const { windowMinutes, intervalMs } = config.settings;
   const intervalSeconds = intervalMs / 1000;
-  const now = epoch + tick * intervalSeconds;
+  // Collection runs on the wall clock, independently of the browser. A late
+  // poll receives every due sample and an early poll can receive none.
+  const previous = tick;
+  if (!delta) {
+    epoch = Date.now();
+    tick = 0;
+  } else {
+    tick = Math.max(previous, Math.floor((Date.now() - epoch) / intervalMs));
+  }
+  const now = (epoch + tick * intervalMs) / 1000;
   const count = Math.floor(windowMinutes * 60 / intervalSeconds);
+  const size = delta ? Math.min(count, tick - previous) : count;
   const gib = 1024 ** 3;
   return {
     windowMinutes, intervalSeconds, stale: false, cursor: config.revision + '.' + tick,
     snapshotAt: now, reset: !delta, revision: config.revision,
     storage: { state: 'ok', lastWriteAt: now, dropped: 0 },
-    samples: Array.from({ length: delta ? 1 : count }, (_, j) => {
-      const i = count - 1 + tick - (delta ? 0 : count - j - 1);
-      const at = epoch + (i - count + 1) * intervalSeconds;
-      const observed = at - i % Math.round(5 / intervalSeconds) * intervalSeconds;
+    samples: Array.from({ length: size }, (_, j) => {
+      const i = count + tick - size + j;
+      const atMs = epoch + (i - count + 1) * intervalMs;
+      const at = atMs / 1000;
+      const observed = (atMs - i % Math.round(5000 / intervalMs) * intervalMs) / 1000;
       const sleeping = i >= count * .75;
       return {
         at, intervalMs, cpuPercent: i % 100, logicalCpus: 24,
@@ -57,11 +69,16 @@ function snapshot(delta = false): ResourceReport {
         })),
         models: [{
           at: observed, slotsAt: at, statusAt: observed, role: 'main', name: 'demo-model', generation: 'a', status: 'loaded',
-          active: 1, queued: 0, slots: 8, used: 6500, context: 65536, highWater: 3100,
-          generationTps: 12, promptTps: 123, nativePromptTps: 150, nativeGenerationTps: 32,
+          active: 0, queued: 0, slots: 8, used: null, context: 65536, highWater: 3100,
+          generationTps: 0, promptTps: 0, nativePromptTps: 150, nativeGenerationTps: 32,
+          liveStatus: 'live', liveAt: at, liveIntervalMs: intervalMs,
+          livePromptWindowMs: Math.max(3000, intervalMs), liveGenerationWindowMs: Math.max(2500, intervalMs),
+          livePromptTps: measure ? i % 120 : 123, liveGenerationTps: measure ? 12 + i % 7 : 12,
+          liveActive: 1, liveUsed: 6500,
+          idleCached: 2048, idleReportedSlots: 5,
         }, {
           at: observed, statusAt: observed, role: 'main', name: 'sleeping-model', status: sleeping ? 'sleeping' : 'loaded',
-          generation: 'b', generationTps: sleeping ? 999 : 14,
+          generation: 'b', generationTps: sleeping ? 999 : 14, liveStatus: sleeping ? 'sleep' : 'disabled',
         }, { at: observed, statusAt: observed, role: 'embedding', name: 'demo-model',
           status: 'loaded', slots: 4, context: 16384 }],
       };
@@ -102,6 +119,7 @@ window.fetch = async (url, options = {}) => {
       expect(new Headers(options.headers).get('X-CSRF-Token') === 'test', 'No CSRF token');
       const body = JSON.parse(String(options.body));
       if (body.revision !== config.revision) return Response.json({ error: 'stale_revision' }, { status: 409 });
+      if (pendingSave) await pendingSave;
       change(body.settings);
     } else {
       checks++;
@@ -113,10 +131,9 @@ window.fetch = async (url, options = {}) => {
     reads.push(options);
     deltas++;
     if (measure) {
-      tick++;
       report = snapshot(true);
       const response = Response.json(report);
-      sent = performance.now();
+      sent = report.samples?.length ? performance.now() : undefined;
       return response;
     }
     return waiting ?? Response.json({ ...report, reset: false, samples: [] });
@@ -162,14 +179,19 @@ async function exercise() {
     'Context accounting or sleeping metrics are incorrect');
   const compact = page.querySelectorAll('.res-model.compact');
   expect(get('.res-model h3').textContent === '主模型 · demo-model' &&
-    get('.res-model input[aria-label="主模型 · demo-model 预填吞吐"]').ariaValueText?.endsWith('123 tok/s') &&
+    get('.res-model input[aria-label="主模型 · demo-model 实时预填吞吐"]').ariaValueText?.endsWith('123 tok/s') &&
+    get('.res-model input[aria-label="主模型 · demo-model 实时生成吞吐"]').ariaValueText?.endsWith('12 tok/s') &&
+    get('.res-model-grid').textContent?.includes('2,500 ms') &&
+    get('.res-model-grid').textContent?.includes('2,048 tokens') &&
+    get('.res-model-grid').textContent?.includes('5 / 7') &&
+    get('.res-model-grid').textContent?.includes('9.9%') &&
     compact[1]?.querySelector('h3')?.textContent === '嵌入模型 · demo-model',
     'Model titles and throughput labels must distinguish roles even for identical names');
   expect(compact.length === 2 && !compact[1].querySelector('svg') && compact[1].textContent?.includes('16,384 tokens') &&
     compact[1].textContent.includes('槽位 4'), 'Status-only model lost known limits or kept empty charts');
-  get('.res-model details summary').click();
-  await settle();
-  expect(get('.res-model details input').ariaValueText?.endsWith('14 tok/s'), 'Missing historical throughput');
+  get('.res-model.compact details summary').click();
+  await waitFor('.res-model.compact details input');
+  expect(get('.res-model.compact details input').ariaValueText?.endsWith('14 tok/s'), 'Missing historical throughput');
   const rows = document.querySelectorAll('.res-requests tbody tr');
   expect(rows[19]?.textContent?.includes('重启前') && !rows[0]?.textContent?.includes('重启前'),
     'Restored request history should be distinguishable from live rows');
@@ -206,7 +228,15 @@ async function exercise() {
   expect(minutes.value === '1' && seconds.value === '0.1' && apply.disabled, 'Conflict lost draft');
   get('.res-settings .warning button:last-child').click();
   await settle();
+  const saving = Promise.withResolvers<void>();
+  pendingSave = saving.promise;
   apply.click();
+  await waitFor('.res-model .res-stamp.old');
+  expect(get('.res-model').textContent?.includes('实时读数已过期') &&
+    get('.res-model-grid .res-cell:nth-child(2) strong').textContent === '—' &&
+    get('.res-model-grid').textContent?.includes('原生均值 32 tok/s'), 'Live expiry did not survive a delayed settings save');
+  pendingSave = undefined;
+  saving.resolve();
   await waitFor('.res-settings .saved');
   expect(config.settings.windowMinutes === 1 && config.settings.intervalMs === 100, '0.1s did not apply');
   edit(minutes, '2');
@@ -297,6 +327,7 @@ async function exercise() {
 // throttled renderer can delay many callbacks until the same frame.
 async function measureTrends() {
   const layout: number[] = [], frames: number[] = [], ticks: number[] = [];
+  let delivered = 0, largest = 0, missing = 0;
   let hiddenCount = 0, frame = 0, last = performance.now();
   function track() {
     const now = performance.now();
@@ -316,6 +347,11 @@ async function measureTrends() {
     // Force pending layout before recording the DOM update duration.
     document.querySelector('.res-host-grid')!.getBoundingClientRect();
     layout.push(performance.now() - started);
+    const size = report.samples?.length ?? 0;
+    delivered += size;
+    largest = Math.max(largest, size);
+    const expected = report.samples?.at(-1)?.models?.[0].liveGenerationTps;
+    if (get('.res-model-grid .res-cell:nth-child(2) strong').textContent !== expected + ' tok/s') missing++;
     requestAnimationFrame(() => requestAnimationFrame(() => frames.push(performance.now() - started)));
   });
   observer.observe(get('.res-host-grid .res-cell svg path[stroke=currentColor]'), {
@@ -337,10 +373,12 @@ async function measureTrends() {
   const metrics = parent.document.createElement('p');
   metrics.textContent = '6000 samples, 3 GPUs, 10 Hz. Layout ' + summary(layout) +
     '. Two frames ' + summary(frames) + '. Frame interval ' + summary(ticks) +
-    '. Visibility ' + document.visibilityState + ', hidden ' + hiddenCount + ' times.';
+    '. Visibility ' + document.visibilityState + ', hidden ' + hiddenCount + ' times. ' +
+    delivered + ' samples, largest delta ' + largest + ', missing live readings ' + missing + '.';
   parent.document.querySelector('#result')!.after(metrics);
   visibility(true);
   expect(!hiddenCount && frames.length === 100, 'Incomplete foreground measurement');
+  expect(!missing, 'Live readings missing during measurement');
 }
 
 try {

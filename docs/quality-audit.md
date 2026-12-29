@@ -1,18 +1,20 @@
-# 0.24.0 质量审计与回归入口
+# 0.24.1 质量审计与回归入口
 
-本轮比较基准是 `66a6c17d`。在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查。运行记录按实际测量生成，脚本说明本身不能作为通过证据。
+0.24.1 的主模型实时观测以 `348325a5` 为比较基准。0.24.0 的全仓审计使用 `66a6c17d`。以下是复查方法和回归入口，各轮结果以对应源码和安装包的实测记录为准。
+
+在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查，不包含尚未提交的修改。
 
 ```bash
 umask 077
 mkdir -p build/validation
-.venv/bin/python -IB tests/repository_inventory.py --base 66a6c17d \
+.venv/bin/python -IB tests/repository_inventory.py --base 348325a5 \
   --revision "$(git rev-parse HEAD)" --out build/validation/tracked.jsonl
 .venv/bin/python -IB tests/validation_report.py --reports build/validation --summary
 ```
 
-| 本轮核查对象 | 检查重点 | 回归入口 |
+| 核查对象 | 检查重点 | 回归入口 |
 | --- | --- | --- |
-| 监管器与资源监控 | 单一采样源、缺测与真实零值、休眠、请求摘要及 MCP 恢复预算 | `test_resource_monitor.py`、`test_resource_models.py`、`test_mcp_recovery.py` |
+| 监管器与资源监控 | 多页面共享采样、实时吞吐与原生结算分离、缺测与真实零值、休眠、请求摘要及 MCP 恢复预算 | `test_resource_monitor.py`、`test_resource_models.py`、`test_mcp_recovery.py` |
 | 后台录入 | 隔离转换、位置绑定、隐藏内容及跨机封存 | `test_conversion_sandbox.py`、`test_knowledge_motion.py`、`test_manual_office.py` |
 | 审核与权限 | 负向限制优先、完整回执、在途撤销、迁入后保留待核状态 | `test_review_priority.py`、`test_review_ledger.py`、`test_download_safety.py`、`test_knowledge_review_transfer.py` |
 | 跨机迁入 | 版本、停服互斥、备份和回滚、同一原件跨版拒绝及独立证据 | `test_import_materials.py`、`test_veto_layout.py` |
@@ -48,7 +50,7 @@ mkdir -p build/validation
 | T18 | 发布时停服、回执与重启 | `test_supervisor_shutdown.py`、`test_materials_scheduler.py`、`test_knowledge_receipt.py` |
 | T19 | 异常退出、冷却试探与主动停止 | `test_mcp_recovery.py` |
 | T20 | 两个管理会话并发提交和修订冲突 | `test_admin.py`、`test_review_paging.py` |
-| T21 | 资源监视精度、落盘、降级和吞吐 | `test_resource_monitor.py`、`test_resource_store.py`、`tests.resource_stress` |
+| T21 | 资源监视精度、落盘、降级、实时吞吐与活动上下文 | `test_resource_monitor.py`、`test_resource_store.py`、`tests.resource_stress`、[主模型实时观测](development.md#主模型实时观测) |
 | T22 | 仓库外运行、空格和中文路径 | `test_dev_commands.py`、`test_launcher_config.py` |
 | T23 | 中断、进程树、临时文件与锁 | `test_temporary_workspace.py`、`test_lifecycle.py`、`test_parallel_runner.py` |
 | T24 | 搜索降级、网关超时和断流 | `test_gateway_health.py`、`test_gateway.py`、Websearch 的 `test_paid_fallback.py` |
@@ -59,7 +61,7 @@ mkdir -p build/validation
 
 ## 历史记录与旧样本
 
-下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.24.0 入口执行。
+下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.24.1 入口执行。
 
 0.22.1 实测基线为 `33d25970`。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
 

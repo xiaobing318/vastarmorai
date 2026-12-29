@@ -222,6 +222,7 @@ class Supervisor:
         self.preparation = None
         self.gateway_commit = None
         self.sampler = None
+        self._allow_live = False
         self.resources = None
         self.materials_sync = None
         self.database_readers: set[str] = set()
@@ -395,6 +396,8 @@ class Supervisor:
                 raise ValueError("缺少本次嵌入进程的私有缓存目录")
             environment["LLAMA_CACHE"] = str(checked_path(embedding_cache))
         if role == "llama":
+            from .resource_capability import allow_at_launch
+
             # The router also discovers cached models even without --models-dir.
             cache = checked_path(self.directory / "llama-cache")
             cache.mkdir(mode=0o700, exist_ok=True)
@@ -408,6 +411,7 @@ class Supervisor:
                 "LLAMA_ARG_AGENT", "LLAMA_ARG_NO_AGENT",
             ):
                 environment.pop(key, None)
+            self._allow_live = allow_at_launch(environment)
         if getattr(sys, "frozen", False):
             environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         dll_directory: str | None = None
@@ -948,6 +952,7 @@ class Supervisor:
         self.sampler = UsageSampler.for_path(
             usage_path, llama_url, self.runtime["processes"]["llama"], self.run_id,
             llama_args=raw["llamaServer"]["arguments"], llama_cwd=self.config.executable.parent,
+            allow_live=self._allow_live,
         )
         self.sampler.start()
         gateway_url = f"http://{gateway['host']}:{gateway['port']}"
@@ -977,6 +982,7 @@ class Supervisor:
         peer = LivePeer(gateway["host"], gateway["port"], gateway_child.record, self._live_key)
         self.resources = ResourceMonitor(
             data, self.config.models_root, models=self._resource_models, services=self._resource_services,
+            live=self.sampler.live,
             logger=self.log("supervisor"),
             requests=lambda: recent_requests(gateway["host"], gateway["port"], gateway_child.record, self._live_key),
         )

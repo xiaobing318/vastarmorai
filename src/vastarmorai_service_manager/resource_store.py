@@ -13,6 +13,7 @@ import time
 import uuid
 
 from .providers import is_service_id
+from .resource_models import LIVE_FIELDS, LIVE_METRICS, LIVE_STATUSES
 from .session_live_ipc import RECENT_LIMIT, _valid_summary
 from .state import checked_database
 
@@ -29,9 +30,10 @@ _HOST = {"cpuPercent", "logicalCpus", "ramTotal", "ramUsed", "ramAvailable", "re
 _GPU = {"usage", "vramUsed", "vramTotal", "temperature", "hotspot", "memoryTemperature",
         "powerWatts", "linkWidth", "linkAt"}
 _MODEL = {"at", "statusAt", "slotsAt", "slots", "context", "used", "promptTps", "generationTps", "active",
-          "queued", "highWater", "nativePromptTps", "nativeGenerationTps"}
+          "queued", "highWater", "nativePromptTps", "nativeGenerationTps", "liveAt", "liveIntervalMs", *LIVE_METRICS}
 _BOUNDS = {**dict.fromkeys(("temperature", "hotspot", "memoryTemperature"), (-273.15, 300)),
-           **dict.fromkeys(("at", "statusAt", "slotsAt", "linkAt"), (0, 253402300799)),
+           **dict.fromkeys(("at", "statusAt", "slotsAt", "linkAt", "liveAt"), (0, 253402300799)),
+           **dict.fromkeys(LIVE_METRICS, (0, 2**53 - 1)), "liveIntervalMs": (100, 2**53 - 1),
            "usage": (0, 100), "cpuPercent": (0, 100), "linkWidth": (1, 32)}
 
 
@@ -54,8 +56,23 @@ def _card(row: dict) -> bool:
                  and re.fullmatch(r"[0-9]+(?:\.[0-9]+)? GT/s(?: PCIe)?", row["linkSpeed"]) is not None))
 
 
+def _live_model(row: dict) -> bool:
+    if LIVE_FIELDS.isdisjoint(row):
+        return True
+    if row.get("role") != "main" or row.get("liveStatus") not in LIVE_STATUSES:
+        return False
+    for key in ("liveIntervalMs", "liveActive", "liveUsed", "idleCached", "idleReportedSlots"):
+        if row.get(key) is not None and type(row[key]) is not int:
+            return False
+    if row["liveStatus"] in ("live", "partial"):
+        return (row.get("status") == "loaded" and row.get("liveAt") is not None and row.get("liveIntervalMs") is not None
+                and all(row.get(key) != 0 for key in ("livePromptWindowMs", "liveGenerationWindowMs")))
+    return all(row.get(key) is None for key in LIVE_METRICS)
+
+
 def _model(row: dict) -> bool:
-    return (_measurements(row, _MODEL, {"name", "role", "generation", "status"})
+    return (_measurements(row, _MODEL, {"name", "role", "generation", "status", "liveStatus"})
+            and _live_model(row)
             and isinstance(row.get("name"), str) and len(row["name"]) <= 160
             and re.fullmatch(r"\w[\w .()+-]*(?:/\w[\w .()+-]*)?", row["name"])
             and row.get("role") in ("main", "embedding")

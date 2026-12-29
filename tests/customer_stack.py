@@ -47,8 +47,11 @@ def deployment(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False
 
 @contextmanager
 def running_stack(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False,
-                  model_name: str = model_presets.DEFAULT, work_root: Path | None = None) -> Iterator[tuple[Path, dict]]:
+                  model_name: str = model_presets.DEFAULT, work_root: Path | None = None,
+                  resource_probe: bool = False) -> Iterator[tuple[Path, dict]]:
     """Provide a verified private profile and run, retiring it even on a failed assertion."""
+    if resource_probe and model_paths is not None:
+        raise ValueError("Resource simulation requires the isolated fake model")
     parent = work_root or Path(tempfile.gettempdir())
     from tests import materials_watch
 
@@ -87,9 +90,20 @@ def running_stack(*, model_paths: tuple[Path, Path] | None, web_tools: bool = Fa
         if model_paths is None:
             build_fake_llama(root, Path(__file__).with_name("fake-customer-model.py"))
             (root / "models").mkdir()
-            (root / "tools.ini").write_text("[tool-loop]\nctx-size = 8192\n", encoding="utf-8")
+            preset = "[tool-loop]\nctx-size = 8192\n"
             llama.update(installDirectory=str(root / "llama.cpp-bin"), modelsRoot=str(root / "models"),
                          modelsPreset=str(root / "tools.ini"), arguments=[])
+            if resource_probe:
+                # The verified router must own the listener itself. Use a short interpreter
+                # link relative to its supervised cwd, including in profiles containing spaces.
+                if os.name == "posix":
+                    binary = root / "llama.cpp-bin/bin/llama-server"
+                    binary.with_name("probe-python").symlink_to(sys.executable)
+                    binary.write_bytes(b"#!./probe-python\n" + binary.with_suffix(".py").read_bytes())
+                preset = "[tool-loop]\nctx-size = 262144\nparallel = 8\nsleep-idle-seconds = -1\n"
+                llama["arguments"] = ["--fake-resource-log", str(root / "resource-probe.jsonl")]
+                raw["materialsSync"].update(hybrid=False, idleSeconds=3600)
+            (root / "tools.ini").write_text(preset, encoding="utf-8")
             raw["startup"].update(llamaReadyTimeoutSeconds=30, pollIntervalMilliseconds=50)
         else:
             install, models = model_paths

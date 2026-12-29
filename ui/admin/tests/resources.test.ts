@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import {
-  bytes, currentModel, measure, mergeResources, modelKey, modelsWithRates, percent, resourcePolling, resourceReader, stale, timeOf, trend,
+  bytes, currentModel, liveUntil, measure, mergeResources, modelKey, modelsWithRates, percent, resourcePolling, resourceReader, stale, timeOf, trend,
   type Model, type ResourceReport, type Sample,
 } from '../src/resources.ts';
 import { adminServer } from './vite-unit.ts';
@@ -87,7 +87,7 @@ test('model charts never join different workers, repeated or sleeping model samp
   ];
   const rates = modelsWithRates(samples, 900).get(modelKey(primary)!)!;
   const plot = trend(rates, row => row.promptTps, 900, 5, undefined, 320, samples);
-  assert.deepEqual(plot.points.map(p => [p.at, p.value]), [[10, 7], [20, 0], [30, 7]]);
+  assert.deepEqual(plot.points.map(p => [p.at, p.value]), [[10, 7], [20, 0], [25, 7], [30, 7]]);
   assert.equal(plot.line.match(/M/g)?.length, 3);
 });
 
@@ -118,10 +118,100 @@ test('same-name models keep independent worker boundaries and stale observations
   assert.deepEqual([...modelsWithRates([samples[2]], 60).keys()], [modelKey(main)]);
   const indexed = modelsWithRates(samples, 60);
   const plot = (model: Model) => trend(indexed.get(modelKey(model)!)!, row => row.generationTps, 60, 5);
-  assert.deepEqual(plot(main).points.map(p => [p.at, p.value]), [[20, 1], [30, 1], [35, 1]]);
+  assert.deepEqual(plot(main).points.map(p => [p.at, p.value]), [[20, 1], [25, 1], [30, 1], [35, 1]]);
   assert.deepEqual(plot(embedding).points.map(p => [p.at, p.value]), [[20, 2], [25, 2], [35, 2]]);
   assert.equal(plot(main).line.match(/M/g)?.length, 2);
   assert.equal(plot(embedding).line.match(/M/g)?.length, 2);
+});
+
+const worker: Model = {
+  role: 'main', name: 'worker', generation: 'a', status: 'loaded', statusAt: 99, at: 96, slotsAt: 98,
+  promptTps: 0, generationTps: 0, nativeGenerationTps: 15, queued: 2, highWater: 1234,
+  slots: 8, used: 4321, context: 10000, liveActive: 2, liveUsed: 7500, idleCached: 1250, idleReportedSlots: 4,
+  livePromptTps: 0, liveGenerationTps: 43.5, liveIntervalMs: 500, liveAt: 100, liveStatus: 'live',
+  livePromptWindowMs: 2985, liveGenerationWindowMs: 2500,
+};
+
+test('live readings expire independently of settlement, including slow and throttled sampling', () => {
+  for (const [liveIntervalMs, lifetime] of [[100, 1.5], [500, 1.5], [1700, 5.1], [5000, 15], [8000, 15]]) {
+    const model = {...worker, at: 1, liveIntervalMs};
+    assert.equal(liveUntil(model, 100), 100 + lifetime);
+    assert.equal(liveUntil(model, 100 + lifetime), 100 + lifetime);
+    assert.equal(liveUntil(model, 100 + lifetime + .001), undefined);
+    assert.equal(liveUntil(model, 99), undefined);
+  }
+  for (const liveStatus of ['waiting', 'stale', 'error', 'sleep', 'disabled', 'unsafe', 'unverified', null] as const) {
+    assert.equal(liveUntil({...worker, liveStatus}, 100), undefined);
+  }
+  for (const change of [{status: 'unavailable'}, {status: 'sleeping'}, {role: 'embedding'},
+    {liveAt: null}, {liveIntervalMs: NaN}, {liveIntervalMs: 0}] as const) {
+    assert.equal(liveUntil({...worker, ...change}, 100), undefined);
+  }
+  assert.equal(liveUntil({...worker, liveStatus: 'partial'}, 100), 101.5);
+});
+
+test('live history uses the observation timestamp, retains first samples and breaks at discontinuities', () => {
+  function row(at: number, override: Partial<Model> = {}): Sample {
+    return {at, intervalMs: 100, models: [{...worker, liveAt: at, ...override}]};
+  }
+  const samples = [
+    row(100, {liveAt: 99.9}), row(100.1, {liveAt: 99.9, liveUsed: 8750}),
+    row(100.4, {liveGenerationTps: 0}), row(100.6, {liveStatus: 'error'}),
+    row(100.7), row(100.8, {generation: 'b'}), row(101, {generation: 'b', liveAt: 100.75}),
+    row(101.7, {generation: 'b'}), row(102, {generation: 'b', liveStatus: 'partial', liveGenerationTps: null}),
+    row(102.5, {generation: 'b'}), row(103, {generation: 'b', liveAt: 104}),
+  ];
+  const tracks = modelsWithRates(samples, 60, 'live').get('main:worker')!;
+  const generation = trend(tracks, r => r.generationTps, 60, 5, undefined, 320, samples);
+  assert.deepEqual(generation.points.map(p => p.at), [99.9, 100.4, 100.7, 100.8, 100.75, 101.7, 102.5]);
+  assert.equal(generation.points[1].value, 0);
+  assert.equal(generation.line.match(/M/g)?.length, 6);
+  const prefill = trend(tracks, r => r.promptTps, 60, 5, undefined, 320, samples);
+  assert.equal(prefill.line.match(/M/g)?.length, 5);
+  assert.ok(prefill.points.every(p => !p.value));
+  const old = row(102, {liveAt: undefined, liveStatus: undefined, liveGenerationTps: undefined,
+    generationTps: 85, livePromptTps: undefined});
+  assert.equal(modelsWithRates([old], 60, 'live').size, 0);
+  assert.equal(modelsWithRates([old], 60, 'native').get('main:worker')?.[0].generationTps, 85);
+});
+
+test('live cadence changes break the line even when a host tick repeats the last observation', () => {
+  function row(at: number, liveIntervalMs: number, liveAt = at, value: number | null = 0): Sample {
+    return {at, intervalMs: 100, models: [{...worker, at, liveAt, liveIntervalMs,
+      liveStatus: value == null ? 'partial' : 'live', livePromptTps: value, liveGenerationTps: value}]};
+  }
+  const first = row(100, 100, 100, 12);
+  const chart = (samples: Sample[], source: 'native' | 'live' = 'live') => {
+    const rates = modelsWithRates(samples, 60, source).get('main:worker')!;
+    return trend(rates, r => r.generationTps, 60, 5, undefined, 320, samples);
+  };
+  for (const repeated of [false, true]) {
+    const next = (ms: number) => [first, repeated ? row(100.1, ms, 100, 12) : row(100.1, ms),
+      row(100.2, ms, 100.13), row(100.3, ms, 100.23)];
+    const changed = chart(next(200));
+    assert.equal(changed.line.match(/M/g)?.length, 2);
+    assert.deepEqual(changed.points.map(p => p.value), repeated ? [12, 0, 0] : [12, 0, 0, 0]);
+    assert.equal(chart(next(100)).line.match(/M/g)?.length, 1);
+    assert.equal(chart(next(200), 'native').line.match(/M/g)?.length, 1);
+  }
+  const partial = chart([first, row(100.1, 200, 100.1, null), row(100.2, 200, 100.1), row(100.3, 200)]);
+  assert.deepEqual(partial.points.map(p => p.at), [100, 100.1, 100.3]);
+  assert.equal(partial.line.match(/M/g)?.length, 2);
+});
+
+test('a full ten minute live chart remains pixel bounded and separate from native updates', () => {
+  const samples = Array.from({length: 6000}, (_, i) => ({
+    at: i / 10, intervalMs: 100, models: [{...worker, at: Math.floor(i / 50) * 5,
+      liveAt: i / 10, liveIntervalMs: 100, liveGenerationTps: i % 120}],
+  }));
+  const live = modelsWithRates(samples, 600, 'live').get('main:worker')!;
+  const native = modelsWithRates(samples, 600, 'native').get('main:worker')!;
+  assert.equal(live.length, 6000);
+  assert.equal(native.length, 120);
+  const line = trend(live, p => p.generationTps, 600, 5, undefined, 320, samples);
+  assert.equal(line.line.match(/M/g)?.length, 1);
+  assert.ok(line.points.length <= 642);
+  assert.equal(Math.max(...line.points.map(p => p.value)), 119);
 });
 
 test('pixel buckets preserve both extrema, end points and gaps even inside one pixel', () => {
@@ -282,13 +372,47 @@ test('damaged and externally modified settings keep the active values and disabl
   assert.match(html, /resource-monitor\.json/);
 });
 
+test('model cards distinguish live, settled and passive data including zero, loss and expiry', async t => {
+  const vite = await adminServer(t);
+  const { render } = await vite.ssrLoadModule('svelte/server');
+  const { default: ResourceModel } = await vite.ssrLoadModule('/src/ResourceModel.svelte');
+  const card = (overrides: Partial<Model>, now = 100) => render(ResourceModel, { props: {
+    t: (_zh: string, en: string) => en, name: 'worker', status: 'Loaded', hostOld: false,
+    samples: [{at: 100}], seconds: 300, model: {...worker, ...overrides}, now,
+  } }).body;
+  const live = card({});
+  assert.match(live, /Live prefill throughput.*0 tok\/s.*2,985 ms.*Live generation throughput.*43.5 tok\/s.*2,500 ms/s);
+  assert.match(live, /7,500.*10,000.*75%/s);
+  assert.match(live, /Reported idle cache.*1,250 tokens.*4 \/ 6/s);
+  assert.match(live, /Live sampling interval.*500 ms.*Live observation.*Native observation/s);
+  assert.doesNotMatch(live, /4,321/);
+  const stale = card({}, 102);
+  assert.match(stale, /Live reading expired.*Live generation throughput.*—.*Native average.*15 tok\/s/s);
+  assert.doesNotMatch(stale, /43.5 tok\/s|7,500|1,250 tokens|4,321/);
+  const partial = card({liveStatus: 'partial', liveUsed: 0, liveActive: 0, liveGenerationTps: null,
+    idleCached: null, idleReportedSlots: 0});
+  assert.match(partial, /Partial live reading.*Live generation throughput.*—.*0%.*Reported idle cache.*—.*0 \/ 8/s);
+  assert.match(card({liveUsed: 11000}), /110%.*width: ?100%/s);
+  assert.match(card({liveStatus: 'sleep'}), /sleep is enabled/);
+  assert.match(card({liveStatus: 'unsafe'}), /avoid logging/);
+  assert.match(card({liveStatus: 'unverified'}), /conditions not verified/);
+  for (const liveStatus of ['sleep', 'disabled', 'unverified', 'unsafe', undefined] as const) {
+    const compact = card({liveStatus, liveAt: null});
+    assert.match(compact, /Settled generation throughput.*0 tok\/s.*Passive context estimate.*4,321 tokens.*Passive observation/s);
+    assert.doesNotMatch(compact, /Live generation throughput|43.5 tok\/s|7,500/);
+  }
+  assert.doesNotMatch(card({liveStatus: 'error', at: 80, slotsAt: 80}), /1,234 tokens|4,321|43.5 tok\/s|15 tok\/s/);
+});
+
 test('the resource panel compiles for browsers and exposes only measured points to the keyboard', async t => {
   const vite = await adminServer(t);
   // Svelte can type-check a snippet while preserving invalid optional parameters in the client output.
-  const panel = await vite.transformRequest('/src/Resources.svelte');
-  assert.ok(panel);
-  const result = spawnSync(process.execPath, ['--input-type=module', '--check'], { input: panel.code, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  for (const component of ['Resources', 'ResourceModel']) {
+    const panel = await vite.transformRequest('/src/' + component + '.svelte');
+    assert.ok(panel);
+    const result = spawnSync(process.execPath, ['--input-type=module', '--check'], { input: panel.code, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  }
   const { render } = await vite.ssrLoadModule('svelte/server');
   const { default: ResourceTrend } = await vite.ssrLoadModule('/src/ResourceTrend.svelte');
   const chart = (samples: Sample[]) => render(ResourceTrend, { props: {

@@ -1,5 +1,7 @@
 export type Reading = number | null | undefined;
 
+export type LiveStatus = 'waiting' | 'live' | 'partial' | 'stale' | 'error' | 'sleep' | 'disabled' | 'unsafe' | 'unverified';
+
 export interface Model {
   role?: 'main' | 'embedding' | null;
   name?: string | null;
@@ -8,6 +10,17 @@ export interface Model {
   at?: Reading;
   statusAt?: Reading;
   slotsAt?: Reading;
+  liveStatus?: LiveStatus | null;
+  liveAt?: Reading;
+  liveIntervalMs?: Reading;
+  livePromptWindowMs?: Reading;
+  liveGenerationWindowMs?: Reading;
+  livePromptTps?: Reading;
+  liveGenerationTps?: Reading;
+  liveActive?: Reading;
+  liveUsed?: Reading;
+  idleCached?: Reading;
+  idleReportedSlots?: Reading;
   active?: Reading;
   queued?: Reading;
   slots?: Reading;
@@ -157,35 +170,55 @@ export function modelKey({ role, name }: Model) {
   if (name && (role === 'main' || role === 'embedding')) return role + ':' + name;
 }
 
-interface Rate extends Observation {
+export function liveUntil(model: Model, now: number) {
+  const { liveAt, liveStatus, liveIntervalMs } = model;
+  if (model.role !== 'main' || model.status !== 'loaded' || (liveStatus !== 'live' && liveStatus !== 'partial')
+    || !known(liveAt) || liveAt < 0 || liveAt > now || !known(liveIntervalMs)
+    || !Number.isSafeInteger(liveIntervalMs) || liveIntervalMs < 100) return;
+  const until = liveAt + Math.min(15, Math.max(1.5, 3 * liveIntervalMs / 1000));
+  if (now <= until) return until;
+}
+
+export interface Rate extends Observation {
   promptTps?: Reading;
   generationTps?: Reading;
 }
 
-// Build both throughput series in one pass. Host ticks can repeat an observation
-// many times, including while the independent slot and health readings change.
-export function modelsWithRates(samples: Sample[], seconds: number) {
+// Index each source by its own observation clock. Repeated host snapshots do
+// not extend a rate or reconnect a line across a missing or failed reading.
+export function modelsWithRates(samples: Sample[], seconds: number, source: 'native' | 'live' = 'native') {
   const series = new Map<string, Rate[]>();
-  const previous = new Map<string, { index: number; model: Model; gap: boolean }>();
+  const previous = new Map<string, {
+    index: number; at: number; generation: Model['generation']; intervalMs: number; gap: boolean;
+  }>();
   const start = (samples.at(-1)?.at ?? 0) - seconds;
+  const live = source === 'live';
   for (const [index, sample] of samples.entries()) {
     for (const model of sample.models ?? []) {
+      const at = live ? model.liveAt : model.at;
+      if (!known(at) || at < start || !(live ? liveUntil(model, sample.at) : currentModel(sample, model))) continue;
       const key = modelKey(model);
-      if (!key || !known(model.at) || model.at < start || !currentModel(sample, model)) continue;
+      if (!key) continue;
+      const promptTps = live ? model.livePromptTps : model.promptTps;
+      const generationTps = live ? model.liveGenerationTps : model.generationTps;
+      if (!known(promptTps) && !known(generationTps)) continue;
+      const intervalMs = live ? model.liveIntervalMs! : 5000;
       const before = previous.get(key);
-      const changed = before && (model.generation == null || model.generation !== before.model.generation);
-      const gap = sample.breakBefore || before?.gap || before?.index !== index - 1;
-      if (before && !changed && model.at === before.model.at) {
+      // A change in eligible workers can reset the live counter window
+      // while the host cadence, generation and last timestamp stay the same.
+      const gap = sample.breakBefore || before?.gap || before?.index !== index - 1 || before.intervalMs !== intervalMs;
+      if (before && before.generation === model.generation && at === before.at) {
         before.index = index;
+        before.intervalMs = intervalMs;
         before.gap = gap;
         continue;
       }
-      const invalid = !!changed || (known(before?.model.at) && model.at < before.model.at)
-        || (!known(model.promptTps) && !known(model.generationTps));
-      previous.set(key, { index, model, gap: invalid });
-      if (invalid) continue;
+      previous.set(key, { index, generation: model.generation, at, intervalMs, gap: false });
       const points = series.get(key) ?? [];
-      points.push({ at: model.at, breakBefore: gap, promptTps: model.promptTps, generationTps: model.generationTps });
+      points.push({
+        at, promptTps, generationTps, intervalMs,
+        breakBefore: gap || model.generation == null || before?.generation !== model.generation || at < before.at,
+      });
       series.set(key, points);
     }
   }
@@ -207,8 +240,10 @@ export function trend<T extends Observation>(
   samples: T[], metric: Metric<T>, seconds: number, interval: number, ceiling?: number, width = 320,
   timeline: Observation[] = samples,
 ) {
-  const start = trendStart(timeline, seconds) ?? 0;
-  const span = (timeline.at(-1)?.at ?? 0) - start;
+  const end = timeline.at(-1)?.at ?? 0;
+  // A worker can be observed just before the first host sampling tick.
+  const start = Math.max(end - seconds, Math.min(timeline[0]?.at ?? end, samples[0]?.at ?? end));
+  const span = end - start;
   const series: Vertex[] = [];
   let low: Vertex, high: Vertex, last: Vertex | undefined;
   let bucket = -1, peak = 0;

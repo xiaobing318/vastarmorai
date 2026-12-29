@@ -7,14 +7,19 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .resource_host import HostSampler
 from .resource_models import observed_by
 from .resource_settings import ResourceSettings
 from .resource_store import RETENTION_SECONDS, ResourceStore
+
+if TYPE_CHECKING:
+    from .resource_live import LiveObserver
 
 
 _SLOW_INTERVAL = 5
@@ -55,10 +60,11 @@ class _Latest:
 
 class ResourceMonitor:
     def __init__(self, data_dir: Path, models_root: Path, *, models: Reader, requests: Reader, services: Reader,
-                 logger: logging.Logger | None = None):
+                 logger: logging.Logger | None = None, live: LiveObserver | None = None):
         self._log = logger or logging.getLogger(__name__)
         self._host = HostSampler(data_dir, models_root)
         self._models = models
+        self._live = live
         self._requests = requests
         self._services = services
         self._settings = ResourceSettings(data_dir)
@@ -105,6 +111,8 @@ class ResourceMonitor:
                 self._active = deepcopy(saved)
                 self._epoch = secrets.token_hex(12)
                 if changed:
+                    if self._live and self._thread.ident is not None and not self._stop.is_set():
+                        self._live.configure(saved["settings"]["intervalMs"])
                     self._wake.set()
             return saved
 
@@ -128,6 +136,8 @@ class ResourceMonitor:
                 # Annotate only the admin response. The store keeps the original anonymous fields.
                 self._prior_requests = [dict(row, previousRun=True) for row in payload]
             elif source == "host":
+                if self._model_rows:
+                    self._model_rows = observed_by(self._model_rows, at)
                 self._publish(payload)
         # A new process has no live observations. Never extend an old model generation.
         self._model_rows = None
@@ -136,6 +146,8 @@ class ResourceMonitor:
         with self._lock:
             if self._thread.ident is None and not self._stop.is_set():
                 self._restore(time.time())
+                if self._live:
+                    self._live.configure(self._active["settings"]["intervalMs"])
                 for probe in self._probes.values():
                     probe.start()
                 self._thread.start()
@@ -146,6 +158,8 @@ class ResourceMonitor:
             end = min(end, deadline)
         with self._lock:
             self._stop.set()
+            if self._live:
+                self._live.configure(None)
             self._wake.set()
         # A blocked native probe must not consume the writer's flush budget.
         self._store.stop(end)
@@ -210,8 +224,8 @@ class ResourceMonitor:
         if self._stop.is_set():
             return
         models = _read(self._models) or []
-        with self._lock:
-            if self._stop.is_set():
+        with self._lock, self._live.publication(models) if self._live else nullcontext():
+            if self._stop.is_set() or interval != self._active["settings"]["intervalMs"]:
                 return
             # Timestamp completion so any slow observations attached below precede
             # this sample in both the in-memory and the restored timelines.
