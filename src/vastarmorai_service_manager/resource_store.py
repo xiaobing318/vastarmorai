@@ -59,7 +59,7 @@ def _card(row: dict) -> bool:
 def _live_model(row: dict) -> bool:
     if LIVE_FIELDS.isdisjoint(row):
         return True
-    if row.get("role") != "main" or row.get("liveStatus") not in LIVE_STATUSES:
+    if row.get("liveStatus") not in LIVE_STATUSES:
         return False
     for key in ("liveIntervalMs", "liveActive", "liveUsed", "idleCached", "idleReportedSlots"):
         if row.get(key) is not None and type(row[key]) is not int:
@@ -73,6 +73,8 @@ def _live_model(row: dict) -> bool:
 def _model(row: dict) -> bool:
     return (_measurements(row, _MODEL, {"name", "role", "generation", "status", "liveStatus"})
             and _live_model(row)
+            and (row.get("role") != "embedding" or all(row.get(key) is None for key in (
+                "liveGenerationTps", "liveGenerationWindowMs", "generationTps", "nativeGenerationTps")))
             and isinstance(row.get("name"), str) and len(row["name"]) <= 160
             and re.fullmatch(r"\w[\w .()+-]*(?:/\w[\w .()+-]*)?", row["name"])
             and row.get("role") in ("main", "embedding")

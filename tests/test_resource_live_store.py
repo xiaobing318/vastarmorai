@@ -140,3 +140,18 @@ def test_unchanged_live_metrics_are_stored_once_and_expiry_replays_at_sample_tim
         assert [sample["models"][0] for sample in second.snapshot()["samples"]] == before
     finally:
         second.stop()
+
+
+def test_history_round_trip_for_encoder_without_generation_or_task_details(tmp_path):
+    at = time.time() - 1
+    row = dict(name="fixture", role="embedding", status="loaded", generation="encoder", at=at - .1,
+               liveStatus="live", liveAt=at, liveIntervalMs=200, livePromptTps=45, livePromptWindowMs=200,
+               context=32768, liveUsed=579, liveActive=2, slots=8, promptTps=99, highWater=811, queued=1)
+    assert observed_by([row], at) == [row]
+    assert observed_by([row], at + 2)[0]["liveUsed"] is None
+    for invalid in ("id_task", "prompt", "liveGenerationTps", "generationTps", "nativeGenerationTps"):
+        assert not store._valid("models", at, [{**row, invalid: 1}])
+    with opened(tmp_path) as (writer, _):
+        writer.append("models", at, [row])
+    with opened(tmp_path) as (_, events):
+        assert events == [("models", at, [row])]

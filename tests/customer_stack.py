@@ -48,9 +48,9 @@ def deployment(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False
 @contextmanager
 def running_stack(*, model_paths: tuple[Path, Path] | None, web_tools: bool = False,
                   model_name: str = model_presets.DEFAULT, work_root: Path | None = None,
-                  resource_probe: bool = False) -> Iterator[tuple[Path, dict]]:
+                  resource_probe: bool = False, embedding_probe: bool = False) -> Iterator[tuple[Path, dict]]:
     """Provide a verified private profile and run, retiring it even on a failed assertion."""
-    if resource_probe and model_paths is not None:
+    if (embedding_probe and not resource_probe) or (resource_probe and model_paths is not None):
         raise ValueError("Resource simulation requires the isolated fake model")
     parent = work_root or Path(tempfile.gettempdir())
     from tests import materials_watch
@@ -102,7 +102,20 @@ def running_stack(*, model_paths: tuple[Path, Path] | None, web_tools: bool = Fa
                     binary.write_bytes(b"#!./probe-python\n" + binary.with_suffix(".py").read_bytes())
                 preset = "[tool-loop]\nctx-size = 262144\nparallel = 8\nsleep-idle-seconds = -1\n"
                 llama["arguments"] = ["--fake-resource-log", str(root / "resource-probe.jsonl")]
-                raw["materialsSync"].update(hybrid=False, idleSeconds=3600)
+                raw["materialsSync"].update(hybrid=embedding_probe, idleSeconds=3600)
+                if embedding_probe:
+                    # Deliberately share the chat model name to exercise role isolation.
+                    env["VASTARMORAI_TEST_EMBEDDING_LOG"] = str(root / "embedding-probe.jsonl")
+                    (root / "models/embedding.gguf").write_bytes(b"GGUFsimulated")
+                    embedding = root / "embedding.ini"
+                    embedding.write_text("[tool-loop]\nmodel = embedding.gguf\nctx-size = 32768\n"
+                                         "parallel = 8\nkv-unified = true\n", encoding="utf-8")
+                    write_json(embedding.with_suffix(".embedding.json"), {
+                        "model": "tool-loop", "queryTemplate": "{query}", "documentTemplate": "{text}",
+                        "imageTemplate": "{image}", "inputBytes": 2000, "minSimilarity": .73,
+                        "backgroundTimeoutSeconds": 5,
+                    })
+                    raw["embeddingServer"].update(device="cpu", modelsPreset=str(embedding))
             (root / "tools.ini").write_text(preset, encoding="utf-8")
             raw["startup"].update(llamaReadyTimeoutSeconds=30, pollIntervalMilliseconds=50)
         else:

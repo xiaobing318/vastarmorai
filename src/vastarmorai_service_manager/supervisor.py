@@ -953,6 +953,7 @@ class Supervisor:
             usage_path, llama_url, self.runtime["processes"]["llama"], self.run_id,
             llama_args=raw["llamaServer"]["arguments"], llama_cwd=self.config.executable.parent,
             allow_live=self._allow_live,
+            embedding=lambda: self.materials_sync.embedding if self.materials_sync is not None else None,
         )
         self.sampler.start()
         gateway_url = f"http://{gateway['host']}:{gateway['port']}"

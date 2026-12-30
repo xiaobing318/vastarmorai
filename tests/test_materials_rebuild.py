@@ -150,6 +150,8 @@ class _Scenario:
             self.build()
             self.damage(self.post)
         return dict(running=False, revision=self.repo.head().revision, hybridStatus="ready",
+                    visionStatus="ready", reasoning={"ready": True, "multimodal": True},
+                    publicPreview={"unavailable": False},
                     indexProgress=dict(total=self.total, done=self.total), embeddingModel=self.spec.model,
                     embeddingDimensions=self.spec.dimensions, embeddingDevice="cpu", embeddingReason="")
 
@@ -226,8 +228,10 @@ def scenario(tmp_path, monkeypatch):
         monkeypatch.setattr(latency, "startup_verified", lambda *_: True)
         monkeypatch.setattr(latency, "status", lambda _: dict(hybridStatus="paused", indexProgress=dict(done=1)))
         monkeypatch.setattr(latency, "_busy_stream", lambda *_: (1, "last"))
-        monkeypatch.setattr(latency, "_check_trace", lambda _, ids, *, run_id, model: (
-            run_id == "c" * 32 and model == _MODEL and ids[-1] == "last"))
+        monkeypatch.setattr(latency, "_check_trace", lambda _, ids, *, run_id, model, timeout_seconds, idle_seconds,
+                            stream_id, worker: (
+            run_id == "c" * 32 and model == _MODEL and stream_id == "last" and worker == 4 and len(ids) == 20
+            and timeout_seconds == case.spec.background_timeout_seconds and idle_seconds == latency.IDLE_SECONDS))
         monkeypatch.setattr(latency, "_entries", case.entries)
         yield case
 
@@ -279,9 +283,10 @@ def test_rebuild_requires_matching_recall(scenario, route, drift):
     "verified", "wrong_pid", "same_worker", "wrong_model", "no_trace", "wrong_owner", "wrong_token", "wrong_run"
 ])
 def test_fault_recovery_requires_the_verified_replacement(scenario, monkeypatch, fault):
-    def stall(home, runtime):
+    def stall(home, runtime, timeout_seconds):
+        assert timeout_seconds == scenario.spec.background_timeout_seconds
         pid = 8 if fault == "wrong_pid" else 9
-        trace = [(10, "dispatch", 0), (1_975_000_111, "interrupted", 0),
+        trace = [(10, "dispatch", 0), (15, "sent", scenario.spec.pid), (1_975_000_111, "interrupted", 0),
                  (2_201_000_000, "retired", 4), (4_201_000_000, "loading", pid),
                  (5_201_000_000, "loaded", pid), (6_201_000_000, "dispatch", 0)]
         for run in (runtime["runId"], "e"*32):

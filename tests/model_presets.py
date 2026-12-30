@@ -24,12 +24,13 @@ from vastarmorai_service_manager.preset import PRESET_LINE, portable_preset, ren
 
 _DEFAULTS = json.loads((smoke.PROJECT / "vastarmorai.json").read_bytes())
 DEFAULT = Path(_DEFAULTS["llamaServer"]["modelsPreset"]).stem
-EMBEDDING = "embeddinggemma-2"
+EMBEDDING = Path(_DEFAULTS["embeddingServer"]["modelsPreset"]).stem
+EMBEDDING_DIMENSIONS = {"Qwen3-VL-Embedding-8B": 4096, "embeddinggemma-2": 768}
 _PATHS = ("model", "mmproj", "spec-draft-model")
 _REPORT_FIELDS = {
     "load-on-startup", "sleep-idle-seconds", "spec-type", "spec-draft-n-max", "spec-draft-ngl",
     "n-gpu-layers", "split-mode", "parallel", "kv-unified", "ctx-size", "batch-size", "ubatch-size",
-    "fit", "flash-attn", "jinja",
+    "fit", "fit-target", "flash-attn", "jinja",
 }
 _ALIASES = {
     "m": "model", "mm": "mmproj", "c": "ctx-size", "np": "parallel", "b": "batch-size", "ub": "ubatch-size",
@@ -37,6 +38,7 @@ _ALIASES = {
     "fa": "flash-attn", "md": "spec-draft-model", "model-draft": "spec-draft-model",
     "gpu-layers-draft": "spec-draft-ngl", "n-gpu-layers-draft": "spec-draft-ngl", "ngld": "spec-draft-ngl",
     "embeddings": "embedding", "dev": "device", "mmdev": "mmproj-device", "kvo": "kv-offload",
+    "ts": "tensor-split", "fitt": "fit-target",
 }
 
 
@@ -57,6 +59,10 @@ def packaged(config: Path, name: str) -> Path:
     copy = checked_path(config.parent / "configure" / original.name)
     if copy.read_text(encoding="utf-8-sig") != portable_preset(original).replace("\r\n", "\n"):
         raise ValueError(f"安装包预设与候选预设不一致 {name}")
+    if name in EMBEDDING_DIMENSIONS:
+        local = checked_path(copy.with_suffix(".embedding.json"))
+        if json.loads(local.read_bytes()) != json.loads(original.with_suffix(".embedding.json").read_bytes()):
+            raise ValueError(f"安装包嵌入模板与候选模板不一致 {name}")
     return original
 
 
@@ -106,12 +112,15 @@ def preflight(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None
             raise ValueError(f"请核对 --llama-install 和 --models-root，缺少 {binary} 或模型目录")
         for name in (args.model, getattr(args, "switch_model", None)):
             if name is not None:
-                if name == EMBEDDING:
+                if name in EMBEDDING_DIMENSIONS:
                     raise ValueError("嵌入预设不能作为聊天模型")
                 expected(reference(name), args.models_root, name)
         if getattr(args, "hybrid", False):
             name = EMBEDDING
             expected(reference(name), args.models_root, name)
+            if getattr(args, "switch_embedding", False):
+                name = "embeddinggemma-2"
+                expected(reference(name), args.models_root, name)
     except (OSError, ValueError) as exc:
         parser.error(f"{name} 未验证，{exc}")
 
@@ -247,12 +256,44 @@ def stop_private(config: Path, profile: Path, tracked: dict, stop) -> None:
     smoke.require_stopped(list(tracked.values()))
 
 
+def verify_placement(rendered: dict[str, str], values: dict[str, str], mode: str) -> None:
+    """A GPU request can fall back to CPU, but a CPU request must never offload."""
+    device = rendered.get("device", "")
+    if device == "none":
+        placement = {"device": "none", "split-mode": "none", "n-gpu-layers": "0", "mmproj-device": "none",
+                     "mmproj-offload": "false", "kv-offload": "false", "op-offload": "false"}
+    else:
+        devices = device.split(",")
+        projector = rendered.get("mmproj-device", "")
+        layers = rendered.get("n-gpu-layers", "")
+        split = rendered.get("tensor-split", "").split(",")
+        if (mode != "gpu" or not all(re.fullmatch("ROCm[0-9]+", card) for card in devices)
+                or len(set(devices)) != len(devices) or not re.fullmatch("none|ROCm[0-9]+", projector)
+                or not re.fullmatch(r"all|[1-9][0-9]*", layers)
+                or len(split) != len(devices) or not all(re.fullmatch("[0-9]+", s) for s in split)
+                or not any(map(int, split))):
+            raise ValueError("嵌入服务设备、投影或分层配置无效")
+        placement = {"device": device, "split-mode": "layer" if len(devices) > 1 else "none",
+                     "n-gpu-layers": layers, "tensor-split": ",".join(split), "mmproj-device": projector,
+                     "mmproj-offload": "false" if projector == "none" else "true",
+                     "kv-offload": "true", "op-offload": "true"}
+    if rendered != values | {"fit": "off"} | placement:
+        raise ValueError("嵌入服务参数与候选预设不同")
+
+
 def verify_embedding(config: Path, root: Path, run: str) -> None:
     """Check the managed F16 pair and worker before retiring a successful hybrid run."""
     from vastarmorai_mcp_materials.config import EmbeddingSettings
     from vastarmorai_mcp_materials.embedding_client import router_request
     from vastarmorai_service_manager import state
+    from vastarmorai_service_manager.materials_sync.embedding_profile import read_profile
 
+    selected = state.read_json(config)["embeddingServer"]
+    name = Path(selected["modelsPreset"]).stem
+    if name not in EMBEDDING_DIMENSIONS:
+        raise ValueError("验收不包含该嵌入预设")
+    source = packaged(config, name)
+    profile = read_profile(source, name)
     directory = state.state_dir(config, base=config.parent.parent / "state")
     runtime = state.read_state(directory)
     if not runtime or runtime["configPath"] != str(config) or runtime["runId"] != run:
@@ -260,23 +301,24 @@ def verify_embedding(config: Path, root: Path, run: str) -> None:
     router = runtime["processes"]["embedding"]
     folder = directory / run
     settings = EmbeddingSettings(**state.read_json(folder / "materials-embedding.json"))
-    if (settings.model != EMBEDDING or settings.pid != router["pid"] or settings.started != router["createTime"]
+    if (settings.model != name or settings.pid != router["pid"] or settings.started != router["createTime"]
             or checked_path(Path(settings.api_key_file)).parent != folder
-            or not settings.vision or settings.dimensions != 768):
-        raise ValueError("嵌入服务的模型、投影、向量维数或身份不符")
-    values = expected(packaged(config, EMBEDDING), root, EMBEDDING)
-    rendered = options(checked_path(folder / "materials-embedding.ini").read_text(encoding="utf-8-sig"), EMBEDDING)
-    device = rendered.get("device")
-    offload = "false" if device == "none" else "true"
-    placement = {"device": device, "mmproj-device": device, "n-gpu-layers": "0" if device == "none" else "all",
-                 "split-mode": "none", "mmproj-offload": offload, "kv-offload": offload, "op-offload": offload}
-    if not device or rendered != values | {"fit": "off"} | placement:
-        raise ValueError("嵌入服务参数与候选预设不同")
+            or not settings.vision or settings.dimensions != EMBEDDING_DIMENSIONS[name]
+            or settings.query_template != profile["queryTemplate"]
+            or settings.document_template != profile["documentTemplate"]
+            or settings.image_template != profile["imageTemplate"] or settings.input_bytes != profile["inputBytes"]
+            or settings.min_similarity != profile["minSimilarity"]
+            or settings.image_threshold != profile["imageMinSimilarity"]
+            or settings.background_timeout_seconds != profile["backgroundTimeoutSeconds"]):
+        raise ValueError("嵌入服务的模型、模板、投影、向量维数或身份不符")
+    values = expected(source, root, name)
+    rendered = options(checked_path(folder / "materials-embedding.ini").read_text(encoding="utf-8-sig"), name)
+    verify_placement(rendered, values, selected["device"])
     listing = router_request(settings, "GET", "/models", timeout=5)
     workers = loaded_workers(router, settings.port, listing, private=True)
-    if workers.keys() != {EMBEDDING}:
+    if workers.keys() != {name}:
         raise ValueError("嵌入服务未驻留所选模型")
-    _, pid, created = workers[EMBEDDING]
+    _, pid, created = workers[name]
     worker = psutil.Process(pid)
     if worker.create_time() != created:
         raise ValueError("嵌入模型子进程已更换")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import http.client
 import json
 from itertools import pairwise
 import math
@@ -19,6 +20,7 @@ from tests import materials_stages as stages, model_presets
 from tests.materials_rebuild import Rebuild
 from tests.materials_versions import status
 from vastarmorai_mcp_materials.config import EmbeddingSettings
+from vastarmorai_mcp_materials.embedding_client import request_slots
 from vastarmorai_service_manager import processes, state
 
 
@@ -142,13 +144,31 @@ def _request(chat: httpx.Client, model: str = model_presets.DEFAULT) -> tuple[st
         return stream.headers["x-request-id"], (first - started) / 1_000_000
 
 
-def _wait_for_chunk(client: httpx.Client, previous: int) -> int:
-    """Poll admin status only. A new persisted chunk separates consecutive probes."""
-    deadline = time.monotonic() + 90
+_TEXT_EVENT = re.compile(
+    rb"materials-index (dispatch|sent|headers|complete|interrupted) monotonic_ns=(\d+) pid=(\d+) batch=(\d+) kind=text"
+)
+
+
+def _sent(log: Path, worker: int) -> bool:
+    """Start a scored trial only after the current worker has received a request body."""
+    try:
+        with log.open("rb") as source:
+            source.seek(max(0, log.stat().st_size - 32768))
+            events = _TEXT_EVENT.findall(source.read(65536))
+    except FileNotFoundError:
+        return False
+    return bool(events and events[-1][0] == b"sent" and int(events[-1][2]) == worker)
+
+
+def _wait_for_chunk(client: httpx.Client, previous: int, idle_seconds: int,
+                    active: tuple[Path, int] | None = None) -> int:
+    """A new persisted chunk separates trials. Wait for the next actual transfer before timing."""
+    deadline = time.monotonic() + idle_seconds + 90
     while time.monotonic() < deadline:
         current = status(client)
         phase, progress = current["hybridStatus"], current["indexProgress"]
-        if phase == "building" and previous < progress["done"] < progress["total"]:
+        if (phase == "building" and previous < progress["done"] < progress["total"]
+                and (not active or _sent(*active))):
             return progress["done"]
         if phase == "unavailable":
             raise RuntimeError(progress["reason"])
@@ -179,11 +199,11 @@ def probe_model_start(gateway: str, key: str, home: Path, stop: threading.Event,
     return None
 
 
-def _busy_stream(chat: httpx.Client, client: httpx.Client, model: str) -> tuple[int, str]:
+def _busy_stream(chat: httpx.Client, client: httpx.Client, model: str, idle_seconds: int) -> tuple[int, str]:
     """Hold real generation past an idle window, then disconnect without draining."""
     body = {"model": model, "messages": [{"role": "user", "content": "依次逐个写出从1到3000的整数。"}],
             "stream": True, "temperature": 0, "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}}
-    deadline = time.monotonic() + IDLE_SECONDS + 1
+    deadline = time.monotonic() + idle_seconds + 1
     paused = None
     last_check = 0
     with chat.stream("POST", "/v1/chat/completions", json=body) as stream:
@@ -281,15 +301,18 @@ def _baseline(chat, model, run_id, scenario, seen, *, logs: Path | None = None):
     return [r["firstTokenMs"] for r in measurements.values()]
 
 
+def _parse_events(source: str, source_name: str = "index") -> list[tuple[int, str, int | str]]:
+    pattern = rf"materials-{source_name} (\w+) monotonic_ns=(\d+)(?: pid=(\d+))?(?: purpose=(\w+))?"
+    return [(int(stamp), kind, purpose or int(pid or 0)) for kind, stamp, pid, purpose in re.findall(pattern, source)]
+
+
 def _events(logs: Path, source_name: str = "index", *, run_id: str | None = None) -> list[tuple[int, str, int | str]]:
     result = []
     for path in logs.glob("*/supervisor.log*"):
         if run_id is not None and path.parent.name != run_id:
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
-        pattern = rf"materials-{source_name} (\w+) monotonic_ns=(\d+)(?: pid=(\d+))?(?: purpose=(\w+))?"
-        for kind, stamp, pid, purpose in re.findall(pattern, source):
-            result.append((int(stamp), kind, purpose or int(pid or 0)))
+        result.extend(_parse_events(source, source_name))
     return sorted(result)
 
 
@@ -434,19 +457,27 @@ def startup_verified(logs: Path, request_id: str | None, expected_pid: int) -> b
     return False
 
 
-def _check_trace(logs: Path, ids: list[str], *, run_id=None, model=model_presets.DEFAULT) -> bool:
-    entries = _entries(logs, run_id=run_id, unique=set(ids[:-1]) if run_id else None)
+def _check_trace(logs: Path, ids: list[str], *, run_id: str, worker: int, timeout_seconds: int,
+                 idle_seconds: int = IDLE_SECONDS, stream_id: str | None = None, model=model_presets.DEFAULT) -> bool:
+    # The continuous stream is intentionally disconnected after the idle window.
+    entries = _entries(logs, run_id=run_id, unique=set(ids))
     events = _events(logs, run_id=run_id)
+    batches = {}
+    for log in (logs / run_id).glob("supervisor.log*"):
+        for kind, stamp, pid, batch in _TEXT_EVENT.findall(log.read_bytes()):
+            if int(pid) == worker:
+                batches.setdefault(int(batch), []).append((int(stamp), kind))
     dispatches = [stamp for stamp, kind, _ in events if kind == "dispatch"]
     suspensions = [stamp for stamp, kind, _ in events if kind == "suspended"]
     completions = [stamp for stamp, kind, _ in events if kind == "complete"]
-    assert set(ids) <= entries.keys(), "Missing gateway activity traces"
+    requests = [*ids, stream_id] if stream_id else ids
+    assert len(set(requests)) == len(requests) and set(requests) <= entries.keys(), "Missing gateway activity traces"
     last_pause = last_sequence = overlaps = 0
-    for number, request_id in enumerate(ids, 1):
+    for number, request_id in enumerate(requests, 1):
         entered, left, begin, end = entries[request_id]
         assert entered < left and last_sequence < begin < end
         last_sequence = end
-        resumed = left + IDLE_SECONDS * 1_000_000_000
+        resumed = left + idle_seconds * 1_000_000_000
         observed = next((t for t in suspensions if entered <= t < resumed), None)
         assert observed is not None, "Worker did not observe foreground activity within idle window"
         before = [t for t in dispatches if last_pause < t < entered]
@@ -458,38 +489,49 @@ def _check_trace(logs: Path, ids: list[str], *, run_id=None, model=model_presets
         ended = [t for t in completions if last_pause < t <= observed]
         assert len(ended) == len(started), "Worker suspended with an unaccounted inference"
         for index, (start, finish) in enumerate(zip(started, ended, strict=True)):
-            assert 0 <= finish - start <= 2_000_000_000, "Background request exceeded two seconds"
+            assert 0 <= finish - start <= timeout_seconds * 1_000_000_000, "Background request exceeded profile timeout"
             assert not index or ended[index - 1] <= start, "Concurrent background requests"
-        inflight = sum(t >= entered for t in ended)
-        assert inflight <= 1, "More than one in-flight chunk before observation"
-        overlaps += inflight
+        sent = headers = None
+        for start, finish in zip(started, ended, strict=True):
+            if not start <= entered < finish:
+                continue
+            trace = sorted(batches.get(start, []), key=lambda event: event[0])
+            if ([k for _, k in trace] == [b"dispatch", b"sent", b"headers", b"complete"]
+                    and trace[0][0] == start and trace[-1][0] == finish):
+                assert sent is None, "More than one in-flight chunk before observation"
+                sent, headers = trace[1][0], trace[2][0]
+        # llama.cpp sends headers with the completed embedding. Reading and
+        # decoding the response body is not concurrent model inference.
+        inflight = int(sent is not None and sent <= entered < headers)
+        sustained = request_id == stream_id
+        if not sustained:
+            overlaps += inflight
         last_pause = resumed
         _emit(dict(event="index", runId=run_id, model=model, trial=number, enteredNs=entered, observedNs=observed,
                    leftNs=left, sequence=[begin, end], lastDispatch=started[-1], lastCompletion=ended[-1],
-                   racing=len(racing), inFlight=inflight, sustained=number == len(ids)))
-    print(f"Observed in-flight background work on {overlaps}/{len(ids)} requests", flush=True)
-    return overlaps > 0
+                   sentNs=sent, headersNs=headers, racing=len(racing), inFlight=inflight, sustained=sustained))
+    print(f"Observed in-flight background work on {overlaps}/{len(ids)} scored requests", flush=True)
+    return overlaps == len(ids) > 0
 
 
 def _server_idle(settings: EmbeddingSettings) -> bool:
     """Check server slots independently of the worker's client-side timestamps."""
-    with httpx.Client(base_url=f"http://127.0.0.1:{settings.port}", timeout=2, trust_env=False) as peer:
-        key = Path(settings.api_key_file).read_text(encoding="ascii").strip()
-        response = peer.get("/slots", params={"model": settings.model}, headers={"Authorization": f"Bearer {key}"})
-        if response.status_code in (403, 404, 501):
-            print(f"NOT VERIFIED: embedding slot telemetry unavailable ({response.status_code})", flush=True)
-            return False
-        slots = response.raise_for_status().json()
-        assert isinstance(slots, list) and slots and all(slot["is_processing"] is False for slot in slots)
-        print(f"Embedding server idle during preemption, {len(slots)} slots", flush=True)
-        return True
+    try:
+        slots = request_slots(settings, timeout=1)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(f"NOT VERIFIED: embedding slot telemetry unavailable ({type(exc).__name__})", flush=True)
+        return False
+    assert isinstance(slots, list) and slots and all(slot["is_processing"] is False for slot in slots)
+    print(f"Embedding server idle during preemption, {len(slots)} slots", flush=True)
+    return True
 
 
 def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, logs: Path, *,
-               model: str = model_presets.DEFAULT) -> tuple[float, bool]:
+               model: str = model_presets.DEFAULT, idle_seconds: int = IDLE_SECONDS) -> tuple[float, bool]:
     """The target was captured before warmup. Check it again after the final idle sample."""
     settings = window.target.settings
     run_id = window.runtime["runId"]
+    active = logs / run_id / "supervisor.log", settings.pid
     headers = {"Authorization": f"Bearer {key}"}
     with httpx.Client(base_url=gateway, headers=headers, trust_env=False, timeout=60,
                       limits=httpx.Limits(keepalive_expiry=30)) as chat:
@@ -500,11 +542,11 @@ def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, lo
         completed = 0
         for number in range(1, TRIALS + 1):
             with _sample(model, run_id, "index", "preempting", number) as row:
-                completed = row["chunk"] = _wait_for_chunk(client, completed)
+                completed = row["chunk"] = _wait_for_chunk(client, completed, idle_seconds, active)
                 probes.append(_timed(chat, model, row, seen))
                 # A racing chunk can finish during the foreground call. Require a
                 # pause before another completed chunk qualifies as a resumed trial.
-                deadline = time.monotonic() + IDLE_SECONDS
+                deadline = time.monotonic() + idle_seconds
                 while time.monotonic() < deadline:
                     current = status(client)
                     if current["hybridStatus"] == "paused":
@@ -515,14 +557,16 @@ def preemption(client: httpx.Client, gateway: str, key: str, window: Rebuild, lo
                     raise AssertionError("Worker did not pause on foreground traffic")
                 if number == 1:
                     idle_verified = _server_idle(settings)
-        _wait_for_chunk(client, completed)
-        completed, stream_id = _busy_stream(chat, client, model)
+        _wait_for_chunk(client, completed, idle_seconds)
+        completed, stream_id = _busy_stream(chat, client, model, idle_seconds)
     ids, measured = zip(*probes, strict=True)
     # Await the last resumed chunk before reading the final suspension and gateway records.
-    _wait_for_chunk(client, completed)
-    overlap = _check_trace(logs, [*ids, stream_id], run_id=run_id, model=model)
+    _wait_for_chunk(client, completed, idle_seconds)
+    overlap = _check_trace(logs, list(ids), stream_id=stream_id, worker=settings.pid,
+                           timeout_seconds=settings.background_timeout_seconds, idle_seconds=idle_seconds,
+                           run_id=run_id, model=model)
     entered, left, *_ = _entries(logs, run_id=run_id)[stream_id]
-    assert left - entered >= IDLE_SECONDS * 1_000_000_000, "No continuous busy interval"
+    assert left - entered >= idle_seconds * 1_000_000_000, "No continuous busy interval"
     scores = _scores(baseline, measured)
     _emit(dict(event="latencySummary", model=model, runId=run_id, scenario="index", baseline=baseline,
                preempting=measured, **scores))

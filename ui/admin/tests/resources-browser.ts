@@ -56,6 +56,9 @@ function snapshot(delta = false): ResourceReport {
       const atMs = epoch + (i - count + 1) * intervalMs;
       const at = atMs / 1000;
       const observed = (atMs - i % Math.round(5000 / intervalMs) * intervalMs) / 1000;
+      const liveIntervalMs = Math.max(200, intervalMs);
+      const slotTick = intervalMs === 100 ? i - i % 2 : i;
+      const liveAt = (atMs - (i - slotTick) * intervalMs) / 1000;
       const sleeping = i >= count * .75;
       return {
         at, intervalMs, cpuPercent: i % 100, logicalCpus: 24,
@@ -71,16 +74,22 @@ function snapshot(delta = false): ResourceReport {
           at: observed, slotsAt: at, statusAt: observed, role: 'main', name: 'demo-model', generation: 'a', status: 'loaded',
           active: 0, queued: 0, slots: 8, used: null, context: 65536, highWater: 3100,
           generationTps: 0, promptTps: 0, nativePromptTps: 150, nativeGenerationTps: 32,
-          liveStatus: 'live', liveAt: at, liveIntervalMs: intervalMs,
+          liveStatus: 'live', liveAt, liveIntervalMs,
           livePromptWindowMs: Math.max(3000, intervalMs), liveGenerationWindowMs: Math.max(2500, intervalMs),
-          livePromptTps: measure ? i % 120 : 123, liveGenerationTps: measure ? 12 + i % 7 : 12,
+          livePromptTps: measure ? slotTick % 120 : 123, liveGenerationTps: measure ? 12 + slotTick % 7 : 12,
           liveActive: 1, liveUsed: 6500,
           idleCached: 2048, idleReportedSlots: 5,
         }, {
           at: observed, statusAt: observed, role: 'main', name: 'sleeping-model', status: sleeping ? 'sleeping' : 'loaded',
           generation: 'b', generationTps: sleeping ? 999 : 14, liveStatus: sleeping ? 'sleep' : 'disabled',
-        }, { at: observed, statusAt: observed, role: 'embedding', name: 'demo-model',
-          status: 'loaded', slots: 4, context: 16384 }],
+        }, {
+          at: observed, statusAt: observed, role: 'embedding', name: 'demo-model', generation: 'c', status: 'loaded',
+          slots: 8, context: 32768, active: 1, queued: 2, highWater: 960,
+          promptTps: measure ? Math.floor(observed) % 90 : 81, nativePromptTps: 190,
+          liveStatus: 'live', liveAt, liveIntervalMs, livePromptWindowMs: Math.max(3000, intervalMs),
+          livePromptTps: measure ? slotTick % 80 : 48, liveActive: 2, liveUsed: 2048,
+          idleCached: 0, idleReportedSlots: 6,
+        }],
       };
     }),
     servicesAt: now, servicesStale: false, services: [{ id: 'gateway', status: 'ready', restarts: 0 }],
@@ -113,6 +122,7 @@ function visibility(value: boolean) {
 window.fetch = async (url, options = {}) => {
   if (url === prefix + '/session') return Response.json({ authenticated: true, csrfToken: 'test' });
   if (url === prefix + '/services') return Response.json({ services: [], revision: 'test',
+    snapshotAt: Date.now() / 1000, materialsStatus: 'disabled',
     configuredKeys: {}, autoEngineCatalog: [], defaultAutoEngineOrder: [] });
   if (url === prefix + '/resource-settings') {
     if (options.method === 'PUT') {
@@ -148,7 +158,7 @@ window.fetch = async (url, options = {}) => {
 async function exercise() {
   localStorage.setItem('vastarmorai.admin.language', 'zh');
   mount(App, { target: get('#app') });
-  const services = await waitFor('nav [data-page=services]');
+  const services = await waitFor('nav [data-page=mcp]');
   const resources = get('nav [data-page=resources]');
   expect(!reads.length && resources.textContent === '资源监控' &&
     resources.nextElementSibling === get('nav [data-page=usage]'), 'Unexpected tab order or initial poll');
@@ -161,7 +171,8 @@ async function exercise() {
   if (measure) return measureTrends();
   const page = get('.resource-page');
   expect([...page.querySelectorAll('h2')].map(h => h.textContent).join() ===
-    '主机,显卡,模型与吞吐,服务状态,最近请求', 'Incorrect resource section order');
+    '主机,显卡,模型与吞吐,最近请求' && !page.textContent?.includes('gateway'),
+    'Incorrect resource sections or duplicate service status');
   expect(document.querySelectorAll('.res-gpu').length === 3 && page.textContent?.includes('32 GT/s × 16'),
     'Missing GPU or PCIe telemetry');
   const mode = (field: string) => get('.res-gpu-mode input[value=' + field + ']') as HTMLInputElement;
@@ -185,10 +196,14 @@ async function exercise() {
     get('.res-model-grid').textContent?.includes('2,048 tokens') &&
     get('.res-model-grid').textContent?.includes('5 / 7') &&
     get('.res-model-grid').textContent?.includes('9.9%') &&
-    compact[1]?.querySelector('h3')?.textContent === '嵌入模型 · demo-model',
+    get('input[aria-label="嵌入模型 · demo-model 输入吞吐"]').ariaValueText?.endsWith('81 tok/s') &&
+    get('input[aria-label="嵌入模型 · demo-model 忙槽输入速率"]').ariaValueText?.endsWith('48 tok/s'),
     'Model titles and throughput labels must distinguish roles even for identical names');
-  expect(compact.length === 2 && !compact[1].querySelector('svg') && compact[1].textContent?.includes('16,384 tokens') &&
-    compact[1].textContent.includes('槽位 4'), 'Status-only model lost known limits or kept empty charts');
+  const embedding = page.querySelectorAll('.res-model')[2];
+  expect(compact.length === 1 && embedding.querySelectorAll('svg').length === 2 &&
+    embedding.textContent?.includes('2,048') && embedding.textContent.includes('32,768') &&
+    embedding.textContent.includes('6.3%') && !embedding.textContent.includes('生成'),
+    'Embedding charts should show input, the shared context pool and no generated tokens');
   get('.res-model.compact details summary').click();
   await waitFor('.res-model.compact details input');
   expect(get('.res-model.compact details input').ariaValueText?.endsWith('14 tok/s'), 'Missing historical throughput');
@@ -234,7 +249,10 @@ async function exercise() {
   await waitFor('.res-model .res-stamp.old');
   expect(get('.res-model').textContent?.includes('实时读数已过期') &&
     get('.res-model-grid .res-cell:nth-child(2) strong').textContent === '—' &&
-    get('.res-model-grid').textContent?.includes('原生均值 32 tok/s'), 'Live expiry did not survive a delayed settings save');
+    get('.res-model-grid').textContent?.includes('原生均值 32 tok/s') &&
+    embedding.querySelector('.res-model-grid .res-cell:first-child strong')?.textContent === '81 tok/s' &&
+    embedding.querySelector('.res-model-grid .res-cell:nth-child(2) strong')?.textContent === '—',
+    'Live expiry did not survive a delayed settings save');
   pendingSave = undefined;
   saving.resolve();
   await waitFor('.res-settings .saved');
@@ -282,7 +300,8 @@ async function exercise() {
   expect(innerWidth === 390 && document.documentElement.scrollWidth <= innerWidth, 'Mobile layout escaped its viewport');
   expect(resources.textContent === 'Resources' && minutes.value === '1' && page.textContent?.includes('Sampling interval') &&
     page.textContent?.includes('Recent requests') && page.textContent.includes('Sleeping') &&
-    page.textContent.includes('Main model · demo-model') && page.textContent.includes('Embedding model · demo-model'),
+    page.textContent.includes('Main model · demo-model') && page.textContent.includes('Embedding model · demo-model') &&
+    embedding.textContent?.includes('Input throughput') && embedding.textContent.includes('Active slot input rate'),
     'Language switch lost the current window or failed to translate content');
   mode('powerWatts').click();
   await settle();
@@ -352,6 +371,10 @@ async function measureTrends() {
     largest = Math.max(largest, size);
     const expected = report.samples?.at(-1)?.models?.[0].liveGenerationTps;
     if (get('.res-model-grid .res-cell:nth-child(2) strong').textContent !== expected + ' tok/s') missing++;
+    const embedding = report.samples?.at(-1)?.models?.[2];
+    const cells = document.querySelectorAll('.res-model-grid')[1]?.querySelectorAll('.res-cell strong');
+    if (cells?.[0].textContent !== embedding?.promptTps + ' tok/s' ||
+      cells?.[1].textContent !== embedding?.livePromptTps + ' tok/s') missing++;
     requestAnimationFrame(() => requestAnimationFrame(() => frames.push(performance.now() - started)));
   });
   observer.observe(get('.res-host-grid .res-cell svg path[stroke=currentColor]'), {

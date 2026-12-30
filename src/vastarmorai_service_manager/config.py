@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
-from vastarmorai_mcp_materials.config import validate_embedding_options
 from vastarmorai_mcp_runtime.paths import checked_path, paths
 from vastarmorai_mcp_runtime.endpoints import http_origin, positive_timeout
 
@@ -191,7 +190,10 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
     """Validate schema and semantics without requiring deployment files to exist."""
     raw = _copy_json_value(raw)
     if isinstance(raw, dict) and raw.get("configurationVersion") != CONFIGURATION_VERSION:
-        raise ValueError(f"Unsupported configurationVersion (expected {CONFIGURATION_VERSION})")
+        raise ValueError(
+            f"Unsupported configurationVersion (expected {CONFIGURATION_VERSION})。"
+            "请在空目录初始化新配置，原文件不会被自动改写。"
+        )
     schema = read_json(_schema_path())
     validator = Draft202012Validator(schema)
     errors = sorted(validator.iter_errors(raw), key=lambda item: str(list(item.path)))
@@ -201,14 +203,6 @@ def validate_configuration_data(raw: Any) -> dict[str, Any]:
             f"{'.'.join(map(str, error.path)) or '<root>'} ({error.validator})" for error in errors
         )
         raise ValueError(f"Configuration does not match vastarmorai.schema.json: {details}")
-    embedding = raw["embeddingServer"]
-    try:
-        validate_embedding_options(
-            embedding["queryTemplate"], embedding["documentTemplate"],
-            embedding["minSimilarity"], embedding["inputBytes"],
-        )
-    except ValueError as exc:
-        raise ValueError(f"embeddingServer.{exc}") from exc
     schedule = raw.setdefault("materialsSync", {})
     for key, field in schema["properties"]["materialsSync"]["properties"].items():
         schedule.setdefault(key, field["default"])

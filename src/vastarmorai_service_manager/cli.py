@@ -494,13 +494,17 @@ def doctor(config_path: Path) -> int:
         failed = True
         print(f"FAIL 模型预设：{exc}")
     if config.raw["materialsSync"]["hybrid"]:
+        from .diagnostics import embedding_device
         from .materials_sync.embedding_model import read_preset
 
         try:
             preset = read_preset(config)
             print(f"OK 嵌入模型预设：{config.embedding_preset}（{preset.name}）")
+            print(f"OK 检索配置：{config.embedding_preset.with_suffix('.embedding.json')}")
+            device = embedding_device(config)
+            print(f"{'WARN' if device.level == 'warning' else 'INFO'} 嵌入设备：{device.detail}")
         except (ValueError, OSError) as exc:
-            print(f"WARN 嵌入模型不可用，资料检索可回退到关键词模式：{exc}")
+            print(f"WARN 嵌入模型不可用，资料库保留关键词和结构化检索：{exc}")
     else:
         print("INFO 已停用混合检索")
     gateway = config.raw["gateway"]

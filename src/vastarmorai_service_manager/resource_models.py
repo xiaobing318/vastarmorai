@@ -42,7 +42,9 @@ def _live_observed_by(row: dict, at: float) -> dict:
     if LIVE_FIELDS.isdisjoint(row):
         return row
     status = row.get("liveStatus")
-    if row.get("role") != "main" or status not in LIVE_STATUSES:
+    if (row.get("role") not in ("main", "embedding") or status not in LIVE_STATUSES
+            or row.get("role") == "embedding" and any(
+                row.get(key) is not None for key in ("liveGenerationTps", "liveGenerationWindowMs"))):
         return {key: value for key, value in row.items() if key not in LIVE_FIELDS}
     stamp, interval = row.get("liveAt"), row.get("liveIntervalMs")
     observed = type(stamp) in (int, float) and 0 <= stamp <= at
@@ -104,6 +106,30 @@ def _gauges(text: str) -> dict:
         elif value == value.to_integral_value() and not ("e" in parts[1].lower() and value >= 1_000_000):
             result[field] = int(value)
     return result
+
+
+@dataclass(frozen=True)
+class EmbeddingMetrics:
+    """Counters on the private route never enter the chat accounting batch."""
+
+    stamp: float
+    count: int | None
+    fields: dict
+
+    @classmethod
+    def sample(cls, previous: EmbeddingMetrics | None, text: str, count: int | None,
+               at: float, stamp: float) -> EmbeddingMetrics:
+        fields = _gauges(text)
+        fields.pop("nativeGenerationTps", None)
+        fields.update(at=at, promptTps=None)
+        if (previous and previous.count is not None and count is not None
+                and 0 < stamp - previous.stamp <= _MAX_WINDOW and at >= previous.fields["at"]):
+            delta = count - previous.count
+            if delta > 0 or delta == 0 and fields.get("active") == fields.get("queued", 0) == 0:
+                rate = delta / (stamp - previous.stamp)
+                if 0 <= rate < 2**53:
+                    fields["promptTps"] = rate
+        return cls(stamp, count, fields)
 
 
 def _row(name: str, at: float, status_at: float, status: str = "unavailable") -> dict:

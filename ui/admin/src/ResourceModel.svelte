@@ -14,12 +14,24 @@
   const live = $derived(!hostOld && liveUntil(model, now) ? model : undefined);
   const native = $derived(!hostOld && currentModel({ at: now }, model) ? model : undefined);
   const passive = $derived(!hostOld && model.status === 'loaded' && !stale(model.slotsAt, now) ? model : undefined);
-  const compact = $derived(model.role !== 'main' || model.status !== 'loaded' || !model.liveStatus ||
-    ['sleep', 'disabled', 'unsafe', 'unverified'].includes(model.liveStatus));
+  const embedding = $derived(model.role === 'embedding');
+  // A loaded encoder can still report settled inputs if live slot sampling is unavailable.
+  const compact = $derived(model.status !== 'loaded' || (!embedding && (model.role !== 'main' ||
+    !model.liveStatus || ['sleep', 'disabled', 'unsafe', 'unverified'].includes(model.liveStatus))));
   const ratio = $derived(percent(live?.liveUsed, model.context));
   const idle = $derived(known(model.slots) && known(live?.liveActive) ? Math.max(0, model.slots - live.liveActive) : null);
   const speed = (value: Reading) => measure(value, ' tok/s');
   let expanded = $state(false);
+
+  function rateLabel(source: 'live' | 'native', prefill: boolean) {
+    if (embedding) {
+      return source === 'live' ? t('忙槽输入速率', 'Active slot input rate') : t('输入吞吐', 'Input throughput');
+    }
+    if (source === 'live') {
+      return prefill ? t('实时预填吞吐', 'Live prefill throughput') : t('实时生成吞吐', 'Live generation throughput');
+    }
+    return prefill ? t('原生结算预填吞吐', 'Settled prefill throughput') : t('原生结算生成吞吐', 'Settled generation throughput');
+  }
 
   function liveLabel(value: LiveStatus) {
     switch (value) {
@@ -47,22 +59,28 @@
 {/snippet}
 
 {#snippet rates(series: Rate[], source: 'live' | 'native', current: boolean)}
-  {#each ['prompt', 'generation'] as field}
+  {#each embedding ? ['prompt'] : ['prompt', 'generation'] as field}
     {@const prefill = field === 'prompt'}
-    {@const label = source === 'live'
-      ? prefill ? t('实时预填吞吐', 'Live prefill throughput') : t('实时生成吞吐', 'Live generation throughput')
-      : prefill ? t('原生结算预填吞吐', 'Settled prefill throughput') : t('原生结算生成吞吐', 'Settled generation throughput')}
-    <div class="res-cell" class:blue={prefill}>
+    {@const label = rateLabel(source, prefill)}
+    <div class="res-cell" class:blue={embedding ? source === 'native' : prefill}>
       <h4>{label}</h4>
       {#if current}
-        <strong>{speed(prefill ? live?.livePromptTps : live?.liveGenerationTps)}</strong>
+        <strong>{speed(source === 'native' ? native?.promptTps : prefill ? live?.livePromptTps : live?.liveGenerationTps)}</strong>
       {/if}
       <ResourceTrend samples={series} timeline={samples}
         metric={point => prefill ? point.promptTps : point.generationTps}
         label={name + ' ' + label} format={speed} interval={5} {seconds} />
       {#if current}
-        <p>{t('实际跨度', 'Measured over')} {measure(prefill ? live?.livePromptWindowMs : live?.liveGenerationWindowMs, ' ms')}</p>
-        <p>{t('原生均值', 'Native average')} {speed(prefill ? native?.nativePromptTps : native?.nativeGenerationTps)}</p>
+        {#if source === 'native'}
+          <p>{t('按累计输入量计算，约每 5 秒更新', 'Based on input totals, updated about every 5 seconds')}</p>
+        {:else}
+          <p>{t('实际跨度', 'Measured over')} {measure(prefill ? live?.livePromptWindowMs : live?.liveGenerationWindowMs, ' ms')}</p>
+        {/if}
+        {#if embedding && source === 'live'}
+          <p>{t('根据槽位进度估算，短请求可能未采到', 'Estimated from slot progress. Short requests may be missed.')}</p>
+        {:else}
+          <p>{t('原生均值', 'Native average')} {speed(prefill ? native?.nativePromptTps : native?.nativeGenerationTps)}</p>
+        {/if}
       {/if}
     </div>
   {/each}
@@ -81,23 +99,28 @@
     {/if}
     {@render clock(t('状态', 'Status'), model.statusAt, hostOld || stale(model.statusAt, now))}
     {@render clock(t('实时观测', 'Live observation'), model.liveAt, !live)}
-    {@render clock(t('原生观测', 'Native observation'), model.at, hostOld || stale(model.at, now))}
+    {#if !embedding || model.status === 'loaded'}
+      {@render clock(t('原生观测', 'Native observation'), model.at, hostOld || stale(model.at, now))}
+    {/if}
     {#if compact}
       {@render stat(t('配置总池', 'Configured pool'), model.context, ' tokens')}
       {@render stat(t('槽位', 'Slots'), model.slots)}
       {@render stat(t('原生处理中', 'Native active'), native?.active)}
       {@render stat(t('原生排队', 'Native queued'), native?.queued)}
       {@render stat(t('原生序列历史高水位', 'Native sequence high-water mark'), native?.highWater, ' tokens')}
-      {@render stat(t('原生结算预填吞吐', 'Settled prefill throughput'), native?.promptTps, ' tok/s')}
-      {@render stat(t('原生结算生成吞吐', 'Settled generation throughput'), native?.generationTps, ' tok/s')}
+      {@render stat(rateLabel('native', true), native?.promptTps, ' tok/s')}
       {@render stat(t('原生预填均值', 'Native prefill average'), native?.nativePromptTps, ' tok/s')}
-      {@render stat(t('原生生成均值', 'Native generation average'), native?.nativeGenerationTps, ' tok/s')}
+      {#if !embedding}
+        {@render stat(rateLabel('native', false), native?.generationTps, ' tok/s')}
+        {@render stat(t('原生生成均值', 'Native generation average'), native?.nativeGenerationTps, ' tok/s')}
+      {/if}
       {@render stat(t('被动观测的上下文占用', 'Passive context estimate'), passive?.used, ' tokens')}
       {@render clock(t('被动观测', 'Passive observation'), model.slotsAt, !passive)}
     {/if}
   </header>
   {#if !compact}
     <div class="res-model-grid">
+      {#if embedding}{@render rates(nativeRates, 'native', true)}{/if}
       {@render rates(liveRates, 'live', true)}
       <div class="res-cell">
         <h4>{t('活动上下文占用估算 / 配置总池', 'Estimated active context use / configured pool')}</h4>
@@ -109,14 +132,18 @@
         <p>{t('已报告 / 空闲槽位', 'Reporting / idle slots')} {measure(live?.idleReportedSlots)} / {measure(idle)}</p>
         <p>{t('原生序列历史高水位', 'Native sequence high-water mark')} {measure(native?.highWater, ' tokens')}</p>
         <dl class="res-queue">
-          <div><dt>{t('处理中', 'Active')}</dt><dd>{measure(live?.liveActive)}</dd></div>
+          {#if embedding && !known(live?.liveActive) && known(native?.active)}
+            <div><dt>{t('原生处理中', 'Native active')}</dt><dd>{measure(native.active)}</dd></div>
+          {:else}
+            <div><dt>{t('处理中', 'Active')}</dt><dd>{measure(live?.liveActive)}</dd></div>
+          {/if}
           <div><dt>{t('原生排队', 'Native queued')}</dt><dd>{measure(native?.queued)}</dd></div>
           <div><dt>{t('槽位', 'Slots')}</dt><dd>{measure(model.slots)}</dd></div>
         </dl>
       </div>
     </div>
   {/if}
-  {#if (compact && liveRates.length) || nativeRates.length}
+  {#if (compact && liveRates.length) || ((compact || !embedding) && nativeRates.length)}
     <details bind:open={expanded}>
       <summary>{t('查看分来源的吞吐历史', 'Show throughput history by source')}</summary>
       {#if expanded}

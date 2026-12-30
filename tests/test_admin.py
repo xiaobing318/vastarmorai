@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import time
 from http.cookiejar import CookieJar
 from pathlib import Path
 
@@ -29,7 +30,7 @@ class Controller:
 
     def admin_snapshot(self):
         return {SERVICE: {"type": "materials", "status": "running", "port": 31813, "lastAction": "start",
-                          "effectiveSettings": {"defaultLimit": 5}, "pidToken": "internal"}}
+                          "restarts": 3, "effectiveSettings": {"defaultLimit": 5}, "pidToken": "internal"}}
 
     def admin_command(self, action, service_id, payload):
         from vastarmorai_service_manager.admin_settings import RevisionConflict
@@ -88,7 +89,10 @@ async def test_public_shell_session_and_mutating_routes(server):
         response = await sign_in(client)
         cookie = response.headers["set-cookie"]
         assert "HttpOnly" in cookie and "SameSite=strict" in cookie and f"Path={API_PATH}" in cookie
+        before = time.time()
         services = (await client.get(API_PATH + "/services")).json()
+        assert before <= services["snapshotAt"] <= time.time()
+        assert services["services"][0]["restarts"] == 3
         assert services["services"][0]["port"] == 31813
         assert "pidToken" not in services["services"][0]
         assert services["configuredKeys"] == {"tavily": True}
@@ -304,6 +308,7 @@ async def test_service_list_includes_removed_runtime_and_unregistered_config(ser
         await sign_in(client)
         services = {row["id"]: row for row in (await client.get(API_PATH + "/services")).json()["services"]}
         assert services[SERVICE]["configurationStatus"] == "pendingRestart"
+        assert services[SERVICE]["restarts"] == 0
         assert services[removed]["configurationStatus"] == "removed"
         assert services[removed]["port"] == 31816 and services[removed]["status"] == "running"
         assert services[removed]["type"] == "materials" and not services[removed]["enabled"]

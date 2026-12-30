@@ -64,16 +64,19 @@ def _supports_calibration(vision) -> bool:
         if not vision.scheduler.embedding.enabled:
             return True
         embedding = defaults["embeddingServer"]
+        bundled = root / embedding["modelsPreset"]
         return (config.raw["embeddingServer"]["device"] == embedding["device"]
+                and read_json(config.embedding_preset.with_suffix(".embedding.json"))
+                == read_json(bundled.with_suffix(".embedding.json"))
                 and render_preset(config.embedding_preset, config.models_root, validate_files=False).splitlines()
-                == render_preset(root / embedding["modelsPreset"], config.models_root, validate_files=False).splitlines())
+                == render_preset(bundled, config.models_root, validate_files=False).splitlines())
     except (OSError, ValueError, RuntimeError, KeyError):
         return False
 
 
-def _binding(profile, identities, embedding):
+def _binding(profile, identities, embedding, allocation=()):
     # A single cache holds per-purpose grants for this exact pool and embedding placement.
-    values = ["vision-2", profile.fingerprint, identities["text"], identities["visual"], embedding]
+    values = ["vision-3", profile.fingerprint, allocation, identities["text"], identities["visual"], embedding]
     return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -141,6 +144,8 @@ class Capacity:
         self._bindings = {}
         self._streaks = None
         self._foreground = None
+        self.embedding = self._worker = None
+        self._invalidated = False
         self._index_grant = (0, frozenset(), False)
 
     def binding(self, purpose):
@@ -155,7 +160,9 @@ class Capacity:
 
     def index_grant(self, limit=None):
         deadline, widths, overlap = self._index_grant
-        if time.monotonic_ns() >= deadline:
+        # A concrete batch can race the next sample after an embedding restart.
+        # Overlap queries omit the limit and already hold the embedding lock.
+        if time.monotonic_ns() >= deadline or limit is not None and self.changed():
             return 1, False
         return max((n for n in widths if limit is None or n <= limit), default=1), overlap
 
@@ -178,7 +185,12 @@ class Capacity:
     def placement(self):
         return self.vision.scheduler.embedding.capacity_identity()
 
+    def changed(self):
+        return self._invalidated or self.embedding is not None and (
+            self.placement() != self.embedding or self._worker != self.vision._resident)
+
     async def close(self):
+        self._index_grant = (0, frozenset(), False)
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -192,19 +204,27 @@ class Capacity:
             self.root = cache.testing(config.path)
             # Keep the legacy calibration workload isolated even if telemetry fails.
             self.testing = self.root is not None
+            directory = getattr(self.vision.manager, "directory", None)
             profile = await asyncio.to_thread(resources.profile, config, self.vision._stop.is_set,
-                                              estimate=self.root is not None)
+                                              estimate=self.root is not None,
+                                              snapshot=directory and directory / "models.ini")
             self.profile = profile
             if profile.parallel < 3 or not self.vision.identities.get("visual"):
                 raise ValueError
             self.embedding = self.placement()
-            self.key = _binding(profile, self.vision._inputs or self.vision.execution, self.embedding)
+            self._worker = self.vision._resident
+            if not getattr(self.vision.manager, "_allow_live", False):
+                raise ValueError("主模型有无法核实的隐式配置")
+            if self.vision.scheduler.embedding.enabled and not self.embedding[-1]:
+                raise ValueError("嵌入模型尚未核实分配")
+            allocation = await asyncio.to_thread(resources.allocation, self._worker, profile.pci)
+            self.key = _binding(profile, self.vision._inputs or self.vision.execution, self.embedding, allocation)
             self._bind_purposes()
             if self.root:
                 self.status = "testing"
                 self.set_test_limit()
-                self.vision.scheduler.log.info("资料并发隔离校准 GPU=%s PCI=%s 估算MiB=%s",
-                                               profile.devices, profile.pci, profile.fit_mib)
+                self.vision.scheduler.log.info("资料并发隔离校准 GPU=%s PCI=%s 驻留字节=%s 全层参考估算MiB=%s",
+                                               profile.devices, profile.pci, allocation, profile.fit_mib)
             else:
                 self.status, tiers = cache.read(config.path, self.key)
                 supported = set(self._bindings.values())
@@ -219,7 +239,11 @@ class Capacity:
                 sampler = resources.Sampler(profile)
                 await asyncio.to_thread(sampler.sample)
                 await asyncio.sleep(0.25)
-                self.refresh(await asyncio.to_thread(sampler.sample))
+                sample = await asyncio.to_thread(sampler.sample)
+                if self.changed() or not self.vision.current():
+                    self._invalidated = True
+                    raise ValueError("模型已换代")
+                self.refresh(sample)
                 self.task = asyncio.create_task(self.poll(sampler))
         except (OSError, ValueError, RuntimeError):
             self.status = "unsupported"
@@ -252,9 +276,10 @@ class Capacity:
         # The sample already excludes resident weights. While a wave is running,
         # only reserve the portion of the measured peak not yet reflected in free memory.
         base = self.measurement.sample if running else sample
-        if any(min(now, start - extra) < 256 * _MIB + max(256 * _MIB, foreground)
-               for now, start, extra, foreground in
-               zip(sample.vram_free, base.vram_free, tier["vram"], tier["foreground"], strict=True)):
+        reserve = getattr(self.profile, "reserve", ()) or (0,) * len(sample.vram_free)
+        if any(min(now, start - extra) < max(target, 256 * _MIB + max(256 * _MIB, foreground))
+               for now, start, extra, foreground, target in
+               zip(sample.vram_free, base.vram_free, tier["vram"], tier["foreground"], reserve, strict=True)):
             return False
         if min(sample.ram_free, base.ram_free - tier["ram"]) < 2 * 1024 * _MIB:
             return False
@@ -298,7 +323,9 @@ class Capacity:
                     self.set_test_limit()
                     check = time.monotonic() + 1
                 sample = await asyncio.to_thread(sampler.sample)
-                if self.placement() != self.embedding:
+                if self.changed() or not self.vision.current():
+                    # Even a quick return to the same placement needs a fresh binding.
+                    self._invalidated = True
                     self.refresh(None)
                     self.status = "invalid"
                     self.limit = 1
@@ -347,7 +374,7 @@ class Capacity:
         candidate = min(len(costs), self.width(purpose))
         for width in range(candidate, 0, -1):
             # Independent measurements need not have monotonically rising peaks.
-            if width > 1 and (self._streaks is not None and self._streaks.get(width) != 3
+            if width > 1 and (self.changed() or self._streaks is not None and self._streaks.get(width) != 3
                               or not self.allowed(self.latest, self.tiers[width])):
                 continue
             if not self._fits(rows, costs[:width]):
@@ -372,7 +399,7 @@ class Capacity:
             self.measurement.tokens = max(self.measurement.tokens, max(active, default=0))
         if len(costs) == 1:
             return self._fits(rows, costs)
-        if not self.measurement or self.stale() or len(costs) not in self.tiers:
+        if not self.measurement or self.stale() or self.changed() or len(costs) not in self.tiers:
             return False
         return self.allowed(self.latest, self.tiers[len(costs)], running=True) and self._fits(rows, costs)
 

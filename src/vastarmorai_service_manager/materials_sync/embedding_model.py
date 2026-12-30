@@ -1,34 +1,42 @@
-"""Validate one local embedding preset and place its model on a single device."""
+"""Validate one local embedding preset and render a fixed placement."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import os
 import re
-import subprocess
-import sys
-import tempfile
-import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from vastarmorai_mcp_materials.config import MODEL_NAME, SPECIAL_TOKEN_RESERVE, validate_embedding_options
+from vastarmorai_mcp_materials.config import (
+    MODEL_NAME, SPECIAL_TOKEN_RESERVE, EmbeddingSettings, validate_embedding_options,
+)
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from ..config import LauncherConfig
 from ..preset import PRESET_LINE, render_preset
+from .embedding_profile import read_profile
 
-_LOG = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .embedding_placement import Placement
+
 _MIB = 1024 * 1024
-_MARGIN_MIB = 1536
 _FIXED = {"embedding": "true", "load-on-startup": "true", "sleep-idle-seconds": "-1", "fit": "off"}
 _CAPACITY = {"ctx-size": "16384", "batch-size": "2048", "ubatch-size": "2048", "parallel": "8"}
 _OPTIONS = {"model", "mmproj", "pooling", "embd-normalize", "kv-unified", "n-gpu-layers", *_FIXED, *_CAPACITY}
 _DEVICE = re.compile(r"([A-Za-z][A-Za-z0-9_.-]*): .*\(([0-9]+) MiB, ([0-9]+) MiB free\)")
+
+
+class WeightsChanged(ValueError):
+    """Re-read the preset and re-fit if a shard changed while the worker was loading."""
+
+
+def _stamp(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +46,20 @@ class Preset:
     projection_files: tuple[Path, ...]
     options: dict[str, str]
     input_bytes_limit: int
+    profile: dict
+
+    def settings(self, port: int, digest: str | tuple[str, str], pid: int, created: float,
+                 key: Path) -> EmbeddingSettings:
+        full, text = (digest, None) if isinstance(digest, str) else digest
+        options = self.profile
+        return EmbeddingSettings(
+            port, full, pid, created, self.name, str(key), text_digest=text,
+            query_template=options["queryTemplate"], document_template=options["documentTemplate"],
+            image_template=options["imageTemplate"], min_similarity=options["minSimilarity"],
+            image_min_similarity=options["imageMinSimilarity"],
+            input_bytes=min(options["inputBytes"], self.input_bytes_limit),
+            background_timeout_seconds=options["backgroundTimeoutSeconds"],
+        )
 
     @property
     def model(self) -> Path:
@@ -50,6 +72,18 @@ class Preset:
     @property
     def files(self) -> tuple[Path, ...]:
         return self.model_files + self.projection_files
+
+    def watch_files(self) -> Callable[[], None]:
+        before = {path: _stamp(path) for path in self.files}
+
+        def verify() -> None:
+            try:
+                if any(_stamp(path) != stamp for path, stamp in before.items()):
+                    raise WeightsChanged("嵌入权重或投影已更改")
+            except OSError as exc:
+                raise WeightsChanged("无法复核嵌入权重或投影") from exc
+
+        return verify
 
 
 def _weights(path: Path) -> tuple[Path, ...]:
@@ -123,16 +157,16 @@ def read_preset(config: LauncherConfig) -> Preset:
     # Budget one UTF-8 byte per token before the worker reports its actual
     # (potentially smaller) training context. Leave room for special tokens.
     input_bytes_limit = min(slot, batch) - SPECIAL_TOKEN_RESERVE
-    settings = config.raw["embeddingServer"]
+    settings = read_profile(config.embedding_preset, name)
     if input_bytes_limit < settings["inputBytes"]:
         try:
             validate_embedding_options(
                 settings["queryTemplate"], settings["documentTemplate"], settings["minSimilarity"],
-                input_bytes_limit, effective=True,
+                input_bytes_limit, effective=True, image_template=settings["imageTemplate"],
             )
         except ValueError as exc:
             raise ValueError("嵌入预设的单槽上下文或批次过小，无法容纳输入模板和正文") from exc
-    return Preset(name, _weights(model), _weights(projection) if projection else (), options, input_bytes_limit)
+    return Preset(name, _weights(model), _weights(projection) if projection else (), options, input_bytes_limit, settings)
 
 
 def _file_digest(path: Path, cancelled: Callable[[], bool]) -> str:
@@ -152,13 +186,18 @@ def _file_digest(path: Path, cancelled: Callable[[], bool]) -> str:
 def fingerprint(config: LauncherConfig, preset: Preset, cancelled: Callable[[], bool],
                 include_text: bool = False) -> str | tuple[str, str]:
     """Preserve the full content identity. Optionally derive a text identity in the same pass."""
-    settings = config.raw["embeddingServer"]
+    settings = preset.profile
+    verify = preset.watch_files()
     weights = [_file_digest(path, cancelled) for path in preset.model_files]
     projections = [_file_digest(path, cancelled) for path in preset.projection_files]
+    verify()
 
     def identity(projectors: list[str]) -> str:
-        fields = [preset.name, preset.options, weights, projectors,
-                  settings["queryTemplate"], settings["documentTemplate"], settings["inputBytes"]]
+        fields = [preset.name, preset.options.get("pooling"), preset.options.get("embd-normalize"),
+                  weights, projectors, settings["queryTemplate"], settings["documentTemplate"],
+                  min(settings["inputBytes"], preset.input_bytes_limit)]
+        if projectors:
+            fields.append(settings["imageTemplate"])
         return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     full = identity(projections)
@@ -172,102 +211,22 @@ def clean_environment(env: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if not k.upper().startswith("LLAMA_ARG_") and k.upper() not in remove}
 
 
-def _probe(argv: list[str], cancelled: Callable[[], bool]) -> str:
-    if cancelled():
-        raise CancelledError
-    env = clean_environment(os.environ.copy())
-    if getattr(sys, "frozen", False) and os.name != "nt":
-        env.pop("LD_LIBRARY_PATH", None)
-        if original := env.get("LD_LIBRARY_PATH_ORIG"):
-            env["LD_LIBRARY_PATH"] = original
-    with tempfile.TemporaryDirectory() as cache:
-        env["LLAMA_CACHE"] = cache
-        with subprocess.Popen(argv, cwd=Path(argv[0]).parent, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
-            deadline = time.monotonic() + 30
-            try:
-                while True:
-                    if cancelled():
-                        raise CancelledError
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("嵌入设备探测超时")
-                    try:
-                        output, _ = process.communicate(timeout=0.2)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.communicate()
-            if process.returncode:
-                raise ValueError(f"{Path(argv[0]).name} 退出码 {process.returncode}")
-            return output.decode("utf-8", errors="replace")
-
-
-def _estimate(executable: Path, preset: Preset, device: str, cancelled: Callable[[], bool]) -> int:
-    fit = executable.with_name("llama-fit-params" + executable.suffix)
-    # This tool cannot accept server-only options, including embedding, kv-unified and mmproj.
-    argv = [str(fit), "--fit-print", "on", "--offline", "--model", str(preset.model),
-            "--device", device, "--split-mode", "none", "--n-gpu-layers", "all"]
-    for key in _CAPACITY:
-        argv.extend(["--" + key, preset.options[key]])
-    rows = [line.split() for line in _probe(argv, cancelled).splitlines() if line.strip()]
-    estimates = [row for row in rows if row[0] != "Host"]
-    if len(estimates) != 1 or len(estimates[0]) != 4 or estimates[0][0] != device:
-        raise ValueError("无法确认目标设备的显存估算")
-    values = estimates[0][1:]
-    if not all(v.isdecimal() for v in values) or not int(values[0]):
-        raise ValueError("无效的显存估算")
-    return sum(map(int, values))
-
-
-def choose_device(config: LauncherConfig, preset: Preset, cancelled: Callable[[], bool]) -> str | None:
-    """Try visible devices in descending free-memory order. None always means full CPU."""
-    if config.raw["embeddingServer"]["device"] == "cpu":
-        return None
-    try:
-        listing = _probe([str(config.executable), "--list-devices"], cancelled)
-        devices = {}
-        for line in listing.splitlines():
-            if match := _DEVICE.fullmatch(line.strip()):
-                device, total, free = match.groups()
-                if device in devices or int(free) > int(total):
-                    raise ValueError("可用设备列表无效")
-                devices[device] = int(free)
-        projection = sum(p.stat().st_size for p in preset.projection_files)
-        reserve = _MARGIN_MIB + (projection + _MIB - 1) // _MIB
-        for device in sorted(devices, key=devices.get, reverse=True):
-            if devices[device] <= reserve:
-                break
-            required = _estimate(config.executable, preset, device, cancelled) + reserve
-            _LOG.info("嵌入设备 %s 可用 %d MiB，含预留需 %d MiB", device, devices[device], required)
-            if devices[device] >= required:
-                return device
-        _LOG.info("没有可用显存充足的设备，嵌入服务使用 CPU")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        _LOG.warning("嵌入设备估算失败，使用 CPU：%s", exc)
-    return None
-
-
-def server_args(config: LauncherConfig, preset: Preset, port: int, destination: Path, device: str | None) -> list[str]:
+def server_args(config: LauncherConfig, preset: Preset, port: int, destination: Path, device: Placement | None) -> list[str]:
     """Write a fresh managed INI for each GPU or CPU launch, leaving the supplied file intact."""
     values = {"model": preset.model.as_posix(), **preset.options}
     if preset.mmproj:
         values["mmproj"] = preset.mmproj.as_posix()
-    offload = "true" if device else "false"
-    projection_device = device if preset.mmproj else None
-    values.update({
-        "device": device or "none", "split-mode": "none", "n-gpu-layers": "all" if device else "0",
-        "mmproj-device": projection_device or "none", "mmproj-offload": "true" if projection_device else "false",
-        "kv-offload": offload, "op-offload": offload,
+    values.update(device.ini_options() if device else {
+        "device": "none", "split-mode": "none", "n-gpu-layers": "0",
+        "mmproj-device": "none", "mmproj-offload": "false",
+        "kv-offload": "false", "op-offload": "false",
     })
+    values["fit"] = "off"
     contents = f"version = 1\n\n[{preset.name}]\n" + "".join(f"{k} = {v}\n" for k, v in values.items())
     checked_path(destination).write_text(contents, encoding="utf-8", newline="\n")
     args = [str(config.executable), "--host", "127.0.0.1", "--port", str(port),
             "--models-preset", str(destination),
-            "--models-max", "1", "--no-models-autoload", "--offline", "--no-ui", "--no-ui-mcp-proxy"]
+            "--models-max", "1", "--metrics", "--no-models-autoload", "--offline", "--no-ui", "--no-ui-mcp-proxy"]
     if not preset.mmproj:
         args.append("--no-mmproj")
     return args

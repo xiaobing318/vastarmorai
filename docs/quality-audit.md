@@ -1,19 +1,21 @@
-# 0.24.1 质量审计与回归入口
+# 0.25.0 质量审计与回归入口
 
-0.24.1 的主模型实时观测以 `348325a5` 为比较基准。0.24.0 的全仓审计使用 `66a6c17d`。以下是复查方法和回归入口，各轮结果以对应源码和安装包的实测记录为准。
+0.25.0 的嵌入模型、双角色观测和 MCP 实例管理以 `ec787ab` 为比较基准。0.24.1 的主模型实时观测以 `348325a5` 为比较基准。0.24.0 的全仓审计使用 `66a6c17d`。以下是复查方法和回归入口，各轮结果以对应源码和安装包的实测记录为准。
 
 在准备好项目环境后，从仓库根目录运行下列命令。跟踪清单按提交记录文件职责、处理决定和关联检查，不包含尚未提交的修改。
 
 ```bash
 umask 077
 mkdir -p build/validation
-.venv/bin/python -IB tests/repository_inventory.py --base 348325a5 \
+.venv/bin/python -IB tests/repository_inventory.py --base ec787ab \
   --revision "$(git rev-parse HEAD)" --out build/validation/tracked.jsonl
 .venv/bin/python -IB tests/validation_report.py --reports build/validation --summary
 ```
 
 | 核查对象 | 检查重点 | 回归入口 |
 | --- | --- | --- |
+| V7 入口和嵌入模型 | 旧配置拒绝、同名检索模板、逐卡显存余量、进程回收、图文门槛与检索质量 | `test_launcher_config.py`、`test_embedding_model.py`、`test_embedding_placement.py`、`test_embedding_runtime.py`、[显存复测](development.md#受管嵌入服务)、[固定样本复测](materials-retrieval.md#从源码复测) |
+| MCP Servers | 实例状态、自动恢复次数、启停和保存互斥、修订冲突、注销及失效密钥清理 | `test_admin.py`、`test_admin_settings.py`、`settings.test.ts` |
 | 监管器与资源监控 | 多页面共享采样、实时吞吐与原生结算分离、缺测与真实零值、休眠、请求摘要及 MCP 恢复预算 | `test_resource_monitor.py`、`test_resource_models.py`、`test_mcp_recovery.py` |
 | 后台录入 | 隔离转换、位置绑定、隐藏内容及跨机封存 | `test_conversion_sandbox.py`、`test_knowledge_motion.py`、`test_manual_office.py` |
 | 审核与权限 | 负向限制优先、完整回执、在途撤销、迁入后保留待核状态 | `test_review_priority.py`、`test_review_ledger.py`、`test_download_safety.py`、`test_knowledge_review_transfer.py` |
@@ -61,7 +63,7 @@ mkdir -p build/validation
 
 ## 历史记录与旧样本
 
-下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.24.1 入口执行。
+下文保留 0.22.1 及之前版本的实测条件和问题。旧版模型、构建选项和记录只供追溯，当前验收按上面的 0.25.0 入口执行。
 
 0.22.1 实测基线为 `33d25970`。每轮结果以对应候选的测试记录为准。离线用例、替身服务、隔离冻结程序、原生安装、真实模型和界面操作分别取证。
 
@@ -116,7 +118,7 @@ mkdir -p build/validation
 | 范围 | 关键实现及需要维持的约束 | 回归入口 |
 |---|---|---|
 | 启动与停止 | `supervisor.py` 的 `start_services` 先预留网关和管理端口，`wait_health` 在请求前后核对监听进程。清理由 `processes.py` 按进程身份和归属执行 | `test_lifecycle.py` 的端口冲突、启动超时和孤儿清理用例 |
-| 配置和迁移 | `installation.py` 拒绝旧版配置，`config.py` 仅在读取 V6 时补齐可省略的设置。新增推理选项需要同步检查默认模板、Schema 和验包约束 | `test_installation.py`、`test_launcher_config.py`、`test_admin_settings.py` |
+| 配置和迁移 | `installation.py` 拒绝旧版配置，`config.py` 仅在读取 V7 时补齐可省略的设置。新增推理选项需要同步检查默认模板、Schema 和验包约束 | `test_installation.py`、`test_launcher_config.py`、`test_admin_settings.py` |
 | 桌面和管理入口 | `desktop_startup.py` 核对本机实例，`desktop_web.py` 限定导航和下载。`admin.py` 的 `guard` 在业务路由前验证来源、会话及写入请求的 CSRF 凭据 | `test_desktop.py`、`test_admin.py`，另做浏览器和 Qt 中文组合输入检查 |
 | 聊天和归档 | `gateway.py` 中 `_ModelExchange` 在请求体读取完成后同时监听断开和上游响应，退出时取消并等待任务。`session_archive.py` 的 `_commit` 核对代次、修订和清单 | `test_gateway_model.py`、`test_gateway.py`、`test_session_archive.py` |
 | 资料管理 | 基线 `admin.py` 的分类白名单与 `catalog.py` 对录入来源的处理不一致。来源约束需在分页和计数前生效。录入轮询要保留编辑中的名称和选中的资料集 | `test_materials_admin.py`、`test_materials_coverage.py` 和 `ui/admin/tests/` |

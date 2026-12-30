@@ -194,14 +194,8 @@ button.primary:hover:not(:disabled) {
 }
 .mcp-workspace {
   padding-top: clamp(28px, 2.2vw, 40px);
-  font-family: Inter, Geist, 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
 }
-.mcp-workspace .page-heading h1 {
-  font-weight: 500;
-}
-.mcp-workspace .settings-rows .field {
-  font-size: 16px;
-}
+
 .page-heading {
   display: flex;
   align-items: center;
@@ -253,15 +247,6 @@ h3 {
 .provider-detail {
   padding: 24px;
 }
-.service-count {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-  font-size: 13px;
-  color: var(--muted);
-}
-.led,
 .status span {
   background: #158157;
   display: inline-block;
@@ -294,21 +279,6 @@ thead th {
 tbody tr:last-child th,
 tbody tr:last-child td {
   border-bottom: 0;
-}
-.service-panel th:first-child,
-.service-panel td:first-child {
-  padding-left: 24px;
-}
-.service-panel th:last-child,
-.service-panel td:last-child {
-  padding-right: 24px;
-}
-.service-panel tbody th {
-  font-weight: 630;
-}
-tr.expanded,
-tr.details {
-  background: #f4f8f4;
 }
 .instance-toggle {
   display: inline-flex;
@@ -383,21 +353,6 @@ tr.details {
   padding: 6px 10px;
   white-space: nowrap;
 }
-.instance-details {
-  display: flex;
-  align-items: center;
-  gap: 32px;
-  flex-wrap: wrap;
-}
-.instance-details div {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  font-size: 13px;
-}
-.instance-details span {
-  color: var(--muted);
-}
 .text-action {
   font-size: 13px;
   color: var(--green);
@@ -435,13 +390,6 @@ select {
 }
 .field input:disabled {
   background: #f5f7f5;
-}
-.settings-rows .field {
-  display: grid;
-  grid-template-columns: minmax(0, 27%) minmax(0, 1fr);
-  align-items: center;
-  padding-block: 10px;
-  border-bottom: 1px solid var(--line);
 }
 .form-actions {
   margin-top: 22px;
@@ -545,7 +493,7 @@ input[type='radio'] {
 }
 .effective {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
   gap: 5px 16px;
   font-size: 13px;
 }
@@ -629,14 +577,8 @@ input[type='radio'] {
   .provider-detail {
     padding: 16px;
   }
-  .service-panel table {
-    min-width: 720px;
-  }
-  .service-count {
-    margin-top: 9px;
-  }
   .provider-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .provider-list {
     border-right: 0;
@@ -656,9 +598,6 @@ input[type='radio'] {
   }
   .field input {
     width: 100%;
-  }
-  .instance-details {
-    gap: 16px;
   }
 }
 @media (max-width: 420px) {
@@ -680,12 +619,6 @@ input[type='radio'] {
   }
   .language-switch button {
     padding-inline: 3px;
-  }
-  .settings-rows .field {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .service-count {
-    display: none;
   }
   .tabs button {
     padding-inline: 9px;

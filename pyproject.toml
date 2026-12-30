@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vastarmorai"
-version = "0.24.1"
+version = "0.25.0"
 description = "vastarmorai llama-server supervisor and knowledge gateway"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
-  "vastarmorai-mcp-materials>=0.9.0",
+  "vastarmorai-mcp-materials>=0.10.0",
   "vastarmorai-mcp-websearch>=0.2.5",
   "psutil>=7.0,<8",
   "jsonschema>=4.25,<5",
@@ -49,6 +49,7 @@ packages = ["src/vastarmorai_service_manager"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "vastarmorai.schema.json" = "vastarmorai_service_manager/vastarmorai.schema.json"
+"configure/embedding.schema.json" = "vastarmorai_service_manager/embedding.schema.json"
 "scripts/update.schema.json" = "vastarmorai_service_manager/update.schema.json"
 
 [tool.pytest.ini_options]

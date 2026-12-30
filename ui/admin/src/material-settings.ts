@@ -35,6 +35,10 @@ const runtimeMessages = new Map([
   ['已指定 CPU', 'CPU selected'],
   ['无法确认有足够的可用显存，改用 CPU', 'Could not verify sufficient GPU memory. Using the CPU.'],
   ['无法确认主模型已稳定加载，改用 CPU', 'Could not verify that the main model is fully loaded. Using the CPU.'],
+  ['无法确认主模型启动时的隐式配置，改用 CPU', 'Could not verify the main model’s implicit startup settings. Using the CPU.'],
+  ['主模型进程已更改，改用 CPU', 'The main model process changed. Using the CPU.'],
+  ['显存余量不足，已减少 GPU 负载', 'Insufficient GPU memory. GPU offload was reduced.'],
+  ['显存余量不足，改用 CPU', 'Insufficient GPU memory. Using the CPU.'],
   ['GPU 加载、探测或运行失败，改用 CPU', 'GPU loading, probing or inference failed. Using the CPU.'],
   ['资料或向量缓存已更改', 'Materials or the vector cache changed'],
   ['等待当前资料版本的索引就绪', 'Waiting for the current materials index to be ready'],
@@ -63,10 +67,71 @@ const runtimeErrors = new Map([
   ['资料向量缓存暂不可用，稍后重试', 'Material vector cache temporarily unavailable. Will retry.'],
 ]);
 
+const placementDetails = new Map([
+  ['保留主模型显存余量后，没有可安全卸载的嵌入层', 'No embedding layers fit after reserving memory for the main model.'],
+  ['缺少同目录本机工具', 'The required tool is missing from the server directory.'],
+  ['无法读取设备信息或运行 llama-fit-params', 'Could not read device information or run llama-fit-params.'],
+  ['llama-fit-params 与 llama-server 版本不一致', 'llama-fit-params and llama-server have different versions.'],
+  ['无法确认当前主模型已启用显存拟合', 'Could not verify that GPU memory fitting is enabled for the main model.'],
+  ['fit-target 数量与可见显卡数量不一致', 'The fit-target count does not match the visible GPU count.'],
+  ['嵌入显存估算总时限已用尽', 'The GPU memory estimate timed out.'],
+  ['本机设备探测超时', 'The device probe timed out.'],
+  ['无法运行本机设备探测工具', 'Could not run the device probe.'],
+  ['无法核验本机 ROCm 设备', 'Could not verify the local ROCm devices.'],
+  ['无法识别推理工具构建版本', 'Could not identify the inference tool build.'],
+  ['设备探测输出超限', 'The device probe exceeded its output limit.'],
+  ['设备或系统资源数值无效', 'A device or system resource value is invalid.'],
+  ['无法验证虚拟或外部设备的独占映射', 'Could not verify a unique mapping for virtual or external devices.'],
+  ['缺少本机 HIP 后端', 'The local HIP backend is missing.'],
+  ['HIP 设备报告无效', 'The HIP device report is invalid.'],
+  ['HIP 物理设备重复或地址无效', 'HIP reported duplicate physical devices or invalid addresses.'],
+  ['无法识别推理设备列表', 'Could not parse the list of inference devices.'],
+  ['推理设备重复或显存无效', 'The inference device list contains duplicates or invalid memory sizes.'],
+  ['推理设备与 HIP 映射不一致', 'Inference devices do not match the HIP mapping.'],
+  ['无法按 PCI 地址核对显卡及容量', 'Could not verify the GPUs and their memory sizes by PCI address.'],
+  ['显卡容量已变化', 'GPU memory capacity changed.'],
+  ['模型路由器监听进程已更改', 'The model router listener changed.'],
+  ['无法确认模型子进程归属', 'Could not verify ownership of the model worker.'],
+  ['主模型未驻留或有无法核对的环境配置', 'The main model is not loaded or its environment could not be verified.'],
+  ['无法核对主模型启动参数及显存余量', 'Could not verify the main model startup options and memory reserve.'],
+  ['主模型启动参数缺少值', 'A main model startup option is missing its value.'],
+  ['主模型启动参数重复指定 fit-target', 'The main model startup options specify fit-target more than once.'],
+  ['主模型的设备配置继承或节名不明确', 'The main model has ambiguous device inheritance or section names.'],
+  ['无法解析主模型参数', 'Could not parse the main model options.'],
+  ['主模型设备或显存余量设置有歧义', 'The main model device or memory reserve settings are ambiguous.'],
+  ['显存拟合返回了不同的上下文、未知参数或无效分层', 'The memory estimate changed the context or returned unknown options or invalid layers.'],
+  ['显存拟合返回的多卡切分无效', 'The memory estimate returned an invalid multi-GPU split.'],
+  ['设备估算结果不完整', 'The device memory estimates are incomplete.'],
+  ['无法验证估算设备或模型大小', 'Could not verify the estimated devices or model size.'],
+  ['降档前设备或主模型显存余量已变化', 'The devices or memory reserve changed before the reduced allocation could be tried.'],
+]);
+
+export function embeddingDevice(value: string | undefined, t: Localize) {
+  if (!value) return '—';
+  const placement = /^([\w.,-]+)（(全部|\d+)层，投影 ([\w.-]+)）$/.exec(value);
+  if (!placement) return value;
+  const [, devices, count, projector] = placement;
+  const layers = count === '全部' ? 'all layers' : count + (count === '1' ? ' layer' : ' layers');
+  return t(value, `${devices} (${layers}, projector on ${projector})`);
+}
+
 export function runtimeMessage(message: string | undefined, t: Localize) {
   if (!message) return '';
   const en = runtimeMessages.get(message);
   if (en) return t(message, en);
+  const fallback = /^(显存估算失败|主模型或显存探测失败)，改用 CPU（(.+)）$/s.exec(message);
+  if (fallback) {
+    const cause = fallback[1] === '显存估算失败' ? 'GPU memory estimation failed.' : 'Main model or GPU memory probe failed.';
+    const reason = fallback[2];
+    const reserve = /^主模型驻留后 ([\da-f:.]+) 空闲显存 (\d+) MiB，低于预留 (\d+) MiB$/i.exec(reason);
+    const detail = reserve
+      ? `${reserve[1]} has ${reserve[2]} MiB free after loading the main model, below the ${reserve[3]} MiB reserve.`
+      : placementDetails.get(reason) ?? 'Check the service logs for details.';
+    return t(message, `${cause} Using the CPU. ${detail}`);
+  }
+  const gpu = /^GPU 加载、探测或运行失败（([A-Za-z_]\w*)），改用 CPU$/.exec(message);
+  if (gpu) return t(message, `GPU loading, probing or inference failed (${gpu[1]}). Using the CPU.`);
+  if (message.includes('改用 CPU')) return t(message, 'Using the CPU for embeddings. Check the service logs for details.');
   const error = /^(.+)( \([A-Za-z_]\w*\))$/.exec(message);
   const detail = error && runtimeErrors.get(error[1]);
   return error && detail ? t(message, detail + error[2]) : message;

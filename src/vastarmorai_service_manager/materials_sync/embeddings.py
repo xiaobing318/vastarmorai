@@ -14,7 +14,9 @@ from pathlib import Path
 from vastarmorai_mcp_materials import vector_store as store
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.database_index import build_snapshot
-from vastarmorai_mcp_materials.embedding_client import request_embeddings, text_batch_limit
+from vastarmorai_mcp_materials.embedding_client import (
+    observe_cancelled, observe_request, request_embeddings, text_batch_limit,
+)
 
 from ..request_gate import Writes
 from . import vector_cache
@@ -49,6 +51,14 @@ class InferenceFailed(RuntimeError):
     """The child must be retired before issuing another background request."""
 
 
+def _background_timeout(settings: EmbeddingSettings, dispatched: int) -> float:
+    """Share one deadline across a wave and reserve 50 ms for socket cleanup."""
+    remaining = settings.background_timeout_seconds - 0.05 - (time.monotonic_ns() - dispatched) / 1_000_000_000
+    if remaining <= 0:
+        raise TimeoutError("后台嵌入请求已超过本批时限")
+    return remaining
+
+
 @contextmanager
 def _commit(repository: Repository, revision: str, writes: Writes, cancelled: Cancelled) -> Iterator[None]:
     # The maintenance gate covers disk writes only. No model call can delay a drain.
@@ -78,30 +88,37 @@ def _refresh(repository: Repository, settings: EmbeddingSettings, cancelled: Can
     total = len(target.prompts)
     report("building", len(completed), total, "")
     pending = (key for key in target.prompts if key not in completed)
+
+    def trace(event: str) -> None:
+        # A socket may belong to monitoring. Bind transport timestamps to
+        # this index batch without logging any input or request identifiers.
+        log.debug(f"materials-index {event} monotonic_ns=%d pid={settings.pid} batch={dispatched} "
+                  f"kind=text count={len(keys)}", dispatched if event == "dispatch" else time.monotonic_ns())
+
     while len(completed) < total:
-        if (cancelled() or repository.head().revision != revision or not idle()
-                or writes.draining or writes.closed or writes.materials_busy or cancelled()):
+        if cancelled() or repository.head().revision != revision:
             raise _Pause
         remaining = min(total - len(completed), text_batch_limit(settings))
-        keys = list(islice(pending, _width(parallelism, remaining)))
+        proposed = _width(parallelism, remaining)
+        if not idle() or writes.draining or writes.closed or writes.materials_busy or cancelled():
+            raise _Pause
+        # Activity probes can outlive a capacity sample. Advance the iterator
+        # only after the final width check so a downgrade cannot skip keys.
+        keys = list(islice(pending, _width(parallelism, proposed)))
         prompts = [target.prompts[key] for key in keys]
         dispatched = time.monotonic_ns()
-        log.debug(f"materials-index dispatch monotonic_ns=%d kind=text count={len(keys)}", dispatched)
+        trace("dispatch")
         try:
-            # The two-second limit includes waking the timer and closing the
-            # socket. Leave 25 ms for those steps, including diagnostic output.
-            remaining = 1.975 - (time.monotonic_ns() - dispatched) / 1_000_000_000
-            if remaining <= 0:
-                raise _Pause
-            rows = request_embeddings(settings, prompts, timeout=remaining)
+            with observe_cancelled(cancelled), observe_request(trace):
+                rows = request_embeddings(settings, prompts, timeout=_background_timeout(settings, dispatched))
             if len(rows) != len(keys):
                 raise ValueError("嵌入服务响应数量无效")
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
-            log.debug(f"materials-index interrupted monotonic_ns=%d kind=text count={len(keys)}", time.monotonic_ns())
+            trace("interrupted")
             # A client timeout does not imply that the accelerator has stopped.
             # The lifecycle owner revokes the identity and waits for process exit.
             raise InferenceFailed(f"嵌入请求失败 ({type(exc).__name__})") from exc
-        log.debug(f"materials-index complete monotonic_ns=%d kind=text count={len(keys)}", time.monotonic_ns())
+        trace("complete")
         for key, vector in zip(keys, rows, strict=True):
             with _commit(repository, revision, writes, cancelled):
                 vector_cache.put(path, target, generation, key, vector)

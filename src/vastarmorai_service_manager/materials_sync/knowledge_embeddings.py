@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from hashlib import sha256
 from itertools import islice, takewhile
 
@@ -20,12 +20,31 @@ from vastarmorai_mcp_materials.retrieval import Vector
 
 from ..request_gate import Writes
 from . import vector_cache
-from .embeddings import InferenceFailed, Parallelism, _Pause, _commit, _width
+from .embeddings import InferenceFailed, Parallelism, _Pause, _background_timeout, _commit, _width
 from .repository import Repository
 
 
 class ImageInferenceFailed(InferenceFailed):
-    """A failed image request needs process retirement and a separate cooldown."""
+    """An overloaded image path needs process retirement and a separate cooldown."""
+
+
+class ImageServiceFailed(InferenceFailed):
+    """The worker or transport failed independently of any single image."""
+
+
+def _overloaded(error: BaseException) -> bool:
+    return (isinstance(error, TimeoutError)
+            or isinstance(error, client.EmbeddingHTTPError) and error.status in (408, 429))
+
+
+def _failure_priority(error: BaseException) -> int:
+    # Shutdown wins. A worker fault requires retirement even if a sibling
+    # timed out or lost its permission before sending the request.
+    if isinstance(error, CancelledError) or not isinstance(error, Exception):
+        return 3
+    if isinstance(error, _Pause):
+        return 0
+    return 1 if _overloaded(error) else 2
 
 
 def _official_view(repository: Repository, revision: str, path: str, fragment: dict) -> bytes | None:
@@ -187,13 +206,19 @@ class KnowledgeIndex:
                 self.stamp = vector_cache.finish(self.path, self.target, self.generation)
                 self.progress["reason"] = ""
 
-    def _texts(self) -> None:
+    def _texts(self, idle: Callable[[], bool]) -> None:
         candidates = islice(self.pending, client.text_batch_limit(self.settings))
         keys = list(takewhile(lambda k: k not in self.images, candidates))
         del keys[_width(self.parallelism, len(keys)):]
-        self.log.debug("materials-index dispatch monotonic_ns=%d kind=text count=%d", time.monotonic_ns(), len(keys))
+        if not self._admitted(idle):
+            raise _Pause
+        del keys[_width(self.parallelism, len(keys)):]
+        dispatched = time.monotonic_ns()
+        self.log.debug("materials-index dispatch monotonic_ns=%d kind=text count=%d", dispatched, len(keys))
         try:
-            rows = client.request_embeddings(self.settings, [self.target.prompts[k] for k in keys], timeout=1.95)
+            with client.observe_cancelled(self.cancelled):
+                rows = client.request_embeddings(self.settings, [self.target.prompts[k] for k in keys],
+                                                 timeout=_background_timeout(self.settings, dispatched))
             if len(rows) != len(keys):
                 raise ValueError("资料文字向量响应数量无效")
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
@@ -232,6 +257,8 @@ class KnowledgeIndex:
         images = [png for _, png in views if png is not None]
         # Unreadable views and pressure changes can leave a width for which
         # no calibration exists. Retain all unissued keys for the next turn.
+        if not self._admitted(idle):
+            return
         del images[_width(self.parallelism, len(images)):]
         rows = deque(self._infer_images(images)) if images else deque()
         self._authorize()
@@ -265,16 +292,14 @@ class KnowledgeIndex:
 
             try:
                 self._authorize()
-                remaining = 1.95 - (time.monotonic_ns() - wave) / 1_000_000_000
-                if remaining <= 0:
-                    raise TimeoutError
-                with client.observe_image(trace):
-                    vector = client.request_image(self.settings, images[i], timeout=remaining)
-            except ValueError:
-                # A rejected view does not invalidate text or its siblings.
-                trace("rejected")
-                return None
-            except Exception:
+                with client.observe_cancelled(self.cancelled), client.observe_request(trace):
+                    vector = client.request_image(self.settings, images[i],
+                                                  timeout=_background_timeout(self.settings, wave))
+            except Exception as exc:
+                if (isinstance(exc, client.InvalidImage)
+                        or isinstance(exc, client.EmbeddingHTTPError) and exc.status in (400, 413, 415, 422)):
+                    trace("rejected")
+                    return None
                 trace("interrupted")
                 raise
             trace("complete")
@@ -285,12 +310,19 @@ class KnowledgeIndex:
                 rows = [request(0)]
             else:
                 with ThreadPoolExecutor(count, thread_name_prefix="materials-image") as pool:
-                    rows = list(pool.map(request, range(count)))
-        except (OSError, http.client.HTTPException, KeyError, TypeError, OverflowError, RuntimeError) as exc:
+                    futures = [pool.submit(request, i) for i in range(count)]
+                failures = [exc for future in futures if (exc := future.exception()) is not None]
+                if failures:
+                    raise max(failures, key=_failure_priority)
+                rows = [future.result() for future in futures]
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
+                OverflowError, RuntimeError) as exc:
             # Drain siblings before retiring this generation. No result
             # from an interrupted wave is published.
             self.log.debug("materials-index interrupted monotonic_ns=%d kind=image count=%d", time.monotonic_ns(), count)
-            raise ImageInferenceFailed("图像嵌入请求中断") from exc
+            if _overloaded(exc):
+                raise ImageInferenceFailed("图像嵌入请求超时或服务繁忙") from exc
+            raise ImageServiceFailed("图像嵌入服务故障") from exc
         self.log.debug("materials-index complete monotonic_ns=%d kind=image count=%d", time.monotonic_ns(), count)
         return rows
 
@@ -301,13 +333,13 @@ class KnowledgeIndex:
                 self._prepare()
             started = time.monotonic()
             while self.pending and time.monotonic() < started + 0.35:
-                if not self._admitted(idle):
-                    return
                 if self.pending[0] in self.images:
+                    if not self._admitted(idle):
+                        return
                     self._pictures(idle)
                     self.report(dict(self.progress))
                     break
-                self._texts()
+                self._texts(idle)
                 self.report(dict(self.progress))
             if not self.pending:
                 self.items = self.images = self.official = {}

@@ -94,24 +94,43 @@ def _embedding_checks(launcher: config.LauncherConfig) -> list[Check]:
     if preset.mmproj:
         files += f"\n投影  ·  {preset.mmproj}"
     options = preset.options
-    settings = launcher.raw["embeddingServer"]
-    max_bytes = min(settings["inputBytes"], preset.input_bytes_limit)
+    profile = preset.profile
+    max_bytes = min(profile["inputBytes"], preset.input_bytes_limit)
     checks.append(Check("嵌入模型", files))
+    checks.append(Check(
+        "检索配置",
+        f"{ini.with_suffix('.embedding.json')}  ·  文字阈值 {profile['minSimilarity']}"
+        f"  ·  图片阈值 {profile['imageMinSimilarity']}  ·  后台时限 {profile['backgroundTimeoutSeconds']} 秒",
+    ))
     checks.append(Check(
         "嵌入参数",
         f"池化 {options.get('pooling', '模型默认')}  ·  上下文 {options['ctx-size']}  ·  并行 {options['parallel']}"
         f"  ·  批次 {options['batch-size']}  ·  微批次 {options['ubatch-size']}  ·  输入不超过 {max_bytes} 字节",
     ))
-    # Only check the helper's availability. The supervisor measures free memory after chat loads.
-    if settings["device"] == "cpu":
-        checks.append(Check("嵌入设备", "仅使用 CPU，跳过显存评估。", "info"))
-    else:
-        fit = launcher.executable.with_name("llama-fit-params" + launcher.executable.suffix)
-        if not fit.is_file() or (os.name != "nt" and not os.access(fit, os.X_OK)):
-            checks.append(Check("嵌入设备", f"无法运行 {fit}，自动模式将使用 CPU。", "warning"))
-        else:
-            checks.append(Check("嵌入设备", "主模型就绪后自动选择单张显卡，显存不足或无法评估时使用 CPU。", "info"))
+    checks.append(embedding_device(launcher))
     return checks
+
+
+def embedding_device(launcher: config.LauncherConfig) -> Check:
+    """Check only availability. The supervisor measures free memory after chat loads."""
+    if launcher.raw["embeddingServer"]["device"] == "cpu":
+        return Check("嵌入设备", "仅使用 CPU，跳过显存评估。", "info")
+    from .materials_sync.embedding_placement import supports_gpu
+    from .materials_sync.vision_resources import hip_backend, local_tool
+
+    fit = launcher.executable.with_name("llama-fit-params" + launcher.executable.suffix)
+    if not local_tool(fit) or (os.name != "nt" and not os.access(fit, os.X_OK)):
+        return Check("嵌入设备", f"需要非符号链接的可执行文件 {fit}，GPU 模式将回退到 CPU。", "warning")
+    if not supports_gpu(launcher.executable):
+        return Check("嵌入设备", "当前 GPU 分配仅支持 Linux 本机 ROCm 版 llama-server，此环境将回退到 CPU。", "warning")
+    if not local_tool(launcher.executable) or not os.access(launcher.executable, os.X_OK):
+        return Check("嵌入设备", f"需要非符号链接的可执行文件 {launcher.executable}，GPU 模式将回退到 CPU。", "warning")
+    try:
+        hip_backend(launcher.executable)
+    except ValueError as exc:
+        return Check("嵌入设备", f"{exc}，GPU 模式将回退到 CPU。", "warning")
+    return Check("嵌入设备", "主模型就绪后按每卡剩余显存自动分配 GPU 层，"
+                 "无法安全分配或评估失败时回退到 CPU。", "info")
 
 
 def inspect_config(path: Path) -> Report:

@@ -7,7 +7,7 @@ from pathlib import Path, PureWindowsPath
 
 from vastarmorai_mcp_runtime.paths import UserPaths, ordinary_path
 
-CONFIGURATION_VERSION = 6
+CONFIGURATION_VERSION = 7
 LAYOUT_VERSION = 1
 DATA_FORMATS = {
     "configurationVersion": CONFIGURATION_VERSION,
@@ -52,7 +52,7 @@ def resolve_path(value: str, base: Path) -> Path:
 def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str], *, strict: bool = True) -> set[Path]:
     """安装和清理使用同一组物理路径，包括停用混合检索时的嵌入模型。"""
     if raw.get("configurationVersion") != CONFIGURATION_VERSION:
-        raise ValueError(f"仅支持 configurationVersion {CONFIGURATION_VERSION}")
+        raise ValueError(f"仅支持 configurationVersion {CONFIGURATION_VERSION}，请在空目录初始化新配置，原文件已保留")
     protected: set[Path] = set()
 
     def resource(section: object, key: str) -> Path | None:
@@ -73,16 +73,22 @@ def protected_paths(user: UserPaths, config: Path, raw: dict, managed: set[str],
         if path is not None:
             protected.add(path)
     presets = ordinary_path(user.config) / "configure"
-    for section in (llama, raw.get("embeddingServer")):
+    for section_name in ("llamaServer", "embeddingServer"):
+        section = raw.get(section_name)
         # A renumbered legacy profile is unsafe to enroll or purge.
         if isinstance(section, dict) and "modelsDirectory" in section:
             raise ValueError("配置含已停用的 modelsDirectory，已保留原文件")
         preset = resource(section, "modelsPreset")
-        if preset is not None and not (
-            preset.is_relative_to(presets) and preset.suffix.lower() == ".ini"
-            and f"config/configure/{preset.relative_to(presets).as_posix()}" in managed
-        ):
+        if preset is None:
+            continue
+        if not (preset.is_relative_to(presets) and preset.suffix.lower() == ".ini"
+                and f"config/configure/{preset.relative_to(presets).as_posix()}" in managed):
             protected.add(preset)
+        if section_name == "embeddingServer" and preset.name:
+            profile = ordinary_path(preset.with_suffix(".embedding.json").resolve())
+            if not (profile.is_relative_to(presets)
+                    and f"config/configure/{profile.relative_to(presets).as_posix()}" in managed):
+                protected.add(profile)
     builtin = {ordinary_path(user.data) / "src" / name for name in ("vastarmorai-materials", "data")}
     services = raw.get("mcpServers")
     if not isinstance(services, list):

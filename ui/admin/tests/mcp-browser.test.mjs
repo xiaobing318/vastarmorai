@@ -47,7 +47,7 @@ after(async () => {
   finally { if (cacheDir) await clean(cacheDir); }
 });
 
-test('mounted MCP workspace reconciles polling, instance changes and read-only links',
+test('MCP workspace reconciles polling, actions, drafts and instance changes',
   t => runBrowserFixture(t, 'mcp-browser.html'));
 test('resources track live samples, keyboard inspection and paused reads at desktop and mobile widths',
   t => runBrowserFixture(t, 'resources-browser.html', { size: '1440,1000' }));

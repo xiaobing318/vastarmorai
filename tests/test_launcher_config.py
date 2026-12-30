@@ -20,6 +20,7 @@ from vastarmorai_service_manager.config import (
     gateway_capacity, gateway_configuration, has_legacy_proxy_flags, load_config, validate_configuration_data,
 )
 from vastarmorai_service_manager.deployment_paths import CONFIGURATION_VERSION
+from vastarmorai_service_manager.materials_sync.embedding_profile import read_profile, validate_profile
 from vastarmorai_service_manager.materials_sync.limits import CrawlLimits, crawl_options
 from vastarmorai_service_manager.preset import portable_preset
 
@@ -46,6 +47,7 @@ SCHEMAS = source_schemas(ROOT)
 def test_schema_inventory_includes_build_runtime_and_tool_contracts():
     contracts = "src/vastarmorai-mcp-websearch/src/vastarmorai_mcp_websearch/contracts"
     expected = {
+        "configure/embedding.schema.json",
         "scripts/build-config.schema.json",
         "scripts/update.schema.json",
         "vastarmorai.schema.json",
@@ -135,7 +137,8 @@ def test_source_default_copies_template_and_keeps_sibling_model_paths(tmp_path, 
     assert config.raw["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
     assert config.preset == expected.parent / "configure/SmartXH.ini"
     assert config.preset.is_file()
-    assert config.embedding_preset == expected.parent / "configure/embeddinggemma-2.ini"
+    assert config.embedding_preset == expected.parent / "configure/Qwen3-VL-Embedding-8B.ini"
+    assert config.raw["embeddingServer"] == {"device": "cpu", "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini"}
     assert config.embedding_preset.is_file()
     assert config.log_dir == home / "state/logs"
     assert config.gateway_config()["gateway"]["port"] == 31810
@@ -152,8 +155,12 @@ def test_shipped_model_presets_and_default_files(tmp_path):
     presets = ROOT / "configure"
     for name in ("SmartXH", "Qwen3.8-27B", "Qwen4-35B-A3B", "Laguna-S-2.1", "Muse-Glimmer-30B",
                  "Muse-Glimmer-1.5-30B", "Ornith-1.5-122B", "Ornith-1.5-35B-A3B",
-                 "embeddinggemma-2", "gemma-4-31B-it"):
-        assert f"[{name}]" in portable_preset(presets / f"{name}.ini").splitlines()
+                 "gemma-4-31B-it"):
+        lines = portable_preset(presets / f"{name}.ini").splitlines()
+        target = 3072 if name == "Qwen3.8-27B" else 2048
+        assert {f"[{name}]", "n-gpu-layers = all", "split-mode = layer", "fit = on", f"fit-target = {target}"} <= set(lines)
+        if name == "Qwen3.8-27B":
+            assert "ctx-size = 131072" in lines
 
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
     raw["llamaServer"]["modelsRoot"] = "模型 with spaces"
@@ -212,7 +219,7 @@ def test_muse_glimmer_1_5_preset(tmp_path: Path, missing: str | None) -> None:
         expected = {
             **paths,
             "spec-type": "draft-dflash2", "spec-draft-n-max": "7", "spec-draft-ngl": "all",
-            "n-gpu-layers": "all", "split-mode": "layer",
+            "n-gpu-layers": "all", "split-mode": "layer", "fit": "on", "fit-target": "2048",
             "parallel": "8", "kv-unified": "true", "ctx-size": "131072", "jinja": "true",
         }
         assert {key: preset[name][key] for key in expected} == expected
@@ -303,7 +310,7 @@ def test_configuration_keeps_custom_ports_origins_and_defaults(tmp_path: Path) -
 @pytest.mark.parametrize("version_fields", [
     pytest.param({}, id="missing"),
     *[pytest.param({"configurationVersion": value}, id=repr(value)) for value in
-      (1, 2, 3, 4, 5, CONFIGURATION_VERSION + 1, 6.5, str(CONFIGURATION_VERSION), None, True)],
+      (1, 2, 3, 4, 5, 6, CONFIGURATION_VERSION + 1, 6.5, str(CONFIGURATION_VERSION), None, True)],
 ])
 def test_schema_and_loader_reject_unsupported_versions_without_writing(tmp_path, version_fields):
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
@@ -314,7 +321,7 @@ def test_schema_and_loader_reject_unsupported_versions_without_writing(tmp_path,
     path = tmp_path / "unsupported.json"
     original = json.dumps(raw).encode()
     path.write_bytes(original)
-    with pytest.raises(ValueError, match=rf"Unsupported configurationVersion \(expected {CONFIGURATION_VERSION}\)"):
+    with pytest.raises(ValueError, match=rf"Unsupported configurationVersion \(expected {CONFIGURATION_VERSION}\).*空目录"):
         load_config(path, validate_files=False)
     assert path.read_bytes() == original
 
@@ -382,14 +389,8 @@ def test_requires_embedding_settings_even_when_hybrid_is_off():
 
 
 @pytest.mark.parametrize("settings", [
-    {"device": "gpu"}, {"device": True}, {"modelsPreset": " "},
-    {"queryTemplate": "{text}"}, {"queryTemplate": "{query}{query}"}, {"queryTemplate": "{query}\x00"},
-    {"documentTemplate": "{title}"}, {"documentTemplate": "{title}{title}{text}"},
-    {"documentTemplate": "{text}{other}"}, {"documentTemplate": "X" * 507 + "{text}"},
-    {"inputBytes": 128, "queryTemplate": "中" * 42 + "{query}"},
-    *({"minSimilarity": value} for value in (True, -0.1, 1.1, float("nan"), "0.7")),
-    *({"inputBytes": value} for value in (True, 127, 8193, 500.1, "2000")),
-    {"port": 31815},
+    {"device": "auto"}, {"device": True}, {"modelsPreset": " "}, {"port": 31815},
+    {"queryTemplate": "{query}"}, {"documentTemplate": "{text}"}, {"minSimilarity": 0.7}, {"inputBytes": 2000},
 ])
 def test_rejects_invalid_embedding_options(settings):
     raw = json.loads((ROOT / "vastarmorai.json").read_text(encoding="utf-8"))
@@ -398,19 +399,72 @@ def test_rejects_invalid_embedding_options(settings):
         validate_configuration_data(raw)
 
 
+@pytest.mark.parametrize("settings", [
+    {"model": "another"}, {"device": "cpu"},
+    {"queryTemplate": "{text}"}, {"queryTemplate": "{query}{query}"}, {"queryTemplate": "{query}\x00"},
+    {"documentTemplate": "{title}"}, {"documentTemplate": "{title}{title}{text}"},
+    {"documentTemplate": "{text}{other}"}, {"documentTemplate": "X" * 507 + "{text}"},
+    {"inputBytes": 128, "queryTemplate": "中" * 42 + "{query}"},
+    {"imageTemplate": "{query}"}, {"imageTemplate": "{image}{image}"}, {"imageTemplate": "{image}{title}"},
+    {"imageTemplate": "{image}\x00"}, {"inputBytes": 128, "imageTemplate": "中" * 43 + "{image}"},
+    *({"minSimilarity": value} for value in (True, -0.1, 1.1, float("nan"), "0.7")),
+    *({"imageMinSimilarity": value} for value in (None, True, -0.1, 1.1, float("nan"), "0.7")),
+    *({"inputBytes": value} for value in (True, 127, 8193, 500.1, "2000")),
+    *({"backgroundTimeoutSeconds": value} for value in (True, 0, 61, 1.1, "5")),
+])
+def test_rejects_invalid_embedding_profile(settings):
+    raw = json.loads((ROOT / "configure/embeddinggemma-2.embedding.json").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError):
+        validate_profile(raw | settings, "embeddinggemma-2")
+
+
+@pytest.mark.parametrize(("name", "pooling", "context", "timeout"), [
+    ("Qwen3-VL-Embedding-8B", "last", 32768, 8), ("embeddinggemma-2", "mean", 16384, 2),
+])
+def test_embedding_profiles_follow_ini_and_ignore_editor_schema(tmp_path, name, pooling, context, timeout):
+    ini = ROOT / "configure" / f"{name}.ini"
+    lines = portable_preset(ini).splitlines()
+    assert {f"[{name}]", f"pooling = {pooling}", f"ctx-size = {context}", "embd-normalize = 2"} <= set(lines)
+    profile = read_profile(ini, name)
+    assert profile["inputBytes"] == 2000 and profile["backgroundTimeoutSeconds"] == timeout
+    assert profile["imageMinSimilarity"] == 0.70 and profile["imageTemplate"] == "{image}"
+    if name == "Qwen3-VL-Embedding-8B":
+        assert profile["minSimilarity"] == 0.73
+        assert profile["queryTemplate"] == "{query}" and profile["documentTemplate"] == "{title}\n{text}"
+    else:
+        assert profile["minSimilarity"] == 0.70
+        assert profile["queryTemplate"] == "task: search result | query: {query}"
+        assert profile["documentTemplate"] == "title: {title} | text: {text}"
+    custom = tmp_path / "custom.ini"
+    path = custom.with_suffix(".embedding.json")
+    (tmp_path / "embedding.schema.json").write_text("false", encoding="utf-8")
+    with pytest.raises(ValueError, match=path.name):
+        read_profile(custom, name)
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match=path.name):
+        read_profile(custom, name)
+    path.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少必填字段.*imageTemplate"):
+        read_profile(custom, name)
+    profile.pop("imageMinSimilarity")
+    profile["$schema"] = "./embedding.schema.json"
+    for threshold, budget in ((0, 128), (1, 8192)):
+        profile.update(minSimilarity=threshold, inputBytes=budget)
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        effective = read_profile(custom, name)
+        assert effective["imageMinSimilarity"] == threshold and "$schema" not in effective
+    assert validate_profile(profile | {"imageMinSimilarity": 0}, name)["imageMinSimilarity"] == 0
+
+
 def test_embedding_paths_and_options_do_not_require_model_files(tmp_path, monkeypatch):
     path = configuration(tmp_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     monkeypatch.chdir(ROOT.parent)
     config = load_config(path)
-    assert config.embedding_preset == tmp_path / "configure/embeddinggemma-2.ini"
+    assert config.embedding_preset == tmp_path / "configure/Qwen3-VL-Embedding-8B.ini"
     assert not config.embedding_preset.exists()
-    raw["embeddingServer"].update(
-        device="cpu", modelsPreset=str(tmp_path / "自定义.ini"),
-        queryTemplate="{query}", documentTemplate="{text}",
-    )
-    for threshold, budget in ((0, 128), (1, 8192)):
-        raw["embeddingServer"].update(minSimilarity=threshold, inputBytes=budget)
+    for device in ("cpu", "gpu"):
+        raw["embeddingServer"].update(device=device, modelsPreset=str(tmp_path / "自定义.ini"))
         path.write_text(json.dumps(raw), encoding="utf-8")
         config = load_config(path)
         assert config.embedding_preset == tmp_path / "自定义.ini"

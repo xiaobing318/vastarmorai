@@ -22,7 +22,7 @@ from ..preset import PRESET_LINE
 from ..resource_slots import index_slots, slot_counters
 from . import reasoning_policy
 from .vision_execution import Execution, digest
-from .embedding_model import _file_digest, _weights
+from .embedding_model import _file_digest, _stamp, _weights
 
 if TYPE_CHECKING:
     from ..analytics_sampler import UsageSampler
@@ -35,7 +35,13 @@ _PROMPT = (
 )
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_PIXELS = 24_000_000
-_CONTEXT_OPTIONS = {"c", "ctx-size", "LLAMA_ARG_CTX_SIZE"}
+_EXECUTION_OPTIONS = {
+    "c", "ctx-size", "LLAMA_ARG_CTX_SIZE", "fit", "LLAMA_ARG_FIT", "fitt", "fit-target", "LLAMA_ARG_FIT_TARGET",
+    "fitc", "fit-ctx", "LLAMA_ARG_FIT_CTX", "ngl", "n-gpu-layers", "gpu-layers", "LLAMA_ARG_N_GPU_LAYERS",
+    "sm", "split-mode", "LLAMA_ARG_SPLIT_MODE", "ts", "tensor-split", "LLAMA_ARG_TENSOR_SPLIT",
+    "dev", "device", "LLAMA_ARG_DEVICE", "mmproj-device", "LLAMA_ARG_MMPROJ_DEVICE",
+    "mmproj-offload", "no-mmproj-offload", "LLAMA_ARG_MMPROJ_OFFLOAD",
+}
 _DRAFT_OPTIONS = {"spec-draft-model", "model-draft", "md", "LLAMA_ARG_SPEC_DRAFT_MODEL"}
 _STALL_SECONDS = 60
 _PRIVATE_TAG = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|reasoning|tool_call)\b|<\|(?:channel|im_start)\|>", re.I)
@@ -89,11 +95,6 @@ def preset_name(settings: str) -> str:
     return names[0]
 
 
-def _stamp(path: Path) -> tuple[int, ...]:
-    info = path.stat()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 def _weight_digests(paths: dict[str, Path], cancelled: Callable[[], bool]) -> dict[str, tuple[bytes, ...]]:
     # Resolve every shard before the first large read. Missing sidecars can otherwise make
     # each idle retry read the whole main model. Reuse digests only within this one pass.
@@ -145,8 +146,8 @@ def identities(preset: Path, cancelled: Callable[[], bool]) -> dict[str, str]:
         draft = hashlib.sha256(b"".join(weights["draft"])).hexdigest()
         identity.update(b"draft:" + draft.encode("ascii"))
         options.append(("spec-draft-model", draft))
-    # A larger context changes execution and disclosure checks, never an archived reading.
-    stable = json.dumps([pair for pair in options if pair[0] not in _CONTEXT_OPTIONS]).encode()
+    # Context and placement change current execution and calibration, never an archived reading.
+    stable = json.dumps([pair for pair in options if pair[0] not in _EXECUTION_OPTIONS]).encode()
     model = hashlib.sha256(stable)
     transcription = hashlib.sha256(_PROMPT.encode() + stable)
     for digest in weights["model"]:

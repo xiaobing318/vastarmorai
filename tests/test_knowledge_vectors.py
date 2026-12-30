@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import CancelledError
 from copy import deepcopy
 from dataclasses import asdict, replace
-from hashlib import sha256
 import json
 import threading
 import time
@@ -56,9 +56,11 @@ def test_index_shares_the_decoder_guard_then_releases_it_before_inference(
     assert seen == ["decode", "send"]
 
 
-def test_parallel_image_results_keep_source_order_and_one_writer(settings, repository, monkeypatch):
+@pytest.mark.parametrize("seconds", [2, 5])
+def test_parallel_image_results_keep_source_order_and_one_writer(settings, repository, monkeypatch, seconds):
     _publish(repository, b"unused")
     events = []
+    settings = replace(settings, embedding=replace(settings.embedding, background_timeout_seconds=seconds))
     worker = _worker(repository, settings, events, parallelism=lambda: 2)
     first, second = retrieval.checked_vector([1, 0, 0]), retrieval.checked_vector([0, 1, 0])
     owner = threading.current_thread()
@@ -67,7 +69,7 @@ def test_parallel_image_results_keep_source_order_and_one_writer(settings, repos
     rendezvous = threading.Barrier(2, timeout=3)
 
     def text(service, prompts, *, timeout):
-        assert 0 < timeout <= 1.95
+        assert seconds - 1 < timeout <= seconds - 0.05
         batches.append(prompts)
         return [first] * len(prompts)
 
@@ -78,7 +80,7 @@ def test_parallel_image_results_keep_source_order_and_one_writer(settings, repos
 
     def image(service, png, *, timeout):
         assert threading.current_thread() is not owner and not worker.writes.active
-        assert 0 < timeout <= 1.95
+        assert seconds - 1 < timeout <= seconds - 0.05
         rendezvous.wait()
         if png.decode() == prepared[0]:
             assert second_ready.wait(3)
@@ -109,7 +111,8 @@ def test_parallel_image_results_keep_source_order_and_one_writer(settings, repos
     assert not worker.due() and events[-1]["imageDone"] == 2 and events[-1]["textDone"] == 4
 
 
-@pytest.mark.parametrize("result", ["timeout", "reject", "stale"])
+@pytest.mark.parametrize("result", ["timeout", "reject", "stale", "cancel", "reset", "invalid_response",
+                                    400, 408, 413, 415, 422, 429, 500, 503])
 def test_two_image_wave_retires_transport_or_isolates_rejection(settings, repository, monkeypatch, result):
     _publish(repository, b"unused")
     events = []
@@ -122,10 +125,18 @@ def test_two_image_wave_retires_transport_or_isolates_rejection(settings, reposi
     def image(service, png, *, timeout):
         rendezvous.wait()
         if png.startswith(b"0"):
+            if isinstance(result, int):
+                raise client.EmbeddingHTTPError(result)
+            if result == "reset":
+                raise ConnectionResetError
             if result == "timeout":
                 raise TimeoutError
+            if result == "cancel":
+                raise CancelledError
             if result == "reject":
-                raise ValueError("unavailable")
+                raise client.InvalidImage("unavailable")
+            if result == "invalid_response":
+                raise ValueError("invalid vector")
             repository.restrict({"AboutVASTARMOR/brand.md": "已变更"})
         finished.set()
         return query
@@ -140,24 +151,52 @@ def test_two_image_wave_retires_transport_or_isolates_rejection(settings, reposi
             if finished.is_set():
                 break
 
-    if result == "timeout":
-        with pytest.raises(knowledge_embeddings.ImageInferenceFailed):
+    if result in ("timeout", "cancel", 408, 429):
+        with pytest.raises(CancelledError if result == "cancel" else knowledge_embeddings.ImageInferenceFailed):
+            run()
+    elif result in ("reset", "invalid_response", 500, 503):
+        with pytest.raises(knowledge_embeddings.ImageServiceFailed):
             run()
     else:
         run()
     assert finished.is_set() and worker.writes.active == 0
-    assert events[-1]["imageDone"] == (1 if result == "reject" else 0)
+    rejected = result in ("reject", 400, 413, 415, 422)
+    assert events[-1]["imageDone"] == (1 if rejected else 0)
     if result == "stale":
         assert worker.due() and worker.revision != repository.head().revision
-    if result == "reject":
+    if rejected:
         assert not worker.due() and len(worker.pending) == 1
     recovered = _worker(repository, settings, events, parallelism=lambda: 2)
     image_retry = Mock(return_value=query)
     monkeypatch.setattr(client, "request_image", image_retry)
     recovered.advance(lambda: True)
     assert text.call_count == 2
-    assert image_retry.call_count == (1 if result == "reject" else 2)
+    assert image_retry.call_count == (1 if rejected else 2)
     assert not recovered.due() and events[-1]["imageDone"] == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("left,right,expected", [
+    (429, 500, knowledge_embeddings.ImageServiceFailed),
+    (TimeoutError, 503, knowledge_embeddings.ImageServiceFailed),
+    (embeddings._Pause, TimeoutError, knowledge_embeddings.ImageInferenceFailed),
+    (CancelledError, 500, CancelledError),
+])
+def test_image_wave_resolves_all_failures_before_retirement(
+        settings, repository, monkeypatch, reverse, left, right, expected):
+    worker = _worker(repository, settings, [])
+    monkeypatch.setattr(worker, "_authorize", lambda: None)
+    finished = []
+
+    def request(service, png, *, timeout):
+        failure = left if png == b"a" else right
+        finished.append(png)
+        raise client.EmbeddingHTTPError(failure) if isinstance(failure, int) else failure()
+
+    monkeypatch.setattr(client, "request_image", request)
+    with pytest.raises(expected):
+        worker._infer_images([b"b", b"a"] if reverse else [b"a", b"b"])
+    assert sorted(finished) == [b"a", b"b"]
 
 
 @pytest.mark.parametrize("blocked", [False, True])
@@ -182,6 +221,47 @@ def test_image_preparation_rechecks_activity_and_width_before_dispatch(settings,
     assert len(prepared) == (1 if blocked else 2)
     assert image.call_count == events[-1]["imageDone"] == (0 if blocked else 1)
     assert worker.due()
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_capacity_expiring_at_final_activity_check_keeps_unissued_keys(settings, repository, monkeypatch, kind):
+    _publish(repository, b"unused", counts=(15, 16, 17))
+    first = True
+    expired = False
+    prepared = set()
+    vector = retrieval.checked_vector([1, 0, 0])
+
+    def select(limit):
+        nonlocal first
+        if kind == "text" or len(prepared) == 3:
+            first = False
+        return 1 if expired or limit < 3 else 3
+
+    def idle():
+        nonlocal expired
+        expired = not first
+        return True
+
+    def view(repo, revision, item, *args):
+        prepared.add(item["id"])
+        return item["id"].encode()
+
+    worker = _worker(repository, settings, [], parallelism=select)
+    texts = Mock(side_effect=lambda _, prompts, **kwargs: [vector] * len(prompts))
+    images = Mock(side_effect=lambda views: [vector] * len(views))
+    monkeypatch.setattr(client, "request_embeddings", texts)
+    monkeypatch.setattr(knowledge_embeddings, "_view", view)
+    monkeypatch.setattr(worker, "_infer_images", images)
+    for _ in range(10):
+        if not worker.due():
+            break
+        worker.advance(idle)
+    assert expired and not worker.due()
+    assert worker.progress["textDone"] == 6 and worker.progress["imageDone"] == 3
+    if kind == "text":
+        assert [len(call.args[1]) for call in texts.call_args_list] == [1] * 6
+    assert [len(call.args[0]) for call in images.call_args_list] == [1] * 3
+    assert {call.args[0][0].decode() for call in images.call_args_list} == prepared
 
 
 @pytest.mark.parametrize("size,bad,expected", [
@@ -223,19 +303,24 @@ def test_sparse_widths_recheck_text_tail_and_decoded_images(settings, repository
     assert worker.progress["imageDone"] == sum(expected) and not worker.pending
 
 
-def test_projector_fingerprint_preserves_legacy_identity_and_reads_each_weight_once(settings, monkeypatch):
+def test_projector_fingerprint_separates_image_identity_and_reads_each_weight_once(settings, monkeypatch):
     weight, projection = settings.root / "model.gguf", settings.root / "projection.gguf"
     weight.write_bytes(b"GGUFmodel")
     projection.write_bytes(b"GGUFprojection")
-    config = SimpleNamespace(raw={"embeddingServer": {"queryTemplate": "{query}", "documentTemplate": "{text}",
-                                                      "inputBytes": 1000}})
-    base = embedding_model.Preset("local", (weight,), (), {}, 1000)
+    config = SimpleNamespace(raw={"embeddingServer": {"device": "cpu"}})
+    profile = dict(queryTemplate="{query}", documentTemplate="{text}", imageTemplate="{image}", inputBytes=1000)
+    base = embedding_model.Preset("local", (weight,), (), {}, 1000, profile)
     projected = replace(base, projection_files=(projection,))
-    legacy = ["local", {}, [sha256(weight.read_bytes()).hexdigest()], [], "{query}", "{text}", 1000]
-    expected = sha256(json.dumps(legacy, separators=(",", ":")).encode()).hexdigest()
-    assert embedding_model.fingerprint(config, base, lambda: False) == expected
+    expected = embedding_model.fingerprint(config, base, lambda: False)
     assert embedding_model.fingerprint(config, base, lambda: False, include_text=True) == expected
     previous = embedding_model.fingerprint(config, projected, lambda: False)
+    config.raw["embeddingServer"]["device"] = "gpu"
+    adjusted = replace(projected, profile=dict(profile, inputBytes=2000, minSimilarity=0.8,
+                                               imageMinSimilarity=0.4, backgroundTimeoutSeconds=5))
+    assert embedding_model.fingerprint(config, adjusted, lambda: False) == previous
+    adjusted = replace(projected, profile=dict(profile, imageTemplate="image {image}"))
+    full, text = embedding_model.fingerprint(config, adjusted, lambda: False, include_text=True)
+    assert full != previous and text == expected
     read = Mock(wraps=embedding_model._file_digest)
     monkeypatch.setattr(embedding_model, "_file_digest", read)
 
@@ -451,7 +536,7 @@ def test_image_payload_owns_its_budget_and_checks_the_reply(monkeypatch, setting
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
     ]}}
     for invalid in (b"", b"filename.png", _png(client.IMAGE_EDGE + 1), png + b"x" * client.IMAGE_BYTES):
-        with pytest.raises(ValueError):
+        with pytest.raises(client.InvalidImage):
             client.request_image(service, invalid)
     assert send.call_count == 1
     send.return_value = {"data": [{"embedding": [1, 0]}]}
@@ -515,7 +600,7 @@ def test_partial_cache_survives_interruption_and_unsupported_image(settings, rep
     embed = Mock(return_value=[retrieval.checked_vector([1, 0, 0])])
     monkeypatch.setattr(client, "request_embeddings", embed)
     monkeypatch.setattr(knowledge_embeddings, "_view", lambda *_: b"test")
-    denied = Mock(side_effect=ValueError("unavailable"))
+    denied = Mock(side_effect=client.EmbeddingHTTPError(422))
     monkeypatch.setattr(client, "request_image", denied)
     worker.advance(lambda: embed.call_count == 0)
     assert embed.call_count == 1 and not denied.called

@@ -1,15 +1,16 @@
 """Portable local embedding presets, content identity and conservative device placement."""
 
-import sys
+import json
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
 from vastarmorai_service_manager.config import load_config
 from vastarmorai_service_manager.materials_sync import embedding_model as model
+from vastarmorai_service_manager.materials_sync import embedding_placement as placement
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = """version = 1
@@ -23,6 +24,16 @@ parallel = 2
 """
 
 
+def profile(path, name="custom-encoder", **updates):
+    settings = json.loads((ROOT / "configure/embeddinggemma-2.embedding.json").read_text())
+    settings.update(model=name, **updates)
+    path.with_suffix(".embedding.json").write_text(json.dumps(settings), encoding="utf-8")
+
+
+def gpu(projector):
+    return placement.Placement(("ROCm7",), -1, (1,), projector, ("test",), (8192,), (2048,), "id", 15)
+
+
 @pytest.fixture
 def config(tmp_path):
     launcher = load_config(ROOT / "vastarmorai.json", validate_files=False)
@@ -31,6 +42,7 @@ def config(tmp_path):
     (folder / "encoder.gguf").write_bytes(b"GGUFcustom")
     preset = tmp_path / "preset.ini"
     preset.write_text(BASE, encoding="utf-8")
+    profile(preset)
     return replace(launcher, models_root=tmp_path, embedding_preset=preset)
 
 
@@ -43,10 +55,10 @@ def test_shipped_f16_preset_and_router(config, tmp_path):
     preset = model.read_preset(config)
     assert preset.input_bytes_limit == 2048 - 4
     target = tmp_path / "managed.ini"
-    argv = model.server_args(config, preset, 50125, target, "ROCm7")
+    argv = model.server_args(config, preset, 50125, target, gpu("ROCm7"))
     assert argv[0] == str(config.executable)
     assert "--models-dir" not in argv and "--no-mmproj" not in argv
-    assert {"--no-ui", "--no-ui-mcp-proxy", "--offline", "--no-models-autoload"} <= set(argv)
+    assert {"--metrics", "--no-ui", "--no-ui-mcp-proxy", "--offline", "--no-models-autoload"} <= set(argv)
     for key, value in (("--host", "127.0.0.1"), ("--port", "50125"), ("--models-max", "1"),
                        ("--models-preset", str(target))):
         assert argv[argv.index(key) + 1] == value
@@ -60,10 +72,10 @@ def test_shipped_f16_preset_and_router(config, tmp_path):
 
 def test_cpu_skips_probes_and_disables_offload(config, tmp_path, monkeypatch):
     probe = Mock(side_effect=AssertionError)
-    monkeypatch.setattr(model, "_probe", probe)
+    monkeypatch.setattr(placement.resources, "_run", probe)
     config.raw["embeddingServer"]["device"] = "cpu"
     preset = model.read_preset(config)
-    assert model.choose_device(config, preset, lambda: False) is None
+    assert placement.choose_device(config, preset, lambda: False, main_preset=tmp_path, workers=[]) is None
     target = tmp_path / "managed.ini"
     argv = model.server_args(config, preset, 50125, target, None)
     assert "--models-dir" not in argv and "--no-mmproj" in argv
@@ -83,15 +95,16 @@ def test_model_only_preset_is_portable_and_does_not_pick_up_a_projector(config, 
     same_name = original.parent / "text-only"
     same_name.mkdir()
     (same_name / "mmproj.gguf").write_bytes(b"GGUFignored")
+    profile(config.embedding_preset, "text-only")
     source = "[text-only]\nmodel = 模型/encoder.gguf\n"
     config.embedding_preset.write_text(source, encoding="utf-8-sig")
     preset = model.read_preset(config)
     assert preset.files == (original,) and preset.mmproj is None
     target = tmp_path / "managed.ini"
-    argv = model.server_args(config, preset, 50125, target, "ROCm0")
+    argv = model.server_args(config, preset, 50125, target, gpu(None))
     assert "--models-dir" not in argv and "--no-mmproj" in argv
     managed = target.read_text(encoding="utf-8").splitlines()
-    assert {"[text-only]", "device = ROCm0", "mmproj-device = none", "mmproj-offload = false"} <= set(managed)
+    assert {"[text-only]", "device = ROCm7", "mmproj-device = none", "mmproj-offload = false"} <= set(managed)
     assert not any(line.startswith(("mmproj = ", "pooling = ")) for line in managed)
     before = model.fingerprint(config, preset, lambda: False)
     moved = tmp_path / "external model.gguf"
@@ -114,15 +127,11 @@ def test_model_only_preset_is_portable_and_does_not_pick_up_a_projector(config, 
     ("ubatch-size = 128", 128, 124),
 ])
 def test_single_input_obeys_context_and_effective_batch(config, options, expected_batch, byte_limit, monkeypatch):
+    profile(config.embedding_preset, "text")
     config.embedding_preset.write_text(f"[text]\nmodel = 模型/encoder.gguf\n{options}\n", encoding="utf-8")
     preset = model.read_preset(config)
     assert preset.input_bytes_limit == byte_limit
-    probe = Mock(return_value="GPU0 23 0 1\nHost 10 0 5")
-    monkeypatch.setattr(model, "_probe", probe)
-    assert model._estimate(config.executable, preset, "GPU0", lambda: False) == 24
-    argv = probe.call_args.args[0]
-    assert argv[argv.index("--batch-size") + 1] == preset.options["batch-size"] == str(expected_batch)
-    assert argv[argv.index("--ubatch-size") + 1] == preset.options["ubatch-size"]
+    assert preset.options["batch-size"] == str(expected_batch)
 
 
 @pytest.mark.parametrize("extra", [
@@ -143,6 +152,7 @@ def test_unmanaged_and_ambiguous_options_rejected(config, extra):
     "ctx-size = 28\nparallel = 4\nkv-unified = false",
 ])
 def test_invalid_capacity_or_pooling_rejected(config, options):
+    profile(config.embedding_preset, "text")
     config.embedding_preset.write_text(f"[text]\nmodel = 模型/encoder.gguf\n{options}", encoding="utf-8")
     with pytest.raises(ValueError):
         model.read_preset(config)
@@ -152,7 +162,7 @@ def test_tiny_batch_must_fit_both_templates_and_a_complete_character(config):
     config.embedding_preset.write_text(BASE.replace("batch-size = 256", "batch-size = 8"), encoding="utf-8")
     with pytest.raises(ValueError, match="模板"):
         model.read_preset(config)
-    config.raw["embeddingServer"].update(queryTemplate="{query}", documentTemplate="{text}")
+    profile(config.embedding_preset, queryTemplate="{query}", documentTemplate="{text}")
     assert model.read_preset(config).input_bytes_limit == 4
 
 
@@ -188,13 +198,12 @@ def test_shard_and_template_identity(config):
         path.write_bytes(b"GGUFx")
         assert digest() != original
         path.write_bytes(data)
-    for field, value in (("queryTemplate", "{query}"), ("documentTemplate", "{text}"), ("inputBytes", 512)):
-        settings = config.raw["embeddingServer"]
-        old = settings[field]
-        settings[field] = value
+    for field, value in (("queryTemplate", "{query}"), ("documentTemplate", "{text}"), ("inputBytes", 180), ("imageTemplate", "image {image}")):
+        profile(config.embedding_preset, **{field: value})
         assert digest() != original
-        settings[field] = old
-    config.raw["embeddingServer"].update(device="cpu", minSimilarity=0.1)
+    config.raw["embeddingServer"]["device"] = "gpu"
+    profile(config.embedding_preset, minSimilarity=0.1, imageMinSimilarity=0.0,
+            backgroundTimeoutSeconds=35, inputBytes=512)
     config.embedding_preset.write_text(source + "# new comment\n", encoding="utf-8")
     assert digest() == original
     config.embedding_preset.write_text(source.replace("last", "mean"), encoding="utf-8")
@@ -206,69 +215,41 @@ def test_shard_and_template_identity(config):
         digest()
 
 
-@pytest.mark.parametrize("sizes", [(2**20 + 1,), (2**19, 3 * 2**19)])
-def test_fit_uses_matching_visible_device_and_exact_reserve(config, monkeypatch, sizes):
-    # Both projections require 2 MiB. Round once, after summing all shards.
-    names = [f"projection-{index:05d}-of-{len(sizes):05d}.gguf" for index in range(1, len(sizes) + 1)]
-    config.embedding_preset.write_text(BASE + f"mmproj = 模型/{names[0]}\n", encoding="utf-8")
-    for name, size in zip(names, sizes, strict=True):
-        with (config.models_root / "模型" / name).open("wb") as stream:
-            stream.write(b"GGUF")
-            stream.truncate(size)
-    preset = model.read_preset(config)
-    probe = Mock(side_effect=[
-        "Available devices:\n GPU0: x (3000 MiB, 2000 MiB free)\n GPU1: y (3000 MiB, 2600 MiB free)",
-        "GPU1 900 121 42\nHost 42 100 0", "GPU0 400 60 2\nHost 500 600 700",
-    ])
-    monkeypatch.setattr(model, "_probe", probe)
-
-    def cancelled():
-        return False
-
-    assert model.choose_device(config, preset, cancelled) == "GPU0"
-    assert probe.call_args_list[0] == call([str(config.executable), "--list-devices"], cancelled)
-    for args, expected in zip(probe.call_args_list[1:], ("GPU1", "GPU0"), strict=True):
-        argv = args.args[0].copy()
-        assert Path(argv[0]) == config.executable.with_name("llama-fit-params" + config.executable.suffix)
-        assert "--offline" in argv
-        argv.remove("--offline")
-        assert dict(zip(argv[1::2], argv[2::2], strict=True)) == {
-            "--model": str(preset.model), "--device": expected, "--split-mode": "none", "--fit-print": "on",
-            "--n-gpu-layers": "all", "--ctx-size": "4096", "--batch-size": "256", "--ubatch-size": "512",
-            "--parallel": "2",
-        }
-
-
-@pytest.mark.parametrize("result", ["Host 100 0 0", "GPU2 1 2 3", "GPU0 1 ? 2", "GPU0 0 0 3", "GPU0 500 0 0",
-                                    "GPU0 1 2 3\nGPU1 1 2 3", FileNotFoundError(), TimeoutError()])
-def test_insufficient_or_unconfirmed_fit_selects_cpu(config, result, monkeypatch):
-    probe = Mock(side_effect=["  GPU0: test (3000 MiB, 2000 MiB free)", result])
-    monkeypatch.setattr(model, "_probe", probe)
-    assert model.choose_device(config, model.read_preset(config), lambda: False) is None
-
-
-@pytest.mark.parametrize("listing", [
-    "Available devices:\n", "GPU0: no memory data", "GPU0: x (4096 MiB, 1536 MiB free)",
-    "GPU0: x (4096 MiB, 5000 MiB free)", "GPU0: x (4096 MiB, 3200 MiB free)\nGPU0: y (4096 MiB, 3400 MiB free)",
-    FileNotFoundError(), TimeoutError(),
-])
-def test_missing_insufficient_or_invalid_device_list_skips_fit(config, listing, monkeypatch):
-    probe = Mock(side_effect=[listing])
-    monkeypatch.setattr(model, "_probe", probe)
-    assert model.choose_device(config, model.read_preset(config), lambda: False) is None
-    probe.assert_called_once()
-
-
-def test_probe_environment_and_cancellation(monkeypatch):
+def test_probe_environment():
     env = {"LLAMA_ARG_MODEL": "private", "LLAMA_ARG_MODELS_DIR": "other",
            "LLAMA_API_KEY": "key", "LLAMA_ARG_API_KEY_FILE": "secret",
            "MTMD_BACKEND_DEVICE": "GPU2", "HF_TOKEN": "token", "HIP_VISIBLE_DEVICES": "1", "CUDA_VISIBLE_DEVICES": "2"}
     assert model.clean_environment(env) == {"HIP_VISIBLE_DEVICES": "1", "CUDA_VISIBLE_DEVICES": "2"}
     assert env["LLAMA_API_KEY"] == "key"
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    code = "import os\nprint(os.environ.get('LLAMA_API_KEY'), os.environ['HIP_VISIBLE_DEVICES'])"
-    probe = [sys.executable, "-B", "-c", code]
-    assert model._probe(probe, lambda: False).strip() == "None 1"
-    with pytest.raises(CancelledError):
-        model._probe([sys.executable, "-B", "-c", "import time\ntime.sleep(60)"], Mock(side_effect=[False, True]))
+
+
+def test_external_profile_is_required_and_bound_to_ini(config):
+    path = config.embedding_preset
+    path.with_suffix(".embedding.json").unlink()
+    with pytest.raises(ValueError, match="检索配置"):
+        model.read_preset(config)
+    profile(path, "another-model")
+    with pytest.raises(ValueError, match="model"):
+        model.read_preset(config)
+    profile(path, imageMinSimilarity=0, backgroundTimeoutSeconds=5)
+    preset = model.read_preset(config)
+    key = path.with_name("materials-embedding-0123456789abcdef.key")
+    settings = preset.settings(1234, "a" * 64, 123, 1.0, key)
+    assert settings.input_bytes == 252 and settings.image_threshold == 0
+    assert settings.background_timeout_seconds == 5
+
+
+def test_fingerprint_rejects_atomic_replacement_during_hashing(config, monkeypatch):
+    preset = model.read_preset(config)
+    original = model._file_digest
+
+    def changing(path, cancelled):
+        digest = original(path, cancelled)
+        other = path.with_suffix(".replacement")
+        other.write_bytes(b"GGUFnewone")
+        other.replace(path)
+        return digest
+
+    monkeypatch.setattr(model, "_file_digest", changing)
+    with pytest.raises(model.WeightsChanged):
+        model.fingerprint(config, preset, lambda: False)

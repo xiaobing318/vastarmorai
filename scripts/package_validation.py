@@ -139,6 +139,10 @@ def _verify_bundle(bundle: Path, system: str, version: str) -> None:
         (PROJECT / "scripts/update.schema.json", bundle / "_internal/update.schema.json"),
         (PROJECT / "vastarmorai.schema.json", bundle / "_internal/vastarmorai.schema.json"),
         (PROJECT / "vastarmorai.schema.json", defaults / "vastarmorai.schema.json"),
+        (PROJECT / "configure/embedding.schema.json", bundle / "_internal/embedding.schema.json"),
+        (PROJECT / "configure/embedding.schema.json", defaults / "configure/embedding.schema.json"),
+        *((PROJECT / "configure" / name, defaults / "configure" / name)
+          for name in ("Qwen3-VL-Embedding-8B.embedding.json", "embeddinggemma-2.embedding.json")),
         *((PROJECT / name, defaults / name) for name in PUBLIC_MANUALS),
     ]
     for license_file in (PROJECT / "packaging/licenses").glob("*.txt"):

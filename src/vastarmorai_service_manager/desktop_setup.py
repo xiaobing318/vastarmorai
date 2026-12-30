@@ -145,9 +145,10 @@ class Setup(QWidget):
         self.device = QComboBox()
         self.device.setAccessibleName("嵌入模型设备")
         self.device.setPlaceholderText("请选择设备")
-        self.device.addItem("自动 (auto)", "auto")
-        self.device.addItem("仅 CPU (cpu)", "cpu")
-        self.device.setToolTip("自动模式会在主模型就绪后评估显存，显存不足或无法评估时使用 CPU。")
+        self.device.addItem("CPU", "cpu")
+        self.device.addItem("GPU", "gpu")
+        self.device.setToolTip("CPU 仅使用处理器和系统内存。GPU 在主模型就绪后按每卡剩余显存分配模型层，"
+                               "无法安全分配或估算失败时回退到 CPU。")
         options.addWidget(self.device)
         options.addSpacing(12)
         self.hybrid = QCheckBox("启用资料混合检索")
@@ -225,7 +226,7 @@ class Setup(QWidget):
             for key, edit in fields.items():
                 edit.setText(values.get(key, ""))
                 edit.setCursorPosition(0)
-        self.device.setCurrentIndex(self.device.findData(report.embedding.get("device", "auto")))
+        self.device.setCurrentIndex(self.device.findData(report.embedding.get("device", "cpu")))
         self.hybrid.setChecked(report.hybrid)
         self.show_checks(report.checks)
 

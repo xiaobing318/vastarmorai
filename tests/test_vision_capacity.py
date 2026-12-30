@@ -39,6 +39,15 @@ def slots():
     return {i: {"id": i, "is_processing": False, "n_ctx": 524288} for i in range(8)}
 
 
+def resident(vision, monkeypatch):
+    vision.manager._allow_live = True
+    vision._resident = (5215, 33, 5.0)
+    if vision.scheduler.embedding.enabled:
+        vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "d" * 64)
+    monkeypatch.setattr(vision, "current", lambda: True)
+    monkeypatch.setattr(capacity.resources, "allocation", lambda worker, pci: (100, 200))
+
+
 @pytest.mark.parametrize("bad", [dict(vram_free=(730*M, 2048*M)), dict(vram_free=(2048*M, 730*M)),
                                  dict(ram_free=3000*M), dict(cpu_free=1.9)])
 def test_highest_supported_width_and_pressure_recovery(tmp_path, bad):
@@ -104,6 +113,21 @@ def test_inflight_peak_reserved_once(tmp_path):
     assert not control.guard(rows, [16384]*3)
 
 
+def test_per_card_reserve_corrects_wave_and_index_admission(tmp_path):
+    control = runtime(tmp_path)
+    control.profile = replace(control.profile, reserve=(2048*M, 3072*M))
+    for n, tier in control.tiers.items():
+        tier.update(embedding=n)
+    control.refresh(sample(vram_free=(2432*M, 3328*M)))
+    assert control.width() == control.index_grant()[0] == 2
+    assert control.begin(slots(), [1000]*3) == 2
+    control.refresh(sample(vram_free=(2176*M, 3072*M)))
+    assert control.width() == control.index_grant()[0] == 1
+    assert control.guard(slots(), [1000]*2)
+    control.refresh(sample(vram_free=(2176*M, 3072*M - 1)))
+    assert not control.guard(slots(), [1000]*2)
+
+
 def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
     # This test explicitly enables the Linux-only measurement stream.
     if not hasattr(capacity.os, "O_NOFOLLOW"):
@@ -123,6 +147,8 @@ def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
     assert key == capacity._binding(control.profile, dict(identities, transcription="other"), ["ROCm0"])
     assert key != capacity._binding(control.profile, dict(identities, visual="new"), ["ROCm0"])
     assert key != capacity._binding(control.profile, identities, ["CPU"])
+    assert (capacity._binding(control.profile, identities, ["CPU"], (11, 22))
+            != capacity._binding(control.profile, identities, ["CPU"], (22, 11)))
     control.key = key
     control.refresh(sample())
     control.begin(slots(), [20000]*2)
@@ -144,6 +170,7 @@ async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_labe
     from tests.fixtures.vision import _runtime
 
     vision = _runtime()
+    resident(vision, monkeypatch)
     vision.manager.config = SimpleNamespace(path=tmp_path / "config")
     vision.identities = vision.execution = {"visual": "picture", "text": "reader"}
     measured = runtime(tmp_path)
@@ -198,6 +225,61 @@ def test_invalid_placement_revokes_the_entire_grant(tmp_path):
     assert control.index_grant() == (1, False)
 
 
+async def test_replacement_loses_current_grants_before_next_poll(tmp_path, monkeypatch):
+    from tests.fixtures.vision import _runtime
+
+    control = runtime(tmp_path)
+    control.vision = _runtime(hybrid=True)
+    resident(control.vision, monkeypatch)
+    control._worker = control.vision._resident
+    control.embedding = control.placement()
+    control.tiers[2].update(embedding=2)
+    control.refresh(sample())
+    assert control.begin(slots(), [5000, 5000]) == 2
+    assert control.index_grant(2) == (2, False)
+    control.vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "e" * 64)
+    assert control.index_grant(2) == (1, False)
+    assert not control.guard(slots(), [5000, 5000])
+    control.end(False)
+    assert control.begin(slots(), [5000, 5000]) == 1
+    await control.poll(SimpleNamespace(sample=sample))
+    control.vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "d" * 64)
+    assert control.changed() and control.status == "invalid"
+
+
+@pytest.mark.parametrize("missing", ["implicit", "worker", "embedding"])
+async def test_missing_allocation_keeps_known_pool_but_grants_no_parallelism(tmp_path, monkeypatch, missing):
+    from tests.fixtures.vision import _runtime
+
+    vision = _runtime(hybrid=True)
+    resident(vision, monkeypatch)
+    vision.manager.config = SimpleNamespace(path=tmp_path / "config")
+    vision.identities = vision.execution = {"visual": "picture", "text": "reader"}
+    profile = runtime(tmp_path).profile
+    monkeypatch.setattr(capacity.cache, "testing", lambda _: None)
+    monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: profile)
+    monkeypatch.setattr(capacity.cache, "read", lambda *_: pytest.fail("unverified cache access"))
+    if missing == "implicit":
+        vision.manager._allow_live = False
+    elif missing == "worker":
+        def unavailable(*args):
+            raise ValueError
+        monkeypatch.setattr(capacity.resources, "allocation", unavailable)
+    else:
+        vision.scheduler.embedding._placement("embedding", "CPU", 0, "")
+    control = vision.capacity
+    await control.start()
+    assert control.status == "unsupported" and control.profile is profile
+    assert control.width() == control.index_grant()[0] == 1
+    assert not control.changed()
+    if missing == "embedding":
+        vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "c" * 64)
+    else:
+        vision._resident = (5215, 33, 7.0)
+    assert control.changed()
+    await control.close()
+
+
 @pytest.mark.parametrize("higher_peak", [
     {"cpu": 10}, {"ram": 7*1024*M}, {"vram": [1000*M, 1010*M]},
 ])
@@ -225,13 +307,14 @@ def test_known_full_kv_pauses_even_one_request_and_stops_growth(tmp_path):
 
 
 @pytest.mark.parametrize("hybrid", [True, False])
-@pytest.mark.parametrize("change", ["default", "manual", "other", "custom", "arguments", "device"])
+@pytest.mark.parametrize("change", ["default", "manual", "other", "custom", "arguments", "device", "timeout"])
 async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypatch, hybrid, change):
     from tests.fixtures.vision import _runtime
     from vastarmorai_service_manager.installation import default_root
     from vastarmorai_service_manager.preset import render_preset
 
     vision = _runtime(hybrid)
+    resident(vision, monkeypatch)
     root = default_root()
     raw = json.loads((root / "vastarmorai.json").read_bytes())
     vision.manager.directory = tmp_path
@@ -244,12 +327,19 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
     if change == "arguments":
         raw["llamaServer"]["arguments"].append("--no-mmap")
     if change == "device":
-        raw["embeddingServer"]["device"] = "cpu"
+        raw["embeddingServer"]["device"] = "gpu"
+    if change == "timeout":
+        source = vision.manager.config.embedding_preset
+        destination = tmp_path / source.name
+        destination.write_bytes(source.read_bytes())
+        profile = json.loads(source.with_suffix(".embedding.json").read_bytes())
+        profile["backgroundTimeoutSeconds"] += 1
+        destination.with_suffix(".embedding.json").write_text(json.dumps(profile))
+        vision.manager.config.embedding_preset = destination
     (tmp_path / "models.ini").write_text(rendered, encoding="utf-8", newline="\n")
     vision.levels = ("brief", "full")
     vision.level = "brief" if change == "manual" else "full"
     vision.identities = vision.execution = {"visual": "visual", "text": "text"}
-    monkeypatch.setattr(vision, "current", lambda: True)
     monkeypatch.setattr(capacity.cache, "testing", lambda _: None)
     monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: runtime(tmp_path).profile)
     for status in ("missing", "invalid"):
@@ -259,7 +349,7 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
         assert state["parallelTarget"] == 1 and "单路" in state["parallelReason"]
         assert state["parallelReasonCode"] == status
         command = state["recalibrate"]
-        if change == "default" or change == "device" and not hybrid:
+        if change == "default" or change in ("device", "timeout") and not hybrid:
             assert command and (" --hybrid" in command) == hybrid
             assert "--samples" not in command and "--calibrate 1" in command
         else:

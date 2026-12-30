@@ -30,18 +30,19 @@
   const liveRates = $derived(modelsWithRates(samples, minutes * 60, 'live'));
   const nativeRates = $derived(modelsWithRates(samples, minutes * 60, 'native'));
   const hostOld = $derived(!!error || !!report?.stale || stale(latest?.at, now));
-  const servicesOld = $derived(!!error || !!report?.servicesStale || stale(report?.servicesAt, now));
   const requestsOld = $derived(!!error || !!report?.requestsStale || stale(report?.requestsAt, now));
 
-  // A settings write or a backed-off poll can outlast a live reading.
-  // Expire it without issuing an extra request or waiting for the next poll.
+  // A settings write or a backed-off poll can outlast either observation.
+  // Expire each source without issuing an extra request.
   $effect(() => {
-    if (hostOld) return;
-    let until = Infinity;
+    if (hostOld || !latest) return;
+    let until = latest.at + 15;
     for (const model of latest?.models ?? []) {
       until = Math.min(until, liveUntil(model, now) ?? Infinity);
+      for (const at of [model.at, model.statusAt, model.slotsAt]) {
+        if (known(at) && !stale(at, now)) until = Math.min(until, at + 15);
+      }
     }
-    if (!Number.isFinite(until)) return;
     const timer = setTimeout(() => now = Date.now() / 1000, Math.ceil((until - now) * 1000) + 1);
     return () => clearTimeout(timer);
   });
@@ -373,23 +374,6 @@
   {/if}
 
   {#if report}
-    <div class="res-row res-section">
-      <h2>{t('服务状态', 'Services')}</h2>
-      {@render stamp(report.servicesAt, servicesOld)}
-    </div>
-    <div class="panel res-services">
-      {#each report.services ?? [] as service}
-        <div class="res-row">
-          <h3>{service.id}</h3>
-          <span class="res-state" class:live={!servicesOld && ['ready', 'running'].includes(service.status ?? '')}>
-            {status(service.status)}
-          </span>
-          <span>{t('自动恢复尝试', 'Recovery attempts')} {measure(service.restarts)}</span>
-        </div>
-      {:else}
-        <p class="res-empty">{t('暂无服务状态。', 'Service status unavailable.')}</p>
-      {/each}
-    </div>
     <div class="res-row res-section">
       <h2>{t('最近请求', 'Recent requests')}</h2>
       {@render stamp(report.requestsAt, requestsOld)}

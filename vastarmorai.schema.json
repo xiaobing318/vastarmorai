@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://www.vastarmor.com.cn/schemas/vastarmorai.schema.json",
-  "title": "vastarmorai configuration v6",
+  "title": "vastarmorai configuration v7",
   "$defs": {
     "nativeEffort": {
       "description": "作用：约束四个阶段的推理档位名称。候选值：auto 或由 1 至 32 个小写英文字母、数字、下划线或连字符组成的模型原生档位，排除 none、off、default、disabled。影响：auto 按阶段自动选择。手选时须同时绑定 reasoningModel，后台只允许当前模型实际支持且未拒绝的档位。",
@@ -12,7 +12,7 @@
   },
   "type": "object",
   "additionalProperties": false,
-  "description": "作用：配置启动器管理的主模型和嵌入服务、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V6 对象必须包含 configurationVersion、publicUrl、llamaServer、embeddingServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
+  "description": "作用：配置启动器管理的主模型和嵌入服务、MCP 实例、官网资料同步、网关和本机管理后台。候选值：V7 对象必须包含 configurationVersion、publicUrl、llamaServer、embeddingServer、mcpServers、gateway、startup 和 logging，另外可填 materialsSync、admin 和 $schema。影响：缺少必填字段、加入未定义的字段或填写越界值会导致校验失败，下文的模板值是随包配置中的示例，只有标明可省略的字段才有缺省行为。",
   "required": [
     "configurationVersion",
     "publicUrl",
@@ -25,8 +25,8 @@
   ],
   "properties": {
     "configurationVersion": {
-      "const": 6,
-      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 6，6.0 与 6 数值相等。影响：启动器只读取 V6 配置，缺失版本、旧版本、字符串 \"6\" 和其他值均会被拒绝，原文件不会被自动改写。"
+      "const": 7,
+      "description": "作用：指定部署配置的格式版本。候选值：必填 JSON 数值 7，7.0 与 7 数值相等。影响：启动器只读取 V7 配置，缺失版本、旧版本、字符串 \"7\" 和其他值均会被拒绝。请在空目录初始化新配置，原文件不会被自动改写。"
     },
     "publicUrl": {
       "type": "string",
@@ -80,50 +80,24 @@
     "embeddingServer": {
       "type": "object",
       "additionalProperties": false,
-      "description": "作用：配置资料库混合检索所用的独立嵌入服务。候选值：指定预设、设备、两种输入模板、相似度阈值和输入预算的对象。影响：重启整套服务后生效。仅在启用 materialsSync.hybrid 时使用，服务不可用时保留结构化和关键词检索。",
+      "description": "作用：配置资料库混合检索所用的独立嵌入服务。候选值：包含模型预设路径和设备的对象。影响：重启整套服务后生效。仅在启用 materialsSync.hybrid 时加载预设及同名 .embedding.json，服务不可用时保留结构化和关键词检索。",
       "required": [
         "modelsPreset",
-        "device",
-        "queryTemplate",
-        "documentTemplate",
-        "minSimilarity",
-        "inputBytes"
+        "device"
       ],
       "properties": {
         "modelsPreset": {
           "type": "string",
           "minLength": 1,
           "pattern": "\\S",
-          "description": "作用：选择嵌入模型的独立 INI 预设。候选值：本机绝对路径，或相对部署配置文件所在目录的路径，模板值为 ./configure/embeddinggemma-2.ini。影响：预设中的相对模型路径从 llamaServer.modelsRoot 解析。预设或所需模型不可用时提示警告，内置资料库仍可使用常规检索。"
+          "description": "作用：选择嵌入模型及配套检索模板。候选值：INI 文件的本机绝对路径或相对部署配置文件所在目录的路径，模板值为 ./configure/Qwen3-VL-Embedding-8B.ini。影响：预设中的相对模型路径从 llamaServer.modelsRoot 解析。切换预设会读取相邻的同名 .embedding.json。预设、检索配置或模型不可用时保留常规检索。"
         },
         "device": {
           "enum": [
-            "auto",
-            "cpu"
+            "cpu",
+            "gpu"
           ],
-          "description": "作用：选择嵌入服务的计算设备。候选值：auto 或 cpu，模板值为 auto。影响：auto 允许使用可用的 GPU 加速，cpu 仅使用处理器，减少显存占用但可能延长索引构建和查询时间。此选项不影响主模型。"
-        },
-        "queryTemplate": {
-          "type": "string",
-          "maxLength": 512,
-          "description": "作用：指定生成查询向量的文本格式。候选值：最多 512 个字符，必须包含一个 {query}，不能包含其他花括号或 NUL。影响：查询词替换 {query} 后作为模型输入。格式应与模型训练时的查询格式一致，否则可能降低召回率。"
-        },
-        "documentTemplate": {
-          "type": "string",
-          "maxLength": 512,
-          "description": "作用：指定资料片段生成向量时的文本格式。候选值：最多 512 个字符，必须包含一个 {text}，可另含一个 {title}，不能包含其他花括号或 NUL。影响：省略 {title} 时只插入正文。使用 {title} 时，标题最多占扣除固定文字后剩余字节的一半，并为正文保留至少 4 字节。过长标题按完整字符截短，不改变资料中的原始标题。修改模板会重建向量索引。"
-        },
-        "minSimilarity": {
-          "type": "number",
-          "minimum": 0,
-          "maximum": 1,
-          "description": "作用：设置语义检索的最低相似度。候选值：0 至 1 之间的数值，含两端，模板值为 0.7。影响：调高可减少低相关结果，也可能漏掉相关资料。调低可扩大语义召回范围，不改变关键词检索。"
-        },
-        "inputBytes": {
-          "type": "integer",
-          "minimum": 128,
-          "maximum": 8192,
-          "description": "作用：限制单条查询或资料片段送入嵌入模型的 UTF-8 字节数，包含模板。候选值：128 至 8192 的整数，模板值为 2000，每种模板的固定文字之外至少须留 4 字节。影响：调小会缩短每个片段，可能增加索引分块数。调大可容纳更多文字，实际输入仍受模型上下文和批次大小限制。"
+          "description": "作用：选择嵌入模型的计算设备。候选值：cpu 或 gpu，模板值为 cpu。影响：cpu 仅使用处理器和系统内存，跳过显存估算。gpu 在主模型就绪后按每卡预留目标尝试将全部或部分模型层分配到一张或多张显卡。无法安全分配或估算失败时回退到 CPU。"
         }
       }
     },
@@ -588,7 +562,7 @@
     },
     "$schema": {
       "type": "string",
-      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V6 Schema 校验。"
+      "description": "作用：供 JSON 编辑器定位部署配置的校验和补全规则。候选值：可省略，或填写字符串，例如 ./vastarmorai.schema.json 指向配置旁的文件，也可填编辑器能解析的 URI。影响：编辑器可使用指定的 Schema 校验与补全，启动器无论是否填写都按程序附带的 V7 Schema 校验。"
     }
   }
 }

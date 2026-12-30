@@ -3,7 +3,6 @@
   import monogram from '../assets/vastarmorai-monogram.svg?no-inline';
   import SignIn from './SignIn.svelte';
   import GatewaySettings from './GatewaySettings.svelte';
-  import ServiceTable from './ServiceTable.svelte';
   import McpServers from './McpServers.svelte';
   import Materials from './Materials.svelte';
   import Resources from './Resources.svelte';
@@ -14,10 +13,13 @@
   import {
     api,
     ApiError,
+    canEditSettings,
+    canRunAction,
     passwordError,
     passwordHint,
     readableError,
     setCsrf,
+    stableService,
     type Language,
     type ServiceList,
     type ServiceAction,
@@ -34,7 +36,8 @@
     usage = $state<UsageReport | null>(null);
   let year = $state<number | null>(null),
     loadingUsage = $state(false);
-  let page = $state('services');
+  let page = $state('mcp');
+  let workspace = $state<ReturnType<typeof McpServers>>();
   let selectedId = $state<string | null>(null);
   let current = $state(''),
     next = $state(''),
@@ -46,16 +49,18 @@
     accountError = $state('');
   let serviceReadError = $state<unknown>(null), usageReadError = $state<unknown>(null);
   const readError = $derived(page === 'usage' ? usageReadError :
-    page === 'services' || page === 'mcp' ? serviceReadError : null);
-  let servicesRequest = 0,
-    usageRequest = 0,
+    page === 'mcp' ? serviceReadError : null);
+  const pollMs = 5000;
+  let servicesRequest = $state.raw<AbortController | null>(null);
+  let serviceExpiry = $state(0);
+  let expiryTimer: number | undefined;
+  const servicesOutdated = $derived(!serviceExpiry || !!serviceReadError);
+  let usageRequest = 0,
     authVersion = 0;
-  let loadingServices = false;
   const pages = $derived([
-    { id: 'services', label: t('服务管理', 'Services') },
+    { id: 'mcp', label: 'MCP Servers' },
     { id: 'resources', label: t('资源监控', 'Resources') },
     { id: 'usage', label: t('用量统计', 'Usage') },
-    { id: 'mcp', label: 'MCP Servers' },
     { id: 'materials', label: t('资料库', 'Materials') },
     { id: 'sessions', label: t('会话数据', 'Session Data') },
     { id: 'logs', label: t('日志', 'Logs') },
@@ -79,7 +84,8 @@
   });
   function signedOut() {
     authVersion++;
-    servicesRequest++;
+    cancelServices();
+    expireServices();
     usageRequest++;
     setCsrf();
     authenticated = false;
@@ -87,7 +93,7 @@
     usageReadError = null;
     list = null;
     usage = null;
-    page = 'services';
+    page = 'mcp';
     selectedId = null;
     year = null;
     current = '';
@@ -97,7 +103,6 @@
     error = '';
     accountError = '';
     modal?.close();
-    loadingServices = false;
     loadingUsage = false;
   }
   async function protectedApi<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal) {
@@ -109,14 +114,41 @@
       throw e;
     }
   }
+  function cancelServices() {
+    servicesRequest?.abort();
+    servicesRequest = null;
+  }
+  function expireServices() {
+    window.clearTimeout(expiryTimer);
+    serviceExpiry = 0;
+  }
+  function canWriteServices() {
+    // A suspended tab can deliver an input event before its overdue timers.
+    return !busy && page === 'mcp' && !document.hidden && !servicesOutdated && Date.now() < serviceExpiry;
+  }
   async function fetchServices() {
-    const request = ++servicesRequest;
-    loadingServices = true;
+    cancelServices();
+    const request = new AbortController();
+    const startedAt = Date.now();
+    servicesRequest = request;
     try {
-      const data = await protectedApi<ServiceList>('/services');
+      const data = await protectedApi<ServiceList>('/services', 'GET', undefined, request.signal);
       if (request !== servicesRequest) return null;
+      if (!Array.isArray(data?.services)) throw new ApiError(503, 'settings_unavailable', '');
+      // Normal polls do not block edits. After two missed intervals the old
+      // snapshot can still be read, but it no longer authorizes a write.
+      const now = Date.now();
+      const observed = data.services.length ? data.snapshotAt * 1000 : startedAt;
+      const expiry = Math.min(startedAt, observed) + 2 * pollMs;
+      if (!Number.isFinite(expiry) || expiry <= now) throw new ApiError(408, 'read_timeout', '');
+      workspace?.reconcile(data);
       list = data;
       serviceReadError = null;
+      expireServices();
+      if (page === 'mcp' && !document.hidden) {
+        serviceExpiry = expiry;
+        expiryTimer = window.setTimeout(expireServices, expiry - now);
+      }
       if (!data.services.some((s) => s.id === selectedId))
         selectedId = data.services[0]?.id ?? null;
       return data;
@@ -124,7 +156,16 @@
       if (request === servicesRequest) serviceReadError = e;
       return null;
     } finally {
-      if (request === servicesRequest) loadingServices = false;
+      if (request === servicesRequest) servicesRequest = null;
+    }
+  }
+  async function reloadServices() {
+    if (busy) return null;
+    busy = true;
+    try {
+      return await fetchServices();
+    } finally {
+      busy = false;
     }
   }
   async function fetchUsage() {
@@ -146,18 +187,16 @@
     }
   }
   async function choosePage(id: string) {
-    if (busy || id === page) return;
+    if (busy || id === page || (page === 'mcp' && workspace && !workspace.allowLeave())) return;
+    if (page === 'mcp') {
+      cancelServices();
+      expireServices();
+    }
     page = id;
     notice = '';
     error = '';
     if (id === 'usage') await fetchUsage();
-  }
-  async function openSettings(id: string) {
-    if (busy) return;
-    selectedId = id;
-    await choosePage('mcp');
-    await tick();
-    document.getElementById('mcp-instance-' + id)?.focus();
+    if (id === 'mcp') await fetchServices();
   }
   function tabKey(e: KeyboardEvent, index: number) {
     let i = index;
@@ -168,7 +207,7 @@
     else return;
     e.preventDefault();
     void choosePage(pages[i].id);
-    document.getElementById('tab-' + i)?.focus();
+    if (page === pages[i].id) document.getElementById('tab-' + i)?.focus();
   }
   async function session() {
     checking = true;
@@ -191,13 +230,25 @@
       /* Default to Chinese. */
     }
     void session();
+    function visibility() {
+      if (!authenticated || page !== 'mcp') return;
+      expireServices();
+      if (document.hidden) cancelServices();
+      else void fetchServices();
+    }
+    document.addEventListener('visibilitychange', visibility);
     const timer = window.setInterval(() => {
       if (!authenticated || busy || document.hidden) return;
       if (page === 'usage') {
         if (!loadingUsage) void fetchUsage();
-      } else if ((page === 'services' || page === 'mcp') && !loadingServices) void fetchServices();
-    }, 5000);
-    return () => window.clearInterval(timer);
+      } else if (page === 'mcp' && !servicesRequest) void fetchServices();
+    }, pollMs);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', visibility);
+      cancelServices();
+      expireServices();
+    };
   });
   function login(s: Session) {
     setCsrf(s.csrfToken);
@@ -217,7 +268,9 @@
     }
   }
   async function action(id: string, kind: ServiceAction) {
-    if (busy) return;
+    const service = list?.services.find((s) => s.id === id);
+    if (!canWriteServices() || id !== selectedId || !service || !canRunAction(service, kind)) return;
+    cancelServices();
     const sessionId = authVersion;
     busy = true;
     error = '';
@@ -240,6 +293,11 @@
     }
   }
   async function save(id: string, payload: SettingsChange) {
+    const service = list?.services.find((s) => s.id === id);
+    if (!canWriteServices() || id !== selectedId || !service || !canEditSettings(service) || !stableService(service))
+      throw new ApiError(503, 'settings_unavailable', '');
+    if (payload.revision !== list?.revision) throw new ApiError(409, 'stale_revision', '');
+    cancelServices();
     busy = true;
     error = '';
     notice = '';
@@ -337,18 +395,26 @@
   </nav>
   <main>
     <div class="workspace" class:mcp-workspace={page === 'mcp'} id="active-panel" role="tabpanel" aria-labelledby={'tab-' + panelIndex}>
-      {#if readError}<div class="feedback warning" role="status">{readableError(readError, t)}</div>{/if}
+      {#if readError}
+        <div class="feedback warning" role="status">
+          {readableError(readError, t)}
+          {#if page === 'mcp'}
+            {#if list}{t('当前显示上次读取的状态，已暂停操作。', 'Showing outdated information. Actions are paused.')}{/if}
+            <button class="text-action" disabled={busy || !!servicesRequest} onclick={reloadServices}>{t('重试', 'Retry')}</button>
+          {/if}
+        </div>
+      {/if}
+      {#if page === 'mcp' && list && servicesOutdated && !serviceReadError}
+        <div class="feedback warning" role="status">
+          {t('正在更新实例状态，暂时无法执行操作或保存设置。', 'Refreshing instances. Actions and saving are paused.')}
+        </div>
+      {/if}
       {#if error}<div class="feedback error" role="alert">{error}</div>{/if}
       {#if notice}<div class="feedback success" role="status">{notice}</div>{/if}
-      {#if page === 'services' && list}
-        <ServiceTable
-          services={list.services}
-          materialsStatus={serviceReadError ? 'unknown' : list.materialsStatus}
-          {t}
-          {busy}
-          onaction={action}
-          onsettings={openSettings}
-        />
+      {#if page === 'mcp' && list}
+        <McpServers bind:this={workspace} {list} {selectedId} {busy} {t} outdated={servicesOutdated}
+          onselect={(id) => { selectedId = id; notice = ''; error = ''; }}
+          onaction={action} onsave={save} onreload={reloadServices} />
       {:else if page === 'resources'}
         <Resources {t} request={protectedApi} />
       {:else if page === 'usage' && usage}
@@ -361,9 +427,6 @@
             void fetchUsage();
           }}
         />
-      {:else if page === 'mcp' && list}
-        <McpServers {list} {selectedId} {busy} {t} onselect={(id) => (selectedId = id)}
-          onsave={save} onreload={fetchServices} />
       {:else if page === 'materials'}
         <Materials {t} request={protectedApi} onreload={fetchServices} />
       {:else if page === 'sessions'}

@@ -99,6 +99,7 @@ def _profile(system, **kwargs):
 def test_hardware_mapping_uses_hip_ordinal_and_keeps_fit_out_of_live_path(system):
     profile = _profile(system)
     assert profile.devices == ("ROCm0", "ROCm1") and profile.pci == PCI
+    assert profile.reserve == (2048 * MIB, 2048 * MIB)
     assert profile.vram_total == (100 * MIB, 100 * MIB)
     assert profile.fit_mib == () and profile.ctx_size == 524288 and profile.parallel == 8 and profile.kv_unified
     assert all("llama-fit-params" not in a.args[0][0] for a in system.probe.call_args_list)
@@ -113,10 +114,84 @@ def test_hardware_mapping_uses_hip_ordinal_and_keeps_fit_out_of_live_path(system
                         "--batch-size", "2048", "--ubatch-size", "512"]
 
 
+def test_managed_snapshot_and_overrides_bind_per_device_reserve(system, tmp_path):
+    snapshot = tmp_path / "snapshot.ini"
+    snapshot.write_text(system.config.render_preset(validate_files=False).replace("fit-target = 2048",
+                                                                                 "fit-target = 3072/4096"))
+    before = _profile(system, snapshot=snapshot)
+    assert before.reserve == (3072 * MIB, 4096 * MIB)
+    system.config.preset.write_text("[invalid]")
+    assert _profile(system, snapshot=snapshot) == before
+    arguments = system.config.raw["llamaServer"]["arguments"]
+    arguments += ["--tags", "--fit-target=0"]
+    assert _profile(system, snapshot=snapshot).reserve == before.reserve
+    arguments += ["--fit-target", "5120"]
+    after = _profile(system, snapshot=snapshot)
+    assert after.reserve == (5120 * MIB,) * 2 and after.fingerprint != before.fingerprint
+    arguments += ["-fitt", "256,512"]
+    with pytest.raises(ValueError, match="重复"):
+        _profile(system, snapshot=snapshot)
+    del arguments[-4:-2]
+    assert _profile(system, snapshot=snapshot).reserve == (256 * MIB, 512 * MIB)
+
+
+def test_legacy_fixed_gpu_profile_stays_available(system):
+    preset = system.config.preset
+    preset.write_text(preset.read_text().replace("n-gpu-layers = auto", "n-gpu-layers = all")
+                      .replace("fit = on", "fit = off").replace("fit-target = 2048", ""))
+    assert _profile(system).reserve == (0, 0)
+
+
+def test_auto_and_all_fit_profiles_have_distinct_grants_and_equal_reserves(system):
+    preset = system.config.preset
+    content = preset.read_text().replace("n-gpu-layers = all", "n-gpu-layers = auto")
+    preset.write_text(content)
+    auto = _profile(system)
+    preset.write_text(content.replace("n-gpu-layers = auto", "n-gpu-layers = all"))
+    all_layers = _profile(system)
+    assert auto.reserve == all_layers.reserve == (2048 * MIB,) * 2
+    assert auto.fingerprint != all_layers.fingerprint
+
+
+@pytest.mark.parametrize("args", [["--fit-target=4096"], ["--fit-target"], ["--tags"],
+                                  ["--unknown", "--fit-target", "0"], ["--device", "ROCm1"]])
+def test_unverified_cli_boundaries_never_grant_capacity(system, args):
+    system.config.raw["llamaServer"]["arguments"] += args
+    with pytest.raises(ValueError):
+        _profile(system)
+    system.probe.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["", "1024,", "/1024", "-1", "3.0", "1,2,3", "2//3", "2147483648"])
+def test_ambiguous_fit_target_never_grants_capacity(invalid):
+    with pytest.raises(ValueError):
+        resources.fit_targets(invalid, 2)
+
+
+def test_resident_allocation_uses_worker_identity_and_hip_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(resources, "_KFD", tmp_path)
+    monkeypatch.setattr(resources.vision_model, "alive", lambda worker: worker == (5142, 331, 5))
+    worker = (5142, 331, 5)
+    folder = tmp_path / "proc/331"
+    for device, slot, bytes_ in [(91, 3, 201), (60, 195, 105)]:
+        node = tmp_path / f"topology/nodes/{device}"
+        _put(node / "gpu_id", device)
+        _put(node / "properties", f"domain 0\nlocation_id {slot << 8}")
+        _put(folder / f"vram_{device}", bytes_)
+    assert resources.allocation(worker, PCI) == (105, 201)
+    with pytest.raises(ValueError):
+        resources.allocation(worker, PCI[:1])
+    with pytest.raises(ValueError):
+        resources.allocation((5142, 331, 6), PCI)
+    (folder / "vram_91").unlink()
+    with pytest.raises(ValueError):
+        resources.allocation(worker, PCI)
+
+
 def test_fingerprint_rejects_reordering_but_allows_isolated_runtime_paths(system):
     before = _profile(system)
     system.config.raw["llamaServer"].update(preferredPort=60999)
-    system.config.raw["llamaServer"]["arguments"] += ["--log-file", "temporary", "--api-key=ignored"]
+    system.config.raw["llamaServer"]["arguments"] += ["--log-file", "temporary", "--api-key", "ignored"]
     system.config = replace(system.config, models_root=system.config.models_root / "alternate")
     assert _profile(system) == before
     system.outputs["hip"] = f"71526333 71526333 {PCI[1]} {PCI[0]}"

@@ -107,7 +107,7 @@ test('status-only embeddings cannot borrow rates from a same-name main model', (
 
 test('same-name models keep independent worker boundaries and stale observations across row reordering', () => {
   const main: Model = { role: 'main', name: 'same', status: 'loaded', generation: 'a', generationTps: 1 };
-  const embedding: Model = { ...main, role: 'embedding', generationTps: 2 };
+  const embedding: Model = { ...main, role: 'embedding', promptTps: 2 };
   const samples: Sample[] = [
     { at: 20, models: [{ ...main, at: 20 }, { ...embedding, at: 20 }] },
     { at: 25, models: [{ ...embedding, at: 25 }, { ...main, at: 25, generation: 'b' }] },
@@ -117,7 +117,8 @@ test('same-name models keep independent worker boundaries and stale observations
   assert.equal(modelsWithRates(samples, 60).size, 2);
   assert.deepEqual([...modelsWithRates([samples[2]], 60).keys()], [modelKey(main)]);
   const indexed = modelsWithRates(samples, 60);
-  const plot = (model: Model) => trend(indexed.get(modelKey(model)!)!, row => row.generationTps, 60, 5);
+  const plot = (model: Model) => trend(indexed.get(modelKey(model)!)!,
+    row => model.role === 'embedding' ? row.promptTps : row.generationTps, 60, 5);
   assert.deepEqual(plot(main).points.map(p => [p.at, p.value]), [[20, 1], [25, 1], [30, 1], [35, 1]]);
   assert.deepEqual(plot(embedding).points.map(p => [p.at, p.value]), [[20, 2], [25, 2], [35, 2]]);
   assert.equal(plot(main).line.match(/M/g)?.length, 2);
@@ -143,11 +144,32 @@ test('live readings expire independently of settlement, including slow and throt
   for (const liveStatus of ['waiting', 'stale', 'error', 'sleep', 'disabled', 'unsafe', 'unverified', null] as const) {
     assert.equal(liveUntil({...worker, liveStatus}, 100), undefined);
   }
-  for (const change of [{status: 'unavailable'}, {status: 'sleeping'}, {role: 'embedding'},
+  for (const change of [{status: 'unavailable'}, {status: 'sleeping'}, {role: null},
     {liveAt: null}, {liveIntervalMs: NaN}, {liveIntervalMs: 0}] as const) {
     assert.equal(liveUntil({...worker, ...change}, 100), undefined);
   }
   assert.equal(liveUntil({...worker, liveStatus: 'partial'}, 100), 101.5);
+  assert.equal(liveUntil({...worker, role: 'embedding', liveStatus: 'partial'}, 100), 101.5);
+});
+
+test('short embedding requests survive missed slot samples without joining a reloaded worker or the main role', () => {
+  const row = (at: number, promptTps: number | null, generation: string, livePromptTps?: number): Sample => ({
+    at, models: [
+      {...worker, at, liveAt: at, liveStatus: 'error', promptTps: 45},
+      {...worker, role: 'embedding', at, liveAt: at, generation, promptTps, livePromptTps,
+        liveStatus: livePromptTps == null ? 'partial' : 'live'},
+    ],
+  });
+  const samples = [row(100, null, 'a'), row(105, 14, 'a'), row(110, 0, 'a', 0), row(115, 5, 'b', 2)];
+  const live = modelsWithRates(samples, 60, 'live');
+  assert.deepEqual([...live.keys()], ['embedding:worker']);
+  assert.deepEqual(live.get('embedding:worker')!.map(p => p.promptTps), [0, 2]);
+  const settled = modelsWithRates(samples, 60);
+  const embedding = settled.get('embedding:worker')!;
+  assert.deepEqual(embedding.map(p => p.promptTps), [14, 0, 5]);
+  assert.deepEqual(embedding.map(p => p.breakBefore), [true, false, true]);
+  assert.ok(embedding.every(p => p.generationTps === undefined));
+  assert.ok(settled.get('main:worker')!.every(p => p.promptTps === 45));
 });
 
 test('live history uses the observation timestamp, retains first samples and breaks at discontinuities', () => {
@@ -402,6 +424,23 @@ test('model cards distinguish live, settled and passive data including zero, los
     assert.doesNotMatch(compact, /Live generation throughput|43.5 tok\/s|7,500/);
   }
   assert.doesNotMatch(card({liveStatus: 'error', at: 80, slotsAt: 80}), /1,234 tokens|4,321|43.5 tok\/s|15 tok\/s/);
+
+  const embedding = {...worker, role: 'embedding', promptTps: 78, livePromptTps: 6} as const;
+  const active = card(embedding);
+  assert.match(active, /Input throughput.*78 tok\/s.*Active slot input rate.*6 tok\/s.*7,500.*10,000.*75%/s);
+  assert.match(active, /Native sequence high-water mark.*1,234 tokens.*Active.*2.*Native queued.*2.*Slots.*8/s);
+  assert.doesNotMatch(active, /generation throughput|generation average|43.5 tok\/s|15 tok\/s/i);
+  const short = card({...embedding, liveStatus: 'partial', livePromptTps: null, liveActive: 0, liveUsed: 0});
+  assert.match(short, /Input throughput.*78 tok\/s.*Active slot input rate.*—.*0%/s);
+  const noSlots = card({...embedding, active: 1}, 102);
+  assert.match(noSlots, /Live reading expired.*Input throughput.*78 tok\/s.*Active slot input rate.*—.*Native active.*1/s);
+  assert.doesNotMatch(noSlots, /7,500|6 tok\/s/);
+  const noMetrics = card({...embedding, at: null});
+  assert.match(noMetrics, /Input throughput.*—.*Active slot input rate.*6 tok\/s/s);
+  assert.doesNotMatch(noMetrics, /78 tok\/s|1,234 tokens/);
+  const waiting = card({...embedding, liveStatus: 'waiting', liveAt: null, promptTps: null});
+  assert.match(waiting, /Waiting for live sample.*Input throughput.*—.*Active slot input rate.*—/s);
+  assert.doesNotMatch(card({...embedding, status: 'unavailable'}), /generation|78 tok\/s|6 tok\/s|Native observation/i);
 });
 
 test('the resource panel compiles for browsers and exposes only measured points to the keyboard', async t => {

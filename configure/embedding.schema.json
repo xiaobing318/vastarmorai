@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://www.vastarmor.com.cn/schemas/embedding.schema.json",
+  "title": "vastarmorai embedding profile",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "作用：为同名嵌入模型预设指定检索参数。候选值：包含模型名、查询、文档和图片模板、相似度阈值、输入预算和后台时限的对象，可省略 $schema 和 imageMinSimilarity。影响：选择对应 INI 后使用这些参数，校验失败时停用语义检索，保留关键词和结构化检索。",
+  "required": [
+    "model",
+    "queryTemplate",
+    "documentTemplate",
+    "imageTemplate",
+    "minSimilarity",
+    "inputBytes",
+    "backgroundTimeoutSeconds"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "作用：提示编辑器使用哪份校验文件。候选值：可省略或填写非空的 Schema 地址，随包值为 ./embedding.schema.json。影响：填写后支持编辑器校验，运行时始终使用程序自带的校验文件。"
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?![\\s\\S])",
+      "description": "作用：绑定嵌入预设中的模型节。候选值：1 至 128 个英文字母、数字、点、下划线或短横线，以字母或数字开头。影响：必须与同名 INI 的节名完全一致，否则停用语义检索。"
+    },
+    "queryTemplate": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "作用：指定生成查询向量的文本格式。候选值：最多 512 个字符，必须包含一个 {query}，不能包含其他花括号或 NUL。影响：查询词替换 {query} 后作为模型输入。格式应与模型训练时的查询格式一致，否则可能降低召回率。"
+    },
+    "documentTemplate": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "作用：指定资料片段生成向量时的文本格式。候选值：最多 512 个字符，必须包含一个 {text}，可另含一个 {title}，不能包含其他花括号或 NUL。影响：省略 {title} 时只插入正文。使用 {title} 时，标题最多占扣除固定文字后剩余字节的一半，并为正文保留至少 4 字节。过长标题按完整字符截短，不改变资料中的原始标题。修改模板会重建向量索引。"
+    },
+    "imageTemplate": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "作用：设置图片输入的前后文字及图片位置。候选值：最多 512 个字符，必须包含一个 {image}，不能包含其他花括号或 NUL，固定文字不得超过 inputBytes。影响：只填 {image} 时仅提交图片，添加文字时与图片一起编码，修改模板会重建图片向量。"
+    },
+    "minSimilarity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "作用：设置文字语义检索的最低相似度。候选值：0 至 1 的数值，含两端。影响：分数达到阈值才采用该文字结果。调高可减少低相关结果，调低可扩大召回范围，不改变关键词检索。"
+    },
+    "imageMinSimilarity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "作用：设置图片语义检索的最低相似度。候选值：可省略或填写 0 至 1 的数值，含两端。影响：省略时沿用 minSimilarity，显式设为 0 时允许所有非负得分，调高会减少低相关图片结果。"
+    },
+    "inputBytes": {
+      "type": "integer",
+      "minimum": 128,
+      "maximum": 8192,
+      "description": "作用：限制单条查询或资料片段送入嵌入模型的 UTF-8 字节数，包含模板。候选值：128 至 8192 的整数，模板值为 2000，查询和文档模板的固定文字之外至少须留 4 字节。影响：调小会缩短每个片段，可能增加索引分块数。调大可容纳更多文字，实际输入仍受模型上下文和批次大小限制。"
+    },
+    "backgroundTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60,
+      "description": "作用：限制后台单批嵌入推理的时长。候选值：1 至 60 的整数，单位为秒。影响：调大可降低长文档或图片处理超时的概率，调小可缩短故障等待时间。修改后须重新校准并发，不改变前台查询时限。"
+    }
+  }
+}

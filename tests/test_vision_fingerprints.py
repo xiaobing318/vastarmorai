@@ -21,6 +21,19 @@ def _fingerprints(preset: Path):
     return knowledge_understand.fingerprints(preset, lambda: False)
 
 
+def test_fit_and_placement_only_change_execution_not_archived_readings(tmp_path):
+    main, _ = _shards(tmp_path, "main")
+    projection, _ = _shards(tmp_path, "projection")
+    preset = tmp_path / "models.ini"
+    content = f"[test]\nmodel={main.as_posix()}\nmmproj={projection.as_posix()}\n"
+    preset.write_text(content + "fit=off\nn-gpu-layers=all\n")
+    before = _fingerprints(preset)
+    for value in ("fit=on\nn-gpu-layers=auto", "fit-target=3072", "tensor-split=3,2", "mmproj-device=ROCm1"):
+        preset.write_text(content + value + "\n")
+        after = _fingerprints(preset)
+        assert {key for key in before if before[key] != after[key]} == {"preset"}
+
+
 @pytest.mark.parametrize("source", sorted((Path(__file__).resolve().parents[1] / "configure").glob("*.ini")),
                          ids=lambda source: source.stem)
 def test_managed_presets_hash_each_configured_part_once(tmp_path, monkeypatch, source):

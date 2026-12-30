@@ -124,6 +124,16 @@ def vector_scores(query: Vector, paths: Iterable[str], vectors: Vectors, *,
     return scores
 
 
+def qualified_scores(text: Mapping[str, float], images: Mapping[str, float],
+                     settings: EmbeddingSettings) -> dict[str, float]:
+    """Apply each threshold before fusion, preserving the unfiltered set of eligible website paths."""
+    scores = {path: value for path, value in text.items() if settings.min_similarity <= value <= 1}
+    for path, value in images.items():
+        if path in text and settings.image_threshold <= value <= 1:
+            scores[path] = max(scores.get(path, -1.0), value)
+    return scores
+
+
 def fuse(lexical: Iterable[str], semantic: Iterable[str]) -> list[str]:
     scores: dict[str, float] = {}
     for ranking in (lexical, semantic):

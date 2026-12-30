@@ -13,7 +13,7 @@ from vastarmorai_service_manager import state
 
 
 MODELS = {
-    "Qwen3.8-27B": ("262144", "mmproj-F16.gguf", "draft-mtp", "3"),
+    "Qwen3.8-27B": ("131072", "mmproj-F16.gguf", "draft-mtp", "3"),
     "Qwen4-35B-A3B": ("524288", "mmproj-F32.gguf", "draft-mtp", "1"),
     "Muse-Glimmer-1.5-30B": ("131072", "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", "draft-dflash2", "7"),
 }
@@ -57,7 +57,9 @@ def test_original_workers_require_all_files_and_flags(tmp_path, name):
     source, values = _preset(tmp_path, name)
     assert (values["ctx-size"], Path(values["mmproj"]).name, values["spec-type"],
             values["spec-draft-n-max"]) == MODELS[name]
-    assert values["parallel"] == "8" and values["fit"] == "off"
+    assert values["parallel"] == "8" and values["fit"] == "on"
+    assert values["fit-target"] == ("3072" if name == "Qwen3.8-27B" else "2048")
+    assert values["n-gpu-layers"] == "all" and values["split-mode"] == "layer"
     assert values["batch-size"] == "2048" and values["ubatch-size"] == "512"
     if values["spec-type"] == "draft-dflash2":
         assert Path(values["spec-draft-model"]).name == "dflash-Muse-Glimmer-1.5-30B-BF16.gguf"
@@ -135,11 +137,11 @@ def test_real_worker_and_props_must_agree_with_rendered_preset(tmp_path, monkeyp
         verify()
 
 
-@pytest.mark.parametrize("device", ["none", "ROCm0"])
-def test_embedding_checks_f16_projector_and_worker(tmp_path, monkeypatch, capsys, device):
+@pytest.mark.parametrize("name", ["Qwen3-VL-Embedding-8B", "embeddinggemma-2"])
+@pytest.mark.parametrize("device", ["none", "ROCm0", "ROCm0,ROCm1"])
+def test_embedding_checks_f16_projector_and_worker(tmp_path, monkeypatch, capsys, name, device):
     from vastarmorai_mcp_materials import embedding_client
 
-    name = presets.EMBEDDING
     source, values = _preset(tmp_path, name)
     run = "c" * 32
     config = tmp_path / "config/vastarmorai.json"
@@ -148,18 +150,30 @@ def test_embedding_checks_f16_projector_and_worker(tmp_path, monkeypatch, capsys
     preset.parent.mkdir()
     # Both preset helpers preserve existing line endings, including CRLF checkouts.
     preset.write_text(presets.portable_preset(source), encoding="utf-8", newline="")
+    profile = json.loads(source.with_suffix(".embedding.json").read_text(encoding="utf-8"))
+    preset.with_suffix(".embedding.json").write_text(json.dumps(profile))
+    mode = "cpu" if device == "none" else "gpu"
+    config.write_text(json.dumps({"embeddingServer": {"modelsPreset": "./configure/" + source.name, "device": mode}}))
     folder = tmp_path / run
     folder.mkdir()
     runtime = dict(runId=run, configPath=str(config), processes=dict(embedding={"pid": 3, "createTime": 5.0}))
     key = folder / ("materials-embedding-" + "a" * 16 + ".key")
     key.write_text("never-print-this")
     descriptor = dict(model=name, pid=3, started=5.0, digest="a" * 64, port=9010, api_key_file=str(key),
-                      dimensions=768, vision=True)
+                      dimensions=presets.EMBEDDING_DIMENSIONS[name], vision=True, query_template=profile["queryTemplate"],
+                      document_template=profile["documentTemplate"], image_template=profile["imageTemplate"],
+                      min_similarity=profile["minSimilarity"], image_min_similarity=profile.get("imageMinSimilarity"),
+                      background_timeout_seconds=profile["backgroundTimeoutSeconds"])
     (folder / "materials-embedding.json").write_text(json.dumps(descriptor))
     offload = "false" if device == "none" else "true"
     extra = {"fit": "off", "device": device, "split-mode": "none", "mmproj-device": device,
              "n-gpu-layers": "0" if device == "none" else "all", "mmproj-offload": offload,
              "kv-offload": offload, "op-offload": offload}
+    if "," in device:
+        extra.update({"split-mode": "layer", "tensor-split": "2,3", "n-gpu-layers": "5",
+                      "mmproj-device": "none", "mmproj-offload": "false"})
+    elif device != "none":
+        extra.update({"tensor-split": "1", "mmproj-device": "ROCm1"})
     ini = presets.render_preset(source, tmp_path) + "\n" + "".join(f"{k} = {v}\n" for k, v in extra.items())
     (folder / "materials-embedding.ini").write_text(ini, encoding="utf-8", newline="")
     monkeypatch.setattr(state, "state_dir", lambda *a, **kw: tmp_path)
@@ -168,11 +182,18 @@ def test_embedding_checks_f16_projector_and_worker(tmp_path, monkeypatch, capsys
     _worker(monkeypatch, name, _command(values | extra))
     presets.verify_embedding(config, tmp_path, run)
     output = capsys.readouterr().out
-    assert "never-print-this" not in output and json.loads(output)["files"] == [
-        "embeddinggemma-2-F16.gguf", "mmproj-F16.gguf"]
+    assert "never-print-this" not in output
+    assert json.loads(output)["files"] == [Path(values[k]).name for k in ("model", "mmproj")]
     _worker(monkeypatch, name, _command(values | extra | {"mmproj": "different.gguf"}))
     with pytest.raises(ValueError, match="mmproj"):
         presets.verify_embedding(config, tmp_path, run)
+    with pytest.raises(ValueError, match="嵌入服务"):
+        presets.verify_placement(values | extra | {"mmproj-device": "ROCm0,ROCm1"}, values, mode)
+    if device != "none":
+        with pytest.raises(ValueError, match="嵌入服务"):
+            presets.verify_placement(values | extra, values, "cpu")
+        with pytest.raises(ValueError, match="嵌入服务"):
+            presets.verify_placement(values | extra | {"n-gpu-layers": "0"}, values, mode)
 
 
 @pytest.mark.parametrize("prefix", [["program"], ["python", "-m", "vastarmorai_service_manager"]])
@@ -219,3 +240,27 @@ def test_publication_requires_a_completed_crawl_even_when_edition_did_not_change
                     {"counts": {"requests": 0, "pages": 0}}, {"published": 2}, {"candidate": 2, "published": 3}):
         with pytest.raises(AssertionError):
             installed._publication(report | invalid, {"version": 1}, 1)
+
+
+def test_embedding_quality_requires_disjoint_samples_and_unique_first_hits():
+    from tests import embedding_quality as quality
+
+    for key in ("text", "image", "negative"):
+        assert set(quality.TUNE[key]).isdisjoint(quality.HOLDOUT[key])
+        assert len(quality.HOLDOUT[key]) >= (4 if key == "negative" else 8)
+    rows = [("a", ["a"], .70), ("a", ["a", "b"], .92), ("c", ["a"], .79),
+            ("b", ["b"], .69), (None, ["a"], .70), (None, ["b"], .69)]
+    assert quality.evaluate(rows, .70) == dict(threshold=.70, hits=1, falseHits=1)
+    best = dict(profile="native", text={"threshold": .73}, image={"threshold": .70}, hits=5, falseHits=0)
+    assert quality.select([best | {"falseHits": 1, "hits": 6}, best | {"profile": "plain"},
+                           best | {"image": {"threshold": .52}}, best]) is best
+
+
+def test_embedding_quality_detects_repeated_eos(monkeypatch):
+    from tests import embedding_quality as quality
+
+    tokens = [{"piece": "test"}, {"piece": "<|im_end|>"}, {"piece": "\n"}, {"piece": "<|im_end|>"}]
+    monkeypatch.setattr(quality.client, "router_request", lambda *a, **kw: {"tokens": tokens})
+    settings = SimpleNamespace(model="test", input_bytes=2000, query_template="{query}", document_template="{text}")
+    with pytest.raises(ValueError, match="Repeated EOS"):
+        quality.token_check(settings)

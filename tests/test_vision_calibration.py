@@ -228,6 +228,19 @@ def test_offline_apply_requires_same_target_and_never_replays(offline):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
+def test_disabled_hybrid_ignores_removed_embedding_profile(offline):
+    config, _, _ = offline
+    raw = state.read_json(config)
+    raw["materialsSync"]["hybrid"] = False
+    state.write_json(config, raw)
+    ticket = calibration.token(config)
+    preset = config.parent / raw["embeddingServer"]["modelsPreset"]
+    preset.with_suffix(".embedding.json").unlink()
+    preset.unlink()
+    assert calibration.token(config) == ticket
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
 def test_offline_recalibration_requires_matching_tool_before_and_after_measurement(offline, monkeypatch):
     config, _, _ = offline
     ticket = calibration.token(config)
@@ -257,7 +270,7 @@ def test_offline_handoff_never_crosses_releases_or_accepts_legacy_upgrade_tokens
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
 @pytest.mark.parametrize("changed", [
-    "config", "preset", "started", "stopped", "lease", "transaction", "running", "materials", "cache",
+    "config", "preset", "profile", "started", "stopped", "lease", "transaction", "running", "materials", "cache",
 ])
 def test_application_revalidates_all_identities(offline, changed):
     config, _, native = offline
@@ -267,6 +280,11 @@ def test_application_revalidates_all_identities(offline, changed):
         state.write_json(config, state.read_json(config))
     elif changed == "preset":
         (config.parent / "configure/SmartXH.ini").touch()
+    elif changed == "profile":
+        path = (config.parent / state.read_json(config)["embeddingServer"]["modelsPreset"]).with_suffix(".embedding.json")
+        profile = state.read_json(path)
+        profile["backgroundTimeoutSeconds"] += 1
+        state.write_json(path, profile)
     elif changed == "started":
         state.write_json(runtime / "runtime.json", {})
     elif changed == "stopped":

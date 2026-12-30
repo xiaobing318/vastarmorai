@@ -286,7 +286,8 @@ def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypat
     from tests.customer_stack import SMARTXH_FILES
 
     for name in (*SMARTXH_FILES,
-                 "embeddinggemma-2/embeddinggemma-2-F16.gguf", "embeddinggemma-2/mmproj-F16.gguf"):
+                 "Qwen3-VL-Embedding-8B/Qwen3-VL-Embedding-8B.f16.gguf",
+                 "Qwen3-VL-Embedding-8B/Qwen3-VL-Embedding-8B.mmproj-f16.gguf"):
         if available or name.startswith("SmartXH/"):
             (models / name).parent.mkdir(parents=True, exist_ok=True)
             (models / name).touch()
@@ -296,7 +297,10 @@ def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypat
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: pytest.fail("doctor started a process"))
     before = {path: path.read_bytes() for path in user.home.rglob("*") if path.is_file()}
     assert cli.main(["--Doctor"]) == 0
-    assert message in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert message in output
+    if available:
+        assert "Qwen3-VL-Embedding-8B.embedding.json" in output and "仅使用 CPU" in output
     assert {path: path.read_bytes() for path in user.home.rglob("*") if path.is_file()} == before
 
 

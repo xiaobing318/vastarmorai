@@ -417,3 +417,160 @@ async def test_stalled_check_does_not_exhaust_accounting_executor(router, monkey
     finally:
         release.set()
         assert done.wait(2)
+
+
+@pytest.fixture
+def encoder(router, monkeypatch):
+    """The private model shares its ID with chat, but never a worker or counter."""
+    from vastarmorai_mcp_materials import embedding_client
+
+    reader = router.reader
+    state = SimpleNamespace(generation="private1", pid=303, prompt=0, active=0, queued=1, fail=False)
+    options = SimpleNamespace(model="owner/model", pid=302)
+    runtime = SimpleNamespace(
+        resource_target=lambda: (state.generation, options, (9003, state.pid, 3.0)),
+        resource_model=lambda: dict(name=options.model, status="loaded", generation=state.generation,
+                                    at=router.epoch, statusAt=router.epoch, slots=2, context=32768),
+    )
+    reader._embedding = lambda: runtime
+    reader.live.configure(100)
+    monkeypatch.setattr(analytics_sampler.EmbeddingTarget, "alive", lambda self: self.current())
+    monkeypatch.setattr(reader, "_restriction", lambda worker, private: None)
+
+    def metrics(settings):
+        assert settings is options
+        if state.fail:
+            raise TimeoutError
+        return (f"llamacpp:prompt_tokens_total {state.prompt}\nllamacpp:requests_processing {state.active}\n"
+                f"llamacpp:predicted_tokens_seconds 1000\nllamacpp:requests_deferred {state.queued}\n"
+                "llamacpp:n_tokens_max 80\n"
+                "unrelated:counter secret\n")
+
+    monkeypatch.setattr(embedding_client, "request_metrics", metrics)
+
+    def snapshot():
+        row = {**runtime.resource_model(), "role": "embedding"}
+        with reader.live.publication([row]):
+            assert "secret" not in str(row)
+            return row
+
+    async def sample(seconds=5):
+        router.clock += seconds
+        router.epoch += seconds
+        await reader._sample_embedding()
+        return snapshot()
+
+    state.sample = sample
+    state.snapshot = snapshot
+    return state
+
+
+async def test_encoder_short_requests_need_no_busy_slot_and_never_enter_chat_totals(router, encoder):
+    first = await encoder.sample()
+    assert first["promptTps"] is None and first["liveStatus"] == "waiting"
+    encoder.prompt = 150
+    second = await encoder.sample(3)
+    assert second["promptTps"] == 50 and second["active"] == 0
+    assert second["queued"] == 1 and second["highWater"] == 80
+    assert "nativeGenerationTps" not in second and "generationTps" not in second
+    assert not router.samples
+    await router.sample()
+    assert router.samples[-1].workers["owner/model"].counts == (10, 75, 20)
+    assert encoder.snapshot()["promptTps"] == 50
+    router.reader.live.revoke()
+    assert encoder.snapshot()["promptTps"] == 50
+
+
+async def test_encoder_discontinuities_and_metrics_failure_do_not_erase_independent_slots(router, encoder):
+    await encoder.sample()
+    encoder.prompt = 42
+    assert (await encoder.sample())["promptTps"] == pytest.approx(8.4)
+    assert (await encoder.sample())["promptTps"] is None
+    encoder.queued = 0
+    assert (await encoder.sample())["promptTps"] == 0
+    encoder.active = 1
+    assert (await encoder.sample())["promptTps"] is None
+    encoder.prompt = 0
+    assert (await encoder.sample())["promptTps"] is None
+    encoder.prompt = "1.23e6"
+    assert (await encoder.sample())["promptTps"] is None
+    encoder.prompt = 2020202
+    assert (await encoder.sample())["promptTps"] is None
+    encoder.prompt += 30
+    assert (await encoder.sample(9))["promptTps"] is None
+    observer = router.reader.live
+    stream = observer._streams[None]
+    encoder.fail = True
+    observer._publish(stream, [{"id": i, "is_processing": False} for i in range(2)],
+                      router.epoch, router.clock, router.clock + 1)
+    failed = await encoder.sample(.1)
+    assert failed["at"] is None and failed["liveUsed"] == failed["liveActive"] == 0
+    assert failed["status"] == "loaded" and failed["liveStatus"] == "live"
+    encoder.fail = False
+    assert (await encoder.sample())["promptTps"] is None
+    encoder.prompt += 130
+    assert (await encoder.sample())["promptTps"] == 26
+    router.clock += 16
+    assert encoder.snapshot()["liveStatus"] == "unverified" and encoder.snapshot()["at"] is None
+
+
+async def test_main_revoke_preserves_private_stream_and_old_replies_are_fenced(router, encoder):
+    await encoder.sample()
+    live = router.reader.live
+    live.reconcile({"owner/model": analytics_sampler.Target((9000, 12, 1.5), "main", 1, None)}, router.clock)
+    stream = live._streams[None]
+    assert stream.interval == live._streams["owner/model"].interval == 200
+    active = [{"id": i, "is_processing": True, "id_task": 100 + i, "n_prompt_tokens": 80 + i,
+               "n_prompt_tokens_processed": 40 + i, "prompt": "secret"} for i in range(2)]
+    live._publish(stream, active, router.epoch, router.clock, router.clock + 1)
+    for row in active:
+        row["n_prompt_tokens_processed"] += 1
+    live._publish(stream, active, router.epoch + .5, router.clock + .5, router.clock + 1)
+    current = encoder.snapshot()
+    assert current["liveUsed"] == 161 and current["context"] == 32768
+    assert current["liveStatus"] == "live" and current["liveActive"] == 2 and current["livePromptTps"] == 4
+    assert not any("Generation" in key for key in current)
+    live.revoke()
+    assert encoder.snapshot()["liveUsed"] == 161
+    previous = live._streams[None]
+    encoder.generation, encoder.pid = "private2", 304
+    assert encoder.snapshot()["liveStatus"] == "unverified"
+    encoder.prompt = 100
+    assert (await encoder.sample())["promptTps"] is None
+    live.metrics(previous.target, "", 777, router.epoch, router.clock)
+    with pytest.raises(TimeoutError):
+        live._publish(previous, active, router.epoch, router.clock, router.clock + 1)
+    assert encoder.snapshot()["liveStatus"] == "waiting"
+    encoder.prompt += 20
+    assert (await encoder.sample())["promptTps"] == 4
+
+
+async def test_private_socket_dates_first_body_and_denial_is_scoped_to_worker(router, encoder, monkeypatch):
+    from vastarmorai_mcp_materials import embedding_client
+
+    row = await encoder.sample()
+    observer = router.reader.live
+    stream = observer._streams[None]
+    stream.last_start = router.clock
+
+    def slots(settings, *, timeout):
+        assert 0 < timeout <= 1 and settings.model == row["name"]
+        callback = embedding_client._REQUEST_OBSERVER.get()
+        callback("body")
+        router.epoch += .1
+        return [{"id": i, "is_processing": False} for i in range(2)]
+
+    monkeypatch.setattr(embedding_client, "request_slots", slots)
+    await observer._poll(None, stream)
+    assert encoder.snapshot()["liveAt"] == row["at"] < router.epoch
+
+    def denied(*args, **kwargs):
+        raise embedding_client.EmbeddingHTTPError(401)
+
+    monkeypatch.setattr(embedding_client, "request_slots", denied)
+    await observer._poll(None, stream)
+    assert encoder.snapshot()["liveStatus"] == "disabled"
+    assert (await encoder.sample())["liveStatus"] == "disabled"
+    assert None not in observer._streams
+    encoder.generation, encoder.pid = "next", 304
+    assert (await encoder.sample())["liveStatus"] == "waiting"

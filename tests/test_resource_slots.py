@@ -176,3 +176,15 @@ def test_scheduling_contract_stays_strict_about_unusable_decode_records():
     # A partial observation must never be used as a scheduling permit.
     live = SlotTracker(1, 500).observe([row], 1, 1)
     assert live["liveStatus"] == "partial" and live["liveGenerationTps"] is None
+
+
+def test_encoder_separates_idle_from_unchanged_busy_input_without_decode_counters():
+    tracker = SlotTracker(1, 200, embedding=True)
+    row = busy()
+    del row["next_token"]
+    tracker.observe([row], 10, 1)
+    stationary = tracker.observe([row], 10.5, 1.5)
+    assert stationary["liveStatus"] == "partial" and stationary["liveUsed"] == 130
+    assert stationary["livePromptTps"] is None and "liveGenerationTps" not in stationary
+    resting = tracker.observe([idle()], 11, 2)
+    assert resting["liveStatus"] == "live" and resting["livePromptTps"] == 0

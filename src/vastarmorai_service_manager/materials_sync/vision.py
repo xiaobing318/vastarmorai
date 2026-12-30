@@ -383,7 +383,7 @@ class VisionRuntime:
                     self.repository.vision_model = ""
                 target = self.target
                 worker = await model.resident(target)
-                if worker and worker == self._resident and self.current():
+                if worker and worker == self._resident and self.current() and not self.capacity.changed():
                     return self.identities
                 with self._lock:
                     if worker != self._weights_worker:

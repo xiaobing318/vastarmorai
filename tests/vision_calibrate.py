@@ -29,7 +29,7 @@ from vastarmorai_service_manager import __version__, state
 from vastarmorai_service_manager.materials_sync import vision_calibration
 
 
-_FORMAT = f"vision-trials-v2/{__version__}"
+_FORMAT = f"vision-trials-v3/{__version__}"
 _LIMIT = 16 << 20
 _TRIALS = 20
 _PURPOSES = {"validity", "understand", "verify", "align", "ocr", "confirm", "synthesize", "diff", "public_review"}
@@ -111,6 +111,7 @@ def _assess(documents: list[dict]) -> tuple[str, list[dict], dict]:
     devices = None
     foreground, blocked, eligible, seen = [], set(), set(), set()
     indexed = set()
+    index_timeouts = set()
     probes, waves = defaultdict(list), defaultdict(list)
     for doc in documents:
         fields = {"format", "token", "measurements", "probes", "failed"}
@@ -161,6 +162,8 @@ def _assess(documents: list[dict]) -> tuple[str, list[dict], dict]:
         if "index" in doc:
             from tests.vision_index_probe import confirmed
             indexed.update({n for n, _ in passed} & confirmed(doc["index"]))
+            index_timeouts.update(row["timeoutSeconds"] for row in doc["index"])
+            _require(len(index_timeouts) <= 1, "测量期间嵌入模型后台时限发生变化")
 
     tiers, report = [], []
     for n in sorted(waves.keys() | probes.keys() | blocked):

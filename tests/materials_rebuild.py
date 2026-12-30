@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import closing, ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import os
 from pathlib import Path
 import re
@@ -204,9 +204,13 @@ class Rebuild:
                    "foreign replacement process")
             expected = replace(expected, worker=target.worker, settings=replace(
                 old, pid=new.pid, started=new.started, port=new.port, api_key_file=new.api_key_file))
-        _check(self.removed and target == expected and ready == (current[0], len(target.documents.prompts))
-               and current[0] != self.original[0] and current[1][0] != self.original[1][0],
-               "rebuild did not replace the same target")
+        _check(self.removed, "catalog deletion was not confirmed")
+        # Include only field names. Targets contain private prompts and credentials.
+        changed = [f.name for f in fields(target) if getattr(target, f.name) != getattr(expected, f.name)]
+        _check(not changed, f"rebuild target changed ({', '.join(changed)})")
+        _check(ready == (current[0], len(target.documents.prompts)), "index generation or size changed")
+        _check(current[0] != self.original[0], "index generation was reused")
+        _check(current[1][0] != self.original[1][0], "index file was reused")
         if self.replacement is None:
             self.replacement = target, current
         _check((target, current) == self.replacement, "catalog changed during retrieval")

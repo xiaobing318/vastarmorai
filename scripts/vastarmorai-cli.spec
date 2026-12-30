@@ -19,6 +19,7 @@ datas += [
     (str(root / "ui/admin/dist"), "admin-ui"),
     (str(root / "ui/chat/dist"), "chat-ui"),
     (str(root / "vastarmorai.schema.json"), "."),
+    (str(root / "configure/embedding.schema.json"), "."),
     (str(root / "src/vastarmorai-mcp-websearch/vastarmorai-mcp-websearch.schema.json"), "."),
     (
         str(root / "src/vastarmorai-mcp-materials" / "vastarmorai-mcp-materials.schema.json"),

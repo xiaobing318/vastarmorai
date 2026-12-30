@@ -18,6 +18,17 @@ def test_router_exposes_raw_busy_task_and_unused_slots():
         assert slot == dict(id=index, n_ctx=32768, is_processing=False)
 
 
+def test_busy_embedding_releases_one_task_and_starts_the_next_without_generation():
+    slots = runpy.run_path(str(Path(__file__).with_name("fake-customer-model.py")))["_embedding_slots"]
+    first, second = slots(1023), slots(1024)
+    for rows in first, second:
+        assert len(rows) == 8 and all(row["n_ctx"] == 32768 for row in rows)
+        assert [row["id"] for row in rows if row["is_processing"]] == [0]
+        assert "next_token" not in rows[0]
+    assert first[0]["id_task"] != second[0]["id_task"]
+    assert first[0]["n_prompt_tokens"] == 1023 and second[0]["n_prompt_tokens"] == 0
+
+
 def test_admin_reader_advances_only_by_cursor_and_rejects_repeated_samples():
     def respond(request):
         cursor = request.url.params["cursor"]
@@ -115,6 +126,37 @@ def test_slots_timing_excludes_adjacent_windows_and_detects_duplicate_producers(
         stress._shared(stress._probes(slots[::2], 1, 3), two)
     with pytest.raises(AssertionError):
         stress._shared(one, stress._probes(events + slots, 10, 10))
+    dual = stress._probes(slots[::2], 1, 3, hz=5)
+    assert dual["requests"] == 15 and dual["missed"] == 0
+    with pytest.raises(AssertionError):
+        stress._shared(one, two, hz=5)
+
+
+@pytest.mark.parametrize("fault", [{"liveGenerationTps": 0}, {"generationTps": 40}, {"promptTps": 512},
+                                  {"context": 8 * 32768}, {"queued": 0}, {"liveIntervalMs": 100}])
+def test_two_same_name_models_expose_distinct_progress_and_settled_counts(monkeypatch, fault):
+    reports = []
+    for tick in range(6):
+        base = dict(name="tool-loop", at=100, liveStatus="live", liveAt=100.1 + tick / 5,
+                    liveIntervalMs=200, liveActive=1, slots=8, active=1)
+        main = dict(base, role="main", liveGenerationTps=40, generationTps=0, liveUsed=96 + tick * 8)
+        embedding = dict(base, role="embedding", liveUsed=102 * tick, highWater=1024, queued=2,
+                         context=32768, livePromptTps=512, promptTps=640)
+        reports.append(dict(at=100.2 + tick / 5, models=[embedding, main]))
+    monkeypatch.setattr(stress, "_snapshot", lambda *_: dict(
+        cursor="next", samples=reports, stale=False, storage={"state": "ok", "dropped": 0}, _bytes=900))
+    reader = stress._Reader(None, "previous", ("main", "embedding"))
+    reader.poll()
+    assert stress._observations(reader, 6)["medianTps"] == 40
+    result = stress._observations(reader, 6, "embedding")
+    assert result["medianTps"] == 512 and result["settledMedianTps"] == 640
+    assert result["unique"] == 6 and result["visibleMissed"] == 0
+    for row in reports:
+        row["models"][0].update(fault)
+    with pytest.raises(AssertionError):
+        reader = stress._Reader(None, "previous", ("main", "embedding"))
+        reader.poll()
+        stress._observations(reader, 6, "embedding")
 
 
 @pytest.mark.parametrize("leaked", [False, True])

@@ -27,6 +27,6 @@ async def check_resources(admin: Page) -> None:
     await minutes.fill("1")
     await seconds.fill("0.1")
     await expect(page.locator(".res-settings button.primary")).to_be_enabled()
-    services = admin.get_by_role("tab", name=re.compile(r"^(服务管理|Services)$"))
-    await services.click()
+    await expect(page.locator(".res-services")).to_have_count(0)
+    await admin.get_by_role("tab", name="MCP Servers", exact=True).click()
     await expect(page).to_have_count(0)

@@ -11,6 +11,8 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, time as day_time, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
@@ -21,11 +23,12 @@ import httpx
 import psutil
 
 from . import processes, resource_capability, resource_models
-from .resource_live import LiveObserver, Target
+from .resource_live import EmbeddingTarget, LiveObserver, Target
 from .supervisor_shutdown import remaining
 
 if TYPE_CHECKING:
     from .analytics import UsageStore
+    from .materials_sync.embedding_runtime import EmbeddingRuntime
 
 
 _LOG = logging.getLogger(__name__)
@@ -105,12 +108,12 @@ def _owned_connection(router: dict, local: tuple, peer: tuple, router_only: bool
     return False
 
 
-def _counts(text: str) -> tuple[tuple[int, int | None, int], tuple[int, int, int]]:
+def _counters(text: str, names: tuple[str, ...]) -> tuple[dict[str, int], dict[str, int]]:
     values = {}
     rounding = {}
     for line in text.splitlines():
         fields = line.split()
-        if not fields or fields[0] not in _METRICS:
+        if not fields or fields[0] not in names:
             continue
         if len(fields) != 2 or fields[0] in values:
             raise ValueError("invalid llama counter")
@@ -134,6 +137,18 @@ def _counts(text: str) -> tuple[tuple[int, int | None, int], tuple[int, int, int
             width = upper - int(value)
         values[fields[0]] = int(value)
         rounding[fields[0]] = width
+    return values, rounding
+
+
+def _input_count(text: str) -> int | None:
+    values, rounding = _counters(text, _METRICS[:1])
+    if _METRICS[0] not in values:
+        raise ValueError("missing llama input counter")
+    return None if rounding[_METRICS[0]] else values[_METRICS[0]]
+
+
+def _counts(text: str) -> tuple[tuple[int, int | None, int], tuple[int, int, int]]:
+    values, rounding = _counters(text, _METRICS)
     if _METRICS[0] not in values or _METRICS[2] not in values:
         raise ValueError("incomplete llama metrics")
     return ((values[_METRICS[0]], values.get(_METRICS[1]), values[_METRICS[2]]),
@@ -228,6 +243,8 @@ class UsageSampler:
         self.previous: dict[str, str] = {}
         self._resources = resource_models.ResourceModels()
         self.live = LiveObserver(self.router)
+        self._embedding: Callable[[], EmbeddingRuntime | None] | None = None
+        self._embedding_checked: tuple[str, resource_models.Worker, str | None] | None = None
         self._allow_live = False
         self._checked: dict[str, tuple[resource_models.Worker, str | None]] = {}
         self._streaming = False
@@ -241,10 +258,11 @@ class UsageSampler:
     @classmethod
     def for_path(cls, path: Path, llama_url: str, llama_process_record: dict, run_id: str, *,
                  llama_args: list[str] | tuple[str, ...] = (), llama_cwd: Path | None = None,
-                 allow_live: bool = False) -> UsageSampler:
+                 allow_live: bool = False, embedding: Callable[[], EmbeddingRuntime | None] | None = None) -> UsageSampler:
         """Defer all database I/O until the supervisor has started this thread."""
         sampler = cls(Path(path), llama_url, llama_process_record, run_id)
         sampler._allow_live = allow_live
+        sampler._embedding = embedding
         if llama_cwd is not None:
             sampler._llama_cwd = llama_cwd
             sampler._auth_sources = _auth_sources(llama_args)
@@ -313,6 +331,7 @@ class UsageSampler:
                                      event_hooks={"request": [self._authorize]} if self._bearer else {}) as client:
             events = asyncio.create_task(self._events(client))
             observer = asyncio.create_task(self._observe_live())
+            private = asyncio.create_task(self._observe_embedding())
             try:
                 while not self.stopping.is_set():
                     self.wakeup.clear()
@@ -332,11 +351,68 @@ class UsageSampler:
                         pass
             finally:
                 self.live.revoke()
+                self.live.embedding(None, resource_models.monotonic())
                 observer.cancel()
                 events.cancel()
-                await asyncio.gather(events, observer, return_exceptions=True)
+                private.cancel()
+                await asyncio.gather(events, observer, private, return_exceptions=True)
                 if not self.reopen:
                     await self._sample(client, final=True)
+
+    async def _observe_embedding(self) -> None:
+        # Main model events can wake _sample at arbitrary times. Never let
+        # those events increase the private metrics rate or revoke its slots.
+        while self._embedding and not self.stopping.is_set():
+            start = resource_models.monotonic()
+            try:
+                await self._sample_embedding()
+            except Exception:
+                # A broken monitor must not interrupt either model or usage accounting.
+                self.live.embedding(None, start)
+            await asyncio.sleep(max(0, start + _INTERVAL - resource_models.monotonic()))
+
+    async def _sample_embedding(self) -> None:
+        runtime = self._embedding() if self._embedding else None
+        identity = runtime.resource_target() if runtime else None
+        row = runtime.resource_model() if identity else None
+        if (not row or row["status"] != "loaded" or row["generation"] != identity[0]
+                or row["name"] != identity[1].model or not row.get("slots")):
+            self.live.embedding(None, resource_models.monotonic())
+            return
+        generation, settings, worker = identity
+
+        def current() -> bool:
+            return (not self.stopping.is_set() and self._embedding() is runtime
+                    and runtime.resource_target() == identity)
+
+        target = EmbeddingTarget(worker, generation, row["slots"], None, settings, current)
+        if not self._embedding_checked or self._embedding_checked[:2] != (generation, worker):
+            check = resource_capability.background_check(lambda: self._restriction(worker, target))
+            try:
+                async with asyncio.timeout(1):
+                    reason = await asyncio.wrap_future(check)
+            except TimeoutError:
+                reason = "unverified"
+            self._embedding_checked = generation, worker, reason
+        target = replace(target, restriction=self._embedding_checked[2])
+        if not target.alive():
+            self.live.embedding(None, resource_models.monotonic())
+            return
+        self.live.embedding(target, resource_models.monotonic())
+        try:
+            from vastarmorai_mcp_materials.embedding_client import request_metrics
+
+            text = await asyncio.to_thread(request_metrics, settings)
+            at, stamp = time.time(), resource_models.monotonic()
+            count = _input_count(text)
+            if not target.alive():
+                self.live.embedding(None, stamp)
+                return
+            self.live.metrics(target, text, count, at, stamp)
+        except Exception:
+            # A missing metrics interval breaks the cumulative baseline but
+            # does not invalidate independently observed slot occupancy.
+            self.live.metrics(target, None, None, time.time(), resource_models.monotonic())
 
     async def _observe_live(self) -> None:
         # A separate connection pool prevents a slow slot response from starving accounting.
@@ -437,12 +513,12 @@ class UsageSampler:
         if not isinstance(data, dict) or "progress" not in data:
             self.wakeup.set()
 
-    def _restriction(self, worker: resource_models.Worker) -> str | None:
+    def _restriction(self, worker: resource_models.Worker, private: EmbeddingTarget | None = None) -> str | None:
         # Native workers may override their environment. Retain only the decision.
         try:
-            root = psutil.Process(self.router["pid"])
+            root = psutil.Process(private.settings.pid if private else self.router["pid"])
             child = psutil.Process(worker[1])
-            if not self.live.alive(worker):
+            if not (private.alive() if private else self.live.alive(worker)):
                 return "unverified"
             router_env, worker_env = root.environ(), child.environ()
             if resource_capability.external_config(router_env) or resource_capability.external_config(worker_env):

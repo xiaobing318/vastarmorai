@@ -50,10 +50,10 @@ def test_model_paths_and_hybrid_are_saved_as_one_revision(deployment, monkeypatc
         "materialsSync": {**original["materialsSync"], "hybrid": False},
     }
     with pytest.raises(RevisionConflict):
-        deployment.save_paths(revision, {}, embedding={"device": "auto"}, hybrid=True)
+        deployment.save_paths(revision, {}, embedding={"device": "gpu"}, hybrid=True)
     with pytest.raises(ValueError, match="llamaServer"):
         deployment.save_paths(updated, {"modelsPreset": ""})
-    for invalid in ({"modelsRoot": "bad"}, {"installDirectory": "bad"}, {"device": "gpu"},
+    for invalid in ({"modelsRoot": "bad"}, {"installDirectory": "bad"}, {"device": "auto"},
                     {"inputBytes": "2000"}, {"modelsPreset": 1}, {"modelsPreset": ""}):
         with pytest.raises(ValueError, match="embeddingServer"):
             deployment.save_paths(updated, {"modelsRoot": "bad"}, embedding=invalid, hybrid=True)
@@ -72,7 +72,7 @@ def test_model_settings_reject_old_profiles_without_rewriting_them(deployment):
     original = deployment.path.read_bytes()
     _, revision = deployment.launch_snapshot()
     with pytest.raises(ValueError, match="configurationVersion"):
-        deployment.save_paths(revision, {"modelsRoot": "new"}, embedding={"device": "auto"}, hybrid=True)
+        deployment.save_paths(revision, {"modelsRoot": "new"}, embedding={"device": "cpu"}, hybrid=True)
     assert deployment.path.read_bytes() == original
 
 

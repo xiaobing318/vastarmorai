@@ -106,6 +106,10 @@ def test_new_install_and_concurrent_initialization(user, tmp_path, monkeypatch):
         preset = Path(read_json(path)[section]["modelsPreset"])
         assert (user.config / preset).read_bytes() == (installation.default_root() / preset).read_bytes()
         assert "config/" + preset.as_posix() in layout["managedFiles"]
+    for name in ("Qwen3-VL-Embedding-8B.embedding.json", "embeddinggemma-2.embedding.json", "embedding.schema.json"):
+        relative = Path("configure") / name
+        assert (user.config / relative).read_bytes() == (installation.default_root() / relative).read_bytes()
+        assert "config/" + relative.as_posix() in layout["managedFiles"]
     assert (user.data / "src/vastarmorai-materials/index.md").is_file()
     assert user.cache.is_dir()
     assert installation_key_file() == user.config / "vastarmorai-secrets.json"
@@ -357,9 +361,11 @@ def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(use
     defaults = installation.default_root()
     (defaults / "src/data").mkdir()
     (defaults / "src/data/custom.ini").write_bytes(b"model preset")
+    (defaults / "src/data/custom.embedding.json").write_bytes(b"operator profile")
     config = installation.initialize()
     models = user.data / "src/vastarmorai-materials"
     preset = user.data / "src/data/custom.ini"
+    profile = preset.with_suffix(".embedding.json")
     original = read_json(config)
     raw = read_json(config)
     raw["materialsSync"]["hybrid"] = False
@@ -369,9 +375,10 @@ def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(use
     if historical:
         installation.prepare_config(config)
         record, = read_json(user.config / "managed-configs.json")["profiles"]
-        assert {str(models), str(preset)} <= set(record["protectedPaths"])
+        assert {str(models), str(preset), str(profile)} <= set(record["protectedPaths"])
         state.write_json(config, original)
     (defaults / "src/data/custom.ini").write_bytes(b"new preset")
+    (defaults / "src/data/custom.embedding.json").write_bytes(b"new profile")
     (defaults / "src/vastarmorai-materials/index.md").write_bytes(b"new material")
     (defaults / "src/vastarmorai-materials/new.md").write_bytes(b"new entry")
     monkeypatch.setattr(installation, "__version__", NEXT_VERSION)
@@ -383,6 +390,7 @@ def test_model_paths_and_disabled_embedding_preset_survive_refresh_and_purge(use
     assert not config.exists()
     assert (models / "index.md").read_bytes() == b"original"
     assert preset.read_bytes() == b"model preset"
+    assert profile.read_bytes() == b"operator profile"
 
 
 @pytest.mark.parametrize("change", ["legacy", "protected"])
@@ -827,7 +835,9 @@ def test_registration_protects_historical_external_resources_before_config_loss(
     record = initial["profiles"][1]
     assert set(record["protectedPaths"]) == {
         str(custom.parent.parent / folder) for folder in ("llama", "models", "external-materials")
-    } | {str(custom.parent / raw[key]["modelsPreset"]) for key in ("llamaServer", "embeddingServer")}
+    } | {str(custom.parent / raw[key]["modelsPreset"]) for key in ("llamaServer", "embeddingServer")} | {
+        str((custom.parent / raw["embeddingServer"]["modelsPreset"]).with_suffix(".embedding.json"))
+    }
     assert str(user.data / "src/vastarmorai-materials") not in initial["profiles"][0]["protectedPaths"]
 
     llama["modelsRoot"] = str(user.data / "src/vastarmorai-materials")

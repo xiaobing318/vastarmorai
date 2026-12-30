@@ -30,7 +30,7 @@ def sign_in(page: Page, case: dict) -> None:
     password = page.locator(".login-panel input[autocomplete=current-password]")
     password.fill(case["password"])
     password.press("Enter")
-    expect(page.get_by_role("tab", name=re.compile("服务管理|Services"))).to_be_visible()
+    expect(page.get_by_role("tab", name="MCP Servers")).to_have_attribute("aria-selected", "true")
 
 
 def verify_resize(page: Page, cdp: CDPSession) -> None:

@@ -14,6 +14,7 @@ from vastarmorai_mcp_runtime.runtime import ServerSettings
 
 QUERY_TEMPLATE = "task: search result | query: {query}"
 DOCUMENT_TEMPLATE = "title: {title} | text: {text}"
+IMAGE_TEMPLATE = "{image}"
 MIN_SIMILARITY = 0.70
 INPUT_BYTES = 2000
 MAX_DIMENSIONS = 16384
@@ -30,17 +31,24 @@ def validate_dimensions(dimensions: int) -> None:
 
 def validate_embedding_options(
     query_template: str, document_template: str, min_similarity: float, input_bytes: int,
-    *, effective: bool = False,
+    *, image_template: str = IMAGE_TEMPLATE, image_min_similarity: float | None = None,
+    background_timeout_seconds: int = 2, effective: bool = False,
 ) -> None:
     """Validate the same literal placeholders in the supervisor and the MCP reader."""
     if type(min_similarity) not in (float, int) or not 0 <= min_similarity <= 1:
         raise ValueError("minSimilarity 必须在 0 至 1 之间")
+    if image_min_similarity is not None and (
+            type(image_min_similarity) not in (float, int) or not 0 <= image_min_similarity <= 1):
+        raise ValueError("imageMinSimilarity 必须在 0 至 1 之间")
+    if type(background_timeout_seconds) is not int or not 1 <= background_timeout_seconds <= 60:
+        raise ValueError("backgroundTimeoutSeconds 必须是 1 至 60 之间的整数")
     # A small batch or context may lower the runtime limit below the config minimum.
     minimum = MIN_CONTENT_BYTES if effective else 128
     if type(input_bytes) is not int or not minimum <= input_bytes <= 8192:
         raise ValueError(f"inputBytes 必须是 {minimum} 至 8192 之间的整数")
     for name, template, required in (("queryTemplate", query_template, "{query}"),
-                                     ("documentTemplate", document_template, "{text}")):
+                                     ("documentTemplate", document_template, "{text}"),
+                                     ("imageTemplate", image_template, "{image}")):
         if not isinstance(template, str) or len(template) > 512 or template.count(required) != 1:
             raise ValueError(f"{name} 最多 512 个字符，必须包含一个 {required}")
         fixed = template.replace(required, "")
@@ -48,7 +56,7 @@ def validate_embedding_options(
             fixed = fixed.replace("{title}", "", 1)
         if re.search(r"[{}\x00]", fixed):
             raise ValueError(f"{name} 包含无效占位符或字符")
-        if len(fixed.encode()) + MIN_CONTENT_BYTES > input_bytes:
+        if len(fixed.encode()) + (0 if required == "{image}" else MIN_CONTENT_BYTES) > input_bytes:
             raise ValueError(f"{name} 超出 inputBytes 的输入预算")
 
 
@@ -67,6 +75,13 @@ class EmbeddingSettings:
     input_bytes: int = INPUT_BYTES
     vision: bool = False  # Detected from the resident worker, not from a filename.
     text_digest: str | None = None  # Omitted for older descriptors and unprojected models.
+    image_template: str = IMAGE_TEMPLATE
+    image_min_similarity: float | None = None
+    background_timeout_seconds: int = 2
+
+    @property
+    def image_threshold(self) -> float:
+        return self.min_similarity if self.image_min_similarity is None else self.image_min_similarity
 
     def __post_init__(self) -> None:
         if (type(self.vision) is not bool or type(self.port) is not int or not 0 < self.port < 65536
@@ -85,6 +100,8 @@ class EmbeddingSettings:
             validate_dimensions(self.dimensions)
         validate_embedding_options(
             self.query_template, self.document_template, self.min_similarity, self.input_bytes, effective=True,
+            image_template=self.image_template, image_min_similarity=self.image_min_similarity,
+            background_timeout_seconds=self.background_timeout_seconds,
         )
 
 

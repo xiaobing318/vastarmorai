@@ -1,6 +1,6 @@
 {
   "$schema": "./vastarmorai.schema.json",
-  "configurationVersion": 6,
+  "configurationVersion": 7,
   "publicUrl": "https://chat.vastarmorai.com/",
   "llamaServer": {
     "installDirectory": "../llama.cpp-bin",
@@ -15,12 +15,8 @@
     ]
   },
   "embeddingServer": {
-    "modelsPreset": "./configure/embeddinggemma-2.ini",
-    "device": "auto",
-    "queryTemplate": "task: search result | query: {query}",
-    "documentTemplate": "title: {title} | text: {text}",
-    "minSimilarity": 0.7,
-    "inputBytes": 2000
+    "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini",
+    "device": "cpu"
   },
   "mcpServers": [
     {

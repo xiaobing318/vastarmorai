@@ -121,6 +121,35 @@ def test_materials_guide_ranges_and_presets_match_admin_options():
         ]
 
 
+def test_main_model_guide_matches_shipped_presets():
+    guide = (ROOT / "configure/README.md").read_text(encoding="utf-8")
+    defaults = guide.split("**主模型显存预留**", 1)[1].split("**", 1)[0]
+    for preset in (ROOT / "configure").glob("*.ini"):
+        if preset.with_suffix(".embedding.json").exists():
+            continue
+        ini = preset.read_text(encoding="utf-8")
+        row, = (line for line in guide.splitlines() if line.startswith(f"| [{preset.name}]("))
+        assert f"ctx-size = {row.split('|')[3].strip()}" in ini.splitlines()
+        for option in ("n-gpu-layers", "fit", "split-mode"):
+            assignment, = (line for line in ini.splitlines() if line.startswith(option + " = "))
+            assert f"`{assignment}`" in defaults
+        target, = re.findall(r"^fit-target = (\d+)$", ini, re.MULTILINE)
+        primary, remaining = re.findall(r"`(\d+)`", defaults)
+        assert target == (primary if preset.stem == "Qwen3.8-27B" else remaining)
+
+
+@pytest.mark.parametrize("guide", ["configure/README.md", "docs/materials-retrieval.md"])
+def test_embedding_profiles_match_published_tables(guide):
+    rows = (ROOT / guide).read_text(encoding="utf-8").splitlines()
+    for name in ("Qwen3-VL-Embedding-8B", "embeddinggemma-2"):
+        profile = json.loads((ROOT / f"configure/{name}.embedding.json").read_bytes())
+        row, = (line for line in rows if line.startswith(f"| [{name}]("))
+        text, image, timeout = [field.strip() for field in row.strip("|").split("|")[-3:]]
+        assert float(text) == profile["minSimilarity"]
+        assert float(image) == profile["imageMinSimilarity"]
+        assert timeout == f"{profile['backgroundTimeoutSeconds']} 秒"
+
+
 def test_text_embedding_example_uses_shared_model_root_without_projection(tmp_path):
     from vastarmorai_service_manager.config import load_config
     from vastarmorai_service_manager.materials_sync.embedding_model import read_preset
@@ -137,10 +166,14 @@ def test_text_embedding_example_uses_shared_model_root_without_projection(tmp_pa
     weights.parent.mkdir(parents=True)
     weights.write_bytes(b"GGUFexample")
     preset.write_text(guide_example(heading, "ini", guide), encoding="utf-8")
+    profile = guide_example("配套检索配置", "json", guide)
+    preset.with_suffix(".embedding.json").write_text(profile, encoding="utf-8")
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = load_config(path, validate_files=False)
     parsed = read_preset(config)
     assert parsed.model == weights and parsed.mmproj is None
+    assert parsed.profile == json.loads(profile) | {"imageMinSimilarity": 0.7}
+    assert config.raw["embeddingServer"]["device"] == "cpu"
 
 
 @pytest.mark.parametrize("shell", ["powershell", "bash"])

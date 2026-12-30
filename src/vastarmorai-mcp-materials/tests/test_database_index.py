@@ -940,6 +940,31 @@ def test_managed_query_only_scores_eligible_documents(store, monkeypatch):
     assert scored == [[P]]
 
 
+def test_image_and_text_scores_are_qualified_before_website_fusion(store, monkeypatch):
+    settings = replace(embedding_settings(store), vision=True, min_similarity=0.73, image_min_similarity=0.52)
+    index = DatabaseIndex(replace(config_for(store).materials, embedding=settings))
+    query = "普通主机机壳里面空间不大，要看看这块卡的尺寸"
+    vector = ready_cache(store, index)
+    index._snapshot = replace(index._current_snapshot(), official={P: {}})
+    monkeypatch.setattr(database_index, "request_embeddings", lambda *_a, **_kw: [vector])
+    text, images = {}, {}
+    monkeypatch.setattr(retrieval, "vector_scores", lambda *_a, **_kw: text)
+    monkeypatch.setattr(database_index.knowledge_vectors, "official_scores", lambda *_: images)
+    for original, image, expected in (
+        (0.80, 0.60, 0.80), (0.68, 0.60, 0.60), (0.80, 0.40, 0.80),
+        (0.60, 0.40, None), (0.73, 0.52, 0.73), (0.68, 0.52, 0.52), (0.68, None, None),
+    ):
+        text[P] = original
+        images.clear()
+        if image is not None:
+            images[P] = image
+        assert retrieval.qualified_scores(text, {**images, "unrelated": 1}, settings) == (
+            {} if expected is None else {P: expected})
+        assert bool(index.search("Products", query)["results"]) is (expected is not None)
+    assert retrieval.qualified_scores({P: 0.1}, {P: 0}, replace(settings, image_min_similarity=0)) == {P: 0}
+    assert not retrieval.qualified_scores({P: 0.1}, {P: 0.6}, replace(settings, image_min_similarity=None))
+
+
 def test_live_descriptor_cannot_mix_models_or_thresholds_in_a_query(store, monkeypatch):
     settings = replace(embedding_settings(store), query_template="检索《{query}》", min_similarity=0.5)
     descriptor = store.path.with_name("materials-embedding.json")

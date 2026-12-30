@@ -2,11 +2,14 @@
   import { untrack } from 'svelte';
   import AutoEngineOrder from './AutoEngineOrder.svelte';
   import {
+    canEditSettings,
     copySettings,
     live,
     providers,
     readableError,
     sameSettings,
+    settingsImpact,
+    stableService,
     type Localize,
     type Service,
     type ServiceList,
@@ -16,12 +19,16 @@
   let {
     service,
     list,
+    busy,
+    outdated,
     t,
     onsave,
     onreload,
   }: {
     service: Service;
     list: ServiceList;
+    busy: boolean;
+    outdated: boolean;
     t: Localize;
     onsave: (id: string, update: SettingsChange) => Promise<void>;
     onreload: () => Promise<ServiceList | null>;
@@ -38,21 +45,26 @@
   let stale = $derived(revision !== list.revision);
   let provider = $derived(String(draft.provider ?? 'auto'));
   let fallbackToFree = $derived(draft.fallbackToFree ?? true);
-  let shared = $derived(
-    list.services.filter(
-      (s) =>
-        live(s) &&
-        (s.id === service.id ||
-          (key.length > 0 &&
-            s.type === 'websearch' &&
-            (s.effectiveSettings ?? s.settings).provider === provider)),
-    ),
-  );
-  let changed = $derived(!sameSettings(draft, base) || key.length > 0);
+  const settings = $derived.by(() => {
+    const values = copySettings(draft);
+    if (service.type === 'websearch' && !values.referencesFile?.trim()) delete values.referencesFile;
+    return values;
+  });
+  const impact = $derived(settingsImpact(list.services, service, settings, !!key));
+  let changed = $derived(!sameSettings(settings, base) || key.length > 0);
+  export function hasChanges() {
+    return changed && !awaitingSnapshot;
+  }
+  export function draftForReview() {
+    return !awaitingSnapshot && !sameSettings(settings, base) ? copySettings(settings) : null;
+  }
+
   let unapplied = $derived(
     live(service) &&
       (service.effectiveSettings === null || !sameSettings(service.settings, service.effectiveSettings)),
   );
+  const canSave = $derived(!busy && !saving && !outdated && !stale && !awaitingSnapshot &&
+    stableService(service) && (changed || unapplied));
   const fields = [
     ['defaultLimit', '默认结果数', 'Default result count', 1, 100],
     ['maxLimit', '最大结果数', 'Maximum result count', 1, 100],
@@ -61,7 +73,7 @@
   ] as const;
   function reset(fresh: ServiceList) {
     const current = fresh.services.find((s) => s.id === service.id);
-    if (current) {
+    if (current && current.type === service.type && canEditSettings(current)) {
       draft = copySettings(current.settings);
       base = copySettings(current.settings);
       revision = fresh.revision;
@@ -72,9 +84,14 @@
     if (awaitingSnapshot && list !== awaitingSnapshot) {
       reset(list);
       awaitingSnapshot = null;
+    } else if (stale && !changed && !saving) {
+      reset(list);
+      saved = false;
     }
   });
   async function reload() {
+    if (busy || saving) return;
+    if (hasChanges() && !window.confirm(t('放弃草稿并重新载入最新设置？', 'Discard your draft and load the latest settings?'))) return;
     saving = true;
     error = '';
     saved = false;
@@ -89,16 +106,13 @@
   }
   async function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (saving || stale) return;
+    if (!canSave) return;
     error = '';
     saved = false;
-    const settings = { ...draft };
     if (service.type === 'materials' && Number(settings.defaultLimit) > Number(settings.maxLimit)) {
       error = t('默认结果数不能超过最大结果数。', 'Default result count must not exceed the maximum.');
       return;
     }
-    if (service.type === 'websearch' && String(settings.referencesFile ?? '').trim() === '')
-      delete settings.referencesFile;
     saving = true;
     try {
       const payload: SettingsChange = { revision, settings };
@@ -124,7 +138,7 @@
     error = '';
   }}
 >
-  <fieldset class="form-shell" disabled={saving || awaitingSnapshot !== null}>
+  <fieldset class="form-shell" disabled={busy || saving || awaitingSnapshot !== null}>
     {#if service.type === 'materials'}
       <div class="settings-rows">
         <label class="field">{t('资料目录', 'Corpus directory')}
@@ -157,7 +171,7 @@
           {/each}
         </fieldset>
         <div class="provider-detail">
-          <h2>{t('后端配置', 'Backend settings')}</h2>
+          <h4>{t('后端配置', 'Backend settings')}</h4>
           <dl class="context-line">
             <dt>{t('所选后端', 'Selected backend')}</dt>
             <dd>{providers.find((p) => p[0] === provider)?.[1] ?? provider}</dd>
@@ -235,13 +249,12 @@
         </div>
       </section>
     {/if}
-    {#if unapplied || service.error}
+    {#if unapplied || (service.error && service.effectiveSettings)}
       <div class="feedback warning">
         {t(
           '当前运行状态与已保存配置需要核对。',
           'Check the running state against the saved configuration.',
         )}
-        {#if service.error}<p>{service.error}</p>{/if}
         {#if service.effectiveSettings}<details>
             <summary>{t('查看实际运行配置', 'Show effective configuration')}</summary>
             <dl class="effective">
@@ -252,24 +265,34 @@
       </div>
     {/if}
     {#if stale}<div class="feedback warning">
-        {t('配置已更新，重新载入后可继续编辑。', 'Settings changed elsewhere. Reload before editing.')}
+        {t('配置已更新。已保留当前草稿，请核对后重新载入。', 'Settings changed elsewhere. Review your draft before reloading.')}
         <button type="button" onclick={reload}>{t('重新载入', 'Reload')}</button>
       </div>{/if}
-    {#if changed || unapplied}
-      <p class="impact">
-        {#if shared.length}{t('保存后将重启以下运行实例', 'Saving restarts these running instances')}
-          <strong>{shared.map((s) => s.id).join(' · ')}</strong>{:else}{t(
-            '新的配置将在实例下次启动时生效。',
-            'New settings take effect the next time the instance starts.',
-          )}{/if}
-      </p>
+    {#if !stale && !outdated && !awaitingSnapshot && (changed || unapplied)}
+      <div class="impact">
+        {#if impact.restarts.length}
+          <p>{t('保存后将重启以下运行实例', 'Saving restarts these running instances')}
+            <strong>{impact.restarts.join(' · ')}</strong></p>
+        {/if}
+        {#if impact.ifKeyChanges.length}
+          <p>{t('若共享密钥发生变化，以下运行实例将重启', 'If the shared key changes, these running instances will restart')}
+            <strong>{impact.ifKeyChanges.join(' · ')}</strong></p>
+        {/if}
+        {#if impact.retries.length}
+          <p>{t('保存后可能尝试启动以下故障实例', 'Saving may retry these failed instances')}
+            <strong>{impact.retries.join(' · ')}</strong></p>
+        {/if}
+        {#if !live(service) && !impact.retries.includes(service.id)}
+          <p>{t('新的配置将在实例下次启动时生效。', 'New settings take effect the next time the instance starts.')}</p>
+        {/if}
+      </div>
     {/if}
     {#if error}<p class="feedback error" role="alert">{error}</p>{/if}
     {#if awaitingSnapshot}<p class="feedback warning" role="status">
       {t('配置已保存，等待读取最新运行状态。', 'Settings saved. Waiting for the latest running state.')}
     </p>{:else if saved && !unapplied && !service.error}<p class="feedback success" role="status">{t('配置已保存。', 'Settings saved.')}</p>{/if}
     <div class="form-actions">
-      <button class="primary" disabled={saving || stale || (!changed && !unapplied)}
+      <button class="primary" disabled={!canSave}
         >{saving ? t('正在应用…', 'Applying…') : t('保存并应用', 'Save and apply')}</button
       >
     </div>
@@ -277,6 +300,14 @@
 </form>
 
 <style>
+  .settings-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 19px 22px; }
+  .settings-rows label:first-child { grid-column: 1 / -1; }
+  .settings-rows .field { font-size: 16px; }
+  .form-actions { justify-content: flex-start; }
+  h4 { margin: 0; font-size: 18px; }
+  @media (max-width: 560px) {
+    .settings-rows { grid-template-columns: minmax(0, 1fr); }
+  }
   .fallback { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-size: 15px; font-weight: 650; }
   .fallback input { accent-color: var(--green); }
 </style>

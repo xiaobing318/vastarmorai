@@ -1,0 +1,11 @@
+{
+  "$schema": "./embedding.schema.json",
+  "model": "embeddinggemma-2",
+  "queryTemplate": "task: search result | query: {query}",
+  "documentTemplate": "title: {title} | text: {text}",
+  "imageTemplate": "{image}",
+  "minSimilarity": 0.7,
+  "imageMinSimilarity": 0.7,
+  "inputBytes": 2000,
+  "backgroundTimeoutSeconds": 2
+}

@@ -5,6 +5,7 @@ import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -75,22 +76,130 @@ def _main_rows(samples, name):
                 yield row
 
 
-async def _observe(client, cursor, gateway, model, key, marker, tokens):
+def _encoder(sample):
+    return next((row for row in sample["models"] if row["role"] == "embedding"), {})
+
+
+def _check_encoder(client, model: str, directory: Path, run):
+    """Measure one text request against both the private counter and the shared public sample."""
+    from vastarmorai_mcp_materials.config import EmbeddingSettings
+    from vastarmorai_mcp_materials.embedding_client import request_embeddings, request_metrics, request_slots
+    from vastarmorai_mcp_materials.retrieval import query_prompt
+    from vastarmorai_service_manager import state
+
+    def idle(report, _):
+        row = _encoder(report["samples"][-1])
+        return (row.get("status") == "loaded" and row.get("liveActive") == row.get("liveUsed") == 0
+                and row.get("promptTps") == 0 and time.time() - row["at"] < 1)
+
+    _, sample, _ = _wait(client, model, idle, timeout=240)
+    baseline = _encoder(sample)
+    settings = EmbeddingSettings(**state.read_json(directory / "materials-embedding.json"))
+    assert settings.model == baseline["name"] == model_presets.EMBEDDING
+    assert Path(settings.api_key_file).parent == directory
+    assert baseline["slots"] == 8 and baseline["context"] == 32768
+    native = request_slots(settings, timeout=1)
+    assert len(native) == baseline["slots"] and not any(row["is_processing"] for row in native)
+
+    def counter():
+        values = re.findall(r"^llamacpp:prompt_tokens_total ([0-9]+)$", request_metrics(settings), re.M)
+        assert len(values) == 1
+        return int(values[0])
+
+    previous = counter()
+    marker = secrets.token_hex(8)
+    started = time.monotonic()
+    vector, = request_embeddings(settings, [query_prompt("显卡监控 " + marker, settings)],
+                                 timeout=settings.background_timeout_seconds)
+    elapsed = time.monotonic() - started
+    assert len(vector) == settings.dimensions
+    delta = counter() - previous
+    assert delta > 0
+    report, sample, _ = _wait(client, model, lambda report, _: (
+        (_encoder(report["samples"][-1]).get("at") or 0) > baseline["at"]), timeout=15)
+    latest = _encoder(sample)
+    assert latest["generation"] == baseline["generation"] and latest["promptTps"] > 0
+    assert latest.get("generationTps") is None and latest.get("liveGenerationTps") is None
+    assert marker not in json.dumps(report)
+    observed = latest["promptTps"] * (latest["at"] - baseline["at"])
+    assert abs(observed - delta) < .1, (observed, delta)
+    run.event("encoder", seconds=elapsed, tokens=delta, observedTokens=observed,
+              inputTps=latest["promptTps"], slots=baseline["slots"], context=baseline["context"])
+    print(f"Encoder request {elapsed:.3f}s, {delta} tokens, {latest['promptTps']:.3f} tok/s", flush=True)
+
+
+@dataclass
+class _EncoderWindow:
+    """Require a continuous, correctly switched embedding series through the end of a stream."""
+
+    generation: str
+    enabled: bool
+    end: float = 0
+    samples: int = 0
+    metrics_at: float = 0
+    slots_at: float = 0
+    metrics_reads: int = 0
+    slot_reads: int = 0
+
+    def check(self, sample: dict) -> None:
+        now = sample["at"]
+        assert not self.samples or 0 < now - self.end <= 1.5, "资源样本时间中断"
+        rows = [row for row in sample["models"] if row["role"] == "embedding"]
+        assert len(rows) == 1, "对照期间嵌入模型缺失或重复"
+        row = rows[0]
+        assert row["name"] == model_presets.EMBEDDING and row.get("generation") == self.generation
+        assert row["status"] == "loaded" and 0 <= now - row["statusAt"] <= 15
+        if self.enabled:
+            assert row.get("liveStatus") in ("live", "partial")
+            assert row.get("liveIntervalMs") == 500, "对照启用时嵌入槽位采样周期必须为 500 毫秒"
+            assert row.get("liveAt") and row.get("at"), "对照启用时嵌入观测缺失"
+            assert self.metrics_at <= row["at"] <= now <= row["at"] + 7.5
+            assert self.slots_at <= row["liveAt"] <= now <= row["liveAt"] + 1.5
+            self.metrics_reads += int(row["at"] > self.metrics_at)
+            self.slot_reads += int(row["liveAt"] > self.slots_at)
+            self.metrics_at, self.slots_at = row["at"], row["liveAt"]
+        else:
+            assert row.get("liveStatus") == "unverified" and all(
+                row.get(key) is None for key in ("liveAt", "at", "liveUsed", "liveActive", "promptTps", "livePromptTps")
+            ), "对照停用时仍有嵌入观测"
+        self.end = now
+        self.samples += 1
+
+
+async def _observe(client, cursor, gateway, model, key, marker, tokens, encoder: _EncoderWindow | None = None):
     # Keep the SSE deadline on the event loop even if a synchronous admin read stalls.
     task = asyncio.create_task(_request(gateway, model, key, marker, tokens))
     rows = []
+
+    async def poll(*, tail=False):
+        nonlocal cursor
+        reply = await asyncio.to_thread(client.get, API_PATH + "/resources", params={"cursor": cursor}, timeout=3)
+        seen = time.time()
+        snap = reply.raise_for_status().json()
+        assert marker not in json.dumps(snap) and snap["intervalSeconds"] == .5 and not snap["stale"]
+        cursor = snap["cursor"]
+        if encoder is not None:
+            assert not snap["reset"], "对照期间资源历史游标重置"
+            for sample in snap["samples"]:
+                encoder.check(sample)
+        if not tail:
+            rows.extend((seen, row) for row in _main_rows(snap["samples"], model))
+
     try:
         await asyncio.sleep(0)
         while not task.done():
             due = time.monotonic() + .5
-            reply = await asyncio.to_thread(client.get, API_PATH + "/resources", params={"cursor": cursor}, timeout=3)
-            seen = time.time()
-            snap = reply.raise_for_status().json()
-            assert marker not in json.dumps(snap) and snap["intervalSeconds"] == .5 and not snap["stale"]
-            cursor = snap["cursor"]
-            rows.extend((seen, row) for row in _main_rows(snap["samples"], model))
+            await poll()
             await asyncio.wait({task}, timeout=max(0, due - time.monotonic()))
-        return await task, rows
+        stream = await task
+        if encoder is not None:
+            # A last delta can arrive just after the SSE sentinel. Never use
+            # these post-stream reads to improve chat throughput coverage.
+            async with asyncio.timeout(3):
+                while encoder.end < stream.completed:
+                    await asyncio.sleep(.1)
+                    await poll(tail=True)
+        return stream, rows
     finally:
         if not task.done():
             task.cancel()
@@ -228,6 +337,7 @@ from pathlib import Path
 if sys.argv[1:2] == ["_supervisor"]:
     from vastarmorai_service_manager.analytics_sampler import UsageSampler
     original = UsageSampler.resource_models
+    observe = UsageSampler._sample_embedding
     switch = Path(__file__).with_name("disabled")
 
     def read(sampler):
@@ -235,7 +345,14 @@ if sys.argv[1:2] == ["_supervisor"]:
             sampler.live.configure(None if switch.exists() else 500)
         return original(sampler)
 
+    async def sample(sampler):
+        if switch.exists():
+            sampler.live.embedding(None, 0)
+        else:
+            await observe(sampler)
+
     UsageSampler.resource_models = read
+    UsageSampler._sample_embedding = sample
     switch.with_name("installed").touch()
 """, encoding="utf-8")
     environment = model_presets.environment
@@ -251,6 +368,7 @@ def _pairs(args, client, gateway, key, marker, run, log, disabled):
     """Hold the worker, prompt, preset and polling loop constant across the six measured streams."""
     assert disabled.with_name("installed").is_file(), "未载入隔离的观测对照夹具"
     generations = set()
+    encoders = set()
 
     def measure(enabled, pair, tokens):
         if enabled:
@@ -262,12 +380,32 @@ def _pairs(args, client, gateway, key, marker, run, log, disabled):
         def applied(report, row):
             if report["samples"][-1]["at"] < changed + 1:
                 return False
+            if getattr(args, "hybrid", False):
+                encoder = _encoder(report["samples"][-1])
+                if encoder.get("status") != "loaded":
+                    return False
+                if enabled:
+                    if (encoder.get("liveAt") or 0) <= changed or (encoder.get("at") or 0) <= changed:
+                        return False
+                elif encoder.get("at") is not None or encoder.get("liveAt") is not None:
+                    return False
+                encoders.add(encoder["generation"])
+                assert len(encoders) == 1 and all(encoders), "嵌入进程代次在对照期间改变"
             if enabled:
                 return (row.get("liveAt") or 0) > changed and row.get("liveActive") == 0
             return row.get("liveStatus") == "waiting" and row.get("liveAt") is None
 
-        ready, _, loaded = _wait(client, args.model, applied, timeout=15)
-        stream, samples = _run_observation(client, ready["cursor"], gateway, args.model, key, marker, tokens)
+        ready, sample, loaded = _wait(client, args.model, applied, timeout=15)
+        window = None
+        if getattr(args, "hybrid", False):
+            window = _EncoderWindow(next(iter(encoders)), enabled)
+            window.check(sample)
+        stream, samples = _run_observation(client, ready["cursor"], gateway, args.model, key, marker, tokens,
+                                           *([window] if window else []))
+        if window:
+            assert window.end >= stream.completed
+            run.event("encoder-window", pair=pair, enabled=enabled, samples=window.samples,
+                      metricsReads=window.metrics_reads, slotReads=window.slot_reads)
         generations.add(loaded.get("generation"))
         generations.update(row.get("generation") for _, row in samples)
         assert len(generations) == 1 and all(generations), "对照期间模型代次改变或缺失"
@@ -280,14 +418,17 @@ def _pairs(args, client, gateway, key, marker, run, log, disabled):
                        and row.get("liveGenerationTps") is None for row in reads)
         native = metrics.timings(log, stream)
         rate = metrics.steady_rate(stream, native)
-        run.event("throughput", pair=pair, enabled=enabled, stableTps=rate,
+        run.event("throughput", pair=pair, enabled=enabled, stableTps=rate, tokens=tokens,
                   stableSeconds=stream.last - stream.stable, prints=len(native))
         print(f"pair={pair} enabled={enabled} stableTps={rate:.3f}", flush=True)
         return rate
 
-    for attempt, tokens in enumerate((1800, 3600), start=1):
+    for attempt, warmup in enumerate((800, 1800), start=1):
         try:
-            measure(True, 0, tokens)
+            rate = measure(True, 0, warmup)
+            # Target 25 stable seconds after the initial two seconds. Choose
+            # once from the warmup and keep all six measured streams identical.
+            tokens = max(128, round(rate * (27 if attempt == 1 else 45)))
             pairs = []
             for pair in range(1, 4):
                 order = (True, False) if pair % 2 else (False, True)
@@ -374,6 +515,8 @@ def main():
     parser.add_argument("--history", action="store_true", help="Observe a complete configured rolling window")
     parser.add_argument("--compare-live", action="store_true", help="Three paired source-only observation controls")
     parser.add_argument("--gpus", type=int)
+    parser.add_argument("--main-only", dest="hybrid", action="store_false",
+                        help="Disable the embedding service for the single-role baseline")
     parser.set_defaults(model="Qwen3.8-27B", materials_only=True, hybrid=True, full_update=False,
                         latency=False, context=None)
     args = parser.parse_args()
@@ -410,9 +553,15 @@ def main():
                 stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
                 cli = bundle / "bin" / binary
         disabled = stack.enter_context(_source_control(root)) if args.compare_live else None
+        if args.hybrid:
+            # Isolate the short-request counter and paired streams from indexing
+            # the built-in documents. The production idle threshold is untouched.
+            stack.enter_context(patch.object(installed.materials_latency, "IDLE_SECONDS", 3600))
         key = secrets.token_hex(16)
         with installed.deployment(cli, root / "service", args, None, key=key) as (client, gateway, db, password):
-            _, runtime = materials_live._runtime(db, gateway)
+            directory, runtime = materials_live._runtime(db, gateway)
+            if args.hybrid:
+                _check_encoder(client, args.model, directory / runtime["runId"], run)
             log = root / "service/home/state/logs" / runtime["runId"] / "llama.log"
             _exercise(args, client, gateway, password, key, run, log, disabled)
 

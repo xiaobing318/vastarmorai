@@ -43,11 +43,13 @@ export interface Service {
   settings: Settings;
   status: string;
   port: number | null;
+  restarts: number;
   lastAction?: string | null;
   effectiveSettings: Settings | null;
   error?: string | null;
 }
 export interface ServiceList {
+  snapshotAt: number;
   revision: string;
   materialsStatus: 'ok' | 'disabled' | 'unavailable' | 'degraded' | 'unknown';
   configuredKeys: Record<string, boolean>;
@@ -279,8 +281,32 @@ export function canEditSettings(service: Service) {
     && ['websearch', 'materials'].includes(service.type);
 }
 
+// Match AdminSettings.apply and Supervisor.change_instance. The server alone
+// can tell whether a supplied key differs from the one already stored.
+export function settingsImpact(services: Service[], selected: Service, settings: Settings, keyEntered: boolean) {
+  const restarts: string[] = [], ifKeyChanges: string[] = [], retries: string[] = [];
+  for (const row of services) {
+    if (!canEditSettings(row)) continue;
+    const current = row.id === selected.id;
+    const saved = current ? settings : row.settings;
+    const apply = current && (!sameSettings(saved, row.settings) ||
+      (live(row) && (!row.effectiveSettings || !sameSettings(saved, row.effectiveSettings))));
+    const shared = keyEntered && selected.type === 'websearch' && settings.provider && settings.provider !== 'auto'
+      && row.type === 'websearch' && saved.provider === settings.provider;
+    if (!apply && !shared) continue;
+    if (live(row)) (apply ? restarts : ifKeyChanges).push(row.id);
+    else if (row.enabled && row.status === 'failed') retries.push(row.id);
+  }
+  return { restarts, ifKeyChanges, retries };
+}
+
+// Keep the editor mounted while another administrator starts or stops the process.
+export function stableService(service: Service): boolean {
+  return live(service) || ['stopped', 'disabled', 'failed', 'error'].includes(service.status);
+}
+
 export function canRunAction(service: Service, action: ServiceAction): boolean {
-  if (['starting', 'stopping'].includes(service.status)) return false;
+  if (!stableService(service)) return false;
   if (service.configurationStatus === 'pendingRestart') return false;
   if (service.configurationStatus === 'removed' || service.configurationStatus === 'typeChanged')
     return action === 'stop' && live(service);

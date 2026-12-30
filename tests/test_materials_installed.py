@@ -19,6 +19,98 @@ from vastarmorai_service_manager import admin, admin_auth, state
 from vastarmorai_service_manager.materials_sync.repository import Repository
 
 
+def test_latency_sample_contains_fixed_products_and_long_chunks(tmp_path):
+    from vastarmorai_service_manager.materials_sync import embedding_profile, portable
+
+    source = installed._latency_snapshot(tmp_path)
+    assert not portable.inspect_file(source).complete
+    snap = installed.database.snapshot(source)
+    assert len(snap.documents) == 23 and all(path.startswith("Products/GraphicsCards/Alloy/product")
+                                             for path in snap.documents)
+    assert installed._reader_document(source, snap.head)
+    name = installed.model_presets.EMBEDDING
+    profile = embedding_profile.read_profile(installed.model_presets.reference(name), name)
+    settings = installed.EmbeddingSettings(
+        12345, "a" * 64, 123, 1.0, name, str(tmp_path / "materials-embedding-0123456789abcdef.key"),
+        dimensions=4096, input_bytes=profile["inputBytes"], query_template=profile["queryTemplate"],
+        document_template=profile["documentTemplate"],
+    )
+    manifest = installed.vector_store.manifest(snap.head.revision, installed.build_snapshot(snap).documents, settings)
+    assert len(manifest.prompts) >= 3 * latency.TRIALS
+    assert max(len(prompt.encode()) for prompt in manifest.prompts.values()) == settings.input_bytes == 2000
+
+
+@pytest.mark.parametrize("latency_sample", [False, True])
+def test_rebuild_pins_the_target_after_binding_the_review_policy(tmp_path, monkeypatch, latency_sample):
+    db = tmp_path / "home/data/test/materials.sqlite3"
+    monkeypatch.setattr(installed, "_INITIALIZED", {tmp_path: ()})
+    monkeypatch.setattr(installed, "_identity", lambda _: ())
+    sequence = []
+    samples = iter([("ready", False, False, False), ("ready", True, True, False),
+                    ("ready", True, False, True), ("processing", True, False, False),
+                    ("ready", True, False, False)])
+
+    def snapshot(_):
+        phase, bound, failed, refreshing = next(samples)
+        sequence.append(phase)
+        return dict(visionStatus=phase, reasoning={"ready": bound, "multimodal": True},
+                    publicPreview={"unavailable": failed, "refreshing": refreshing})
+
+    monkeypatch.setattr(installed, "_index_ready", lambda *_: sequence.append("index"))
+    monkeypatch.setattr(installed, "Rebuild", lambda *_: sequence.append("pinned"))
+    monkeypatch.setattr(installed, "status", snapshot)
+    monkeypatch.setattr(installed, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    installed.rebuild_target(SimpleNamespace(base_url=""), "", db, latency_sample=latency_sample)
+    assert sequence == ["index", "ready", "ready", "ready", "processing", *(["ready"] if latency_sample else []),
+                        "pinned"]
+
+
+@pytest.mark.parametrize("latency_sample", [False, True])
+def test_review_policy_accepts_only_confirmed_text_only_models(monkeypatch, latency_sample):
+    states = iter([(False, False), (True, True), (True, False)])
+    sleeps = []
+
+    def snapshot(_):
+        ready, multimodal = next(states)
+        return dict(visionStatus="unavailable", reasoning={"ready": ready, "multimodal": multimodal},
+                    publicPreview={"unavailable": True}, visionProgress={"reasonCode": "no_projection"})
+
+    monkeypatch.setattr(installed, "status", snapshot)
+    monkeypatch.setattr(installed, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleeps.append))
+    installed._wait_review_policy(None, latency_sample=latency_sample)
+    assert sleeps == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("preview", [{}, {"unavailable": True}, {"unavailable": False, "refreshing": True}])
+def test_failed_policy_binding_does_not_pin_an_unstable_target(monkeypatch, preview):
+    clock = iter([0, 1, 180])
+    monkeypatch.setattr(installed, "status", lambda _: dict(
+        visionStatus="ready", reasoning={"ready": True, "multimodal": True}, publicPreview=preview))
+    monkeypatch.setattr(installed, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    with pytest.raises(TimeoutError, match="review policy"):
+        installed._wait_review_policy(None)
+
+
+def test_long_index_extends_wait_only_for_newly_completed_chunks(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    now = [0]
+    counts = iter([0, 1, 1, 2, 1, 2])
+
+    def status(_):
+        return dict(hybridStatus="building", indexProgress=dict(done=next(counts), total=100))
+
+    monkeypatch.setattr(installed, "status", status)
+    chat = MagicMock()
+    chat.get.return_value.raise_for_status.return_value.json.return_value = {"materialsStatus": "ok"}
+    monkeypatch.setattr(installed.httpx, "Client", MagicMock(return_value=MagicMock(__enter__=lambda _: chat)))
+    monkeypatch.setattr(installed, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda _: now.__setitem__(0, now[0] + 250)))
+    with pytest.raises(TimeoutError, match="indexed 2"):
+        installed._index_ready(None, "", tmp_path / "materials.sqlite3")
+    assert now == [1500]
+
+
 @pytest.mark.parametrize("single", [False, True])
 def test_fresh_profile_uses_real_import_cli_before_any_model_or_server(tmp_path, monkeypatch, single):
     from tests import materials_capture as capture, materials_exchange as exchange
@@ -344,46 +436,113 @@ def test_visible_token_requires_nonblank_content_and_complete_stream():
             latency._request(chat)
 
 
-def test_trace_rejects_dispatch_after_observation_and_multiple_racing_chunks():
+def test_trace_rejects_dispatch_after_observation_and_multiple_racing_chunks(monkeypatch):
+    reports = []
+    monkeypatch.setattr(latency, "_emit", reports.append)
     logs = state.default_config_path().parent
     run = logs / "run"
     run.mkdir(parents=True)
     (run / "gateway.log").write_text(
         'prefix {"event":"http_request","requestId":"a","route":"llama_completion",'
-        '"activityStartNs":100,"activityEndNs":180,"activityStartSequence":1,"activityEndSequence":2}',
+        '"activityStartNs":100,"activityEndNs":180,"activityStartSequence":1,"activityEndSequence":2,'
+        '"status":200,"outcome":"complete"}',
         encoding="utf-8",
     )
     worker = run / "supervisor.log"
-    valid = ("materials-index dispatch monotonic_ns=60\nmaterials-index complete monotonic_ns=90\n"
-             "materials-index dispatch monotonic_ns=120\nmaterials-index complete monotonic_ns=200\n"
+    valid = ("materials-index dispatch monotonic_ns=60 pid=12 batch=60 kind=text\n"
+             "materials-index sent monotonic_ns=70 pid=12 batch=60 kind=text\n"
+             "materials-index headers monotonic_ns=190 pid=12 batch=60 kind=text\n"
+             "materials-index complete monotonic_ns=200 pid=12 batch=60 kind=text\n"
              "materials-index suspended monotonic_ns=210\n")
+
+    def check(seconds=2):
+        return latency._check_trace(logs, ["a"], timeout_seconds=seconds, run_id="run", worker=12)
+
     worker.write_text(valid, encoding="utf-8")
-    assert latency._check_trace(logs, ["a"])
+    assert check()
+    assert (reports[-1]["sentNs"], reports[-1]["headersNs"]) == (70, 190)
+    for received in (90, 100, 101, 200):
+        worker.write_text(valid.replace("ns=190 ", f"ns={received} "), encoding="utf-8")
+        assert check() is (received > 100)
+        assert reports[-1]["headersNs"] == received
+        assert reports[-1]["inFlight"] == int(received > 100)
+    worker.write_text(valid.replace("ns=70 ", "ns=100 "), encoding="utf-8")
+    assert check()
+    for bad in (valid.replace("ns=70 ", "ns=120 "), valid.replace("ns=200 ", "ns=100 "),
+                valid.replace("pid=12", "pid=13"), valid.replace("batch=60", "batch=61"),
+                valid.replace("sent ", "missing ")):
+        worker.write_text(bad, encoding="utf-8")
+        assert not check()
+    worker.write_text(valid.replace("ns=200", "ns=3000000120").replace("ns=210", "ns=3000000130"),
+                      encoding="utf-8")
+    assert check(5)
+    with pytest.raises(AssertionError, match="profile timeout"):
+        check()
     assert not latency.startup_verified(logs, "a", 12)
     worker.write_text("materials-index loading monotonic_ns=30 pid=12\n"
                       "materials-index loaded monotonic_ns=130 pid=12\n", encoding="utf-8")
     assert latency.startup_verified(logs, "a", 12)
     assert not latency.startup_verified(logs, "a", 13)
     for at, error in ((140, "Multiple"), (230, "paused"), (5_000_000_120, "paused")):
-        worker.write_text(valid + f"materials-index dispatch monotonic_ns={at}", encoding="utf-8")
+        extra = "materials-index dispatch monotonic_ns=120\n" if error == "Multiple" else ""
+        worker.write_text(valid + extra + f"materials-index dispatch monotonic_ns={at}", encoding="utf-8")
         with pytest.raises(AssertionError, match=error):
-            latency._check_trace(logs, ["a"])
-    worker.write_text(valid.replace("monotonic_ns=90", "monotonic_ns=130"), encoding="utf-8")
+            check()
+    worker.write_text(valid + "materials-index dispatch monotonic_ns=120\nmaterials-index complete monotonic_ns=205",
+                      encoding="utf-8")
     with pytest.raises(AssertionError, match="Concurrent"):
-        latency._check_trace(logs, ["a"])
+        check()
 
 
-def test_timeout_requires_retirement_before_dispatch():
-    events = [(10, "dispatch", 0), (1_975_000_111, "interrupted", 0),
-              (2_201_000_000, "retired", 21), (4_201_000_000, "loading", 22),
-              (5_201_000_000, "loaded", 22), (6_201_000_000, "dispatch", 0)]
-    assert materials_recovery._verify(events, 21, 100)
-    overdue = [events[0], (2_000_000_011, "interrupted", 0), *events[2:]]
-    assert not materials_recovery._verify(overdue, 21, 100)
-    assert not materials_recovery._verify(events[:1], 21, 100)
-    for bad in (events[:2] + events[3:], events[:2] + [(2_010_000_000, "dispatch", 0)] + events[2:]):
+def test_sustained_stream_cannot_replace_an_unobserved_preemption(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    offset = 6_000_000_000
+    monkeypatch.setattr(latency, "_entries", lambda *args, **kwargs: {
+        "a": (100, 180, 1, 2), "long": (offset + 100, offset + 180, 3, 4)})
+
+    def trial(base, sent):
+        return "".join(f"materials-index {kind} monotonic_ns={base + at} pid=12 batch={base + 60} kind=text\n"
+                       for kind, at in (("dispatch", 60), ("sent", sent), ("headers", 190), ("complete", 200),
+                                        ("suspended", 210)))
+
+    for first, sustained, expected in ((120, 70, False), (70, 120, True)):
+        (run / "supervisor.log").write_text(trial(0, first) + trial(offset, sustained))
+        assert latency._check_trace(tmp_path, ["a"], stream_id="long", run_id="run", worker=12,
+                                    timeout_seconds=5) is expected
+
+
+@pytest.mark.parametrize("seconds", [1, 2, 5, 8, 60])
+def test_timeout_requires_retirement_before_dispatch(seconds):
+    end = seconds * 1_000_000_000
+    events = [(10, "dispatch", 0), (15, "sent", 21), (end - 49_000_000, "interrupted", 0),
+              (end + 201_000_000, "retired", 21), (end + 2_201_000_000, "loading", 22),
+              (end + 3_201_000_000, "loaded", 22), (end + 4_201_000_000, "dispatch", 0)]
+    assert materials_recovery._verify(events, 21, 100, seconds)
+    for elapsed, expected in ((end - 50_000_001, None), (end - 50_000_000, 22), (end, 22)):
+        boundary = [*events[:2], (10 + elapsed, "interrupted", 0), *events[3:]]
+        assert materials_recovery._verify(boundary, 21, 100, seconds) == expected
+    overdue = [*events[:2], (end + 11, "interrupted", 0), *events[3:]]
+    assert not materials_recovery._verify(overdue, 21, 100, seconds)
+    for bad in (events[:1], events[:1] + events[2:], events[:1] + [(15, "sent", 18)] + events[2:],
+                events[:2] + [(80, "headers", 21)] + events[2:], events[:2] + [(110, "complete", 0)] + events[2:]):
+        assert not materials_recovery._verify(bad, 21, 100, seconds)
+    for bad in (events[:3] + events[4:], events[:3] + [(end + 10_000_000, "dispatch", 0)] + events[3:]):
         with pytest.raises(AssertionError):
-            materials_recovery._verify(bad, 21, 100)
+            materials_recovery._verify(bad, 21, 100, seconds)
+
+
+def test_preemption_probe_uses_the_verified_slot_reader(monkeypatch):
+    from unittest.mock import Mock
+
+    reader = Mock(side_effect=[[{"is_processing": False}], OSError, [{"is_processing": True}]])
+    monkeypatch.setattr(latency, "request_slots", reader)
+    settings = object()
+    assert latency._server_idle(settings)
+    reader.assert_called_once_with(settings, timeout=1)
+    assert not latency._server_idle(settings)
+    with pytest.raises(AssertionError):
+        latency._server_idle(settings)
 
 
 async def test_hybrid_model_key_is_not_shared_with_mcp():

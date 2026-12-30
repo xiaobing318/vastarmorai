@@ -34,6 +34,7 @@ from scripts.private_files import PRIVATE_DIRECTORIES, PRIVATE_FILENAMES, PRIVAT
 
 PRODUCT = "vastarmorai"
 MODEL_SERVERS = ("llamaServer", "embeddingServer")
+EMBEDDING_SCHEMA = Path("configure/embedding.schema.json")
 BUILD_LOG: Path | None = None
 BUILD_TEMP: Path | None = None
 
@@ -206,6 +207,7 @@ def preset_resources(
     *, portable: bool,
 ) -> tuple[tuple[PresetResource, ...], dict[str, Path]]:
     """Map model presets separately from web search lists, retaining their portable names."""
+    from vastarmorai_service_manager.materials_sync.embedding_profile import validate_profile
     from vastarmorai_service_manager.preset import portable_preset
 
     configure = root / "configure"
@@ -266,11 +268,40 @@ def preset_resources(
         return target
 
     targets = {name: select(path) for name, path in selected_files.items()}
-    resources = tuple(
+    presets = tuple(
         PresetResource(source, relative, portable_preset(source).encode("utf-8") if portable else source.read_bytes())
         for source, relative in paths
     )
-    return resources, targets
+
+    def companion(path: Path, relative: Path) -> PresetResource:
+        if (path.is_symlink() or path.is_junction() or path.resolve() in reference_files
+                or file_identity(path) in reference_ids):
+            raise ValueError(f"Linked or private embedding resource: {path}")
+        reserve(path, relative)
+        return PresetResource(path, relative, path.read_bytes())
+
+    schema = companion(root / EMBEDDING_SCHEMA, EMBEDDING_SCHEMA)
+    if not isinstance(json.loads(schema.content.decode("utf-8-sig")), dict):
+        raise ValueError(f"Invalid embedding schema: {schema.source}")
+    resources = [*presets, schema]
+    for preset in presets:
+        # Inspect the pinned INI without opening model weights. Include only
+        # validated companions, never arbitrary JSON next to a selected preset.
+        ini = preset.content.decode("utf-8-sig")
+        path = preset.source.with_suffix(".embedding.json")
+        if (preset.relative != targets["embeddingServer"] and not path.exists()
+                and not re.search(r"(?m)^embedding[ \t]*=[ \t]*true\b", ini)):
+            continue
+        profile = companion(path, preset.relative.with_suffix(".embedding.json"))
+        sections = re.findall(r"(?m)^\[([^\]\r\n]+)\][ \t\r]*(?:[#;].*)?$", ini)
+        if len(sections) != 1:
+            raise ValueError(f"Expected a single embedding model section: {preset.source}")
+        try:
+            validate_profile(json.loads(profile.content.decode("utf-8-sig")), sections[0])
+        except ValueError as exc:
+            raise ValueError(f"Invalid embedding profile {path}: {exc}") from exc
+        resources.append(profile)
+    return tuple(resources), targets
 
 
 def preflight_materials(root: Path, settings: dict[str, Any], excluded: frozenset[Path]) -> None:
@@ -473,6 +504,7 @@ def validate_frozen_resources(root: Path, sources: DeploymentSources) -> None:
     check(root / "assets/vastarmorai.ico")
     check(root / "scripts/update.schema.json")
     check(root / "vastarmorai.schema.json")
+    check(root / EMBEDDING_SCHEMA)
     for name in MCP_PACKAGES:
         check(root / "src" / name / f"{name}.schema.json")
     for folder in frozen_folders(root):

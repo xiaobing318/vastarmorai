@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, replace
+import json
 import logging
 from pathlib import Path
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
+import httpx
 import pytest
 
 from vastarmorai_mcp_materials.config import EmbeddingSettings, MaterialSettings, current_embedding
 from vastarmorai_service_manager import state
-from vastarmorai_service_manager.materials_sync import embedding_model, embedding_runtime, embeddings
+from vastarmorai_service_manager.materials_sync import embedding_model, embedding_placement, embedding_runtime, embeddings
 from vastarmorai_service_manager.materials_sync.embedding_runtime import EmbeddingRuntime
+from vastarmorai_service_manager.materials_sync.knowledge_embeddings import ImageServiceFailed
 from vastarmorai_service_manager.request_gate import Writes
 from vastarmorai_service_manager.supervisor import cleanup_runtime_files
 
@@ -199,14 +202,14 @@ def test_only_indexing_waits_for_idle_and_hot_settings(monkeypatch):
     assert not worker._idle(gate)
     gate.ready.assert_called_with(25)
     writes.materials_busy = True
-    preset = SimpleNamespace(name="custom")
+    preset = SimpleNamespace(name="custom", watch_files=Mock())
     monkeypatch.setattr(embedding_model, "read_preset", lambda _: preset)
     monkeypatch.setattr(embedding_model, "fingerprint", lambda *_: "a" * 64)
     monkeypatch.setattr(worker, "_device", lambda _: ("ROCm1", ""))
     serve = Mock()
     monkeypatch.setattr(worker, "_serve", serve)
     worker._generation(gate)
-    serve.assert_called_once_with(gate, preset, "a" * 64, "ROCm1", "")
+    serve.assert_called_once_with(gate, preset, "a" * 64, "ROCm1", "", ANY)
     writes.draining = True
     assert worker.command({"argv": [], "port": 1234}) is None
     supervisor.spawn.assert_not_called()
@@ -214,21 +217,21 @@ def test_only_indexing_waits_for_idle_and_hot_settings(monkeypatch):
 
 @pytest.mark.parametrize("mode, states, expected", [
     ("cpu", [], None),
-    ("auto", [{}], None),
-    ("auto", [OSError()], None),
-    ("auto", [None, {"SmartXH": 1}, {"SmartXH": 1}], "ROCm1"),
-    ("auto", [{"SmartXH": 1}, {"SmartXH": 2}], None),
+    ("gpu", [{}], None),
+    ("gpu", [OSError()], None),
+    ("gpu", [None, {"SmartXH": 1}, {"SmartXH": 1}], "ROCm1"),
+    ("gpu", [{"SmartXH": 1}, {"SmartXH": 2}], None),
 ])
 def test_only_fit_against_confirmed_stable_residents(monkeypatch, mode, states, expected):
     worker = EmbeddingRuntime(True, logging.getLogger("test"))
-    manager = Mock()
+    manager = Mock(directory=Path("."))
     manager.config.raw = {"embeddingServer": {"device": mode}, "startup": {"llamaReadyTimeoutSeconds": 5}}
     manager.sampler.loaded_models = AsyncMock(side_effect=states)
     worker.launch(manager)
     worker._scheduler = Mock(available=True)
     worker._writes = Writes()
     fit = Mock(return_value="ROCm1")
-    monkeypatch.setattr(embedding_model, "choose_device", fit)
+    monkeypatch.setattr(embedding_placement, "choose_device", fit)
     device, reason = worker._device(Mock())
     assert device == expected and bool(reason) == (expected is None)
     assert fit.call_count == int(len(states) > 1)
@@ -303,7 +306,7 @@ def test_ready_health_checks_are_periodic_and_exclude_foreground_load(monkeypatc
     assert healthy.call_count == 9
 
 
-@pytest.mark.parametrize("exit_reason", ["timeout", "exit", "unhealthy"])
+@pytest.mark.parametrize("exit_reason", ["timeout", "exit", "unhealthy", "main-timeout", "main-changed"])
 def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_reason, caplog):
     from vastarmorai_service_manager.materials_sync import activity
 
@@ -313,6 +316,15 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
     root.mkdir(parents=True)
     supervisor = Mock(directory=root)
     supervisor.config.executable = Path("llama-server")
+    async def main_status():
+        if len(trace) == 2:
+            if exit_reason == "main-timeout":
+                raise TimeoutError
+            if exit_reason == "main-changed":
+                return {"new": (11111, 202, 1.6)}
+        return {}
+
+    supervisor.sampler.loaded_models = AsyncMock(side_effect=main_status)
     supervisor.config.raw = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
     scheduler = Mock(available=True, settings=lambda: {})
     gate = Mock()
@@ -348,19 +360,20 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
 
     def run_index(path, embedding, cancelled, writes, report, idle, *, log, monitor, parallelism, indexed_revision):
         assert parallelism() == 1
-        assert worker.capacity_identity() == [
-            "ROCm1" if counter == 1 else "CPU", "custom", 1024, embedding.digest
-        ]
+        assert worker.capacity_identity()[:3] == ["ROCm1" if counter == 1 else "CPU", "custom", 1024]
+        assert len(worker.capacity_identity()[3]) == 64 and worker.capacity_identity()[3] != embedding.digest
+        assert worker.resource_target() == (worker.resource_model()["generation"], embedding, resident)
         trace.append(("started", embedding.pid, current_embedding(settings)))
         if counter == 1:
             report("ready", 1, 1, "")
             if exit_reason == "timeout":
                 raise TimeoutError
-            if exit_reason == "unhealthy":
-                for _ in range(3):
-                    assert not cancelled()
-                    monitor._next = 0
-                    monitor()
+            if exit_reason in {"unhealthy", "main-timeout", "main-changed"}:
+                for _ in range(100):
+                    if cancelled():
+                        break
+                    threading.Event().wait(.01)
+                assert cancelled()
             return
         report("ready", 1, 1, "")
         resumed.set()
@@ -369,7 +382,17 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
     supervisor.spawn.side_effect = spawn
     supervisor.release_child.side_effect = release
     supervisor.admin_command.side_effect = lambda action, name, payload: worker.command(payload)
-    monkeypatch.setattr(activity, "IdleGate", Mock(return_value=gate))
+    monkeypatch.setattr(activity, "IdleGate", Mock(side_effect=[gate, Mock(), Mock()]))
+    if exit_reason in {"unhealthy", "main-timeout", "main-changed"}:
+        original = embedding_runtime._HealthMonitor.__call__
+
+        def unhealthy(self):
+            for _ in range(3):
+                self._next = 0
+                original(self)
+
+        monkeypatch.setattr(embedding_runtime._HealthMonitor, "__call__", unhealthy)
+        monkeypatch.setattr(embedding_runtime, "_HEALTH_INTERVAL", 0.01)
     resident = (11111, 201, 1.5)
     monkeypatch.setattr(embedding_runtime, "_wait_ready", lambda *_: resident)
 
@@ -379,13 +402,21 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         return resident
 
     monkeypatch.setattr(embedding_runtime, "_resident", check_resident)
-    monkeypatch.setattr(embedding_runtime, "probe_embeddings", lambda s: replace(s, dimensions=1024))
-    preset = SimpleNamespace(name="custom", input_bytes_limit=512, options={"parallel": "8"})
+    def probe(s, *, warmup, before_warmup):
+        assert warmup
+        before_warmup()
+        return replace(s, dimensions=1024)
+
+    monkeypatch.setattr(embedding_runtime, "probe_embeddings", probe)
+    profile = json.loads((Path(__file__).resolve().parents[1] / "configure/embeddinggemma-2.embedding.json").read_text())
+    preset = embedding_model.Preset("custom", (), (), {"parallel": "8"}, 512, profile)
     monkeypatch.setattr(embedding_model, "read_preset", lambda _: preset)
     fingerprints = Mock(side_effect=["a" * 64, "b" * 64])
     monkeypatch.setattr(embedding_model, "fingerprint", fingerprints)
     monkeypatch.setattr(embedding_model, "server_args", lambda *_: ["llama-server"])
-    monkeypatch.setattr(worker, "_device", lambda _: ("ROCm1", ""))
+    gpu = Mock(label="ROCm1", pci=("e3",), targets=(2048,))
+    gpu.ini_options.return_value = {"device": "ROCm1"}
+    monkeypatch.setattr(worker, "_device", lambda _: (gpu, ""))
     monkeypatch.setattr(embeddings, "run_index", run_index)
     worker.launch(supervisor)
     try:
@@ -395,13 +426,16 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         assert counter == 1 and current_embedding(settings) is None
         assert worker.snapshot()["hybridStatus"] == "unavailable"
         assert worker.capacity_identity() == ["", "", 0, ""]
+        assert worker.resource_target() is None
         assert not worker.vision_allowed(reserve=True, background=True)
         assert "materials-index retired" not in caplog.text
         acknowledged.set()
         assert resumed.wait(6)
         assert "materials-index retired" in caplog.text
-        if exit_reason == "unhealthy":
+        if exit_reason in {"unhealthy", "main-timeout"}:
             assert "连续三次" in caplog.text
+        if exit_reason == "main-changed":
+            assert "主模型进程已更改" in caplog.text
         assert worker.snapshot()["hybridStatus"] == "ready"
         assert worker.snapshot()["indexProgress"] == {"done": 1, "total": 1, "reason": ""}
         assert [event[0] for event in trace] == ["spawn", "started", "release", "spawn", "started"]
@@ -412,7 +446,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         assert current_embedding(settings).digest == "b" * 64
         assert len(set(caches)) == 2
         assert worker.snapshot()["embeddingDevice"] == "CPU"
-        assert worker.capacity_identity() == ["CPU", "custom", 1024, "b" * 64]
+        assert worker.capacity_identity()[:3] == ["CPU", "custom", 1024]
         assert "b" * 64 not in str(worker.snapshot())
         assert len(set(keys)) == 2 and not any(key in caplog.text for key in keys)
     finally:
@@ -433,3 +467,117 @@ def test_readiness_rejects_foreign_listener(monkeypatch):
     monkeypatch.setattr(embedding_runtime.processes, "listener_ownership", lambda *a, **kw: "foreign")
     with pytest.raises(RuntimeError, match="端口"):
         embedding_runtime._wait_ready(child, Mock(port=12345, pid=123), threading.Event(), 3)
+
+
+def test_main_timeouts_accumulate_only_until_a_complete_success(monkeypatch):
+    worker = (22222, 123, 5.0)
+    monkeypatch.setattr(embedding_runtime, "_resident", lambda *_: worker)
+    verify = Mock(side_effect=[TimeoutError, TimeoutError, None, httpx.ReadTimeout("slow"), TimeoutError, TimeoutError])
+    monitor = embedding_runtime._HealthMonitor(Mock(), Mock(), worker, Mock(), verified=verify)
+    for _ in range(5):
+        monitor._next = 0
+        monitor()
+    monitor._next = 0
+    with pytest.raises(RuntimeError, match="连续三次"):
+        monitor()
+
+
+@pytest.mark.parametrize("cause,attempts", [
+    (embedding_placement.LowMargin("余量不足"), 2),
+    (ValueError("显卡身份已变化"), 1),
+    (OSError("显存读数不可用"), 1),
+    (embedding_runtime._MainChanged(), 1),
+    (ImageServiceFailed("图像嵌入服务故障"), 1),
+])
+def test_only_verified_shortfall_permits_one_smaller_retry(monkeypatch, cause, attempts):
+    worker = EmbeddingRuntime(True, Mock())
+    worker.launch(Mock())
+    worker._scheduler, worker._writes = Mock(available=True), Writes()
+    monkeypatch.setattr(embedding_model, "read_preset", lambda _: Mock())
+    monkeypatch.setattr(embedding_model, "fingerprint", lambda *_: "a" * 64)
+    worker._device = Mock(side_effect=[(Mock(label="GPU"), ""), (Mock(label="GPU"), "")])
+    worker._serve = Mock(side_effect=[cause] * attempts + [None])
+    worker._generation(Mock())
+    assert worker._device.call_count == attempts
+    assert worker._serve.call_count == attempts + 1
+    assert worker._serve.call_args.args[3] is None
+    assert "改用 CPU" in worker._serve.call_args.args[4]
+
+
+@pytest.mark.parametrize("stage", ["fit", "retry", "queued", "warmup", "maintenance", "budget", "resident"])
+def test_loading_rechecks_weights_residency_and_admission(tmp_path, monkeypatch, stage):
+    directory = state.paths().state / ("7" * 32)
+    directory.mkdir(parents=True)
+    manager = Mock(directory=directory)
+    manager.config.raw = {"startup": {"llamaReadyTimeoutSeconds": 2}}
+    manager.sampler.loaded_models = AsyncMock(return_value={})
+    runtime = EmbeddingRuntime(True, Mock())
+    runtime.launch(manager)
+    runtime._scheduler, runtime._writes = Mock(available=True), Writes()
+    path = tmp_path / "projection.gguf"
+    path.write_bytes(b"GGUFone")
+    weight = tmp_path / "weight.gguf"
+    weight.write_bytes(b"GGUFmodel")
+    profile = json.loads((Path(__file__).resolve().parents[1] / "configure/embeddinggemma-2.embedding.json").read_text())
+    preset = embedding_model.Preset("encoder", (weight,), (path,), {"parallel": "8"}, 512, profile)
+    gpu = Mock(label="GPU")
+    resident = (11111, 201, 1.5)
+    manager.spawn.return_value = Mock(record={"pid": 100, "createTime": 1.0})
+    monkeypatch.setattr(embedding_model, "read_preset", lambda _: preset)
+    monkeypatch.setattr(embedding_model, "server_args", lambda *_: ["llama-server"])
+    monkeypatch.setattr(embedding_runtime, "_wait_ready", lambda *_: resident)
+    monkeypatch.setattr(embedding_runtime, "_resident", lambda *_: resident)
+
+    def swap():
+        temporary = tmp_path / "other.gguf"
+        temporary.write_bytes(b"GGUFtwo")
+        temporary.replace(path)
+
+    def device(preset, previous=None):
+        if stage == "fit" or previous is not None:
+            swap()
+        return gpu, ""
+
+    def command(action, name, payload):
+        if payload:
+            if stage == "queued":
+                swap()
+            if stage == "resident":
+                manager.sampler.loaded_models.return_value = {"other": resident}
+        return runtime.command(payload)
+
+    def probe(settings, *, warmup, before_warmup):
+        before_warmup()
+        if stage == "maintenance":
+            runtime._writes.draining = True
+            before_warmup()
+            pytest.fail("A new warmup started during maintenance")
+        if stage == "warmup":
+            swap()
+        if stage == "retry":
+            raise embedding_placement.LowMargin()
+        return replace(settings, dimensions=1024)
+
+    def launch(placement):
+        if stage == "budget":
+            raise ValueError("显存读数不可用")
+
+    monkeypatch.setattr(embedding_placement, "check_launch", launch)
+    monkeypatch.setattr(embedding_runtime, "probe_embeddings", probe)
+    monkeypatch.setattr(runtime, "_device", device)
+    manager.admin_command.side_effect = command
+    gate = Mock()
+    gate.ready.side_effect = [False, True]
+    if stage in ("resident", "budget"):
+        with pytest.raises(embedding_runtime._MainChanged if stage == "resident" else ValueError):
+            runtime._serve(gate, preset, "a" * 64, gpu, "", preset.watch_files())
+    elif stage == "maintenance":
+        runtime._generation(gate)
+        assert gate.ready.call_count == 2
+    else:
+        with pytest.raises(embedding_model.WeightsChanged):
+            runtime._generation(gate)
+    assert not (directory / "materials-embedding.json").exists()
+    assert not list(directory.glob("*.key"))
+    assert runtime.resource_target() is None
+    assert manager.spawn.call_count == int(stage in {"retry", "warmup", "maintenance"})

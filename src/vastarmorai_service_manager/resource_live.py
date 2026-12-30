@@ -1,12 +1,14 @@
-"""Bounded, shared in-flight observation for confirmed resident main models."""
+"""Bounded, shared in-flight observation for confirmed resident chat and embedding models."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
+from typing import TYPE_CHECKING
 
 import httpx
 import psutil
@@ -15,6 +17,9 @@ from . import processes, resource_models
 from .resource_models import Worker, live_max_age
 from .resource_slots import SlotTracker
 from .resource_transport import read_slots
+
+if TYPE_CHECKING:
+    from vastarmorai_mcp_materials.config import EmbeddingSettings
 
 
 @dataclass(frozen=True)
@@ -25,9 +30,30 @@ class Target:
     restriction: str | None
 
 
+@dataclass(frozen=True)
+class EmbeddingTarget(Target):
+    settings: EmbeddingSettings = field(repr=False)
+    current: Callable[[], bool] = field(repr=False, compare=False)
+
+    def alive(self) -> bool:
+        """Check the native worker as well as the authenticated router connection."""
+        _, pid, born = self.worker
+        try:
+            worker = psutil.Process(pid)
+            return (self.current() and worker.create_time() == born and worker.ppid() == self.settings.pid
+                    and worker.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD))
+        except (psutil.Error, OSError):
+            return False
+
+
+# Public model IDs are always strings. The single private router has its own
+# key even if its model name is also present on the main router.
+type Key = str | None
+
+
 @dataclass(eq=False)
 class _Stream:
-    name: str
+    name: Key
     target: Target
     interval: int
     due: float
@@ -46,10 +72,11 @@ class LiveObserver:
         self._lock = Lock()
         self._signal: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
         self._interval: int | None = None
-        self._targets: dict[str, Target] = {}
-        self._expires = 0.0
-        self._streams: dict[str, _Stream] = {}
-        self._disabled: dict[str, Worker] = {}
+        self._targets: dict[Key, Target] = {}
+        self._expires: dict[Key, float] = {}
+        self._embedding_metrics: resource_models.EmbeddingMetrics | None = None
+        self._streams: dict[Key, _Stream] = {}
+        self._disabled: dict[Key, Worker] = {}
 
     def _wake(self) -> None:
         if self._signal:
@@ -68,20 +95,48 @@ class LiveObserver:
 
     def reconcile(self, targets: dict[str, Target], stamp: float) -> None:
         with self._lock:
-            self._targets = targets
+            self._revoke_main("")
+            self._targets.update(targets)
+            self._expires.update(dict.fromkeys(targets, stamp + 15))
             # A temporary gap in model events cannot undo a worker's access denial.
             self._disabled = {name: worker for name, worker in self._disabled.items()
                               if name not in targets or targets[name].worker == worker}
-            self._expires = stamp + 15
             self._schedule()
+
+    def _revoke_main(self, name: str) -> None:
+        for key in (name,) if name else list(self._targets):
+            if key is not None:
+                self._targets.pop(key, None)
+                self._expires.pop(key, None)
 
     def revoke(self, name: str = "") -> None:
         with self._lock:
-            if name:
-                self._targets.pop(name, None)
-            else:
-                self._targets.clear()
+            self._revoke_main(name)
             self._schedule()
+
+    def embedding(self, target: EmbeddingTarget | None, stamp: float) -> None:
+        """Only the private sampler can register or withdraw the private route."""
+        with self._lock:
+            if target is None and None not in self._targets:
+                return
+            if target != self._targets.get(None) or stamp >= self._expires.get(None, 0):
+                self._embedding_metrics = None
+            if target and target.worker != self._disabled.get(None):
+                self._disabled.pop(None, None)
+            if target is None:
+                self._targets.pop(None, None)
+                self._expires.pop(None, None)
+            else:
+                self._targets[None] = target
+                self._expires[None] = stamp + 15
+            self._schedule()
+
+    def metrics(self, target: EmbeddingTarget, text: str | None, count: int | None, at: float, stamp: float) -> None:
+        with self._lock:
+            if target != self._targets.get(None) or stamp >= self._expires.get(None, 0):
+                return
+            self._embedding_metrics = (resource_models.EmbeddingMetrics.sample(
+                self._embedding_metrics, text, count, at, stamp) if text is not None else None)
 
     def _schedule(self) -> None:
         eligible = {name: target for name, target in self._targets.items()
@@ -94,7 +149,12 @@ class LiveObserver:
             if old and old.target == target and old.interval == period:
                 streams[name] = old
             else:
-                streams[name] = _Stream(name, target, period, now + index * .1)
+                stream = _Stream(name, target, period, now + index * .1)
+                # When a peer joins or leaves, keep the last reading until it
+                # expires. Never carry it across a change in the worker itself.
+                if old and old.target == target and old.observed is not None:
+                    stream.result, stream.observed = old.result, old.observed
+                streams[name] = stream
         self._streams = streams
         self._wake()
 
@@ -104,13 +164,20 @@ class LiveObserver:
         with self._lock:
             now = resource_models.monotonic()
             for row in models:
-                if row.get("role") == "embedding" or row.get("status") != "loaded":
+                name = None if row.get("role") == "embedding" else row["name"]
+                if name is None:
+                    # The runtime owns statusAt. Only a real metrics sample supplies at.
+                    row["at"] = None
+                if row.get("status") != "loaded":
                     continue
-                name = row["name"]
                 target = self._targets.get(name)
-                if not target or row["generation"] != target.generation or now >= self._expires:
+                if (not target or row["generation"] != target.generation or now >= self._expires[name]
+                        or isinstance(target, EmbeddingTarget) and row["name"] != target.settings.model):
                     row["liveStatus"] = "unverified"
-                elif name in self._disabled:
+                    continue
+                if name is None and self._embedding_metrics and now - self._embedding_metrics.stamp <= 15:
+                    row.update(self._embedding_metrics.fields)
+                if name in self._disabled:
                     row["liveStatus"] = "disabled"
                 elif stream := self._streams.get(name):
                     row["liveIntervalMs"] = stream.interval
@@ -133,17 +200,41 @@ class LiveObserver:
 
     def _current(self, stream: _Stream, until: float) -> bool:
         return (self._streams.get(stream.name) is stream
-                and resource_models.monotonic() < min(until, self._expires))
+                and resource_models.monotonic() < min(until, self._expires.get(stream.name, 0)))
 
     def _publish(self, stream: _Stream, rows: object, at: float, stamp: float, until: float) -> None:
         # Only the single in-flight task for this stream mutates its differencer.
-        tracker = stream.tracker or SlotTracker(stream.target.slots, stream.interval)
+        tracker = stream.tracker or SlotTracker(stream.target.slots, stream.interval, embedding=stream.name is None)
         result = tracker.observe(rows, at, stamp)
         with self._lock:
             if not self._current(stream, until):
                 raise TimeoutError
             stream.tracker, stream.result, stream.observed = tracker, result, stamp
             stream.failures = 0
+
+    def _private_slots(self, stream: _Stream, target: EmbeddingTarget, until: float) -> tuple[list, float, float]:
+        from vastarmorai_mcp_materials.embedding_client import observe_cancelled, observe_request, request_slots
+
+        observed = None
+
+        def mark(event: str) -> None:
+            nonlocal observed
+            if event == "body":
+                observed = resource_models.time(), resource_models.monotonic()
+
+        def cancelled() -> bool:
+            with self._lock:
+                if not self._current(stream, until):
+                    return True
+            return not target.current()
+
+        if not target.alive():
+            raise ValueError("嵌入模型进程已更改")
+        with observe_cancelled(cancelled), observe_request(mark):
+            rows = request_slots(target.settings, timeout=until - resource_models.monotonic())
+        if not observed or not target.alive():
+            raise ValueError("嵌入响应不完整或模型进程已更改")
+        return rows, *observed
 
     async def _poll(self, client: httpx.AsyncClient, stream: _Stream) -> None:
         until = stream.last_start + 1
@@ -155,15 +246,21 @@ class LiveObserver:
                 return self._current(stream, until)
 
         try:
-            async with asyncio.timeout_at(until):
-                rows, at, stamp = await read_slots(client, stream.name, valid)
-                self._publish(stream, rows, at, stamp, until)
+            if isinstance(stream.target, EmbeddingTarget):
+                # Wait for the private socket to close before counting its
+                # place as free, including after a settings or worker change.
+                rows, at, stamp = await asyncio.to_thread(self._private_slots, stream, stream.target, until)
+            else:
+                async with asyncio.timeout_at(until):
+                    rows, at, stamp = await read_slots(client, stream.name, valid)
+            self._publish(stream, rows, at, stamp, until)
         except Exception as exc:
             # Never log request objects, credentials, response text or native slot parameters.
             with self._lock:
                 if self._streams.get(stream.name) is not stream:
                     return
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403, 404, 405, 501):
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "status", None)
+                if status in (401, 403, 404, 405, 501):
                     self._disabled[stream.name] = stream.target.worker
                     self._schedule()
                     return
@@ -193,13 +290,17 @@ class LiveObserver:
                         del running[stream]
                         if not task.cancelled():
                             task.result()
-                    elif not self._current(stream, float("inf")):
+                    elif stream.name is not None and not self._current(stream, float("inf")):
                         task.cancel()
                 now = resource_models.monotonic()
                 delay = None
                 with self._lock:
-                    if now >= self._expires:
-                        self._streams.clear()
+                    expired = [key for key, deadline in self._expires.items() if now >= deadline]
+                    if expired:
+                        for key in expired:
+                            self._targets.pop(key, None)
+                            self._expires.pop(key)
+                        self._schedule()
                     busy = {stream.name for stream in running}
                     ready = [s for s in self._streams.values() if s.name not in busy]
                     if ready and len(running) < 2:

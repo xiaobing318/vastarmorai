@@ -94,12 +94,8 @@ def verify_default_models(bundle: Path, raw: dict) -> None:
             "modelsPreset": "./configure/SmartXH.ini",
         },
         "embeddingServer": {
-            "modelsPreset": "./configure/embeddinggemma-2.ini",
-            "device": "auto",
-            "queryTemplate": "task: search result | query: {query}",
-            "documentTemplate": "title: {title} | text: {text}",
-            "minSimilarity": 0.7,
-            "inputBytes": 2000,
+            "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini",
+            "device": "cpu",
         },
     }
     for name, settings in expected.items():
@@ -137,7 +133,7 @@ def verify_bundle_resources(bundle: Path) -> dict:
         warning_count += len(diagnostics)
     packages = ("vastarmorai-mcp-materials", "vastarmorai-mcp-websearch")
     schemas = [f"src/{name}/{name}.schema.json" for name in packages]
-    for relative in ["vastarmorai.schema.json", *schemas]:
+    for relative in ["vastarmorai.schema.json", "configure/embedding.schema.json", *schemas]:
         schema = json.loads((bundle / relative).read_text(encoding="utf-8-sig"))
         if not isinstance(schema, dict):
             raise RuntimeError(f"Bundled schema is not a JSON object: {relative}")
@@ -145,6 +141,8 @@ def verify_bundle_resources(bundle: Path) -> dict:
         preset = resolve_path(raw[name]["modelsPreset"], config_path.parent)
         if not preset.is_relative_to((bundle / "configure").resolve()) or not preset.is_file():
             raise RuntimeError(f"Bundled {name} does not locate its model preset: {preset}")
+        if name == "embeddingServer" and not preset.with_suffix(".embedding.json").is_file():
+            raise RuntimeError(f"Missing bundled embedding profile for {preset}")
     from scripts.private_files import PUBLIC_MANUALS
 
     docs = [f"src/{name}/{name}.md" for name in packages]
@@ -1106,6 +1104,9 @@ def smoke_bundle(bundle: Path, *, packaged_materials: bool = False,
         if not config_path.is_file() or not config_path.with_name("vastarmorai-secrets.json").is_file():
             raise RuntimeError("Frozen initialization did not create configuration and keys at the expected home")
         raw = json.loads(config_path.read_bytes())
+        for template in (defaults / "configure").rglob("*.embedding.json"):
+            if (config_path.parent / template.relative_to(defaults)).read_bytes() != template.read_bytes():
+                raise RuntimeError(f"Initialized embedding profile differs from release: {template.name}")
         build_fake_llama(deployment)
         (deployment / "ModelsData/TransformerModels").mkdir(parents=True)
         (root / "models.ini").write_text("[smoke]\nctx-size = 64\n", encoding="utf-8")

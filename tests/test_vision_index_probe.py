@@ -36,7 +36,7 @@ def traces(root):
     (folder / "supervisor.log.1").write_text("".join(first))
     log = folder / "supervisor.log"
     log.write_text("".join(last))
-    data = dict(run=RUN, pid=PID, start=90, samples=[deepcopy(SAMPLE)])
+    data = dict(run=RUN, pid=PID, start=90, samples=[deepcopy(SAMPLE)], timeoutSeconds=2)
     return data, log
 
 
@@ -46,7 +46,7 @@ def test_observation_does_not_block_foreground_and_rechecks_identity(tmp_path, m
     log = folder / "supervisor.log"
     contacted = Event()
     release = Event()
-    settings = SimpleNamespace(pid=PID)
+    settings = SimpleNamespace(pid=PID, background_timeout_seconds=5)
     monkeypatch.setattr(index, "_instance", lambda *_: (RUN, settings))
 
     def slots(peer):
@@ -63,6 +63,7 @@ def test_observation_does_not_block_foreground_and_rechecks_identity(tmp_path, m
         assert contacted.wait(2)
         release.set()
     assert len(session._index["samples"]) == 1
+    assert session._index["timeoutSeconds"] == 5
     assert "settings" not in session._index
     with log.open("a") as stream:
         for kind in ("headers", "complete"):
@@ -81,9 +82,9 @@ def test_changed_instance_loses_all_samples(tmp_path, monkeypatch):
 
     def instance(*_):
         if ready.is_set():
-            return RUN, SimpleNamespace(pid=PID + 1)
+            return RUN, SimpleNamespace(pid=PID + 1, background_timeout_seconds=5)
         ready.set()
-        return RUN, SimpleNamespace(pid=PID)
+        return RUN, SimpleNamespace(pid=PID, background_timeout_seconds=5)
 
     log_dir(tmp_path)
     monkeypatch.setattr(index, "_instance", instance)
@@ -129,6 +130,7 @@ def test_bad_trace_cannot_qualify(tmp_path, fault):
     {"width": True}, {"wave": False}, {"sample": [100, 130]}, {"sample": [120, 142]},
     {"busy": [0, 0]}, {"total": 2}, {"times": [[110, 140, 150], [111, 141, 2_000_000_200]]},
     {"extra": 1}, {"busy": [False, 1]},
+    {"timeoutSeconds": False}, {"timeoutSeconds": 61}, {"timeoutSeconds": 0},
 ])
 def test_handoff_revalidates_timing_and_slot_evidence(tmp_path, changes):
     data, _ = traces(tmp_path)
@@ -137,6 +139,19 @@ def test_handoff_revalidates_timing_and_slot_evidence(tmp_path, changes):
         index.confirmed([{**row, **changes}])
     with pytest.raises(ValueError):
         index.confirmed([row, row])
+
+
+def test_profile_limit_applies_to_entire_image_wave(tmp_path):
+    data, _ = traces(tmp_path)
+    row, = index.evidence(data, tmp_path)
+    row["times"][1][-1] = row["wave"] + 5_000_000_000
+    with pytest.raises(ValueError):
+        index.confirmed([row])
+    row["timeoutSeconds"] = 5
+    assert index.confirmed([row]) == {2}
+    row["times"][1][-1] += 1
+    with pytest.raises(ValueError):
+        index.confirmed([row])
 
 
 def test_foreign_probe_run_and_missing_trials_cannot_promote_index(tmp_path):

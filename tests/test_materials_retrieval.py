@@ -148,14 +148,16 @@ def _refresh(repository, *, writes=None, cancelled=lambda: False, idle=lambda: T
     return embeddings._refresh(repository, settings, cancelled, writes or Writes(), Mock(), idle)
 
 
-def test_text_index_uses_calibrated_batches_and_rechecks_width(repository, monkeypatch):
-    settings = replace(SETTINGS, input_bytes=4, query_template="{query}", document_template="{text}")
+@pytest.mark.parametrize("seconds", [2, 5])
+def test_text_index_uses_calibrated_batches_and_rechecks_width(repository, monkeypatch, seconds):
+    settings = replace(SETTINGS, input_bytes=4, query_template="{query}", document_template="{text}",
+                       background_timeout_seconds=seconds)
     target = _target(repository, settings)
     expected = list(target.prompts.values())
     calls = []
 
     def send(service, prompts, *, timeout):
-        assert 0 < timeout <= 1.975
+        assert seconds - 1 < timeout <= seconds - 0.05
         calls.append(prompts)
         return [VECTOR] * len(prompts)
 
@@ -173,6 +175,47 @@ def test_missing_text_batch_row_never_marks_cache_ready(repository, monkeypatch)
         embeddings._refresh(repository, SETTINGS, lambda: False, Writes(), Mock(), lambda: True,
                             parallelism=lambda: 2)
     assert not vector_store.load(vector_store.cache_path(repository.path), _target(repository))
+
+
+def test_width_expiring_during_final_idle_check_cannot_skip_text_keys(repository, monkeypatch):
+    settings = replace(SETTINGS, input_bytes=4, query_template="{query}", document_template="{text}")
+    target = _target(repository, settings)
+    assert len(target.prompts) >= 3
+    width = [3]
+    observed = []
+
+    def select(limit):
+        observed.append(width[0])
+        return min(width[0], limit)
+
+    def idle():
+        width[0] = 1
+        return True
+
+    send = Mock(side_effect=lambda _, prompts, **kwargs: [VECTOR] * len(prompts))
+    monkeypatch.setattr(embeddings, "request_embeddings", send)
+    embeddings._refresh(repository, settings, lambda: False, Writes(), Mock(), idle, parallelism=select)
+    assert observed[:2] == [3, 1]
+    assert [call.args[1] for call in send.call_args_list] == [[p] for p in target.prompts.values()]
+
+
+@pytest.mark.parametrize("blocked", ["maintenance", "foreground"])
+def test_activity_during_batch_selection_blocks_new_dispatch(repository, monkeypatch, blocked):
+    writes, foreground = Writes(), Event()
+
+    def select(limit):
+        if blocked == "maintenance":
+            writes.drain()
+        else:
+            foreground.set()
+        return limit
+
+    send = Mock()
+    monkeypatch.setattr(embeddings, "request_embeddings", send)
+    with pytest.raises(embeddings._Pause):
+        embeddings._refresh(repository, SETTINGS, lambda: False, writes, Mock(), lambda: not foreground.is_set(),
+                            parallelism=select)
+    send.assert_not_called()
 
 
 def test_two_remaining_texts_do_not_imply_an_approved_pair(repository, monkeypatch):
@@ -274,7 +317,8 @@ def test_vector_cache_partitions_and_retirement(repository, monkeypatch):
     generate = Mock(return_value=[VECTOR])
     monkeypatch.setattr(embeddings, "request_embeddings", generate)
     _refresh(repository)
-    _refresh(repository, settings=replace(SETTINGS, pid=124, min_similarity=0.9))
+    _refresh(repository, settings=replace(SETTINGS, pid=124, min_similarity=0.9, image_min_similarity=0.0,
+                                          background_timeout_seconds=5))
     assert generate.call_count == 2
     replacement = replace(SETTINGS, digest="b" * 64)
     _refresh(repository, settings=replacement)
@@ -386,7 +430,7 @@ def test_busy_request_pauses_after_one_inflight_chunk_and_resume_skips_it(reposi
     revisions = []
 
     def generate(settings, prompts, *, timeout):
-        assert 0 < timeout <= 1.975 and len(prompts) == 1 and not writes.active
+        assert 0 < timeout <= settings.background_timeout_seconds and len(prompts) == 1 and not writes.active
         calls.append(prompts[0])
         started.set()
         assert release.wait(5)

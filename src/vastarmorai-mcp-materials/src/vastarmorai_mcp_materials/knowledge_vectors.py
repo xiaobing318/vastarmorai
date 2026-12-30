@@ -111,7 +111,8 @@ def _inputs(item: dict, index: int, settings: EmbeddingSettings,
             if permit and fragment.get("visual") and not excluded:
                 # Include the view and parser version. A replaced inline illustration
                 # must never reuse the embedding of its predecessor.
-                key = _digest(["png-2", permit, settings.digest, embedding_client.IMAGE_EDGE, item["digest"],
+                key = _digest(["png-2", permit, settings.digest, settings.image_template,
+                               embedding_client.IMAGE_EDGE, item["digest"],
                                item.get("relatedDigests", []), item["name"], index, fragment["location"]])
                 yield key, ""
             continue
@@ -173,8 +174,8 @@ def plan(revision: str, entries: dict[str, dict], settings: EmbeddingSettings,
                 permit = permits.key(revision, path, item, index)
                 if not permit:
                     continue
-                key = _digest(["official-png-2", permit, settings.digest, embedding_client.IMAGE_EDGE,
-                               fragment["sha256"], fragment["name"], fragment["location"]])
+                key = _digest(["official-png-2", permit, settings.digest, settings.image_template,
+                               embedding_client.IMAGE_EDGE, fragment["sha256"], fragment["name"], fragment["location"]])
                 prompts[key] = ""
                 images[key] = (path, index)
                 owners.setdefault(key, []).append((path, index))
@@ -193,7 +194,7 @@ class _EntryKeys:
         self.entries = OrderedDict()
 
     def get(self, scope: tuple, identity: str, item: dict, settings: EmbeddingSettings,
-            channels: tuple[str, ...], deadline: float, permits=pixel_access.NONE) -> tuple[tuple[int, str], ...]:
+            channels: tuple[str, ...], deadline: float, permits=pixel_access.NONE) -> tuple[tuple[int, str, bool], ...]:
         # database._read_pair verifies the complete pair before the snapshot is
         # admitted. Unstamped, ad hoc inputs never populate or reuse this cache.
         if not searchable(item):
@@ -216,8 +217,9 @@ class _EntryKeys:
                 raise TimeoutError
             permit = (permits.key(permits.revision, identity, item, index)
                       if item["fragments"][index].get("visual") else "")
-            digests = dict.fromkeys(key for key, _ in _inputs(item, index, settings, channels, omissions, permit))
-            chunks.extend((index, digest) for digest in digests)
+            # Only pixel inputs have no text. Keep the modality on cache hits, never the prompt or threshold.
+            digests = {key: not text for key, text in _inputs(item, index, settings, channels, omissions, permit)}
+            chunks.extend((index, digest, image) for digest, image in digests.items())
         result = tuple(chunks)
         if cacheable and 0 < len(result) <= self.limit and time.monotonic() < deadline:
             with self.lock:
@@ -278,7 +280,7 @@ def official_scores(settings: MaterialSettings, revision: str, vector: retrieval
         vectors = _read(cache_path(settings.database), requested.target, deadline)
         scores, fragments = {}, {}
         for key, value in retrieval.vector_scores(vector, vectors, vectors, deadline=deadline).items():
-            if value >= embedding.min_similarity:
+            if value >= embedding.image_threshold:
                 for path, index in requested.owners[key]:
                     scores[path] = max(scores.get(path, -1.0), value)
                     fragments[path, index] = value
@@ -307,8 +309,11 @@ def language_prompt(query: str, settings: EmbeddingSettings) -> str | None:
 def _corroborated(candidates, owners, values, embedding, channels, deadline, permits):
     # The language hint can inflate the score of unrelated Chinese documents.
     # Require independent views of the same eligible fragment above threshold.
-    accepted = {key for key, value in values.items() if value >= embedding.min_similarity}
-    matches = {owner for key in accepted for owner in owners[key]}
+    # First narrow the work. The channel-specific check below decides which views count.
+    minimum = embedding.min_similarity
+    if "image" in channels:
+        minimum = min(minimum, embedding.image_threshold)
+    matches = {owner for key, value in values.items() if value >= minimum for owner in owners[key]}
     scores, omissions = {}, {}
     for identity, index in matches:
         if time.monotonic() >= deadline:
@@ -319,8 +324,9 @@ def _corroborated(candidates, owners, values, embedding, channels, deadline, per
             omissions[identity] = _omissions(item)
         permit = permits.key(permits.revision, identity, item, index) if item["fragments"][index].get("visual") else ""
         for channel in channels:
+            threshold = embedding.image_threshold if channel == "image" else embedding.min_similarity
             for key, _ in _inputs(item, index, embedding, (channel,), omissions[identity], permit):
-                if key in accepted:
+                if values.get(key, -1) >= threshold:
                     evidence.setdefault(key, set()).add(channel)
         if len(evidence) >= 2 and len(set().union(*evidence.values())) >= 2:
             scores[identity, index] = max(values[key] for key in evidence)
@@ -343,13 +349,19 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
         if (("image" in channels or "copy" in channels)
                 and any(p.get("visual") for item in candidates.values() for p in item["fragments"])):
             permits = pixel_access.fetch(revision, deadline)
-        scope = revision, model, embedding.digest if "image" in channels else None, channels, permits.scope()
+        image_scope = None
+        if "image" in channels:
+            image_scope = embedding.digest, retrieval.prompt_digest(embedding.image_template)
+        scope = revision, model, image_scope, channels, permits.scope()
         owners = defaultdict(list)
+        images = set()
         for identity, item in candidates.items():
             if time.monotonic() >= deadline:
                 return {}
-            for index, key in _entry_keys.get(scope, identity, item, embedding, channels, deadline, permits):
+            for index, key, image in _entry_keys.get(scope, identity, item, embedding, channels, deadline, permits):
                 owners[key].append((identity, index))
+                if image:
+                    images.add(key)
         if not owners:
             return {}
         # A filtered read only needs the approved digest keys, never a full
@@ -364,7 +376,8 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
         vector, = embedding_client.request_embeddings(embedding, [prompt], timeout=deadline - time.monotonic())
         scores = {}
         for key, value in retrieval.vector_scores(vector, vectors, vectors, deadline=deadline).items():
-            if value >= embedding.min_similarity:
+            threshold = embedding.image_threshold if key in images else embedding.min_similarity
+            if value >= threshold:
                 for owner in owners[key]:
                     scores[owner] = max(scores.get(owner, -1.0), value)
         # Observation-only scores must not disable the existing English fallback for factual evidence.

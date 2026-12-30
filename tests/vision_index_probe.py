@@ -55,7 +55,8 @@ def observe(db, gateway):
                 stop.wait(0.25)
         else:
             return
-        data.update(run=run, settings=settings, pid=settings.pid)
+        data.update(run=run, settings=settings, pid=settings.pid, timeoutSeconds=settings.background_timeout_seconds)
+        budget = settings.background_timeout_seconds * 1_000_000_000
         log = db.parents[2] / "state/logs" / run / "supervisor.log"
         signature = active = captured = None
         while not stop.wait(0.01):
@@ -73,7 +74,7 @@ def observe(db, gateway):
                         active = int(wave) if (kind == b"sent" and int(pid) == settings.pid
                                                and 2 <= int(count) <= 7 and len(sent) == int(count)) else None
                 start = monotonic_ns()
-                if active and active != captured and data["start"] <= active <= start < active + 2_000_000_000:
+                if active and active != captured and data["start"] <= active <= start < active + budget:
                     slots = embedding_client.request_slots(settings)
                     end = monotonic_ns()
                     if not all(type(s) is dict for s in slots):
@@ -101,11 +102,11 @@ def observe(db, gateway):
 
 
 def _valid(row):
-    fields = {"width", "wave", "times", "sample", "busy", "total"}
+    fields = {"width", "wave", "times", "sample", "busy", "total", "timeoutSeconds"}
     if type(row) is not dict or row.keys() != fields:
         return False
-    n, wave, total = row["width"], row["wave"], row["total"]
-    if (not all(type(x) is int for x in (n, wave, total))
+    n, wave, total, seconds = row["width"], row["wave"], row["total"], row["timeoutSeconds"]
+    if (not all(type(x) is int for x in (n, wave, total, seconds)) or not 1 <= seconds <= 60
             or not (2 <= n <= 7 and n < total <= 65536 and 0 < wave < 2**63)):
         return False
     for key, length in (("busy", n), ("times", n), ("sample", 2)):
@@ -116,12 +117,13 @@ def _valid(row):
     start, end = row["sample"]
     return (type(start) is int and type(end) is int and all(
         type(t) is list and len(t) == 3 and all(type(v) is int for v in t)
-        and wave < t[0] <= start < end <= t[1] <= t[2] <= wave + 2_000_000_000 for t in row["times"]))
+        and wave < t[0] <= start < end <= t[1] <= t[2] <= wave + seconds * 1_000_000_000 for t in row["times"]))
 
 
 def confirmed(rows):
     """Recheck the timings and unique slot numbers on import, without IDs or paths."""
     if (type(rows) is not list or len(rows) > 6 or not all(map(_valid, rows))
+            or len({r["timeoutSeconds"] for r in rows}) > 1
             or len({r["width"] for r in rows}) != len(rows) or len({r["wave"] for r in rows}) != len(rows)):
         raise ValueError("嵌入校准波次、时序或槽位无效")
     return {r["width"] for r in rows}
@@ -158,7 +160,7 @@ def evidence(data, root):
         lanes = [sorted((t, k) for t, k, j, _ in events if j == i) for i in range(n)]
         if not all([kind for _, kind in lane] == [b"sent", b"headers", b"complete"] for lane in lanes):
             continue
-        row = dict(width=n, wave=wave, times=[[t for t, _ in lane] for lane in lanes],
+        row = dict(width=n, wave=wave, timeoutSeconds=data["timeoutSeconds"], times=[[t for t, _ in lane] for lane in lanes],
                    sample=[start, end], total=len(rows), busy=[s[0] for s in rows if s[1]])
         if _valid(row):
             accepted[n] = row

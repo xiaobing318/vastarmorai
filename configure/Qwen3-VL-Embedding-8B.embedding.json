@@ -1,0 +1,11 @@
+{
+  "$schema": "./embedding.schema.json",
+  "model": "Qwen3-VL-Embedding-8B",
+  "queryTemplate": "{query}",
+  "documentTemplate": "{title}\n{text}",
+  "imageTemplate": "{image}",
+  "minSimilarity": 0.73,
+  "imageMinSimilarity": 0.7,
+  "inputBytes": 2000,
+  "backgroundTimeoutSeconds": 8
+}

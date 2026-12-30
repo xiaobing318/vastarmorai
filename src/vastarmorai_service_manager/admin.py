@@ -6,6 +6,7 @@ import hmac
 import json
 import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from functools import cached_property
 from pathlib import Path
@@ -257,6 +258,7 @@ class AdminAPI:
         except (ValueError, OSError, RuntimeError):
             raise AdminError(503, "settings_unavailable") from None
         states = await run_in_threadpool(self.controller.admin_snapshot)
+        sampled_at = time.time()
         configured = {service["id"]: service for service in snapshot["instances"]}
         rows = []
         for service_id in dict.fromkeys([*configured, *states]):
@@ -275,10 +277,12 @@ class AdminAPI:
                 service = desired
                 configuration_status = "current" if service_id in states else "pendingRestart"
             rows.append({**service, "configurationStatus": configuration_status,
+                         "restarts": current.get("restarts", 0),
                          "status": current.get("status", "stopped"),
                          "port": current.get("port"), "lastAction": current.get("lastAction", ""),
                          "effectiveSettings": current.get("effectiveSettings"), "error": current.get("error")})
         return JSONResponse({
+            "snapshotAt": sampled_at,
             "materialsStatus": await self.live_peer.materials_status() if self.live_peer else "unknown",
             "revision": snapshot["revision"], "configuredKeys": snapshot["configuredKeys"], "services": rows,
             "autoEngineCatalog": [{key: item[key] for key in ("id", "label", "scope")}

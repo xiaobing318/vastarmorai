@@ -22,12 +22,15 @@ from functools import lru_cache
 from pathlib import Path
 
 import psutil
+from vastarmorai_mcp_runtime.paths import checked_path
 
 from ..config import LauncherConfig
 from ..preset import MODEL_PATH_KEYS, PRESET_LINE
+from ..resource_capability import external_config
 from . import embedding_model, vision_model
 
 _PCI = Path("/sys/bus/pci/devices")
+_KFD = Path("/sys/class/kfd/kfd")
 _CPU = Path("/sys/devices/system/cpu")
 _CGROUP = Path("/sys/fs/cgroup")
 _MEMBERSHIP = Path("/proc/self/cgroup")
@@ -55,6 +58,7 @@ class Profile:
     kv_unified: bool
     fit_mib: Estimate = ()
     card_fingerprint: str = ""
+    reserve: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,8 +162,13 @@ def _run(argv: list[str], cancelled: Callable[[], bool], *, backend: Path | None
         return output.decode("utf-8")
 
 
+def local_tool(path: Path) -> bool:
+    """GPU probes and diagnostics accept regular files but reject symbolic links."""
+    return not path.is_symlink() and path.is_file()
+
+
 def _version(tool: Path, cancelled: Callable[[], bool]) -> str:
-    if tool.is_symlink() or not tool.is_file():
+    if not local_tool(tool):
         raise ValueError("缺少同目录本机工具")
     matches = _VERSION.findall(_run([str(tool), "--version"], cancelled))
     if len(matches) != 1:
@@ -173,6 +182,49 @@ def _number(value: str, limit: int = 2**63 - 1) -> int:
     return int(value)
 
 
+def fit_targets(value: str, count: int) -> tuple[int, ...]:
+    """llama.cpp accepts comma or slash separators and broadcasts one MiB target."""
+    parts = re.split(r"[,/]", value)
+    if not 1 <= count <= 64 or len(parts) not in (1, count):
+        raise ValueError("fit-target 数量与可见显卡数量不一致")
+    targets = tuple(_number(part.strip(), 2**31 - 1) for part in parts)
+    return targets * count if len(parts) == 1 else targets
+
+
+def resource_arguments(arguments: list[str]) -> tuple[str | None, list[str]]:
+    """Mirror the native router's option boundaries for known, capacity-safe arguments.
+
+    common/arg.cpp parses separate tokens, including when a value resembles a
+    flag. Unknown arity could hide a fit override, so it precludes admission.
+    """
+    switches = {"--metrics", "--slots", "--no-slots", "--offline", "--log-disable",
+                "--models-autoload", "--no-models-autoload", "--reasoning-preserve", "--no-reasoning-preserve"}
+    with_value = {"--models-max", "--models-memory-margin", "--sleep-idle-seconds", "--tags",
+                  "--verbosity", "--log-verbosity", "-lv", "--threads", "-t", "--temp", "--temperature",
+                  "--reasoning", "-rea", "--reasoning-format", "--reasoning-effort", "--reasoning-budget"}
+    sensitive = {"--api-key", "--api-key-file", "--log-file"}
+    target = None
+    tuning = []
+    options = iter(arguments)
+    for item in options:
+        flag = item.replace("_", "-") if item.startswith("--") else item
+        if flag in switches:
+            tuning.append(flag)
+            continue
+        if flag not in with_value | sensitive | {"-fitt", "--fit-target"}:
+            raise ValueError("无法核对主模型启动参数及显存余量")
+        value = next(options, None)
+        if value is None:
+            raise ValueError("主模型启动参数缺少值")
+        if flag in {"-fitt", "--fit-target"}:
+            if target is not None:
+                raise ValueError("主模型启动参数重复指定 fit-target")
+            target = value
+        elif flag not in sensitive:
+            tuning.extend((flag, value))
+    return target, tuning
+
+
 def _read(path: Path) -> str:
     return path.read_text(encoding="ascii").strip()
 
@@ -182,14 +234,19 @@ def _card_fingerprint(pci: tuple[str, ...]) -> str:
     return hashlib.sha256(json.dumps(identities).encode()).hexdigest()
 
 
-def _cards(executable: Path, cancelled: Callable[[], bool]):
-    from ..supervisor import role_command
-
+def hip_backend(executable: Path) -> Path:
     if os.environ.get("GGML_CUDA_DEVICES") or os.environ.get("GGML_BACKEND_PATH"):
         raise ValueError("无法验证虚拟或外部设备的独占映射")
     backend = executable.with_name("libggml-hip.so")
-    if backend.is_symlink() or not backend.is_file():
+    if not local_tool(backend):
         raise ValueError("缺少本机 HIP 后端")
+    return backend
+
+
+def _cards(executable: Path, cancelled: Callable[[], bool]):
+    from ..supervisor import role_command
+
+    backend = hip_backend(executable)
     command = role_command("_vision_hip")
     if not getattr(sys, "frozen", False):
         command[1:1] = ["-I", "-B"]
@@ -226,12 +283,13 @@ def _cards(executable: Path, cancelled: Callable[[], bool]):
     return names, pci, tuple(capacities), driver, _card_fingerprint(pci)
 
 
-def _settings(config: LauncherConfig) -> tuple[dict[str, str], list[str]]:
+def _settings(config: LauncherConfig, snapshot: Path | None = None) -> tuple[dict[str, str], list[str]]:
     # Only support pinned pool sizes. Ambiguous aliases, inherited presets or
     # overrides must not cause us to treat a requested size as measured capacity.
     values = {}
     section = ""
-    settings = config.render_preset(validate_files=False)
+    settings = (checked_path(snapshot).read_text(encoding="utf-8-sig") if snapshot is not None
+                else config.render_preset(validate_files=False))
     name = vision_model.preset_name(settings)
     for line in settings.splitlines():
         line = re.split(r"[#;]", line, maxsplit=1)[0].strip()
@@ -244,30 +302,24 @@ def _settings(config: LauncherConfig) -> tuple[dict[str, str], list[str]]:
             if not entry or entry[1] in values:
                 raise ValueError("模型参数无效或重复")
             values[entry[1]] = entry[3]
-    if (not values.get("model") or values.get("n-gpu-layers") != "all"
-            or values.get("fit") != "off" or values.get("kv-unified") not in {"true", "false"}
+    if (not values.get("model") or values.get("split-mode", "layer") != "layer"
+            or (values.get("fit"), values.get("n-gpu-layers")) not in {("on", "auto"), ("on", "all"), ("off", "all")}
+            or values.get("kv-unified") not in {"true", "false"}
             or not all(_number(values.get(k, ""), 2**31 - 1) for k in _CAPACITY)):
-        raise ValueError("无法确认模型的固定 GPU 容量")
-    overrides = {"-c", "--ctx-size", "-np", "--parallel", "-kvu", "--kv-unified", "-no-kvu",
-                 "--no-kv-unified", "--kv-unified-per-slot", "-ngl", "--gpu-layers", "--n-gpu-layers"}
+        raise ValueError("无法确认模型的 GPU 分层方式或上下文容量")
     env_keys = {"LLAMA_ARG_CTX_SIZE", "LLAMA_ARG_N_PARALLEL", "LLAMA_ARG_KV_UNIFIED",
-                "LLAMA_ARG_KV_UNIFIED_PER_SLOT", "LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_FIT"}
-    if env_keys.intersection(os.environ):
+                "LLAMA_ARG_KV_UNIFIED_PER_SLOT", "LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_FIT",
+                "LLAMA_ARG_FIT_TARGET", "LLAMA_ARG_DEVICE", "LLAMA_ARG_SPLIT_MODE", "LLAMA_ARG_BATCH",
+                "LLAMA_ARG_UBATCH", "LLAMA_ARG_TENSOR_SPLIT", "LLAMA_ARG_OVERRIDE_TENSOR", "LLAMA_ARG_RPC",
+                "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_OFFLOAD", "LLAMA_ARG_NO_MMPROJ_OFFLOAD"}
+    if env_keys.intersection(os.environ) or external_config(os.environ):
         raise ValueError("无法核对环境覆盖的模型容量")
-    if (env_keys | {"c", "np", "kvu", "no-kvu", "no-kv-unified", "ngl", "gpu-layers"}).intersection(values):
+    if (env_keys | {"c", "np", "kvu", "no-kvu", "no-kv-unified", "ngl", "gpu-layers", "kv-unified-per-slot",
+                    "sm", "dev", "device", "rpc", "fitt", "b", "ub"}).intersection(values):
         raise ValueError("模型容量参数有歧义")
-    args = []
-    options = iter(config.raw["llamaServer"]["arguments"])
-    for item in options:
-        flag, sep, _ = item.partition("=")
-        flag = flag.replace("_", "-")
-        if flag in overrides:
-            raise ValueError("无法核对启动参数覆盖的模型容量")
-        if flag in {"--api-key", "--api-key-file", "--log-file"}:
-            if not sep:
-                next(options, None)
-            continue
-        args.append(item)
+    target, args = resource_arguments(config.raw["llamaServer"]["arguments"])
+    if target is not None:
+        values["fit-target"] = target
     return values, args
 
 
@@ -287,8 +339,13 @@ def _estimate(executable: Path, build: str, devices: tuple[str, ...], values: di
             "--flash-attn", flash]
     for key in _CAPACITY:
         argv.extend(["--" + key, str(_number(values[key], 2**31 - 1))])
+    return parse_estimate(_run(argv, cancelled), devices)
+
+
+def parse_estimate(output: str, devices: tuple[str, ...]) -> Estimate:
+    """Decode --fit-print on rows as model, context and compute MiB, in device order."""
     rows = {}
-    for line in _run(argv, cancelled).splitlines():
+    for line in output.splitlines():
         fields = line.split()
         if not fields:
             continue
@@ -301,16 +358,57 @@ def _estimate(executable: Path, build: str, devices: tuple[str, ...], values: di
     return tuple((name, *rows[name]) for name in expected)
 
 
-def profile(config: LauncherConfig, cancelled: Callable[[], bool], *, estimate: bool = False) -> Profile:
+def kfd_buses() -> dict[str, str]:
+    """Join KFD process accounting to HIP by physical PCI address, never by ordinal."""
+    result = {}
+    for node in (_KFD / "topology/nodes").iterdir():
+        gpu = _read(node / "gpu_id")
+        if not _number(gpu):
+            continue
+        props = dict(line.split() for line in _read(node / "properties").splitlines())
+        location = _number(props.get("location_id", ""), 0xffff)
+        domain = _number(props.get("domain", ""), 0xffff)
+        bus = f"{domain:04x}:{location >> 8:02x}:{(location >> 3) & 31:02x}.{location & 7}"
+        if gpu in result or bus in result.values():
+            raise ValueError("无法唯一确定 KFD 设备")
+        result[gpu] = bus
+    return result
+
+
+def allocation(worker, pci: tuple[str, ...]) -> tuple[int, ...]:
+    """Bind a resident worker's idle allocation, including layers and projector, in HIP order.
+
+    Fit can choose a different split on every launch. Native estimates cannot stand in for
+    the actual split. Keep exact byte counts so additional buffers invalidate old grants.
+    """
+    if not worker or not vision_model.alive(worker):
+        raise ValueError("无法确认主模型进程")
+    buses = kfd_buses()
+    used = {}
+    for entry in (_KFD / "proc" / str(worker[1])).glob("vram_*"):
+        bus = buses.get(entry.name[5:])
+        size = _number(_read(entry))
+        if not bus or size and bus not in pci:
+            raise ValueError("主模型进程的显卡与可见设备不一致")
+        used[bus] = size
+    if not set(pci).issubset(used) or not any(used.values()) or not vision_model.alive(worker):
+        raise ValueError("无法核实主模型进程的逐卡显存分配")
+    return tuple(used[bus] for bus in pci)
+
+
+def profile(config: LauncherConfig, cancelled: Callable[[], bool], *, estimate: bool = False,
+            snapshot: Path | None = None) -> Profile:
     """One-time probe, called off the event loop. Calibration alone requests the advisory fit."""
     if cancelled():
         raise CancelledError
     if sys.platform != "linux" or config.executable.name != "llama-server" or not config.executable.is_absolute():
         raise ValueError("当前平台缺少可核验的本机 ROCm 资源探测")
     try:
-        values, args = _settings(config)
+        values, args = _settings(config, snapshot)
         build = _version(config.executable, cancelled)
         names, pci, total, driver, cards = _cards(config.executable, cancelled)
+        target = values.get("fit-target", "0" if values["fit"] == "off" else "")
+        reserve = tuple(v * _MIB for v in fit_targets(target, len(names)))
         tuning = {k: v for k, v in values.items() if k not in MODEL_PATH_KEYS and k not in
                   {"api-key", "api-key-file", "log-file"}}
         data = [build, driver, names, pci, total, cards, tuning, args]
@@ -325,7 +423,7 @@ def profile(config: LauncherConfig, cancelled: Callable[[], bool], *, estimate: 
         if cancelled():
             raise CancelledError
         return Profile(fingerprint, build, driver, names, pci, total, int(values["ctx-size"]),
-                       int(values["parallel"]), values["kv-unified"] == "true", fit, cards)
+                       int(values["parallel"]), values["kv-unified"] == "true", fit, cards, reserve)
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ValueError("无法核实本机设备、驱动或模型预设") from exc
 

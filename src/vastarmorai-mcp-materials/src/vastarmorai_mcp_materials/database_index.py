@@ -258,17 +258,16 @@ class DatabaseIndex(MaterialIndex):
                 vector, = request_embeddings(settings, [prompt], timeout=remaining)
                 eligible = tuple(paths)
                 scores = retrieval.vector_scores(vector, eligible, ready.vectors, deadline=deadline)
+                images = {}
                 if snapshot.official and settings.vision:
                     revision = f"{self._uuid}:{snapshot.version}:{snapshot.epoch}"
                     images = knowledge_vectors.official_scores(
                         self.settings, revision, vector, eligible, snapshot.official, deadline,
                     )
-                    for path, score in images.items():
-                        if path in scores:
-                            scores[path] = max(scores[path], score)
-                return scores
+                return retrieval.qualified_scores(scores, images, settings)
 
-            hits = retrieval.hybrid_hits(candidates, scope, lexical, score, settings.min_similarity, deadline=deadline)
+            # Already thresholded per modality. A lower image score must survive rank fusion.
+            hits = retrieval.hybrid_hits(candidates, scope, lexical, score, 0, deadline=deadline)
             if (time.monotonic() < deadline and self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
                     and settings == current_embedding(self.settings) and time.monotonic() < deadline):
                 return hits

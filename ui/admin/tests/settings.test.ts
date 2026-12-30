@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { adminServer } from './vite-unit.ts';
-import { adminReadTimeoutMs, api, canEditSettings, canRunAction, copySettings, passwordError, sameSettings, type Service } from '../src/api.ts';
+import { adminReadTimeoutMs, api, canEditSettings, canRunAction, copySettings, passwordError, sameSettings, settingsImpact, type Service } from '../src/api.ts';
 import { canDecide, filterReviews, groupReviews, reviewTotals } from '../src/material-reviews.ts';
 import type { Reviews } from '../src/materials.ts';
 
@@ -162,12 +162,13 @@ test('auto order uses ordered value equality and drafts do not share the running
 test('external additions wait for full restart and removed instances can only be stopped while running', () => {
   const current: Service = {
     id: 'extra-websearch', type: 'websearch', status: 'running', preferredPort: 31814, port: 31816,
-    enabled: true, settings: {provider:'auto'}, effectiveSettings: {provider:'auto'}
+    enabled: true, restarts: 0, settings: {provider:'auto'}, effectiveSettings: {provider:'auto'}
   };
   const available = (service: Service) => (['start','stop','restart'] as const)
     .filter(action => canRunAction(service, action));
   assert.equal(canEditSettings(current), true);
   assert.deepEqual(available(current), ['stop','restart']);
+  for (const status of ['starting', 'stopping', 'unknown']) assert.deepEqual(available({...current, status}), []);
   const removed: Service = {...current, configurationStatus:'removed'};
   assert.equal(canEditSettings(removed), false);
   assert.deepEqual(available(removed), ['stop']);
@@ -175,6 +176,33 @@ test('external additions wait for full restart and removed instances can only be
   const pending: Service = {...current,status:'stopped',configurationStatus:'pendingRestart'};
   assert.equal(canEditSettings(pending), false);
   assert.deepEqual(available(pending), []);
+});
+
+test('shared key impact uses saved providers and distinguishes conditional restarts', () => {
+  const first: Service = {
+    id: 'first', type: 'websearch', status: 'running', preferredPort: 31814, port: 31814,
+    enabled: true, restarts: 0, settings: {provider:'brave'}, effectiveSettings: {provider:'brave'},
+  };
+  const other = {provider:'exa'};
+  const rows: Service[] = [
+    first,
+    {...first, id: 'saved', effectiveSettings: other},
+    {...first, id: 'runtime', settings: other},
+    {...first, id: 'replaced', configurationStatus: 'typeChanged'},
+    {...first, id: 'removed', configurationStatus: 'removed'},
+    {...first, id: 'new', configurationStatus: 'pendingRestart'},
+    {...first, id: 'failed', status: 'failed'},
+    {...first, id: 'disabled', status: 'failed', enabled: false},
+  ];
+  assert.deepEqual(settingsImpact(rows, first, first.settings, true), {
+    restarts: [], ifKeyChanges: ['first', 'saved'], retries: ['failed'],
+  });
+  assert.deepEqual(settingsImpact(rows, first, other, true), {
+    restarts: ['first'], ifKeyChanges: ['runtime'], retries: [],
+  });
+  assert.deepEqual(settingsImpact(rows, rows[1], rows[1].settings, false), {
+    restarts: ['saved'], ifKeyChanges: [], retries: [],
+  });
 });
 
 test('changing the configured type leaves only the old running instance stoppable', () => {
@@ -267,6 +295,41 @@ test('analysis concurrency is optional, localized and read-only even before sett
   });
   assert.match(building, /CPU selected.*Waiting for foreground requests or material updates.*background inference slot/s);
   assert.doesNotMatch(building, /等待|指定/);
+  const placement = { hybridStatus: 'ready', embeddingDevice: 'ROCm0,ROCm2（15层，投影 CPU）',
+    embeddingReason: '显存余量不足，已减少 GPU 负载' };
+  assert.match(schedule({}, 'en', true, 'ready', true, placement),
+    /ROCm0,ROCm2 \(15 layers, projector on CPU\).*GPU offload was reduced/s);
+  assert.ok(schedule({}, 'zh', true, 'ready', true, placement).includes(placement.embeddingDevice));
+  const cpu = (embeddingReason: string) => schedule({}, 'en', true, 'ready', true, {
+    hybridStatus: 'ready', embeddingDevice: 'CPU', embeddingReason,
+  });
+  assert.match(cpu('显存估算失败，改用 CPU（保留主模型显存余量后，没有可安全卸载的嵌入层）'),
+    /Using the CPU. No embedding layers fit/);
+  assert.match(cpu('显存估算失败，改用 CPU（主模型驻留后 0000:03:00.0 空闲显存 1999 MiB，低于预留 2048 MiB）'),
+    /0000:03:00.0 has 1999 MiB free.*2048 MiB reserve/);
+  assert.match(cpu('GPU 加载、探测或运行失败（TimeoutError），改用 CPU'), /failed \(TimeoutError\). Using the CPU/);
+  for (const [reason, expected] of [
+    ['无法核对主模型启动参数及显存余量', 'main model startup options'],
+    ['显存拟合返回的多卡切分无效', 'invalid multi-GPU split'],
+    ['推理设备与 HIP 映射不一致', 'HIP mapping'],
+    ['降档前设备或主模型显存余量已变化', 'reduced allocation'],
+  ]) {
+    const original = '显存估算失败，改用 CPU（' + reason + '）';
+    const english = cpu(original);
+    assert.ok(english.includes('Using the CPU.') && english.includes(expected) && !english.includes(reason));
+    assert.ok(schedule({}, 'zh', true, 'ready', true, {
+      hybridStatus: 'ready', embeddingDevice: 'CPU', embeddingReason: original,
+    }).includes(original));
+  }
+  assert.match(cpu('显存余量不足，改用 CPU'), /Insufficient GPU memory. Using the CPU/);
+  for (const original of ['显存估算失败，改用 CPU（新的诊断）', '其他设备问题，改用 CPU']) {
+    const english = cpu(original);
+    assert.match(english, /Using the CPU.*Check the service logs/);
+    assert.doesNotMatch(english, /新的诊断|其他设备问题|改用 CPU/);
+    assert.ok(schedule({}, 'zh', true, 'ready', true, {
+      hybridStatus: 'ready', embeddingDevice: 'CPU', embeddingReason: original,
+    }).includes(original));
+  }
   const waiting = '等待当前资料版本的索引就绪';
   const cutover = { hybridStatus: 'waiting', indexProgress: { done: 0, total: 0, reason: waiting } };
   const english = schedule({}, 'en', true, 'ready', true, cutover);
@@ -555,18 +618,19 @@ test('the MCP workspace lists every instance in API order and renders editable o
   const { default: McpServers } = await vite.ssrLoadModule('/src/McpServers.svelte');
   const base: Service = {
     id: 'disabled', type: 'websearch', enabled: false, status: 'stopped',
-    settings: { provider: 'auto' }, preferredPort: 31814, port: null, effectiveSettings: null,
+    settings: { provider: 'auto' }, preferredPort: 31814, port: null, effectiveSettings: null, restarts: 0,
   };
   const services: Service[] = [
     base,
-    { ...base, id: 'removed', configurationStatus: 'removed', status: 'running', port: 31900 },
+    { ...base, id: 'removed', configurationStatus: 'removed', status: 'running', port: 31900, restarts: 3, lastAction: 'restart', error: 'offline' },
     { ...base, id: 'pending', configurationStatus: 'pendingRestart' },
     { ...base, id: 'changed', configurationStatus: 'typeChanged', configuredType: 'materials' },
   ];
-  function detail(selectedId: string | null, instances = services, language: 'zh' | 'en' = 'en'): string {
+  function detail(selectedId: string | null, instances = services, language: 'zh' | 'en' = 'en', outdated = false): string {
     return render(McpServers, { props: {
-      list: { services: instances, revision: '1', configuredKeys: {}, autoEngineCatalog: [], defaultAutoEngineOrder: [] },
-      selectedId, busy: false,
+      list: { services: instances, snapshotAt: 1234, materialsStatus: 'ok', revision: '1', configuredKeys: {},
+        autoEngineCatalog: [], defaultAutoEngineOrder: [] },
+      selectedId, busy: false, outdated,
       t: (zh: string, en: string) => language === 'zh' ? zh : en,
     } }).body;
   }
@@ -574,7 +638,13 @@ test('the MCP workspace lists every instance in API order and renders editable o
   const editable = detail('disabled');
   assert.deepEqual([...editable.matchAll(/id="mcp-instance-([^"]+)"/g)].map(match => match[1]),
     services.map(service => service.id));
-  assert.match(editable, /Save and apply/);
+  assert.match(editable, /1 \/ 4 running.*Materials lookup · Healthy/s);
+  assert.match(editable, /Stopped · —.*Recovery attempts 0.*Running · 31900.*Recovery attempts 3/s);
+  assert.match(editable, /Start.*Stop.*Restart.*Preferred port.*31814.*Starts on launch.*Disabled.*Last action.*Save and apply/s);
+  assert.match(detail('removed'), /Last action.*Restart.*offline/s);
+  const outdated = detail('removed', services, 'en', true);
+  assert.match(outdated, /Materials lookup · Unknown/);
+  assert.equal([...outdated.matchAll(/<button[^>]*disabled/g)].length, 3);
   assert.match(editable, /No general-purpose engine passed.*without a proxy or an API key.*configured API key.*web_open.*web_find/s);
   assert.match(detail('disabled', services, 'zh'), /尚无通过直连质量验证的通用免密引擎.*已配置 API 密钥的后端.*web_open.*web_find/s);
   assert.doesNotMatch(editable, /name="fallbackToFree"/);
@@ -594,7 +664,7 @@ test('the MCP workspace lists every instance in API order and renders editable o
     const readonly = detail(id);
     assert.ok(readonly.includes(reason));
     assert.doesNotMatch(readonly, /<form\b/);
-    assert.ok(readonly.includes(id === 'removed' ? '<dd>31900</dd>' : '<dd>—</dd>'));
+    assert.equal([...readonly.matchAll(/<button[^>]*disabled/g)].length, id === 'removed' ? 2 : 3);
   }
   assert.match(detail(null, []), /No MCP instances are available/);
 });

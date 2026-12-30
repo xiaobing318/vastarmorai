@@ -237,7 +237,7 @@ class Layout:
                     or not all(isinstance(name, str) for name in document["managedFiles"])
                     or not isinstance(previous, dict) or KEYS not in previous
                     or not all(valid_digest(value) for value in previous.values())):
-                raise ValueError("数据布局或应用版本不兼容，未改写用户数据")
+                raise ValueError("数据布局或应用版本不兼容，未改写用户数据，请选择新的空目录初始化")
             if document.get("managedPaths") != self.managed:
                 raise ValueError("应用目录与初始化记录不一致，请先恢复原有的用户目录设置")
             profiles = document["profiles"]
@@ -262,7 +262,7 @@ class Layout:
         if pending is None:
             return
         if pending.get("configurationVersion") != CONFIGURATION_VERSION:
-            raise ValueError("待恢复的布局版本不兼容，未改写用户数据")
+            raise ValueError("待恢复的布局版本不兼容，未改写用户数据，请选择新的空目录初始化")
         token = pending.get("id")
         if (not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token)
                 or pending.get("roots") != {k: str(v) for k, v in self.roots.items()}):
@@ -407,7 +407,7 @@ class Layout:
                 # 卸载后保留的预设或资料即使与模板相同，也不能接管或覆盖。
                 if key.startswith(RESOURCE_PREFIXES):
                     continue
-                raise ValueError(f"用户文件已存在且缺少布局记录：{key}")
+                raise ValueError(f"用户文件已存在且缺少布局记录，请选择新的空目录初始化：{key}")
             new = digest(source) if isinstance(source, Path) else hashlib.sha256(source).hexdigest()
             if new is None:
                 raise ValueError(f"缺少安装资源：{key}")
@@ -491,13 +491,9 @@ def _prepare(layout: Layout, config: Path, *, default: bool, allow_repair: bool 
 
     with layout.locked():
         require_managed_config(config, layout.user)
-        if checked_path(layout.locations(config)[0] / "materials.import.json").exists():
-            from .materials_sync.import_materials import recover_import_locked
-
-            with state.LauncherLock(state.state_dir(config)):
-                recover_import_locked(config)
         seeded = CONFIG in layout.previous.get("templates", {})
-        if seeded or not default:
+        pending_import = checked_path(layout.locations(config)[0] / "materials.import.json").exists()
+        if seeded or not default or pending_import:
             raw = read_json(config)
             try:
                 validate_configuration_data(raw)
@@ -507,6 +503,12 @@ def _prepare(layout: Layout, config: Path, *, default: bool, allow_repair: bool 
                     # and resource updates until it saves a valid configuration.
                     return
                 raise
+        # Import recovery may replace files. Establish format compatibility first.
+        if pending_import:
+            from .materials_sync.import_materials import recover_import_locked
+
+            with state.LauncherLock(state.state_dir(config)):
+                recover_import_locked(config)
         validate_keys(layout.target(KEYS))
         refresh = layout.previous.get("applicationVersion") != __version__
         validate_data(layout.locations(config)[0], full=refresh)

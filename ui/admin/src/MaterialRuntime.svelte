@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { runtimeMessage, stageLabel, unreleasedWarning } from './material-settings';
+  import { embeddingDevice, runtimeMessage, stageLabel, unreleasedWarning } from './material-settings';
   import type { Localize } from './api';
   import { label, schedulingReason, type Overview } from './materials';
 
@@ -62,7 +62,7 @@
     {#if overview && hybridStatus && hybridStatus !== 'disabled'}
       <span class="embedding quiet">
         <span>{t('嵌入模型', 'Embedding model')} <strong>{overview.embeddingModel || '—'}</strong></span>
-        <span>{t('设备', 'Device')} <strong>{overview.embeddingDevice || '—'}</strong></span>
+        <span>{t('设备', 'Device')} <strong>{embeddingDevice(overview.embeddingDevice, t)}</strong></span>
         <span>{t('向量维度', 'Dimensions')} <strong>{overview.embeddingDimensions || t('未知', 'Unknown')}</strong></span>
         {#if index && index.revision === overview.revision && index.officialImageTotal != null && index.officialImageDone != null}
           <span>{t('官网图像索引', 'Official image index')} <strong>{index.officialImageDone} / {index.officialImageTotal}</strong></span>

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import http.client
+import json
 import logging
 import os
 import secrets
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -18,7 +22,7 @@ from typing import TYPE_CHECKING
 import httpx
 import psutil
 from vastarmorai_mcp_materials.config import EmbeddingSettings
-from vastarmorai_mcp_materials.embedding_client import probe_embeddings, router_request
+from vastarmorai_mcp_materials.embedding_client import observe_cancelled, probe_embeddings, router_request
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import lifecycle_gate, processes, state
@@ -31,12 +35,16 @@ if TYPE_CHECKING:
     from ..supervisor import Supervisor
     from .activity import IdleGate
     from .embedding_model import Preset
+    from .embedding_placement import Placement
     from .scheduler import Scheduler
+
+
+_HEALTH_INTERVAL = 5
 
 
 @contextmanager
 def private_router(config: LauncherConfig, preset: Preset, port: int, directory: Path,
-                   device: str | None) -> Iterator[tuple[list[str], Path, Path]]:
+                   device: Placement | None) -> Iterator[tuple[list[str], Path, Path]]:
     """Keep the key file and managed preset scoped to one router generation."""
     from .embedding_model import server_args
 
@@ -107,35 +115,65 @@ def _wait_ready(child: processes.ManagedProcess, settings: EmbeddingSettings,
     raise TimeoutError("嵌入服务启动超时")
 
 
+class _MainChanged(RuntimeError):
+    """A previous allocation no longer describes the resident chat process."""
+
+
 class _HealthMonitor:
     """Watch the exact model generation, including while indexing is paused."""
 
     def __init__(self, child: processes.ManagedProcess, settings: EmbeddingSettings,
                  worker: tuple[int, int, float], gate: IdleGate,
-                 background: Callable[[], None] | None = None, *, verified: Callable[[], None] | None = None):
+                 *, verified: Callable[[], None] | None = None):
         self.child = child
         self.settings = settings
         self.worker = worker
         self.gate = gate
-        self.background = background
+        self.failure: Exception | None = None
         self.verified = verified
-        self._next = time.monotonic() + 5
+        self._next = time.monotonic() + _HEALTH_INTERVAL
         self._failures = 0
 
+    @contextmanager
+    def watch(self, stop: threading.Event) -> Iterator[None]:
+        # Indexing can take many minutes. Health checks own a separate IdleGate
+        # because the gate's event loop must stay on a single thread.
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                while not done.wait(max(0, self._next - time.monotonic())) and not stop.is_set():
+                    self()
+            except Exception as exc:
+                self.failure = exc
+            finally:
+                self.gate.close()
+
+        thread = threading.Thread(target=run, name="embedding-health", daemon=True)
+        thread.start()
+        try:
+            yield
+        except CancelledError:
+            if self.failure is None:
+                raise
+        finally:
+            done.set()
+            thread.join()
+        if self.failure is not None:
+            raise self.failure
+
     def __call__(self) -> None:
-        if self.background is not None:
-            self.background()
         now = time.monotonic()
         if now < self._next:
             return
-        self._next = now + 5
+        self._next = now + _HEALTH_INTERVAL
         try:
             if _resident(self.child, self.settings) != self.worker:
                 raise RuntimeError("嵌入模型进程已更改")
-            self._failures = 0
             if self.verified is not None:
                 self.verified()
-        except (OSError, http.client.HTTPException) as exc:
+            self._failures = 0
+        except (OSError, http.client.HTTPException, httpx.TimeoutException) as exc:
             # Saturated foreground traffic may delay a probe.
             self._failures = self._failures + 1 if self.gate.ready(1) else 0
             if self._failures >= 3:
@@ -164,6 +202,8 @@ class EmbeddingRuntime:
         self._knowledge_waiting = 0.0
         self._indexed_revision = None
         self._image_retry = 0.0
+        self._target: tuple[EmbeddingSettings, tuple[int, int, float]] | None = None
+        self._main_workers: dict[str, tuple[int, int, float]] = {}
         self._resource_limits: dict[str, int] = {}
         self._resource_generation = secrets.token_hex(6)
         self._placement("", "", 0, "")
@@ -173,6 +213,7 @@ class EmbeddingRuntime:
                    *, limits: dict[str, int] | None = None) -> None:
         with self._lock:
             if not digest:
+                self._target = None
                 self._resource_limits = dict(limits or {})
                 if limits is not None:
                     # The resource database can outlive a supervisor run.
@@ -207,6 +248,14 @@ class EmbeddingRuntime:
             return {"hybridStatus": self.status, "indexProgress": dict(self.progress),
                     "_indexedRevision": self._indexed_revision,
                     "knowledgeIndex": dict(self._knowledge) or None, **self._details}
+
+    def resource_target(self) -> tuple[str, EmbeddingSettings, tuple[int, int, float]] | None:
+        """Private sampler input. Never include the router capability in the public snapshot."""
+        with self._lock:
+            if (not self._target or not self._digest or self._retiring or self._stop.is_set()
+                    or time.monotonic() - self._resource_stamp > 15):
+                return None
+            return self._resource_generation, *self._target
 
     def resource_model(self) -> dict | None:
         """Use the embedding worker's verified placement, without scraping its private router."""
@@ -370,6 +419,10 @@ class EmbeddingRuntime:
             return None
         if not self._allowed():
             return None
+        # The supervisor queue can delay the launch well beyond the fit probe.
+        payload["before_spawn"]()
+        if not self._allowed():
+            return None
         child = manager.spawn("embedding", payload["argv"], manager.config.executable.parent,
                               embedding_cache=payload["cache"])
         child.record["port"] = payload["port"]
@@ -411,12 +464,14 @@ class EmbeddingRuntime:
         finally:
             gate.close()
 
-    def _device(self, preset: Preset) -> tuple[str | None, str]:
-        from .embedding_model import choose_device
+    def _device(self, preset: Preset, previous: Placement | None = None) -> tuple[Placement | None, str]:
+        from .embedding_placement import choose_device
 
         config = self._manager.config
         if config.raw["embeddingServer"]["device"] == "cpu":
             return None, "已指定 CPU"
+        if not self._manager._allow_live:
+            return None, "无法确认主模型启动时的隐式配置，改用 CPU"
         self._report("starting", 0, 0, "等待主模型加载")
         deadline = time.monotonic() + config.raw["startup"]["llamaReadyTimeoutSeconds"]
         try:
@@ -425,94 +480,161 @@ class EmbeddingRuntime:
                 if workers is None:
                     self._stop.wait(0.5)
                     continue
-                if not workers:
+                if not workers or previous and workers != self._main_workers:
                     break
                 self._report("starting", 0, 0, "正在评估剩余显存")
-                device = choose_device(config, preset, self._stop.is_set)
+                device = choose_device(
+                    config, preset, lambda: not self._allowed(), main_preset=self._manager.directory / "models.ini",
+                    workers=workers, previous=previous,
+                )
                 if not device:
                     return None, "无法确认有足够的可用显存，改用 CPU"
                 if self._allowed() and asyncio.run(self._manager.sampler.loaded_models()) == workers:
-                    return device, ""
+                    self._main_workers = workers
+                    return device, "" if previous is None else "显存余量不足，已减少 GPU 负载"
                 break
-        except (OSError, ValueError, RuntimeError, psutil.Error, httpx.HTTPError) as exc:
+        except ValueError as exc:
+            self.log.warning("嵌入设备估算失败，改用 CPU：%s", exc)
+            return None, f"显存估算失败，改用 CPU（{str(exc)[:160]}）"
+        except (OSError, RuntimeError, psutil.Error, httpx.HTTPError, subprocess.SubprocessError) as exc:
             self.log.warning("无法确认主模型或显存状态，改用 CPU (%s)", type(exc).__name__)
+            return None, f"主模型或显存探测失败，改用 CPU（{type(exc).__name__}）"
         return None, "无法确认主模型已稳定加载，改用 CPU"
 
     def _generation(self, gate: IdleGate) -> None:
-        from .embedding_model import fingerprint, read_preset
+        from .embedding_model import WeightsChanged, fingerprint, read_preset
+        from .embedding_placement import LowMargin
         from .knowledge_embeddings import ImageInferenceFailed
 
         config = self._manager.config
         self._report("starting", 0, 0, "正在校验嵌入预设和模型文件")
         preset = read_preset(config)
         self._placement(preset.name, "", 0, "")
+        verify_files = preset.watch_files()
         digest = fingerprint(config, preset, self._stop.is_set, True)
         device, reason = self._device(preset)
-        if device:
+        for attempt in range(2):
+            if device is None or not self._allowed():
+                break
             try:
-                self._serve(gate, preset, digest, device, reason)
+                verify_files()
+                self._serve(gate, preset, digest, device, reason, verify_files)
                 return
-            except ImageInferenceFailed:
-                # A busy image decoding pass is not a GPU placement failure.
+            except (ImageInferenceFailed, WeightsChanged):
+                # Neither a changed file nor an image decoding failure is a GPU fault.
                 raise
             except Exception as exc:
-                if self._stop.is_set():
+                if not self._allowed():
                     return
-                self.log.warning("嵌入服务在 %s 上运行失败，已回收，改用 CPU：%s", device, exc)
-                reason = "GPU 加载、探测或运行失败，改用 CPU"
-                # A previously resident worker can fail long after its files were read.
+                self.log.warning("嵌入服务在 %s 上运行失败，已回收：%s", device.label, exc)
+                if isinstance(exc, LowMargin) and not attempt:
+                    verify_files()
+                    device, reason = self._device(preset, previous=device)
+                    continue
+                reason = ("显存余量不足" if isinstance(exc, LowMargin) else
+                          "主模型进程已更改" if isinstance(exc, _MainChanged) else
+                          f"GPU 加载、探测或运行失败（{type(exc).__name__}）") + "，改用 CPU"
+                # The files may have changed since the original worker was loaded.
                 preset = read_preset(config)
+                verify_files = preset.watch_files()
                 digest = fingerprint(config, preset, self._stop.is_set, True)
-        self._serve(gate, preset, digest, None, reason)
+                break
+        verify_files()
+        self._serve(gate, preset, digest, None, reason, verify_files)
 
     def _serve(self, gate: IdleGate, preset: Preset, digest: str | tuple[str, str],
-               device: str | None, reason: str) -> None:
+               device: Placement | None, reason: str, verify_files: Callable[[], None]) -> None:
+        from ..resource_capability import allow_at_launch
         from ..supervisor import reserve_listener
+        from .activity import IdleGate
+        from .embedding_placement import check_launch
         from .embeddings import run_index
         from . import pixel_access
-        from .knowledge_embeddings import ImageInferenceFailed, KnowledgeIndex
+        from .knowledge_embeddings import ImageInferenceFailed, ImageServiceFailed, KnowledgeIndex
 
         if not self._allowed():
             return
         manager = self._manager
         config = manager.config
-        options = config.raw["embeddingServer"]
-        full, text = (digest, None) if isinstance(digest, str) else digest
+        label = device.label if device else "CPU"
         limits = {field: int(preset.options[key]) for field, key in
                   (("slots", "parallel"), ("context", "ctx-size")) if key in preset.options}
-        self._placement(preset.name, device or "CPU", 0, reason, limits=limits)
+        self._placement(preset.name, label, 0, reason, limits=limits)
         self._report("starting", 0, 0, "正在加载嵌入模型")
         if not self._await_vision_release():
             return
+
+        def check_main() -> None:
+            if device and asyncio.run(manager.sampler.loaded_models()) != self._main_workers:
+                raise _MainChanged("主模型进程已更改")
+
+        def before_spawn() -> None:
+            check_main()
+            verify_files()
+            if device:
+                check_launch(device)
+
+        def before_warmup() -> None:
+            # Defer a new workload while a foreground request is active. The
+            # configured idle delay is for indexing, not initial availability.
+            while self._allowed():
+                check_main()
+                if not self._writes.materials_busy and gate.ready(0):
+                    if self._allowed() and not self._writes.materials_busy:
+                        return
+                self._stop.wait(0.25)
+            raise CancelledError
+
         descriptor = manager.directory / "materials-embedding.json"
         with reserve_listener("127.0.0.1", 0, "嵌入服务") as sock:
             port = sock.getsockname()[1]
         with private_router(config, preset, port, manager.directory, device) as (argv, key, cache):
             child = None
+            revoked = False
             try:
-                child = manager.admin_command("_embedding", "", {"argv": argv, "port": port, "cache": cache})
+                observe = allow_at_launch(os.environ)
+                child = manager.admin_command("_embedding", "", {
+                    "argv": argv, "port": port, "cache": cache, "before_spawn": before_spawn,
+                })
                 if child is None:
                     return
-                settings = EmbeddingSettings(
-                    port, full, child.record["pid"], child.record["createTime"], preset.name, str(key),
-                    text_digest=text,
-                    query_template=options["queryTemplate"], document_template=options["documentTemplate"],
-                    min_similarity=options["minSimilarity"],
-                    input_bytes=min(options["inputBytes"], preset.input_bytes_limit),
-                )
+                settings = preset.settings(port, digest, child.record["pid"], child.record["createTime"], key)
                 self.log.debug("materials-index loading monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
                 worker = _wait_ready(child, settings, self._stop, config.raw["startup"]["llamaReadyTimeoutSeconds"])
-                settings = probe_embeddings(settings)
+                if not self._allowed():
+                    return
+                with observe_cancelled(lambda: not self._allowed()):
+                    settings = probe_embeddings(settings, warmup=True, before_warmup=before_warmup)
                 if _resident(child, settings) != worker:
                     raise RuntimeError("探测期间嵌入模型进程已更改")
-                if self._stop.is_set():
+                if not self._allowed():
+                    return
+
+                check_main()
+                if device:
+                    device.check_margin()
+                verify_files()
+                if not self._allowed():
                     return
                 self.log.debug("materials-index loaded monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
-                self._placement(preset.name, device or "CPU", settings.dimensions, reason, full)
+                # Calibration also depends on execution policy. Vector identity does not.
+                execution = [settings.digest, preset.options, preset.profile,
+                             [device.ini_options(), device.pci, device.targets] if device else None]
+                binding = hashlib.sha256(json.dumps(execution, sort_keys=True).encode()).hexdigest()
+                self._placement(preset.name, label, settings.dimensions, reason, binding)
                 state.write_json(descriptor, {k: v for k, v in asdict(settings).items() if v is not None})
 
+                with self._lock:
+                    self._target = (settings, worker) if observe else None
+
+                def verify() -> None:
+                    check_main()
+                    self._verified()
+
+                health = _HealthMonitor(child, settings, worker, IdleGate(manager), verified=verify)
+
                 def cancelled() -> bool:
-                    return self._stop.is_set() or child.process.poll() is not None
+                    return self._stop.is_set() or health.failure is not None or child.process.poll() is not None
 
                 def parallelism(limit: int | None = None) -> int:
                     return self._parallelism(preset, limit)
@@ -521,23 +643,32 @@ class EmbeddingRuntime:
                                            self._knowledge_progress, image_retry=self._image_retry,
                                            permits=lambda revision: pixel_access.current(self._scheduler, revision),
                                            parallelism=parallelism, log=self.log)
-                monitor = _HealthMonitor(child, settings, worker, gate, lambda: self._advance_knowledge(knowledge, gate),
-                                         verified=self._verified)
-                run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
-                          self._report, lambda: self._idle(gate), log=self.log,
-                          monitor=monitor, parallelism=parallelism, indexed_revision=self._indexed)
+                with health.watch(self._stop):
+                    try:
+                        run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
+                                  self._report, lambda: self._idle(gate), log=self.log,
+                                  monitor=lambda: self._advance_knowledge(knowledge, gate),
+                                  parallelism=parallelism, indexed_revision=self._indexed)
+                    finally:
+                        # Fence consumers before waiting for a pending health probe.
+                        self._revoke(descriptor)
+                        revoked = True
                 if not self._stop.is_set():
                     raise RuntimeError("嵌入服务已退出")
-            except ImageInferenceFailed:
-                self._image_retry = time.monotonic() + 120
+            except CancelledError:
+                if self._allowed():
+                    raise
+            except (ImageInferenceFailed, ImageServiceFailed) as exc:
+                # A failed GPU transport may be retried on CPU immediately. A
+                # saturated worker or an already CPU-only failure must cool down.
+                if device is None or isinstance(exc, ImageInferenceFailed):
+                    self._image_retry = time.monotonic() + 120
                 raise
             finally:
                 # Revoke before retiring even after a timeout or a partial spawn.
-                with self._lock:
-                    self._retiring = True
                 try:
-                    if descriptor.exists():
-                        state.write_json(descriptor, {})
+                    if not revoked:
+                        self._revoke(descriptor)
                 finally:
                     if child is not None:
                         self._report("unavailable", self.progress["done"], self.progress["total"],
@@ -547,6 +678,13 @@ class EmbeddingRuntime:
                         self._digest = ""
                         self._resource_limits = {}
                         self._retiring = False
+
+    def _revoke(self, descriptor: Path) -> None:
+        with self._lock:
+            self._retiring = True
+            self._target = None
+        if descriptor.exists():
+            state.write_json(descriptor, {})
 
     def _retire(self, child: processes.ManagedProcess | None) -> None:
         # Maintenance may temporarily reject commands. Keep this generation

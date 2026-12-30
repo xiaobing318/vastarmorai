@@ -172,7 +172,8 @@ export function modelKey({ role, name }: Model) {
 
 export function liveUntil(model: Model, now: number) {
   const { liveAt, liveStatus, liveIntervalMs } = model;
-  if (model.role !== 'main' || model.status !== 'loaded' || (liveStatus !== 'live' && liveStatus !== 'partial')
+  if ((model.role !== 'main' && model.role !== 'embedding') || model.status !== 'loaded'
+    || (liveStatus !== 'live' && liveStatus !== 'partial')
     || !known(liveAt) || liveAt < 0 || liveAt > now || !known(liveIntervalMs)
     || !Number.isSafeInteger(liveIntervalMs) || liveIntervalMs < 100) return;
   const until = liveAt + Math.min(15, Math.max(1.5, 3 * liveIntervalMs / 1000));
@@ -200,7 +201,7 @@ export function modelsWithRates(samples: Sample[], seconds: number, source: 'nat
       const key = modelKey(model);
       if (!key) continue;
       const promptTps = live ? model.livePromptTps : model.promptTps;
-      const generationTps = live ? model.liveGenerationTps : model.generationTps;
+      const generationTps = model.role === 'embedding' ? undefined : live ? model.liveGenerationTps : model.generationTps;
       if (!known(promptTps) && !known(generationTps)) continue;
       const intervalMs = live ? model.liveIntervalMs! : 5000;
       const before = previous.get(key);

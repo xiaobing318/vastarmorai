@@ -226,8 +226,10 @@ def _digest(config: Path, generation: str) -> str:
     settings = load_config(config, validate_files=False, validate_mcp_files=False)
     user = state.paths()
     data, runtime, cache = state.data_dir(config), state.state_dir(config), _cache(config)
-    files = [config, settings.preset, settings.embedding_preset, user.config / "managed-configs.json",
+    files = [config, settings.preset, user.config / "managed-configs.json",
              user.config / "layout.json", runtime / "last-run.json", data / "materials.registration.json", cache]
+    if settings.raw.get("materialsSync", {}).get("hybrid", True):
+        files.extend((settings.embedding_preset, settings.embedding_preset.with_suffix(".embedding.json")))
     identity = [(str(p), _stamp(p.lstat()) if checked_path(p).exists() else None) for p in files]
     folders = [_stamp(p.lstat())[:2] if p.exists() else None for p in (user.home, data, runtime, cache.parent)]
     stamp = [_FORMAT, __version__, generation, identity, folders]

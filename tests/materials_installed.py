@@ -9,11 +9,12 @@ the admin's Update Now action for the same full crawl. Only these update modes
 ask the private supervisor to contact the official site. Add --check-migration
 or a migration option such as --hybrid to continue with version checks,
 export and sequential migration after the crawl.
---hybrid also requires the verified EmbeddingGemma 2 F16 pair under models-root.
+--hybrid also requires the verified Qwen3-VL-Embedding-8B F16 pair under models-root.
 --latency compares 20 warm chat requests to 20 live index interruptions.
---probe-timeout additionally stalls only the private embedding child for 2.2 s.
+--latency-sample isolates this comparison on a fixed subset of the packaged product pages.
+--probe-timeout stalls only the private embedding child just beyond its profile timeout.
 --missing-embedding tests a selected-version transfer without access to the embedder.
---switch-embedding restarts the same profile with Q8_0 on auto and CPU after testing F16.
+--switch-embedding restarts the same profile with Gemma on GPU and CPU after testing Qwen.
 """
 from __future__ import annotations
 
@@ -450,21 +451,23 @@ def deployment(cli: Path, root: Path, args: argparse.Namespace, snapshot: Path |
     else:
         reference = _test_preset(config, raw["llamaServer"], model_name, context)
     model_presets.expected(reference, args.models_root, model_name)
-    standard_embedding = sync["hybrid"] and not missing and not (restart and restart[1] is not None)
-    if standard_embedding:
-        embedding = model_presets.packaged(config, model_presets.EMBEDDING)
-        assert raw["embeddingServer"]["modelsPreset"] == "./configure/" + embedding.name
-        model_presets.expected(embedding, args.models_root, model_presets.EMBEDDING)
+    standard_embedding = sync["hybrid"] and not missing
+    name = model_presets.EMBEDDING
     if restart:
-        from tests.embedding_models import weight_pair
-
         password, device = restart
-        options = raw["embeddingServer"]
-        if device == "auto":
-            options["modelsPreset"] = str(weight_pair(root, args.models_root,
-                                                      config.parent / options["modelsPreset"], False))
         if device is not None:
-            options["device"] = device
+            name = "embeddinggemma-2"
+            raw["embeddingServer"].update(modelsPreset="./configure/" + name + ".ini", device=device)
+    if standard_embedding:
+        embedding = model_presets.packaged(config, name)
+        assert raw["embeddingServer"]["modelsPreset"] == "./configure/" + embedding.name
+        model_presets.expected(embedding, args.models_root, name)
+        if getattr(args, "latency_sample", False):
+            from vastarmorai_service_manager.materials_sync.embedding_profile import read_profile
+            # A whole in-flight wave must fit in the observation window. This
+            # affects only the wait between trials, never the measured request.
+            timeout = read_profile(embedding, name)["backgroundTimeoutSeconds"]
+            sync["idleSeconds"] = max(materials_latency.IDLE_SECONDS, timeout + 1)
     if missing:
         # Refer to the original chat weights by absolute path from a private
         # rendered preset. The model root itself contains no embedding pair.
@@ -652,10 +655,15 @@ def _index_ready(client: httpx.Client, gateway: str, db: Path) -> tuple[str, int
     cache = vector_store.cache_path(db)
     started = time.monotonic()
     last = None
+    # A full CPU rebuild can take longer than ten minutes. Only new durable
+    # progress extends the wait, never a retry or an alternating state.
+    deadline, high_water = started + 600, 0
     with httpx.Client(base_url=gateway, trust_env=False, timeout=5) as chat:
-        while time.monotonic() - started < 600:
+        while time.monotonic() < deadline:
             current = status(client)
             phase, progress = current["hybridStatus"], current["indexProgress"]
+            if progress["done"] > high_water:
+                deadline, high_water = time.monotonic() + 600, progress["done"]
             if phase != last:
                 print(f"Index {phase} at {time.monotonic() - started:.2f} s", progress, flush=True)
                 last = phase
@@ -666,7 +674,7 @@ def _index_ready(client: httpx.Client, gateway: str, db: Path) -> tuple[str, int
             assert chat.get("/vastarmorai/health").raise_for_status().json()["materialsStatus"] == "ok"
             time.sleep(0.5)
         else:
-            raise TimeoutError(f"No usable hybrid index, last status {last}")
+            raise TimeoutError(f"No hybrid index progress for ten minutes, last status {last}, indexed {high_water}")
     assert cache == db.parents[2] / "cache" / db.parent.name / vector_store.FILENAME
     uri = runtime_paths.ordinary_path(database.checked_file(cache)).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
@@ -680,7 +688,28 @@ def _index_ready(client: httpx.Client, gateway: str, db: Path) -> tuple[str, int
     return generation, total
 
 
-def rebuild_target(client: httpx.Client, gateway: str, db: Path) -> Rebuild:
+def _wait_review_policy(client: httpx.Client, *, latency_sample: bool = False) -> None:
+    """Let the first model binding finish before pinning the private review proof."""
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        current = status(client)
+        phase = current.get("visionStatus")
+        reasoning = current.get("reasoning", {})
+        preview = current.get("publicPreview", {})
+        if reasoning.get("ready") is True and not preview.get("refreshing"):
+            if (phase == "unavailable" and reasoning.get("multimodal") is False
+                    and current.get("visionProgress", {}).get("reasonCode") == "no_projection"):
+                return
+            # Ordinary libraries can have a long review backlog. Only the
+            # dedicated latency sample needs a quiet vision queue.
+            if (preview.get("unavailable") is False and phase != "unavailable"
+                    and (not latency_sample or phase == "ready")):
+                return
+        time.sleep(0.5)
+    raise TimeoutError("The review policy did not finish initializing before the rebuild")
+
+
+def rebuild_target(client: httpx.Client, gateway: str, db: Path, *, latency_sample: bool = False) -> Rebuild:
     def profile() -> tuple:
         home = runtime_paths.ordinary_path(db.parents[2])
         root = home.parent
@@ -689,14 +718,16 @@ def rebuild_target(client: httpx.Client, gateway: str, db: Path) -> Rebuild:
         return _INITIALIZED[root]
 
     profile()
-    return Rebuild(db, gateway, str(client.base_url).rstrip("/"), profile, lambda: status(client),
-                   _index_ready(client, gateway, db))
+    ready = _index_ready(client, gateway, db)
+    _wait_review_policy(client, latency_sample=latency_sample)
+    return Rebuild(db, gateway, str(client.base_url).rstrip("/"), profile, lambda: status(client), ready)
 
 
 def verify_hybrid(client: httpx.Client, gateway: str, db: Path, document: materials.MaterialDocument,
                   key: str, args: argparse.Namespace) -> int:
     home = db.parents[2]
-    window = rebuild_target(client, gateway, db)
+    latency_sample = getattr(args, "latency_sample", False)
+    window = rebuild_target(client, gateway, db, latency_sample=latency_sample)
     settings = window.target.settings
     asyncio.run(check_reader(gateway, args.model, head=window.target.head, document=document))
     snapshot = status(client)
@@ -715,7 +746,11 @@ def verify_hybrid(client: httpx.Client, gateway: str, db: Path, document: materi
     if args.latency:
         logs = home / "state/logs"
         failed |= int(not materials_latency.startup_verified(logs, args.start_request, settings.pid))
-        increment, observed = materials_latency.preemption(client, gateway, key, window, logs, model=args.model)
+        idle_seconds = materials_latency.IDLE_SECONDS
+        if latency_sample:
+            idle_seconds = sync_settings(client)["settings"]["idleSeconds"]
+        increment, observed = materials_latency.preemption(client, gateway, key, window, logs, model=args.model,
+                                                          idle_seconds=idle_seconds)
         failed |= int(not observed)
         if increment > 300:
             print(f"{args.model} first-token P95 increase {increment:.2f} ms exceeds 300 ms", file=sys.stderr)
@@ -723,7 +758,7 @@ def verify_hybrid(client: httpx.Client, gateway: str, db: Path, document: materi
         if args.probe_timeout:
             from tests.materials_recovery import probe_timeout
 
-            replacement = probe_timeout(home, window.runtime)
+            replacement = probe_timeout(home, window.runtime, settings)
             if not replacement:
                 return 1
     else:
@@ -747,10 +782,10 @@ def _placement(client: httpx.Client, db: Path) -> tuple[str, str]:
     settings = EmbeddingSettings(**state.read_json(directory / runtime["runId"] / "materials-embedding.json"))
     info = status(client)
     assert processes.is_alive(runtime["processes"]["llama"]) and processes.is_alive(runtime["processes"]["embedding"])
-    assert info["embeddingDimensions"] == settings.dimensions == 768
+    assert info["embeddingDimensions"] == settings.dimensions == model_presets.EMBEDDING_DIMENSIONS[settings.model]
     # Exercise a full input before measuring the resident model and its buffers.
-    vector, = request_embeddings(settings, ["A" * settings.input_bytes], timeout=2)
-    assert len(vector) == 768
+    vector, = request_embeddings(settings, ["A" * settings.input_bytes], timeout=settings.background_timeout_seconds)
+    assert len(vector) == settings.dimensions
     process = psutil.Process(settings.pid)
     rss = sum(proc.memory_info().rss for proc in [process, *process.children(recursive=True)])
     usage = vram_mib(settings.pid)
@@ -878,6 +913,25 @@ async def full_update(client: httpx.Client, gateway: str, db: Path, *, manual: b
     print("Single update and live MCP reads verified, published", published, flush=True)
 
 
+def _latency_snapshot(root: Path) -> Path:
+    """Use the same first 23 Alloy product pages and original attachments for every trial."""
+    from vastarmorai_service_manager.materials_sync import backup, repository
+
+    products = smoke.PROJECT / "src/vastarmorai-materials/Products"
+    sample = root / "seed/Products"
+    pages = sample / "GraphicsCards/Alloy"
+    pages.mkdir(parents=True)
+    for page in sorted((products / "GraphicsCards/Alloy").glob("product*.md"))[:23]:
+        shutil.copyfile(runtime_paths.checked_path(page), pages / page.name)
+    shutil.copytree(products / "_assets", sample / "_assets", symlinks=True)
+    repo = repository.Repository(root / "sample/materials.sqlite3")
+    repo.initialize(sample.parent)
+    assert len(repo.snapshot().documents) == 23
+    target = root / "latency.sqlite3"
+    backup.export_database(repo.path, target, version=repo.head().active)
+    return target
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
@@ -887,9 +941,10 @@ def main() -> int:
     model_presets.arguments(parser)
     parser.add_argument("--database", type=Path)
     parser.add_argument("--check-migration", action="store_true", help="Continue with migration after a full update")
-    parser.add_argument("--hybrid", action="store_true", help="Run EmbeddingGemma alongside chat after migration")
-    parser.add_argument("--switch-embedding", action="store_true", help="Verify Q8_0 rebuild and CPU placement")
+    parser.add_argument("--hybrid", action="store_true", help="Run Qwen3-VL-Embedding-8B alongside chat after migration")
+    parser.add_argument("--switch-embedding", action="store_true", help="Verify Gemma rebuild and CPU cache reuse")
     parser.add_argument("--latency", action="store_true", help="Compare 20+20 chat first-token samples")
+    parser.add_argument("--latency-sample", action="store_true", help="Only measure indexing on a fixed product sample")
     parser.add_argument("--probe-timeout", action="store_true",
                         help="With --latency, briefly suspend the test embedder and verify safe retirement")
     parser.add_argument("--missing-embedding", action="store_true",
@@ -906,6 +961,9 @@ def main() -> int:
         parser.error("Requires native Linux with assertions enabled")
     if args.latency and not args.hybrid:
         parser.error("--latency requires --hybrid")
+    if args.latency_sample and (not args.latency or args.database or args.full_update or args.probe_update
+                                or args.missing_embedding or args.switch_embedding or args.pause):
+        parser.error("--latency-sample requires --hybrid --latency without other scenarios")
     if args.switch_embedding and (not args.hybrid or args.probe_update):
         parser.error("--switch-embedding requires --hybrid and a stable database without --probe-update")
     if args.probe_timeout and not args.latency:
@@ -922,6 +980,12 @@ def main() -> int:
           verified_bundle(args.package.absolute(), args.sha256, work_root=root) as bundle):
         stage_test_launchers(bundle, (bundle / "VERSION.txt").read_text().strip())
         cli = bundle / "bin/vastarmorai-cli"
+        if args.latency_sample:
+            args.materials_only = True
+            key = secrets.token_urlsafe(24)
+            with deployment(cli, root / "stack", args, _latency_snapshot(root), key=key) as (client, gateway, db, _):
+                document = _reader_document(db, database.head(db))
+                return verify_hybrid(client, gateway, db, document, key, args)
         failed = 0
         exported = root / "export.sqlite3"
         selected = root / "selected.sqlite3"
@@ -968,18 +1032,18 @@ def main() -> int:
                 generation, count = _index_ready(client, gateway, db)
                 digest, _ = _placement(client, db)
         if args.switch_embedding:
-            for mode in ("auto", "cpu"):
+            for mode in ("gpu", "cpu"):
                 with deployment(cli, root / "destination", args, None, key=key,
                                 restart=(password, mode)) as (client, gateway, db, _):
                     verify_auth(gateway, key, model=args.model)
                     current, total = _index_ready(client, gateway, db)
                     model, device = _placement(client, db)
-                    assert total == count
-                    if mode == "auto":
+                    if mode == "gpu":
                         assert generation != current and digest != model
-                        generation, digest = current, model
+                        # The new template can change the effective body capacity and chunk count.
+                        generation, digest, count = current, model, total
                     else:
-                        assert device == "CPU" and generation == current and digest == model
+                        assert device == "CPU" and generation == current and digest == model and total == count
                     asyncio.run(check_reader(gateway, args.model, head=database.head(db), document=document))
             print("Same-profile model switch, automatic rebuild and CPU cache reuse verified", flush=True)
         assert database.head(db).pending is None

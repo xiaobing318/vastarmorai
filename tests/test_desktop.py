@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -69,16 +70,18 @@ def test_preflight_reports_missing_files_and_non_blocking_mcp(config, chat_root,
 
 def test_embedding_preflight_uses_shared_root_and_stays_lightweight(config, chat_root, monkeypatch):
     executable = install_chat_files(chat_root)
+    monkeypatch.delenv("GGML_CUDA_DEVICES", raising=False)
+    monkeypatch.delenv("GGML_BACKEND_PATH", raising=False)
     document = state.read_json(config)
     document["materialsSync"].pop("hybrid")
     state.write_json(config, document)
-    directory = config.parent / "模型/embeddinggemma-2"
+    directory = config.parent / "模型/Qwen3-VL-Embedding-8B"
     directory.mkdir(parents=True)
-    weights = directory / "embeddinggemma-2-F16.gguf"
-    projection = directory / "mmproj-F16.gguf"
+    weights = directory / "Qwen3-VL-Embedding-8B.f16.gguf"
+    projection = directory / "Qwen3-VL-Embedding-8B.mmproj-f16.gguf"
     weights.touch()
     projection.touch()
-    preset = config.parent / "configure/embeddinggemma-2.ini"
+    preset = config.parent / "configure/Qwen3-VL-Embedding-8B.ini"
     original = Path.open
 
     def guard(path, *args, **kwargs):
@@ -86,19 +89,56 @@ def test_embedding_preflight_uses_shared_root_and_stays_lightweight(config, chat
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", guard)
-    monkeypatch.setattr(diagnostics.embedding_model, "_probe", lambda *_: pytest.fail("unexpected hardware probe"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected hardware probe"))
     report = diagnostics.inspect_config(config)
-    assert report.ready and report.hybrid and report.embedding["device"] == "auto"
+    assert report.ready and report.hybrid and report.embedding["device"] == "cpu"
+    assert any("仅使用 CPU" in item.detail for item in report.checks)
     ok = {item.name: item.detail for item in report.checks if item.level == "ok"}
     assert ok["模型预设"] == str(chat_root / "models.ini")
     assert ok["嵌入预设"] == str(preset)
     assert str(weights) in ok["嵌入模型"] and str(projection) in ok["嵌入模型"]
-    assert "池化 mean" in ok["嵌入参数"] and "2000 字节" in ok["嵌入参数"]
+    assert "池化 last" in ok["嵌入参数"] and "2000 字节" in ok["嵌入参数"]
+    assert str(preset.with_suffix(".embedding.json")) in ok["检索配置"]
+    document["embeddingServer"]["device"] = "gpu"
+    state.write_json(config, document)
+    report = diagnostics.inspect_config(config)
     fit = executable.with_name("llama-fit-params" + executable.suffix)
     assert any(str(fit) in c.detail and "CPU" in c.detail and c.level == "warning" for c in report.checks)
     fit.touch(mode=0o700)
     report = diagnostics.inspect_config(config)
-    assert any(c.name == "嵌入设备" and "自动" in c.detail and c.level == "info" for c in report.checks)
+    if sys.platform == "linux":
+        assert any("HIP" in c.detail and "CPU" in c.detail and c.level == "warning" for c in report.checks)
+        backend = executable.with_name("libggml-hip.so")
+        backend.symlink_to(fit)
+        assert any("HIP" in c.detail and c.level == "warning" for c in diagnostics.inspect_config(config).checks)
+        backend.unlink()
+        backend.touch()
+        report = diagnostics.inspect_config(config)
+        assert any(c.name == "嵌入设备" and "自动" in c.detail and c.level == "info" for c in report.checks)
+        for tool in fit, executable:
+            real = tool.rename(tool.with_suffix(".real"))
+            tool.symlink_to(real)
+            warning = diagnostics.embedding_device(SimpleNamespace(executable=executable, raw=document))
+            assert warning.level == "warning" and str(tool) in warning.detail and "CPU" in warning.detail
+            tool.unlink()
+            real.rename(tool)
+        with monkeypatch.context() as env:
+            env.setenv("GGML_BACKEND_PATH", str(backend))
+            warning = diagnostics.embedding_device(SimpleNamespace(executable=executable, raw=document))
+            assert warning.level == "warning" and "外部设备" in warning.detail and "CPU" in warning.detail
+    else:
+        assert any(c.name == "嵌入设备" and "CPU" in c.detail and c.level == "warning" for c in report.checks)
+    other = SimpleNamespace(executable=executable.with_name("llama-server.exe"), raw=document)
+    other.executable.with_name("llama-fit-params.exe").touch(mode=0o700)
+    warning = diagnostics.embedding_device(other)
+    assert warning.level == "warning" and "Linux" in warning.detail and "CPU" in warning.detail
+    profile = preset.with_suffix(".embedding.json")
+    original_profile = profile.read_bytes()
+    for change in (lambda: profile.write_text("{}", encoding="utf-8"), profile.unlink):
+        change()
+        report = diagnostics.inspect_config(config)
+        assert report.ready and any(profile.name in c.detail and c.level == "warning" for c in report.checks)
+    profile.write_bytes(original_profile)
     for change in (projection.unlink, lambda: preset.write_text("[broken]", encoding="utf-8"), preset.unlink):
         change()
         report = diagnostics.inspect_config(config)
@@ -126,6 +166,8 @@ def test_embedding_preflight_checks_text_only_preset_pooling_and_shards(config, 
     preset = config.parent / "独立.ini"
     source = f"[text-encoder]\nmodel = {first.name}\nbatch-size = 512\nparallel = 2\n"
     preset.write_text(source, encoding="utf-8")
+    profile = state.read_json(config.parent / "configure/embeddinggemma-2.embedding.json")
+    state.write_json(preset.with_suffix(".embedding.json"), profile | {"model": "text-encoder"})
     report = diagnostics.inspect_config(config)
     assert report.ready and any(str(second) in item.detail and item.level == "warning" for item in report.checks)
     second.touch()
@@ -445,8 +487,9 @@ def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window
     until(lambda: window.job is None)
     form = window.setup
     assert form.hybrid.isChecked()
-    assert [form.device.itemData(i) for i in range(form.device.count())] == ["auto", "cpu"]
-    assert form.device.currentData() == "auto"
+    assert [form.device.itemData(i) for i in range(form.device.count())] == ["cpu", "gpu"]
+    assert [form.device.itemText(i) for i in range(form.device.count())] == ["CPU", "GPU"]
+    assert form.device.currentData() == "cpu"
     original = state.read_json(config)
     form.fields["modelsRoot"].setText("草稿")
     form.device.setCurrentIndex(1)
@@ -471,17 +514,17 @@ def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window
     buttons["选择主模型预设文件"].click()
     buttons["选择嵌入模型预设文件"].click()
     assert starts == [
-        config.parent / "草稿", config.parent / "models.ini", config.parent / "configure/embeddinggemma-2.ini",
+        config.parent / "草稿", config.parent / "models.ini", config.parent / "configure/Qwen3-VL-Embedding-8B.ini",
     ]
     form.start.click()
     until(lambda: window.job is None)
     assert state.read_json(config) == {
         **original,
         "llamaServer": {**original["llamaServer"], "modelsRoot": str(directory), "modelsPreset": str(chat)},
-        "embeddingServer": {**original["embeddingServer"], "modelsPreset": str(embedding), "device": "cpu"},
+        "embeddingServer": {**original["embeddingServer"], "modelsPreset": str(embedding), "device": "gpu"},
         "materialsSync": {**original["materialsSync"], "hybrid": False},
     }
-    assert form.device.currentData() == "cpu" and not form.hybrid.isChecked()
+    assert form.device.currentData() == "gpu" and not form.hybrid.isChecked()
     assert form.fields["modelsPreset"].text() == str(chat)
     assert form.embedding_fields["modelsPreset"].text() == str(embedding)
 
@@ -494,11 +537,11 @@ def test_missing_embedding_weights_allow_start_after_saving(window, config, chat
     until(lambda: window.job is None)
     table = window.setup.table
     warnings = [table.item(i, 2).text() for i in range(table.rowCount()) if table.item(i, 0).text() == "注意"]
-    assert not launched and any("embeddinggemma-2-F16.gguf" in warning for warning in warnings)
+    assert not launched and any("Qwen3-VL-Embedding-8B.f16.gguf" in warning for warning in warnings)
     window.setup.device.setCurrentIndex(1)
     window.setup.start.click()
     until(lambda: window.job is None)
-    assert launched == [True] and state.read_json(config)["embeddingServer"]["device"] == "cpu"
+    assert launched == [True] and state.read_json(config)["embeddingServer"]["device"] == "gpu"
 
 
 def test_invalid_device_can_be_repaired_but_old_configuration_cannot_be_saved(window, config):
@@ -513,7 +556,7 @@ def test_invalid_device_can_be_repaired_but_old_configuration_cannot_be_saved(wi
     window.setup.device.setCurrentIndex(0)
     window.setup.start.click()
     until(lambda: window.job is None)
-    assert state.read_json(config)["embeddingServer"]["device"] == "auto"
+    assert state.read_json(config)["embeddingServer"]["device"] == "cpu"
 
     document["configurationVersion"] = 4
     state.write_json(config, document)
@@ -699,7 +742,7 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     assert not window.setup.welcome.isVisible() and calls == [True]
     assert window.setup.form.isVisible() and window.maintenance.isEnabled()
     assert window.setup.import_materials.isEnabled() and window.import_action.isEnabled()
-    assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "auto"
+    assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "cpu"
     assert set(window.setup.fields) == {"installDirectory", "modelsRoot", "modelsPreset"}
     assert set(window.setup.embedding_fields) == {"modelsPreset"}
     for section, fields in (("llamaServer", window.setup.fields), ("embeddingServer", window.setup.embedding_fields)):

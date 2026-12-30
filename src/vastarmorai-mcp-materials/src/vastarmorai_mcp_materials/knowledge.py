@@ -837,15 +837,18 @@ def _rank(entries: dict, query: str, semantic: dict, topic: str = "") -> list[tu
             if not (part.get("facts") or part.get("records")):
                 continue
             body = _normalise("\n".join(part.get("facts", ())))
-            if (topic and topic not in body and (owner, index) not in semantic
+            # The encoder already applied each modality's threshold. Zero can be an accepted score.
+            similarity = semantic.get((owner, index), -1)
+            matched = 0 <= similarity <= 1
+            if (topic and topic not in body and not matched
                     and not _terms(topic).intersection(_terms(body))):
                 continue
             exact = int(bool(query) and query in body)
             direct = tokens.intersection(_terms(body))
             overlap = len(direct) / max(len(tokens), 1)
             source_match = int(bool(direct) and bool(_VERIFY.search(query)))
-            score = exact + overlap + semantic.get((owner, index), 0) + source_match
-            if score > 0 or not query:
+            score = exact + overlap + (similarity if matched else 0) + source_match
+            if matched or score > 0 or not query:
                 ranked.append((score, owner, index))
     return sorted(ranked, key=lambda hit: -hit[0])
 

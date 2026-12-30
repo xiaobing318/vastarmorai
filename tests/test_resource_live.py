@@ -299,7 +299,9 @@ def test_source_pairs_keep_requests_fixed_and_alternate_order(monkeypatch, tmp_p
         return
     resource_live._pairs(*args)
     assert [enabled for enabled, _ in calls] == [True, True, False, False, True, True, False]
-    assert len({request for _, request in calls}) == 1
+    assert calls[0][1][-1] == 800
+    assert calls[1][1][-1] == 540
+    assert len({request for _, request in calls[1:]}) == 1
     metrics.compare([(97, 100), (50, 100), (100, 100)], _RUN)
     with pytest.raises(AssertionError):
         metrics.compare([(96, 100), (96, 100), (1000, 100)], _RUN)
@@ -311,11 +313,14 @@ def test_source_control_is_scoped_to_the_temporary_supervisor(monkeypatch, tmp_p
     calls = []
 
     class Sampler:
-        live = SimpleNamespace(configure=calls.append)
+        live = SimpleNamespace(configure=calls.append, embedding=lambda *args: calls.append("disabled"))
         stopping = SimpleNamespace(is_set=lambda: False)
 
         def resource_models(self):
             return ["untouched"]
+
+        async def _sample_embedding(self):
+            calls.append("private")
 
     monkeypatch.setattr(analytics_sampler, "UsageSampler", Sampler)
     original = resource_live.model_presets.environment
@@ -329,7 +334,145 @@ def test_source_control_is_scoped_to_the_temporary_supervisor(monkeypatch, tmp_p
         monkeypatch.setattr(sys, "argv", ["-m", "_supervisor"])
         runpy.run_path(str(hook))
         assert sampler.resource_models() == ["untouched"]
+        asyncio.run(sampler._sample_embedding())
         disabled.touch()
         sampler.resource_models()
-        assert calls == [500, None]
+        asyncio.run(sampler._sample_embedding())
+        assert calls == [500, "private", None, "disabled"]
     assert resource_live.model_presets.environment is original
+
+
+@pytest.mark.parametrize("rate, generation, valid", [(5, "a", True), (0, "a", False), (4, "a", False), (5, "b", False)])
+def test_private_short_request_uses_real_delta_and_rejects_restarts(tmp_path, monkeypatch, rate, generation, valid):
+    from vastarmorai_mcp_materials import embedding_client
+    from vastarmorai_service_manager import state
+
+    name = resource_live.model_presets.EMBEDDING
+    state.write_json(tmp_path / "materials-embedding.json", {
+        "model": name, "pid": 110, "started": 1, "digest": "b" * 64, "port": 12000,
+        "api_key_file": str(tmp_path / "materials-embedding-0123456789abcdef.key"), "dimensions": 2,
+    })
+    values = iter([500, 525])
+    monkeypatch.setattr(embedding_client, "request_metrics", lambda _: f"llamacpp:prompt_tokens_total {next(values)}\n")
+    monkeypatch.setattr(embedding_client, "request_slots", lambda *a, **k: [{"is_processing": False}] * 8)
+    monkeypatch.setattr(embedding_client, "request_embeddings", lambda *a, **k: [(1.0, 0.0)])
+    epoch = resource_live.time.time()
+    row = dict(name=name, role="embedding", status="loaded", context=32768, slots=8, promptTps=0,
+               liveUsed=0, liveActive=0, generation="a", at=epoch)
+    replies = iter([row, dict(row, at=epoch + 5, generation=generation, promptTps=rate)])
+
+    def wait(client, model, predicate, timeout):
+        sample = {"models": [next(replies)]}
+        report = {"samples": [sample]}
+        assert predicate(report, {})
+        return report, sample, {}
+
+    monkeypatch.setattr(resource_live, "_wait", wait)
+    if valid:
+        resource_live._check_encoder(None, "chat", tmp_path, _RUN)
+    else:
+        with pytest.raises(AssertionError):
+            resource_live._check_encoder(None, "chat", tmp_path, _RUN)
+
+
+def test_pair_warmup_can_retry_once_before_choosing_the_six_requests(monkeypatch, tmp_path):
+    log = tmp_path / "llama.log"
+    log.write_text(_lines())
+    disabled = tmp_path / "disabled"
+    disabled.with_name("installed").touch()
+    limits = []
+
+    def observe(*args):
+        limits.append(args[-1])
+        return (replace(_STREAM, last=20) if len(limits) == 1 else _STREAM,
+                [(seen, dict(row if not disabled.exists() else {"liveStatus": "waiting"},
+                             status="loaded", generation="same")) for seen, row in _rows()])
+
+    monkeypatch.setattr(resource_live, "_run_observation", observe)
+    monkeypatch.setattr(resource_live, "_wait", lambda *args, **kw: ({"cursor": "c"}, None, {"generation": "same"}))
+    resource_live._pairs(SimpleNamespace(model="same"), None, "", "key", "marker", _RUN, log, disabled)
+    assert limits == [800, 1800] + [900] * 6
+
+
+@pytest.mark.parametrize("main_only", [False, True])
+def test_counter_probe_defers_background_only_in_its_own_deployment(monkeypatch, tmp_path, main_only):
+    installed = resource_live.installed
+    default = installed.materials_latency.IDLE_SECONDS
+    seen = []
+
+    def interrupt(*args, **kwargs):
+        seen.append(installed.materials_latency.IDLE_SECONDS)
+        raise InterruptedError
+
+    monkeypatch.setattr(installed, "deployment", interrupt)
+    monkeypatch.setattr(resource_live.model_presets, "preflight", lambda *_: None)
+    monkeypatch.setattr(resource_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["resources", "--api-only", "--llama-install", "unused",
+                                     "--models-root", "unused", "--work-root", str(tmp_path),
+                                     "--reports", str(tmp_path / "reports")] + (["--main-only"] if main_only else []))
+    with pytest.raises(InterruptedError):
+        resource_live.main()
+    assert seen == [default if main_only else 3600]
+    assert installed.materials_latency.IDLE_SECONDS == default
+    assert not list(tmp_path.glob("resources-live-*"))
+
+
+def _encoder_sample(stamp, enabled=True):
+    return {"at": stamp, "models": [
+        {"role": "main", "name": "chat"},
+        {"role": "embedding", "name": resource_live.model_presets.EMBEDDING, "status": "loaded",
+         "statusAt": stamp, "generation": "worker", "liveStatus": "live" if enabled else "unverified",
+         "liveIntervalMs": 500 if enabled else None,
+         "at": stamp if enabled else None, "liveAt": stamp if enabled else None},
+    ]}
+
+
+@pytest.mark.parametrize("enabled,change", [
+    (False, {"liveAt": 9}), (False, {"at": 9}), (False, {"liveStatus": "live"}),
+    (False, {"liveActive": 0}), (True, {"generation": "replacement"}),
+    (True, {"status": "loading"}), (True, {"statusAt": 0}), (True, {"name": "changed"}),
+    (True, {"liveAt": None}), (True, {"at": None}), (True, {"at": 21.5}),
+    (True, {"at": 2}), (True, {"liveAt": 18}), (True, {"liveStatus": "stale"}),
+])
+def test_encoder_window_rejects_transient_change(enabled, change):
+    window = resource_live._EncoderWindow("worker", enabled)
+    window.check(_encoder_sample(20, enabled))
+    broken = _encoder_sample(21, enabled)
+    broken["models"][1].update(change)
+    with pytest.raises(AssertionError):
+        window.check(broken)
+
+
+@pytest.mark.parametrize("interval", [None, 1000])
+def test_encoder_window_requires_half_second_interval_on_each_row(interval):
+    window = resource_live._EncoderWindow("worker", True)
+    window.check(_encoder_sample(20))
+    broken = _encoder_sample(20.5)
+    row = broken["models"][1]
+    if interval is None:
+        del row["liveIntervalMs"]
+    else:
+        row["liveIntervalMs"] = interval
+    with pytest.raises(AssertionError, match="500 毫秒"):
+        window.check(broken)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_monitor_checks_last_delta_without_counting_chat_after_the_stream(monkeypatch, enabled):
+    window = resource_live._EncoderWindow("worker", enabled)
+    window.check(_encoder_sample(35, enabled))
+    stamps = iter([35.5, 36])
+
+    async def request(*args):
+        return _STREAM
+
+    def reply(request):
+        stamp = next(stamps)
+        return httpx.Response(200, json={"intervalSeconds": .5, "cursor": str(stamp), "reset": False,
+                                         "stale": False, "samples": [_encoder_sample(stamp, enabled)]})
+
+    monkeypatch.setattr(resource_live, "_request", request)
+    with httpx.Client(base_url="http://test.invalid", transport=httpx.MockTransport(reply)) as client:
+        _, rows = await resource_live._observe(client, "first", "", "chat", "", "secret", 800, window)
+    assert not rows and window.end == _STREAM.completed and window.samples == 3
+    assert window.slot_reads == window.metrics_reads == (3 if enabled else 0)

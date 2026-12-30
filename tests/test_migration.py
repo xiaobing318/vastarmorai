@@ -27,7 +27,7 @@ def snapshot(root):
 
 
 @pytest.mark.parametrize(("kind", "reason"), [
-    ("layout", "版本不兼容"), ("runtime", "configurationVersion"), ("journal", "版本不兼容"),
+    ("layout", "空目录初始化"), ("runtime", "configurationVersion"), ("journal", "空目录初始化"),
     ("renumbered", "required"),
 ])
 def test_old_configuration_is_never_rewritten(installed, kind, reason, monkeypatch, capsys):
@@ -41,18 +41,20 @@ def test_old_configuration_is_never_rewritten(installed, kind, reason, monkeypat
     marker = installed.config / "layout.json"
     if kind == "layout":
         raw = read_json(marker)
-        raw["formats"]["configurationVersion"] = 5
+        raw["formats"]["configurationVersion"] = 6
         state.write_json(marker, raw)
     elif kind in {"runtime", "renumbered"}:
         raw = read_json(config)
         if kind == "runtime":
-            raw["configurationVersion"] = 5
+            raw["configurationVersion"] = 6
+            # An old profile's pending imports must not be recovered by V7.
+            state.write_json(state.data_dir(config) / "materials.import.json", {"legacy": True})
         else:
             raw.pop("embeddingServer")
         raw["materialsSync"]["hybrid"] = False
         state.write_json(config, raw)
     else:
-        state.write_json(installed.config / "layout-pending.json", {"configurationVersion": 5, "ready": True})
+        state.write_json(installed.config / "layout-pending.json", {"configurationVersion": 6, "ready": True})
     original = snapshot(home)
     for command in ("--Initialize", "--Start", "--Restart"):
         assert cli.main([command]) == 1

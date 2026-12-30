@@ -16,9 +16,10 @@ import psutil
 
 from scripts.temporary_workspace import _directory_id
 from tests import customer_stack, materials_installed as installed, model_presets
-from tests.materials_latency import _events
+from tests.materials_latency import _events, _parse_events
 from tests.validation_report import Report
 from vastarmorai_mcp_materials import database
+from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.documents import parse_document
 from vastarmorai_mcp_runtime.paths import checked_path
 from vastarmorai_mcp_runtime.runtime import published_runtime_path
@@ -339,8 +340,17 @@ def exercise(client: installed.AdminClient, gateway: str, db: Path, model: str, 
     run.event("mcp-verified", readers=2, automaticRestarts=len(_DELAYS), databaseUnchanged=True)
 
 
-def _stall(home: Path, runtime: dict) -> int | None:
-    """Stop only an accepted connection in this runner's own temporary profile."""
+def _inflight(events: list[tuple[int, str, int | str]], pid: int, now: int, timeout_seconds: int) -> bool:
+    """An accepted connection alone could be a health check, metrics read or slot sample."""
+    if len(events) < 2:
+        return False
+    (start, dispatch, _), (sent, stage, owner) = events[-2:]
+    return (dispatch == "dispatch" and stage == "sent" and owner == pid
+            and start <= sent <= now < start + timeout_seconds * 1_000_000_000)
+
+
+def _stall(home: Path, runtime: dict, timeout_seconds: int) -> int | None:
+    """Stop only an in-flight text request in this runner's own temporary profile."""
     workspace = home.parents[1]
     marker = state.read_json(workspace / ".vastarmorai-test")
     service = runtime["processes"]["embedding"]
@@ -359,14 +369,24 @@ def _stall(home: Path, runtime: dict) -> int | None:
                 or owner.environ().get("VASTARMORAI_PROCESS_TOKEN") != service["ownershipToken"]
                 or processes.listener_ownership("127.0.0.1", port, service, expected_pid=pid) != "owned"):
             raise ValueError("Embedding process identity changed")
-        deadline = time.monotonic() + 5
+        log = home / "state/logs" / runtime["runId"] / "supervisor.log"
+        deadline = time.monotonic() + timeout_seconds + 5
         while time.monotonic() < deadline:
+            time.sleep(0.01)
             if any(c.laddr.port == port and c.status == psutil.CONN_ESTABLISHED
                    for c in owner.net_connections("tcp4")):
+                try:
+                    with log.open("rb") as stream:
+                        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 32768))
+                        events = _parse_events(stream.read(65536).decode("utf-8", errors="replace"))
+                except FileNotFoundError:
+                    continue  # The log may be rotating.
                 started = time.monotonic_ns()
+                if not _inflight(events, pid, started, timeout_seconds):
+                    continue
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGSTOP)
-                    time.sleep(2.2)
+                    time.sleep(timeout_seconds + 0.2)
                 finally:
                     with suppress(ProcessLookupError):
                         signal.pidfd_send_signal(fd, signal.SIGCONT)
@@ -376,13 +396,17 @@ def _stall(home: Path, runtime: dict) -> int | None:
         os.close(fd)
 
 
-def _verify(events: list[tuple[int, str, int | str]], pid: int, stopped: int) -> int | None:
+def _verify(events: list[tuple[int, str, int | str]], pid: int, stopped: int, timeout_seconds: int) -> int | None:
     """A new inference after interruption requires a different, ready child."""
     interrupt = next((t for t, kind, _ in events if kind == "interrupted" and t >= stopped), None)
-    if interrupt is None:
+    before = [event for event in events if event[0] <= stopped]
+    if interrupt is None or not _inflight(before, pid, stopped, timeout_seconds):
         print("NOT VERIFIED: no timeout observed in the controlled stall", flush=True)
         return None
-    dispatched = max(t for t, kind, _ in events if kind == "dispatch" and t < interrupt)
+    dispatched = before[-2][0]
+    if any(stopped < t < interrupt for t, _, _ in events):
+        print("NOT VERIFIED: a response or another request raced the controlled stall", flush=True)
+        return None
     following = [(t, kind, child) for t, kind, child in events if t > interrupt
                  and kind in ("retired", "loading", "loaded", "dispatch")]
     assert [kind for _, kind, _ in following[:4]] == ["retired", "loading", "loaded", "dispatch"], following[:4]
@@ -393,26 +417,31 @@ def _verify(events: list[tuple[int, str, int | str]], pid: int, stopped: int) ->
     print(f"Embedding client interrupted after {elapsed:.3f} ms, retirement and restart (ns) {following[:4]}",
           flush=True)
     # A refused peer can fail immediately if the connection is still queued.
-    # A timeout must interrupt the call before the 2.2 second stall ends.
-    if not (dispatched <= stopped and stopped < interrupt < stopped + 2_200_000_000 and 1950 <= elapsed <= 2000):
+    # Allow the same socket cleanup reserve as the indexer.
+    if not (stopped < interrupt < stopped + timeout_seconds * 1_000_000_000 + 200_000_000
+            and timeout_seconds * 1000 - 50 <= elapsed <= timeout_seconds * 1000):
         print("NOT VERIFIED: interrupted outside the in-flight timeout scenario", flush=True)
         return None
     return replacement
 
 
-def probe_timeout(home: Path, runtime: dict) -> int | None:
+def probe_timeout(home: Path, runtime: dict, settings: EmbeddingSettings) -> int | None:
     """Return only the PID verified by the retirement, loading and new dispatch sequence."""
     service = runtime["processes"]["embedding"]
+    timeout_seconds = settings.background_timeout_seconds
+    _require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 60 and service["port"] == settings.port
+             and service["pid"] == settings.pid and abs(service["createTime"] - settings.started) < 0.001,
+             "嵌入请求时限或进程身份与当前实例不符")
     logs = home / "state/logs"
-    stopped = _stall(home, runtime)
+    stopped = _stall(home, runtime, timeout_seconds)
     if stopped is None:
         print("NOT VERIFIED: no live embedding request detected", flush=True)
         return None
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         events = _events(logs, run_id=runtime["runId"])
-        if any(kind == "dispatch" and t > stopped + 2_200_000_000 for t, kind, _ in events):
-            replacement = _verify(events, service["pid"], stopped)
+        if any(kind == "dispatch" and t > stopped + timeout_seconds * 1_000_000_000 for t, kind, _ in events):
+            replacement = _verify(events, service["pid"], stopped, timeout_seconds)
             if not replacement:
                 return None
             assert processes.identity_state(service) == "dead"

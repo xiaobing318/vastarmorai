@@ -22,8 +22,11 @@ def sandbox(tmp_path, monkeypatch):
     templates = executable.parent / "defaults"
     (templates / "configure").mkdir(parents=True)
     for filename in ("vastarmorai.json", "vastarmorai.schema.json", "configure/SmartXH.ini",
-                     "configure/embeddinggemma-2.ini", "configure/websearch-references.json"):
+                     "configure/embedding.schema.json", "configure/websearch-references.json",
+                     "configure/Qwen3-VL-Embedding-8B.ini", "configure/Qwen3-VL-Embedding-8B.embedding.json",
+                     "configure/embeddinggemma-2.ini", "configure/embeddinggemma-2.embedding.json"):
         shutil.copyfile(PROJECT / filename, templates / filename)
+    shutil.copyfile(PROJECT / "configure/embedding.schema.json", templates / "embedding.schema.json")
     material = templates / "src/vastarmorai-materials/index.md"
     material.parent.mkdir(parents=True)
     material.write_text("original", encoding="utf-8")

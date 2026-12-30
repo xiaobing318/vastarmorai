@@ -43,6 +43,7 @@ def source_config() -> dict:
         "modelsPreset": "./configure/models.ini",
         "preferredPort": 8283, "arguments": ["--models-max", "3"],
     })
+    result["embeddingServer"]["modelsPreset"] = "./configure/embeddinggemma-2.ini"
     result["mcpServers"][0]["settings"]["root"] = "./src/vastarmorai-materials"
     return result
 
@@ -59,9 +60,10 @@ def test_application_and_mcp_versions_match_their_lockfiles():
     assert admin_lock["version"] == admin_lock["packages"][""]["version"] == versions["vastarmorai"]
 
 
-def test_selected_deployment_config_rejects_v4_before_staging(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [4, 6])
+def test_selected_deployment_config_rejects_legacy_before_staging(tmp_path: Path, version: int) -> None:
     path = tmp_path / "existing.json"
-    original = json.dumps({**source_config(), "configurationVersion": 4}).encode()
+    original = json.dumps({**source_config(), "configurationVersion": version}).encode()
     path.write_bytes(original)
     with pytest.raises(ValueError, match="Unsupported configurationVersion"):
         build.deployment_sources(build.ROOT, path)
@@ -93,7 +95,9 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     assert (bundle / "docs/conversion.md").is_file()
     assert (bundle / "configure/README.md").is_file()
     assert config["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
-    assert config["embeddingServer"]["modelsPreset"] == "./configure/embeddinggemma-2.ini"
+    assert config["embeddingServer"] == {"modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini", "device": "cpu"}
+    for name in ("Qwen3-VL-Embedding-8B.embedding.json", "embeddinggemma-2.embedding.json", "embedding.schema.json"):
+        assert (bundle / "configure" / name).read_bytes() == (build.ROOT / "configure" / name).read_bytes()
     from scripts.package_validation import verify_materials_seed
 
     verify_materials_seed(bundle)
@@ -269,10 +273,15 @@ def test_packaging_rejects_invalid_configuration_before_resources(tmp_path: Path
     assert not (tmp_path / "dist").exists()
 
 
+def write_embedding_files(root: Path) -> None:
+    (root / "configure").mkdir()
+    for name in ("embeddinggemma-2.ini", "embeddinggemma-2.embedding.json", "embedding.schema.json"):
+        (root / "configure" / name).write_bytes((build.ROOT / "configure" / name).read_bytes())
+
+
 def test_packaging_rejects_empty_materials_without_model_requirements(tmp_path: Path) -> None:
     raw = source_config()
-    (tmp_path / "configure").mkdir()
-    (tmp_path / "configure/embeddinggemma-2.ini").touch()
+    write_embedding_files(tmp_path)
     (tmp_path / "configure/models.ini").write_text("[model]\nctx-size = 64\n", encoding="utf-8")
     (tmp_path / "src/vastarmorai-materials").mkdir(parents=True)
     build.write_object(tmp_path / "vastarmorai.json", raw)
@@ -288,8 +297,7 @@ def write_reference_example(path: Path, url: str) -> None:
 def deployment_source(tmp_path: Path) -> Path:
     source = tmp_path / "source"
     source.mkdir()
-    (source / "configure").mkdir()
-    (source / "configure/embeddinggemma-2.ini").write_bytes(b"[embeddinggemma-2]\nmodel = embedding/model.gguf\n")
+    write_embedding_files(source)
     write_reference_example(source / build.REFERENCES_TEMPLATE, "https://example.org/")
     (source / "configure/models.ini").write_text("[model]\nmmproj = model/mmproj.gguf\nparallel = 8\n", encoding="utf-8")
     (source / "src/vastarmorai-materials/Products").mkdir(parents=True)
@@ -686,10 +694,12 @@ def test_unselected_presets_do_not_follow_links_to_other_homes(tmp_path, deploym
     sources = build.deployment_sources(deployment_source, None)
     assert {item.relative for item in sources.presets} == {
         Path("configure/models.ini"), Path("configure/embeddinggemma-2.ini"),
+        Path("configure/embeddinggemma-2.embedding.json"), build.EMBEDDING_SCHEMA,
     }
 
 
 @pytest.mark.parametrize("name", ["configure/models.ini", "configure/websearch-references.json",
+                                  "configure/embeddinggemma-2.embedding.json", "configure/embedding.schema.json",
                                   "vastarmorai.json", "vastarmorai.schema.json", "docs/environment.md"])
 def test_build_rejects_required_files_aliasing_home(tmp_path, deployment_source, monkeypatch, name):
     home = tmp_path / "home"
@@ -853,7 +863,8 @@ def test_stage_preserves_all_preset_names_and_selected_nested_path(
     assert not (bundle / old_material_list.relative_to(source)).exists()
     assert config["llamaServer"]["modelsPreset"] == "./configure/nested/Chosen Model.INI"
     assert sorted(path.relative_to(bundle / "configure").as_posix() for path in (bundle / "configure").rglob("*") if path.is_file()) == [
-        "Another.ini", "README.md", "embeddinggemma-2.ini", "models.ini", "nested/Chosen Model.INI",
+        "Another.ini", "README.md", "embedding.schema.json", "embeddinggemma-2.embedding.json",
+        "embeddinggemma-2.ini", "models.ini", "nested/Chosen Model.INI",
         "websearch-references.json",
     ]
     expected_selected = selected_content if local else (
@@ -876,6 +887,9 @@ def test_distinct_external_presets_can_share_a_filename(tmp_path, deployment_sou
         preset.parent.mkdir()
         preset.write_bytes(f"[{server}]\nmodel = {server}/model.gguf\n".encode())
         raw[server]["modelsPreset"] = str(preset)
+    profile = build.read_object(deployment_source / "configure/embeddinggemma-2.embedding.json")
+    profile["model"] = "embeddingServer"
+    build.write_object(Path(raw["embeddingServer"]["modelsPreset"]).with_suffix(".embedding.json"), profile)
     build.write_object(selected, raw)
     bundle = tmp_path / "bundle"
     build.stage_deployment(deployment_source, bundle, "linux", selected if local else None)
@@ -884,6 +898,8 @@ def test_distinct_external_presets_can_share_a_filename(tmp_path, deployment_sou
     assert config.embedding_preset == bundle / "configure/_external-2/custom.ini"
     assert config.preset.read_bytes() == Path(raw["llamaServer"]["modelsPreset"]).read_bytes()
     assert config.embedding_preset.read_bytes() == Path(raw["embeddingServer"]["modelsPreset"]).read_bytes()
+    assert build.read_object(config.embedding_preset.with_suffix(".embedding.json")) == profile
+    assert not config.preset.with_suffix(".embedding.json").exists()
 
 
 @pytest.mark.parametrize("collisions,expected", [(False, "_external"), (True, "_external-3")])
@@ -975,12 +991,16 @@ def test_portable_external_preset_is_normalized_without_model_files(tmp_path: Pa
 
 def test_staging_reuses_preflight_preset_mapping_and_contents(tmp_path: Path, deployment_source: Path) -> None:
     sources = build.deployment_sources(deployment_source, None)
+    profile = Path("configure/embeddinggemma-2.embedding.json")
+    validated = (deployment_source / profile).read_bytes()
+    (deployment_source / profile).write_bytes(b"invalid")
     original = (deployment_source / "configure/models.ini").read_bytes()
     (deployment_source / "configure/models.ini").unlink()
     (deployment_source / "configure/created-after-preflight.ini").write_text("[new]\n", encoding="utf-8")
     bundle = tmp_path / "bundle"
     build.stage_deployment(deployment_source, bundle, "linux", None, sources=sources)
     assert (bundle / "configure/models.ini").read_bytes() == original
+    assert (bundle / profile).read_bytes() == validated
     assert not (bundle / "configure/created-after-preflight.ini").exists()
 
 
@@ -996,8 +1016,25 @@ def test_preflight_rejects_internal_casefold_collisions(deployment_source: Path,
         build.deployment_sources(deployment_source, None)
 
 
+@pytest.mark.parametrize("failure", ["missing", "malformed", "wrong-model", "private-link"])
+def test_preflight_rejects_invalid_embedding_profile(deployment_source: Path, failure: str) -> None:
+    path = deployment_source / "configure/embeddinggemma-2.embedding.json"
+    if failure == "missing":
+        path.unlink()
+    elif failure == "malformed":
+        path.write_bytes(b"{")
+    elif failure == "wrong-model":
+        build.write_object(path, {**build.read_object(path), "model": "another"})
+    else:
+        path.unlink()
+        path.hardlink_to(deployment_source / "vastarmorai-secrets.json")
+    with pytest.raises((ValueError, FileNotFoundError), match="embeddinggemma-2.embedding.json"):
+        build.deployment_sources(deployment_source, None)
+
+
 @pytest.mark.parametrize("failure", [
-    "wrong-materials-root", "empty-materials", "missing-preset", "missing-embedding-preset", "broken-documentation-link",
+    "wrong-materials-root", "empty-materials", "missing-preset", "missing-embedding-preset",
+    "missing-embedding-profile", "broken-documentation-link",
 ])
 def test_frozen_resource_check_rejects_incomplete_deployment(
     tmp_path: Path, deployment_source: Path, frozen_smoke, failure: str,
@@ -1017,6 +1054,9 @@ def test_frozen_resource_check_rejects_incomplete_deployment(
         name = "models.ini" if failure == "missing-preset" else "embeddinggemma-2.ini"
         (bundle / "configure" / name).unlink()
         message = "does not locate its model preset"
+    elif failure == "missing-embedding-profile":
+        (bundle / "configure/embeddinggemma-2.embedding.json").unlink()
+        message = "Missing bundled embedding profile"
     else:
         (bundle / "src/vastarmorai-mcp-materials/vastarmorai-mcp-materials.md").write_text(
             "[主说明](../README.md)\n", encoding="utf-8"

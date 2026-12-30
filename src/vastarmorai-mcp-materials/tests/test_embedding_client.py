@@ -1,6 +1,8 @@
 """Private queries may only be sent to the embedding process that accepted the socket."""
 from base64 import b64decode
+from concurrent.futures import CancelledError
 from dataclasses import replace
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -34,11 +36,33 @@ def local_embeddings(service):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append((self.path, self.headers.get("Authorization"), None))
+            if self.path.startswith("/slots?model=denied&"):
+                self.send_response(403)
+                self.end_headers()
+                return
+            if self.path.startswith("/metrics?"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"llamacpp:prompt_tokens_total 37\n")
+                return
+            if self.path.startswith("/slots?"):
+                self.respond([{"id": 0, "is_processing": False}])
+                return
             self.respond({"default_generation_settings": {"n_ctx": 128}, "total_slots": 8})
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["content-length"])))
             requests.append((self.path, self.headers.get("Authorization"), payload))
+            if payload["model"] in ("truncated", "invalid-json"):
+                self.send_response(200)
+                if payload["model"] == "truncated":
+                    self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"data":[')
+                return
+            if payload["model"] == "mismatch":
+                self.respond({"model": "other", "data": [{"embedding": [1, 0]}]})
+                return
             if payload["input"] == "slow-headers":
                 try:
                     for byte in b"HTTP/1.0 200 OK\r\nX-Wait: true\r\n":
@@ -105,14 +129,108 @@ def test_embeddings_refuse_stale_or_unowned_socket(local_embeddings, monkeypatch
     assert not requests
 
 
-def test_image_observer_marks_only_its_own_transport(local_embeddings):
+def test_request_observer_marks_only_its_own_transport(local_embeddings):
     service, _ = local_embeddings
     png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
     events = []
-    with embedding_client.observe_image(events.append):
+    with embedding_client.observe_request(events.append):
         embedding_client.request_image(service, png, timeout=3)
     request_embeddings(service, ["other"], timeout=3)
     assert events == ["sent", "headers"]
+
+
+@pytest.mark.parametrize("model,error", [
+    ("truncated", IncompleteRead), ("invalid-json", json.JSONDecodeError), ("mismatch", ValueError),
+])
+def test_image_response_failure_is_not_a_local_rejection(local_embeddings, model, error):
+    service, _ = local_embeddings
+    with pytest.raises(error) as failure:
+        embedding_client.request_image(replace(service, model=model), embedding_client._warmup_png(), timeout=3)
+    assert not isinstance(failure.value, embedding_client.InvalidImage)
+    if model == "truncated":
+        assert failure.value.partial == b"" and failure.value.expected == 91
+
+
+def test_observations_use_verified_resident_worker(local_embeddings):
+    service, requests = local_embeddings
+    events = []
+    with embedding_client.observe_request(events.append):
+        assert embedding_client.request_metrics(service) == "llamacpp:prompt_tokens_total 37\n"
+        assert embedding_client.request_slots(service) == [{"id": 0, "is_processing": False}]
+    assert events == ["sent", "headers", "sent", "headers", "body"]
+    for request in (embedding_client.request_metrics, embedding_client.request_slots):
+        with pytest.raises(ConnectionError):
+            request(replace(service, started=service.started - 1))
+    assert requests == [(f"/{endpoint}?model=example&autoload=false", "Bearer " + "a" * 64, None)
+                        for endpoint in ("metrics", "slots")]
+
+
+def test_denied_slot_poll_exposes_status_without_body(local_embeddings):
+    service, _ = local_embeddings
+    events = []
+    with embedding_client.observe_request(events.append):
+        with pytest.raises(embedding_client.EmbeddingHTTPError, match="HTTP 403") as error:
+            embedding_client.request_slots(replace(service, model="denied"))
+    assert error.value.status == 403 and events == ["sent", "headers"]
+
+
+def test_background_shutdown_interrupts_probe_transport(local_embeddings):
+    service, requests = local_embeddings
+    stop = threading.Event()
+    started = time.monotonic()
+    with embedding_client.observe_cancelled(stop.is_set), embedding_client.observe_request(lambda _: stop.set()):
+        with pytest.raises(CancelledError):
+            request_embeddings(service, ["slow-headers"], timeout=60)
+        with pytest.raises(CancelledError):
+            probe_embeddings(service, warmup=True)
+    assert len(requests) == 1 and time.monotonic() - started < 1
+    assert request_embeddings(service, ["online"])
+
+
+@pytest.mark.parametrize("read", [embedding_client.request_slots, embedding_client.request_metrics])
+def test_observation_caps_apply_even_with_a_longer_background_timeout(service, monkeypatch, read):
+    send = Mock()
+    monkeypatch.setattr(embedding_client, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    monkeypatch.setattr(embedding_client, "_request", send)
+    read(replace(service, background_timeout_seconds=60), timeout=30)
+    assert send.call_args.args[4:] == (11.0, 256 * 1024)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("image_template", "{}"), ("image_template", "{image}{image}"), ("image_template", "{image}\0"),
+    ("image_template", "{image}{text}"), ("image_template", "{image.__class__}"),
+    ("image_template", "画" * 50 + "{image}"), ("image_template", "{image}" + "x" * 512),
+    ("image_min_similarity", True), ("image_min_similarity", 1.1), ("image_min_similarity", float("nan")),
+    ("background_timeout_seconds", -1), ("background_timeout_seconds", True), ("background_timeout_seconds", 61),
+])
+def test_descriptor_checks_image_profile_and_timeout(service, field, value):
+    with pytest.raises(ValueError):
+        replace(service, input_bytes=128, **{field: value})
+
+
+def test_profile_warmup_uses_effective_frame_and_one_deadline_per_workload(service, monkeypatch):
+    now, requests = [10.0], []
+    service = replace(service, image_template="开头\n{image}\n结尾", background_timeout_seconds=5,
+                      document_template="本文\n{text}\n结束")
+
+    def send(settings, method, path, payload, deadline, limit):
+        requests.append((deadline, payload))
+        now[0] += 2
+        if method == "GET":
+            return {"default_generation_settings": {"n_ctx": 132}, "modalities": {"vision": True}}
+        return {"data": [{"embedding": [0, 1]}]}
+
+    monkeypatch.setattr(embedding_client, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(embedding_client, "_request", send)
+    assert probe_embeddings(service, warmup=True) == replace(service, dimensions=2, input_bytes=128, vision=True)
+    assert [deadline for deadline, _ in requests] == [15.0, 15.0, 19.0, 21.0]
+    document = requests[2][1]["input"]
+    assert document.startswith("本文\n") and document.endswith("\n结束")
+    assert 126 <= len(document.encode()) <= 128
+    before, image, after = requests[3][1]["input"]["content"]
+    assert before == {"type": "text", "text": "开头\n"}
+    assert after == {"type": "text", "text": "\n结尾"}
+    assert image["type"] == "image_url" and image["image_url"]["url"].startswith("data:image/png;base64,")
 
 
 def test_trickling_headers_cannot_extend_total_budget(local_embeddings):
@@ -240,3 +358,17 @@ def test_multi_prompt_rows_require_matching_explicit_indices(service, monkeypatc
         send.return_value = {"data": wrong}
         with pytest.raises(ValueError, match="响应行"):
             request_embeddings(service, ["甲", "乙"])
+
+
+@pytest.mark.parametrize("allowed", [0, 1, 2])
+def test_each_warmup_requires_admission(service, monkeypatch, allowed):
+    monkeypatch.setattr(embedding_client, "router_request", lambda *a, **kw: {"modalities": {"vision": True}})
+    send = Mock(return_value=[[0, 1]])
+    image = Mock()
+    monkeypatch.setattr(embedding_client, "request_embeddings", send)
+    monkeypatch.setattr(embedding_client, "request_image", image)
+    gate = Mock(side_effect=[None] * allowed + [CancelledError])
+    with pytest.raises(CancelledError):
+        probe_embeddings(service, warmup=True, before_warmup=gate)
+    assert send.call_count == allowed
+    image.assert_not_called()

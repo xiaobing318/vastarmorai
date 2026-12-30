@@ -10,27 +10,48 @@ import socket
 import stat
 import struct
 import time
+import zlib
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from contextlib import closing, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
-from threading import Timer
+from threading import Event, Thread
 from urllib.parse import urlencode
 
 import psutil
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .config import MAX_DIMENSIONS, SPECIAL_TOKEN_RESERVE, EmbeddingSettings
-from .retrieval import Vector, checked_vector, document_prompts, query_prompt
+from .retrieval import Vector, checked_vector, document_frame, document_prompts, query_prompt
 
 _MAX_RESPONSE = 4 * 1024 * 1024
-_IMAGE_OBSERVER: ContextVar[Callable[[str], None] | None] = ContextVar("embedding_image_observer", default=None)
+_MAX_OBSERVATION = 256 * 1024
+_REQUEST_OBSERVER: ContextVar[Callable[[str], None] | None] = ContextVar("embedding_request_observer", default=None)
+_CANCELLED: ContextVar[Callable[[], bool] | None] = ContextVar("embedding_cancelled", default=None)
 
 
-def observe_image(callback: Callable[[str], None]):
+class InvalidImage(ValueError):
+    """The local view failed validation before any request was sent."""
+
+
+class EmbeddingHTTPError(ValueError):
+    """Keep the numeric status without retaining any private response body."""
+
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"嵌入服务返回 HTTP {status}")
+
+
+def observe_request(callback: Callable[[str], None]):
     """Scope transport timestamps to one worker without exposing request content."""
-    return _IMAGE_OBSERVER.set(callback)
+    return _REQUEST_OBSERVER.set(callback)
+
+
+def observe_cancelled(check: Callable[[], bool]):
+    """Bind the supervisor's shutdown signal to this background worker's requests."""
+    return _CANCELLED.set(check)
 
 
 def _remaining(deadline: float) -> float:
@@ -75,28 +96,40 @@ def _api_key(settings: EmbeddingSettings) -> str:
 
 
 def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None,
-             deadline: float, limit: int, *, slots: bool = False) -> dict | list:
+             deadline: float, limit: int, *, response_type: type = dict) -> dict | list | str:
     """Bypass proxies, redirects and all ambient credentials for this local connection."""
+    cancelled = _CANCELLED.get()
+    if cancelled and cancelled():
+        raise CancelledError
     body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
-    with closing(http.client.HTTPConnection("127.0.0.1", settings.port, timeout=_remaining(deadline))) as conn:
+    with closing(http.client.HTTPConnection("127.0.0.1", settings.port, timeout=min(1, _remaining(deadline)))) as conn:
         conn.connect()
         sock = conn.sock
 
         # Socket timeouts cover one operation. A peer trickling response headers
         # can otherwise keep the HTTP parser blocked beyond the total budget.
+        finished = Event()
+        interrupted = Event()
+
         def expire() -> None:
+            while (remaining := deadline - time.monotonic()) > 0:
+                if cancelled and cancelled():
+                    interrupted.set()
+                    break
+                if finished.wait(min(remaining, 0.1) if cancelled else remaining):
+                    return
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
 
-        timer = Timer(_remaining(deadline), expire)
-        timer.daemon = True
-        timer.start()
+        Thread(target=expire, daemon=True).start()
         try:
             _check_owner(sock, settings, deadline)
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + _api_key(settings)}
+            if cancelled and cancelled():
+                raise CancelledError
             sock.settimeout(_remaining(deadline))
             conn.request(method, path, body=body, headers=headers)
-            observer = _IMAGE_OBSERVER.get()
+            observer = _REQUEST_OBSERVER.get()
             if observer:
                 observer("sent")
             sock.settimeout(_remaining(deadline))
@@ -104,7 +137,11 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
                 if observer:
                     observer("headers")
                 if not 200 <= response.status < 300:
-                    raise ValueError(f"嵌入服务返回 HTTP {response.status}")
+                    raise EmbeddingHTTPError(response.status)
+                if response_type is not dict and (
+                        response.status != 200
+                        or response.getheader("Content-Encoding", "identity").lower() != "identity"):
+                    raise ValueError("嵌入监控响应无效")
                 if response.length is not None and response.length > limit:
                     raise ValueError("嵌入服务响应过大")
                 data = bytearray()
@@ -113,20 +150,29 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
                     chunk = response.read1(min(16384, limit + 1 - len(data)))
                     if not chunk:
                         break
+                    if observer and response_type is list and not data:
+                        observer("body")
                     data.extend(chunk)
                     if len(data) > limit:
                         raise ValueError("嵌入服务响应过大")
                 _remaining(deadline)
                 if response.length:
-                    raise ValueError("嵌入服务响应不完整")
-        except (OSError, http.client.HTTPException):
+                    raise http.client.IncompleteRead(b"", response.length)
+        except (OSError, http.client.HTTPException, ValueError):
+            if interrupted.is_set():
+                raise CancelledError from None
             _remaining(deadline)
             raise
         finally:
-            timer.cancel()
+            finished.set()
+        if interrupted.is_set():
+            raise CancelledError
     _remaining(deadline)
-    result = json.loads(data) if data else {}
-    if not isinstance(result, list if slots else dict):
+    if response_type is str:
+        result = data.decode("utf-8")
+    else:
+        result = json.loads(data) if data else {}
+    if not isinstance(result, response_type):
         raise ValueError("嵌入服务响应格式无效")
     _remaining(deadline)
     return result
@@ -135,7 +181,15 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
 def request_slots(settings: EmbeddingSettings, *, timeout: float = 0.25) -> list:
     """Read the resident model's slots without triggering a model load."""
     path = "/slots?" + urlencode({"model": settings.model, "autoload": "false"})
-    return _request(settings, "GET", path, None, time.monotonic() + timeout, _MAX_RESPONSE, slots=True)
+    return _request(settings, "GET", path, None, time.monotonic() + min(1, timeout), _MAX_OBSERVATION,
+                    response_type=list)
+
+
+def request_metrics(settings: EmbeddingSettings, *, timeout: float = 1.0) -> str:
+    """Return the resident worker's Prometheus counters through the same verified socket."""
+    path = "/metrics?" + urlencode({"model": settings.model, "autoload": "false"})
+    return _request(settings, "GET", path, None, time.monotonic() + min(1, timeout), _MAX_OBSERVATION,
+                    response_type=str)
 
 
 def router_request(settings: EmbeddingSettings, method: str, path: str, payload: dict | None = None,
@@ -147,11 +201,14 @@ def request_embeddings(
     settings: EmbeddingSettings, prompts: list[str], *, timeout: float = 0.25,
 ) -> list[Vector]:
     deadline = time.monotonic() + timeout
+    return _embeddings(settings, text_payload(settings, prompts), len(prompts), deadline)
+
+
+def text_payload(settings: EmbeddingSettings, prompts: list[str]) -> dict:
     if not prompts or any(not isinstance(prompt, str) or not prompt
                           or len(prompt.encode()) > settings.input_bytes for prompt in prompts):
         raise ValueError("嵌入输入为空或超过字节预算")
-    payload = {"model": settings.model, "input": prompts[0] if len(prompts) == 1 else prompts}
-    return _embeddings(settings, payload, len(prompts), deadline)
+    return {"model": settings.model, "input": prompts[0] if len(prompts) == 1 else prompts}
 
 
 # This is a derived view, never an original or a remote URL. The JSON text
@@ -160,17 +217,26 @@ IMAGE_EDGE = 768
 IMAGE_BYTES = 3 * 1024 * 1024
 
 
-def request_image(settings: EmbeddingSettings, png: bytes, *, timeout: float = 2) -> Vector:
+def request_image(settings: EmbeddingSettings, png: bytes, *, timeout: float | None = None) -> Vector:
     """Submit one bounded PNG through llama.cpp's multimodal input.content API."""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + (settings.background_timeout_seconds if timeout is None else timeout)
+    return _embeddings(settings, image_payload(settings, png), 1, deadline)[0]
+
+
+def image_payload(settings: EmbeddingSettings, png: bytes) -> dict:
     if (not isinstance(png, bytes) or not 33 <= len(png) <= IMAGE_BYTES
             or not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
             or not all(0 < edge <= IMAGE_EDGE for edge in struct.unpack_from(">II", png, 16))):
-        raise ValueError("图像嵌入需要受控尺寸的 PNG 视图")
+        raise InvalidImage("图像嵌入需要受控尺寸的 PNG 视图")
     url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
-    content = [{"type": "image_url", "image_url": {"url": url}}]
-    payload = {"model": settings.model, "input": {"content": content}}
-    return _embeddings(settings, payload, 1, deadline)[0]
+    before, _, after = settings.image_template.partition("{image}")
+    content = []
+    if before:
+        content.append({"type": "text", "text": before})
+    content.append({"type": "image_url", "image_url": {"url": url}})
+    if after:
+        content.append({"type": "text", "text": after})
+    return {"model": settings.model, "input": {"content": content}}
 
 
 def _row_bytes(settings: EmbeddingSettings) -> int:
@@ -205,9 +271,22 @@ def _embeddings(settings: EmbeddingSettings, payload: dict, count: int, deadline
     return vectors
 
 
-def probe_embeddings(settings: EmbeddingSettings, *, timeout: float = 2.0) -> EmbeddingSettings:
-    """Probe the effective per-slot context and both prompt types under one deadline."""
-    deadline = time.monotonic() + timeout
+def _warmup_png() -> bytes:
+    """A full-size solid RGB test view without a GUI or access to user material."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    header = struct.pack(">IIBBBBB", IMAGE_EDGE, IMAGE_EDGE, 8, 2, 0, 0, 0)
+    row = b"\0" + b"\x33\x44\x55" * IMAGE_EDGE
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(row * IMAGE_EDGE)) + chunk(b"IEND", b""))
+
+
+def probe_embeddings(settings: EmbeddingSettings, *, timeout: float | None = None,
+                     warmup: bool = False, before_warmup: Callable[[], None] | None = None) -> EmbeddingSettings:
+    """Probe context and width, optionally warming up each indexing workload with its own budget."""
+    budget = settings.background_timeout_seconds if timeout is None else timeout
+    deadline = time.monotonic() + budget
     # The router's unqualified /props has a dummy n_ctx. The selected worker's
     # value already accounts for parallel slots and the model's training limit.
     path = "/props?" + urlencode({"model": settings.model})
@@ -222,11 +301,27 @@ def probe_embeddings(settings: EmbeddingSettings, *, timeout: float = 2.0) -> Em
         settings = replace(settings, input_bytes=min(settings.input_bytes, context - SPECIAL_TOKEN_RESERVE))
 
     query = query_prompt("问", settings)
-    document = next(document_prompts("", "答", settings))
+    if warmup and before_warmup:
+        before_warmup()
+        deadline = time.monotonic() + budget
     vector, = request_embeddings(settings, [query], timeout=_remaining(deadline))
     modalities = props.get("modalities")
     visual = isinstance(modalities, dict) and modalities.get("vision") is True
     detected = replace(settings, dimensions=len(vector), vision=visual)
-    request_embeddings(detected, [document], timeout=_remaining(deadline))
-    _remaining(deadline)
+    if warmup:
+        prefix, suffix, size = document_frame("", detected)
+        sample = "资料库检索示例".encode()
+        body = (sample * (size // len(sample) + 1))[:size].decode(errors="ignore")
+        if before_warmup:
+            before_warmup()
+        request_embeddings(detected, [prefix + body + suffix], timeout=budget)
+        if visual:
+            image = _warmup_png()
+            if before_warmup:
+                before_warmup()
+            request_image(detected, image, timeout=budget)
+    else:
+        document = next(document_prompts("", "答", detected))
+        request_embeddings(detected, [document], timeout=_remaining(deadline))
+        _remaining(deadline)
     return detected
