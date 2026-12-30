@@ -65,8 +65,8 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
    │  ├─ SmartXH-UD-Q6_K_XL-00002-of-00002.gguf
    │  └─ mmproj-F32.gguf
    └─ Qwen3-VL-Embedding-8B/
-      ├─ Qwen3-VL-Embedding-8B.f16.gguf
-      └─ Qwen3-VL-Embedding-8B.mmproj-f16.gguf
+      ├─ Qwen3-VL-Embedding-8B.Q8_0.gguf
+      └─ Qwen3-VL-Embedding-8B.mmproj-Q8_0.gguf
 ```
 
 在桌面启动页填写共用的 llama.cpp 安装目录和模型根目录，分别选择主模型和嵌入模型的 INI 预设。也可以停服后编辑用户配置 `vastarmorai.json`。下表使用[模板](vastarmorai.json)中的相对路径。源码版首次初始化时按仓库模板所在位置解析两个共用目录。
@@ -80,9 +80,9 @@ vastarmorai 在本机运行 llama.cpp 模型，通过聊天网关提供聊天、
 
 两份 INI 中的相对模型路径都从共用模型根目录解析。每次启动时，两个服务分别使用独立的空缓存目录，避免列出个人 Hugging Face 缓存中的模型。
 
-**主模型显存**　九款主模型均设置 `n-gpu-layers = all` 和 `fit = on`。Qwen3.8-27B 的每卡预留目标为 3072 MiB，其余八款为 2048 MiB。当前 WPGVastarmorAI 分支在 `all` 下不会自动减少 GPU 层数，实际余量可能不足，甚至无法加载。Qwen3.8-27B BF16 在本机两组双 R9700 配置中均未通过 3072 MiB 目标的拟合检查。部署前请[核对显存](docs/development.md#受管嵌入服务)。
+**主模型显存**　九款主模型均使用 `n-gpu-layers = auto` 和 `fit = on`，保持预设的上下文，尽量将主模型放到 GPU。默认每卡预留 2048 MiB。要调整到 3 GiB，请在所用主模型 INI 中设置 `fit-target = 3072` 并重启。预留目标不能锁定显存，部署前请[核对实际余量](docs/development.md#受管嵌入服务)。
 
-**嵌入设备**　`embeddingServer.device` 默认为 `cpu`，支持切换为 `gpu`。嵌入模型的 GPU 自动分层需要能核实显卡身份和显存的 Linux ROCm 环境，其他环境回退 CPU。
+**嵌入设备**　随包配置将 `embeddingServer.device` 设为 `gpu`。自动分层需要能核实显卡身份和显存的 Linux ROCm 环境，其他环境回退 CPU。若希望只用处理器和系统内存，请在桌面启动页选 **CPU** 或将该字段改为 `cpu`，重启后生效。
 
 嵌入服务从所选 INI 同目录加载同名的 `.embedding.json`，用于设置输入模板、图文相似度门槛、输入预算和后台时限。切换到 [embeddinggemma-2.ini](configure/embeddinggemma-2.ini) 时，程序自动改用 [Gemma 检索配置](configure/embeddinggemma-2.embedding.json)。也可按[模型预设指南](configure/README.md#32-更换资料库的嵌入模型)配置其他本地 GGUF 模型。更换模型前先停服，重新启动后等待索引重建。
 
@@ -217,10 +217,10 @@ flowchart TB
 - **回答以什么为准**　官网图表中已核准的测量记录通过对应的[官网分类工具](docs/materials-retrieval.md#怎样选取证据)查询。`get_knowledge_info` 只查后台录入的资料。官网信息以瀚铠当前公开的对应业务页面为准。产品参数查完整编号对应的详情，驱动查相应型号和系统的下载记录，送修查现行质保政策。目录、旧快照和搜索摘要不能替代正文。暂时无法复核时，请留意上一次核验日期与适用范围。
 - **向量如何参与检索**　后台在业务空闲时读取活动版本中可引用的文字、表格行和符合条件的画面，生成向量，保存到单独的缓存库。内置实例按需请求查询向量，在本地补充符合条件的文档并合并排序。图向量、即时原图核读和预览都要有有效的[整图与分块审核许可](docs/materials-sync.md#公开预览审核)。待审或许可失效时停用画面和已有图向量，独立核准且安全的文字和记录仍可查询。嵌入模型或索引不可用、请求失败时，仍可使用关键词和结构化检索。详见[混合检索与模型验证](docs/materials-retrieval.md)。
 
-V7 默认关闭定时更新，开启混合检索。桌面启动页的嵌入设备对应 `embeddingServer.device`，可选 **CPU**（默认 `cpu`）或 **GPU**（`gpu`）。
+V7 默认关闭定时更新，开启混合检索。桌面启动页可选择嵌入设备。
 
 - **CPU** 使用处理器和系统内存，跳过显存估算。
-- **GPU** 优先保障主模型。主模型稳定驻留后，程序从实际空闲显存中逐卡扣除 `fit-target`，用同一安装目录的 `llama-fit-params` 估算剩余空间，尝试在一张或多张卡上加载全部或部分嵌入层。无法确认分配、可加载层数为零或 GPU 运行失败时回到 CPU。实际设备和原因见 **资料库 → 共用设置**。嵌入服务回退无法解决主模型自身的显存不足。
+- **GPU**（默认）优先保障主模型。主模型稳定驻留后，程序从各卡实际空闲显存中扣除预留目标和运行缓冲，用同一安装目录的 `llama-fit-params` 估算嵌入负载。先尝试单卡或多卡全层装载，空间不足时可将投影和部分层放到 CPU。无法安全分配或 GPU 运行失败时回退 CPU。实际设备和原因见 **资料库 → 共用设置**。
 
 **后台资料处理**　业务空闲时，初筛、理解、复核、图片转录和审图共用已加载的主模型，优先使用 GPU。支持本机校准的 Linux ROCm 环境会按校准上限、实时资源和可独立处理的任务数决定每批并发数。未校准或校准失效时按单路处理。前台问答优先。可在 **资料库 → 共用设置** 查看[资料理解并发及调度原因](docs/materials-sync.md#后台资料怎样并行处理)。
 

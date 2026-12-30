@@ -74,11 +74,12 @@ def test_embedding_preflight_uses_shared_root_and_stays_lightweight(config, chat
     monkeypatch.delenv("GGML_BACKEND_PATH", raising=False)
     document = state.read_json(config)
     document["materialsSync"].pop("hybrid")
+    document["embeddingServer"]["device"] = "cpu"
     state.write_json(config, document)
     directory = config.parent / "模型/Qwen3-VL-Embedding-8B"
     directory.mkdir(parents=True)
-    weights = directory / "Qwen3-VL-Embedding-8B.f16.gguf"
-    projection = directory / "Qwen3-VL-Embedding-8B.mmproj-f16.gguf"
+    weights = directory / "Qwen3-VL-Embedding-8B.Q8_0.gguf"
+    projection = directory / "Qwen3-VL-Embedding-8B.mmproj-Q8_0.gguf"
     weights.touch()
     projection.touch()
     preset = config.parent / "configure/Qwen3-VL-Embedding-8B.ini"
@@ -489,10 +490,10 @@ def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window
     assert form.hybrid.isChecked()
     assert [form.device.itemData(i) for i in range(form.device.count())] == ["cpu", "gpu"]
     assert [form.device.itemText(i) for i in range(form.device.count())] == ["CPU", "GPU"]
-    assert form.device.currentData() == "cpu"
+    assert form.device.currentData() == "gpu"
     original = state.read_json(config)
     form.fields["modelsRoot"].setText("草稿")
-    form.device.setCurrentIndex(1)
+    form.device.setCurrentIndex(0)
     form.hybrid.setChecked(False)
     starts = []
     directory = config.parent / "草稿/独立目录"
@@ -521,10 +522,10 @@ def test_model_browsers_resolve_draft_paths_and_save_independent_settings(window
     assert state.read_json(config) == {
         **original,
         "llamaServer": {**original["llamaServer"], "modelsRoot": str(directory), "modelsPreset": str(chat)},
-        "embeddingServer": {**original["embeddingServer"], "modelsPreset": str(embedding), "device": "gpu"},
+        "embeddingServer": {**original["embeddingServer"], "modelsPreset": str(embedding), "device": "cpu"},
         "materialsSync": {**original["materialsSync"], "hybrid": False},
     }
-    assert form.device.currentData() == "gpu" and not form.hybrid.isChecked()
+    assert form.device.currentData() == "cpu" and not form.hybrid.isChecked()
     assert form.fields["modelsPreset"].text() == str(chat)
     assert form.embedding_fields["modelsPreset"].text() == str(embedding)
 
@@ -537,11 +538,23 @@ def test_missing_embedding_weights_allow_start_after_saving(window, config, chat
     until(lambda: window.job is None)
     table = window.setup.table
     warnings = [table.item(i, 2).text() for i in range(table.rowCount()) if table.item(i, 0).text() == "注意"]
-    assert not launched and any("Qwen3-VL-Embedding-8B.f16.gguf" in warning for warning in warnings)
-    window.setup.device.setCurrentIndex(1)
+    assert not launched and any("Qwen3-VL-Embedding-8B.Q8_0.gguf" in warning for warning in warnings)
     window.setup.start.click()
     until(lambda: window.job is None)
     assert launched == [True] and state.read_json(config)["embeddingServer"]["device"] == "gpu"
+
+
+def test_missing_device_suggests_gpu_without_changing_configuration(window, config):
+    document = state.read_json(config)
+    del document["embeddingServer"]["device"]
+    state.write_json(config, document)
+    window.begin()
+    until(lambda: window.job is None)
+    assert window.setup.device.currentData() == "gpu"
+    assert state.read_json(config) == document
+    window.setup.start.click()
+    until(lambda: window.job is None)
+    assert state.read_json(config)["embeddingServer"]["device"] == "gpu"
 
 
 def test_invalid_device_can_be_repaired_but_old_configuration_cannot_be_saved(window, config):
@@ -742,7 +755,7 @@ def test_first_launch_shows_model_form_before_starting(window, config, chat_root
     assert not window.setup.welcome.isVisible() and calls == [True]
     assert window.setup.form.isVisible() and window.maintenance.isEnabled()
     assert window.setup.import_materials.isEnabled() and window.import_action.isEnabled()
-    assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "cpu"
+    assert window.setup.hybrid.isChecked() and window.setup.device.currentData() == "gpu"
     assert set(window.setup.fields) == {"installDirectory", "modelsRoot", "modelsPreset"}
     assert set(window.setup.embedding_fields) == {"modelsPreset"}
     for section, fields in (("llamaServer", window.setup.fields), ("embeddingServer", window.setup.embedding_fields)):

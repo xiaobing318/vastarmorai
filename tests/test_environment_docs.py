@@ -130,12 +130,9 @@ def test_main_model_guide_matches_shipped_presets():
         ini = preset.read_text(encoding="utf-8")
         row, = (line for line in guide.splitlines() if line.startswith(f"| [{preset.name}]("))
         assert f"ctx-size = {row.split('|')[3].strip()}" in ini.splitlines()
-        for option in ("n-gpu-layers", "fit", "split-mode"):
+        for option in ("n-gpu-layers", "fit", "split-mode", "fit-target"):
             assignment, = (line for line in ini.splitlines() if line.startswith(option + " = "))
             assert f"`{assignment}`" in defaults
-        target, = re.findall(r"^fit-target = (\d+)$", ini, re.MULTILINE)
-        primary, remaining = re.findall(r"`(\d+)`", defaults)
-        assert target == (primary if preset.stem == "Qwen3.8-27B" else remaining)
 
 
 @pytest.mark.parametrize("guide", ["configure/README.md", "docs/materials-retrieval.md"])

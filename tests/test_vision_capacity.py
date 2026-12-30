@@ -327,7 +327,7 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
     if change == "arguments":
         raw["llamaServer"]["arguments"].append("--no-mmap")
     if change == "device":
-        raw["embeddingServer"]["device"] = "gpu"
+        raw["embeddingServer"]["device"] = "cpu"
     if change == "timeout":
         source = vision.manager.config.embedding_preset
         destination = tmp_path / source.name

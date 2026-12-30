@@ -9,7 +9,7 @@ the admin's Update Now action for the same full crawl. Only these update modes
 ask the private supervisor to contact the official site. Add --check-migration
 or a migration option such as --hybrid to continue with version checks,
 export and sequential migration after the crawl.
---hybrid also requires the verified Qwen3-VL-Embedding-8B F16 pair under models-root.
+--hybrid also requires the Qwen3-VL-Embedding-8B Q8_0 weights and projector under models-root.
 --latency compares 20 warm chat requests to 20 live index interruptions.
 --latency-sample isolates this comparison on a fixed subset of the packaged product pages.
 --probe-timeout stalls only the private embedding child just beyond its profile timeout.

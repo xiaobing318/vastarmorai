@@ -58,17 +58,20 @@ def test_original_workers_require_all_files_and_flags(tmp_path, name):
     assert (values["ctx-size"], Path(values["mmproj"]).name, values["spec-type"],
             values["spec-draft-n-max"]) == MODELS[name]
     assert values["parallel"] == "8" and values["fit"] == "on"
-    assert values["fit-target"] == ("3072" if name == "Qwen3.8-27B" else "2048")
-    assert values["n-gpu-layers"] == "all" and values["split-mode"] == "layer"
+    assert values["fit-target"] == "2048"
+    assert values["n-gpu-layers"] == "auto" and values["split-mode"] == "layer"
     assert values["batch-size"] == "2048" and values["ubatch-size"] == "512"
     if values["spec-type"] == "draft-dflash2":
         assert Path(values["spec-draft-model"]).name == "dflash-Muse-Glimmer-1.5-30B-BF16.gguf"
         assert values["spec-draft-ngl"] == "all"
     else:
-        assert Path(values["model"].replace("00001-of-00002", "00002-of-00002")).is_file()
+        if name == "Qwen3.8-27B":
+            assert Path(values["model"]).name == "Qwen3.8-27B-UD-Q8_K_XL.gguf"
+        else:
+            assert Path(values["model"].replace("00001-of-00002", "00002-of-00002")).is_file()
         assert "spec-draft-model" not in values
     files = list(tmp_path.rglob("*.gguf"))
-    assert len(files) == 3
+    assert len(files) == (2 if name == "Qwen3.8-27B" else 3)
     for part in files:
         part.unlink()
         with pytest.raises((FileNotFoundError, ValueError)):
@@ -124,7 +127,7 @@ def test_real_worker_and_props_must_agree_with_rendered_preset(tmp_path, monkeyp
     assert "never-print-this" not in output
     report = json.loads(output)
     assert report["model"] == name and report["verifiedParameters"]["ctx-size"] == MODELS[name][0]
-    assert sum(map(len, report["files"].values())) == 3
+    assert sum(map(len, report["files"].values())) == (2 if name == "Qwen3.8-27B" else 3)
     props["default_generation_settings"]["n_ctx"] = 4096
     with pytest.raises(ValueError, match="上下文"):
         verify()
@@ -139,7 +142,7 @@ def test_real_worker_and_props_must_agree_with_rendered_preset(tmp_path, monkeyp
 
 @pytest.mark.parametrize("name", ["Qwen3-VL-Embedding-8B", "embeddinggemma-2"])
 @pytest.mark.parametrize("device", ["none", "ROCm0", "ROCm0,ROCm1"])
-def test_embedding_checks_f16_projector_and_worker(tmp_path, monkeypatch, capsys, name, device):
+def test_embedding_checks_bundled_projector_and_worker(tmp_path, monkeypatch, capsys, name, device):
     from vastarmorai_mcp_materials import embedding_client
 
     source, values = _preset(tmp_path, name)

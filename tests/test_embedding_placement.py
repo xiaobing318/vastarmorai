@@ -54,12 +54,17 @@ def system(tmp_path, monkeypatch):
         assert "--tensor-split" in options
         devices = options["--device"].split(",")
         assert options["--split-mode"] == ("layer" if len(devices) > 1 else "none")
-        if len(devices) == 1 and options["--n-gpu-layers"] == "all":
-            return f"{devices[0]} {fixture.single} 0 0\nHost 1 2 3"
-        return fixture.fixed(options) if callable(fixture.fixed) else fixture.fixed
+        if options["--n-gpu-layers"] == "all":
+            if len(devices) == 1:
+                return f"{devices[0]} {fixture.single} 0 0\nHost 1 2 3"
+            rows = fixture.full
+        else:
+            rows = fixture.fixed
+        return rows(options) if callable(rows) else rows
 
     monkeypatch.setattr(resources, "_run", run)
     fixture = SimpleNamespace(config=config, preset=preset, main=main, calls=calls, free=free, single=10000,
+                              full="ROCm0 5000 10 20\nROCm1 5000 11 15\nHost 10 2 1",
                               fit="-c 32768 -ngl 5 -ts 3,2\n", fixed="ROCm0 900 10 20\nROCm1 1300 11 15\nHost 10 2 1")
     return fixture
 
@@ -90,11 +95,11 @@ def test_snapshot_and_cli_override_use_visible_device_order(system):
     for args in (["--fit-target", "4096"], ["--fit_target", "4096"], ["-fitt", "4096"]):
         assert placement.main_targets(system.main, args, names, 2) == (4096, 4096)
     system.config.raw["llamaServer"]["arguments"] = ["--fit-target", "3072,2048"]
-    system.free[PCI[0]] = 4700
+    system.free[PCI[0]] = 4956
     result = choose(system)
     assert result.targets == (3072, 2048)
     assert result.devices == CARDS[::-1] and result.pci == PCI
-    assert system.calls[-2]["--fit-target"] == "2627,3651"
+    assert [c["--fit-target"] for c in system.calls if "--fit-target" in c] == ["2883,3907"]
 
 
 @pytest.mark.parametrize("args", [["--fit-target"], ["-fitt", "x"], ["--fit-target", "1,2,3"],
@@ -130,7 +135,7 @@ def test_full_single_with_separate_projector_then_cpu_projection_on_retry(system
             stream.truncate(size)
         system.preset.projection_files += (shard,)
     system.free[PCI[0]] = 2048 + 1536 + 2 + 3
-    system.single = 5000 - 2048 - 576 - 3
+    system.single = 5000 - 2048 - 832 - 3
     result = choose(system)
     assert result.devices == ("ROCm1",) and result.projector == "ROCm0"
     assert result.launch_mib == (2048 + 1536 + 2 + 3, 5000)
@@ -151,12 +156,51 @@ def test_multicard_fit_is_recomputed_with_exact_parameters(system):
     result = choose(system)
     assert result.layers == 5 and result.split == (3, 2)
     assert result.ini_options()["device"] == "ROCm1,ROCm0"
+    assert [(c["--device"], c["--tensor-split"]) for c in system.calls if c.get("--split-mode") == "layer"
+            and c["--n-gpu-layers"] == "all"] == [("ROCm1,ROCm0", "2117,1117"), ("ROCm0,ROCm1", "1117,2117")]
     fixed = system.calls[-1]
     for key in ("split-mode", "device", "n-gpu-layers", "tensor-split"):
         assert fixed["--" + key] == result.ini_options()[key]
     system.fixed = system.fixed.replace("900", "2200")
-    with pytest.raises(ValueError, match="没有可安全"):
+    with pytest.raises(placement.NoOffload, match="没有可安全"):
         choose(system)
+
+
+def test_positive_native_count_can_still_fit_all_layers_on_two_cards(system):
+    system.full = system.fixed
+    result = choose(system)
+    assert result.layers == -1 and result.split == (2117, 1117)
+    assert result.devices == CARDS[::-1] and result.projector is None
+    assert [c["--n-gpu-layers"] for c in system.calls[-2:]] == ["auto", "all"]
+    placement.check_launch(result)
+
+
+@pytest.mark.parametrize("marker", ["5 -ts 3,2", "-1"])
+def test_reversed_full_fit_after_moving_projection_to_cpu_preserves_physical_budgets(system, marker):
+    system.main.write_text(MAIN.replace("2048", "3072,2048"))
+    system.free[PCI[0]] = 5056
+    system.preset.projection_files = (SimpleNamespace(stat=lambda: SimpleNamespace(st_size=MIB)),)
+    system.single = 100
+    previous = choose(system)
+    assert previous.projector == "ROCm0"
+    system.calls.clear()
+    system.single = 10000
+    system.fit = "-c 32768 -ngl " + marker
+
+    def full(options):
+        if options["--device"] == "ROCm1,ROCm0":
+            assert options["--tensor-split"] == "2117,1149"
+            return "ROCm1 1800 0 0\nROCm0 1900 0 0\nHost 1 0 0"
+        assert options["--device"] == "ROCm0,ROCm1"
+        assert options["--tensor-split"] == "1149,2117"
+        return "ROCm1 2000 0 0\nROCm0 1100 0 0\nHost 1 0 0"
+
+    system.full = full
+    result = choose(system, previous=previous)
+    assert result.layers == -1 and result.projector is None
+    assert result.devices == CARDS and result.split == (1149, 2117)
+    assert result.targets == (3072, 2048) and result.launch_mib == (5007, 4883)
+    placement.check_launch(result)
 
 
 def test_full_multicard_preserves_projection_and_budget(system, tmp_path):
@@ -165,10 +209,46 @@ def test_full_multicard_preserves_projection_and_budget(system, tmp_path):
     system.preset.projection_files = (shard,)
     system.free[PCI[1]] = 5400
     system.fit = "-c 32768 -ngl -1"
+    system.full = system.fixed
     result = choose(system)
     assert result.layers == -1 and result.projector == "ROCm1"
-    assert system.calls[-2]["--fit-target"] == "3588,2627"
-    assert system.calls[-1]["--tensor-split"] == "1812,1373"
+    assert system.calls[-2]["--fit-target"] == "3588,2883"
+    assert system.calls[-1]["--tensor-split"] == "1812,1117"
+
+
+def test_reverse_full_fit_keeps_gpu_projector_on_original_card(system):
+    system.preset.projection_files = (SimpleNamespace(stat=lambda: SimpleNamespace(st_size=MIB)),)
+    system.free[PCI[1]] = 5400
+    system.fit = "-c 32768 -ngl -1"
+
+    def full(options):
+        if options["--device"] == "ROCm1,ROCm0":
+            assert options["--tensor-split"] == "1812,1117"
+            return system.fixed.replace("900", "2000")
+        assert options["--tensor-split"] == "1117,1812"
+        return system.fixed
+
+    system.full = full
+    result = choose(system)
+    assert result.layers == -1 and result.projector == "ROCm1"
+    assert result.devices == CARDS and result.split == (1117, 1812)
+    assert result.launch_mib == (3813, 4914)
+    assert [c["--fit-target"] for c in system.calls if "--fit-target" in c] == ["3588,2883"]
+    placement.check_launch(result)
+
+
+def test_t16_cpu_projection_requires_room_for_measured_non_projector_overhead(system):
+    # With split 8239,6146 T16 measured only 3970 MiB free on the first card,
+    # 797 MiB below the 12476 - 7709 MiB predicted by the full-layer estimate.
+    system.main.write_text(MAIN.replace("2048", "4096"))
+    system.free.update(zip(PCI, (12476, 11077), strict=True))
+    system.full = "ROCm0 7709 0 0\nROCm1 5600 0 0\nHost 10 2 1"
+    system.fit = "-c 32768 -ngl 35 -ts 18,17"
+    system.fixed = system.full.replace("7709", "7400")
+    result = choose(system)
+    assert result.layers == 35 and result.projector is None
+    assert result.launch_mib == (4096 + 832 + 3 + 7400, 4096 + 832 + 3 + 5600)
+    placement.check_launch(result)
 
 
 def test_recheck_output_layer_pressure_before_accepting_three_card_fit(system):
@@ -176,7 +256,7 @@ def test_recheck_output_layer_pressure_before_accepting_three_card_fit(system):
     # exceeds the final card's budget even though there is ample total memory.
     pci = (*PCI, "0000:c3:00.0")
     placement.resources._cards.return_value = ((*CARDS, "ROCm2"), pci, (32000 * MIB,) * 3, "driver", "fingerprint")
-    system.free.update(zip(pci, (10775, 9247, 12427), strict=True))
+    system.free.update(zip(pci, (11031, 9503, 12427), strict=True))
     system.preset.projection_files = (SimpleNamespace(stat=lambda: SimpleNamespace(st_size=1106 * MIB)),)
     system.single = 14436
     system.fit = "-c 32768 -ngl -1"
@@ -188,18 +268,18 @@ def test_recheck_output_layer_pressure_before_accepting_three_card_fit(system):
         assert options["--tensor-split"] == "8496,9159,6349"
         return "ROCm2 5152 1792 592\nROCm0 5152 1792 304\nROCm1 4131 1024 1251\nHost 1 0 0"
 
-    system.fixed = estimate
+    system.full = estimate
     result = choose(system)
     assert result.projector == "ROCm2" and result.layers == -1
     assert result.ini_options()["tensor-split"] == system.calls[-1]["--tensor-split"] == "8496,9159,6349"
 
 
 def test_lower_layer_retry_cannot_repeat_or_exhaust_shared_deadline(system):
-    system.free[PCI[0]] = 4150
+    system.free[PCI[0]] = 4406
     result = choose(system)
     retry = choose(system, previous=result)
     assert retry.layers == result.layers - 1
-    assert system.calls[-2]["--fit-target"] == "3139,3139"
+    assert system.calls[-2]["--fit-target"] == "3395,3395"
     with pytest.raises(ValueError, match="时限"):
         choose(system, previous=replace(result, remaining_seconds=0))
     with pytest.raises(ValueError, match="变化"):
@@ -208,40 +288,99 @@ def test_lower_layer_retry_cannot_repeat_or_exhaust_shared_deadline(system):
 
 @pytest.mark.parametrize("marker", ["-1", "-2", "all"])
 def test_full_marker_over_sysfs_budget_refits_and_checks_each_layer(system, marker):
-    system.fit = lambda options: ("-c 32768 -ngl " + marker if options["--fit-target"] == "2627,2627"
+    system.fit = lambda options: ("-c 32768 -ngl " + marker if options["--fit-target"] == "2883,2883"
                                   else "-c 32768 -ngl 5 -ts 3,2")
     fixed = system.fixed
     system.fixed = lambda options: (fixed if options["--n-gpu-layers"] == "4"
                                     else fixed.replace("900", "4500"))
     result = choose(system)
     assert result.layers == 4 and result.split == (3, 2)
-    assert [c["--fit-target"] for c in system.calls if "--fit-target" in c] == ["2627,2627", "2883,2883"]
+    assert [c["--fit-target"] for c in system.calls if "--fit-target" in c] == ["2883,2883", "3139,3139"]
     assert [c["--n-gpu-layers"] for c in system.calls[-2:]] == ["5", "4"]
-    assert result.launch_mib == (2627 + 930, 2627 + 1326)
+    assert result.launch_mib == (2883 + 930, 2883 + 1326)
     placement.check_launch(result)
 
 
 @pytest.mark.parametrize("previous_full", [True, False])
 def test_downgrade_refits_full_marker_without_repeating_full_load(system, previous_full):
-    system.free[PCI[0]] = 4150
+    system.free[PCI[0]] = 4406
     if previous_full:
         system.fit = "-c 32768 -ngl -1"
+        system.full = system.fixed.replace("1300", "1400")
     first = choose(system)
     assert first.layers == (-1 if previous_full else 5)
     system.calls.clear()
-    system.fit = lambda options: ("-c 32768 -ngl -1" if options["--fit-target"] == "3139,3139"
+    system.fit = lambda options: ("-c 32768 -ngl -1" if options["--fit-target"] == "3395,3395"
                                   else "-c 32768 -ngl 5 -ts 3,2")
     result = choose(system, previous=first)
     assert result.layers == (5 if previous_full else 4)
-    assert [c["--n-gpu-layers"] for c in system.calls] == ["auto", "auto", str(result.layers)]
+    expected = ["auto", "auto", str(result.layers)] + (["all"] if previous_full else [])
+    assert [c["--n-gpu-layers"] for c in system.calls] == expected
     assert result.remaining_seconds <= first.remaining_seconds
     placement.check_launch(result)
 
 
+def test_downgrade_compares_numeric_candidate_at_its_final_split_and_skips_equivalent_full(system):
+    system.free[PCI[0]] = 4406
+    system.full = system.fixed
+    first = choose(system)
+    assert first.layers == -1
+    system.calls.clear()
+
+    def numeric(options):
+        if options["--n-gpu-layers"] == "4":
+            return system.full.replace("900", "600")
+        if options["--tensor-split"] == "3,2":
+            return "ROCm1 1000 0 0\nROCm0 1100 0 0\nHost 10 2 1"
+        return system.full
+
+    system.fixed = numeric
+    result = choose(system, previous=first)
+    assert result.layers == 4 and result.split == (3, 2)
+    assert [(c["--n-gpu-layers"], c["--tensor-split"]) for c in system.calls if "--fit-print" in c] == [
+        ("5", "3,2"), ("5", "4,1"), ("all", "4,1"), ("4", "3,2"), ("all", "3,2"),
+    ]
+    placement.check_launch(result)
+
+
+def test_downgrade_rechecks_free_memory_after_full_comparison(system):
+    system.free[PCI[0]] = 4406
+    rows = system.full = system.fixed
+    first = choose(system)
+
+    def full(options):
+        system.free[PCI[0]] = 4096
+        return rows.replace("900", "1200")
+
+    system.full = full
+    system.fixed = lambda options: rows if options["--n-gpu-layers"] == "5" else rows.replace("900", "600")
+    result = choose(system, previous=first)
+    assert result.layers == 4
+    placement.check_launch(result)
+
+
+@pytest.mark.parametrize("downgrade", [False, True])
+def test_additional_full_probes_share_the_deadline(system, monkeypatch, downgrade):
+    system.free[PCI[0]] = 4406
+    system.full = system.fixed
+    previous = replace(choose(system), remaining_seconds=1) if downgrade else None
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(placement, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def full(options):
+        if not downgrade and options["--device"] == "ROCm1,ROCm0":
+            return system.fixed.replace("900", "5000")
+        clock.now = 1 if downgrade else 60
+        return system.fixed
+
+    system.full = full
+    with pytest.raises(ValueError, match="时限"):
+        choose(system, previous=previous)
+
+
 def test_repeated_full_markers_exhaust_bounded_probe_attempts(system):
     system.fit = "-c 32768 -ngl -2"
-    system.fixed = system.fixed.replace("900", "4500")
-    with pytest.raises(ValueError, match="没有可安全"):
+    with pytest.raises(placement.NoOffload, match="没有可安全"):
         choose(system)
     assert sum("--fit-target" in c for c in system.calls) == 6
 
@@ -249,7 +388,7 @@ def test_repeated_full_markers_exhaust_bounded_probe_attempts(system):
 def test_reduce_native_fit_until_both_cards_meet_the_actual_sysfs_budget(system):
     # T13. HIP suggested 16 layers, but the second card also carries desktop
     # allocations. Even a corrected split cannot fit 12 layers in this budget.
-    system.free.update(zip(PCI, (7523, 6349), strict=True))
+    system.free.update(zip(PCI, (7779, 6605), strict=True))
     system.fit = "-c 32768 -ngl 16 -ts 8,8"
 
     def estimate(options):
@@ -273,8 +412,9 @@ def test_margin_check_includes_unused_cards_and_new_identity(system):
     system.free[PCI[0]] = 2048
     result.check_margin()
     system.free[PCI[0]] = 2047
-    with pytest.raises(placement.LowMargin, match="低于所需"):
-        result.check_margin()
+    for stage in ("加载完成", "预热前", "预热后"):
+        with pytest.raises(placement.LowMargin, match=f"{stage}.*低于所需"):
+            result.check_margin(stage)
     with pytest.raises(ValueError, match="主模型驻留"):
         choose(system)
     placement.resources._card_fingerprint.return_value = "changed"
@@ -287,7 +427,7 @@ def test_distinguish_real_pressure_from_unconfirmed_memory_or_identity(system, m
     result = choose(system)
     assert result.devices == CARDS[::-1]
     # Include the exact model, context, compute and guard in physical device order.
-    assert result.launch_mib == (2627 + 930, 2627 + 1326)
+    assert result.launch_mib == (2883 + 930, 2883 + 1326)
     check = placement.check_launch if prelaunch else placement.Placement.check_margin
     minimum = result.launch_mib if prelaunch else result.targets
     system.free.update(zip(PCI, minimum, strict=True))
@@ -313,7 +453,7 @@ def test_distinguish_real_pressure_from_unconfirmed_memory_or_identity(system, m
 def test_unused_card_keeps_only_main_reserve_before_worker_launch(system):
     system.single = 100
     result = choose(system)
-    assert result.launch_mib == (2048, 2627 + 100)
+    assert result.launch_mib == (2048, 2883 + 100)
     system.free.update(zip(PCI, result.launch_mib, strict=True))
     placement.check_launch(result)
     system.free[PCI[0]] -= 1
@@ -347,8 +487,9 @@ def test_invalid_recomputation_rejected(system, bad):
     system.free[PCI[1]] = 2200
     system.fit = "-c 32768 -ngl 3"
     system.fixed = bad
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as error:
         choose(system)
+    assert type(error.value) is ValueError
     assert system.calls[-1]["--n-gpu-layers"] == "3"
 
 

@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Collection
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,8 +30,9 @@ _MIB = 1024 * 1024
 _PROBE_SECONDS = 60
 # fit-print truncates each of model, context and compute to whole MiB.
 _ROUNDING = 3
-# Isolated R9700 runs measured up to 530 MiB beyond fit-print on a non-projector card.
-_RUNTIME = 576
+# T16 on two R9700s measured 797 MiB beyond fit-print without a GPU projector.
+# Round up to the next 64 MiB boundary on each non-projector card.
+_RUNTIME = 832
 _PROJECTION_RUNTIME = 1536
 _CAPACITY = ("ctx-size", "parallel", "batch-size", "ubatch-size")
 _OVERRIDES = {"LLAMA_ARG_FIT", "LLAMA_ARG_FIT_TARGET", "LLAMA_ARG_DEVICE", "LLAMA_ARG_RPC"}
@@ -79,6 +81,10 @@ class LowMargin(ValueError):
     """All cards were verified, but at least one has insufficient free VRAM."""
 
 
+class NoOffload(ValueError):
+    """No safe offload candidate remained after fitting against the per-card budgets."""
+
+
 def _visibility() -> tuple[str | None, ...]:
     return tuple(os.environ.get(key) for key in _VISIBILITY)
 
@@ -115,9 +121,9 @@ class Placement:
             "kv-offload": "true", "op-offload": "true",
         }
 
-    def check_margin(self) -> None:
-        """Run after warm-up. The allocations are already reflected in actual free VRAM."""
-        self._check("预热后", self.targets)
+    def check_margin(self, stage: str = "预热后") -> None:
+        """Once loaded, the allocations are already reflected in actual free VRAM."""
+        self._check(stage, self.targets)
 
     def _check(self, stage: str, minima: tuple[int, ...]) -> None:
         if not self.pci or len(minima) != len(self.pci) or self.visibility != _visibility():
@@ -196,7 +202,8 @@ def choose_device(config: LauncherConfig, preset: Preset, cancelled: Callable[[]
             raise ValueError("降档前设备或主模型显存余量已变化")
         cards = dict(zip(names, zip(pci, totals, targets, strict=True), strict=True))
         # Reserve additional headroom after a failed launch without a GPU projector.
-        retry = 512 if previous and not previous.projector else 0
+        downgrade_from = previous.layers if previous and not previous.projector else None
+        retry = 512 if downgrade_from is not None else 0
 
         def budget(name: str, projector: str | None = None) -> int:
             bus, total, target = cards[name]
@@ -219,14 +226,22 @@ def choose_device(config: LauncherConfig, preset: Preset, cancelled: Callable[[]
         for key in _CAPACITY:
             argv.extend(["--" + key, preset.options[key]])
 
-        def verify(args: list[str], devices: tuple[str, ...], projector: str | None,
-                   layers: int, split: tuple[int, ...]) -> Placement | None:
+        def device_args(devices: tuple[str, ...]) -> list[str]:
+            return [*argv, "--device", ",".join(devices), "--split-mode", "layer" if len(devices) > 1 else "none"]
+
+        # Reuse only fixed estimates within this probe. Always read live free memory separately.
+        @lru_cache(maxsize=8)
+        def estimate(devices: tuple[str, ...], layers: int, split: tuple[int, ...]) -> resources.Estimate:
             # fit-params does not accept embedding, kv-unified or mmproj. Pin
             # every supported launch parameter and budget the projector separately.
-            fixed = [*args, "--fit-print", "on", "--n-gpu-layers", "all" if layers == -1 else str(layers)]
+            command = [*device_args(devices), "--fit-print", "on", "--n-gpu-layers",
+                       "all" if layers == -1 else str(layers), "--tensor-split", ",".join(map(str, split))]
+            return resources.parse_estimate(resources._run(command, checkpoint), devices)
+
+        def verify(devices: tuple[str, ...], projector: str | None,
+                   layers: int, split: tuple[int, ...]) -> Placement | None:
             for _ in range(3):
-                command = [*fixed, "--tensor-split", ",".join(map(str, split))]
-                rows = resources.parse_estimate(resources._run(command, checkpoint), devices)
+                rows = estimate(devices, layers, split)
                 required = tuple(model + context + compute for _, model, context, compute in rows[:-1])
                 rooms = {d: budget(d, projector) for d in names}
                 checkpoint()
@@ -234,6 +249,18 @@ def choose_device(config: LauncherConfig, preset: Preset, cancelled: Callable[[]
                     return None
                 pairs = tuple(zip((rooms[d] for d in devices), required, strict=True))
                 if all(room >= need for room, need in pairs):
+                    # A positive native count can still represent every layer. Compare
+                    # the final split (including Host) before retrying a failed full load.
+                    if downgrade_from == -1:
+                        full = estimate(devices, -1, split)
+                        checkpoint()
+                        if rows == full:
+                            _LOG.info("嵌入模型 %d 层复算与全层一致，无法确认已减载", layers)
+                            return None
+                        rooms = {d: budget(d, projector) for d in names}
+                        checkpoint()
+                        if any(rooms[d] < need for d, need in zip(devices, required, strict=True)):
+                            return None
                     _LOG.info("嵌入显存复算 MiB %s，逐卡余量 %s", rows, targets)
                     estimates = dict(zip(devices, required, strict=True))
                     minimum = tuple(reserve(d, projector) + estimates.get(d, 0)
@@ -258,35 +285,43 @@ def choose_device(config: LauncherConfig, preset: Preset, cancelled: Callable[[]
             budgets = tuple(budget(d, projector) for d in devices)
             if min(budgets) <= 0:
                 return None
-            args = [*argv, "--device", ",".join(devices), "--split-mode", "layer" if len(devices) > 1 else "none"]
             if full and len(devices) == 1:
-                return verify(args, devices, projector, -1, (1,))
+                return verify(devices, projector, -1, (1,))
             # A full-fit marker has no numeric layer count. If its fixed plan
             # fails verification, ask HIP for a finite upper bound by increasing
             # only the probe margin. The original per-card checks still apply.
-            downgrade = previous and not previous.projector
             for extra in (0, 256, 512, 1024, 2048, 4096):
                 checkpoint()
                 margins = ",".join(str(reserve(d, projector) + extra) for d in devices)
-                fitted = resources._run([*args, "--fit-target", margins, "--n-gpu-layers", "auto"], checkpoint)
+                command = [*device_args(devices), "--fit-target", margins, "--n-gpu-layers", "auto"]
+                fitted = resources._run(command, checkpoint)
                 layers, split = _parse_fit(fitted, int(preset.options["ctx-size"]), budgets)
                 if not layers:
                     return None
+                if not extra and downgrade_from is None:
+                    # The last card bears the output layer. Check both orders on a
+                    # pair before accepting a partial fit, keeping its native split.
+                    if len(devices) == 2:
+                        if result := verify(devices, projector, -1, split if full else budgets):
+                            return result
+                        if result := verify(devices[::-1], projector, -1, budgets[::-1]):
+                            return result
+                    elif full:
+                        return verify(devices, projector, -1, split)
+                    elif layers == -1 and (result := verify(devices, None, -1, split)):
+                        return result
                 if full:
-                    return verify(args, devices, projector, -1, split)
+                    return None
                 if layers > 0:
                     break
-                if not extra and not downgrade:
-                    if result := verify(args, devices, projector, -1, split):
-                        return result
             else:
                 return None
-            if downgrade and previous.layers > 0:
-                layers = min(layers, previous.layers - 1)
+            if downgrade_from is not None and downgrade_from > 0:
+                layers = min(layers, downgrade_from - 1)
             # HIP can report more memory than sysfs on a card driving the desktop.
             # Search down from the native fit, rechecking each possible layer count.
             for count in range(layers, 0, -1):
-                if result := verify(args, devices, projector, count, split):
+                if result := verify(devices, projector, count, split):
                     return result
             return None
 
@@ -308,6 +343,6 @@ def choose_device(config: LauncherConfig, preset: Preset, cancelled: Callable[[]
                         return result
         if result := candidate(active, None, full=False):
             return result
-        raise ValueError("保留主模型显存余量后，没有可安全卸载的嵌入层")
+        raise NoOffload("保留主模型显存余量后，没有可安全卸载的嵌入层")
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("无法读取设备信息或运行 llama-fit-params") from exc

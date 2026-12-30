@@ -1,6 +1,6 @@
 # 模型预设使用指南
 
-聊天默认使用 `SmartXH.ini`，内置资料库默认在 CPU 上使用 `Qwen3-VL-Embedding-8B.ini`。单独试用模型时，按第 2 节直接启动 `llama-server`。需要聊天网关、管理后台和 MCP 服务时，按第 3 节通过 vastarmorai 启动。切换方式前先停止已启动的服务，避免重复加载。
+聊天默认使用 `SmartXH.ini`，内置资料库默认使用 `Qwen3-VL-Embedding-8B.ini`，优先在 GPU 上运行。单独试用模型时，按第 2 节直接启动 `llama-server`。需要聊天网关、管理后台和 MCP 服务时，按第 3 节通过 vastarmorai 启动。切换方式前先停止已启动的服务，避免重复加载。
 
 ## 1. 按场景选择预设
 
@@ -9,7 +9,7 @@
 | 预设                                                 | 用途与主模型精度                         | 共享上下文（token） | 推测解码与每轮草稿上限 |
 | ---------------------------------------------------- | ---------------------------------------- | ------------------: | ---------------------- |
 | [SmartXH.ini](SmartXH.ini)                           | Qwen4-35B-A3B 图文对话，UD-Q6_K_XL       |              524288 | 内置 MTP，1            |
-| [Qwen3.8-27B.ini](Qwen3.8-27B.ini)                   | Qwen3.8-27B 的 BF16 分片版，图文对话     |              131072 | 内置 MTP，3            |
+| [Qwen3.8-27B.ini](Qwen3.8-27B.ini)                   | 图文对话，UD-Q8_K_XL                     |              131072 | 内置 MTP，3            |
 | [Qwen4-35B-A3B.ini](Qwen4-35B-A3B.ini)               | 长上下文图文对话，UD-Q6_K_XL             |              524288 | 内置 MTP，1            |
 | [Ornith-1.5-35B-A3B.ini](Ornith-1.5-35B-A3B.ini)     | 图文对话，Q6_K                           |              262144 | 内置 MTP，1            |
 | [Ornith-1.5-122B.ini](Ornith-1.5-122B.ini)           | 图文对话，UD-Q4_K_XL                     |              262144 | 内置 MTP，3            |
@@ -17,14 +17,16 @@
 | [Muse-Glimmer-1.5-30B.ini](Muse-Glimmer-1.5-30B.ini) | 图文对话，BF16                           |              131072 | 外置 BF16 DFlash-2，7  |
 | [Muse-Glimmer-30B.ini](Muse-Glimmer-30B.ini)         | 图文对话，BF16                           |              131072 | 未启用                 |
 | [Laguna-S-2.1.ini](Laguna-S-2.1.ini)                 | 纯文本生成，UD-Q4_K_XL                   |              262144 | 未启用                 |
-| [Qwen3-VL-Embedding-8B.ini](Qwen3-VL-Embedding-8B.ini) | 文本和图片向量，F16                      |               32768 | 不适用                 |
+| [Qwen3-VL-Embedding-8B.ini](Qwen3-VL-Embedding-8B.ini) | 文本和图片向量，Q8_0                     |               32768 | 不适用                 |
 | [embeddinggemma-2.ini](embeddinggemma-2.ini)         | 文本、图片和音频向量，F16                |               16384 | 不适用                 |
 
 推测解码先草拟后续 token，再由主模型验证。MTP（多 token 预测）使用内置或外置的预测层，DFlash-2 使用独立的草稿模型成块预测。上表图文模型和两款嵌入预设需要各自 INI 中 `mmproj` 指定的投影文件。自行配置纯文本嵌入模型时可省略投影。
 
-**主模型显存预留**　九款主模型均使用 `n-gpu-layers = all`、`fit = on` 和 `split-mode = layer`。当前 WPGVastarmorAI 分支在 `all` 下尝试将全部可卸载层放到 GPU，显存不足时不会自动减层。各预设指定的上下文保持固定。
+**主模型显存预留**　九款主模型均使用 `n-gpu-layers = auto`、`fit = on`、`split-mode = layer` 和 `fit-target = 2048`。llama.cpp 保持预设的上下文，优先将主模型的全部可卸载层放到 GPU。容量不足时可将部分层留在 CPU，增加系统内存占用，生成速度可能下降。
 
-主模型 INI 的 `fit-target` 指定每卡预留目标，单位为 MiB。Qwen3.8-27B 为 `3072`，其余八款均为 `2048`。单值对每张可见卡生效，也可以按可见设备顺序逐卡指定，双卡示例为 `2048,3072`。该目标无法保证实际剩余显存。主模型单独加载就可能低于目标，投影、桌面和运行时缓冲还会增加占用。GPU 嵌入服务按主模型的生效目标检查各卡余量，空间不足时回退 CPU。参见[双卡检查与复测方法](../docs/development.md#受管嵌入服务)。
+在主模型 INI 中按 MiB 设置每卡预留目标，重启后嵌入服务沿用同一目标。`fit-target = 3072` 表示每张可见卡预留 3 GiB。双卡也可设为 `fit-target = 2048,3072`，按可见设备顺序分别预留 2 GiB 和 3 GiB。投影、桌面和运行时缓冲会影响实际余量。若主模型单独运行时余量已不足，程序保留聊天服务，嵌入回退 CPU。参见[双卡检查与复测方法](../docs/development.md#受管嵌入服务)。
+
+**Qwen3.8-27B**　将单文件主模型 `Qwen3.8-27B-UD-Q8_K_XL.gguf` 和视觉投影 `mmproj-F16.gguf` 放入 `TransformerModels/Qwen3.8-27B/`。选择这款聊天模型时，将 `llamaServer.modelsPreset` 设为 `./configure/Qwen3.8-27B.ini`。
 
 **Muse-Glimmer-1.5-30B** 需要同时支持 1.5 版视觉投影和 `draft-dflash2` 的 llama.cpp 构建。将以下三个文件放在 `modelsRoot/Muse-Glimmer-1.5-30B/` 下。旧版 Muse-Glimmer-30B 的分片和投影不能混用。
 
@@ -69,7 +71,7 @@ wget -qO- "$BASE/models" | jq .
 
 在终端 A 按 `Ctrl+C` 停止当前服务，等命令行提示符返回后再启动下一个模型。例如，切换到 Qwen4 时运行 `run_preset Qwen4-35B-A3B`，并将终端 B 请求中的模型名同步改为 `Qwen4-35B-A3B`。
 
-**Qwen3-VL-Embedding-8B**　将 `Qwen3-VL-Embedding-8B.f16.gguf` 和 `Qwen3-VL-Embedding-8B.mmproj-f16.gguf` 放入 `TransformerModels/Qwen3-VL-Embedding-8B/`。在终端 A 运行 `run_preset Qwen3-VL-Embedding-8B`，等模型加载后在终端 B 试算一个查询向量。预期输出 `4096`。
+**Qwen3-VL-Embedding-8B**　将 `Qwen3-VL-Embedding-8B.Q8_0.gguf` 和 `Qwen3-VL-Embedding-8B.mmproj-Q8_0.gguf` 放入 `TransformerModels/Qwen3-VL-Embedding-8B/`。在终端 A 运行 `run_preset Qwen3-VL-Embedding-8B`，等模型加载后在终端 B 试算一个查询向量。预期输出 `4096`。
 
 ```bash
 QUERY=$(jq -c '{model, input: (.queryTemplate | split("{query}") | join("如何切换模型预设？")), encoding_format: "float"}' \
@@ -160,7 +162,7 @@ ubatch-size = 512
 parallel = 2
 ```
 
-将以下片段合并到运行配置的顶层，替换原有的 `embeddingServer`。该对象只接受下面两项，均为必填，关闭 `materialsSync.hybrid` 时也要保留。
+将以下片段合并到运行配置的顶层，替换原有的 `embeddingServer`。本例显式指定 CPU。该对象只接受下面两项，均为必填，关闭 `materialsSync.hybrid` 时也要保留。
 
 ```json
 {
@@ -192,7 +194,7 @@ parallel = 2
 | 模型节 | 只写一个节，以英文字母或数字开头，后续可用英文字母、数字、点、下划线和连字符，最长 128 个字符。 |
 | 权重 | `model` 必填，`mmproj` 可选，均指向本地 GGUF。分片填写 `-00001-of-00002.gguf` 这样的首片，所有分片放在同一目录。 |
 | 池化与容量 | `pooling` 可省略或选 `mean`、`cls`、`last`。可调 `embd-normalize`、`kv-unified` 和示例中的四项容量参数。实际批次取 `batch-size` 与 `ubatch-size` 中较小的值。 |
-| 设备 | 默认 `cpu` 使用 CPU 和系统内存。选 `gpu` 时，在受支持的 Linux ROCm 环境中用同目录的 `llama-fit-params` 估算各卡剩余空间，优先完整装入一张或多张卡，空间不足时可仅加载部分层并将投影留在 CPU。无法核验、没有可安全加载的层或 GPU 运行失败时回退 CPU。 |
+| 设备 | 随包配置为 `gpu`。在受支持的 Linux ROCm 环境中用同目录的 `llama-fit-params` 估算逐卡用量，优先将全部可卸载层装入一张或多张卡，必要时将投影和部分层留在 CPU。无法安全分配或 GPU 运行失败时回退 CPU。显式选 `cpu` 则只用处理器和系统内存，跳过估算。 |
 | 输入模板 | `queryTemplate` 必须含一个 `{query}`。`documentTemplate` 必须含一个 `{text}`，可另含一个 `{title}`。`imageTemplate` 必须含一个 `{image}`。程序仅替换指定的字面占位符。每个模板最多 512 个字符，不能再写其他花括号或空字符。 |
 | 输入长度 | `inputBytes` 填 128 至 8192 的整数，按 UTF-8 字节计算，包含替换后的模板。运行时根据单槽上下文和批次大小为特殊 token 预留空间，实际预算可能低于 128 字节。扣除模板和标题后至少要剩 4 字节。 |
 | 语义门槛 | `minSimilarity` 与 `imageMinSimilarity` 均取 0 至 1，含两端。显式设置 0 时接受非负得分。图文各自达标后合并，换模型后可用自己的资料[复测检索效果](../docs/materials-retrieval.md#从源码复测)。 |

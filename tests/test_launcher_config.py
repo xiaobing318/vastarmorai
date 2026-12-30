@@ -138,7 +138,7 @@ def test_source_default_copies_template_and_keeps_sibling_model_paths(tmp_path, 
     assert config.preset == expected.parent / "configure/SmartXH.ini"
     assert config.preset.is_file()
     assert config.embedding_preset == expected.parent / "configure/Qwen3-VL-Embedding-8B.ini"
-    assert config.raw["embeddingServer"] == {"device": "cpu", "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini"}
+    assert config.raw["embeddingServer"] == {"device": "gpu", "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini"}
     assert config.embedding_preset.is_file()
     assert config.log_dir == home / "state/logs"
     assert config.gateway_config()["gateway"]["port"] == 31810
@@ -157,8 +157,7 @@ def test_shipped_model_presets_and_default_files(tmp_path):
                  "Muse-Glimmer-1.5-30B", "Ornith-1.5-122B", "Ornith-1.5-35B-A3B",
                  "gemma-4-31B-it"):
         lines = portable_preset(presets / f"{name}.ini").splitlines()
-        target = 3072 if name == "Qwen3.8-27B" else 2048
-        assert {f"[{name}]", "n-gpu-layers = all", "split-mode = layer", "fit = on", f"fit-target = {target}"} <= set(lines)
+        assert {f"[{name}]", "n-gpu-layers = auto", "split-mode = layer", "fit = on", "fit-target = 2048"} <= set(lines)
         if name == "Qwen3.8-27B":
             assert "ctx-size = 131072" in lines
 
@@ -219,7 +218,7 @@ def test_muse_glimmer_1_5_preset(tmp_path: Path, missing: str | None) -> None:
         expected = {
             **paths,
             "spec-type": "draft-dflash2", "spec-draft-n-max": "7", "spec-draft-ngl": "all",
-            "n-gpu-layers": "all", "split-mode": "layer", "fit": "on", "fit-target": "2048",
+            "n-gpu-layers": "auto", "split-mode": "layer", "fit": "on", "fit-target": "2048",
             "parallel": "8", "kv-unified": "true", "ctx-size": "131072", "jinja": "true",
         }
         assert {key: preset[name][key] for key in expected} == expected

@@ -282,7 +282,7 @@ def verify_placement(rendered: dict[str, str], values: dict[str, str], mode: str
 
 
 def verify_embedding(config: Path, root: Path, run: str) -> None:
-    """Check the managed F16 pair and worker before retiring a successful hybrid run."""
+    """Check the selected embedding weights, projector and worker before retiring a hybrid run."""
     from vastarmorai_mcp_materials.config import EmbeddingSettings
     from vastarmorai_mcp_materials.embedding_client import router_request
     from vastarmorai_service_manager import state

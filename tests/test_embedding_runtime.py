@@ -13,6 +13,7 @@ from unittest.mock import ANY, AsyncMock, Mock
 import httpx
 import pytest
 
+from vastarmorai_mcp_materials import embedding_client
 from vastarmorai_mcp_materials.config import EmbeddingSettings, MaterialSettings, current_embedding
 from vastarmorai_service_manager import state
 from vastarmorai_service_manager.materials_sync import embedding_model, embedding_placement, embedding_runtime, embeddings
@@ -504,8 +505,8 @@ def test_only_verified_shortfall_permits_one_smaller_retry(monkeypatch, cause, a
     assert "改用 CPU" in worker._serve.call_args.args[4]
 
 
-@pytest.mark.parametrize("stage", ["fit", "retry", "queued", "warmup", "maintenance", "budget", "resident"])
-def test_loading_rechecks_weights_residency_and_admission(tmp_path, monkeypatch, stage):
+@pytest.fixture
+def loading_worker(tmp_path, monkeypatch):
     directory = state.paths().state / ("7" * 32)
     directory.mkdir(parents=True)
     manager = Mock(directory=directory)
@@ -527,11 +528,86 @@ def test_loading_rechecks_weights_residency_and_admission(tmp_path, monkeypatch,
     monkeypatch.setattr(embedding_model, "server_args", lambda *_: ["llama-server"])
     monkeypatch.setattr(embedding_runtime, "_wait_ready", lambda *_: resident)
     monkeypatch.setattr(embedding_runtime, "_resident", lambda *_: resident)
+    manager.admin_command.side_effect = lambda action, name, payload: runtime.command(payload)
+    monkeypatch.setattr(embedding_placement, "check_launch", Mock())
+    return runtime, preset, gpu, resident
+
+
+@pytest.mark.parametrize("failure", range(5), ids=["loaded", "query", "long", "image", "warmed"])
+def test_low_margin_prevents_next_request_and_publication(loading_worker, monkeypatch, failure):
+    runtime, preset, gpu, _ = loading_worker
+    gate = Mock()
+    gate.ready.side_effect = [False, True, False] + [True, True] * 3
+    checks, sent = [], []
+
+    def margin(stage):
+        if stage == "预热前":
+            # Do not mistake a failed idle probe for a granted warmup turn.
+            assert gate.ready.call_count == 2 * len(sent) + 5
+        checks.append(stage)
+        if len(checks) == failure + 1:
+            raise embedding_placement.LowMargin(stage)
+
+    def text(settings, prompts, *, timeout):
+        sent.append("query" if not sent else "long")
+        return [[1.0]]
+
+    gpu.check_margin.side_effect = margin
+    monkeypatch.setattr(embedding_client, "router_request", lambda *a, **kw: {"modalities": {"vision": True}})
+    monkeypatch.setattr(embedding_client, "request_embeddings", text)
+    monkeypatch.setattr(embedding_client, "request_image", lambda *a, **kw: sent.append("image"))
+    with pytest.raises(embedding_placement.LowMargin):
+        runtime._serve(gate, preset, "a" * 64, gpu, "", preset.watch_files())
+    assert checks == ["加载后", "预热前", "预热前", "预热前", "预热后"][:failure + 1]
+    assert sent == ["query", "long", "image"][:max(0, failure - 1)]
+    runtime._manager.release_child.assert_called_once_with("embedding")
+    assert not list(runtime._manager.directory.iterdir())
+    assert runtime.resource_target() is None
+
+
+@pytest.mark.parametrize("changed", ["main", "weights", "maintenance"])
+def test_recheck_after_idle_wait_prevents_a_stale_warmup(loading_worker, monkeypatch, changed):
+    runtime, preset, gpu, resident = loading_worker
+    gate = Mock()
+
+    def idle(seconds):
+        if changed == "main":
+            runtime._manager.sampler.loaded_models.return_value = {"new": resident}
+        if changed == "weights":
+            preset.model.write_bytes(b"GGUFnew")
+        return True
+
+    def margin(stage):
+        if stage == "预热前" and changed == "maintenance":
+            runtime._writes.draining = True
+
+    def probe(settings, *, warmup, before_warmup):
+        before_warmup()
+        pytest.fail("A stale warmup was admitted")
+
+    gate.ready.side_effect = idle
+    gpu.check_margin.side_effect = margin
+    monkeypatch.setattr(embedding_runtime, "probe_embeddings", probe)
+    verify = preset.watch_files()
+    if changed == "maintenance":
+        runtime._serve(gate, preset, "a" * 64, gpu, "", verify)
+    else:
+        with pytest.raises(embedding_runtime._MainChanged if changed == "main" else embedding_model.WeightsChanged):
+            runtime._serve(gate, preset, "a" * 64, gpu, "", verify)
+    runtime._manager.release_child.assert_called_once_with("embedding")
+    assert not list(runtime._manager.directory.iterdir())
+
+
+@pytest.mark.parametrize("stage", ["fit", "retry", "queued", "warmup", "maintenance", "budget", "resident"])
+def test_loading_rechecks_weights_residency_and_admission(tmp_path, monkeypatch, loading_worker, stage):
+    runtime, preset, gpu, resident = loading_worker
+    manager = runtime._manager
+    directory = manager.directory
 
     def swap():
         temporary = tmp_path / "other.gguf"
         temporary.write_bytes(b"GGUFtwo")
-        temporary.replace(path)
+        temporary.replace(preset.mmproj)
 
     def device(preset, previous=None):
         if stage == "fit" or previous is not None:
@@ -567,13 +643,13 @@ def test_loading_rechecks_weights_residency_and_admission(tmp_path, monkeypatch,
     monkeypatch.setattr(runtime, "_device", device)
     manager.admin_command.side_effect = command
     gate = Mock()
-    gate.ready.side_effect = [False, True]
+    gate.ready.side_effect = [False, True, True]
     if stage in ("resident", "budget"):
         with pytest.raises(embedding_runtime._MainChanged if stage == "resident" else ValueError):
             runtime._serve(gate, preset, "a" * 64, gpu, "", preset.watch_files())
     elif stage == "maintenance":
         runtime._generation(gate)
-        assert gate.ready.call_count == 2
+        assert gate.ready.call_count == 3
     else:
         with pytest.raises(embedding_model.WeightsChanged):
             runtime._generation(gate)

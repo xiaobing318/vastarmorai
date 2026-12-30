@@ -226,7 +226,7 @@ class Setup(QWidget):
             for key, edit in fields.items():
                 edit.setText(values.get(key, ""))
                 edit.setCursorPosition(0)
-        self.device.setCurrentIndex(self.device.findData(report.embedding.get("device", "cpu")))
+        self.device.setCurrentIndex(self.device.findData(report.embedding.get("device", "gpu")))
         self.hybrid.setChecked(report.hybrid)
         self.show_checks(report.checks)
 

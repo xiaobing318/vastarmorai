@@ -16,7 +16,7 @@
   },
   "embeddingServer": {
     "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini",
-    "device": "cpu"
+    "device": "gpu"
   },
   "mcpServers": [
     {

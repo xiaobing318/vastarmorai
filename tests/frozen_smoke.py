@@ -95,7 +95,7 @@ def verify_default_models(bundle: Path, raw: dict) -> None:
         },
         "embeddingServer": {
             "modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini",
-            "device": "cpu",
+            "device": "gpu",
         },
     }
     for name, settings in expected.items():

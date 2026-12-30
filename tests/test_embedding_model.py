@@ -201,7 +201,7 @@ def test_shard_and_template_identity(config):
     for field, value in (("queryTemplate", "{query}"), ("documentTemplate", "{text}"), ("inputBytes", 180), ("imageTemplate", "image {image}")):
         profile(config.embedding_preset, **{field: value})
         assert digest() != original
-    config.raw["embeddingServer"]["device"] = "gpu"
+    config.raw["embeddingServer"]["device"] = "cpu"
     profile(config.embedding_preset, minSimilarity=0.1, imageMinSimilarity=0.0,
             backgroundTimeoutSeconds=35, inputBytes=512)
     config.embedding_preset.write_text(source + "# new comment\n", encoding="utf-8")

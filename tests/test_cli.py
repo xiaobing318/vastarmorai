@@ -265,10 +265,12 @@ def test_initialize_selects_managed_configuration(tmp_path, monkeypatch, capsys)
     assert cli.build_parser().parse_args(["--Logs", "--Role", "embedding"]).role == "embedding"
 
 
-@pytest.mark.parametrize(("hybrid", "available", "message"), [
-    (True, True, "OK 嵌入模型预设"), (True, False, "WARN 嵌入模型不可用"), (False, False, "INFO 已停用混合检索"),
+@pytest.mark.parametrize(("hybrid", "available", "device", "message"), [
+    (True, True, "gpu", "llama-fit-params"), (True, True, "cpu", "仅使用 CPU"),
+    (True, False, "gpu", "WARN 嵌入模型不可用"), (False, False, "gpu", "INFO 已停用混合检索"),
 ])
-def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypatch, capsys, hybrid, available, message):
+def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypatch, capsys, hybrid, available,
+                                                             device, message):
     from tests.fixtures.setup import sandbox
     from vastarmorai_service_manager import lifecycle_gate
 
@@ -276,6 +278,7 @@ def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypat
     config = installation.initialize()
     raw = state.read_json(config)
     raw["materialsSync"]["hybrid"] = hybrid
+    raw["embeddingServer"]["device"] = device
     for service in raw["mcpServers"]:
         service["enabled"] = False
     state.write_json(config, raw)
@@ -286,8 +289,8 @@ def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypat
     from tests.customer_stack import SMARTXH_FILES
 
     for name in (*SMARTXH_FILES,
-                 "Qwen3-VL-Embedding-8B/Qwen3-VL-Embedding-8B.f16.gguf",
-                 "Qwen3-VL-Embedding-8B/Qwen3-VL-Embedding-8B.mmproj-f16.gguf"):
+                 "Qwen3-VL-Embedding-8B/Qwen3-VL-Embedding-8B.Q8_0.gguf",
+                 "Qwen3-VL-Embedding-8B/Qwen3-VL-Embedding-8B.mmproj-Q8_0.gguf"):
         if available or name.startswith("SmartXH/"):
             (models / name).parent.mkdir(parents=True, exist_ok=True)
             (models / name).touch()
@@ -300,7 +303,7 @@ def test_doctor_checks_embedding_without_starting_or_writing(tmp_path, monkeypat
     output = capsys.readouterr().out
     assert message in output
     if available:
-        assert "Qwen3-VL-Embedding-8B.embedding.json" in output and "仅使用 CPU" in output
+        assert "OK 嵌入模型预设" in output and "Qwen3-VL-Embedding-8B.embedding.json" in output
     assert {path: path.read_bytes() for path in user.home.rglob("*") if path.is_file()} == before
 
 

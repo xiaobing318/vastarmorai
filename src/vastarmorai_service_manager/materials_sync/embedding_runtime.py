@@ -574,13 +574,26 @@ class EmbeddingRuntime:
             if device:
                 check_launch(device)
 
+        def check_loaded(stage: str) -> None:
+            if not self._allowed():
+                raise CancelledError
+            verify_files()
+            if device:
+                # The worker's allocations are already reflected in free VRAM.
+                device.check_margin(stage)
+            if not self._allowed():
+                raise CancelledError
+
         def before_warmup() -> None:
             # Defer a new workload while a foreground request is active. The
             # configured idle delay is for indexing, not initial availability.
             while self._allowed():
+                idle = not self._writes.materials_busy and gate.ready(0)
                 check_main()
-                if not self._writes.materials_busy and gate.ready(0):
-                    if self._allowed() and not self._writes.materials_busy:
+                # A foreground request can arrive during the router round trip.
+                if idle and (not device or gate.ready(0)):
+                    check_loaded("预热前")
+                    if not self._writes.materials_busy:
                         return
                 self._stop.wait(0.25)
             raise CancelledError
@@ -601,21 +614,14 @@ class EmbeddingRuntime:
                 settings = preset.settings(port, digest, child.record["pid"], child.record["createTime"], key)
                 self.log.debug("materials-index loading monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
                 worker = _wait_ready(child, settings, self._stop, config.raw["startup"]["llamaReadyTimeoutSeconds"])
-                if not self._allowed():
-                    return
                 with observe_cancelled(lambda: not self._allowed()):
+                    check_main()
+                    check_loaded("加载后")
                     settings = probe_embeddings(settings, warmup=True, before_warmup=before_warmup)
-                if _resident(child, settings) != worker:
-                    raise RuntimeError("探测期间嵌入模型进程已更改")
-                if not self._allowed():
-                    return
-
-                check_main()
-                if device:
-                    device.check_margin()
-                verify_files()
-                if not self._allowed():
-                    return
+                    if _resident(child, settings) != worker:
+                        raise RuntimeError("探测期间嵌入模型进程已更改")
+                    check_main()
+                    check_loaded("预热后")
                 self.log.debug("materials-index loaded monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
                 # Calibration also depends on execution policy. Vector identity does not.
                 execution = [settings.digest, preset.options, preset.profile,

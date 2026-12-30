@@ -95,7 +95,7 @@ def test_shipped_configuration_loads_its_selected_preset_after_staging(tmp_path:
     assert (bundle / "docs/conversion.md").is_file()
     assert (bundle / "configure/README.md").is_file()
     assert config["llamaServer"]["modelsPreset"] == "./configure/SmartXH.ini"
-    assert config["embeddingServer"] == {"modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini", "device": "cpu"}
+    assert config["embeddingServer"] == {"modelsPreset": "./configure/Qwen3-VL-Embedding-8B.ini", "device": "gpu"}
     for name in ("Qwen3-VL-Embedding-8B.embedding.json", "embeddinggemma-2.embedding.json", "embedding.schema.json"):
         assert (bundle / "configure" / name).read_bytes() == (build.ROOT / "configure" / name).read_bytes()
     from scripts.package_validation import verify_materials_seed
