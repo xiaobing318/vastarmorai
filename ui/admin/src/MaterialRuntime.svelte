@@ -2,6 +2,7 @@
   import { embeddingDevice, runtimeMessage, stageLabel, unreleasedWarning } from './material-settings';
   import type { Localize } from './api';
   import { label, schedulingReason, type Overview } from './materials';
+  import ParallelStatus from './ParallelStatus.svelte';
 
   let { t, overview }: { t: Localize; overview: Overview | null } = $props();
   const hybridStatus = $derived(overview?.hybridStatus);
@@ -76,20 +77,11 @@
         {#if progressReason}<span>{runtimeMessage(progressReason, t)}</span>{/if}
       </span>
     {/if}
-    {#if vision && (calibration || parallelReason || vision.parallelLimit != null || vision.parallelTarget != null
-      || vision.active != null || vision.waiting != null)}
-      <span class="parallel quiet">
-        <span>{t('资料理解并发', 'Analysis concurrency')}{#if calibration} <strong>{calibration}</strong>{/if}</span>
-        {#if vision.parallelLimit != null}
-          <span>{t('并发上限', 'Concurrency limit')} <strong>{vision.parallelLimit}</strong></span>
-        {/if}
-        {#if vision.parallelTarget != null}
-          <span>{t('当前目标', 'Current target')} <strong>{vision.parallelTarget}</strong></span>
-        {/if}
-        {#if vision.active != null}<span>{t('在途', 'In flight')} <strong>{vision.active}</strong></span>{/if}
-        {#if vision.waiting != null}<span>{t('本批等待', 'Waiting in this batch')} <strong>{vision.waiting}</strong></span>{/if}
-        {#if parallelReason}<span>{t('调度原因', 'Scheduling reason')} · {parallelReason}</span>{/if}
-      </span>
+    {#if vision}
+      <ParallelStatus {t} progress={vision} title={t('资料理解并发', 'Analysis concurrency')} {calibration} />
+    {/if}
+    {#if overview?.embeddingProgress && hybridStatus && hybridStatus !== 'disabled'}
+      <ParallelStatus {t} progress={overview.embeddingProgress} embedding title={t('向量化并发', 'Indexing concurrency')} />
     {/if}
     {#if visionReason && visionReason !== parallelReason && visionReason !== vision?.parallelReason?.trim()}
       <span class="quiet">{vision?.reasonCode ? visionReason : runtimeMessage(visionReason, t)}</span>
@@ -97,14 +89,14 @@
   </summary>
   {#if recalibrate}
     <div class="recalibrate">
-      <h3>{t('重新校准资料理解并发', 'Recalibrate analysis concurrency')}</h3>
-      <p class="quiet">{t('请核对模型、推理档位、设备和嵌入设置。请先按开发指南准备样本和环境变量，停服后再运行。',
-        'Check the model, effort levels, hardware and embedding settings. Prepare the samples and environment variables in the developer guide, then stop the service before running it.')}</p>
+      <h3>{t('重新校准资料理解并发（可选）', 'Recalibrate analysis concurrency (optional)')}</h3>
+      <p class="quiet">{t('后台可自动调整并发。手动校准前，请核对模型、推理档位、设备和嵌入设置，按开发指南准备样本和环境变量，停服后再运行。',
+        'Concurrency adjusts automatically. For manual calibration, check the model, effort levels, hardware and embedding settings. Prepare the samples and environment variables in the developer guide, then stop the service before running it.')}</p>
       <code class="mono">{recalibrate}</code>
     </div>
   {:else if model?.ready && (vision?.calibration === 'missing' || vision?.calibration === 'invalid')}
-    <p class="quiet recalibrate">{t('当前模型或运行设置与校准专项不匹配，资料理解采用单路处理。',
-      'The current model or runtime settings do not match the calibration workload. Analysis uses one slot.')}</p>
+    <p class="quiet recalibrate">{t('后台从单路起步，按可用资源和前台需求自动调整并发。',
+      'Background processing starts with one slot and adjusts concurrency based on available resources and foreground demand.')}</p>
   {/if}
 </details>
 
@@ -113,8 +105,8 @@
   summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding-block: 16px; font-size: 14px; }
   summary::-webkit-details-marker { display: none; }
   strong { margin-left: 6px; }
-  .embedding, .parallel { display: flex; flex-wrap: wrap; gap: 4px 18px; flex-basis: 100%; overflow-wrap: anywhere; }
-  .embedding strong, .parallel strong { color: var(--ink); }
+  .embedding { display: flex; flex-wrap: wrap; gap: 4px 18px; flex-basis: 100%; overflow-wrap: anywhere; }
+  .embedding strong { color: var(--ink); }
   .recalibrate code {
     display: block; margin-top: 8px; padding: 10px 12px; border-radius: 6px; background: var(--wash);
     overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; font-size: 13px;

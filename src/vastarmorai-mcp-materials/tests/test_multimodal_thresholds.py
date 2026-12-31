@@ -9,6 +9,8 @@ import pytest
 from tests import pixel_permissions
 from tests.fixtures.manual_vectors import settings, repository, _publish, _worker, _official, _png
 from vastarmorai_mcp_materials import embedding_client, knowledge, knowledge_vectors as vectors, pixel_access, retrieval
+from vastarmorai_mcp_materials import semantic_activity
+from vastarmorai_mcp_runtime.activity import BusinessActivity
 
 
 def test_hot_cache_reuses_vectors_but_checks_thresholds_and_permissions_on_each_query(
@@ -125,3 +127,32 @@ def test_language_hint_needs_two_distinct_individually_qualified_views(settings,
     assert not check(0.72, 0.60)
     assert not check(0.90, 0.51)
     assert not check(0.85, 0.80, replace(model, image_min_similarity=0.81))
+
+
+def test_manual_query_demand_counts_only_embedding_and_shares_hint_budget(settings, repository, monkeypatch):
+    _publish(repository, _png(120), counts=(15,))
+    snapshot = repository.snapshot()
+    grants = pixel_permissions.fixture(repository, snapshot.head.revision)
+    monkeypatch.setattr(pixel_access, "fetch", lambda *_: grants)
+    vector = retrieval.checked_vector([1, 0, 0])
+    monkeypatch.setattr(embedding_client, "request_embeddings", lambda *a, **kw: [vector])
+    monkeypatch.setattr(embedding_client, "request_image", lambda *a, **kw: vector)
+    activity = BusinessActivity(role="embedding")
+    with semantic_activity.capture(activity) as trace:
+        _worker(repository, settings, []).advance(lambda: True)
+    assert not trace.calls and not activity.snapshot()["embeddingEvents"]
+    budgets = []
+
+    def embed(_settings, prompts, *, timeout):
+        assert activity.snapshot()["embeddingDemand"] == 1
+        budgets.append(timeout)
+        return [retrieval.checked_vector([-1, 0, 0]) if len(budgets) == 1 else vector]
+
+    monkeypatch.setattr(embedding_client, "request_embeddings", embed)
+    with semantic_activity.capture(activity) as trace:
+        result = knowledge.search(settings, snapshot.head, snapshot.knowledge, "What cools the enclosure?", 3)
+    assert len(budgets) == 2 and 0 < budgets[1] < budgets[0] <= 0.45
+    assert [event[2] for event in activity.snapshot()["embeddingEvents"]] == [1, 0, 1, 0]
+    report = trace.report(result["results"])
+    assert report["status"] == "scored" and report["matches"] == report["returnedMatches"] == 1
+    assert len(report["calls"]) == 2

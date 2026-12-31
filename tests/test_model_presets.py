@@ -66,6 +66,7 @@ def test_original_workers_require_all_files_and_flags(tmp_path, name):
         assert values["spec-draft-ngl"] == "all"
     else:
         if name == "Qwen3.8-27B":
+            assert values["cache-ram"] == "0"
             assert Path(values["model"]).name == "Qwen3.8-27B-UD-Q8_K_XL.gguf"
         else:
             assert Path(values["model"].replace("00001-of-00002", "00002-of-00002")).is_file()

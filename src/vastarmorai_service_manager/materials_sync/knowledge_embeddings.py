@@ -20,7 +20,10 @@ from vastarmorai_mcp_materials.retrieval import Vector
 
 from ..request_gate import Writes
 from . import vector_cache
-from .embeddings import InferenceFailed, Parallelism, _Pause, _background_timeout, _commit, _width
+from .embedding_capacity import Deferred
+from .embeddings import (
+    InferenceFailed, Parallelism, _Pause, _background_timeout, _commit, _sending, _text_batch, _wave, _width,
+)
 from .repository import Repository
 
 
@@ -115,6 +118,7 @@ class KnowledgeIndex:
         self.repository, self.settings, self.writes = repository, settings, writes
         self.cancelled, self.report, self.image_retry = cancelled, report, image_retry
         self.parallelism = parallelism
+        self._batch_images = True
         self.log = log
         self.revision = ""
         self.retry = 0.0
@@ -213,18 +217,8 @@ class KnowledgeIndex:
         if not self._admitted(idle):
             raise _Pause
         del keys[_width(self.parallelism, len(keys)):]
-        dispatched = time.monotonic_ns()
-        self.log.debug("materials-index dispatch monotonic_ns=%d kind=text count=%d", dispatched, len(keys))
-        try:
-            with client.observe_cancelled(self.cancelled):
-                rows = client.request_embeddings(self.settings, [self.target.prompts[k] for k in keys],
-                                                 timeout=_background_timeout(self.settings, dispatched))
-            if len(rows) != len(keys):
-                raise ValueError("资料文字向量响应数量无效")
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
-            self.log.debug("materials-index interrupted monotonic_ns=%d kind=text count=%d", time.monotonic_ns(), len(keys))
-            raise InferenceFailed(f"资料嵌入请求失败 ({type(exc).__name__})") from exc
-        self.log.debug("materials-index complete monotonic_ns=%d kind=text count=%d", time.monotonic_ns(), len(keys))
+        rows = _text_batch(self.settings, [self.target.prompts[k] for k in keys], client.request_embeddings,
+                           self.parallelism, self.cancelled, self.log, source="knowledge")
         for key, vector in zip(keys, rows, strict=True):
             self._store(key, vector)
 
@@ -238,7 +232,7 @@ class KnowledgeIndex:
         # the worker boundary. Check activity and capacity again after I/O.
         self._authorize()
         views = []
-        for key in islice(self.pending, _width(self.parallelism, len(self.pending))):
+        for key in islice(self.pending, _width(self.parallelism, len(self.pending), image=True)):
             identity, index = self.images[key]
             official = identity if key in self.official_keys else None
             item = self.official[identity] if official is not None else self.items[identity]
@@ -249,7 +243,7 @@ class KnowledgeIndex:
             views.append((key, png))
             if not self._admitted(idle):
                 return
-            width = _width(self.parallelism, len(self.pending))
+            width = _width(self.parallelism, len(self.pending), image=True)
             if len(views) >= width:
                 del views[width:]
                 break
@@ -259,8 +253,11 @@ class KnowledgeIndex:
         # no calibration exists. Retain all unissued keys for the next turn.
         if not self._admitted(idle):
             return
-        del images[_width(self.parallelism, len(images)):]
-        rows = deque(self._infer_images(images)) if images else deque()
+        del images[_width(self.parallelism, len(images), image=True):]
+        rows = deque()
+        if images:
+            with _wave(self.parallelism, len(images)):
+                rows.extend(self._infer_images(images))
         self._authorize()
         for key, png in views:
             if png is None:
@@ -268,7 +265,11 @@ class KnowledgeIndex:
                 self.progress["reason"] = "部分图像无法读取，稍后重试"
             elif not rows:
                 break
-            elif (vector := rows.popleft()) is not None:
+            elif isinstance(vector := rows.popleft(), Deferred):
+                # This sender lost its grant before the socket write. Keep its
+                # key and still publish successful siblings in cursor order.
+                self.pending.rotate(-1)
+            elif vector is not None:
                 self._store(key, vector)
             else:
                 self.pending.rotate(-1)
@@ -280,33 +281,57 @@ class KnowledgeIndex:
             self._refresh = True
             raise _Pause
 
-    def _infer_images(self, images: list[bytes]) -> list[Vector | None]:
+    def _infer_images(self, images: list[bytes]) -> list[Vector | Deferred | None]:
         wave = time.monotonic_ns()
         count = len(images)
         self.log.debug("materials-index dispatch monotonic_ns=%d kind=image count=%d", wave, count)
 
-        def request(i: int) -> Vector | None:
-            def trace(event: str) -> None:
-                self.log.debug("materials-embedding %s monotonic_ns=%d pid=%d wave=%d request=%d count=%d",
-                               event, time.monotonic_ns(), self.settings.pid, wave, i, count)
+        def trace(event: str, i: int | None = None) -> None:
+            # Rows sharing one HTTP request also share its transport timestamps.
+            at = time.monotonic_ns()
+            for row in range(count) if i is None else (i,):
+                self.log.debug("materials-embedding %s monotonic_ns=%d pid=%d wave=%d request=%d count=%d "
+                               "transport=%s", event, at, self.settings.pid, wave, row, count,
+                               "array" if i is None else "single")
 
+        def request(i: int) -> Vector | Deferred | None:
             try:
                 self._authorize()
-                with client.observe_cancelled(self.cancelled), client.observe_request(trace):
+                with (client.observe_cancelled(self.cancelled), client.observe_request(lambda e: trace(e, i)),
+                      _sending(self.parallelism, 1)):
                     vector = client.request_image(self.settings, images[i],
                                                   timeout=_background_timeout(self.settings, wave))
+            except Deferred as exc:
+                trace("deferred", i)
+                return exc
             except Exception as exc:
                 if (isinstance(exc, client.InvalidImage)
                         or isinstance(exc, client.EmbeddingHTTPError) and exc.status in (400, 413, 415, 422)):
-                    trace("rejected")
+                    trace("rejected", i)
                     return None
-                trace("interrupted")
+                trace("interrupted", i)
                 raise
-            trace("complete")
+            trace("complete", i)
             return vector
 
         try:
-            if count == 1:
+            if self._batch_images and client.can_batch_images(self.settings, images):
+                self._authorize()
+                try:
+                    with (client.observe_cancelled(self.cancelled), client.observe_request(trace),
+                          _sending(self.parallelism, count)):
+                        rows = client.request_images(self.settings, images,
+                                                     timeout=_background_timeout(self.settings, wave))
+                except (client.InvalidImage, client.EmbeddingHTTPError) as exc:
+                    if isinstance(exc, client.EmbeddingHTTPError) and exc.status not in (400, 413, 415, 422):
+                        raise
+                    # Retry the same cursor individually under a fresh grant. A
+                    # bad input or unsupported array must not skip valid siblings.
+                    trace("rejected")
+                    self._batch_images = False
+                    raise _Pause from None
+                trace("complete")
+            elif count == 1:
                 rows = [request(0)]
             else:
                 with ThreadPoolExecutor(count, thread_name_prefix="materials-image") as pool:

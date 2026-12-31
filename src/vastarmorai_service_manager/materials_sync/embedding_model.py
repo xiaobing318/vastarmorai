@@ -54,6 +54,7 @@ class Preset:
         options = self.profile
         return EmbeddingSettings(
             port, full, pid, created, self.name, str(key), text_digest=text,
+            parallel=int(self.options["parallel"]), query_batch_tokens=int(self.options["ctx-size"]),
             query_template=options["queryTemplate"], document_template=options["documentTemplate"],
             image_template=options["imageTemplate"], min_similarity=options["minSimilarity"],
             image_min_similarity=options["imageMinSimilarity"],

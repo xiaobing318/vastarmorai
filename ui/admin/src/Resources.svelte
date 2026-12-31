@@ -361,6 +361,7 @@
     {#each latest.models ?? [] as model (modelKey(model) ?? model)}
       {@const key = modelKey(model) ?? ''}
       <ResourceModel {t} {samples} {now} {hostOld} {model} name={modelTitle(model)} status={status(model.status)}
+        scheduling={report?.scheduling?.[key]}
         seconds={minutes * 60} liveRates={liveRates.get(key)} nativeRates={nativeRates.get(key)} />
     {:else}
       <p class="panel res-empty">{t('暂无模型采样。', 'No model samples yet.')}</p>

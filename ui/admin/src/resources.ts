@@ -1,3 +1,5 @@
+import type { ParallelProgress } from './materials';
+
 export type Reading = number | null | undefined;
 
 export type LiveStatus = 'waiting' | 'live' | 'partial' | 'stale' | 'error' | 'sleep' | 'disabled' | 'unsafe' | 'unverified';
@@ -100,6 +102,7 @@ export interface MonitorSettings {
 }
 
 export interface ResourceReport {
+  scheduling?: Record<string, ParallelProgress>;
   cursor: string;
   snapshotAt?: number;
   reset: boolean;

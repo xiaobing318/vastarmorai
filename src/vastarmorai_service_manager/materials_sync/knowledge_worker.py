@@ -737,9 +737,9 @@ class KnowledgeWorker:
         self.queue = self.scheduler.intake
         self.checked = None
         self.retry_at = 0.0
-        self.retry_job = ""
+        self._cooling: dict[str, float] = {}
         self._batch_view = None
-        self._unrecorded = None
+        self._unrecorded: dict[str, tuple[dict, list]] = {}
 
     def _check(self, job):
         writes = self.vision.writes
@@ -919,14 +919,15 @@ class KnowledgeWorker:
 
         await cpu(finish)
 
-    def _retry(self, job, errors):
-        # If committing a completed round fails, retry that write before dispatching another model call.
-        if any(isinstance(error, MissingSummary) for _, error, _ in errors):
-            self._unrecorded = job, errors
-        delay = self.queue.failures(job, errors)
-        self._unrecorded = None
-        self.retry_job = job["id"] if delay else ""
-        self.retry_at = time.monotonic() + delay
+    def _record_failures(self):
+        # A failed write keeps this and all later claims pending. Never repeat a
+        # successful sibling's charge or call the model before the write retries.
+        for uid in tuple(self._unrecorded):
+            delay = self.queue.failures(*self._unrecorded[uid])
+            del self._unrecorded[uid]
+            if delay:
+                self._cooling[uid] = time.monotonic() + delay
+                self.retry_at = max(self.retry_at, self._cooling[uid])
 
     @staticmethod
     def _error(job, index, exc):
@@ -958,43 +959,83 @@ class KnowledgeWorker:
             identities = dict(await self.vision.prepare(probe))
         width = getattr(self.vision, "parallelism", 1)
 
-        async def read(index):
+        if not width:
+            if identities is not None:
+                raise _Pause
+            # Local staging and safety decisions do not require a model slot.
+            width = 1
+
+        async def read(owner, index, history):
             # An attempt belongs to this original, never the current position of another task.
-            attempt = job.copy()
+            attempt = owner.copy()
             try:
                 await self._process(probe, attempt, index, identities, pool, history)
+            except _Pause as exc:
+                # An unsent item can lose its allowance while a sibling is
+                # generating or saving its checkpoint. Drain both before yielding.
+                if self._check(owner):
+                    raise
+                return exc
             except _FAILURES as exc:
-                if self._check(job):
+                if self._check(owner):
                     raise CancelledError from exc
-                if isinstance(exc, StaleRevision) and job["action"] == "enrich":
-                    await _cpu(pool, self.queue.save, job, index, {"state": "skipped"}, complete="跳过已变更的条目")
+                if isinstance(exc, StaleRevision) and owner["action"] == "enrich":
+                    await _cpu(pool, self.queue.save, owner, index, {"state": "skipped"}, complete="跳过已变更的条目")
                 else:
                     return self._error(attempt, index, exc)
+
+        async def process(owner, indices):
+            # Distinct uploads can span revisions. Recheck each batch's history
+            # against today's catalogue before letting it join the dispatcher.
+            try:
+                history = {}
+                if identities:
+                    history = await _cpu(pool, knowledge_retained.history, self.repository,
+                                         [owner["items"][i]["id"] for i in indices])
+                    if owner is not job and owner.get("batchId") and history.revision != owner["baseRevision"]:
+                        await _cpu(pool, knowledge_undo.check_history, self.queue, owner, history.revision)
+            except _FAILURES as exc:
+                if not self._check(owner):
+                    self._unrecorded[owner["id"]] = owner, [self._error(owner, indices[0], exc)]
+                return
+            tasks = [asyncio.create_task(read(owner, i, history)) for i in indices]
+            try:
+                outcomes = await asyncio.gather(*tasks)
+                return next((r for r in outcomes if isinstance(r, _Pause)), None)
+            except (_Pause, CancelledError) as exc:
+                # Pausing one job leaves independent uploads free to finish.
+                return exc
+            finally:
+                for task in tasks:
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                if errors := [outcome for outcome in outcomes if isinstance(outcome, tuple)]:
+                    self._unrecorded[owner["id"]] = owner, errors
+                for outcome in outcomes:
+                    if isinstance(outcome, _Unreleased):
+                        raise outcome
 
         # One decoder thread per wave gives every Qt iterator a stable owner.
         # Only decoded business data crosses back to the inference event loop.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="knowledge-reader") as pool:
-            indices = await _cpu(pool, self.queue.window, job, width)
-            history = await _cpu(pool, knowledge_retained.history, self.repository,
-                                 [job["items"][i]["id"] for i in indices]) if identities else {}
-            tasks = [asyncio.create_task(read(i)) for i in indices]
+            groups = {}
+            for owner, index in await _cpu(pool, self.queue.readings, job, width, self._cooling):
+                groups.setdefault(owner["id"], (owner, []))[1].append(index)
+            tasks = [asyncio.create_task(process(*group)) for group in groups.values()]
             try:
-                outcomes = await asyncio.gather(*tasks)
-            except BaseException:
+                interruptions = await asyncio.gather(*tasks)
+            finally:
                 for task in tasks:
-                    task.cancel()
-                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-                # A failed lane may have paused its siblings. Count the real
-                # failure even in that case, after every lane has drained.
-                if errors := [outcome for outcome in outcomes if isinstance(outcome, tuple)]:
-                    self._retry(job, errors)
-                for outcome in outcomes:
-                    if isinstance(outcome, _Unreleased):
-                        raise outcome
-                raise
-        # Splitting changes item indices and the claim. All sibling streams must be drained first.
-        if errors := [outcome for outcome in outcomes if outcome]:
-            self._retry(job, errors)
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                # Splitting a failed claim can change the queue generation.
+                # Wait for every participating job before recording failures.
+                self._record_failures()
+            for interrupted in interruptions:
+                if interrupted:
+                    raise interrupted
 
     async def _commit(self, probe, job):
         action = job["action"]
@@ -1148,17 +1189,22 @@ class KnowledgeWorker:
     async def step(self, probe, *, defer_inference=False):
         with self.scheduler.knowledge_work():
             if self._unrecorded:
-                self._retry(*self._unrecorded)
+                self._record_failures()
                 return True
             if knowledge_undo.recover(self.queue) or knowledge_undo.compensate(self):
                 self.checked = None
                 return True
-            job = self.queue.next_job(defer_inference=defer_inference)
+            now = time.monotonic()
+            if now >= self.retry_at:
+                self._cooling.clear()
+            else:
+                self._cooling = {uid: until for uid, until in self._cooling.items() if until > now}
+            job = self.queue.next_job(defer_inference=defer_inference, cooling=self._cooling)
             if not job:
                 if not defer_inference:
                     self._schedule_missing(self.repository.head().revision)
                 return False
-            if job["id"] == self.retry_job and time.monotonic() < self.retry_at:
+            if job["id"] in self._cooling:
                 return False
             try:
                 if job.get("batchId"):
@@ -1178,5 +1224,6 @@ class KnowledgeWorker:
                 if self._unrecorded:
                     raise
                 if not self._check(job):
-                    self._retry(job, [self._error(job, job["done"], exc)])
+                    self._unrecorded[job["id"]] = job, [self._error(job, job["done"], exc)]
+                    self._record_failures()
             return True

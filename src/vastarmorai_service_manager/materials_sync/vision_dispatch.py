@@ -78,6 +78,13 @@ class Dispatcher:
         with self.vision._lock:
             self.vision._progress["waiting"] = max(0, len(self.queue) - self.reserved)
 
+    def delivered(self, request):
+        # A normal stream completion can still be invalidated before its caller resumes.
+        if identity := request.receipt.identity:
+            self.vision.scheduler.log.debug(
+                "materials-vision delivered monotonic_ns=%d purpose=%s wave=%d request=%d slot=%d",
+                time.monotonic_ns(), request.execution.purpose, *identity)
+
     async def submit(self, probe, generate, cancelled, *, execution, policy_changed, queue_changed):
         added = _new_batch(self.vision.scheduler.intake)
         if getattr(generate, "func", None) is understand.synthesize:
@@ -112,13 +119,16 @@ class Dispatcher:
             raise
         except (_Pause, _Unreleased):
             raise
-        except Exception:
+        except Exception as exc:
             if expired():
                 raise _Pause from None
+            if _completed(exc):
+                self.delivered(request)
             raise
         # The consumer may wake after a policy change, even after a successful wave.
         if expired():
             raise _Pause
+        self.delivered(request)
         return value
 
     @staticmethod
@@ -144,14 +154,23 @@ class Dispatcher:
                 execution = first.request.execution
                 capacity = self.vision.capacity
                 deadline = time.monotonic() + .35
-                while len(self.queue) < capacity.width(execution.purpose) and not first.request.cancelled():
+                key = execution.batch()
+
+                def compatible():
+                    return [t for t in self.queue if t.request.execution.batch() == key]
+
+                def target():
+                    return capacity.width(execution.purpose, channel=execution.channel)
+
+                while len(compatible()) < target() and not first.request.cancelled():
                     self.arrived.clear()
                     try:
                         await asyncio.wait_for(self.arrived.wait(), max(0, deadline - time.monotonic()))
                     except TimeoutError:
                         break
-                batch = sorted((t for t in self.queue if t.request.execution.batch() == execution.batch()),
-                               key=lambda t: abs(t.cost - first.cost))[:capacity.width(execution.purpose)]
+                batch = sorted(compatible(), key=lambda t: abs(t.cost - first.cost))[:target()]
+                if not batch:
+                    raise _Pause
                 try:
                     with self.vision._reserve():
                         answers = await self.execute(probe, execution.revision, [t.request for t in batch],
@@ -161,10 +180,16 @@ class Dispatcher:
                         continue
                     raise
                 for ticket, value in zip(batch, answers):
+                    if isinstance(value, wave.Deferred):
+                        # Leave the ticket in its original queue position. Raising
+                        # _Pause here would also cancel the owner's surviving work.
+                        continue
                     self.queue.remove(ticket)
                     self.resolve(ticket, value)
                 self.waiting()
-                if not all(map(_completed, answers)):
+                settled = [v for v in answers if not isinstance(v, wave.Deferred)]
+                # Deliver completed work before pausing the unsubmitted tail.
+                if not settled or not all(map(_completed, settled)) or getattr(probe, "native_queue", False) is True:
                     break
         except _Unreleased:
             pass
@@ -181,7 +206,7 @@ class Dispatcher:
         vision = self.vision
         # After publication, an old ready flag can precede the index worker's
         # next poll. Yield the lease before submitting any unacknowledged prefill.
-        if not vision.scheduler.embedding.vision_allowed(background=True, revision=revision):
+        if not requests or not vision.scheduler.embedding.vision_allowed(background=True, revision=revision):
             raise _Pause
         target, capacity = vision.target, vision.capacity
         worker = await model.resident(target)
@@ -194,25 +219,62 @@ class Dispatcher:
             raise _Pause
         width = 0
         success = False
+        lease = None
+        verified = False
+        wave_id = 0
         try:
             async with model.connection(target) as client:
                 rows = await model.slot_snapshot(client)
-                model.observe_slots(vision, worker, rows)
-                if any(row["is_processing"] for row in rows.values()) or not await probe.ready(0):
+                if len(rows) != getattr(vision, "_verified_parallel", len(rows)):
                     raise _Pause
-                width = capacity.begin(rows, costs, purpose=execution.purpose)
+                model.observe_slots(vision, worker, rows)
+                if not await probe.ready(0) or getattr(probe, "native_queue", False) is True:
+                    raise _Pause
+                busy = {slot for slot, row in rows.items() if row["is_processing"]}
+                available = sorted(rows.keys() - busy, reverse=True)
+                candidate = min(len(available), len(costs),
+                                capacity.width(execution.purpose, channel=execution.channel))
+                if not candidate:
+                    raise _Pause
+                if getattr(probe, "supports_shared", False) is True:
+                    wave_id = time.monotonic_ns()
+                    slots = await probe.reserve_wave(wave_id, target.name, worker, len(rows), available, candidate)
+                    if (not slots or getattr(probe, "native_queue", False) is True
+                            or len(slots) > candidate or len(set(slots)) != len(slots)
+                            or not set(slots).issubset(available) or not busy <= probe.foreground_slots):
+                        raise _Pause
+                    available = slots
+                elif busy:
+                    raise _Pause
+                width = capacity.begin(rows, costs[:len(available)], purpose=execution.purpose,
+                                       channel=execution.channel, slots=available)
                 if not width:
-                    if capacity.exceeds_empty_pool(rows, costs[0]):
+                    if (capacity.width(execution.purpose, channel=execution.channel)
+                            and capacity.exceeds_empty_pool(rows, costs[0])):
                         # Only charge the original that cannot fit. A busy pool
                         # is a transient pause and never consumes a retry.
                         return [model.ContextOverflow("片段输入和前台预留超过模型上下文容量")]
                     raise _Pause
                 self.reserved = width
                 self.waiting()
-                results = await wave.run(vision, probe, client, worker, revision, requests[:width],
-                                         lambda snapshot: capacity.guard(snapshot, costs[:width]))
+                if wave_id:
+                    if width < len(available) and not await probe.trim_wave(wave_id, available[width:]):
+                        raise _Pause
+                    lease = wave.Lease(wave_id, available[:width], set(rows))
+
+                def guard(snapshot):
+                    if not lease:
+                        return capacity.guard(snapshot, costs[:width])
+                    # The gateway can reuse finished slots while siblings are
+                    # still generating. Only charge held slots for our growth.
+                    kept = [(slot, cost) for slot, cost in zip(lease.slots, costs) if slot in lease.held]
+                    return not kept or capacity.guard(snapshot, [c for _, c in kept], slots=[s for s, _ in kept])
+
+                results = await wave.run(vision, probe, client, worker, revision, requests[:width], guard,
+                                         **({"lease": lease} if lease else {}))
             review = execution.purpose == "public_review"
-            if (vision.unreleased or await model.resident(target) != worker
+            verified = not vision.unreleased and await model.resident(target) == worker
+            if (not verified or capacity.changed()
                     or vision.repository.head().revision != revision
                     or vision._block_reason(ongoing_review=review, ongoing_wave=True)
                     or any(r.cancelled() for r in requests[:width])):
@@ -221,8 +283,16 @@ class Dispatcher:
             return results
         finally:
             self.reserved = 0
-            if width:
-                capacity.end(success)
+            try:
+                if width:
+                    if lease and lease.failure:
+                        capacity.end(False, failure=True)
+                    else:
+                        capacity.end(success)
+            finally:
+                if wave_id:
+                    # Never return uncertain slots to the gateway's shared pool.
+                    await probe.release_wave(wave_id, abandon=lease is not None and not verified)
 
     async def ocr(self, probe, revision, images, *, positions=None):
         vision = self.vision
@@ -249,4 +319,7 @@ class Dispatcher:
             positions = [None] * len(images)
         requests = [request(image, position) for image, position in zip(images, positions, strict=True)]
         results = await self.execute(probe, revision, requests, list(map(_cost, requests)))
+        for item, result in zip(requests, results):
+            if _completed(result):
+                self.delivered(item)
         return results + [_Pause() for _ in range(len(requests) - len(results))]

@@ -231,10 +231,12 @@ def alive(worker: tuple[int, int, float]) -> bool:
         return False
 
 
-async def capabilities(client: httpx.AsyncClient, visual: bool) -> tuple[str, ...]:
+async def capabilities(client: httpx.AsyncClient, visual: bool, parallel: int) -> tuple[str, ...]:
     reply = await client.get("/props", params={"autoload": "false"}, timeout=3)
     props = reply.raise_for_status().json()
     levels = reasoning_policy.levels(props)
+    if type(props.get("total_slots")) is not int or props["total_slots"] != parallel or parallel < 1:
+        raise ValueError("模型声明的槽数与运行预设不匹配")
     if "model_alias" in props and props["model_alias"] != client.params.get("model"):
         raise ValueError("模型属性与驻留模型不匹配")
     if "modalities" in props:
@@ -313,14 +315,18 @@ def observe_slots(vision, worker, rows) -> None:
         observe(vision._alias, worker, rows)
 
 
-async def deferred(client: httpx.AsyncClient) -> bool:
+async def deferred_count(client: httpx.AsyncClient) -> int:
     """A free slot does not exclude an earlier request queued for that specific slot."""
     reply = await client.get("/metrics", params={"autoload": "false"}, timeout=2)
     values = [line.split()[1:] for line in reply.raise_for_status().text.splitlines()
               if line.split(maxsplit=1)[:1] == ["llamacpp:requests_deferred"]]
     if len(values) != 1 or len(values[0]) != 1 or not re.fullmatch(r"[0-9]+(?:\.0+)?", values[0][0]):
         raise ValueError("无法确认模型等待队列")
-    return float(values[0][0]) != 0
+    return int(values[0][0].partition(".")[0])
+
+
+async def deferred(client: httpx.AsyncClient) -> bool:
+    return bool(await deferred_count(client))
 
 
 async def released(client: httpx.AsyncClient, slot: int) -> None:

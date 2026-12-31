@@ -92,5 +92,6 @@ def capture(vision, revision, generate, image="", *, position=None) -> Execution
             purpose, stage, vision.effort(purpose), vision._stage_epoch[stage], vision._resident,
             vision._weights.get("model", ""), vision.identities.get("visual", ""), channel,
             revision, position, source, execution,
-            vision.capacity.binding(purpose), getattr(generate, "reason", "") if purpose == "confirm" else "",
+            vision.capacity.binding(purpose, channel=channel),
+            getattr(generate, "reason", "") if purpose == "confirm" else "",
         )

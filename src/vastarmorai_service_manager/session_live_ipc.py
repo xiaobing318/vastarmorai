@@ -16,6 +16,7 @@ LIVE_READ_PATH = "/vastarmorai/internal/session-live/read"
 ACTIVITY_PATH = "/vastarmorai/internal/business-activity"
 WAVE_HEADER = "X-Vastarmor-Inference-Wave"
 SPARE_HEADER = "X-Vastarmor-Idle-Slot-Model"
+LEASE_HEADER = "X-Vastarmor-Inference-Lease"
 RECENT_REQUESTS_PATH = "/vastarmorai/internal/recent-requests"
 RECENT_LIMIT = 20
 RECENT_FIELDS = ("route", "status", "outcome", "durationMs", "requestBytes", "responseBytes")
@@ -126,22 +127,27 @@ class LivePeer:
             pass
         return "unknown"
 
-    async def business_activity(self, *, wave: int = 0, spare: str = "") -> dict:
+    async def business_activity(self, *, wave: int = 0, spare: str = "", lease: dict | None = None) -> dict:
         # Only the gateway peer has a run credential. Never forward it to MCP.
         if spare and (not self._secret or wave <= 0):
             raise ValueError("A spare slot belongs to an active gateway wave")
+        if lease is not None and (not self._secret or spare or wave < 0):
+            raise ValueError("Only the verified gateway accepts slot grants")
         if self._secret:
             path, headers = ACTIVITY_PATH, {LIVE_KEY_HEADER: self._secret}
             if wave:
                 headers[WAVE_HEADER] = str(wave)
             if spare:
                 headers[SPARE_HEADER] = spare
+            if lease is not None:
+                headers[LEASE_HEADER] = json.dumps(lease, separators=(",", ":"), allow_nan=False)
         else:
             if wave:
                 raise ValueError("Only the verified gateway accepts a background wave")
             path, headers = "/health/activity", {}
         return await read_health(self._client, self._url.copy_with(path=path),
-                                 self._verify_connection, headers=headers, method="POST" if wave else "GET")
+                                 self._verify_connection, headers=headers,
+                                 method="POST" if wave or lease is not None else "GET")
 
     async def recent_requests(self) -> list[dict] | None:
         """Return the newest completed requests first, or None if the peer is unavailable."""

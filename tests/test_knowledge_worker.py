@@ -6,6 +6,7 @@ from concurrent.futures import CancelledError
 from copy import deepcopy
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +14,9 @@ from tests.pipeline_responses import staged
 
 from tests.fixtures.manual_store import repo
 from tests.fixtures.manual_worker import service, submit, drain
-from vastarmorai_service_manager.materials_sync import knowledge_store as store, knowledge_worker as worker
+from vastarmorai_service_manager.materials_sync import (
+    knowledge_intake, knowledge_store as store, knowledge_worker as worker,
+)
 from vastarmorai_service_manager.materials_sync.knowledge_intake import Intake
 from vastarmorai_service_manager.materials_sync.vision import _Pause
 
@@ -869,15 +872,18 @@ async def test_parallel_distinct_failures_quarantine_only_actual_items_across_re
 
 async def test_error_lane_and_pause_lane_are_drained_and_accounted_separately(service, repo, monkeypatch):
     runner, probe = service
-    await _parallel_batch(runner, probe, ["a", "b", "c"], 3)
+    job = await _parallel_batch(runner, probe, ["a", "b", "c"], 3)
     active = set()
     entered = asyncio.Event()
     failed = asyncio.Event()
+    paused = asyncio.Event()
+    calls = Counter()
 
     async def read(client, slot, fragment, context):
         text = fragment["text"]
+        calls[text] += 1
         active.add(text)
-        if len(active) == 3:
+        if len(active) == (3 if calls[text] == 1 else 2):
             entered.set()
         try:
             await entered.wait()
@@ -886,14 +892,18 @@ async def test_error_lane_and_pause_lane_are_drained_and_accounted_separately(se
                 raise ValueError("仅第二份失败")
             if text == "a":
                 await failed.wait()
+                paused.set()
                 raise _Pause
-            await asyncio.Future()
+            # This request was already submitted when the unsent item paused.
+            await paused.wait()
+            await asyncio.sleep(0)
+            return {**worker.understand.extract(fragment), "summary": text}
         finally:
             active.remove(text)
 
     with monkeypatch.context() as patch:
         patch.setattr(worker.understand, "understand", read)
-        for _ in range(3):
+        for attempt in range(3):
             entered.clear()
             failed.clear()
             runner.retry_at = 0
@@ -901,10 +911,48 @@ async def test_error_lane_and_pause_lane_are_drained_and_accounted_separately(se
                 with pytest.raises(_Pause):
                     await runner.step(probe)
             assert not active
+            if not attempt:
+                assert runner.queue.read(job, 2)["state"] == "ready"
+    assert calls == {"a": 3, "b": 3, "c": 1}
     failed_job, = [row for row in runner.queue.status() if row["status"] == "failed"]
     assert "b.txt" in failed_job["message"]
     await drain(runner, probe)
     assert {row["name"] for row in store.list_entries(repo) if row["state"] == "ready"} == {"a.txt", "c.txt"}
+
+
+async def test_pause_during_sibling_save_keeps_receipt_without_repeating_inference(service, repo, monkeypatch):
+    runner, probe = service
+    job = await _parallel_batch(runner, probe, ["a", "b"], 2)
+    save = runner.queue.save
+    loop = asyncio.get_running_loop()
+    saving = asyncio.Event()
+    resume = threading.Event()
+    calls = Counter()
+
+    def writing(owner, index, value, **kwargs):
+        if index == 1 and value.get("fragments") and not kwargs.get("complete"):
+            loop.call_soon_threadsafe(saving.set)
+            assert resume.wait(3)
+        save(owner, index, value, **kwargs)
+
+    async def read(client, slot, fragment, context):
+        text = fragment["text"]
+        calls[text] += 1
+        if text == "a" and calls[text] == 1:
+            await saving.wait()
+            loop.call_later(.02, resume.set)
+            raise _Pause
+        return {**worker.understand.extract(fragment), "summary": text}
+
+    monkeypatch.setattr(runner.queue, "save", writing)
+    monkeypatch.setattr(worker.understand, "understand", read)
+    async with asyncio.timeout(5):
+        with pytest.raises(_Pause):
+            await runner.step(probe)
+    assert runner.queue.read(job, 1)["state"] == "ready"
+    await drain(runner, probe)
+    assert calls == {"a": 2, "b": 1}
+    assert {row["name"] for row in store.list_entries(repo) if row["state"] == "ready"} == {"a.txt", "b.txt"}
 
 
 async def test_cancelled_wave_closes_iterators_on_decoder_thread(service, repo, monkeypatch):
@@ -963,3 +1011,163 @@ async def test_parallel_model_change_reopens_stale_items_together(service, repo,
     await drain(runner, probe)
     assert {row["model"] for row in store.list_entries(repo)} == {"new-model"}
     assert repo.head().active == original.active + 1
+
+
+async def _separate_uploads(runner, probe, names):
+    for name in names:
+        submit(runner.queue, name.encode(), name + ".txt")
+        assert await runner.step(probe) and await runner.step(probe)
+    runner.vision.parallelism = len(names)
+
+
+async def test_independent_batches_share_inference_across_revisions_and_publish_separately(service, repo, monkeypatch):
+    runner, probe = service
+    names = "abcdef"
+    await _separate_uploads(runner, probe, names)
+    before = repo.head()
+    started = set()
+    barrier = asyncio.Barrier(len(names))
+    understand = worker.understand.understand
+
+    async def read(client, slot, fragment, context):
+        started.add(fragment["text"])
+        await barrier.wait()
+        return await understand(client, slot, fragment, context)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.understand, "understand", read)
+        async with asyncio.timeout(10):
+            assert await runner.step(probe)
+    assert started == set(names) and repo.head() == before
+    readings = [row for row in runner.queue.status() if row["action"] == "enrich"]
+    assert len({row["batchId"] for row in readings}) == len(names)
+    assert all(row["done"] == 1 and row["status"] == "running" for row in readings)
+
+    # Restart after all six checkpoints. Each publication still has its own
+    # receipt and must validate its batch against the new head.
+    runner.scheduler.intake = Intake(repo)
+    restarted = worker.KnowledgeWorker(runner.vision)
+    for index in range(1, len(names) + 1):
+        assert await restarted.step(probe)
+        assert repo.head().active == before.active + index
+        ready = {item["name"] for item in store.list_entries(repo) if item["state"] == "ready"}
+        assert ready == {name + ".txt" for name in names[:index]}
+    assert not restarted.queue.next_job()
+
+
+async def test_zero_model_width_and_joint_original_byte_limit(service, repo, monkeypatch):
+    runner, probe = service
+    await _separate_uploads(runner, probe, ["aaa", "bbb", "ccc"])
+    runner.vision.parallelism = 0
+    first = runner.queue.next_job()
+    assert runner.queue.window(first, 0) == []
+    assert runner.queue.readings(first, 0, ()) == []
+    with pytest.raises(_Pause):
+        await runner.step(probe)
+    assert not runner.queue.read(first, 0)
+    assert all(row["done"] == 0 for row in runner.queue.status() if row["action"] == "enrich")
+    runner.vision.parallelism = 3
+    monkeypatch.setattr(knowledge_intake, "MAX_BYTES", 3)
+    assert await runner.step(probe)
+    assert sorted(row["done"] for row in runner.queue.status() if row["action"] == "enrich") == [0, 1, 1]
+    await drain(runner, probe)
+    assert {row["state"] for row in store.list_entries(repo)} == {"ready"}
+
+
+async def test_cross_batch_cooldowns_and_interrupted_failure_accounting(service, repo, monkeypatch):
+    runner, probe = service
+    await _separate_uploads(runner, probe, "abcd")
+    calls, attempts = Counter(), Counter()
+    understand = worker.understand.understand
+    failures = runner.queue.failures
+
+    async def read(client, slot, fragment, context):
+        name = fragment["text"]
+        calls[name] += 1
+        if name != "d":
+            raise ValueError("本次理解失败")
+        return await understand(client, slot, fragment, context)
+
+    def record(job, errors):
+        name = job["items"][0]["name"]
+        if sum(attempts.values()) == 1 and not attempts["interrupted"]:
+            attempts["interrupted"] += 1
+            raise OSError("写入中断")
+        attempts[name] += 1
+        return failures(job, errors)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: 10))
+        patch.setattr(worker.understand, "understand", read)
+        patch.setattr(runner.queue, "failures", record)
+        with pytest.raises(OSError, match="写入中断"):
+            await runner.step(probe)
+        assert await runner.step(probe)
+        assert attempts == {"a.txt": 1, "b.txt": 1, "c.txt": 1, "interrupted": 1}
+        assert await runner.step(probe)
+        assert [row["name"] for row in store.list_entries(repo) if row["state"] == "ready"] == ["d.txt"]
+        assert not await runner.step(probe)
+        assert calls == Counter("abcd")
+    await drain(runner, probe)
+    assert {row["state"] for row in store.list_entries(repo)} == {"ready"}
+
+
+async def test_pause_one_upload_keeps_independent_checkpoints(service, repo, monkeypatch):
+    runner, probe = service
+    await _separate_uploads(runner, probe, "ab")
+    understand = worker.understand.understand
+    calls = Counter()
+    paused = asyncio.Event()
+
+    async def read(client, slot, fragment, context):
+        text = fragment["text"]
+        calls[text] += 1
+        if text == "a" and calls[text] == 1:
+            paused.set()
+            raise _Pause
+        await paused.wait()
+        return await understand(client, slot, fragment, context)
+
+    monkeypatch.setattr(worker.understand, "understand", read)
+    with pytest.raises(_Pause):
+        await runner.step(probe)
+    assert sorted(row["done"] for row in runner.queue.status() if row["action"] == "enrich") == [0, 1]
+    await drain(runner, probe)
+    assert calls == {"a": 2, "b": 1}
+
+
+async def test_cancel_one_upload_during_inference_preserves_other_receipt(service, repo, monkeypatch):
+    runner, probe = service
+    await _separate_uploads(runner, probe, "ab")
+    first = runner.queue.next_job()
+    understand = worker.understand.understand
+    calls = Counter()
+    barrier = asyncio.Barrier(3)
+    release = asyncio.Event()
+
+    async def read(client, slot, fragment, context):
+        calls[fragment["text"]] += 1
+        await barrier.wait()
+        await release.wait()
+        return await understand(client, slot, fragment, context)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.understand, "understand", read)
+        async with asyncio.timeout(10):
+            wave = asyncio.create_task(runner.step(probe))
+            try:
+                await barrier.wait()
+                batch, = runner.queue.batch_status(first["batchId"])
+                runner.queue.cancel_batch(batch["id"], batch["revision"])
+                release.set()
+                with pytest.raises(CancelledError):
+                    await wave
+            finally:
+                wave.cancel()
+                await asyncio.gather(wave, return_exceptions=True)
+    assert calls == Counter("ab") and runner.queue.cancelled(first)
+    assert runner.queue.next_job()["done"] == 1
+    await drain(runner, probe)
+    item, = store.list_entries(repo)
+    assert item["name"] == "b.txt" and item["state"] == "ready"
+    assert not repo.knowledge_receipts()

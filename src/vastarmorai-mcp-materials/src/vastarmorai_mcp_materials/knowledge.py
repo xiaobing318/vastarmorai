@@ -8,7 +8,7 @@ import re
 from unicodedata import normalize
 
 from . import knowledge_metrics as metrics, knowledge_products, knowledge_readings, knowledge_table_claims
-from . import knowledge_vectors, knowledge_verify, markdown_tables, table_columns
+from . import knowledge_vectors, knowledge_verify, markdown_tables, semantic_activity, table_columns
 from . import knowledge_subjects as subjects
 from .config import MaterialSettings
 from .database import Head, serving_pair
@@ -1070,6 +1070,7 @@ def _results(blocks: Iterable[_Block], settings: MaterialSettings, limit: int,
         if body:
             content = "\n".join(body)
             results.append({"content": content})
+            semantic_activity.returned_fragment(block.owner, block.index)
             if block.verified:
                 confirmed = len(results)
             remaining -= len(content)

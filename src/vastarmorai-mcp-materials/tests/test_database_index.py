@@ -1,19 +1,22 @@
 """Exercise the managed MCP reader against a real, isolated materials database."""
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from threading import Event
 import time
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from vastarmorai_mcp_materials import database_index, retrieval, vector_store, wechat
+from vastarmorai_mcp_materials import database_index, retrieval, semantic_activity, vector_store, wechat
 from vastarmorai_mcp_materials.config import EmbeddingSettings, load_server_config
 from vastarmorai_mcp_materials.database_index import DatabaseIndex
 from vastarmorai_mcp_materials.materials import invalidated_product_fields, parse_document
@@ -1001,6 +1004,77 @@ def test_live_descriptor_cannot_mix_models_or_thresholds_in_a_query(store, monke
     assert index._ready is None
 
 
+async def test_parallel_follows_live_descriptor_and_only_semantic_queries_count(store, monkeypatch, caplog):
+    descriptor = store.path.with_name("materials-embedding.json")
+    settings = replace(embedding_settings(store), parallel=8, query_batch_tokens=32768)
+    descriptor.write_text(json.dumps(asdict(settings)), encoding="utf-8")
+    config = config_for(store)
+    config = replace(config, materials=replace(config.materials, embedding=settings, embedding_state=descriptor))
+    mcp, index = create_mcp(config)
+    vector = ready_cache(store, index)
+    release = Event()
+
+    def embed(service, prompts, *, timeout):
+        assert service == settings and 0 < timeout <= 0.25
+        assert release.wait(5)
+        return [vector] * len(prompts)
+
+    monkeypatch.setattr(database_index, "request_embeddings", embed)
+    transport = httpx.ASGITransport(app=mcp.streamable_http_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8383") as client:
+        async def activity():
+            return (await client.get("/health/activity")).json()
+
+        await mcp.call_tool("get_products_info", {"query": ""})
+        assert not (await activity())["embeddingEvents"]
+        query = "普通主机机壳里面空间不大，要看看这块卡的尺寸"
+        tasks = [asyncio.create_task(mcp.call_tool("get_products_info", {"query": query})) for _ in range(8)]
+        try:
+            async with asyncio.timeout(3):
+                while (sample := await activity())["embeddingDemand"] != 8:
+                    await asyncio.sleep(0.005)
+            assert [e[2] for e in sample["embeddingEvents"]] == list(range(1, 9))
+            assert sample["active"] == 8
+            assert sample["embeddingWaiting"] == 8
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+        done = await activity()
+        assert done["embeddingDemand"] == done["embeddingWaiting"] == 0
+        assert [e[2] for e in done["embeddingEvents"][8:]] == list(range(7, -1, -1))
+
+        # A replacement with a different width reuses the same vector cache.
+        settings = replace(settings, parallel=2, pid=456)
+        descriptor.write_text(json.dumps(asdict(settings)), encoding="utf-8")
+        index.refresh_if_changed()
+        assert index._ready is not None
+        caplog.set_level(logging.INFO, logger="vastarmorai.mcp")
+        await mcp.call_tool("get_products_info", {"query": query})
+        assert mcp.search_limiter.total_tokens == 2
+        assert retrieval.model_key(settings) == index._ready.model
+
+        def fail(*args, **kwargs):
+            raise TimeoutError
+
+        monkeypatch.setattr(database_index, "request_embeddings", fail)
+        await mcp.call_tool("get_products_info", {"query": query})
+        assert (await activity())["embeddingDemand"] == 0
+        descriptor.write_text("{}", encoding="utf-8")
+        index.refresh_if_changed()
+        await mcp.call_tool("get_products_info", {"query": query})
+        assert mcp.search_limiter.total_tokens == 4
+        success, timeout, skipped = [event for row in caplog.records if row.name == "vastarmorai.mcp"
+                                     and (event := json.loads(row.message))["event"] == "mcp_semantic"]
+        assert success["status"] == "scored" and success["scored"] == success["matches"] == success["resultCount"] == 1
+        assert success["returnedMatches"] == 1
+        call, = success["calls"]
+        assert call["pid"] == 456 and call["status"] == "ok"
+        assert success["startedNs"] <= call["enteredNs"] <= call["endedNs"] <= call["scoredNs"] <= success["endedNs"]
+        assert timeout["status"] == "timeout" and not timeout["scored"]
+        assert skipped["status"] == "skipped" and not skipped["calls"]
+        assert query not in caplog.text and settings.api_key_file not in caplog.text
+
+
 def test_prepared_rollback_is_bound_to_operation_and_promoted_without_reparse(store, monkeypatch):
     index = DatabaseIndex(config_for(store).materials)
     version = store.stage(1, {S: store.snapshot().documents[S].replace("旧期限", "新期限")})
@@ -1058,6 +1132,7 @@ def test_semantic_deadline_shared_across_scopes(store, monkeypatch, filter_time,
     monkeypatch.setattr(materials, "_is_catalog", classify)
     monkeypatch.setattr(database_index, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
     monkeypatch.setattr(retrieval, "time", database_index.time)
+    monkeypatch.setattr(semantic_activity, "time", database_index.time)
     monkeypatch.setattr(database_index, "request_embeddings", generate)
     for _ in range(3):
         index._rank_single(snapshot, candidates, replace(scope))

@@ -213,6 +213,20 @@ export interface Reasoning {
   notice?: string;
 }
 
+export interface ParallelProgress {
+  parallelForeground?: number;
+  parallelForegroundWaiting?: number;
+  parallelBudget?: number;
+  parallelLimit?: number;
+  parallelTarget?: number;
+  parallelActive?: number;
+  parallelBatch?: number;
+  parallelReason?: string;
+  parallelReasonCode?: string;
+  active?: number;
+  waiting?: number;
+}
+
 export interface Overview extends Versions {
   available: true;
   lastCheckedAt: string | null;
@@ -235,14 +249,11 @@ export interface Overview extends Versions {
   };
   visionStatus?: 'waiting' | 'processing' | 'paused' | 'ready' | 'unavailable';
   reasoning?: Reasoning;
-  visionProgress?: {
+  visionProgress?: ParallelProgress & {
     purpose?: string;
     reasonCode?: 'no_projection' | 'unreleased';
     done: number; total: number; reason: string;
     cancelled: number; releaseMs: number; unreleased: number; resumed: number;
-    parallelLimit?: number; parallelTarget?: number; active?: number; waiting?: number;
-    parallelReason?: string;
-    parallelReasonCode?: string;
     calibration?: 'ready' | 'missing' | 'invalid' | 'unsupported' | 'testing' | 'checking';
     recalibrate?: string;
   };
@@ -253,6 +264,7 @@ export interface Overview extends Versions {
   nextAt: string | null;
   hybridStatus?: 'disabled' | 'starting' | 'waiting' | 'paused' | 'building' | 'ready' | 'unavailable';
   indexProgress?: { done: number; total: number; reason: string };
+  embeddingProgress?: ParallelProgress;
   knowledgeIndex?: KnowledgeStatus['knowledgeIndex'] | null;
   embeddingModel: string;
   embeddingDevice: string;
@@ -352,8 +364,15 @@ export interface Task {
 
 const schedulingReasons: Record<string, [string, string]> = {
   checking: ['等待核对模型和设备', 'Waiting to verify the model and hardware'],
-  missing: ['尚无本机校准记录，使用单路', 'No local calibration record. Using one slot.'],
-  invalid: ['校准记录失效，使用单路', 'Calibration is no longer valid. Using one slot.'],
+  missing: ['尚无本机校准记录，自动评估并发容量', 'No local calibration record. Adjusting concurrency automatically.'],
+  invalid: ['校准记录失效，自动评估并发容量', 'Calibration is no longer valid. Adjusting concurrency automatically.'],
+  automatic: ['自动评估并发容量', 'Adjusting concurrency automatically'],
+  foreground_pressure: ['按前台需求调整后台额度', 'Adjusting the background limit for foreground demand'],
+  failure_backoff: ['模型处理失败，降低并发重试', 'Retrying with fewer requests after a model failure'],
+  device_changed: ['显卡或模型实例已变化，等待重新核实', 'Waiting to verify a changed GPU or model instance'],
+  release_slow: ['让出槽位用时较长，缩小批次', 'Reducing batch size because slots took too long to free up'],
+  waiting_idle: ['等待连续空闲', 'Waiting for the idle period'],
+  identity_lost: ['嵌入设备身份已变化，暂停派发', 'Dispatch paused after the embedding device changed'],
   unsupported: ['无法核实 GPU 容量或槽位配置，使用单路', 'GPU capacity or slot configuration could not be verified. Using one slot.'],
   testing: ['隔离测量中', 'Measuring concurrency in isolation'],
   ready: ['按已验证的最高可用并发调度', 'Using the highest verified concurrency available'],
@@ -366,8 +385,14 @@ const schedulingReasons: Record<string, [string, string]> = {
   context_wait: ['等待共享上下文释放，保留前台余量', 'Waiting for shared context to free up while reserving space for chat'],
 };
 
-export function schedulingReason(progress: Overview['visionProgress'], t: Localize) {
+export function schedulingReason(progress: ParallelProgress | undefined, t: Localize, embedding = false) {
   const code = progress?.parallelReasonCode;
+  if (embedding) {
+    if (code === 'context_wait') {
+      return t('等待嵌入上下文释放，保留前台检索余量', 'Waiting for embedding context to free up while reserving space for search');
+    }
+    if (code === 'telemetry_stale') return t('等待有效资源采样', 'Waiting for a fresh resource sample');
+  }
   return code && Object.hasOwn(schedulingReasons, code) ? t(...schedulingReasons[code]) : progress?.parallelReason?.trim();
 }
 

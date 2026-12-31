@@ -398,11 +398,24 @@ test('model cards distinguish live, settled and passive data including zero, los
   const vite = await adminServer(t);
   const { render } = await vite.ssrLoadModule('svelte/server');
   const { default: ResourceModel } = await vite.ssrLoadModule('/src/ResourceModel.svelte');
-  const card = (overrides: Partial<Model>, now = 100) => render(ResourceModel, { props: {
-    t: (_zh: string, en: string) => en, name: 'worker', status: 'Loaded', hostOld: false,
+  const card = (overrides: Partial<Model>, now = 100, scheduling?: object, hostOld = false) => render(ResourceModel, { props: {
+    t: (_zh: string, en: string) => en, name: 'worker', status: 'Loaded', hostOld, scheduling,
     samples: [{at: 100}], seconds: 300, model: {...worker, ...overrides}, now,
   } }).body;
   const live = card({});
+  assert.match(live, /Live busy slots.*2 \/ 8/s);
+  assert.doesNotMatch(live, /Foreground demand/);
+  const pressure = { parallelForeground: 3, parallelBudget: 3, parallelActive: 6, parallelBatch: 6 };
+  const draining = card({role: 'embedding'}, 100, pressure);
+  assert.match(draining, /Live busy slots.*2 \/ 8.*Foreground demand.*3.*Background limit.*3.*Background in flight.*6.*Last batch inputs.*6/s);
+  assert.doesNotMatch(draining, /Foreground waiting/);
+  assert.match(card({}, 100, {...pressure, parallelForegroundWaiting: 0}), /gateway slot assignment.*Foreground waiting.*0/s);
+  assert.match(card({role: 'embedding'}, 100, {...pressure, parallelForegroundWaiting: 2}),
+    /batched or sent.*Foreground waiting.*2/s);
+  assert.doesNotMatch(card({}, 100, pressure), /Last batch inputs/);
+  assert.doesNotMatch(card({}, 100, pressure, true), /Foreground demand/);
+  assert.doesNotMatch(card({status: 'unavailable'}, 100, pressure), /Live busy slots|Foreground demand/);
+  assert.match(card({}, 102, pressure), /Live busy slots.*— \/ 8/s);
   assert.match(live, /Live prefill throughput.*0 tok\/s.*2,985 ms.*Live generation throughput.*43.5 tok\/s.*2,500 ms/s);
   assert.match(live, /7,500.*10,000.*75%/s);
   assert.match(live, /Reported idle cache.*1,250 tokens.*4 \/ 6/s);

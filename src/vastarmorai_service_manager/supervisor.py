@@ -729,7 +729,28 @@ class Supervisor:
     def resource_snapshot(self, cursor: str | None = None) -> dict:
         if self.resources is None:
             raise RuntimeError("资源采集尚未就绪")
-        return self.resources.snapshot(cursor)
+        report = self.resources.snapshot(cursor)
+        scheduler = self.materials_sync
+        if scheduler is None or report["stale"]:
+            return report
+
+        # These are live scheduling decisions, separate from the native slot
+        # samples and their persisted history. Never publish per-request data.
+        fields = ("parallelForeground", "parallelForegroundWaiting", "parallelBudget", "parallelLimit",
+                  "parallelTarget", "parallelActive", "parallelBatch", "parallelReasonCode", "parallelReason")
+        scheduling = {}
+        if scheduler.vision:
+            name, progress = scheduler.vision.scheduling()
+            if name:
+                scheduling[f"main:{name}"] = {key: progress[key] for key in fields if key in progress}
+        index = scheduler.embedding.snapshot()
+        if index.get("embeddingModel") and (progress := index.get("embeddingProgress")):
+            scheduling["embedding:" + index["embeddingModel"]] = {
+                key: progress[key] for key in fields if key in progress
+            }
+        if scheduling:
+            report["scheduling"] = scheduling
+        return report
 
     def resource_settings(self) -> dict:
         if self.resources is None:

@@ -29,6 +29,7 @@ from .retrieval import Vector, checked_vector, document_frame, document_prompts,
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_OBSERVATION = 256 * 1024
 _REQUEST_OBSERVER: ContextVar[Callable[[str], None] | None] = ContextVar("embedding_request_observer", default=None)
+_ADMISSION: ContextVar[Callable[[], None] | None] = ContextVar("embedding_admission", default=None)
 _CANCELLED: ContextVar[Callable[[], bool] | None] = ContextVar("embedding_cancelled", default=None)
 
 
@@ -47,6 +48,11 @@ class EmbeddingHTTPError(ValueError):
 def observe_request(callback: Callable[[str], None]):
     """Scope transport timestamps to one worker without exposing request content."""
     return _REQUEST_OBSERVER.set(callback)
+
+
+def observe_admission(check: Callable[[], None]):
+    """Check the background grant after connection setup, before writing the request."""
+    return _ADMISSION.set(check)
 
 
 def observe_cancelled(check: Callable[[], bool]):
@@ -127,6 +133,8 @@ def _request(settings: EmbeddingSettings, method: str, path: str, payload: dict 
             headers = {"Content-Type": "application/json", "Authorization": "Bearer " + _api_key(settings)}
             if cancelled and cancelled():
                 raise CancelledError
+            if check := _ADMISSION.get():
+                check()
             sock.settimeout(_remaining(deadline))
             conn.request(method, path, body=body, headers=headers)
             observer = _REQUEST_OBSERVER.get()
@@ -205,6 +213,8 @@ def request_embeddings(
 
 
 def text_payload(settings: EmbeddingSettings, prompts: list[str]) -> dict:
+    if len(prompts) > text_batch_limit(settings):
+        raise ValueError("嵌入输入数量超过槽位或响应预算")
     if not prompts or any(not isinstance(prompt, str) or not prompt
                           or len(prompt.encode()) > settings.input_bytes for prompt in prompts):
         raise ValueError("嵌入输入为空或超过字节预算")
@@ -221,6 +231,22 @@ def request_image(settings: EmbeddingSettings, png: bytes, *, timeout: float | N
     """Submit one bounded PNG through llama.cpp's multimodal input.content API."""
     deadline = time.monotonic() + (settings.background_timeout_seconds if timeout is None else timeout)
     return _embeddings(settings, image_payload(settings, png), 1, deadline)[0]
+
+
+def can_batch_images(settings: EmbeddingSettings, images: list[bytes]) -> bool:
+    # Bound the aggregate encoded body by the same PNG allowance as one large view.
+    return bool(settings.vision and settings.parallel and settings.dimensions
+                and 1 < len(images) <= text_batch_limit(settings)
+                and sum(map(len, images)) <= IMAGE_BYTES)
+
+
+def request_images(settings: EmbeddingSettings, images: list[bytes], *, timeout: float) -> list[Vector]:
+    """One native task per image. Keep each image's own prompt and output index."""
+    deadline = time.monotonic() + timeout
+    if not can_batch_images(settings, images):
+        raise InvalidImage("图像批次超过槽位、请求或响应预算")
+    inputs = [image_payload(settings, png)["input"] for png in images]
+    return _embeddings(settings, {"model": settings.model, "input": inputs}, len(images), deadline)
 
 
 def image_payload(settings: EmbeddingSettings, png: bytes) -> dict:
@@ -246,7 +272,7 @@ def _row_bytes(settings: EmbeddingSettings) -> int:
 
 def text_batch_limit(settings: EmbeddingSettings) -> int:
     """Keep a background batch small and within the response budget."""
-    return min(8, _MAX_RESPONSE // _row_bytes(settings))
+    return min(settings.parallel or 8, _MAX_RESPONSE // _row_bytes(settings))
 
 
 def _embeddings(settings: EmbeddingSettings, payload: dict, count: int, deadline: float) -> list[Vector]:
@@ -291,6 +317,10 @@ def probe_embeddings(settings: EmbeddingSettings, *, timeout: float | None = Non
     # value already accounts for parallel slots and the model's training limit.
     path = "/props?" + urlencode({"model": settings.model})
     props = router_request(settings, "GET", path, timeout=_remaining(deadline))
+    if settings.parallel is not None:
+        count = props.get("total_slots")
+        if type(count) is not int or count != settings.parallel:
+            raise ValueError("嵌入服务实际槽数与配置不符")
     defaults = props.get("default_generation_settings", {})
     if not isinstance(defaults, dict):
         raise ValueError("嵌入服务上下文设置无效")
@@ -298,7 +328,9 @@ def probe_embeddings(settings: EmbeddingSettings, *, timeout: float | None = Non
         context = defaults["n_ctx"]
         if type(context) is not int or context <= SPECIAL_TOKEN_RESERVE:
             raise ValueError("嵌入服务上下文大小无效")
-        settings = replace(settings, input_bytes=min(settings.input_bytes, context - SPECIAL_TOKEN_RESERVE))
+        settings = replace(settings, input_bytes=min(settings.input_bytes, context - SPECIAL_TOKEN_RESERVE),
+                           query_batch_tokens=min(settings.query_batch_tokens, context)
+                           if settings.query_batch_tokens else None)
 
     query = query_prompt("问", settings)
     if warmup and before_warmup:

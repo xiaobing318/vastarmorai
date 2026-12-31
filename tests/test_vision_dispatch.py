@@ -30,6 +30,13 @@ async def test_four_mixed_inputs_keep_their_own_outputs(dispatch):
     assert dispatch.waves == [[0, 2], [1, 3]]
 
 
+async def test_slot_count_changed_since_prepare_rejects_dispatch(dispatch):
+    dispatch.vision._verified_parallel = len(dispatch.rows) - 1
+    answers = await asyncio.gather(*_start(dispatch, 1, 2, 3, 4), return_exceptions=True)
+    assert all(isinstance(answer, _Pause) for answer in answers)
+    assert not dispatch.waves
+
+
 async def test_new_revision_waits_for_the_index_before_submitting_even_one_prefill(dispatch):
     vision = dispatch.vision
     index = vision.scheduler.embedding
@@ -77,7 +84,8 @@ async def test_running_wave_never_refills_and_oldest_waiter_anchors_the_next(dis
 
 async def test_context_downgrade_keeps_remaining_requests_in_order(dispatch):
     capacity = dispatch.vision.capacity
-    capacity.profile = SimpleNamespace(parallel=5, kv_unified=True, ctx_size=65536)
+    # The five-slot pool now reserves two foreground growth budgets of 8192.
+    capacity.profile = SimpleNamespace(parallel=5, kv_unified=True, ctx_size=49152)
     for tier in capacity.tiers.values():
         tier["tokens"] = 8192
     dispatch.rows[0]["n_prompt_tokens"] = 15000
@@ -115,11 +123,15 @@ async def test_cancellation_waits_for_the_wave_and_releases_one_lease(dispatch):
     assert dispatch.waves == [[0, 1, 2, 3]]
 
 
-@pytest.mark.parametrize("change", ["generation", "additions", "revision", "worker", "unreleased", "transport", "close"])
-async def test_final_check_drops_results_before_delivery(dispatch, change):
+@pytest.mark.parametrize("change", ["generation", "additions", "revision", "worker", "device",
+                                    "unreleased", "transport", "close"])
+async def test_final_check_drops_results_before_delivery(dispatch, change, caplog):
+    caplog.set_level("DEBUG", logger="test-vision")
     vision = dispatch.vision
 
     async def change_before_return(requests):
+        for i, request in enumerate(requests):
+            request.receipt.identity = (100, 110 + i, i)
         if change == "generation":
             vision.scheduler.intake.generation += 1
         elif change == "additions":
@@ -128,6 +140,8 @@ async def test_final_check_drops_results_before_delivery(dispatch, change):
             vision.repository.head().revision = "replaced"
         elif change == "worker":
             model.resident.return_value = (10, 456, 3)
+        elif change == "device":
+            vision.capacity._invalidated = True
         elif change == "unreleased":
             vision.unreleased = True
         elif change == "transport":
@@ -144,6 +158,20 @@ async def test_final_check_drops_results_before_delivery(dispatch, change):
     expected = _Unreleased if change == "unreleased" else _Pause
     assert all(isinstance(answer, expected) for answer in answers)
     assert len(dispatch.waves) == 1
+    assert "materials-vision delivered " not in caplog.text
+
+
+async def test_each_result_passes_final_validation_before_delivery(dispatch, caplog):
+    caplog.set_level("DEBUG", logger="test-vision")
+
+    async def identify(requests):
+        for i, request in enumerate(requests):
+            request.receipt.identity = (100, 110 + i, i)
+
+    dispatch.during = identify
+    assert len(await asyncio.gather(*_start(dispatch, 1, 2, 3, 4))) == 4
+    for i in range(4):
+        assert caplog.text.count(f"purpose=understand wave=100 request={110 + i} slot={i}") == 1
 
 
 @pytest.mark.parametrize("busy", ["slot", "foreground"])
@@ -242,7 +270,7 @@ async def test_ocr_downgrade_requeues_the_unadmitted_tail(dispatch, gallery, mon
     repo, _, urls = gallery
     vision = dispatch.vision
     vision.repository = vision.scheduler.repository = repo
-    vision.capacity.profile = SimpleNamespace(parallel=5, kv_unified=True, ctx_size=65536)
+    vision.capacity.profile = SimpleNamespace(parallel=5, kv_unified=True, ctx_size=49152)
     dispatch.rows[0]["n_prompt_tokens"] = 15500
     monkeypatch.setattr(model, "raster", lambda data: "raster")
     with pytest.raises(_Pause):
@@ -315,13 +343,116 @@ async def test_ocr_temporary_context_pressure_retains_unprocessed_input(dispatch
     repo, _, urls = gallery
     vision = dispatch.vision
     vision.repository = vision.scheduler.repository = repo
-    vision.capacity.profile = SimpleNamespace(parallel=5, kv_unified=True, ctx_size=65536)
+    vision.capacity.profile = SimpleNamespace(parallel=5, kv_unified=True, ctx_size=49152)
     dispatch.rows[0]["n_prompt_tokens"] = 28000
     monkeypatch.setattr(model, "raster", lambda data: "raster")
     with pytest.raises(_Pause):
         await vision._step(dispatch.probe)
     assert not dispatch.waves and not vision._batch
     assert reviews.next_image(repo, repo.vision_model)["url"] == urls[0]
+
+
+@pytest.mark.parametrize("late", [True, False])
+async def test_zero_allowance_never_submits_a_tail_or_charges_an_overflow(dispatch, late):
+    capacity = dispatch.vision.capacity
+
+    async def close(_):
+        capacity.set_pressure(0, 6)
+        return True
+
+    if late:
+        dispatch.probe.ready = close
+    else:
+        capacity.set_pressure(0, 6)
+    with pytest.raises(_Pause):
+        await _start(dispatch, 1)[0]
+    with pytest.raises(_Pause):
+        await dispatch.vision.dispatch.ocr(dispatch.probe, "rev", ["a"])
+    assert not dispatch.waves
+
+
+@pytest.mark.parametrize("before_reserve", [True, False])
+async def test_native_queue_stops_new_wave_even_while_positive_budget_is_cached(dispatch, before_reserve):
+    probe = dispatch.probe
+    probe.native_queue = before_reserve
+    probe.supports_shared = True
+    probe.foreground_slots = set()
+    probe.release_wave = AsyncMock()
+
+    async def reserve(*args):
+        probe.native_queue = True
+        return [4, 3, 2, 1]
+
+    probe.reserve_wave = AsyncMock(side_effect=reserve)
+    answers = await asyncio.gather(*_start(dispatch, 1, 2, 3, 4), return_exceptions=True)
+    assert all(isinstance(answer, _Pause) for answer in answers)
+    assert not dispatch.waves
+    assert probe.reserve_wave.await_count == probe.release_wave.await_count == int(not before_reserve)
+
+
+async def test_native_queue_keeps_six_results_after_partial_slot_reuse(dispatch, monkeypatch):
+    probe, capacity = dispatch.probe, dispatch.vision.capacity
+    probe.native_queue = False
+    probe.supports_shared = True
+    probe.foreground_slots = set()
+    probe.release_wave = AsyncMock()
+    probe.reserve_wave = AsyncMock(return_value=[7, 4, 6, 3, 5, 2])
+    dispatch.rows.update({i: {"is_processing": False, "n_ctx": 32768} for i in (5, 6, 7)})
+    capacity.profile = SimpleNamespace(parallel=8, kv_unified=True, ctx_size=131072)
+    capacity.limit = capacity.target = 6
+    capacity.tiers.update({n: dict(capacity.tiers[2], tokens=8192) for n in range(2, 7)})
+
+    async def run(vision, probe, client, worker, revision, requests, guard, *, lease):
+        assert len(requests) == 6
+        for i, row in dispatch.rows.items():
+            row.update(is_processing=True, id_task=i + 1, n_prompt_tokens=200)
+        probe.native_queue = True
+        capacity.set_pressure(0, 8, 6)
+        assert guard(dispatch.rows)
+        lease.held.remove(4)
+        dispatch.rows[4].update(id_task=800, n_prompt_tokens=31000)
+        # The new foreground prompt fits. Applying the old background
+        # generation budget to this reused slot would exceed its own context.
+        assert guard(dispatch.rows)
+        return [r.generate.tag for r in requests]
+
+    monkeypatch.setattr(wave, "run", run)
+    results = await asyncio.gather(*_start(dispatch, *([4] * 7)), return_exceptions=True)
+    assert results[:6] == list(range(6)) and isinstance(results[6], _Pause)
+    assert probe.reserve_wave.await_count == probe.release_wave.await_count == 1
+    assert not probe.release_wave.await_args.kwargs["abandon"]
+
+
+async def test_ocr_commits_admitted_results_after_foreground_fills_the_pool(dispatch, gallery, monkeypatch):
+    repo, _, urls = gallery
+    vision = dispatch.vision
+    vision.repository = vision.scheduler.repository = repo
+    monkeypatch.setattr(model, "raster", lambda data: "raster")
+
+    async def queue_foreground(requests):
+        dispatch.probe.native_queue = True
+        vision.capacity.set_pressure(0, 8, 7)
+
+    dispatch.during = queue_foreground
+    assert await vision._step(dispatch.probe)
+    assert vision.capacity.width() == 0 and vision._batch == 4
+    saved = reviews.listing(repo)["items"]
+    assert [row["url"] for row in saved if row["text"] == "result-raster"] == urls[:4]
+
+
+async def test_partial_trim_keeps_withdrawn_tickets_for_next_wave(dispatch, monkeypatch):
+    run = wave.run
+
+    async def partial_trim(*args, **kwargs):
+        values = await run(*args, **kwargs)
+        if len(dispatch.waves) == 1:
+            values[2:] = [wave.Deferred(), wave.Deferred()]
+            dispatch.vision.capacity.set_pressure(2, 2)
+        return values
+
+    monkeypatch.setattr(wave, "run", partial_trim)
+    assert await asyncio.gather(*_start(dispatch, 1, 2, 3, 4)) == [f"result-{i}" for i in range(4)]
+    assert dispatch.waves == [[0, 1, 2, 3], [2, 3]]
 
 
 @pytest.mark.parametrize("outcome", [EmptyMaterial, MissingSummary, model.InvalidImage])

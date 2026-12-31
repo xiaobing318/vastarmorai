@@ -45,7 +45,10 @@ async def batch(vision, probe) -> bool:
 
     repository = vision.repository
     identity = repository.vision_model
-    items = reviews.next_images(repository, identity, min(20 - vision._batch, vision.capacity.width("ocr")))
+    width = vision.capacity.width("ocr")
+    if not width:
+        raise _Pause
+    items = reviews.next_images(repository, identity, min(20 - vision._batch, width))
     if not items:
         return False
     try:
@@ -54,12 +57,15 @@ async def batch(vision, probe) -> bool:
         vision._report("waiting", "准备核验图片", done=first["done"], total=first["total"])
         images = {}
         for index, item in enumerate(items):
-            if not vision._allowed() or not vision.current("ocr"):
+            if not vision._allowed() or not vision.current("ocr") or not vision.capacity.width("ocr"):
                 raise _Pause
             try:
                 images[index] = await _raster(item)
             except model.InvalidImage:
                 continue
+        # A foreground arrival during the last decode must not consume the cursor.
+        if not vision.capacity.width("ocr"):
+            raise _Pause
         positions = [items[index]["id"] for index in images]
         replies = await vision.dispatch.ocr(probe, revision, list(images.values()), positions=positions) if images else []
         results = dict(zip(images, replies, strict=True))

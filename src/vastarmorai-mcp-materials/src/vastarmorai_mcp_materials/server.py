@@ -26,11 +26,12 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__, knowledge_verify, preview_candidates, preview_client
+from . import __version__, knowledge_verify, preview_candidates, preview_client, semantic_activity
 from .config import AppConfig
 from .contract import KnowledgeResponse, SearchResponse
 from .database_index import DatabaseIndex, KnowledgeRevisionChanged
 from .materials import MAX_QUERY_CHARACTERS, MaterialDiagnostic, MaterialIndex
+from .query_batch import QueryBatches
 from .support import OFFICIAL_PRIORITY, WEB_FALLBACK
 
 
@@ -300,6 +301,8 @@ class _ConfiguredFastMCP(FastMCP):
         _guard_cancelled_reply(self._mcp_server)
         self._session_idle_timeout_seconds = session_idle_timeout_seconds
         self._database_index = database_index
+        self.search_limiter = anyio.CapacityLimiter(database_index.search_parallel if database_index else 4)
+        self.query_batches = QueryBatches(database_index.settings) if database_index else None
 
     async def read_resource(self, uri: AnyUrl | str) -> list[ReadResourceContents]:
         # Keep private references out of resource listings and SDK template logs.
@@ -320,7 +323,7 @@ class _ConfiguredFastMCP(FastMCP):
             @asynccontextmanager
             async def with_preload(application: Starlette):
                 async with lifespan(application) as state, anyio.create_task_group() as group:
-                    group.start_soon(_preload, self._database_index)
+                    group.start_soon(_preload, self._database_index, self.search_limiter)
                     try:
                         yield state
                     finally:
@@ -330,11 +333,14 @@ class _ConfiguredFastMCP(FastMCP):
         return app
 
 
-async def _preload(index: DatabaseIndex) -> None:
+async def _preload(index: DatabaseIndex, limiter: anyio.CapacityLimiter) -> None:
     failed = False
     while True:
         try:
             await anyio.to_thread.run_sync(index.refresh_if_changed)
+            # Resize the same limiter so existing borrowers and waiters survive a restart.
+            if limiter.total_tokens != index.search_parallel:
+                limiter.total_tokens = index.search_parallel
             failed = False
         except Exception as exc:
             if not failed:
@@ -453,9 +459,9 @@ def create_mcp(config: AppConfig) -> tuple[FastMCP, MaterialIndex]:
         transport_security=security,
     )
     _set_server_version(mcp)
-    search_limiter = anyio.CapacityLimiter(4)
+    search_limiter = mcp.search_limiter
     health_limiter = anyio.CapacityLimiter(1)
-    activity = BusinessActivity()
+    activity = BusinessActivity(role="embedding")
 
     for name, spec in TOOL_SPECS.items():
         _register_tool(
@@ -562,7 +568,7 @@ def _register_tool(
     if limiter is None:
         limiter = anyio.CapacityLimiter(4)
     if activity is None:
-        activity = BusinessActivity()
+        activity = BusinessActivity(role="embedding")
     max_limit = index.settings.max_limit
     default_limit = index.settings.default_limit
     examples = f"，例如{query_examples}" if query_examples else ""
@@ -584,10 +590,12 @@ def _register_tool(
     )
 
     async def search(query: str = "", limit: int | None = None) -> CallToolResult:
-        activity.enter()
+        started_ns, sequence = activity.enter()
         try:
             if not isinstance(index, DatabaseIndex):
                 return await run_search(query, limit)
+            if limiter.total_tokens != index.search_parallel:
+                limiter.total_tokens = index.search_parallel
 
             async def current_head():
                 try:
@@ -600,7 +608,7 @@ def _register_tool(
                 preview = not attempt and query.strip() and knowledge_verify.configured()
                 capture = preview_candidates.capture() if preview else nullcontext()
                 try:
-                    with capture as candidates:
+                    with capture as candidates, semantic_activity.capture(activity, mcp.query_batches) as trace:
                         response = await run_search(query, limit)
                 except KnowledgeRevisionChanged:
                     # The index detected the cutover before the final response check.
@@ -625,6 +633,9 @@ def _register_tool(
                 current = await current_head()
                 if (head.revision == current.revision and result.get("materialsVersion") == current.active
                         and result.get("materialsEpoch") == current.epoch):
+                    rows = result.get("results", [])
+                    _log_event("mcp_semantic", tool=name, activitySequence=sequence, startedNs=started_ns,
+                               endedNs=time.monotonic_ns(), resultCount=len(rows), **trace.report(rows))
                     return response
                 head = current
             raise ValueError("资料已变化，请重新查询")

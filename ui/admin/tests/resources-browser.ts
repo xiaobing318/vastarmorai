@@ -1,5 +1,6 @@
-import { mount } from 'svelte';
+import { flushSync, mount, unmount } from 'svelte';
 import App from '../src/App.svelte';
+import ResourceModel from '../src/ResourceModel.svelte';
 import type { MonitorSettings, MonitorValues, ResourceReport } from '../src/resources';
 import '../src/app.css';
 
@@ -155,6 +156,51 @@ window.fetch = async (url, options = {}) => {
   throw Error('Unexpected request ' + url);
 };
 
+async function checkModelLayout() {
+  const target = document.createElement('div');
+  target.className = 'resource-page';
+  target.style.cssText = 'position:fixed;inset:0 auto auto 0;visibility:hidden';
+  document.body.append(target);
+  try {
+    for (const language of ['zh', 'en']) {
+      const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+      for (const width of [1067, 360]) {
+        target.style.width = width + 'px';
+        for (const role of ['main', 'embedding'] as const) {
+          const name = role === 'main' ? t('主模型', 'Main model') + ' · Qwen3.8-27B'
+            : t('嵌入模型', 'Embedding model') + ' · Qwen3-VL-Embedding-8B';
+          const offsets = [];
+          for (const liveStatus of ['live', 'partial', 'waiting'] as const) {
+            const full = liveStatus === 'live';
+            const component = mount(ResourceModel, {target, props: {
+              t, name, status: t('已加载', 'Loaded'), samples: [{at: 100}], now: 100, seconds: 300, hostOld: false,
+              model: { role, name, status: 'loaded', at: 99, statusAt: 99, liveStatus, liveAt: 100,
+                slots: 8, liveIntervalMs: 500, liveActive: full ? 8 : 0 },
+              scheduling: { parallelLimit: 6, parallelForeground: full ? 2 : 12, parallelBudget: full ? 6 : 0,
+                parallelForegroundWaiting: full ? 0 : 10,
+                parallelTarget: full ? 6 : 0, parallelActive: full ? 6 : 0, parallelBatch: 5,
+                parallelReasonCode: full ? 'automatic' : 'foreground_pressure' },
+            }});
+            try {
+              flushSync();
+              const header = target.querySelector('header')!;
+              const chart = target.querySelector('.res-plot')!;
+              const lastStamp = header.querySelector('.res-stamp:last-child')!;
+              offsets.push([chart.getBoundingClientRect().top, lastStamp.getBoundingClientRect().top].join());
+              expect(header.scrollWidth <= header.clientWidth, 'Model header overflow ' + [language, width, role]);
+            } finally {
+              await unmount(component);
+            }
+          }
+          expect(new Set(offsets).size === 1, 'Moving model charts ' + [language, width, role, offsets]);
+        }
+      }
+    }
+  } finally {
+    target.remove();
+  }
+}
+
 async function exercise() {
   localStorage.setItem('vastarmorai.admin.language', 'zh');
   mount(App, { target: get('#app') });
@@ -169,6 +215,8 @@ async function exercise() {
   expect(reads.length >= 1 && reads[0].method === 'GET' && reads[0].cache === 'no-store' &&
     reads[0].credentials === 'same-origin' && !reads[0].body, 'Unauthenticated or cacheable resource read');
   if (measure) return measureTrends();
+  await checkModelLayout();
+  if (parent.location.search === '?slots') return;
   const page = get('.resource-page');
   expect([...page.querySelectorAll('h2')].map(h => h.textContent).join() ===
     '主机,显卡,模型与吞吐,最近请求' && !page.textContent?.includes('gateway'),

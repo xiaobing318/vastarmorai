@@ -20,6 +20,7 @@ from . import database, embedding_client, knowledge_metrics as metrics, preview_
 from . import pixel_access, retrieval, vector_store as store
 from .config import EmbeddingSettings, MaterialSettings, current_embedding
 from .fragment_scope import frame_key, safety_blocks, searchable, serving_copy, unavailable_frames
+from .semantic_activity import SemanticAttempt
 
 CHANNELS = ("original", "copy", "image")
 type Fragment = tuple[str, int]
@@ -339,6 +340,7 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
     if not candidates or settings.database is None:
         return {}
     deadline = time.monotonic() + 0.45
+    attempt = SemanticAttempt(deadline)
     try:
         embedding = current_embedding(settings)
         if not embedding or database.head(settings.database).revision != revision:
@@ -373,9 +375,11 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
         if not vectors or time.monotonic() >= deadline:
             return {}
         prompt = retrieval.query_prompt(query, embedding)
-        vector, = embedding_client.request_embeddings(embedding, [prompt], timeout=deadline - time.monotonic())
+        vector = attempt.request(embedding_client.request_embeddings, embedding, prompt)
         scores = {}
-        for key, value in retrieval.vector_scores(vector, vectors, vectors, deadline=deadline).items():
+        values = retrieval.vector_scores(vector, vectors, vectors, deadline=deadline)
+        scored = len(values)
+        for key, value in values.items():
             threshold = embedding.image_threshold if key in images else embedding.min_similarity
             if value >= threshold:
                 for owner in owners[key]:
@@ -388,11 +392,9 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
 
         if (len(channels) > 1 and (hint := language_prompt(query, embedding)) and not any(map(factual, scores))
                 and (not scores or any(factual(pos) for group in owners.values() for pos in group))):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {}
-            expanded, = embedding_client.request_embeddings(embedding, [hint], timeout=remaining)
+            expanded = attempt.request(embedding_client.request_embeddings, embedding, hint)
             values = retrieval.vector_scores(expanded, vectors, vectors, deadline=deadline)
+            scored += len(values)
             for position, value in _corroborated(candidates, owners, values, embedding, channels, deadline,
                                                  permits).items():
                 scores.setdefault(position, value)
@@ -406,8 +408,10 @@ def score(settings: MaterialSettings, revision: str, query: str, candidates: dic
                         scores[position] = max(scores.get(position, -1.0), value)
         if (embedding == current_embedding(settings) and database.head(settings.database).revision == revision
                 and time.monotonic() < deadline):
+            attempt.accept(scored, scores)
             return scores
     except (OSError, sqlite3.Error, http.client.HTTPException, ValueError, KeyError, TypeError,
             OverflowError, RecursionError):
         pass
+    attempt.discard()
     return {}

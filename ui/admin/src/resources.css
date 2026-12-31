@@ -63,8 +63,20 @@
   justify-content: flex-start;
 }
 .res-model header .res-stamp { font-size: 12px; }
-.res-model header .res-stamp:not(.old)::before { display: none; }
+.res-model header .res-stamp:not(.old)::before { visibility: hidden; }
 .res-model header h3 { font-size: 17px; }
+.res-observations {
+  display: flex;
+  flex-wrap: wrap;
+  flex-basis: 100%;
+  align-items: baseline;
+  gap: 4px 14px;
+}
+.res-observations:not(:has(span)) { display: none; }
+/* Keep the same line breaks when live sampling alternates between complete and partial. */
+.res-reading { display: inline-grid; min-width: 0; }
+.res-reading > span, .res-reading::after { grid-area: 1 / 1; }
+.res-reading::after { content: attr(data-reserve); visibility: hidden; }
 .res-model.compact header { border: 0; }
 .res-model summary { color: var(--green); padding: 0 var(--res-pad) 12px; }
 .res-model-grid, .res-host-grid, .res-gpus, .res-history {

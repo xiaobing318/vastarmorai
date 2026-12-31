@@ -297,6 +297,11 @@ class RequestSummaryMiddleware:
                     self.recent.appendleft({"at": time.time(), **{key: fields[key] for key in RECENT_FIELDS}})
                 fields["activityStartNs"], fields["activityStartSequence"] = entered
                 fields["activityEndNs"], fields["activityEndSequence"] = ended
+                state = scope.get("state", {})
+                for key in ("mainStartNs", "mainEndNs", "mainDemand", "mainForwardNs", "mainPinned",
+                            "mainNativeQueue"):
+                    if key in state:
+                        fields[key] = state[key]
             if failure is not None:
                 fields["errorType"] = type(failure).__name__
                 fields["stage"] = failure_stage
@@ -442,6 +447,7 @@ class _ModelExchange:
     proxy: GatewayProxy
     request: Request
     target: str
+    completed: bool = False
 
     async def _read(self, body: BytesIO, limit: int, timeout: float) -> Response | None:
         declared = self.request.headers.get("content-length")
@@ -464,19 +470,6 @@ class _ModelExchange:
         return None
 
     async def _respond(self, body: BytesIO, send: Send) -> None:
-        if (self.request.method == "POST" and _business_request(self.request.scope, self.proxy.settings)
-                and self.proxy.model_budget(self.request) is self.proxy._model_slots):
-            # Only an independently verified foreground slot can overlap the background drain.
-            await self.proxy.handoff.before_generation(
-                self.request, body, self.proxy.settings.max_model_request_body_bytes)
-        if (self.request.method == "POST" and self.request.url.path in {"/v1/chat/completions", "/chat/completions"}
-                and body.tell() <= 1024 * 1024 and "content-encoding" not in self.request.headers
-                and self.request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json"):
-            limit = self.proxy.settings.max_model_request_body_bytes
-            if payload := grounded_chat(body.getvalue(), limit):
-                body.seek(0)
-                body.write(payload)
-                body.truncate()
         response = await self.proxy._forward(self.request, self.target, body=body, inject_html=True)
         if isinstance(response, ProxyStreamingResponse):
             # The same listener watches headers and the stream, even on ASGI 2.4
@@ -487,6 +480,7 @@ class _ModelExchange:
                 await response.aclose()
         else:
             await response(self.request.scope, self.request.receive, send)
+        self.completed = response.status_code < 500 or hasattr(self.request.state, "mainAccepted")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         slots = self.proxy.model_budget(self.request)
@@ -508,7 +502,28 @@ class _ModelExchange:
                     await error(scope, receive, send)
                     return
                 # Start the listener only after consuming the entire ASGI request.
-                await while_connected(self._respond(body, send), asyncio.create_task(disconnected(receive)))
+                listener = asyncio.create_task(disconnected(receive))
+                try:
+                    if (self.request.method == "POST" and self.request.headers.get("x-conversation-id")
+                            and self.request.url.path.rstrip("/") in _COMPLETION_PATHS):
+                        # The native replay producer keeps generating after the
+                        # browser closes. Keep reading *this* POST to EOF. A GET,
+                        # replacement POST or idempotent Stop is not its release.
+                        async def connected_send(message: Message):
+                            if not listener.done():
+                                try:
+                                    await send(message)
+                                except (OSError, ClientDisconnect):
+                                    listener.cancel()
+
+                        await self._respond(body, connected_send)
+                    else:
+                        await while_connected(self._respond(body, send), listener)
+                finally:
+                    self.proxy.main_slots.leave(self.request, confirmed=self.completed)
+                    if not listener.done():
+                        listener.cancel()
+                    await asyncio.gather(listener, return_exceptions=True)
 
 
 class GatewayProxy:
@@ -516,6 +531,7 @@ class GatewayProxy:
                  dynamic: bool = False):
         self.settings = settings
         self.handoff = InferenceHandoff()
+        self.main_slots = self.handoff.slots
         self.llama_url = _validate_upstream_url(llama_url, "llama-url", allow_path=False)
         if not dynamic and (not isinstance(mcp_urls, dict) or set(mcp_urls) != {s.id for s in settings.servers_by_route.values()}):
             raise ValueError("mcpUrls must contain one upstream for each managed MCP service")
@@ -718,6 +734,24 @@ class GatewayProxy:
             return JSONResponse({"error": "proxy_request_failed"}, status_code=502)
         return JSONResponse({"error": "too_many_redirects"}, status_code=502)
 
+    async def _pinned_headers(self, request: Request, client: httpx.AsyncClient, outgoing: httpx.Request):
+        """Resolve an in-flight admission before handing its slot to the recovery probe."""
+        posting = asyncio.create_task(client.send(outgoing, stream=True))
+        try:
+            return await asyncio.shield(posting)
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                if not (self.writes and self.writes.stopping):
+                    await asyncio.wait([posting], timeout=self.handoff.MAX_WAIT)
+                posting.cancel()
+                result, = await asyncio.gather(posting, return_exceptions=True)
+                if isinstance(result, httpx.Response):
+                    request.state.mainAccepted = result.is_success
+                    await result.aclose()
+                elif isinstance(result, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                    request.state.mainSubmitted = False
+            raise
+
     async def _forward(
         self,
         request: Request,
@@ -751,6 +785,23 @@ class GatewayProxy:
                 if self.bindings.pending(request, token):
                     return JSONResponse({"error": "stream_pending"}, status_code=425)
                 return JSONResponse({"error": "task_inactive"}, status_code=409)
+        if (inject_html and isinstance(body, BytesIO) and request.method == "POST"
+                and _business_request(request.scope, self.settings) and self.model_budget(request) is self._model_slots):
+            self.main_slots.enter(request)
+            limit = self.settings.max_model_request_body_bytes
+            try:
+                await self.handoff.before_generation(request, body, limit)
+            except BaseException:
+                if task_token:
+                    self.bindings.discard_pending(request, task_token)
+                raise
+            if (request.url.path in {"/v1/chat/completions", "/chat/completions"}
+                    and body.tell() <= 1024 * 1024 and "content-encoding" not in request.headers
+                    and request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json"):
+                if payload := grounded_chat(body.getvalue(), limit):
+                    body.seek(0)
+                    body.write(payload)
+                    body.truncate()
         content: bytes | AsyncIterator[bytes]
         if isinstance(body, BytesIO) and body.tell():
             headers["content-length"] = str(body.tell())
@@ -762,8 +813,18 @@ class GatewayProxy:
             upstream_request.extensions["trace"] = self.registry.connection_trace(request.url.path)
         upstream = None
         try:
-            upstream = await client.send(upstream_request, stream=True)
+            if inject_html and hasattr(request.state, "mainStartNs"):
+                self.main_slots.submitted(request)
+                request.state.mainForwardNs = time.monotonic_ns()
+            if inject_html and getattr(request.state, "mainPinned", False):
+                upstream = await self._pinned_headers(request, client, upstream_request)
+            else:
+                upstream = await client.send(upstream_request, stream=True)
+            if inject_html and hasattr(request.state, "mainStartNs"):
+                request.state.mainAccepted = upstream.is_success
         except httpx.HTTPError as exc:
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                request.state.mainSubmitted = False
             _log_event(
                 "upstream_error", level=logging.ERROR, exc_info=exc,
                 requestId=request_id,
@@ -853,6 +914,10 @@ class GatewayProxy:
                     response_headers[TURN_HEADER] = request.headers[TURN_HEADER]
             elif content_type.startswith("application/json"):
                 proof = GenerationProof(sse=False)
+        if (inject_html and upstream.is_success and content_type.startswith("text/event-stream")
+                and (resumes_generation(request.scope) or request.headers.get("x-conversation-id"))):
+            proof = proof or GenerationProof(sse=True)
+            request.state.nativeStream = proof
         decode_stream = bool(content_encoding) and not all(
             _accepts_encoding(request.headers.get("accept-encoding", ""), item.strip())
             for item in content_encoding.split(",")
@@ -902,7 +967,7 @@ class GatewayProxy:
             final = proof.complete() if chunk is None else proof.feed(chunk)
             if final:
                 final_seen = True
-            if proof.observed and not retry_on_close and (final_seen or not observed):
+            if task_token and proof.observed and not retry_on_close and (final_seen or not observed):
                 await persist_evidence()
 
         async def stream() -> AsyncIterator[bytes]:

@@ -63,38 +63,6 @@ def test_disabled_worker_is_inert():
     worker.stop()
 
 
-def test_embedding_width_follows_calibrated_snapshot_and_reserves_a_query_slot():
-    engine = EmbeddingRuntime(True, Mock())
-    engine._scheduler = SimpleNamespace(vision=SimpleNamespace())
-    preset = SimpleNamespace(options={"parallel": "8"})
-    assert engine._parallelism(preset) == 1
-    for value, expected in ((2, 2), (1, 1), (7, 7), (8, 7), (True, 1), (None, 1), (-1, 1)):
-        engine._scheduler.vision.embedding_parallelism = value
-        assert engine._parallelism(preset) == expected
-    engine._scheduler.vision.embedding_parallelism = 4
-    preset.options["parallel"] = "1"
-    assert engine._parallelism(preset) == 1
-
-
-def test_sparse_embedding_widths_are_selected_after_slot_and_queue_limits():
-    engine = EmbeddingRuntime(True, Mock())
-    approved = {1, 3}
-    select = Mock(side_effect=lambda limit: max(n for n in approved if n <= limit))
-    engine._scheduler = SimpleNamespace(vision=SimpleNamespace(embedding_parallelism=3, embedding_width=select))
-    preset = SimpleNamespace(options={"parallel": "8"})
-    assert engine._parallelism(preset) == 3
-    assert engine._parallelism(preset, 2) == 1
-    select.assert_called_with(2)
-    preset.options["parallel"] = "3"  # Exactly two idle slots after reserving one.
-    assert engine._parallelism(preset, 7) == 1
-    select.assert_called_with(2)
-    approved.add(2)
-    assert engine._parallelism(preset, 7) == 2
-    select.side_effect = None
-    select.return_value = 3
-    assert engine._parallelism(preset, 7) == 1
-
-
 async def test_only_owning_task_can_release_a_vision_lease():
     engine = EmbeddingRuntime(False, Mock())
     assert engine.vision_allowed(reserve=True, background=True)
@@ -132,9 +100,9 @@ def test_reloading_waits_for_a_turn_taken_during_unavailability(monkeypatch):
 
 @pytest.mark.parametrize("device,allow,background,overlap", [
     ("ROCm0", True, True, False), ("CPU", False, True, False), ("CPU", True, False, False),
-    ("CPU", True, True, True),
+    ("CPU", True, True, False),
 ])
-def test_only_calibrated_cpu_index_and_background_gpu_vision_overlap(device, allow, background, overlap):
+def test_cpu_and_gpu_indexes_both_exclude_background_vision(device, allow, background, overlap):
     engine = EmbeddingRuntime(True, Mock())
     engine._writes = Writes()
     vision = SimpleNamespace(allow_embedding_overlap=allow)
@@ -151,13 +119,13 @@ def test_only_calibrated_cpu_index_and_background_gpu_vision_overlap(device, all
     engine.release_vision()
     assert engine._idle(gate)
     assert not engine.vision_allowed(reserve=True)
-    assert engine.vision_allowed(reserve=True, background=True) is (allow and device == "CPU")
+    assert not engine.vision_allowed(reserve=True, background=True)
     vision.allow_embedding_overlap = False
     assert not engine.vision_allowed(background=True)
     engine.release_vision()
 
 
-def test_knowledge_lease_survives_unrelated_release_and_rechecks_overlap_between_chunks():
+def test_knowledge_lease_survives_unrelated_release_and_rechecks_idle_between_chunks():
     engine = EmbeddingRuntime(True, Mock())
     engine._writes = Writes()
     vision = SimpleNamespace(allow_embedding_overlap=True)
@@ -168,8 +136,8 @@ def test_knowledge_lease_survives_unrelated_release_and_rechecks_overlap_between
     gate.ready.return_value = True
 
     def advance(idle):
-        assert idle() and engine.vision_allowed(reserve=True, background=True)
-        vision.allow_embedding_overlap = False
+        assert idle() and not engine.vision_allowed(reserve=True, background=True)
+        gate.ready.return_value = False
         assert not idle()
         engine.release_vision()
         assert not engine.vision_allowed(reserve=True)
@@ -316,6 +284,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
     root = state.paths().state / ("a" * 32)
     root.mkdir(parents=True)
     supervisor = Mock(directory=root)
+    supervisor.config.path = state.paths().config / "vastarmorai.json"
     supervisor.config.executable = Path("llama-server")
     async def main_status():
         if len(trace) == 2:
@@ -328,7 +297,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
     supervisor.sampler.loaded_models = AsyncMock(side_effect=main_status)
     supervisor.config.raw = state.read_json(Path(__file__).resolve().parents[1] / "vastarmorai.json")
     scheduler = Mock(available=True, settings=lambda: {})
-    gate = Mock()
+    gate = Mock(limit=6, foreground=0, pressure_history=())
     gate.ready.return_value = True
     settings = material(root)
     trace = []
@@ -360,6 +329,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         acknowledged.wait(5)
 
     def run_index(path, embedding, cancelled, writes, report, idle, *, log, monitor, parallelism, indexed_revision):
+        assert parallelism.snapshot()["parallelLimit"] == 6
         assert parallelism() == 1
         assert worker.capacity_identity()[:3] == ["ROCm1" if counter == 1 else "CPU", "custom", 1024]
         assert len(worker.capacity_identity()[3]) == 64 and worker.capacity_identity()[3] != embedding.digest
@@ -403,6 +373,8 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         return resident
 
     monkeypatch.setattr(embedding_runtime, "_resident", check_resident)
+    monkeypatch.setattr(embedding_runtime, "request_slots",
+                        lambda s, **kwargs: [{"id": i, "is_processing": False} for i in range(s.parallel)])
     def probe(s, *, warmup, before_warmup):
         assert warmup
         before_warmup()
@@ -410,15 +382,17 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
 
     monkeypatch.setattr(embedding_runtime, "probe_embeddings", probe)
     profile = json.loads((Path(__file__).resolve().parents[1] / "configure/embeddinggemma-2.embedding.json").read_text())
-    preset = embedding_model.Preset("custom", (), (), {"parallel": "8"}, 512, profile)
+    preset = embedding_model.Preset("custom", (), (), {**embedding_model._CAPACITY, "kv-unified": "true"}, 512, profile)
     monkeypatch.setattr(embedding_model, "read_preset", lambda _: preset)
     fingerprints = Mock(side_effect=["a" * 64, "b" * 64])
     monkeypatch.setattr(embedding_model, "fingerprint", fingerprints)
     monkeypatch.setattr(embedding_model, "server_args", lambda *_: ["llama-server"])
-    gpu = Mock(label="ROCm1", pci=("e3",), targets=(2048,))
+    gpu = Mock(label="ROCm1", pci=(), totals=(), targets=(), fingerprint="fake")
     gpu.ini_options.return_value = {"device": "ROCm1"}
     monkeypatch.setattr(worker, "_device", lambda _: (gpu, ""))
     monkeypatch.setattr(embeddings, "run_index", run_index)
+    from vastarmorai_service_manager.materials_sync import vision_resources
+    monkeypatch.setattr(vision_resources.Sampler, "sample", Mock(side_effect=OSError))
     worker.launch(supervisor)
     try:
         worker.start(scheduler, Writes())
@@ -443,6 +417,7 @@ def test_restart_waits_for_retirement_and_revokes_identity(monkeypatch, exit_rea
         assert trace[0][2] is None and trace[1][2].pid == 101
         assert trace[2] == ("release", "embedding", None)
         assert trace[3][2] is None and current_embedding(settings).pid == 102
+        assert current_embedding(settings).parallel == 8
         assert current_embedding(settings).input_bytes == 512
         assert current_embedding(settings).digest == "b" * 64
         assert len(set(caches)) == 2
@@ -520,7 +495,8 @@ def loading_worker(tmp_path, monkeypatch):
     weight = tmp_path / "weight.gguf"
     weight.write_bytes(b"GGUFmodel")
     profile = json.loads((Path(__file__).resolve().parents[1] / "configure/embeddinggemma-2.embedding.json").read_text())
-    preset = embedding_model.Preset("encoder", (weight,), (path,), {"parallel": "8"}, 512, profile)
+    preset = embedding_model.Preset("encoder", (weight,), (path,),
+                                    {**embedding_model._CAPACITY, "kv-unified": "true"}, 512, profile)
     gpu = Mock(label="GPU")
     resident = (11111, 201, 1.5)
     manager.spawn.return_value = Mock(record={"pid": 100, "createTime": 1.0})
@@ -553,7 +529,8 @@ def test_low_margin_prevents_next_request_and_publication(loading_worker, monkey
         return [[1.0]]
 
     gpu.check_margin.side_effect = margin
-    monkeypatch.setattr(embedding_client, "router_request", lambda *a, **kw: {"modalities": {"vision": True}})
+    monkeypatch.setattr(embedding_client, "router_request",
+                        lambda *a, **kw: {"modalities": {"vision": True}, "total_slots": 8})
     monkeypatch.setattr(embedding_client, "request_embeddings", text)
     monkeypatch.setattr(embedding_client, "request_image", lambda *a, **kw: sent.append("image"))
     with pytest.raises(embedding_placement.LowMargin):
@@ -563,6 +540,53 @@ def test_low_margin_prevents_next_request_and_publication(loading_worker, monkey
     runtime._manager.release_child.assert_called_once_with("embedding")
     assert not list(runtime._manager.directory.iterdir())
     assert runtime.resource_target() is None
+
+
+def _idle_slots():
+    return [{"id": i, "is_processing": False} for i in range(8)]
+
+
+def test_two_complete_slot_observations_are_bound_to_one_worker(monkeypatch):
+    worker = (11111, 201, 1.5)
+    resident = Mock(return_value=worker)
+    read = Mock(side_effect=[_idle_slots(), _idle_slots()[::-1]])
+    monkeypatch.setattr(embedding_runtime, "_resident", resident)
+    monkeypatch.setattr(embedding_runtime, "request_slots", read)
+    embedding_runtime._check_slots(Mock(), SimpleNamespace(parallel=8), worker)
+    assert read.call_count == 2 and resident.call_count == 3
+
+
+@pytest.mark.parametrize("bad", ["missing", "duplicate", "gap", "busy", "wrong-type", "worker"])
+@pytest.mark.parametrize("observation", [1, 2])
+def test_invalid_post_warmup_slot_evidence_cannot_publish(
+        loading_worker, monkeypatch, bad, observation):
+    runtime, preset, gpu, worker = loading_worker
+    gate = Mock()
+    gate.ready.return_value = True
+    monkeypatch.setattr(embedding_runtime, "probe_embeddings",
+                        lambda s, **kw: replace(s, dimensions=1024))
+    invalid = _idle_slots()
+    if bad == "missing":
+        invalid.pop()
+    elif bad == "duplicate":
+        invalid[-1]["id"] = 2
+    elif bad == "gap":
+        invalid[-1]["id"] = 8
+    elif bad == "busy":
+        invalid[-1]["is_processing"] = True
+    elif bad == "wrong-type":
+        invalid[0]["id"] = False
+    else:
+        swapped = (*worker[:2], worker[2] + 1)
+        monkeypatch.setattr(embedding_runtime, "_resident", Mock(side_effect=[worker] * observation + [swapped]))
+    read = Mock(side_effect=[_idle_slots()] * (observation - 1) + [invalid])
+    monkeypatch.setattr(embedding_runtime, "request_slots", read)
+    with pytest.raises(RuntimeError if bad == "worker" else ValueError):
+        runtime._serve(gate, preset, "a" * 64, gpu, "", preset.watch_files())
+    assert read.call_count == observation
+    assert not list(runtime._manager.directory.iterdir())
+    assert runtime.resource_target() is None and not runtime.capacity_identity()[-1]
+    runtime._manager.release_child.assert_called_once_with("embedding")
 
 
 @pytest.mark.parametrize("changed", ["main", "weights", "maintenance"])

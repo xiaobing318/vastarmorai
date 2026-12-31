@@ -5,6 +5,8 @@
 
 在隔离控制台用 width 2 调整宽度，wave import 4 提交临时图像，按需补充。
 同一用途分别执行 latency prefill 2 understand 和 latency wave 2 understand。
+另用 latency pressure 6 3 understand 观测六路后台遇到三路前台时的部分降档和排队。
+latency early 6 understand 单测最后一条已提交但尚未确权的请求，不写入校准。
 调度须实际重叠并完成，只有通过全部核验的连续档位可在退出清理后应用。
 """
 from __future__ import annotations
@@ -34,6 +36,7 @@ from tests.vision_calibrate import Calibration
 from vastarmorai_mcp_runtime.paths import checked_path, ordinary_path
 from vastarmorai_service_manager import __version__, processes, state
 from vastarmorai_service_manager.analytics_sampler import loaded_workers
+from vastarmorai_service_manager.materials_sync.vision_calibration import MAX_WIDTH
 
 
 _BASE = API + "/knowledge/"
@@ -97,7 +100,7 @@ def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = Fals
     assert props.get("model_alias") == model, "模型别名与所选模型不一致"
     seconds = materials_latency.stream_durations(logs, runtime["runId"])
     modalities = props.get("modalities")
-    return {"model": model, "aliasMatches": props["model_alias"] == model,
+    return {"model": model, "aliasMatches": props["model_alias"] == model, "slots": props.get("total_slots"),
             "vision": modalities.get("vision") if isinstance(modalities, dict) else None,
             "workerPid": pid, "budgets": flags, "defaults": limits, "levels": levels,
             "rejected": rejected, "valid": valid,
@@ -107,8 +110,8 @@ def _model(runtime: dict, logs: Path, progress: dict, *, diagnostic: bool = Fals
 
 
 def _calibration_width(workspace: Path, width: int) -> None:
-    if not 1 <= width <= 7:
-        raise ValueError("校准宽度必须为 1 到 7")
+    if type(width) is not int or not 1 <= width <= MAX_WIDTH:
+        raise ValueError(f"校准宽度必须为 1 到 {MAX_WIDTH}")
     with TemporaryDirectory(dir=workspace) as directory:
         marker = Path(directory) / "calibration-width"
         marker.write_text(str(width), encoding="ascii")
@@ -205,7 +208,8 @@ def _browser(client, gateway, db, password, args):
         file.write(password)
     print(f"临时后台登录文件 {login}", flush=True)
     print("status | endpoints | model | width N | wave import N | latency wave N [purpose] | "
-          "latency prefill N [purpose] | quit\n省略用途仅作诊断，不计入校准。", flush=True)
+          "latency prefill N [purpose] | latency pressure N F purpose | latency early N purpose | quit\n"
+          "省略用途仅作诊断，不计入校准。", flush=True)
     logs = db.parents[2] / "state/logs"
     for line in sys.stdin:
         cmd = line.strip()
@@ -233,20 +237,34 @@ def _browser(client, gateway, db, password, args):
                 materials_live.show({"calibrationWidth": width})
             elif cmd.startswith("wave import "):
                 materials_live.show(_wave_import(client, gateway, db, int(cmd[12:])))
+            elif cmd.startswith("latency early "):
+                _, _, width, purpose = cmd.split()
+                _, runtime = materials_live._runtime(db, gateway)
+                materials_latency.wave_preemption(client, gateway, "", runtime, logs, int(width),
+                                                  early=True, purpose=purpose, model=args.model)
+                materials_live.show({"passed": cmd, "recorded": False})
+            elif cmd.startswith("latency pressure "):
+                _, _, width, foreground, purpose = cmd.split()
+                _, runtime = materials_live._runtime(db, gateway)
+                # An explicit pressure diagnostic cannot authorize a calibration tier.
+                materials_latency.wave_preemption(client, gateway, "", runtime, logs, int(width),
+                                                  foreground=int(foreground), purpose=purpose, model=args.model)
+                materials_live.show({"passed": cmd, "recorded": False})
             elif cmd.startswith(("latency wave ", "latency prefill ")):
                 _, mode, width, *extra = cmd.split()
                 purpose, = extra or [None]
                 _, runtime = materials_live._runtime(db, gateway)
                 width = int(width)
+                attempted_bindings = set()
                 try:
                     result = materials_latency.wave_preemption(
                         client, gateway, "", runtime, logs, width, prefill=mode == "prefill",
-                        purpose=purpose, model=args.model)
+                        purpose=purpose, model=args.model, attempt_bindings=attempted_bindings)
                     if purpose:
                         args.session.record(width, mode == "prefill", result)
                 except Exception:
                     if purpose:
-                        args.session.failed(width)
+                        args.session.failed(width, bindings=attempted_bindings, purpose=purpose)
                     raise
                 materials_live.show({"passed": cmd, "recorded": bool(purpose)})
             elif cmd:
@@ -265,7 +283,7 @@ def main() -> None:
     parser.add_argument("--browser", action="store_true", required=True, help="在隔离的管理后台交互校准")
     parser.add_argument("--timeout-hours", type=int, default=6, metavar="HOURS",
                         help="整个隔离会话的最长时数，1 至 24 的整数，默认 6")
-    parser.add_argument("--calibrate", type=int, choices=range(1, 8), required=True, help="指定初始并发宽度")
+    parser.add_argument("--calibrate", type=int, required=True, help="指定初始并发宽度，受模型实际槽数限制")
     parser.add_argument("--calibration-target", type=Path, help="已停服的本机受管配置，省略时仅输出报告")
     parser.add_argument("--calibration-ticket", type=Path, help="暂存合格记录，供同版同安装代次离线合并应用")
     parser.set_defaults(installed=False, live=True, latency=False, full_update=False, manual_update=False,
@@ -275,6 +293,8 @@ def main() -> None:
         parser.error("需要启用断言的 Linux 环境")
     if not 1 <= args.timeout_hours <= 24:
         parser.error("--timeout-hours 需要 1 至 24 的整数")
+    if not 1 <= args.calibrate <= MAX_WIDTH:
+        parser.error(f"--calibrate 需要 1 至 {MAX_WIDTH} 的整数")
     if args.calibration_ticket and not args.calibration_target:
         parser.error("导出校准记录需要 --calibration-target")
     model_presets.preflight(parser, args)

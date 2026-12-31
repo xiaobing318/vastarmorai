@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 
 import httpx
@@ -25,6 +25,29 @@ class _Superseded(Exception):
     """This lane never submitted. A sibling may still need to establish ownership."""
 
 
+class Deferred(_Pause):
+    """Retry this ticket in a later wave, after its original reservation has ended."""
+
+
+@dataclass(slots=True)
+class Lease:
+    """Ordered slots for this fixed group. Shrinking it must never reassign an input."""
+    wave: int
+    slots: list[int]
+    pool: set[int]
+    held: set[int] = field(init=False)
+    failure: bool = False
+
+    def __post_init__(self):
+        self.held = set(self.slots)
+
+
+@dataclass(slots=True)
+class Receipt:
+    """Carry only the outbound identity through the dispatcher's final checks."""
+    identity: tuple[int, int, int] | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Request:
     generate: Callable | None
@@ -36,6 +59,7 @@ class Request:
     caller_cancelled: Callable[[], bool] | None = None
     execution: Execution | None = None
     batch_added: Callable[[], bool] | None = None
+    receipt: Receipt = field(default_factory=Receipt, compare=False)
 
 
 @dataclass(slots=True)
@@ -92,15 +116,16 @@ class _Lane:
 
 
 class _Wave:
-    def __init__(self, vision, probe, client, worker, revision, requests, guard):
+    def __init__(self, vision, probe, client, worker, revision, requests, guard, lease=None):
         self.vision, self.probe, self.client = vision, probe, client
         self.worker, self.revision, self.guard = worker, revision, guard
         self.requests = requests
         self.results = [_Pause() for _ in requests]
-        self.wave = time.monotonic_ns()
+        self.lease = lease
+        self.wave = lease.wave if lease else time.monotonic_ns()
         self.last_idle = time.monotonic()
         self.lanes: dict[int, _Lane] = {}
-        self.slots = []
+        self.slots = lease.slots if lease else []
         self.latest = {}
         self.changed = asyncio.Event()
         self.ready = asyncio.Event()
@@ -126,13 +151,16 @@ class _Wave:
 
     def trace(self, lane, event):
         self.vision.scheduler.log.debug(
-            "materials-vision %s monotonic_ns=%d purpose=%s wave=%d request=%d slot=%d elapsedMs=%.2f",
+            "materials-vision %s monotonic_ns=%d purpose=%s wave=%d request=%d slot=%d elapsedMs=%.2f "
+            "channel=%s acceptedNs=%d pressureNs=%d",
             event, time.monotonic_ns(), lane.purpose, self.wave, lane.request, lane.slot,
-            (time.monotonic_ns() - lane.request) / 1e6,
+            (time.monotonic_ns() - lane.request) / 1e6, lane.execution.channel, lane.accepted_ns,
+            self.probe.pressure_ns if self.lease and self.probe.pressure_ns >= self.wave else 0,
         )
 
     def status(self):
         active = [dict(request=i.request, slot=i.slot, purpose=i.purpose, streaming=i.streaming, accepted=i.accepted,
+                       channel=i.execution.channel, submitted=i.submitted, acceptedNs=i.accepted_ns,
                        stage=i.execution.stage, generation=i.execution.generation,
                        effort=i.execution.effort or "webui-max", input=i.input_digest,
                        execution=i.execution.execution, position=i.execution.position,
@@ -151,11 +179,14 @@ class _Wave:
         def update(event):
             nonlocal finished
             if event in ("submitted", "rejected", "finished"):
-                if event == "submitted" and item.policy_changed:
-                    if not self.check_gate() or not lane.execution.matches(item.generate, item.image):
+                if event == "submitted" and (self.lease or item.policy_changed):
+                    if (not self.check_gate() or not self.permitted(lane.slot)
+                            or not lane.execution.matches(item.generate, item.image)):
                         raise _Superseded
                 lane.submitted = event == "submitted"
                 finished = lane.terminal = event == "finished"
+                if self.lease and event != "submitted":
+                    self.lease.held.discard(lane.slot)
                 return
             lane.signal_ns = lane.signal_ns or time.monotonic_ns()
             lane.signalled = True
@@ -174,6 +205,7 @@ class _Wave:
                 self.check_gate()
                 raise _Superseded from None
             lane.input_digest = wire_digest
+            item.receipt.identity = (self.wave, lane.request, lane.slot)
             if item.generate is not None and hasattr(item.generate, "keywords"):
                 item.generate.effort = execution.effort
                 item.generate.input_digest = wire_digest
@@ -189,7 +221,7 @@ class _Wave:
             )
 
         try:
-            if item.policy_changed and not self.check_gate():
+            if (self.lease or item.policy_changed) and (not self.check_gate() or not self.permitted(lane.slot)):
                 raise _Superseded
             with model.reasoning(lane.execution, lambda: update("streaming"), observe=update, outbound=outbound):
                 if item.generate is not None:
@@ -204,10 +236,14 @@ class _Wave:
                     result = await model.transcribe(self.client, item.image, lane.slot)
         except _Superseded:
             lane.complete = True
+            if self.lease:
+                self.status()
         except asyncio.CancelledError:
             self.failed.set()
             raise
         except Exception as exc:
+            if self.lease and isinstance(exc, (TimeoutError, httpx.HTTPError, OSError)):
+                self.lease.failure = True
             if isinstance(exc, TimeoutError):
                 exc = ValueError("模型未持续返回有效推理或正文") if item.generate else model.InvalidImage()
             self.results[lane.index] = exc
@@ -218,7 +254,36 @@ class _Wave:
             self.trace(lane, "complete")
             self.status()
         finally:
+            if self.lease and lane.complete:
+                self.lease.held.discard(lane.slot)
             self.changed.set()
+
+    def limit_dispatch(self):
+        """Seal excess reservations without interrupting any submitted stream."""
+        if not self.probe.shared or self.probe.wave != self.wave:
+            self.pause("lease")
+        # Once unpinned traffic is admitted, this wave's original snapshot
+        # can no longer identify a free slot for another background request.
+        limit = 0 if self.probe.native_queue else self.probe.limit
+        held = self.lease.held
+        if len(held) <= limit:
+            return
+        for index in reversed(range(len(self.slots))):
+            slot = self.slots[index]
+            lane = self.lanes.get(slot)
+            if slot not in held or lane and (lane.submitted or lane.terminal):
+                continue
+            held.remove(slot)
+            self.results[index] = Deferred()
+            self.changed.set()
+            if len(held) <= limit:
+                break
+
+    def permitted(self, slot):
+        if not self.lease:
+            return True
+        self.limit_dispatch()
+        return slot in self.lease.held
 
     def dispatch(self, rows):
         if not self.check_gate():
@@ -226,6 +291,8 @@ class _Wave:
         index = len(self.lanes)
         item = self.requests[index]
         slot = self.slots[index]
+        if not self.permitted(slot) or rows[slot]["is_processing"]:
+            return
         lane = _Lane(index, slot, item.execution, time.monotonic_ns(), rows[slot].get("id_task"))
         self.lanes[slot] = lane
         self.vision._dispatches += 1
@@ -248,6 +315,8 @@ class _Wave:
                 self.foreground, self.idle_ns, lane.purpose, self.batch_added, self.admit_ns)
 
     def pause(self, reason):
+        if self.lease and reason == "capacity":
+            self.lease.failure = True
         self.trigger = self.trigger or reason
         self.foreground |= reason in ("activity", "other-slot")
         self.hard_cancel = True
@@ -341,7 +410,11 @@ class _Wave:
                     idle = await self.probe.ready(0)
             except TimeoutError:
                 self.pause("activity-timeout")
-            if not idle:
+            if self.lease:
+                self.limit_dispatch()
+                if not idle and self.probe.limit and not self.probe.native_queue:
+                    self.pause("activity")
+            elif not idle:
                 await self.preempt()
             self.last_idle = start
             self.ready.set()
@@ -371,6 +444,8 @@ class _Wave:
         for lane in waiting:
             lane.sample_ns, lane.sampled_ns = time.monotonic_ns(), 0
             lane.samples += 1
+        foreground = set(self.probe.foreground_slots) if self.lease else set()
+        in_flight = {slot: lane.observed for slot, lane in self.lanes.items() if not lane.complete}
         try:
             rows = await model.slot_snapshot(self.client)
         except ValueError:
@@ -387,24 +462,50 @@ class _Wave:
             if len(rows) < len(self.requests) or any(r["is_processing"] for r in rows.values()):
                 self.pause("occupied")
             self.slots = sorted(rows, reverse=True)
-        if rows.keys() != set(self.slots):
+        if rows.keys() != (self.lease.pool if self.lease else set(self.slots)):
             self.uncertain = "slot-set-changed"
             raise _Unreleased
         model.observe_slots(self.vision, self.worker, rows)
-        # A foreground request can occupy an earlier slot in this same sample.
-        # Account for our own streaming lanes before pausing the whole wave.
+        # A queued native request can reuse a just-finished slot before the
+        # stream's final frame reaches us. Refresh the lease before attributing
+        # a changed task ID, and never credit an automatically allocated slot.
+        if self.lease and not self.probe.native_queue and any(
+                not lane.complete and lane.observed is not None and lane.observed != rows[slot].get("id_task")
+                for slot, lane in self.lanes.items()):
+            self.ready.clear()
+            await self.ready.wait()
         for lane in self.lanes.values():
-            if not lane.complete:
-                accepted = lane.accepted
-                self.observe(lane, rows)
-                if not accepted and lane.accepted:
-                    self.status()
+            if lane.complete or self.lease and lane.terminal:
+                continue
+            if self.lease and self.probe.native_queue:
+                if lane.accepted and lane.observed != rows[lane.slot].get("id_task"):
+                    self.lease.held.discard(lane.slot)
+                continue
+            accepted = lane.accepted
+            self.observe(lane, rows)
+            if not accepted and lane.accepted:
+                self.status()
         if self.admit_ns and not self.unconfirmed():
             self.pause("activity")
+        extra = {slot for slot, row in rows.items() if row["is_processing"]
+                 and (slot not in self.lanes or self.lanes[slot].complete)}
+        if self.lease:
+            # A terminal SSE can arrive while /slots is still returning
+            # a sample of that same, previously attributed task.
+            extra = {s for s in extra if s not in in_flight or in_flight[s] != rows[s].get("id_task")}
+            # A foreground lease can have started since the previous poll.
+            # Never infer its ownership merely from an occupied native slot.
+            extra -= foreground | self.probe.foreground_slots
+            if extra and not self.probe.native_queue:
+                self.ready.clear()
+                await self.ready.wait()
+                extra -= self.probe.foreground_slots
+            # A foreground prompt can already occupy an unused reservation.
+            # Remove that reservation before charging the live context pool.
+            self.limit_dispatch()
         if not self.guard(rows):
             self.pause("capacity")
-        if any(row["is_processing"] and (slot not in self.lanes or self.lanes[slot].complete)
-               for slot, row in rows.items()):
+        if extra and not (self.lease and self.probe.native_queue):
             self.pause("other-slot")
         self.latest = rows
         if self.invalidated and not self.unconfirmed():
@@ -421,16 +522,30 @@ class _Wave:
     async def sample(self):
         async with asyncio.timeout(3):
             await self.confirm_resident()
-            self.queue = "deferred" if await model.deferred(self.client) else "clear"
-            if self.queue == "deferred":
+            waiting = await model.deferred_count(self.client) if self.lease else await model.deferred(self.client)
+            self.queue = "deferred" if waiting else "clear"
+            if waiting and not self.lease:
                 self.pause("deferred")
-            return await self.snapshot()
+            rows = await self.snapshot()
+            if waiting and self.lease and not self.probe.native_queue:
+                # A queued foreground request can be pinned or use native
+                # allocation. Neither permits another background submission.
+                self.ready.clear()
+                await self.ready.wait()
+                possible = sum(not rows[slot]["is_processing"] for slot in self.probe.foreground_slots)
+                if waiting > possible and not self.probe.native_queue:
+                    pending = await model.deferred_count(self.client)
+                    if pending > possible and not self.probe.native_queue:
+                        self.pause("deferred")
+                self.queue = "foreground"
+            return rows
 
     async def schedule(self):
         while True:
             self.changed.clear()
             active = [lane for lane in self.lanes.values() if not lane.complete]
-            remaining = len(self.lanes) < len(self.requests)
+            remaining = (len(self.lanes) < len(self.requests)
+                         and (not self.lease or self.slots[len(self.lanes)] in self.lease.held))
             if not active and not remaining:
                 if self.managed:
                     self.check_gate(ongoing=True)
@@ -453,11 +568,14 @@ class _Wave:
                 # while that stream is live, never hold cancellation for telemetry.
                 async with asyncio.timeout(3):
                     await self.snapshot()
-            # Never issue a second prefill until the previous stream has returned
-            # real output. Successful short calls may already have released their slot.
-            if all(lane.streaming and lane.accepted for lane in active):
+            # A text prefill can overlap the next one only after this stream's
+            # own signal and a subsequent busy-slot proof. Images still wait
+            # for output to avoid stacking expensive visual encoding work.
+            if all(lane.accepted and (lane.streaming or remaining and lane.signalled
+                                      and lane.execution.channel == "text") for lane in active):
                 rows = await self.sample()
-                if remaining and all(lane.complete or rows[lane.slot]["is_processing"] for lane in active):
+                if (remaining and self.queue == "clear"
+                        and all(lane.complete or rows[lane.slot]["is_processing"] for lane in active)):
                     self.ready.clear()
                     await self.ready.wait()
                     # A publication may start and finish during the activity probe.
@@ -472,10 +590,10 @@ class _Wave:
                     self.dispatch(rows)
             if self.failed.is_set():
                 self.pause("stream")
-            early = any(i.signalled and not i.accepted and (i.samples < 3 or self.admit_ns)
-                        for i in active)
+            early = any(i.signalled and not i.accepted
+                        and (i.samples < 3 or self.admit_ns) for i in active)
             try:
-                await asyncio.wait_for(self.changed.wait(), _POLL if early else 1)
+                await asyncio.wait_for(self.changed.wait(), _POLL if early or self.queue == "foreground" else 1)
             except TimeoutError:
                 pass
 
@@ -510,7 +628,7 @@ class _Wave:
 
     def spare_available(self, targets, rows):
         """Only slot zero is reserved for a single waiting chat. Every busy task must be ours."""
-        return (self.trigger == "activity" and not self.uncertain and not self.invalidated
+        return (not self.lease and self.trigger == "activity" and not self.uncertain and not self.invalidated
                 and isinstance(self.probe, ActivityProbe) and getattr(self.probe, "business_observed", False)
                 and self.probe.wave == self.wave and 0 not in self.lanes and 0 in rows
                 and not rows[0]["is_processing"] and self.vision.target.name
@@ -553,7 +671,7 @@ class _Wave:
                     else:
                         rows = await model.slot_snapshot(self.client)
                     self.release_reads += 1
-                    if rows.keys() != set(self.slots):
+                    if rows.keys() != (self.lease.pool if self.lease else set(self.slots)):
                         self.uncertain = "slot-set-changed"
                         raise _Unreleased
                     if not model.alive(self.worker):
@@ -587,7 +705,7 @@ class _Wave:
                 # Allow foreground work once both slot observations agree.
                 # Keep the background reservation until worker identity has
                 # been confirmed independently. Failure still suspends it.
-                if isinstance(self.probe, ActivityProbe) and not self.uncertain:
+                if not self.lease and isinstance(self.probe, ActivityProbe) and not self.uncertain:
                     await self.probe.release_wave(self.wave)
                 self.phase = "resident"
                 await self.confirm_resident()
@@ -657,7 +775,7 @@ class _Wave:
                        releaseMs=round((time.monotonic() - self.last_idle) * 1000, 2))
 
 
-async def run(vision, probe, client, worker, revision, requests: list[Request], guard):
+async def run(vision, probe, client, worker, revision, requests: list[Request], guard, *, lease: Lease | None = None):
     """Caller owns one reservation and one authenticated connection for this entire wave."""
     if not requests:
         return []
@@ -665,8 +783,8 @@ async def run(vision, probe, client, worker, revision, requests: list[Request], 
     if (expected is None or expected.worker != worker or expected.revision != revision
             or any(not r.execution or r.execution.batch() != expected.batch() for r in requests)):
         raise _Pause
-    wave = _Wave(vision, probe, client, worker, revision, requests, guard)
-    if isinstance(probe, ActivityProbe):
+    wave = _Wave(vision, probe, client, worker, revision, requests, guard, lease)
+    if not lease and isinstance(probe, ActivityProbe):
         probe.wave = wave.wave
     monitors = [asyncio.create_task(job) for job in (
         wave.activity(), wave.identity(), wave.schedule(), wave.failed.wait(), wave.policy_stop.wait())]
@@ -697,7 +815,7 @@ async def run(vision, probe, client, worker, revision, requests: list[Request], 
             await drain
             raise
         finally:
-            if isinstance(probe, ActivityProbe):
+            if not lease and isinstance(probe, ActivityProbe):
                 await probe.release_wave(wave.wave)
     if wave.invalidated or wave.admit_ns:
         wave.policy_log("discarded")

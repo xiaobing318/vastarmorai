@@ -78,6 +78,8 @@ class EmbeddingSettings:
     image_template: str = IMAGE_TEMPLATE
     image_min_similarity: float | None = None
     background_timeout_seconds: int = 2
+    parallel: int | None = None  # Live model capacity, independent of the vector cache key.
+    query_batch_tokens: int | None = None
 
     @property
     def image_threshold(self) -> float:
@@ -98,6 +100,11 @@ class EmbeddingSettings:
             raise ValueError("嵌入服务密钥文件路径无效")
         if self.dimensions is not None:
             validate_dimensions(self.dimensions)
+        if self.parallel is not None and (type(self.parallel) is not int or not 1 <= self.parallel < 2**31):
+            raise ValueError("受管嵌入模型槽数无效")
+        if self.query_batch_tokens is not None and (
+                type(self.query_batch_tokens) is not int or not 1 <= self.query_batch_tokens < 2**31):
+            raise ValueError("受管嵌入查询上下文预算无效")
         validate_embedding_options(
             self.query_template, self.document_template, self.min_similarity, self.input_bytes, effective=True,
             image_template=self.image_template, image_min_similarity=self.image_min_similarity,

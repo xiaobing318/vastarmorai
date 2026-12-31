@@ -19,6 +19,8 @@ import pytest
 from vastarmorai_mcp_materials import embedding_client
 from vastarmorai_mcp_materials.config import EmbeddingSettings
 from vastarmorai_mcp_materials.embedding_client import probe_embeddings, request_embeddings
+from vastarmorai_mcp_materials.semantic_activity import SemanticAttempt, capture
+from vastarmorai_mcp_runtime.activity import BusinessActivity
 
 
 @pytest.fixture
@@ -137,6 +139,92 @@ def test_request_observer_marks_only_its_own_transport(local_embeddings):
         embedding_client.request_image(service, png, timeout=3)
     request_embeddings(service, ["other"], timeout=3)
     assert events == ["sent", "headers"]
+
+
+@pytest.mark.parametrize("parallel", [True, "8", -1, 0, 2**31, 2.5])
+def test_descriptor_rejects_invalid_slot_counts(service, parallel):
+    with pytest.raises(ValueError, match="槽数"):
+        replace(service, parallel=parallel)
+
+
+def test_model_width_and_response_budget_both_bound_dispatch(service):
+    for parallel, ceiling in ((None, 8), (1, 1), (2, 2), (4, 4), (8, 8), (16, 16), (128, 31)):
+        current = replace(service, parallel=parallel, dimensions=4096)
+        assert embedding_client.text_batch_limit(current) == ceiling
+        assert embedding_client.text_payload(current, ["测试"] * ceiling)
+        with pytest.raises(ValueError, match="数量"):
+            embedding_client.text_payload(current, ["测试"] * (ceiling + 1))
+
+
+def test_model_slots_and_last_admission_check_precede_body(local_embeddings):
+    service, requests = local_embeddings
+    with pytest.raises(ValueError, match="槽数"):
+        probe_embeddings(replace(service, parallel=4))
+    assert len(requests) == 1 and requests[0][0].startswith("/props?")
+    matched = probe_embeddings(replace(service, parallel=8, query_batch_tokens=32768))
+    assert matched.parallel == 8 and matched.query_batch_tokens == 128
+    requests.clear()
+
+    def pause():
+        raise CancelledError
+
+    with embedding_client.observe_admission(pause), pytest.raises(CancelledError):
+        request_embeddings(matched, ["未派发"])
+    assert not requests
+    assert request_embeddings(matched, ["继续处理"])
+
+
+@pytest.mark.parametrize("props", [{}, {"total_slots": None}, {"total_slots": True},
+                                   {"total_slots": "8"}, {"total_slots": 1}])
+def test_managed_warmup_requires_exact_native_slot_count(service, monkeypatch, props):
+    monkeypatch.setattr(embedding_client, "router_request", lambda *a, **kw: props)
+    send = Mock()
+    monkeypatch.setattr(embedding_client, "request_embeddings", send)
+    with pytest.raises(ValueError, match="槽数"):
+        probe_embeddings(replace(service, parallel=8), warmup=True)
+    send.assert_not_called()
+
+
+def test_foreground_trace_follows_native_request_and_honours_original_deadline(local_embeddings):
+    service, requests = local_embeddings
+    activity = BusinessActivity(role="embedding")
+    with capture(activity) as trace:
+        deadline = time.monotonic() + 2
+        attempt = SemanticAttempt(deadline)
+        vector = attempt.request(request_embeddings, service, "检索")
+        assert list(vector) == pytest.approx([0.6, 0.8])
+        assert activity.snapshot()["embeddingDemand"] == 0
+        assert trace.report()["status"] == "fallback"
+        attempt.accept(1, ["private.md"])
+        call, = trace.calls
+        assert call["enteredNs"] <= call["sentNs"] <= call["headersNs"] <= call["endedNs"] <= call["scoredNs"]
+        assert trace.report()["status"] == "scored"
+        assert not trace.report([{"content": "关键词", "relativePath": "other.md"}])["returnedMatches"]
+    with capture(activity) as expired:
+        with pytest.raises(TimeoutError):
+            SemanticAttempt(time.monotonic() - 1).request(request_embeddings, service, "过期")
+        assert expired.report()["status"] == "timeout"
+    assert len(requests) == 1
+    assert activity.snapshot()["embeddingDemand"] == 0
+    assert [event[2] for event in activity.snapshot()["embeddingEvents"]] == [1, 0]
+
+
+@pytest.mark.parametrize("role", ["embedding", "main"])
+def test_model_activity_retains_short_peaks_with_bounded_sequence(role):
+    activity = BusinessActivity(role=role)
+    for _ in range(70):
+        activity.demand(1)
+        activity.demand(-1)
+    sample = activity.snapshot()
+    assert not sample["sequence"] and not sample[role + "Demand"]
+    events = sample[role + "Events"]
+    assert [e[0] for e in events] == list(range(13, 141))
+    assert [e[2] for e in events] == [1, 0] * 64
+    assert all(a[1] <= b[1] <= sample["sampledNs"] for a, b in zip(events, events[1:]))
+    events[-1][2] = 88
+    assert activity.snapshot()[role + "Events"][-1][-1] == 0
+    with pytest.raises(ValueError):
+        activity.demand(-1)
 
 
 @pytest.mark.parametrize("model,error", [
@@ -372,3 +460,24 @@ def test_each_warmup_requires_admission(service, monkeypatch, allowed):
         probe_embeddings(service, warmup=True, before_warmup=gate)
     assert send.call_count == allowed
     image.assert_not_called()
+
+
+def test_image_array_preserves_per_image_prompts_and_checks_response_order(service, monkeypatch):
+    settings = replace(service, parallel=2, dimensions=2, vision=True, image_template="before{image}after")
+    png = embedding_client._warmup_png()
+    images = [png, png]
+    rows = [dict(index=i, embedding=v) for i, v in enumerate(([1, 0], [0, 1]))]
+    send = Mock(return_value=dict(data=rows))
+    monkeypatch.setattr(embedding_client, "_request", send)
+    result = embedding_client.request_images(settings, images, timeout=2)
+    assert len(result) == 2 and result[0] != result[1]
+    assert send.call_args.args[3] == dict(
+        model=service.model, input=[embedding_client.image_payload(settings, p)["input"] for p in images])
+    rows.reverse()
+    with pytest.raises(ValueError, match="行无效"):
+        embedding_client.request_images(settings, images, timeout=2)
+    for batch in ([], [png], [png] * 3, [png, b"x" * embedding_client.IMAGE_BYTES], [png, b"invalid"]):
+        with pytest.raises(embedding_client.InvalidImage):
+            embedding_client.request_images(settings, batch, timeout=2)
+    assert send.call_count == 2
+    assert not embedding_client.can_batch_images(service, images)

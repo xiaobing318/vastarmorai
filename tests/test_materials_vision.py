@@ -18,8 +18,7 @@ import pytest
 from tests.fixtures.website_review import CURRENT, site as reviewed_site
 from tests.fixtures.vision_wave import server as wave_server
 from tests.fixtures.vision import _stream, _runtime
-from vastarmorai_service_manager import materials_sync
-from vastarmorai_service_manager.materials_sync import vision, vision_model as model, vision_wave
+from vastarmorai_service_manager.materials_sync import reviews, vision, vision_model as model, vision_wave
 from vastarmorai_service_manager.preset import render_preset
 
 
@@ -106,7 +105,8 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch, port):
         assert request.url.params["autoload"] == "false"
         if request.url.path == "/props":
             assert request.url.params["model"] == "SmartXH"
-            return httpx.Response(200, json={"chat_template_caps": {"reasoning_effort_levels": ["high", "xhigh"]}})
+            return httpx.Response(200, json={"total_slots": 3,
+                                             "chat_template_caps": {"reasoning_effort_levels": ["high", "xhigh"]}})
         if request.url.path == "/metrics":
             assert request.url.params["model"] == "SmartXH"
             return httpx.Response(200, text="llamacpp:requests_deferred 0\n")
@@ -129,7 +129,7 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch, port):
                 await client.get(target)
         assert await model.slots(client) == {2: False}
         assert not await model.deferred(client)
-        assert await model.capabilities(client, True) == ("high", "xhigh")
+        assert await model.capabilities(client, True, 3) == ("high", "xhigh")
         assert await model.transcribe(client, "raster", 2) == "接口 HDMI"
     assert calls == ["/slots", "/metrics", "/props", "/v1/chat/completions"]
     sampler.url = "http://else.invalid"
@@ -152,15 +152,26 @@ async def test_only_managed_destination_receives_vision_data(monkeypatch, port):
     ({}, None),
 ])
 async def test_template_effort_order_and_error_boundary(props, expected):
-    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=props))
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"total_slots": 3, **props}))
     async with httpx.AsyncClient(transport=transport, base_url="http://unit",
                                  params={"model": "SmartXH"}) as client:
         if expected is None:
             with pytest.raises(ValueError):
-                await model.capabilities(client, True)
+                await model.capabilities(client, True, 3)
         else:
-            levels = await model.capabilities(client, True)
+            levels = await model.capabilities(client, True, 3)
             assert (levels[-1] if levels else "") == expected
+
+
+@pytest.mark.parametrize("slots", [None, True, 1.0, "1", 0, -1, 2])
+async def test_capabilities_require_explicit_matching_total_slots(slots):
+    props = {"chat_template_caps": {}}
+    if slots is not None:
+        props["total_slots"] = slots
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=props))
+    async with httpx.AsyncClient(transport=transport, base_url="http://unit") as client:
+        with pytest.raises(ValueError, match="槽数"):
+            await model.capabilities(client, True, 1)
 
 
 @pytest.mark.parametrize("level", ["xhigh", ""])
@@ -327,9 +338,9 @@ def test_stop_includes_final_short_batch_flush_in_join_budget(monkeypatch):
 @pytest.fixture
 def pipeline(monkeypatch):
     item = dict(data=b"original", sha256=sha256(b"original").hexdigest(), revision="rev", done=0, total=2)
-    reviews = SimpleNamespace(next_image=Mock(return_value=item), submit_image=Mock(),
-                              flush=Mock())
-    monkeypatch.setattr(materials_sync, "reviews", reviews, raising=False)
+    monkeypatch.setattr(reviews, "next_image", Mock(return_value=item))
+    monkeypatch.setattr(reviews, "submit_image", Mock())
+    monkeypatch.setattr(reviews, "flush", Mock())
 
     @asynccontextmanager
     async def connection(_):
@@ -349,13 +360,89 @@ def pipeline(monkeypatch):
     return runtime, SimpleNamespace(ready=AsyncMock(return_value=True)), reviews
 
 
-async def test_effort_changes_only_execution_identity_for_both_processors(pipeline, monkeypatch, tmp_path):
+@pytest.fixture
+def managed_pipeline(pipeline, monkeypatch, tmp_path):
     from vastarmorai_service_manager.materials_sync import knowledge_understand
 
     runtime, probe, _ = pipeline
     runtime._resident = None
     runtime.manager.directory = tmp_path
-    (tmp_path / "models.ini").write_text("[Example]\nmodel=example.gguf")
+    preset = tmp_path / "models.ini"
+    preset.write_text("[Example]\nmodel=example.gguf\nparallel = 3 # pinned\n")
+    monkeypatch.setattr(knowledge_understand, "fingerprints",
+                        lambda *_: {"text": "text", "visual": "picture", "transcription": "ocr", "model": "a" * 64})
+    monkeypatch.setattr(model, "capabilities", AsyncMock(return_value=()))
+    return runtime, probe, preset
+
+
+@pytest.mark.parametrize("setting", ["", "parallel=0", "parallel=-3", "parallel=3.0", "parallel=65537",
+                                    "parallel=3\nnp=3", "parallel=2\nparallel=3"])
+async def test_invalid_native_slot_preset_blocks_all_work(managed_pipeline, setting):
+    runtime, probe, preset = managed_pipeline
+    preset.write_text(f"[Example]\nmodel=example.gguf\n{setting}\n")
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    assert not runtime.current()
+    model.capabilities.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fault", ["first", "second", "noncontiguous", "busy", "generation", "edited"])
+async def test_native_slot_binding_requires_two_complete_same_generation_snapshots(managed_pipeline, fault):
+    runtime, probe, preset = managed_pipeline
+    full = model.slot_snapshot.return_value
+    readings = [full, full]
+    if fault in ("first", "second"):
+        readings[int(fault == "second")] = {0: full[0], 1: full[1]}
+    elif fault == "noncontiguous":
+        readings[1] = {0: full[0], 1: full[1], 3: {"id": 3, "is_processing": False}}
+    elif fault == "busy":
+        readings[1] = {**full, 2: {"id": 2, "is_processing": True, "id_task": 77}}
+    elif fault == "generation":
+        model.resident.side_effect = [model.resident.return_value, (10, 123, 1.6)]
+    else:
+        def edit(*args):
+            preset.write_text("[Example]\nmodel=example.gguf\nparallel=2\n")
+            return ()
+
+        model.capabilities.side_effect = edit
+    model.slot_snapshot.side_effect = readings
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    model.capabilities.assert_awaited_once_with(None, True, 3)
+    assert not runtime.current() and not runtime.identities and runtime._resident is None
+    assert runtime.capacity.parallel == 1 and not runtime.writes.active
+
+
+async def test_no_telemetry_preserves_verified_slot_identity_but_not_multi_lane_work(managed_pipeline, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import vision_resources
+
+    runtime, probe, preset = managed_pipeline
+    runtime.manager.config = SimpleNamespace(path=preset)
+    monkeypatch.setattr(vision_resources, "profile", Mock(side_effect=ValueError("no GPU counters")))
+    await runtime.prepare(probe)
+    assert model.slot_snapshot.await_count == 2
+    assert runtime.current() and runtime.capacity.parallel == 3 and runtime.capacity.width() == 1
+    preset.write_text("[Example]\nmodel=example.gguf\nparallel=4\n")
+    with pytest.raises(vision._Pause):
+        await runtime.prepare(probe)
+    assert not runtime.current() and runtime.capacity.parallel == 1
+
+
+async def test_conflicting_capacity_profile_cannot_fall_back_to_one_lane(managed_pipeline, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import vision_resources
+
+    runtime, probe, preset = managed_pipeline
+    runtime.manager.config = SimpleNamespace(path=preset)
+    monkeypatch.setattr(vision_resources, "profile", Mock(return_value=SimpleNamespace(parallel=2)))
+    with pytest.raises(vision._Pause, match="槽数"):
+        await runtime.prepare(probe)
+    assert not runtime.current() and runtime.capacity.profile is None
+
+
+async def test_effort_changes_only_execution_identity_for_both_processors(managed_pipeline, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_understand
+
+    runtime, probe, _ = managed_pipeline
     base = {"text": "text", "visual": "picture", "transcription": "ocr", "model": "a" * 64}
     weights = Mock(side_effect=lambda *_: base.copy())
     monkeypatch.setattr(knowledge_understand, "fingerprints", weights)
@@ -382,17 +469,10 @@ async def test_effort_changes_only_execution_identity_for_both_processors(pipeli
     assert runtime.snapshot()["visionProgress"]["reasoningEffort"] == "webui-max"
 
 
-async def test_failed_deep_probe_also_suspends_ocr(pipeline, monkeypatch, tmp_path):
-    from vastarmorai_service_manager.materials_sync import knowledge_understand
-
-    runtime, probe, reviews = pipeline
-    runtime._resident = None
-    runtime.manager.directory = tmp_path
-    (tmp_path / "models.ini").write_text("[Example]\nmodel=example.gguf")
+async def test_failed_deep_probe_also_suspends_ocr(managed_pipeline):
+    runtime, probe, _ = managed_pipeline
     runtime.scheduler.intake = SimpleNamespace(generation=1)
-    monkeypatch.setattr(knowledge_understand, "fingerprints",
-                        lambda *_: {"text": "text", "visual": "picture", "transcription": "ocr", "model": "a" * 64})
-    monkeypatch.setattr(model, "capabilities", AsyncMock(side_effect=ValueError("unsupported")))
+    model.capabilities.side_effect = ValueError("unsupported")
     with pytest.raises(vision._Pause):
         await runtime.prepare(probe)
     with pytest.raises(vision._Pause):
@@ -423,8 +503,8 @@ async def test_single_lane_uses_wave_protocol_without_calibration(wave_server, m
     if purpose == "ocr":
         runtime._resident = runtime._weights_worker = server.worker
         item = dict(data=b"original", sha256=sha256(b"original").hexdigest(), revision="rev", done=0, total=2)
-        reviews = SimpleNamespace(next_image=Mock(return_value=item), submit_image=Mock())
-        monkeypatch.setattr(materials_sync, "reviews", reviews, raising=False)
+        monkeypatch.setattr(reviews, "next_image", Mock(return_value=item))
+        monkeypatch.setattr(reviews, "submit_image", Mock())
         monkeypatch.setattr(model, "raster", lambda _: "image")
         job = runtime._step(server)
     else:

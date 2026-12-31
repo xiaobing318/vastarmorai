@@ -46,7 +46,7 @@ class VisionRuntime:
         self._lock = threading.Lock()
         self._status = "waiting"
         self._progress = dict(done=0, total=0, reason="等待资料服务启动", cancelled=0,
-                              releaseMs=0, unreleased=0, resumed=0, purpose="", streaming=False,
+                              releaseMs=0, unreleased=0, resumed=0, purpose="", streaming=False, parallelActive=0,
                               reasoningEffort="", stage="")
         self._resume = False
         self._batch = 0
@@ -86,16 +86,12 @@ class VisionRuntime:
     def parallelism(self):
         return self.capacity.width()
 
-    @property
-    def embedding_parallelism(self):
-        return self.capacity.index_grant()[0]
-
-    def embedding_width(self, limit: int) -> int:
-        return self.capacity.index_grant(limit)[0]
-
-    @property
-    def allow_embedding_overlap(self):
-        return self.capacity.index_grant()[1]
+    def scheduling(self) -> tuple[str, dict]:
+        """Read the last published state without touching a model or starting a new probe."""
+        with self._lock:
+            if not self._resident or self._stop.is_set():
+                return "", {}
+            return self._alias, self._progress_locked()
 
     def start(self, writes: Writes) -> None:
         if self._worker is not None or self._stop.is_set():
@@ -117,15 +113,21 @@ class VisionRuntime:
             self._worker = None
         self.repository.vision_model = ""
 
+    def _progress_locked(self):
+        progress = dict(self._progress)
+        if progress["parallelTarget"] > 1 and self.capacity.stale():
+            progress.update(parallelTarget=1, **self.capacity.reason("telemetry_stale"))
+        elif progress.get("purpose") and progress["parallelTarget"] > 1:
+            requests = progress.get("requests")
+            channel = requests[0].get("channel") if requests else None
+            width = self.capacity.width(progress["purpose"], channel=channel)
+            if width < progress["parallelTarget"]:
+                progress.update(parallelTarget=width, **self.capacity.reason("stage_limit"))
+        return progress
+
     def snapshot(self) -> dict:
         with self._lock:
-            progress = dict(self._progress)
-            if progress["parallelTarget"] > 1 and self.capacity.stale():
-                progress.update(parallelTarget=1, **self.capacity.reason("telemetry_stale"))
-            elif progress.get("purpose") and progress["parallelTarget"] > 1:
-                width = self.capacity.width(progress["purpose"])
-                if width < progress["parallelTarget"]:
-                    progress.update(parallelTarget=width, **self.capacity.reason("stage_limit"))
+            progress = self._progress_locked()
             reasoning = self._reasoning_locked()
             if not reasoning["ready"]:
                 progress["recalibrate"] = ""
@@ -233,7 +235,7 @@ class VisionRuntime:
                 or execution.projection != self.identities.get("visual", "")
                 or execution.effort != self.effort(execution.purpose)
                 or execution.execution != self.execution_for(execution.purpose).get(execution.channel, "")
-                or execution.calibration != self.capacity.binding(execution.purpose))
+                or execution.calibration != self.capacity.binding(execution.purpose, execution.channel))
 
     def _report(self, status: str, reason: str = "", *, reason_code: str = "", **updates) -> None:
         with self._lock:
@@ -241,6 +243,8 @@ class VisionRuntime:
             self._progress.pop("reasonCode", None)
             if reason_code:
                 self._progress["reasonCode"] = reason_code
+            if "active" in updates:
+                self._progress["parallelActive"] = updates["active"]
             self._progress.update(reason=reason, **updates)
 
     def _allowed(self) -> bool:
@@ -366,7 +370,9 @@ class VisionRuntime:
 
     async def prepare(self, probe: ActivityProbe) -> dict[str, str]:
         """Probe a resident worker only while idle. A failed probe never downgrades a preference."""
+        from ..preset import PRESET_LINE
         from .knowledge_understand import fingerprints
+        from .vision_calibration import MAX_WIDTH
 
         settings = self.scheduler.settings()
         self._check_preference(settings)
@@ -375,7 +381,10 @@ class VisionRuntime:
             raise _Pause
         try:
             with self._reserve():
-                alias = self._read_name()
+                preset = checked_path(self.manager.directory / "models.ini")
+                text = preset.read_text(encoding="utf-8-sig")
+                alias = model.preset_name(text)
+                stamp = digest(text)
                 if alias != self._alias:
                     with self._lock:
                         self._resident = self._weights_worker = None
@@ -383,6 +392,8 @@ class VisionRuntime:
                     self.repository.vision_model = ""
                 target = self.target
                 worker = await model.resident(target)
+                if worker and worker == self._weights_worker and stamp != self._weights_preset:
+                    raise ValueError("运行预设已变化，请重启模型服务")
                 if worker and worker == self._resident and self.current() and not self.capacity.changed():
                     return self.identities
                 with self._lock:
@@ -390,42 +401,74 @@ class VisionRuntime:
                         self._actual.clear()
                         self._confirmation = None
                     self._resident = None
+                    self._verified_parallel = 1
                     self.identities = {}
                     self.execution = {}
+                if isinstance(probe, ActivityProbe):
+                    probe.pause()
                 await self.capacity.close()
                 # A drained preview wave can retain its purpose and counts until the next binding.
                 self._report("waiting", "等待驻留模型就绪", reasoningEffort="", purpose="", done=0, total=0)
                 if not worker:
                     raise _Pause("等待驻留模型就绪")
+                # Establish native slot identity even on machines without supported GPU telemetry.
+                values = []
+                section = False
+                for line in text.splitlines():
+                    line = line.partition("#")[0].partition(";")[0].strip()
+                    if line == f"[{alias}]":
+                        section = True
+                    elif section and (entry := PRESET_LINE.fullmatch(line)):
+                        if entry[1] in ("parallel", "np", "LLAMA_ARG_N_PARALLEL"):
+                            values.append(entry[3])
+                if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
+                    raise ValueError("模型预设槽数无效或重复")
+                parallel = int(values[0])
+                if not 1 <= parallel <= MAX_WIDTH:
+                    raise ValueError("模型预设槽数越界")
                 # A policy edit does not require hashing the same resident model again.
                 if worker != self._weights_worker:
                     self.repository.vision_model = ""
                     self._report("waiting", "校验模型与视觉投影")
-                    if self._alias != self._read_name():
-                        raise _Pause("运行预设已变化，请重启模型服务")
-                    self._weights = fingerprints(self.manager.directory / "models.ini", self._stop.is_set)
+                    self._weights = fingerprints(preset, self._stop.is_set)
+                    self._weights_preset = stamp
                     self._weights_worker = worker
                     self.repository.vision_model = self._weights["transcription"]
                 if not self._allowed() or not await probe.ready(idle):
                     raise _Pause
                 async with model.connection(target) as client:
-                    rows = await model.slot_snapshot(client)
-                    if any(row["is_processing"] for row in rows.values()):
-                        raise _Pause
+                    levels = await model.capabilities(client, bool(self._weights["visual"]), parallel)
+                    for _ in range(2):
+                        rows = await model.slot_snapshot(client)
+                        if rows.keys() != set(range(parallel)):
+                            raise ValueError("模型槽位集合与运行预设不匹配")
+                        if any(row["is_processing"] for row in rows.values()):
+                            raise _Pause
                     context = min(row.get("n_ctx", 0) for row in rows.values())
-                    levels = await model.capabilities(client, bool(self._weights["visual"]))
                 if (await model.resident(target) != worker or not self._allowed()
                         or not await probe.ready(idle)):
                     raise _Pause
+                if checked_path(preset).read_text(encoding="utf-8-sig") != text:
+                    self._weights_worker = None
+                    raise _Pause("运行预设已变化，请重启模型服务")
                 self._bind(worker, levels, context)
+                self._verified_parallel = parallel
                 model.observe_slots(self, worker, rows)
         except (OSError, httpx.HTTPError, psutil.Error, ValueError, RuntimeError, RecursionError) as exc:
             with self._lock:
                 self._resident = None
+                self._verified_parallel = 1
                 self._progress["reasoningEffort"] = ""
+            await self.capacity.close()
             raise _Pause(f"等待重新核验驻留模型、预设与推理能力 ({type(exc).__name__})") from None
         if getattr(getattr(self.manager, "config", None), "path", None) is not None:
             await self.capacity.start()
+            if self.capacity.parallel != parallel:
+                with self._lock:
+                    self._resident = None
+                    self._verified_parallel = 1
+                await self.capacity.close()
+                raise _Pause("等待重新核验模型槽数")
         if not self.current():
             raise _Pause
         self._report("waiting")
@@ -451,7 +494,10 @@ class VisionRuntime:
         with self._reserve():
             if not self.current("ocr"):
                 raise _Pause
-            if self.capacity.width("ocr") > 1:
+            width = self.capacity.width("ocr")
+            if not width:
+                raise _Pause
+            if width > 1:
                 item = await vision_ocr.batch(self, probe)
             else:
                 identity = repository.vision_model
@@ -537,9 +583,13 @@ class VisionRuntime:
                     official_turn = True
                     finished = None
                 if finished == (revision, self._resident, self._bound_epoch) and not self.backfill.is_set():
-                    if defer_inference:
+                    if defer_inference or public and public.pending:
                         continue
                     self._report("ready")
+                    if isinstance(probe, ActivityProbe):
+                        probe.pause()
+                        await probe.ready(self.scheduler.settings().get("idleSeconds", 30))
+                        probe.pause()
                     await asyncio.sleep(1)
                     continue
                 # A new backfill can consume its event and still have unpublished work on this revision.
@@ -562,6 +612,8 @@ class VisionRuntime:
                         continue
                     finished = (revision, self._resident, self._bound_epoch)
             except (_Pause, StaleRevision) as exc:
+                if isinstance(probe, ActivityProbe) and not self._allowed():
+                    probe.pause()
                 if not self.unreleased:
                     reason = str(exc) if isinstance(exc, _Pause) else ""
                     self._report("paused", reason or "等待业务空闲、索引或资料任务完成")
@@ -587,6 +639,7 @@ class VisionRuntime:
     def _run(self) -> None:
         async def run() -> None:
             probe = ActivityProbe(self.manager)
+            probe.bind(self.capacity)
             try:
                 await self._loop(probe)
             finally:

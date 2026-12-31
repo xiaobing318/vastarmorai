@@ -22,12 +22,14 @@ from typing import TYPE_CHECKING
 import httpx
 import psutil
 from vastarmorai_mcp_materials.config import EmbeddingSettings
-from vastarmorai_mcp_materials.embedding_client import observe_cancelled, probe_embeddings, router_request
+from vastarmorai_mcp_materials.embedding_client import observe_cancelled, probe_embeddings, request_slots, router_request
 from vastarmorai_mcp_runtime.paths import checked_path
 
 from .. import lifecycle_gate, processes, state
 from ..analytics_sampler import loaded_workers
+from ..resource_slots import index_slots
 from ..supervisor_shutdown import remaining
+from .embedding_capacity import EmbeddingCapacity
 
 if TYPE_CHECKING:
     from ..config import LauncherConfig
@@ -87,6 +89,20 @@ def _resident(child: processes.ManagedProcess, settings: EmbeddingSettings) -> t
                 raise RuntimeError("嵌入模型加载失败")
             return workers.get(settings.model)
     raise RuntimeError("嵌入服务未识别指定预设")
+
+
+def _check_slots(child: processes.ManagedProcess, settings: EmbeddingSettings,
+                 worker: tuple[int, int, float]) -> None:
+    """Bracket two complete, private post-warmup observations with worker identity checks."""
+    if _resident(child, settings) != worker:
+        raise RuntimeError("探测期间嵌入模型进程已更改")
+    for _ in range(2):
+        rows = index_slots(request_slots(settings, timeout=1))
+        if (len(rows) != settings.parallel or rows.keys() != set(range(len(rows)))
+                or any(row["is_processing"] for row in rows.values())):
+            raise ValueError("预热后未确认嵌入模型的完整空闲槽位")
+        if _resident(child, settings) != worker:
+            raise RuntimeError("核对槽位期间嵌入模型进程已更改")
 
 
 def _wait_ready(child: processes.ManagedProcess, settings: EmbeddingSettings,
@@ -195,7 +211,8 @@ class EmbeddingRuntime:
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._vision_lease: tuple[object, bool] | None = None
+        self._vision_lease: object | None = None
+        self._capacity: EmbeddingCapacity | None = None
         self._knowledge_owner: object | None = None
         self._retiring = False
         self._knowledge = {}
@@ -245,9 +262,13 @@ class EmbeddingRuntime:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"hybridStatus": self.status, "indexProgress": dict(self.progress),
-                    "_indexedRevision": self._indexed_revision,
-                    "knowledgeIndex": dict(self._knowledge) or None, **self._details}
+            snapshot = {"hybridStatus": self.status, "indexProgress": dict(self.progress),
+                        "_indexedRevision": self._indexed_revision,
+                        "knowledgeIndex": dict(self._knowledge) or None, **self._details}
+            capacity = self._capacity
+        if capacity:
+            snapshot["embeddingProgress"] = capacity.snapshot()
+        return snapshot
 
     def resource_target(self) -> tuple[str, EmbeddingSettings, tuple[int, int, float]] | None:
         """Private sampler input. Never include the router capability in the public snapshot."""
@@ -303,42 +324,13 @@ class EmbeddingRuntime:
                 and gate.ready(self._scheduler.settings().get("idleSeconds", 30))
                 and self._allowed() and not self._writes.materials_busy)
 
-    def _parallelism(self, preset: Preset, limit: int | None = None) -> int:
-        # Preserve a slot for foreground queries. A single-slot preset can
-        # still make progress while idle. The supervisor supplies a snapshot.
-        vision = getattr(self._scheduler, "vision", None)
-        available = max(1, int(preset.options["parallel"]) - 1)
-        if limit is not None:
-            available = min(available, limit)
-        if available <= 1:
-            return max(0, available)
-        select = getattr(vision, "embedding_width", None)
-        if callable(select):
-            # Calibration may admit 1 and 3 but not 2. Pass the real cap
-            # before selecting a tier, never truncate the selected tier.
-            width = select(available)
-            return width if type(width) is int and 1 <= width <= available else 1
-        width = getattr(vision, "embedding_parallelism", 1)
-        return max(1, min(width, available)) if type(width) is int else 1
-
-    def _overlap(self) -> bool:
-        # Caller holds _lock. Only an already probed CPU embedding process
-        # can co-exist with a calibrated background GPU wave.
-        vision = getattr(getattr(self, "_scheduler", None), "vision", None)
-        return (self._details["embeddingDevice"] == "CPU" and self._details["embeddingDimensions"] > 0
-                and self.status in ("waiting", "building", "paused", "ready")
-                and getattr(vision, "allow_embedding_overlap", False) is True)
-
-    def _index_allowed(self) -> bool:
-        return self._vision_lease is None or (self._vision_lease[1] and self._overlap())
-
     def _idle(self, gate: IdleGate) -> bool:
         if not self._business_idle(gate):
             return False
         # Signal the active vision stream before the first chunk of a new index.
         with self._lock:
             self._index_pending = True
-            return self._index_allowed()
+            return self._vision_lease is None
 
     def _indexed(self, revision: str) -> None:
         with self._lock:
@@ -348,21 +340,20 @@ class EmbeddingRuntime:
         with self._lock:
             if self._stop.is_set() or self._retiring:
                 return False
-            overlap = background and self._overlap()
-            if (not overlap and background and revision is not None and self.status == "ready"
+            if (background and revision is not None and self.status == "ready"
                     and self._indexed_revision != revision):
                 return False
-            if not overlap and (self._index_pending or self._knowledge_owner is not None):
+            if self._index_pending or self._knowledge_owner is not None:
                 return False
             if reserve:
-                if self._vision_lease is not None or not overlap and self._knowledge_waiting > time.monotonic():
+                if self._vision_lease is not None or self._knowledge_waiting > time.monotonic():
                     return False
-                self._vision_lease = (_owner(), background)
+                self._vision_lease = _owner()
             return True
 
     def release_vision(self) -> None:
         with self._lock:
-            if self._vision_lease is not None and self._vision_lease[0] is _owner():
+            if self._vision_lease is _owner():
                 self._vision_lease = None
 
     def _await_vision_release(self) -> bool:
@@ -377,12 +368,17 @@ class EmbeddingRuntime:
         return False
 
     def _advance_knowledge(self, index, gate: IdleGate) -> None:
-        if self.status != "ready" or not self._allowed() or not index.due() or not self._business_idle(gate):
+        if self.status != "ready" or not self._allowed():
+            return
+        if not index.due():
+            gate.pause()
+            return
+        if not self._business_idle(gate):
             return
         with self._lock:
             if self._knowledge_owner is not None or self._retiring:
                 return
-            if not self._index_allowed():
+            if self._vision_lease is not None:
                 # Let an in-flight request finish. Reserve one turn between
                 # consecutive vision requests, expiring it if activity resumes.
                 self._knowledge_waiting = time.monotonic() + 0.75
@@ -394,7 +390,7 @@ class EmbeddingRuntime:
             if not self._business_idle(gate):
                 return False
             with self._lock:
-                return self._knowledge_owner is owner and self._index_allowed()
+                return self._knowledge_owner is owner and self._vision_lease is None
 
         try:
             index.advance(idle)
@@ -618,15 +614,20 @@ class EmbeddingRuntime:
                     check_main()
                     check_loaded("加载后")
                     settings = probe_embeddings(settings, warmup=True, before_warmup=before_warmup)
-                    if _resident(child, settings) != worker:
-                        raise RuntimeError("探测期间嵌入模型进程已更改")
                     check_main()
                     check_loaded("预热后")
+                    _check_slots(child, settings, worker)
+                    verify_files()
+                    if not self._allowed():
+                        raise CancelledError
                 self.log.debug("materials-index loaded monotonic_ns=%d pid=%d", time.monotonic_ns(), settings.pid)
                 # Calibration also depends on execution policy. Vector identity does not.
                 execution = [settings.digest, preset.options, preset.profile,
-                             [device.ini_options(), device.pci, device.targets] if device else None]
+                             [device.ini_options(), device.pci, device.totals, device.targets, device.fingerprint]
+                             if device else None]
                 binding = hashlib.sha256(json.dumps(execution, sort_keys=True).encode()).hexdigest()
+                capacity = EmbeddingCapacity(config.path, binding, device, preset, settings, worker, gate, self.log)
+                self.log.debug("materials-embedding-capacity pid=%d binding=%s", settings.pid, binding)
                 self._placement(preset.name, label, settings.dimensions, reason, binding)
                 state.write_json(descriptor, {k: v for k, v in asdict(settings).items() if v is not None})
 
@@ -634,6 +635,7 @@ class EmbeddingRuntime:
                     self._target = (settings, worker) if observe else None
 
                 def verify() -> None:
+                    capacity.verify()
                     check_main()
                     self._verified()
 
@@ -642,19 +644,18 @@ class EmbeddingRuntime:
                 def cancelled() -> bool:
                     return self._stop.is_set() or health.failure is not None or child.process.poll() is not None
 
-                def parallelism(limit: int | None = None) -> int:
-                    return self._parallelism(preset, limit)
-
                 knowledge = KnowledgeIndex(self._scheduler.repository, settings, self._writes, cancelled,
                                            self._knowledge_progress, image_retry=self._image_retry,
                                            permits=lambda revision: pixel_access.current(self._scheduler, revision),
-                                           parallelism=parallelism, log=self.log)
-                with health.watch(self._stop):
+                                           parallelism=capacity, log=self.log)
+                with capacity.watch(), health.watch(self._stop):
+                    with self._lock:
+                        self._capacity = capacity
                     try:
                         run_index(self._scheduler.repository.path, settings, cancelled, self._writes,
                                   self._report, lambda: self._idle(gate), log=self.log,
                                   monitor=lambda: self._advance_knowledge(knowledge, gate),
-                                  parallelism=parallelism, indexed_revision=self._indexed)
+                                  parallelism=capacity, indexed_revision=self._indexed)
                     finally:
                         # Fence consumers before waiting for a pending health probe.
                         self._revoke(descriptor)
@@ -689,6 +690,7 @@ class EmbeddingRuntime:
         with self._lock:
             self._retiring = True
             self._target = None
+            self._capacity = None
         if descriptor.exists():
             state.write_json(descriptor, {})
 

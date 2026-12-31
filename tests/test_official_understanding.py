@@ -631,6 +631,29 @@ def pair(parallel, repo):
     return engine, probe, other
 
 
+@pytest.mark.parametrize("initial", [0, 2])
+async def test_zero_quota_keeps_official_documents_in_order_without_charging_attempts(pair, repo, monkeypatch, initial):
+    engine, probe, other = pair
+    width = initial
+    resume = engine._resume
+
+    def drop_quota(*args):
+        nonlocal width
+        width = 0
+        return resume(*args)
+
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(lambda self: width))
+    monkeypatch.setattr(engine, "_resume", drop_quota)
+    with pytest.raises(_Pause):
+        await engine.step(probe)
+    assert list(engine.paths) == [_KEY, other] and not engine.failures and not engine.batch
+    assert not repo.snapshot().official
+    width = 2
+    monkeypatch.setattr(engine, "_resume", resume)
+    assert await engine.step(probe)
+    assert list(engine.batch) == [_KEY, other]
+
+
 async def test_documents_overlap_but_publish_once_in_source_order(pair, repo, monkeypatch):
     engine, probe, other = pair
     head = repo.head()
@@ -686,6 +709,32 @@ async def test_sharing_model_keeps_parallel_documents_in_order(pair, repo, monke
     assert len(calls) == 2 and repo.head().active == head.active + 1
     assert not engine.paths and not engine.batch and not engine.failures
     assert set(repo.snapshot().official) == {_KEY, other}
+
+
+@pytest.mark.parametrize("after", [1, 6])
+async def test_multiple_readers_keep_their_shares_and_yield_only_displaced_documents(pair, repo, monkeypatch, after):
+    from tests.fixtures.manual_store import _DOC
+
+    engine, probe, other = pair
+    head = repo.head().active
+    long = _DOC + "说明文字" * 2200
+    repo.activate(repo.stage(head, {_KEY: long, other: long.replace("AH-TEST", "AH-Z").replace("vga/", "other/")}),
+                  head)
+    official.request(engine.scheduler, repo.head().revision)
+    calls = []
+    widths = iter([2])
+
+    async def answer(client, slot, fragment, context):
+        calls.append(fragment["text"])
+        return {**knowledge_understand.extract(fragment), "summary": "说明"}
+
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(lambda self: next(widths, after)))
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    assert await engine.step(probe, interleave=True)
+    assert len(calls) == min(2, after)
+    assert sum("AH-TEST" in text for text in calls) == 1
+    assert sum("AH-Z" in text for text in calls) == (after > 1)
+    assert list(engine.paths) == [_KEY, other] and not engine.failures and not engine.batch
 
 
 @pytest.mark.parametrize("failure", ["inference", "publish"])
@@ -753,6 +802,43 @@ async def test_pause_drains_siblings_and_ignores_late_generation(pair, repo, mon
     assert not repo.snapshot().official
 
 
+async def test_unsent_document_yields_while_submitted_document_finishes(pair, repo, monkeypatch):
+    engine, probe, other = pair
+    admitted, paused = asyncio.Event(), asyncio.Event()
+    calls = []
+    width = 2
+
+    async def answer(client, slot, fragment, context):
+        nonlocal width
+        sku = "AH-TEST" if "AH-TEST" in fragment["text"] else "AH-Z"
+        calls.append(sku)
+        if sku == "AH-Z":
+            admitted.set()
+            await paused.wait()
+            await asyncio.sleep(0)
+        elif calls.count(sku) == 1:
+            await admitted.wait()
+            width = 0
+            paused.set()
+            raise _Pause
+        return {**knowledge_understand.extract(fragment), "summary": sku}
+
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(lambda self: width))
+    async with asyncio.timeout(5):
+        with pytest.raises(_Pause):
+            await engine.step(probe)
+    assert not engine.failures and not repo.snapshot().official
+    with engine.queue._db() as db:
+        draft = official._restore(db.execute("SELECT data FROM official_drafts WHERE path=?", (other,)).fetchone()[0])
+    assert draft["fragments"][0]["summary"] == "AH-Z"
+    width = 2
+    engine = official.OfficialWorker(engine.vision)
+    assert await engine.step(probe) and await engine.step(probe)
+    assert calls.count("AH-Z") == 1 and calls.count("AH-TEST") == 2
+    assert set(repo.snapshot().official) == {_KEY, other}
+
+
 async def test_wave_failure_counts_only_bad_request_despite_sibling_pause(pair, repo, monkeypatch):
     engine, probe, other = pair
     barrier = asyncio.Barrier(2)
@@ -803,7 +889,7 @@ async def test_parallel_summary_and_difference_wait_for_all_fragments(repo):
     assert result["overview"] == "全文" and result["difference"] == "变更"
 
 
-def _two_page_manual(engine, repo):
+def _pdf_manual(engine, repo, content=None):
     from tests.fixtures.manual_inputs import _pdf
     from tests.fixtures.website_review import _prepare
     from vastarmorai_service_manager.materials_sync.adapters.contracts import ORIGIN
@@ -814,15 +900,162 @@ def _two_page_manual(engine, repo):
     record = adapters.Record(path, ORIGIN + "/Manual/", "使用说明", "user_manual",
                              "# 使用说明", "user_manual:graphics_cards", ".manual",
                              facts={"applies_to": "graphics_cards"}, asset_urls=(url,), source_only=True)
-    _prepare(repo, [record], _pdf())
+    _prepare(repo, [record], _pdf(content))
     official.request(engine.scheduler, repo.head().revision)
     return path
+
+
+async def test_single_pdf_expands_both_reading_and_review_on_the_next_window(worker, repo, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_files
+
+    engine, probe = worker
+    path = _pdf_manual(engine, repo, [b"BT /F1 14 Tf 10 40 Td (Page %d) Tj ET" % i for i in range(1, 7)])
+    owner = threading.get_ident()
+    width = 1
+    renders = set()
+    render = knowledge_files._render
+    verify_part = official.evidence_review.verify_part
+    gates = {stage: {n: asyncio.Barrier(n) for n in (1, 2, 3)} for stage in ("read", "review")}
+    visits = {"read": [], "review": []}
+
+    def allowance(self):
+        assert threading.get_ident() == owner
+        return width
+
+    def render_page(document, page):
+        renders.add(threading.get_ident())
+        return render(document, page)
+
+    async def visit(stage, fragment):
+        nonlocal width
+        page = int(fragment["location"].split()[2])
+        visits[stage].append(page)
+        expected = 1 if page == 1 else 2 if page <= 3 else 3
+        assert width == expected
+        if await gates[stage][expected].wait() == 0:
+            width = min(3, expected + 1)
+
+    async def answer(client, slot, fragment, context):
+        await visit("read", fragment)
+        return {**knowledge_understand.extract(fragment), "summary": fragment["location"]}
+
+    async def synthesize(client, slot, fragments):
+        nonlocal width
+        width = 1
+        return "手册综合"
+
+    async def verify(part, fragment, model, candidates, generate, **kwargs):
+        await visit("review", fragment)
+        return await verify_part(part, fragment, model, candidates, generate, **kwargs)
+
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(allowance))
+    monkeypatch.setattr(knowledge_files, "_render", render_page)
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    monkeypatch.setattr(knowledge_understand, "synthesize", synthesize)
+    monkeypatch.setattr(official.evidence_review, "verify_part", verify)
+    async with asyncio.timeout(5):
+        assert await engine.step(probe) and await engine.step(probe)
+    assert len(renders) == 1 and owner not in renders
+    for pages in visits.values():
+        assert sorted(pages) == list(range(1, 7))
+    parts = repo.sources()[path]["understanding"]["fragments"]
+    assert [part["summary"] for part in parts] == [f"PDF 第 {n} 页" for n in range(1, 7)]
+
+
+async def test_decoded_pdf_group_shrinks_before_submission_without_losing_pages(worker, repo, monkeypatch):
+    from vastarmorai_service_manager.materials_sync import knowledge_files
+
+    engine, probe = worker
+    path = _pdf_manual(engine, repo, [b"BT /F1 14 Tf 10 40 Td (Page %d) Tj ET" % i for i in range(1, 7)])
+    render = knowledge_files._render
+    decoded = threading.Event()
+    rendered = []
+    visits = []
+    active = 0
+    first = asyncio.Barrier(3)
+
+    def render_page(document, page):
+        value = render(document, page)
+        rendered.append(page)
+        if len(rendered) == 6:
+            decoded.set()
+        return value
+
+    async def answer(client, slot, fragment, context):
+        nonlocal active
+        assert decoded.is_set()
+        page = int(fragment["location"].split()[2])
+        visits.append(page)
+        active += 1
+        try:
+            if page <= 3:
+                await first.wait()
+            else:
+                # Let the other coroutines in this window enter before checking its actual width.
+                await asyncio.sleep(0)
+                assert active == 1
+            return {**knowledge_understand.extract(fragment), "summary": fragment["location"]}
+        finally:
+            active -= 1
+
+    async def synthesize(client, slot, fragments):
+        return "手册综合"
+
+    def allowance(self):
+        return 6 if not decoded.is_set() else 3 if len(visits) < 3 else 1
+
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(allowance))
+    monkeypatch.setattr(knowledge_files, "_render", render_page)
+    monkeypatch.setattr(knowledge_understand, "understand", answer)
+    monkeypatch.setattr(knowledge_understand, "synthesize", synthesize)
+    async with asyncio.timeout(5):
+        assert await engine.step(probe) and await engine.step(probe)
+    assert sorted(visits[:3]) == [1, 2, 3] and visits[3:] == [4, 5, 6]
+    parts = repo.sources()[path]["understanding"]["fragments"]
+    assert [part["summary"] for part in parts] == [f"PDF 第 {n} 页" for n in range(1, 7)]
+
+
+@pytest.mark.parametrize("stage", ["read", "review"])
+async def test_zero_between_pdf_windows_preserves_the_last_durable_position(worker, repo, monkeypatch, stage):
+    engine, probe = worker
+    path = _pdf_manual(engine, repo)
+    width = 1
+    persist = official._persist
+    calls = []
+    generate = engine.vision.generate
+
+    async def record(probe, operation, cancelled):
+        calls.append(operation.purpose)
+        if operation.purpose == "synthesize":
+            return "两页综合"
+        return await generate(probe, operation, cancelled)
+
+    async def checkpoint(pool, save, draft):
+        nonlocal width
+        await persist(pool, save, draft)
+        position = len(draft["fragments"]) if stage == "read" else draft.get("_cursor")
+        if width == 1 and position == 1:
+            width = 0
+
+    monkeypatch.setattr(type(engine.vision), "parallelism", property(lambda self: width))
+    monkeypatch.setattr(engine.vision, "generate", record)
+    monkeypatch.setattr(official, "_persist", checkpoint)
+    with pytest.raises(_Pause):
+        await engine.step(probe)
+    assert list(engine.paths) == [path] and not engine.failures and not engine.batch
+    purpose = "understand" if stage == "read" else "verify"
+    assert calls.count(purpose) == 1
+    width = 2
+    restarted = official.OfficialWorker(engine.vision)
+    assert await restarted.step(probe) and await restarted.step(probe)
+    assert calls.count("understand") == calls.count("verify") == 2
+    assert len(repo.sources()[path]["understanding"]["fragments"]) == 2
 
 
 @pytest.mark.parametrize("new_batch", [False, True])
 async def test_sharing_model_resumes_positions_and_proofs_before_publication(worker, repo, monkeypatch, new_batch):
     engine, probe = worker
-    path = _two_page_manual(engine, repo)
+    path = _pdf_manual(engine, repo)
     head, rounds = repo.head(), []
     generate = engine.vision.generate
 
@@ -866,14 +1099,16 @@ async def test_sharing_model_resumes_positions_and_proofs_before_publication(wor
 
 @pytest.mark.parametrize("phase", ["read", "review"])
 @pytest.mark.parametrize("resume_width", [1, 2])
+@pytest.mark.parametrize("pause_before_save", [False, True])
 async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
-        parallel, repo, monkeypatch, phase, resume_width):
+        parallel, repo, monkeypatch, phase, resume_width, pause_before_save):
     from vastarmorai_service_manager.materials_sync import knowledge_files
 
     engine, probe = parallel
-    path = _two_page_manual(engine, repo)
+    path = _pdf_manual(engine, repo)
     calls, renders = [], []
     second = asyncio.Event()
+    paused = asyncio.Event()
     blocked = True
     render = knowledge_files._render
 
@@ -886,7 +1121,12 @@ async def test_pdf_out_of_order_checkpoint_resumes_without_repeating_success(
         calls.append((stage, location))
         if blocked and stage == phase and "第 1 页" in location:
             await second.wait()
+            paused.set()
             raise _Pause
+        if blocked and stage == phase and pause_before_save and "第 2 页" in location:
+            second.set()
+            await paused.wait()
+            await asyncio.sleep(0)
 
     persist = official._persist
 

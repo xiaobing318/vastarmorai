@@ -381,6 +381,8 @@ test('analysis concurrency is optional, localized and read-only even before sett
     stage_limit: 'current stage and reasoning level', telemetry_stale: 'telemetry has expired', stabilizing: 'consecutive stable samples',
     resource_pressure: 'GPU memory', batch_pressure: 'measured batch usage',
     context_exceeded: 'exceeds the model context', context_wait: 'reserving space for chat',
+    automatic: 'automatically', failure_backoff: 'model failure', foreground_pressure: 'foreground demand',
+    waiting_idle: 'idle period', release_slow: 'Reducing batch size', device_changed: 'changed GPU',
   })) {
     const fields = {calibration: 'ready', parallelReasonCode, parallelReason: '旧版提示'};
     const translated = schedule(fields);
@@ -400,9 +402,26 @@ test('analysis concurrency is optional, localized and read-only even before sett
   assert.doesNotMatch(full, /<example>|<input|<select/);
   assert.doesNotMatch(schedule({ calibration: 'invalid', recalibrate: 'stale-command' }, 'zh', false),
     /stale-command|<code/);
-  const serial = schedule({ calibration: 'missing', recalibrate: '' }, 'zh', true);
-  assert.match(serial, /采用单路处理/);
-  assert.doesNotMatch(serial, /<code/);
+  const automatic = schedule({ calibration: 'missing', recalibrate: '' }, 'zh', true);
+  assert.match(automatic, /从单路起步.*自动调整并发/);
+  assert.doesNotMatch(automatic, /<code/);
+  const main = { parallelForeground: 6, parallelForegroundWaiting: 3, parallelLimit: 6, parallelBudget: 0, parallelTarget: 0,
+    parallelActive: 0, active: 4, parallelReasonCode: 'foreground_pressure' };
+  const index = { hybridStatus: 'building', embeddingProgress: { parallelForeground: 2, parallelBudget: 6,
+    parallelForegroundWaiting: 0, parallelTarget: 5, parallelActive: 3, parallelBatch: 5, parallelReasonCode: 'context_wait' } };
+  const together = schedule(main, 'zh', true, 'paused', true, index);
+  assert.match(together, /资料理解并发.*前台需求.*6.*前台等待.*3.*后台额度.*0.*当前目标.*0.*后台在途.*0.*前台需求调整/s);
+  assert.match(together, /向量化并发.*前台需求.*2.*前台等待.*0.*后台额度.*6.*当前目标.*5.*后台在途.*3.*最近批次输入数.*5.*前台检索余量/s);
+  assert.doesNotMatch(together, /后台在途[^0-9]+4/);
+  const englishIndex = schedule({}, 'en', true, 'ready', true, index);
+  assert.match(englishIndex, /Indexing concurrency.*Foreground demand.*2.*Last batch inputs.*5.*reserving space for search/s);
+  assert.doesNotMatch(englishIndex, /Analysis concurrency/);
+  assert.doesNotMatch(schedule({}, 'en', true, 'ready', true, {...index, hybridStatus: 'disabled'}), /Indexing concurrency/);
+  for (const [parallelReasonCode, phrase] of [['telemetry_stale', 'fresh resource sample'], ['identity_lost', 'device changed']]) {
+    const stalled = schedule({}, 'en', true, 'ready', true, { ...index,
+      embeddingProgress: {parallelTarget: 0, parallelReasonCode} });
+    assert.ok(stalled.includes(phrase) && !stalled.includes('Using one slot'));
+  }
 });
 
 test('reasoning uses only verified native levels and explains pending and automatic modes', async context => {

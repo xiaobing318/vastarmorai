@@ -194,19 +194,35 @@ def _parts(repository, record, errors, saved, gaps=None):
         raise _StaleCheckpoint("已处理的官网原件缺失或片段数量已变化")
 
 
-async def _wave(operations):
+def _window(width):
+    """Read a document's current allowance on the event loop, before advancing any cursor."""
+    count = width() if callable(width) else width
+    if count <= 0:
+        raise _Pause
+    return count
+
+
+async def _wave(operations, *, invalidated=lambda: False):
     """Drain every request and its cancellation before the next phase or publication."""
     tasks = [asyncio.create_task(operation) for operation in operations]
     try:
         return await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
+    except BaseException as exc:
+        # A deferred request must not cancel an already submitted page, its
+        # checkpoint, or a different document sharing this window.
+        drain = isinstance(exc, _Pause) and not invalidated()
+        if not drain:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, _Unreleased):
                 raise result
+        if drain:
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(result, _Pause):
+                    raise result
         raise
 
 
@@ -448,6 +464,7 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
     """Read a full pass, then retry only unresolved physical positions on the next pass."""
     if "state" in draft:
         return draft
+    size = _window(width)
     draft["_layout"] = 3
     errors = []
     parts = draft["fragments"]
@@ -563,13 +580,17 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
 
     pages = _parts(repository, record, errors, _saved(parts, ready, gaps, attempt, visual), gaps.copy())
     try:
-        while group := await _cpu(pool, lambda: list(islice(pages, width))):
+        while group := await _cpu(pool, lambda limit=size: list(islice(pages, limit))):
             if yield_turn():
                 raise _EndTurn
-            await _wave(read(*item) for item in group)
-            del group
-            if yield_turn():
-                raise _EndTurn
+            # Decoding can outlast a pressure change. Drain the decoded prefix in smaller windows.
+            while group:
+                size = _window(width)
+                await _wave(read(*item) for item in group[:size])
+                del group[:size]
+                if yield_turn():
+                    raise _EndTurn
+            size = _window(width)
     finally:
         await _cpu(pool, pages.close)
     valid = parts + [part for key in sorted(ready, key=int) for part in ready[key]]
@@ -630,10 +651,12 @@ async def interpret(repository, record, visual, generate, draft, save, width=1, 
     if descriptions:
         draft["_synthesis"] = await _cpu(pool, progress.synthesis_key, draft)
         await _persist(pool, save, draft)
-        for start in range(0, len(descriptions), width):
+        while descriptions:
             if yield_turn():
                 raise _EndTurn
-            await _wave(describe(*entry) for entry in descriptions[start:start + width])
+            size = _window(width)
+            await _wave(describe(*entry) for entry in descriptions[:size])
+            del descriptions[:size]
     draft.pop("_synthesis", None)
     draft.pop("_ready")
     draft.pop("_gaps")
@@ -669,6 +692,7 @@ def _original(repository, part, visual):
 
 async def _review(repository, record, visual, generate, draft, save, width=1, pool=None, yield_turn=lambda: False):
     """Keep proofs in the private queue. Copies may carry a result label but never grant approval."""
+    _window(width)
     checked = draft.setdefault("_checked", {})
     parts = draft["fragments"]
     blocked = blocked_frames(draft)
@@ -813,7 +837,7 @@ async def _review(repository, record, visual, generate, draft, save, width=1, po
         # A blind read or alignment can restrict the whole page. Settle that
         # position before dispatching a sibling, while independent pages run in parallel.
         window = {}
-        for i in range(start, min(start + width, len(parts))):
+        for i in range(start, min(start + _window(width), len(parts))):
             if str(i) not in checked:
                 window.setdefault(frame_key(parts[i]), i)
         await _wave(review(i) for i in window.values())
@@ -1253,7 +1277,9 @@ class OfficialWorker:
             return True
         if time.monotonic() < self.retry or not await probe.ready(self.scheduler.settings().get("idleSeconds", 30)):
             raise _Pause
-        width = max(1, getattr(vision, "parallelism", 1))
+        width = getattr(vision, "parallelism", 1)
+        if not width:
+            raise _Pause
         # A failed atomic batch must be retried one publication at a time.
         if self.isolate:
             self.first = True
@@ -1263,6 +1289,16 @@ class OfficialWorker:
         generation = self.queue.generation
         failed = {}
         yielded = set()
+
+        def allowance(index):
+            current = getattr(vision, "parallelism", 1)
+            if len(active) == 1 or not current:
+                return current
+            # Multiple readers retain their original shares. Yield only displaced readers on a downshift.
+            lanes, spare = divmod(min(width, current), len(active))
+            if not lanes and index >= spare:
+                raise _EndTurn
+            return lanes + (index < spare)
 
         async def process(path, lanes):
             try:
@@ -1287,9 +1323,11 @@ class OfficialWorker:
         outputs = []
         if active:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="official-reader") as pool:
-                lanes, spare = divmod(width, len(active))
                 try:
-                    outputs = await _wave(process(path, lanes + (i < spare)) for i, path in enumerate(active))
+                    operations = (process(path, partial(allowance, i)) for i, path in enumerate(active))
+                    outputs = await _wave(operations, invalidated=lambda: (
+                        self.queue.generation != generation or vision._stop.is_set() or self.scheduler._cancelled()
+                        or self.revision != revision))
                 finally:
                     # A failed stream can preempt its siblings. Charge only the actual
                     # failure after every lane has drained, even if a sibling raised _Pause.
@@ -1362,7 +1400,7 @@ class OfficialWorker:
         async def generate(request):
             nonlocal dispatched
             if (generation != self.queue.generation or (await _cpu(pool, self.repository.head)).revision != self.revision
-                    or vision._stop.is_set() or self.scheduler._cancelled()):
+                    or vision._stop.is_set() or self.scheduler._cancelled() or not getattr(vision, "parallelism", 1)):
                 raise _Pause
             try:
                 dispatched = True

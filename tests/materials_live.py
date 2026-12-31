@@ -133,7 +133,8 @@ def latency(client: httpx.Client, gateway: str, db: Path, key: str, mode: str,
     elif mode in ("vision", "index") and status(client)["running"]:
         raise ValueError("请等待资料任务结束")
     elif mode == "vision":
-        materials_latency.vision_preemption(client, gateway, key, logs, run_id=current["runId"], model=model)
+        materials_latency.vision_preemption(client, gateway, key, logs, run_id=current["runId"], model=model,
+                                           runtime=current)
     elif mode == "index":
         window = installed.rebuild_target(client, gateway, db)
         increment, overlap = materials_latency.preemption(client, gateway, key, window, logs, model=model)

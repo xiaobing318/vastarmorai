@@ -43,8 +43,10 @@ def test_private_read_checks_the_same_handle_before_and_after_read(tmp_path, mon
 
 
 def tier(width=2):
-    return dict(width=width, bindings=[KEY], vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
-                p95=-30.5, release=5000.0, recoveries=19, trials=20, prefill=True, embedding=width, overlap=False)
+    return dict(width=width, binding=KEY, vram=[0, 1], foreground=[17, 0], ram=0, cpu=1.25, tokens=8192,
+                p95=-30.5, trials=20, prefill=True, overlap=False,
+                slots=16, demand=11, retained=width, completed=width, queued=max(0, width - 5),
+                backgroundLimit=0, excessDispatches=0, maxGatewayWaitMs=7, maxNativeAdmissionMs=39)
 
 
 @pytest.fixture
@@ -68,6 +70,44 @@ def test_cache_round_trip_and_stale_key(config):
     assert calibration.read(config, "b" * 64) == ("ready", [tier()])
 
 
+def test_independent_role_and_channel_limits_do_not_mask_unmeasured_paths(config):
+    embedding = dict(key="e" * 64, limits={"image": 3, "text": 12})
+    calibration.write(config, KEY, [tier()], embedding=embedding)
+    assert calibration.read(config, KEY) == ("ready", [tier()])
+    assert calibration.embedding_limit(config, KEY, "image") is None
+    assert calibration.embedding_limit(config, embedding["key"], "text") == 12
+    assert calibration.embedding_limit(config, embedding["key"], "image") == 3
+    # A main-only trial cannot revoke independent image or text measurements.
+    calibration.write(config, KEY, [tier(i) for i in range(2, 13)])
+    assert calibration.embedding_limit(config, embedding["key"], "text") == 12
+    calibration.write(config, KEY, [], embedding=dict(key="f" * 64, limits={"text": 2}))
+    assert calibration.read(config, KEY)[1][-1]["width"] == 12
+    assert calibration.embedding_limit(config, embedding["key"], "text") is None
+    assert calibration.embedding_limit(config, "f" * 64, "image") is None
+    assert calibration.embedding_limit(config, "f" * 64, "text") == 2
+
+
+def test_index_only_trials_preserve_other_channel_but_never_grant_main_tiers(config):
+    calibration.write(config, None, [], embedding=dict(key=KEY, limits={"text": 6}))
+    calibration.write(config, None, [], embedding=dict(key=KEY, limits={"image": 3}))
+    assert calibration.embedding_limit(config, KEY, "text") == 6
+    assert calibration.embedding_limit(config, KEY, "image") == 3
+    assert calibration.read(config, KEY) == ("missing", [])
+
+
+@pytest.mark.parametrize("invalid", [
+    {"key": KEY, "limits": {"text": True}}, {"key": "", "limits": {"text": 2}},
+    {"key": KEY, "limits": {"text": 1}}, {"key": KEY, "limits": {"visual": 4}},
+    {"key": KEY, "limits": {}}, {"key": KEY, "limits": {"image": 65537}},
+])
+def test_bad_embedding_records_cannot_overwrite_the_main_profile(config, invalid):
+    calibration.write(config, KEY, [tier()])
+    with pytest.raises(ValueError):
+        calibration.write(config, KEY, [], embedding=invalid)
+    assert calibration.read(config, KEY) == ("ready", [tier()])
+    assert calibration.embedding_limit(config, KEY, "text") is None
+
+
 @pytest.mark.parametrize("format_tag", ["vision-calibration-v1", "vision-calibration-v1/0.22.1"])
 def test_old_release_cache_is_inert_until_fresh_local_measurement(config, monkeypatch, format_tag):
     monkeypatch.setattr(calibration, "__version__", "0.23.0")
@@ -87,7 +127,9 @@ def test_old_release_cache_is_inert_until_fresh_local_measurement(config, monkey
     {"vram": [0, True]}, {"foreground": [0]}, {"foreground": [0.0, 2]},
     {"ram": 2**63}, {"ram": -1}, {"cpu": -0.1}, {"cpu": float("nan")}, {"cpu": True},
     {"tokens": 8191}, {"tokens": 524289}, {"p95": 301}, {"p95": -float("inf")},
-    {"release": 0}, {"release": 5001}, {"recoveries": 18}, {"recoveries": 21}, {"trials": 19},
+    {"release": 5000, "recoveries": 20}, {"trials": 19}, {"slots": True}, {"slots": 1}, {"demand": 2},
+    {"retained": 1}, {"completed": 1}, {"queued": 1}, {"queued": False}, {"backgroundLimit": 1},
+    {"excessDispatches": 1}, {"maxGatewayWaitMs": -1}, {"maxNativeAdmissionMs": float("nan")},
     {"prefill": 1}, {"prefill": False}, {"embedding": 0}, {"embedding": 3}, {"overlap": True},
     {"overlap": 0}, {"reply": "must never be stored"},
 ])
@@ -97,11 +139,30 @@ def test_invalid_tiers(patch):
 
 
 def test_tiers_are_a_prefix_with_a_single_gpu_count():
-    for rows in [[], [tier(), tier()], [tier(), tier(4)], [tier(n) for n in range(2, 9)],
+    for rows in [[], [tier(), tier()], [tier(), tier(4)], [tier(2), tier(3), tier(5)],
+                 [tier(), dict(tier(3), slots=8, demand=6, queued=1)],
                  [tier(), {**tier(3), "vram": [0], "foreground": [0]}],
                  [{**tier(), "vram": [1] * 65, "foreground": [0] * 65}]]:
         with pytest.raises(ValueError):
             calibration.validate_tiers(rows)
+
+
+def test_continuity_is_verified_independently_for_each_binding(config):
+    other = "b" * 64
+    rows = [tier(), dict(tier(), binding=other, cpu=16), tier(3)]
+    calibration.write(config, KEY, rows)
+    assert calibration.read(config, KEY) == ("ready", rows)
+    with pytest.raises(ValueError):
+        calibration.validate_tiers([*rows, dict(tier(4), binding=other)])
+
+
+def test_merge_rechecks_device_count_before_replacing_cache(config):
+    calibration.write(config, KEY, [tier()])
+    before = calibration._cache(config).read_bytes()
+    incompatible = dict(tier(), binding="b" * 64, vram=[128], foreground=[256])
+    with pytest.raises(ValueError):
+        calibration.write(config, KEY, [incompatible])
+    assert calibration._cache(config).read_bytes() == before
 
 
 def test_invalid_data_cannot_replace_cache(config, monkeypatch):
@@ -156,7 +217,9 @@ def test_isolation_requires_the_real_workspace_and_own_marker(tmp_path, monkeypa
     with monkeypatch.context() as patch:
         patch.setattr(os, "getuid", lambda: home.stat().st_uid + 1)
         assert calibration.testing(config) is None
-    for value in ("+3", "00", "７", "3.0", "0", "8", "4\x00", "99", "3e2"):
+    marker.write_text("12")
+    assert calibration.width(root) == 12
+    for value in ("+3", "00", "７", "3.0", "0", "65537", "4\x00", "999999", "3e2"):
         marker.write_text(value, encoding="utf-8")
         assert calibration.width(root) == 1
     data = marker.rename(tmp_path / "redirect")
@@ -210,6 +273,22 @@ def offline(config, tmp_path, monkeypatch):
     package = {"version": calibration.__version__, "generation": "a" * 32}
     monkeypatch.setattr(maintenance_system, "registration", lambda: maintenance_system.Installation(**package))
     return config, package, native
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")
+def test_separate_trials_only_replace_remeasured_bindings(offline):
+    config, _, _ = offline
+    understand = [tier(), tier(3)]
+    verify = [dict(tier(), binding="b" * 64, cpu=16)]
+    calibration.apply(config, KEY, understand, calibration.token(config))
+    calibration.apply(config, KEY, verify, calibration.token(config))
+    assert calibration.read(config, KEY) == ("ready", understand + verify)
+    reduced = [dict(tier(), ram=512)]
+    calibration.apply(config, KEY, reduced, calibration.token(config))
+    assert calibration.read(config, KEY) == ("ready", verify + reduced)
+    other = "c" * 64
+    calibration.apply(config, other, understand, calibration.token(config))
+    assert calibration.read(config, other) == ("ready", understand)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux-only DEB calibration")

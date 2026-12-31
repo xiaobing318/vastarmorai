@@ -9,6 +9,37 @@ from vastarmorai_service_manager import analytics_sampler, resource_models
 from vastarmorai_service_manager.supervisor import Supervisor
 
 
+def test_resource_report_attaches_only_current_scheduling_without_changing_history():
+    main = {"parallelBudget": 0, "parallelForeground": 6, "parallelForegroundWaiting": 1, "parallelActive": 2,
+            "parallelTarget": 0, "parallelLimit": 6, "parallelReasonCode": "foreground_pressure",
+            "parallelReason": "前台需求增加"}
+    embedding = {"parallelBudget": 6, "parallelForeground": 0, "parallelForegroundWaiting": 0,
+                 "parallelBatch": 5, "parallelActive": 0}
+    sync = SimpleNamespace(
+        vision=SimpleNamespace(scheduling=lambda: ("same", {**main, "requests": ["private"]})),
+        embedding=SimpleNamespace(snapshot=lambda: {
+            "embeddingModel": "same", "embeddingProgress": {**embedding, "query": "private"},
+            "_indexedRevision": "private",
+        }),
+    )
+    supervisor = SimpleNamespace(
+        resources=SimpleNamespace(snapshot=lambda cursor: {"samples": [], "cursor": cursor, "stale": False}),
+        materials_sync=sync,
+    )
+    # Cursor polls may contain no new model samples while the scheduler is still changing.
+    assert Supervisor.resource_snapshot(supervisor, "current") == {
+        "samples": [], "cursor": "current", "stale": False,
+        "scheduling": {"main:same": main, "embedding:same": embedding},
+    }
+    sync.vision = None
+    assert Supervisor.resource_snapshot(supervisor)["scheduling"] == {"embedding:same": embedding}
+    sync.embedding.snapshot = lambda: {"embeddingModel": ""}
+    assert "scheduling" not in Supervisor.resource_snapshot(supervisor)
+    supervisor.resources.snapshot = lambda _: {"stale": True}
+    sync.vision = object()
+    assert Supervisor.resource_snapshot(supervisor) == {"stale": True}
+
+
 def test_resource_report_distinguishes_same_name_models_by_source():
     common = {"name": "same", "status": "loaded", "at": 12}
     main = {**common, "generation": "a", "promptTps": 12}

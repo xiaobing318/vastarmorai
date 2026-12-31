@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -62,12 +63,57 @@ class Profile:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerUsage:
+    """Only the verified llama worker's counters can teach the next batch its cost."""
+    vram: tuple[int, ...]
+    rss: int
+    cpu_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class Sample:
     sampled_ns: int
     vram_free: tuple[int, ...]
     ram_free: int
     cpu_cores: float
     cpu_free: float
+    worker: WorkerUsage | None = None
+
+
+class PeakCost:
+    """Per-lane incremental peaks for one model, purpose and input channel."""
+
+    def __init__(self, *, shared_pool=False):
+        self.vram = ()
+        self.ram = self.cpu = 0
+        self._shared = {} if shared_pool else None
+
+    def observe(self, width: int, vram: list[int], ram: int, cpu: float) -> None:
+        # A short batch may finish between samples. Never lower a measured
+        # peak or discard the floor because a particular delta was zero.
+        previous = self.vram or (0,) * len(vram)
+        self.vram = tuple(max(old, math.ceil(new / width)) for old, new in zip(previous, vram, strict=True))
+        self.ram = max(self.ram, math.ceil(ram / width))
+        self.cpu = max(self.cpu, cpu / width)
+        if self._shared is not None:
+            old_ram, old_cpu = self._shared.get(width, (0, 0))
+            self._shared[width] = max(ram, old_ram), max(cpu, old_cpu)
+
+    def estimate(self, width: int, cards: int) -> dict:
+        vram = [max(64 * _MIB, (v * 5 + 3) // 4) * width for v in self.vram or (0,) * cards]
+        if self._shared and 1 in self._shared:
+            # Prefill shares one native thread pool and one mapping of model pages.
+            # Charge the singleton peak once. Only the observed extra cost scales.
+            ram, cpu = self._shared[1]
+            ram_step, cpu_step = 256 * _MIB, 1.0
+            for n, (rss, cores) in self._shared.items():
+                if n > 1:
+                    ram_step = max(ram_step, math.ceil(1.25 * (rss - ram) / (n - 1)))
+                    cpu_step = max(cpu_step, 1.25 * (cores - cpu) / (n - 1))
+            return dict(vram=vram, ram=max(256 * _MIB, ram) + ram_step * (width - 1),
+                        cpu=max(1.0, cpu) + cpu_step * (width - 1))
+        return dict(vram=vram, ram=max(256 * _MIB, (self.ram * 5 + 3) // 4) * width,
+                    cpu=max(1.0, self.cpu * 1.25) * width)
 
 
 def hip_probe() -> int:
@@ -471,26 +517,50 @@ def _siblings(count: int) -> tuple[tuple[int, ...], ...]:
     return tuple(tuple(group) for group in groups.values())
 
 
+class DeviceChanged(ValueError):
+    """The original GPU profile cannot authorize any more submissions."""
+
+
 def _memory(bus: str, total: int) -> int:
     card = _PCI / bus
     if _number(_read(card / "mem_info_vram_total")) != total:
-        raise ValueError("显卡容量已变化")
+        raise DeviceChanged("显卡容量已变化")
     return total - _number(_read(card / "mem_info_vram_used"), total)
 
 
 class Sampler:
     """One owner polls every 250 ms. CPU deltas belong to this instance, never to a thread pool."""
 
-    def __init__(self, profile: Profile):
+    def __init__(self, profile: Profile, worker: tuple[int, int, float] | None = None):
         self.profile = profile
+        self.worker = worker
         self._previous = None
+
+    def _usage(self):
+        if self.worker is None:
+            return None
+        _, pid, created = self.worker
+        try:
+            process = psutil.Process(pid)
+            if process.create_time() != created:
+                raise DeviceChanged("推理进程已变化")
+            with process.oneshot():
+                cpu = process.cpu_times()
+                rss = process.memory_info().rss
+            # allocation rechecks process identity on both sides of the KFD read.
+            return WorkerUsage(allocation(self.worker, self.profile.pci), rss, cpu.user + cpu.system)
+        except (psutil.Error, OSError, ValueError) as exc:
+            raise DeviceChanged("无法核实推理进程资源计数") from exc
 
     def sample(self) -> Sample:
         previous, self._previous = self._previous, None
         now = time.monotonic_ns()
         try:
-            if self.profile.card_fingerprint != _card_fingerprint(self.profile.pci):
-                raise ValueError("显卡身份已变化，请重新校准")
+            try:
+                if self.profile.pci and self.profile.card_fingerprint != _card_fingerprint(self.profile.pci):
+                    raise DeviceChanged("显卡身份已变化，请重新验证资源配置")
+            except (OSError, UnicodeError) as exc:
+                raise DeviceChanged("无法核实显卡身份") from exc
             devices = zip(self.profile.pci, self.profile.vram_total, strict=True)
             vram = tuple(_memory(bus, size) for bus, size in devices)
             ram, quotas = _cgroup_limits(psutil.virtual_memory().available)
@@ -512,7 +582,8 @@ class Sampler:
                                for group in groups)
                     for group, (quota, used) in quotas.items():
                         free = min(free, max(0.0, quota - (used - old_quotas[group][1]) / (elapsed * 1e6)))
+            usage = self._usage()
             self._previous = now, busy, quotas
-            return Sample(now, vram, ram, capacity, free)
+            return Sample(now, vram, ram, capacity, free, usage)
         except (OSError, psutil.Error, UnicodeError) as exc:
             raise ValueError("读取主机或显卡资源失败") from exc

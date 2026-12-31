@@ -6,7 +6,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from inspect import signature
 from itertools import islice
 from pathlib import Path
@@ -20,6 +20,7 @@ from vastarmorai_mcp_materials.embedding_client import (
 
 from ..request_gate import Writes
 from . import vector_cache
+from .embedding_capacity import EmbeddingCapacity, _Pause
 from .repository import Repository
 
 _LOG = logging.getLogger(__name__)
@@ -27,24 +28,35 @@ _BUSY_DELAYS = (1, 2, 4)  # Quarter-second cancellation checks before the normal
 
 type Reporter = Callable[[str, int, int, str], None]
 type Cancelled = Callable[[], bool]
-type Parallelism = Callable[[int], int] | Callable[[], int] | None
+type Parallelism = EmbeddingCapacity | Callable[[int], int] | Callable[[], int] | None
 
 
-def _width(parallelism: Parallelism, limit: int) -> int:
+def _width(parallelism: Parallelism, limit: int, *, image: bool = False) -> int:
     """Select a measured width for the actual number of usable inputs."""
-    if limit <= 1 or parallelism is None:
+    if not limit or parallelism is None:
         return min(1, limit)
-    try:
-        signature(parallelism).bind(limit)
-    except TypeError:  # Legacy zero-argument ceilings described all smaller widths.
-        value = parallelism()
-        return min(limit, value) if type(value) is int and value > 0 else 1
-    value = parallelism(limit)
+    if isinstance(parallelism, EmbeddingCapacity):
+        value = parallelism(limit, image=image)
+    else:
+        try:
+            signature(parallelism).bind(limit)
+        except TypeError:
+            value = parallelism()
+            if type(value) is int:
+                value = min(limit, value)
+        else:
+            value = parallelism(limit)
+    if type(value) is int and value == 0:
+        raise _Pause
     return value if type(value) is int and 1 <= value <= limit else 1
 
 
-class _Pause(Exception):
-    """The foreground, a new publication, or shutdown takes priority."""
+def _wave(parallelism: Parallelism, count: int):
+    return parallelism.wave(count) if isinstance(parallelism, EmbeddingCapacity) else nullcontext()
+
+
+def _sending(parallelism: Parallelism, count: int):
+    return parallelism.request(count) if isinstance(parallelism, EmbeddingCapacity) else nullcontext()
 
 
 class InferenceFailed(RuntimeError):
@@ -57,6 +69,34 @@ def _background_timeout(settings: EmbeddingSettings, dispatched: int) -> float:
     if remaining <= 0:
         raise TimeoutError("后台嵌入请求已超过本批时限")
     return remaining
+
+
+def _text_batch(settings, prompts, send, parallelism, cancelled, log, *, source="official"):
+    """Use one bounded native array and one deadline for either document source."""
+    dispatched = time.monotonic_ns()
+
+    def trace(event: str) -> None:
+        log.debug(f"materials-index {event} monotonic_ns=%d pid={settings.pid} batch={dispatched} "
+                  f"kind=text count={len(prompts)} source={source}",
+                  dispatched if event == "dispatch" else time.monotonic_ns())
+
+    with _wave(parallelism, len(prompts)):
+        trace("dispatch")
+        try:
+            with observe_cancelled(cancelled), observe_request(trace), _sending(parallelism, len(prompts)):
+                rows = send(settings, prompts, timeout=_background_timeout(settings, dispatched))
+            if len(rows) != len(prompts):
+                raise ValueError("嵌入服务响应数量无效")
+        except _Pause:
+            trace("deferred")
+            raise
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+            trace("interrupted")
+            # A timeout does not prove the accelerator stopped. Its lifecycle
+            # owner must revoke this identity and wait for process exit.
+            raise InferenceFailed(f"嵌入请求失败 ({type(exc).__name__})") from exc
+        trace("complete")
+        return rows
 
 
 @contextmanager
@@ -89,12 +129,6 @@ def _refresh(repository: Repository, settings: EmbeddingSettings, cancelled: Can
     report("building", len(completed), total, "")
     pending = (key for key in target.prompts if key not in completed)
 
-    def trace(event: str) -> None:
-        # A socket may belong to monitoring. Bind transport timestamps to
-        # this index batch without logging any input or request identifiers.
-        log.debug(f"materials-index {event} monotonic_ns=%d pid={settings.pid} batch={dispatched} "
-                  f"kind=text count={len(keys)}", dispatched if event == "dispatch" else time.monotonic_ns())
-
     while len(completed) < total:
         if cancelled() or repository.head().revision != revision:
             raise _Pause
@@ -106,19 +140,7 @@ def _refresh(repository: Repository, settings: EmbeddingSettings, cancelled: Can
         # only after the final width check so a downgrade cannot skip keys.
         keys = list(islice(pending, _width(parallelism, proposed)))
         prompts = [target.prompts[key] for key in keys]
-        dispatched = time.monotonic_ns()
-        trace("dispatch")
-        try:
-            with observe_cancelled(cancelled), observe_request(trace):
-                rows = request_embeddings(settings, prompts, timeout=_background_timeout(settings, dispatched))
-            if len(rows) != len(keys):
-                raise ValueError("嵌入服务响应数量无效")
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
-            trace("interrupted")
-            # A client timeout does not imply that the accelerator has stopped.
-            # The lifecycle owner revokes the identity and waits for process exit.
-            raise InferenceFailed(f"嵌入请求失败 ({type(exc).__name__})") from exc
-        trace("complete")
+        rows = _text_batch(settings, prompts, request_embeddings, parallelism, cancelled, log)
         for key, vector in zip(keys, rows, strict=True):
             with _commit(repository, revision, writes, cancelled):
                 vector_cache.put(path, target, generation, key, vector)

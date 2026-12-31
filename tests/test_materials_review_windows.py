@@ -176,6 +176,25 @@ def worker(gallery):
                            dispatch=SimpleNamespace(ocr=AsyncMock()))
 
 
+@pytest.mark.parametrize("initial", [0, 4])
+async def test_zero_width_before_or_after_decode_keeps_the_original_queue(worker, gallery, monkeypatch, initial):
+    repo, _, urls = gallery
+    remaining = initial
+    worker.capacity.width = lambda _: remaining
+
+    def decode(data):
+        nonlocal remaining
+        remaining -= 1
+        return "image"
+
+    monkeypatch.setattr(vision_model, "raster", decode)
+    with pytest.raises(_Pause):
+        await vision_ocr.batch(worker, None)
+    assert remaining == 0 and worker._batch == 0 and _progress(repo) == (0, 4)
+    worker.dispatch.ocr.assert_not_awaited()
+    assert reviews.next_image(repo, MODEL)["url"] == urls[0]
+
+
 async def test_wave_maps_decode_and_transcription_errors_back_to_their_inputs(worker, gallery, monkeypatch):
     repo, _, urls = gallery
     thread = get_ident()
@@ -227,6 +246,22 @@ async def test_paused_wave_keeps_only_the_completed_prefix(worker, gallery, monk
     worker.dispatch.ocr.return_value = ["恢复", "重新识别", "完成"]
     assert await vision_ocr.batch(worker, None)
     assert [row["text"] for row in reviews.listing(repo)["items"]] == ["完成", "恢复", "重新识别", "完成"]
+
+
+async def test_zero_quota_after_submission_still_saves_sent_ocr_prefix(worker, gallery, monkeypatch):
+    repo, _, urls = gallery
+    monkeypatch.setattr(vision_model, "raster", lambda data: "image")
+
+    async def finish_sent(*args, **kwargs):
+        worker.capacity.width = lambda _: 0
+        return ["第一张", "第二张", _Pause(), _Pause()]
+
+    worker.dispatch.ocr.side_effect = finish_sent
+    with pytest.raises(_Pause):
+        await vision_ocr.batch(worker, None)
+    assert worker._batch == 2 and _progress(repo) == (2, 2)
+    assert [row["text"] for row in reviews.listing(repo)["items"]] == ["第一张", "第二张"]
+    assert reviews.next_image(repo, MODEL)["url"] == urls[2]
 
 
 async def test_wave_rechecks_publication_before_saving_each_transcription(worker, gallery, monkeypatch):

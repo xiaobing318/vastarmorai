@@ -30,7 +30,7 @@ def test_bad_live_deadline_is_rejected_before_any_test_setup(monkeypatch, hours,
 
 @pytest.mark.parametrize(("remove", "extra"), [
     ("--browser", []), ("--calibrate", []), ("--package", []), ("--sha256", []),
-    ("--calibrate", ["--calibrate", "8"]), (None, ["--calibration-ticket", "report"]),
+    ("--calibrate", ["--calibrate", "65537"]), (None, ["--calibration-ticket", "report"]),
 ])
 def test_incomplete_calibration_never_starts(monkeypatch, remove, extra):
     args = _argv()
@@ -316,22 +316,30 @@ def test_calibration_records_only_explicit_purposes_and_preserves_failure(tmp_pa
     events = []
     proof = {"calibrationByWave": [["private-binding"]]}
 
-    def probe_wave(client, address, key, service, logs, width, *, prefill, purpose, model):
+    def probe_wave(client, address, key, service, logs, width, *, prefill=False, early=False, purpose, model,
+                   attempt_bindings=None):
         assert address == gateway and service == runtime and width == 2
         assert not key and model == "model"
+        if early:
+            assert not prefill and attempt_bindings is None
+            events.append("early")
+        else:
+            attempt_bindings.add("private-binding")
         if purpose == "verify":
             raise ValueError("incomplete proof")
         return proof
 
-    session = SimpleNamespace(record=lambda *values: events.append(values), failed=lambda n: events.append(n))
+    session = SimpleNamespace(record=lambda *values: events.append(values),
+                              failed=lambda n, **kw: events.append((n, kw)))
     args = SimpleNamespace(session=session, model="model")
     monkeypatch.setattr(live.materials_live, "_runtime", lambda *_: (None, runtime))
     monkeypatch.setattr(live.materials_latency, "wave_preemption", probe_wave)
     commands = ("latency wave 2\nlatency prefill 2 understand\nlatency wave 2 understand\n"
-                "latency wave 2 verify\nquit\n")
+                "latency early 2 understand\nlatency wave 2 verify\nquit\n")
     monkeypatch.setattr(live.sys, "stdin", StringIO(commands))
     live._browser(None, gateway, db, "private-password", args)
-    assert events == [(2, True, proof), (2, False, proof), 2]
+    assert events == [(2, True, proof), (2, False, proof), "early",
+                      (2, dict(bindings={"private-binding"}, purpose="verify"))]
     report = capsys.readouterr().out
     assert "incomplete proof" in report
     assert "private-password" not in report and "private-binding" not in report

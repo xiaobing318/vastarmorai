@@ -22,6 +22,7 @@ from .materials import (
 )
 from .terms import _URL, _normalise
 from .fragment_scope import frame_key, serving_copy, unavailable_frames
+from .semantic_activity import SemanticAttempt
 
 
 def _link_key(url: str) -> str:
@@ -184,6 +185,11 @@ class DatabaseIndex(MaterialIndex):
         self._cache = vector_store.cache_path(self.path)
         self._ready: _ReadyIndex | None = None
         self._building: vector_store.Manifest | None = None
+        self.search_parallel = self._search_capacity(current_embedding(settings))
+
+    @staticmethod
+    def _search_capacity(embedding) -> int:
+        return embedding.parallel if embedding and embedding.parallel else 4
 
     def search_knowledge(self, query: str = "", limit: int | None = None) -> dict:
         from .knowledge import search
@@ -206,6 +212,7 @@ class DatabaseIndex(MaterialIndex):
         # Loading and verification happen on the lifespan worker. Queries take
         # an immutable reference or use lexical retrieval without waiting.
         settings = current_embedding(self.settings)
+        self.search_parallel = self._search_capacity(settings)
         if not settings or (snapshot.version, snapshot.epoch) != (head.active, head.epoch):
             self._ready = self._building = None
             return
@@ -244,6 +251,8 @@ class DatabaseIndex(MaterialIndex):
         deadline = scope.semantic_deadline
         if time.monotonic() >= deadline:
             return lexical
+        attempt = SemanticAttempt(deadline)
+        scored, matches = 0, {}
         try:
             settings = current_embedding(self.settings)
             if (not settings or retrieval.model_key(settings) != ready.model
@@ -251,11 +260,9 @@ class DatabaseIndex(MaterialIndex):
                 return lexical
 
             def score(paths: Iterable[str]) -> dict[str, float]:
+                nonlocal scored, matches
                 prompt = retrieval.query_prompt(scope.text, settings)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("向量评分超时")
-                vector, = request_embeddings(settings, [prompt], timeout=remaining)
+                vector = attempt.request(request_embeddings, settings, prompt)
                 eligible = tuple(paths)
                 scores = retrieval.vector_scores(vector, eligible, ready.vectors, deadline=deadline)
                 images = {}
@@ -264,15 +271,18 @@ class DatabaseIndex(MaterialIndex):
                     images = knowledge_vectors.official_scores(
                         self.settings, revision, vector, eligible, snapshot.official, deadline,
                     )
-                return retrieval.qualified_scores(scores, images, settings)
+                scored, matches = len(scores), retrieval.qualified_scores(scores, images, settings)
+                return matches
 
             # Already thresholded per modality. A lower image score must survive rank fusion.
             hits = retrieval.hybrid_hits(candidates, scope, lexical, score, 0, deadline=deadline)
             if (time.monotonic() < deadline and self._ready is ready and ready.stamp == vector_store.stamp(self._cache)
                     and settings == current_embedding(self.settings) and time.monotonic() < deadline):
+                attempt.accept(scored, matches)
                 return hits
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError, RecursionError):
             pass
+        attempt.discard()
         preview_candidates.scores().clear()
         return lexical
 

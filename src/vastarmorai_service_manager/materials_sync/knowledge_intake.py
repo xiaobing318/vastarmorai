@@ -661,7 +661,7 @@ class Intake(knowledge_batch.BatchQueue):
                 self._preempt(db)
             self.generation += 1
 
-    def next_job(self, *, defer_inference: bool = False) -> dict | None:
+    def next_job(self, *, defer_inference: bool = False, cooling=()) -> dict | None:
         """During rotation, handle safety actions first and finish fully staged work."""
         if not self.path.exists():
             return None
@@ -670,28 +670,35 @@ class Intake(knowledge_batch.BatchQueue):
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT jobs.*,batch AS batchId FROM jobs LEFT JOIN batch_jobs ON job=id "
                              "WHERE status IN ('queued','running') "
+                             "AND (action<>'enrich' OR id NOT IN (SELECT value FROM json_each(?))) "
                              "AND (NOT ? OR action IN ('withdraw','revoke','reject') OR "
                              "(status='running' AND action IN ('import','enrich','reprocess') "
                              "AND done=total AND done>0)) ORDER BY CASE "
                              "WHEN action IN ('withdraw','revoke','reject') THEN 0 "
                              "WHEN action='enrich' THEN 3 "
                              "WHEN action='reprocess' OR json_extract(args,'$.replacement') THEN 2 "
-                             "ELSE 1 END, jobs.rowid LIMIT 1", (defer_inference,)).fetchone()
-            if not row:
-                return None
-            uid = row["id"]
-            items = [json.loads(item[0]) for item in db.execute(
-                "SELECT item FROM pieces WHERE job=? AND changed=1 ORDER BY rowid", (uid,))]
-            args = json.loads(row["args"])
-            token = self._running.setdefault(uid, secrets.token_hex(16))
-            if row["status"] == "queued" or args.get("claim") != token:
-                # A restarted supervisor takes a new lease, retaining durable work including gaps.
-                args["claim"] = token
-                args.setdefault("ready", [item["id"] for item in items[:row["done"]]])
-                db.execute("UPDATE jobs SET status='running',updated=?,args=? WHERE id=?",
-                           (time.time(), _encode(args), uid))
-            return {**{k: row[k] for k in ("id", "action", "dataset", "baseRevision", "done", "batchId")},
-                    "token": token, "items": items, **args}
+                             "ELSE 1 END, jobs.rowid LIMIT 1", (_encode(list(cooling)), defer_inference)).fetchone()
+            return self._take(db, row) if row else None
+
+    @staticmethod
+    def _items(db, uid):
+        return [json.loads(item[0]) for item in db.execute(
+            "SELECT item FROM pieces WHERE job=? AND changed=1 ORDER BY rowid", (uid,))]
+
+    def _take(self, db, row, items=None):
+        uid = row["id"]
+        if items is None:
+            items = self._items(db, uid)
+        args = json.loads(row["args"])
+        token = self._running.setdefault(uid, secrets.token_hex(16))
+        if row["status"] == "queued" or args.get("claim") != token:
+            # A restarted supervisor takes a new lease, retaining durable work including gaps.
+            args["claim"] = token
+            args.setdefault("ready", [item["id"] for item in items[:row["done"]]])
+            db.execute("UPDATE jobs SET status='running',updated=?,args=? WHERE id=?",
+                       (time.time(), _encode(args), uid))
+        return {**{k: row[k] for k in ("id", "action", "dataset", "baseRevision", "done", "batchId")},
+                "token": token, "items": items, **args}
 
     def cancelled(self, job: dict) -> bool:
         return self._running.get(job["id"]) != job["token"]
@@ -784,10 +791,13 @@ class Intake(knowledge_batch.BatchQueue):
                 loaded.update(frameSet=reader.manifest, _frames=reader)
         return loaded
 
-    def window(self, job: dict, width: int) -> list[int]:
-        """Always take the oldest hole, then nearby costs. Bound original bytes before decoding."""
+    @staticmethod
+    def _waiting(job: dict, width: int) -> list[int]:
+        """Always take the oldest hole, then nearby costs."""
         first = job["done"]
-        if width <= 1 or first + 1 == len(job["items"]):
+        if width <= 0 or first == len(job["items"]):
+            return []
+        if width == 1 or first + 1 == len(job["items"]):
             return [first]
         items, ready = job["items"], set(job["ready"])
         costs = job.get("costs", {})
@@ -799,7 +809,14 @@ class Intake(knowledge_batch.BatchQueue):
         kind, count = cost(first)
         waiting = [i for i in range(first, len(items)) if items[i]["id"] not in ready]
         waiting.sort(key=lambda i: (cost(i)[0] != kind, abs(cost(i)[1] - count)))
-        window = waiting[:width]
+        return waiting[:width]
+
+    def window(self, job: dict, width: int) -> list[int]:
+        """Bound original bytes before decoding, including attached images."""
+        window = self._waiting(job, width)
+        if len(window) < 2:
+            return window
+        items = job["items"]
         budget = 2 * MAX_BYTES
         if job["action"] == "import":
             with self._db() as db:
@@ -812,14 +829,53 @@ class Intake(knowledge_batch.BatchQueue):
                 if budget < 0:
                     return window[:max(pos, 1)]
         elif job["action"] in ("enrich", "reprocess"):
-            try:
-                groups = knowledge_store.batches(self.repository, [items[i]["id"] for i in window],
-                                                  self.repository.head().revision, max_bytes=budget)
-            except catalog.StaleRevision:
-                # Revalidate the oldest piece individually, never charge a sibling for a stale source.
-                return [first]
-            return window[:len(groups[0])]
+            return window[:self._budget([items[i]["id"] for i in window])]
         return window
+
+    def _budget(self, ids: list[str]) -> int:
+        # Release the queue before querying the catalogue. A stale sibling must
+        # be checked by its own claim, never charged to the oldest original.
+        try:
+            groups = knowledge_store.batches(self.repository, ids, self.repository.head().revision,
+                                              max_bytes=2 * MAX_BYTES)
+        except catalog.StaleRevision:
+            return 1
+        return len(groups[0])
+
+    def readings(self, job: dict, width: int, cooling) -> list[tuple[dict, int]]:
+        """Fill spare lanes only with independent enrichments. Never share a publication claim."""
+        if job["action"] != "enrich" or job.get("retryReading") or job.get("replacement"):
+            return [(job, i) for i in self.window(job, width)]
+        selected = [(job, i) for i in self._waiting(job, width)]
+        if 0 < len(selected) < width:
+            owners = {item["id"] for item in job["items"]}
+            batches = {job.get("batchId")}
+            with self._db() as db:
+                if self._claim(db, job) is None:
+                    raise CancelledError
+                rows = db.execute(
+                    "SELECT jobs.*,batch AS batchId FROM jobs LEFT JOIN batch_jobs ON job=id "
+                    "WHERE status IN ('queued','running') AND action='enrich' AND done<total "
+                    "AND jobs.rowid>(SELECT rowid FROM jobs WHERE id=?) "
+                    "AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY jobs.rowid LIMIT ?",
+                    (job["id"], _encode(list(cooling)), width - len(selected))).fetchall()
+                for row in rows:
+                    args = json.loads(row["args"])
+                    if args.get("retryReading") or args.get("replacement"):
+                        break
+                    items = self._items(db, row["id"])
+                    ids = {item["id"] for item in items}
+                    if owners & ids or row["batchId"] and row["batchId"] in batches:
+                        break
+                    owners.update(ids)
+                    batches.add(row["batchId"])
+                    peer = self._take(db, row, items)
+                    selected.extend((peer, i) for i in self._waiting(peer, width - len(selected)))
+                    if len(selected) == width:
+                        break
+        if len(selected) < 2:
+            return selected
+        return selected[:self._budget([owner["items"][i]["id"] for owner, i in selected])]
 
     @staticmethod
     def _progress(db, job, args, message, removed=()):
@@ -964,15 +1020,19 @@ class Intake(knowledge_batch.BatchQueue):
                     args["policy"] = policy
                     db.execute("UPDATE jobs SET status='failed',message=?,updated=?,args=? WHERE id=?",
                                (error[:512], time.time(), _encode(args), uid))
+                    db.commit()
                     self._running.pop(uid, None)
                     self.generation += 1
                     return 0
             if removed:
-                # A stale index in this wave must never name a different sibling.
-                self._running.pop(uid, None)
                 args.pop("claim", None)
-                self.generation += 1
             self._progress(db, job, args, "模型处理暂未完成，将自动重试" if delay else "已隔离失败条目", removed)
+            if removed:
+                # Keep the same claim on rollback so the pending charge can retry.
+                # After commit, stale indices must never name different siblings.
+                db.commit()
+                self._running.pop(uid, None)
+                self.generation += 1
         return delay
 
     def finish(self, job: dict, error: str = "") -> None:

@@ -23,6 +23,7 @@ from vastarmorai_mcp_materials.knowledge_verify import (
 
 from .. import lifecycle_gate
 from . import pixel_access, vision_model as model
+from .slot_leases import ReaderLease
 from .pipeline import markdown_history, projection
 
 if TYPE_CHECKING:
@@ -114,7 +115,7 @@ def _prepare(repository, payload: dict, *, permits=access.NONE) -> tuple[str, by
     part = item["fragments"][payload["index"]]
     if (not 0 < len(facts) <= FACT_LIMIT or any(len(text) > _MAX_TEXT for text in facts)
             or sum(map(len, facts)) > FACT_CHARACTER_LIMIT
-            or not _DECODING.acquire(blocking=False)):
+            or not _DECODING.acquire(timeout=max(0, payload["deadline"] - time.monotonic() - 5))):
         raise ValueError("原件暂不可用")
     try:
         data, related = knowledge_store.original(repository, identifier, revision=revision)
@@ -212,35 +213,51 @@ async def _infer(manager: Supervisor, request: Request, payload: dict,
         else:
             permits = await asyncio.to_thread(pixel_access.current, scheduler, payload["revision"])
             prompt, image, count = await asyncio.to_thread(_prepare, repository, payload, permits=permits)
-    async with model.connection(sampler) as client:
-        async with asyncio.timeout(deadline - time.monotonic() - 5):
-            slots = await model.slots(client)
-            free = [slot for slot, used in slots.items() if not used]
-            if not free or not await ready():
-                return None
-        slot = max(free)
-        task = asyncio.create_task(model.complete(client, slot, prompt, image, max_tokens=128, json_object=True))
-        try:
+    lease = ReaderLease(manager, generation) if hasattr(manager, "_live_key") else None
+    try:
+        async with model.connection(sampler) as client:
             async with asyncio.timeout(deadline - time.monotonic() - 5):
-                while not task.done():
-                    done, _ = await asyncio.wait([task], timeout=.1)
-                    if not done and not await ready():
+                while True:
+                    slots = await model.slots(client)
+                    if not await ready():
                         return None
-                reply = json.loads(task.result(), object_pairs_hook=model._object if selecting else None)
-                selected = selection(reply, count)
-        finally:
-            task.cancel()
-            # A closed response stream does not mean the GPU released its slot.
-            released = False
+                    if not lease:
+                        free = [slot for slot, used in slots.items() if not used]
+                        if not free:
+                            return None
+                        slot = max(free)
+                        break
+                    slot = await lease.acquire(worker, sampler.name, slots)
+                    if slot >= 0:
+                        if await model.resident(sampler) != worker or not await ready():
+                            return None
+                        break
+                    await asyncio.sleep(.05)
+            task = asyncio.create_task(model.complete(client, slot, prompt, image, max_tokens=128, json_object=True))
             try:
-                async with asyncio.timeout(deadline - time.monotonic()):
-                    await asyncio.gather(task, return_exceptions=True)
-                    await model.released(client, slot)
-                    released = True
+                async with asyncio.timeout(deadline - time.monotonic() - 5):
+                    while not task.done():
+                        done, _ = await asyncio.wait([task], timeout=.1)
+                        if not done and not await ready():
+                            return None
+                    reply = json.loads(task.result(), object_pairs_hook=model._object if selecting else None)
+                    selected = selection(reply, count)
             finally:
-                if not released:
-                    scheduler.vision.unreleased = True
-                    scheduler.log.warning("未能确认核读槽位释放，已暂停核读和后台视觉推理")
+                task.cancel()
+                # A closed response stream does not mean the GPU released its slot.
+                released = False
+                try:
+                    async with asyncio.timeout(deadline - time.monotonic()):
+                        await asyncio.gather(task, return_exceptions=True)
+                        await model.released(client, slot)
+                        released = True
+                finally:
+                    if not released:
+                        scheduler.vision.unreleased = True
+                        scheduler.log.warning("未能确认核读槽位释放，已暂停核读和后台视觉推理")
+    finally:
+        if lease:
+            await lease.close(abandon=scheduler.vision.unreleased)
     async with asyncio.timeout(deadline - time.monotonic()):
         if await model.resident(sampler) == worker and await ready():
             if selecting and (await asyncio.to_thread(statements) != approved or not await ready()):
@@ -277,7 +294,8 @@ def _route(manager: Supervisor, *, selecting: bool) -> Route:
         except ValueError:
             return Response(status_code=400)
         scheduler = manager.materials_sync
-        if not _active(manager, name, generation) or not scheduler.embedding.vision_allowed(reserve=True):
+        exclusive = not hasattr(manager, "_live_key")
+        if not _active(manager, name, generation) or exclusive and not scheduler.embedding.vision_allowed(reserve=True):
             scheduler.log.info("%s 降级 0ms 服务忙碌或暂不可用", label)
             return Response(status_code=204)
         started = time.monotonic()
@@ -293,7 +311,8 @@ def _route(manager: Supervisor, *, selecting: bool) -> Route:
             # Never include the private request, model output or exception message.
             scheduler.log.debug("%s降级 (%s)", label, type(exc).__name__)
         finally:
-            scheduler.embedding.release_vision()
+            if exclusive:
+                scheduler.embedding.release_vision()
             # An explicit empty selection and an unavailable model have different retrieval semantics.
             count = f" 选中 {len(selected)} 项" if selected is not None else ""
             scheduler.log.info("%s %s %dms%s", label, outcome, round((time.monotonic() - started) * 1000), count)

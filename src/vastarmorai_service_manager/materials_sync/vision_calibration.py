@@ -17,12 +17,15 @@ from vastarmorai_mcp_runtime.paths import checked_path, home_lease
 from .. import __version__, lifecycle_gate, maintenance_system, state
 from ..config import load_config
 from ..deployment_paths import catalog_profiles
+from .slot_policy import background_limit
 
 
-_FORMAT = "vision-calibration-v1"
+_FORMAT = "vision-calibration-v2"
+MAX_WIDTH = 65536
 _KEY = re.compile("[0-9a-f]{64}")
-_FIELDS = {"bindings", "width", "vram", "foreground", "ram", "cpu", "tokens", "p95", "release",
-           "recoveries", "trials", "prefill", "embedding", "overlap"}
+_FIELDS = {"binding", "width", "vram", "foreground", "ram", "cpu", "tokens", "p95", "trials", "prefill",
+           "overlap", "slots", "demand", "retained", "completed", "queued", "backgroundLimit",
+           "excessDispatches", "maxGatewayWaitMs", "maxNativeAdmissionMs"}
 _LIMIT = 64 * 1024
 
 
@@ -88,7 +91,7 @@ def testing(config_path: Path) -> Path | None:
                 or home != root / "stack/home" or not re.fullmatch("knowledge-live-[a-z0-9_]+", root.name)
                 or any(p.lstat().st_uid != os.getuid() for p in (root, home.parent, home))):
             return None
-        _private(root / "calibration-width", 3)
+        _private(root / "calibration-width", 7)
         return root
     except (OSError, ValueError):
         return None
@@ -96,10 +99,12 @@ def testing(config_path: Path) -> Path | None:
 
 def width(root: Path) -> int:
     try:
-        value = read_private_bytes(root / "calibration-width", 3)
+        value = read_private_bytes(root / "calibration-width", 7)
     except (OSError, ValueError):
         return 1
-    return int(value) if re.fullmatch(rb"[1-7](?:\r?\n)?", value) else 1
+    if re.fullmatch(rb"[1-9][0-9]{0,4}(?:\r?\n)?", value) and int(value) <= MAX_WIDTH:
+        return int(value)
+    return 1
 
 
 def _integer(value, minimum=0, maximum=2**63 - 1) -> bool:
@@ -110,27 +115,39 @@ def _number(value) -> bool:
     return (type(value) is float and math.isfinite(value)) or _integer(value, -(2**63))
 
 
+def queue_counts(width: int, slots: int, demand: int) -> dict[str, int]:
+    """Use the same full pressure for prefill and generation, even at lower calibration widths."""
+    if (not _integer(slots, 1, MAX_WIDTH) or not _integer(width, 1, background_limit(slots, 0))
+            or not _integer(demand, 1, slots) or demand != min(slots, (5 * slots + 7) // 8 + 1)):
+        raise ValueError("校准宽度、原生槽数或前台压力不符合校准条件")
+    return dict(retained=width, completed=width, queued=max(0, width + demand - slots),
+                backgroundLimit=background_limit(slots, demand), excessDispatches=0)
+
+
 def validate_tiers(tiers: list[dict]) -> None:
-    """Only an unbroken prefix of passing trials may increase the single-lane default."""
-    if type(tiers) is not list or not 1 <= len(tiers) <= 6:
+    """A measured ceiling requires an unbroken prefix of passing trials for the same model."""
+    if type(tiers) is not list or not 1 <= len(tiers) < MAX_WIDTH:
         raise ValueError("缺少有效的校准档位")
     count = 0
-    previous = None
-    for n, row in enumerate(tiers, 2):
-        if (type(row) is not dict or row.keys() != _FIELDS or not _integer(row["width"], n, n)
+    previous = {}
+    for row in tiers:
+        if (type(row) is not dict or row.keys() != _FIELDS or not _integer(row["width"], 2, MAX_WIDTH)
                 or not _integer(row["ram"]) or not _number(row["cpu"]) or row["cpu"] < 0
-                or not _integer(row["tokens"], 8192, 524288) or not _integer(row["embedding"], 1, n)
+                or not _integer(row["tokens"], 8192, 524288)
                 or not _number(row["p95"]) or row["p95"] > 300
-                or not _number(row["release"]) or not 0 < row["release"] <= 5000
-                or not _integer(row["recoveries"], 19, 20) or not _integer(row["trials"], 20, 20)
+                or not _integer(row["trials"], 20, 20)
+                or any(not _number(row[k]) or row[k] < 0 for k in ("maxGatewayWaitMs", "maxNativeAdmissionMs"))
                 or row["prefill"] is not True or row["overlap"] is not False):
-            raise ValueError("校准档位不连续或未通过资源和抢占验收")
-        bindings = row["bindings"]
-        if (type(bindings) is not list or not 1 <= len(bindings) <= 128
-                or any(type(v) is not str or not _KEY.fullmatch(v) for v in bindings)
-                or bindings != sorted(set(bindings)) or previous is not None and not previous.issuperset(bindings)):
+            raise ValueError("校准档位未通过资源或前台延迟验收")
+        expected = queue_counts(row["width"], row["slots"], row["demand"])
+        if (row["slots"] != tiers[0]["slots"]
+                or any(not _integer(row[k], n, n) for k, n in expected.items())):
+            raise ValueError("后台自然完成、前台排队或停派记录不符合校准条件")
+        binding = row["binding"]
+        if (type(binding) is not str or not _KEY.fullmatch(binding)
+                or row["width"] != previous.get(binding, 1) + 1):
             raise ValueError("校准阶段或档位未经连续验证")
-        previous = set(bindings)
+        previous[binding] = row["width"]
         for name in ("vram", "foreground"):
             values = row[name]
             if (type(values) is not list or not 1 <= len(values) <= 64 or count and len(values) != count
@@ -151,11 +168,39 @@ def _cache(config: Path) -> Path:
 def _document(path: Path) -> dict:
     """Check ownership separately so a fresh calibration can replace this profile's stale cache."""
     data = read_private(path, _LIMIT)
-    if (data.keys() != {"cache", "profile", "key", "tiers"}
-            or not isinstance(data["cache"], str) or data["cache"].partition("/")[0] != _FORMAT
-            or data["profile"] != path.parent.name):
+    fields = {"cache", "profile", "key", "tiers"}
+    tag = data.get("cache")
+    # A v1 file can be replaced by its owner but can never grant capacity.
+    if (not isinstance(tag, str) or data.get("profile") != path.parent.name
+            or not (tag.partition("/")[0] == _FORMAT and data.keys() == fields | {"embedding"}
+                    or tag.partition("/")[0] == "vision-calibration-v1" and data.keys() == fields)):
         raise ValueError("校准缓存归属不明")
     return data
+
+
+def _validate_embedding(record: dict) -> None:
+    if record == {}:
+        return
+    if (type(record) is not dict or record.keys() != {"key", "limits"}
+            or type(record["key"]) is not str or not _KEY.fullmatch(record["key"])
+            or type(record["limits"]) is not dict or not record["limits"]
+            or not record["limits"].keys() <= {"text", "image"}
+            or not all(_integer(n, 2, MAX_WIDTH) for n in record["limits"].values())):
+        raise ValueError("嵌入校准记录无效")
+
+
+def embedding_limit(config_path: Path, key: str, channel: str) -> int | None:
+    """Missing or mismatched evidence leaves this channel in automatic mode."""
+    try:
+        data = _document(_cache(config_path))
+        if data["cache"] == f"{_FORMAT}/{__version__}":
+            record = data["embedding"]
+            _validate_embedding(record)
+            if record and record["key"] == key:
+                return record["limits"].get(channel)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
 
 
 def read(config_path: Path, key: str) -> tuple[str, list[dict]]:
@@ -163,7 +208,11 @@ def read(config_path: Path, key: str) -> tuple[str, list[dict]]:
         return "invalid", []
     try:
         data = _document(_cache(config_path))
-        if data["cache"] != f"{_FORMAT}/{__version__}" or data["key"] != key:
+        if data["cache"] != f"{_FORMAT}/{__version__}":
+            return "invalid", []
+        if data["tiers"] == [] and data["key"] is None:
+            return "missing", []
+        if data["key"] != key:
             return "invalid", []
         validate_tiers(data["tiers"])
     except FileNotFoundError:
@@ -173,14 +222,37 @@ def read(config_path: Path, key: str) -> tuple[str, list[dict]]:
     return "ready", data["tiers"]
 
 
-def write(config_path: Path, key: str, tiers: list[dict]) -> None:
-    if not isinstance(key, str) or not _KEY.fullmatch(key):
-        raise ValueError("校准指纹无效")
-    validate_tiers(tiers)
+def write(config_path: Path, key: str | None, tiers: list[dict], *, embedding: dict | None = None) -> None:
+    if tiers != [] or not embedding:
+        if not isinstance(key, str) or not _KEY.fullmatch(key):
+            raise ValueError("校准指纹无效")
+        validate_tiers(tiers)
+    else:
+        key = None
+    _validate_embedding({} if embedding is None else embedding)
     path = _cache(config_path)
     if os.path.lexists(path):
-        _document(path)
-    document = {"cache": f"{_FORMAT}/{__version__}", "profile": path.parent.name, "key": key, "tiers": tiers}
+        old = _document(path)
+        if old["cache"] == f"{_FORMAT}/{__version__}":
+            if not tiers and old["tiers"]:
+                validate_tiers(old["tiers"])
+                key, tiers = old["key"], old["tiers"]
+                if not isinstance(key, str) or not _KEY.fullmatch(key):
+                    raise ValueError("校准指纹无效")
+            elif tiers and old["key"] == key:
+                # A fresh trial replaces its entire prefix, including any older higher widths.
+                validate_tiers(old["tiers"])
+                measured = {row["binding"] for row in tiers}
+                tiers = [row for row in old["tiers"] if row["binding"] not in measured] + tiers
+                validate_tiers(tiers)
+            if not embedding:
+                _validate_embedding(old["embedding"])
+                embedding = old["embedding"]
+            elif isinstance(old["embedding"], dict) and old["embedding"].get("key") == embedding["key"]:
+                _validate_embedding(old["embedding"])
+                embedding = {**embedding, "limits": old["embedding"]["limits"] | embedding["limits"]}
+    document = {"cache": f"{_FORMAT}/{__version__}", "profile": path.parent.name,
+                "key": key, "tiers": tiers, "embedding": embedding or {}}
     if len(json.dumps(document, ensure_ascii=False, indent=2).encode()) + 1 > _LIMIT:
         raise ValueError("校准记录过大")
     state.write_json(path, document)
@@ -241,9 +313,9 @@ def token(config_path: Path) -> str:
         return _digest(config_path, installed.generation)
 
 
-def apply(config_path: Path, key: str, tiers: list[dict], token: str) -> None:
+def apply(config_path: Path, key: str | None, tiers: list[dict], token: str, *, embedding: dict | None = None) -> None:
     """Only the same offline profile, application version and installation generation can apply."""
     with _offline(config_path) as installed:
         if token != _digest(config_path, installed.generation):
             raise ValueError("校准后实例、安装代次或配置已变化")
-        write(config_path, key, tiers)
+        write(config_path, key, tiers, embedding=embedding)

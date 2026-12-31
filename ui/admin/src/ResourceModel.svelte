@@ -1,14 +1,17 @@
 <script lang="ts">
   import type { Localize } from './api';
+  import type { ParallelProgress } from './materials';
+  import ParallelStatus from './ParallelStatus.svelte';
   import ResourceTrend from './ResourceTrend.svelte';
   import {
     currentModel, known, liveUntil, measure, percent, stale, timeOf,
     type LiveStatus, type Model, type Rate, type Reading, type Sample,
   } from './resources';
 
-  let { t, name, status, model, samples, seconds, now, hostOld, liveRates = [], nativeRates = [] }: {
+  let { t, name, status, model, samples, seconds, now, hostOld, scheduling, liveRates = [], nativeRates = [] }: {
     t: Localize; name: string; status: string; model: Model; samples: Sample[];
     seconds: number; now: number; hostOld: boolean; liveRates?: Rate[]; nativeRates?: Rate[];
+    scheduling?: ParallelProgress;
   } = $props();
 
   const live = $derived(!hostOld && liveUntil(model, now) ? model : undefined);
@@ -50,7 +53,11 @@
 
 {#snippet clock(label: string, at: Reading, old: boolean)}
   {#if known(at)}
-    <span class="res-stamp" class:old>{label} {timeOf(at, now)}{old ? t('（过期）', ' (stale)') : ''}</span>
+    {@const reading = label + ' ' + timeOf(at, now)}
+    {@const expired = t('（过期）', ' (stale)')}
+    <span class="res-stamp" class:old>
+      <span class="res-reading" data-reserve={reading + expired}><span>{reading}{old ? expired : ''}</span></span>
+    </span>
   {/if}
 {/snippet}
 
@@ -90,18 +97,29 @@
   <header class="res-row">
     <h3>{name}</h3>
     <span class="res-state" class:live={!hostOld && !stale(model.statusAt, now) && model.status === 'loaded'}>{status}</span>
+    {#if !compact && known(model.slots)}
+      <span>{t('实时忙槽', 'Live busy slots')} <b class="res-reading" data-reserve={measure(model.slots) + ' / ' + measure(model.slots)}>
+        <span>{measure(live?.liveActive)} / {measure(model.slots)}</span>
+      </b></span>
+    {/if}
     {#if model.liveStatus}
       {@const observed = model.liveStatus === 'live' || model.liveStatus === 'partial'}
-      <span class="res-state" class:live={!!live}>{liveLabel(observed && !live ? 'stale' : model.liveStatus)}</span>
+      <span class="res-state" class:live={!!live}>
+        <span class="res-reading" data-reserve={compact ? undefined : liveLabel('partial')}>
+          <span>{liveLabel(observed && !live ? 'stale' : model.liveStatus)}</span>
+        </span>
+      </span>
     {/if}
-    {#if !compact && known(model.liveIntervalMs)}
-      <span>{t('实时采样周期', 'Live sampling interval')} {measure(model.liveIntervalMs, ' ms')}</span>
-    {/if}
-    {@render clock(t('状态', 'Status'), model.statusAt, hostOld || stale(model.statusAt, now))}
-    {@render clock(t('实时观测', 'Live observation'), model.liveAt, !live)}
-    {#if !embedding || model.status === 'loaded'}
-      {@render clock(t('原生观测', 'Native observation'), model.at, hostOld || stale(model.at, now))}
-    {/if}
+    <div class="res-observations">
+      {#if !compact && known(model.liveIntervalMs)}
+        <span>{t('实时采样周期', 'Live sampling interval')} {measure(model.liveIntervalMs, ' ms')}</span>
+      {/if}
+      {@render clock(t('状态', 'Status'), model.statusAt, hostOld || stale(model.statusAt, now))}
+      {@render clock(t('实时观测', 'Live observation'), model.liveAt, !live)}
+      {#if !embedding || model.status === 'loaded'}
+        {@render clock(t('原生观测', 'Native observation'), model.at, hostOld || stale(model.at, now))}
+      {/if}
+    </div>
     {#if compact}
       {@render stat(t('配置总池', 'Configured pool'), model.context, ' tokens')}
       {@render stat(t('槽位', 'Slots'), model.slots)}
@@ -116,6 +134,9 @@
       {/if}
       {@render stat(t('被动观测的上下文占用', 'Passive context estimate'), passive?.used, ' tokens')}
       {@render clock(t('被动观测', 'Passive observation'), model.slotsAt, !passive)}
+    {/if}
+    {#if scheduling && !hostOld && model.status === 'loaded' && !stale(model.statusAt, now)}
+      <ParallelStatus {t} progress={scheduling} {embedding} title={t('资料调度', 'Material processing')} />
     {/if}
   </header>
   {#if !compact}

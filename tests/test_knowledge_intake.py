@@ -745,6 +745,28 @@ def test_out_of_order_prefix_is_transactional_and_old_claims_cannot_write(queue,
         assert db.execute("SELECT args FROM jobs WHERE id=?", (uid,)).fetchone()[0] == '{}'
 
 
+def test_failed_split_keeps_the_same_claim_until_progress_commits(queue, monkeypatch):
+    uid = _draft(queue)
+    for name in ("a", "b"):
+        queue.upload(uid, "owner", name + ".txt", name.encode())
+    queue.commit(uid, "owner")
+    job = queue.next_job()
+    generation = queue.generation
+
+    def interrupt(*_args):
+        raise OSError("未写入游标")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_progress", interrupt)
+        with pytest.raises(OSError, match="未写入游标"):
+            queue.failure(job, "第一份资料失败")
+    assert not queue.cancelled(job) and queue.generation == generation
+    assert queue.failure(job, "第一份资料失败") == 0
+    assert queue.cancelled(job) and queue.generation == generation + 1
+    assert [item["name"] for item in queue.next_job()["items"]] == ["b.txt"]
+    assert len([row for row in queue.status() if row["status"] == "failed"]) == 1
+
+
 def test_restart_after_two_failures_preserves_cursor_retries_and_remaining_checkpoint(queue):
     uid = _draft(queue)
     for name in ("a", "b", "c"):

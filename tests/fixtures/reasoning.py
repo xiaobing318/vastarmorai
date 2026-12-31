@@ -33,7 +33,8 @@ def service(tmp_path, deployment, repo, monkeypatch):
     def switch(name):
         state.name = name
         state.sampler.loaded_models.return_value = {name: worker}
-        preset.write_text(f"[{name}]\nmodel={weights.as_posix()}\nmmproj={projector.as_posix()}", encoding="utf-8")
+        preset.write_text(f"[{name}]\nmodel={weights.as_posix()}\nparallel=1\nmmproj={projector.as_posix()}",
+                          encoding="utf-8")
 
     def start():
         runtime = _runtime()
@@ -52,7 +53,7 @@ def service(tmp_path, deployment, repo, monkeypatch):
             return httpx.Response(200, json=[{"id": 0, "is_processing": False}])
         if request.url.path == "/props":
             caps = dict(reasoning_effort_levels=state.levels, reasoning_effort_rejected=state.reject)
-            return httpx.Response(200, json=dict(model_alias=state.name, modalities={"vision": True},
+            return httpx.Response(200, json=dict(model_alias=state.name, total_slots=1, modalities={"vision": True},
                                                  chat_template_caps=caps) | state.props)
         assert request.url.path == "/v1/chat/completions"
         state.bodies.append(json.loads(request.content))

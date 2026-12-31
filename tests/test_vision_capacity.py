@@ -1,5 +1,6 @@
 """Admission and backoff independent of the host's installed accelerator."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 import os
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from vastarmorai_service_manager.materials_sync import vision_capacity as capacity
-from vastarmorai_service_manager.materials_sync.vision_resources import Profile, Sample
+from vastarmorai_service_manager.materials_sync.vision_resources import Profile, Sample, WorkerUsage
 
 
 M = 1024**2
@@ -24,7 +25,7 @@ def runtime(tmp_path):
     control.limit = 3
     control.tiers = {
         i: dict(vram=[128*M*i, 128*M*i], ram=512*M*i, cpu=i, foreground=[256*M, 256*M], tokens=8192,
-                embedding=1, overlap=False)
+                overlap=False)
         for i in (2, 3)
     }
     control.status = "ready"
@@ -67,7 +68,7 @@ def test_highest_supported_width_and_pressure_recovery(tmp_path, bad):
         assert progress["parallelReasonCode"] == ("ready" if n == 3 else "stabilizing")
     control.refresh(None)
     assert progress["parallelReasonCode"] == "telemetry_stale" and progress["calibration"] == "ready"
-    assert control.width() == control.index == 1
+    assert control.width() == 1
     control.latest = sample(sampled_ns=time.monotonic_ns() - 10**9 - 1)
     assert control.width() == 1
 
@@ -113,16 +114,14 @@ def test_inflight_peak_reserved_once(tmp_path):
     assert not control.guard(rows, [16384]*3)
 
 
-def test_per_card_reserve_corrects_wave_and_index_admission(tmp_path):
+def test_per_card_reserve_corrects_wave_admission(tmp_path):
     control = runtime(tmp_path)
     control.profile = replace(control.profile, reserve=(2048*M, 3072*M))
-    for n, tier in control.tiers.items():
-        tier.update(embedding=n)
     control.refresh(sample(vram_free=(2432*M, 3328*M)))
-    assert control.width() == control.index_grant()[0] == 2
+    assert control.width() == 2
     assert control.begin(slots(), [1000]*3) == 2
     control.refresh(sample(vram_free=(2176*M, 3072*M)))
-    assert control.width() == control.index_grant()[0] == 1
+    assert control.width() == 1
     assert control.guard(slots(), [1000]*2)
     control.refresh(sample(vram_free=(2176*M, 3072*M - 1)))
     assert not control.guard(slots(), [1000]*2)
@@ -143,17 +142,17 @@ def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
     control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
     control.root = tmp_path
     identities = {"text": "source", "visual": "model", "transcription": "temporary"}
-    key = capacity._binding(control.profile, identities, ["ROCm0"])
-    assert key == capacity._binding(control.profile, dict(identities, transcription="other"), ["ROCm0"])
-    assert key != capacity._binding(control.profile, dict(identities, visual="new"), ["ROCm0"])
-    assert key != capacity._binding(control.profile, identities, ["CPU"])
-    assert (capacity._binding(control.profile, identities, ["CPU"], (11, 22))
-            != capacity._binding(control.profile, identities, ["CPU"], (22, 11)))
+    key = capacity._binding(control.profile, identities)
+    assert key == capacity._binding(control.profile, dict(identities, transcription="other"))
+    assert key != capacity._binding(control.profile, dict(identities, visual="new"))
+    assert key != capacity._binding(replace(control.profile, fingerprint="other"), identities)
+    assert (capacity._binding(control.profile, identities, (11, 22))
+            != capacity._binding(control.profile, identities, (22, 11)))
     control.key = key
-    control.refresh(sample())
+    control.refresh(sample(worker=WorkerUsage((0, 0), 0, 0)))
     control.begin(slots(), [20000]*2)
     control.vision._progress["requests"] = [dict(purpose="verify", streaming=True)] * 2
-    control.refresh(sample(vram_free=(1920*M, 1400*M)))
+    control.refresh(sample(vram_free=(1920*M, 1400*M), worker=WorkerUsage((128*M, 100*M), 0, 0)))
     control.vision._progress["requests"] = []
     control.end(True)
     path = tmp_path / "vision-measurements.jsonl"
@@ -164,6 +163,58 @@ def test_calibration_binding_and_aggregates(tmp_path, monkeypatch):
     assert path.stat().st_nlink == 1
     if os.name != "nt":
         assert not path.stat().st_mode & 0o077
+
+
+@pytest.mark.parametrize("case", ["mixed", "already-active", "waiting", "no-overlap", "no-sample",
+                                   "no-counter", "finished-slot", "missed-burst", "failure"])
+def test_shared_calibration_records_only_observed_foreground_worker_peak(tmp_path, monkeypatch, case):
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
+    control.root = tmp_path
+    binding = "f" * 64
+    control._bindings["verify", "text"] = binding
+    control._tracks[binding] = track = capacity._Track(3, width=2, qualified=2)
+    now = time.monotonic_ns()
+    monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic_ns=lambda: now, monotonic=lambda: now / 1e9))
+    records = []
+    monkeypatch.setattr(control, "record", lambda **row: records.append(row))
+
+    def measure(first, second, cpu):
+        nonlocal now
+        now += 250_000_000
+        usage = WorkerUsage((first*M, second*M), (first + second)*M, cpu)
+        control.refresh(sample(sampled_ns=now, worker=None if case == "no-counter" else usage))
+
+    rows = slots()
+    measure(1000, 2000, 1)
+    if case == "already-active":
+        control.set_pressure(6, 1)
+    assert control.begin(rows, [1000, 1000], purpose="verify", slots=[7, 3]) == 2
+    if case != "already-active":
+        measure(1200, 2200, 3)
+    if case == "missed-burst":
+        control.set_pressure(0, 0)
+    else:
+        control.set_pressure(3, 5, 5 if case == "waiting" else 1)
+    for i in (7, 3):
+        rows[i].update(is_processing=True, n_prompt_tokens=1000)
+    if case not in ("no-overlap", "finished-slot"):
+        rows[0].update(is_processing=True, n_prompt_tokens=2000)
+    kept = [7] if case == "finished-slot" else [7, 3]
+    assert control.guard(rows, [1000] * len(kept), slots=kept)
+    if case != "no-sample":
+        measure(1500, 2210, 9)
+        measure(1300, 2480, 17)
+    control.set_pressure(6, 0)
+    # Later work must not inflate a settled foreground peak.
+    measure(4000, 5000, 25)
+    control.end(case != "failure", failure=case == "failure")
+    if case in ("mixed", "already-active"):
+        extra = 200 if case == "already-active" else 0
+        assert records == [dict(binding=binding, width=2, foreground=[(300+extra)*M, (280+extra)*M])]
+    else:
+        assert not records
+    assert not track.peak.cpu and not track.peak.ram and not track.peak.vram
 
 
 async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_label(tmp_path, monkeypatch):
@@ -179,11 +230,11 @@ async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_labe
 
     def measured_tiers(*_):
         binding = vision.capacity.binding("understand")
-        return "ready", [dict(t, bindings=[binding]) for t in tiers]
+        return "ready", [dict(t, binding=binding) for t in tiers]
 
     monkeypatch.setattr(capacity.cache, "read", measured_tiers)
     monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: measured.profile)
-    monkeypatch.setattr(capacity.resources, "Sampler", lambda _: SimpleNamespace(sample=lambda: sample(cpu_free=1)))
+    monkeypatch.setattr(capacity.resources, "Sampler", lambda _, **kw: SimpleNamespace(sample=lambda: sample(cpu_free=1)))
     try:
         await vision.capacity.start()
         state = vision.snapshot()["visionProgress"]
@@ -193,25 +244,24 @@ async def test_initial_resource_pressure_is_not_replaced_by_the_calibration_labe
         await vision.capacity.close()
 
 
-def test_stalled_sampler_revokes_index_and_ui_until_three_valid_samples(tmp_path, monkeypatch):
+def test_stalled_sampler_revokes_capacity_and_ui_until_three_valid_samples(tmp_path, monkeypatch):
     from tests.fixtures.vision import _runtime
 
     vision = _runtime()
     control = runtime(tmp_path)
     vision.capacity, control.vision = control, vision
-    control.tiers[3].update(embedding=3, overlap=True)
     first = sample()
     control.refresh(first)
-    assert vision.embedding_parallelism == 3 and vision.allow_embedding_overlap
+    assert vision.parallelism == 3
     now = first.sampled_ns + 1_100_000_000
     monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic_ns=lambda: now))
-    assert vision.embedding_parallelism == vision.parallelism == 1 and not vision.allow_embedding_overlap
+    assert vision.parallelism == 1
     expired = vision.snapshot()["visionProgress"]
     assert expired["parallelTarget"] == 1 and expired["parallelReasonCode"] == "telemetry_stale"
     assert "已过期" in expired["parallelReason"] and vision._progress["parallelReasonCode"] == "ready"
     for width in [1, 1, 3]:
         control.refresh(replace(first, sampled_ns=now))
-        assert vision.parallelism == vision.embedding_parallelism == width
+        assert vision.parallelism == width
         assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == ("ready" if width == 3 else "stabilizing")
         now += 250_000_000
 
@@ -222,7 +272,7 @@ def test_invalid_placement_revokes_the_entire_grant(tmp_path):
     assert control.begin(slots(), [4000, 4000]) == 2
     control.refresh(None)
     assert not control.guard(slots(), [4000, 4000])
-    assert control.index_grant() == (1, False)
+    assert control.width() == 1
 
 
 async def test_replacement_loses_current_grants_before_next_poll(tmp_path, monkeypatch):
@@ -232,22 +282,20 @@ async def test_replacement_loses_current_grants_before_next_poll(tmp_path, monke
     control.vision = _runtime(hybrid=True)
     resident(control.vision, monkeypatch)
     control._worker = control.vision._resident
-    control.embedding = control.placement()
-    control.tiers[2].update(embedding=2)
     control.refresh(sample())
     assert control.begin(slots(), [5000, 5000]) == 2
-    assert control.index_grant(2) == (2, False)
-    control.vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "e" * 64)
-    assert control.index_grant(2) == (1, False)
+    control.vision.scheduler.embedding._placement("embedding", "CPU", 0, "")
+    assert control.guard(slots(), [5000, 5000])
+    control.vision._resident = (5215, 33, 7.0)
     assert not control.guard(slots(), [5000, 5000])
     control.end(False)
-    assert control.begin(slots(), [5000, 5000]) == 1
+    assert not control.begin(slots(), [5000, 5000])
     await control.poll(SimpleNamespace(sample=sample))
-    control.vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "d" * 64)
+    control.vision._resident = control._worker
     assert control.changed() and control.status == "invalid"
 
 
-@pytest.mark.parametrize("missing", ["implicit", "worker", "embedding"])
+@pytest.mark.parametrize("missing", ["implicit", "worker"])
 async def test_missing_allocation_keeps_known_pool_but_grants_no_parallelism(tmp_path, monkeypatch, missing):
     from tests.fixtures.vision import _runtime
 
@@ -265,17 +313,12 @@ async def test_missing_allocation_keeps_known_pool_but_grants_no_parallelism(tmp
         def unavailable(*args):
             raise ValueError
         monkeypatch.setattr(capacity.resources, "allocation", unavailable)
-    else:
-        vision.scheduler.embedding._placement("embedding", "CPU", 0, "")
     control = vision.capacity
     await control.start()
     assert control.status == "unsupported" and control.profile is profile
-    assert control.width() == control.index_grant()[0] == 1
+    assert control.width() == 1
     assert not control.changed()
-    if missing == "embedding":
-        vision.scheduler.embedding._placement("embedding", "CPU", 4096, "", "c" * 64)
-    else:
-        vision._resident = (5215, 33, 7.0)
+    vision._resident = (5215, 33, 7.0)
     assert control.changed()
     await control.close()
 
@@ -342,6 +385,7 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
     vision.identities = vision.execution = {"visual": "visual", "text": "text"}
     monkeypatch.setattr(capacity.cache, "testing", lambda _: None)
     monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: runtime(tmp_path).profile)
+    monkeypatch.setattr(capacity.resources, "Sampler", lambda _, **kw: SimpleNamespace(sample=sample))
     for status in ("missing", "invalid"):
         monkeypatch.setattr(capacity.cache, "read", lambda *_: (status, []))
         await vision.capacity.start()
@@ -356,24 +400,25 @@ async def test_recalibration_command_uses_active_index_policy(tmp_path, monkeypa
             assert not command
     monkeypatch.setattr(vision, "current", lambda: False)
     assert not vision.snapshot()["visionProgress"]["recalibrate"]
+    await vision.capacity.close()
 
 
 def test_recovery_does_not_interchange_tiers(tmp_path):
     control = runtime(tmp_path)
-    control.tiers[2].update(cpu=8, embedding=2)
-    control.tiers[3].update(cpu=3, embedding=3)
+    control.tiers[2].update(cpu=8)
+    control.tiers[3].update(cpu=3)
     control.refresh(sample())
-    assert control.index_grant() == (3, False)
+    assert control.width() == 3
     control.refresh(sample(cpu_free=1))
     for _ in range(2):
         control.refresh(sample(vram_free=(820*M, 2000*M)))
         assert control.width() == 1
     for expected in (1, 1, 3):
         control.refresh(sample(cpu_free=6))
-        assert control.width() == control.index_grant()[0] == expected
+        assert control.width() == expected
         assert control.begin(slots(), [2000]*2) == 1
     control.refresh(sample(vram_free=(820*M, 2000*M)))
-    assert control.width() == control.index_grant()[0] == 1
+    assert control.width() == 1
 
 
 @pytest.mark.parametrize("parallel,visual", [(2, "vision"), (8, "")])
@@ -421,21 +466,314 @@ def test_unknown_request_shape_cannot_claim_verified_multislot_capacity(tmp_path
     assert not control.begin(slots(), [cost])
 
 
-def test_index_only_selects_eligible_measured_widths_at_or_below_limit(tmp_path):
+def test_actual_slot_order_and_shared_foreground_growth(tmp_path):
+    profile = replace(runtime(tmp_path).profile, ctx_size=131072)
+    rows = slots()
+    rows[6].update(n_ctx=15000)
+    assert capacity.fits(profile, rows, [12000, 2500], 8192, slots=[4, 6])
+    assert not capacity.fits(profile, rows, [12000, 2500], 8192, slots=[6, 4])
+    assert not capacity.fits(profile, rows, [12000, 2500], 8192, slots=[2, 2])
+    rows[0].update(is_processing=True, n_prompt_tokens=68_000)
+    assert capacity.fits(profile, rows, [12000, 2500], 8192, slots=[4, 6], foreground=2)
+    assert not capacity.fits(profile, rows, [12000, 2500], 8192, slots=[4, 6], foreground=5)
+
+
+@pytest.mark.parametrize("demand,limit", [(3, 3), (5, 3), (6, 0), (8, 0), (20, 0)])
+def test_queued_foreground_cannot_reserve_kv_twice_for_busy_slots(tmp_path, demand, limit):
+    control = runtime(tmp_path)
+    control.profile = replace(control.profile, ctx_size=131072)
+    control.limit = 6
+    control.tiers.update({i: control.tiers[3] for i in (4, 5, 6)})
+    control.refresh(sample())
+    rows = slots()
+    assigned = [7, 2, 6, 4, 3, 5]
+    costs = [8192] * 6
+    assert control.begin(rows, costs, slots=assigned) == 6
+    for row in rows.values():
+        row.update(is_processing=True, n_prompt_tokens=8192)
+    control.set_pressure(limit, demand, demand - 2)
+    assert control.width() == limit
+    assert control.guard(rows, costs, slots=assigned)
+    # Two active foreground prompts and their growth exactly fill the pool.
+    # Foreground demand affects future admission but actual growth still matters.
+    rows[0]["n_prompt_tokens"] += 1
+    assert not control.guard(rows, costs, slots=assigned)
+
+
+def test_finishing_a_lane_keeps_the_original_calibrated_growth_budget(tmp_path):
+    control = runtime(tmp_path)
+    control.tiers[2].update(ram=9*1024*M, tokens=128000)
+    control.refresh(sample())
+    rows = slots()
+    assert control.begin(rows, [2000]*3, slots=[7, 5, 3]) == 3
+    control.set_pressure(0, 6, 1)
+    rows[5].update(is_processing=True, n_prompt_tokens=12000)
+    assert control.guard(rows, [2000]*2, slots=[7, 3])
+    control.refresh(sample(ram_free=1024*M))
+    assert not control.guard(rows, [2000]*2, slots=[7, 3])
+
+
+def test_zero_pressure_disallows_singleton_and_stale_fallback(tmp_path):
+    control = runtime(tmp_path)
+    control.refresh(sample())
+    control.set_pressure(0, 6)
+    assert control.width() == 0
+    assert not control.begin(slots(), [10])
+    control.refresh(None)
+    assert control.width() == 0
+    assert not control.begin(slots(), [10])
+    control.set_pressure(3, 4)
+    assert control.width() == 1
+    assert control.begin(slots(), [10]) == 1
+
+
+@pytest.mark.parametrize("manual", [True, False])
+async def test_unattended_per_channel_ramp_and_independent_calibration(tmp_path, monkeypatch, manual):
     from tests.fixtures.vision import _runtime
 
-    vision = _runtime()
+    vision = _runtime(hybrid=True)
+    resident(vision, monkeypatch)
+    vision.scheduler.embedding._placement("embedding", "CPU", 0, "")
+    vision.manager.config = SimpleNamespace(path=tmp_path / "config")
+    vision.identities = vision.execution = {"visual": "", "text": "reader"}
+    measured = runtime(tmp_path)
+    control = vision.capacity
+
+    def tiers(*_):
+        if not manual:
+            return "missing", []
+        binding = control.binding("understand", "text")
+        return "ready", [dict(t, width=n, binding=binding) for n, t in measured.tiers.items()]
+
+    monkeypatch.setattr(capacity.cache, "testing", lambda _: None)
+    monkeypatch.setattr(capacity.cache, "read", tiers)
+    monkeypatch.setattr(capacity, "_supports_calibration", lambda _: False)
+    monkeypatch.setattr(capacity.resources, "profile", lambda *_, **kw: measured.profile)
+    monkeypatch.setattr(capacity.resources, "Sampler", lambda _, **kw: SimpleNamespace(sample=sample))
+    try:
+        await control.start()
+        control.set_pressure(6, 0)
+        assert control.parallel == 8 and control.limit == 6
+        assert control.binding("understand", "text") != control.binding("understand", "visual")
+        for step in range(1, 7):
+            width = min(step, 3 if manual else 6)
+            assert control.width("understand", "text") == width
+            for _ in range(3):
+                control.refresh(sample())
+            assert control.width("understand", "text") == width
+            assert control.begin(slots(), [250] * 6, purpose="understand", channel="text") == width
+            control.end(True)
+            assert control.width("understand", "visual") == control.width("verify") == 1
+        vision._progress.update(purpose="understand", requests=[{"channel": "visual"}])
+        assert vision._progress_locked()["parallelTarget"] == 1
+        vision._progress["requests"][0]["channel"] = "text"
+        assert vision._progress_locked()["parallelTarget"] == width
+        vision._progress.pop("requests")
+        control.set_pressure(3, 5)
+        assert control.width() == 3
+        assert control.begin(slots(), [250] * 6, purpose="understand", channel="text") == 3
+        control.end(False, failure=True)
+        assert control.width() == 1
+        assert vision.snapshot()["visionProgress"]["parallelReasonCode"] == "failure_backoff"
+        assert control.begin(slots(), [250], purpose="understand", channel="text") == 1
+        control.end(True)
+        for expected in [1, 1, 2]:
+            control.refresh(sample())
+            assert control.width() == expected
+        control.set_pressure(0, 6)
+        assert control.width() == 0
+        control.set_pressure(6, 0)
+        assert control.width() == 1
+    finally:
+        await control.close()
+
+
+def test_measured_increment_is_conservative_across_short_batches():
+    peak = capacity.resources.PeakCost()
+    assert peak.estimate(3, 2) == dict(vram=[192*M, 192*M], ram=768*M, cpu=3)
+    peak.observe(2, [256*M, 12*M], 800*M, 4)
+    peak.observe(1, [0, 0], 0, 0)
+    assert peak.estimate(3, 2) == dict(vram=[480*M, 192*M], ram=1500*M, cpu=7.5)
+
+
+def test_native_pool_and_initial_mapping_are_charged_once(tmp_path):
     control = runtime(tmp_path)
-    vision.capacity, control.vision = control, vision
-    control.tiers[2].update(cpu=8, embedding=2)
-    control.tiers[3].update(cpu=3, embedding=3)
-    control.refresh(sample(cpu_free=6))
-    assert [vision.embedding_width(n) for n in (1, 2, 3, 4)] == [1, 1, 3, 3]
-    for expected in (1, 1, 2):
-        control.refresh(sample())
-        assert vision.embedding_width(2) == expected
-    control.tiers[2]["embedding"] = 1
-    control.refresh(sample())
-    assert vision.embedding_width(2) == 1
+    peak = capacity.resources.PeakCost(shared_pool=True)
+    peak.observe(1, [150*M, 144*M], 1180*M, 11.22)
+    six = peak.estimate(6, 2)
+    assert six == dict(vram=[1125*M, 1080*M], ram=2460*M, cpu=pytest.approx(16.22))
+    control._tracks["verify"] = capacity._Track(6, peak=peak)
+    six = control._tier("verify", 6)
+    assert control.allowed(sample(cpu_cores=24, cpu_free=19, vram_free=(8192*M,)*2), six)
+    assert not control.allowed(sample(cpu_cores=24, cpu_free=17, vram_free=(8192*M,)*2), six)
+    peak.observe(2, [128*M, 160*M], 1500*M, 13.22)
+    peak.observe(2, [0, 0], 0, 0)
+    assert peak.estimate(3, 2) == dict(vram=[562.5*M, 540*M], ram=1980*M, cpu=pytest.approx(16.22))
+
+
+def test_worker_usage_rejects_pid_reuse(tmp_path, monkeypatch):
+    resources = capacity.resources
+    worker = (8020, 123, 12.25)
+    profile = runtime(tmp_path).profile
+    sampler = resources.Sampler(profile, worker)
+    assert resources.Sampler(profile)._usage() is None
+    process = SimpleNamespace(create_time=lambda: worker[2], oneshot=nullcontext,
+                              cpu_times=lambda: SimpleNamespace(user=3, system=2.5),
+                              memory_info=lambda: SimpleNamespace(rss=16*M))
+    monkeypatch.setattr(resources.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(resources, "allocation", lambda checked, pci: (2*M, 3*M))
+    assert sampler._usage() == WorkerUsage((2*M, 3*M), 16*M, 5.5)
+    process.create_time = lambda: 16.0
+    with pytest.raises(resources.DeviceChanged):
+        sampler._usage()
+
+
+def test_publication_pressure_recovers_only_previously_earned_tiers(tmp_path):
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
+    control._bindings["verify", "text"] = "verify"
+    track = control._tracks["verify"] = capacity._Track(3)
+    for width in (1, 2):
+        for _ in range(3):
+            control.refresh(sample())
+        assert control.begin(slots(), [250] * 3, purpose="verify", channel="text") == width
+        control.end(True)
+    assert track.qualified == track.width == 3
+    control.refresh(sample(cpu_free=1))
+    assert control.width() == 1
     control.refresh(None)
-    assert vision.embedding_width(3) == 1
+    for expected in [1, 1, 2, 2, 2, 3]:
+        control.refresh(sample())
+        assert control.width() == expected
+    assert control.begin(slots(), [250] * 3, purpose="verify", channel="text") == 3
+    control.end(False, failure=True)
+    for _ in range(6):
+        control.refresh(sample())
+    assert track.qualified == control.width() == 1
+
+
+def test_process_peaks_exclude_system_noise_but_live_pressure_still_applies(tmp_path, monkeypatch):
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
+    control._bindings["verify", "text"] = "verify"
+    control._tracks["verify"] = track = capacity._Track(3)
+    control._tracks["understand"] = other = capacity._Track(3, width=3)
+    now = time.monotonic_ns()
+    monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic_ns=lambda: now, monotonic=lambda: now / 1e9))
+
+    def counters(cpu, ram, gpu, used):
+        return sample(sampled_ns=now, cpu_free=cpu, cpu_cores=24, ram_free=ram * M,
+                      vram_free=(gpu * M,) * 2, worker=used)
+
+    base = WorkerUsage((12000*M, 12000*M), 4000*M, 100)
+    observed = WorkerUsage((12020*M, 12010*M), 4050*M, 100.25)
+    control.refresh(counters(23, 32000, 8192, base))
+    assert control.begin(slots(), [500], purpose="verify") == 1
+    now += 250_000_000
+    control.refresh(counters(2, 3000, 1024, observed))
+    assert other.width == 3  # Inactive stages do not pay for the live wave.
+    control.end(True)
+    assert track.peak.cpu == 1 and track.peak.ram == 50 * M
+    assert track.peak.vram == (20 * M, 10 * M)
+    assert not control.allowed(control.latest, control._tier("verify", 2))
+    for _ in range(3):
+        now += 250_000_000
+        control.refresh(counters(22, 31000, 8100, observed))
+    assert control.width("verify") == 2
+    now += 250_000_000
+    control.refresh(counters(1, 1800, 400, observed))
+    assert control.width("verify") == 0
+
+
+def test_known_exhaustion_inhibits_even_a_single_request_until_recovery(tmp_path):
+    control = runtime(tmp_path)
+    control.tiers.clear()
+    control.profile = replace(control.profile, reserve=(1024*M, 1024*M))
+    control._bindings[("verify", "text")] = "verify"
+    control._tracks["verify"] = capacity._Track(3)
+    control.refresh(sample(vram_free=(1024*M-1, 2048*M)))
+    assert control.width() == 0 and not control.begin(slots(), [100], purpose="verify")
+    control.refresh(None)
+    assert control.width() == 0
+    control.refresh(sample())
+    assert control.begin(slots(), [100], purpose="verify") == 1
+    control.refresh(sample(ram_free=1024*M))
+    assert not control.guard(slots(), [100])
+
+
+async def test_identity_failure_retires_profile_until_another_start(tmp_path):
+    control = runtime(tmp_path)
+    control.refresh(sample())
+
+    def replaced():
+        raise capacity.resources.DeviceChanged
+
+    await control.poll(SimpleNamespace(sample=replaced))
+    assert control.changed() and control.width("understand") == 0
+    assert not control.begin(slots(), [100])
+    assert control.vision._progress["parallelReasonCode"] == "device_changed"
+
+
+def test_short_batch_credit_survives_a_sample_gap_only_at_its_earned_tier(tmp_path):
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
+    control._bindings["verify", "text"] = "verify"
+    track = control._tracks["verify"] = capacity._Track(4, width=3, qualified=3)
+    control.limit = 4
+
+    def complete(width, *, failed=False):
+        assert control.begin(slots(), [250] * width, purpose="verify", channel="text") == width
+        control.end(not failed, failure=failed)
+
+    control.refresh(sample())
+    complete(2)
+    control.refresh(None)
+    control.refresh(sample())
+    complete(1)
+    assert track.completed == 2
+    for _ in range(5):
+        control.refresh(sample())
+    assert track.width == 3
+    complete(1)
+    for expected in (3, 3, 4):
+        control.refresh(sample())
+        assert track.width == expected
+    assert track.completed == 0
+    complete(1)
+    complete(2, failed=True)
+    assert (track.qualified, track.width, track.completed) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_failed_inference_invalidates_credit_even_after_telemetry_loss(tmp_path, missing):
+    control = runtime(tmp_path)
+    control.vision.scheduler = SimpleNamespace(log=SimpleNamespace(debug=lambda *args: None))
+    control._bindings["verify", "text"] = "verify"
+    track = control._tracks["verify"] = capacity._Track(3, width=3, qualified=3, completed=2)
+    control.refresh(sample())
+    assert control.begin(slots(), [250] * 3, purpose="verify", channel="text") == 3
+    if missing:
+        control.refresh(None)
+    else:
+        control.latest = replace(control.latest, sampled_ns=time.monotonic_ns() - 10**9)
+    control.end(False, failure=True)
+    for _ in range(9):
+        control.refresh(sample())
+    assert (track.qualified, control.width(), track.completed) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_unmeasured_singleton_failure_cannot_reuse_earlier_success(tmp_path, restored):
+    control = runtime(tmp_path)
+    control._bindings["verify", "text"] = "verify"
+    track = control._tracks["verify"] = capacity._Track(3, width=3, qualified=3, completed=2)
+    control.refresh(None)
+    assert control.begin(slots(), [250] * 3, purpose="verify", channel="text") == 1
+    assert control.measurement is None
+    if restored:
+        for _ in range(6):
+            control.refresh(sample())
+    control.end(False, failure=True)
+    for _ in range(9):
+        control.refresh(sample())
+    assert (track.qualified, control.width(), track.completed) == (1, 1, 0)

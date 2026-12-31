@@ -5,6 +5,7 @@ import base64
 from contextlib import asynccontextmanager, nullcontext
 import json
 import logging
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -26,6 +27,86 @@ from vastarmorai_service_manager.materials_sync.vision import _Pause
 
 _ALLOW = '{"decision":"allowed"}'
 _DENY = '{"decision":"denied"}'
+
+
+async def test_independent_overviews_share_a_wave_without_sharing_decisions(audit):
+    audit.vision.capacity.width = lambda purpose, channel: 6 if (purpose, channel) == ("public_review", "visual") else 1
+    audit.store.targets.side_effect = [[dict(audit.target, index=i, key=str(i)) for i in range(6)]]
+    saved, readers = [], set()
+    small = audit.image.copy(0, 0, 640, 480)
+    barrier = asyncio.Barrier(5)
+
+    def load(_repo, _revision, _owner, index):
+        readers.add(get_ident())
+        if index == 5:
+            raise ValueError("无法读取原图")
+        return audit.image if index == 1 else small
+
+    async def generate(probe, operation, cancelled):
+        owner, index, crop = operation.location
+        assert owner == "private" and crop == 0 and operation.purpose == "public_review"
+        assert probe is audit.probe and not cancelled()
+        await barrier.wait()
+        if index == 3:
+            raise _Pause
+        return {2: _DENY, 4: '{"decision":"uncertain"}'}.get(index, _ALLOW)
+
+    audit.load.side_effect = load
+    audit.store.save_review = lambda *args: saved.append((args[3]["index"], args[4], args[5]))
+    audit.vision.generate = generate
+    async with asyncio.timeout(5):
+        with pytest.raises(_Pause):
+            await audit.worker.step(audit.probe, "rev")
+    assert len(readers) == 1 and get_ident() not in readers
+    assert saved == [(2, 0, "denied"), (0, 1, "allowed"), (1, 1, "pending"), (4, 0, "retry"), (5, 0, "retry")]
+    assert [(t["index"], t["cursor"]) for t in audit.worker.pending] == [(1, 1), (3, 0)]
+    audit.vision.generate = AsyncMock(return_value=_ALLOW)
+    assert await audit.worker.step(audit.probe, "rev")
+    assert await audit.worker.step(audit.probe, "rev")
+    assert saved[-2:] == [(1, 3, "allowed"), (3, 1, "allowed")]
+    assert [call.args[1].location[1:] for call in audit.vision.generate.await_args_list] == [[1, 1], [1, 2], [3, 0]]
+
+
+@pytest.mark.parametrize("width", [0, 1, 2])
+async def test_lost_review_quota_never_consumes_a_retry_or_skips_a_target(audit, width):
+    audit.vision.capacity.width = lambda purpose, channel: width
+    audit.store.targets.side_effect = [[audit.target, dict(audit.target, index=4, key="other")]]
+    audit.vision.generate = AsyncMock()
+
+    async def ready(idle):
+        if not idle:
+            audit.vision.capacity.width = lambda purpose, channel: 0
+        return True
+
+    audit.probe.ready.side_effect = ready
+    with pytest.raises(_Pause):
+        await audit.worker.step(audit.probe, "rev")
+    audit.vision.generate.assert_not_awaited()
+    assert not audit.saved and [row["cursor"] for row in audit.worker.pending] == [0, 0]
+
+
+async def test_same_wave_denial_blocks_alias_without_losing_unrelated_checkpoint(repo):
+    items = []
+    for number, width in enumerate((30, 30, 42), 1):
+        item = _request(repo, identifier=str(number) * 32, data=_picture(width=width))
+        item.update(name=f"chart-{number}.png", related={})
+        item["fragments"][0].update(location="图片 总览", visual=True, pending=[])
+        items.append(item)
+    _publish(repo, *items)
+    vision = _runtime()
+    vision.repository = vision.scheduler.repository = repo
+    vision.scheduler.knowledge_work = nullcontext
+    vision.scheduler.intake = Intake(repo)
+    vision.identities = dict(visual="model")
+    vision.current = lambda *args: True
+    vision.capacity.width = lambda purpose, channel: 3
+    vision.generate = AsyncMock(side_effect=[_ALLOW, _DENY, _ALLOW])
+    probe = SimpleNamespace(ready=AsyncMock(return_value=True))
+    worker = public_review.PublicReviewWorker(vision)
+    with pytest.raises(StaleRevision):
+        await worker.step(probe, repo.head().revision)
+    stats = preview_store.stats(worker.queue, "model")
+    assert stats["denied"] == 2 and stats["allowed"] == 1 and not stats["pending"]
 
 
 async def test_overview_then_all_native_crops_are_charged_and_checkpointed(audit, monkeypatch):
@@ -127,7 +208,7 @@ async def test_resume_never_drops_overview_or_downsamples_tile_to_bypass_input_l
 
 
 async def test_parallel_denial_on_last_tile_overrides_uncertain_sibling(audit):
-    audit.vision.capacity.width = lambda: 2
+    audit.vision.capacity.width = lambda purpose, channel: 2
     audit.vision.generate = AsyncMock(side_effect=[_ALLOW, '{"decision":"uncertain"}', _DENY])
     assert await audit.worker.step(audit.probe, "rev")
     assert audit.saved == [(1, "pending"), (1, "denied")]
@@ -135,7 +216,7 @@ async def test_parallel_denial_on_last_tile_overrides_uncertain_sibling(audit):
 
 @pytest.mark.parametrize("reply,expected", [(vision_model.ContextOverflow(), "retry"), (_DENY, "denied")])
 async def test_cancelled_sibling_cannot_erase_real_failure_or_veto(audit, reply, expected):
-    audit.vision.capacity.width = lambda: 2
+    audit.vision.capacity.width = lambda purpose, channel: 2
     audit.vision.generate = AsyncMock(side_effect=[_ALLOW, _Pause(), reply])
     assert await audit.worker.step(audit.probe, "rev")
     assert audit.saved == [(1, "pending"), (1, expected)]
@@ -167,6 +248,43 @@ async def test_restart_resumes_at_first_unreviewed_crop(audit):
     assert audit.saved == [(1, "pending"), (2, "pending"), (3, "allowed")]
     calls = audit.vision.generate.await_args_list
     assert calls[1].args[1].keywords == calls[2].args[1].keywords
+
+
+@pytest.mark.parametrize("paused", [1, 2])
+async def test_paused_tile_retains_sibling_without_skipping_a_gap(audit, paused):
+    audit.vision.capacity.width = lambda purpose, channel: 2
+    calls = []
+    yielded = asyncio.Event()
+
+    async def generate(_probe, operation, _cancelled):
+        index = operation.location[-1]
+        calls.append(index)
+        if index == paused and calls.count(index) == 1:
+            yielded.set()
+            raise _Pause
+        if index:
+            await yielded.wait()
+        return _ALLOW
+
+    audit.vision.generate = generate
+    async with asyncio.timeout(5):
+        with pytest.raises(_Pause):
+            await audit.worker.step(audit.probe, "rev")
+        assert audit.saved == [(index, "pending") for index in range(1, paused + 1)]
+        assert await audit.worker.step(audit.probe, "rev")
+    assert calls == [0, 1, 2, paused]
+    assert audit.saved[-1] == (3, "allowed")
+
+
+async def test_new_generation_drops_out_of_order_tile_grant(audit):
+    audit.vision.capacity.width = lambda purpose, channel: 2
+    audit.vision.generate = AsyncMock(side_effect=[_ALLOW, _Pause(), _ALLOW, _ALLOW, _DENY])
+    with pytest.raises(_Pause):
+        await audit.worker.step(audit.probe, "rev")
+    audit.queue.generation += 1
+    assert await audit.worker.step(audit.probe, "rev")
+    assert [call.args[1].location[-1] for call in audit.vision.generate.await_args_list] == [0, 1, 2, 1, 2]
+    assert audit.saved == [(1, "pending"), (1, "denied")]
 
 
 @pytest.mark.parametrize("resume,late,status", [(_ALLOW, _DENY, "allowed"), (_DENY, _ALLOW, "denied")])

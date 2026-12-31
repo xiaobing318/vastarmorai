@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from itertools import islice, takewhile
 import json
 import sqlite3
 import time
@@ -13,6 +15,7 @@ import httpx
 
 from . import knowledge_images, official_understanding, vision_model
 from .catalog import StaleRevision
+from .pipeline.readers import cpu
 from .vision import _Pause, _Unreleased
 
 
@@ -76,8 +79,23 @@ def _requests(image, overview, tiles, start, end):
     return requests
 
 
+def _load(repository, revision, target, *, overview_only=False):
+    from . import preview_raster
+
+    image = preview_raster.load(repository, revision, target["owner"], target["index"])
+    tiles = preview_raster.review_tiles(image.width(), image.height())
+    cursor = target["cursor"]
+    if type(cursor) is not int or not 0 <= cursor <= len(tiles):
+        raise ValueError("画面公开审查进度无效")
+    overview = preview_raster.overview(image)
+    if not overview:
+        raise ValueError("缺少公开审查总览")
+    # A batch retains only small encoded overviews, never multiple full canvases.
+    return None if overview_only else image, overview, tiles
+
+
 class PublicReviewWorker:
-    """One canvas per turn. Persist only a contiguous prefix of explicitly safe views."""
+    """Group independent overviews and require a contiguous safe prefix per canvas."""
 
     def __init__(self, vision):
         self.vision = vision
@@ -90,6 +108,9 @@ class PublicReviewWorker:
         self.identity = None
         self.rescan = 0
 
+    def _width(self):
+        return self.vision.capacity.width("public_review", channel="visual")
+
     def _current(self, identity, *, checkpoint=False):
         vision = self.vision
         revision, model, generation, policy = identity
@@ -99,8 +120,10 @@ class PublicReviewWorker:
                 or vision.identities.get("visual") != model or vision.repository.head().revision != revision):
             raise _Pause
 
-    async def _wave(self, probe, requests, generation):
+    async def _decisions(self, probe, requests, generation):
         async def review(request):
+            if request is None:
+                return "retry"
             request.purpose = "public_review"
             try:
                 reply = await self.vision.generate(probe, request, lambda: self.queue.generation != generation)
@@ -117,69 +140,139 @@ class PublicReviewWorker:
         for error in results:
             if isinstance(error, BaseException) and not isinstance(error, _Pause):
                 raise error
-        # A real item error can cancel its siblings. Do not let the resulting
-        # pauses erase a veto or prevent a persistently failing tile from retiring.
+        return results
+
+    async def _wave(self, probe, requests, generation, *, completed=None):
+        results = await self._decisions(probe, requests, generation)
+        # Pausing a sibling cannot erase a veto or a real failure.
         if "denied" in results:
             return "denied"
         if "retry" in results:
             return "retry"
+        if completed is not None:
+            completed.update(request.location[-1] for request, value in zip(requests, results, strict=True)
+                             if value == "allowed")
         if any(isinstance(value, _Pause) for value in results):
             raise _Pause
         return "allowed" if all(value == "allowed" for value in results) else "retry"
 
-    async def _check(self, probe, identity, target):
-        from . import preview_raster, preview_store
+    async def _checkpoint(self, identity, target, position, status):
+        from . import preview_store
 
+        revision, model, _, _ = identity
+        self._current(identity, checkpoint=True)
+        await asyncio.to_thread(preview_store.save_review, self.queue, revision, model, target, position, status)
+        target["cursor"] = position
+        if status == "retry":
+            self.rescan = min(self.rescan, time.monotonic() + 2 ** (target["failures"] + 1))
+        if status != "pending":
+            self.vision._report("waiting", done=position)
+
+    async def _overviews(self, probe, identity, targets, pool):
         vision = self.vision
-        revision, model, generation, _ = identity
+        revision, _, generation, _ = identity
+        batch = []
+        for target in targets:
+            self._current(identity)
+            if len(batch) >= self._width():
+                break
+            try:
+                _, overview, tiles = await cpu(pool, _load, vision.repository, revision, target, overview_only=True)
+                request, = _requests(None, overview, tiles, 0, 1)
+                request.location = [target["owner"], target["index"], 0]
+            except StaleRevision:
+                raise
+            except _FAILURES:
+                request, tiles = None, []
+            batch.append((target, bool(tiles), request))
+        self._current(identity)
+        if not await probe.ready(0):
+            raise _Pause
+        batch = batch[:self._width()]
+        if not batch:
+            raise _Pause
+        vision._report("processing", "正在核查资料画面是否适合公开", done=0, total=len(batch))
+        results = await self._decisions(probe, [request for _, _, request in batch], generation)
+        paused = False
+        stale = None
+        # A denied source can cover other owners of the same pixels. Persist
+        # denials first so save_review can reject a stale sibling grant.
+        pairs = sorted(zip(batch, results, strict=True), key=lambda row: row[1] != "denied")
+        for (target, has_tiles, _), status in pairs:
+            if isinstance(status, _Pause):
+                paused = True
+                continue
+            # A safe overview of a tiled frame authorizes only the next check.
+            cursor = int(status == "allowed")
+            if cursor and has_tiles:
+                status = "pending"
+            try:
+                await self._checkpoint(identity, target, cursor, status)
+            except StaleRevision as exc:
+                # An alias veto invalidates this target alone. Every remaining
+                # write still rechecks both the queue and the active revision.
+                stale = exc
+                continue
+            if status != "pending":
+                self.pending.remove(target)
+        if stale:
+            raise stale
+        if paused:
+            raise _Pause
+
+    async def _check(self, probe, identity, target, pool):
+        vision = self.vision
+        revision, _, generation, _ = identity
         cursor = target["cursor"]
 
-        async def checkpoint(position, status):
-            self._current(identity, checkpoint=True)
-            await asyncio.to_thread(preview_store.save_review, self.queue, revision, model, target, position, status)
-            target["cursor"] = position
-            if status != "pending":
-                vision._report("waiting", done=position)
-            return status
-
         try:
-            image = await asyncio.to_thread(preview_raster.load, vision.repository, revision,
-                                            target["owner"], target["index"])
-            tiles = preview_raster.review_tiles(image.width(), image.height())
+            image, overview, tiles = await cpu(pool, _load, vision.repository, revision, target)
             total = len(tiles) + 1
-            if type(cursor) is not int or not 0 <= cursor < total:
-                raise ValueError("画面公开审查进度无效")
-            overview = await asyncio.to_thread(preview_raster.overview, image)
-            if not overview:
-                raise ValueError("缺少公开审查总览")
         except StaleRevision:
             raise
         except _FAILURES:
-            return await checkpoint(cursor, "retry")
+            return await self._checkpoint(identity, target, cursor, "retry")
 
+        # Dispatch can reorder tiles by cost. Keep out-of-order grants only
+        # on this pending target, bound to its revision, generation and model.
+        completed = target.setdefault("_completed", set())
         while cursor < total:
             self._current(identity)
             vision._report("processing", "正在核查资料画面是否适合公开", done=cursor, total=total)
-            end = 1 if not cursor else min(total, cursor + vision.parallelism)
+            width = self._width()
+            if not width:
+                raise _Pause
+            end = 1 if not cursor else min(total, cursor + width, min(completed, default=total))
             try:
-                requests = await asyncio.to_thread(_requests, image, overview, tiles, cursor, end)
+                requests = await cpu(pool, _requests, image, overview, tiles, cursor, end)
                 for number, operation in enumerate(requests, cursor):
                     operation.location = [target["owner"], target["index"], number]
                 if not requests or len(requests) != end - cursor:
                     raise ValueError("画面公开审查分块不完整")
             except _FAILURES:
-                return await checkpoint(cursor, "retry")
+                return await self._checkpoint(identity, target, cursor, "retry")
             self._current(identity)
             if not await probe.ready(0):
                 raise _Pause
-            status = await self._wave(probe, requests, generation)
+            requests = requests[:self._width()]
+            if not requests:
+                raise _Pause
+            try:
+                status = await self._wave(probe, requests, generation, completed=completed)
+            except _Pause:
+                status = "paused"
             del requests
-            if status != "allowed":
-                return await checkpoint(cursor, status)
-            cursor = end
-            if cursor < total:
-                await checkpoint(cursor, "pending")
-        return await checkpoint(cursor, "allowed")
+            if status in ("denied", "retry"):
+                return await self._checkpoint(identity, target, cursor, status)
+            # Only a contiguous sequence of grants may advance the durable cursor.
+            while cursor in completed:
+                completed.remove(cursor)
+                cursor += 1
+            if target["cursor"] < cursor < total:
+                await self._checkpoint(identity, target, cursor, "pending")
+            if status == "paused":
+                raise _Pause
+        await self._checkpoint(identity, target, cursor, "allowed")
 
     async def step(self, probe, revision):
         vision = self.vision
@@ -208,11 +301,16 @@ class PublicReviewWorker:
                     self.rescan = time.monotonic() + 60
                 if not self.pending:
                     return False
-                target = self.pending[0]
-                status = await self._check(probe, identity, target)
-                self.pending.popleft()
-                if status == "retry":
-                    self.rescan = min(self.rescan, time.monotonic() + 2 ** (target["failures"] + 1))
+                width = self._width()
+                if not width:
+                    raise _Pause
+                targets = list(takewhile(lambda t: t["cursor"] == 0, islice(self.pending, width)))
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="preview-reader") as pool:
+                    if len(targets) > 1:
+                        await self._overviews(probe, identity, targets, pool)
+                    else:
+                        await self._check(probe, identity, self.pending[0], pool)
+                        self.pending.popleft()
                 return True
             except StaleRevision:
                 self.invalidate()

@@ -541,6 +541,8 @@ class GenerationProof:
         self.skip = False
         self.observed = False
         self.finished = False
+        self.completion_id = ""
+        self.terminal = self.done = False
 
     def _observe_choices(self, body: bytes) -> bool:
         try:
@@ -550,6 +552,13 @@ class GenerationProof:
         choices = response.get("choices") if isinstance(response, dict) else None
         if not isinstance(choices, list):
             return False
+        identifier = response.get("id")
+        if self.sse and isinstance(identifier, str) and 0 < len(identifier) <= 128:
+            if not self.completion_id:
+                self.completion_id = identifier
+            if (identifier == self.completion_id and len(choices) == 1 and isinstance(choices[0], dict)
+                    and choices[0].get("finish_reason") in ("stop", "length", "tool_calls")):
+                self.terminal = True
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
@@ -585,8 +594,10 @@ class GenerationProof:
             if not self.skip and self.pending.startswith(b"data:"):
                 line = self.pending[5:].strip()
                 if line == b"[DONE]":
+                    self.done = self.terminal
                     return self.finished
-                if (not self.observed or b'"stop"' in line) and self._observe_choices(line):
+                terminal = b'"stop"' in line or b'"tool_calls"' in line or b'"length"' in line
+                if (not self.observed or terminal) and self._observe_choices(line):
                     self.finished = True
             self.pending.clear()
             self.skip = False
